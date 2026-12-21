@@ -38,6 +38,23 @@ in Commerce. Never infer tenancy from that zero or from shared PCA membership.
    initialize the new facade, reinitialize KnowledgeAssetsLifecycle (KAL)
    and apply any approved extra authors. Keep ContextGraphStorage in place.
 
+### Limit the legacy registration roster and payer pool
+
+For **new** registrations through the old selector, include only intended
+authors on the creation roster. For the standard nOS case this is one
+node-held key. Confirm the creator wallet may also author. Add each reader
+after registration with the owner-authorized `addParticipantAgent` call
+and verify that the reader cannot author. A legacy creator that must supply
+read-only participants at creation needs the explicit-publisher client first.
+
+Verify the wallets returned for each job by `C10.jobPublishers` against its
+approved billing account. Every wallet in the automatic signer pool must be
+allowed to pay for that job. A new graph's sponsor ID waives the deposit
+only. KAL can charge another sender's PCA or liquid TRAC. On a node with
+multiple billing accounts, isolate the job's signer pool or use an explicit
+`publisherAddress` where supported by the chain adapter. Hold publishing if
+neither is possible. Check the actual sender and PCA debit in the rehearsal.
+
 ### Keep read-only participants out of the initial publisher list
 
 RFC §7.2 makes the owner and roster eligible **as soon as the Hub switches**.
@@ -53,6 +70,25 @@ list before adding the reader. Verify `getParticipantAgents` includes the key
 and `isAuthorizedAuthor` returns false. Check access and key rotation on the
 node. If the reader is the owner, or uninterrupted read access is required,
 stop and resolve the graph's migration with its owner before switching.
+
+### Run the complete deployment
+
+From `packages/evm-module`, use the full deployment without `--tags`. Select
+the approved Hardhat network (`base_sepolia_v10` for rehearsal or
+`base_mainnet` for Base). Review the entire deployment file first. This
+command can deploy contracts and submit the Hub transaction when the
+deployer has authority. Use the normal approval and signing process.
+
+```sh
+pnpm exec hardhat deploy --network "$NETWORK" --config hardhat.node.config.ts
+```
+
+Step 000a checks the extras and carries their encoded calls into 051.
+Tagged deployments omit both 000a and 998. Step 050a refuses to stage a
+new list store in that case. Check the decoded batch for storage and facade
+registration, facade and KAL initialization, and the audited extra authors.
+For a deployer without Hub authority, retain the printed 998 transaction for
+the authorized signer. Confirm it has mined before updating nOS.
 
 ### If the deployment stops before activation
 

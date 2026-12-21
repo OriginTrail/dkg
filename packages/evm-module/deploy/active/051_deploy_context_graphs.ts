@@ -1,8 +1,6 @@
 import { HardhatRuntimeEnvironment } from 'hardhat/types';
 import { DeployFunction } from 'hardhat-deploy/types';
 
-import { publisherSwitchCalls } from '../../utils/context-graph-publisher-fill';
-
 const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
   // OT-RFC-76: in the run that first deploys ContextGraphPublisherStorage
   // (050a), on a network that registers contracts through the Hub batch (998),
@@ -15,9 +13,12 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
   // facade upgrades queue nothing. Development networks register and
   // initialize at once.
   const listsDeployedNow = hre.helpers.newContracts.some((c) => c.name === 'ContextGraphPublisherStorage');
-  const calls = listsDeployedNow && hre.network.config.environment !== 'development' ? publisherSwitchCalls(hre) : [];
+  const liveSwitch = hre.network.config.environment !== 'development' && !hre.helpers.isDeployed('ContextGraphs');
+  const calls = liveSwitch ? hre.helpers.publisherSwitchCalls : [];
+  if (calls === undefined) throw new Error('OT-RFC-76: publisher switch preflight is missing. Run without --tags.');
   await hre.helpers.deploy({ newContractName: 'ContextGraphs' });
-  if (calls.length > 0) {
+  delete hre.helpers.publisherSwitchCalls;
+  if (listsDeployedNow && calls.length > 0) {
     hre.helpers.setParametersEncodedData.push({ contractName: 'ContextGraphs', encodedData: calls });
   }
 };

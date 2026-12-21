@@ -127,6 +127,9 @@ export class Helpers {
   newAssetStorageContracts: HubLib.ContractStruct[];
   contractsForReinitialization: AddressLike[];
   setParametersEncodedData: HubLib.ForwardCallInputArgsStruct[];
+  // Only an untagged live run includes both the publisher preflight and 998.
+  // An empty array means preflight completed with no extra authors.
+  publisherSwitchCalls?: string[];
   newHashFunctions: Array<string>;
   newScoreFunctions: Array<string>;
   // Per run: for each ServiceSpendingStorage that step 000 lets the run start
