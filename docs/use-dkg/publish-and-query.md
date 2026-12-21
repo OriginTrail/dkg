@@ -30,7 +30,7 @@ Complete the [Atlas quickstart](../getting-started/quickstart.md) or [HTTP appli
 
 ## Optional on-chain publication
 
-Continue only after the selected named KA is sealed and its full share has succeeded. Use the exact Context Graph ID and KA name from that workflow. Confirm that the configured network, author, access policy, and funded payer match the intended publication. [Funding](funding.md) explains the wallets.
+Continue only after the selected named KA is sealed and its full share has succeeded. Use the exact Context Graph ID and KA name from that workflow. Confirm that the configured network, author, access policy, and funded payer match the intended publication. [Funding](funding.md) explains the wallets and [what publishing costs](funding.md#what-publishing-costs).
 
 ```bash
 dkg status
@@ -40,7 +40,7 @@ dkg ka history atlas -c "$CG"
 dkg ka publish atlas -c "$CG"
 ```
 
-The supported per-KA publish path can register the Context Graph on first publication; that registration also has on-chain prerequisites/costs. Explicit registration remains available with `dkg context-graph register`. It is not required for the private draft tutorial.
+The supported per-KA publish path can register the Context Graph on first publication; that registration also needs gas and a [100 TRAC deposit](funding.md#context-graph-registration-deposit). Explicit registration remains available with `dkg context-graph register`. It is not required for the private draft tutorial.
 
 Inspect the returned UAL, transaction result, and lifecycle state. A partial result or a transaction awaiting local reconciliation is not a completed workflow. Retrieve the published content from the VM view and check it against the intended version before reporting success.
 

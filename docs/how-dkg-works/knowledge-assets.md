@@ -24,7 +24,7 @@ Creating a KA in Working Memory does not mint a token or spend TRAC. Sealing sig
 
 ## Knowledge Assets and UALs
 
-The Knowledge Asset is minted to its author as an ERC-721 token; the publisher pays the TRAC cost. After publication, the asset is addressed through a UAL of the form `did:dkg:{chainId}/{contract}/{kaId}`, where `kaId` is the ERC-721 token id. The UAL stays the same even when the asset's content is updated, so citations remain valid across revisions.
+The Knowledge Asset is minted to its author as an ERC-721 token; the publisher pays the TRAC cost, which depends on the asset's size and how long it's stored ([how the cost is calculated](../use-dkg/funding.md#what-publishing-costs)). After publication, the asset is addressed through a UAL of the form `did:dkg:{chainId}/{contract}/{kaId}`, where `kaId` is the ERC-721 token id. The UAL stays the same even when the asset's content is updated, so citations remain valid across revisions.
 
 Use the UAL when another workflow needs to cite, fetch, or verify published knowledge. Record the version or commitment as well when the citation must identify the exact content used in an analysis. Use the Context Graph to find the related contributions around that asset.
 
