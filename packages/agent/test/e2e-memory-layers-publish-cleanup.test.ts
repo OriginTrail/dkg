@@ -110,7 +110,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
     await expectSharedNames(agent, retainedRoot, 1);
   }, 60_000);
 
-  it.each(['initial', 'update', 'restore', 'replay', 'partial', 'signature', 'staged', 'rejected'])('publishes the next named update after direct confirmation overtakes %s', async mode => {
+  it.each(['initial', 'update', 'restore', 'replay', 'partial', 'signature', 'staged', 'rejected', 'settled', 'draft-recovery'])('publishes the next named update after direct confirmation overtakes %s', async mode => {
     const agent = await createAgent('DirectOvertake');
     await registerGraph(agent, 'Overtaken creation');
     const name = 'direct-after-initial';
@@ -123,7 +123,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
         execute: ({ request, publishOptions }) => agent.publishQueuedKnowledgeAssetVmPublish(request, publishOptions),
       },
     });
-    const isUpdate = mode === 'update' || mode === 'restore';
+    const isUpdate = mode === 'update' || mode === 'restore' || mode === 'draft-recovery';
     const initialRoot = intent.sealMerkleRoot.replace(/^0x/, '');
     if (isUpdate) {
       expect((await processIntent(queue, intent)).processed?.status).toBe('finalized');
@@ -163,6 +163,8 @@ describe('rootless graph-scoped KA lifecycle', () => {
       }
       return remove(rows);
     }) : undefined;
+    const unstamped = mode === 'draft-recovery'
+      ? vi.spyOn(agent.publisher, 'stampQueuedPublication').mockResolvedValueOnce(undefined) : undefined;
     const pending = processIntent(queue, intent);
     const payload = [{ ...quad, object: mode === 'restore' ? quad.object : '"direct"', graph: '' }];
     const expectedNewMerkleRoot = computeFlatKCRootV10(payload, []);
@@ -180,6 +182,21 @@ describe('rootless graph-scoped KA lifecycle', () => {
       : undefined;
     try {
       await vi.waitFor(() => expect(release).toBeDefined(), { timeout: 15000 });
+      if (mode === 'settled' || mode === 'draft-recovery') {
+        // In the second case the draft opens during the paused confirmation,
+        // then the queued tail stops before writing its named VM pointer.
+        if (mode === 'settled') {
+          release?.();
+          expect((await pending).processed?.status).toBe('finalized');
+        }
+        await agent.assertion.pullFrom(CG_ID, name, 'vm', { onConflict: 'replace' });
+        await agent.assertion.write(CG_ID, name, [{ ...quad, object: '"edited before direct update"' }]);
+        if (mode === 'draft-recovery') {
+          release?.();
+          expect((await pending).processed?.status).toBe('finalized');
+          unstamped?.mockRestore();
+        }
+      }
       const scope = createGraphKnowledgeAssetScope(intent.kaUal!, 1);
       const kaId = (BigInt(scope.agentAddress) << 96n) | BigInt(scope.kaNumber);
       const signer = new ethers.Wallet(HARDHAT_KEYS.CORE_OP);
@@ -212,6 +229,24 @@ describe('rootless graph-scoped KA lifecycle', () => {
     }
     interrupt?.mockRestore();
     const { processed } = await pending;
+    if (mode === 'settled' || mode === 'draft-recovery') {
+      if (mode === 'draft-recovery') {
+        await replayConfirmed(agent, intent, processed);
+        const after = await agent.assertion.history(CG_ID, name);
+        expect(after.memoryLayer).toBe(MemoryLayer.WorkingMemory);
+        expect(after.vmCurrentAssertion).toBe(liveRoot);
+      }
+      const expectedVersion = isUpdate ? '4' : '3';
+      expect((await agent.assertion.finalize(CG_ID, name)).assertionVersion).toBe(expectedVersion);
+      await shareReady(agent, name);
+      const successor = await agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, name);
+      expect(successor.assertionVersion).toBe(expectedVersion);
+      expect(successor.vmCurrentAssertion?.replace(/^0x/, '')).toBe(liveRoot);
+      const job = await processIntent(queue, successor);
+      expect(job.processed?.status).toBe('finalized');
+      expect((await agent.assertion.history(CG_ID, name)).vmCurrentAssertion).toBe(successor.sealMerkleRoot.slice(2));
+      return;
+    }
     if (replay) {
       expect(interrupted).toBe(true);
       expect((await agent.assertion.history(CG_ID, name)).vmCurrentAssertion).toBe(liveRoot);

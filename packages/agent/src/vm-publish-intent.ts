@@ -2,7 +2,7 @@ import { PUBLISH_NOT_FULL_SHARE_CODE, PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE } from '
 import type { FinalizedAssertionVmPublishIntentOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { admitQueuedCatalogPublicationV1 } from './internal/queued-catalog-publication-admission.js';
-import { checkPendingVmPredecessor, planKnowledgeAssetVmPublication, type KnowledgeAssetVmPublishRequestWithoutIntentKey, createKnowledgeAssetVmPublishIntentKey } from './internal/knowledge-asset-vm-publish-request.js';
+import { resolveVmPredecessor, planKnowledgeAssetVmPublication, type KnowledgeAssetVmPublishRequestWithoutIntentKey, createKnowledgeAssetVmPublishIntentKey } from './internal/knowledge-asset-vm-publish-request.js';
 import { assertConfirmedCatalogSealAdmissionV1 } from './internal/confirmed-catalog-obligation.js';
 import { contextGraphMetaUri, contextGraphAssertionUri, parseAssertionSealQuads, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope, ASYNC_PUBLISH_FOREIGN_AUTHOR_CODE, type ContextGraphIdV1 } from '@origintrail-official/dkg-core';
 import { controlStoreOptions, GraphManager } from '@origintrail-official/dkg-storage';
@@ -126,8 +126,9 @@ export class VmPublishIntentMethods extends DKGAgentBase {
       throw new Error(`Graph-scoped assertion seal for <${assertionUri}> is incomplete`);
     }
     // Never freeze a create or update intent against a pending predecessor.
-    await checkPendingVmPredecessor(this.store, contextGraphId,
-      createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion), history.vmCurrentAssertion ?? undefined);
+    const predecessor = await resolveVmPredecessor(this.store, contextGraphId,
+      createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion), history.vmCurrentAssertion ?? undefined,
+      { reservedUal: history.reservedUal, subGraphName: opts?.subGraphName });
     if (opts?.entityProofs === true) {
       throw new Error('Graph-scoped async publish does not support entityProofs');
     }
@@ -250,7 +251,7 @@ export class VmPublishIntentMethods extends DKGAgentBase {
       ...(history.wmCurrentAssertion ? { wmCurrentAssertion: history.wmCurrentAssertion } : {}),
       ...(history.swmCurrentAssertion ? { swmCurrentAssertion: history.swmCurrentAssertion } : {}),
       ...(operationPlan.kind === 'update'
-        ? { vmCurrentAssertion: operationPlan.vmCurrentAssertion }
+        ? { vmCurrentAssertion: predecessor ?? operationPlan.vmCurrentAssertion }
         : {}),
       ...(history.kaNumber ? { kaNumber: history.kaNumber } : {}),
       ...(history.reservedUal ? { reservedUal: history.reservedUal } : {}),
@@ -275,7 +276,7 @@ export class VmPublishIntentMethods extends DKGAgentBase {
   ): Promise<AsyncKnowledgeAssetVmPublishPreflightResult> {
     const { graphScopedRequest: request } = admitQueuedCatalogPublicationV1(this, inputRequest);
     if (!request) throw new LegacyKnowledgeAssetReadOnlyError();
-    createGraphKnowledgeAssetScope(request.kaUal, request.assertionVersion);
+    const queuedScope = createGraphKnowledgeAssetScope(request.kaUal, request.assertionVersion);
     const bareRoot = (value?: string | null): string | undefined => {
       const trimmed = value?.trim().toLowerCase();
       if (!trimmed) return undefined;
@@ -302,7 +303,11 @@ export class VmPublishIntentMethods extends DKGAgentBase {
       );
     }
 
-    const liveVmBare = bareRoot(history.vmCurrentAssertion);
+    const namedVm = bareRoot(history.vmCurrentAssertion);
+    const liveVmBare = namedVm && history.reservedUal === queuedScope.ual && namedVm !== bareRoot(request.vmCurrentAssertion)
+      ? bareRoot(await resolveVmPredecessor(this.store, request.contextGraphId, queuedScope, namedVm,
+        { reservedUal: history.reservedUal, subGraphName: request.subGraphName }))
+      : namedVm;
     const liveSwmBare = bareRoot(history.swmCurrentAssertion);
     if (liveSwmBare && liveSwmBare !== queuedSealBare) {
       throw stale(

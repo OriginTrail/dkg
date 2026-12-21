@@ -75,9 +75,15 @@ export function queuedStamp(
   // Only pin the previous VM root for a draft that actually inherited it.
   const inherited = preserve && vm && vm !== bare(newerRoot ?? root) && (!wm || (wm === vm && !swm))
     ? { wm: wm ? undefined : vm, swm: swm ? undefined : vm } : undefined;
-  if (!newerRoot) return vm && vm !== bare(prior) && vm !== bare(root) ? undefined : { preserve, inherited };
   const reserved = value(RESERVED_UAL_PRED);
   const published = value('http://dkg.io/ontology/publishedUal');
+  if (!newerRoot) {
+    // The exact version and root were verified under the materialization
+    // lock. Direct predecessors can leave the name one version behind.
+    if (vm && vm !== bare(prior) && vm !== bare(root)
+      && (!prior || reserved !== target.graphScope.ual || (published && published !== reserved))) return;
+    return { preserve, inherited };
+  }
   if ((reserved && reserved !== target.graphScope.ual) || (published && published !== target.graphScope.ual)) {
     if (retirementOnly) return;
     throw new Error('Cannot repair the named lifecycle of a different publication');
@@ -90,7 +96,14 @@ export function queuedStamp(
   const direct = (pending || retry) && headVersion !== undefined && BigInt(headVersion) === newerVersion
     && value('http://dkg.io/ontology/shareOperationId') === target.shareOperationId
     && swm === bare(root);
-  if (retirementOnly && (!direct || (!reserved && !published))) return;
+  if (retirementOnly && (!direct || (!reserved && !published))) {
+    // A working draft excludes seal retirement. A newer durable confirmation
+    // still owns VM for this exact name, even if the old tail never stamped it.
+    if (reserved === target.graphScope.ual && layer === MemoryLayer.WorkingMemory && vm !== newerRoot) {
+      return { preserve: true, inherited };
+    }
+    return;
+  }
   if (!direct && vm === newerRoot) return;
   if (!reserved && !published) throw new Error('Cannot verify the name of the superseding publication');
   return { preserve: preserve && !direct, archive: direct, inherited: direct ? undefined : inherited };

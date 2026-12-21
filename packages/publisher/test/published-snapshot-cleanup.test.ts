@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NoChainAdapter } from '@origintrail-official/dkg-chain';
-import { assertionLifecycleUri, contextGraphAssertionUri, contextGraphPrivateUri, buildAssertionSealQuads, parseAssertionSealQuads, contextGraphMetaUri, GRAPH_KA_CONTENT_SCOPE_VERSION, Logger, TypedEventBus, createGraphKnowledgeAssetScope, createOperationContext,
+import { assertionLifecycleUri, contextGraphAssertionUri, contextGraphPrivateUri, ASSERTION_SEAL_PREDICATES, buildAssertionSealQuads, parseAssertionSealQuads, contextGraphMetaUri, GRAPH_KA_CONTENT_SCOPE_VERSION, Logger, TypedEventBus, createGraphKnowledgeAssetScope, createOperationContext,
   generateEd25519Keypair, knowledgeAssetLayerGraphUri, MemoryLayer } from '@origintrail-official/dkg-core';
 import { GraphManager, OxigraphStore } from '@origintrail-official/dkg-storage';
 import { DKGPublisher } from '../src/dkg-publisher.js';
@@ -852,7 +852,10 @@ describe('published snapshot cleanup: bounded by the version a publication confi
       } else await resume();
     } else await finish();
     if (version === queued && !different) {
-      expect(await read(graph, assertionUri)).toBeFalsy();
+      const retired = await f.store.query(`CONSTRUCT { <${assertionUri}> ?p ?o } WHERE { GRAPH <${graph}> { <${assertionUri}> ?p ?o } }`);
+      if (retired.type !== 'quads') throw new Error('Expected assertion quads');
+      const fields = new Set<string>(Object.values(ASSERTION_SEAL_PREDICATES));
+      expect(retired.quads.filter(row => fields.has(row.predicate))).toEqual([]);
       expect(await read(contextGraphPrivateUri(CG), recovery)).toEqual(original);
     } else {
       expect(await read(graph, assertionUri)).toEqual(original);
@@ -1011,6 +1014,24 @@ describe('published snapshot cleanup: bounded by the version a publication confi
     await recordConfirmed(f, 1);
     await f.publisher.stampQueuedPublication(target, confirmedRoot, undefined, stamp);
     expect(stamp).toHaveBeenCalledWith(true);
+  });
+
+  it('repairs only VM from the latest confirmation while a working draft owns the name', async () => {
+    const f = await fixture();
+    const graph = contextGraphMetaUri(CG);
+    const subject = assertionLifecycleUri(CG, AUTHOR, 'asset');
+    const previous = 'b2'.repeat(32);
+    const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR,
+      graphScope: createGraphKnowledgeAssetScope(UAL, 2), shareOperationId: 'share-v2' };
+    await f.store.insert(Object.entries({
+      reservedUal: UAL, memoryLayer: MemoryLayer.WorkingMemory, vmCurrentAssertion: previous,
+    }).map(([p, o]) => ({ graph, subject, predicate: DKG + p, object: JSON.stringify(o) })));
+    await recordConfirmed(f, 3);
+    const stamp = vi.fn(async () => {});
+    await f.publisher.stampQueuedPublication(target, 'c3'.repeat(32), previous, stamp, {
+      checkDeadline: () => {}, onBusy: () => { throw new Error('busy'); },
+    });
+    expect(stamp).toHaveBeenCalledExactlyOnceWith(true, confirmedRoot, { wm: previous, swm: previous });
   });
 
   it('rechecks the working layer, prior VM pointer and conflicting lifecycle values before stamping', async () => {

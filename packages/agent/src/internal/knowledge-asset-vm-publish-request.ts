@@ -171,19 +171,21 @@ export interface QueuedKnowledgeAssetVmPublishExecutionOptions {
 
 /** A later draft can be numbered from a confirmed record before the queued
  * predecessor's lifecycle write. Do not turn that interval into a second mint. */
-export async function checkPendingVmPredecessor(
+export async function resolveVmPredecessor(
   store: TripleStore, contextGraphId: string, scope: ReturnType<typeof createGraphKnowledgeAssetScope>,
-  namedRoot: string | undefined, targetMetaGraphUri?: string,
-): Promise<void> {
-  if (BigInt(scope.assertionVersion) <= 1n) return;
+  namedRoot: string | undefined, binding: { reservedUal?: string; subGraphName?: string }, targetMetaGraphUri?: string,
+): Promise<string | undefined> {
+  if (BigInt(scope.assertionVersion) <= 1n) return namedRoot;
   const { ual } = scope;
   const current = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(store, { contextGraphId, ual });
   if (namedRoot) {
-    // A queued predecessor may have confirmed while its named pointer still
-    // describes an earlier update. Leave unrelated version gaps to update().
+    // A direct update has no named tail to wait for. Bind the next update
+    // to the confirmed predecessor even when its named pointer is behind.
     if (current.state !== 'confirmed'
-      || BigInt(current.envelope.assertionVersion) + 1n !== BigInt(scope.assertionVersion)
-      || ethers.hexlify(current.envelope.merkleRoot).slice(2) === namedRoot.toLowerCase().replace(/^0x/, '')) return;
+      || BigInt(current.envelope.assertionVersion) + 1n !== BigInt(scope.assertionVersion)) return namedRoot;
+    const root = ethers.hexlify(current.envelope.merkleRoot).slice(2);
+    if (root === namedRoot.toLowerCase().replace(/^0x/, '')) return namedRoot;
+    if (binding.reservedUal === ual && binding.subGraphName === current.envelope.subGraphName) return root;
   } else if (current.state === 'absent' && (!targetMetaGraphUri || (await readConfirmedGraphKnowledgeAssetMetadataEnvelope(
     store, { contextGraphId, ual, targetMetaGraphUri })).state === 'absent')) return;
   throw Object.assign(new Error(`The preceding VM confirmation for ${ual} is pending. Retry after its lifecycle is updated.`),

@@ -246,6 +246,7 @@ describe('queued named KA UPDATE retry [GH#2482]', () => {
     await withUpdateFixture({ label: 'late-v2-' + phase, accessPolicy: 'ownerOnly', sweep: true }, async (fixture) => {
       const { agent, cg, name, root, intent, queue, jobId, settlement } = fixture;
       const owner = intent.agentAddress ?? agent.defaultAgentAddress ?? agent.peerId;
+      let early: KnowledgeAssetVmPublishRequest | undefined;
       const receipt = vi.spyOn(agent, '_writeQueuedKnowledgeAssetVmPublishReceipt');
       await queue.retryDetailed({ jobId });
       const cleanup = recipientCleanupFor(agent);
@@ -331,8 +332,9 @@ describe('queued named KA UPDATE retry [GH#2482]', () => {
             // v2 is confirmed. The name still reports v1 until the paused cleanup resumes.
             const before = await agent.assertion.history(cg, name);
             expect(before.vmCurrentAssertion).toBe(intent.vmCurrentAssertion!.replace(/^0x/, ''));
-            await expect(agent.resolveFinalizedAssertionVmPublishIntent(cg, name))
-              .rejects.toMatchObject({ code: 'KA_VM_CONFIRMATION_PENDING', retryable: true });
+            early = await agent.resolveFinalizedAssertionVmPublishIntent(cg, name);
+            expect(early.vmCurrentAssertion?.replace(/^0x/, '')).toBe(intent.sealMerkleRoot.slice(2));
+            await agent.preflightQueuedKnowledgeAssetVmPublishExecution(early);
           }
           if (phase === 'restored') {
             const replacement = await agent.assertion.history(cg, name);
@@ -382,7 +384,7 @@ describe('queued named KA UPDATE retry [GH#2482]', () => {
         expect((await agent.assertion.promote(cg, name, { accessPolicy: 'ownerOnly' })).publishReady).toBe(true);
       }
       expect(await agent.publisher.hasSwmShareComplete(cg, name, owner)).toBe(true);
-      const next = await agent.resolveFinalizedAssertionVmPublishIntent(cg, name);
+      const next = early ?? await agent.resolveFinalizedAssertionVmPublishIntent(cg, name);
       if (phase === 'restored') expect(next.sealMerkleRoot.replace(/^0x/, '')).toBe(v1);
       expect(next.assertionVersion).toBe('3');
       expect(next.vmCurrentAssertion?.replace(/^0x/, '')).toBe(v2);

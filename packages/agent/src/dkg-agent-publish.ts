@@ -4499,9 +4499,11 @@ export class PublishMethods extends DKGAgentBase {
         contextGraphId: request.contextGraphId, agentAddress, name: request.name, subGraphName: request.subGraphName,
         graphScope: createGraphKnowledgeAssetScope(recovered.localUal, request.assertionVersion),
         shareOperationId: request.shareOperationId,
-      }, request.sealMerkleRoot, request.vmCurrentAssertion, async (preserveDraft, newerRoot) => {
-        if (preserveDraft || !newerRoot) throw new Error('Expected an exact superseded seal');
+      }, request.sealMerkleRoot, request.vmCurrentAssertion, async (preserveDraft, newerRoot, inheritedRoots) => {
+        if (!newerRoot) throw new Error('Expected a superseding VM confirmation');
+        if (preserveDraft) throwIfRecoveryDeadlineReached(signal);
         await this._stampQueuedKnowledgeAssetVmPublishedLifecycle(request, recovered.localUal, {
+          ...(preserveDraft ? { preserveDraft, inheritedRoots } : {}),
           packedKaId: recovered.reservedKaId, priorAssertion: request.vmCurrentAssertion, merkleRoot: newerRoot,
         });
       }, {
