@@ -685,7 +685,7 @@ it('accepts the Hub-rotation authority probe through the real bounded-query rout
   expect(targets).toEqual([{ node: 1, id: 'test' }]);
   await observeAuthorityTargets(targets, request, { durationMs: 0 });
   expect(query).toHaveBeenCalledTimes(2);
-  expect(query).toHaveBeenCalledWith(expect.stringContaining('FILTER(false)'), expect.objectContaining({ accessDenied: 'error' }));
+  expect(query).toHaveBeenCalledWith(expect.stringContaining('<urn:dkg:hub-rotation-probe:absent>'), expect.objectContaining({ accessDenied: 'error' }));
 });
 
 it('returns a retryable 503 while a locally created graph restores its SWM authority', async () => {
