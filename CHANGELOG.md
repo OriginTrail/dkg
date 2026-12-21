@@ -23,6 +23,20 @@ All notable changes to the DKG V10 node are documented here. The format is based
   is longer. HTTP timeouts still apply. Writes can continue during
   the count. A node that goes back to an earlier version while a count
   is due starts that build over.
+- A busy store no longer makes the node rebuild read graphs that are
+  correct. After a write that may change which sub-graphs and child context
+  graphs a context graph has, as a publish may, the node reads that list
+  again. When the read failed, for example because it waited too long in
+  the store's queue, the node marked all the context graph's read graphs
+  dirty and rebuilt them from empty, a build in progress included, and it
+  reported the write as failed although the write had run. Now those read
+  graphs only pause. The node keeps them up to date, reads the list again
+  within seconds, and puts them back in service as they are; it rebuilds
+  only those whose member graphs did change. They pause too after such a
+  write that the store did not answer, until it can no longer change the
+  list: before, they could be served without a sub-graph that the store
+  registered late. The daemon log says which read graphs paused, came back
+  or were marked dirty, and why, on lines that start with `[read-graph]`.
 
 ## [10.2.2] - 2026-12-18
 

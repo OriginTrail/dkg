@@ -229,14 +229,34 @@ export class InMemoryReadGraphStateMirror implements ReadGraphStateMirror {
   }
 }
 
+/** For how long a registry is watched once the store was found done with a write given up on. */
+const REGISTRY_WATCH_MS = 60_000;
+
 /**
  * The registry snapshots of context graphs, as the layer last read or
  * recognized them, with the registry facts they come from when the layer
  * read those.
+ *
+ * A registry is unread ({@link isUnread}) once a write may have changed it and
+ * the reading after that write failed, until a later reading succeeds. A
+ * write that the node gave up on may still change it after it was read: the
+ * store can have it waiting behind another update. So after one
+ * ({@link giveUpOnWrite}) it stays unread, whatever is read, until the store
+ * has shown that it is done with that write ({@link outlasted}). Even then it
+ * is watched for a while ({@link isWatched}): nothing tells of a request that
+ * is still on its way to the store.
  */
 export class ReadGraphRegistryCache {
   private readonly snapshots = new Map<string, ReadGraphRegistrySnapshot>();
   private readonly factsByContextGraph = new Map<string, readonly ReadGraphRegistryFact[]>();
+  /** The context graphs whose registry a write may have changed since it was last read. */
+  private readonly unread = new Set<string>();
+  /** How often each context graph's registry was left unread. */
+  private readonly unreadTimes = new Map<string, number>();
+  /** When the last write that may still change each context graph's registry was given up on. */
+  private readonly givenUpAt = new Map<string, number>();
+  /** Until when each context graph's registry is watched. */
+  private readonly watchedUntil = new Map<string, number>();
   /** When each context graph's entry last changed, and when every entry last did. */
   private readonly changedAt = new Map<string, number>();
   private clearedAt = 0;
@@ -246,9 +266,14 @@ export class ReadGraphRegistryCache {
     return this.snapshots.get(contextGraphId);
   }
 
-  /** The facts behind a snapshot, or `undefined` when the snapshot was set without them or they were forgotten. */
+  /** The facts behind a snapshot, or `undefined` when it was set without them or the registry is unread. */
   facts(contextGraphId: string): readonly ReadGraphRegistryFact[] | undefined {
-    return this.factsByContextGraph.get(contextGraphId);
+    return this.isUnread(contextGraphId) ? undefined : this.factsByContextGraph.get(contextGraphId);
+  }
+
+  /** Whether a write may have changed a context graph's registry since it was last read, or may still change it. */
+  isUnread(contextGraphId: string): boolean {
+    return this.unread.has(contextGraphId) || this.mayStillChange(contextGraphId);
   }
 
   /**
@@ -266,6 +291,7 @@ export class ReadGraphRegistryCache {
       subGraphNames: Object.freeze([...snapshot.subGraphNames]),
       childContextGraphRoots: Object.freeze([...snapshot.childContextGraphRoots]),
     }));
+    this.unread.delete(snapshot.contextGraphId);
     if (facts) this.factsByContextGraph.set(snapshot.contextGraphId, Object.freeze([...facts]));
     else this.factsByContextGraph.delete(snapshot.contextGraphId);
     this.changed(snapshot.contextGraphId);
@@ -281,14 +307,63 @@ export class ReadGraphRegistryCache {
     this.changed(contextGraphId);
   }
 
+  /**
+   * Leave the registry unread: its facts are forgotten, and it is read again
+   * by the builder or after the next write that may change it
+   * (`./registry-fences.ts`).
+   */
+  leaveUnread(contextGraphId: string): void {
+    this.unread.add(contextGraphId);
+    this.unreadTimes.set(contextGraphId, this.timesUnread(contextGraphId) + 1);
+    this.forgetFacts(contextGraphId);
+  }
+
+  /**
+   * How often a context graph's registry was left unread. While it is, it can
+   * change and change back, and a read graph then serves again at the
+   * generation it had. So a query that this number changed under may have read
+   * member graphs of another registry than the one its read graph follows.
+   */
+  timesUnread(contextGraphId: string): number {
+    return this.unreadTimes.get(contextGraphId) ?? 0;
+  }
+
+  /** Leave the registry unread, and note that the store may still run a write that changes it. */
+  giveUpOnWrite(contextGraphId: string): void {
+    this.leaveUnread(contextGraphId);
+    this.givenUpAt.set(contextGraphId, this.changes);
+  }
+
+  /** Whether a write that was given up on may still change a context graph's registry. */
+  mayStillChange(contextGraphId: string): boolean {
+    return this.givenUpAt.has(contextGraphId);
+  }
+
+  /**
+   * The store is done with every write given up on by the time the entry had this `version`: each has run or never will
+   * (`./registry-reconciliation.ts`). One given up on later may still run.
+   */
+  outlasted(contextGraphId: string, version: number): void {
+    if ((this.givenUpAt.get(contextGraphId) ?? Infinity) > version) return;
+    this.givenUpAt.delete(contextGraphId);
+    this.watchedUntil.set(contextGraphId, Date.now() + REGISTRY_WATCH_MS);
+  }
+
+  /** Whether the builder reads a context graph's registry at every look, as a write given up on could arrive late. */
+  isWatched(contextGraphId: string): boolean {
+    return (this.watchedUntil.get(contextGraphId) ?? 0) > Date.now();
+  }
+
   /** Forget a snapshot, so the next use reads the registry again. */
   invalidate(contextGraphId: string): void {
+    this.unread.delete(contextGraphId);
     this.snapshots.delete(contextGraphId);
     this.factsByContextGraph.delete(contextGraphId);
     this.changed(contextGraphId);
   }
 
   clear(): void {
+    this.unread.clear();
     this.snapshots.clear();
     this.factsByContextGraph.clear();
     this.clearedAt = ++this.changes;

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { ViewSemanticsDeltaSampler, type ViewReadGraphs } from '@origintrail-official/dkg-query';
-import { recordViewSemanticsDelta } from '@origintrail-official/dkg-core';
+import { parseReadGraphIri, recordViewSemanticsDelta } from '@origintrail-official/dkg-core';
 import {
   installWorkingMemoryIdentity, readGraphLayerOf, readGraphModeOf, viewSemanticsOf, type WorkingMemoryNodeIdentity,
 } from '@origintrail-official/dkg-storage';
@@ -11,8 +11,9 @@ import {
  * - a read graph is kept where `query.readGraphs` is `build` or `serve` for
  *   its context graph and layer, and serves requests only under `serve`; one
  *   kept but not served still answers the semantic-delta sampler;
- * - its state is the row in the backend's process-wide mirror, and its write
- *   lock is the layer's own, which every maintained write takes;
+ * - its state is the row in the backend's process-wide mirror, its write
+ *   lock is the layer's own, which every maintained write takes, and how often
+ *   its registry was left unread is what the backend's registry cache counts;
  * - the working-memory identity rule and the default semantics
  *   (`query.viewSemantics`) are the runtime's.
  *
@@ -29,6 +30,10 @@ export function viewReadGraphsOf(store: unknown): ViewReadGraphs | undefined {
     serves: (key) => readGraphModeOf(runtime.modes, key) === 'serve',
     withWriteLock: (readGraph, work) => runtime.locks.withReadOnlyLock(readGraph, work),
     state: (readGraph) => runtime.mirror.get(readGraph),
+    registryTimesUnread: (readGraph) => {
+      const contextGraphId = parseReadGraphIri(readGraph)?.scope.contextGraphId;
+      return contextGraphId === undefined ? 0 : runtime.registries.timesUnread(contextGraphId);
+    },
     refreshReadyState: (readGraph, options) => layer!.refreshReadyState(readGraph, options),
     get identity() {
       return runtime.workingMemoryIdentity;
