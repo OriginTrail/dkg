@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import type { SyncFetchHoldOutcome } from './page-outcome.js';
 import { readSyncNotServableReply, type SyncNotServable, type SyncNotServableReason } from '../not-servable.js';
 
 /** First hold after a peer could not serve a whole-graph sync of a graph. */
@@ -88,7 +89,7 @@ export class SyncPeerGraphHolds {
     contextGraphId: string,
     scope: string,
     reply: SyncNotServable,
-    partial = false,
+    resumeUntil?: number,
   ): SyncPeerGraphHold | undefined {
     const key = this.key(peerId, contextGraphId, scope);
     const at = this.now();
@@ -101,7 +102,8 @@ export class SyncPeerGraphHolds {
     // A delta walk has only its expiring responder token to resume from.
     // Give a progressing walk one early probe. Repeated refusals back off normally.
     const hint = reply.retryAfterMs ?? 0;
-    const probe = partial && scope === 'data from a batch id' && !previous && hint > 0 && hint < own;
+    const probe = resumeUntil !== undefined && at + hint < resumeUntil
+      && scope === 'data from a batch id' && !previous && hint > 0 && hint < own;
     const period = probe ? hint : Math.min(Math.max(own, hint), this.maxMs);
     const hold: SyncPeerGraphHold = {
       peerId,
@@ -177,10 +179,6 @@ export class SyncPeerGraphHeldError extends Error {
   }
 }
 
-export type SyncFetchHoldOutcome =
-  | { readonly completed: boolean; readonly refusal?: never }
-  | { readonly completed: false; readonly timedOut: true; readonly refusal: SyncNotServable };
-
 /**
  * Feed the outcome of one page fetch to the holds. Only a fetch with a hold
  * scope says something about "this graph from this peer": a refusal starts or
@@ -200,14 +198,14 @@ export function observeSyncPageFetch(
 ): Promise<void> {
   const { scope } = fetch;
   if (scope === undefined) return outcome.then(() => {}, () => {});
-  const refused = (reply: SyncNotServable | null | undefined, partial = false) => {
-    const hold = reply && holds.refused(fetch.peerId, fetch.contextGraphId, scope, reply, partial);
+  const refused = (reply: SyncNotServable | null | undefined, resumeUntil?: number) => {
+    const hold = reply && holds.refused(fetch.peerId, fetch.contextGraphId, scope, reply, resumeUntil);
     if (hold) onHold(hold);
   };
   return outcome.then(
     (result) => {
       if (result.completed) holds.served(fetch.peerId, fetch.contextGraphId, scope);
-      else refused(result.refusal, true);
+      else refused(result.refusal, result.resumeUntil);
     },
     (error: unknown) => refused(readSyncNotServableReply(error)),
   ).catch(() => {

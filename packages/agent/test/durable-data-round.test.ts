@@ -432,7 +432,21 @@ describe('full-graph durable data round boundary', () => {
       const responder = syntheticResponder(syntheticManifest(6, 5));
       const remotePeerId = PEER + '-delta';
       const checkpointStore = new MemorySyncCheckpointStore();
-      const params = { remotePeerId, checkpointStore, sinceBatchId: '5', syncPageSize: 5 };
+      let token: string | undefined;
+      const expires = Date.now() + 600_000;
+      const params: Partial<Parameters<typeof fetchSyncPages>[0]> = {
+        remotePeerId, checkpointStore, sinceBatchId: '5', syncPageSize: 5,
+        buildSyncRequest: async (cg, offset, limit, _swm, _peer, _phase, _ref, _batch, session) => {
+          if (offset === 0) {
+            expect(token).toBeUndefined();
+            expect(session).toBeTruthy();
+            token = session;
+          } else if (!token || token !== session || Date.now() >= expires) {
+            throw new Error('unknown or expired responder token');
+          }
+          return responder.buildSyncRequest(cg, offset, limit);
+        },
+      };
       const scope = 'data from a batch id';
       const key = getSyncCheckpointKey(remotePeerId, CG_ID, false, 'data', undefined, '5');
       const holds = new SyncPeerGraphHolds();
@@ -449,6 +463,7 @@ describe('full-graph durable data round boundary', () => {
       expect(first.completed).toBe(false);
       expect(first.nextOffset).toBe(5);
       checkpointStore.set(key, first.nextOffset, Date.now(), first.rawNextOffset);
+      expect(checkpointStore.get(key)?.responderSessionId).toBe(token);
       expect(holds.current(remotePeerId, CG_ID, scope)).toBeDefined();
       vi.setSystemTime(Date.now() + 60_000);
       expect(holds.current(remotePeerId, CG_ID, scope)).toBeUndefined();

@@ -35,9 +35,9 @@ export function pageResult(
   }
   if (result.refusal) throw new Error('A refused fixture page needs an incomplete timed-out prefix');
   if (result.completed === true) {
-    return { ...result, completed: true, timedOut: false, localYield: undefined, refusal: undefined };
+    return { ...result, completed: true, timedOut: false, localYield: undefined, refusal: undefined, resumeUntil: undefined };
   }
-  return { ...result, completed: false, timedOut: false, localYield: undefined, refusal: undefined };
+  return { ...result, completed: false, timedOut: false, localYield: undefined, refusal: undefined, resumeUntil: undefined };
 }
 
 export function transportError(message: string): Error {

@@ -1,4 +1,4 @@
-import type { SyncFetchHoldOutcome } from './peer-graph-holds.js';
+import type { SyncFetchHoldOutcome } from './page-outcome.js';
 import { readSyncNotServableReply, type SyncNotServable } from '../not-servable.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 export type { SyncPageFetchOptions } from './sync-page-fetch-options.js';
@@ -229,11 +229,10 @@ export interface SyncPageProgress {
 }
 
 function acceptedIncompletePrefixResult(
-  result: SyncPageResultFields & { refusal?: SyncNotServable },
+  result: SyncPageResultFields & { refusal?: SyncNotServable; resumeUntil?: number },
 ): SyncPageResult {
   return {
-    ...result,
-    completed: false, timedOut: true,
+    ...result, completed: false, timedOut: true,
   };
 }
 
@@ -816,8 +815,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     // commits a new boundary. Fetched progress belongs only to the result.
     persistUnfinishedSyncResponderSession(checkpointStore, checkpointKey, {
       ...responderSession,
-      expiresAt: responsePages > 0
-        ? Date.now() + DURABLE_DATA_SYNC_SESSION_TTL_MS : responderSession.expiresAt,
+      expiresAt: responderSession.expiresAt,
     }, manifestDigest, manifestPrefixDigestAtOffset?.(resumedFromOffset),
     !includeSharedMemory && phase === 'data' && manifestDigest !== undefined
       ? rawResumedFromOffset : offset);
@@ -997,6 +995,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
       );
       const responseBytes = responsePage.bytes;
       const transportDurationMs = Date.now() - transportStartedAt;
+      if (responderSession) responderSession.expiresAt = transportStartedAt + DURABLE_DATA_SYNC_SESSION_TTL_MS;
       throwIfAborted(signal);
       responsePages += 1;
       phaseTelemetry.recordPage();
@@ -1236,7 +1235,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
       phaseTelemetry.finish('timed_out', allQuads.length);
       const refusal = readSyncNotServableReply(err);
       return acceptedIncompletePrefixResult({
-        ...(refusal && { refusal }),
+        ...(refusal && { refusal, resumeUntil: responderSession?.expiresAt }),
         quads: allQuads,
         ...(hasCompleteQuadRawOffsetMapping
           ? { quadRawOffsets: allQuadRawOffsets }
