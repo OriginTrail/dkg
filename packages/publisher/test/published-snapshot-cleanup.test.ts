@@ -10,7 +10,7 @@ import { DKGPublisher } from '../src/dkg-publisher.js';
 import { FileWorkspacePublicSnapshotStore, workspacePublicQuadsDigest, type WorkspacePublicSnapshotStore } from '../src/workspace-snapshot-store.js';
 import { snapshotReferenceCheck } from '../src/workspace-snapshot-lifecycle.js';
 import { PublishedSnapshotRetirement } from '../src/published-snapshot-retirement.js';
-import { generateKnowledgeAssetShareMetadata } from '../src/metadata.js';
+import { generateGraphKnowledgeAssetMetadata, generateKnowledgeAssetShareMetadata } from '../src/metadata.js';
 import { storageAckOperationId } from '../src/storage-ack-ledger.js';
 import { swmKaWriteLockKey, withKeyedLocks } from '../src/keyed-lock.js';
 import { resolveKnowledgeAssetWorkspaceHead, storeKnowledgeAssetOperationPublicQuads, storeKnowledgeAssetWorkspaceHead } from '../src/workspace-resolution.js';
@@ -724,6 +724,44 @@ describe('published snapshot cleanup: bounded by the version a publication confi
     expect(await f.publisher.hasSwmShareComplete(CG, 'asset', AUTHOR)).toBe(false);
   });
 
+  const confirmedRoot = 'a1'.repeat(32);
+  const recordConfirmed = async (f: Fixture, version: number) => f.store.insert(generateGraphKnowledgeAssetMetadata({
+    contextGraphId: CG, ual: UAL, assertionVersion: String(version), assertionGraph: VM,
+    publisherPeerId: 'publisher', merkleRoot: new Uint8Array(32).fill(0xa1),
+    timestamp: new Date(0), publicTripleCount: 1, privateTripleCount: 0,
+  }, { status: 'confirmed', confirmation: { kind: 'transaction',
+    provenance: { batchId: 61n, txHash: `0x${'11'.repeat(32)}` } } }));
+
+  it('ignores a v2 stamp after v3 restores the root of v1 and the workspace is gone', async () => {
+    const f = await fixture();
+    const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR,
+      graphScope: createGraphKnowledgeAssetScope(UAL, 2), shareOperationId: 'share-v2' };
+    const stamp = vi.fn(async (_keep: boolean) => {});
+    await f.store.insert([{ graph: contextGraphMetaUri(CG), subject: assertionLifecycleUri(CG, AUTHOR, 'asset'),
+      predicate: DKG + 'vmCurrentAssertion', object: JSON.stringify(confirmedRoot) }]);
+    await recordConfirmed(f, 3);
+    await f.publisher.stampQueuedPublication(target, 'b2'.repeat(32), confirmedRoot, stamp);
+    expect(stamp).not.toHaveBeenCalled();
+  });
+
+  it('requires independent confirmation before a VM-only stamp with a corrupt workspace head', async () => {
+    const f = await fixture();
+    await share(f, 1);
+    await f.store.insert([{ graph: META, subject: HEAD, predicate: DKG + 'shareOperationId', object: '"missing"' }]);
+    const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: scope, shareOperationId: 'share-v1' };
+    const stamp = vi.fn(async (_keep: boolean) => {});
+    const finish = (root: string) => f.publisher.stampQueuedPublication(target, root, undefined, stamp);
+    await expect(finish(confirmedRoot)).rejects.toThrow('Cannot verify confirmed publication');
+    await recordConfirmed(f, 1);
+    await expect(finish('b2'.repeat(32))).rejects.toThrow('differs from the queued publication');
+    const drop = vi.fn(async () => { await f.store.dropGraph(SWM); });
+    await expect(f.publisher.withCurrentPublishedShare(target, drop)).rejects.toThrow();
+    await finish(confirmedRoot);
+    expect(drop).not.toHaveBeenCalled();
+    expect(await f.store.countQuads(SWM)).toBe(1);
+    expect(stamp).toHaveBeenCalledExactlyOnceWith(true);
+  });
+
   it('keeps an incomplete replacement even when the confirmed head has not moved', async () => {
     const f = await fixture();
     await share(f, 1);
@@ -744,7 +782,8 @@ describe('published snapshot cleanup: bounded by the version a publication confi
     expect(drop).not.toHaveBeenCalled();
     expect(await f.store.countQuads(SWM)).toBe(2);
     const stamp = vi.fn(async (_preserve: boolean) => {});
-    await f.publisher.stampQueuedPublication(target, '0xa1', undefined, stamp);
+    await recordConfirmed(f, 1);
+    await f.publisher.stampQueuedPublication(target, confirmedRoot, undefined, stamp);
     expect(stamp).toHaveBeenCalledWith(true);
   });
 
@@ -755,9 +794,10 @@ describe('published snapshot cleanup: bounded by the version a publication confi
     const graph = contextGraphMetaUri(CG);
     const add = (key: string, value: string) =>
       f.store.insert([{ graph, subject, predicate: DKG + key, object: JSON.stringify(value) }]);
+    await recordConfirmed(f, 1);
     const preserve: boolean[] = [];
     const stamp = (prior?: string) =>
-      f.publisher.stampQueuedPublication(target, '0xA1', prior, async keep => { preserve.push(keep); });
+      f.publisher.stampQueuedPublication(target, '0x' + confirmedRoot.toUpperCase(), prior, async keep => { preserve.push(keep); });
     await stamp();
     await add('vmCurrentAssertion', 'b1');
     await stamp();

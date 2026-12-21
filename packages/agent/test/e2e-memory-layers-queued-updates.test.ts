@@ -263,33 +263,55 @@ describe('queued named KA UPDATE retry [GH#2482]', () => {
           { subject: root, predicate: 'http://schema.org/name', object: '"full v3"' },
         ]);
         if (phase !== 'editing') expect((await agent.assertion.finalize(cg, name)).assertionVersion).toBe('3');
-        if (phase === 'promoting' || phase === 'interrupted') {
-          // Release the grace after graph replacement, before the v3 head is visible.
+        if (phase === 'promoting') {
+          // Pause before the claim exists. No ownership check can see v3 yet.
+          const insert = agent.store.insert.bind(agent.store);
+          const lifecycle = assertionLifecycleUri(cg, owner, name);
+          const claim = vi.spyOn(agent.store, 'insert').mockImplementation(async (...args) => {
+            if (release && args[0].some(q => q.subject === lifecycle
+              && q.predicate === 'http://dkg.io/ontology/promoteOperationIntent')) {
+              const locked = vi.spyOn(agent.publisher as any, 'withAssertionLifecycleWriteLock');
+              const locks = vi.spyOn(agent.publisher as any, 'withWriteLocks');
+              const exact = vi.spyOn(agent.publisher, 'clearPublishedKnowledgeAssetSwm');
+              try {
+                release();
+                release = undefined;
+                await vi.waitFor(() => expect(locked).toHaveBeenCalledWith(
+                  cg, name, owner, undefined, expect.any(Function),
+                ));
+                // Only the lifecycle lock has been requested. The nested KA
+                // lock and the head read cannot start until promotion returns.
+                expect(locks).toHaveBeenCalledOnce();
+                expect(exact).not.toHaveBeenCalled();
+              } finally {
+                locked.mockRestore();
+                locks.mockRestore();
+                exact.mockRestore();
+              }
+            }
+            return insert(...args);
+          });
+          try {
+            expect((await agent.assertion.promote(cg, name, { accessPolicy: 'ownerOnly' })).publishReady).toBe(true);
+            expect(release).toBeUndefined();
+          } finally {
+            claim.mockRestore();
+          }
+        } else if (phase === 'interrupted') {
           const publisher = agent.publisher;
-          const locked = vi.spyOn(publisher, 'withCurrentPublishedShare');
-          const exact = vi.spyOn(publisher, 'clearPublishedKnowledgeAssetSwm');
           const replace = publisher['replaceExactKnowledgeAssetGraph'].bind(publisher);
           const swm = knowledgeAssetLayerGraphUri(cg, MemoryLayer.SharedWorkingMemory,
             createGraphKnowledgeAssetScope(intent.kaUal!, 3));
           const seam = vi.spyOn(publisher as any, 'replaceExactKnowledgeAssetGraph')
             .mockImplementation(async (...args: unknown[]) => {
               await replace(...args as Parameters<typeof replace>);
-              if (args[0] !== swm || !release) return;
-              release();
-              release = undefined;
-              await vi.waitFor(() => expect(locked).toHaveBeenCalled());
-              expect(exact).not.toHaveBeenCalled();
-              if (phase === 'interrupted') throw new Error('interrupted after graph replacement');
+              if (args[0] === swm) throw new Error('interrupted after graph replacement');
             });
           try {
-            const promotion = agent.assertion.promote(cg, name, { accessPolicy: 'ownerOnly' });
-            if (phase === 'interrupted') await expect(promotion).rejects.toThrow();
-            else expect((await promotion).publishReady).toBe(true);
-            expect(release).toBeUndefined();
+            await expect(agent.assertion.promote(cg, name, { accessPolicy: 'ownerOnly' }))
+              .rejects.toThrow('interrupted after graph replacement');
           } finally {
             seam.mockRestore();
-            locked.mockRestore();
-            exact.mockRestore();
           }
         } else if (phase === 'promoted') {
           expect((await agent.assertion.promote(cg, name, { accessPolicy: 'ownerOnly' })).publishReady).toBe(true);

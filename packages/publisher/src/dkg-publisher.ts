@@ -1,6 +1,7 @@
 import {
   deleteMetaForRoot, deletePublishedRootData, deletePublishedRootMetadata, validateCleanupTargets,
 } from './published-root-cleanup.js';
+import { withCurrentConfirmation, supersedesPublication, type QueuedPublicationTarget } from './queued-publication.js';
 import { workspaceHeadIncludesShareOperationId } from './workspace-operation-equivalence.js';
 import { assertPromoteSeal } from './assertion-promote-seal.js';
 import { certifyPromoteNoEffectRejection } from './promote-no-effect-rejection.js';
@@ -119,7 +120,6 @@ import {
 import { hasSubGraphRegistration, requireSubGraphRegistration, type UnregisteredSubGraphResolver } from './sub-graph-registration.js';
 import {
   resolveKnowledgeAssetOperationPublicQuads,
-  type KnowledgeAssetWorkspaceHead,
   resolveKnowledgeAssetWorkspaceHead,
   storeWorkspaceOperationPublicQuads,
   tryResolveKnowledgeAssetWorkspaceHead,
@@ -947,24 +947,6 @@ function isNoDataInSwmFailure(err: unknown): boolean {
     }
   }
   return false;
-}
-
-interface QueuedPublicationTarget {
-  readonly contextGraphId: string;
-  readonly name: string;
-  readonly agentAddress: string;
-  readonly subGraphName?: string;
-  readonly graphScope: GraphKnowledgeAssetScope;
-  readonly shareOperationId: string;
-}
-
-// A version alone does not identify a share. Accept every equivalent alias.
-function supersedesPublication(
-  head: KnowledgeAssetWorkspaceHead, version: bigint, shareOperationId?: string,
-): boolean {
-  const current = BigInt(head.assertionVersion);
-  return current > version || (current === version && shareOperationId !== undefined
-    && !workspaceHeadIncludesShareOperationId(head, shareOperationId));
 }
 
 export class DKGPublisher implements Publisher {
@@ -6282,14 +6264,17 @@ export class DKGPublisher implements Publisher {
 
   /** Recheck after each wait. Remote staging owns the KA lock, local promotion the lifecycle lock. */
   private withPublishedShareState(
-    target: QueuedPublicationTarget, run: (newerShare: boolean) => Promise<void>,
+    target: QueuedPublicationTarget, run: (preserve: boolean, corrupt?: Error) => Promise<void>,
   ): Promise<void> {
     const { contextGraphId, subGraphName, graphScope: { ual, assertionVersion } } = target;
     return this.withAssertionLifecycleWriteLock(contextGraphId, target.name, target.agentAddress, subGraphName, () =>
       this.withWriteLocks([swmKaWriteLockKey(contextGraphId, subGraphName, ual)], async () => {
-        const head = await resolveKnowledgeAssetWorkspaceHead({
+        const resolution = await tryResolveKnowledgeAssetWorkspaceHead({
           store: this.store, graphManager: this.graphManager, contextGraphId, subGraphName, kaUal: ual,
         });
+        // A corrupt workspace cannot authorize deletion. VM confirmation is independent.
+        if (resolution.status === 'corrupt') return run(true, resolution.error);
+        const head = resolution.status === 'resolved' ? resolution.head : undefined;
         // A promotion claims the lifecycle before replacing the graph. If its snapshot
         // write fails, the head can still describe the previous graph. Keep recovery
         // data unless both sources name this publication (or equivalent aliases).
@@ -6307,7 +6292,10 @@ export class DKGPublisher implements Publisher {
   }
 
   withCurrentPublishedShare(target: QueuedPublicationTarget, write: () => Promise<void>): Promise<void> {
-    return this.withPublishedShareState(target, async newer => { if (!newer) await write(); });
+    return this.withPublishedShareState(target, async (preserve, corrupt) => {
+      if (corrupt) throw corrupt;
+      if (!preserve) await write();
+    });
   }
 
   clearConfirmedShareMarker(target: QueuedPublicationTarget): Promise<void> {
@@ -6321,7 +6309,7 @@ export class DKGPublisher implements Publisher {
     target: QueuedPublicationTarget, root: string, prior: string | undefined,
     write: (preserveDraft: boolean) => Promise<void>,
   ): Promise<void> {
-    return this.withPublishedShareState(target, async newerShare => {
+    return this.withPublishedShareState(target, newerShare => withCurrentConfirmation(this.store, target, root, async () => {
       const { contextGraphId, name, agentAddress, subGraphName } = target;
       const { bindings } = await readAssertionLifecycleRecord(this.store, contextGraphId, agentAddress, name, subGraphName);
       const value = (predicate: string) => {
@@ -6336,7 +6324,7 @@ export class DKGPublisher implements Publisher {
       const wm = bare(value(WM_CURRENT_ASSERTION_PRED));
       const editing = value('http://dkg.io/ontology/memoryLayer') === MemoryLayer.WorkingMemory;
       await write(newerShare || editing || (wm !== undefined && wm !== bare(root)));
-    });
+    }));
   }
 
   private async clearSwmShareCompleteUnlocked(
