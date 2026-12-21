@@ -161,6 +161,13 @@ export class VmReconcileDispatcher<T> {
     return outcome.completion;
   }
 
+  /** Preserve a failed nudge until a tick can actually admit its retry. */
+  retryLive(key: string, refreshDue: boolean): void {
+    if (this.isInFlight(key) || (!refreshDue && this.states.get(key)?.hold !== 'live-blocked')) return;
+    const admission = this.admit(key, 'live');
+    if ('completion' in admission) void admission.completion.catch(() => undefined);
+  }
+
   /** A newly established binding is fresh evidence, so its first live nudge must not inherit an old discovery miss. */
   releaseLiveHold(key: string): void {
     const state = this.states.get(key);
@@ -627,13 +634,10 @@ export class VmReconcileSchedulingRuntime<T> {
 
   triggerLive(key: string): void { this.dispatcher.triggerLive(key); }
 
-  /** One tick releases a previous failure without starting an idle graph.
-   * A queued update that is due gets the normal bounded live pass, including
-   * target, read authority and worker capacity checks. */
-  revisitLiveOnly(key: string, refreshDue: boolean): void {
-    if (this.dispatcher.isInFlight(key)) return;
-    this.dispatcher.releaseLiveHold(key);
-    if (refreshDue) this.dispatcher.triggerLive(key);
+  revisitLiveOnly(keys: readonly string[], due: ReadonlySet<string>, refreshing: (key: string) => boolean): void {
+    for (const key of keys) {
+      if (!refreshing(key)) this.dispatcher.retryLive(key, due.has(key));
+    }
   }
   /**
    * Local sync pressure earns a bounded retry, rather than peer backoff: the

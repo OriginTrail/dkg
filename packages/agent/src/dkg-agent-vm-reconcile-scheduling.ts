@@ -16,68 +16,25 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
     const bound = new Set<string>();
     const liveOnly: string[] = [];
     const unbound: string[] = [];
-    for (const [localCgId, sub] of this.subscribedContextGraphs) {
-      if (!sub.subscribed && !sub.coreHosted) continue;
-      // AGENTS and ONTOLOGY are off-chain bootstrap/control graphs. Their
-      // durable subscription rows intentionally have no numeric V10 binding;
-      // treating them as unbound VM targets launches a full historical
-      // name-hash scan on every sweep even though they can never reconcile
-      // against ContextGraphStorage.
-      if (VM_RECONCILE_SYSTEM_CONTEXT_GRAPH_IDS.has(localCgId)) continue;
-      const binding = this.contextGraphBindingState.currentBindingFor(
-        localCgId,
-        sub,
-      );
-      const hasBindingCandidate = binding !== undefined;
-      // A graph created on this node remains SWM-only until registration (or
-      // authoritative registration recovery) installs its numeric binding.
-      // The unbound VM lane exists for pre-subscribed remote PUBLIC graphs;
-      // admitting local-origin graphs here races create -> register and turns
-      // an explicitly off-chain graph into a historical reverse-name scan.
-      if (
-        this.localContextGraphProvenance.hasLocalCreate(localCgId)
-        && !hasBindingCandidate
-      ) continue;
-      // Registration owns the binding transition. Avoid queueing a competing
-      // cold resolver while its preparatory transaction may be awaiting a
-      // delayed receipt; the registration completion path or next sweep will
-      // make the newly authoritative target visible.
-      if (this.contextGraphRegistrationsInFlight?.has(localCgId)) continue;
-      // An accepted owner-signed unregistered authority is terminal evidence
-      // that this subscription has no finalized VM inventory. Do not turn the
-      // periodic safety net into a fresh historical name-hash crawl each tick.
-      if (
-        binding?.bindingKind !== 'authoritative'
-        && this.hasAcceptedRfc64UnregisteredAuthorityV1(localCgId)
-      ) {
-        continue;
-      }
-      // A runtime open extends syncContextGraphs but cannot change operator selection.
-      if (purpose === 'sweep' && isProcessLocalSubscription(sub)
-        && !Object.hasOwn(this.config.rfc64CatalogExecutionPlan.selectedAuthority, localCgId)) {
-        liveOnly.push(localCgId);
-        continue;
-      }
-      if (hasBindingCandidate) bound.add(localCgId);
-      else if (sub.subscribed) unbound.push(localCgId);
-    }
-    for (const localCgId of this.rfc64SelectedVmReconcileTargetIds()) {
-      if (VM_RECONCILE_SYSTEM_CONTEXT_GRAPH_IDS.has(localCgId)) continue;
+    // The catalog selector omits active subscriptions and appends catalog-only
+    // intent in deterministic order. Evaluate the shared admission rules once.
+    const catalog = new Set(this.rfc64SelectedVmReconcileTargetIds());
+    const ids = new Set([...this.subscribedContextGraphs.keys()].filter(id => !catalog.has(id)));
+    for (const id of catalog) ids.add(id);
+    for (const localCgId of ids) {
       const sub = this.subscribedContextGraphs.get(localCgId);
-      const binding = sub === undefined
-        ? undefined
-        : this.contextGraphBindingState.currentBindingFor(localCgId, sub);
-      if (
-        binding?.bindingKind !== 'authoritative'
-        && this.hasAcceptedRfc64UnregisteredAuthorityV1(localCgId)
-      ) continue;
-      if (
-        this.localContextGraphProvenance.hasLocalCreate(localCgId)
-        && (sub === undefined
-          || !this.contextGraphBindingState.hasBindingCandidate(localCgId, sub))
-      ) continue;
-      if (this.contextGraphRegistrationsInFlight?.has(localCgId)) continue;
-      bound.add(localCgId);
+      if (!sub?.subscribed && !sub?.coreHosted && !catalog.has(localCgId)) continue;
+      if (VM_RECONCILE_SYSTEM_CONTEXT_GRAPH_IDS.has(localCgId)
+        || this.contextGraphRegistrationsInFlight?.has(localCgId)) continue;
+      const binding = sub && this.contextGraphBindingState.currentBindingFor(localCgId, sub);
+      // Unbound local creations and accepted off-chain authorities have no VM inventory.
+      if (!binding && this.localContextGraphProvenance.hasLocalCreate(localCgId)) continue;
+      if (binding?.bindingKind !== 'authoritative' && this.hasAcceptedRfc64UnregisteredAuthorityV1(localCgId)) continue;
+      if (catalog.has(localCgId)) bound.add(localCgId);
+      else if (purpose === 'sweep' && sub && isProcessLocalSubscription(sub)
+        && !Object.hasOwn(this.config.rfc64CatalogExecutionPlan.selectedAuthority, localCgId)) liveOnly.push(localCgId);
+      else if (binding) bound.add(localCgId);
+      else if (sub?.subscribed) unbound.push(localCgId);
     }
     return {
       liveOnly, bound: [...bound],
@@ -93,7 +50,7 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
     return bound.includes(contextGraphId) || unbound.includes(contextGraphId);
   }
 
-  protected prepareVmReconcileSweep(this: DKGAgent) {
+  protected prepareVmReconcileSweep(this: DKGAgent, purpose: 'sweep' | 'live') {
     if (this.started && !this.vmReconcileRuntimeReady) return;
     const lifecycleGeneration = this.workLifetime.generation;
     const lifecycleSignal = this.workLifetime?.signal;
@@ -102,24 +59,24 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
       && this.workLifetime.generation === lifecycleGeneration;
     const scheduling = this.vmReconcileScheduling;
     if (!isLifecycleCurrent() || !this.vmReconcileEnabled() || !scheduling) return;
-    const { liveOnly, bound, unbound } = this.selectVmReconcileTargets('sweep');
+    const { liveOnly, bound, unbound } = this.selectVmReconcileTargets(purpose);
     if (liveOnly.length > 0) {
       const due = new Set(this.vmRefreshQueue.dueContextGraphIds());
-      for (const id of liveOnly) scheduling.revisitLiveOnly(id, due.has(id) && !this.vmRefreshWorkers.has(id));
+      scheduling.revisitLiveOnly(liveOnly, due, id => this.vmRefreshWorkers.has(id));
     }
     return { scheduling, isLifecycleCurrent, lifecycleSignal, bound, unbound };
   }
 
   /** Timer-only admission turn; physical workers never serialize later ticks. */
   protected scheduleVmReconcileSweep(this: DKGAgent): void {
-    const sweep = this.prepareVmReconcileSweep();
+    const sweep = this.prepareVmReconcileSweep('sweep');
     if (!sweep) return;
     sweep.scheduling.scheduleSweep(sweep.bound, sweep.unbound, sweep.isLifecycleCurrent);
   }
 
   /** Complete one finite selected rotation and its bounded discovery allowance. */
   async runVmReconcileSweep(this: DKGAgent): Promise<void> {
-    const sweep = this.prepareVmReconcileSweep();
+    const sweep = this.prepareVmReconcileSweep('live');
     if (!sweep) return;
     await sweep.scheduling.completeSweep(
       sweep.bound,
