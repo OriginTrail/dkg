@@ -3925,7 +3925,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       }
       return selectedSwmRetryRequired
         ? false
-        : scheduler.enqueueOrdinary(remotePeer, handleSyncError, delayMs, ordinaryScope);
+        : scheduler.enqueueOrdinary(remotePeer, handleSyncError, delayMs, ordinaryScope, authorityScopeChanged);
     }
 
     const { lastQueued, backoff } = admissionState;
@@ -3952,7 +3952,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         delayMs,
         exactRecoveryPlan,
       )
-      : scheduler.enqueueOrdinary(remotePeer, handleSyncError, delayMs, ordinaryScope);
+      : scheduler.enqueueOrdinary(remotePeer, handleSyncError, delayMs, ordinaryScope, authorityScopeChanged);
   }
 
   async attemptSyncFromPeerWithReconcilerAccounting(

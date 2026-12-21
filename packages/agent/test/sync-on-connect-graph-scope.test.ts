@@ -53,16 +53,17 @@ describe('sync-on-connect graph scope', () => {
     vi.useFakeTimers();
     const batches: string[][] = [];
     const batch = new AuthorityAcceptedCatchupBatch(3_000, ids => batches.push([...ids]));
+    setTimeout(() => batch.add('at-deadline'), 6_000);
     for (const id of ['a', 'b', 'c']) {
       batch.add(id);
       await vi.advanceTimersByTimeAsync(2_000);
     }
-    expect(batches).toEqual([['a', 'b', 'c']]);
+    expect(batches).toEqual([['a', 'b', 'c', 'at-deadline']]);
     batch.add('d');
     await vi.advanceTimersByTimeAsync(2_000);
     batch.add('d');
     await vi.advanceTimersByTimeAsync(1_000);
-    expect(batches).toEqual([['a', 'b', 'c'], ['d']]);
+    expect(batches).toEqual([['a', 'b', 'c', 'at-deadline'], ['d']]);
     expect(vi.getTimerCount()).toBe(0);
   });
 

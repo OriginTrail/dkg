@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { SyncOnConnectPeerScheduler } from
   '../src/sync/on-connect/peer-scheduler.js';
-import type { SyncOnConnectGraphScope } from
+import { AuthorityAcceptedCatchupBatch, type SyncOnConnectGraphScope } from
   '../src/sync/on-connect/graph-scope.js';
 
 const PEER = '12D3KooWSchedulerPeer';
@@ -444,6 +444,39 @@ describe('sync-on-connect per-peer scheduler', () => {
 
     await vi.waitFor(() => expect(scheduler.size).toBe(0));
     expect(scopes).toEqual([null]);
+  });
+
+  it('follows a running whole-peer plan with graphs accepted during that pass', async () => {
+    vi.useFakeTimers();
+    const first = deferred();
+    const scopes: SyncOnConnectGraphScope[] = [];
+    const scheduler = createScheduler({
+      runSelected: async () => undefined,
+      runOrdinary: async (ids = null) => {
+        scopes.push(ids);
+        if (ids === null) await first.promise;
+      },
+    });
+    const onError = () => undefined;
+    const batch = new AuthorityAcceptedCatchupBatch(3000, ids => {
+      expect(scheduler.enqueueOrdinary(PEER, onError, 0, ids, true)).toBe(true);
+    });
+    try {
+      scheduler.enqueueOrdinary(PEER, onError, 0);
+      await vi.advanceTimersByTimeAsync(0);
+      for (const id of ['a', 'b', 'c']) {
+        batch.add(id);
+        await vi.advanceTimersByTimeAsync(2000);
+      }
+      expect(scopes).toEqual([null]);
+      first.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(scopes).toEqual([null, new Set(['a', 'b', 'c'])]);
+      expect(scheduler.size).toBe(0);
+    } finally {
+      first.resolve();
+      vi.useRealTimers();
+    }
   });
 
   it('adds owed ordinary work while selected recovery is running', async () => {

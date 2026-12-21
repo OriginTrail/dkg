@@ -50,7 +50,7 @@ export function graphScopedSyncOnConnectPeerOutcome(
 export class AuthorityAcceptedCatchupBatch {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private contextGraphIds = new Set<string>();
-  private flushBy = 0;
+  private deadline: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
     private readonly delayMs: number,
@@ -60,21 +60,21 @@ export class AuthorityAcceptedCatchupBatch {
   add(contextGraphId: string): void {
     if (this.contextGraphIds.has(contextGraphId)) return;
     this.contextGraphIds.add(contextGraphId);
-    const now = performance.now();
-    if (this.timer === null) this.flushBy = now + 2 * this.delayMs;
-    else {
-      // Once a flush at the deadline is armed, leave it in the timer queue.
-      if (now >= this.flushBy) return;
-      clearTimeout(this.timer);
+    if (this.deadline === null) {
+      this.deadline = setTimeout(this.flush, 2 * this.delayMs);
+      this.deadline.unref?.();
     }
-    const timer = setTimeout(() => {
-      if (this.timer !== timer) return;
-      this.timer = null;
-      const contextGraphIds = this.contextGraphIds;
-      this.contextGraphIds = new Set();
-      this.run(contextGraphIds);
-    }, Math.min(this.delayMs, this.flushBy - now));
-    (timer as ReturnType<typeof setTimeout> & { unref?: () => void }).unref?.();
-    this.timer = timer;
+    if (this.timer !== null) clearTimeout(this.timer);
+    this.timer = setTimeout(this.flush, this.delayMs);
+    this.timer.unref?.();
   }
+
+  private readonly flush = (): void => {
+    if (this.timer !== null) clearTimeout(this.timer);
+    if (this.deadline !== null) clearTimeout(this.deadline);
+    this.timer = this.deadline = null;
+    const contextGraphIds = this.contextGraphIds;
+    this.contextGraphIds = new Set();
+    this.run(contextGraphIds);
+  };
 }
