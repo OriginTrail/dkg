@@ -1,6 +1,6 @@
 import type { DeployFunction } from 'hardhat-deploy/types';
 
-import { publisherSwitchCalls } from '../../utils/context-graph-publisher-fill';
+import { publisherSwitchCalls, resumePublisherSwitch } from '../../utils/context-graph-publisher-fill';
 
 // Deliberately untagged, like 998_initialize_contracts. A tagged deploy skips
 // the Hub transaction, so 050a must refuse to stage a new store in such a run.
@@ -9,6 +9,10 @@ import { publisherSwitchCalls } from '../../utils/context-graph-publisher-fill';
 const func: DeployFunction = async (hre) => {
   delete hre.helpers.publisherSwitchCalls;
   if (hre.network.config.environment === 'development') return;
+  if (process.env.RFC76_RESUME_STORE) {
+    await resumePublisherSwitch(hre, process.env.RFC76_RESUME_STORE);
+    return;
+  }
   if (hre.helpers.isDeployed('ContextGraphs')) return;
   hre.helpers.publisherSwitchCalls = hre.helpers.inConfig('ContextGraphPublisherStorage')
     ? []

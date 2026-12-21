@@ -22,6 +22,7 @@ import initializeContracts from '../deploy/active/998_initialize_contracts';
 import {
   existingGraphExtrasCalls,
   loadExtraPublishers,
+  resumePublisherSwitch,
   runFillBatches,
 } from '../utils/context-graph-publisher-fill';
 
@@ -30,6 +31,7 @@ const iface = new Interface(ABI);
 const EXTRA = '0x294cC3E9A1e34A4F2BAeAeb420290D0313Cf70ee';
 const STORE = '0x' + '11'.repeat(20);
 const FACADE = '0x' + '33'.repeat(20);
+const OLD_FACADE = '0x' + '66'.repeat(20);
 const KAL = '0x' + '44'.repeat(20);
 
 function buildMockHre(opts: {
@@ -40,6 +42,8 @@ function buildMockHre(opts: {
   recorded?: Record<string, boolean>;
   /** null models a recorded deployment still awaiting the Hub transaction. */
   registeredStore?: string | null;
+  stagedCode?: string;
+  stagedHub?: string;
   roster?: string[];
   networkName?: string;
 }) {
@@ -53,10 +57,13 @@ function buildMockHre(opts: {
   const hre = {
     config: { paths: { deployments: path.join(__dirname, '..', 'deployments') } },
     getNamedAccounts: async () => ({ deployer: EXTRA }),
+    artifacts: { readArtifact: async () => ({ deployedBytecode: '0x1234' }) },
     ethers: {
+      provider: { getCode: async () => opts.stagedCode ?? '0x1234' },
       getContractAt: async () => ({
+        hub: async () => opts.stagedHub ?? '0x' + '22'.repeat(20),
         'isContract(string)': async (name: string) => name === 'ContextGraphPublisherStorage' && registered !== null,
-        getContractAddress: async (name: string) => name === 'KnowledgeAssetsLifecycle' ? KAL : registered,
+        getContractAddress: async (name: string) => name === 'KnowledgeAssetsLifecycle' ? KAL : name === 'ContextGraphs' ? OLD_FACADE : registered,
         getAssetStorageAddress: async () => '0x' + '55'.repeat(20),
         getLatestContextGraphId: async () => 30n,
         getPublishPolicy: async () => [0n],
@@ -75,6 +82,7 @@ function buildMockHre(opts: {
       contractDeployments: {
         contracts: {
           Hub: { evmAddress: '0x' + '22'.repeat(20) },
+          ContextGraphs: { evmAddress: recorded.ContextGraphs ? FACADE : OLD_FACADE },
           ...('ContextGraphPublisherStorage' in recorded ? { ContextGraphPublisherStorage: { evmAddress: STORE } } : {}),
         },
       },
@@ -258,6 +266,57 @@ describe('@unit deploy/050a + 051 — OT-RFC-76 publisher storage and existing-g
         expect(String(failure)).to.contain(reason);
         expect(deployed).to.have.length(0);
       });
+    }
+  });
+
+  it('rejects seven individually valid 64-author lists that cannot fit in the activation transaction', async () => {
+    const roster = Array.from({ length: 62 }, (_, i) => '0x' + (i + 1).toString(16).padStart(40, '0'));
+    const ids = ['1', '2', '3', '4', '5', '6', '7'];
+    await withExtrasFile({ contextGraphIds: ids, publishers: ids.map(() => EXTRA) }, async (networkName) => {
+      const { hre, deployed } = buildMockHre({ environment: 'mainnet', networkName, roster });
+      const failure = await Promise.resolve(preflight(hre as never)).catch((error: Error) => error);
+      expect(String(failure)).to.contain('transaction gas cap');
+      expect(deployed).to.have.length(0);
+    });
+  });
+
+  it('reuses the verified store after interruption before or after 051 and rebuilds the entire activation', async () => {
+    await withExtrasFile({ contextGraphIds: ['23'], publishers: [EXTRA] }, async (networkName) => {
+      for (const staged of [false, true]) {
+        const { hre, deployed, setParametersEncodedData, batches } = buildMockHre({
+          environment: 'testnet', networkName, registeredStore: null,
+          recorded: { ContextGraphPublisherStorage: true, ContextGraphs: staged, KnowledgeAssetsLifecycle: true },
+        });
+        await resumePublisherSwitch(hre as never, STORE);
+        await deployStorageFn(hre as never);
+        await deployFn(hre as never);
+        await deployKal(hre as never);
+        await initializeContracts(hre as never);
+        expect(deployed).not.to.include('ContextGraphPublisherStorage');
+        expect(batches).to.deep.equal([[
+          [{ name: 'ContextGraphPublisherStorage', addr: STORE }, { name: 'ContextGraphs', addr: FACADE }],
+          [], [FACADE, KAL], setParametersEncodedData,
+        ]]);
+        expect(decode(setParametersEncodedData[0].encodedData[0]).args[1]).to.deep.equal([EXTRA]);
+      }
+    });
+  });
+
+  it('refuses an unverified staged contract or an already activated store on recovery', async () => {
+    for (const [overrides, address, reason] of [
+      [{}, EXTRA, 'recovery address'],
+      [{ registeredStore: STORE }, STORE, 'activated store'],
+      [{ stagedCode: '0x1235' }, STORE, 'unexpected bytecode'],
+      [{ stagedHub: EXTRA }, STORE, 'different Hub'],
+    ] as const) {
+      const { hre, deployed } = buildMockHre({
+        environment: 'mainnet', registeredStore: null, ...overrides,
+        recorded: { ContextGraphPublisherStorage: true, ContextGraphs: false },
+      });
+      const failure = await resumePublisherSwitch(hre as never, address).catch((err: Error) => err);
+      expect(String(failure)).to.contain(reason);
+      expect(deployed).to.have.length(0);
+      expect(hre.helpers.newContracts).to.have.length(0);
     }
   });
 

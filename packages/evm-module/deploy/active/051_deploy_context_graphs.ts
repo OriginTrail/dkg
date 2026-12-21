@@ -13,7 +13,8 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
   // facade upgrades queue nothing. Development networks register and
   // initialize at once.
   const listsDeployedNow = hre.helpers.newContracts.some((c) => c.name === 'ContextGraphPublisherStorage');
-  const liveSwitch = hre.network.config.environment !== 'development' && !hre.helpers.isDeployed('ContextGraphs');
+  const liveSwitch = hre.network.config.environment !== 'development'
+    && (listsDeployedNow || !hre.helpers.isDeployed('ContextGraphs'));
   const calls = liveSwitch ? hre.helpers.publisherSwitchCalls : [];
   if (calls === undefined) throw new Error('OT-RFC-76: publisher switch preflight is missing. Run without --tags.');
   await hre.helpers.deploy({ newContractName: 'ContextGraphs' });
