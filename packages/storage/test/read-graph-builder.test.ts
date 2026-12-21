@@ -904,7 +904,7 @@ describe('marking a read graph dirty', () => {
 });
 
 describe('installing the working-memory identity rule', () => {
-  it('keeps a working-memory invalidation during start while an earlier mark waits', async () => {
+  it.each(['building', 'ready'])('keeps a working-memory invalidation during the %s write while an earlier mark waits', async state => {
     const { adapter, fixture, layer, context } = await open();
     const key = fixture.keys[3]!;
     const target = fixture.readGraphs.agentWm;
@@ -924,7 +924,7 @@ describe('installing the working-memory identity rule', () => {
       }
       if (!sparql.includes(target)) return;
       if (sparql.includes('"ready"')) published = true;
-      if (changing || !sparql.includes('"building"')) return;
+      if (changing || !sparql.includes(`"${state}"`)) return;
       changing = installWorkingMemoryIdentity(context, { defaultAgentAddress: `0x${'cd'.repeat(20)}`, peerId: 'peer-1' });
       expect(layer.runtime.mirror.get(target)?.state).toBe('dirty');
     };
@@ -933,7 +933,8 @@ describe('installing the working-memory identity rule', () => {
       expect(heldFirst).toBe(true);
       expect(result.outcome).toBe('lost');
       expect(layer.runtime.mirror.get(target)?.state).toBe('dirty');
-      expect(published).toBe(false);
+      expect(servingReadGraphGeneration(layer.runtime.mirror.get(target))).toBeUndefined();
+      expect(published).toBe(state === 'ready');
     } finally {
       release();
       await changing;

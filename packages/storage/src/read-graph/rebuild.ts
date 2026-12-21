@@ -726,7 +726,8 @@ class ReadGraphJob extends ReadGraphLifecycle {
       invalidateReadGraphRuntime(this.runtime);
       return { lost: true as const };
     }));
-    if ('lost' in published) return this.lost();
+    // A dirty mark can win while the ready write or its read-back is in flight.
+    if ('lost' in published || !sameReadGraphRow(this.runtime.mirror.get(this.readGraph), published.row)) return this.lost();
     const done = published.row?.state === 'ready' && published.row.generation === row.generation;
     return this.result(done ? 'done' : 'lost', published.row);
   }
