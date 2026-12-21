@@ -23,7 +23,9 @@ import { afterAll, describe, expect, it, vi } from 'vitest';
 import {
   CATCHUP_MAX_CONCURRENT_PEER_SYNCS,
   FOREGROUND_CATCHUP_SYNC_PRIORITY,
+  emptySharedMemorySyncResult,
 } from '@origintrail-official/dkg-agent';
+import { recordSharedMemoryPhaseFailure } from '@origintrail-official/dkg-agent/dist/sync/shared-memory-diagnostics.js';
 
 // The foreground backpressure budget is wall-clock (default 180s). Shrink it
 // for this file so the persistently-deferred case settles quickly; the exact
@@ -256,6 +258,69 @@ describe('catchup-runner-worker-impl bounded fan-out (sync-storm mitigation C-1)
     expect(result.sharedMemorySynced).toBe(1);
     expect(result.denied).toBe(false);
     expect(finalizeCalls).toEqual([['cg-one-payload', 1, 1]]);
+  });
+
+  it.each([true, false])('admits provider B only if A fails to prove the remaining scope (proof=%s)', async proves => {
+    const ordinary = Array.from({ length: CATCHUP_MAX_CONCURRENT_PEER_SYNCS }, (_, i) => `ordinary-${i}`);
+    const peerIds = [...ordinary, 'curator', 'A', 'B'];
+    const asked: string[] = [];
+    const held = new Set<string>();
+    let release!: () => void;
+    const drain = new Promise<void>(resolve => { release = resolve; });
+    const capacityOnRetry: number[] = [];
+    const previous = process.env.DKG_CATCHUP_STRAGGLER_GRACE_MS;
+    process.env.DKG_CATCHUP_STRAGGLER_GRACE_MS = '5';
+    try {
+      const result = await runWorkerCatchup({ contextGraphId: 'cg-proof-boundary', includeSharedMemory: true },
+        async (method, args) => {
+          const id = args[0] as string;
+          switch (method) {
+            case 'prepareCatchup': return {
+              authoritativePeerId: 'curator', authoritativeSharedMemoryPeerIds: ['A', 'B'],
+              peerIds, connectedPeers: peerIds.length, isPrivateContextGraph: false,
+            };
+            case 'waitForSyncProtocol': return true;
+            case 'syncDurable': return durableResult();
+            case 'syncSharedMemory': {
+              const retry = asked.includes(id);
+              asked.push(id);
+              if (retry && !ordinary.includes(id)) capacityOnRetry.push(CATCHUP_MAX_CONCURRENT_PEER_SYNCS - held.size);
+              if (!retry || (id === 'A' && !proves)) {
+                const shared = emptySharedMemorySyncResult();
+                recordSharedMemoryPhaseFailure(shared, 'transport');
+                shared.backoffWorthyFailures = 1;
+                return { kind: 'selected-shared-memory', shared, scopeComplete: false };
+              }
+              if (ordinary.includes(id)) {
+                if (id !== ordinary.at(-1)) {
+                  held.add(id);
+                  await drain;
+                  held.delete(id);
+                }
+                return { kind: 'selected-shared-memory', shared: sharedResult(), scopeComplete: false };
+              }
+              return { kind: 'selected-shared-memory', shared: sharedResult(), scopeComplete: true };
+            }
+            case 'sharedMemoryPeersDelivered': return [];
+            case 'sharedMemoryPeersQuiet': return args[1];
+            case 'settleCatchup':
+              // The held ordinary peers return rows during the final handshake.
+              release();
+              return [...held];
+            case 'logCatchupPass':
+            case 'finalizeCatchup': return null;
+            default: throw new Error(`unexpected invoke: ${method}`);
+          }
+        });
+      expect(asked.filter(id => id === 'A' || id === 'B')).toEqual(proves ? ['A', 'B', 'A'] : ['A', 'B', 'A', 'B']);
+      expect(capacityOnRetry).toEqual(proves ? [1] : [1, 1]);
+      expect(result.cleanPlaneCompletions?.sharedMemory.selectedScopeCompletePeers).toBe(1);
+      expect(result.diagnostics?.sharedMemory.authorityUnanswered).toBe(false);
+    } finally {
+      release();
+      if (previous === undefined) delete process.env.DKG_CATCHUP_STRAGGLER_GRACE_MS;
+      else process.env.DKG_CATCHUP_STRAGGLER_GRACE_MS = previous;
+    }
   });
 
   it('uses distinct RFC-64 SWM and metadata VM authorities without fallback fan-out', async () => {

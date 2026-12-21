@@ -10,8 +10,9 @@ import {
   catchupPeersThatDeliveredRows,
   resolveCatchupStragglerGraceMs,
   CatchupSlots, runWaveSettlingOnProof,
-  type SettleOnProofWave,
+  type SettleOnProofWave, type EarlySettlement,
 } from '../src/catchup-straggler-settle.js';
+import { catchupWalkWaves } from '../src/catchup-walk-waves.js';
 
 describe('the straggler grace setting', () => {
   it('is ten seconds unless set', () => {
@@ -39,24 +40,28 @@ describe('the straggler grace setting', () => {
 });
 
 /** A wave whose rounds the test ends; it is proven once two rounds finished unless told otherwise. */
-function controlledWave(peers: string[], overrides: Partial<SettleOnProofWave<string>> = {}) {
+function controlledWave(peers: string[], overrides: Partial<EarlySettlement<string>>
+  & Partial<Pick<SettleOnProofWave<string>, 'slots' | 'run'>> & { waitForAll?: boolean } = {}) {
+  const { slots, run, waitForAll, ...policy } = overrides;
   const pending = new Map<string, { resolve: (round: string) => void; reject: (error: unknown) => void }>();
   const started: string[] = [];
   const left: string[][] = [];
   let outcome: 'pending' | 'settled' | 'failed' = 'pending';
   const wave: SettleOnProofWave<string> = {
     peers,
-    slots: new CatchupSlots(peers.length),
-    run: (peerId) => new Promise<string>((resolve, reject) => {
+    slots: slots ?? new CatchupSlots(peers.length),
+    run: run ?? ((peerId) => new Promise<string>((resolve, reject) => {
       started.push(peerId);
       pending.set(peerId, { resolve, reject });
-    }),
-    settlement: (finished, queued) => !queued && finished.length >= 2,
-    quiet: async (peerIds) => [...peerIds],
-    mayLeave: () => true,
-    leave: (peerIds) => { left.push([...peerIds]); },
-    graceMs: 1_000,
-    ...overrides,
+    })),
+    policy: waitForAll ? undefined : {
+      settlement: (finished, queued) => !queued && finished.length >= 2,
+      quiet: async (peerIds) => [...peerIds],
+      mayLeave: () => true,
+      leave: (peerIds) => { left.push([...peerIds]); },
+      graceMs: 1_000,
+      ...policy,
+    },
   };
   const settled = runWaveSettlingOnProof(wave);
   settled.then(() => { outcome = 'settled'; }, () => { outcome = 'failed'; });
@@ -85,11 +90,46 @@ describe('a wave that settles on proof', () => {
     vi.useRealTimers();
   });
 
+  it.each(['initial', 'continuation'] as const)('queues %s at zero capacity until a detached retry releases its slot', async mode => {
+    const slots = new CatchupSlots(1);
+    expect(slots.take()).toBe(true);
+    const batches = [...catchupWalkWaves(slots, ['next'], [1], mode, () => false)];
+    expect(batches).toEqual([['next']]);
+    const wave = controlledWave(batches[0]!, { slots, waitForAll: mode === 'continuation' });
+    expect(wave.started).toEqual([]);
+    expect(wave.outcome()).toBe('pending');
+    slots.release();
+    expect(wave.started).toEqual(['next']);
+    await wave.finish('next');
+    expect(await wave.settled).toEqual({ rounds: ['round-next'], leftRunning: [] });
+  });
+
+  it('coalesces two completions during a quiet check and rechecks on the timer', async () => {
+    let answer!: (peers: string[]) => void;
+    const quiet = vi.fn()
+      .mockImplementationOnce(() => new Promise<string[]>(resolve => { answer = resolve; }))
+      .mockResolvedValueOnce([]).mockResolvedValueOnce(['c']);
+    const wave = controlledWave(['a', 'b', 'c'], { quiet, graceMs: 0, settlement: () => true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(quiet).toHaveBeenCalledWith(['a', 'b', 'c']);
+    await wave.finish('a');
+    await wave.finish('b');
+    answer(['a', 'b', 'c']);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(quiet).toHaveBeenCalledTimes(2);
+    expect(quiet).toHaveBeenLastCalledWith(['c']);
+    expect(wave.outcome()).toBe('pending');
+    await vi.advanceTimersByTimeAsync(CATCHUP_STRAGGLER_RECHECK_MS);
+    expect(quiet).toHaveBeenCalledTimes(3);
+    expect(await wave.settled).toEqual({ rounds: ['round-a', 'round-b'], leftRunning: ['c'] });
+    await wave.finish('c');
+  });
+
   it('checks authority proof before spending the slot A releases on queued provider B', async () => {
     const slots = new CatchupSlots(2);
     expect(slots.take()).toBe(true); // one detached initial peer
     const started: string[] = [];
-    for (const peers of slots.waves(['A', 'B'], [2], 'retry', () => true)) {
+    for (const peers of catchupWalkWaves(slots, ['A', 'B'], [2], 'retry', () => true)) {
       const wave = controlledWave(peers, { slots, run: async id => { started.push(id); return id; } });
       const { rounds } = await wave.settled;
       if (rounds.includes('A')) break;

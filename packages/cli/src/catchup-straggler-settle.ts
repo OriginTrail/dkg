@@ -44,6 +44,10 @@ export interface SettleOnProofWave<Round> {
   readonly peers: readonly string[];
   readonly slots: CatchupSlots;
   readonly run: (peerId: string) => Promise<Round>;
+  readonly policy?: EarlySettlement<Round>;
+}
+
+export interface EarlySettlement<Round> {
   /**
    * Whether the graph is proven by everything the walk holds from before this
    * wave together with these finished rounds of it.
@@ -75,23 +79,20 @@ export interface SettledWave<Round> {
  * finished ones prove the graph. A failing `run` rejects the wave, unless it
  * has settled.
  *
- * Dispatch only reports progress. Whether the wave settles is decided by one
- * observation at a time, in the order they were asked for: one each time a
- * round finishes, one when the last peer is asked, one when the grace ends,
- * and then one every `CATCHUP_STRAGGLER_RECHECK_MS` while a straggler is not
- * quiet yet. Only a retry can settle with peers still queued.
+ * The optional policy observes the latest membership, serializing quiet
+ * checks. Only a retry can settle with peers still queued.
  */
 export function runWaveSettlingOnProof<Round>(
   wave: SettleOnProofWave<Round>,
 ): Promise<SettledWave<Round>> {
-  const { peers } = wave;
+  const { peers, policy } = wave;
   type State = { kind: 'queued' } | { kind: 'running'; round: Promise<Round> } | { kind: 'finished'; result: Round };
   const states = peers.map((): State => ({ kind: 'queued' }));
   let revision = 0;
   let settled = false;
   /** The grace, and after it the next look at stragglers not quiet yet. */
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let graceElapsed = false;
+  let graceElapsed = policy?.graceMs === 0;
 
   return new Promise((resolve, reject) => {
     const finishedRounds = (): Round[] => states.flatMap(state => state.kind === 'finished' ? [state.result] : []);
@@ -106,7 +107,7 @@ export function runWaveSettlingOnProof<Round>(
     };
     const settle = (leftRunning: string[]): void => {
       if (!end()) return;
-      wave.leave(leftRunning, running());
+      policy?.leave(leftRunning, running());
       resolve({ rounds: finishedRounds(), leftRunning });
     };
     const fail = (error: unknown): void => {
@@ -114,23 +115,23 @@ export function runWaveSettlingOnProof<Round>(
     };
 
     const observeOnce = async (): Promise<void> => {
-      if (settled || !states.some(state => state.kind === 'running')) return;
+      if (!policy || settled || !states.some(state => state.kind === 'running')) return;
       // Only optional retries can settle with unasked peers. Initial coverage needs proof.
-      if (!wave.settlement(finishedRounds(), states.some(state => state.kind === 'queued'))) return;
+      if (!policy.settlement(finishedRounds(), states.some(state => state.kind === 'queued'))) return;
       if (!graceElapsed) {
         timer ??= setTimeout(() => {
           timer = undefined;
           graceElapsed = true;
           observe();
-        }, wave.graceMs);
+        }, policy.graceMs);
         return;
       }
       const observedRevision = revision;
       const stragglers = [...running().keys()];
       let quiet: readonly string[] = [];
-      if (stragglers.every((peerId) => wave.mayLeave(peerId))) {
+      if (stragglers.every((peerId) => policy.mayLeave(peerId))) {
         try {
-          quiet = await wave.quiet(stragglers);
+          quiet = await policy.quiet(stragglers);
         } catch {
           // Without the agent's word, any of them may hold rows: keep waiting.
         }
@@ -149,9 +150,28 @@ export function runWaveSettlingOnProof<Round>(
         observe();
       }, CATCHUP_STRAGGLER_RECHECK_MS);
     };
-    let observing: Promise<void> = Promise.resolve();
+    // Coalesce membership changes while a quiet-check RPC is outstanding.
+    let observing = false;
+    let changed = false;
+    const drain = async (): Promise<void> => {
+      try {
+        while (changed && !settled) {
+          changed = false;
+          await observeOnce();
+        }
+      } catch (error) {
+        fail(error);
+      } finally {
+        observing = false;
+      }
+    };
     const observe = (): void => {
-      observing = observing.then(observeOnce).catch(fail);
+      if (!policy || settled) return;
+      changed = true;
+      if (!observing) {
+        observing = true;
+        queueMicrotask(() => { void drain(); });
+      }
     };
 
     let next = 0;
@@ -193,25 +213,6 @@ export class CatchupSlots {
   constructor(private readonly limit: number) {}
 
   get available(): number { return this.limit - this.active; }
-
-  /** Pause for a proof decision between authority retries. Other waves
-   * can dispatch their queued peers immediately on a physical slot release. */
-  *waves(peers: readonly string[], sizes: readonly number[], mode: 'initial' | 'retry' | 'continuation',
-    isAuthority: (peerId: string) => boolean): Generator<string[]> {
-    let cursor = 0;
-    let end = 0;
-    for (const size of sizes) {
-      end += size;
-      while (cursor < end) {
-        if (mode !== 'initial' && !this.available) return;
-        const candidates = peers.slice(cursor, end);
-        const wave = mode === 'retry' && candidates.some(isAuthority)
-          ? candidates.slice(0, this.available) : candidates;
-        cursor += wave.length;
-        yield wave;
-      }
-    }
-  }
 
   take(): boolean {
     if (!this.available) return false;
