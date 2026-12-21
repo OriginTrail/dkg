@@ -63,7 +63,9 @@ export class VmReconcileLocalRpcRefusalError extends Error {
  * The reads of one slice that failed where the pass goes on without them: the
  * head block, and the reads that resolve one ordinal.
  *
- * Such a slice is asked again shortly only when asking again repeats nothing
+ * A refused graph binding check prevents materialization even after successful
+ * ordinal reads. Retry that graph within its existing bounded window.
+ * For ordinal failures, ask again shortly only when doing so repeats nothing
  * the slice did. That is so when it did no work: it had no head block, or
  * none of the ordinals it visited could be resolved. And it is so when the
  * ordinals it could not resolve are all that is still outstanding for the
@@ -73,8 +75,14 @@ export class VmReconcileLocalRpcRefusalError extends Error {
  */
 export class VmReconcileRefusedSliceReads {
   #headBlock: unknown;
+  #target: unknown;
   #ordinal: unknown;
   #ordinals = 0;
+
+  /** One graph binding can be rechecked more than once per ordinal and during batch recovery. */
+  targetReadFailed(error: unknown): void {
+    if (isLocalRpcRefusal(error)) this.#target ??= error;
+  }
 
   /** The head-block read failed with `error`. */
   headBlockFailed(error: unknown): void {
@@ -90,7 +98,7 @@ export class VmReconcileRefusedSliceReads {
 
   /** Whether the slice met a refused read at all, asked again for or not. */
   get met(): boolean {
-    return this.#headBlock !== undefined || this.#ordinals > 0;
+    return this.#headBlock !== undefined || this.#target !== undefined || this.#ordinals > 0;
   }
 
   /**
@@ -100,6 +108,7 @@ export class VmReconcileRefusedSliceReads {
    */
   askAgainFor(slice: { readonly visited: number; readonly outstanding: number }): unknown {
     if (this.#headBlock !== undefined) return this.#headBlock;
+    if (this.#target !== undefined) return this.#target;
     // With no ordinal refused there is no refusal to return either way.
     return this.#ordinals === slice.visited || this.#ordinals === slice.outstanding
       ? this.#ordinal

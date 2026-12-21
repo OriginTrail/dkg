@@ -4963,54 +4963,25 @@ export class SwmHostModeMethods extends DKGAgentBase {
     target: VmReconcileTarget,
     lifecycleGeneration: number,
     signal?: AbortSignal,
+    refusedReads?: VmReconcileRefusedSliceReads,
   ): Promise<boolean> {
-    if (!this.isVmReconcileTargetCurrent(localCgId, target, lifecycleGeneration)) {
-      return false;
-    }
-    if (target.kind === 'subscription') {
-      if (target.bindingKind === 'authoritative') return true;
-      try {
-        const finalized = await this.resolveFinalizedVmReconcileBinding(
-          localCgId,
-          () => this.isVmReconcileTargetCurrent(
-            localCgId,
-            target,
-            lifecycleGeneration,
-          ),
-          signal,
-        );
-        if (finalized.kind !== 'legacy-current') {
-          return finalized.kind === 'resolved'
-            && finalized.onChainId === target.onChainId
-            && finalized.nameHash === target.nameHash
-            && this.isVmReconcileTargetCurrent(localCgId, target, lifecycleGeneration);
-        }
-        const resolved = await this.resolveCurrentNameHashContextGraphBinding(localCgId, {
-          signal,
-        });
-        return resolved?.provenance === 'reverse-name-hash'
-          && resolved.onChainId === target.onChainId
-          && resolved.nameHash === target.nameHash
-          && this.isVmReconcileTargetCurrent(localCgId, target, lifecycleGeneration);
-      } catch {
-        return false;
-      }
-    }
+    const current = () => this.isVmReconcileTargetCurrent(localCgId, target, lifecycleGeneration);
+    if (!current()) return false;
+    if (target.kind === 'subscription' && target.bindingKind === 'authoritative') return true;
     try {
-      const finalized = await this.resolveFinalizedVmReconcileBinding(
-        localCgId,
-        () => this.isVmReconcileTargetCurrent(
-          localCgId,
-          target,
-          lifecycleGeneration,
-        ),
-        signal,
-      );
+      const finalized = await this.resolveFinalizedVmReconcileBinding(localCgId, current, signal);
       if (finalized.kind !== 'legacy-current') {
         return finalized.kind === 'resolved'
           && finalized.onChainId === target.onChainId
           && finalized.nameHash === target.nameHash
-          && this.isVmReconcileTargetCurrent(localCgId, target, lifecycleGeneration);
+          && current();
+      }
+      if (target.kind === 'subscription') {
+        const resolved = await this.resolveCurrentNameHashContextGraphBinding(localCgId, { signal });
+        return resolved?.provenance === 'reverse-name-hash'
+          && resolved.onChainId === target.onChainId
+          && resolved.nameHash === target.nameHash
+          && current();
       }
       const resolveByNameHash = this.chain.resolveContextGraphIdByNameHash;
       if (typeof resolveByNameHash !== 'function') return false;
@@ -5018,9 +4989,9 @@ export class SwmHostModeMethods extends DKGAgentBase {
         resolveByNameHash.call(this.chain, target.nameHash, { signal }),
         signal,
       );
-      return resolved?.toString() === target.onChainId
-        && this.isVmReconcileTargetCurrent(localCgId, target, lifecycleGeneration);
-    } catch {
+      return resolved?.toString() === target.onChainId && current();
+    } catch (error) {
+      if (!signal?.aborted && current()) refusedReads?.targetReadFailed(error);
       return false;
     }
   }
@@ -5046,6 +5017,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       target,
       lifecycleGeneration,
       signal,
+      refusedReads,
     );
     return {
       getKCCount: async (cg) => {

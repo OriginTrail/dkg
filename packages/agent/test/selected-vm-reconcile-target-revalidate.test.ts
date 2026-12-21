@@ -23,7 +23,8 @@
  * index reader is stubbed.
  */
 import { describe, expect, it, vi } from 'vitest';
-import type { ContextGraphAuthoritySnapshot } from '@origintrail-official/dkg-chain';
+import { VmReconcileRefusedSliceReads } from '../src/internal/vm-reconcile-local-rpc-refusal.js';
+import { ChainRpcTransportError, type ContextGraphAuthoritySnapshot } from '@origintrail-official/dkg-chain';
 import {
   ContextGraphOnChainIdUnresolvedError,
   VmReconcileQueueClosedError,
@@ -52,6 +53,7 @@ interface VmReconcileTargetHost {
     target: unknown,
     lifecycleGeneration: number,
     signal?: AbortSignal,
+    refusedReads?: VmReconcileRefusedSliceReads,
   ): Promise<boolean>;
 }
 
@@ -242,6 +244,21 @@ describe('resolveSelectedVmReconcileTarget failure-closed binding proof', () => 
 });
 
 describe('revalidateVmReconcileTarget subscription binding proof', () => {
+  it.each(['RPC_REQUEST_GOVERNOR_QUEUE_FULL', 'RPC_TIMEOUT'] as const)(
+    'rejects an unverified target and only parks a locally refused read (%s)', async (code) => {
+      const fixture = selectedFixture();
+      const target = reverseBoundTarget(fixture);
+      const reads = new VmReconcileRefusedSliceReads();
+      const failure = new ChainRpcTransportError(code, 'authority request failed');
+      installFinalizedIndex(fixture, async () => { throw failure; });
+      await expect(host(fixture).revalidateVmReconcileTarget(LOCAL_ID, target, 0, undefined, reads))
+        .resolves.toBe(false);
+      const local = code === 'RPC_REQUEST_GOVERNOR_QUEUE_FULL';
+      expect(reads.met).toBe(local);
+      expect(reads.askAgainFor({ visited: 5, outstanding: 3 })).toBe(local ? failure : undefined);
+    },
+  );
+
   it('re-proves an authoritative binding locally, without reading the finalized index', async () => {
     const fixture = selectedFixture();
     const cursor = createCursorState(0);
