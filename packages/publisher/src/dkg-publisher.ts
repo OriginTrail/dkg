@@ -6326,8 +6326,10 @@ export class DKGPublisher implements Publisher {
       if (!active || active.seal.kaUal !== target.graphScope.ual ||
           String(active.seal.assertionVersion) !== String(target.graphScope.assertionVersion) ||
           toHex(active.seal.merkleRoot) !== root.replace(/^0x/i, '').toLowerCase()) return write(true, newerRoot);
-      await write(false, newerRoot);
+      // Stage the recoverable copy first. The exact active seal is the last
+      // thing retired, so an interrupted stamp can safely replay every step.
       const saved = await this.archiveAssertionSeal(contextGraphId, name, agentAddress, active, subGraphName);
+      await write(false, newerRoot);
       await this.clearSwmShareCompleteUnlocked(contextGraphId, name, agentAddress, subGraphName);
       await this.store.delete(saved.map(q => ({ ...q, subject, graph: contextGraphMetaUri(contextGraphId) })));
     }));

@@ -180,7 +180,7 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
     await required(() => publisher.stampQueuedPublication(target, request.sealMerkleRoot, priorAssertion,
       (preserveDraft, newerRoot) => agent._stampQueuedKnowledgeAssetVmPublishedLifecycle(request, result.ual, {
         packedKaId: packedKaId ?? seal.reservedKaId ?? result.onChainResult?.kaId ?? result.kaId,
-        ...(newerRoot ? { merkleRoot: newerRoot } : { priorAssertion }), preserveDraft,
+        priorAssertion, ...(newerRoot ? { merkleRoot: newerRoot } : {}), preserveDraft,
       })), `Failed to stamp queued VM lifecycle marker for <${lifecycleUri}>`, 'lifecycleStamp');
     if (result.onChainResult) {
       // Graph lookup and message construction intentionally precede the best-effort gossip catch.

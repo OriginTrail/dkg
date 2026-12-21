@@ -8,6 +8,7 @@ import { buildKnowledgeAssetUal } from '@origintrail-official/dkg-chain';
 import { ethers } from 'ethers';
 import { TripleStoreAsyncLiftPublisher } from '@origintrail-official/dkg-publisher';
 import {
+  assertionLifecycleUri,
   contextGraphMetaUri,
   contextGraphLayerUri,
   createOperationContext,
@@ -23,6 +24,55 @@ import {
   processIntent,
   expectSharedNames,
 } from './_helpers/memory-layers.js';
+
+async function replayConfirmed(
+  agent: Awaited<ReturnType<typeof createAgent>>,
+  intent: Parameters<typeof processIntent>[1],
+  processed: Awaited<ReturnType<typeof processIntent>>['processed'],
+) {
+  if (processed?.status !== 'finalized' || !processed.broadcast || !processed.inclusion
+    || processed.finalization.mode === 'local' || !processed.finalization.txHash) throw new Error('Missing publish proof');
+  const recoveryChain = (agent as any).chain;
+  const recoveryReceiptUal = buildKnowledgeAssetUal(
+    recoveryChain.chainId,
+    await recoveryChain.getDKGKnowledgeAssetsAddress(),
+    BigInt(intent.seal.reservedKaId!),
+  );
+  await agent.finalizeRecoveredQueuedKnowledgeAssetVmPublish({
+    walletId: 'wallet-1',
+    request: intent,
+    lookup: { txHash: processed.broadcast.txHash, walletId: 'wallet-1' },
+    job: {
+      jobId: 'queued-recovery-job',
+      jobSlug: 'queued-recovery-job',
+      request: { jobType: 'knowledge-asset-vm-publish', knowledgeAssetVmPublish: intent },
+      status: 'broadcast',
+      broadcast: processed.broadcast,
+      timestamps: { acceptedAt: 1, broadcastAt: 2, updatedAt: 2 },
+      retries: { retryCount: 0, maxRetries: 10 },
+      controlPlane: {},
+    },
+    recovery: {
+      inclusion: {
+        ...processed.inclusion,
+        blockHash: `0x${'ab'.repeat(32)}`,
+      },
+      finalization: {
+        ...processed.finalization,
+        ual: recoveryReceiptUal,
+        batchId: intent.seal.reservedKaId,
+        startKAId: intent.seal.reservedKaId,
+        endKAId: intent.seal.reservedKaId,
+      },
+      publishProof: {
+        merkleRoot: intent.sealMerkleRoot,
+        authorAddress: intent.seal.authorAddress,
+        txIndex: 4,
+      },
+    },
+    publisher: (agent as any).publisher,
+  } as any);
+}
 
 describe('rootless graph-scoped KA lifecycle', () => {
   it('async VM publish with clearAfter false clears published roots but leaves unrelated SWM content', async () => {
@@ -60,19 +110,30 @@ describe('rootless graph-scoped KA lifecycle', () => {
     await expectSharedNames(agent, retainedRoot, 1);
   }, 60_000);
 
-  it('publishes v3 as a named update when a direct v2 overtakes the queued initial tail', async () => {
+  it.each(['initial', 'update', 'restore'])('publishes the next named update after direct confirmation overtakes %s', async mode => {
     const agent = await createAgent('DirectOvertake');
     await registerGraph(agent, 'Overtaken creation');
     const name = 'direct-after-initial';
     const quad = { subject: `${ENTITY_BASE}:direct`, predicate: 'http://schema.org/name', object: '"initial"' };
     await writeDraft(agent, name, [quad]);
     await shareReady(agent, name);
-    const intent = await agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, name);
+    let intent = await agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, name);
     const queue = new TripleStoreAsyncLiftPublisher(agent.store, {
       knowledgeAssetVmPublishHandler: {
         execute: ({ request, publishOptions }) => agent.publishQueuedKnowledgeAssetVmPublish(request, publishOptions),
       },
     });
+    const initialRoot = intent.sealMerkleRoot.replace(/^0x/, '');
+    if (mode !== 'initial') {
+      expect((await processIntent(queue, intent)).processed?.status).toBe('finalized');
+      await agent.assertion.pullFrom(CG_ID, name, 'vm', { onConflict: 'replace' });
+      await agent.assertion.write(CG_ID, name, [{ ...quad, object: '"queued"' }]);
+      await agent.assertion.finalize(CG_ID, name);
+      await shareReady(agent, name);
+      intent = await agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, name);
+      expect(intent.assertionVersion).toBe('2');
+      expect(intent.vmCurrentAssertion?.replace(/^0x/, '')).toBe(initialRoot);
+    }
     const cleanup = recipientCleanupFor(agent);
     const clear = cleanup.clear.bind(cleanup);
     let release: (() => void) | undefined;
@@ -81,7 +142,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
       return clear(run);
     });
     const pending = processIntent(queue, intent);
-    const payload = [{ ...quad, object: '"second"', graph: '' }];
+    const payload = [{ ...quad, object: mode === 'restore' ? quad.object : '"direct"', graph: '' }];
     const expectedNewMerkleRoot = computeFlatKCRootV10(payload, []);
     const liveRoot = ethers.hexlify(expectedNewMerkleRoot).slice(2);
     try {
@@ -110,20 +171,28 @@ describe('rootless graph-scoped KA lifecycle', () => {
     expect((await pending).processed?.status).toBe('finalized');
     const history = await agent.assertion.history(CG_ID, name);
     expect(history.vmCurrentAssertion).toBe(liveRoot);
+    if (mode !== 'initial') {
+      expect(liveRoot === initialRoot).toBe(mode === 'restore');
+      const lifecycle = assertionLifecycleUri(CG_ID, history.agentAddress, name);
+      expect(await agent.store.query(`ASK { GRAPH <${contextGraphMetaUri(CG_ID)}> {
+        <${lifecycle}> <http://www.w3.org/ns/prov#wasRevisionOf> <${lifecycle}#assertion-${initialRoot}> .
+        <${lifecycle}#assertion-${initialRoot}> <http://dkg.io/ontology/vmCurrentAssertion> "${initialRoot}" .
+      } }`)).toMatchObject({ type: 'boolean', value: true });
+    }
     expect(history.publishedUal).toBe(intent.kaUal);
     expect(history.memoryLayer).toBe(MemoryLayer.VerifiableMemory);
     // A direct UAL update carries no named author seal. Start a full replacement.
     await writeDraft(agent, name, [{ ...quad, object: '"third"' }]);
     await shareReady(agent, name);
     const next = await agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, name);
-    expect(next.assertionVersion).toBe('3');
+    expect(next.assertionVersion).toBe(mode === 'initial' ? '3' : '4');
     expect(next.vmCurrentAssertion?.replace(/^0x/, '')).toBe(liveRoot);
     const update = await processIntent(queue, next);
     expect(update.processed?.status).toBe('finalized');
     expect(update.processed?.broadcast?.operationKind).toBe('update');
   }, 60_000);
 
-  it('keeps confirmed private v1 immutable and publishes v2 after delayed initial cleanup', async () => {
+  it.each(['live', 'recovered'])('keeps confirmed private v1 immutable and publishes v2 after delayed %s cleanup', async mode => {
     const agent = await createAgent('QueuedV1Replacement');
     await registerGraph(agent, 'Queued initial confirmation');
     const name = 'delayed-initial';
@@ -148,6 +217,8 @@ describe('rootless graph-scoped KA lifecycle', () => {
       await new Promise<void>(resolve => { release = resolve; });
       return clear(run);
     });
+    // Stop the live tail at its last write. Replay the chain proof over the durable replacement.
+    const skip = mode === 'recovered' ? vi.spyOn(agent.publisher, 'stampQueuedPublication').mockResolvedValueOnce(undefined) : undefined;
     const pending = processIntent(queue, intent);
     let replacement: string | undefined;
     try {
@@ -168,7 +239,16 @@ describe('rootless graph-scoped KA lifecycle', () => {
       release?.();
       await pending;
     }
-    expect((await pending).processed?.status).toBe('finalized');
+    const { processed } = await pending;
+    expect(processed?.status).toBe('finalized');
+    if (skip) {
+      expect(skip).toHaveBeenCalledOnce();
+      skip.mockRestore();
+      expect((await agent.assertion.history(CG_ID, name)).vmCurrentAssertion).toBeFalsy();
+      await replayConfirmed(agent, intent, processed);
+    }
+    expect((await agent.assertion.history(CG_ID, name)).vmCurrentAssertion?.replace(/^0x/, ''))
+      .toBe(intent.sealMerkleRoot.replace(/^0x/, ''));
     const owner = intent.agentAddress ?? agent.defaultAgentAddress ?? agent.peerId;
     expect(await agent.publisher.hasSwmShareComplete(CG_ID, name, owner)).toBe(true);
     expect((await agent.assertion.history(CG_ID, name)).currentShareOperationId).toBe(replacement);
@@ -178,6 +258,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
     const next = await agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, name);
     expect(next.assertionVersion).toBe('2');
     const result = await processIntent(queue, next);
+    expect(result.processed?.broadcast?.operationKind).toBe('update');
     expect(result.processed?.status, JSON.stringify(result.processed?.failure)).toBe('finalized');
     const v1 = await store.getKnowledgeAssetPrivateTriples(CG_ID, createGraphKnowledgeAssetScope(intent.kaUal!, '1'));
     expect(v1.map(row => row.object)).toEqual(['"first-private"']);
@@ -380,46 +461,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
 
     const finalizationHandler = agent.getOrCreateFinalizationHandler();
     const reconcile = vi.spyOn(finalizationHandler, 'handleChainReconciledKC');
-    const recoveryChain = (agent as any).chain;
-    const recoveryReceiptUal = buildKnowledgeAssetUal(
-      recoveryChain.chainId,
-      await recoveryChain.getDKGKnowledgeAssetsAddress(),
-      BigInt(intent.seal.reservedKaId!),
-    );
-    await agent.finalizeRecoveredQueuedKnowledgeAssetVmPublish({
-      walletId: 'wallet-1',
-      request: intent,
-      lookup: { txHash: processed.broadcast.txHash, walletId: 'wallet-1' },
-      job: {
-        jobId: 'subgraph-recovery-job',
-        jobSlug: 'subgraph-recovery-job',
-        request: { jobType: 'knowledge-asset-vm-publish', knowledgeAssetVmPublish: intent },
-        status: 'broadcast',
-        broadcast: processed.broadcast,
-        timestamps: { acceptedAt: 1, broadcastAt: 2, updatedAt: 2 },
-        retries: { retryCount: 0, maxRetries: 10 },
-        controlPlane: {},
-      },
-      recovery: {
-        inclusion: {
-          ...processed.inclusion,
-          blockHash: `0x${'ab'.repeat(32)}`,
-        },
-        finalization: {
-          ...processed.finalization,
-          ual: recoveryReceiptUal,
-          batchId: intent.seal.reservedKaId,
-          startKAId: intent.seal.reservedKaId,
-          endKAId: intent.seal.reservedKaId,
-        },
-        publishProof: {
-          merkleRoot: intent.sealMerkleRoot,
-          authorAddress: intent.seal.authorAddress,
-          txIndex: 4,
-        },
-      },
-      publisher: (agent as any).publisher,
-    } as any);
+    await replayConfirmed(agent, intent, processed);
     expect(reconcile).toHaveBeenCalledWith(expect.objectContaining({
       subGraphName,
       publisherAddress: processed.finalization.publisherAddress,

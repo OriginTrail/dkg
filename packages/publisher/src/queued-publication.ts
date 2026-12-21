@@ -54,11 +54,16 @@ export function queuedStamp(
   if ((reserved && reserved !== target.graphScope.ual) || (published && published !== target.graphScope.ual)) {
     throw new Error('Cannot repair the named lifecycle of a different publication');
   }
-  if (vm === newerRoot) return;
-  if (!reserved && !published) throw new Error('Cannot verify the name of the superseding publication');
-  const direct = layer === MemoryLayer.SharedWorkingMemory && headVersion !== undefined && BigInt(headVersion) === newerVersion
+  // An update can restore an old root. A pointer alone also cannot prove
+  // retirement finished if the last clear failed after the pointer write.
+  const pending = layer === MemoryLayer.SharedWorkingMemory && wm === bare(root);
+  const retry = layer === MemoryLayer.VerifiableMemory && vm === newerRoot
+    && (wm === undefined || wm === bare(root));
+  const direct = (pending || retry) && headVersion !== undefined && BigInt(headVersion) === newerVersion
     && value('http://dkg.io/ontology/shareOperationId') === target.shareOperationId
-    && wm === bare(root) && bare(value(SWM_CURRENT_ASSERTION_PRED)) === bare(root);
+    && bare(value(SWM_CURRENT_ASSERTION_PRED)) === bare(root);
+  if (!direct && vm === newerRoot) return;
+  if (!reserved && !published) throw new Error('Cannot verify the name of the superseding publication');
   return { preserve: preserve && !direct, archive: direct };
 }
 

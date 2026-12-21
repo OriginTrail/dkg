@@ -182,6 +182,18 @@ describe('the steps a queued executor reports after the confirmation', () => {
     expect(stamp.mock.calls[0]?.[2]).toMatchObject({ merkleRoot: current, preserveDraft: true });
   });
 
+  it('keeps the confirmed predecessor when a later update has overtaken the queued update', async () => {
+    const { host, execute } = harness();
+    const prior = 'cd'.repeat(32);
+    const current = 'af'.repeat(32);
+    const stamp = vi.spyOn(host, '_stampQueuedKnowledgeAssetVmPublishedLifecycle');
+    vi.spyOn(host.publisher, 'stampQueuedPublication').mockImplementation(
+      async (_target, _root, _prior, write) => write(false, current),
+    );
+    expect((await execute(request({ vmCurrentAssertion: prior }))).localFinalizationComplete).toBe(true);
+    expect(stamp.mock.calls[0]?.[2]).toMatchObject({ priorAssertion: prior, merkleRoot: current, preserveDraft: false });
+  });
+
   it('persists the receipt but waits before taking the graph cleanup lock', async () => {
     const { host, calls, execute } = harness();
     const lock = vi.spyOn(host.publisher, 'withCurrentPublishedShare');

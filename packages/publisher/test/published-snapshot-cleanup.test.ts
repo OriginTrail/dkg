@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NoChainAdapter } from '@origintrail-official/dkg-chain';
-import { assertionLifecycleUri, contextGraphAssertionUri, contextGraphPrivateUri, buildAssertionSealQuads, contextGraphMetaUri, GRAPH_KA_CONTENT_SCOPE_VERSION, Logger, TypedEventBus, createGraphKnowledgeAssetScope, createOperationContext,
+import { assertionLifecycleUri, contextGraphAssertionUri, contextGraphPrivateUri, buildAssertionSealQuads, parseAssertionSealQuads, contextGraphMetaUri, GRAPH_KA_CONTENT_SCOPE_VERSION, Logger, TypedEventBus, createGraphKnowledgeAssetScope, createOperationContext,
   generateEd25519Keypair, knowledgeAssetLayerGraphUri, MemoryLayer } from '@origintrail-official/dkg-core';
 import { GraphManager, OxigraphStore } from '@origintrail-official/dkg-storage';
 import { DKGPublisher } from '../src/dkg-publisher.js';
@@ -758,15 +758,21 @@ describe('published snapshot cleanup: bounded by the version a publication confi
     expect(stamp).toHaveBeenCalledWith(false, confirmedRoot);
   });
 
-  it.each([1, 3])('archives only the overtaken seal before a new draft (active v%s)', async version => {
+  it.each([
+    { version: 1, queued: 1, retry: false },
+    { version: 3, queued: 1, retry: false },
+    { version: 2, queued: 2, retry: false },
+    { version: 2, queued: 2, retry: true },
+  ])('archives only the overtaken seal (active v$version, queued v$queued, retry=$retry)', async ({ version, queued, retry }) => {
     const f = await fixture();
-    const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: scope, shareOperationId: 'share-v1' };
+    const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: createGraphKnowledgeAssetScope(UAL, queued),
+      shareOperationId: `share-v${queued}` };
     const root = 'b2'.repeat(32);
     const subject = assertionLifecycleUri(CG, AUTHOR, target.name);
     const assertionUri = contextGraphAssertionUri(CG, AUTHOR, target.name);
     const graph = contextGraphMetaUri(CG);
-    await share(f, 2);
-    await recordConfirmed(f, 2);
+    await share(f, queued + 1);
+    await recordConfirmed(f, queued + 1);
     const active = buildAssertionSealQuads({
       assertionUri, metaGraph: graph, kaUal: UAL, contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
       assertionVersion: version, reservedKaId: (BigInt(AUTHOR) << 96n) | 61n, merkleRoot: new Uint8Array(32).fill(0xb2),
@@ -775,16 +781,36 @@ describe('published snapshot cleanup: bounded by the version a publication confi
       publicTripleCount: 1, privateTripleCount: 0,
     });
     await f.store.insert([...active, ...Object.entries({
-      reservedUal: UAL, shareOperationId: 'share-v1', wmCurrentAssertion: root, swmCurrentAssertion: root,
-      memoryLayer: MemoryLayer.SharedWorkingMemory,
+      reservedUal: UAL, shareOperationId: target.shareOperationId,
+      ...(queued === 2 ? { vmCurrentAssertion: confirmedRoot } : {}),
+      ...(!retry ? { wmCurrentAssertion: root } : {}), swmCurrentAssertion: root,
+      memoryLayer: retry ? MemoryLayer.VerifiableMemory : MemoryLayer.SharedWorkingMemory,
     }).map(([p, o]) => ({ graph, subject, predicate: DKG + p, object: JSON.stringify(o) }))]);
     const stamp = vi.fn(async (_keep: boolean, _root?: string) => {});
-    await f.publisher.stampQueuedPublication(target, root, undefined, stamp);
-    const hasSeal = (graph: string, subject: string) => f.store.query(
-      `ASK { GRAPH <${graph}> { <${subject}> <${DKG}assertionVersion> ?v } }`);
-    expect(await hasSeal(graph, assertionUri)).toMatchObject({ value: version !== 1 });
-    expect(await hasSeal(contextGraphPrivateUri(CG), assertionUri + '/_recovery_seal')).toMatchObject({ value: version === 1 });
-    expect(stamp).toHaveBeenCalledWith(version !== 1, confirmedRoot);
+    const finish = () => f.publisher.stampQueuedPublication(target, root, queued === 2 ? confirmedRoot : undefined, stamp);
+    const recovery = assertionUri + '/_recovery_seal';
+    const read = async (graph: string, subject: string) => {
+      const result = await f.store.query(`CONSTRUCT { <${subject}> ?p ?o } WHERE { GRAPH <${graph}> { <${subject}> ?p ?o } }`);
+      if (result.type !== 'quads') throw new Error('Expected seal quads');
+      return parseAssertionSealQuads(result.quads, subject);
+    };
+    const original = parseAssertionSealQuads(active, assertionUri);
+    expect(original).toBeTruthy();
+    if (retry) {
+      vi.spyOn(f.store, 'delete').mockRejectedValueOnce(new Error('interrupted seal retirement'));
+      await expect(finish()).rejects.toThrow('interrupted seal retirement');
+      expect(await read(graph, assertionUri)).toEqual(original);
+      expect(await read(contextGraphPrivateUri(CG), recovery)).toEqual(original);
+    }
+    await finish();
+    if (version === queued) {
+      expect(await read(graph, assertionUri)).toBeFalsy();
+      expect(await read(contextGraphPrivateUri(CG), recovery)).toEqual(original);
+    } else {
+      expect(await read(graph, assertionUri)).toEqual(original);
+      expect(await read(contextGraphPrivateUri(CG), recovery)).toBeFalsy();
+    }
+    expect(stamp).toHaveBeenCalledWith(version !== queued, confirmedRoot);
   });
 
   it('declines to repair a superseded stamp when the name has no binding or a different reservation', async () => {

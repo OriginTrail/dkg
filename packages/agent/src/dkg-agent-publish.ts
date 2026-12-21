@@ -11,7 +11,7 @@ import { admitQueuedCatalogPublicationV1 } from './internal/queued-catalog-publi
 import { afterConfirmedGraphScopedVmPublishV1 } from './internal/confirmed-publish-tail.js';
 import { repairPublishedDescriptor, type PublishedDescriptorRepairInput } from './published-descriptor-repair.js';
 import { incompleteNamedKaLifecycleOwner } from './incomplete-named-ka-lifecycle.js';
-import { tryWithKeyedLocks, assertionLifecycleWriteLockKey, type PromoteExecutionAuthority } from '@origintrail-official/dkg-publisher';
+import { tryWithKeyedLocks, withMaterializationLock, readConfirmedGraphKnowledgeAssetMetadataEnvelope, assertionLifecycleWriteLockKey, type PromoteExecutionAuthority } from '@origintrail-official/dkg-publisher';
 
 import { createPromoteRetryableFailure, rejectUserAuthoredProtocolMetadata } from '@origintrail-official/dkg-publisher';
 import { isTransientInventorySignerFailure } from './internal/promote/share-inventory-signing-capability.js';
@@ -4246,7 +4246,8 @@ export class PublishMethods extends DKGAgentBase {
   async _resolveRecoveredKnowledgeAssetVmLifecycleAuthor(
     this: DKGAgent,
     request: KnowledgeAssetVmPublishRequest,
-  ): Promise<{ author: string; incomplete: boolean } | false> {
+    onlyReplacement = false,
+  ): Promise<{ author: string; incomplete: boolean; preserveDraft?: boolean } | false> {
     const bareRoot = (value?: string | null): string | undefined => {
       const trimmed = value?.trim().toLowerCase();
       if (!trimmed) return undefined;
@@ -4257,6 +4258,7 @@ export class PublishMethods extends DKGAgentBase {
       agentAddress,
       ...(request.subGraphName ? { subGraphName: request.subGraphName } : {}),
     });
+    if (!history && onlyReplacement) return false;
     if (!history) return {
       author: await incompleteNamedKaLifecycleOwner(this.store, request, agentAddress),
       incomplete: true,
@@ -4268,10 +4270,17 @@ export class PublishMethods extends DKGAgentBase {
     const liveWm = bareRoot(history.wmCurrentAssertion);
     const liveSwm = bareRoot(history.swmCurrentAssertion);
     const liveVm = bareRoot(history.vmCurrentAssertion);
-    if (!queuedSeal) return false;
-    if (liveSwm && liveSwm !== queuedSeal) return false;
-    if (liveWm && queuedWm && liveWm !== queuedWm) return false;
-    if (liveVm && liveVm !== queuedSeal && liveVm !== queuedVm) return false;
+    if (!queuedSeal || (liveVm && liveVm !== queuedSeal && liveVm !== queuedVm)) return false;
+    if (history.kaNumber && request.kaNumber && history.kaNumber !== request.kaNumber) return false;
+    if (history.reservedUal && request.reservedUal && history.reservedUal !== request.reservedUal) return false;
+    const liveShare = history.currentShareOperationId?.trim();
+    if ((liveSwm && liveSwm !== queuedSeal) || (liveWm && queuedWm && liveWm !== queuedWm)
+      || (liveShare && liveShare !== request.shareOperationId.trim())) {
+      // A replacement owns the mutable layers. Only repair the confirmed VM
+      // pointer, and only for a name still bound to this exact asset.
+      if (!request.kaUal || history.reservedUal !== request.kaUal || history.agentAddress !== agentAddress) return false;
+      return { author: history.agentAddress, incomplete: false, preserveDraft: true };
+    }
 
     // Normal post-publish cleanup removes the mutable lifecycle share pointer,
     // while the append-only promote event remains. A crash can therefore leave
@@ -4285,12 +4294,6 @@ export class PublishMethods extends DKGAgentBase {
         .find((event) => event.type === 'promoted' && event.shareOperationId?.trim())
         ?.shareOperationId?.trim();
     if (!liveShareOperationId || liveShareOperationId !== request.shareOperationId.trim()) {
-      return false;
-    }
-    if (history.kaNumber && request.kaNumber && history.kaNumber !== request.kaNumber) {
-      return false;
-    }
-    if (history.reservedUal && request.reservedUal && history.reservedUal !== request.reservedUal) {
       return false;
     }
     return { author: history.agentAddress, incomplete: false };
@@ -4543,9 +4546,9 @@ export class PublishMethods extends DKGAgentBase {
       recovered.receiptBlockNumber,
       recovered.reservedKaId,
     );
-    // `stale-target` means a still-newer local version won the race. Do not
-    // regress its pointer; the exact publish receipt is nevertheless repaired.
-    if (materialization !== 'stale-target') {
+    // Reconciliation also reports stale-target when only the workspace
+    // moved. Distinguish that case from a newer confirmed VM version.
+    {
       const author = request.agentAddress ?? this.defaultAgentAddress ?? this.peerId;
       const lifecycleKey = assertionLifecycleWriteLockKey(
         request.contextGraphId, request.name, author, request.subGraphName,
@@ -4555,14 +4558,35 @@ export class PublishMethods extends DKGAgentBase {
       // a lifecycle writer, which can itself need queue admission.
       const lifecycleRepair = await tryWithKeyedLocks(this.writeLocks, [lifecycleKey], async () => {
         throwIfRecoveryDeadlineReached(signal);
-        const lifecycleAuthor = await this._resolveRecoveredKnowledgeAssetVmLifecycleAuthor(request);
+        const stale = materialization === 'stale-target';
+        const lifecycleAuthor = await this._resolveRecoveredKnowledgeAssetVmLifecycleAuthor(request, stale);
         throwIfRecoveryDeadlineReached(signal);
-        if (lifecycleAuthor) {
-          await this._stampQueuedKnowledgeAssetVmPublishedLifecycle(
+        if (lifecycleAuthor && (!stale || lifecycleAuthor.preserveDraft)) {
+          const stamp = () => this._stampQueuedKnowledgeAssetVmPublishedLifecycle(
             { ...request, agentAddress: lifecycleAuthor.author }, recovered.localUal,
             { packedKaId: recovered.reservedKaId, merkleRoot: recovered.materialization.merkleRoot,
-              preserveVerifiedVmProof: lifecycleAuthor.incomplete },
+              preserveVerifiedVmProof: lifecycleAuthor.incomplete,
+              ...(lifecycleAuthor.preserveDraft ? { preserveDraft: true, priorAssertion: request.vmCurrentAssertion } : {}) },
           );
+          if (!lifecycleAuthor.preserveDraft) return stamp();
+          // A confirmation can advance between reconciliation and admission
+          // here. Do not wait for a writer while holding the queue claim.
+          const { contextGraphId } = request;
+          const ual = recovered.localUal;
+          const retry = (reason: string): never => {
+            throw Object.assign(new Error(`Named KA recovery will retry: ${reason}`), { code: KA_VM_RECOVERY_INCONSISTENT_CODE });
+          };
+          await withMaterializationLock(contextGraphMetaUri(contextGraphId), ual, async () => {
+            const current = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(this.store, { contextGraphId, ual });
+            throwIfRecoveryDeadlineReached(signal);
+            if (current.state !== 'confirmed' || current.envelope.subGraphName !== request.subGraphName
+              || !request.assertionVersion) return retry('cannot verify current VM publication');
+            const version = BigInt(current.envelope.assertionVersion);
+            if (version > BigInt(request.assertionVersion)) return;
+            if (version !== BigInt(request.assertionVersion) || ethers.hexlify(current.envelope.merkleRoot)
+              !== ethers.hexlify(ethers.getBytes(recovered.materialization.merkleRoot))) return retry('VM confirmation changed');
+            await stamp();
+          }, { signal, onBusy: () => retry('materialization writer is busy') });
         } else {
           this.log.info(ctx, `Recovered receipt for "${request.name}" without lifecycle stamping because `
             + 'the current named assertion no longer matches the queued assertion');
