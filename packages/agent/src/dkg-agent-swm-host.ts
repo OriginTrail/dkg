@@ -17,7 +17,7 @@ import { vmReconcilePausesFor } from './internal/vm-reconcile-pauses.js';
 import {
   isCanonicalAuthoritativeContextGraphId, localContextGraphIdMatchesCommittedNameHash,
 } from './context-graph-binding-state.js';
-import { isAdmittedContextGraphSubscription } from './context-graph-subscription-policy.js';
+import { isAdmittedContextGraphSubscription, isContextGraphSubscriptionStoredAgain } from './context-graph-subscription-policy.js';
 import { normalizeContextGraphNameHash } from './context-graph-name-candidate.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { createSwmHostModeHandler } from './internal/gossip/host-mode-handler.js';
@@ -2940,27 +2940,27 @@ export class SwmHostModeMethods extends DKGAgentBase {
 
     // Re-checked after the await: a concurrent first ACK may have recorded it,
     // or rehydration may have activated the namespace's persisted row.
-    const existing = this.subscribedContextGraphs.get(localCgId);
+    let existing = this.subscribedContextGraphs.get(localCgId);
     if (isCoreHostedPublicCgRecorded(existing, numericStr)) return alreadyRecorded();
     const blockedAfterRead = blocked();
     if (blockedAfterRead !== undefined) return blockedAfterRead;
     if (existing?.onChainId !== undefined && existing.onChainId !== numericStr) {
-      // A host-only row for another graph still owes that graph's copies in
-      // this namespace. Rebind only once that graph is gone from the chain
-      // (a re-registration under the same name).
-      const previousLive = await this.isCoreHostedGraphStillLive(existing.onChainId);
+      // A host-only binding can only be replaced once its graph is retired.
+      const checked = existing, checkedId = existing.onChainId;
+      const generation = this.contextGraphBindingState.capture(localCgId);
+      const previousLive = await this.isCoreHostedGraphStillLive(checkedId);
       if (this.coreHostRecordingGeneration !== recordingGeneration) return 'closed';
+      existing = this.subscribedContextGraphs.get(localCgId);
+      if (isCoreHostedPublicCgRecorded(existing, numericStr)) return alreadyRecorded();
+      const conflict = blocked();
+      if (conflict !== undefined) return conflict;
+      if (existing?.onChainId !== checkedId || !isContextGraphSubscriptionStoredAgain(checked, existing)
+        || !this.contextGraphBindingState.isGenerationCurrent(localCgId, generation)) return 'binding-pending';
       if (previousLive) return 'namespace-conflict';
     }
-
     let next: ContextGraphSub;
     if (existing) {
-      // Rebind through the helper so a CG re-created/rebound under the same
-      // local id drops its stale reconcile watermark + in-memory cursor before
-      // we persist the new on-chain id. A bare `onChainId` overwrite would keep
-      // the old `lastReconciledOrdinal`, making the sweep resume at the prior
-      // graph's ordinal and permanently skip the new graph's early KAs.
-      if (this.subscribedContextGraphs.get(localCgId) !== existing) return 'namespace-conflict';
+      // Preserve current metadata and reset progress on a copy before committing the binding.
       next = { ...existing, coreHosted: true };
       this.bindSubscriptionOnChainId(localCgId, next, numericStr);
     } else {

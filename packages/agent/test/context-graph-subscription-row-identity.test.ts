@@ -290,17 +290,18 @@ describe('a subscription write that changes nothing', () => {
     expect(isContextGraphSubscriptionStoredAgain(second, recreated)).toBe(false);
   });
 
-  it('keeps an unchanged rehydration commit and replaces a changed copy', async () => {
+  it('stores a new row for a caller that changed the stored row in place and writes it back', async () => {
     const { agent, rows } = await node('catalog');
     const contextGraphId = 'in-place-then-write';
     const first = agent.subscribeToContextGraph(contextGraphId, { syncMode: 'always-on' });
 
-    expect(agent.setContextGraphSubscription(contextGraphId, first, { persist: false })).toBe(first);
-    const written = agent.setContextGraphSubscription(contextGraphId, { ...first, coreHosted: true }, { persist: false });
+    // The ordinary setter cannot detect an edit made through the live reference.
+    first.coreHosted = true;
+    const written = agent.setContextGraphSubscription(contextGraphId, first, { persist: false });
+
     expect(written).not.toBe(first);
     expect(rows.get(contextGraphId)).toBe(written);
-    expect(written.coreHosted).toBe(true);
-    expect(first.coreHosted).not.toBe(true);
+    expect(written).toEqual(first);
   });
 
   it('stores a new row when a repeated subscribe changes the lifetime or the binding', async () => {

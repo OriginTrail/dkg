@@ -226,6 +226,55 @@ describe('duplicate Context Graph name hash observations', () => {
     expect(f.internals.onChainContextGraphFacts.get(FOREIGN_ID)?.owner).toBe(FOREIGN_OWNER);
   });
 
+  it.each(['metadata', 'member', 'host', 'recorded', 'reinstalled'] as const)(
+    'checks the current %s row after a suspended retired-host liveness read', async (change) => {
+      const f = await fixture(true);
+      const target = await f.chain.createOnChainContextGraph({ accessPolicy: 0, publishPolicy: 1, nameHash: NAME_HASH });
+      const id = target.contextGraphId.toString();
+      let release!: (live: boolean) => void;
+      const retirement = new Promise<boolean>((resolve) => { release = resolve; });
+      const active = vi.spyOn(f.chain, 'isContextGraphActiveOnChain').mockImplementation(async (value) =>
+        value === BigInt(OWNED_ID) ? retirement : true);
+      const attempt = f.internals.recordCoreHostedPublicCg(id, LOCAL_ID, { nudge: false });
+      await vi.waitFor(() => expect(active).toHaveBeenCalledWith(BigInt(OWNED_ID)));
+      if (change === 'reinstalled') {
+        const other = { ...f.subscription };
+        f.internals.bindSubscriptionOnChainId(LOCAL_ID, other, '978');
+        f.internals.setContextGraphSubscription(LOCAL_ID, other);
+        const restored = { ...other };
+        f.internals.bindSubscriptionOnChainId(LOCAL_ID, restored, OWNED_ID);
+        f.internals.setContextGraphSubscription(LOCAL_ID, restored);
+      }
+      const row = f.internals.setContextGraphSubscription(LOCAL_ID, {
+        ...f.subscription, name: 'New display name', subscribed: change === 'member',
+        onChainId: change === 'metadata' || change === 'reinstalled' ? OWNED_ID : change === 'recorded' ? id : '978',
+      });
+      await f.drainPersistence();
+      const saves = f.save.mock.calls.length;
+      expect(saves).toBeGreaterThan(0);
+      const cursor = { ...f.cursor };
+      f.internals.reconcileCursors.set(LOCAL_ID, cursor);
+      release(false);
+      const outcome = await attempt;
+      await f.drainPersistence();
+      if (change === 'metadata') {
+        expect(outcome).toBe('recorded');
+        expect(f.internals.subscribedContextGraphs.get(LOCAL_ID)).toMatchObject({
+          onChainId: id, name: 'New display name', lastReconciledOrdinal: 0,
+        });
+        expect(row.onChainId).toBe(OWNED_ID);
+        expect(f.internals.reconcileCursors.has(LOCAL_ID)).toBe(false);
+        expect(f.save).toHaveBeenLastCalledWith(expect.objectContaining({ onChainId: id, name: 'New display name' }));
+      } else {
+        expect(outcome).toBe({ member: 'namespace-conflict', reinstalled: 'binding-pending', host: 'binding-pending', recorded: 'already-recorded' }[change]);
+        expect(f.internals.subscribedContextGraphs.get(LOCAL_ID)).toBe(row);
+        expect(f.internals.reconcileCursors.get(LOCAL_ID)).toBe(cursor);
+        expect(f.save).toHaveBeenCalledTimes(saves);
+        expect(f.save).toHaveBeenLastCalledWith(expect.objectContaining({ onChainId: row.onChainId }));
+      }
+    },
+  );
+
   it('allows the native verified retired-host rebind and resets old progress', async () => {
     const f = await fixture(true);
     const generation = f.internals.contextGraphBindingState.capture(LOCAL_ID);

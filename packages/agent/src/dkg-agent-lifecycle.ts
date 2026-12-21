@@ -8607,7 +8607,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       persistBinding: (id, subscription, syncScoped, isCurrent) =>
         this.persistContextGraphSubscriptionStrict(id, subscription, syncScoped, isCurrent),
       commit: (id) => {
-        const { subscription, adoptedWire } = this.writeContextGraphSubscription(id, this.subscribedContextGraphs.get(id)!, {
+        const { subscription, adoptedWire } = this.writeContextGraphSubscription(id, { ...this.subscribedContextGraphs.get(id)! }, {
           persist: false, preserveAdmittedWireBinding: true, retireNamePlaceholder: true,
         });
         if (adoptedWire) void this.persistContextGraphSubscription(id, { retiredNamePredecessor: adoptedWire });
