@@ -333,7 +333,7 @@ export class DiscoveryClient implements AgentPeerDiscovery {
     const { bindings: profileRows } = await this.engine.query(`
       SELECT ?peerId (GROUP_CONCAT(DISTINCT CONCAT(ENCODE_FOR_URI(?lastSeen), ":", COALESCE(?dates, "")); SEPARATOR="|") AS ?observations)
       WHERE {
-        SELECT (STR(?storedPeerId) AS ?peerId) (COALESCE(STR(?storedLastSeen), "") AS ?lastSeen)
+        SELECT ?peerId ?lastSeen
                (GROUP_CONCAT(DISTINCT ENCODE_FOR_URI(STR(?storedDate)); SEPARATOR=" ") AS ?dates)
         WHERE {
           ?agent a <${DKG}Agent> ; <${DKG}peerId> ?storedPeerId .
@@ -345,7 +345,7 @@ export class DiscoveryClient implements AgentPeerDiscovery {
             FILTER(STRSTARTS(STR(?storedDate), CONCAT(STR(?storedPeerId), " ")))
           }
         }
-        GROUP BY ?agent ?storedPeerId ?storedLastSeen
+        GROUP BY ?agent (STR(?storedPeerId) AS ?peerId) (COALESCE(STR(?storedLastSeen), "") AS ?lastSeen)
       }
       GROUP BY ?peerId
       ORDER BY DESC(MAX(?lastSeen)) ?peerId
