@@ -2,6 +2,13 @@
 
 All notable changes to the DKG V10 node are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+> **10.2.2 operator corrections.** Read the [marketplace upgrade checks](docs/release-notes/v10-2-2.md)
+> before changing contracts. For embedded storage (#3960), the daemon's
+> default `oxigraph-worker` ignores `store.options.flushDelayMs`. A write
+> after snapshot capture can remain unsaved for the rest of that save,
+> the adaptive delay and the next save. Two three-second saves with a
+> five-second delay can leave about eleven seconds of writes at risk.
+
 ## [Unreleased]
 
 ### Added
