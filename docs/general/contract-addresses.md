@@ -8,7 +8,7 @@ doc_type: reference
 # Contract addresses
 
 {% hint style="info" %}
-DKG V10 is live on **Base and Gnosis mainnet** and on **Base Sepolia testnet**. NeuroWeb mainnet is not yet selectable. The checked-in [`network/*.json`](https://github.com/OriginTrail/dkg/tree/main/network) files are the source of truth for network availability and active Hub addresses.
+DKG V10 is live on **Base and Gnosis mainnet** and on **Base Sepolia testnet**. NeuroWeb mainnet is not yet selectable. The checked-in [`network/*.json`](https://github.com/OriginTrail/dkg/tree/HEAD/network) files are the source of truth for network availability and active Hub addresses.
 {% endhint %}
 
 ## TRAC token
@@ -31,12 +31,12 @@ On **mainnet**, TRAC is the original token contract (unchanged from V8). On the 
 | Base Sepolia | `0x2A58BdD13176D85906D804cdbFFA0D9119282DC8` |
 
 {% hint style="info" %}
-The test-TRAC faucet currently serves **Base Sepolia** only — that is the active V10 testnet. See the [deployments folder](https://github.com/OriginTrail/dkg/tree/main/packages/evm-module/deployments) for canonical deployed-network addresses.
+The test-TRAC faucet currently serves **Base Sepolia** only — that is the active V10 testnet. See the [deployments folder](https://github.com/OriginTrail/dkg/tree/HEAD/packages/evm-module/deployments) for canonical deployed-network addresses.
 {% endhint %}
 
 ## DKG smart contracts
 
-The full set of DKG V10 contract deployments (Hub, Staking, Conviction, Random Sampling, ParametersStorage, …) lives in [`packages/evm-module/deployments`](https://github.com/OriginTrail/dkg/tree/main/packages/evm-module/deployments) — one file per deployed network, listing contract addresses and versions.
+The full set of DKG V10 contract deployments (Hub, Staking, Conviction, Random Sampling, ParametersStorage, …) lives in [`packages/evm-module/deployments`](https://github.com/OriginTrail/dkg/tree/HEAD/packages/evm-module/deployments) — one file per deployed network, listing contract addresses and versions.
 
 The **Hub** is the entry point — it resolves the addresses of every other V10 contract on a given network, so in most cases the Hub address is all you need. Note that V10 Hub addresses are **new** (they differ from V8 on every network, including mainnet).
 
@@ -47,5 +47,5 @@ The **Hub** is the entry point — it resolves the addresses of every other V10 
 | Base Sepolia (testnet) | `0xC056e67Da4F51377Ad1B01f50F655fFdcCD809F6` |
 
 {% hint style="info" %}
-Use the matching checked-in [network configuration](https://github.com/OriginTrail/dkg/tree/main/network) for node setup. The [deployments folder](https://github.com/OriginTrail/dkg/tree/main/packages/evm-module/deployments) contains the complete contract set for deployed networks.
+Use the matching checked-in [network configuration](https://github.com/OriginTrail/dkg/tree/HEAD/network) for node setup. The [deployments folder](https://github.com/OriginTrail/dkg/tree/HEAD/packages/evm-module/deployments) contains the complete contract set for deployed networks.
 {% endhint %}
