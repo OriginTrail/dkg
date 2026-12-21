@@ -14,8 +14,11 @@ import * as path from 'path';
 import { expect } from 'chai';
 import { Interface } from 'ethers';
 
+import preflight from '../deploy/active/000a_prepare_context_graph_switch';
 import deployStorageFn from '../deploy/active/050a_deploy_context_graph_publisher_storage';
 import deployFn from '../deploy/active/051_deploy_context_graphs';
+import deployKal from '../deploy/active/052_deploy_knowledge_assets_lifecycle';
+import initializeContracts from '../deploy/active/998_initialize_contracts';
 import {
   existingGraphExtrasCalls,
   loadExtraPublishers,
@@ -26,6 +29,8 @@ const ABI = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'abi', 'Contex
 const iface = new Interface(ABI);
 const EXTRA = '0x294cC3E9A1e34A4F2BAeAeb420290D0313Cf70ee';
 const STORE = '0x' + '11'.repeat(20);
+const FACADE = '0x' + '33'.repeat(20);
+const KAL = '0x' + '44'.repeat(20);
 
 function buildMockHre(opts: {
   environment: string;
@@ -35,9 +40,11 @@ function buildMockHre(opts: {
   recorded?: Record<string, boolean>;
   /** null models a recorded deployment still awaiting the Hub transaction. */
   registeredStore?: string | null;
+  roster?: string[];
   networkName?: string;
 }) {
   const deployed: string[] = [];
+  const batches: unknown[][] = [];
   const setParametersEncodedData: { contractName: string; encodedData: string[] }[] = [];
   const recorded = opts.recorded ?? {};
   const registered = opts.registeredStore === undefined
@@ -45,10 +52,22 @@ function buildMockHre(opts: {
     : opts.registeredStore;
   const hre = {
     config: { paths: { deployments: path.join(__dirname, '..', 'deployments') } },
+    getNamedAccounts: async () => ({ deployer: EXTRA }),
     ethers: {
       getContractAt: async () => ({
         'isContract(string)': async (name: string) => name === 'ContextGraphPublisherStorage' && registered !== null,
-        getContractAddress: async () => registered,
+        getContractAddress: async (name: string) => name === 'KnowledgeAssetsLifecycle' ? KAL : registered,
+        getAssetStorageAddress: async () => '0x' + '55'.repeat(20),
+        getLatestContextGraphId: async () => 30n,
+        getPublishPolicy: async () => [0n],
+        getContextGraphOwner: async () => STORE,
+        getParticipantAgents: async () => opts.roster ?? [],
+        owner: async () => EXTRA,
+        interface: new Interface(JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'abi', 'Hub.json'), 'utf-8'))),
+        setAndReinitializeContracts: async (...args: unknown[]) => {
+          batches.push(args);
+          return { hash: '0x123', wait: async () => ({ status: 1, blockNumber: 1, gasUsed: 1n }) };
+        },
       }),
     },
     network: { name: opts.networkName ?? 'base_mainnet', config: { environment: opts.environment } },
@@ -63,16 +82,22 @@ function buildMockHre(opts: {
       isDeployed: (name: string) => recorded[name] === true,
       deploy: async ({ newContractName }: { newContractName: string }) => {
         deployed.push(newContractName);
+        const addr = newContractName === 'ContextGraphs' ? FACADE : newContractName === 'KnowledgeAssetsLifecycle' ? KAL : STORE;
+        if (addr !== STORE) hre.helpers.contractsForReinitialization.push(addr);
         if (!recorded[newContractName] && !hre.helpers.newContracts.some((c) => c.name === newContractName)) {
-          hre.helpers.newContracts.push({ name: newContractName, addr: STORE });
+          hre.helpers.newContracts.push({ name: newContractName, addr });
         }
       },
+      contractsForReinitialization: [] as string[],
+      newAssetStorageContracts: [],
+      newHashFunctions: [],
+      newScoreFunctions: [],
       getAbi: () => ABI,
       newContracts: (opts.newContracts ?? []).map((name) => ({ name, addr: '0x' + '11'.repeat(20) })),
       setParametersEncodedData,
     },
   };
-  return { hre, deployed, setParametersEncodedData };
+  return { hre, deployed, setParametersEncodedData, batches };
 }
 
 const decode = (data: string) => iface.parseTransaction({ data })!;
@@ -92,14 +117,24 @@ async function withExtrasFile(contents: object, body: (networkName: string) => P
 describe('@unit deploy/050a + 051 — OT-RFC-76 publisher storage and existing-graph fill', () => {
   it('051 queues the audited extras, and nothing else, in the run that first deploys the storage', async () => {
     await withExtrasFile({ contextGraphIds: ['23'], publishers: [EXTRA] }, async (networkName) => {
-      const { hre, deployed, setParametersEncodedData } = buildMockHre({
+      const { hre, deployed, setParametersEncodedData, batches } = buildMockHre({
         environment: 'mainnet',
         networkName,
-        newContracts: ['ContextGraphPublisherStorage', 'ContextGraphs'],
+        recorded: { ContextGraphs: false, KnowledgeAssetsLifecycle: true },
       });
+      await preflight(hre as never);
+      await deployStorageFn(hre as never);
       await deployFn(hre as never);
-
-      expect(deployed).to.deep.equal(['ContextGraphs']);
+      const incomplete = await Promise.resolve(initializeContracts(hre as never)).catch((error: Error) => error);
+      expect(String(incomplete)).to.contain('KnowledgeAssetsLifecycle');
+      expect(batches).to.have.length(0);
+      await deployKal(hre as never);
+      await initializeContracts(hre as never);
+      expect(deployed).to.deep.equal(['ContextGraphPublisherStorage', 'ContextGraphs', 'KnowledgeAssetsLifecycle']);
+      expect(batches).to.deep.equal([[
+        [{ name: 'ContextGraphPublisherStorage', addr: STORE }, { name: 'ContextGraphs', addr: FACADE }],
+        [], [FACADE, KAL], setParametersEncodedData,
+      ]]);
       expect(setParametersEncodedData).to.have.length(1);
       expect(setParametersEncodedData[0].contractName).to.equal('ContextGraphs');
       const calls = setParametersEncodedData[0].encodedData.map(decode);
@@ -115,6 +150,7 @@ describe('@unit deploy/050a + 051 — OT-RFC-76 publisher storage and existing-g
       networkName: `ot_rfc_76_no_extras_${process.pid}`,
       newContracts: ['ContextGraphPublisherStorage', 'ContextGraphs'],
     });
+    await preflight(hre as never);
     await deployFn(hre as never);
     expect(deployed).to.deep.equal(['ContextGraphs']);
     expect(setParametersEncodedData).to.have.length(0);
@@ -128,6 +164,7 @@ describe('@unit deploy/050a + 051 — OT-RFC-76 publisher storage and existing-g
         newContracts: ['ContextGraphs'],
         recorded: { ContextGraphPublisherStorage: true },
       });
+      await preflight(hre as never);
       await deployFn(hre as never);
       expect(deployed).to.deep.equal(['ContextGraphs']);
       expect(setParametersEncodedData).to.have.length(0);
@@ -135,7 +172,7 @@ describe('@unit deploy/050a + 051 — OT-RFC-76 publisher storage and existing-g
   });
 
   it('051 queues nothing when neither contract is new (no swap)', async () => {
-    const { hre, setParametersEncodedData } = buildMockHre({ environment: 'testnet' });
+    const { hre, setParametersEncodedData } = buildMockHre({ environment: 'testnet', recorded: { ContextGraphs: true } });
     await deployFn(hre as never);
     expect(setParametersEncodedData).to.have.length(0);
   });
@@ -154,6 +191,7 @@ describe('@unit deploy/050a + 051 — OT-RFC-76 publisher storage and existing-g
 
   it('050a deploys the storage the first time, and refuses to redeploy a recorded one on a live network', async () => {
     const first = buildMockHre({ environment: 'mainnet' });
+    await preflight(first.hre as never);
     await deployStorageFn(first.hre as never);
     expect(first.deployed).to.deep.equal(['ContextGraphPublisherStorage']);
 
@@ -195,6 +233,7 @@ describe('@unit deploy/050a + 051 — OT-RFC-76 publisher storage and existing-g
     await withExtrasFile({ contextGraphIds: ['23'], publishers: ['invalid'] }, async (networkName) => {
       const { hre, deployed, setParametersEncodedData } = buildMockHre({ environment: 'testnet', networkName });
       const run = async () => {
+        await preflight(hre as never);
         await deployStorageFn(hre as never);
         await deployFn(hre as never);
       };
@@ -210,6 +249,32 @@ describe('@unit deploy/050a + 051 — OT-RFC-76 publisher storage and existing-g
     });
   });
 
+  it('rejects nonexistent graphs and additions above the cap before staging the store', async () => {
+    const full = Array.from({ length: 63 }, (_, i) => '0x' + (i + 1).toString(16).padStart(40, '0'));
+    for (const [id, reason] of [['31', 'unknown graph'], ['23', 'exceeds 64']]) {
+      await withExtrasFile({ contextGraphIds: [id], publishers: [EXTRA] }, async (networkName) => {
+        const { hre, deployed } = buildMockHre({ environment: 'mainnet', networkName, roster: full });
+        const failure = await Promise.resolve(preflight(hre as never)).catch((error: Error) => error);
+        expect(String(failure)).to.contain(reason);
+        expect(deployed).to.have.length(0);
+      });
+    }
+  });
+
+  it('rejects a tagged live switch before either address is staged', async () => {
+    // No tag can select 998 or its companion preflight.
+    expect(initializeContracts.tags ?? []).to.deep.equal([]);
+    expect(preflight.tags ?? []).to.deep.equal([]);
+    const { hre, deployed } = buildMockHre({ environment: 'testnet', recorded: { ContextGraphs: false } });
+    const failure = await Promise.resolve(deployStorageFn(hre as never)).catch((error: Error) => error);
+    expect(String(failure)).to.contain('without --tags');
+    expect(deployed).to.deep.equal([]);
+    const later = buildMockHre({ environment: 'testnet', recorded: { ContextGraphs: false, ContextGraphPublisherStorage: true } });
+    const partial = await Promise.resolve(deployFn(later.hre as never)).catch((error: Error) => error);
+    expect(String(partial)).to.contain('without --tags');
+    expect(later.deployed).to.deep.equal([]);
+  });
+
   it('050a deploys the storage on a live network only in the run that switches ContextGraphs', async () => {
     // A full deploy for something else, with ContextGraphs recorded as deployed:
     // no storage yet, so the switch run is still the one that first deploys it.
@@ -219,6 +284,7 @@ describe('@unit deploy/050a + 051 — OT-RFC-76 publisher storage and existing-g
 
     // The switch: ContextGraphs flipped to "deployed": false.
     const swap = buildMockHre({ environment: 'mainnet', recorded: { ContextGraphs: false } });
+    await preflight(swap.hre as never);
     await deployStorageFn(swap.hre as never);
     expect(swap.deployed).to.deep.equal(['ContextGraphPublisherStorage']);
 

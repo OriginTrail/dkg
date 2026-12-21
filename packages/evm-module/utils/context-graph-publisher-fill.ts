@@ -40,10 +40,32 @@ export function loadExtraPublishers(file: string): ExtraPublishers | undefined {
   };
 }
 
-/** Preflight in 050a and build the same calls before deploying the facade in 051. */
-export function publisherSwitchCalls(hre: HardhatRuntimeEnvironment): string[] {
+/** Check the audited extras against the active graph storage before any deployment. */
+export async function publisherSwitchCalls(hre: HardhatRuntimeEnvironment): Promise<string[]> {
   const file = path.join(hre.config.paths.deployments, `${hre.network.name}_ot_rfc_76_extra_publishers.json`);
-  return existingGraphExtrasCalls(hre.helpers.getAbi('ContextGraphs'), loadExtraPublishers(file));
+  const extras = loadExtraPublishers(file);
+  if (!extras?.contextGraphIds.length) return [];
+  const hub = await hre.ethers.getContractAt('Hub', hre.helpers.contractDeployments.contracts.Hub.evmAddress);
+  const storage = await hre.ethers.getContractAt('ContextGraphStorage', await hub.getAssetStorageAddress('ContextGraphStorage'));
+  const latest = await storage.getLatestContextGraphId();
+  const lists = new Map<bigint, Set<string>>();
+  for (const [i, id] of extras.contextGraphIds.entries()) {
+    if (id > latest) throw new Error(`OT-RFC-76: unknown graph ${id} in ${file}`);
+    let list = lists.get(id);
+    if (!list) {
+      const [policy] = await storage.getPublishPolicy(id);
+      if (policy !== 0n) throw new Error(`OT-RFC-76: graph ${id} in ${file} is open`);
+      // Match _legacyPublishers: owner first, then roster order up to MAX_PUBLISHERS.
+      const owner = await storage.getContextGraphOwner(id);
+      const roster: string[] = await storage.getParticipantAgents(id);
+      const members = new Set([owner, ...roster].map((key) => getAddress(key)));
+      list = new Set([...members].slice(0, 64));
+      lists.set(id, list);
+    }
+    list.add(extras.publishers[i]);
+    if (list.size > 64) throw new Error(`OT-RFC-76: graph ${id} exceeds 64 publishers with its audited extras`);
+  }
+  return existingGraphExtrasCalls(hre.helpers.getAbi('ContextGraphs'), extras);
 }
 
 /**

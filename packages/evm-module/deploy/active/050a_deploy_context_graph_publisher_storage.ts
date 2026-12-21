@@ -1,8 +1,6 @@
 import { HardhatRuntimeEnvironment } from 'hardhat/types';
 import { DeployFunction } from 'hardhat-deploy/types';
 
-import { publisherSwitchCalls } from '../../utils/context-graph-publisher-fill';
-
 // OT-RFC-76: the per-graph publisher lists. ContextGraphs caches this contract
 // in initialize(), so it must be registered before (or in the same Hub batch
 // as) the facade. Only the live ContextGraphs facade can write it.
@@ -49,10 +47,8 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
     } else if (hre.helpers.isDeployed('ContextGraphs')) {
       console.log(`OT-RFC-76: ${name} waits for the ContextGraphs switch on ${hre.network.name}.`);
       return;
-    } else {
-      // Validate the entire input, including ABI encoding, before the first
-      // deployment writes anything to the deployment record.
-      publisherSwitchCalls(hre);
+    } else if (hre.helpers.publisherSwitchCalls === undefined) {
+      throw new Error('OT-RFC-76: run a full deploy without --tags so the publisher switch includes KAL and Hub step 998.');
     }
   }
   await hre.helpers.deploy({
