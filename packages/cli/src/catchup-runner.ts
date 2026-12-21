@@ -2,7 +2,7 @@ import { Worker } from 'node:worker_threads';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
-  authoritativeSyncPeerId, SharedMemoryRequestScope,
+  admitSharedMemoryCatchup, authoritativeSyncPeerId, SharedMemoryRequestScope,
   classifyDurableProgress,
   normalizeDurableSyncResult,
   normalizeSyncAdmissionSource,
@@ -28,8 +28,6 @@ import { catchupPeersQuietForGrace, catchupPeersThatDeliveredRows } from './catc
 import {
   SelectedLaneActivationWait,
   SelectedLaneCoverage,
-  legacySharedMemoryLaneAllowed,
-  selectedSharedMemoryLaneActive,
 } from './catchup-selected-lane.js';
 
 export {
@@ -925,11 +923,10 @@ class WorkerCatchupRunner implements CatchupRunner {
           // The walk can be over before that commit, so the calls of a job
           // whose graph has an accepted public policy wait for it, together
           // and bounded (`SelectedLaneActivationWait`).
-          if (!selectedSharedMemoryLaneActive(agent, contextGraphId)) {
-            if (await legacySharedMemoryLaneAllowed(agent, contextGraphId)) {
-              return runLegacyFallback();
-            }
-            if (!await this.selectedLaneWait.untilActive(agent, contextGraphId)) {
+          const lane = await admitSharedMemoryCatchup(this.agent, contextGraphId);
+          if (lane === 'legacy') return runLegacyFallback();
+          if (lane !== 'selected') {
+            if (lane === 'inactive' || !await this.selectedLaneWait.untilActive(agent, contextGraphId)) {
               return { ...this.selectedLaneNotAttempted(contextGraphId, 'has no active RFC-64 public policy'),
                 selectedLaneFoundInactive: true };
             }
@@ -957,8 +954,7 @@ class WorkerCatchupRunner implements CatchupRunner {
             // selected lane permits legacy fallback. Any other error keeps
             // its failure semantics.
             if (!isRfc64SwmRecoveryLeaseRefusal(error)) throw error;
-            if (!selectedSharedMemoryLaneActive(agent, contextGraphId)
-              && await legacySharedMemoryLaneAllowed(agent, contextGraphId)) {
+            if (await admitSharedMemoryCatchup(this.agent, contextGraphId) === 'legacy') {
               return runLegacyFallback();
             }
             return this.selectedLaneNotAttempted(

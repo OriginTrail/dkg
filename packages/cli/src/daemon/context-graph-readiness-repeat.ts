@@ -62,7 +62,7 @@
 
 import { BoundedRepeatLifecycle, createUnrefRepeatTimers } from '../bounded-repeat-lifecycle.js';
 import { classifyDurableProgress, type ContextGraphReadAuthorityDecision } from '@origintrail-official/dkg-agent';
-import { selectedSharedMemoryLaneActive } from '../catchup-selected-lane.js';
+import { selectedCatchupState } from '@origintrail-official/dkg-agent';
 import { classifyNameHashOnlyCatchup } from '../context-graph-readiness.js';
 import type { ContextGraphCatchupProgressSource } from './context-graph-catchup-progress.js';
 import {
@@ -201,7 +201,7 @@ class ReadinessRepeatSequence {
   /** The last attempt found the graph's selected lane not active, and it is active now. */
   #laneNowActive(): boolean {
     return this.#laneFoundInactive
-      && selectedSharedMemoryLaneActive(this.#caller.agent, this.#caller.contextGraphId);
+      && selectedCatchupState(this.#caller.agent, this.#caller.contextGraphId) === 'selected';
   }
 
   /**

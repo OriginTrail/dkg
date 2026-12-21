@@ -796,6 +796,20 @@ describe('WorkerCatchupRunner agent bridge', () => {
     });
   });
 
+  it('keeps the selected lease when authority commits during legacy admission', async () => {
+    let active = false;
+    const { agent, calls } = bridgeAgent({
+      resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => ({ lane: 'selected-public', active }),
+      canUseLegacySharedMemorySyncForContextGraphV1: async () => { active = true; return true; },
+    });
+    const posted = await invokeThroughBridge(
+      agent, 'syncSharedMemory', ['peer-a', 'cg-transition', 2000, 'catchup-foreground', true],
+    );
+    expect(posted.error).toBeUndefined();
+    expect(calls.selectedShared).toHaveLength(1);
+    expect(calls.shared).toHaveLength(0);
+  });
+
   it('uses legacy SWM if the kill switch revokes a selected-lane lease mid-call', async () => {
     let selectedActive = true;
     const selectedAuthority = vi.fn(() => ({
@@ -825,7 +839,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
     expect(posted.result).toEqual({ kind: 'legacy-shared-memory-fallback', shared: {} });
     expect(calls.selectedShared).toHaveLength(1);
     expect(calls.shared).toHaveLength(1);
-    expect(selectedAuthority).toHaveBeenCalledTimes(2);
+    expect(selectedAuthority).toHaveBeenCalledTimes(3);
     expect(legacyAdmission).toHaveBeenCalledWith('cg-transition');
   });
 

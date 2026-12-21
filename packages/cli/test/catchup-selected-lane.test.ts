@@ -8,8 +8,6 @@ import {
   SELECTED_LANE_ACTIVATION_WAIT_MS,
   SelectedLaneActivationWait,
   SelectedLaneCoverage,
-  legacySharedMemoryLaneAllowed,
-  selectedSharedMemoryLaneActive,
   type SelectedLaneCallVerdict,
 } from '../src/catchup-selected-lane.js';
 
@@ -147,35 +145,6 @@ describe('SelectedLaneActivationWait', () => {
   });
 
 
-});
-
-describe('selected lane predicates', () => {
-  it('reads the lane as active only for an active selected-public authority', () => {
-    const withAuthority = (authority: unknown) => ({
-      resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => authority,
-    });
-    expect(selectedSharedMemoryLaneActive(withAuthority(ACTIVE), 'cg')).toBe(true);
-    expect(selectedSharedMemoryLaneActive(withAuthority(PENDING), 'cg')).toBe(false);
-    expect(selectedSharedMemoryLaneActive(withAuthority(NONE), 'cg')).toBe(false);
-    expect(selectedSharedMemoryLaneActive(
-      withAuthority({ lane: 'ordinary-private', active: true }),
-      'cg',
-    )).toBe(false);
-    // An agent without the resolver leaves the decision to the lease.
-    expect(selectedSharedMemoryLaneActive({}, 'cg')).toBe(true);
-  });
-
-  it('allows the ordinary lane only on the agent\'s own word', async () => {
-    await expect(legacySharedMemoryLaneAllowed({}, 'cg')).resolves.toBe(false);
-    await expect(legacySharedMemoryLaneAllowed(
-      { canUseLegacySharedMemorySyncForContextGraphV1: async () => true },
-      'cg',
-    )).resolves.toBe(true);
-    await expect(legacySharedMemoryLaneAllowed(
-      { canUseLegacySharedMemorySyncForContextGraphV1: async () => false },
-      'cg',
-    )).resolves.toBe(false);
-  });
 });
 
 /** One selected call's verdict, with the snapshot coverage of its peer's manifest. */

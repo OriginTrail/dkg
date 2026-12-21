@@ -4,7 +4,7 @@
 // the bounded wait of a job whose graph is about to get its RFC-64 authority.
 
 import { createOperationContext } from '@origintrail-official/dkg-core';
-import type { SelectedSharedMemorySyncResult } from '@origintrail-official/dkg-agent';
+import { selectedCatchupState, type SharedMemoryCatchupAuthority, type SelectedSharedMemorySyncResult } from '@origintrail-official/dkg-agent';
 
 /**
  * How long the shared-memory calls of one catch-up job wait, together, for the
@@ -20,36 +20,8 @@ export const SELECTED_LANE_ACTIVATION_WAIT_MS = 10_000;
 /** How often a waiting job looks again. */
 const SELECTED_LANE_ACTIVATION_POLL_MS = 50;
 
-/**
- * The selected SWM lane's own admission rule: its recovery lease is current
- * only while the graph's RFC-64 recovery authority is active on the
- * `selected-public` lane (`Rfc64SwmRecoveryRuntimeV1.acquireTargetLease`).
- * An agent without the resolver leaves the decision to the lease itself.
- */
-export function selectedSharedMemoryLaneActive(agent: any, contextGraphId: string): boolean {
-  if (typeof agent.resolveRfc64SwmRecoveryRuntimeAuthorityV1 !== 'function') return true;
-  const authority = agent.resolveRfc64SwmRecoveryRuntimeAuthorityV1(contextGraphId);
-  return authority?.active === true && authority.lane === 'selected-public';
-}
-
-/**
- * The node has accepted a public policy for the graph, and the selection that
- * activates its lane is not committed yet. A graph without such a policy (one
- * the node is no member of, say) has nothing on its way to wait for.
- */
-function selectedSharedMemoryLanePending(agent: any, contextGraphId: string): boolean {
-  if (typeof agent.resolveRfc64SwmRecoveryRuntimeAuthorityV1 !== 'function') return false;
-  const authority = agent.resolveRfc64SwmRecoveryRuntimeAuthorityV1(contextGraphId);
-  return authority?.lane === 'selected-public' && authority.active !== true;
-}
-
-/** Delegate ordinary SWM admission to the agent's complete lane decision. */
-export async function legacySharedMemoryLaneAllowed(
-  agent: any,
-  contextGraphId: string,
-): Promise<boolean> {
-  return typeof agent.canUseLegacySharedMemorySyncForContextGraphV1 === 'function'
-    && await agent.canUseLegacySharedMemorySyncForContextGraphV1(contextGraphId) === true;
+interface WaitingAgent extends SharedMemoryCatchupAuthority {
+  log?: { info?(ctx: ReturnType<typeof createOperationContext>, message: string): void };
 }
 
 /**
@@ -86,11 +58,9 @@ export class SelectedLaneActivationWait {
    * Resolves `true` as soon as the lane is active, and `false` once the job's
    * window has passed or the graph has no accepted public policy (any more).
    */
-  untilActive(agent: any, contextGraphId: string): Promise<boolean> {
-    if (selectedSharedMemoryLaneActive(agent, contextGraphId)) return Promise.resolve(true);
-    if (!selectedSharedMemoryLanePending(agent, contextGraphId)) {
-      return Promise.resolve(false);
-    }
+  untilActive(agent: WaitingAgent, contextGraphId: string): Promise<boolean> {
+    const state = selectedCatchupState(agent, contextGraphId);
+    if (state !== 'pending') return Promise.resolve(state === 'selected');
     let wait = this.#waits.get(contextGraphId);
     if (wait === undefined) {
       wait = this.#poll(agent, contextGraphId)
@@ -106,17 +76,17 @@ export class SelectedLaneActivationWait {
     this.#deadlines.clear();
   }
 
-  async #poll(agent: any, contextGraphId: string): Promise<boolean> {
+  async #poll(agent: WaitingAgent, contextGraphId: string): Promise<boolean> {
     const startedAt = Date.now();
     let waited = false;
     for (;;) {
-      const active = selectedSharedMemoryLaneActive(agent, contextGraphId);
+      const state = selectedCatchupState(agent, contextGraphId);
+      const active = state === 'selected';
       const remainingMs = (this.#deadlines.get(contextGraphId) ?? 0) - Date.now();
       if (
-        active
+        state !== 'pending'
         || this.#closed
         || remainingMs <= 0
-        || !selectedSharedMemoryLanePending(agent, contextGraphId)
       ) {
         // One line a job that waited, at info: it says why a subscribe took
         // longer, or that its graph still has no authority to sync under.
