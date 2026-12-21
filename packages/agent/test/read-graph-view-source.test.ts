@@ -68,10 +68,10 @@ describe('the read-graph source of merged view queries', () => {
     expect([source.keeps(swm('served')), source.serves?.(swm('served'))]).toEqual([true, false]);
     expect([source.keeps(vm('other')), source.serves?.(vm('other'))]).toEqual([false, false]);
     const readGraphOfVm = readGraphIri(vm('served'));
-    await source.withWriteLock?.(readGraphOfVm, async () => {
-      // The layer's own lock, which every maintained write of that read graph takes.
-      expect(store.runtime.locks.isLocked(readGraphOfVm)).toBe(true);
-    });
+    // The view sample excludes writers but does not interrupt a full check.
+    const observed = await store.runtime.locks.observe(readGraphOfVm, async () =>
+      source.withWriteLock?.(readGraphOfVm, async () => store.runtime.locks.isLocked(readGraphOfVm)));
+    expect(observed).toEqual({ overlapped: false, value: true });
     expect(store.runtime.locks.isLocked(readGraphOfVm)).toBe(false);
     expect(source.defaultSemantics?.('served')).toBe('merged');
     expect(source.defaultSemantics?.('other')).toBe('per-asset');
