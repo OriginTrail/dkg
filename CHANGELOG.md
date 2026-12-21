@@ -18,6 +18,10 @@ All notable changes to the DKG V10 node are documented here. The format is based
   as the build publishes the read graph, or as a later build takes over its
   progress. Before, two such failures in a row made the next build empty
   the read graph and start over.
+- Serving the node UI's scripts and styles no longer slows down on an
+  `Accept-Encoding` header with a long run of spaces inside an item: the
+  node now reads each item's weight from the text after its first
+  semicolon. It picks the same encoding as before. (#4301)
 - A read-graph build or removal sizes each batch by the time its own work
   takes, no longer counting its wait for the read graph while writes to
   the read graph's member graphs go first. On a node with steady writes,
