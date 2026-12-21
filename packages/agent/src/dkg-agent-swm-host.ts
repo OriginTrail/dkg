@@ -5012,13 +5012,9 @@ export class SwmHostModeMethods extends DKGAgentBase {
       lifecycleGeneration,
       capturedCursor,
     );
-    const ordinalChecks = (ordinal: number) => {
-      const onUnresolvable = refusedReads ? (error: unknown) => refusedReads.ordinalFailed(error, ordinal) : undefined;
-      const revalidateTarget = () => this.revalidateVmReconcileTarget(
-        localCgId, target, lifecycleGeneration, signal, onUnresolvable,
-      );
-      return { revalidateTarget, onUnresolvable };
-    };
+    const revalidateTarget = (ordinal: number) => this.revalidateVmReconcileTarget(
+      localCgId, target, lifecycleGeneration, signal, error => refusedReads?.ordinalFailed(error, ordinal),
+    );
     return {
       getKCCount: async (cg) => {
         const head = Number(await this.chain.getContextGraphKCCount!(cg));
@@ -5046,7 +5042,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
       reconcileOrdinal: (lcg, ocg, ordinal, headBlock, context) =>
         this.reconcileChainOrdinal(lcg, ocg, ordinal, headBlock, {
           isTargetCurrent,
-          ...ordinalChecks(ordinal),
+          revalidateTarget: () => revalidateTarget(ordinal),
+          onUnresolvable: error => refusedReads?.ordinalFailed(error, ordinal),
           rememberFinalizedEvidence: context === undefined
             || context.headOrdinal - ordinal <= DKGAgentBase.VM_RECONCILE_BATCH_SIZE,
         }),
@@ -5058,7 +5055,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
           headBlock,
           isTargetCurrent,
           signal,
-          ordinalChecks,
+          revalidateTarget,
         ),
       maxOrdinalsPerPass: DKGAgentBase.VM_RECONCILE_BATCH_SIZE,
       maxOrdinalConcurrency: DKGAgentBase.VM_RECONCILE_ORDINAL_CONCURRENCY,
@@ -6060,7 +6057,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     headBlock: number | undefined;
     signal?: AbortSignal;
     isRecoveryCurrent: () => boolean;
-    ordinalChecks?: (ordinal: number) => Pick<VmReconcileOrdinalOptions, 'revalidateTarget' | 'onUnresolvable'>;
+    revalidateTarget?: (ordinal: number) => Promise<boolean>;
     ctx: OperationContext;
     exactRecoveryTransportMode?: ExactRecoveryTransportMode;
     /** Bound legacy peers only while a public stream-capable alternative exists. */
@@ -6082,7 +6079,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       headBlock,
       signal,
       isRecoveryCurrent,
-      ordinalChecks,
+      revalidateTarget,
       ctx,
       exactRecoveryTransportMode = 'stream-preferred',
       legacyAttemptTimeoutMs,
@@ -6267,7 +6264,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         headBlock,
         {
           isTargetCurrent: isRecoveryCurrent,
-          revalidateTarget: ordinalChecks?.(attempt.entry.target.ordinal).revalidateTarget,
+          revalidateTarget: revalidateTarget && (() => revalidateTarget(attempt.entry.target.ordinal)),
         },
       ),
     );
@@ -6341,7 +6338,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     headBlock: number | undefined,
     isTargetCurrent: () => boolean,
     signal?: AbortSignal,
-    ordinalChecks?: (ordinal: number) => Pick<VmReconcileOrdinalOptions, 'revalidateTarget' | 'onUnresolvable'>,
+    revalidateTarget?: (ordinal: number) => Promise<boolean>,
   ): Promise<PendingOrdinalRecoveryResult> {
     const rotationGeneration = this.workLifetime.generation;
     const isRecoveryCurrent = () => !this.vmReconcileRotationClosed
@@ -6917,7 +6914,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         headBlock,
         signal,
         isRecoveryCurrent,
-        ordinalChecks,
+        revalidateTarget,
         ctx,
         exactRecoveryTransportMode,
         ...(legacyAttemptTimeoutMs === undefined ? {} : { legacyAttemptTimeoutMs }),

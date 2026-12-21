@@ -9,6 +9,7 @@
  * dispatcher and wait. Only the chain adapter's reads are scripted, together
  * with the peers a recovery would ask.
  */
+import { createOperationContext } from '@origintrail-official/dkg-core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ChainRpcTransportError,
@@ -83,6 +84,7 @@ async function subscribedHost(reads: {
   head?: ReturnType<typeof scripted<[], number>>;
   ordinal?: (contextGraphId: bigint, index: bigint) => Promise<bigint>;
   assets?: number;
+  afterFetch?: () => void;
   settled?: ReadonlySet<number>;
 }) {
   const h = await createVmRecoveryHostHarness({
@@ -92,7 +94,7 @@ async function subscribedHost(reads: {
       kaId: String(ordinal), merkleRoot: `root-${ordinal}`,
       ual: `did:dkg:mock:31337/0x0000000000000000000000000000000000000001/${ordinal}`,
     }),
-    onFetch: () => 'found',
+    onFetch: () => { reads.afterFetch?.(); return 'found'; },
   });
   const seams = h.agent as unknown as HostSeams;
   seams.subscribedContextGraphs.set(localCgId, {
@@ -509,14 +511,41 @@ describe('VM reconcile that goes on without a read the node did not send', () =>
     expect(reads.askAgainFor({ visited: 2, outstanding: 1 })).toBe(first);
   });
 
+  it('honors a caller supplied post-fetch guard before counting a local copy', async () => {
+    const host = await subscribedHost({
+      count: scripted<[bigint], bigint>(() => 1n), assets: 1, ordinal: async () => 0n,
+    });
+    const { h } = host;
+    h.chainAdapter.getDKGKnowledgeAssetsAddress = async () => '0x0000000000000000000000000000000000000001';
+    Object.assign(h.agent, { getOrCreateFinalizationHandler: () => ({
+      classifyChainReconcileLocalCandidate: async () => ({ kind: 'confirmed-vm' }),
+    }) });
+    const revalidateTarget = vi.fn(async () => false);
+    try {
+      const result = await h.internals.executeVmRecoveryBatch({
+        localCgId, onChainCgId: h.contextGraphId, peerId: CORE, revalidateTarget,
+        attempts: h.targets.map(target => ({ entry: { target, record: undefined },
+          candidatePeerIds: [CORE], installedRecord: undefined })),
+        unavailablePeerIds: [], headBlock: 100, isRecoveryCurrent: () => true, ctx: createOperationContext('system'),
+      });
+      expect(revalidateTarget).toHaveBeenCalledWith(0);
+      expect(result).toMatchObject({ kind: 'completed', outcomes: [[0, { status: 'skip' }]] });
+    } finally { await host.close(); }
+  });
+
   it.each(['scan', 'after fetch', 'mixed'])('rechecks a locally refused binding during %s', async mode => {
-    const size = mode === 'mixed' ? 2 : 1;
+    const afterFetch = mode === 'after fetch';
+    const size = afterFetch ? 3 : mode === 'scan' ? 1 : 2;
+    let remaining = afterFetch ? 0 : 1;
+    let fetches = 0;
     const host = await subscribedHost({
       count: scripted<[bigint], bigint>(() => BigInt(size)), assets: size,
       ordinal: async (_id, ordinal) => {
-        if (ordinal !== 0n) throw reverted();
-        return 0n;
+        if (mode === 'mixed' && ordinal !== 0n) throw reverted();
+        return ordinal;
       },
+      // A successful probe unlocks a batch of two. Refuse both rechecks.
+      afterFetch: () => { if (++fetches === 2) remaining = 2; },
     });
     const { h, seams, runtime, logged, visited: visits } = host;
     const binding = (h.agent as unknown as { contextGraphBindingState: ContextGraphBindingState }).contextGraphBindingState;
@@ -525,35 +554,35 @@ describe('VM reconcile that goes on without a read the node did not send', () =>
     delete sub.onChainId;
     binding.bindReverseCandidate(localCgId, sub, h.contextGraphId.toString(), nameHash);
     h.chainAdapter.getDKGKnowledgeAssetsAddress = async () => '0x0000000000000000000000000000000000000001';
-    let refused = false;
     Object.assign(h.agent, {
       resolveCurrentNameHashContextGraphBinding: async () => {
-        if (!refused && visits.length && (mode !== 'after fetch' || h.fetched.length)) {
-          refused = true;
+        if (visits.length && remaining > 0) {
+          remaining--;
           throw notSent('getBinding');
         }
         return { provenance: 'reverse-name-hash', onChainId: h.contextGraphId.toString(), nameHash };
       },
       getOrCreateFinalizationHandler: () => ({
         classifyChainReconcileLocalCandidate: async () => ({
-          kind: mode === 'after fetch' && !h.fetched.length ? 'none' : 'confirmed-vm',
+          kind: afterFetch && !fetches ? 'none' : 'confirmed-vm',
         }),
       }),
     });
     useFakeClock();
     try {
       const first = await runtime.dispatch(localCgId, 'live');
-      expect(first).toMatchObject({ status: 'pending', unresolvedOrdinals: size });
-      expect(refused).toBe(true);
-      expect(h.fetched).toHaveLength(mode === 'after fetch' ? 1 : 0);
+      expect(first).toMatchObject({ status: afterFetch ? 'progress' : 'pending', unresolvedOrdinals: afterFetch ? 2 : size });
+      expect(remaining).toBe(0);
+      expect(h.fetched.map(batch => batch.uals.length)).toEqual(afterFetch ? [1, 2] : []);
       await vi.advanceTimersByTimeAsync(RETRY_MS - 1);
       expect(host.count).toHaveBeenCalledTimes(1);
       await vi.advanceTimersByTimeAsync(1);
       await runtime.waitForIdle();
       expect(host.count).toHaveBeenCalledTimes(mode === 'mixed' ? 1 : 2);
       expect(logged.info()).toHaveLength(mode === 'mixed' ? 0 : 1);
-      expect(h.fetched).toHaveLength(mode === 'after fetch' ? 1 : 0);
-      expect(visits.filter(i => i === 0)).toHaveLength(mode === 'mixed' ? 1 : mode === 'after fetch' ? 3 : 2);
+      expect(h.fetched.map(batch => batch.uals.length)).toEqual(afterFetch ? [1, 2] : []);
+      if (afterFetch) expect([...visits].sort()).toEqual([0, 0, 1, 1, 1, 2, 2, 2]);
+      else expect(visits.filter(i => i === 0)).toHaveLength(mode === 'mixed' ? 1 : 2);
     } finally {
       await host.close();
     }

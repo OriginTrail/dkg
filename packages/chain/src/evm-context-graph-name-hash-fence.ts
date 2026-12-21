@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { isRpcRequestGovernorQueueFullError } from './rpc-request-governor.js';
 import type { RpcEndpoint } from './validated-rpc-endpoint.js';
 
 /**
@@ -585,9 +586,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
       : capturedHighWaterSnapshot;
     const highWaters = highWaterSnapshot.providerHighWaters;
     const { unavailableProviderCount } = highWaterSnapshot;
-    const coveringProviders = [...highWaters].filter(
-      ([, highWater]) => highWater >= contextGraphId,
-    );
+    const coveringProviders = [...highWaters].filter(([, highWater]) => highWater >= contextGraphId);
     signal?.throwIfAborted();
     const reads = await Promise.allSettled(coveringProviders.map(([provider]) =>
       this.loadProviderNameHash(cgs, provider, contextGraphId, signal)));
@@ -598,9 +597,10 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     const failures = reads.filter(
       (result): result is PromiseRejectedResult => result.status === 'rejected',
     );
-    const nonRetryableFailures = failures.filter(
-      (failure) => !isContractViewRetryable(failure.reason),
-    );
+    // Preserve the typed local refusal only when no backend supplied a different outcome.
+    if (!unavailableProviderCount && reads.length > 0 && failures.length === reads.length
+      && failures.every(failure => isRpcRequestGovernorQueueFullError(failure.reason))) throw failures[0]!.reason;
+    const nonRetryableFailures = failures.filter(failure => !isContractViewRetryable(failure.reason));
     if (nonRetryableFailures.length > 0) {
       throw new Error(
         `resolveContextGraphIdByNameHash: ${nonRetryableFailures.length} of ` +

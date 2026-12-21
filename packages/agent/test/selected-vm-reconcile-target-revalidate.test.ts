@@ -274,6 +274,21 @@ describe('revalidateVmReconcileTarget subscription binding proof', () => {
     },
   );
 
+  it.each([true, false])('classifies selected-only legacy binding failure (local=%s)', async local => {
+    const fixture = selectedOnlyFixture();
+    const failure = local
+      ? new ChainRpcTransportError('RPC_REQUEST_GOVERNOR_QUEUE_FULL', 'getBinding')
+      : new Error('endpoint failed');
+    fixture.resolveContextGraphIdByNameHash.mockResolvedValueOnce(ON_CHAIN_ID).mockRejectedValueOnce(failure);
+    const target = await host(fixture).resolveSelectedVmReconcileTarget(LOCAL_ID, () => true);
+    const reads = new VmReconcileRefusedSliceReads();
+    expect(await host(fixture).revalidateVmReconcileTarget(
+      LOCAL_ID, target, 0, undefined, error => reads.ordinalFailed(error, 3),
+    )).toBe(false);
+    expect(fixture.resolveContextGraphIdByNameHash).toHaveBeenCalledTimes(2);
+    expect(reads.askAgainFor({ visited: 1, outstanding: 1 })).toBe(local ? failure : undefined);
+  });
+
   it('rechecks the reverse binding on the legacy reader and reports its local refusal', async () => {
     const fixture = selectedFixture();
     const target = reverseBoundTarget(fixture);

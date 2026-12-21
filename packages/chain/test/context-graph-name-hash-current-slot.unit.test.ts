@@ -165,6 +165,22 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
     expect(adapter.rebindContract).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['local', 'mixed', 'endpoint'] as const)('preserves only unanimous local refusals (%s)', async mode => {
+    const first = {}, second = {};
+    const local = Object.assign(new Error('not sent'), { code: 'RPC_REQUEST_GOVERNOR_QUEUE_FULL' });
+    const providers = mode === 'mixed' ? [first, second] : [first];
+    const { fence } = providerQuorumFixture({
+      providers,
+      readNameHash: async provider => {
+        if (provider === second || mode === 'endpoint') throw new Error('endpoint failed');
+        throw local;
+      },
+    });
+    const result = fence.readCurrentNameHash(1n, undefined, providerHighWaterSnapshot(providers.map(p => [p, 1n])));
+    if (mode === 'local') await expect(result).rejects.toBe(local);
+    else await expect(result).rejects.toThrow(/current slot 1/);
+  });
+
   it('fails closed when same-high-water RPCs disagree on a current slot', async () => {
     const primary = { id: 'fork-a' };
     const backup = { id: 'fork-b' };
