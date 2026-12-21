@@ -1,6 +1,7 @@
+import { createIncompleteDurableSyncResult } from '@origintrail-official/dkg-agent/dist/sync/durable-progress.js';
 import { describe, expect, it, vi } from 'vitest';
 import {
-  catchupPeerResponded,
+  catchupPeerResponded, summarizeDurableLeg,
   catchupPeerSucceeded,
   classifyDurableCatchupRequest,
   runDurableCatchupLeg,
@@ -8,6 +9,12 @@ import {
 import { catchupPlaneCompletedWithoutFailure } from '../src/catchup-proof.js';
 
 describe('catchup runner progress accounting', () => {
+  it('does not count a skipped plane or leak its marker into leg diagnostics', () => {
+    const skipped = { ...createIncompleteDurableSyncResult(), notAttempted: true as const };
+    expect(catchupPeerResponded(skipped, null)).toBe(false);
+    expect(summarizeDurableLeg(skipped).diagnostics).not.toHaveProperty('notAttempted');
+  });
+
   it('does not count timed-out peers as success, including after partial progress', () => {
     expect(catchupPeerSucceeded({
       failedPeers: 0,

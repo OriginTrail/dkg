@@ -297,7 +297,7 @@ import {
   applySelectedSwmFreshnessResolution,
 } from './sync/shared-memory-freshness.js';
 import {
-  classifyDurableProgress,
+  catchupPhaseResponded, classifyDurableProgress,
   createDurableSyncAccumulator,
   createFailedPeerDurableSyncResult,
   createIncompleteDurableSyncResult,
@@ -7012,20 +7012,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       const peerTimedOut = durableProgress.timedOut || Boolean(sharedProgress?.timedOut);
       // A deferred plane only counts as a response when the peer actually
       // delivered something before local admission pressure stopped the batch.
-      const durableResponded = !r.durable.notAttempted && !durableFailed && (!durableDeferred || (
-        r.durable.bytesReceived > 0
-        || r.durable.completedPhases > 0
-        || r.durable.emptyResponses > 0
-        || r.durable.insertedMetaTriples > 0
-        || r.durable.insertedDataTriples > 0
-      ));
-      const sharedResponded = Boolean(r.shared && !sharedFailed && (!sharedDeferred || (
-        r.shared.bytesReceived > 0
-        || r.shared.completedPhases > 0
-        || r.shared.emptyResponses > 0
-        || r.shared.insertedMetaTriples > 0
-        || r.shared.insertedDataTriples > 0
-      )));
+      const durableResponded = catchupPhaseResponded(r.durable);
+      const sharedResponded = catchupPhaseResponded(r.shared);
       // Readiness is a per-plane, per-peer proof. Keep aggregate failures in
       // diagnostics, but do not let a stale/denied peer erase the completed
       // snapshot delivered by another peer. Requiring the inserts and clean

@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
   authoritativeSyncPeerId, SharedMemoryRequestScope,
-  classifyDurableProgress,
+  catchupPhaseResponded, classifyDurableProgress,
   normalizeDurableSyncResult,
   normalizeSyncAdmissionSource,
   type DKGAgent,
@@ -139,7 +139,8 @@ export interface CatchupRunRequest {
  */
 export type CatchupPlaneNotAttemptedReason =
   | 'catalog-authoritative'
-  | 'selected-lane-refused';
+  | 'selected-lane-refused'
+  | 'durable-skipped';
 
 /**
  * A plane the host declined to run. Neither reason is an answer from the peer,
@@ -325,7 +326,7 @@ async function awaitDetailedDurableSettlement<T>(
  */
 export function summarizeDurableLeg(result: DurableSyncResult): DurableLegSummary {
   const normalized = normalizeDurableSyncResult(result);
-  const { insertedTriples, complete, ...diagnostics } = normalized;
+  const { insertedTriples, complete, notAttempted: _skipped, ...diagnostics } = normalized;
   const failureReasons = [
     ['failedPeers', diagnostics.failedPeers],
     ['failedPhases', diagnostics.failedPhases],
@@ -603,18 +604,7 @@ export function catchupPeerResponded(
 ): boolean {
   // A plane the walk deliberately skipped (already proven by an earlier peer)
   // is absent, not silent: it must not be read as this peer having answered.
-  const phaseResponded = (phase: CatchupPhaseProgress | null | undefined): boolean => {
-    if (!phase) return false;
-    const progress = classifyDurableProgress(phase);
-    if (progress.transportFailed) return false;
-    if (!progress.deferredByBackpressure) return true;
-    return (phase.bytesReceived ?? 0) > 0
-      || (phase.completedPhases ?? 0) > 0
-      || (phase.emptyResponses ?? 0) > 0
-      || (phase.insertedMetaTriples ?? 0) > 0
-      || (phase.insertedDataTriples ?? phase.insertedTriples ?? 0) > 0;
-  };
-  return phaseResponded(durable) || phaseResponded(shared);
+  return catchupPhaseResponded(durable) || catchupPhaseResponded(shared);
 }
 
 export interface CatchupRunner {
@@ -868,7 +858,7 @@ class WorkerCatchupRunner implements CatchupRunner {
         if (!(await legacyDurableSyncAllowed(agent, contextGraphId))) {
           return this.durableNotAttempted(contextGraphId);
         }
-        return agent.syncFromPeerDetailed(
+        const result = await agent.syncFromPeerDetailed(
           peerId,
           [contextGraphId],
           undefined,
@@ -885,6 +875,7 @@ class WorkerCatchupRunner implements CatchupRunner {
             ),
           },
         );
+        return result.notAttempted ? catchupPlaneNotAttempted('durable-skipped') : result;
       }
       case 'syncDurableRecovery': {
         const [peerId, contextGraphId] = args as [string, string];

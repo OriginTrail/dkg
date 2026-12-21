@@ -326,7 +326,9 @@ describe('durable result factories', () => {
     result.failedPhases = -1;
     result.backoffWorthyFailures = undefined;
 
-    expect(normalizeDurableSyncResult({ ...result, complete: false, notAttempted: true }))
+    const skipped = { ...result, complete: false, notAttempted: true as const };
+    expect(durableSyncAccumulatorFromResult(skipped).diagnosticsSnapshot()).not.toHaveProperty('notAttempted');
+    expect(normalizeDurableSyncResult(skipped))
       .toMatchObject({ complete: false, notAttempted: true });
     expect(normalizeDurableSyncResult(result)).toMatchObject({
       complete: false,

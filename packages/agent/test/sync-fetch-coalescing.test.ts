@@ -2380,7 +2380,7 @@ describe('DKGAgent sync fetch coalescing', () => {
       });
       (agent as any).syncSharedMemoryFromPeerDetailed = async (peerId: string) => {
         sharedSyncPeers.push(peerId);
-        return cleanSharedMemorySyncResult();
+        return { ...cleanSharedMemorySyncResult(), failedPeers: peerId === PEER_B ? 1 : 0 };
       };
 
       const result = await (agent as any).runCatchupOverPeers(
@@ -2392,8 +2392,8 @@ describe('DKGAgent sync fetch coalescing', () => {
 
       expect(sharedSyncPeers.sort()).toEqual([...peerIds].sort());
       expect(result.peersTried).toBe(3);
-      expect(result.peersTried).toBeGreaterThanOrEqual(result.peersResponded);
-      expect(result.peersTried).toBeGreaterThanOrEqual(result.peersSucceeded);
+      expect(result.peersResponded).toBe(2);
+      expect(result.peersSucceeded).toBe(2);
     } finally {
       await agent.stop().catch(() => {});
     }

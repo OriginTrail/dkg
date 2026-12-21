@@ -1043,6 +1043,9 @@ describe('T16 — terminal readiness strings are byte-identical', () => {
     const c = classify(r);
     expect(c.jobStatus).toBe('unreachable');
     expect(c.error).toBe('No peer delivered this context graph’s data. Retry when a peer that hosts the graph is online.');
+    const privateGraph = classify(r, { metadata: { kind: 'confirmed', accessPolicy: 'private' }, includeSharedMemory: true });
+    expect(privateGraph.jobStatus).toBe('unreachable');
+    expect(privateGraph.error).toContain('signed join request');
   });
 
   it('pins the all-reachable-peers-failed string', () => {

@@ -244,9 +244,8 @@ export class DurableSyncAccumulator {
 
   constructor(result?: DurableSyncResult) {
     if (result) {
-      const { complete, ...diagnostics } = normalizeDurableSyncResult(result);
-      this.diagnostics = diagnostics;
-      this.allTerminalBoundariesReached = complete;
+      this.diagnostics = normalizeDurableSyncDiagnostics(result);
+      this.allTerminalBoundariesReached = result.complete === true;
       this.observedTerminalBoundaries = 1;
       return;
     }
@@ -465,4 +464,16 @@ export function createIncompleteDurableSyncResult(): InitializedDurableSyncResul
 /** A peer attempt failed before producing a usable durable result. */
 export function createFailedPeerDurableSyncResult(): InitializedDurableSyncResult {
   return { ...createIncompleteDurableSyncResult(), failedPeers: 1 };
+}
+
+/** A locally deferred plane counts only if the peer answered before the deferral. */
+export function catchupPhaseResponded(
+  phase: (DurableProgressSummary & { bytesReceived?: number; emptyResponses?: number; notAttempted?: true }) | null | undefined,
+): boolean {
+  if (!phase || phase.notAttempted) return false;
+  const progress = classifyDurableProgress(phase);
+  return !progress.transportFailed && (!progress.deferredByBackpressure
+    || (phase.bytesReceived ?? 0) > 0 || (phase.completedPhases ?? 0) > 0
+    || (phase.emptyResponses ?? 0) > 0 || (phase.insertedMetaTriples ?? 0) > 0
+    || (phase.insertedDataTriples ?? phase.insertedTriples ?? 0) > 0);
 }
