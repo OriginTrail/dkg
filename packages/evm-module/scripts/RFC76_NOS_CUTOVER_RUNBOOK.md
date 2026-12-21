@@ -38,6 +38,33 @@ in Commerce. Never infer tenancy from that zero or from shared PCA membership.
    initialize the new facade, reinitialize KnowledgeAssetsLifecycle (KAL)
    and apply any approved extra authors. Keep ContextGraphStorage in place.
 
+### Keep read-only participants out of the initial publisher list
+
+RFC §7.2 makes the owner and roster eligible **as soon as the Hub switches**.
+Waiting for a fill batch or removing a publisher afterwards leaves an interval
+during which that key can author. The extras file can only add keys.
+
+If a roster member must remain read-only, arrange an approved read interruption
+with the graph owner. Record the roster, remove that key through the authorized
+pre-upgrade roster workflow, and verify the final on-chain roster before the
+switch. Also exclude it from the extras file. After activation the NFT owner
+can restore read access with `addParticipantAgent`. The facade writes the old
+list before adding the reader. Verify `getParticipantAgents` includes the key
+and `isAuthorizedAuthor` returns false. Check access and key rotation on the
+node. If the reader is the owner, or uninterrupted read access is required,
+stop and resolve the graph's migration with its owner before switching.
+
+### If the deployment stops before activation
+
+Step 050a checks the live Hub before deploying the publisher store. A missing
+or different local address for an existing Hub store must be reconciled with
+the approved deployment. Never redeploy the store to resolve this error.
+If the file records a store that the Hub does not yet know, check whether
+the original 998 transaction is pending, failed or still awaiting signatures.
+Recover and review the original batch, including both registrations, both
+initializations and the audited extra authors. Do not start another deployment
+or assume that a local `deployed` flag means the switch took effect.
+
 ## Verify the switch and update nOS
 
 Use the approved RPC and Hub for this environment. These checks are read-only.

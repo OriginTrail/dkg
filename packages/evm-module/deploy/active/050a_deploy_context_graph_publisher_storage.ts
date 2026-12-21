@@ -1,6 +1,8 @@
 import { HardhatRuntimeEnvironment } from 'hardhat/types';
 import { DeployFunction } from 'hardhat-deploy/types';
 
+import { publisherSwitchCalls } from '../../utils/context-graph-publisher-fill';
+
 // OT-RFC-76: the per-graph publisher lists. ContextGraphs caches this contract
 // in initialize(), so it must be registered before (or in the same Hub batch
 // as) the facade. Only the live ContextGraphs facade can write it.
@@ -23,12 +25,35 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
         `on ${hre.network.name}; restore "deployed": true for it in the deployments file.`,
     );
   }
-  if (live && !hre.helpers.inConfig(name) && hre.helpers.isDeployed('ContextGraphs')) {
-    console.log(
-      `OT-RFC-76: ${name} waits for the ContextGraphs switch on ${hre.network.name} ` +
-        `(set "deployed": false for ContextGraphs to switch); not deploying it now.`,
-    );
-    return;
+  if (live) {
+    // A deployment record is written before 998 runs. It can be stale in
+    // either direction. Never replace an existing store, or mistake a
+    // staged deployment for a successful Hub registration.
+    const contracts = hre.helpers.contractDeployments.contracts;
+    const hubAddress = contracts.Hub?.evmAddress ?? (await hre.deployments.get('Hub')).address;
+    const hub = await hre.ethers.getContractAt('Hub', hubAddress);
+    const recorded = contracts[name]?.evmAddress;
+    if (await hub['isContract(string)'](name)) {
+      const registered = await hub.getContractAddress(name);
+      if (!recorded || registered.toLowerCase() !== recorded.toLowerCase()) {
+        throw new Error(
+          `OT-RFC-76: Hub ${hubAddress} already registers ${name} at ${registered}. ` +
+            'Reconcile the deployment file with the live Hub before continuing.',
+        );
+      }
+    } else if (hre.helpers.inConfig(name)) {
+      throw new Error(
+        `OT-RFC-76: pending cutover. ${name} is recorded at ${recorded} but absent from Hub ${hubAddress}. ` +
+          'Reconcile the staged contracts and the original 998 batch, including the audited extras, before retrying.',
+      );
+    } else if (hre.helpers.isDeployed('ContextGraphs')) {
+      console.log(`OT-RFC-76: ${name} waits for the ContextGraphs switch on ${hre.network.name}.`);
+      return;
+    } else {
+      // Validate the entire input, including ABI encoding, before the first
+      // deployment writes anything to the deployment record.
+      publisherSwitchCalls(hre);
+    }
   }
   await hre.helpers.deploy({
     newContractName: name,

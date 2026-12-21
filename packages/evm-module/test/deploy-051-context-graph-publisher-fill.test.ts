@@ -25,6 +25,7 @@ import {
 const ABI = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'abi', 'ContextGraphs.json'), 'utf-8'));
 const iface = new Interface(ABI);
 const EXTRA = '0x294cC3E9A1e34A4F2BAeAeb420290D0313Cf70ee';
+const STORE = '0x' + '11'.repeat(20);
 
 function buildMockHre(opts: {
   environment: string;
@@ -32,18 +33,39 @@ function buildMockHre(opts: {
   newContracts?: string[];
   /** Deployments-file entries: name -> recorded "deployed" flag. */
   recorded?: Record<string, boolean>;
+  /** null models a recorded deployment still awaiting the Hub transaction. */
+  registeredStore?: string | null;
   networkName?: string;
 }) {
   const deployed: string[] = [];
   const setParametersEncodedData: { contractName: string; encodedData: string[] }[] = [];
   const recorded = opts.recorded ?? {};
+  const registered = opts.registeredStore === undefined
+    ? (recorded.ContextGraphPublisherStorage ? STORE : null)
+    : opts.registeredStore;
   const hre = {
+    config: { paths: { deployments: path.join(__dirname, '..', 'deployments') } },
+    ethers: {
+      getContractAt: async () => ({
+        'isContract(string)': async (name: string) => name === 'ContextGraphPublisherStorage' && registered !== null,
+        getContractAddress: async () => registered,
+      }),
+    },
     network: { name: opts.networkName ?? 'base_mainnet', config: { environment: opts.environment } },
     helpers: {
+      contractDeployments: {
+        contracts: {
+          Hub: { evmAddress: '0x' + '22'.repeat(20) },
+          ...('ContextGraphPublisherStorage' in recorded ? { ContextGraphPublisherStorage: { evmAddress: STORE } } : {}),
+        },
+      },
       inConfig: (name: string) => name in recorded,
       isDeployed: (name: string) => recorded[name] === true,
       deploy: async ({ newContractName }: { newContractName: string }) => {
         deployed.push(newContractName);
+        if (!recorded[newContractName] && !hre.helpers.newContracts.some((c) => c.name === newContractName)) {
+          hre.helpers.newContracts.push({ name: newContractName, addr: STORE });
+        }
       },
       getAbi: () => ABI,
       newContracts: (opts.newContracts ?? []).map((name) => ({ name, addr: '0x' + '11'.repeat(20) })),
@@ -156,6 +178,38 @@ describe('@unit deploy/050a + 051 — OT-RFC-76 publisher storage and existing-g
     expect(dev.deployed).to.deep.equal(['ContextGraphPublisherStorage']);
   });
 
+  it('050a refuses a missing or stale local record and a staged store still awaiting Hub registration', async () => {
+    for (const [recorded, registeredStore, reason] of [
+      [{ ContextGraphs: false }, STORE, 'already registers'],
+      [{ ContextGraphPublisherStorage: true }, EXTRA, 'already registers'],
+      [{ ContextGraphPublisherStorage: true }, null, 'pending cutover'],
+    ] as const) {
+      const { hre, deployed } = buildMockHre({ environment: 'mainnet', recorded, registeredStore });
+      const failure = await Promise.resolve(deployStorageFn(hre as never)).catch((error: Error) => error);
+      expect(String(failure)).to.contain(reason);
+      expect(deployed).to.deep.equal([]);
+    }
+  });
+
+  it('rejects bad extras before staging either deployment and accepts a corrected run', async () => {
+    await withExtrasFile({ contextGraphIds: ['23'], publishers: ['invalid'] }, async (networkName) => {
+      const { hre, deployed, setParametersEncodedData } = buildMockHre({ environment: 'testnet', networkName });
+      const run = async () => {
+        await deployStorageFn(hre as never);
+        await deployFn(hre as never);
+      };
+      const failure = await run().catch((error: Error) => error);
+      expect(String(failure)).to.contain('invalid address');
+      expect(deployed).to.deep.equal([]);
+      const file = path.join(hre.config.paths.deployments, `${networkName}_ot_rfc_76_extra_publishers.json`);
+      fs.writeFileSync(file, JSON.stringify({ contextGraphIds: ['23'], publishers: [EXTRA] }));
+      await run();
+      expect(deployed).to.deep.equal(['ContextGraphPublisherStorage', 'ContextGraphs']);
+      expect(setParametersEncodedData).to.have.length(1);
+      expect(decode(setParametersEncodedData[0].encodedData[0]).args[1]).to.deep.equal([EXTRA]);
+    });
+  });
+
   it('050a deploys the storage on a live network only in the run that switches ContextGraphs', async () => {
     // A full deploy for something else, with ContextGraphs recorded as deployed:
     // no storage yet, so the switch run is still the one that first deploys it.
@@ -203,6 +257,15 @@ describe('@unit deploy/050a + 051 — OT-RFC-76 publisher storage and existing-g
     expect(() => loadExtraPublishers(file)).to.throw('equal length');
     fs.writeFileSync(file, JSON.stringify({ contextGraphIds: ['23'], publishers: ['not-an-address'] }));
     expect(() => loadExtraPublishers(file)).to.throw();
+    for (const invalid of [
+      {},
+      { contextGraphIds: [0], publishers: [EXTRA] },
+      { contextGraphIds: [Number.MAX_SAFE_INTEGER + 1], publishers: [EXTRA] },
+      { contextGraphIds: ['23'], publishers: ['0x' + '00'.repeat(20)] },
+    ]) {
+      fs.writeFileSync(file, JSON.stringify(invalid));
+      expect(() => loadExtraPublishers(file)).to.throw();
+    }
   });
 
   describe('runFillBatches', () => {
