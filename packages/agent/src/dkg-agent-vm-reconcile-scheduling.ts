@@ -11,11 +11,15 @@ const VM_RECONCILE_SYSTEM_CONTEXT_GRAPH_IDS = new Set<string>(
 );
 
 export class VmReconcileSchedulingMethods extends DKGAgentBase {
-  protected selectVmReconcileTargets(this: DKGAgent) {
+  protected selectVmReconcileTargets(this: DKGAgent, purpose: 'live' | 'sweep' = 'live') {
     const bound = new Set<string>();
     const unbound: string[] = [];
     for (const [localCgId, sub] of this.subscribedContextGraphs) {
       if (!sub.subscribed && !sub.coreHosted) continue;
+      // A UI open stays eligible for live repair within this process. Only
+      // persistent intent or hosting warrants a sweep. syncContextGraphs also
+      // includes live-only subscriptions added by trackSyncContextGraph.
+      if (purpose === 'sweep' && sub.syncMode === 'on-demand' && !sub.coreHosted) continue;
       // AGENTS and ONTOLOGY are off-chain bootstrap/control graphs. Their
       // durable subscription rows intentionally have no numeric V10 binding;
       // treating them as unbound VM targets launches a full historical
@@ -94,7 +98,7 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
       && this.workLifetime.generation === lifecycleGeneration;
     const scheduling = this.vmReconcileScheduling;
     if (!isLifecycleCurrent() || !this.vmReconcileEnabled() || !scheduling) return;
-    return { scheduling, isLifecycleCurrent, lifecycleSignal, ...this.selectVmReconcileTargets() };
+    return { scheduling, isLifecycleCurrent, lifecycleSignal, ...this.selectVmReconcileTargets('sweep') };
   }
 
   /** Timer-only admission turn; physical workers never serialize later ticks. */

@@ -127,3 +127,53 @@ describe('restart with a saved row whose chain name binding cannot be read yet',
     });
   }, 40_000);
 });
+
+it('restores only the saved Edge selection across fresh agent instances with broad sync off', async () => {
+  const chain = new MockChainAdapter('mock:31337', undefined, { initialContextGraphId: GRAPH_ID });
+  await chain.createOnChainContextGraph({ nameHash: GRAPH_HASH, accessPolicy: 0, publishPolicy: 1 });
+  const rows = new Map<string, ContextGraphSubscriptionRecord>([[GRAPH, {
+    id: GRAPH, subscribed: true, synced: true, sharedMemorySynced: true, metaSynced: true, syncScoped: true,
+  }]]);
+  const boot = async () => {
+    const edge = await DKGAgent.create({
+      name: 'SelectedEdge', nodeRole: 'edge', syncOnConnectEnabled: false,
+      chainAdapter: chain,
+      contextGraphSubscriptionStore: {
+        loadAll: async () => [...rows.values()].map((row) => ({ ...row })),
+        load: async (id) => { const row = rows.get(id); return row ? { ...row } : null; },
+        save: async (row) => { rows.set(row.id, { ...row }); },
+        delete: async (id) => { rows.delete(id); },
+      },
+      contextGraphSubscriptionRehydrationEnabled: true,
+      syncReconcilerEnabled: false,
+      vmReconcilerEnabled: false,
+    });
+    vi.spyOn(edge, 'resolveLiveOnChainAccessPolicyState').mockResolvedValue({ kind: 'available', accessPolicy: 0 });
+    agent = edge;
+    await edge.start();
+    return edge;
+  };
+  const transient = 'on-demand-only';
+  const first = await boot();
+  first.subscribeToContextGraph(transient, { syncMode: 'on-demand' });
+  expect(first.getSubscribedContextGraphs().get(transient)?.syncMode).toBe('on-demand');
+  const check = (edge: DKGAgent) => {
+    expect(edge.isVmReconcileTargetSelected(GRAPH)).toBe(true);
+    const scheduler = edge as unknown as {
+      selectVmReconcileTargets(purpose: 'sweep'): { bound: string[]; unbound: string[] };
+    };
+    const { bound, unbound } = scheduler.selectVmReconcileTargets('sweep');
+    expect([...bound, ...unbound]).toEqual([GRAPH]);
+    expect(edge.isVmReconcileTargetSelected('unselected-graph')).toBe(false);
+    expect(edge.getSubscribedContextGraphs().get(GRAPH)).toMatchObject({
+      subscribed: true, syncMode: 'always-on', onChainId: GRAPH_ID.toString(),
+    });
+  };
+  expect(first.isVmReconcileTargetSelected(transient)).toBe(true);
+  check(first);
+  await first.stop();
+  expect(rows.has(transient)).toBe(false);
+  const restarted = await boot();
+  check(restarted);
+  expect(restarted.getSubscribedContextGraphs().has(transient)).toBe(false);
+}, 40_000);
