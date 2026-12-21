@@ -3,7 +3,8 @@ import { Readable } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { QuorumUnmetError, type LiftJob } from '@origintrail-official/dkg-publisher';
-import { createPublisherControlFromStore, type AsyncPublisherAvailability } from '../src/publisher-runner.js';
+import { createChainProofResolver, lookupUnavailableFor, type PublisherChainAdapters } from '../src/publisher-chain-proof.js';
+import { createRuntimeRecoveryCapability, createAdmissionRecoveryCapabilityProbe, createPublisherControlFromStore, type AsyncPublisherAvailability } from '../src/publisher-runner.js';
 import { handlePublisherRoutes } from '../src/daemon/routes/publisher.js';
 import type { RequestContext } from '../src/daemon/routes/context.js';
 import { requestAuthentication } from './_helpers/request-authentication.js';
@@ -374,10 +375,12 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
   describe('the latest chain re-check, from the running publisher (GH#2945)', () => {
     const OBSERVATION = { outcome: 'rpc-unavailable', at: 1_234_567 } as const;
 
-    async function heldJob(capable: boolean): Promise<{ control: Control; jobId: string }> {
+    async function heldJob(capable: boolean | ReturnType<typeof createAdmissionRecoveryCapabilityProbe>): Promise<{ control: Control; jobId: string }> {
       const store = new OxigraphStore();
       stores.push(store);
-      const control = createPublisherControlFromStore(store, { chainProofCapableForWallet: () => capable });
+      const control = createPublisherControlFromStore(store, {
+        chainProofCapableForWallet: typeof capable === 'boolean' ? () => capable : capable,
+      });
       const jobId = await claimedAndValidated(control, 'rpc');
       await control.update(jobId, 'broadcast', {
         broadcast: { txHash: TX_HASH, walletId: 'wallet-rpc', operationKind: 'create', nonce: 7 },
@@ -393,6 +396,31 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
     const runtimeWith = (lastChainProofCheck: ((job: { jobId: string }) => unknown) | undefined) => ({
       publisher: lastChainProofCheck === undefined ? {} : { lastChainProofCheck },
     });
+
+    it.each(['wallet-adapter-missing', 'publish-lookup-unsupported'] as const)(
+      'explains %s even when no chain dispatcher can run', async reason => {
+        const adapters: PublisherChainAdapters = new Map(reason === 'wallet-adapter-missing' ? [] : [
+          ['wallet-rpc', { resolvePublishByTxHash: async () => null } as never],
+        ]);
+        const runtime = {
+          publisher: {},
+          canSettleHeldJob: createRuntimeRecoveryCapability(adapters),
+          lookupUnavailable: (id: string) => lookupUnavailableFor(adapters, id),
+        };
+        const { control, jobId } = await heldJob(createAdmissionRecoveryCapabilityProbe(() => ({ runtime })));
+        expect(await createChainProofResolver(adapters)({
+          walletId: 'wallet-rpc', txHash: TX_HASH, operationKind: 'create',
+        })).toEqual({ status: 'inconclusive', reason });
+        for (const path of [`/api/publisher/job?id=${jobId}`, `/api/publisher/jobs/${jobId}`]) {
+          const { body } = await request(control, 'GET', path, '', { available: true }, runtime);
+          expect(body.retryState).toMatchObject({
+            autoRetryEligible: false, blocker: { code: 'recovery_not_configured', lookupUnavailable: reason },
+          });
+          expect(body.retryState.blocker).not.toHaveProperty('lastCheck');
+        }
+        expect((await statusOf(control, jobId))?.status).toBe('failed');
+      },
+    );
 
     it('attaches it to a chain_recheck_pending blocker on every route shape, leaving the rest untouched', async () => {
       const { control, jobId } = await heldJob(true);

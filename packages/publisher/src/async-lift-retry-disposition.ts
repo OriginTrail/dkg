@@ -569,7 +569,7 @@ export type LiftJobRetryBlockerCode =
 
 export interface LiftJobRetryBlocker {
   readonly code: LiftJobRetryBlockerCode;
-  /** Fixed text for the code: what is wrong, and what an operator can and cannot do about it. */
+  readonly lookupUnavailable?: 'wallet-adapter-missing' | 'publish-lookup-unsupported';
   readonly summary: string;
   /** Held job with an incomplete record: EVERY gap, in the order the headline code was chosen. */
   readonly missing?: readonly HeldRecoveryGap[];

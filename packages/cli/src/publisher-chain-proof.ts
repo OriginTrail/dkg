@@ -42,7 +42,9 @@ import type {
  *
  * Recovery requires a transaction lookup that distinguishes pending from absent.
  */
-export function hasChainPublishLookup(chain: ChainAdapter): boolean {
+export function hasChainPublishLookup(
+  chain: ChainAdapter,
+): chain is ChainAdapter & Required<Pick<ChainAdapter, 'resolvePublishTransaction'>> {
   // r20 (🔴 3815617109) — the capability must name the lookup this lane ACTUALLY calls, which
   // r17 narrowed to the tri-state one: a legacy receipt-only result carries no block hash, so its
   // canonicality cannot be established and it can never support a confirmation. Accepting
@@ -111,6 +113,13 @@ export function hasChainRecoveryCapabilityFor(
  * a real public field, and capability detection lives beside it.
  */
 export type PublisherChainAdapters = ReadonlyMap<string, ChainAdapter>;
+
+/** A configuration gap is observable even when there is no dispatcher to produce a lastCheck. */
+export function lookupUnavailableFor(adapters: PublisherChainAdapters, walletId: string) {
+  const chain = adapters.get(walletId);
+  if (!chain) return 'wallet-adapter-missing' as const;
+  return hasChainPublishLookup(chain) ? undefined : 'publish-lookup-unsupported' as const;
+}
 
 /** The wallet→adapter map for the recovery factories, from the wallets the runtime configured. */
 export function chainAdaptersForWallets(
@@ -408,7 +417,7 @@ async function resolvePublishTransactionState(
   if (!chain) return { status: 'inconclusive', reason: 'wallet-adapter-missing' };
 
   try {
-    if (typeof chain.resolvePublishTransaction === 'function') {
+    if (hasChainPublishLookup(chain)) {
       const resolution = await chain.resolvePublishTransaction(lookup.txHash, options);
       return resolution.status === 'confirmed'
         ? {

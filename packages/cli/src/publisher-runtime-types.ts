@@ -23,6 +23,7 @@ export interface PublisherRuntime {
    * recovery even on a node where recovery was configured and running. Admission now asks the
    * live runtime through this probe instead of inferring from its own wiring.
    */
+  readonly lookupUnavailable?: (walletId: string) => import('@origintrail-official/dkg-publisher').LiftJobRetryBlocker['lookupUnavailable'];
   readonly canSettleHeldJob: (walletId: string, operationKind: 'create' | 'update' | undefined) => boolean;
 }
 

@@ -644,7 +644,6 @@ export type AsyncLiftChainProofResolution =
   | { status: 'inconclusive'; reason?: AsyncLiftChainProofInconclusiveReason };
 
 /**
- * Known reasons only (GH#2945). Omission leaves the cause unclassified.
  *  - `wallet-adapter-missing`: no adapter is configured for the recorded wallet.
  *  - `publish-lookup-unsupported`: the adapter lacks the tri-state lookup.
  *  - `rpc-unavailable`: the chain RPC could not answer (every endpoint failed, a bounded request timed out,
@@ -653,7 +652,8 @@ export type AsyncLiftChainProofResolution =
  *    release the job is not established (absence is never proof for an UPDATE; for a CREATE the signed nonce
  *    is not provably spent, the pinned identity is minted or unreadable, or the snapshot could not be read).
  */
-export type AsyncLiftChainProofInconclusiveReason = 'rpc-unavailable' | 'absence-unproven' | 'wallet-adapter-missing' | 'publish-lookup-unsupported';
+export const CHAIN_PROOF_REASONS = ['rpc-unavailable', 'absence-unproven', 'wallet-adapter-missing', 'publish-lookup-unsupported'] as const;
+export type AsyncLiftChainProofInconclusiveReason = typeof CHAIN_PROOF_REASONS[number];
 
 /**
  * What the most recent re-check of a held job found, as the publisher saw it (GH#2945): the chain's

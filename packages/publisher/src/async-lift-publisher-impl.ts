@@ -62,7 +62,6 @@ import type {
   AsyncLiftDetailedRetrier,
   AsyncLiftPublisherConfig,
   AsyncLiftChainCheckOutcome,
-  AsyncLiftChainProofInconclusiveReason,
   AsyncLiftChainProofLookup,
   AsyncLiftChainProofResolution,
   AsyncLiftLastChainCheck,
@@ -90,6 +89,7 @@ import {
   type LiftJobTransitionScope,
 } from './async-lift-claim-session.js';
 import {
+  CHAIN_PROOF_REASONS,
   AsyncLiftJobConflictError,
   LiftJobPendingChainProofError,
   StaleLiftJobClaimError,
@@ -185,13 +185,7 @@ const CHAIN_PROOF_VERDICT_STATUSES: Readonly<Record<AsyncLiftChainProofResolutio
   inconclusive: true,
 };
 const CHAIN_PROOF_VERDICT_STATUS_SET: ReadonlySet<string> = new Set(Object.keys(CHAIN_PROOF_VERDICT_STATUSES));
-const CHAIN_PROOF_INCONCLUSIVE_REASONS: Readonly<Record<AsyncLiftChainProofInconclusiveReason, true>> = {
-  'wallet-adapter-missing': true,
-  'publish-lookup-unsupported': true,
-  'rpc-unavailable': true,
-  'absence-unproven': true,
-};
-const CHAIN_PROOF_INCONCLUSIVE_REASON_SET: ReadonlySet<string> = new Set(Object.keys(CHAIN_PROOF_INCONCLUSIVE_REASONS));
+const CHAIN_PROOF_INCONCLUSIVE_REASON_SET: ReadonlySet<string> = new Set(CHAIN_PROOF_REASONS);
 
 /**
  * GH#2945 — what a verdict is reported as in a held job's `lastCheck`. A closed vocabulary at the

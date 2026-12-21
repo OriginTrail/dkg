@@ -74,7 +74,7 @@ import {
   asLiftJobHex,
   chainAdaptersForWallets,
   createChainProofResolver,
-  hasChainPublishLookup,
+  hasChainPublishLookup, lookupUnavailableFor,
   hasChainRecoveryCapabilityFor,
   mapOnChainPublishResultToLiftRecovery,
   verifyCanonicalUpdateFacts,
@@ -729,9 +729,9 @@ async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): P
       drainRpcUsage: () => mergeRpcUsageWindows(
         ...wallets.map((w) => w.chain.drainRpcUsage?.()),
       ),
-      // The SAME question the runtime's own publisher answers, from the same adapter map, so the
-      // daemon's admission instance and the lane that would do the work cannot disagree.
+      // Admission and diagnostic reads use the same live adapter map.
       canSettleHeldJob,
+      lookupUnavailable: walletId => lookupUnavailableFor(chainAdapters, walletId),
       stop: () => stopping ??= (async () => {
         // Stop every owner even if an earlier cleanup fails. Normal shutdown
         // reports failures; startup rollback below preserves its original error.
