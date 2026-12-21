@@ -9,3 +9,9 @@ void fetchSyncPages(directRequest);
 // The published transport entry point preserves its pre-admission call shape.
 declare const legacyTransportRequest: Omit<Parameters<typeof sendSyncRequest>[0], 'workAdmission'>;
 void sendSyncRequest(legacyTransportRequest);
+
+type Page = Awaited<ReturnType<typeof fetchSyncPages>>;
+declare const completePage: Extract<Page, { completed: true }>;
+// @ts-expect-error A refusal can accompany only an incomplete accepted prefix.
+const contradictory: Page = { ...completePage, refusal: { reason: 'too-large' } };
+void contradictory;

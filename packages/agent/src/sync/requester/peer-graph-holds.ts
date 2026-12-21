@@ -88,6 +88,7 @@ export class SyncPeerGraphHolds {
     contextGraphId: string,
     scope: string,
     reply: SyncNotServable,
+    partial = false,
   ): SyncPeerGraphHold | undefined {
     const key = this.key(peerId, contextGraphId, scope);
     const at = this.now();
@@ -97,14 +98,18 @@ export class SyncPeerGraphHolds {
     const own = Math.min(this.baseMs * 2 ** Math.min(refusals - 1, 30), this.maxMs);
     // The responder's own time left is honoured up to the cap, so a peer cannot
     // put a graph out of reach for longer than this node would by itself.
-    const period = Math.min(Math.max(own, reply.retryAfterMs ?? 0), this.maxMs);
+    // A delta walk has only its expiring responder token to resume from.
+    // Give a progressing walk one early probe. Repeated refusals back off normally.
+    const hint = reply.retryAfterMs ?? 0;
+    const probe = partial && scope === 'data from a batch id' && !previous && hint > 0 && hint < own;
+    const period = probe ? hint : Math.min(Math.max(own, hint), this.maxMs);
     const hold: SyncPeerGraphHold = {
       peerId,
       contextGraphId,
       scope,
       reason: reply.reason,
       refusals,
-      heldUntil: at + Math.ceil(period * (1 + this.random() * SYNC_PEER_GRAPH_HOLD_JITTER)),
+      heldUntil: at + (probe ? period : Math.ceil(period * (1 + this.random() * SYNC_PEER_GRAPH_HOLD_JITTER))),
     };
     this.entries.delete(key);
     this.entries.set(key, hold);
@@ -172,6 +177,10 @@ export class SyncPeerGraphHeldError extends Error {
   }
 }
 
+export type SyncFetchHoldOutcome =
+  | { readonly completed: boolean; readonly refusal?: never }
+  | { readonly completed: false; readonly timedOut: true; readonly refusal: SyncNotServable };
+
 /**
  * Feed the outcome of one page fetch to the holds. Only a fetch with a hold
  * scope says something about "this graph from this peer": a refusal starts or
@@ -186,19 +195,19 @@ export function observeSyncPageFetch(
     /** From {@link syncPeerGraphHoldScope}; `undefined` for a fetch holds do not apply to. */
     readonly scope: string | undefined;
   },
-  outcome: Promise<{ readonly completed: boolean; readonly refusal?: SyncNotServable }>,
+  outcome: Promise<SyncFetchHoldOutcome>,
   onHold: (hold: SyncPeerGraphHold) => void,
 ): Promise<void> {
   const { scope } = fetch;
   if (scope === undefined) return outcome.then(() => {}, () => {});
-  const refused = (reply: SyncNotServable | null | undefined) => {
-    const hold = reply && holds.refused(fetch.peerId, fetch.contextGraphId, scope, reply);
+  const refused = (reply: SyncNotServable | null | undefined, partial = false) => {
+    const hold = reply && holds.refused(fetch.peerId, fetch.contextGraphId, scope, reply, partial);
     if (hold) onHold(hold);
   };
   return outcome.then(
     (result) => {
       if (result.completed) holds.served(fetch.peerId, fetch.contextGraphId, scope);
-      else refused(result.refusal);
+      else refused(result.refusal, true);
     },
     (error: unknown) => refused(readSyncNotServableReply(error)),
   ).catch(() => {

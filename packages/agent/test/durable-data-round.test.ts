@@ -394,7 +394,7 @@ describe('full-graph durable data round boundary', () => {
         shouldStopAfterPage: ending === 'bounded' ? () => true : undefined,
         send: async (...args) => {
           if (++calls === 2) {
-            if (ending === 'refused') throw new Error(formatSyncNotServable('too-large', 60_000));
+            if (ending === 'refused') throw new Error(formatSyncNotServable('too-large', 25 * 60_000));
             if (ending === 'transport') throw new Error('stream reset');
             if (ending === 'abort') { controller.abort(new Error('caller cancelled')); throw controller.signal.reason; }
           }
@@ -412,11 +412,11 @@ describe('full-graph durable data round boundary', () => {
         expect(result.rawResumedFromOffset).toBe(7);
         expect(result.rawNextOffset).toBeGreaterThan(7);
         expect(result.completed).toBe(ending === 'complete');
-        const holds = new SyncPeerGraphHolds();
+        const holds = new SyncPeerGraphHolds({ now: () => 100, random: () => 0 });
         await observeSyncPageFetch(holds, { peerId: remotePeerId, contextGraphId: CG_ID, scope: 'data' }, pending, () => {});
         if (ending === 'refused') {
           expect(result.quads.length).toBeGreaterThan(0);
-          expect(holds.current(remotePeerId, CG_ID, 'data')).toMatchObject({ reason: 'too-large', refusals: 1 });
+          expect(holds.current(remotePeerId, CG_ID, 'data')).toMatchObject({ reason: 'too-large', refusals: 1, heldUntil: 100 + 25 * 60_000 });
         } else {
           expect(holds.snapshot()).toEqual([]);
         }
@@ -425,6 +425,42 @@ describe('full-graph durable data round boundary', () => {
         manifestDigest: DIGEST, manifestPrefixDigest: PREFIX, responderSessionId: 'stored-session' });
     },
   );
+
+  it('resumes a batch-ID walk after the first advertised cooldown, before session expiry', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const responder = syntheticResponder(syntheticManifest(6, 5));
+      const remotePeerId = PEER + '-delta';
+      const checkpointStore = new MemorySyncCheckpointStore();
+      const params = { remotePeerId, checkpointStore, sinceBatchId: '5', syncPageSize: 5 };
+      const scope = 'data from a batch id';
+      const key = getSyncCheckpointKey(remotePeerId, CG_ID, false, 'data', undefined, '5');
+      const holds = new SyncPeerGraphHolds();
+      let calls = 0;
+      const pending = fetchSyncPages(dataFetchParams(responder, {
+        ...params,
+        send: async (...args) => {
+          if (++calls === 2) throw new Error(formatSyncNotServable('store-deadline', 60_000));
+          return responder.send(...args);
+        },
+      }));
+      await observeSyncPageFetch(holds, { peerId: remotePeerId, contextGraphId: CG_ID, scope }, pending, () => {});
+      const first = await pending;
+      expect(first.completed).toBe(false);
+      expect(first.nextOffset).toBe(5);
+      checkpointStore.set(key, first.nextOffset, Date.now(), first.rawNextOffset);
+      expect(holds.current(remotePeerId, CG_ID, scope)).toBeDefined();
+      vi.setSystemTime(Date.now() + 60_000);
+      expect(holds.current(remotePeerId, CG_ID, scope)).toBeUndefined();
+      responder.requests.length = 0;
+      const resumed = await fetchSyncPages(dataFetchParams(responder, params));
+      expect(resumed.resumedFromOffset).toBe(5);
+      expect(responder.requests[0]!.offset).toBe(5);
+      expect(resumed.completed).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it('primes a fresh responder session to a proven boundary whose token is gone', async () => {
     const rowsPerGraph = 5;

@@ -1,3 +1,4 @@
+import type { SyncFetchHoldOutcome } from './peer-graph-holds.js';
 import { readSyncNotServableReply, type SyncNotServable } from '../not-servable.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 export type { SyncPageFetchOptions } from './sync-page-fetch-options.js';
@@ -183,7 +184,6 @@ function createResponderSessionId(includeSharedMemory: boolean, phase: SyncPhase
 }
 
 interface SyncPageResultFields {
-  refusal?: SyncNotServable;
   quads: Quad[];
   /** Absolute raw responder row coordinate for every retained quad. */
   quadRawOffsets?: number[];
@@ -219,7 +219,7 @@ interface SyncPageResultFields {
  * Page completion prevents a local scheduler yield from being paired with a
  * contradictory successful completion at construction time.
  */
-export type SyncPageResult = SyncPageResultFields & SharedMemoryCompletionFields;
+export type SyncPageResult = SyncPageResultFields & SharedMemoryCompletionFields & SyncFetchHoldOutcome;
 
 export interface SyncPageProgress {
   readonly resumedFromOffset: number;
@@ -229,11 +229,11 @@ export interface SyncPageProgress {
 }
 
 function acceptedIncompletePrefixResult(
-  result: SyncPageResultFields,
+  result: SyncPageResultFields & { refusal?: SyncNotServable },
 ): SyncPageResult {
   return {
     ...result,
-    ...sharedMemoryCompletionFields('timed-out'),
+    completed: false, timedOut: true,
   };
 }
 
