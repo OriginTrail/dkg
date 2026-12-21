@@ -1,6 +1,7 @@
 import { type IncomingMessage, type ServerResponse } from 'node:http';
 import { join, resolve, relative, sep, isAbsolute } from 'node:path';
-import { createReadStream, existsSync } from 'node:fs';
+import { streamStaticAsset } from './static-asset.js';
+import { existsSync } from 'node:fs';
 import { readFile, stat, realpath } from 'node:fs/promises';
 import { PayloadTooLargeError, type RelayStats } from '@origintrail-official/dkg-core';
 import type { DashboardDB } from './db.js';
@@ -138,7 +139,7 @@ export async function handleNodeUIRequest(
 
   // --- Relay observability ---
   //
-  // Live relay-server stats. Always 404 on edge nodes (no relay).
+  // Live relay-server stats. Always 404 on nodes that don't serve relay.
   // Per-reservee detail is included here but NOT in the periodic
   // snapshot table — the array is unbounded with reservation count
   // and not useful for time-series graphing.
@@ -146,11 +147,8 @@ export async function handleNodeUIRequest(
     if (!relayStatsProvider) {
       return json(res, 404, {
         error: 'relay-stats-not-available',
-        // nodeRole: "core" alone is sufficient — `DKGNode.start()`
-        // defaults `enableRelayServer` to true when role is core.
-        // `enableRelayServer: true` is only required to override the
-        // default on a non-core node, which is unusual.
-        message: 'This node is not running a relay server (set nodeRole: "core" in config.json).',
+        // Core serves by default, but `enableRelayServer` overrides either role.
+        message: 'This node is not running a relay server (set "enableRelayServer": true in config.json and restart to serve).',
       });
     }
     const stats = relayStatsProvider();
@@ -683,13 +681,13 @@ export async function handleNodeUIRequest(
   // --- Static UI files ---
 
   if (path === '/ui' || path.startsWith('/ui/')) {
-    return serveStatic(res, staticDir, path, authToken);
+    return serveStatic(res, staticDir, path, authToken, req.headers['accept-encoding']);
   }
 
   return false;
 }
 
-export async function serveStatic(res: ServerResponse, staticDir: string, urlPath: string, authToken?: string): Promise<true> {
+export async function serveStatic(res: ServerResponse, staticDir: string, urlPath: string, authToken?: string, acceptEncoding?: string): Promise<true> {
   let filePath = urlPath === '/ui' || urlPath === '/ui/'
     ? join(staticDir, 'index.html')
     : join(staticDir, urlPath.slice('/ui/'.length));
@@ -748,23 +746,7 @@ export async function serveStatic(res: ServerResponse, staticDir: string, urlPat
       });
       res.end(buf);
     } else {
-      const s = await stat(filePath);
-      const contentType = MIME[mimeExt] ?? 'application/octet-stream';
-      res.writeHead(200, {
-        'Content-Type': contentType,
-        'Content-Length': s.size,
-        'Cache-Control': isHtml ? 'no-cache' : 'public, max-age=31536000, immutable',
-      });
-      const stream = createReadStream(filePath);
-      stream.on('error', (err) => {
-        if (!res.headersSent) {
-          res.writeHead(500, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Stream read error' }));
-        } else {
-          res.destroy(err);
-        }
-      });
-      stream.pipe(res);
+      await streamStaticAsset(res, filePath, mimeExt, acceptEncoding);
     }
   } catch {
     res.writeHead(200, { 'Content-Type': 'text/html' });

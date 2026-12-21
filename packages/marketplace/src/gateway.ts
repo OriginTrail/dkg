@@ -65,6 +65,7 @@ import { ethers } from 'ethers';
 import {
   SERVICE_CLASS_INFERENCE,
   hashServiceRequest,
+  hashQueryInferenceReceipt,
   signServiceRequest,
   subscriptionIdOf,
   type EpochTimes,
@@ -76,13 +77,15 @@ import {
   type ServiceRequest,
   type Subscription,
 } from '@origintrail-official/dkg-chain';
+import { migrateReceipts } from './gateway-receipt-domains.js';
 import { NO_FX, type Fx } from './config.js';
 import type { BuyerLedger } from './buyer-ledger.js';
 import { callOutcome, exposureOf, isKept, SOFT_CEILING_PERCENT, type HeldReceipt, type OpenReceipt, type CallOutcome, type UnresolvedReceipt } from './gateway-book.js';
 import { CallerGone, Turns, TurnsFull, type TurnLimits } from './gateway-turns.js';
 import type { AccessKey, AccessKeys } from './keys.js';
 import { serviceIdOf } from './offers.js';
-import { inputUnitsBound } from './seller-bounds.js';
+import { chatShape, type GatewayChatAnswer } from './gateway-chat.js';
+export { unitsBound, type GatewayChatAnswer } from './gateway-chat.js';
 import { reconcileSubscription, type ReconciledRow } from './reconcile.js';
 import { CALL_RETRY_MS, type Route, type RouteNeeds, type Router } from './router.js';
 import { receiptSignerOf, DEFAULT_STOP_SERVING_SECONDS } from './seller.js';
@@ -97,14 +100,10 @@ import {
   receiptFromWire,
   receiptToWire,
   requestToWire,
-  resultCommitmentOf,
-  serveResponseFromWire,
-  usesTools,
   type InferenceBody,
   type ReceiptWire,
   type ServeAnswerReceived,
   type ServeRefusal,
-  type ServeResult,
   type ServeUsage,
 } from './wire.js';
 
@@ -129,6 +128,10 @@ export interface GatewayAnswer {
   body: unknown;
   headers?: Record<string, string>;
 }
+
+type Refusal = GatewayAnswer & { kind: 'refusal' };
+export type PaidAnswer<Output> = Refusal
+  | { kind: 'completion'; status: 200; body: Output; headers?: Record<string, string> };
 
 /** Who calls, once checked: a live access key. A node or agent token is not one. */
 export interface GatewayCaller {
@@ -208,7 +211,7 @@ export interface ServedForCaller {
  * answer reads and what its receipt commits to, and the caller's answer. A chat completion is one (`chatCompletion`);
  * a call to a call service another (gateway-calls.ts).
  */
-export interface CallShape<R = unknown> {
+export interface CallShape<R = unknown, Output = unknown> {
   serviceId: string;
   serviceClass: number;
   maxUnits: bigint;
@@ -220,20 +223,20 @@ export interface CallShape<R = unknown> {
   /** What a receipt must commit to for `result`. */
   commitmentOf(result: R): string;
   /** The caller's answer to a served call. */
-  answer(result: R, served: ServedForCaller): unknown;
+  answer(result: R, served: ServedForCaller): Output;
 }
 
 /** A call whose shape needs what its epoch offers: made once the call has its place in the gateway, as its first read. */
-export interface PreparedCall {
+export interface PreparedCall<Output = unknown> {
   serviceId: string;
   /** The call's shape in `epoch`, or the answer that refuses it. */
-  prepare(epoch: number): Promise<CallShape | GatewayAnswer>;
+  prepare(epoch: number): Promise<CallShape<unknown, Output> | GatewayAnswer>;
 }
 
 /** A call in its budget's turn: what the checks before it found. */
-interface BudgetCall {
+interface BudgetCall<Output> {
   caller: GatewayCaller;
-  shape: CallShape;
+  shape: CallShape<unknown, Output>;
   serviceId: string;
   times: EpochTimes;
   /** When `times` was read, by `clock`. */
@@ -247,14 +250,14 @@ interface BudgetCall {
   signal: AbortSignal | undefined;
 }
 
-const fail = (status: number, code: string, message: string, more: Record<string, unknown> = {}, headers?: Record<string, string>): GatewayAnswer =>
-  ({ status, body: { error: { code, message, type: 'marketplace' }, ...more }, ...(headers ? { headers } : {}) });
+const fail = (status: number, code: string, message: string, more: Record<string, unknown> = {}, headers?: Record<string, string>): Refusal =>
+  ({ kind: 'refusal', status, body: { error: { code, message, type: 'marketplace' }, ...more }, ...(headers ? { headers } : {}) });
 /** The answer to a call too near the epoch's end, at the chain's time `now`. */
-const epochEnding = (endsAt: number, now: number): GatewayAnswer =>
+const epochEnding = (endsAt: number, now: number): Refusal =>
   fail(503, 'epoch_ending', 'the epoch is ending; calls resume when the next one starts', { nextEpochAt: endsAt },
     { 'Retry-After': String(Math.max(1, endsAt - now)) });
 /** The answer to a call whose client went away before it was sent: nobody reads it. */
-const gone = (): GatewayAnswer => fail(499, 'client_gone', 'the client went away before its call was sent');
+const gone = (): Refusal => fail(499, 'client_gone', 'the client went away before its call was sent');
 
 export class Gateway {
   /**
@@ -267,7 +270,6 @@ export class Gateway {
   /** subscription id => the groups landed for it, read up to `toBlock`. */
   private readonly scans = new Map<string, { toBlock: number; groups: LandedGroup[] }>();
   private readonly sessionKeys = new Map<string, ethers.Wallet>();
-  private domain: MarketplaceDomain | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
   private ticking: Promise<void> | undefined;
   /**
@@ -344,6 +346,16 @@ export class Gateway {
   /** Read the calls kept, the epochs made final and the nonce counters (the ledger). Call once before serving. */
   async load(): Promise<void> {
     await this.ledger.load();
+    const legacy = this.ledger.epochsBefore(Infinity).flatMap(e => this.ledger.callsOf(e)).filter(isKept)
+      .filter(r => !r.receiptDigest);
+    if (legacy.length) {
+      // An offline upgrade can retry on reconciliation without blocking the gateway.
+      try {
+        await migrateReceipts(this.ledger, this.deps.chain, legacy, await this.domainOf());
+      } catch {
+        this.deps.log?.('[marketplace] receipt digest migration deferred until reconciliation');
+      }
+    }
     for (const r of this.ledger.openCalls()) this.unsettled(r);
   }
 
@@ -434,12 +446,13 @@ export class Gateway {
     return { caller: { key: check.key } };
   }
 
-  async chatCompletion(caller: GatewayCaller, raw: unknown, options: CallOptions = {}): Promise<GatewayAnswer> {
+  async chatCompletion(caller: GatewayCaller, raw: unknown, options: CallOptions = {}): Promise<GatewayChatAnswer> {
     const call = raw as {
       model?: unknown; messages?: unknown; max_tokens?: unknown; stream?: unknown; tools?: unknown; tool_choice?: unknown; parallel_tool_calls?: unknown;
     } | null;
-    if (typeof call?.model !== 'string' || call.model === '') return fail(400, 'bad_request', 'model is required');
-    if (call.stream === true) return fail(400, 'bad_request', 'streamed answers are not supported');
+    const invalid = (message: string) => fail(400, 'bad_request', message);
+    if (typeof call?.model !== 'string' || call.model === '') return invalid('model is required');
+    if (call.stream != null && typeof call.stream !== 'boolean') return invalid('stream must be a boolean');
     let body: InferenceBody;
     try {
       body = inferenceBodyFromWire({
@@ -447,17 +460,18 @@ export class Gateway {
         tools: call.tools, tool_choice: call.tool_choice, parallel_tool_calls: call.parallel_tool_calls,
       });
     } catch (err) {
-      return fail(400, 'bad_request', err instanceof WireError ? err.message : 'bad request');
+      return invalid(err instanceof WireError ? err.message : 'bad request');
     }
     const serviceId = ethers.isHexString(call.model, 32) ? call.model.toLowerCase() : serviceIdOf(call.model);
-    return this.paidCall(caller, chatShape(serviceId, call.model, body), options);
+    const answer = await this.paidCall(caller, chatShape(serviceId, call.model, body), options);
+    return answer.kind === 'refusal' ? answer : { ...answer, stream: call.stream === true };
   }
 
   /**
    * A call of any kind, from the caller's key to the answer: the steps of the module comment, as `shape` makes them
    * for its kind. The key's services first, then a place in the gateway.
    */
-  async paidCall(caller: GatewayCaller, shape: CallShape | PreparedCall, options: CallOptions = {}): Promise<GatewayAnswer> {
+  async paidCall<Output>(caller: GatewayCaller, shape: CallShape<unknown, Output> | PreparedCall<Output>, options: CallOptions = {}): Promise<PaidAnswer<Output>> {
     const serviceId = shape.serviceId;
     if (caller.key.services && !caller.key.services.includes(serviceId)) {
       return fail(401, 'service_not_allowed', 'the access key may not call this service');
@@ -476,7 +490,7 @@ export class Gateway {
   }
 
   /** A call with its place in the gateway: the epoch, its subscription and budget, then its budget's turn. */
-  private async callOnChain(caller: GatewayCaller, call: CallShape | PreparedCall, signal: AbortSignal | undefined): Promise<GatewayAnswer> {
+  private async callOnChain<Output>(caller: GatewayCaller, call: CallShape<unknown, Output> | PreparedCall<Output>, signal: AbortSignal | undefined): Promise<PaidAnswer<Output>> {
     const serviceId = call.serviceId;
     const chain = this.deps.chain;
     const times = await chain.getEpochTimes();
@@ -484,7 +498,7 @@ export class Gateway {
     const stopAt = times.endsAt - (this.deps.stopServingSeconds ?? DEFAULT_STOP_SERVING_SECONDS);
     if (times.now > stopAt - MIN_REQUEST_SECONDS) return epochEnding(times.endsAt, times.now);
     const shape = 'prepare' in call ? await call.prepare(times.epoch) : call;
-    if ('status' in shape) return shape;
+    if ('status' in shape) return { ...shape, kind: 'refusal' };
     const subscriptionId = subscriptionIdOf(this.deps.buyerWallet, times.epoch);
     const subscription = await chain.getSubscription(subscriptionId);
     const budgets = subscription ? await chain.getBudgets(subscriptionId) : [];
@@ -499,7 +513,7 @@ export class Gateway {
         : 'this service is a model: call it at /api/marketplace/v1/chat/completions', { serviceId });
     }
     const budgetKey = `${subscriptionId}:${budgetIndex}`;
-    const turn: BudgetCall = {
+    const turn: BudgetCall<Output> = {
       caller, shape, serviceId, times, readAt, stopAt, subscriptionId, subscription,
       budget: budgets[budgetIndex]!, budgetIndex, budgetKey, signal,
     };
@@ -507,7 +521,7 @@ export class Gateway {
   }
 
   /** A call in its budget's turn, from the seller and the ceiling to the request, signed and sent. */
-  private async callInTurn(c: BudgetCall): Promise<GatewayAnswer> {
+  private async callInTurn<Output>(c: BudgetCall<Output>): Promise<PaidAnswer<Output>> {
     // Its client left while it waited: nothing is done for it.
     if (c.signal?.aborted) return gone();
     const chain = this.deps.chain;
@@ -577,15 +591,15 @@ export class Gateway {
    * Send a signed call and keep what comes back: its receipt, checked, or the call at its most value. `used` is what
    * the budget had used on chain before it.
    */
-  private async sendAndKeep(
-    c: BudgetCall,
+  private async sendAndKeep<Output>(
+    c: BudgetCall<Output>,
     route: Route,
     domain: MarketplaceDomain,
     request: ServiceRequest,
     message: Uint8Array,
     kept: OpenReceipt,
     used: bigint,
-  ): Promise<GatewayAnswer> {
+  ): Promise<PaidAnswer<Output>> {
     const router = this.deps.router;
     const started = Date.now();
     let answer: ShapedResponse<unknown>;
@@ -618,12 +632,15 @@ export class Gateway {
     }
     const receipt = checked.receipt!;
     // Kept as decoded, its key charged the receipt's value in the same record; the ledger gives back the call's reservation.
-    await this.ledger.recordAccepted({ ...kept, receipt: receiptToWire(receipt), receiptSignature: answer.receiptSignature, state: 'held' }, c.times.now);
+    await this.ledger.recordAccepted({
+      ...kept, receipt: receiptToWire(receipt), receiptSignature: answer.receiptSignature,
+      receiptDigest: hashQueryInferenceReceipt(domain, receipt), state: 'held',
+    }, c.times.now);
     const left = c.budget.value - used - this.ledger.heldValue(c.budgetKey);
     const served: ServedForCaller = {
       callId: kept.callId, receipt, seller: route.seller, budgetLeft: left > 0n ? left : 0n, ...(answer.usage ? { usage: answer.usage } : {}),
     };
-    return { status: 200, body: c.shape.answer(answer.result, served) };
+    return { kind: 'completion', status: 200, body: c.shape.answer(answer.result, served) };
   }
 
   /** The checks of the module comment, of a receipt as it came: decoded first, then `problem` names the first that failed. */
@@ -697,7 +714,14 @@ export class Gateway {
     if (!(await chain.subscriptionExists(subscriptionId))) return [];
     const budgets = await chain.getBudgets(subscriptionId);
     const used = await this.usedOf(receipts);
-    return reconcileSubscription(await this.domainOf(), receipts, await this.landedFor(subscriptionId), (r) => used.has(r.callId),
+    const domain = await this.domainOf();
+    const landed = await this.landedFor(subscriptionId);
+    const recovered = await migrateReceipts(this.ledger, this.deps.chain, receipts, domain, landed, used);
+    const prepared = receipts.map(r => {
+      const digest = recovered.get(r.callId);
+      return digest ? { ...r, receiptDigest: digest } : r;
+    });
+    return reconcileSubscription(domain, prepared, landed, (r) => used.has(r.callId),
       (i) => budgets[i]?.serviceId.toLowerCase() ?? '');
   }
 
@@ -739,57 +763,6 @@ export class Gateway {
   }
 
   private async domainOf(): Promise<MarketplaceDomain> {
-    this.domain ??= (await this.deps.chain.getMarketplaceContracts()).requestDomain;
-    return this.domain;
+    return (await this.deps.chain.getMarketplaceContracts()).requestDomain;
   }
-}
-
-/**
- * A chat completion's shape: an inference budget, the units its input and `max_tokens` can take, a seller that takes
- * tools when it has any, and OpenAI's answer: the text or the tool calls, the finish reason, and the usage, split into
- * prompt and completion tokens when the seller said how and that adds up to the receipt's units, else the total alone.
- */
-function chatShape(serviceId: string, model: string, body: InferenceBody): CallShape<ServeResult> {
-  return {
-    serviceId,
-    serviceClass: SERVICE_CLASS_INFERENCE,
-    maxUnits: unitsBound(body),
-    needs: { tools: usesTools(body) },
-    body,
-    read: serveResponseFromWire,
-    commitmentOf: resultCommitmentOf,
-    answer(result, served) {
-      const { content, tool_calls: toolCalls, finish_reason: finish } = result;
-      const { receipt } = served;
-      const split = usageOf(served.usage, receipt.units);
-      return {
-        id: served.callId,
-        object: 'chat.completion',
-        created: receipt.completedAt,
-        model,
-        choices: [{
-          index: 0,
-          message: toolCalls ? { role: 'assistant', content, tool_calls: toolCalls } : { role: 'assistant', content },
-          finish_reason: finish ?? (toolCalls ? 'tool_calls' : 'stop'),
-        }],
-        usage: split
-          ? { prompt_tokens: split.promptTokens, completion_tokens: split.completionTokens, total_tokens: Number(receipt.units) }
-          : { total_tokens: Number(receipt.units) },
-        marketplace: {
-          callId: served.callId, serviceId, seller: Number(served.seller), units: Number(receipt.units),
-          ...amount('value', receipt.valueWei), ...amount('budgetLeft', served.budgetLeft),
-        },
-      };
-    },
-  };
-}
-
-/** The most units a call can take: the most its input can (`inputUnitsBound`, as its seller counts it), and `max_tokens`. */
-export function unitsBound(body: InferenceBody): bigint {
-  return inputUnitsBound(body) + BigInt(body.max_tokens);
-}
-
-/** A seller's split of a call's units, when it adds up to the receipt's: it is not signed, and the receipt's units are. */
-function usageOf(usage: ServeUsage | undefined, units: bigint): ServeUsage | undefined {
-  return usage && BigInt(usage.promptTokens) + BigInt(usage.completionTokens) === units ? usage : undefined;
 }

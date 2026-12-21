@@ -127,7 +127,7 @@ contextGraphCmd
   .option('-d, --description <desc>', 'Description of the context graph')
   .option('--access-policy <n>', 'Access policy: 0 = open (default), 1 = curated/private', parseInt)
   .option(
-    '--allowed-agent <address>',
+    '--allowed-agent, --agent <address>',
     'Agent address to add to allowlist (repeatable, implies --access-policy 1)',
     (value: string, previous: string[] = []) => [...previous, value],
     [] as string[],
@@ -146,7 +146,7 @@ contextGraphCmd
         id = `${identity.agentAddress}/${id}`;
       }
 
-      const allowedAgents = (opts.allowedAgent as string[] | undefined) ?? [];
+      const allowedAgents = (opts.agent as string[] | undefined) ?? [];
       // pcaAccountId is intentionally NOT a flag on `create` —
       // `createContextGraph` no longer persists the id, so a
       // create-time flag would silently drop the PCA configuration
@@ -255,7 +255,7 @@ contextGraphCmd
 contextGraphCmd
   .command('add-agent <contextGraphId>')
   .description('Add an agent to a curated context graph allowlist')
-  .requiredOption('--agent <address>', 'Agent Ethereum address (0x...)')
+  .requiredOption('--allowed-agent, --agent <address>', 'Agent Ethereum address (0x...)')
   .action(async (contextGraphId: string, opts: ActionOpts) => {
     try {
       const client = await ApiClient.connect();

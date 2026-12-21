@@ -1,6 +1,6 @@
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import { assertSafeIri } from '@origintrail-official/dkg-core';
-import type { TripleStore } from '@origintrail-official/dkg-storage';
+import { sparqlEngineOf, type TripleStore } from '@origintrail-official/dkg-storage';
 import type { SyncRow } from './snapshot-cache.js';
 import { compareRows } from './row-serialization.js';
 
@@ -19,7 +19,11 @@ export function exactGraphSnapshotBatchWidth(
     || pressure.normalQueued > 0 || pressure.normalInflight > 0
     || pressure.ackInflight > 0 || (pressure.healthInflight ?? 0) > 0);
   const busy = pressure && (pressure.backgroundQueued > 0 || pressure.backgroundInflight > 0);
-  const graphLimit = urgent ? 8 : !pressure || busy ? 32 : 64;
+  // Embedded Oxigraph services interactive reads on the same worker and
+  // has no queue signal. Keep each turn short even when no pressure is visible.
+  const graphLimit = pressure
+    ? urgent ? 8 : busy ? 32 : 64
+    : sparqlEngineOf(store) === 'oxigraph' ? 16 : 32;
   const rowLimit = Math.min(2048, remainingRows);
   let rows = 0;
   let width = 0;

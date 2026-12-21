@@ -9,6 +9,16 @@ doc_type: how-to
 
 A node with `marketplace.enabled` buys marketplace services for its agents from a standing plan: each service, its monthly amount, the most it pays per unit, and where the TRAC comes from, the buyer wallet or a Conviction Account that granted it. An epoch is 30 days on mainnet and 1 day on testnet.
 
+## Streaming chat clients
+
+Clients can set `"stream": true` on `POST /api/marketplace/v1/chat/completions`.
+The gateway waits for the paid answer, then sends one server-sent event with
+the complete text or indexed tool calls, a finish event, a usage event with
+the marketplace receipt details, and `[DONE]`. Allow enough time for the full
+answer before the first byte. The seller does not send individual tokens.
+Charges are the same as for a plain call. Refusals keep their HTTP status
+and JSON body.
+
 ## How the node pays
 
 - **Up front, for each epoch.** The plan pays each service's monthly amount when the epoch starts, or when the plan is saved during one. It pays for the next epoch shortly before that epoch begins.

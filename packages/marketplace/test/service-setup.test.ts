@@ -87,14 +87,16 @@ describe('the setups', () => {
     for (const provenance of ['weights-pinned', 'upstream-claimed']) expect(resolveSellerConfig(block(provenance))!.services[0]!.provenance).toBe(provenance);
   });
 
-  it("take a test call's question, and an epoch after the running one to list from", () => {
+  it("take a test call's question, and default new listings to the running epoch", () => {
     expect(parseTestCall({ setup: setup() })).toEqual({ setup: setup(), prompt: TEST_CALL_PROMPT });
     expect(parseTestCall({ setup: setup(), inputs: 'What is a knowledge graph?' }).prompt).toBe('What is a knowledge graph?');
     for (const body of [null, { setup: setup(), inputs: '' }, { setup: setup(), inputs: 'x'.repeat(2_001) }, { setup: setup(), inputs: 7 }]) {
       expect(() => parseTestCall(body)).toThrow(PlanError);
     }
     expect(parseAddService({ setup: setup(), fromEpoch: 8 }, 7)).toEqual({ setup: setup(), fromEpoch: 8 });
-    for (const body of [null, { setup: setup(), fromEpoch: 7 }, { setup: setup(), fromEpoch: 6 }, { setup: setup(), fromEpoch: '8' }]) {
+    expect(parseAddService({ setup: setup() }, 7).fromEpoch).toBe(7);
+    expect(parseAddService({ setup: setup(), fromEpoch: 7 }, 7).fromEpoch).toBe(7);
+    for (const body of [null, { setup: setup(), fromEpoch: null }, { setup: setup(), fromEpoch: 7.5 }, { setup: setup(), fromEpoch: 6 }, { setup: setup(), fromEpoch: '8' }]) {
       expect(() => parseAddService(body, 7)).toThrow(PlanError);
     }
   });

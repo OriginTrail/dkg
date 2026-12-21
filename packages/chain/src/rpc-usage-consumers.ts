@@ -196,7 +196,7 @@ const RPC_USAGE_SNAPSHOT_RAW_CONSUMERS = [
   'queryInferenceStorage.batchState', 'queryInferenceStorage.nonceWord', 'queryInferenceStorage.budgetUsed',
   'queryInferenceStorage.fundingIn', 'queryInferenceStorage.getEpochTotals', 'queryInferenceStorage.getNodeEpoch',
   'shardingTableStorage.getNode', 'randomSamplingStorage.getNodeEpochScore',
-  'profileStorage.profileExists', 'convictionStakingStorage.getNodeStakeV10', 'parametersStorage.minimumStake',
+  'profileStorage.profileExists', 'profileStorage.getName', 'convictionStakingStorage.getNodeStakeV10', 'parametersStorage.minimumStake',
   'parametersStorage.protocolTreasury', 'marketplace wallet balance', 'marketplace wallet nonce', 'marketplace base fee',
   // The seller's earnings: an epoch's operator fee, and the split a claim made of the node's reward.
   'profileStorage.getOperatorFeePercentageByTimestampReverse', 'parametersStorage.maxOperatorFee',
@@ -266,14 +266,16 @@ const RPC_USAGE_SNAPSHOT_HUB_ASSET_NAMES = [
  * v6 adds `serviceSubscriptions.version` and `publishingConviction.version`,
  * which the marketplace reads for an account scheduled in full.
  *
- * v7 adds the OT-RFC-76 reads: `contextGraphs.isAuthorizedAuthor`, the author
+ * v7 adds `profileStorage.getName` for marketplace display names.
+ *
+ * v8 adds the OT-RFC-76 reads: `contextGraphs.isAuthorizedAuthor`, the author
  * gate the publisher asks before it collects ACKs, and
  * `contextGraphs.getPublishers` and `cgStorage.getContextGraphOwner`, which
  * read a graph's publisher list and the wallet that may change it, and
  * `contextGraphs.getCode`, which checks whether a ContextGraphs facade has a
  * method when a call to it failed without revert data or returned no data.
  */
-export const RPC_USAGE_SNAPSHOT_CONSUMER_VOCABULARY_VERSION = 7 as const;
+export const RPC_USAGE_SNAPSHOT_CONSUMER_VOCABULARY_VERSION = 8 as const;
 
 /** Complete closed vocabulary that the cumulative diagnostic may serialize. */
 export const RPC_USAGE_SNAPSHOT_CONSUMERS: readonly string[] = Object.freeze(

@@ -1,7 +1,7 @@
 import type { AssertionFailureResponse } from './assertion-failure-response.js';
 import type { RequestContext } from './context.js';
 import { jsonResponse, sanitizeRpcMessage } from '../http-utils.js';
-import { diagnosticPromoteStage } from '../promote-stage-diagnostics.js';
+import { diagnosticPromoteStage, formatPromoteMessage } from '../promote-stage-diagnostics.js';
 
 export interface PromoteRecoveryContext {
   contextGraphId: string;
@@ -33,7 +33,7 @@ function attributionToken(source: unknown, field: string): string | undefined {
 function promoteRecoveryResponseBody(e: any, context?: PromoteRecoveryContext) {
   return {
     code: e.code,
-    error: sanitizeRpcMessage(e.message ?? String(e)),
+    error: sanitizeRpcMessage(formatPromoteMessage(e, e.message ?? String(e))),
     retryAction: 'resume_existing_knowledge_asset',
     retryPhase: 'swm-share',
     ...(context ? {
@@ -68,7 +68,7 @@ export function classifyPromoteRecoveryError(
     process.stderr.write(`[DKG-Daemon] ${JSON.stringify({
       event: 'knowledge_asset_share_prerequisite_unavailable',
       code: e.code,
-      step: diagnosticPromoteStage(typeof e.message === 'string' ? e.message : ''),
+      step: diagnosticPromoteStage(e),
       ...(causeCode ? { causeCode } : {}),
       ...(causeReason ? { causeReason } : {}),
       ...(causeSite ? { causeSite } : {}),

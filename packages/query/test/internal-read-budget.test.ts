@@ -108,8 +108,14 @@ describe('internal reads leave the caller budget', () => {
     const inner = new OxigraphStore();
     const swm = (n: number) => `${ROOT}/_shared_memory/0xabc/${n}`;
     await inner.insert(Array.from({ length: 1_000 }, (_, n) => quad(swm(n), `urn:s:${n}`, NAME, `"v${n}"`)));
+    const child = `${ROOT}/registered-child`;
+    await inner.insert([
+      quad(`${child}/_meta`, child, RDF_TYPE, 'https://dkg.network/ontology#ContextGraph'),
+      quad(`${child}/_shared_memory/0xabc/1`, 'urn:hidden-child', NAME, '"child"'),
+    ]);
     // A store that offers complete read admission runs the discovery under it; one that does not shares it.
     const store = new Proxy(inner, { get(target, key) {
+      if (key === 'graphEnumerationVisibility' && !owned) return undefined;
       if (key === 'withQueryReadAdmission') return owned ? async (work: () => Promise<unknown>) => work() : undefined;
       const value = Reflect.get(target, key, target);
       return typeof value === 'function' ? value.bind(target) : value;
@@ -130,7 +136,7 @@ describe('internal reads leave the caller budget', () => {
         const answer = await engine.query(sparql, { ...options, materializationBudget: new RecordingBudget(CALLER_LIMIT) });
         expect(answer.bindings).toHaveLength(1);
         // One charge holds every graph name of the context graph; the registry answer is not charged.
-        expect(Math.max(...charges), round).toBeGreaterThanOrEqual(names);
+        expect(Math.max(...charges), round).toBe(names);
         expect(charges.filter(charge => charge >= names), round).toHaveLength(1);
       }
     } finally { await inner.close(); }

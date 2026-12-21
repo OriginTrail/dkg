@@ -12,14 +12,19 @@ import type {
   AsyncPublisherAvailability,
   PublisherRuntime,
 } from '../publisher-runner.js';
-import type { RequestContext as DaemonRequestContext } from './routes/context.js';
+import { PublicRouteRequestContext, type RequestContext as DaemonRequestContext } from './routes/context.js';
 
 /**
  * Plugin-only view of the canonical daemon context. The deprecated aliases are
  * materialized by the plugin dispatcher, so built-in routes cannot accidentally
  * treat them as independent lifecycle state.
  */
-export type RequestContext = DaemonRequestContext & {
+export type RequestContext = PublicRouteRequestContext & {
+  /** Optional compatibility projection. Only accepted credentials are forwarded. */
+  readonly requestIdentity?: {
+    readonly credentialToken: string | undefined;
+    readonly principal: PublicRouteRequestContext['authentication']['principal'];
+  };
   /** @deprecated Use `actor.authentication.acceptedToken`. */
   readonly requestToken: string | undefined;
   /** @deprecated Use publisherState.runtime. */
@@ -31,4 +36,23 @@ export type RequestContext = DaemonRequestContext & {
 export interface RoutePlugin {
   name: string;
   handle(ctx: RequestContext): Promise<void> | void;
+}
+
+// Copy only declared fields. Object spread on a daemon context would carry
+// future internal properties and enumerable symbols across this boundary.
+const publicFields = Object.freeze(Object.keys(new PublicRouteRequestContext()) as (keyof PublicRouteRequestContext)[]);
+
+export function toPluginRequestContext(ctx: DaemonRequestContext): RequestContext {
+  const fields: Partial<PublicRouteRequestContext> = {};
+  for (const key of publicFields) {
+    if (Object.hasOwn(ctx, key)) Reflect.set(fields, key, ctx[key]);
+  }
+  const { acceptedToken, principal } = ctx.actor.authentication;
+  return {
+    ...fields as PublicRouteRequestContext,
+    requestIdentity: { credentialToken: acceptedToken, principal },
+    requestToken: acceptedToken,
+    publisherRuntime: ctx.publisherState.runtime,
+    publisherAvailability: ctx.publisherState.availability,
+  };
 }

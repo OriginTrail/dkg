@@ -265,6 +265,8 @@ export interface MemorySearchResult {
 
 /** Search opts the memory slot passes through. */
 export interface MemorySearchOptions {
+  /** Restrict only project layers; agent-context recall remains unscoped. */
+  subGraphName?: string;
   maxResults?: number;
   minScore?: number;
   sessionKey?: string;

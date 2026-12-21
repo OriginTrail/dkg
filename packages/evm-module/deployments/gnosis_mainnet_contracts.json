@@ -32,7 +32,7 @@
             "gitCommitHash": "ba0f0061868b9138cec3efea4019ee136a3b25d1",
             "deploymentBlock": 46983809,
             "deploymentTimestamp": 1782934045803,
-            "deployed": true
+            "deployed": false
         },
         "WhitelistStorage": {
             "evmAddress": "0x27CAd12da8C3CE8b9ca58BdcaB5A815Bea17a10A",

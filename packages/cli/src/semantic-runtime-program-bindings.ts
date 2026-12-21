@@ -13,8 +13,7 @@ export function validateProgramBindings(value: unknown): asserts value is Semant
   validateBindings(value, false);
 }
 
-/** Durable approvals belong to independent graph owners. Keep the bounded
- * authority surface per graph when their local configurations are merged. */
+/** Durable approvals have no catalog quota. Every grant is still validated. */
 export function validateEffectiveProgramBindings(value: unknown): asserts value is SemanticProgramBinding[] {
   validateBindings(value, true);
 }
@@ -22,7 +21,6 @@ export function validateEffectiveProgramBindings(value: unknown): asserts value 
 function validateBindings(value: unknown, perGraph: boolean): asserts value is SemanticProgramBinding[] {
   if (!Array.isArray(value) || (!perGraph && value.length > 256)) throw new Error('INVALID_PROGRAM_BINDINGS');
   const seen = new Set<string>();
-  const graphCounts = new Map<string, number>();
   for (const binding of value) {
     if (!record(binding)
       || !keys(binding, ['operationIri', 'contextGraphId', 'enabled', 'allowedCallerAgentAddresses', 'executorAgentAddress', 'program', 'query', 'sparqlRead', 'assetCreation', 'localLlm', 'n8n', 'typescript', 'executionLayer', 'authorizationRevision'])
@@ -96,12 +94,6 @@ function validateBindings(value: unknown, perGraph: boolean): asserts value is S
     }
     if (!binding.query && !binding.assetCreation && !binding.sparqlRead && !binding.typescript) throw new Error('EMPTY_PROGRAM_BINDING');
     if (binding.executionLayer !== undefined && !['wm', 'swm', 'vm'].includes(String(binding.executionLayer))) throw new Error('INVALID_EXECUTION_LAYER');
-    if (perGraph) {
-      const graph = binding.contextGraphId as string;
-      const count = (graphCounts.get(graph) ?? 0) + 1;
-      if (count > 256) throw new Error('INVALID_PROGRAM_BINDINGS');
-      graphCounts.set(graph, count);
-    }
     const key = `${binding.contextGraphId}\0${binding.operationIri}`;
     if (seen.has(key)) throw new Error('DUPLICATE_PROGRAM_BINDING');
     seen.add(key);

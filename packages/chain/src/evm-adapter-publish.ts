@@ -33,7 +33,8 @@ import type {
   V10UpdateKAParams,
 } from './chain-adapter.js';
 import { publisherPublishPlanByteSize } from './chain-adapter.js';
-import { computeUpdateACKDigest, AUTHOR_SCHEME_VERSION_V1 } from '@origintrail-official/dkg-core';
+import { beginUpdateBindingSession, resolvedUpdateAckDigest } from './evm-update-bindings.js';
+import { AUTHOR_SCHEME_VERSION_V1 } from '@origintrail-official/dkg-core';
 import { resolveQuotedPublisherCandidatePricing } from './publisher-plan.js';
 import { pcaCoveredCandidatesFirst, reconcilePublisherCandidateFunding, type PublisherPcaPricingEvidence } from './evm-publisher-funding.js';
 import { errorCode, errorMessage } from './evm-adapter-errors.js';
@@ -1121,6 +1122,7 @@ export class PublishMethods extends EVMChainAdapterBase {
     newCatalogLeafCount?: number;
   }): Promise<Uint8Array> {
     await this.init();
+    const session = beginUpdateBindingSession(() => this.hubBindingGeneration);
     if (!this.contracts.knowledgeAssetsLifecycle) {
       throw new Error('KnowledgeAssetsLifecycle contract not deployed');
     }
@@ -1165,25 +1167,9 @@ export class PublishMethods extends EVMChainAdapterBase {
       } catch { /* use 0 */ }
     }
 
-    const burnIds = params.burnTokenIds ?? [];
-    const catalogRoot = params.newCatalogRoot ?? new Uint8Array(32);
-    const catalogCount = BigInt(params.newCatalogLeafCount ?? 0);
-
-    return computeUpdateACKDigest(
-      evmChainId,
-      kav10Address,
-      contextGraphId,
-      params.kaId,
-      preUpdateMerkleRootCount,
-      params.newMerkleRoot,
-      params.newByteSize,
-      newTokenAmount,
-      params.mintAmount ?? 0n,
-      burnIds,
-      BigInt(params.newMerkleLeafCount),
-      catalogRoot,
-      catalogCount,
-    );
+    return resolvedUpdateAckDigest(session, params, {
+      evmChainId, kav10Address, contextGraphId, preUpdateMerkleRootCount, newTokenAmount,
+    });
   }
 
   /**
@@ -1212,6 +1198,7 @@ export class PublishMethods extends EVMChainAdapterBase {
     burnTokenIds: bigint[];
   }> {
     await this.init();
+    const session = beginUpdateBindingSession(() => this.hubBindingGeneration);
 
     const kas = this.contracts.knowledgeAssetStorage;
 
@@ -1245,6 +1232,7 @@ export class PublishMethods extends EVMChainAdapterBase {
       userProvidedNewTokenAmount: params.userProvidedNewTokenAmount,
     });
 
+    session.assertCurrent();
     return {
       contextGraphId,
       preUpdateMerkleRootCount,
@@ -1256,6 +1244,7 @@ export class PublishMethods extends EVMChainAdapterBase {
 
   async updateKnowledgeCollectionV10(params: V10UpdateKAParams): Promise<TxResult> {
     await this.init();
+    const session = beginUpdateBindingSession(() => this.hubBindingGeneration);
 
     if (!this.contracts.knowledgeAssetsLifecycle) {
       throw new Error('KnowledgeAssetsLifecycle contract not deployed — cannot update via V10 path.');
@@ -1357,19 +1346,11 @@ export class PublishMethods extends EVMChainAdapterBase {
     // `publisherNodeR`/`publisherNodeVS` — `publisherNodeIdentityId`
     // remains as a self-claimed attribution target only.
 
+    session.assertCurrent();
     let ackSigs = params.ackSignatures ?? [];
     if (ackSigs.length === 0) {
-      const ackDigest = await this.computeV10UpdateAckDigest({
-        kaId: params.kaId,
-        newMerkleRoot: params.newMerkleRoot,
-        newByteSize: params.newByteSize,
-        newMerkleLeafCount: params.newMerkleLeafCount ?? 0,
-        mintAmount: params.mintAmount !== undefined ? BigInt(params.mintAmount) : undefined,
-        burnTokenIds: burnIds,
-        newTokenAmount: params.newTokenAmount,
-        boundNewTokenAmount: newTokenAmount,
-        newCatalogRoot: params.newCatalogRoot,
-        newCatalogLeafCount: params.newCatalogLeafCount,
+      const ackDigest = resolvedUpdateAckDigest(session, params, {
+        evmChainId, kav10Address, contextGraphId, preUpdateMerkleRootCount, newTokenAmount,
       });
       const raw = ethers.Signature.from(await signer.signMessage(ackDigest));
       ackSigs = [{ identityId, r: ethers.getBytes(raw.r), vs: ethers.getBytes(raw.yParityAndS) }];
@@ -1442,6 +1423,7 @@ export class PublishMethods extends EVMChainAdapterBase {
       'update',
       params.onBroadcast,
       async (ctx) => {
+        session.assertCurrent();
         // #953: approve INSIDE the per-wallet lock (it sends its own tx on
         // `signer`) so a concurrent same-wallet update/publish can't race on
         // the approve nonce.
@@ -1453,7 +1435,8 @@ export class PublishMethods extends EVMChainAdapterBase {
           false,
           ctx.sendContractTransaction,
         );
-        return this.signPreparedTransaction(await this.prepareV10WithAllowanceRecovery(
+        session.assertCurrent();
+        const prepared = await this.prepareV10WithAllowanceRecovery(
           signer,
           ka as Contract,
           'update',
@@ -1462,7 +1445,9 @@ export class PublishMethods extends EVMChainAdapterBase {
           newTokenAmount,
           'approve V10 update TRAC (forced re-approve, #888)',
           ctx.sendContractTransaction,
-        ));
+        );
+        session.assertCurrent();
+        return this.signPreparedTransaction(prepared);
       },
       (preBroadcastTxHash) => {
         throw new Error(

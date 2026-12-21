@@ -11,7 +11,8 @@ import { didSyncFailAfterAnswer, didSyncPeerRespond, isSyncTransportFailure } fr
 import { fetchSyncPages } from '../src/sync/requester/page-fetch.js';
 import { runSharedMemorySync } from '../src/sync/requester/shared-memory-sync.js';
 import type { SyncWorkAdmission } from '../src/sync/work-admission.js';
-import { ctx, noop, quad, sharedMemoryProcessResult } from './_helpers/sync-requester-fixtures.js';
+import type { SyncPageResult } from '../src/sync/requester/page-fetch.js';
+import { ctx, noop, pageResult, quad, sharedMemoryProcessResult } from './_helpers/sync-requester-fixtures.js';
 
 const PEER = '12D3KooWFirstPageResetPeer';
 const CG = 'urn:test:new-empty-public-graph';
@@ -176,5 +177,82 @@ describe('the shared-memory requester counts each such peer once', () => {
     const summary = await syncFrom(peerServing(1));
 
     expect(summary).toMatchObject({ failedPeers: 0, failedPhases: 1, timedOutPhases: 0 });
+  });
+});
+
+describe('the requester notes a metadata phase the peer began to answer and that then timed out', () => {
+  /** Runs one round whose metadata phase ends on `meta`; a data phase would complete empty. */
+  function syncEndingOn(
+    meta: SyncPageResult,
+    options: { readonly continuationYielded?: boolean } = {},
+  ) {
+    const common = {
+      ctx,
+      remotePeerId: PEER,
+      contextGraphIds: [CG],
+      createContextGraphSyncDeadline: () => Date.now() + 60_000,
+      fetchSyncPages: async (
+        _ctx: unknown, _peer: string, contextGraphId: string, _includeSharedMemory: boolean, phase: string,
+      ) => (phase === 'meta' ? meta : pageResult(contextGraphId, phase)),
+      processSharedMemoryBatch: async () => sharedMemoryProcessResult(),
+      ensureContextGraph: async () => {},
+      storeInsert: async () => {},
+      deleteCheckpoint: () => {},
+      setCheckpoint: () => {},
+      ensureOwnedMap: () => new Map(),
+      logInfo: noop,
+      logWarn: noop,
+      logDebug: noop,
+    };
+    if (options.continuationYielded === undefined) {
+      // A catch-up round stops at the first phase that timed out.
+      return runSharedMemorySync({ ...common, mode: { kind: 'ordinary' }, stopOnBackoffWorthyFailure: true });
+    }
+    return runSharedMemorySync({
+      ...common,
+      mode: {
+        kind: 'selected-recovery',
+        recoveryGuard: { signal: new AbortController().signal, assertCurrent: noop },
+        // A selected transfer that kept the prefix, and yielded its turn.
+        metadataFetcher: {
+          fetch: async () => ({ result: meta, continuationYielded: options.continuationYielded! }),
+          release: noop,
+        },
+      },
+    });
+  }
+
+  const timedOut = (bytesReceived: number) => pageResult(CG, 'meta', {
+    quads: bytesReceived > 0 ? [quad('urn:delivered')] : [],
+    bytesReceived,
+    nextOffset: bytesReceived > 0 ? 1 : 0,
+    timedOut: true,
+    completed: false,
+  });
+
+  it('when the phase stopped the round after the peer sent bytes', async () => {
+    const summary = await syncEndingOn(timedOut(512));
+
+    expect(summary.timedOutPhases).toBe(1);
+    expect(summary.interruptedAnswerPhases).toBe(1);
+  });
+
+  it('when the phase yielded its kept prefix after the peer sent bytes', async () => {
+    const summary = await syncEndingOn(timedOut(512), { continuationYielded: true });
+
+    expect(summary.metadataContinuationYields).toBe(1);
+    expect(summary.interruptedAnswerPhases).toBe(1);
+  });
+
+  it.each([
+    ['stopped the round', undefined],
+    ['yielded its turn', true],
+  ] as const)('not when the phase %s before any byte arrived', async (_label, continuationYielded) => {
+    const summary = await syncEndingOn(
+      timedOut(0),
+      continuationYielded === undefined ? {} : { continuationYielded },
+    );
+
+    expect(summary.interruptedAnswerPhases).toBeUndefined();
   });
 });

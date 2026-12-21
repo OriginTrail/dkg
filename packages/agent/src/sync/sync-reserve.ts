@@ -23,16 +23,9 @@ export interface SyncReserve {
 
 type CapacityLimits = { queueLimit?: number | null; inflightLimit?: number | null };
 
-const reserves = new WeakMap<object, readonly SyncReserve[]>();
-
-/** Record a resolved sync policy's reserves, like its other limits. A reserve of 0 slots is off. */
-export function recordSyncReserves(policy: object, ...policyReserves: SyncReserve[]): void {
-  reserves.set(policy, Object.freeze(policyReserves.filter((reserve) => reserve.maxInflight > 0)));
-}
-
 /** The reserve of `pool` that a policy holds, unless it is off. */
-export function syncReserveOf(policy: object, pool: string): SyncReserve | undefined {
-  return reserves.get(policy)?.find((reserve) => reserve.pool === pool);
+export function syncReserveOf(reserves: readonly SyncReserve[], pool: string): SyncReserve | undefined {
+  return reserves.find((reserve) => reserve.pool === pool);
 }
 
 /**
@@ -43,10 +36,10 @@ export function syncReserveOf(policy: object, pool: string): SyncReserve | undef
  */
 export function withSyncReserveCapacity(
   capacity: SchedulerPressureCapacity,
-  policy: object,
+  reserves: readonly SyncReserve[],
 ): SchedulerPressureCapacity {
   if (!capacity.inflightLimit) return capacity;
-  return (reserves.get(policy) ?? []).reduce((grown, reserve) => {
+  return reserves.reduce((grown, reserve) => {
     const grow = (limits: CapacityLimits) => ({
       ...limits,
       queueLimit: (limits.queueLimit ?? 0) + (reserve.queue?.limit ?? 0),

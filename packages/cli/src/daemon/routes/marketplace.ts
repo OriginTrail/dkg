@@ -30,7 +30,7 @@ import {
   accountsAccessView,
   addBuyer,
   buyerConsent,
-  catalogView,
+  catalogView, activityView, reconciliationView,
   contractsView,
   dryRunView,
   fundingView,
@@ -247,12 +247,12 @@ async function answer(buyer: Buyer, method: string, route: string, ctx: RequestC
     if (!canAdministerNode(ctx.actor.authentication)) throw new MarketplaceRefusal('NodeAdminRequired');
     const { epoch } = await buyer.chain.getEpochTimes();
     const asked = url.searchParams.get('epoch');
-    return gatewayOf(ctx).activity(asked === null ? epoch : parseEpoch(asked, epoch), url.searchParams.get('key') ?? undefined);
+    return activityView(gatewayOf(ctx), asked === null ? epoch : parseEpoch(asked, epoch), url.searchParams.get('key') ?? undefined);
   }
   if (method === 'GET' && route === '/reconciliation') {
     const { epoch } = await buyer.chain.getEpochTimes();
     const asked = url.searchParams.get('epoch');
-    return gatewayOf(ctx).reconciliation(asked === null ? epoch : parseEpoch(asked, epoch));
+    return reconciliationView(gatewayOf(ctx), asked === null ? epoch : parseEpoch(asked, epoch));
   }
   const statements = await statementsRouteAnswer(buyer, method, route, ctx);
   if (statements !== undefined) return statements;

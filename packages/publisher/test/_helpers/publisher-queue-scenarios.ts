@@ -188,7 +188,7 @@ export async function runPublisherWorkload(
  * because the AC2 lane trace compares that workload, call for call, with the base SHA, which has no page read.
  *
  * Three jobs are admitted (the control calls), then a walk of the listing in pages of two, a graph-scoped page, a
- * status page and the stats COUNT. The page and stats calls must resolve to the caller's lane and carry no control tag.
+ * status page and the stats COUNT, followed by the startup probe. These reads must resolve to the caller's lane and carry no control tag.
  */
 export async function runPublisherPagingScenario(
   stack: PublisherStack,
@@ -208,6 +208,7 @@ export async function runPublisherPagingScenario(
       await publisher.listPage({ limit: 2, cursor: first.nextCursor! });
       await publisher.listPage({ contextGraphId: 'music-social', status: 'accepted' });
       await publisher.getStats();
+      await publisher.hasIncludedJobs();
     });
     return { stack, calls, handlerObservations: [] };
   } finally {

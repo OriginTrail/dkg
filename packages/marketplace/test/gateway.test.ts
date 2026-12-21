@@ -8,7 +8,7 @@
  * across epochs, the keys' scopes, and what landed: the held value at the gateway's
  * tick, reconciliation, and an ended epoch made final.
  */
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -131,6 +131,26 @@ afterEach(async () => {
 });
 
 describe('a call through the gateway', () => {
+  it('trades through a live Hub replacement with a warm seller, router and gateway and a restarted buyer', async () => {
+    await setUp();
+    expect((await call()).status).toBe(200);
+    const old = await chain.getMarketplaceContracts();
+    const replacement = requestDomain(old.chainId, ethers.Wallet.createRandom().address);
+    vi.spyOn(chain, 'getMarketplaceContracts').mockResolvedValue({
+      ...old, requestDomain: replacement, queryInferenceStorage: replacement.verifyingContract,
+    });
+    await seller.tick();
+    expect(await router.pick(SERVICE, 1, 100n)).toBeNull();
+    const { signature: _before, ...terms } = offers[0]!;
+    offers = [await signServiceOffer(chain, NODE.address, replacement, { ...terms, signedAt: 2 })];
+    expect((await call()).status).toBe(200);
+    const restarted = new Gateway({ ...gatewayDeps, keys: new AccessKeys(join(dir, 'buyer')), router: new Router({
+      chain, offers: async () => offers, quote: async (_peer, services) => seller.quote({ services }),
+    }) });
+    await restarted.load();
+    expect((await call(CHAT, restarted)).status).toBe(200);
+  });
+
   it('is served by the routed seller, its receipt checked and kept, and the answer is OpenAI-shaped', async () => {
     await setUp();
     expect(body(await gateway.models())).toEqual({ object: 'list', data: [{ id: MODEL, object: 'model', owned_by: 'dkg-marketplace', service_id: SERVICE }] });
@@ -268,7 +288,7 @@ describe('a call through the gateway', () => {
 
   it('refuses a bad body, and a call larger than a seller takes without blaming the seller', async () => {
     await setUp(10n ** 12n);
-    for (const bad of [{ ...CHAT, model: '' }, { ...CHAT, stream: true }, { ...CHAT, messages: [] }, null]) {
+    for (const bad of [{ ...CHAT, model: '' }, { ...CHAT, stream: 'yes' }, { ...CHAT, messages: [] }, null]) {
       expect((await call(bad)).status).toBe(400);
     }
     const large = await call({ ...CHAT, messages: [{ role: 'user', content: 'x'.repeat(600 * 1024) }] });
@@ -629,6 +649,99 @@ describe('landing, reconciliation and pruning', () => {
     seller.lander.landNow();
     expect(await seller.lander.tick()).toMatchObject({ sent: [expect.anything()] });
   }
+
+  it.each(['early', 'end', 'opening', 'intermediate', 'offline'])('upgrades legacy digests at the %s binding', async binding => {
+    const early = binding === 'early';
+    await setUp();
+    const { epoch } = await chain.getEpochTimes();
+    const original = (await chain.getMarketplaceContracts()).requestDomain;
+    expect((await call()).status).toBe(200);
+    laterBy(31);
+    await landAll();
+    const file = join(dir, 'buyer', BUYER_LEDGER_FILE);
+    const journal = await readFile(file, 'utf8');
+    expect(journal).toContain('receiptDigest');
+    await writeFile(file, journal.split('\n').map(line => {
+      if (!line) return line;
+      const e = JSON.parse(line);
+      delete e.receiptDigest;
+      return JSON.stringify(e);
+    }).join('\n'));
+    const restart = async () => {
+      const keys = new AccessKeys(join(dir, 'buyer'));
+      const snapshots = keys.ledger.callsOf.bind(keys.ledger);
+      vi.spyOn(keys.ledger, 'callsOf').mockImplementation(e => snapshots(e).map(r => ({ ...r })));
+      const g = new Gateway({ ...gatewayDeps, keys });
+      await g.load();
+      return g;
+    };
+    if (early) await restart();
+    vi.spyOn(mock, 'getEvmChainId').mockResolvedValue((await mock.getEvmChainId()) + 1n);
+    const upgraded = await restart();
+    if (!early) {
+      await expect(upgraded.reconciliation(epoch)).rejects.toThrow('historical signing domain');
+      const landed = await chain.listReceiptsLanded(subscriptionIdOf(NODE.address, epoch));
+      const block = landed.groups[0]!.blockNumber;
+      const current = (await chain.getMarketplaceContracts()).requestDomain;
+      if (binding === 'offline') {
+        const preserved = await readFile(file, 'utf8');
+        const records = preserved.trim().split('\n').map(line => JSON.parse(line));
+        expect(records.map(r => r.type)).toEqual(expect.arrayContaining(['call', 'nonce']));
+        expect(records.some(r => r.type === 'final')).toBe(false);
+        mock.__advanceEpoch();
+        mock.__advanceEpoch();
+        await expect(upgraded.tick()).rejects.toThrow('historical signing domain');
+        expect(await readFile(file, 'utf8')).toBe(preserved);
+      }
+      chain.marketplaceDomainHistory = async function* (blocks) {
+        expect(blocks).toContain(block);
+        if (binding !== 'end') yield current;
+        if (binding === 'intermediate') yield { ...current, chainId: current.chainId + 1 };
+        yield original;
+        throw new Error('should stop after verifying the last receipt');
+      };
+    }
+    const recovered = binding === 'offline' ? await restart() : upgraded;
+    if (binding === 'offline') await recovered.tick();
+    expect((await recovered.reconciliation(epoch)).rows[0]!.landed.matched).toBe(1);
+    if (binding !== 'offline') expect(await readFile(file, 'utf8')).toContain('receiptDigest');
+    delete chain.marketplaceDomainHistory;
+    const restarted = await restart();
+    mock.__advanceEpoch();
+    mock.__advanceEpoch();
+    await restarted.tick();
+    expect(await restarted.reconciliation(epoch)).toMatchObject({
+      final: true, rows: [{ landed: { count: 1, matched: 1 } }],
+    });
+  });
+
+  it('matches both signing domains after a restart and finalization', async () => {
+    await setUp();
+    const { epoch } = await chain.getEpochTimes();
+    expect((await call()).status).toBe(200);
+    laterBy(31);
+    await landAll();
+    expect((await gateway.reconciliation()).rows[0]!.landed.matched).toBe(1);
+    vi.mocked(chain.getEpochTimes).mockRestore();
+    // The mock contract derives both its verification and request domains from chainId.
+    vi.spyOn(mock, 'getEvmChainId').mockResolvedValue((await mock.getEvmChainId()) + 1n);
+    await seller.tick();
+    const { requestDomain: current } = await chain.getMarketplaceContracts();
+    const { signature: _old, ...terms } = offers[0]!;
+    offers = [await signServiceOffer(chain, NODE.address, current, { ...terms, signedAt: 2 })];
+    expect((await call()).status).toBe(200);
+    laterBy(31);
+    await landAll();
+    const restarted = new Gateway({ ...gatewayDeps, keys: new AccessKeys(join(dir, 'buyer')) });
+    await restarted.load();
+    expect((await restarted.reconciliation(epoch)).rows[0]!.landed).toMatchObject({ count: 2, matched: 2 });
+    mock.__advanceEpoch();
+    mock.__advanceEpoch();
+    await restarted.tick();
+    expect(await restarted.reconciliation(epoch)).toMatchObject({
+      final: true, rows: [{ landed: { count: 2, matched: 2 } }],
+    });
+  });
 
   it('takes the receipts that landed out of the held value at its tick, and matches them to what landed', async () => {
     // 1,000 wei: the soft ceiling is 950, and a call costs 120 and may cost 620.

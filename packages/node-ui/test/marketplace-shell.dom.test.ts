@@ -13,7 +13,6 @@ import { useTabsStore } from '../src/ui/stores/tabs.js';
 import { TABS_STORAGE_KEY, restoreWorkspace } from '../src/ui/stores/tabsWorkspace.js';
 import { useLayoutStore } from '../src/ui/stores/layout.js';
 import { useProjectsStore } from '../src/ui/stores/projects.js';
-import { MARKETPLACE_FLAG_KEY, activateMarketplaceFromUrl } from '../src/ui/marketplace/tabs.js';
 import { useSubpages } from '../src/ui/marketplace/subpages.js';
 import { fixtureFetch } from '../src/ui/marketplace/api/fixture-node.js';
 import { byTestId, click, mount, unmountAll } from './helpers/marketplace-render.js';
@@ -30,7 +29,7 @@ const VIEWS = [
   { row: 'Overview', path: '/marketplace', page: 'overview', view: 'mkt-overview', loaded: 'ok' },
   { row: 'Browse', path: '/marketplace/browse', page: 'browse', view: 'mkt-marketplace', loaded: 'ok' },
   { row: 'Plans', path: '/marketplace/plans', page: 'plans', view: 'mkt-plans', loaded: 'active' },
-  { row: 'Access', path: '/marketplace/access', page: 'access', view: 'mkt-access', loaded: 'ok' },
+  { row: 'API keys', path: '/marketplace/access', page: 'access', view: 'mkt-access', loaded: 'ok' },
   { row: 'Operate', path: '/marketplace/operate', page: 'operate', view: 'mkt-operate', loaded: 'active' },
 ] as const;
 
@@ -128,7 +127,6 @@ describe('marketplace in the shell', () => {
   });
 
   it('opens Overview, Browse, Plans, Access and Operate from their sidebar rows, each its own view in the one tab, and the address follows', async () => {
-    localStorage.setItem(MARKETPLACE_FLAG_KEY, '1');
     const at = { current: '' };
     const shell = await mount(shellAt('/', at));
     expect(byTestId(shell, 'dashboard')).not.toBeNull();
@@ -142,7 +140,6 @@ describe('marketplace in the shell', () => {
   });
 
   it.each(VIEWS)('lands a deep link to $path on its view, once the section is enabled', async (v) => {
-    localStorage.setItem(MARKETPLACE_FLAG_KEY, '1');
     const at = { current: '' };
     const shell = await mount(shellAt(v.path, at));
     await showsOnly(shell, v);
@@ -150,7 +147,6 @@ describe('marketplace in the shell', () => {
   });
 
   it('takes Back to the page before, in the same tab', async () => {
-    localStorage.setItem(MARKETPLACE_FLAG_KEY, '1');
     const at: { current: string; back?: () => void } = { current: '' };
     const shell = await mount(shellAt('/', at));
     const [, , plans, access] = VIEWS;
@@ -164,7 +160,6 @@ describe('marketplace in the shell', () => {
   });
 
   it('restores a saved per-page tab as the one tab on its page, from the root address', async () => {
-    localStorage.setItem(MARKETPLACE_FLAG_KEY, '1');
     // Reloaded at `/`: the address comes from the restored workspace alone.
     restoreSaved({ tabs: [{ id: 'marketplace-operate', label: 'Operate' }], activeTabId: 'marketplace-operate' });
     expect(useTabsStore.getState().tabs.map((t) => t.id)).toEqual(['dashboard', 'marketplace']);
@@ -176,7 +171,6 @@ describe('marketplace in the shell', () => {
   });
 
   it('opens the page of an inactive saved per-page tab chosen in the tab bar', async () => {
-    localStorage.setItem(MARKETPLACE_FLAG_KEY, '1');
     restoreSaved({ tabs: [{ id: 'marketplace-plans', label: 'Plans' }], activeTabId: 'dashboard' });
     const at = { current: '' };
     const shell = await mount(shellAt('/', at));
@@ -189,7 +183,6 @@ describe('marketplace in the shell', () => {
   });
 
   it('merges several saved per-page tabs into one tab, on the active one\'s page', async () => {
-    localStorage.setItem(MARKETPLACE_FLAG_KEY, '1');
     restoreSaved({
       tabs: [{ id: 'marketplace-plans', label: 'Plans' }, { id: 'marketplace-access', label: 'Access' }],
       activeTabId: 'marketplace-access',
@@ -205,7 +198,6 @@ describe('marketplace in the shell', () => {
   });
 
   it('restores an active Overview tab on Overview, with an old per-page tab open beside it', async () => {
-    localStorage.setItem(MARKETPLACE_FLAG_KEY, '1');
     restoreSaved({ tabs: [{ id: 'marketplace', label: 'NS Marketplace' }, { id: 'marketplace-plans', label: 'Plans' }], activeTabId: 'marketplace' });
     const at = { current: '' };
     const shell = await mount(shellAt('/', at));
@@ -215,7 +207,6 @@ describe('marketplace in the shell', () => {
   });
 
   it('closes the one tab for good after restoring a saved per-page tab', async () => {
-    localStorage.setItem(MARKETPLACE_FLAG_KEY, '1');
     restoreSaved({ tabs: [{ id: 'marketplace-plans', label: 'Plans' }], activeTabId: 'dashboard' });
     const at = { current: '' };
     const shell = await mount(shellAt('/marketplace/access', at));
@@ -228,7 +219,6 @@ describe('marketplace in the shell', () => {
   });
 
   it('reopens the marketplace tab on the page it showed before a reload', async () => {
-    localStorage.setItem(MARKETPLACE_FLAG_KEY, '1');
     // Plans was the page; the saved workspace has the one marketplace tab active.
     useTabsStore.setState({ locations: { marketplace: '/marketplace/plans' } });
     useTabsStore.setState({ tabs: [{ id: 'dashboard', label: 'Dashboard', closable: false }, { id: 'marketplace', label: 'NS Marketplace', closable: true }], activeTabId: 'marketplace' });
@@ -240,7 +230,6 @@ describe('marketplace in the shell', () => {
   });
 
   it('goes back to its page after another tab, and keeps it for a reload made from that tab', async () => {
-    localStorage.setItem(MARKETPLACE_FLAG_KEY, '1');
     const at = { current: '' };
     const shell = await mount(shellAt('/marketplace', at));
     const plans = VIEWS[2];
@@ -255,7 +244,6 @@ describe('marketplace in the shell', () => {
   });
 
   it('opens the marketplace tab on its saved page when chosen after a reload on another tab', async () => {
-    localStorage.setItem(MARKETPLACE_FLAG_KEY, '1');
     useTabsStore.setState({ locations: { marketplace: '/marketplace/plans' } });
     useTabsStore.setState({ tabs: [{ id: 'dashboard', label: 'Dashboard', closable: false }, { id: 'marketplace', label: 'NS Marketplace', closable: true }], activeTabId: 'dashboard' });
     const at = { current: '' };
@@ -268,7 +256,6 @@ describe('marketplace in the shell', () => {
   });
 
   it('lets a marketplace address win over the saved page', async () => {
-    localStorage.setItem(MARKETPLACE_FLAG_KEY, '1');
     useTabsStore.setState({ locations: { marketplace: '/marketplace/plans' } });
     const at = { current: '' };
     const shell = await mount(shellAt('/marketplace/access', at));
@@ -278,7 +265,6 @@ describe('marketplace in the shell', () => {
   });
 
   it('switches the page inside the one tab from a link on Overview, and Back returns to Overview', async () => {
-    localStorage.setItem(MARKETPLACE_FLAG_KEY, '1');
     useSubpages.setState({ plans: 'history' });
     const at: { current: string; back?: () => void } = { current: '' };
     const shell = await mount(shellAt('/marketplace', at));
@@ -294,12 +280,10 @@ describe('marketplace in the shell', () => {
     expectAt(shell, at, overview);
   });
 
-  it('lands a first visit through a link that enables the section on the view it names', async () => {
-    // As the app starts: the link's ?marketplace turns the section on before anything renders.
-    window.history.replaceState({}, '', '/marketplace/access?marketplace');
-    activateMarketplaceFromUrl();
+  it('lands a first visit through a link on the view it names', async () => {
+    window.history.replaceState({}, '', '/marketplace/access');
     const at = { current: '' };
-    const shell = await mount(shellAt('/marketplace/access?marketplace', at));
+    const shell = await mount(shellAt('/marketplace/access', at));
     const access = VIEWS[3];
     await showsOnly(shell, access);
     expectAt(shell, at, access);

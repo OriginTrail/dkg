@@ -1,6 +1,6 @@
 import { handlePublicSnapshotJob } from './public-snapshot-job.js';
 import { handlePublicCheckpointJob } from './public-checkpoint-job.js';
-import { requireContextGraphReadAuthority } from './context-graph-read-authority.js';
+import { hasNodeOperatorReadAccess, requireContextGraphReadAuthority } from './context-graph-read-authority.js';
 import { handleContextGraphPublishers } from './context-graph-publishers.js';
 import { parseContextGraphListQuery } from './context-graph-list-query.js';
 // daemon/routes/context-graph.ts
@@ -183,15 +183,13 @@ import {
 } from '../state.js';
 import {
   type CatchupJobState,
-  type CatchupJob,
   type CatchupTracker,
   toCatchupStatusResponse,
 } from '../types.js';
 import {
   recordCatchupRequest,
-  recordSyntheticCatchupJob,
 } from '../catchup-telemetry.js';
-import { startContextGraphCatchupJob } from '../context-graph-catchup-job.js';
+import { startContextGraphCatchupJob, createSyntheticCatchupJob } from '../context-graph-catchup-job.js';
 import { followContextGraphCatchupJob } from '../context-graph-readiness-repeat.js';
 import { createStoreQueryRequestLifecycle } from '../store-query-lifecycle.js';
 import { mayFollowOnChainIdToRow } from '../context-graph-on-chain-id-gate.js';
@@ -1078,13 +1076,8 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
     try {
       if (!(await requireContextGraphReadAuthority(ctx, contextGraphId))) return;
       const registered = await agent.listSubGraphs(contextGraphId!);
-      // Enumerate named graphs through the graph-set index, then aggregate
-      // exact-IRI query batches. Sub-graph ownership is inferred from the
-      // named-graph path segment after the context-graph id:
-      //   did:dkg:context-graph:<cg>/<subGraph>/assertion/<author>/<name>
-      //   did:dkg:context-graph:<cg>/<subGraph>   (committed sub-graph view)
-      // Unlike the old GRAPH ?g aggregate, this never creates a giant VALUES
-      // allow-list or an unbounded CartesianProductJoinIterator in Oxigraph.
+      // Batch exact names from the graph-set index. Registered subgraphs are
+      // distinct from root chat assertions, which have their own session API.
       const counts = new Map<string, { entityCount: number; tripleCount: number }>();
       try {
         const prefix = `did:dkg:context-graph:${contextGraphId}/`;
@@ -1118,7 +1111,10 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
         entityCount: counts.get(sg.name)?.entityCount ?? 0,
         tripleCount: counts.get(sg.name)?.tripleCount ?? 0,
       }));
-      return jsonResponse(res, 200, { contextGraphId, subGraphs: items });
+      const rootMemory = hasNodeOperatorReadAccess(ctx) && memoryManager?.contextGraphId === contextGraphId
+        ? { view: 'working-memory', sessions: '/api/memory/sessions' }
+        : undefined;
+      return jsonResponse(res, 200, { contextGraphId, subGraphs: items, rootMemory });
     } catch (err: any) {
       if (err.message?.includes("not found") || err.message?.includes("Invalid")) {
         return jsonResponse(res, 400, { error: err.message });
@@ -2157,24 +2153,10 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
           return catchupShuttingDownResponse(res, shouldSyncSharedMemory);
         }
         effectiveSyncMode = lifetimeMutation.syncMode;
-        const jobId = reusableDoneJob?.jobId ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-        if (!reusableDoneJob) {
-          const syntheticJob: CatchupJob = {
-            jobId,
-            contextGraphId,
-            includeWorkspace: shouldSyncSharedMemory,
-            status: "done",
-            durablePlane: readAuthority.registration === 'unregistered' ? 'not-applicable' : 'required',
-            queuedAt: Date.now(),
-            startedAt: Date.now(),
-            finishedAt: Date.now(),
-          };
-          catchupTracker.jobs.set(jobId, syntheticJob);
-          catchupTracker.latestByContextGraph.set(contextGraphId, jobId);
-          // Born terminal, so its I8 point is owed right here — there is no
-          // continuation that could later emit it. No I9: it never ran.
-          recordSyntheticCatchupJob(syntheticJob);
-        }
+        const jobId = (reusableDoneJob ?? createSyntheticCatchupJob(catchupTracker, {
+          contextGraphId, includeWorkspace: shouldSyncSharedMemory,
+          durablePlane: readAuthority.registration === 'unregistered' ? 'not-applicable' : 'required',
+        })).jobId;
         recordCatchupRequest(
           reusableDoneJob ? 'ready_replay' : 'ready_synthetic',
           shouldSyncSharedMemory,

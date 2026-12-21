@@ -24,9 +24,10 @@
  * cadence still recovers a head that is served later.
  */
 
+import { mapWithConcurrencySettled } from '../map-with-concurrency.js';
 import type { Rfc64PublicCatalogCurrentHeadScopeV1 } from './public-catalog-current-head-discovery-v1.js';
 import type { Rfc64PublicCatalogHeadAnnouncementV1 } from './public-catalog-transport-v1.js';
-import { rfc64ReceiverHeadKeyV1 } from './public-catalog-receiver-task-lifecycle-v1.js';
+import { rfc64ReceiverHeadKeyV1, rfc64ReceiverCatalogScopeKeyV1 } from './public-catalog-receiver-task-lifecycle-v1.js';
 
 /**
  * Delay armed AFTER a re-pull pass completes, before the next pass may start.
@@ -149,8 +150,27 @@ export class Rfc64AnnouncedHeadRetryScheduleV1 {
   }
 }
 
+interface AnnouncedHeadPullV1 {
+  readonly scope: Readonly<Rfc64PublicCatalogCurrentHeadScopeV1>;
+  readonly announcement: Rfc64PublicCatalogHeadAnnouncementV1;
+  readonly remotePeerIds: ReadonlySet<string>;
+}
+
+export interface AnnouncedHeadFailureV1 extends AnnouncedHeadPullV1 {
+  readonly attempts: number;
+}
+
+// Snapshot membership too. A callback must never gain access to the lane's Set.
+function pullView({ scope, announcement, remotePeerIds }: AnnouncedCurrentHeadTargetV1): AnnouncedHeadPullV1 {
+  return { scope, announcement, remotePeerIds: new Set(remotePeerIds) };
+}
+
+function failureView(target: AnnouncedCurrentHeadTargetV1): AnnouncedHeadFailureV1 {
+  return { ...pullView(target), attempts: target.attempts };
+}
+
 /** One announced scope whose current head the lane pulls. */
-export interface AnnouncedCurrentHeadTargetV1 {
+interface AnnouncedCurrentHeadTargetV1 {
   readonly scope: Readonly<Rfc64PublicCatalogCurrentHeadScopeV1>;
   readonly remotePeerIds: Set<string>;
   /** Highest policy-admitted announcement for the scope; drives the applied check. */
@@ -267,14 +287,122 @@ export function compareCatalogVersionsV1(left: string, right: string): -1 | 0 | 
   return l < r ? -1 : l > r ? 1 : 0;
 }
 
-export function announcedCurrentHeadScopeKeyV1(
-  scope: Readonly<Rfc64PublicCatalogCurrentHeadScopeV1>,
-): string {
-  return [
-    scope.networkId,
-    scope.contextGraphId,
-    scope.subGraphName ?? '',
-    scope.authorAddress,
-    scope.catalogEra,
-  ].join('\n');
+/** Discovery and delivered announcements share exactly the receiver scope identity. */
+export const announcedCurrentHeadScopeKeyV1 = rfc64ReceiverCatalogScopeKeyV1;
+
+/** Own every pending/in-flight transition; the service owns I/O and observation. */
+export class Rfc64AnnouncedCurrentHeadLaneV1 {
+  readonly #targets = new Map<string, AnnouncedCurrentHeadTargetV1>();
+  readonly #inFlight = new Map<string, Set<AnnouncedCurrentHeadTargetV1>>();
+  readonly #retry: Rfc64AnnouncedHeadRetryScheduleV1;
+  constructor(private readonly options: {
+    intervalMs: number; maxScopes: number; maxProviders: number; maxAttempts: number;
+  }) { this.#retry = new Rfc64AnnouncedHeadRetryScheduleV1(options); }
+
+  get maxAttempts(): number { return this.options.maxAttempts; }
+  get size(): number { return this.#targets.size; }
+  clear(): void { this.#targets.clear(); this.#inFlight.clear(); }
+  forget(contextGraphId: string): void {
+    for (const [key, target] of this.#targets) {
+      if (target.scope.contextGraphId === contextGraphId) this.#targets.delete(key);
+    }
+  }
+  outstanding(contextGraphId: string): readonly Rfc64PublicCatalogHeadAnnouncementV1[] {
+    return [...this.#inFlight.values()].flatMap(targets => [...targets])
+      .concat([...this.#targets.values()].filter(target => target.pullRequested))
+      .filter(target => target.scope.contextGraphId === contextGraphId)
+      .map(target => target.announcement);
+  }
+  settleSatisfied(announcement: Rfc64PublicCatalogHeadAnnouncementV1, isSatisfied: () => boolean): boolean {
+    const key = announcedCurrentHeadScopeKeyV1(announcement);
+    const retained = this.#targets.get(key);
+    if (this.#inFlight.has(key)
+      || (retained !== undefined && !hintSettlesRetainedAnnouncedHeadV1(retained, announcement))) return false;
+    if (!isSatisfied()) return false;
+    this.#targets.delete(key);
+    return true;
+  }
+  request(announcement: Rfc64PublicCatalogHeadAnnouncementV1, remotePeerId: string): boolean {
+    const key = announcedCurrentHeadScopeKeyV1(announcement);
+    let target = this.#targets.get(key);
+    let fresh = target === undefined;
+    if (target === undefined) {
+      if (this.#targets.size >= this.options.maxScopes || this.#retry.isQuiet(announcement, remotePeerId)) return false;
+      target = { scope: Object.freeze({ networkId: announcement.networkId,
+        contextGraphId: announcement.contextGraphId, subGraphName: announcement.subGraphName,
+        authorAddress: announcement.authorAddress, catalogEra: announcement.catalogEra }),
+        remotePeerIds: new Set(), announcement, attempts: 0, retryAt: 0, pullRequested: true };
+      this.#targets.set(key, target);
+    } else if (compareCatalogVersionsV1(announcement.catalogVersion, target.announcement.catalogVersion) > 0) {
+      target.announcement = announcement; target.attempts = 0; fresh = true;
+    }
+    if (target.remotePeerIds.size < this.options.maxProviders && !target.remotePeerIds.has(remotePeerId)) {
+      target.remotePeerIds.add(remotePeerId); fresh = true;
+    }
+    if (fresh) target.pullRequested = true;
+    return fresh;
+  }
+  /** A graph's waiters wake as soon as its target settles. Even an unexpected
+   * worker failure cannot return the pass while another graph is still running. */
+  async runPass(options: {
+    concurrency: number;
+    pull(target: AnnouncedHeadPullV1): Promise<void | { retryable: boolean; error: unknown }>;
+    progress(contextGraphId: string): void;
+    failure(target: AnnouncedHeadFailureV1, abandoned: boolean, error: unknown): void;
+  }): Promise<'idle' | 'rearm'> {
+    const results = await mapWithConcurrencySettled(this.#takeDue(), options.concurrency, async target => {
+      try {
+        const disposition = await options.pull(pullView(target));
+        if (!disposition) return;
+        const { reason, evicted } = this.#complete(target, disposition.retryable);
+        for (const victim of evicted) {
+          options.progress(victim.scope.contextGraphId);
+          options.failure(failureView(victim), true, announcedCurrentHeadRetainCapacityErrorV1(null));
+        }
+        options.failure(failureView(target), reason !== 'retained', reason === 'capacity'
+          ? announcedCurrentHeadRetainCapacityErrorV1(disposition.error) : disposition.error);
+      } finally {
+        if (this.#settle(target)) options.progress(target.scope.contextGraphId);
+      }
+    });
+    for (const result of results) if (result.status === 'rejected') throw result.reason;
+    return this.#targets.size > 0 ? 'rearm' : 'idle';
+  }
+
+  #takeDue(): AnnouncedCurrentHeadTargetV1[] {
+    const due: AnnouncedCurrentHeadTargetV1[] = [];
+    for (const [key, target] of this.#targets) {
+      if (!target.pullRequested && !this.#retry.isDue(target.retryAt)) continue;
+      due.push(target);
+      this.#targets.delete(key); target.pullRequested = false;
+      let running = this.#inFlight.get(key);
+      if (running === undefined) { running = new Set(); this.#inFlight.set(key, running); }
+      running.add(target);
+    }
+    return due;
+  }
+  #complete(target: AnnouncedCurrentHeadTargetV1, retryable: boolean): {
+    reason: 'retained' | 'budget' | 'capacity' | 'nonretryable'; evicted: AnnouncedCurrentHeadTargetV1[];
+  } {
+    target.attempts += 1;
+    const evicted: AnnouncedCurrentHeadTargetV1[] = [];
+    if (!retryable) return { reason: 'nonretryable', evicted };
+    const key = announcedCurrentHeadScopeKeyV1(target.scope);
+    if (target.attempts >= this.options.maxAttempts) {
+      this.#retry.quiet(target.announcement, target.remotePeerIds);
+      const repeat = this.#targets.get(key);
+      if (repeat !== undefined && this.#retry.isQuietFromAll(repeat.announcement, repeat.remotePeerIds)) this.#targets.delete(key);
+      return { reason: 'budget', evicted };
+    }
+    target.retryAt = this.#retry.retryAt(target.attempts);
+    const retained = retainAnnouncedCurrentHeadTargetV1(this.#targets, key, target, this.options, victim => evicted.push(victim));
+    return { reason: retained ? 'retained' : 'capacity', evicted };
+  }
+  #settle(target: AnnouncedCurrentHeadTargetV1): boolean {
+    const key = announcedCurrentHeadScopeKeyV1(target.scope);
+    const running = this.#inFlight.get(key);
+    if (running?.delete(target) !== true) return false;
+    if (running.size === 0) this.#inFlight.delete(key);
+    return true;
+  }
 }

@@ -80,7 +80,7 @@ const CG_STORAGE_DEPLOY_BLOCK = 30;
 interface Internals {
   contracts: Record<string, unknown>;
   providers: ethers.JsonRpcProvider[];
-  ensureConfiguredStaticChainIdValidated(provider: ethers.JsonRpcProvider): Promise<bigint>;
+  validatedRpcEndpoint(provider: ethers.JsonRpcProvider): { providerForRequest(): Promise<ethers.JsonRpcProvider> };
   readTipProvider: unknown;
   resolveContractDeployBlockNumber(address: string): Promise<number>;
   startChainIndexRuntime(): void;
@@ -131,10 +131,10 @@ function createAdapter(options: { governor?: Governor; secondEndpoint?: boolean 
 async function validateChainIds(adapter: Adapter): Promise<void> {
   const internals = internalsOf(adapter);
   const validated = Promise.all(internals.providers.map(
-    (provider) => internals.ensureConfiguredStaticChainIdValidated(provider),
+    (provider) => internals.validatedRpcEndpoint(provider).providerForRequest(),
   ));
   await vi.advanceTimersByTimeAsync(50);
-  await expect(validated).resolves.toEqual(internals.providers.map(() => 31337n));
+  await expect(validated).resolves.toEqual(internals.providers);
 }
 
 /** `ContextGraphStorage` as `initContracts` would have resolved it. */

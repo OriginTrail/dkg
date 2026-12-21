@@ -286,6 +286,7 @@ describe('caller-bound graph reads', () => {
 
   it('returns subgraph counts through caller-bound typed statistics', async () => {
     const h = fixture(routes[5], decisions.allowed);
+    Object.assign(h.ctx, { memoryManager: { contextGraphId: CG } });
     const nodeAddress = '0x1111111111111111111111111111111111111111';
     Object.assign(h.ctx.agent, { agentAddress: nodeAddress });
     h.agent.listSubGraphs.mockResolvedValue([{ name: 'docs', uri: `did:dkg:context-graph:${CG}/docs` }] as never);
@@ -303,6 +304,7 @@ describe('caller-bound graph reads', () => {
     expect(h.agent.readContextGraphNamedGraphStats.mock.calls[0][1]?.signal?.aborted).toBe(false);
     expect(h.query).not.toHaveBeenCalled();
     expect(CALLER).not.toBe(nodeAddress);
+    expect(JSON.parse(h.res.body)).not.toHaveProperty('rootMemory');
     expect(h.res.statusCode).toBe(200);
     expect(JSON.parse(h.res.body)).toMatchObject({ contextGraphId: CG,
       subGraphs: [{ name: 'docs', entityCount: 5, tripleCount: 12 }],
