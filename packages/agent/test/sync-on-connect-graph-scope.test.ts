@@ -49,6 +49,23 @@ describe('sync-on-connect graph scope', () => {
     })).toEqual({ reconcilerDisposition: 'defer', fresh: false, progress: false });
   });
 
+  it('flushes accepted authority during continuous discovery and starts a fresh window', async () => {
+    vi.useFakeTimers();
+    const batches: string[][] = [];
+    const batch = new AuthorityAcceptedCatchupBatch(3_000, ids => batches.push([...ids]));
+    for (const id of ['a', 'b', 'c']) {
+      batch.add(id);
+      await vi.advanceTimersByTimeAsync(2_000);
+    }
+    expect(batches).toEqual([['a', 'b', 'c']]);
+    batch.add('d');
+    await vi.advanceTimersByTimeAsync(2_000);
+    batch.add('d');
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(batches).toEqual([['a', 'b', 'c'], ['d']]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('runs one catch-up for the graphs added in one quiet window and starts a new batch after it', async () => {
     vi.useFakeTimers();
     const batches: string[][] = [];
