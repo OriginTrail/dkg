@@ -416,7 +416,7 @@ export interface MarketplaceChain {
    * the head; `toBlock` is the head read, where the next read can start after.
    */
   listReceiptsLanded(subscriptionId: string, fromBlock?: number): Promise<{ groups: LandedGroup[]; toBlock: number }>;
-  budgetLeft(subscriptionId: string, budgetIndex: number, blockTag?: number): Promise<bigint>;
+  budgetLeft(subscriptionId: string, budgetIndex: number): Promise<bigint>;
   stakeFactor(identityId: bigint): Promise<bigint>;
   epochPool(epoch: number): Promise<bigint>;
   queryInferenceGross(epoch: number, identityId: bigint): Promise<bigint>;
@@ -428,7 +428,7 @@ export interface MarketplaceChain {
   getOperatorFee(identityId: bigint, epoch: number): Promise<OperatorFee>;
   // QueryInferenceStorage.
   batchState(): Promise<BatchState>;
-  nonceWord(subscriptionId: string, identityId: bigint, word: bigint, blockTag?: number): Promise<bigint>;
+  nonceWord(subscriptionId: string, identityId: bigint, word: bigint): Promise<bigint>;
   budgetUsed(subscriptionId: string, budgetIndex: number): Promise<bigint>;
   fundingIn(epoch: number): Promise<EpochFunding>;
   getEpochTotals(epoch: number): Promise<EpochTotals>;
@@ -481,8 +481,8 @@ type AdapterMethod<K extends keyof ChainAdapter> = NonNullable<ChainAdapter[K]>;
  * returns it, so the compiler checks that the adapter implements all of it.
  */
 export interface MarketplaceChainAdapter extends MarketplaceChain {
-  /** Pin budgetLeft and nonceWord to one settlement state. Without it, keep all buyer holds. */
-  settlementBlock?(): Promise<number>;
+  /** Both methods read a single identified settlement state or reject. */
+  settlementSnapshot?(): Promise<Pick<MarketplaceChain, 'budgetLeft' | 'nonceWord'>>;
   getPublishingConvictionAccountInfo: AdapterMethod<'getPublishingConvictionAccountInfo'>;
   getConvictionAccountLockDurationEpochs: AdapterMethod<'getConvictionAccountLockDurationEpochs'>;
   getPublishingConvictionAgents: AdapterMethod<'getPublishingConvictionAgents'>;

@@ -325,6 +325,10 @@ export class BuyerLedger {
   }
 
   /** What a budget's calls not seen landed may still cost; `budget` is its subscription id and index. */
+  budgetSnapshot(budgets: string[]) {
+    return this.calls.snapshot(budgets);
+  }
+
   budgetExposure(budget: string) {
     return this.calls.budgetExposure(budget);
   }

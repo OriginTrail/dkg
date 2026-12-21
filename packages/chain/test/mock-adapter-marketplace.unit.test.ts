@@ -193,6 +193,7 @@ describe('mock marketplace: receipt batches', () => {
     const items = requests.map((r, i) => receiptItemOf(r, receipts[i]!, signServiceRequest(SESSION.privateKey, requestDomain, r)));
     const groups = [{ subscriptionId, budgetIndex: 0, minCounted: 0n, items }];
 
+    const snapshot = await chain.settlementSnapshot();
     const batch = await chain.submitReceiptBatch(groups);
     const digests = receipts.map((r) => hashQueryInferenceReceipt(requestDomain, r));
     expect(batch).toMatchObject({ seller: 7n, itemCount: 2, value: 20_000n, counted: 15_000n, batchDigest: receiptsDigest(digests) });
@@ -200,9 +201,8 @@ describe('mock marketplace: receipt batches', () => {
       subscriptionId, budgetIndex: 0, seller: 7n, itemCount: 2, value: 20_000n, counted: 15_000n, stakeFactor18: 10n ** 18n,
       groupDigest: receiptsDigest(digests),
     }]);
-    const tag = await chain.settlementBlock();
-    expect(await chain.budgetLeft(subscriptionId, 0, tag)).toBe(0n);
-    await expect(chain.nonceWord(subscriptionId, 7n, 0n, tag - 1)).rejects.toThrow('snapshot changed');
+    expect(await (await chain.settlementSnapshot()).budgetLeft(subscriptionId, 0)).toBe(0n);
+    await expect(snapshot.nonceWord(subscriptionId, 7n, 0n)).rejects.toThrow('snapshot changed');
     expect(await chain.nonceWord(subscriptionId, 7n, 0n)).toBe(0b11n);
     expect(await chain.getNodeEpoch(7n, epoch)).toEqual({ servedValue: 15_000n, weightedValue: 15_000n });
     expect(await chain.epochPool(epoch)).toBe(15_000n);

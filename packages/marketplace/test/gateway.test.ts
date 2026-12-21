@@ -761,19 +761,66 @@ describe('landing, reconciliation and pruning', () => {
     expect(send).not.toHaveBeenCalled();
   });
 
-  it('keeps nonce evidence at the balance block even when the latest state is newer', async () => {
+  it('uses both reads from the selected snapshot as settlement advances', async () => {
     await setUp(1_000n);
     expect((await call()).status).toBe(200);
     laterBy(31);
     await landAll();
+    expect((await call()).status).toBe(200);
+    vi.mocked(chain.getEpochTimes).mockRestore();
+    laterBy(62);
+    const budgetLeft = vi.fn().mockResolvedValue(880n);
+    const nonceWord = vi.fn().mockResolvedValue(1n);
+    vi.spyOn(chain, 'settlementSnapshot').mockImplementationOnce(async () => {
+      await landAll();
+      return { budgetLeft, nonceWord };
+    });
+    const response = await call();
+    expect(response.status, JSON.stringify(body(response))).toBe(200);
+    expect(budgetLeft).toHaveBeenCalledTimes(1);
+    expect(nonceWord).toHaveBeenCalledTimes(1);
+  });
+
+  it('accounts for the last tick when the next endpoint still sees the pre-landing balance', async () => {
+    await setUp(700n);
+    expect((await call()).status).toBe(200);
+    laterBy(31);
+    await landAll();
     await gateway.look();
-    expect((await call()).status).toBe(200);
-    expect((await call()).status).toBe(200);
-    const tag = await chain.settlementBlock!();
-    const words = vi.spyOn(chain, 'nonceWord').mockImplementation(async (_id, _seller, _word, block) =>
-      block === tag ? 0n : 255n);
+    vi.spyOn(chain, 'budgetLeft').mockResolvedValue(700n);
     expect(body(await call())).toMatchObject({ error: { code: 'soft_ceiling' } });
-    expect(words.mock.calls[0]![3]).toBe(tag);
+  });
+
+  it('keeps all holds if the snapshot balance is unavailable or unsupported', async () => {
+    await setUp(1_000n);
+    expect((await call()).status).toBe(200);
+    laterBy(31);
+    await landAll();
+    const nonceWord = vi.fn();
+    vi.spyOn(chain, 'settlementSnapshot').mockResolvedValueOnce({
+      budgetLeft: vi.fn().mockRejectedValue(new Error('unknown block')), nonceWord,
+    }).mockRejectedValueOnce(new Error('no snapshot'));
+    for (let i = 0; i < 2; i++) expect((await catalogView(gateway)).services[0]!.covered?.left).toBe('760');
+    expect(nonceWord).not.toHaveBeenCalled();
+  });
+
+  it('retries the catalog if a new call replaces an equally sized landed hold', async () => {
+    await setUp(1_000n);
+    expect((await call()).status).toBe(200);
+    laterBy(31);
+    await landAll();
+    const snapshot = await chain.settlementSnapshot!();
+    const read = snapshot.nonceWord;
+    vi.spyOn(chain, 'settlementSnapshot').mockResolvedValueOnce({
+      ...snapshot,
+      nonceWord: async (...args) => {
+        const bits = await read(...args);
+        await gateway.look();
+        expect((await call()).status).toBe(200);
+        return bits;
+      },
+    });
+    expect((await catalogView(gateway)).services[0]!.covered?.left).toBe('760');
   });
 
   it('counts holds conservatively when the nonce lookup is unavailable', async () => {

@@ -87,6 +87,8 @@ export class CallBook {
   /** The calls not seen landed, by call id. */
   private readonly unlanded = new Map<string, HeldReceipt>();
   /** subscription id and budget index => what its calls not seen landed may still cost. */
+  /** A lagging endpoint must still account for charges already released here. */
+  private readonly released = new Map<string, bigint>();
   private readonly held = new Map<string, BudgetExposure>();
   /** The refused and open calls whose most value their key still reserves, by call id. */
   private readonly keyHolds = new Map<string, HeldReceipt>();
@@ -100,6 +102,15 @@ export class CallBook {
 
   budgetExposure(budget: string): BudgetExposure {
     return this.held.get(budget) ?? EMPTY_EXPOSURE;
+  }
+
+  snapshot(budgets: string[]) {
+    const views = budgets.map(key => this.budgetExposure(key));
+    const released = budgets.map(key => this.released.get(key) ?? 0n);
+    return {
+      views, released,
+      current: () => budgets.every((key, i) => views[i] === this.budgetExposure(key)),
+    };
   }
 
   private updateExposure(budget: string, remove: HeldReceipt | undefined, add: HeldReceipt | undefined): void {
@@ -146,6 +157,10 @@ export class CallBook {
     } else if (this.unlanded.has(r.callId)) {
       this.unlanded.set(r.callId, r);
       this.updateExposure(budget, before, r);
+    } else {
+      // A receipt can replace a ceiling after its nonce has been observed.
+      this.released.set(budget, (this.released.get(budget) ?? 0n) - exposureOf(before) + exposureOf(r));
+      this.updateExposure(budget, undefined, undefined);
     }
     if (isKept(r)) this.keyHolds.delete(r.callId);
     else if (!before || this.keyHolds.has(r.callId)) this.keyHolds.set(r.callId, r);
@@ -157,6 +172,7 @@ export class CallBook {
     if (!kept) return;
     this.unlanded.delete(r.callId);
     const budget = budgetOf(kept);
+    this.released.set(budget, (this.released.get(budget) ?? 0n) + exposureOf(kept));
     this.updateExposure(budget, kept, undefined);
   }
 
@@ -190,7 +206,10 @@ export class CallBook {
       if (kept) released.push(kept);
     }
     this.byEpoch.delete(epoch);
-    for (const key of this.held.keys()) if (key.startsWith(subscriptionId)) this.held.delete(key);
+    for (const key of this.held.keys()) if (key.startsWith(subscriptionId)) {
+      this.held.delete(key);
+      this.released.delete(key);
+    }
     for (const key of this.unsettled.keys()) if (key.startsWith(`${epoch}:`)) this.unsettled.delete(key);
     return released;
   }

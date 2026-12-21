@@ -80,6 +80,7 @@ import {
 import { migrateReceipts } from './gateway-receipt-domains.js';
 import { NO_FX, type Fx } from './config.js';
 import type { BuyerLedger } from './buyer-ledger.js';
+import { usedCalls } from './gateway-settlement.js';
 import { callOutcome, exposureOf, isKept, SOFT_CEILING_PERCENT, type HeldReceipt, type OpenReceipt, type CallOutcome, type UnresolvedReceipt } from './gateway-book.js';
 import { CallerGone, Turns, TurnsFull, type TurnLimits } from './gateway-turns.js';
 import type { AccessKey, AccessKeys } from './keys.js';
@@ -315,23 +316,29 @@ export class Gateway {
   /** Budget views are read-only. Only look/tick release holds in the ledger. */
   async availableBudgets(epoch: number, id: string, budgets: readonly { index: number; value: bigint }[]): Promise<bigint[]> {
     for (let attempt = 0; attempt < 3; attempt++) {
-      // CallBook replaces an exposure object on every change, even for equal totals.
-      const before = budgets.map(b => this.budgetExposure(id, b.index));
-      const tag = before.some(b => b.held > 0n) ? await this.chain.settlementBlock?.() : undefined;
-      const left = await Promise.all(budgets.map(b => this.chain.budgetLeft(id, b.index, tag)));
+      const snapshot = this.ledger.budgetSnapshot(budgets.map(b => `${id.toLowerCase()}:${b.index}`));
+      const before = snapshot.views;
+      const balances = (reader: Pick<MarketplaceChainAdapter, 'budgetLeft'>) =>
+        Promise.all(budgets.map(b => reader.budgetLeft(id, b.index)));
+      let reader = before.some(b => b.held > 0n) ? await this.chain.settlementSnapshot?.().catch(() => undefined) : undefined;
+      const left = reader ? await balances(reader).catch(() => {
+        reader = undefined;
+        return balances(this.chain);
+      }) : await balances(this.chain);
       const overlap = new Set(budgets.filter((b, i) =>
-        tag !== undefined && before[i]!.held > 0n && left[i]! < b.value).map(b => b.index));
+        reader && before[i]!.held > 0n && left[i]! < b.value).map(b => b.index));
       const open = overlap.size ? this.ledger.unlandedOf(epoch).filter(r =>
         r.subscriptionId.toLowerCase() === id.toLowerCase() && overlap.has(r.budgetIndex)) : [];
-      // A failed opportunistic read can only lower availability. Never reuse a
-      // partial nonce scan or apply a newer nonce to an older balance.
-      const landed = await this.usedOf(open, tag).catch(() => new Set<string>());
-      if (budgets.some((b, i) => before[i] !== this.budgetExposure(id, b.index))) continue;
+      const landed = reader ? await usedCalls(reader, open).catch(() => new Set<string>()) : new Set<string>();
+      if (!snapshot.current()) continue;
       const released = new Map<number, bigint>();
       for (const r of open) if (landed.has(r.callId)) {
         released.set(r.budgetIndex, (released.get(r.budgetIndex) ?? 0n) + exposureOf(r));
       }
-      return budgets.map((b, i) => left[i]! - before[i]!.held + (released.get(b.index) ?? 0n));
+      return budgets.map((b, i) => {
+        const bound = b.value - snapshot.released[i]!;
+        return (left[i]! < bound ? left[i]! : bound) - before[i]!.held + (released.get(b.index) ?? 0n);
+      });
     }
     throw new Error('Buyer reservations changed during the budget read');
   }
@@ -353,7 +360,7 @@ export class Gateway {
     const times = await this.deps.chain.getEpochTimes();
     const asked = epoch ?? times.epoch;
     const kept = this.ledger.callsOf(asked).filter((r) => keyId === undefined || r.keyId === keyId);
-    const used = await this.usedOf(kept);
+    const used = await usedCalls(this.chain, kept);
     const calls: CallView[] = kept.map((r) => {
       const state = used.has(r.callId) ? 'landed' : asked < times.epoch ? 'missed' : 'held';
       const of = { callId: r.callId, serviceId: r.request.serviceId, seller: Number(r.seller), keyId: r.keyId, state } as const;
@@ -412,7 +419,7 @@ export class Gateway {
     await this.landedIn(epoch);
     // An ended epoch takes no more receipts: what did not land by then never will.
     const ended = this.ledger.keyHeldBefore(epoch);
-    const landed = await this.usedOf(ended);
+    const landed = await usedCalls(this.chain, ended);
     for (const r of ended) if (!landed.has(r.callId)) this.ledger.releaseCall(r);
     for (const e of this.ledger.epochsBefore(epoch - 1)) await this.finalize(e);
   }
@@ -427,7 +434,7 @@ export class Gateway {
 
   private async landedIn(epoch: number): Promise<void> {
     const open = this.ledger.unlandedOf(epoch);
-    const used = await this.usedOf(open);
+    const used = await usedCalls(this.chain, open);
     for (const r of open) if (used.has(r.callId)) this.ledger.landed(r);
     this.seenLanded();
   }
@@ -719,26 +726,13 @@ export class Gateway {
     if (this.ledger.unsettledBy(r) >= MAX_UNSETTLED_PER_SELLER) this.deps.router.failed(BigInt(r.seller), r.epoch);
   }
 
-  /** The call ids of `receipts` whose nonces the chain shows used. */
-  private async usedOf(receipts: readonly HeldReceipt[], tag?: number): Promise<Set<string>> {
-    const words = new Map<string, bigint>();
-    const used = new Set<string>();
-    for (const r of receipts) {
-      const nonce = BigInt(r.request.nonce);
-      const key = `${r.subscriptionId}:${r.seller}:${nonce >> 8n}`;
-      if (!words.has(key)) words.set(key, await this.deps.chain.nonceWord(r.subscriptionId, BigInt(r.seller), nonce >> 8n, tag));
-      if ((words.get(key)! >> (nonce & 0xffn)) & 1n) used.add(r.callId);
-    }
-    return used;
-  }
-
   private async rowsOf(epoch: number): Promise<ReconciledRow[]> {
     const chain = this.deps.chain;
     const subscriptionId = subscriptionIdOf(this.deps.buyerWallet, epoch);
     const receipts = this.ledger.callsOf(epoch).filter(isKept);
     if (!(await chain.subscriptionExists(subscriptionId))) return [];
     const budgets = await chain.getBudgets(subscriptionId);
-    const used = await this.usedOf(receipts);
+    const used = await usedCalls(this.chain, receipts);
     const domain = await this.domainOf();
     const landed = await this.landedFor(subscriptionId);
     const recovered = await migrateReceipts(this.ledger, this.deps.chain, receipts, domain, landed, used);
@@ -769,7 +763,7 @@ export class Gateway {
   private async finalize(epoch: number): Promise<void> {
     const rows = await this.rowsOf(epoch);
     const unknown = this.ledger.callsOf(epoch).filter((r) => !isKept(r));
-    const landed = await this.usedOf(unknown);
+    const landed = await usedCalls(this.chain, unknown);
     const charges = unknown.filter((r) => landed.has(r.callId)).map((r) => ({ keyId: r.keyId, value: exposureOf(r), at: r.request.issuedAt }));
     const subscriptionId = subscriptionIdOf(this.deps.buyerWallet, epoch);
     await this.ledger.finalize(epoch, subscriptionId, rows, charges);

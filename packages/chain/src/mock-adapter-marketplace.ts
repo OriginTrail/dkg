@@ -264,16 +264,13 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
   async fundFromAccount(request: AccountFundingRequest, opts?: MarketplaceWriteOptions): Promise<SubscriptionFunding> {
     return this.fund(request, request.accountId, this.senderOf(opts));
   }
-
   async topUpFromAccount(subscriptionId: string, additions: ServiceBudget[], planDigest: string, opts?: MarketplaceWriteOptions): Promise<SubscriptionTopUp> {
     return this.topUp(subscriptionId, additions, planDigest, true, this.senderOf(opts));
   }
-
   async previewCost(accountId: bigint, value: bigint): Promise<{ cost: bigint; discountBps: number }> {
     const discountBps = (await this.getPublishingConvictionAccountInfo(accountId))?.discountBps ?? 0;
     return { cost: discounted(value, discountBps), discountBps };
   }
-
   async currentWindowAllowance(accountId: bigint): Promise<WindowAllowance> {
     const info = await this.getPublishingConvictionAccountInfo(accountId);
     const spent = this.marketplace.spent.get(accountId) ?? { window: 0n, topUp: 0n };
@@ -292,16 +289,13 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
   async fundFromWallet(request: WalletFundingRequest, opts?: MarketplaceWriteOptions): Promise<SubscriptionFunding> {
     return this.fund(request, 0n, this.senderOf(opts));
   }
-
   async topUpFromWallet(subscriptionId: string, additions: ServiceBudget[], planDigest: string, opts?: MarketplaceWriteOptions): Promise<SubscriptionTopUp> {
     return this.topUp(subscriptionId, additions, planDigest, false, this.senderOf(opts));
   }
-
   async approveServiceSubscriptionsWallet(amount: bigint, opts?: MarketplaceWriteOptions): Promise<TxResult> {
     this.marketplace.allowances.set(key(this.senderOf(opts)), amount);
     return this.txResult(true);
   }
-
   async getServiceSubscriptionsWalletAllowance(owner: string): Promise<bigint> {
     return this.marketplace.allowances.get(key(owner)) ?? 0n;
   }
@@ -490,12 +484,18 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
   }
 
   // The mock has no historical state. Refuse a snapshot that crossed a landing.
-  async settlementBlock(): Promise<number> { return this.marketplace.batches.size; }
-  private checkSettlement(tag?: number): void {
-    if (tag !== undefined && tag !== this.marketplace.batches.size) throw new Error('Settlement snapshot changed');
+  async settlementSnapshot() {
+    const tag = this.marketplace.batches.size;
+    const check = (value: bigint) => {
+      if (tag !== this.marketplace.batches.size) throw new Error('Settlement snapshot changed');
+      return value;
+    };
+    return {
+      budgetLeft: (id: string, i: number) => this.budgetLeft(id, i).then(check),
+      nonceWord: (id: string, seller: bigint, word: bigint) => this.nonceWord(id, seller, word).then(check),
+    };
   }
-  async budgetLeft(subscriptionId: string, budgetIndex: number, blockTag?: number): Promise<bigint> {
-    this.checkSettlement(blockTag);
+  async budgetLeft(subscriptionId: string, budgetIndex: number): Promise<bigint> {
     const budget = this.marketplace.budgets.get(key(subscriptionId))?.[budgetIndex];
     return budget ? budget.value - (this.marketplace.budgetUsed.get(key(subscriptionId, budgetIndex)) ?? 0n) : 0n;
   }
@@ -529,8 +529,7 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
     return { ...BATCH_STATE };
   }
 
-  async nonceWord(subscriptionId: string, identityId: bigint, word: bigint, blockTag?: number): Promise<bigint> {
-    this.checkSettlement(blockTag);
+  async nonceWord(subscriptionId: string, identityId: bigint, word: bigint): Promise<bigint> {
     let bits = 0n;
     for (const nonce of this.marketplace.usedNonces.get(key(subscriptionId, identityId)) ?? []) {
       if (nonce >> 8n === word) bits |= 1n << (nonce & 0xffn);
