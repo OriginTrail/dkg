@@ -129,14 +129,10 @@ export function parseAgentDatedPeer(term: string, nowMs: number): { readonly pee
 }
 
 function peerDates(quads: readonly Quad[], nowMs: number): Map<string, Seen> {
-  return agentPeerDates(quads.filter(q => q.predicate === AGENT_DATED_PEER_PREDICATE).map(q => q.object), nowMs);
-}
-
-/** Fold the dated-peer literals of one subject, retaining the newest valid observation. */
-export function agentPeerDates(literals: readonly string[], nowMs: number): Map<string, Seen> {
   const dates = new Map<string, Seen>();
-  for (const literal of literals) {
-    const parsed = parseAgentDatedPeer(literal, nowMs);
+  for (const quad of quads) {
+    if (quad.predicate !== AGENT_DATED_PEER_PREDICATE) continue;
+    const parsed = parseAgentDatedPeer(quad.object, nowMs);
     const known = parsed === undefined ? undefined : dates.get(parsed.peerId);
     if (parsed !== undefined && (known === undefined || parsed.seen.ms > known.ms)) dates.set(parsed.peerId, parsed.seen);
   }

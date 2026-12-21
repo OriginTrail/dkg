@@ -8,7 +8,7 @@ import {
 } from '@origintrail-official/dkg-core';
 import { rdfLiteralBody } from '@origintrail-official/dkg-rdf-utils';
 import { AGENT_REGISTRY_CONTEXT_GRAPH } from './profile.js';
-import { AGENT_DATED_PEER_PREDICATE, agentPeerDates } from './agent-profile-updates.js';
+import { AGENT_DATED_PEER_PREDICATE, parseAgentDatedPeer } from './agent-profile-updates.js';
 import { AGENT_PROFILE_STALE_THRESHOLD_MS } from './dkg-agent-constants.js';
 import {
   MAX_AGENT_PEER_PAGE_SIZE,
@@ -327,25 +327,28 @@ export class DiscoveryClient implements AgentPeerDiscovery {
     const staleAfterMs = options.staleAfterMs ?? AGENT_PROFILE_STALE_THRESHOLD_MS;
     const addressMatch = agentAddressMatch(agentAddress);
     const queryOptions = { contextGraphId: AGENT_REGISTRY_CONTEXT_GRAPH, signal: options.signal };
-    // One store read pairs each profile with only its own dates. DISTINCT
-    // then collapses identical evidence across aliases before the row limit.
-    // Encode individual literals so a space cannot split a peer/date pair.
+    // Group dates by subject first, then select distinct peers. Alias counts and
+    // GROUP_CONCAT order cannot change which peers fit in the candidate window.
     options.signal?.throwIfAborted();
     const { bindings: profileRows } = await this.engine.query(`
-      SELECT DISTINCT (STR(?storedPeerId) AS ?peerId) (STR(?storedLastSeen) AS ?lastSeen)
-             (GROUP_CONCAT(DISTINCT ENCODE_FOR_URI(STR(?storedDate)); SEPARATOR=" ") AS ?dates)
+      SELECT ?peerId (GROUP_CONCAT(DISTINCT CONCAT(ENCODE_FOR_URI(?lastSeen), ":", COALESCE(?dates, "")); SEPARATOR="|") AS ?observations)
       WHERE {
-        ?agent a <${DKG}Agent> ; <${DKG}peerId> ?storedPeerId .
-        ${addressMatch}
-        FILTER(STRLEN(STR(?storedPeerId)) > 0)
-        OPTIONAL { ?agent <${DKG}lastSeen> ?storedLastSeen }
-        OPTIONAL {
-          ?agent <${AGENT_DATED_PEER_PREDICATE}> ?storedDate .
-          FILTER(STRSTARTS(STR(?storedDate), CONCAT(STR(?storedPeerId), " ")))
+        SELECT (STR(?storedPeerId) AS ?peerId) (COALESCE(STR(?storedLastSeen), "") AS ?lastSeen)
+               (GROUP_CONCAT(DISTINCT ENCODE_FOR_URI(STR(?storedDate)); SEPARATOR=" ") AS ?dates)
+        WHERE {
+          ?agent a <${DKG}Agent> ; <${DKG}peerId> ?storedPeerId .
+          ${addressMatch}
+          FILTER(STRLEN(STR(?storedPeerId)) > 0)
+          OPTIONAL { ?agent <${DKG}lastSeen> ?storedLastSeen }
+          OPTIONAL {
+            ?agent <${AGENT_DATED_PEER_PREDICATE}> ?storedDate .
+            FILTER(STRSTARTS(STR(?storedDate), CONCAT(STR(?storedPeerId), " ")))
+          }
         }
+        GROUP BY ?agent ?storedPeerId ?storedLastSeen
       }
-      GROUP BY ?agent ?storedPeerId ?storedLastSeen
-      ORDER BY DESC(?lastSeen) ?peerId ?dates
+      GROUP BY ?peerId
+      ORDER BY DESC(MAX(?lastSeen)) ?peerId
       LIMIT ${4 * MAX_AGENT_PEER_PAGE_SIZE}
     `, queryOptions);
     options.signal?.throwIfAborted();
@@ -353,10 +356,7 @@ export class DiscoveryClient implements AgentPeerDiscovery {
     for (const row of profileRows) {
       const peerId = stripQuotes(row['peerId'] ?? '');
       if (peerId.length === 0) continue;
-      const terms = stripQuotes(row['dates'] ?? '').split(' ').filter(Boolean).map(decodeURIComponent);
-      const lastSeenMs = agentPeerDates(terms, nowMs).get(peerId)?.ms
-        ?? usableLastSeenMs(stripQuotes(row['lastSeen'] ?? ''), nowMs) ?? UNDATED;
-      if (lastSeenMs >= (newestByPeer.get(peerId) ?? UNDATED)) newestByPeer.set(peerId, lastSeenMs);
+      newestByPeer.set(peerId, newestPeerObservation(peerId, stripQuotes(row['observations'] ?? ''), nowMs));
     }
     return [...newestByPeer]
       .filter(([peerId, lastSeenMs]) => lastSeenMs === UNDATED || nowMs - lastSeenMs <= staleAfterMs || options.isLive?.(peerId) === true)
@@ -510,6 +510,23 @@ export class DiscoveryClient implements AgentPeerDiscovery {
 
 /** Sorts after every dated peer: a profile without a usable `dkg:lastSeen`. */
 const UNDATED = Number.NEGATIVE_INFINITY;
+
+// The query escapes literals before joining them. Only a usable peer-specific
+// timestamp overrides the fallback date of that same subject.
+function newestPeerObservation(peerId: string, observations: string, nowMs: number): number {
+  let newest = UNDATED;
+  for (const observation of observations.split('|')) {
+    const [lastSeen = '', dates = ''] = observation.split(':');
+    let dated = UNDATED;
+    for (const term of dates.split(' ')) {
+      const parsed = parseAgentDatedPeer(decodeURIComponent(term), nowMs);
+      if (parsed?.peerId === peerId) dated = Math.max(dated, parsed.seen.ms);
+    }
+    const seen = dated === UNDATED ? usableLastSeenMs(decodeURIComponent(lastSeen), nowMs) : dated;
+    newest = Math.max(newest, seen ?? UNDATED);
+  }
+  return newest;
+}
 
 function agentAddressMatch(agentAddress: string): string {
   return /^0x[0-9a-fA-F]{40}$/.test(agentAddress)

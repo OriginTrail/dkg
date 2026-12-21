@@ -5,7 +5,7 @@
  * ones (`DiscoveryClient.findCurrentAgentPeerIds`), against the real store and
  * query engine.
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DKGQueryEngine } from '@origintrail-official/dkg-query';
 import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { AGENT_LAST_SEEN_CLOCK_SKEW_MS } from '../src/agent-peer-discovery.js';
@@ -135,6 +135,42 @@ describe('the peers to try for a wallet', () => {
     expect(await discovery.findCurrentAgentPeerIds(WALLET, { limit: 8, nowMs: NOW, staleAfterMs: HOUR })).toEqual([]);
   });
 
+  it('counts a peer once even with a window of distinct alias dates in either order', async () => {
+    const profile = peerProfile('alias', ago(0)).filter(q =>
+      ['type', 'peerId', 'agentAddress', 'lastSeen'].includes(q.predicate.split('#').at(-1)!));
+    const aliases = Array.from({ length: 4096 }, (_, i) => {
+      const subject = `urn:alias:${i}`;
+      return [
+        ...profile.map(q => ({ ...q, subject })),
+        { subject, predicate: AGENT_DATED_PEER_PREDICATE, graph: AGENT_REGISTRY_GRAPH,
+          object: `"alias ${ago(3 * HOUR + i)}"` },
+      ];
+    }).flat();
+    const rows = [...aliases, ...peerProfile('live', ago(60_000))];
+    for (const order of [rows, [...rows].reverse()]) {
+      const { discovery } = await fixture(order);
+      expect(await discovery.findCurrentAgentPeerIds(WALLET, { limit: 8, nowMs: NOW, staleAfterMs: HOUR })).toEqual(['live']);
+      expect(await discovery.findCurrentAgentPeerIds(WALLET, { limit: 8, nowMs: NOW })).toEqual(['live', 'alias']);
+    }
+  }, 30_000);
+
+  it('keeps the stale date if a profile is deleted immediately after the registry read', async () => {
+    const quads = peerProfile('removed', ago(0));
+    quads.push({ subject: quads[0]!.subject, predicate: AGENT_DATED_PEER_PREDICATE,
+      object: `"removed ${ago(3 * HOUR)}"`, graph: AGENT_REGISTRY_GRAPH });
+    const { store } = await fixture(quads);
+    const engine = new DKGQueryEngine(store);
+    const query = engine.query.bind(engine);
+    const read = vi.spyOn(engine, 'query').mockImplementationOnce(async (...args) => {
+      const result = await query(...args);
+      await store.delete(quads);
+      return result;
+    });
+    expect(await new DiscoveryClient(engine).findCurrentAgentPeerIds(WALLET, { limit: 8, nowMs: NOW, staleAfterMs: HOUR }))
+      .toEqual([]);
+    expect(read).toHaveBeenCalledOnce();
+  });
+
   it('keeps fresh legacy evidence when another subject dates the same peer as stale', async () => {
     const { quads: canonical, rootEntity } = buildAgentProfile({
       peerId: 'peer-a', name: 'first', skills: [], agentAddress: WALLET, lastSeen: ago(30_000),
@@ -224,8 +260,8 @@ describe('the peers to try for a wallet', () => {
   it('go by the newest date a peer has, in whatever order the store returns them', async () => {
     const engine = {
       query: async () => ({ bindings: [{
-        peerId: '"peer-a"', lastSeen: `"${ago(5 * HOUR)}"`,
-        dates: [60_000, 3 * HOUR].map(age => encodeURIComponent(`peer-a ${ago(age)}`)).join(' '),
+        peerId: '"peer-a"',
+        observations: encodeURIComponent(ago(5 * HOUR)) + ':' + [60_000, 3 * HOUR].map(age => encodeURIComponent(`peer-a ${ago(age)}`)).join(' '),
       }] }),
     };
     const stubbed = new DiscoveryClient(engine as unknown as DKGQueryEngine);
@@ -233,14 +269,15 @@ describe('the peers to try for a wallet', () => {
   });
 
   it('take a peer\'s own date over its profile\'s lastSeen, whichever the store holds', async () => {
-    const quads = buildAgentProfile({ peerId: 'peer-old', name: 'a', skills: [], agentAddress: WALLET, lastSeen: ago(HOUR) }).quads;
+    const quads = buildAgentProfile({ peerId: 'peer-old', name: 'a', skills: [], agentAddress: WALLET, lastSeen: ago(6 * HOUR) }).quads;
     const subject = quads[0]!.subject;
     const { discovery } = await fixture([
       ...quads,
-      ...buildAgentProfile({ peerId: 'peer-live', name: 'a', skills: [], agentAddress: WALLET, lastSeen: ago(HOUR) }).quads,
+      ...buildAgentProfile({ peerId: 'peer-live', name: 'a', skills: [], agentAddress: WALLET, lastSeen: ago(6 * HOUR) }).quads,
       { subject, predicate: AGENT_DATED_PEER_PREDICATE, object: `"peer-old ${ago(3 * HOUR)}"`, graph: AGENT_REGISTRY_GRAPH },
       { subject, predicate: AGENT_DATED_PEER_PREDICATE, object: `"peer-live ${ago(60_000)}"`, graph: AGENT_REGISTRY_GRAPH },
-      { subject, predicate: AGENT_DATED_PEER_PREDICATE, object: `"peer-live ${ago(2 * HOUR)}"`, graph: AGENT_REGISTRY_GRAPH },
+      { subject, predicate: AGENT_DATED_PEER_PREDICATE, object: `"peer-live ${ago(4 * HOUR)}"`, graph: AGENT_REGISTRY_GRAPH },
+      { subject, predicate: AGENT_DATED_PEER_PREDICATE, object: `"peer-old ${ago(-AGENT_LAST_SEEN_CLOCK_SKEW_MS - 1)}"`, graph: AGENT_REGISTRY_GRAPH },
       { subject, predicate: AGENT_DATED_PEER_PREDICATE, object: '"peer-live not-a-date"', graph: AGENT_REGISTRY_GRAPH },
     ]);
     await expect(discovery.findCurrentAgentPeerIds(WALLET, { limit: 8, nowMs: NOW })).resolves.toEqual(['peer-live', 'peer-old']);

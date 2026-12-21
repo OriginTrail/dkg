@@ -402,6 +402,8 @@ describe('applying agent profile updates to the store', () => {
       quad(PEER_ID, literal('peer-b')),
       quad(DATED_PEER, literal(date('peer-a', 40))),
       quad(DATED_PEER, literal(date('peer-b', 2))),
+      quad(DATED_PEER, literal(date('peer-b', 70))),
+      quad(DATED_PEER, literal(date('peer-b', -1440))),
       quad(DATED_PEER, literal(date('peer-unlisted', 1))),
       quad(DATED_PEER, literal('not-a-date')),
       quad(LAST_SEEN, literal(minutesAgo(2))),
