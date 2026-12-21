@@ -80,7 +80,7 @@ export interface ReadGraphCheckOptions {
   readonly sampleGraphs?: number;
   /** Sampled check: subjects probed in each sampled member graph. */
   readonly sampleSubjects?: number;
-  /** Full check: member probes between yields to the background lane. */
+  /** Full checks yield after this many member probes. Use Infinity for a single batch. */
   readonly chunkGraphs?: number;
   /** Full check: attempts per member probe or complete count before `interrupted`. */
   readonly attempts?: number;
@@ -231,7 +231,9 @@ async function sampled(context: CheckContext, options: ReadGraphCheckOptions): P
 async function full(context: CheckContext, options: ReadGraphCheckOptions): Promise<Verdict> {
   const { reads, layer, target, root } = context;
   const chunk = options.chunkGraphs ?? DEFAULTS.chunkGraphs;
-  if (!Number.isSafeInteger(chunk) || chunk < 1) throw new Error(`Invalid read-graph check chunk size: ${chunk}`);
+  if (chunk !== Infinity && (!Number.isSafeInteger(chunk) || chunk < 1)) {
+    throw new Error(`Invalid read-graph check chunk size: ${chunk}`);
+  }
   const listing = memberGraphListingQuery(target, root);
   const members = await storedMemberGraphs(reads, listing);
   return layer.runtime.locks.observeScope(reads.readGraph, async (scope): Promise<Verdict> => {

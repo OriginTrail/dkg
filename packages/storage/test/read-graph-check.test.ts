@@ -273,11 +273,22 @@ describe('read-graph checks under concurrent writes', () => {
     expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('ready');
   });
 
+  it('accepts Infinity for a single probe batch and still checks the final count', async () => {
+    const { store, wholeVm, observer } = await fullFixture();
+    let sizeReads = 0;
+    observer.before(async (event) => {
+      if (event.kind === 'size') sizeReads++;
+    });
+    const result = await checkReadGraph(store, wholeVm, 'full', { chunkGraphs: Infinity });
+    expect(result.outcome).toBe('consistent');
+    expect(sizeReads).toBe(1);
+  });
+
   it('rejects invalid full-check chunk sizes before probing members', async () => {
     const { store, wholeVm, observer } = await fullFixture();
     const queries = vi.fn(async () => undefined);
     observer.before(queries);
-    for (const chunkGraphs of [2.1, 0, -1, Infinity, NaN]) {
+    for (const chunkGraphs of [2.1, 0, -1, -Infinity, NaN]) {
       await expect(checkReadGraph(store, wholeVm, 'full', { chunkGraphs }))
         .rejects.toThrow('Invalid read-graph check chunk size');
     }
