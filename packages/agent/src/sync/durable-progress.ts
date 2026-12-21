@@ -224,7 +224,7 @@ const DURABLE_SYNC_COUNTER_REDUCERS = {
   backoffWorthyFailures: 'sum',
   deferredBackpressure: 'sum',
 } as const satisfies Readonly<Record<
-  Exclude<keyof DurableSyncResult, 'complete'>,
+  Exclude<keyof DurableSyncResult, 'complete' | 'notAttempted'>,
   DurableSyncCounterReducer
 >>;
 
@@ -422,7 +422,7 @@ export type InitializedDurableSyncResult = DurableSyncResult & Required<Pick<
   'backoffWorthyFailures' | 'deferredBackpressure' | 'verifiedHeldAssets'
 >>;
 
-export type InitializedDurableSyncDiagnostics = Omit<InitializedDurableSyncResult, 'complete'>;
+export type InitializedDurableSyncDiagnostics = Omit<InitializedDurableSyncResult, 'complete' | 'notAttempted'>;
 
 function createDurableSyncDiagnosticsBase(): InitializedDurableSyncDiagnostics {
   return Object.fromEntries(
@@ -453,6 +453,7 @@ export function normalizeDurableSyncResult(
   return {
     ...normalizeDurableSyncDiagnostics(result),
     complete: result.complete === true,
+    ...(result.notAttempted ? { notAttempted: true } : {}),
   };
 }
 

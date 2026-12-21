@@ -326,6 +326,8 @@ describe('durable result factories', () => {
     result.failedPhases = -1;
     result.backoffWorthyFailures = undefined;
 
+    expect(normalizeDurableSyncResult({ ...result, complete: false, notAttempted: true }))
+      .toMatchObject({ complete: false, notAttempted: true });
     expect(normalizeDurableSyncResult(result)).toMatchObject({
       complete: false,
       insertedTriples: 0,
