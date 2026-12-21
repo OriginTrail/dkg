@@ -1296,9 +1296,10 @@ describe('removing a read graph', () => {
   });
 
   it.each([
-    ['removed its row', undefined, 'current'],
-    ['left its row', 'dirty', 'done'],
-  ] as const)('keeps it out of the mirror when neither the removal nor the read after it got an answer, and the store %s', async (_, left, again) => {
+    ['removed its row and confirmation failed', undefined, 'current', false],
+    ['left its row and confirmation failed', 'dirty', 'done', false],
+    ['removed its row and confirmed it', undefined, 'current', true],
+  ] as const)('checks the row after a removal timeout when the store %s', async (_, left, again, confirmed) => {
     const { adapter, fixture, layer, store, context } = await open();
     const [vm] = fixture.keys as [ReadGraphKey];
     const { wholeVm } = fixture.readGraphs;
@@ -1312,12 +1313,20 @@ describe('removing a read graph', () => {
       throw timeout('update');
     };
     const query = adapter.query.bind(adapter);
+    const readFailure = timeout('query');
+    let verified = false;
     const reads = vi.spyOn(adapter, 'query').mockImplementation(async (sparql, options) => {
-      if (sent && sparql === readGraphStateRowQuery(wholeVm)) throw timeout('query');
+      if (sent && sparql === readGraphStateRowQuery(wholeVm)) {
+        verified = true;
+        if (!confirmed) throw readFailure;
+      }
       return query(sparql, options);
     });
-    await expect(removeReadGraph(context, wholeVm)).rejects.toThrow('exceeded its store deadline');
+    const removal = removeReadGraph(context, wholeVm);
+    if (confirmed) await expect(removal).resolves.toMatchObject({ outcome: 'done', row: undefined });
+    else await expect(removal).rejects.toBe(readFailure);
     expect(sent).toBe(true);
+    expect(verified).toBe(true);
     adapter.onUpdate = undefined;
     reads.mockRestore();
     expect(layer.runtime.mirror.get(wholeVm)).toBeUndefined();
