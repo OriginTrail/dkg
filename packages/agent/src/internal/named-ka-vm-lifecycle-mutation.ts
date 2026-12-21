@@ -70,18 +70,22 @@ export function buildNamedKaVmLifecycleMutation(input: PublishedNamedKaVmLifecyc
   const replacement = (subject: string, predicate: string, object: string): Quad => ({
     subject, predicate, object, graph: metaGraph,
   });
-  const replacements = input.preserveDraft
-    ? [replacement(lifecycleUri, VM_CURRENT_ASSERTION_PRED, sparqlString(bareMerkleRoot))]
-    : [
-      ...(input.preserveVerifiedVmProof ? [] : [
-        replacement(lifecycleUri, VM_CURRENT_ASSERTION_PRED, sparqlString(bareMerkleRoot)),
-        replacement(lifecycleUri, MEMORY_LAYER_PRED, sparqlString(MemoryLayer.VerifiableMemory)),
-      ]),
+  const replacements: Quad[] = [];
+  if (!input.preserveVerifiedVmProof) {
+    replacements.push(replacement(lifecycleUri, VM_CURRENT_ASSERTION_PRED, sparqlString(bareMerkleRoot)));
+  }
+  if (!input.preserveDraft) {
+    if (!input.preserveVerifiedVmProof) {
+      replacements.push(replacement(lifecycleUri, MEMORY_LAYER_PRED, sparqlString(MemoryLayer.VerifiableMemory)));
+    }
+    replacements.push(
       replacement(assertionUri, MEMORY_LAYER_PRED, sparqlString(MemoryLayer.VerifiableMemory)),
       replacement(lifecycleUri, STATE_PRED, sparqlString('published')),
-      ...(input.publishedUal !== undefined
-        ? [replacement(lifecycleUri, PUBLISHED_UAL_PRED, sparqlString(input.publishedUal))] : []),
-    ];
+    );
+  }
+  if (input.publishedUal !== undefined) {
+    replacements.push(replacement(lifecycleUri, PUBLISHED_UAL_PRED, sparqlString(input.publishedUal)));
+  }
 
   // Without a packed ID, preserve both existing graph pointers exactly as before.
   if (!input.preserveDraft && input.packedKaId !== undefined) {

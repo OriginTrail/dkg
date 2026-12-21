@@ -686,6 +686,24 @@ describe('published snapshot cleanup: bounded by the version a publication confi
     return rows;
   };
 
+  it('preserves a replacement share that reuses version one before the first VM stamp', async () => {
+    const f = await fixture();
+    const v1 = await share(f, 1);
+    await f.publisher.markSwmShareComplete(CG, 'asset', AUTHOR);
+    const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: scope, shareOperationId: 'old-v1' };
+    const before = await metaRows(f);
+    await f.publisher.clearPublishedKnowledgeAssetSwm(CG,
+      { kind: 'named-lifecycle', identity: { agentAddress: scope.agentAddress, kaNumber: BigInt(scope.kaNumber) } },
+      undefined, createOperationContext('publish'), UAL, 1, target.shareOperationId);
+    const swept: string[] = [];
+    await f.publisher.withCurrentPublishedShare(target, async () => { swept.push(CG); });
+    await f.publisher.clearConfirmedShareMarker(target);
+    expect(swept).toEqual([]);
+    expect(await metaRows(f)).toEqual(before);
+    expect(await f.store.countQuads(SWM)).toBe(v1.quads.length);
+    expect(await f.publisher.hasSwmShareComplete(CG, 'asset', AUTHOR)).toBe(true);
+  });
+
   it('skips stale lifecycle and completion writes but lets the current share finish', async () => {
     const f = await fixture();
     await share(f, 3);
@@ -693,7 +711,7 @@ describe('published snapshot cleanup: bounded by the version a publication confi
     const stamped: number[] = [];
     const finish = async (version: number) => {
       const confirmed = createGraphKnowledgeAssetScope(UAL, version);
-      const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: confirmed };
+      const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, shareOperationId: `share-v${version}`, graphScope: confirmed };
       await f.publisher.withCurrentPublishedShare(target, async () => { stamped.push(version); });
       await f.publisher.clearConfirmedShareMarker(target);
     };
@@ -744,7 +762,7 @@ describe('published snapshot cleanup: bounded by the version a publication confi
     await replaced;
     const dropGraph = vi.spyOn(f.store, 'dropGraph');
     const clearing = confirm(f, 2);
-    const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: createGraphKnowledgeAssetScope(UAL, 2) };
+    const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, shareOperationId: "share-v2", graphScope: createGraphKnowledgeAssetScope(UAL, 2) };
     let swept = false;
     const sweep = f.publisher.withCurrentPublishedShare(target, async () => { swept = true; });
     await new Promise(resolve => setTimeout(resolve, 10));

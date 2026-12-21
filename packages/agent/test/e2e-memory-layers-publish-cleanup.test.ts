@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
+import { recipientCleanupFor } from '../src/internal/recipient-cleanup.js';
 import { buildKnowledgeAssetUal } from '@origintrail-official/dkg-chain';
 import { ethers } from 'ethers';
 import { TripleStoreAsyncLiftPublisher } from '@origintrail-official/dkg-publisher';
@@ -53,6 +54,50 @@ describe('rootless graph-scoped KA lifecycle', () => {
     await expectSharedNames(agent, publishedRoot, 0);
 
     await expectSharedNames(agent, retainedRoot, 1);
+  }, 60_000);
+
+  it('keeps a second v1 promotion when initial publication cleanup resumes', async () => {
+    const agent = await createAgent('QueuedV1Replacement');
+    await registerGraph(agent, 'Queued initial confirmation');
+    const name = 'delayed-initial';
+    const root = `${ENTITY_BASE}:delayed-initial`;
+    const quad = { subject: root, predicate: 'http://schema.org/name', object: '"first"' };
+    await writeDraft(agent, name, [quad]);
+    await shareReady(agent, name);
+    const intent = await agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, name, { clearSharedMemoryAfter: true });
+    const queue = new TripleStoreAsyncLiftPublisher(agent.store, {
+      knowledgeAssetVmPublishHandler: {
+        execute: ({ request, publishOptions }) => agent.publishQueuedKnowledgeAssetVmPublish(request, publishOptions),
+      },
+    });
+    const cleanup = recipientCleanupFor(agent);
+    const clear = cleanup.clear.bind(cleanup);
+    let release: (() => void) | undefined;
+    const intercept = vi.spyOn(cleanup, 'clear').mockImplementationOnce(run => {
+      release = cleanup.protectLastRead();
+      return clear(run);
+    });
+    const pending = processIntent(queue, intent);
+    let replacement: string | undefined;
+    try {
+      await vi.waitFor(() => expect(release).toBeDefined(), { timeout: 15_000 });
+      await agent.assertion.pullFrom(CG_ID, name, 'swm', { onConflict: 'replace' });
+      await agent.assertion.write(CG_ID, name, [{ ...quad, object: '"second"' }]);
+      expect((await agent.assertion.finalize(CG_ID, name)).assertionVersion).toBe('1');
+      replacement = (await shareReady(agent, name)).shareOperationId;
+      expect(replacement).not.toBe(intent.shareOperationId);
+    } finally {
+      intercept.mockRestore();
+      release?.();
+      await pending;
+    }
+    expect((await pending).processed?.status).toBe('finalized');
+    const owner = intent.agentAddress ?? agent.defaultAgentAddress ?? agent.peerId;
+    expect(await agent.publisher.hasSwmShareComplete(CG_ID, name, owner)).toBe(true);
+    expect((await agent.assertion.history(CG_ID, name)).currentShareOperationId).toBe(replacement);
+    const data = await agent.query(`SELECT ?name WHERE { <${root}> <http://schema.org/name> ?name }`,
+      { contextGraphId: CG_ID, graphSuffix: '_shared_memory' });
+    expect(data.bindings.some(row => row.name?.includes('second'))).toBe(true);
   }, 60_000);
 
   it('queued VM publish cleanup preserves a same-root sibling named lifecycle', async () => {

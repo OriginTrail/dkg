@@ -121,7 +121,7 @@ describe('shared named KA VM publication', () => {
       }));
       expect(clear).toHaveBeenCalledExactlyOnceWith(contextGraphId, {
         kind: 'named-lifecycle', identity: { agentAddress: author, kaNumber: 7n },
-      }, undefined, expect.any(Object), ual, '2');
+      }, undefined, expect.any(Object), ual, '2', ...(mode === 'queued' ? ['share'] : []));
       const expectedVm = contextGraphLayerUri(contextGraphId, MemoryLayer.VerifiableMemory, author, 7n);
       expect(await store.query(`ASK { GRAPH <${meta}> {
         <${lifecycle}> <${VM_CURRENT_ASSERTION_PRED}> "${ethers.hexlify(root).slice(2)}" ;
@@ -132,7 +132,7 @@ describe('shared named KA VM publication', () => {
       } }`)).toMatchObject({ type: 'boolean', value: true });
       if (mode === 'queued') expect(marker).toHaveBeenCalledExactlyOnceWith({
         contextGraphId, name, agentAddress: author, subGraphName: undefined,
-        graphScope: expect.objectContaining({ ual, assertionVersion: '2' }),
+        shareOperationId: 'share', graphScope: expect.objectContaining({ ual, assertionVersion: '2' }),
       });
       else expect(marker).toHaveBeenCalledExactlyOnceWith(contextGraphId, name, author, undefined);
     } finally { await store.close(); }

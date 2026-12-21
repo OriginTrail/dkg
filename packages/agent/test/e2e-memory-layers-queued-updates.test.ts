@@ -18,6 +18,7 @@ import {
 } from '@origintrail-official/dkg-storage';
 import { startOxigraphSparqlEndpoint } from '../../storage/test/helpers/oxigraph-sparql-endpoint.js';
 import {
+  assertionLifecycleUri,
   contextGraphMetaUri,
   createGraphKnowledgeAssetScope,
   knowledgeAssetLayerGraphUri,
@@ -301,6 +302,13 @@ describe('queued named KA UPDATE retry [GH#2482]', () => {
       const v2 = intent.sealMerkleRoot.slice(2);
       const history = await agent.assertion.history(cg, name);
       expect(history.vmCurrentAssertion).toBe(v2);
+      expect(history.publishedUal).toBe(intent.kaUal);
+      const lifecycle = assertionLifecycleUri(cg, owner, name);
+      const v1 = intent.vmCurrentAssertion!.replace(/^0x/, '');
+      expect(await agent.store.query(`ASK { GRAPH <${contextGraphMetaUri(cg)}> {
+        <${lifecycle}> <http://www.w3.org/ns/prov#wasRevisionOf> <${lifecycle}#assertion-${v1}> .
+        <${lifecycle}#assertion-${v1}> <http://dkg.io/ontology/vmCurrentAssertion> "${v1}" .
+      } }`)).toMatchObject({ type: 'boolean', value: true });
       expect(history.memoryLayer).toBe(phase === 'sealed' ? MemoryLayer.WorkingMemory : MemoryLayer.SharedWorkingMemory);
       expect(history.wmCurrentAssertion).toBeDefined();
       expect(history.wmCurrentAssertion).not.toBe(v2);
@@ -320,7 +328,7 @@ describe('queued named KA UPDATE retry [GH#2482]', () => {
       const stale = vi.fn(async () => {});
       await agent.publisher.stampQueuedPublication({
         contextGraphId: cg, name, agentAddress: owner,
-        graphScope: createGraphKnowledgeAssetScope(intent.kaUal!, 2),
+        graphScope: createGraphKnowledgeAssetScope(intent.kaUal!, 2), shareOperationId: intent.shareOperationId,
       }, intent.sealMerkleRoot, intent.vmCurrentAssertion, stale);
       expect(stale).not.toHaveBeenCalled();
     });

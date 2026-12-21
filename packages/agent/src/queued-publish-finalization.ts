@@ -97,7 +97,7 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
   const request = { ...originalRequest, agentAddress };
   const { graphScope } = context;
   const target = { contextGraphId: request.contextGraphId, name: request.name, agentAddress,
-    subGraphName: request.subGraphName, graphScope };
+    subGraphName: request.subGraphName, graphScope, shareOperationId: request.shareOperationId };
   const assertionUri = contextGraphAssertionUri(request.contextGraphId, agentAddress, request.name, request.subGraphName);
   const lifecycleUri = assertionLifecycleUri(request.contextGraphId, agentAddress, request.name, request.subGraphName);
   const packedKaId = (BigInt(graphScope.agentAddress) << 96n) | BigInt(graphScope.kaNumber);
@@ -147,7 +147,7 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
       const cleared = await services.cleanup.clear(() => publisher.withQueuedPublicationLock(target, () =>
         publisher.clearPublishedKnowledgeAssetSwm(
           request.contextGraphId, sharedMemoryScope, request.subGraphName, ctx,
-          graphScope.ual, graphScope.assertionVersion,
+          graphScope.ual, graphScope.assertionVersion, request.shareOperationId,
         )));
       return cleared === true;
     }, `Failed to clear published SWM graph after confirmed queued ${operationLabel} of <${lifecycleUri}>`,

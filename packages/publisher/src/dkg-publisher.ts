@@ -118,6 +118,7 @@ import {
 import { hasSubGraphRegistration, requireSubGraphRegistration, type UnregisteredSubGraphResolver } from './sub-graph-registration.js';
 import {
   resolveKnowledgeAssetOperationPublicQuads,
+  type KnowledgeAssetWorkspaceHead,
   resolveKnowledgeAssetWorkspaceHead,
   storeWorkspaceOperationPublicQuads,
   tryResolveKnowledgeAssetWorkspaceHead,
@@ -953,6 +954,17 @@ interface QueuedPublicationTarget {
   readonly agentAddress: string;
   readonly subGraphName?: string;
   readonly graphScope: GraphKnowledgeAssetScope;
+  readonly shareOperationId: string;
+}
+
+// An initial publication may still have no VM pointer during the wait. A new
+// promotion can therefore reuse version 1. Match every accepted alias of the head.
+function supersedesPublication(
+  head: KnowledgeAssetWorkspaceHead, version: bigint, shareOperationId?: string,
+): boolean {
+  const current = BigInt(head.assertionVersion);
+  return current > version || (current === version && shareOperationId !== undefined
+    && !head.operationAliases.some(alias => alias.shareOperationId === shareOperationId));
 }
 
 export class DKGPublisher implements Publisher {
@@ -6285,7 +6297,7 @@ export class DKGPublisher implements Publisher {
         const head = await resolveKnowledgeAssetWorkspaceHead({
           store: this.store, graphManager: this.graphManager, contextGraphId, subGraphName, kaUal: ual,
         });
-        await run(!!head && BigInt(head.assertionVersion) > BigInt(assertionVersion));
+        await run(!!head && supersedesPublication(head, BigInt(assertionVersion), target.shareOperationId));
       }));
   }
 
@@ -7250,6 +7262,7 @@ export class DKGPublisher implements Publisher {
     ctx: OperationContext,
     kaUal: string,
     finalizedAssertionVersion?: string | number | bigint,
+    finalizedShareOperationId?: string,
   ): Promise<boolean> {
     if (scope.kind !== 'named-lifecycle') {
       throw new Error('Graph-scoped KA SWM cleanup requires an exact named-lifecycle scope');
@@ -7289,12 +7302,12 @@ export class DKGPublisher implements Publisher {
         }
         if (
           headResolution.status === 'resolved'
-          && BigInt(headResolution.head.assertionVersion) > finalizedVersion
+          && supersedesPublication(headResolution.head, finalizedVersion, finalizedShareOperationId)
         ) {
           this.log.info(
             ctx,
             `Kept graph-scoped KA SWM ${kaScope.ual} after finalized version ${finalizedVersion}: ` +
-              `its head is at version ${headResolution.head.assertionVersion}`,
+              `another share owns version ${headResolution.head.assertionVersion}`,
           );
           return true;
         }

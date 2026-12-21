@@ -170,15 +170,18 @@ function harness(options: {
 describe('the steps a queued executor reports after the confirmation', () => {
   it('persists the receipt but waits before taking the graph cleanup lock', async () => {
     const { host, calls, execute } = harness();
+    const lock = vi.spyOn(host.publisher, 'withQueuedPublicationLock');
     const release = recipientCleanupFor(host).protectLastRead();
     const pending = execute();
     try {
       await vi.waitFor(() => expect(calls).toContain('ended:receiptWrite'));
+      expect(lock).not.toHaveBeenCalled();
       expect(calls).not.toContain('clearPublishedGraph()');
     } finally {
       release();
     }
     expect((await pending).localFinalizationComplete).toBe(true);
+    expect(lock).toHaveBeenCalledOnce();
     expect(calls.filter(call => call === 'clearPublishedGraph()')).toHaveLength(1);
   });
 
@@ -217,10 +220,10 @@ describe('the steps a queued executor reports after the confirmation', () => {
     expect((await execute(queued)).localFinalizationComplete).toBe(true);
     expect(clear).toHaveBeenCalledWith(queued.contextGraphId, {
       kind: 'named-lifecycle', identity: { agentAddress: AUTHOR, kaNumber: KA_NUMBER },
-    }, 'documents', expect.any(Object), UAL, '1');
+    }, 'documents', expect.any(Object), UAL, '1', queued.shareOperationId);
     expect(marker).toHaveBeenCalledWith({
       contextGraphId: queued.contextGraphId, name: queued.name, agentAddress: effectiveAuthor, subGraphName: 'documents',
-      graphScope: expect.objectContaining({ ual: UAL, assertionVersion: '1' }),
+      shareOperationId: queued.shareOperationId, graphScope: expect.objectContaining({ ual: UAL, assertionVersion: '1' }),
     });
     const assertionUri = contextGraphAssertionUri(queued.contextGraphId, effectiveAuthor, queued.name, queued.subGraphName);
     expect(writtenQuads.some(quad => quad.subject === assertionUri)).toBe(true);
@@ -283,13 +286,16 @@ describe('the steps a queued executor reports after the confirmation', () => {
     const { host, calls, execute } = harness({
       retireLegacySwm: async () => { release = recipientCleanupFor(host).protectLastRead(); },
     });
+    const lock = vi.spyOn(host.publisher, 'withCurrentPublishedShare');
     const pending = execute(request({ clearSharedMemoryAfter: true }));
     try {
       await vi.waitFor(() => expect(calls).toContain('ended:legacySwmRetire'));
       expect(calls).toContain('ended:publishedGraphClear');
+      expect(lock).not.toHaveBeenCalled();
       expect(calls).not.toContain('clearRemainingSharedMemory()');
     } finally { release?.(); }
     expect((await pending).localFinalizationComplete).toBe(true);
+    expect(lock).toHaveBeenCalledOnce();
     expect(calls.filter(call => call === 'clearRemainingSharedMemory()')).toHaveLength(1);
   });
 
