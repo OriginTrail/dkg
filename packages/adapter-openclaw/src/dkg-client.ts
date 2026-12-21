@@ -6,6 +6,7 @@
  * and Node UI.
  */
 
+import { fetchDaemonReadWithRetry } from '@origintrail-official/dkg-core/daemon-request-deadlines';
 import { loadAuthTokenSync } from '@origintrail-official/dkg-core';
 import {
   serializeAgentListOptions,
@@ -1154,9 +1155,7 @@ export class DkgDaemonClient {
     return this.get('/api/wallets');
   }
 
-  // ---------------------------------------------------------------------------
   // HTTP primitives
-  // ---------------------------------------------------------------------------
 
   private async get<T>(path: string): Promise<T> {
     return this.requestJson<T>(path, {
@@ -1191,7 +1190,8 @@ export class DkgDaemonClient {
     timeoutClass: RequestTimeoutClass = 'default',
   ): Promise<T> {
     return this.withDeadline(path, timeoutClass, async (signal) => {
-      const res = await fetch(`${this.baseUrl}${path}`, { ...init, signal });
+      const res = await fetchDaemonReadWithRetry(init.method, path, this.timeoutMs, signal,
+        () => fetch(`${this.baseUrl}${path}`, { ...init, signal }));
       if (!res.ok) {
         const text = await res.text().catch(() => '');
         throw daemonHttpError(`DKG daemon ${path} responded ${res.status}: ${text}`, res.status, text);

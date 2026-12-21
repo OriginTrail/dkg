@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  fetchDaemonReadWithRetry,
   DAEMON_LIST_READ_ROUTES,
   DAEMON_LIST_READ_TIMEOUT_MS,
   DAEMON_LONG_TIMEOUT_ENV,
@@ -190,5 +191,29 @@ describe('the retryable authority answer', () => {
     expect(daemonAuthorityRetryDelayMs(0, longest)).toBe(DAEMON_AUTHORITY_RETRY_MAX_DELAY_MS);
     expect(daemonAuthorityRetryDelayMs(0, `${longest}1`)).toBeNull();
     expect(daemonAuthorityRetryDelayMs(0, '9'.repeat(400))).toBeNull();
+  });
+});
+
+describe('retrying authority reads inside one daemon deadline', () => {
+  const busy = (seconds: string) => Response.json({
+    code: DAEMON_READ_AUTHORITY_UNAVAILABLE_CODE, retryable: true,
+  }, { status: 503, headers: { 'retry-after': seconds } });
+
+  it.each([
+    ['POST', '/api/vm/publish', 30_000, '1'],
+    ['POST', '/api/query', 2_000, '1'],
+    ['GET', '/api/context-graph/list', 30_000, '16'],
+  ] as const)('keeps the original answer for %s %s at %i ms', async (method, path, ms, seconds) => {
+    const response = busy(seconds);
+    const send = vi.fn(async () => response);
+    expect(await fetchDaemonReadWithRetry(method, path, ms, new AbortController().signal, send)).toBe(response);
+    expect(send).toHaveBeenCalledOnce();
+    expect(await response.json()).toMatchObject({ retryable: true });
+  });
+
+  it('leaves unrelated and malformed errors readable', async () => {
+    const response = new Response('busy', { status: 503 });
+    const result = await fetchDaemonReadWithRetry('GET', '/test', 30_000, new AbortController().signal, async () => response);
+    expect(await result.text()).toBe('busy');
   });
 });

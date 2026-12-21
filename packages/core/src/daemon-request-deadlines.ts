@@ -5,6 +5,8 @@
  * a request the daemon answered with its retryable authority 503.
  */
 
+import { setTimeout as delay } from 'node:timers/promises';
+import { authorityRetryDelayMs, isRetryableAuthorityAnswer } from '../runtime/daemon-authority-retry.mjs';
 import { MAX_NODE_TIMER_DELAY_MS } from './node-timer.js';
 
 /** Deadline for GET reads, which answer from local daemon state. */
@@ -143,3 +145,25 @@ export {
   retryAfterMs as parseDaemonRetryAfterMs,
   authorityRetryDelayMs as daemonAuthorityRetryDelayMs,
 } from '../runtime/daemon-authority-retry.mjs';
+
+/** Repeat only read requests. A mutation can report the same 503 after its side effects. */
+export async function fetchDaemonReadWithRetry(
+  method: string | undefined, path: string, timeoutMs: number, signal: AbortSignal,
+  send: () => Promise<Response>,
+): Promise<Response> {
+  if (method !== 'GET' && !(method === 'POST' && path === '/api/query')) return send();
+  const until = performance.now() + timeoutMs;
+  for (let retry = 0; ; retry++) {
+    signal.throwIfAborted();
+    const response = await send();
+    if (response.status !== 503) return response;
+    const wait = authorityRetryDelayMs(retry, response.headers.get('retry-after'));
+    if (wait === null) return response;
+    const answer: unknown = await response.clone().json().catch(() => null);
+    if (!isRetryableAuthorityAnswer(response.status, answer) || performance.now() + wait + 1_000 >= until) {
+      return response;
+    }
+    await delay(wait, undefined, { signal });
+    if (performance.now() + 1_000 >= until) return response;
+  }
+}

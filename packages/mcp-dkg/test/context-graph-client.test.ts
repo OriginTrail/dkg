@@ -49,3 +49,17 @@ describe('DkgClient context-graph registration', () => {
     expect(calls).toHaveLength(0);
   });
 });
+
+it('repeats a query on a temporary authority refusal under the same deadline', async () => {
+  const calls: RequestInit[] = [];
+  const client = new DkgClient({ config: makeConfig(), fetcher: async (_url, init) => {
+    calls.push(init!);
+    return calls.length === 1
+      ? Response.json({ code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true }, { status: 503 })
+      : Response.json({ result: { bindings: [] } });
+  } });
+  await client.query({ sparql: 'SELECT * WHERE { ?s ?p ?o }' });
+  expect(calls).toHaveLength(2);
+  expect(calls[1]!.signal).toBe(calls[0]!.signal);
+  expect(calls[1]!.body).toBe(calls[0]!.body);
+});

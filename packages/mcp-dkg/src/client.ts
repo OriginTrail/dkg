@@ -27,7 +27,7 @@ import type {
   QueryCatalogWriteQuad,
 } from '@origintrail-official/dkg-core/query-catalog';
 import {
-  resolveDaemonRequestDeadlines,
+  fetchDaemonReadWithRetry, resolveDaemonRequestDeadlines,
   type DaemonRequestDeadlines,
 } from '@origintrail-official/dkg-core/daemon-request-deadlines';
 
@@ -470,12 +470,9 @@ export class DkgClient {
     if (body !== undefined) headers['Content-Type'] = 'application/json';
 
     return this.withDeadline(method, route, opts.longMutation === true, async (signal) => {
-      const res = await this.fetcher(`${this.api}${route}`, {
-        method,
-        headers,
-        body: body !== undefined ? JSON.stringify(body) : undefined,
-        signal,
-      });
+      const payload = body !== undefined ? JSON.stringify(body) : undefined;
+      const res = await fetchDaemonReadWithRetry(method, route, this.deadlines.timeoutMsFor({ method, path: route }), signal,
+        () => this.fetcher(`${this.api}${route}`, { method, headers, body: payload, signal }));
       const text = await res.text();
       let parsed: unknown = undefined;
       if (text) {
