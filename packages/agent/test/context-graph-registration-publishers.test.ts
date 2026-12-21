@@ -195,7 +195,7 @@ describe('creating an open-contribution graph that a PCA pays for', () => {
   });
 });
 
-describe('registering a curated graph that a PCA sponsors', () => {
+describe('registering a curated graph with a publisher list', () => {
   /** ContextGraphs 10.1.0 on the mock chain, recording what each registration sends. */
   class SponsoringChain extends MockChainAdapter {
     readonly registrations: Array<Parameters<MockChainAdapter['createOnChainContextGraph']>[0]> = [];
@@ -207,6 +207,31 @@ describe('registering a curated graph that a PCA sponsors', () => {
       return super.createOnChainContextGraph(params);
     }
   }
+
+  it('checks the registration signer and preserves the local curator’s read access without a sponsor', async () => {
+    const sender = ethers.Wallet.createRandom().address;
+    const chain = new SponsoringChain('mock:31337', sender);
+    const agent = await DKGAgent.create({
+      name: 'CuratedRegistration', store: new OxigraphStore(), listenHost: '127.0.0.1', listenPort: 0,
+      chainAdapter: chain, nodeRole: 'edge', publisherAddress: OWNER,
+    });
+    await agent.start();
+    try {
+      const id = 'unsponsored-curator';
+      await agent.createContextGraph({ id, name: id, accessPolicy: 1, callerAgentAddress: OWNER });
+      const signer = vi.spyOn(agent, 'getRegistrationTxSignerAddress').mockResolvedValueOnce(undefined);
+      await expect(agent.registerContextGraph(id, { callerAgentAddress: OWNER, strictEoaCuratorMatch: true }))
+        .rejects.toThrow('without the registration transaction signer');
+      signer.mockRestore();
+      await expect(agent.registerContextGraph(id, { callerAgentAddress: OWNER, strictEoaCuratorMatch: true }))
+        .rejects.toThrow(`the configured chain signer is ${sender}`);
+      expect(chain.registrations).toHaveLength(0);
+      await agent.registerContextGraph(id, { callerAgentAddress: OWNER, publishers: [OWNER] });
+      expect(chain.registrations).toMatchObject([{ participantAgents: expect.arrayContaining([OWNER]), publishers: [OWNER] }]);
+    } finally {
+      await agent.stop().catch(() => {});
+    }
+  });
 
   it('checks the curator against the sending wallet, not a publisher address configured apart from it', async () => {
     const sender = ethers.Wallet.createRandom().address;

@@ -93,11 +93,14 @@ describe('changing a publisher list', () => {
     await expect(change(agent, 'add', [])).rejects.toThrow(/at least one address/);
     await expect(change(agent, 'add', ['not-an-address'])).rejects.toBeInstanceOf(InvalidContextGraphPublishersError);
     expect(agent.assertContextGraphOwner).not.toHaveBeenCalled();
+    expect(chain.getContextGraphPublishers).not.toHaveBeenCalled();
+    expect(chain.changeContextGraphPublishers).not.toHaveBeenCalled();
     const notCurator = new Error('Only the context graph curator can change its publisher list for "cg".');
     const refused = standIn({ curatorError: notCurator });
     await expect(change(refused.agent, 'add', [B])).rejects.toBe(notCurator);
     expect(refused.agent.getContextGraphOnChainId).not.toHaveBeenCalled();
-    expect(chain.getContextGraphPublishers).not.toHaveBeenCalled();
+    expect(refused.chain.getContextGraphPublishers).not.toHaveBeenCalled();
+    expect(refused.chain.changeContextGraphPublishers).not.toHaveBeenCalled();
   });
 
   it('submits a valid addition even if a lagging read still sees a full list', async () => {

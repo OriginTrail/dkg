@@ -143,6 +143,15 @@ describe('OT-RFC-76 publisher lists on ContextGraphs 10.1.0', () => {
     await expect(agent.publish('changed-list', entity('AfterRemove'))).rejects.toMatchObject(refused);
   }, TIMEOUT_MS);
 
+  it('refuses another local agent even when this node holds the graph owner wallet', async () => {
+    const id = 'curator-required';
+    const onChainId = await registerCurated(id, { publishers: [OUTSIDER] });
+    const { agentAddress: other } = await agent.registerAgent('publisher-list-non-curator');
+    await expect(agent.changeContextGraphPublishers(id, 'add', [other], other))
+      .rejects.toThrow(/Only the context graph curator/);
+    expect(await chain.getContextGraphPublishers(onChainId)).toEqual([OUTSIDER]);
+  }, TIMEOUT_MS);
+
   it('refuses, before sending, a change to a graph owned by a wallet the node does not hold', async () => {
     await fund(pcaOwner.getSignerAddress());
     const { contextGraphId } = await pcaOwner.createOnChainContextGraph({

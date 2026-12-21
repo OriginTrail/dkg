@@ -1135,6 +1135,13 @@ export class ContextGraphMethods extends DKGAgentBase {
     } else if (publishPolicy === EVM_PUBLISH_CURATED) {
       if (isPcaCurated) {
         publishAuthority = await lookupPcaOwner(this.chain, publishAuthorityAccountId);
+      } else if (publisherLists) {
+        // The explicit-list call mints the NFT to msg.sender. The configured
+        // KA payer can be a different wallet and cannot establish ownership.
+        publishAuthority = await this.getRegistrationTxSignerAddress();
+        if (!publishAuthority && opts?.strictEoaCuratorMatch) {
+          throw new Error(`Cannot verify strictEoaCuratorMatch for "${id}" without the registration transaction signer.`);
+        }
       } else {
         publishAuthority = await this.getChainPublishAuthorityAddress(id);
       }
