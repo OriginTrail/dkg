@@ -1,4 +1,3 @@
-import { setTimeout as sleep } from 'node:timers/promises';
 import { expectOvertakenBuild } from './read-graph-overtaken-build.js';
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -474,9 +473,28 @@ export function readGraphBuilderQualificationSuite(backend: 'oxigraph' | 'blazeg
         adapter.query = async (sparql, options) => {
           // The full check below sends the same count.
           if (sparql !== count || writing !== undefined) return query(sparql, options);
-          // A write to the graph it counts waits for the lock, until the count has answered.
+          // Hold the count until a write has asked for the same lock. Its
+          // critical section must not start before the answer, even on a slow store.
+          const locks = opened.layer.runtime.locks;
+          const target = readGraphIri(vm);
+          expect(locks.isLocked(target)).toBe(true);
+          const take = locks.withLocks.bind(locks);
+          let requested!: () => void;
+          const queued = new Promise<void>(resolve => { requested = resolve; });
+          locks.withLocks = (graphs, work) => {
+            const names = [...graphs];
+            if (!names.includes(target)) return take(names, work);
+            locks.withLocks = take;
+            const pending = take(names, () => {
+              ended.push('dispatch');
+              return work();
+            });
+            requested();
+            return pending;
+          };
           writing = store.insert([q('urn:s:meanwhile', '"meanwhile"', fixture.root)]).then(() => ended.push('write'));
-          await sleep(100);
+          await Promise.race([queued, writing]);
+          expect(ended).toEqual([]);
           const answer = await query(sparql, options);
           ended.push('count');
           return answer;
@@ -484,7 +502,7 @@ export function readGraphBuilderQualificationSuite(backend: 'oxigraph' | 'blazeg
         const context: ReadGraphJobContext = { store, batching: { graphsPerBatch: 8, maxGraphsPerBatch: 8, triplesPerCopy: 10, pauseRatio: 0 } };
         expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
         await writing;
-        expect(ended).toEqual(['count', 'write']);
+        expect(ended).toEqual(['count', 'dispatch', 'write']);
         await expectEqualToMembers(opened, vm, fixture.registry, 'after a count under the lock');
       } finally { await opened.close(); }
     }, 180_000);

@@ -41,10 +41,8 @@ import { readSparqlResponseText } from './sparql-response-policy.js';
 
 /** The server's bound on one streamed read: far past any copy, it stops only a read whose client is gone. */
 const STREAM_SERVER_DEADLINE_MS = 6 * 60 * 60 * 1000;
-/** The time a long read may take from when it is sent: short of the five minutes in which Node's fetch wants an answer to begin. */
+/** Minimum client budget from dispatch. The transport can still time out waiting for headers. */
 export const LONG_SELECT_TIMEOUT_MS = 280_000;
-/** The server's bound on a long read, past its own deadline: it too stops only a read whose client is gone. */
-const LONG_SELECT_SERVER_DEADLINE_MS = LONG_SELECT_TIMEOUT_MS + 5_000;
 const JSON_RESULTS = 'application/sparql-results+json';
 
 /** What the adapter lends a read: its endpoint, and its admission of a read, whose slot is held until what it runs returns. */
@@ -159,18 +157,21 @@ export async function openBlazegraphSelectStream(request: BlazegraphSelectReques
 
 /**
  * One SELECT that may take minutes before it answers, read whole. Its slot goes back once it is sent.
- * A timer requests cancellation after {@link LONG_SELECT_TIMEOUT_MS}. If a delayed timer loses the race
- * to a complete response, the count is still usable. The builder checks ownership before publishing.
+ * Preserve a longer configured store timeout. If a delayed timer loses the race to a complete
+ * response, the count is still usable. The builder checks ownership before publishing.
  */
-export async function readBlazegraphLongSelect(request: BlazegraphSelectRequest): Promise<SelectResult> {
-  const select = new BlazegraphSelect(request, LONG_SELECT_SERVER_DEADLINE_MS);
+export async function readBlazegraphLongSelect(
+  request: BlazegraphSelectRequest, storeTimeoutMs = LONG_SELECT_TIMEOUT_MS,
+): Promise<SelectResult> {
+  const timeoutMs = Math.max(LONG_SELECT_TIMEOUT_MS, storeTimeoutMs);
+  const select = new BlazegraphSelect(request, timeoutMs + 5_000);
   const asked = performance.now();
   let deadline: ReturnType<typeof setTimeout> | undefined;
   try {
     const { answer } = await request.admit(async () => {
       deadline = setTimeout(() => select.abort(new StoreOperationTimeoutError({
-        backend: 'blazegraph', operation: 'query', timeoutMs: LONG_SELECT_TIMEOUT_MS, outcome: 'indeterminate',
-      })), LONG_SELECT_TIMEOUT_MS);
+        backend: 'blazegraph', operation: 'query', timeoutMs, outcome: 'indeterminate',
+      })), timeoutMs);
       deadline.unref();
       const answer = select.send();
       // It is awaited below, without the slot, unless the admission itself fails first.

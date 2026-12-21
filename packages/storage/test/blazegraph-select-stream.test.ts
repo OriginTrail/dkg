@@ -203,11 +203,45 @@ describe('Blazegraph streamed SELECT', () => {
     expect(await reading).toMatchObject({ type: 'bindings', bindings: [{ s: 'urn:s0' }] });
   });
 
+  it('honours a longer configured timeout while writes use the released slot', async () => {
+    vi.useFakeTimers();
+    try {
+      let respond!: (answer: Response) => void;
+      setFetch(({ init }) => init?.body === SELECT
+        ? new Promise<Response>(resolve => { respond = resolve; }) : new Response(''));
+      const scheduler = new StorePriorityScheduler({ maxConcurrent: 2 });
+      const store = new BlazegraphStore(URL_BASE, { timeout: 300_000, scheduler });
+      const reading = store.longSelect(SELECT, { priority: 'background' });
+      await vi.advanceTimersByTimeAsync(290_000);
+      expect(seen[0]!.init!.headers).toMatchObject({ 'X-BIGDATA-MAX-QUERY-MILLIS': '305000' });
+      expect(seen[0]!.init!.signal?.aborted).toBe(false);
+      expect(scheduler.snapshot.backgroundInflight).toBe(0);
+      await store.insert([{ subject: 'urn:s', predicate: 'urn:p', object: '"o"', graph: 'urn:g' }]);
+      respond(json(answer(1)));
+      expect(await reading).toMatchObject({ bindings: [{ s: 'urn:s0' }] });
+      expect(cancels()).toEqual([]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('ends the ordinary deadline at dispatch even if fetch setup crosses it', async () => {
+    vi.useFakeTimers();
+    try {
+      setFetch(() => {
+        vi.advanceTimersByTime(25);
+        return json(answer(1));
+      });
+      const store = new BlazegraphStore(URL_BASE, { timeout: 20 });
+      expect(await store.longSelect(SELECT)).toMatchObject({ bindings: [{ s: 'urn:s0' }] });
+      expect(cancels()).toEqual([]);
+    } finally { vi.useRealTimers(); }
+  });
+
   it.each([
     ['before its answer', 20],
     ['within its answer', 600_000],
     ['within the text of an error', 20],
   ])('ends a long SELECT that stalls %s at its own deadline, with the store\'s at %i ms, cancels it, and notes how long it ran', async (stall, timeout) => {
+    const budget = Math.max(timeout, LONG_SELECT_TIMEOUT_MS);
     vi.useFakeTimers();
     try {
       if (stall === 'before its answer') answerNone();
@@ -219,15 +253,15 @@ describe('Blazegraph streamed SELECT', () => {
       const settled = vi.fn();
       const reading = new BlazegraphStore(URL_BASE, { timeout }).longSelect(SELECT);
       void reading.then(settled, settled);
-      await vi.advanceTimersByTimeAsync(LONG_SELECT_TIMEOUT_MS - 1);
+      await vi.advanceTimersByTimeAsync(budget - 1);
       expect(settled).not.toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(1);
       const error: unknown = await reading.catch((failure: unknown) => failure);
-      expect(error).toMatchObject({ code: 'STORE_OPERATION_TIMEOUT', timeoutMs: LONG_SELECT_TIMEOUT_MS });
+      expect(error).toMatchObject({ code: 'STORE_OPERATION_TIMEOUT', timeoutMs: budget });
       const queryId = idOf(seen[0]!);
       expect(cancels().map(idOf)).toEqual([queryId]);
       expect(storeRequestFailureOf(error)).toEqual({
-        storeOperation: 'query', queuedMs: 0, ranMs: LONG_SELECT_TIMEOUT_MS, queryId, cancel: { outcome: 'answered', status: 200, ms: 0 },
+        storeOperation: 'query', queuedMs: 0, ranMs: budget, queryId, cancel: { outcome: 'answered', status: 200, ms: 0 },
       });
     } finally {
       vi.useRealTimers();

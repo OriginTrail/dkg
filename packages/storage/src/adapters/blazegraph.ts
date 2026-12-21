@@ -280,7 +280,6 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
   private readonly url: string;
   private readonly operationTimeoutMs: number;
   private readonly schedulers: ReturnType<typeof blazegraphSchedulers>;
-
   constructor(url: string, options: BlazegraphStoreOptions = {}) {
     this.url = url.replace(/\/$/, '');
     this.operationTimeoutMs = resolveOperationTimeout(options.timeout);
@@ -643,17 +642,19 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     return openBlazegraphSelectStream(this.selectRequest(sparql, options));
   }
 
-  /** One SELECT that may take minutes before it answers, admitted like any read, which gives its slot back once it is sent. */
+  /** Admission checks the ordinary deadline before dispatch. Only the count timer and caller apply after dispatch. */
   async longSelect(sparql: string, options?: QueryOptions): Promise<SelectResult> {
-    return readBlazegraphLongSelect(this.selectRequest(sparql, options));
+    return readBlazegraphLongSelect(this.selectRequest(sparql, options, true), this.operationTimeoutMs);
   }
 
-  private selectRequest(sparql: string, options: QueryOptions | undefined): BlazegraphSelectRequest {
+  private selectRequest(sparql: string, options: QueryOptions | undefined, releaseOnSend = false): BlazegraphSelectRequest {
     refuseWithheldGraphQuery(options, 'BlazegraphStore');
     // Such a read goes on once its slot is back, and an admission promises that its reads have ended when it does.
     if (this.queryAdmission.active) throw new Error('Streamed reads are not supported inside a query read admission');
     return { url: this.url, sparql, signal: options?.signal, maxResponseBytes: options?.maxResponseBytes,
-      admit: (send) => this.runStoreWork('query', options, (deadline) => send(deadline.signal)) };
+      admit: send => releaseOnSend
+        ? this.withStoreAdmission('query', options, deadline => send(deadline.signal))
+        : this.runStoreWork('query', options, deadline => send(deadline.signal)) };
   }
 
   private async queryWithOperation(
