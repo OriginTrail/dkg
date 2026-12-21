@@ -32,7 +32,7 @@ import {
   type CatchupPlaneCompletionEvidence,
 } from './catchup-proof.js';
 import {
-  resolveCatchupStragglerGraceMs, runWaveSettlingOnProof, runWithCatchupSlots,
+  resolveCatchupStragglerGraceMs, runWaveSettlingOnProof, CatchupSlots,
 } from './catchup-straggler-settle.js';
 import {
   catchupPeerResponded,
@@ -213,7 +213,7 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
   const stragglerGraceMs = request.includeSharedMemory && !prepared.isPrivateContextGraph
     ? resolveCatchupStragglerGraceMs(process.env.DKG_CATCHUP_STRAGGLER_GRACE_MS) : undefined;
   // A detached peer keeps its slot until its outstanding call actually ends.
-  const detached = new Set<Promise<PeerRound>>();
+  const slots = new CatchupSlots(CATCHUP_MAX_CONCURRENT_PEER_SYNCS);
   /** The round each peer left answering still runs, and the pass that asked it. */
   const leftRounds = new Map<string, { readonly round: Promise<PeerRound>; readonly pass: CatchupPass }>();
   const brokeOffPeers: string[] = [];
@@ -686,11 +686,7 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
     for (const waveSize of waveSizes) {
       const end = cursor + waveSize;
       // Optional passes stop when all slots are occupied. A mandatory pass waits.
-      while (detached.size >= CATCHUP_MAX_CONCURRENT_PEER_SYNCS) {
-        if (pass.mode !== 'initial') return;
-        await Promise.race(detached);
-      }
-      const concurrency = CATCHUP_MAX_CONCURRENT_PEER_SYNCS - detached.size;
+      if (pass.mode !== 'initial' && slots.full) return;
       const wave = walkPeers.slice(cursor, end);
       cursor = end;
       // Pass 1 and the retry settle once the graph is proven and the peers still
@@ -698,12 +694,12 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
       const rounds = stragglerGraceMs !== undefined && pass.mode !== 'continuation'
         ? (await runWaveSettlingOnProof({
           peers: wave,
-          concurrency, occupied: detached, optionalRetry: pass.mode === 'retry',
+          slots,
           run: (peerId) => syncWavePeer(peerId, pass),
           graceMs: stragglerGraceMs,
           // Whatever pass 1 proved, the retry is bounded: it stands aside once
           // its request has gone a grace unanswered.
-          provenWith: (finished) => pass.mode === 'retry' || sharedRounds.provenWith(
+          settlement: pass.mode === 'retry' ? 'retry' : (finished) => sharedRounds.provenWith(
             finished.flatMap((round) => sharedMemoryRound(round) ?? []),
             prepared.authoritativePeerId !== undefined || authoritativeSharedMemoryPeerIds.size > 0
               ? { answered: authorityAnswered.sharedMemory }
@@ -719,9 +715,6 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
           leave: (peerIds, rounds) => {
             for (const [peerId, round] of rounds) {
               leftRounds.set(peerId, { round, pass });
-              detached.add(round);
-              const release = () => detached.delete(round);
-              void round.then(release, release);
             }
             if (peerIds.length > 0) {
               void logPassLine(`Catch-up for "${request.contextGraphId}": proven without ${peerIds.length} `
@@ -729,7 +722,7 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
             }
           },
         })).rounds
-        : await runWithCatchupSlots(wave, concurrency, detached, (peerId) => syncWavePeer(peerId, pass));
+        : await slots.map(wave, (peerId) => syncWavePeer(peerId, pass));
       // Pass 1 is the mandatory round; the retry and the continuation passes are
       // extra. See the deferral gate inside `accumulate`.
       for (const round of rounds) accumulate(round, pass);

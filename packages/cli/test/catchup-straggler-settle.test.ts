@@ -9,7 +9,7 @@ import {
   catchupPeersQuietForGrace,
   catchupPeersThatDeliveredRows,
   resolveCatchupStragglerGraceMs,
-  runWaveSettlingOnProof,
+  CatchupSlots, runWaveSettlingOnProof,
   type SettleOnProofWave,
 } from '../src/catchup-straggler-settle.js';
 
@@ -46,12 +46,12 @@ function controlledWave(peers: string[], overrides: Partial<SettleOnProofWave<st
   let outcome: 'pending' | 'settled' | 'failed' = 'pending';
   const wave: SettleOnProofWave<string> = {
     peers,
-    concurrency: peers.length,
+    slots: new CatchupSlots(peers.length),
     run: (peerId) => new Promise<string>((resolve, reject) => {
       started.push(peerId);
       pending.set(peerId, { resolve, reject });
     }),
-    provenWith: (finished) => finished.length >= 2,
+    settlement: (finished) => finished.length >= 2,
     quiet: async (peerIds) => [...peerIds],
     mayLeave: () => true,
     leave: (peerIds) => { left.push([...peerIds]); },
@@ -85,8 +85,47 @@ describe('a wave that settles on proof', () => {
     vi.useRealTimers();
   });
 
+  it('rejects a synchronous throw in the second queued callback and releases the slot', async () => {
+    const slots = new CatchupSlots(1);
+    await expect(slots.map(['a', 'b'], id => {
+      if (id === 'b') throw new Error('cannot start');
+      return Promise.resolve(id);
+    })).rejects.toThrow('cannot start');
+    expect(slots.full).toBe(false);
+  });
+
+  it.each(['initial', 'retry'])('checks newly dispatched peers before settling %s', async mode => {
+    const slots = new CatchupSlots(2);
+    let release!: () => void;
+    const prior = slots.map(['prior'], () => new Promise<void>(resolve => { release = resolve; }));
+    let reply!: (ids: string[]) => void;
+    const checked: string[][] = [];
+    const wave = controlledWave(['a', 'b'], {
+      slots, settlement: mode === 'retry' ? 'retry' : () => true,
+      quiet: async ids => {
+        checked.push([...ids]);
+        if (checked.length === 1) return new Promise<string[]>(resolve => { reply = resolve; });
+        return ids.includes('b') ? [] : ids;
+      },
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(wave.started).toEqual(['a']);
+    expect(checked).toEqual(mode === 'retry' ? [['a']] : []);
+    release();
+    await prior;
+    expect(wave.started).toEqual(['a', 'b']);
+    if (mode === 'initial') await vi.advanceTimersByTimeAsync(1_000);
+    reply(['a']);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(checked.at(-1)).toEqual(['a', 'b']);
+    expect(wave.outcome()).toBe('pending');
+    await wave.finish('b');
+    expect(await wave.settled).toEqual({ rounds: ['round-b'], leftRunning: ['a'] });
+    await wave.finish('a');
+  });
+
   it('waits for every peer while the finished ones do not prove the graph', async () => {
-    const wave = controlledWave(['a', 'b', 'c'], { provenWith: () => false });
+    const wave = controlledWave(['a', 'b', 'c'], { settlement: () => false });
 
     await wave.finish('b');
     await wave.finish('a');
@@ -233,7 +272,7 @@ describe('a wave that settles on proof', () => {
   });
 
   it('does not start the grace before every peer of the wave was asked', async () => {
-    const wave = controlledWave(['a', 'b'], { concurrency: 1, provenWith: () => true });
+    const wave = controlledWave(['a', 'b'], { slots: new CatchupSlots(1), settlement: () => true });
 
     await vi.advanceTimersByTimeAsync(5_000);
     expect(wave.started).toEqual(['a']);
@@ -247,7 +286,7 @@ describe('a wave that settles on proof', () => {
 
   it('starts the grace when its last peer is asked, though no peer has finished', async () => {
     // The short retry of one peer: what the walk holds already proves the graph.
-    const wave = controlledWave(['a'], { provenWith: () => true });
+    const wave = controlledWave(['a'], { settlement: () => true });
 
     await vi.advanceTimersByTimeAsync(1_000);
 
@@ -290,7 +329,7 @@ describe('a wave that settles on proof', () => {
 
   it('fails when the proof itself throws', async () => {
     const wave = controlledWave(['a', 'b', 'c'], {
-      provenWith: () => { throw new Error('no proof today'); },
+      settlement: () => { throw new Error('no proof today'); },
     });
 
     await wave.finish('a');
