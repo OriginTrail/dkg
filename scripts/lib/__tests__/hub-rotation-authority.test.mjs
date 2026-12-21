@@ -22,6 +22,9 @@ test('captures only initially readable registered graphs and sends a strict boun
   assert.equal(seen[1].route, '/api/query/bounded');
   assert.equal(seen[1].body.maxRows, 1);
   assert.equal(seen[1].body.view, 'verifiable-memory');
+  assert.equal(seen[1].body.mode, 'complete');
+  assert.equal(seen[1].body.sparql,
+    'SELECT (COUNT(?unbound) AS ?n) WHERE { ?s <urn:dkg:hub-rotation-probe:absent> ?o }');
 });
 
 test('does not accept an empty or unreadable baseline as a passing probe', async () => {

@@ -4,6 +4,11 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
+### Hub rotation
+
+- The authority probe always returns a zero count on a readable graph,
+  even if the graph contains triples that match the probe pattern.
+
 ### Added
 
 - Marketplace sellers can set `backend.api` to `responses` for an OpenAI

@@ -6,9 +6,11 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { readListing } from './context-graph-listing.mjs';
 import { parseObservation } from './query-observation.mjs';
 
+// A triple pattern lets a node without verified graphs synthesize a zero row.
+// Count a variable the pattern never binds so matching triples also yield zero.
 const probe = contextGraphId => ({ version: 1, contextGraphId, view: 'verifiable-memory',
   mode: 'complete', maxRows: 1,
-  sparql: 'SELECT (COUNT(*) AS ?n) WHERE { FILTER(false) }' });
+  sparql: 'SELECT (COUNT(?unbound) AS ?n) WHERE { ?s <urn:dkg:hub-rotation-probe:absent> ?o }' });
 
 function observation(reply, settling = false) {
   const result = parseObservation({ transportExit: 0, httpStatus: reply.status,
