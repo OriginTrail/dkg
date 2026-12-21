@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: reference
+description: "Why TRAC held on NeuroWeb moved to Ethereum in December 2026, how to claim yours, and how OriginTrail is preparing for quantum computing."
 ---
 
 # Towards a quantum-resistant OriginTrail

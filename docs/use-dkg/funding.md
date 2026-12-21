@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "See what publishing on the DKG costs in TRAC, how the cost is calculated, the Context Graph deposit, and how to fund your node's wallets."
 ---
 
 # Funding

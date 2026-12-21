@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Import a Google Open Knowledge Format bundle into the DKG, query its linked concepts, then share, verify and export it step by step."
 ---
 
 # Bring Google OKF knowledge into DKG

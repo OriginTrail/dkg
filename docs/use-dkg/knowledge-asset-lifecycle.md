@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Use the dkg ka commands to create, write, seal, share, publish and update a Knowledge Asset, and to recover when sharing it fails."
 ---
 
 # Knowledge Asset Lifecycle CLI

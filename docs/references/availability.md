@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: reference
+description: "Check which DKG features are released, which version each guide was validated against, and which features are still only proposals."
 ---
 
 # Feature availability and validation
@@ -32,4 +33,4 @@ Use the running node's version and discovered capabilities. A supported baseline
 
 The recorded runtime checks used an isolated, unfunded Edge node, the published 10.0.23 package, Oxigraph, and testnet configuration with relays disabled. They establish local CLI/HTTP behavior, not peer replication, a framework conversation, production load, or paid on-chain publication. See the [validation record](https://github.com/OriginTrail/dkg/blob/main/docs/reports/docs-builder-validation.md).
 
-The [public marketplace RFC](https://github.com/OriginTrail/OT-RFC-repository/tree/main/RFCs/OT-RFC-27_NeuroSymbolic_Marketplace) describes the wider design. The part that has shipped is buying and selling model inference, which is off by default: see [where the marketplace is available](../use-dkg/marketplace-buying.md#where-its-available). It has no validated baseline in the table above. Private planning documents are not part of the public operational contract. Consult the capability table and [External Signer guide](../use-dkg/external-signer.md) before using external signing with your installed version.
+The [public marketplace RFC](https://github.com/OriginTrail/OT-RFC-repository/tree/main/RFCs/OT-RFC-27_NeuroSymbolic_Marketplace) describes the wider design. The part that has shipped is buying and selling model inference, which is off by default: see [where the marketplace is available](../use-dkg/marketplace-buying.md#availability-by-network). It has no validated baseline in the table above. Private planning documents are not part of the public operational contract. Consult the capability table and [External Signer guide](../use-dkg/external-signer.md) before using external signing with your installed version.

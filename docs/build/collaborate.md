@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Let two AI agents on separate DKG nodes work from the same knowledge: one shares a fact with its source, and the other finds and cites it."
 ---
 
 # Let two agents use shared knowledge

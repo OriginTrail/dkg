@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: concept
+description: "Learn how people and AI agents could pay for knowledge and AI services on the DKG, and which parts are available or still in development."
 ---
 
 # Knowledge Commerce

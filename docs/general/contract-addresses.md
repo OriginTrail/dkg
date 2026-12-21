@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: reference
+description: "TRAC token and DKG V10 Hub contract addresses on Base, Gnosis and the Base Sepolia testnet, and where to find every other contract."
 ---
 
 # Contract addresses

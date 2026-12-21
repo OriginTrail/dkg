@@ -3,13 +3,14 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Buy AI model inference through the NeuroSymbolic Marketplace on your DKG node: networks, spending plans, price caps and automatic top-ups."
 ---
 
 # Paying for Marketplace Services
 
 A node with `marketplace.enabled` buys marketplace services for its agents from a standing plan: each service, its monthly amount, the most it pays per unit, and where the TRAC comes from, the buyer wallet or a Conviction Account that granted it. An epoch is 30 days on mainnet and 1 day on testnet.
 
-## Where it's available
+## Availability by network
 
 The marketplace is off by default. A node opts in with `marketplace.enabled: true` in `config.json`. See [Updating from 10.0.27](updates-and-rollback.md#updating-from-10027) for the buyer and seller settings.
 

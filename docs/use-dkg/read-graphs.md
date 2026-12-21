@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: runbook
+description: "Turn on read graphs so that DKG queries can match patterns across several assets at once, one step at a time, with a way back at each step."
 ---
 
 # Read Graphs

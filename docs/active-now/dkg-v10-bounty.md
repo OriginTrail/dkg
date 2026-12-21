@@ -1,5 +1,6 @@
 ---
 icon: sack-dollar
+description: "Rules for round 1 of the DKG V10 bounty: which integrations qualify, how to submit yours, how it's judged and the TRAC awards on offer."
 ---
 
 # DKG V10 Bounty Program

@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: concept
+description: "Learn what a Knowledge Asset is, how it moves from a private draft to an on-chain record, and how to cite it with its permanent identifier."
 ---
 
 # Knowledge Assets

@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Fix common DKG node problems with the daemon, sign-in, memory writes, slow jobs and agent connections, and find out where to get help."
 ---
 
 # Troubleshooting

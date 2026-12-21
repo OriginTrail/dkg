@@ -1,5 +1,6 @@
 ---
 icon: rotate
+description: "Stake TRAC on a DKG node or move your V8 stake to V10 with the staking dashboard: lock periods, reward multipliers and withdrawals."
 ---
 
 # Staking & Migration (V8 → V10)

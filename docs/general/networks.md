@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: reference
+description: "Chain IDs, RPC addresses, gas tokens and block explorers for the networks that DKG V10 uses, on mainnet and testnet, in two tables."
 ---
 
 # Networks & RPCs

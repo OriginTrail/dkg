@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: concept
+description: "See where the DKG is heading, including reasoning, graph learning and AI services across nodes, and which parts you can already use today."
 ---
 
 # Roadmap & Convergence
@@ -44,7 +45,7 @@ OriginTrail's [Verifiable Internet for AI whitepaper](https://origintrail.io/doc
 
 The public [NeuroSymbolic Marketplace RFC](https://github.com/OriginTrail/OT-RFC-repository/tree/main/RFCs/OT-RFC-27_NeuroSymbolic_Marketplace) describes a network of query, reasoning, graph-ML, and inference services, where participants combine knowledge and capabilities supplied by different nodes.
 
-The first part has shipped. Since 10.1.0, a node can buy and sell model inference on testnet (Base Sepolia). The marketplace contracts are now deployed on Base and Gnosis mainnet too. It's off until you turn it on: see [Paying for Marketplace Services](../use-dkg/marketplace-buying.md#where-its-available). The RFC's wider set of query, reasoning, and graph-ML services remains a development direction.
+The first part has shipped. Since 10.1.0, a node can buy and sell model inference on testnet (Base Sepolia). The marketplace contracts are now deployed on Base and Gnosis mainnet too. It's off until you turn it on: see [Paying for Marketplace Services](../use-dkg/marketplace-buying.md#availability-by-network). The RFC's wider set of query, reasoning, and graph-ML services remains a development direction.
 
 ## What you can build with now
 

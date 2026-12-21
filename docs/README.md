@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: concept
+description: "Learn how the OriginTrail Decentralized Knowledge Graph gives people and AI agents shared, verifiable knowledge, and choose where to start."
 ---
 
 # OriginTrail DKG: a neuro-symbolic AI network

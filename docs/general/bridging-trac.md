@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: reference
+description: "How to bridge TRAC from Ethereum to Base or Gnosis for DKG nodes, staking and publishing, and where to claim TRAC once held on NeuroWeb."
 ---
 
 # Bridging TRAC

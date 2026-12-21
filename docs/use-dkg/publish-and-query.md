@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Take knowledge from a private draft to a shared or on-chain Knowledge Asset, then find it again with free-text search or a SPARQL query."
 ---
 
 # Publish & Query

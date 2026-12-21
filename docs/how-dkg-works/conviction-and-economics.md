@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: concept
+description: "See how publishers and stakers commit TRAC in DKG V10, with the publishing discounts, staking multipliers and fees that apply to each."
 ---
 
 # Conviction & Economics

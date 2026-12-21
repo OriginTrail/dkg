@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: concept
+description: "Learn how a Context Graph gives a project shared knowledge, who can read or publish in it, and how sub-graphs keep the content organized."
 ---
 
 # Context Graphs
