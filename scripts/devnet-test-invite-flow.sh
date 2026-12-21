@@ -15,6 +15,7 @@ set -o pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEVNET_DIR="$SCRIPT_DIR/../.devnet"
+source "$SCRIPT_DIR/devnet-subscription-helpers.sh"
 source "$SCRIPT_DIR/devnet-privacy-helpers.sh"
 
 # Devnet daemon log paths — used by `assert_curator_log` to validate
@@ -370,21 +371,16 @@ pre_curator_count=$(store_subject_count 1 "$PRE_SUBJECT") || fail "cannot inspec
 ok "curator stored the historical SWM asset before N2 joined"
 
 hr "Step 3 — N2 attempts to subscribe before being allowlisted (expect: refused)"
-subscribe_body="{\"contextGraphId\":\"$CG_ID\"}"
 preapproval_refused=no
 for attempt in $(seq 1 30); do
-  sub_resp=$(api "$N2" POST /api/context-graph/subscribe "$subscribe_body")
-  code=$(echo "$sub_resp" | jq_field code)
-  if [ "$code" = CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE ]; then
-    note "pre-approval authority pending (attempt $attempt/30)"
+  sub_resp=$(devnet_subscription_outcome "$N2" "$CG_ID") || fail "N2 subscription check failed"
+  if [ "$sub_resp" = retry ]; then
+    note "registered authority pending (attempt $attempt/30)"
     sleep 5
     continue
   fi
-  error=$(echo "$sub_resp" | jq_field error)
-  case "$error" in
-    *"not authorized"*|*"invite you first"*) preapproval_refused=yes; break ;;
-  esac
-  if [ "$(echo "$sub_resp" | jq_field subscribed)" = "$CG_ID" ]; then
+  if [ "$sub_resp" = denied ]; then preapproval_refused=yes; break; fi
+  if [ "$sub_resp" = subscribed ]; then
     catchup_resp=$(api "$N2" GET "/api/sync/catchup-status?contextGraphId=$CG_ID")
     catchup_status=$(echo "$catchup_resp" | jq_field status)
     if [ "$catchup_status" = denied ]; then
@@ -506,11 +502,9 @@ hr "Step 7 — N2 subscribes after approval (retry bounded authority reads)"
 # needs exact historical data in the member's backing store before it passes.
 subscribed=no
 for attempt in $(seq 1 30); do
-  sub2_resp=$(api "$N2" POST /api/context-graph/subscribe "$subscribe_body")
-  sub2_id=$(echo "$sub2_resp" | jq_field subscribed)
-  if [ "$sub2_id" = "$CG_ID" ]; then subscribed=yes; break; fi
-  sub2_code=$(echo "$sub2_resp" | jq_field code)
-  [ "$sub2_code" = CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE ] || fail "N2 subscription denied after approval: $sub2_resp"
+  sub2_resp=$(devnet_subscription_outcome "$N2" "$CG_ID") || fail "N2 subscription check failed"
+  if [ "$sub2_resp" = subscribed ]; then subscribed=yes; break; fi
+  [ "$sub2_resp" = retry ] || fail "N2 subscription denied after approval"
   note "registered authority pending (attempt $attempt/30)"
   sleep 5
 done
@@ -566,10 +560,8 @@ for attempt in $(seq 1 90); do
     failed|unreachable|deferred)
       [ "$catchup_retries" -lt 3 ] || fail "approved member's catch-up kept failing: $catchup_resp"
       catchup_retries=$((catchup_retries + 1))
-      retry_resp=$(api "$N2" POST /api/context-graph/subscribe "$subscribe_body")
-      retry_id=$(echo "$retry_resp" | jq_field subscribed)
-      retry_code=$(echo "$retry_resp" | jq_field code)
-      [ "$retry_id" = "$CG_ID" ] || [ "$retry_code" = CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE ] ||
+      retry_resp=$(devnet_subscription_outcome "$N2" "$CG_ID") || fail "catch-up subscription check failed"
+      [ "$retry_resp" = subscribed ] || [ "$retry_resp" = retry ] ||
         fail "approved member's catch-up retry was refused: $retry_resp"
       note "catch-up retry $catchup_retries after $catchup_status"
       ;;
@@ -681,16 +673,14 @@ ok "N2 holds the curator's exact private SWM triple"
 hr "Step 8 — N3 is refused and has no private SWM triple"
 outsider_refused=no
 for attempt in $(seq 1 30); do
-  sub3_resp=$(api "$N3" POST /api/context-graph/subscribe "$subscribe_body")
-  if [ "$(echo "$sub3_resp" | jq_field code)" = CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE ]; then
+  sub3_resp=$(devnet_subscription_outcome "$N3" "$CG_ID") || fail "N3 subscription check failed"
+  if [ "$sub3_resp" = retry ]; then
+    note "registered authority pending (attempt $attempt/30)"
     sleep 5
     continue
   fi
-  sub3_error=$(echo "$sub3_resp" | jq_field error)
-  case "$sub3_error" in
-    *"not authorized"*|*"invite you first"*) outsider_refused=yes; break ;;
-  esac
-  if [ "$(echo "$sub3_resp" | jq_field subscribed)" = "$CG_ID" ]; then
+  if [ "$sub3_resp" = denied ]; then outsider_refused=yes; break; fi
+  if [ "$sub3_resp" = subscribed ]; then
     outside_catchup=$(api "$N3" GET "/api/sync/catchup-status?contextGraphId=$CG_ID")
     outside_status=$(echo "$outside_catchup" | jq_field status)
     if [ "$outside_status" = denied ]; then

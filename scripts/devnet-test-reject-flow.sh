@@ -17,6 +17,7 @@ set -o pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEVNET_DIR="$SCRIPT_DIR/../.devnet"
+source "$SCRIPT_DIR/devnet-subscription-helpers.sh"
 N1_LOG="$DEVNET_DIR/node1/daemon.log"
 N2_LOG="$DEVNET_DIR/node2/daemon.log"
 
@@ -213,19 +214,14 @@ fi
 hr "Step 2 — N2 attempts to subscribe (expect refused)"
 refused=no
 for attempt in $(seq 1 30); do
-  sub_resp=$(api "$N2" POST /api/context-graph/subscribe "{\"contextGraphId\":\"$CG_ID\"}")
-  sub_code=$(echo "$sub_resp" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("code", ""))')
-  if [ "$sub_code" = CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE ]; then
+  sub_resp=$(devnet_subscription_outcome "$N2" "$CG_ID") || fail "N2 subscription check failed"
+  if [ "$sub_resp" = retry ]; then
     note "registered authority pending (attempt $attempt/30)"
     sleep 5
     continue
   fi
-  sub_error=$(echo "$sub_resp" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("error", ""))')
-  case "$sub_error" in
-    *"not authorized"*|*"invite you first"*) refused=yes; break ;;
-  esac
-  sub_id=$(echo "$sub_resp" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("subscribed", ""))')
-  if [ "$sub_id" = "$CG_ID" ]; then
+  if [ "$sub_resp" = denied ]; then refused=yes; break; fi
+  if [ "$sub_resp" = subscribed ]; then
     if poll_catchup "$N2" "$CG_ID" refused 90; then
       refused=yes
       break
