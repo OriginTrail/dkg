@@ -135,13 +135,17 @@ auth:
     # max_users: -1 disables registration but does NOT disable
     # anonymous access — \$anonymous below still works.
     max_users: -1
-uplinks: {}
+uplinks:
+  npmjs:
+    url: https://registry.npmjs.org/
 packages:
+  # First match owns this scope. A missing local tarball must fail.
   '@origintrail-official/*':
     access: \$anonymous
     publish: \$anonymous
     unpublish: \$anonymous
   '**':
+    proxy: npmjs
     access: \$anonymous
     # Block accidental publishes of unrelated packages.
     publish: \$authenticated
@@ -193,7 +197,7 @@ log "stage 1: launching verdaccio@$VERDACCIO_VERSION (npx fetch via $PUBLIC_REGI
 # (after verdaccio is reachable) then flips NPM_CONFIG_REGISTRY to
 # the scratch instance for all subsequent npm/dkg invocations.
 NPM_CONFIG_REGISTRY="$PUBLIC_REGISTRY" nohup npx -y "verdaccio@$VERDACCIO_VERSION" \
-  --listen "$VERDACCIO_PORT" --config "$VERDACCIO_CONFIG" \
+  --listen "127.0.0.1:$VERDACCIO_PORT" --config "$VERDACCIO_CONFIG" \
   >"$VERDACCIO_LOG" 2>&1 &
 VERDACCIO_PID=$!
 
