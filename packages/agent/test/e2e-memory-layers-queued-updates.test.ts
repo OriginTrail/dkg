@@ -242,7 +242,7 @@ describe('queued named KA UPDATE retry [GH#2482]', () => {
     };
   }
 
-  it.each(['promoted', 'sealed', 'promoting', 'interrupted', 'editing', 'restored'])('retains a %s v3 during delayed v2 cleanup and advances VM history', async phase => {
+  it.each(['promoted', 'sealed', 'promoting', 'interrupted', 'editing', 'restored', 'predecessor'])('retains a %s v3 during delayed v2 cleanup and advances VM history', async phase => {
     await withUpdateFixture({ label: 'late-v2-' + phase, accessPolicy: 'ownerOnly', sweep: true }, async (fixture) => {
       const { agent, cg, name, root, intent, queue, jobId, settlement } = fixture;
       const owner = intent.agentAddress ?? agent.defaultAgentAddress ?? agent.peerId;
@@ -324,12 +324,19 @@ describe('queued named KA UPDATE retry [GH#2482]', () => {
           } finally {
             seam.mockRestore();
           }
-        } else if (phase === 'promoted' || phase === 'restored') {
+        } else if (phase === 'promoted' || phase === 'restored' || phase === 'predecessor') {
           expect((await agent.assertion.promote(cg, name, { accessPolicy: 'ownerOnly' })).publishReady).toBe(true);
           expect(await agent.publisher.hasSwmShareComplete(cg, name, owner)).toBe(true);
+          if (phase === 'predecessor') {
+            // v2 is confirmed. The name still reports v1 until the paused cleanup resumes.
+            const before = await agent.assertion.history(cg, name);
+            expect(before.vmCurrentAssertion).toBe(intent.vmCurrentAssertion!.replace(/^0x/, ''));
+            await expect(agent.resolveFinalizedAssertionVmPublishIntent(cg, name))
+              .rejects.toMatchObject({ code: 'KA_VM_CONFIRMATION_PENDING', retryable: true });
+          }
           if (phase === 'restored') {
-            const replacement = await agent.resolveFinalizedAssertionVmPublishIntent(cg, name);
-            expect(replacement.sealMerkleRoot.replace(/^0x/, '')).toBe(intent.vmCurrentAssertion!.replace(/^0x/, ''));
+            const replacement = await agent.assertion.history(cg, name);
+            expect(replacement.swmCurrentAssertion).toBe(intent.vmCurrentAssertion!.replace(/^0x/, ''));
           }
         }
       } finally {
@@ -376,6 +383,7 @@ describe('queued named KA UPDATE retry [GH#2482]', () => {
       }
       expect(await agent.publisher.hasSwmShareComplete(cg, name, owner)).toBe(true);
       const next = await agent.resolveFinalizedAssertionVmPublishIntent(cg, name);
+      if (phase === 'restored') expect(next.sealMerkleRoot.replace(/^0x/, '')).toBe(v1);
       expect(next.assertionVersion).toBe('3');
       expect(next.vmCurrentAssertion?.replace(/^0x/, '')).toBe(v2);
       const nextJob = await queue.enqueueKnowledgeAssetVmPublish(next);

@@ -122,7 +122,7 @@ export class QueuedVmPublishMethods extends DKGAgentBase {
     const stripLit = (v?: string) => v?.replace(/^"/, '').replace(/"(\^\^<[^>]+>)?$/, '');
     const pointerRow = pointerRes.type === 'bindings' ? pointerRes.bindings[0] : undefined;
     const vmCurrent = request.vmCurrentAssertion ?? stripLit(pointerRow?.['vm']);
-    if (!vmCurrent) await checkPendingVmPredecessor(this.store, request.contextGraphId, graphScope, publishOptions.targetMetaGraphUri);
+    await checkPendingVmPredecessor(this.store, request.contextGraphId, graphScope, vmCurrent, publishOptions.targetMetaGraphUri);
     const operationPlan = planKnowledgeAssetVmPublication({
       vmCurrentAssertion: vmCurrent,
       pricingPolicy: request.pricingPolicy,

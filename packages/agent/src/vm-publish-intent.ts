@@ -125,11 +125,9 @@ export class VmPublishIntentMethods extends DKGAgentBase {
     ) {
       throw new Error(`Graph-scoped assertion seal for <${assertionUri}> is incomplete`);
     }
-    if (operationPlan.kind === 'initial') {
-      // Do not persist an immutable create intent while the first VM stamp is pending.
-      await checkPendingVmPredecessor(this.store, contextGraphId,
-        createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion));
-    }
+    // Never freeze a create or update intent against a pending predecessor.
+    await checkPendingVmPredecessor(this.store, contextGraphId,
+      createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion), history.vmCurrentAssertion ?? undefined);
     if (opts?.entityProofs === true) {
       throw new Error('Graph-scoped async publish does not support entityProofs');
     }

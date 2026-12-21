@@ -17,6 +17,7 @@ import { tryWithKeyedLocks, withMaterializationLock, readConfirmedGraphKnowledge
 import { createPromoteRetryableFailure, rejectUserAuthoredProtocolMetadata } from '@origintrail-official/dkg-publisher';
 import { isTransientInventorySignerFailure } from './internal/promote/share-inventory-signing-capability.js';
 import { resolvePromoteRecipientsWithinBound } from './internal/promote/assertion-promote-precommit.js';
+import { beginDirectUpdate } from './internal/staged-update-retirement.js';
 import { retireLegacySwmAfterConfirmedLocalPublish } from './queued-publish-finalization.js';
 
 /**
@@ -2153,6 +2154,9 @@ export class PublishMethods extends DKGAgentBase {
     // commitment, publisher, and immutable public payload without guessing.
     const updateOperationId = queuedOperation?.shareOperationId ?? ctx.operationId;
     const publisher = opts?.publisherOverride ?? this.publisher;
+    const direct = queuedOperation || opts[INTERNAL_ROOTLESS_UPDATE_ORIGIN] ? undefined
+      : beginDirectUpdate(this, contextGraphId, opts.subGraphName, updateScope);
+    try {
     const stagedOperation = await this.publisher.stageKnowledgeAssetSharedWorkingMemoryV1({
       contextGraphId,
       shareOperationId: updateOperationId,
@@ -2276,6 +2280,14 @@ export class PublishMethods extends DKGAgentBase {
         kaId,
         publisherUpdateOptions,
       );
+    if (result.status === 'confirmed' && direct) {
+      try {
+        await direct.confirmed();
+      } catch (error) {
+        // A local cleanup failure must never prompt a second broadcast.
+        this.log.warn(ctx, `Queued predecessor retirement after direct confirmation failed: ${String(error)}`);
+      }
+    }
     this.log.info(ctx, `Update complete — status=${result.status}`);
 
     onPhase?.('broadcast', 'start');
@@ -2326,6 +2338,9 @@ export class PublishMethods extends DKGAgentBase {
     onPhase?.('broadcast', 'end');
 
     return result;
+    } finally {
+      direct?.close();
+    }
     });
   }
 

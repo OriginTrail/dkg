@@ -764,7 +764,10 @@ describe('published snapshot cleanup: bounded by the version a publication confi
     { version: 1, queued: 1, retry: false, different: true },
     { version: 2, queued: 2, retry: false },
     { version: 2, queued: 2, retry: true },
-  ])('archives only the overtaken seal (active v$version, queued v$queued, retry=$retry, case $#)', async ({ version, queued, retry, different = false }) => {
+    ...['signature', 'version', 'changed', 'ambiguous', 'cancel'].map(fragment => ({
+      version: 2, queued: 2, retry: true, fragment,
+    })),
+  ])('archives only the overtaken seal (active v$version, queued v$queued, retry=$retry, case $#)', async ({ version, queued, retry, different = false, fragment = '' }) => {
     const f = await fixture();
     const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: createGraphKnowledgeAssetScope(UAL, queued),
       shareOperationId: `share-v${queued}` };
@@ -804,7 +807,50 @@ describe('published snapshot cleanup: bounded by the version a publication confi
       expect(await read(graph, assertionUri)).toEqual(original);
       expect(await read(contextGraphPrivateUri(CG), recovery)).toEqual(original);
     }
-    await finish();
+    if (fragment) {
+      const missing = fragment === 'version' ? 'assertionVersion' : 'authorAttestationR';
+      await f.store.delete(active.filter(row => row.predicate === DKG + missing));
+      const controller = new AbortController();
+      const resume = () => f.publisher.stampQueuedPublication(target, root, confirmedRoot, stamp, {
+        signal: controller.signal, checkDeadline: () => controller.signal.throwIfAborted(),
+        onBusy: () => { throw new Error('busy'); },
+      });
+      stamp.mockClear();
+      if (fragment === 'changed' || fragment === 'ambiguous') {
+        const id = active.find(q => q.predicate === DKG + 'assertionVersion')!;
+        await f.store.delete([id]);
+        if (fragment === 'changed') await f.store.insert([{ ...id, object: '"3"^^<http://www.w3.org/2001/XMLSchema#integer>' }]);
+        const remaining = () => f.store.query(`CONSTRUCT { <${assertionUri}> ?p ?o } WHERE { GRAPH <${graph}> { <${assertionUri}> ?p ?o } }`);
+        const before = await remaining();
+        if (fragment === 'ambiguous') await expect(resume()).rejects.toThrow('Cannot verify incomplete active seal');
+        else await resume();
+        expect(await remaining()).toEqual(before);
+        expect(stamp).not.toHaveBeenCalled();
+        return;
+      }
+      if (fragment === 'cancel') {
+        const key = swmKaWriteLockKey(CG, undefined, UAL);
+        let release!: () => void, entered!: () => void;
+        const writing = new Promise<void>(resolve => { entered = resolve; });
+        const gate = new Promise<void>(resolve => { release = resolve; });
+        stamp.mockImplementationOnce(async () => { entered(); await gate; });
+        const settled = vi.fn();
+        const attempt = resume().finally(settled);
+        const competitor = vi.fn(async () => {});
+        try {
+          await Promise.race([writing, attempt]);
+          expect(stamp).toHaveBeenCalledOnce();
+          controller.abort(new Error('cancel during mutation'));
+          const next = withKeyedLocks(f.publisher.writeLocks, [key], competitor);
+          await new Promise(resolve => setImmediate(resolve));
+          expect(competitor).not.toHaveBeenCalled();
+          expect(settled).not.toHaveBeenCalled();
+          release();
+          await Promise.all([attempt, next]);
+          expect(competitor).toHaveBeenCalledOnce();
+        } finally { release(); }
+      } else await resume();
+    } else await finish();
     if (version === queued && !different) {
       expect(await read(graph, assertionUri)).toBeFalsy();
       expect(await read(contextGraphPrivateUri(CG), recovery)).toEqual(original);
@@ -838,7 +884,7 @@ describe('published snapshot cleanup: bounded by the version a publication confi
     expect(stamp).toHaveBeenCalledWith(false);
   });
 
-  it('releases recovery locks on a stalled confirmation read without abandoning a write', async () => {
+  it('releases recovery locks when a stalled confirmation read is cancelled', async () => {
     const f = await fixture();
     const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: scope, shareOperationId: 'share-v1' };
     await recordConfirmed(f, 2);

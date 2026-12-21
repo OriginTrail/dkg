@@ -11,6 +11,7 @@ import {
 } from '@origintrail-official/dkg-publisher';
 import type { SharedMemoryGraphScope } from '@origintrail-official/dkg-storage';
 import type { ConfirmedCatalogObligationInputV1 } from './confirmed-catalog-obligation-error.js';
+import { retryAfterDirectConfirmation } from './internal/staged-update-retirement.js';
 import type { DKGAgent } from './dkg-agent.js';
 import type {
   GraphScopedKnowledgeAssetVmPublishRequest, planKnowledgeAssetVmPublication,
@@ -181,12 +182,19 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
       }
     }
     const priorAssertion = operationPlan.kind === 'update' ? operationPlan.vmCurrentAssertion : undefined;
-    await required(() => publisher.stampQueuedPublication(target, request.sealMerkleRoot, priorAssertion,
-      (preserveDraft, newerRoot, inheritedRoots) => agent._stampQueuedKnowledgeAssetVmPublishedLifecycle(request, result.ual, {
+    const stamp: Parameters<DKGPublisher['stampQueuedPublication']>[3] = async (preserveDraft, newerRoot, inheritedRoots) => {
+      await agent._stampQueuedKnowledgeAssetVmPublishedLifecycle(request, result.ual, {
         ...(inheritedRoots ? { inheritedRoots } : {}),
         packedKaId: packedKaId ?? seal.reservedKaId ?? result.onChainResult?.kaId ?? result.kaId,
         priorAssertion, ...(newerRoot ? { merkleRoot: newerRoot } : {}), preserveDraft,
-      })), `Failed to stamp queued VM lifecycle marker for <${lifecycleUri}>`, 'lifecycleStamp');
+      });
+      if (preserveDraft && !newerRoot) {
+        retryAfterDirectConfirmation(agent, request.contextGraphId, request.subGraphName, graphScope, target.shareOperationId,
+          () => publisher.stampQueuedPublication(target, request.sealMerkleRoot, priorAssertion, stamp, undefined, true));
+      }
+    };
+    await required(() => publisher.stampQueuedPublication(target, request.sealMerkleRoot, priorAssertion, stamp),
+      `Failed to stamp queued VM lifecycle marker for <${lifecycleUri}>`, 'lifecycleStamp');
     if (result.onChainResult) {
       // Graph lookup and message construction intentionally precede the best-effort gossip catch.
       const broadcastCgId = queuedOnChainContextGraphId ?? (onChainCapable

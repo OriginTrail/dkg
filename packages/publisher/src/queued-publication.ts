@@ -164,9 +164,17 @@ export async function retirementSeal(
   if (result.type !== 'quads') throw new Error('Cannot read the active seal during recovery');
   const fields = new Set<string>(Object.values(ASSERTION_SEAL_PREDICATES));
   const remaining = result.quads.filter(row => fields.has(row.predicate));
-  const { ASSERTION_MERKLE_ROOT, AUTHOR_ATTESTATION_R, AUTHOR_ATTESTATION_VS } = ASSERTION_SEAL_PREDICATES;
-  if (![ASSERTION_MERKLE_ROOT, AUTHOR_ATTESTATION_R, AUTHOR_ATTESTATION_VS]
-    .every(p => remaining.some(row => row.predicate === p))) return;
+  if (!remaining.length) return;
   if (remaining.some(row => !record.quads.some(q => q.predicate === row.predicate && q.object === row.object))) return;
+  // A torn deletion may have removed either signature field. The exact
+  // asset, version and root also identify this archived publication. Never
+  // claim a successful repair if only ambiguous remnants survive.
+  const fieldsLeft = new Set(remaining.map(row => row.predicate));
+  const { ASSERTION_MERKLE_ROOT, AUTHOR_ATTESTATION_R, AUTHOR_ATTESTATION_VS, KA_UAL, ASSERTION_VERSION } = ASSERTION_SEAL_PREDICATES;
+  const signature = fieldsLeft.has(AUTHOR_ATTESTATION_R) && fieldsLeft.has(AUTHOR_ATTESTATION_VS);
+  const identity = fieldsLeft.has(KA_UAL) && fieldsLeft.has(ASSERTION_VERSION);
+  if (!fieldsLeft.has(ASSERTION_MERKLE_ROOT) || (!signature && !identity)) {
+    throw new Error('Cannot verify incomplete active seal against archived publication');
+  }
   return record;
 }

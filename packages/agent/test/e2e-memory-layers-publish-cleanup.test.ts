@@ -110,7 +110,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
     await expectSharedNames(agent, retainedRoot, 1);
   }, 60_000);
 
-  it.each(['initial', 'update', 'restore', 'replay', 'partial'])('publishes the next named update after direct confirmation overtakes %s', async mode => {
+  it.each(['initial', 'update', 'restore', 'replay', 'partial', 'signature', 'staged', 'rejected'])('publishes the next named update after direct confirmation overtakes %s', async mode => {
     const agent = await createAgent('DirectOvertake');
     await registerGraph(agent, 'Overtaken creation');
     const name = 'direct-after-initial';
@@ -148,11 +148,17 @@ describe('rootless graph-scoped KA lifecycle', () => {
       `ASK { GRAPH <${graph}> { <${uri}> <http://dkg.io/ontology/assertionMerkleRoot> ?v } }`);
     let interrupted = false;
     const remove = agent.store.delete.bind(agent.store);
-    const replay = mode === 'replay' || mode === 'partial';
+    const replay = mode === 'replay' || mode === 'partial' || mode === 'signature';
     const interrupt = replay ? vi.spyOn(agent.store, 'delete').mockImplementation(async rows => {
       if (!interrupted && rows.some(row => row.subject === subject && row.predicate.endsWith('assertionVersion'))) {
         interrupted = true;
         if (mode === 'partial') await remove(rows.filter(row => row.predicate.endsWith('assertionVersion')));
+        if (mode === 'signature') {
+          // Delete exactly one field. The archived copy still has the entire signed record.
+          const fragment = rows.filter(row => row.predicate.endsWith('authorAttestationR'));
+          expect(fragment).toHaveLength(1);
+          await remove(fragment);
+        }
         throw new Error('interrupted seal retirement');
       }
       return remove(rows);
@@ -161,6 +167,17 @@ describe('rootless graph-scoped KA lifecycle', () => {
     const payload = [{ ...quad, object: mode === 'restore' ? quad.object : '"direct"', graph: '' }];
     const expectedNewMerkleRoot = computeFlatKCRootV10(payload, []);
     const liveRoot = ethers.hexlify(expectedNewMerkleRoot).slice(2);
+    const sendUpdate = agent.publisher.updateKnowledgeAssetFromStagedSharedWorkingMemoryV1.bind(agent.publisher);
+    const staged = mode === 'staged' || mode === 'rejected'
+      ? vi.spyOn(agent.publisher, 'updateKnowledgeAssetFromStagedSharedWorkingMemoryV1')
+        .mockImplementationOnce(async (...args) => {
+          // The graph is already staged. Let the older queue job finish before confirmation.
+          release?.();
+          expect((await pending).processed?.status).toBe('finalized');
+          if (mode === 'rejected') throw new Error('direct update rejected before broadcast');
+          return sendUpdate(...args);
+        })
+      : undefined;
     try {
       await vi.waitFor(() => expect(release).toBeDefined(), { timeout: 15000 });
       const scope = createGraphKnowledgeAssetScope(intent.kaUal!, 1);
@@ -172,14 +189,23 @@ describe('rootless graph-scoped KA lifecycle', () => {
         kaId, newMerkleRoot: expectedNewMerkleRoot, authorAddress: signer.address, schemeVersion: AUTHOR_SCHEME_VERSION_V1,
       });
       const sig = ethers.Signature.from(await signer.signTypedData(typed.domain, typed.types, typed.message));
-      const result = await agent.update(kaId, CG_ID, payload, undefined, {
+      const updateAttempt = agent.update(kaId, CG_ID, payload, undefined, {
         precomputedUpdateAttestation: {
           expectedNewMerkleRoot, authorAddress: signer.address, schemeVersion: AUTHOR_SCHEME_VERSION_V1,
           signature: { r: ethers.getBytes(sig.r), vs: ethers.getBytes(sig.yParityAndS) },
         },
       });
-      expect(result.status).toBe('confirmed');
+      if (mode === 'rejected') {
+        await expect(updateAttempt).rejects.toThrow('direct update rejected before broadcast');
+        expect((await agent.assertion.history(CG_ID, name)).vmCurrentAssertion).toBe(initialRoot);
+        expect(await hasSeal(contextGraphMetaUri(CG_ID), subject)).toMatchObject({ value: true });
+        expect(await agent.publisher.hasSwmShareComplete(CG_ID, name, owner)).toBe(true);
+        return;
+      }
+      expect((await updateAttempt).status).toBe('confirmed');
+      if (staged) expect(staged).toHaveBeenCalledOnce();
     } finally {
+      staged?.mockRestore();
       delay.mockRestore();
       release?.();
       await pending;
@@ -203,6 +229,10 @@ describe('rootless graph-scoped KA lifecycle', () => {
       expect(await hasSeal(contextGraphPrivateUri(CG_ID), subject + '/_recovery_seal')).toMatchObject({ value: true });
     } else expect(processed?.status).toBe('finalized');
     const history = await agent.assertion.history(CG_ID, name);
+    if (mode === 'staged') {
+      expect.soft(await hasSeal(contextGraphMetaUri(CG_ID), subject)).toMatchObject({ value: false });
+      expect.soft(await agent.publisher.hasSwmShareComplete(CG_ID, name, owner)).toBe(false);
+    }
     expect(history.vmCurrentAssertion).toBe(liveRoot);
     if (isUpdate) {
       expect(liveRoot === initialRoot).toBe(mode === 'restore');

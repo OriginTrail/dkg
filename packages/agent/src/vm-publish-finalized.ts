@@ -131,7 +131,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     const stripLit = (v?: string) => v?.replace(/^"/, '').replace(/"(\^\^<[^>]+>)?$/, '');
     const pointerRow = pointerRes.type === 'bindings' ? pointerRes.bindings[0] : undefined;
     const vmCurrent = stripLit(pointerRow?.['vm']);
-    if (!vmCurrent) await checkPendingVmPredecessor(this.store, contextGraphId, graphScope);
+    await checkPendingVmPredecessor(this.store, contextGraphId, graphScope, vmCurrent);
     const operationPlan = planKnowledgeAssetVmPublication({
       vmCurrentAssertion: vmCurrent,
       pricingPolicy: opts?.pricingPolicy,

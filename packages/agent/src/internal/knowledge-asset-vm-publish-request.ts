@@ -173,12 +173,18 @@ export interface QueuedKnowledgeAssetVmPublishExecutionOptions {
  * predecessor's lifecycle write. Do not turn that interval into a second mint. */
 export async function checkPendingVmPredecessor(
   store: TripleStore, contextGraphId: string, scope: ReturnType<typeof createGraphKnowledgeAssetScope>,
-  targetMetaGraphUri?: string,
+  namedRoot: string | undefined, targetMetaGraphUri?: string,
 ): Promise<void> {
   if (BigInt(scope.assertionVersion) <= 1n) return;
   const { ual } = scope;
   const current = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(store, { contextGraphId, ual });
-  if (current.state === 'absent' && (!targetMetaGraphUri || (await readConfirmedGraphKnowledgeAssetMetadataEnvelope(
+  if (namedRoot) {
+    // A queued predecessor may have confirmed while its named pointer still
+    // describes an earlier update. Leave unrelated version gaps to update().
+    if (current.state !== 'confirmed'
+      || BigInt(current.envelope.assertionVersion) + 1n !== BigInt(scope.assertionVersion)
+      || ethers.hexlify(current.envelope.merkleRoot).slice(2) === namedRoot.toLowerCase().replace(/^0x/, '')) return;
+  } else if (current.state === 'absent' && (!targetMetaGraphUri || (await readConfirmedGraphKnowledgeAssetMetadataEnvelope(
     store, { contextGraphId, ual, targetMetaGraphUri })).state === 'absent')) return;
   throw Object.assign(new Error(`The preceding VM confirmation for ${ual} is pending. Retry after its lifecycle is updated.`),
     { code: 'KA_VM_CONFIRMATION_PENDING', retryable: true });

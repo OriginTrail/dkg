@@ -6306,8 +6306,10 @@ export class DKGPublisher implements Publisher {
     target: QueuedPublicationTarget, root: string, prior: string | undefined,
     write: (preserveDraft: boolean, newerRoot?: string, inherited?: { wm?: string; swm?: string }) => Promise<void>,
     recovery?: SupersededRecovery,
+    retirementOnly = false,
   ): Promise<void> {
     return this.withPublishedShareState(target, (newerShare, _, _alias, headVersion) => withCurrentConfirmation(this.store, target, root, async (newerRoot, newerVersion) => {
+      if (retirementOnly && (!newerRoot || newerVersion !== BigInt(target.graphScope.assertionVersion) + 1n)) return;
       const { contextGraphId, name, agentAddress, subGraphName } = target;
       const { bindings } = await preflight(recovery, () => readAssertionLifecycleRecord(this.store, contextGraphId, agentAddress, name, subGraphName));
       const decision = queuedStamp(target, { root, prior, newerRoot, newerVersion, newerShare, headVersion },
@@ -6315,7 +6317,7 @@ export class DKGPublisher implements Publisher {
           const values = bindings.filter(row => row.p === predicate);
           if (values.length > 1) throw new Error(`Ambiguous lifecycle pointer for ${name}: ${predicate}`);
           return stripSparqlLiteral(values[0]?.o);
-        }, !!recovery);
+        }, !!recovery || retirementOnly);
       if (!decision) return;
       if (decision.inherited) return write(true, newerRoot, decision.inherited);
       if (!newerRoot) return write(decision.preserve);
@@ -6326,7 +6328,7 @@ export class DKGPublisher implements Publisher {
       const archived = this.assertionRecoverySealSubject(contextGraphId, name, agentAddress, subGraphName);
       const active = await preflight(recovery, async () => retirementSeal(this.store, target, root, subject, archived,
         await this.loadAssertionSeals(contextGraphId, name, agentAddress, subGraphName), !!recovery));
-      if (!active) return recovery ? undefined : write(true, newerRoot);
+      if (!active) return recovery || retirementOnly ? undefined : write(true, newerRoot);
       // Stage the recoverable copy first. The exact active seal is the last
       // thing retired, so an interrupted stamp can safely replay every step.
       recovery?.checkDeadline();
