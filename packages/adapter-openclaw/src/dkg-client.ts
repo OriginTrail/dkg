@@ -87,7 +87,7 @@ export class DkgDaemonOutcomeUnknownError extends Error {
   }
 }
 
-type RequestTimeoutClass = 'default' | 'longMutation' | 'readOnly';
+type RequestTimeoutClass = 'default' | 'longMutation';
 
 /**
  * Node's fetch (undici) stops waiting on its own after 300 s without response
@@ -542,7 +542,7 @@ export class DkgDaemonClient {
       subGraphName: opts?.subGraphName,
       verifiedGraph: opts?.verifiedGraph,
       minTrust: opts?.minTrust,
-    }, opts?.retryAuthority === false ? 'default' : 'readOnly');
+    }, 'default', opts?.retryAuthority !== false);
   }
 
   // ---------------------------------------------------------------------------
@@ -1167,13 +1167,13 @@ export class DkgDaemonClient {
   private async post<T>(
     path: string,
     body: unknown,
-    timeoutClass: RequestTimeoutClass = 'default',
+    timeoutClass: RequestTimeoutClass = 'default', retryAuthority = false,
   ): Promise<T> {
     return this.requestJson<T>(path, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Accept': 'application/json', ...this.authHeaders() },
       body: JSON.stringify(body),
-    }, timeoutClass);
+    }, timeoutClass, retryAuthority);
   }
 
   private async put<T>(path: string, body: unknown): Promise<T> {
@@ -1187,10 +1187,10 @@ export class DkgDaemonClient {
   private async requestJson<T>(
     path: string,
     init: RequestInit,
-    timeoutClass: RequestTimeoutClass = 'default',
+    timeoutClass: RequestTimeoutClass = 'default', retryAuthority = false,
   ): Promise<T> {
     return this.withDeadline(path, timeoutClass, async (signal, remaining) => {
-      const res = await fetchDaemonReadWithRetry(init.method === 'GET' || timeoutClass === 'readOnly', remaining, signal,
+      const res = await fetchDaemonReadWithRetry(init.method === 'GET' || retryAuthority, remaining, signal,
         () => fetch(`${this.baseUrl}${path}`, { ...init, signal }));
       if (!res.ok) {
         const text = await res.text().catch(() => '');

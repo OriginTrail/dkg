@@ -5,7 +5,6 @@ import type { Dispatcher } from 'undici';
 import {
   DAEMON_AUTHORITY_UNAVAILABLE_CODE,
   DAEMON_RETRYABLE_AUTHORITY_CODES,
-  daemonAuthorityRetryWaitMs,
 } from '@origintrail-official/dkg-core/daemon-request-deadlines';
 
 /**
@@ -39,20 +38,4 @@ export interface RequestDeadline {
    * only names them when a repeat is harmless.
    */
   repeatOn?: readonly string[];
-}
-
-/**
- * The wait before a request answered with `res` and `body` is sent again, or
- * `null` when the answer stands: it is not one this request repeats on, the
- * retries are spent, the daemon asks for more than a wait may take, or the
- * deadline has no room for the wait and another answer.
- */
-export function authorityRetryWaitMs(
-  res: Pick<Response, 'status' | 'headers'>,
-  body: unknown,
-  retry: number,
-  repeatOn: readonly string[],
-  remainingMs: number,
-): number | null {
-  return daemonAuthorityRetryWaitMs(res, body, retry, repeatOn, remainingMs);
 }

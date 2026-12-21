@@ -22,6 +22,24 @@ describe('DkgDaemonClient', () => {
     }) as typeof fetch;
   });
 
+  it('replays ordinary queries under one deadline, preserving the payload', async () => {
+    fetchResponses.push(
+      Response.json({ code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true }, { status: 503 }),
+      Response.json({ result: { bindings: [] } }),
+    );
+    await client.query('SELECT * WHERE { ?s ?p ?o }');
+    expect(fetchCalls).toHaveLength(2);
+    expect(fetchCalls[1]![1]!.signal).toBe(fetchCalls[0]![1]!.signal);
+    expect(fetchCalls[1]![1]!.body).toBe(fetchCalls[0]![1]!.body);
+  });
+
+  it('returns a publish refusal without replaying the mutation', async () => {
+    const body = { code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true };
+    fetchResponses.push(Response.json(body, { status: 503 }));
+    await expect(client.knowledgeAssetPublish('cg', 'asset')).rejects.toMatchObject({ status: 503, body });
+    expect(fetchCalls).toHaveLength(1);
+  });
+
   it('retries the graph list on a temporary authority refusal within one deadline', async () => {
     fetchResponses.push(
       Response.json({ code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true }, { status: 503 }),

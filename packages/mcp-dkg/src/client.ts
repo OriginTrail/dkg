@@ -11,6 +11,7 @@ import type { KnowledgeAssetShareResult } from './knowledge-asset-share.js';
  */
 import type { DkgConfig } from './config.js';
 import { missingTokenHttpHint } from './auth-diagnostics.js';
+import { readRequestSignal } from './tool-cancellation.js';
 import { DkgHttpError } from './http-error.js';
 export { DkgHttpError } from './http-error.js';
 import {
@@ -469,9 +470,10 @@ export class DkgClient {
     if (this.token) headers['Authorization'] = `Bearer ${this.token}`;
     if (body !== undefined) headers['Content-Type'] = 'application/json';
 
-    return this.withDeadline(method, route, opts.longMutation === true, async (signal, remaining) => {
+    return this.withDeadline(method, route, opts.longMutation === true, async (deadline, remaining) => {
       const payload = body !== undefined ? JSON.stringify(body) : undefined;
-      const res = await fetchDaemonReadWithRetry(method === 'GET' || opts.readOnly === true, remaining, signal,
+      const read = method === 'GET' || opts.readOnly === true, signal = read ? readRequestSignal(deadline) : deadline;
+      const res = await fetchDaemonReadWithRetry(read, remaining, signal,
         () => this.fetcher(`${this.api}${route}`, { method, headers, body: payload, signal }));
       const text = await res.text();
       let parsed: unknown = undefined;

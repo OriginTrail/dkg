@@ -47,9 +47,9 @@ import type {
   ContextGraphOnChainReferenceNote,
 } from './catchup-status.js';
 import type { QueryCatalogReadResponse } from '@origintrail-official/dkg-core/query-catalog';
-import { REPEATS_ON_ANY_AUTHORITY_ANSWER, authorityRetryWaitMs, type RequestDeadline } from './api-client-authority-retry.js';
+import { REPEATS_ON_ANY_AUTHORITY_ANSWER, type RequestDeadline } from './api-client-authority-retry.js';
 import {
-  resolveDaemonRequestDeadlines,
+  fetchDaemonReadWithRetry, resolveDaemonRequestDeadlines,
   type DaemonRequestDeadlines,
 } from '@origintrail-official/dkg-core/daemon-request-deadlines';
 import type { PublicQueryResult, ViewQuerySemantics } from '@origintrail-official/dkg-core';
@@ -1843,14 +1843,11 @@ export class ApiClient {
     signal: AbortSignal,
     remainingMs: () => number,
   ): Promise<Response> {
-    for (let retry = 0; ; retry += 1) {
-      const res = await fetch(`${this.baseUrl}${path}`, { ...init, signal });
-      if (res.ok) return res;
-      const data = await res.json().catch(() => ({ error: res.statusText }));
-      const waitMs = authorityRetryWaitMs(res, data, retry, repeatOn, remainingMs());
-      if (waitMs === null) throw ApiClient.httpError(res.status, ApiClient.errorMessageFromBody(data, res.statusText), data);
-      await new Promise((resolve) => setTimeout(resolve, waitMs));
-    }
+    const res = await fetchDaemonReadWithRetry(repeatOn.length > 0, remainingMs, signal,
+      () => fetch(`${this.baseUrl}${path}`, { ...init, signal }), repeatOn);
+    if (res.ok) return res;
+    const data = await res.json().catch(() => ({ error: res.statusText }));
+    throw ApiClient.httpError(res.status, ApiClient.errorMessageFromBody(data, res.statusText), data);
   }
 
   /**

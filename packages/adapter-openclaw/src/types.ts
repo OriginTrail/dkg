@@ -278,6 +278,7 @@ export interface MemorySearchOptions {
    * defaults to `'unknown'` when not supplied.
    */
   caller?: string;
+  retryAuthority?: boolean;
 }
 
 /**

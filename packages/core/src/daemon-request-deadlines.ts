@@ -5,7 +5,6 @@
  * a request the daemon answered with its retryable authority 503.
  */
 
-import { setTimeout as delay } from 'node:timers/promises';
 import { authorityRetryDelayMs, isRetryableAuthorityAnswer } from '../runtime/daemon-authority-retry.mjs';
 import { MAX_NODE_TIMER_DELAY_MS } from './node-timer.js';
 
@@ -160,7 +159,7 @@ export function daemonAuthorityRetryWaitMs(
 /** Only the caller knows whether replay is harmless. Preserve the original deadline. */
 export async function fetchDaemonReadWithRetry(
   eligible: boolean, remaining: () => number, signal: AbortSignal,
-  send: () => Promise<Response>,
+  send: () => Promise<Response>, repeatOn?: readonly string[],
 ): Promise<Response> {
   if (!eligible) return send();
   for (let retry = 0; ; retry++) {
@@ -168,9 +167,14 @@ export async function fetchDaemonReadWithRetry(
     const response = await send();
     if (response.status !== 503) return response;
     const answer: unknown = await response.clone().json().catch(() => null);
-    const wait = daemonAuthorityRetryWaitMs(response, answer, retry, undefined, remaining());
+    const wait = daemonAuthorityRetryWaitMs(response, answer, retry, repeatOn, remaining());
     if (wait === null) return response;
-    await delay(wait, undefined, { signal });
+    signal.throwIfAborted();
+    await new Promise<void>((resolve, reject) => {
+      const cancel = () => { clearTimeout(timer); reject(signal.reason); };
+      const timer = setTimeout(() => { signal.removeEventListener('abort', cancel); resolve(); }, wait);
+      signal.addEventListener('abort', cancel, { once: true });
+    });
     if (remaining() <= RETRY_RESERVE_MS) return response;
   }
 }
