@@ -49,7 +49,7 @@ interface ApprovedMemberMetadataAgent {
     info(ctx: OperationContext, message: string): void;
     warn(ctx: OperationContext, message: string): void;
   };
-  readRequesterJoinRequestState(contextGraphId: string, agentAddress: string): Promise<{
+  readRequesterJoinRequestState(contextGraphId: string, agentAddress: string, signal?: AbortSignal): Promise<{
     readonly requestGeneration: string;
     readonly status: string;
     readonly curatorPeerId?: string;
@@ -61,7 +61,7 @@ interface ApprovedMemberMetadataAgent {
     appliedStatus: 'approved',
     curatorPeerId: string,
   ): Promise<boolean>;
-  getOwnCgMetaFacts(contextGraphId: string): Promise<{
+  getOwnCgMetaFacts(contextGraphId: string, options?: { signal?: AbortSignal }): Promise<{
     readonly allowedAgents: readonly string[];
     readonly participantAgents: readonly string[];
     readonly revokedAgents: readonly string[];
@@ -107,8 +107,10 @@ async function ownMetadataNamesMember(
   agent: ApprovedMemberMetadataAgent,
   contextGraphId: string,
   agentAddress: string,
+  signal?: AbortSignal,
 ): Promise<boolean> {
-  const facts = await agent.getOwnCgMetaFacts(contextGraphId);
+  signal?.throwIfAborted();
+  const facts = await agent.getOwnCgMetaFacts(contextGraphId, { signal });
   return [facts.allowedAgents, facts.participantAgents, facts.revokedAgents]
     .some((agents) => agents.some((listed) => listed.toLowerCase() === agentAddress));
 }
@@ -123,14 +125,15 @@ export async function readApprovedMemberMetadataPending(
   agentObject: object,
   contextGraphId: string,
   agentAddress?: string,
+  signal?: AbortSignal,
 ): Promise<ApprovedMemberMetadataPending | undefined> {
   const agent = agentObject as ApprovedMemberMetadataAgent;
   const approved = agent.localApprovedAgentByCG.get(contextGraphId);
   if (approved === undefined) return undefined;
   if (agentAddress !== undefined && agentAddress.toLowerCase() !== approved) return undefined;
-  const request = await agent.readRequesterJoinRequestState(contextGraphId, approved);
+  const request = await agent.readRequesterJoinRequestState(contextGraphId, approved, signal);
   if (request?.status !== 'approved') return undefined;
-  if (await ownMetadataNamesMember(agent, contextGraphId, approved)) return undefined;
+  if (await ownMetadataNamesMember(agent, contextGraphId, approved, signal)) return undefined;
   return {
     agentAddress: approved,
     requestGeneration: request.requestGeneration,
@@ -209,11 +212,28 @@ export async function withCallerJoinState<Row extends { readonly id: string; rea
   agentObject: object,
   row: Row,
   callerAgentAddress: string,
+  budget?: { ms: number; onUnavailable?: () => void },
 ): Promise<Row & { joinState?: typeof APPROVED_METADATA_PENDING_JOIN_STATE }> {
   if (row.callerInvolved !== false) return row;
-  const pending = await readApprovedMemberMetadataPending(agentObject, row.id, callerAgentAddress)
-    .catch(() => undefined);
-  return pending === undefined ? row : { ...row, joinState: APPROVED_METADATA_PENDING_JOIN_STATE };
+  const agent = agentObject as ApprovedMemberMetadataAgent;
+  if (agent.localApprovedAgentByCG.get(row.id) !== callerAgentAddress.toLowerCase()) return row;
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const read = readApprovedMemberMetadataPending(agent, row.id, callerAgentAddress, controller.signal);
+    const pending = budget ? await Promise.race([read, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(controller.signal.reason);
+      }, budget.ms);
+    })]) : await read;
+    return pending === undefined ? row : { ...row, joinState: APPROVED_METADATA_PENDING_JOIN_STATE };
+  } catch {
+    budget?.onUnavailable?.();
+    return row;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 /**

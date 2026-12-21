@@ -350,6 +350,27 @@ describe('a join approval whose member list is pending (#3421)', () => {
       expect(row).not.toHaveProperty('joinState');
     });
 
+    it.each(['request', 'metadata'])('aborts a stalled %s read without holding the listing open', async phase => {
+      const { member, address } = await approvedMember();
+      const row = { id: CONTEXT_GRAPH, callerInvolved: false };
+      const unavailable = vi.fn();
+      let seen: AbortSignal | undefined;
+      const stalled = (signal?: AbortSignal) => {
+        seen = signal;
+        return new Promise<never>(() => {});
+      };
+      const metadata = vi.spyOn(member, 'getOwnCgMetaFacts');
+      if (phase === 'request') {
+        vi.spyOn(member, 'readRequesterJoinRequestState').mockImplementation((_cg, _agent, signal) => stalled(signal));
+      } else {
+        metadata.mockImplementation((_cg, options) => stalled(options?.signal));
+      }
+      await expect(withCallerJoinState(member, row, address, { ms: 10, onUnavailable: unavailable })).resolves.toBe(row);
+      expect(seen?.aborted).toBe(true);
+      expect(unavailable).toHaveBeenCalledOnce();
+      if (phase === 'request') expect(metadata).not.toHaveBeenCalled();
+    });
+
     it('leaves a row alone that involves the caller, or whose state cannot be read', async () => {
       const { member, address } = await approvedMember();
       const ownFacts = vi.spyOn(member, 'getOwnCgMetaFacts');

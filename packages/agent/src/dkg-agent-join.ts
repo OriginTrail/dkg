@@ -1226,12 +1226,11 @@ export class JoinRequestMethods extends DKGAgentBase {
   async readRequesterJoinRequestState(
     this: DKGAgent,
     contextGraphId: string,
-    agentAddress: string,
+    agentAddress: string, signal?: AbortSignal,
   ): Promise<RequesterJoinRequestState | null> {
     const key = requesterJoinStateKey(contextGraphId, agentAddress);
     const cached = this.requesterJoinStateCache().get(key);
     if (cached) return cached;
-
     const subject = requesterJoinStateSubject(contextGraphId, agentAddress);
     const result = await this.store.query(
       `SELECT ?status ?generation ?curatorPeerId ?curatorAgentAddress ?curatorAuthorityEra WHERE {
@@ -1248,8 +1247,9 @@ export class JoinRequestMethods extends DKGAgentBase {
             <${subject}> <${REQUESTER_JOIN_STATE_CURATOR_ERA}> ?curatorAuthorityEra .
           }
         }
-      } LIMIT 1`,
+      } LIMIT 1`, { signal },
     );
+    signal?.throwIfAborted();
     if (result.type !== 'bindings' || result.bindings.length === 0) return null;
     const status = stripLiteral(result.bindings[0]['status'] ?? '');
     const requestGeneration = stripLiteral(result.bindings[0]['generation'] ?? '');

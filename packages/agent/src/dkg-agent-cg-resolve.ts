@@ -179,7 +179,7 @@ async function applyContextGraphListPrivacy(
   const annotated = await mapContextGraphListRows(visibleRows, async (r) => {
     const curatorMatch = agent.curatorDidMatchesChecksumAgent(r.curator, checksum);
     const allowlisted = await agent.callerIsAllowlistedAgentParticipant(r.id, checksum);
-    return withCallerJoinState(agent, { ...r, callerInvolved: curatorMatch || allowlisted }, checksum);
+    return withCallerJoinState(agent, { ...r, callerInvolved: curatorMatch || allowlisted }, checksum, { ms: DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_BUDGET_MS });
   });
 
   return annotated
@@ -2561,10 +2561,10 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
       );
       if (usedLiveChainAuth) cacheable = false;
       if (!allowlistRead.ok) cacheable = false;
-      // `callerInvolved` must reflect ONLY the provided caller wallet.
-      // Using local node identity (`creatorIsSelf`) leaks curated rows to unrelated callers.
+      // Use only the provided caller wallet. Never cache a degraded join-state lookup.
       if (!allowlistRead.ok) return { row: r, privacy };
-      return { row: await withCallerJoinState(this, { ...r, callerInvolved: allowlistRead.value }, checksum), privacy };
+      const budget = { ms: rowBudgetMs, onUnavailable: () => { cacheable = false; } };
+      return { row: await withCallerJoinState(this, { ...r, callerInvolved: allowlistRead.value }, checksum, budget), privacy };
     });
     const annotated = annotatedSettled.map((entry, index) => {
       if (entry.status === 'fulfilled') return entry.value;
