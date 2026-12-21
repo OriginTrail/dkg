@@ -40,10 +40,7 @@ import type {
 /**
  * Can this publisher's chain adapter be asked whether a broadcast tx published?
  *
- * GH#2270 — EITHER lookup qualifies. `resolvePublishTransaction` is the surface
- * {@link createChainProofResolver} prefers, so an adapter offering only that one
- * must not silently lose chain recovery; an adapter offering only the legacy
- * `resolvePublishByTxHash` keeps the recovery it has always had.
+ * Recovery requires a transaction lookup that distinguishes pending from absent.
  */
 export function hasChainPublishLookup(chain: ChainAdapter): boolean {
   // r20 (🔴 3815617109) — the capability must name the lookup this lane ACTUALLY calls, which
@@ -408,10 +405,10 @@ async function resolvePublishTransactionState(
   | Exclude<AsyncLiftChainProofResolution, { status: 'recovered' }>
 > {
   const chain = adapters.get(lookup.walletId);
-  if (!chain) return { status: 'inconclusive' };
+  if (!chain) return { status: 'inconclusive', reason: 'wallet-adapter-missing' };
 
   try {
-    if (chain.resolvePublishTransaction) {
+    if (typeof chain.resolvePublishTransaction === 'function') {
       const resolution = await chain.resolvePublishTransaction(lookup.txHash, options);
       return resolution.status === 'confirmed'
         ? {
@@ -433,13 +430,12 @@ async function resolvePublishTransactionState(
     // neither prove absence (it cannot see a mempool) nor prove a durable publish. Such a node holds
     // its jobs and the operator's by-id clear remains; adapters that implement the tri-state lookup
     // are unaffected.
-    return { status: 'inconclusive' };
+    return { status: 'inconclusive', reason: 'publish-lookup-unsupported' };
   } catch (error) {
     // Transient RPC/provider errors establish nothing — report that rather than
     // crashing the daemon, so the recovery timeout mechanism handles it. When the chain package's own
-    // typed transport failure says no endpoint could answer, say so (GH#2945): it is the one collapse
-    // here whose cause is known. Any other throw stays unclassified, and so does every other
-    // `inconclusive` in this module — "no reason" never means "the RPC was fine".
+    // typed transport failure says no endpoint could answer, say so (GH#2945).
+    // Any other throw stays unclassified.
     return isTypedRpcTransportFailure(error)
       ? { status: 'inconclusive', reason: 'rpc-unavailable' }
       : { status: 'inconclusive' };

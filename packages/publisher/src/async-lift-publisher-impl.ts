@@ -175,7 +175,6 @@ import {
   type LiftJobTransitionPatchFor,
 } from './lift-job-state-model.js';
 
-/** Every verdict status the chain-proof contract defines: an exhaustive record, so a new member must be added here too. */
 const CHAIN_PROOF_VERDICT_STATUSES: Readonly<Record<AsyncLiftChainProofResolution['status'], true>> = {
   recovered: true,
   reverted: true,
@@ -186,8 +185,9 @@ const CHAIN_PROOF_VERDICT_STATUSES: Readonly<Record<AsyncLiftChainProofResolutio
   inconclusive: true,
 };
 const CHAIN_PROOF_VERDICT_STATUS_SET: ReadonlySet<string> = new Set(Object.keys(CHAIN_PROOF_VERDICT_STATUSES));
-/** The same, for the reasons an `inconclusive` verdict may carry. */
 const CHAIN_PROOF_INCONCLUSIVE_REASONS: Readonly<Record<AsyncLiftChainProofInconclusiveReason, true>> = {
+  'wallet-adapter-missing': true,
+  'publish-lookup-unsupported': true,
   'rpc-unavailable': true,
   'absence-unproven': true,
 };

@@ -589,9 +589,9 @@ describe('GH#2270 runner chain-proof resolution', () => {
       const noLookup = createChainProofResolver(publishersWith({ chainId: 'evm:31337' }));
       const noAdapter = createChainProofResolver(publishersWith(undefined));
 
-      expect(await unknownWallet(lookup)).toEqual({ status: 'inconclusive' });
-      expect(await noLookup(lookup)).toEqual({ status: 'inconclusive' });
-      expect(await noAdapter(lookup)).toEqual({ status: 'inconclusive' });
+      expect(await unknownWallet(lookup)).toEqual({ status: 'inconclusive', reason: 'wallet-adapter-missing' });
+      expect(await noLookup(lookup)).toEqual({ status: 'inconclusive', reason: 'publish-lookup-unsupported' });
+      expect(await noAdapter(lookup)).toEqual({ status: 'inconclusive', reason: 'wallet-adapter-missing' });
     });
 
     it('reports inconclusive when a CONFIRMED publish cannot be mapped to evidence', async () => {
@@ -899,6 +899,9 @@ describe('GH#2270 runner chain-proof resolution', () => {
       expect(after?.status).toBe('failed');
       expect(after?.status).not.toBe('accepted');
       expect(after?.jobId).toBe(jobId);
+      expect(publisher.lastChainProofCheck(after as never)).toEqual({
+        outcome: 'publish-lookup-unsupported', at: expect.any(Number),
+      });
     });
 
     it('keeps a held job held when the tx is not found but its NONCE is unspent', async () => {
