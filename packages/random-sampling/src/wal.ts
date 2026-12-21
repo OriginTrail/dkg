@@ -150,6 +150,7 @@ export class InMemoryProverWal implements ProverWal {
 export class FileProverWal implements ProverWal {
   private cache: ProverWalEntry[] = [];
   private handle: fs.FileHandle | null = null;
+  private needsSeparator = false;
 
   private constructor(private readonly path: string) {}
 
@@ -159,6 +160,7 @@ export class FileProverWal implements ProverWal {
     // Read existing entries, then open for append.
     try {
       const existing = await fs.readFile(path, 'utf8');
+      wal.needsSeparator = existing.length > 0 && !existing.endsWith('\n');
       for (const line of existing.split('\n')) {
         if (!line.trim()) continue;
         try {
@@ -179,8 +181,12 @@ export class FileProverWal implements ProverWal {
 
   async append(entry: ProverWalEntry): Promise<void> {
     if (!this.handle) throw new Error('WAL closed');
-    const line = JSON.stringify(entry) + '\n';
-    await this.handle.write(line);
+    // A crash or ENOSPC can leave an unterminated prefix. Keep the next
+    // successful record parseable even if the process never restarted.
+    const line = (this.needsSeparator ? '\n' : '') + JSON.stringify(entry) + '\n';
+    this.needsSeparator = true;
+    await this.handle.writeFile(line);
+    this.needsSeparator = false;
     await this.handle.sync();
     this.cache.push(entry);
   }

@@ -232,8 +232,9 @@ export class RandomSamplingProver {
     this.solvedPeriodSkip = new SolvedPeriodSkip(deps.chain);
   }
 
-  /** Single-flight tick. Concurrent callers await the same result. */
+  /** Concurrent callers share a tick until shutdown closes admission and drains it. */
   async tick(): Promise<TickOutcome> {
+    this.lifecycleController.signal.throwIfAborted();
     if (this.inflight) return this.inflight;
     this.inflight = this.tickImpl().finally(() => {
       this.inflight = null;
