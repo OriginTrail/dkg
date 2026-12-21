@@ -110,3 +110,16 @@ for (const [path, id] of pages) {
     });
   }
 }
+
+test('a released feature without validation names its first release and no baseline', t => {
+  const f = fixture(t);
+  const registry = JSON.parse(f.read('scripts/docs/capabilities.json'));
+  Object.assign(registry[0], { availability: 'released, not validated', baseline: null, firstRelease: '1.3.0' });
+  f.write('scripts/docs/capabilities.json', JSON.stringify(registry));
+  assert.equal(f.run('--write').status, 0);
+  assert.match(f.read(pages[0][0]), /None yet \(first released in 1\.3\.0\)/);
+
+  delete registry[0].firstRelease;
+  f.write('scripts/docs/capabilities.json', JSON.stringify(registry));
+  assert.match(f.run().stderr, /Expected a first release and no baseline: Test capability/);
+});
