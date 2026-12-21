@@ -17,6 +17,18 @@ A config with **no** `store` block falls back to the embedded, in-process **`oxi
 
 The async share and publish queues can also get store slots of their own, called the store control path. It is on for Blazegraph and managed Oxigraph stores on hosts with more than 2 CPUs. It is off for other backends, including `sparql-http`, and on hosts with 2 CPUs or fewer. The embedded store never uses it. To change it, see [Async Queue Operations](async-queue-operations.md#store-control-path).
 
+### Embedded snapshot timing
+
+The daemon's `oxigraph-worker` uses an adaptive delay. It ignores
+`store.options.flushDelayMs`. Only callers that construct the embedded
+store directly can set `flushDelayMs`.
+
+A write just after snapshot capture must wait for that save to finish,
+the delay and the next save before it is durable. If each save takes
+three seconds and the delay is five seconds, a crash can lose about
+eleven seconds of writes. Longer saves can extend this window. The
+managed Oxigraph server persists data incrementally through RocksDB.
+
 ## External SPARQL store: `sparql-http`
 
 The node can use any **SPARQL 1.1 Protocol**–compliant store you run yourself, instead of the managed Oxigraph server. That gives you:
