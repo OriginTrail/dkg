@@ -31,12 +31,23 @@ import {
   StakingV10,
   Token,
 } from '../typechain';
+import { existingGraphExtrasCalls } from '../utils/context-graph-publisher-fill';
 import { createProfile, createProfiles } from './helpers/profile-helpers';
 import { getDefaultPublishingNode, getDefaultReceivingNodes } from './helpers/setup-helpers';
 import { buildPublishParams, packReservedKaId, DEFAULT_CHAIN_ID } from './helpers/v10-ka-helpers';
 
 const MIN_STAKE = ethers.parseEther('50000');
 const PCA_COMMITMENT = ethers.parseEther('60000');
+
+// Pin the wire format used by the nOS node (DKG v10.1.0) and its receipt
+// reader independently of the contracts under test. Updating the current
+// generated ABI must never silently update this client.
+const legacyClient = new ethers.Interface([
+  'function createContextGraph(address[],uint256,uint8,uint8,address,uint256,bytes32) returns (uint256)',
+  'event ContextGraphCreated(uint256 indexed contextGraphId,address indexed owner,bytes32 indexed nameHash,' +
+    'address[] participantAgents,uint256 metadataBatchId,uint8 accessPolicy,uint8 publishPolicy,' +
+    'address publishAuthority,uint256 publishAuthorityAccountId)',
+]);
 
 async function deployFixture() {
   await hre.deployments.fixture([
@@ -152,6 +163,7 @@ describe('@integration OT-RFC-76 — publisher lists gate the KA author', functi
     kaNumber += 1;
     const reservedKaId = packReservedKaId(kaAuthor.address, kaNumber);
     const opId = `ot-rfc-76-${kaNumber}`;
+    const isPrivate = (await f.CGS.getAccessPolicy(cgId)) === 1n;
     const params = await buildPublishParams({
       chainId: DEFAULT_CHAIN_ID,
       kav10Address: await f.KAL.getAddress(),
@@ -168,8 +180,9 @@ describe('@integration OT-RFC-76 — publisher lists gate the KA author', functi
       isImmutable: false,
       publishOperationId: opId,
       reservedKaId,
-      // These graphs are public (accessPolicy 0), so they carry no catalog
-      // commitment (OT-RFC-49); the publish policy alone makes them curated.
+      // Private graphs require a catalog commitment (OT-RFC-49).
+      catalogRoot: isPrivate ? ethers.id(`catalog-${opId}`) : ethers.ZeroHash,
+      catalogLeafCount: isPrivate ? 1 : 0,
     });
     return { params, reservedKaId, tokenAmount };
   }
@@ -289,6 +302,34 @@ describe('@integration OT-RFC-76 — publisher lists gate the KA author', functi
     await refused(pcaWallet);
   });
 
+  it('the Hub applies the audited extra authors to the new facade in the switch transaction', async () => {
+    await f.CGS.connect(f.accounts[19]).createContextGraph(
+      owner.address, [sender.address], 0, 0, 0, pcaOwner.address, 1n, ethers.ZeroHash,
+    );
+    const cgId = await f.CGS.getLatestContextGraphId();
+    const factory = await hre.ethers.getContractFactory('ContextGraphs');
+    const next = (await factory.deploy(await f.HubContract.getAddress())) as unknown as ContextGraphs;
+    const addr = await next.getAddress();
+    const encodedData = existingGraphExtrasCalls(next.interface.fragments, {
+      contextGraphIds: [cgId],
+      publishers: [author.address],
+    });
+
+    await f.HubContract.setAndReinitializeContracts(
+      [{ name: 'ContextGraphs', addr }],
+      [],
+      [addr, await f.KAL.getAddress()],
+      [{ contractName: 'ContextGraphs', encodedData }],
+    );
+    expect(await f.KAL.contextGraphs()).to.equal(addr);
+    expect(await next.getPublishers(cgId)).to.deep.equal([owner.address, sender.address, author.address]);
+    expect(await next.isAuthorizedAuthor(cgId, pcaOwner.address)).to.equal(false);
+    const { params, reservedKaId, tokenAmount } = await publishParams(author, cgId);
+    await fund(sender, tokenAmount);
+    await f.KAL.connect(sender).publish(params);
+    expect(await f.KAS.ownerOf(reservedKaId)).to.equal(author.address);
+  });
+
   it('lists survive a facade swap; publishing waits for the KAL re-initialization', async () => {
     const cgId = await createCuratedGraph(owner, [author.address]);
 
@@ -340,6 +381,58 @@ describe('@integration OT-RFC-76 — publisher lists gate the KA author', functi
         sponsorAccountId: sponsor,
         nameHash: ethers.ZeroHash,
       });
+
+    for (const accessPolicy of [0, 1] as const) {
+      const visibility = accessPolicy === 0 ? 'public' : 'private';
+      it(`legacy nOS registers a ${visibility} curated graph and pays for its node-held author's KA`, async () => {
+        // The original registration wallet owns the graph. Its node-held
+        // author is on the creation roster and has no PCA membership.
+        const { accountId, lockDurationEpochs } = await createPca(pcaOwner, [owner, pcaWallet]);
+        const nameHash = ethers.id(`nos-${visibility}`);
+        const data = legacyClient.encodeFunctionData('createContextGraph', [
+          [author.address], 0, accessPolicy, 0, pcaOwner.address, accountId, nameHash,
+        ]);
+        expect(data.slice(0, 10)).to.equal('0x73e9ea27');
+        const to = await f.HubContract.getContractAddress('ContextGraphs');
+        const tx = await owner.sendTransaction({ to, data });
+        const receipt = await tx.wait();
+        if (!receipt) throw new Error('Missing graph registration receipt');
+
+        // The existing worker settles registration from storage's log.
+        const storage = await f.HubContract.getAssetStorageAddress('ContextGraphStorage');
+        const topic = legacyClient.getEvent('ContextGraphCreated')!.topicHash;
+        const logs = receipt.logs.filter((log) => log.address === storage && log.topics[0] === topic);
+        expect(logs).to.have.length(1);
+        const created = legacyClient.parseLog(logs[0])!.args;
+        const cgId = created.contextGraphId;
+        expect(cgId).to.equal(await f.CGS.getLatestContextGraphId());
+        expect(created.owner).to.equal(owner.address);
+        expect(created.nameHash).to.equal(nameHash);
+        expect(created.participantAgents).to.deep.equal([author.address]);
+        expect(created.metadataBatchId).to.equal(0n);
+        expect(created.accessPolicy).to.equal(BigInt(accessPolicy));
+        expect(created.publishPolicy).to.equal(0n);
+        expect(created.publishAuthority).to.equal(pcaOwner.address);
+        expect(created.publishAuthorityAccountId).to.equal(0n);
+        expect(await f.CGS.getContextGraphOwner(cgId)).to.equal(owner.address);
+        expect(await f.CGS.getPublishAuthorityAccountId(cgId)).to.equal(0n);
+        expect(await f.Waiver.waivedCgCount(accountId)).to.equal(1n);
+        expect(await f.CGS.getRegistrationEscrow(cgId)).to.equal(0n);
+        expect(await f.Facade.getPublishers(cgId)).to.deep.equal([owner.address, author.address]);
+
+        // Another wallet on the same PCA may pay, but may not author.
+        const denied = await publishParams(pcaWallet, cgId, lockDurationEpochs);
+        await expect(f.KAL.connect(pcaWallet).publish(denied.params))
+          .to.be.revertedWithCustomError(f.Facade, 'AuthorNotContextGraphPublisher')
+          .withArgs(cgId, pcaWallet.address);
+        const { params, reservedKaId } = await publishParams(author, cgId, lockDurationEpochs);
+        await f.KAL.connect(pcaWallet).publish(params);
+        expect(await f.PCS.windowSpent(accountId, 0n)).to.be.greaterThan(0n);
+        expect(await f.KAS.ownerOf(reservedKaId)).to.equal(author.address);
+        expect(await f.KAS.getMerkleRootPublisherByIndex(reservedKaId, 0)).to.equal(pcaWallet.address);
+        expect(await f.CGS.kaToContextGraph(reservedKaId)).to.equal(cgId);
+      });
+    }
 
     it('the new create call waives the deposit for a sponsoring PCA wallet, and stores no account id', async () => {
       const { accountId } = await createPca(pcaOwner, [pcaWallet]);
