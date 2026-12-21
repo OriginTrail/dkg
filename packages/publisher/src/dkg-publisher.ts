@@ -1,6 +1,7 @@
 import {
   deleteMetaForRoot, deletePublishedRootData, deletePublishedRootMetadata, validateCleanupTargets,
 } from './published-root-cleanup.js';
+import { workspaceHeadIncludesShareOperationId } from './workspace-operation-equivalence.js';
 import { assertPromoteSeal } from './assertion-promote-seal.js';
 import { certifyPromoteNoEffectRejection } from './promote-no-effect-rejection.js';
 import { createPromoteOwnershipReader, type PromoteOwnershipReader } from './async-promote-ownership.js';
@@ -957,14 +958,13 @@ interface QueuedPublicationTarget {
   readonly shareOperationId: string;
 }
 
-// An initial publication may still have no VM pointer during the wait. A new
-// promotion can therefore reuse version 1. Match every accepted alias of the head.
+// A version alone does not identify a share. Accept every equivalent alias.
 function supersedesPublication(
   head: KnowledgeAssetWorkspaceHead, version: bigint, shareOperationId?: string,
 ): boolean {
   const current = BigInt(head.assertionVersion);
   return current > version || (current === version && shareOperationId !== undefined
-    && !head.operationAliases.some(alias => alias.shareOperationId === shareOperationId));
+    && !workspaceHeadIncludesShareOperationId(head, shareOperationId));
 }
 
 export class DKGPublisher implements Publisher {
@@ -6280,24 +6280,29 @@ export class DKGPublisher implements Publisher {
       () => this.clearSwmShareCompleteUnlocked(contextGraphId, name, agentAddress, subGraphName));
   }
 
-  /** Local promotion holds this lock across graph replacement and head publication.
-   * The exact graph clear takes the per-KA lock itself, in that same order. */
-  withQueuedPublicationLock<T>(target: QueuedPublicationTarget, run: () => Promise<T>): Promise<T> {
-    const { contextGraphId, name, agentAddress, subGraphName } = target;
-    return this.withAssertionLifecycleWriteLock(contextGraphId, name, agentAddress, subGraphName, run);
-  }
-
   /** Recheck after each wait. Remote staging owns the KA lock, local promotion the lifecycle lock. */
   private withPublishedShareState(
     target: QueuedPublicationTarget, run: (newerShare: boolean) => Promise<void>,
   ): Promise<void> {
     const { contextGraphId, subGraphName, graphScope: { ual, assertionVersion } } = target;
-    return this.withQueuedPublicationLock(target, () =>
+    return this.withAssertionLifecycleWriteLock(contextGraphId, target.name, target.agentAddress, subGraphName, () =>
       this.withWriteLocks([swmKaWriteLockKey(contextGraphId, subGraphName, ual)], async () => {
         const head = await resolveKnowledgeAssetWorkspaceHead({
           store: this.store, graphManager: this.graphManager, contextGraphId, subGraphName, kaUal: ual,
         });
-        await run(!!head && supersedesPublication(head, BigInt(assertionVersion), target.shareOperationId));
+        // A promotion claims the lifecycle before replacing the graph. If its snapshot
+        // write fails, the head can still describe the previous graph. Keep recovery
+        // data unless both sources name this publication (or equivalent aliases).
+        const evidence = await readAssertionPromoteEvidence(
+          this.store, contextGraphId, target.name, target.agentAddress, subGraphName,
+        );
+        const claim = evidence.readOperation();
+        const claimedId = claim.kind === 'complete' ? claim.intent.operationId
+          : claim.kind === 'legacy' ? claim.operationId : undefined;
+        const differentClaim = claimedId !== undefined && claimedId !== target.shareOperationId
+          && !(head && BigInt(head.assertionVersion) === BigInt(assertionVersion)
+            && workspaceHeadIncludesShareOperationId(head, claimedId));
+        await run(differentClaim || (!!head && supersedesPublication(head, BigInt(assertionVersion), target.shareOperationId)));
       }));
   }
 

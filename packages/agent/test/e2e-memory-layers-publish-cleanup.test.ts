@@ -1,3 +1,5 @@
+import { GraphManager, PrivateContentStore } from '@origintrail-official/dkg-storage';
+import { createGraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
 import { describe, it, expect, vi } from 'vitest';
 import { recipientCleanupFor } from '../src/internal/recipient-cleanup.js';
 import { buildKnowledgeAssetUal } from '@origintrail-official/dkg-chain';
@@ -56,13 +58,16 @@ describe('rootless graph-scoped KA lifecycle', () => {
     await expectSharedNames(agent, retainedRoot, 1);
   }, 60_000);
 
-  it('keeps a second v1 promotion when initial publication cleanup resumes', async () => {
+  it('keeps confirmed private v1 immutable and publishes v2 after delayed initial cleanup', async () => {
     const agent = await createAgent('QueuedV1Replacement');
     await registerGraph(agent, 'Queued initial confirmation');
     const name = 'delayed-initial';
     const root = `${ENTITY_BASE}:delayed-initial`;
     const quad = { subject: root, predicate: 'http://schema.org/name', object: '"first"' };
     await writeDraft(agent, name, [quad]);
+    const attachment = (label: string) => ({private: {'@id': root, 'http://schema.org/description': label}});
+    await agent.assertion.write(CG_ID, name, attachment('first-private'));
+    const store = new PrivateContentStore(agent.store, new GraphManager(agent.store));
     await shareReady(agent, name);
     const intent = await agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, name, { clearSharedMemoryAfter: true });
     const queue = new TripleStoreAsyncLiftPublisher(agent.store, {
@@ -81,9 +86,15 @@ describe('rootless graph-scoped KA lifecycle', () => {
     let replacement: string | undefined;
     try {
       await vi.waitFor(() => expect(release).toBeDefined(), { timeout: 15_000 });
+      const readOriginal = () => store.getKnowledgeAssetPrivateTriples(CG_ID, createGraphKnowledgeAssetScope(intent.kaUal!, '1'));
+      const before = await readOriginal();
+      expect(before.some(row => row.object.includes('first-private'))).toBe(true);
       await agent.assertion.pullFrom(CG_ID, name, 'swm', { onConflict: 'replace' });
       await agent.assertion.write(CG_ID, name, [{ ...quad, object: '"second"' }]);
-      expect((await agent.assertion.finalize(CG_ID, name)).assertionVersion).toBe('1');
+      await agent.assertion.write(CG_ID, name, attachment('second-private'));
+      const sealed = await agent.assertion.finalize(CG_ID, name);
+      expect(sealed.assertionVersion).toBe('2');
+      expect(await readOriginal()).toEqual(before);
       replacement = (await shareReady(agent, name)).shareOperationId;
       expect(replacement).not.toBe(intent.shareOperationId);
     } finally {
@@ -98,6 +109,12 @@ describe('rootless graph-scoped KA lifecycle', () => {
     const data = await agent.query(`SELECT ?name WHERE { <${root}> <http://schema.org/name> ?name }`,
       { contextGraphId: CG_ID, graphSuffix: '_shared_memory' });
     expect(data.bindings.some(row => row.name?.includes('second'))).toBe(true);
+    const next = await agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, name);
+    expect(next.assertionVersion).toBe('2');
+    const result = await processIntent(queue, next);
+    expect(result.processed?.status, JSON.stringify(result.processed?.failure)).toBe('finalized');
+    const v1 = await store.getKnowledgeAssetPrivateTriples(CG_ID, createGraphKnowledgeAssetScope(intent.kaUal!, '1'));
+    expect(v1.map(row => row.object)).toEqual(['"first-private"']);
   }, 60_000);
 
   it('queued VM publish cleanup preserves a same-root sibling named lifecycle', async () => {

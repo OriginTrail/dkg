@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NoChainAdapter } from '@origintrail-official/dkg-chain';
-import { GRAPH_KA_CONTENT_SCOPE_VERSION, Logger, TypedEventBus, createGraphKnowledgeAssetScope, createOperationContext,
+import { assertionLifecycleUri, contextGraphMetaUri, GRAPH_KA_CONTENT_SCOPE_VERSION, Logger, TypedEventBus, createGraphKnowledgeAssetScope, createOperationContext,
   generateEd25519Keypair, knowledgeAssetLayerGraphUri, MemoryLayer } from '@origintrail-official/dkg-core';
 import { GraphManager, OxigraphStore } from '@origintrail-official/dkg-storage';
 import { DKGPublisher } from '../src/dkg-publisher.js';
@@ -13,7 +13,7 @@ import { PublishedSnapshotRetirement } from '../src/published-snapshot-retiremen
 import { generateKnowledgeAssetShareMetadata } from '../src/metadata.js';
 import { storageAckOperationId } from '../src/storage-ack-ledger.js';
 import { swmKaWriteLockKey, withKeyedLocks } from '../src/keyed-lock.js';
-import { storeKnowledgeAssetWorkspaceHead } from '../src/workspace-resolution.js';
+import { resolveKnowledgeAssetWorkspaceHead, storeKnowledgeAssetOperationPublicQuads, storeKnowledgeAssetWorkspaceHead } from '../src/workspace-resolution.js';
 import { finalizeRootlessAssertionForTest } from './_helpers/rootless-lifecycle.js';
 import { makeQuads, snapshotPath } from './_helpers/workspace-snapshot-store.js';
 
@@ -702,6 +702,72 @@ describe('published snapshot cleanup: bounded by the version a publication confi
     expect(await metaRows(f)).toEqual(before);
     expect(await f.store.countQuads(SWM)).toBe(v1.quads.length);
     expect(await f.publisher.hasSwmShareComplete(CG, 'asset', AUTHOR)).toBe(true);
+  });
+
+  it('clears a confirmed share using a secondary equivalent head alias', async () => {
+    const f = await fixture();
+    const { quads } = await share(f, 1);
+    const lookup = { store: f.store, graphManager: new GraphManager(f.store), contextGraphId: CG, kaUal: UAL };
+    await storeKnowledgeAssetOperationPublicQuads({
+      ...lookup, shareOperationId: 'also-v1', assertionVersion: 1, quads,
+      privateTripleCount: 0, publisherPeerId: 'peer-publisher', timestamp: new Date(0),
+    });
+    await f.store.insert([{ graph: META, subject: HEAD, predicate: DKG + 'shareOperationId', object: '"also-v1"' }]);
+    const head = await resolveKnowledgeAssetWorkspaceHead(lookup);
+    expect(head?.operationAliases).toHaveLength(2);
+    const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: scope,
+      shareOperationId: head!.operationAliases[1]!.shareOperationId };
+    await f.publisher.markSwmShareComplete(CG, 'asset', AUTHOR);
+    await f.publisher.withCurrentPublishedShare(target, async () => { await confirm(f); });
+    await f.publisher.clearConfirmedShareMarker(target);
+    expect(await f.store.countQuads(SWM)).toBe(0);
+    expect(await f.publisher.hasSwmShareComplete(CG, 'asset', AUTHOR)).toBe(false);
+  });
+
+  it('keeps an incomplete replacement even when the confirmed head has not moved', async () => {
+    const f = await fixture();
+    await share(f, 1);
+    const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: scope, shareOperationId: 'share-v1' };
+    const subject = assertionLifecycleUri(CG, AUTHOR, target.name);
+    const graph = contextGraphMetaUri(CG);
+    const operationId = 'pending-v2';
+    const intent = { version: 1, operationId, timestampMs: 1, confirmationRequired: true,
+      accessPolicy: 'public', allowedPeers: [] };
+    await f.store.insert([
+      { graph, subject, predicate: DKG + 'shareOperationId', object: JSON.stringify(operationId) },
+      { graph, subject, predicate: DKG + 'promoteOperationIntent', object: JSON.stringify(JSON.stringify(intent)) },
+    ]);
+    const replacement = makeQuads(2, 'interrupted').map(q => ({ ...q, graph: SWM }));
+    await f.store.replaceGraph(SWM, replacement);
+    const drop = vi.fn(async () => { await f.store.dropGraph(SWM); });
+    await f.publisher.withCurrentPublishedShare(target, drop);
+    expect(drop).not.toHaveBeenCalled();
+    expect(await f.store.countQuads(SWM)).toBe(2);
+    const stamp = vi.fn(async (_preserve: boolean) => {});
+    await f.publisher.stampQueuedPublication(target, '0xa1', undefined, stamp);
+    expect(stamp).toHaveBeenCalledWith(true);
+  });
+
+  it('rechecks the working layer, prior VM pointer and conflicting lifecycle values before stamping', async () => {
+    const f = await fixture();
+    const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: scope, shareOperationId: 'share-v1' };
+    const subject = assertionLifecycleUri(CG, AUTHOR, target.name);
+    const graph = contextGraphMetaUri(CG);
+    const add = (key: string, value: string) =>
+      f.store.insert([{ graph, subject, predicate: DKG + key, object: JSON.stringify(value) }]);
+    const preserve: boolean[] = [];
+    const stamp = (prior?: string) =>
+      f.publisher.stampQueuedPublication(target, '0xA1', prior, async keep => { preserve.push(keep); });
+    await stamp();
+    await add('vmCurrentAssertion', 'b1');
+    await stamp();
+    expect(preserve).toEqual([false]);
+    await add('memoryLayer', MemoryLayer.WorkingMemory);
+    await stamp('0xB1');
+    expect(preserve).toEqual([false, true]);
+    await add('vmCurrentAssertion', 'b2');
+    await expect(stamp()).rejects.toThrow('Ambiguous lifecycle pointer');
+    expect(preserve).toEqual([false, true]);
   });
 
   it('skips stale lifecycle and completion writes but lets the current share finish', async () => {

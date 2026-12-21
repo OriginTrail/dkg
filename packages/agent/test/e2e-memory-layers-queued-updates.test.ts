@@ -241,7 +241,7 @@ describe('queued named KA UPDATE retry [GH#2482]', () => {
     };
   }
 
-  it.each(['promoted', 'sealed', 'promoting'])('retains a %s v3 during delayed v2 cleanup and advances VM history', async phase => {
+  it.each(['promoted', 'sealed', 'promoting', 'interrupted', 'editing'])('retains a %s v3 during delayed v2 cleanup and advances VM history', async phase => {
     await withUpdateFixture({ label: 'late-v2-' + phase, accessPolicy: 'ownerOnly', sweep: true }, async (fixture) => {
       const { agent, cg, name, root, intent, queue, jobId, settlement } = fixture;
       const owner = intent.agentAddress ?? agent.defaultAgentAddress ?? agent.peerId;
@@ -262,11 +262,11 @@ describe('queued named KA UPDATE retry [GH#2482]', () => {
         await agent.assertion.write(cg, name, [
           { subject: root, predicate: 'http://schema.org/name', object: '"full v3"' },
         ]);
-        expect((await agent.assertion.finalize(cg, name)).assertionVersion).toBe('3');
-        if (phase === 'promoting') {
+        if (phase !== 'editing') expect((await agent.assertion.finalize(cg, name)).assertionVersion).toBe('3');
+        if (phase === 'promoting' || phase === 'interrupted') {
           // Release the grace after graph replacement, before the v3 head is visible.
           const publisher = agent.publisher;
-          const locked = vi.spyOn(publisher, 'withQueuedPublicationLock');
+          const locked = vi.spyOn(publisher, 'withCurrentPublishedShare');
           const exact = vi.spyOn(publisher, 'clearPublishedKnowledgeAssetSwm');
           const replace = publisher['replaceExactKnowledgeAssetGraph'].bind(publisher);
           const swm = knowledgeAssetLayerGraphUri(cg, MemoryLayer.SharedWorkingMemory,
@@ -279,9 +279,12 @@ describe('queued named KA UPDATE retry [GH#2482]', () => {
               release = undefined;
               await vi.waitFor(() => expect(locked).toHaveBeenCalled());
               expect(exact).not.toHaveBeenCalled();
+              if (phase === 'interrupted') throw new Error('interrupted after graph replacement');
             });
           try {
-            expect((await agent.assertion.promote(cg, name, { accessPolicy: 'ownerOnly' })).publishReady).toBe(true);
+            const promotion = agent.assertion.promote(cg, name, { accessPolicy: 'ownerOnly' });
+            if (phase === 'interrupted') await expect(promotion).rejects.toThrow();
+            else expect((await promotion).publishReady).toBe(true);
             expect(release).toBeUndefined();
           } finally {
             seam.mockRestore();
@@ -309,10 +312,25 @@ describe('queued named KA UPDATE retry [GH#2482]', () => {
         <${lifecycle}> <http://www.w3.org/ns/prov#wasRevisionOf> <${lifecycle}#assertion-${v1}> .
         <${lifecycle}#assertion-${v1}> <http://dkg.io/ontology/vmCurrentAssertion> "${v1}" .
       } }`)).toMatchObject({ type: 'boolean', value: true });
-      expect(history.memoryLayer).toBe(phase === 'sealed' ? MemoryLayer.WorkingMemory : MemoryLayer.SharedWorkingMemory);
-      expect(history.wmCurrentAssertion).toBeDefined();
-      expect(history.wmCurrentAssertion).not.toBe(v2);
-      if (phase === 'sealed') {
+      const draft = phase === 'sealed' || phase === 'interrupted' || phase === 'editing';
+      expect(history.memoryLayer).toBe(draft ? MemoryLayer.WorkingMemory : MemoryLayer.SharedWorkingMemory);
+      if (phase === 'editing') {
+        await agent.assertion.write(cg, name, [
+          { subject: root, predicate: 'http://schema.org/description', object: '"still editable"' },
+        ]);
+        expect((await agent.assertion.finalize(cg, name)).assertionVersion).toBe('3');
+      } else {
+        expect(history.wmCurrentAssertion).toBeDefined();
+        expect(history.wmCurrentAssertion).not.toBe(v2);
+      }
+      if (phase === 'interrupted') {
+        const graph = knowledgeAssetLayerGraphUri(cg, MemoryLayer.SharedWorkingMemory,
+          createGraphKnowledgeAssetScope(intent.kaUal!, 3));
+        expect(await agent.store.query(`ASK { GRAPH <${graph}> {
+          <${root}> <http://schema.org/name> "full v3" .
+        } }`)).toMatchObject({ type: 'boolean', value: true });
+      }
+      if (draft) {
         expect((await agent.assertion.promote(cg, name, { accessPolicy: 'ownerOnly' })).publishReady).toBe(true);
       }
       expect(await agent.publisher.hasSwmShareComplete(cg, name, owner)).toBe(true);

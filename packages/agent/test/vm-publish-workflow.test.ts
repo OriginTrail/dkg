@@ -86,7 +86,6 @@ describe('shared named KA VM publication', () => {
       config: confirmedPublicationCatalogConfigV1(false),
       log: { warn: vi.fn(), info: vi.fn() }, gossip: { publish: vi.fn(async () => {}) },
       publisher: { hasSwmShareComplete: async () => true, clearPublishedKnowledgeAssetSwm: clear,
-        withQueuedPublicationLock: async <T>(_target: unknown, run: () => Promise<T>) => run(),
         withCurrentPublishedShare: async (_target: unknown, run: () => Promise<void>) => run(),
         stampQueuedPublication: async (_target: unknown, _root: string, _prior: unknown, write: (keep: boolean) => Promise<void>) => write(false),
         clearSwmShareComplete: marker, clearConfirmedShareMarker: marker, clearRemainingSharedMemory: remainingClear },
@@ -121,7 +120,7 @@ describe('shared named KA VM publication', () => {
       }));
       expect(clear).toHaveBeenCalledExactlyOnceWith(contextGraphId, {
         kind: 'named-lifecycle', identity: { agentAddress: author, kaNumber: 7n },
-      }, undefined, expect.any(Object), ual, '2', ...(mode === 'queued' ? ['share'] : []));
+      }, undefined, expect.any(Object), ual, ...(mode === 'queued' ? [] : ['2']));
       const expectedVm = contextGraphLayerUri(contextGraphId, MemoryLayer.VerifiableMemory, author, 7n);
       expect(await store.query(`ASK { GRAPH <${meta}> {
         <${lifecycle}> <${VM_CURRENT_ASSERTION_PRED}> "${ethers.hexlify(root).slice(2)}" ;

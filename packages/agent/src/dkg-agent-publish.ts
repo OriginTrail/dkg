@@ -3268,7 +3268,9 @@ export class PublishMethods extends DKGAgentBase {
     // unpublished mint already does. The lifecycle counter above stays the fallback for a
     // record that cannot answer. The number is not signed (the attestation binds merkleRoot,
     // author, reservedKaId and scheme), so deriving it here changes no signature.
-    if (hasConfirmedVm) {
+    // A queued publish can have committed the VM record while its named pointer
+    // is still waiting for cleanup. Never reuse that version's private graph.
+    if (hasConfirmedVm || (stampedNumber !== undefined && persistedAssertionVersion !== undefined)) {
       assertionVersion = await this._nextUpdateVersionOrUndefined(
         reservedKaId,
         contextGraphId,

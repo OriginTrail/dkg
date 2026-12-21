@@ -75,7 +75,7 @@ interface QueuedPublishFinalizationServices {
   readonly agent: FinalizationAgentCapabilities;
   readonly cleanup: { clear<T>(run: () => Promise<T>): Promise<T> };
   readonly publisher: Pick<DKGPublisher, 'clearPublishedKnowledgeAssetSwm' | 'clearRemainingSharedMemory'
-    | 'withQueuedPublicationLock' | 'withCurrentPublishedShare' | 'stampQueuedPublication' | 'clearConfirmedShareMarker'>;
+    | 'withCurrentPublishedShare' | 'stampQueuedPublication' | 'clearConfirmedShareMarker'>;
   readonly log: Pick<Logger, 'warn' | 'info'>;
   readonly observeConfirmedCatalog: (input: ConfirmedCatalogObligationInputV1) => Promise<void>;
   readonly onPostConfirmationStep?: LiftJobTailStepObserver;
@@ -144,11 +144,14 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
     const operationLabel = operationPlan.kind === 'update' ? 'update' : 'publish';
     const cleanup = await required(async () => {
       // Each grace wait ends before we acquire any writer lock.
-      const cleared = await services.cleanup.clear(() => publisher.withQueuedPublicationLock(target, () =>
-        publisher.clearPublishedKnowledgeAssetSwm(
-          request.contextGraphId, sharedMemoryScope, request.subGraphName, ctx,
-          graphScope.ual, graphScope.assertionVersion, request.shareOperationId,
-        )));
+      // A replacement owns its graph. Only clear under both locks after checking
+      // the durable claim and head, without re-entering the per-KA lock.
+      let cleared = true;
+      await services.cleanup.clear(() => publisher.withCurrentPublishedShare(target, async () => {
+        cleared = await publisher.clearPublishedKnowledgeAssetSwm(
+          request.contextGraphId, sharedMemoryScope, request.subGraphName, ctx, graphScope.ual,
+        );
+      }));
       return cleared === true;
     }, `Failed to clear published SWM graph after confirmed queued ${operationLabel} of <${lifecycleUri}>`,
     'publishedGraphClear');
