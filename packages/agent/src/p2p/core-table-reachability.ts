@@ -82,6 +82,7 @@ export class CoreTableReachability {
     const dialed = new Set<string>();
     const unreachable = new Map<string, CoreTableUnreachableReason>();
     const queue: CoreTableDialTarget[] = [];
+    const retries: string[] = [];
     const seen = new Set<string>();
     for (const target of targets) {
       if (seen.has(target.peerId) || this.ports.isConnected(target.peerId)) continue;
@@ -91,7 +92,7 @@ export class CoreTableReachability {
         unreachable.set(target.peerId, 'quarantined');
       } else if (failure) {
         unreachable.set(target.peerId, failure.reason);
-        if (this.now() - failure.at >= CORE_TABLE_BACKGROUND_RETRY_MS) this.retryInBackground(target.peerId);
+        if (this.now() - failure.at >= CORE_TABLE_BACKGROUND_RETRY_MS) retries.push(target.peerId);
       } else {
         queue.push(target);
       }
@@ -102,8 +103,15 @@ export class CoreTableReachability {
       while (next < queue.length) {
         options.signal?.throwIfAborted();
         const { peerId } = queue[next++];
+        // Other publishers and retries use the same slots. Do not start a
+        // ninth dial, or charge a peer for time spent waiting for a slot.
+        while (!this.inFlight.has(peerId) && this.inFlight.size >= CORE_TABLE_DIAL_CONCURRENCY) {
+          const remaining = deadline - this.now();
+          if (remaining <= 0 || !await this.waitForSlot(remaining, options.signal)) break;
+        }
+        options.signal?.throwIfAborted();
         const remainingMs = deadline - this.now();
-        if (remainingMs <= 0) {
+        if (remainingMs <= 0 || (!this.inFlight.has(peerId) && this.inFlight.size >= CORE_TABLE_DIAL_CONCURRENCY)) {
           unreachable.set(peerId, 'dial-failed');
           continue;
         }
@@ -113,7 +121,32 @@ export class CoreTableReachability {
       }
     };
     await Promise.all(Array.from({ length: Math.min(CORE_TABLE_DIAL_CONCURRENCY, queue.length) }, worker));
+    // Fresh routes get first use of the slots. Leave excess retries for
+    // later rounds, behind those with the oldest failed attempt.
+    if (!options.signal?.aborted && this.now() < deadline) {
+      retries.sort((a, b) => (this.failures.get(a)?.at ?? 0) - (this.failures.get(b)?.at ?? 0));
+      for (const peer of retries) {
+        if (this.inFlight.size >= CORE_TABLE_DIAL_CONCURRENCY) break;
+        if (this.recentFailure(peer) && !this.ports.isConnected(peer)) this.retryInBackground(peer);
+      }
+    }
     return { dialed, unreachable };
+  }
+
+  private async waitForSlot(ms: number, signal?: AbortSignal): Promise<boolean> {
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    let stop!: () => void;
+    const expired = new Promise<boolean>((resolve) => {
+      stop = () => resolve(false);
+      timeout = setTimeout(stop, ms);
+      signal?.addEventListener('abort', stop, { once: true });
+    });
+    try {
+      return await Promise.race([expired, Promise.race(this.inFlight.values()).then(() => true, () => true)]);
+    } finally {
+      clearTimeout(timeout);
+      signal?.removeEventListener('abort', stop);
+    }
   }
 
   private retryInBackground(peerId: string): void {

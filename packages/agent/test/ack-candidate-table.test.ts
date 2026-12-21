@@ -176,7 +176,7 @@ async function buildPublisher(opts: {
     kav10Address: CONTRACT, requiredACKs: opts.requiredACKs, merkleLeafCount: 2, ackMode: { kind: 'public' },
   });
   const logLines = () => info.mock.calls.map((call) => String(call[1]));
-  return { collect, dials, requests, logLines };
+  return { collect, dials, requests, logLines, store: internals.store, transport };
 }
 
 const UNAVAILABLE = STORAGE_ACK_DECLINE_CODES.CORE_TEMPORARILY_UNAVAILABLE;
@@ -199,6 +199,19 @@ function incidentTable() {
 afterEach(() => { vi.restoreAllMocks(); });
 
 describe('StorageACK candidates from the sharding table', () => {
+  it('pages past 256 newer phonebook entries and dials an unconnected table Core', async () => {
+    const signer = core(1);
+    const { store, transport, dials } = await buildPublisher({ table: [signer], connected: [], requiredACKs: 1 });
+    await store.insert(Array.from({ length: 256 }, (_, i) => buildAgentProfile({
+      peerId: `newer-${i}`, name: 'other', skills: [], nodeRole: 'core',
+      agentAddress: ethers.getAddress(`0x${(i + 42).toString(16).padStart(40, '0')}`),
+      lastSeen: '2026-12-18T00:00:00.000Z',
+    }).quads).flat());
+    for (let i = 0; i < 9 && !dials.length; i++) await transport.getConnectedCorePeers();
+    expect(dials).toEqual([signer.peerId]);
+    expect(await transport.getConnectedCorePeers()).toContain(signer.peerId);
+  });
+
   it('dials a candidate but sends it no ACK request when network admission fails', async () => {
     const healthy = core(1), denied = core(2), newPeer = core(3);
     const publisher = await buildPublisher({

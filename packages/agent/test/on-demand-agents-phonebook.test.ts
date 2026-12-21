@@ -1237,6 +1237,20 @@ describe('OnDemandAgentsPhonebookFetcher.ensureWallets (#2849)', () => {
 });
 
 describe('OnDemandAgentsPhonebookFetcher — network phonebook for StorageACK rounds', () => {
+  it('allows a new network request after the short cooldown when only partial data arrived', async () => {
+    const h = createHarness({
+      peers: [{ peerId: CORE_A, core: true }],
+      sync: async () => ({ fetchedTriples: 90, insertedTriples: 90, complete: false }),
+    });
+    h.fetcher.requestNetworkPhonebook();
+    await h.fetcher.whenIdle();
+    expect(h.info[0]).toContain('outcome=partial');
+    h.advance(AGENTS_PHONEBOOK_FETCH_FAILURE_COOLDOWN_MS);
+    h.fetcher.requestNetworkPhonebook();
+    await h.fetcher.whenIdle();
+    expect(h.syncCalls).toHaveLength(2);
+  });
+
   it('fetches with the storage-ack trigger and walks past partial answers to a network phonebook', async () => {
     const h = createHarness({
       maxPeers: 5,

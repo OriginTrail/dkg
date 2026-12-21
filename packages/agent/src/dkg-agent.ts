@@ -3067,9 +3067,10 @@ export class DKGAgent extends DKGAgentBase {
       throw new Error(`Unsupported StorageACK protocol: ${requestedProtocol}`);
     }
     const requiredACKs = this.lastKnownRequiredACKs ?? DEFAULT_REQUIRED_ACKS;
-    const resolveRound = (connectedPeers: readonly string[], table?: ACKTableCandidateRanking) => this.ackCandidateDiscovery.resolveRound({
+    const resolveRound = (connectedPeers: readonly string[], table?: ACKTableCandidateRanking, probeSignal = signal) => this.ackCandidateDiscovery.resolveRound({
       connectedPeers,
       table,
+      signal: probeSignal,
       ackCandidatePeerIds: this.config.ackCandidatePeerIds,
       preferredACKPeerIds: this.config.preferredACKPeerIds,
       requiredACKs,
@@ -3081,11 +3082,11 @@ export class DKGAgent extends DKGAgentBase {
       getPeerProtocols: (peerId) => this.getPeerProtocols(peerId),
       isAcceptedPeer: (peerId) => this.networkAdmissionCoordinator.isAcceptedPeer(peerId),
       probeProtocol: this.router
-        ? (peerId, protocolId) => this.router.probeProtocol(peerId, protocolId)
+        ? (peerId, protocolId) => this.router.probeProtocol(peerId, protocolId, undefined, probeSignal)
         : undefined,
       preflight: async (peerIds) => {
         const result = await this.networkAdmissionCoordinator.preflightPeerAdmission(
-          peerIds, ctx, { maxConcurrency: 4 },
+          peerIds, ctx, { maxConcurrency: 4, signal: probeSignal },
         );
         if (result.checked > 0) {
           this.log.info(ctx,
@@ -3098,6 +3099,7 @@ export class DKGAgent extends DKGAgentBase {
       protocol: requestedProtocol, requiredACKs, ackCandidatePeerIds: this.config.ackCandidatePeerIds,
       localAvailable: this.localACKCandidate().available, resolveRound, signal,
     }) ?? await resolveRound(this.connectedPeerIds());
+    signal?.throwIfAborted();
     return this.logACKCandidatePlan(selection, requestedProtocol, requiredACKs);
   }
 
@@ -3113,7 +3115,7 @@ export class DKGAgent extends DKGAgentBase {
     const identityIdForAddress = this.chain.getIdentityIdForAddress?.bind(this.chain);
     return coreTableACKRoundsFor(this, this.chain.chainId, () => new CoreTableACKRounds({
       readTable: (fresh) => listTable({ fresh }),
-      findCoreProfiles: (limit, signal) => this.discovery.findCoreAgentAddresses({ limit, signal }),
+      findCoreProfiles: (limit, offset, signal) => this.discovery.findCoreAgentAddressPage(limit, offset, signal),
       identityIdForAddress,
       selfIdentityId: () => this.chain.getIdentityId(),
       selfPeerId: this.peerId,

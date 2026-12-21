@@ -35,9 +35,10 @@ function harness(options: {
   const selfIdentityId = vi.fn(async () => state.selfIdentity);
   const ports: CoreTableDirectoryPorts = {
     readTable,
-    findCoreProfiles: async () => {
+    findCoreProfiles: async (limit, offset) => {
       if (state.profilesFail) throw new Error('store busy');
-      return state.profiles;
+      const profiles = state.profiles.slice(offset, offset + limit);
+      return { profiles, nextOffset: profiles.length === limit ? offset + limit : 0 };
     },
     ...(options.lookups === false ? {} : { identityIdForAddress }),
     selfIdentityId,
@@ -55,6 +56,21 @@ const peersOf = async (directory: CoreTableDirectory, fresh?: boolean) =>
   (await directory.snapshot({ fresh })).members.map((member) => [member.identityId, member.peerId ?? null, member.source ?? null]);
 
 describe('CoreTableDirectory', () => {
+  it('reaches an older Core beyond 256 entries with one bounded page per concurrent refresh', async () => {
+    const profiles = Array.from({ length: 257 }, (_, i) => ({ peerId: `peer-${i}`, agentAddress: address(i + 1) }));
+    const h = harness({
+      profiles, nodes: [{ identityId: 257n, stake: 1n }], identities: { [address(257)]: 257n },
+    });
+    for (let i = 0; i < 8; i++) {
+      const before = h.identityIdForAddress.mock.calls.length;
+      await Promise.all([peersOf(h.directory, true), peersOf(h.directory, true)]);
+      expect(h.identityIdForAddress.mock.calls.length - before).toBe(CORE_TABLE_LOOKUPS_PER_REFRESH);
+    }
+    expect(await peersOf(h.directory, true)).toEqual([[257n, 'peer-256', 'phonebook']]);
+    expect(h.identityIdForAddress).toHaveBeenCalledTimes(257);
+    expect(await peersOf(h.directory, true)).toEqual([[257n, 'peer-256', 'phonebook']]);
+  });
+
   it('maps members by self, then a verified ACK, then the phonebook, strongest stake first', async () => {
     const h = harness({
       nodes: [
@@ -137,7 +153,12 @@ describe('CoreTableDirectory', () => {
     expect(h.identityIdForAddress).toHaveBeenCalledTimes(profiles.length);
     h.advance(CORE_TABLE_ADDRESS_CACHE_MS);
     await h.directory.snapshot();
-    expect(h.identityIdForAddress).toHaveBeenCalledTimes(profiles.length + CORE_TABLE_LOOKUPS_PER_REFRESH);
+    // This refresh starts at the eight profiles left after the cached first
+    // page. The next one wraps, and every address has then expired once.
+    expect(h.identityIdForAddress).toHaveBeenCalledTimes(profiles.length + 8);
+    h.advance(CORE_TABLE_CACHE_MS);
+    await h.directory.snapshot();
+    expect(h.identityIdForAddress).toHaveBeenCalledTimes(profiles.length * 2);
   });
 
   it('retries a failed address lookup and keeps the last mapping when the phonebook cannot be read', async () => {

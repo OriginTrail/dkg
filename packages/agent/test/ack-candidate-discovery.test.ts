@@ -9,6 +9,38 @@ import { ACKCandidateDiscoveryCoordinator } from '../src/p2p/ack-candidate-disco
 const CORE = ['core-1', 'core-2', 'core-3', 'core-4'];
 
 describe('ACKCandidateDiscoveryCoordinator', () => {
+  it('keeps finished probes at the deadline and starts no more work after an abandoned probe settles', async () => {
+    const controller = new AbortController();
+    const coordinator = new ACKCandidateDiscoveryCoordinator(new PeerCapabilityRegistry());
+    const members = Array.from({ length: 12 }, (_, index) => `member-${index}`);
+    const slow = Promise.withResolvers<'supported'>();
+    const probe = vi.fn(async (peer: string) => {
+      if (peer === members[3]) {
+        setImmediate(() => controller.abort());
+        return slow.promise;
+      }
+      return 'supported' as const;
+    });
+    const preflight = vi.fn(async () => {});
+    const result = await coordinator.resolveRound({
+      signal: controller.signal, connectedPeers: members,
+      localCandidate: { peerId: 'self', available: false },
+      requiredACKs: 3, protocol: PROTOCOL_STORAGE_ACK,
+      verifiedSameNetworkPeerIds: () => undefined, getPeerProtocols: async () => [],
+      preflight, isAcceptedPeer: () => true, probeProtocol: probe,
+      table: {
+        ackHealthy: new Set(), members: new Set(members), dialed: new Set(),
+        stakeRank: new Map(members.map((peerId, rank) => [peerId, rank])),
+      },
+    });
+    expect(result.peers).toEqual(members.slice(0, 3));
+    const calls = preflight.mock.calls.length;
+    slow.resolve('supported');
+    await new Promise(resolve => setImmediate(resolve));
+    expect(probe).toHaveBeenCalledTimes(4);
+    expect(preflight).toHaveBeenCalledTimes(calls);
+  });
+
   it('uses the local candidate decision for discovery, ordering, and diagnostics', async () => {
     const unknown = Array.from({ length: 8 }, (_, index) => `unknown-${index}`);
     const resolve = async (available: boolean) => {

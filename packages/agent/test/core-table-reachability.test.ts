@@ -51,9 +51,22 @@ describe('CoreTableReachability', () => {
     expect(h.ports.connect).not.toHaveBeenCalledWith('already', expect.anything());
   });
 
-  it('gives each dial at most 8 s and the whole phase 20 s', async () => {
+  it('leaves a slot occupied if a dial ignores cancellation, but ends the round on time', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     const h = harness(() => new Promise<void>(() => {}));
+    h.ports.now = () => Date.now();
+    const targets = Array.from({ length: 25 }, (_, i) => ({ peerId: `slow-${i}`, stakeRank: i }));
+    const pending = h.reach.reach(targets);
+    await vi.advanceTimersByTimeAsync(CORE_TABLE_DIAL_PHASE_MS);
+    expect((await pending).unreachable.size).toBe(25);
+    expect(h.ports.connect).toHaveBeenCalledTimes(CORE_TABLE_DIAL_CONCURRENCY);
+  });
+
+  it('gives each dial at most 8 s and the whole phase 20 s', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const h = harness((_peer, timeoutMs) => new Promise<void>((_, reject) => {
+      setTimeout(() => reject(errorWithCode('DIAL_FAILED')), timeoutMs);
+    }));
     h.ports.now = () => Date.now();
     const targets = Array.from({ length: CORE_TABLE_DIAL_CONCURRENCY * 3 + 1 }, (_, i) => ({ peerId: `slow-${i}`, stakeRank: i }));
     const pending = h.reach.reach(targets);
@@ -143,6 +156,30 @@ describe('CoreTableReachability', () => {
     fail = false;
     h.advance(CORE_TABLE_DIAL_FAILURE_MEMORY_MS);
     expect([...(await h.reach.reach(target)).dialed]).toEqual(['late']);
+  });
+
+  it('bounds simultaneous background retries and gives fresh targets first use of the slots', async () => {
+    let retry = false;
+    const seen: string[] = [];
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const h = harness(async (id) => {
+      if (!retry) throw errorWithCode('DIAL_FAILED');
+      seen.push(id);
+      if (id !== 'fresh') await blocked;
+    });
+    const targets = Array.from({ length: 20 }, (_, i) => ({ peerId: `retry-${i}`, stakeRank: i }));
+    await h.reach.reach(targets);
+    retry = true;
+    h.advance(CORE_TABLE_BACKGROUND_RETRY_MS);
+    await h.reach.reach([...targets, { peerId: 'fresh', stakeRank: 99 }]);
+    await flush();
+    const competing = h.reach.reach([{ peerId: 'another', stakeRank: 1 }]);
+    await flush();
+    expect(seen[0]).toBe('fresh');
+    expect(seen.slice(1)).toHaveLength(CORE_TABLE_DIAL_CONCURRENCY);
+    release();
+    expect((await competing).dialed.has('another')).toBe(true);
   });
 
   it('shares one dial between rounds that run at once', async () => {

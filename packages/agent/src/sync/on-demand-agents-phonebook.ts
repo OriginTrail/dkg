@@ -601,6 +601,7 @@ export class OnDemandAgentsPhonebookFetcher {
 
     // Graphs that asked while this fetch ran are served by the same phonebook.
     const wanted = [...this.#wants.keys()];
+    const wantedNetwork = this.#wantsNetwork;
     this.#wants.clear();
     this.#wantsNetwork = false;
     const wantedWallets = new Map(this.#wantedWallets);
@@ -615,7 +616,7 @@ export class OnDemandAgentsPhonebookFetcher {
     // `empty`: peers answered but served no rows (a just-started or lean Core);
     // like `failed`, it keeps the short cooldown so another peer is asked soon.
     const outcome: FetchOutcome = networkPhonebook
-      || (fetchedTriples > 0 && unresolved.size === 0 && unresolvedWallets.size === 0)
+      || (!wantedNetwork && fetchedTriples > 0 && unresolved.size === 0 && unresolvedWallets.size === 0)
       ? 'complete'
       : fetchedTriples > 0 ? 'partial' : answeredEmpty ? 'empty' : 'failed';
     this.#partialsInRow = outcome === 'partial' ? this.#partialsInRow + 1 : 0;

@@ -189,7 +189,15 @@ export class DiscoveryClient implements AgentPeerDiscovery {
    * prove each one with a signed ACK.
    */
   async findCoreAgentAddresses(options: { limit: number; signal?: AbortSignal }): Promise<{ peerId: string; agentAddress: string }[]> {
-    const limit = Math.max(1, Math.min(Math.floor(options.limit), MAX_AGENT_PEER_PAGE_SIZE));
+    const page = await this.findCoreAgentAddressPage(MAX_AGENT_PEER_PAGE_SIZE, 0, options.signal);
+    return page.profiles.slice(0, Math.max(1, Math.floor(options.limit)));
+  }
+
+  async findCoreAgentAddressPage(size: number, offset: number, signal?: AbortSignal) {
+    if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(size) || size < 1) {
+      throw new RangeError('Invalid Core phonebook page');
+    }
+    const limit = Math.min(size, MAX_AGENT_PEER_PAGE_SIZE);
     const result = await this.engine.query(`
       SELECT DISTINCT (STR(?storedPeerId) AS ?peerId) (STR(?storedAddress) AS ?agentAddress)
         (STR(?storedLastSeen) AS ?lastSeen) (STR(?stamp) AS ?datedPeer) WHERE {
@@ -201,10 +209,10 @@ export class DiscoveryClient implements AgentPeerDiscovery {
         OPTIONAL { ?agent <${AGENT_DATED_PEER_PREDICATE}> ?stamp .
           FILTER(STRSTARTS(STR(?stamp), CONCAT(STR(?storedPeerId), " "))) }
       }
-      ORDER BY DESC(?lastSeen)
-      LIMIT ${MAX_AGENT_PEER_PAGE_SIZE}
-    `, { contextGraphId: AGENT_REGISTRY_CONTEXT_GRAPH, signal: options.signal, source: 'discovery.findCoreAgentAddresses' });
-    options.signal?.throwIfAborted();
+      ORDER BY DESC(?lastSeen) ?peerId ?agentAddress ?datedPeer
+      LIMIT ${limit} OFFSET ${offset}
+    `, { contextGraphId: AGENT_REGISTRY_CONTEXT_GRAPH, signal, source: 'discovery.findCoreAgentAddresses' });
+    signal?.throwIfAborted();
     const now = Date.now();
     const hints = new Map<string, { peerId: string; agentAddress: string; seen: number }>();
     for (const row of result.bindings) {
@@ -216,8 +224,9 @@ export class DiscoveryClient implements AgentPeerDiscovery {
       const key = JSON.stringify([agentAddress, peerId]);
       if (!hints.has(key) || hints.get(key)!.seen < seen) hints.set(key, { peerId, agentAddress, seen });
     }
-    return [...hints.values()].sort((a, b) => b.seen - a.seen || a.peerId.localeCompare(b.peerId))
-      .slice(0, limit).map(({ peerId, agentAddress }) => ({ peerId, agentAddress }));
+    const profiles = [...hints.values()].sort((a, b) => b.seen - a.seen || a.peerId.localeCompare(b.peerId))
+      .map(({ peerId, agentAddress }) => ({ peerId, agentAddress }));
+    return { profiles, nextOffset: result.bindings.length === limit ? offset + limit : 0 };
   }
 
   async findAgents(options: {

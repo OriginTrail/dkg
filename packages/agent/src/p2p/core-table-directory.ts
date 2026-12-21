@@ -39,7 +39,10 @@ export interface CoreTableDirectoryPorts {
   /** Read the table; `fresh` bypasses chain-side caches. */
   readTable(fresh: boolean): Promise<readonly CoreTableNode[]>;
   /** Core profiles from the agents phonebook, newest first. */
-  findCoreProfiles(limit: number, signal?: AbortSignal): Promise<readonly CoreProfileHint[]>;
+  findCoreProfiles(limit: number, offset: number, signal?: AbortSignal): Promise<{
+    profiles: readonly CoreProfileHint[];
+    nextOffset: number;
+  }>;
   /** 0n when the address holds no identity. */
   identityIdForAddress?(address: string): Promise<bigint>;
   /** The publisher's own identity, 0n for none. */
@@ -50,8 +53,6 @@ export interface CoreTableDirectoryPorts {
 
 export const CORE_TABLE_CACHE_MS = 60_000;
 export const CORE_TABLE_ADDRESS_CACHE_MS = 30 * 60_000;
-/** Profiles read per refresh, newest first. */
-export const CORE_TABLE_PROFILE_LIMIT = 256;
 /** Chain lookups for addresses not yet cached, per refresh. */
 export const CORE_TABLE_LOOKUPS_PER_REFRESH = 32;
 const LOOKUP_CONCURRENCY = 4;
@@ -80,6 +81,7 @@ export class CoreTableDirectory {
   private readonly ackPeers = new Map<bigint, string>();
   private readonly phonebookPeers = new Map<bigint, string[]>();
   private readonly addressIdentity = new Map<string, { identityId: bigint; at: number }>();
+  private profileOffset = 0;
   private selfIdentity?: { identityId: bigint; at: number };
 
   constructor(private readonly ports: CoreTableDirectoryPorts) {}
@@ -109,9 +111,7 @@ export class CoreTableDirectory {
     let nodes = cached?.nodes ?? [];
     if (fresh) {
       try {
-        nodes = await this.read(options.fresh === true);
-        options.signal?.throwIfAborted();
-        await this.refreshPhonebook(nodes, options.signal);
+        nodes = await this.read(options.fresh === true, options.signal);
       } catch (err) {
         if (!cached) throw err;
         fresh = false;
@@ -132,11 +132,16 @@ export class CoreTableDirectory {
     return { members, fresh };
   }
 
-  private async read(bypassChainCache: boolean): Promise<readonly CoreTableNode[]> {
+  private async read(bypassChainCache: boolean, signal?: AbortSignal): Promise<readonly CoreTableNode[]> {
     if (!this.reading) {
       this.reading = this.ports.readTable(bypassChainCache)
-        .then((nodes) => {
+        .then(async (nodes) => {
+          signal?.throwIfAborted();
           const ranked = rankByStake(nodes);
+          // Publish the table and its routes together. Concurrent publishes
+          // share this page and its bounded set of chain lookups.
+          await this.refreshPhonebook(ranked, signal);
+          signal?.throwIfAborted();
           this.cached = { nodes: ranked, readAt: this.now() };
           return ranked;
         })
@@ -163,12 +168,17 @@ export class CoreTableDirectory {
     if (!lookup) return;
     const members = new Set(nodes.map((node) => node.identityId));
     if (!members.size) return;
-    let profiles: readonly CoreProfileHint[];
+    // Even if every row needs a lookup, the page fits the chain budget.
+    // Use the store's raw row count so duplicate or invalid hints cannot
+    // strand the cursor on the same page.
+    const offset = this.profileOffset;
+    let page: Awaited<ReturnType<CoreTableDirectoryPorts['findCoreProfiles']>>;
     try {
-      profiles = await this.ports.findCoreProfiles(CORE_TABLE_PROFILE_LIMIT, signal);
+      page = await this.ports.findCoreProfiles(CORE_TABLE_LOOKUPS_PER_REFRESH, offset, signal);
     } catch {
       return;
     }
+    const { profiles } = page;
     const now = this.now();
     const byAddress = new Set<string>();
     for (const profile of profiles) {
@@ -200,6 +210,11 @@ export class CoreTableDirectory {
       mapped.set(identityId, peers);
     }
     for (const identity of this.phonebookPeers.keys()) if (!members.has(identity)) this.phonebookPeers.delete(identity);
-    for (const [identityId, peers] of mapped) remember(this.phonebookPeers, identityId, peers);
+    for (const [identityId, peers] of mapped) {
+      const previous = this.phonebookPeers.get(identityId) ?? [];
+      const routes = offset === 0 ? [...peers, ...previous] : [...previous, ...peers];
+      remember(this.phonebookPeers, identityId, [...new Set(routes)].slice(0, 3));
+    }
+    this.profileOffset = page.nextOffset;
   }
 }

@@ -53,6 +53,7 @@ export interface CoreTableRoundInput {
   resolveRound(
     connectedPeers: readonly string[],
     table: ACKTableCandidateRanking,
+    signal: AbortSignal,
   ): Promise<ACKCanonicalCandidatePeerSelectionResult>;
 }
 
@@ -106,15 +107,23 @@ export class CoreTableACKRounds {
   async resolve(input: CoreTableRoundInput): Promise<ACKCanonicalCandidatePeerSelectionResult | undefined> {
     const budget = new AbortController();
     const signal = input.signal ? AbortSignal.any([input.signal, budget.signal]) : budget.signal;
+    // Stop scheduling probes before the hard cutoff. Leave a second for
+    // final admission filtering and for returning the selected peers.
+    const probes = new AbortController();
+    const probeSignal = AbortSignal.any([signal, probes.signal]);
+    const stopProbes = setTimeout(() => probes.abort(), CORE_TABLE_DIAL_PHASE_MS - 1_000);
     const timer = setTimeout(() => budget.abort(), CORE_TABLE_DIAL_PHASE_MS);
     try {
-      const result = await resolveWithinAbort(() => this.discover(input, signal), signal);
+      const result = await resolveWithinAbort(() => this.discover(input, signal, probeSignal), signal);
       input.signal?.throwIfAborted();
       return result ?? undefined;
-    } finally { clearTimeout(timer); }
+    } finally {
+      clearTimeout(stopProbes);
+      clearTimeout(timer);
+    }
   }
 
-  private async discover(input: CoreTableRoundInput, signal: AbortSignal): Promise<ACKCanonicalCandidatePeerSelectionResult | undefined> {
+  private async discover(input: CoreTableRoundInput, signal: AbortSignal, probeSignal: AbortSignal): Promise<ACKCanonicalCandidatePeerSelectionResult | undefined> {
     const deadline = this.now() + CORE_TABLE_DIAL_PHASE_MS;
     let snapshot: CoreTableSnapshot;
     try {
@@ -129,9 +138,9 @@ export class CoreTableACKRounds {
     const failed = new Map<string, CoreTableUnreachableReason>();
     await this.dial(snapshot, input, dialed, failed, deadline, signal);
     signal.throwIfAborted();
-    let selection = await this.select(snapshot, input, dialed);
+    let selection = await this.select(snapshot, input, dialed, probeSignal);
     signal.throwIfAborted();
-    if (selection.peers.length < input.requiredACKs && !snapshot.fresh) {
+    if (!probeSignal.aborted && selection.peers.length < input.requiredACKs && !snapshot.fresh) {
       // Members may have joined since the cached read: read the chain again
       // before this round is left short of quorum.
       const known = new Set(snapshot.members.flatMap(routes));
@@ -141,7 +150,7 @@ export class CoreTableACKRounds {
       if (fresh?.members.flatMap(routes).some(peer => !known.has(peer))) {
         await this.dial(snapshot, input, dialed, failed, deadline, signal);
         signal.throwIfAborted();
-        selection = await this.select(snapshot, input, dialed);
+        selection = await this.select(snapshot, input, dialed, probeSignal);
       }
     }
     signal.throwIfAborted();
@@ -172,6 +181,7 @@ export class CoreTableACKRounds {
     snapshot: CoreTableSnapshot,
     input: CoreTableRoundInput,
     dialed: ReadonlySet<string>,
+    signal: AbortSignal,
   ): Promise<ACKCanonicalCandidatePeerSelectionResult> {
     const members = new Set<string>();
     const stakeRank = new Map<string, number>();
@@ -183,7 +193,7 @@ export class CoreTableACKRounds {
     }
     return input.resolveRound(this.ports.connectedPeers(), {
       ackHealthy: this.healthyPeers(), members, dialed, stakeRank,
-    });
+    }, signal);
   }
 
   private plan(
