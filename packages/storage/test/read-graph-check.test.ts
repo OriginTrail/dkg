@@ -250,6 +250,20 @@ describe('read-graph checks under concurrent writes', () => {
     await adapter.close();
   });
 
+  it.each([false, true])('detects a stray triple even while view queries sample every count (counting %s)', async counting => {
+    const { adapter, layer, store, wholeVm, observer } = await fullFixture();
+    await adapter.insert([q('urn:s:stray', '"extra"', wholeVm)]);
+    let samples = 0;
+    observer.before(async event => {
+      if (event.kind !== 'count' && event.kind !== 'size') return;
+      await layer.runtime.locks.withReadOnlyLock(wholeVm, async () => { samples++; });
+    });
+    const result = await checkReadGraph(store, wholeVm, 'full', { counting, attempts: 1 });
+    expect(samples).toBeGreaterThan(1);
+    expect(result).toMatchObject({ outcome: 'mismatch', direction: 'unheld' });
+    expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('dirty');
+  });
+
   it.each([false, true])('retries exactly the overlapped probes before continuing to the next member (counting %s)', async (counting) => {
     const { fixture, layer, store, wholeVm, observer } = await fullFixture();
     let listings = 0;

@@ -19,6 +19,32 @@ describe('scoped read-graph observations', () => {
     await expect(locks.observe('a', read)).resolves.toEqual({ overlapped: false, value: true });
   });
 
+  it('keeps probes during a view sample but invalidates them as soon as a writer queues behind it', async () => {
+    const locks = new ReadGraphLocks();
+    const entered = deferred(), release = deferred();
+    const sample = locks.withReadOnlyLock('a', async () => { entered.resolve(); await release.promise; });
+    await entered.promise;
+    const mutate = vi.fn(async () => undefined);
+    let write: Promise<void> | undefined;
+    try {
+      await locks.observeScope('a', async scope => {
+        const probe = await scope.attempt(async () => 'ready');
+        expect(probe).toMatchObject({ value: 'ready', revision: 0 });
+        expect(await scope.attempt(async () => {
+          write = locks.withLocks(['a'], mutate);
+        })).toEqual({ overlapped: true });
+        expect(mutate).not.toHaveBeenCalled();
+        if (!probe.overlapped) expect(await probe.underLock(async () => 1)).toBeUndefined();
+      });
+    } finally {
+      release.resolve();
+      await sample;
+      await write;
+    }
+    expect(mutate).toHaveBeenCalledOnce();
+    expect(retained(locks).size).toBe(0);
+  });
+
   it('rejects a read cancelled before its result is returned', async () => {
     const locks = new ReadGraphLocks();
     const controller = new AbortController();

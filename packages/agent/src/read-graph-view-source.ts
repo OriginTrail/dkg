@@ -27,7 +27,7 @@ export function viewReadGraphsOf(store: unknown): ViewReadGraphs | undefined {
   return {
     keeps: (key) => readGraphModeOf(runtime.modes, key) !== 'off',
     serves: (key) => readGraphModeOf(runtime.modes, key) === 'serve',
-    withWriteLock: (readGraph, work) => runtime.locks.withLocks([readGraph], work),
+    withWriteLock: (readGraph, work) => runtime.locks.withReadOnlyLock(readGraph, work),
     state: (readGraph) => runtime.mirror.get(readGraph),
     refreshReadyState: (readGraph, options) => layer!.refreshReadyState(readGraph, options),
     get identity() {

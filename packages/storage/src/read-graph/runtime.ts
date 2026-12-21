@@ -27,6 +27,7 @@ import { readGraphLifecycleState, type ReadGraphStateMirror, type ReadGraphState
 interface GraphQueue {
   tail?: Promise<void>;
   revision: number;
+  writers: number;
   observers: number;
 }
 
@@ -53,7 +54,7 @@ export class ReadGraphLocks {
 
   private queue(readGraph: string): GraphQueue {
     let queue = this.queues.get(readGraph);
-    if (!queue) this.queues.set(readGraph, queue = { revision: 0, observers: 0 });
+    if (!queue) this.queues.set(readGraph, queue = { revision: 0, writers: 0, observers: 0 });
     return queue;
   }
 
@@ -72,6 +73,20 @@ export class ReadGraphLocks {
     }
   }
 
+  /**
+   * Serialize a read-only view sample with writers without invalidating the
+   * full check's completed probes. Callers that can mark a row dirty must
+   * use withLocks, even when they normally only read.
+   */
+  async withReadOnlyLock<T>(readGraph: string, sample: () => Promise<T>): Promise<T> {
+    const release = await this.acquire(readGraph, false);
+    try {
+      return await sample();
+    } finally {
+      release();
+    }
+  }
+
   /** Whether a caller holds the lock of a read graph or waits for it. */
   isLocked(readGraph: string): boolean {
     return this.queues.get(readGraph)?.tail !== undefined;
@@ -84,24 +99,24 @@ export class ReadGraphLocks {
     queue.observers++;
     let live = true;
     const attempt = async <V>(read: (guard: () => void, revision: number) => Promise<V>, signal?: AbortSignal): Promise<ObservationResult<V>> => {
-      // Wait for the current queue only. A new arrival consumes a retry.
+      // Wait for queued writes. A read-only sampler cannot change a probe.
       if (!live) return { overlapped: true };
       signal?.throwIfAborted();
       // Cancellation retires this reader only. The writer still owns its lock.
-      if (queue.tail) {
+      if (queue.writers && queue.tail) {
         try {
           await raceStoreWorkAgainstAbort(queue.tail, signal);
         } finally {
           signal?.throwIfAborted();
         }
       }
-      if (!live || queue.tail) return { overlapped: true };
+      if (!live || queue.writers) return { overlapped: true };
       const { revision } = queue;
       const unchanged = () => live && queue.revision === revision;
       const stale = Symbol();
       const guard = () => {
         signal?.throwIfAborted();
-        if (queue.tail || !unchanged()) throw stale;
+        if (queue.writers || !unchanged()) throw stale;
       };
       try {
         const value = await read(guard, revision);
@@ -114,7 +129,7 @@ export class ReadGraphLocks {
             // installs the tail before yielding. Recheck for a closed scope
             // at callback entry, without rejecting writers queued behind us.
             signal?.throwIfAborted();
-            if (queue.tail || !unchanged()) return undefined;
+            if (queue.writers || !unchanged()) return undefined;
             return this.withLocks([readGraph], async () => {
               signal?.throwIfAborted();
               return unchanged() ? commit() : undefined;
@@ -146,16 +161,20 @@ export class ReadGraphLocks {
     });
   }
 
-  private async acquire(readGraph: string): Promise<() => void> {
+  private async acquire(readGraph: string, writer = true): Promise<() => void> {
     const queue = this.queue(readGraph);
     const previous = queue.tail ?? Promise.resolve();
     let release!: () => void;
     const held = new Promise<void>((done) => { release = done; });
     const tail = previous.then(() => held);
     queue.tail = tail;
+    if (writer) queue.writers++;
     await previous;
     return () => {
-      queue.revision++;
+      if (writer) {
+        queue.writers--;
+        queue.revision++;
+      }
       release();
       if (queue.tail === tail) delete queue.tail;
       this.retire(readGraph, queue);
