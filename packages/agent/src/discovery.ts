@@ -327,7 +327,22 @@ export class DiscoveryClient implements AgentPeerDiscovery {
     const staleAfterMs = options.staleAfterMs ?? AGENT_PROFILE_STALE_THRESHOLD_MS;
     const addressMatch = agentAddressMatch(agentAddress);
     const queryOptions = { contextGraphId: AGENT_REGISTRY_CONTEXT_GRAPH, signal: options.signal };
-    const profileRows = await this.engine.query(`
+    // Keep each SELECT and the total work bounded. Distinct subject rows
+    // for a peer (legacy and current profiles) can span the first page.
+    const readPages = async (query: string) => {
+      const rows = [];
+      for (let page = 0; page < 4; page++) {
+        options.signal?.throwIfAborted();
+        const result = await this.engine.query(
+          `${query} LIMIT ${MAX_AGENT_PEER_PAGE_SIZE} OFFSET ${page * MAX_AGENT_PEER_PAGE_SIZE}`, queryOptions,
+        );
+        options.signal?.throwIfAborted();
+        rows.push(...result.bindings);
+        if (result.bindings.length < MAX_AGENT_PEER_PAGE_SIZE) break;
+      }
+      return rows;
+    };
+    const profileRows = await readPages(`
       SELECT DISTINCT ?agent (STR(?storedPeerId) AS ?peerId) (STR(?storedLastSeen) AS ?lastSeen) WHERE {
         ?agent a <${DKG}Agent> ;
                <${DKG}peerId> ?storedPeerId .
@@ -335,32 +350,31 @@ export class DiscoveryClient implements AgentPeerDiscovery {
         FILTER(STRLEN(STR(?storedPeerId)) > 0)
         OPTIONAL { ?agent <${DKG}lastSeen> ?storedLastSeen }
       }
-      ORDER BY DESC(?lastSeen)
-      LIMIT ${MAX_AGENT_PEER_PAGE_SIZE}
-    `, queryOptions);
-    options.signal?.throwIfAborted();
-    const dateRows = await this.engine.query(`
+      ORDER BY DESC(?lastSeen) ?peerId ?agent
+    `);
+    const dateRows = await readPages(`
       SELECT DISTINCT ?agent (STR(?storedDate) AS ?datedPeer) WHERE {
         ?agent <${AGENT_DATED_PEER_PREDICATE}> ?storedDate .
         ${addressMatch}
       }
-      LIMIT ${MAX_AGENT_PEER_PAGE_SIZE}
-    `, queryOptions);
-    options.signal?.throwIfAborted();
+      ORDER BY ?agent ?datedPeer
+    `);
     // Peer-specific dates override lastSeen only on the subject that published them.
-    const dateKey = (agent: string | undefined, peer: string) => JSON.stringify([agent, peer]);
-    const dated = new Map<string, number>();
-    for (const row of dateRows.bindings) {
+    const dated = new Map<string, Map<string, number>>();
+    for (const row of dateRows) {
       const parsed = parseAgentDatedPeer(row['datedPeer'] ?? '', nowMs);
-      if (!parsed) continue;
-      const key = dateKey(row['agent'], parsed.peerId);
-      dated.set(key, Math.max(parsed.seen.ms, dated.get(key) ?? UNDATED));
+      const subject = row['agent'];
+      if (!parsed || !subject) continue;
+      const peers = dated.get(subject) ?? new Map<string, number>();
+      peers.set(parsed.peerId, Math.max(parsed.seen.ms, peers.get(parsed.peerId) ?? UNDATED));
+      dated.set(subject, peers);
     }
     const newestByPeer = new Map<string, number>();
-    for (const row of profileRows.bindings) {
+    for (const row of profileRows) {
       const peerId = stripQuotes(row['peerId'] ?? '');
       if (peerId.length === 0) continue;
-      const lastSeenMs = dated.get(dateKey(row['agent'], peerId)) ?? usableLastSeenMs(stripQuotes(row['lastSeen'] ?? ''), nowMs) ?? UNDATED;
+      const lastSeenMs = dated.get(row['agent'] ?? '')?.get(peerId)
+        ?? usableLastSeenMs(stripQuotes(row['lastSeen'] ?? ''), nowMs) ?? UNDATED;
       if (lastSeenMs >= (newestByPeer.get(peerId) ?? UNDATED)) newestByPeer.set(peerId, lastSeenMs);
     }
     return [...newestByPeer]
