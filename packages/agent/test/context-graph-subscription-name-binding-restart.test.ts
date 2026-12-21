@@ -159,11 +159,6 @@ it('restores only the saved Edge selection across fresh agent instances with bro
   expect(first.getSubscribedContextGraphs().get(transient)?.syncMode).toBe('on-demand');
   const check = (edge: DKGAgent) => {
     expect(edge.isVmReconcileTargetSelected(GRAPH)).toBe(true);
-    const scheduler = edge as unknown as {
-      selectVmReconcileTargets(purpose: 'sweep'): { bound: string[]; unbound: string[] };
-    };
-    const { bound, unbound } = scheduler.selectVmReconcileTargets('sweep');
-    expect([...bound, ...unbound]).toEqual([GRAPH]);
     expect(edge.isVmReconcileTargetSelected('unselected-graph')).toBe(false);
     expect(edge.getSubscribedContextGraphs().get(GRAPH)).toMatchObject({
       subscribed: true, syncMode: 'always-on', onChainId: GRAPH_ID.toString(),

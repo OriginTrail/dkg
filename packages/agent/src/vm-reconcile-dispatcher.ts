@@ -626,6 +626,15 @@ export class VmReconcileSchedulingRuntime<T> {
   }
 
   triggerLive(key: string): void { this.dispatcher.triggerLive(key); }
+
+  /** One tick releases a previous failure without starting an idle graph.
+   * A queued update that is due gets the normal bounded live pass, including
+   * target, read authority and worker capacity checks. */
+  revisitLiveOnly(key: string, refreshDue: boolean): void {
+    if (this.dispatcher.isInFlight(key)) return;
+    this.dispatcher.releaseLiveHold(key);
+    if (refreshDue) this.dispatcher.triggerLive(key);
+  }
   /**
    * Local sync pressure earns a bounded retry, rather than peer backoff: the
    * graph waits in arrival order and is nudged once the node's sync admission

@@ -2,6 +2,7 @@
 
 /** Focused VM-reconcile candidate selection and sweep orchestration mixin. */
 
+import { isProcessLocalSubscription } from './context-graph-subscription-policy.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { SYSTEM_CONTEXT_GRAPHS } from '@origintrail-official/dkg-core';
@@ -13,13 +14,10 @@ const VM_RECONCILE_SYSTEM_CONTEXT_GRAPH_IDS = new Set<string>(
 export class VmReconcileSchedulingMethods extends DKGAgentBase {
   protected selectVmReconcileTargets(this: DKGAgent, purpose: 'live' | 'sweep' = 'live') {
     const bound = new Set<string>();
+    const liveOnly: string[] = [];
     const unbound: string[] = [];
     for (const [localCgId, sub] of this.subscribedContextGraphs) {
       if (!sub.subscribed && !sub.coreHosted) continue;
-      // A UI open stays eligible for live repair within this process. Only
-      // persistent intent or hosting warrants a sweep. syncContextGraphs also
-      // includes live-only subscriptions added by trackSyncContextGraph.
-      if (purpose === 'sweep' && sub.syncMode === 'on-demand' && !sub.coreHosted) continue;
       // AGENTS and ONTOLOGY are off-chain bootstrap/control graphs. Their
       // durable subscription rows intentionally have no numeric V10 binding;
       // treating them as unbound VM targets launches a full historical
@@ -54,6 +52,12 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
       ) {
         continue;
       }
+      // A runtime open extends syncContextGraphs but cannot change operator selection.
+      if (purpose === 'sweep' && isProcessLocalSubscription(sub)
+        && !Object.hasOwn(this.config.rfc64CatalogExecutionPlan.selectedAuthority, localCgId)) {
+        liveOnly.push(localCgId);
+        continue;
+      }
       if (hasBindingCandidate) bound.add(localCgId);
       else if (sub.subscribed) unbound.push(localCgId);
     }
@@ -76,7 +80,7 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
       bound.add(localCgId);
     }
     return {
-      bound: [...bound],
+      liveOnly, bound: [...bound],
       unbound: unbound.filter(key => !bound.has(key)),
     };
   }
@@ -98,7 +102,12 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
       && this.workLifetime.generation === lifecycleGeneration;
     const scheduling = this.vmReconcileScheduling;
     if (!isLifecycleCurrent() || !this.vmReconcileEnabled() || !scheduling) return;
-    return { scheduling, isLifecycleCurrent, lifecycleSignal, ...this.selectVmReconcileTargets('sweep') };
+    const { liveOnly, bound, unbound } = this.selectVmReconcileTargets('sweep');
+    if (liveOnly.length > 0) {
+      const due = new Set(this.vmRefreshQueue.dueContextGraphIds());
+      for (const id of liveOnly) scheduling.revisitLiveOnly(id, due.has(id) && !this.vmRefreshWorkers.has(id));
+    }
+    return { scheduling, isLifecycleCurrent, lifecycleSignal, bound, unbound };
   }
 
   /** Timer-only admission turn; physical workers never serialize later ticks. */

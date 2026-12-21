@@ -1,6 +1,7 @@
 import { expect, it, vi } from 'vitest';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import type { OperationContext } from '@origintrail-official/dkg-core';
+import { VmRefreshQueue } from '../src/vm-refresh.js';
 import { DKGAgent } from '../src/index.js';
 import { DKGAgentBase } from '../src/dkg-agent-base.js';
 import type {
@@ -9,7 +10,7 @@ import type {
 import type { ContextGraphReconcileResult } from '../src/vm-reconcile-service.js';
 
 interface TimerInternals {
-  subscribedContextGraphs: Map<string, { subscribed: boolean; onChainId?: string }>;
+  subscribedContextGraphs: Map<string, { subscribed: boolean; onChainId?: string; syncMode?: string; coreHosted?: boolean }>;
   vmReconcileStartupTimer: ReturnType<typeof setTimeout> | null;
   vmReconcileTimer: ReturnType<typeof setInterval> | null;
   vmReconcileScheduling?: VmReconcileSchedulingRuntime<ContextGraphReconcileResult>;
@@ -56,10 +57,13 @@ it.each([false, true])('runs lifecycle startup and later interval admissions wit
     expect(agent.vmReconcileEnabled()).toBe(true);
     await agent.start();
     internals.subscribedContextGraphs.clear();
-    internals.subscribedContextGraphs.set('bound', { subscribed: true, onChainId: '1' });
+    internals.subscribedContextGraphs.set('bound', { subscribed: true, onChainId: '1', syncMode: 'always-on' });
+    internals.subscribedContextGraphs.set('ui', { subscribed: true, onChainId: '2', syncMode: 'on-demand' });
+    expect(agent.isVmReconcileTargetSelected('ui')).toBe(true);
     expect(execute).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(50);
     expect(schedule).toHaveBeenCalledTimes(1);
+    expect(execute.mock.calls.map(([id]) => id)).toEqual(['bound']);
     expect(execute).toHaveBeenCalledTimes(1);
     expect(dispatcher!.snapshot()).toMatchObject({ active: 1, queued: 0 });
     if (failTick) schedule.mockImplementationOnce(() => { throw new Error('scheduler unavailable'); });
@@ -83,6 +87,68 @@ it.each([false, true])('runs lifecycle startup and later interval admissions wit
     await agent.stop();
     Object.defineProperty(DKGAgentBase, 'VM_RECONCILE_STARTUP_MAX_DELAY_MS', startup);
     Object.defineProperty(DKGAgentBase, 'VM_RECONCILE_SWEEP_INTERVAL_MS', interval);
+    vi.restoreAllMocks();
+  }
+});
+
+it('admits live repairs after a failure, grace and retry delay without sweeping an idle UI graph', async () => {
+  const agent = await DKGAgent.create({
+    name: 'LiveOnly', chainAdapter: new MockChainAdapter(), syncReconcilerEnabled: true,
+    rfc64CatalogActivation: { enabled: false },
+  });
+  const state = agent as unknown as TimerInternals;
+  const runtime = agent.ensureVmReconcileScheduling();
+  const target = { localCgId: 'ui', ual: 'did:dkg:mock:31337/0xabc/1', kaId: 1n,
+    merkleRoot: '0xb2', eventKind: 'legacy-block' as const, blockNumber: 150 };
+  let now = 0;
+  const queue = new VmRefreshQueue({ maxEntries: 2, baseBackoffMs: 50, maxBackoffMs: 100, maxAgeMs: 5000, now: () => now });
+  Object.assign(agent, { vmRefreshQueue: queue });
+  const execute = vi.spyOn(agent, 'executeVmReconcileForCg').mockImplementation(async (contextGraphId, source) => {
+    for (const work of queue.due(contextGraphId, 1)) {
+      queue.settle(work, work.failures === 0 ? { outcome: 'retry', retryReason: 'timeout' } : { outcome: 'current' });
+    }
+    return { contextGraphId, onChainId: '2', source, status: 'current', attempted: true,
+      headOrdinal: 0, watermarkBefore: 0, watermarkAfter: 0, reconciledOrdinals: 0, unresolvedOrdinals: 0 };
+  });
+  const tick = async () => {
+    state.scheduleVmReconcileSweep();
+    await new Promise<void>(resolve => setImmediate(resolve));
+  };
+  try {
+    state.subscribedContextGraphs.clear();
+    const row = { subscribed: true, onChainId: '2', syncMode: 'on-demand' };
+    state.subscribedContextGraphs.set('ui', row);
+    execute.mockRejectedValueOnce(new Error('flush failed'));
+    runtime.triggerLive('ui');
+    await new Promise<void>(resolve => setImmediate(resolve));
+    runtime.triggerLive('ui');
+    await tick();
+    expect(execute).toHaveBeenCalledTimes(1);
+    runtime.triggerLive('ui');
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(execute).toHaveBeenCalledTimes(2);
+    queue.offer(target, 30);
+    now = 29; await tick();
+    expect(execute).toHaveBeenCalledTimes(2);
+    now = 30; await tick();
+    expect(execute).toHaveBeenCalledTimes(3);
+    now = 79; await tick();
+    expect(execute).toHaveBeenCalledTimes(3);
+    now = 80; await tick();
+    expect(queue.size).toBe(0);
+    await tick();
+    expect(execute.mock.calls.map(([, source]) => source)).toEqual(['live', 'live', 'live', 'live']);
+    state.subscribedContextGraphs.set('ui', { ...row, coreHosted: true });
+    await tick();
+    expect(execute.mock.calls.at(-1)?.[1]).toBe('periodic');
+    const config = Reflect.get(agent, 'config');
+    config.rfc64CatalogExecutionPlan = { ...config.rfc64CatalogExecutionPlan, selectedAuthority: { ui: 'catalog' } };
+    state.subscribedContextGraphs.set('ui', row);
+    await tick();
+    expect(execute.mock.calls.filter(([, source]) => source === 'periodic')).toHaveLength(2);
+  } finally {
+    await runtime.close();
+    await agent.stop();
     vi.restoreAllMocks();
   }
 });
