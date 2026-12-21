@@ -1,4 +1,4 @@
-import { Command } from 'commander';
+import { Command, Option } from 'commander';
 import { readFileSync, existsSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { spawn, execSync } from 'node:child_process';
@@ -9,7 +9,7 @@ import { readFile, writeFile, unlink, appendFile } from 'node:fs/promises';
 import { ethers } from 'ethers';
 import { resolveRpcUrls } from '@origintrail-official/dkg-chain';
 import {
-  dkgAuthTokenPath,
+  dkgAuthTokenPath, validateAssertionName, validateSubGraphName,
   FAUCET_WALLETS_PER_REQUEST,
   getFundableWalletAddresses,
   requestFaucetFunding,
@@ -73,11 +73,11 @@ import {
   publishEntityBatches,
   formatPublisherJobOutput,
   formatPublisherJobValue,
-  stripQuotes,
   formatQuadObject,
   sleep,
   stopDaemonIfRunning,
 } from '../cli-helpers.js';
+import type { QueryOptions } from '../query-options.js';
 import type { ActionOpts, CatchupStatusCommandOptions } from '../cli-helpers.js';
 import {
   cliWithTimeout,
@@ -95,6 +95,54 @@ import {
   runDaemonSupervisor,
   runForegroundSupervisor,
 } from '../cli-supervisor.js';
+
+import { remoteBindings } from '../query-bindings.js';
+import { formatBindings } from '../query-output.js';
+
+function printBindings(bindings: Parameters<typeof formatBindings>[0]) {
+  for (const line of formatBindings(bindings)) console.log(line);
+}
+
+interface LocalQueryFlags {
+  sparql?: string;
+  file?: string;
+  workingMemory?: boolean;
+  includeSharedMemory?: boolean;
+  assertionName?: string;
+  assertionOwner?: string;
+  subGraphName?: string;
+}
+
+function localQueryScope(contextGraph: string | undefined, opts: LocalQueryFlags): QueryOptions {
+  if (opts.assertionName !== undefined && (!opts.workingMemory || !opts.assertionName.trim())) {
+    throw new Error('--assertion-name requires --working-memory and a nonempty name');
+  }
+  if (opts.subGraphName !== undefined && (!opts.assertionName || !opts.subGraphName.trim())) {
+    throw new Error('--sub-graph-name requires --assertion-name and a nonempty name');
+  }
+  if (opts.assertionName) {
+    const name = validateAssertionName(opts.assertionName, 'read');
+    if (!name.valid) throw new Error('--assertion-name ' + name.reason);
+  }
+  if (opts.subGraphName) {
+    const name = validateSubGraphName(opts.subGraphName);
+    if (!name.valid) throw new Error('--sub-graph-name ' + name.reason);
+  }
+  if (opts.assertionOwner !== undefined && (!opts.assertionName || !/^[A-Za-z0-9]+$/.test(opts.assertionOwner))) {
+    throw new Error('--assertion-owner requires --assertion-name and a wallet address or peer ID');
+  }
+  if (opts.workingMemory && (!contextGraph || contextGraph === 'all')) {
+    throw new Error('--working-memory requires one context graph');
+  }
+  return opts.workingMemory
+    ? {
+      view: 'working-memory',
+      ...(opts.assertionName ? { assertionName: opts.assertionName, useCallerWallet: true } : {}),
+      ...(opts.assertionOwner ? { agentAddress: opts.assertionOwner } : {}),
+      ...(opts.subGraphName ? { subGraphName: opts.subGraphName } : {}),
+    }
+    : { includeSharedMemory: Boolean(opts.includeSharedMemory) };
+}
 
 export function registerKnowledgeCommands(program: Command): void {
 // ─── dkg verify <batchId> ──────────────────────────────────────────
@@ -178,9 +226,15 @@ program
   .description('Run a SPARQL query against a context graph (or all)')
   .option('-q, --sparql <query>', 'SPARQL query string')
   .option('-f, --file <path>', 'File containing SPARQL query')
+  .option('--assertion-name <name>', 'Limit --working-memory to one assertion in the graph root or selected sub-graph')
+  .option('--sub-graph-name <name>', 'Select the registered sub-graph for --assertion-name')
+  .option('--assertion-owner <identity>', 'Read the named assertion under an explicit wallet address or peer ID')
+  .addOption(new Option('--working-memory', 'Read the authenticated agent’s drafts in a single context graph')
+    .conflicts('includeSharedMemory'))
   .option('--include-shared-memory', 'Include shared (unpublished) memory in the query - use for data promoted through the KA lifecycle before on-chain registration')
-  .action(async (contextGraph: string | undefined, opts: ActionOpts) => {
+  .action(async (contextGraph: string | undefined, opts: LocalQueryFlags) => {
     try {
+      const scope = localQueryScope(contextGraph, opts);
       const client = await ApiClient.connect();
 
       let sparql = opts.sparql;
@@ -193,29 +247,10 @@ program
         process.exit(1);
       }
 
-      const { result } = await client.query(sparql, contextGraph, {
-        includeSharedMemory: Boolean(opts.includeSharedMemory),
-      });
+      const { result } = await client.query(sparql, contextGraph, scope);
 
       if (result?.type === 'bindings' && result.bindings) {
-        const { bindings } = result;
-        if (bindings.length === 0) {
-          console.log('No results.');
-          return;
-        }
-        const keys = Object.keys(bindings[0]);
-        const widths = keys.map(k => Math.max(k.length, ...bindings.map(
-          (row) => stripQuotes(String(row[k] ?? '')).length,
-        )));
-
-        const header = keys.map((k, i) => k.padEnd(widths[i])).join('  ');
-        console.log(header);
-        console.log(widths.map((w: number) => '─'.repeat(w)).join('  '));
-        for (const row of bindings) {
-          const line = keys.map((k, i) => stripQuotes(String(row[k] ?? '')).padEnd(widths[i])).join('  ');
-          console.log(line);
-        }
-        console.log(`\n${bindings.length} row(s)`);
+        printBindings(result.bindings);
       } else {
         console.log(JSON.stringify(result, null, 2));
       }
@@ -298,28 +333,9 @@ program
           console.log(uri);
         }
       } else if (response.bindings) {
-        try {
-          const bindings = JSON.parse(response.bindings);
-          if (bindings.length === 0) {
-            console.log('No results.');
-          } else {
-            const keys = Object.keys(bindings[0]);
-            const rows = bindings as Array<Record<string, string>>;
-            const widths = keys.map(k => Math.max(k.length, ...rows.map(
-              (row) => stripQuotes(String(row[k] ?? '')).length,
-            )));
-            const header = keys.map((k, i) => k.padEnd(widths[i])).join('  ');
-            console.log(header);
-            console.log(widths.map((w: number) => '─'.repeat(w)).join('  '));
-            for (const row of rows) {
-              const line = keys.map((k, i) => stripQuotes(String(row[k] ?? '')).padEnd(widths[i])).join('  ');
-              console.log(line);
-            }
-            console.log(`\n${bindings.length} row(s)`);
-          }
-        } catch {
-          console.log(response.bindings);
-        }
+        const rows = remoteBindings(response.bindings);
+        if (rows) printBindings(rows);
+        else console.log(response.bindings);
       } else {
         console.log('No results.');
       }

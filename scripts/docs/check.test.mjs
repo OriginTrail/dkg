@@ -18,6 +18,8 @@ function fixture(t) {
     writeFileSync(join(root, path), content);
   };
   const read = path => readFileSync(join(root, path), 'utf8');
+  write('packages/cli/turbo.json', readFileSync(new URL('../../packages/cli/turbo.json', import.meta.url), 'utf8'));
+  write('scripts/lib/turbo-test-inputs.mjs', readFileSync(new URL('../lib/turbo-test-inputs.mjs', import.meta.url), 'utf8'));
   write('scripts/docs/check.mjs', '');
   copyFileSync(new URL('./check.mjs', import.meta.url), join(root, 'scripts/docs/check.mjs'));
   write('scripts/docs/capabilities.json', JSON.stringify([{
@@ -110,3 +112,38 @@ for (const [path, id] of pages) {
     });
   }
 }
+
+test('guide examples use resolved paths and must all be linked', t => {
+  const f = fixture(t);
+  const guide = 'docs/use-dkg/publish-and-query.md';
+  f.write('docs/SUMMARY.md', f.read('docs/SUMMARY.md') + '\n* [Guide](use-dkg/publish-and-query.md)');
+  const names = ['chat-working-memory.rq', 'read-agent-working-memory.json',
+    'read-agent-working-memory.sh', 'read-operator-working-memory.sh'];
+  for (const name of names) f.write('docs/use-dkg/working-memory/' + name, '');
+  const links = names.map(name => `[example](working-memory/${name})`);
+  f.write(guide, links.join('\n'));
+  const generated = f.run('--write');
+  assert.equal(generated.status, 0, generated.stderr);
+  f.write(guide, links.slice(1).join('\n'));
+  const missing = f.run();
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /missing example link to .*chat-working-memory/);
+  f.write(guide, links.join('\n'));
+  const config = JSON.parse(f.read('packages/cli/turbo.json'));
+  const incomplete = structuredClone(config);
+  for (const task of ['test', 'test:coverage']) {
+    incomplete.tasks[task].inputs = incomplete.tasks[task].inputs.filter(path => !path.endsWith('/' + names[0]));
+  }
+  f.write('packages/cli/turbo.json', JSON.stringify(incomplete));
+  assert.match(f.run().stderr, /missing CLI test input .*chat-working-memory/);
+  const extra = '$TURBO_ROOT$/docs/use-dkg/working-memory/extra.rq';
+  f.write('docs/use-dkg/working-memory/extra.rq', 'ASK {}');
+  f.write('packages/cli/turbo.json', JSON.stringify(config));
+  assert.match(f.run().stderr, /missing CLI test input .*extra.rq/);
+  config.tasks.test.inputs.push(extra);
+  f.write('packages/cli/turbo.json', JSON.stringify(config));
+  assert.match(f.run().stderr, /test and coverage examples differ/);
+  config.tasks['test:coverage'].inputs.push(extra);
+  f.write('packages/cli/turbo.json', JSON.stringify(config));
+  assert.match(f.run().stderr, /missing example link to .*extra.rq/);
+});

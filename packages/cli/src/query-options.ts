@@ -11,6 +11,8 @@ export interface QueryOptions {
   /** How a view query matches its patterns; the node's default when absent. */
   semantics?: ViewQuerySemantics;
   agentAddress?: string;
+  /** Opt into the authenticated wallet for named drafts when no target was given. */
+  useCallerWallet?: boolean;
   assertionName?: string;
   subGraphName?: string;
   verifiedGraph?: string;

@@ -438,6 +438,18 @@ export const PATH_TRIGGERS = Object.freeze([
   },
   // Documents that tests read and assert on.
   {
+    patterns: [/^docs\/use-dkg\/working-memory\/chat-working-memory\.rq$/],
+    lanes: ['bura_cli', 'bura_query', 'tornado_blazegraph'],
+    evmScopes: [],
+    reason: 'the named-draft suite runs the guide query against embedded Oxigraph and live Blazegraph',
+  },
+  {
+    patterns: [/^docs\/use-dkg\/working-memory\//],
+    lanes: ['bura_cli'],
+    evmScopes: [],
+    reason: 'CLI and real-store chat tests execute the Working Memory example in the guide',
+  },
+  {
     patterns: [/^RELEASE_PROCESS\.md$/],
     lanes: ['bura_cli'],
     evmScopes: [],

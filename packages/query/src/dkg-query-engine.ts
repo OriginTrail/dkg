@@ -48,7 +48,7 @@ import type {
 } from './query-engine.js';
 import {
   contextGraphDataUri, contextGraphLayerUri, MemoryLayer,
-  contextGraphSubGraphUri, contextGraphMetaUri, assertionLifecycleUri,
+  contextGraphSubGraphUri, contextGraphMetaUri,
   contextGraphPrivateUri, contextGraphSubGraphPrivateUri,
   assertSafeIri, escapeSparqlLiteral, validateSubGraphName,
   ASSERTION_NAMED_GRAPH_PREFIX,
@@ -92,6 +92,7 @@ import {
   type QueryStoreReadContext,
   type StoreReadLane,
 } from './query-store-read-context.js';
+import { resolveNamedDraft } from './working-memory-route.js';
 import { callerAbortReason, raceAgainstCallerAbort } from './caller-abort.js';
 import {
   assertNoMergedSemanticsWithoutView, isViewDatasetPlanCurrent, mergedViewDatasetPlan, planViewDataset,
@@ -113,7 +114,7 @@ type ScopedQueryReadPlan = Extract<QueryReadPlan, { kind: 'scoped' }>;
 interface ViewRoutingFacts {
   readonly fanOut: boolean;
   readonly subGraphs: Iterable<string>;
-  readonly kaNumber?: bigint;
+  readonly resolution: ViewResolution;
 }
 
 /** Carries a sample's merged plan into the engine's own read; private to this module, so no caller sets it. */
@@ -454,7 +455,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     catalogReads: StoreReadLane,
     requireHeld: boolean,
   ): Promise<{ authorized: string[]; held: string[] }> {
-    const facts = await this.readViewRoutingFacts(view, contextGraphId, options, catalogReads);
+    const facts = await this.readViewRoutingFacts(view, contextGraphId, options, catalogReads, reads);
     const candidates = await this.collectViewGraphs(view, contextGraphId, options, facts, reads, catalogReads);
     const authorized = graphCandidateIris(candidates);
     const held = this.sparqlEngine === 'oxigraph' && requireHeld ? await heldGraphDataset(candidates, catalogReads, options.signal) : authorized;
@@ -462,35 +463,35 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
   }
 
   /**
-   * The registry facts a view's graphs depend on, read once per request: whether
-   * the view fans out over registered sub-graphs, those sub-graphs, and the KA
-   * number of a by-name working-memory read.
+   * Resolve fixed graphs and prefix selections once. Each membership lane
+   * lists those prefixes and checks the child fence against its own store.
    */
   private async readViewRoutingFacts(
     view: GetView,
     contextGraphId: string,
     options: QueryOptions,
     catalogReads: StoreReadLane,
+    inventory: StoreReadLane,
   ): Promise<ViewRoutingFacts> {
     const fanOut = !options.subGraphName && !options.verifiedGraph
       && !(view === 'working-memory' && options.assertionName);
     const subGraphs = fanOut ? await readRegisteredViewSubGraphs(contextGraphId, catalogReads.query) : [];
-    // Uniform layout (rc.17): a by-name working-memory read must target the per-KA
-    // graph `…/_working_memory/{addr}/{number}` the data was written to. Resolve the
-    // KA number from the `dkg:kaId` stamped on the lifecycle URN in `_meta` and pass
-    // it to resolveViewGraphs; without it the read falls back to the (empty) legacy
-    // name-keyed graph and returns nothing for newly created assertions.
-    let kaNumber: bigint | undefined;
-    if (view === 'working-memory' && options.assertionName && options.agentAddress) {
-      kaNumber = await this.resolveWorkingMemoryKaNumber(
-        contextGraphId,
-        options.agentAddress,
-        options.assertionName,
-        catalogReads,
-        options.subGraphName,
-      );
-    }
-    return { fanOut, subGraphs, kaNumber };
+    const draft = view === 'working-memory' && options.assertionName && options.agentAddress
+      ? await resolveNamedDraft(catalogReads, contextGraphId, options.agentAddress, options.assertionName, options.subGraphName, inventory)
+      : undefined;
+    const resolution = resolveViewGraphs(view, contextGraphId, {
+      agentAddress: draft?.storedAuthor ?? options.agentAddress,
+      agentAddressAliases: options.agentAddressAliases,
+      verifiedGraph: options.verifiedGraph,
+      assertionName: options.assertionName,
+      kaNumber: draft?.kaNumber,
+      // GH #184 — scope the view to a named sub-graph when requested.
+      subGraphName: options.subGraphName,
+      // Back-compat: accept the legacy `_minTrust` underscore form for a
+      // deprecation window. See QueryOptions._minTrust.
+      minTrust: options.minTrust ?? options._minTrust,
+    });
+    return { fanOut, subGraphs, resolution };
   }
 
   /**
@@ -502,23 +503,10 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     view: GetView,
     contextGraphId: string,
     options: QueryOptions,
-    { fanOut, subGraphs, kaNumber }: ViewRoutingFacts,
+    { fanOut, subGraphs, resolution }: ViewRoutingFacts,
     reads: StoreReadLane,
     catalogReads: StoreReadLane,
   ): Promise<GraphCandidate[]> {
-    const resolution = resolveViewGraphs(view, contextGraphId, {
-      agentAddress: options.agentAddress,
-      agentAddressAliases: options.agentAddressAliases,
-      verifiedGraph: options.verifiedGraph,
-      assertionName: options.assertionName,
-      kaNumber,
-      // GH #184 — scope the view to a named sub-graph when requested.
-      subGraphName: options.subGraphName,
-      // Back-compat: accept the legacy `_minTrust` underscore form for a
-      // deprecation window. See QueryOptions._minTrust.
-      minTrust: options.minTrust ?? options._minTrust,
-    });
-
     const candidates: GraphCandidate[] = [];
     const appendResolution = async (selection: ViewResolution): Promise<void> => {
       candidates.push(...graphCandidates(selection.graphs, 'static'));
@@ -559,6 +547,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       for (const sub of subGraphs) {
         const subResolution = resolveViewGraphs(view, contextGraphId, {
           agentAddress: options.agentAddress,
+          agentAddressAliases: options.agentAddressAliases,
           subGraphName: sub,
         });
         await appendResolution(subResolution);
@@ -582,7 +571,9 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     catalogReads: StoreReadLane,
   ): Promise<QueryResult> {
     const sparql = initialScope.source;
-    const facts = await this.readViewRoutingFacts(view, contextGraphId, options, catalogReads);
+    // Alias selection and dataset assembly share this request's bounded
+    // inventory. Registry queries still use the independent catalog limit.
+    const facts = await this.readViewRoutingFacts(view, contextGraphId, options, catalogReads, reads);
     const candidates = await this.collectViewGraphs(view, contextGraphId, options, facts, reads, catalogReads);
     const allGraphs = graphCandidateIris(candidates);
     const named = explicitGraphTargets(initialScope);
@@ -860,35 +851,6 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       }
     }
     return [...graphs];
-  }
-
-  /**
-   * Resolve a WM assertion's allocated KA number (`dkg:kaId`) off its lifecycle URN
-   * in `_meta`, for single-graph by-name reads under the uniform layout. Returns
-   * `undefined` for an unallocated draft (legacy name-keyed graph fallback). Mirrors
-   * the publisher's `resolveKaNumber`.
-   */
-  private async resolveWorkingMemoryKaNumber(
-    contextGraphId: string,
-    agentAddress: string,
-    assertionName: string,
-    reads: StoreReadLane,
-    subGraphName?: string,
-  ): Promise<bigint | undefined> {
-    // Mirror the writer (`assertionFinalize`): the `dkg:kaId` stamp lives in the
-    // ROOT `_meta` graph, but keyed by the SUB-GRAPH-AWARE lifecycle URN
-    // (`urn:dkg:assertion:{cg}:{sub}:{addr}:{name}`). Omitting the sub-graph
-    // segment here made every sub-graph by-name lookup miss (Codex on PR #1132).
-    const urn = assertionLifecycleUri(contextGraphId, agentAddress, assertionName, subGraphName);
-    const metaGraph = contextGraphMetaUri(contextGraphId);
-    const res = await reads.query(
-      `SELECT ?n WHERE { GRAPH <${metaGraph}> { <${urn}> <http://dkg.io/ontology/kaId> ?n } } LIMIT 1`,
-    );
-    if (res.type === 'bindings' && res.bindings.length > 0) {
-      const m = res.bindings[0]['n']?.match(/(\d+)/);
-      if (m) return BigInt(m[1]);
-    }
-    return undefined;
   }
 
   private async resolveScopedContentGraphDiscovery(

@@ -99,3 +99,27 @@ When querying sub-graph-routed data, use named graph patterns with `GRAPH ?g { .
 ### Reads immediately after restart
 
 The restart-readiness fix is currently source-only; check the installed release before relying on this behavior. While a locally created graph restores its shared-memory catalog authority, an authorized local agent's read can return `503 CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE` with `Retry-After: 3`. Retry the same read after that delay. The response does not mean the graph is empty, and does not require sharing or publishing the data again. Working-memory and verifiable-memory queries keep their existing behavior. Access denials for other callers remain unchanged.
+
+## Read your Working Memory through SPARQL
+
+The daemon saves chat turns in the default agent’s Working Memory. The [operator example](./working-memory/read-operator-working-memory.sh) runs the [chat query](./working-memory/chat-working-memory.rq) with the local node operator token and omits `agentAddress` by default. Set `DKG_HOME` to the node directory and `DKG_OPERATOR_TOKEN` to its operator token. The CLI reads the bound port and configured host from that home. For a loopback connection you can set a numeric `DKG_API_PORT` instead of `home`. The script overrides any inherited `DKG_AUTH_TOKEN`. Run it from the repository root to read up to ten recent exchanges for the current default identity. The command uses `--assertion-name chat-turns` so a migration backup in another draft cannot duplicate a reply. A named read targets the graph root by default. Set `DKG_CHAT_SUBGRAPH=code` when running the script to pass `--sub-graph-name code` to `dkg query` and read the same name in the registered `code` subgraph. Unset `DKG_CHAT_SUBGRAPH` to return to the root. To search across the caller’s drafts, run `dkg query` directly without either filter.
+
+```sh
+DKG_HOME="$DKG_HOME" DKG_API_PORT=home DKG_OPERATOR_TOKEN="$DKG_OPERATOR_TOKEN" sh docs/use-dkg/working-memory/read-operator-working-memory.sh
+```
+
+The query pairs each reply with its question using `replyTo` within the same session. It uses the latest stored completion only when the turn has one session and one message pair. Pending or failed updates, ambiguous legacy turns, and exchanges without a turn ID retain the original reply. For an exchange without a turn subject, `turn` is unbound.
+
+The chat writer keeps the identity selected when the daemon started. If you registered the first custodial agent while the daemon was running, even **new** chat turns can still belong to the node peer ID until restart. Set `DKG_CHAT_OWNER` to that peer ID from `/api/status` and run the same operator script. This passes `--assertion-owner` while keeping the exact `chat-turns` filter. If you changed the default wallet, use the previous wallet address instead. Unset `DKG_CHAT_OWNER` to read the current default. The same graph and caller permissions apply.
+
+A named assertion reads one identity at a time. With a default agent token, the CLI requests the wallet for named reads. Existing named HTTP requests that omit `agentAddress` still select the legacy peer for that token. Send `"useCallerWallet": true` to `/api/query` to match the CLI. An explicit `agentAddress` takes precedence and is subject to the same access checks. On a node that acquired a default wallet after storing chat under its peer ID, query the older history separately. As the node operator, POST to `/api/query` with `contextGraphId` set to `agent-context`, `view` to `working-memory`, `assertionName` to `chat-turns`, `agentAddress` to the node's original peer ID and `sparql` to the [chat query](./working-memory/chat-working-memory.rq). Keep the name filter to exclude backup assertions.
+
+For a registered agent, set `AGENT_TOKEN` to its bearer token. Set `CONTEXT_GRAPH` to a graph where that agent already has a draft. The [agent example](./working-memory/read-agent-working-memory.sh) accepts a SPARQL query and reads that agent's drafts from the repository root.
+
+```sh
+CONTEXT_GRAPH="$CONTEXT_GRAPH" SPARQL='SELECT ?s ?p ?o WHERE { ?s ?p ?o } LIMIT 10' AGENT_TOKEN="$AGENT_TOKEN" sh docs/use-dkg/working-memory/read-agent-working-memory.sh
+```
+
+The same agent can POST the [example JSON](./working-memory/read-agent-working-memory.json) to `/api/query` with its bearer token after replacing `your-graph` with the graph ID.
+
+Omit `agentAddress` for the caller's own view. An agent token can only read that agent's drafts. A node operator can set `agentAddress` in the request body to select another agent's Working Memory within a graph the operator may read. The legacy `includeWorkspace` flag aliases `includeSharedMemory`. Replace it with the explicit view for draft retrieval. Keep shared queries separate.

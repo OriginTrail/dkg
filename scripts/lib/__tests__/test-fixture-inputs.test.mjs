@@ -19,7 +19,7 @@ test('fixture edits invalidate only consumer fingerprints and Turbo tasks', (t) 
   write('pnpm-workspace.yaml', "packages:\n  - 'packages/*'\n");
   write('pnpm-lock.yaml', 'lockfileVersion: 9.0\nimporters: {}\n');
   write('turbo.json', fs.readFileSync(path.join(repo, 'turbo.json')));
-  const packages = ['core', 'agent', 'publisher', 'cli', 'node-ui', 'adapter-hermes'];
+  const packages = ['core', 'agent', 'publisher', 'cli', 'query', 'node-ui', 'adapter-hermes'];
   for (const name of packages) {
     write(`packages/${name}/package.json`, JSON.stringify({ name, scripts: { build: 'node -e ""', test: 'node -e ""' } }));
     write(`packages/${name}/src/main.ts`, 'export const value = 1;');
@@ -37,9 +37,10 @@ test('fixture edits invalidate only consumer fingerprints and Turbo tasks', (t) 
     ['ka-vm-publish', ['agent', 'publisher', 'cli'], ['publisher']],
     ['snapshot-storage', ['agent', 'cli'], []],
     ['oxigraph', [], []],
+    ['docs/use-dkg/working-memory/chat-working-memory.rq', ['cli', 'query'], []],
   ]) {
     const before = fingerprint(); const beforeHashes = hashes();
-    fs.appendFileSync(path.join(root, `scripts/testing/${fixture}.ts`), '\n// fixture change\n');
+    fs.appendFileSync(path.join(root, fixture.startsWith('docs/') ? fixture : `scripts/testing/${fixture}.ts`), '\n// fixture change\n');
     const after = fingerprint(); const afterHashes = hashes();
     for (const name of packages) {
       assert.equal(before[name] !== after[name], consumers.includes(name), `${fixture}: ${name} coverage`);

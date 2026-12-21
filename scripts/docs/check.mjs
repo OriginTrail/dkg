@@ -1,4 +1,5 @@
-import { readFileSync, writeFileSync, existsSync, statSync } from 'node:fs';
+import { sharedTestInputs } from '../lib/turbo-test-inputs.mjs';
+import { readFileSync, readdirSync, writeFileSync, existsSync, statSync } from 'node:fs';
 import { resolve, dirname, relative, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -15,6 +16,27 @@ const posix = path => path.split('\\').join('/');
 const linksUnpublishedPage = (page, rel) =>
   !page.startsWith('docs/archive/') && /^docs\/.+\.md$/.test(posix(rel)) && !pages.includes(posix(rel));
 
+// These fixtures are executed by the CLI suite. Neither Turbo task can
+// serve as the inventory for the other when both omit the same file.
+const exampleInputs = (task, directory) => sharedTestInputs(root, 'cli', task).filter(path => path.startsWith(directory));
+const requiredExamples = new Map();
+for (const [guide, directory] of [
+  ['docs/use-dkg/publish-and-query.md', 'docs/use-dkg/working-memory/'],
+]) {
+  const examples = exampleInputs('test', directory);
+  const folder = resolve(root, directory);
+  const fixtures = existsSync(folder) ? readdirSync(folder, { withFileTypes: true, recursive: true }) : [];
+  for (const entry of fixtures) {
+    if (!entry.isFile() || entry.name.startsWith('.')) continue;
+    const file = posix(relative(folder, resolve(entry.parentPath, entry.name)));
+    if (!examples.includes(directory + file)) failures.push(guide + ' missing CLI test input ' + directory + file);
+  }
+  if (JSON.stringify(examples) !== JSON.stringify(exampleInputs('test:coverage', directory))) {
+    failures.push(guide + ' CLI test and coverage examples differ');
+  }
+  requiredExamples.set(guide, examples);
+}
+
 // Check only the published corpus, not deliberately unpublished engineering archives.
 function validateLinks() {
   for (const page of pages) {
@@ -24,6 +46,7 @@ function validateLinks() {
       ...[...text.matchAll(/\]\((?:<([^>]+)>|([^\s)]+))(?:\s+"[^"]*")?\)/g)].map(m => m[1] || m[2]),
       ...[...text.matchAll(/(?:href|src)="([^"]+)"/g)].map(m => m[1]),
     ];
+    const missing = new Set(requiredExamples.get(page));
     for (const target of targets) {
       if (/^(?:[a-z][a-z0-9+.-]*:|\/\/|#|\/)/i.test(target)) continue;
       let path;
@@ -32,6 +55,7 @@ function validateLinks() {
       if (!path) continue;
       const absolute = resolve(root, dirname(page), path);
       const rel = relative(root, absolute);
+      missing.delete(posix(rel));
       if (rel.startsWith('..') || isAbsolute(rel) || !existsSync(absolute)) {
         failures.push(`${page}: missing/outside-repository link ${target}`);
       } else if (statSync(absolute).isDirectory() && !existsSync(resolve(absolute, 'README.md'))) {
@@ -40,8 +64,8 @@ function validateLinks() {
         failures.push(`${page}: links to unpublished page ${target}; add it to SUMMARY.md or drop the link`);
       }
     }
+    for (const example of missing) failures.push(`${page}: missing example link to ${example}`);
   }
-
 }
 
 const capabilities = JSON.parse(read('scripts/docs/capabilities.json'));
