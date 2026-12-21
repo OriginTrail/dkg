@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { describe, expect, it, vi } from 'vitest';
 import { MemoryLayer, readGraphIri, readGraphStateGraphIri, readScope } from '@origintrail-official/dkg-core';
+import * as cancellation from '../../src/adapters/blazegraph-update-cancel.js';
 import { BlazegraphStore } from '../../src/adapters/blazegraph.js';
 import { ReadGraphStore } from '../../src/read-graph/read-graph-store.js';
 import { buildReadGraph, readStoredReadGraphRow, refreshReadGraphRegistry } from '../../src/read-graph/rebuild.js';
@@ -41,7 +42,7 @@ export function blazegraphUnansweredRegistrationTests(url: string): void {
   }
 
   describe('a registration Blazegraph has waiting when the node gives up on it', () => {
-    it.each(['insert', 'update'] as const)('keeps the read graph out of service until the store is done with it (%s)', async (how) => {
+    it.each(['insert', 'update', 'update with lost cancellation'] as const)('keeps the read graph out of service until the store is done with it (%s)', async (how) => {
       const id = `unanswered-${randomUUID()}`;
       const root = `did:dkg:context-graph:${id}`;
       const [meta, docs, agent] = [`${root}/_meta`, `${root}/docs`, `0x${'c7'.repeat(20)}`];
@@ -68,9 +69,14 @@ export function blazegraphUnansweredRegistrationTests(url: string): void {
           await layer.update!(`INSERT DATA { GRAPH <${meta}> { <urn:asset:1> <urn:p> "m" } }`, { writtenGraphs: [meta] });
           query.mockRestore();
         }
-        expect(serves()).toBe(how === 'update');
+        expect(serves()).toBe(how !== 'insert');
 
         release = await keepWriter();
+        // For the lost-cancel case, prove delivery by requiring the real
+        // registration to take effect after the writer is released.
+        if (how === 'update with lost cancellation') {
+          vi.spyOn(cancellation, 'cancelBlazegraphUpdate').mockResolvedValueOnce({ outcome: 'unanswered', ms: 1 });
+        }
         const sent = how === 'insert'
           ? hastyLayer.insert([{ subject: docs, predicate: TYPE, object: SUB_GRAPH, graph: meta }, { subject: docs, predicate: NAME, object: '"docs"', graph: meta }])
           : hastyLayer.update!(`INSERT DATA { GRAPH <${meta}> { <${docs}> <${TYPE}> <${SUB_GRAPH}> ; <${NAME}> "docs" } }`, { writtenGraphs: [meta] });
@@ -86,7 +92,7 @@ export function blazegraphUnansweredRegistrationTests(url: string): void {
         await refreshReadGraphRegistry({ store: layer }, id);
         // An insert carries no ID to cancel it by, so it ran once the writer was free. An update's cancel may have stopped it.
         const ran = await registered();
-        if (how === 'insert') expect(ran).toBe(true);
+        if (how !== 'update') expect(ran).toBe(true);
         // The read graph follows what the store holds.
         expect(runtime.registries.get(id)?.subGraphNames).toEqual(ran ? ['docs'] : []);
         expect(serves()).toBe(!ran);
