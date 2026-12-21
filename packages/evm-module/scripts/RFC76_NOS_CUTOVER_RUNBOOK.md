@@ -25,7 +25,10 @@ in Commerce. Never infer tenancy from that zero or from shared PCA membership.
    to author. Review any truncation, shared wallets or read-only participants
    before proceeding. For missing authors, prepare the audited graph/address
    pairs in `deployments/<network>_ot_rfc_76_extra_publishers.json` for
-   [step 051](../deploy/active/051_deploy_context_graphs.ts). Check capacity.
+   [step 051](../deploy/active/051_deploy_context_graphs.ts). Include all
+   extras for each graph in that one call. Only a legacy curated graph
+   without a stored list can receive extras. After the list is written,
+   changes require the graph owner. Check capacity.
    A legacy create above the cap reverts.
 3. Pause launches, registrations and new signing requests. Drain signed
    transactions and let the worker report their receipts. Finish pending
@@ -83,6 +86,14 @@ deployer has authority. Use the normal approval and signing process.
 pnpm exec hardhat deploy --network "$NETWORK" --config hardhat.node.config.ts
 ```
 
+Before deploying, rehearse the complete Hub transaction on a fork of this
+network. Include every contract and initializer in the planned deployment.
+Confirm its gas estimate plus margin fits both the block and transaction
+limits. Step 000a rejects extras whose list storage writes alone exceed
+16,777,216 gas. Its lower bound cannot account for the rest of the batch.
+If the switch does not fit, stop and revise the plan with the affected
+owners. Do not defer an approved author silently to a later fill.
+
 Step 000a checks the extras and carries their encoded calls into 051.
 Tagged deployments omit both 000a and 998. Step 050a refuses to stage a
 new list store in that case. Check the decoded batch for storage and facade
@@ -97,9 +108,31 @@ or different local address for an existing Hub store must be reconciled with
 the approved deployment. Never redeploy the store to resolve this error.
 If the file records a store that the Hub does not yet know, check whether
 the original 998 transaction is pending, failed or still awaiting signatures.
-Recover and review the original batch, including both registrations, both
-initializations and the audited extra authors. Do not start another deployment
-or assume that a local `deployed` flag means the switch took effect.
+If a batch was prepared, recover and review that batch, including both
+registrations, both initializations and the audited extra authors. Do not
+resubmit while a transaction or signature request is outstanding.
+
+If the process stopped after recording the store and **before preparing
+998**, keep signing paused. Confirm the Hub still points to the approved
+old facade and has no publisher store. Verify the staged addresses against
+the deployment receipts, including the chain, deployer and creation blocks.
+Check the audited extras file, deployment file, compiler artifacts and any
+other steps against the original approved run. This recovery covers only
+the store and facade. Reconcile any other staged contracts separately.
+
+Only after confirming that no prior batch was prepared or sent, set
+`STAGED_STORE` to the approved address from the store deployment receipt
+and run the full deployment with this one-command override.
+
+```sh
+RFC76_RESUME_STORE="$STAGED_STORE" pnpm exec hardhat deploy --network "$NETWORK" --config hardhat.node.config.ts
+```
+
+The preflight checks the store address, runtime bytecode and Hub binding.
+It reuses a matching staged facade if present, otherwise 051 deploys it.
+It rechecks the audited extras and rebuilds the Hub transaction. Stop on
+any mismatch. Do not flip the store's deployment flag or leave the override
+in the environment.
 
 ## Verify the switch and update nOS
 

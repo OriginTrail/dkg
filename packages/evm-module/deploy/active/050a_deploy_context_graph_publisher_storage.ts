@@ -40,6 +40,10 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
         );
       }
     } else if (hre.helpers.inConfig(name)) {
+      // Only the full preflight can have verified and queued this staged store.
+      if (hre.helpers.publisherSwitchCalls !== undefined && hre.helpers.newContracts.some(
+        (c) => c.name === name && String(c.addr).toLowerCase() === recorded?.toLowerCase(),
+      )) return;
       throw new Error(
         `OT-RFC-76: pending cutover. ${name} is recorded at ${recorded} but absent from Hub ${hubAddress}. ` +
           'Reconcile the staged contracts and the original 998 batch, including the audited extras, before retrying.',

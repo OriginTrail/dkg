@@ -65,7 +65,54 @@ export async function publisherSwitchCalls(hre: HardhatRuntimeEnvironment): Prom
     list.add(extras.publishers[i]);
     if (list.size > 64) throw new Error(`OT-RFC-76: graph ${id} exceeds 64 publishers with its audited extras`);
   }
+  // Each distinct author writes at least two fresh slots (array entry and
+  // position). Even this lower bound can exceed the per-transaction cap.
+  // A rehearsal must still estimate the entire Hub transaction, including
+  // initializers, list metadata, reads, logs and calldata.
+  let writes = 0n;
+  for (const list of lists.values()) writes += BigInt(list.size) * 2n;
+  if (writes * 20_000n > 16_777_216n) {
+    throw new Error(`OT-RFC-76: audited extras alone exceed the transaction gas cap in ${file}. Rehearse a revised switch.`);
+  }
   return existingGraphExtrasCalls(hre.helpers.getAbi('ContextGraphs'), extras);
+}
+
+/** Recover only explicitly identified contracts from a run interrupted before 998. */
+export async function resumePublisherSwitch(hre: HardhatRuntimeEnvironment, expectedStore: string) {
+  const helpers = hre.helpers;
+  const contracts = helpers.contractDeployments.contracts;
+  const store = 'ContextGraphPublisherStorage';
+  if (!helpers.isDeployed(store) || getAddress(contracts[store].evmAddress) !== getAddress(expectedStore)) {
+    throw new Error('OT-RFC-76: recovery address does not match the staged publisher store.');
+  }
+  const hubAddress = getAddress(contracts.Hub.evmAddress);
+  const hub = await hre.ethers.getContractAt('Hub', hubAddress);
+  if (await hub['isContract(string)'](store)) throw new Error('OT-RFC-76: cannot resume an activated store.');
+  const current = getAddress(await hub.getContractAddress('ContextGraphs'));
+  const facade = contracts.ContextGraphs;
+  const stagedFacade = helpers.isDeployed('ContextGraphs');
+  // Before 051, the file still names the old live facade with deployed=false.
+  // After 051, it must name a different, as yet unregistered facade.
+  if (!facade || (getAddress(facade.evmAddress) === current) === stagedFacade) {
+    throw new Error('OT-RFC-76: staged facade status conflicts with the live Hub.');
+  }
+  const staged = [store];
+  if (stagedFacade) staged.push('ContextGraphs');
+  const registrations = [];
+  for (const name of staged) {
+    const addr = getAddress(contracts[name].evmAddress);
+    const artifact = await hre.artifacts.readArtifact(name);
+    const code = await hre.ethers.provider.getCode(addr);
+    if (code === '0x' || code.toLowerCase() !== artifact.deployedBytecode.toLowerCase()) {
+      throw new Error(`OT-RFC-76: unexpected bytecode at staged ${name} ${addr}.`);
+    }
+    const deployed = await hre.ethers.getContractAt(name, addr);
+    if (getAddress(await deployed.hub()) !== hubAddress) throw new Error(`OT-RFC-76: staged ${name} has a different Hub.`);
+    registrations.push({ name, addr });
+  }
+  const calls = await publisherSwitchCalls(hre);
+  helpers.newContracts.push(...registrations);
+  helpers.publisherSwitchCalls = calls;
 }
 
 /**
