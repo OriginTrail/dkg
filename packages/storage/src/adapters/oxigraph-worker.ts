@@ -30,6 +30,7 @@ import {
 import { raceStoreWorkAgainstAbort } from '../abortable-store-work-lifecycle.js';
 import { configuredStoreGraphCatalogMaxBytes } from '../graph-catalog-internal-limit.js';
 import type { OxigraphStoreOptions } from './oxigraph-read-only.js';
+import { trackLateWorkerReply } from '../worker-read-drain.js';
 import { createOxigraphWorkerTimeoutError } from './oxigraph-worker-timeout-error.js';
 import { OXIGRAPH_WORKER_READ_GRAPH_CAPABILITIES, readGraphPlanArgs, type ReadGraphCapableAdapter } from './oxigraph-read-graph-writes.js';
 import { withReadGraphs } from './read-graph-request.js';
@@ -571,10 +572,8 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
   /**
    * Post one op to the (live) worker and await its reply, bounding the caller's
    * wait by `timeoutMs` (0 = wait indefinitely). The bound is per-CALLER: on
-   * timeout or caller abort we reject and drop the pending entry, but the
-   * single-threaded worker is STILL running the op — the late reply is then
-   * ignored (the message handler no-ops on a missing id) rather than
-   * double-settling this promise. Only read-only ops are ever given a non-zero
+   * timeout only a scoped admission drain may still need the late reply.
+   * Only read-only ops are ever given a non-zero
    * timeout (see `call`), so a fired timeout is always a determinate,
    * side-effect-free failure. If a crashed worker is being replaced, the op
    * first parks on the respawn. The same timeout covers both recovery wait and
@@ -586,10 +585,7 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
     method: string,
     ...args: unknown[]
   ): Promise<T> {
-    // A crashed worker may be mid-replacement right now. Park the op on the
-    // respawn instead of failing it: the store is disk-persisted and about to
-    // come back, so the caller sees a slightly slower success rather than a
-    // spurious "store is closed" for a condition the store is already fixing.
+    // Park reads on a pending respawn of a persisted worker.
     if (this.respawnPromise) {
       const deadlineAt = timeoutMs > 0 ? performance.now() + timeoutMs : undefined;
       return this.callAfterRespawn<T>(timeoutMs, deadlineAt, signal, method, args);
@@ -688,6 +684,8 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
       if (timeoutMs > 0) {
         timer = setTimeout(() => {
           if (this.pending.delete(id)) {
+            const done = trackLateWorkerReply();
+            if (done) this.pending.set(id, { method, generation: this.recoveryGeneration, resolve: done, reject: done });
             cleanup();
             reject(createOxigraphWorkerTimeoutError(method, configuredTimeoutMs));
           }

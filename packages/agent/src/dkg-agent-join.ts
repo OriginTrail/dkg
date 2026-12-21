@@ -1226,7 +1226,7 @@ export class JoinRequestMethods extends DKGAgentBase {
   async readRequesterJoinRequestState(
     this: DKGAgent,
     contextGraphId: string,
-    agentAddress: string, signal?: AbortSignal,
+    agentAddress: string, resultGuard?: AbortSignal,
   ): Promise<RequesterJoinRequestState | null> {
     const key = requesterJoinStateKey(contextGraphId, agentAddress);
     const cached = this.requesterJoinStateCache().get(key);
@@ -1249,7 +1249,7 @@ export class JoinRequestMethods extends DKGAgentBase {
         }
       } LIMIT 1`,
     );
-    signal?.throwIfAborted();
+    resultGuard?.throwIfAborted();
     if (result.type !== 'bindings' || result.bindings.length === 0) return null;
     const status = stripLiteral(result.bindings[0]['status'] ?? '');
     const requestGeneration = stripLiteral(result.bindings[0]['generation'] ?? '');

@@ -98,7 +98,13 @@ function mapContextGraphListRows<T, R>(
   );
 }
 
-const joinReadBudget = (ms: number) => ({ ms, concurrency: DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_CONCURRENCY });
+async function finishCallerRow<Row extends InternalContextGraphListRow>(
+  agent: DKGAgent, approvals: ReadonlyMap<string, string>, row: Row, caller: string,
+  privacy: ListContextGraphsPrivacy, ms: number,
+) {
+  if (row.callerInvolved !== true && privacy !== 'public') return { row: null, available: true };
+  return readCallerJoinState(agent, approvals, row, caller, { ms, concurrency: DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_CONCURRENCY });
+}
 async function mapContextGraphListRowsSettled<T, R>(
   items: readonly T[],
   fn: (item: T, index: number) => Promise<R>,
@@ -178,11 +184,9 @@ async function applyContextGraphListPrivacy(
 
   const annotated = await mapContextGraphListRows(visibleRows, async (r) => {
     const curatorMatch = agent.curatorDidMatchesChecksumAgent(r.curator, checksum);
-    const allowlisted = await agent.callerIsAllowlistedAgentParticipant(r.id, checksum);
-    const row = { ...r, callerInvolved: curatorMatch || allowlisted };
-    if (!row.callerInvolved && contextGraphListRowPrivacy(r.accessPolicy) !== 'public') return null;
-    return (await readCallerJoinState(agent, approvals, row, checksum,
-      joinReadBudget(DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_BUDGET_MS))).row;
+    const callerInvolved = curatorMatch || await agent.callerIsAllowlistedAgentParticipant(r.id, checksum);
+    return (await finishCallerRow(agent, approvals, { ...r, callerInvolved }, checksum,
+      contextGraphListRowPrivacy(r.accessPolicy), DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_BUDGET_MS)).row;
   });
   return annotated.filter(r => r !== null).map(({ policyKnown: _policyKnown, ...row }) => row);
 }
@@ -2538,15 +2542,9 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
       };
     }
 
-    const annotatedSettled = await mapContextGraphListRowsSettled(rows, async (r): Promise<{
-      row: ListContextGraphsRow;
-      privacy: ListContextGraphsPrivacy;
-    }> => {
+    const annotatedSettled = await mapContextGraphListRowsSettled(rows, async (r) => {
       const privacy = rowPrivacy(r);
-      const curatorMatch = this.curatorDidMatchesChecksumAgent(r.curator, checksum);
-      if (curatorMatch) {
-        return { row: { ...r, callerInvolved: true }, privacy };
-      }
+      if (this.curatorDidMatchesChecksumAgent(r.curator, checksum)) return { ...r, callerInvolved: true };
       let usedLiveChainAuth = false;
       const allowlistRead = await withBudget(
         (signal) => this.callerIsAllowlistedAgentParticipant(r.id, checksum, {
@@ -2559,28 +2557,19 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
       if (usedLiveChainAuth) cacheable = false;
       if (!allowlistRead.ok) cacheable = false;
       // Use only the provided caller wallet. Never cache a degraded join-state lookup.
-      if (!allowlistRead.ok) return { row: r, privacy };
-      const row = { ...r, callerInvolved: allowlistRead.value };
-      if (!row.callerInvolved && privacy !== 'public') return { row, privacy };
-      const join = await readCallerJoinState(this, this.localApprovedAgentByCG, row, checksum, joinReadBudget(rowBudgetMs));
+      const row = allowlistRead.ok ? { ...r, callerInvolved: allowlistRead.value } : r;
+      const join = await finishCallerRow(this, this.localApprovedAgentByCG, row, checksum, privacy, rowBudgetMs);
       if (!join.available) cacheable = false;
-      return { row: join.row, privacy };
+      return join.row;
     });
-    const annotated = annotatedSettled.map((entry, index) => {
+    const annotated = annotatedSettled.map(entry => {
       if (entry.status === 'fulfilled') return entry.value;
       throw entry.reason;
     });
 
     return {
       rows: annotateContextGraphListRows(
-        annotated
-          .filter(({ row, privacy }) => {
-            if (row.callerInvolved === true) return true;
-            if (privacy === 'unknown') return false;
-            if (privacy === 'private') return false;
-            return true;
-          })
-          .map(({ row }) => row),
+        annotated.filter(row => row !== null),
         wireOnlyRows,
         chainState,
         filter,

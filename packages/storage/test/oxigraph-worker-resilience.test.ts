@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { OxigraphWorkerStore, createTripleStore, type Quad } from '../src/index.js';
+import { withWorkerReadDrain, OxigraphWorkerStore, createTripleStore, type Quad } from '../src/index.js';
 
 // These exercise the embedded worker adapter's resilience guards added to stop
 // a single slow/wedged store op from hanging every other store-backed request
@@ -225,6 +225,27 @@ describe('OxigraphWorkerStore resilience', { timeout: 60_000 }, () => {
       const busy = store.insert(quads(50_000)); // occupies the worker (unbounded)
       await expect(store.query(BUSY_QUERY)).rejects.toThrow(/timed out after 5ms/);
       await busy.catch(() => {});
+    } finally {
+      await closeQuietly(store);
+    }
+  });
+
+  it('retains a scoped read slot after the adapter timeout until the worker actually replies', async () => {
+    const store = makeStore({ operationTimeoutMs: 5 });
+    try {
+      const busy = store.insert(quads(50_000));
+      let expired!: () => void;
+      const timeout = new Promise<void>(resolve => { expired = resolve; });
+      let returned = false;
+      const read = withWorkerReadDrain(async () => {
+        await expect(store.query(BUSY_QUERY)).rejects.toMatchObject({ code: 'OXIGRAPH_WORKER_OP_TIMEOUT' });
+        expired();
+      }).finally(() => { returned = true; });
+      await Promise.race([timeout, read]);
+      expect(returned).toBe(false);
+      await busy;
+      await read;
+      expect(returned).toBe(true);
     } finally {
       await closeQuietly(store);
     }

@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
+import type { Worker } from 'node:worker_threads';
+import { OxigraphWorkerStore } from '@origintrail-official/dkg-storage';
 import { contextGraphDataUri } from '@origintrail-official/dkg-core';
 import { ContextGraphResolveMethods } from '../src/dkg-agent-cg-resolve.js';
 import { DKGAgentBase } from '../src/dkg-agent-base.js';
@@ -84,6 +86,53 @@ describe('context graph list row concurrency', () => {
         .call(blocked, { callerAgentAddress: CALLER_ADDRESS });
       expect(degraded).toEqual(rows);
       expect(requests).toHaveBeenCalledTimes(DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_CONCURRENCY);
+    }
+  });
+
+  it('keeps projection slots through worker timeouts, then reuses them after the replies', async () => {
+    const store = new OxigraphWorkerStore(undefined, { operationTimeoutMs: 5 });
+    const worker: Worker = Reflect.get(store, 'worker');
+    const post = worker.postMessage.bind(worker);
+    const held: unknown[] = [];
+    const intercept = vi.spyOn(worker, 'postMessage').mockImplementation(message => { held.push(message); });
+    const cap = DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_CONCURRENCY;
+    const ids = IDS.slice(0, cap);
+    const errors: unknown[] = [];
+    const read = vi.fn(async (id: string) => {
+      await store.query('ASK { GRAPH <urn:test:g> { <urn:test:s> ?p ?o } }').catch(error => {
+        errors.push(error);
+        throw error;
+      });
+      return projectedMeta(id);
+    });
+    const host = {
+      contextGraphMetaProjection: { listDeclaredContextGraphIds: async () => ids },
+      subscribedContextGraphs: new Map(), wireIdToLocalCgId: new Map(), onChainContextGraphFacts: new Map(),
+      store: { listGraphsByPrefix: async () => [] },
+      getCgMeta: async (id: string) => ({ ...projectedMeta(id), accessPolicy: 'public' }),
+      curatorDidMatchesChecksumAgent: () => false, callerIsAllowlistedAgentParticipant: async () => false,
+      localApprovedAgentByCG: new Map(ids.map(id => [id, CALLER_ADDRESS])),
+      readRequesterJoinRequestState: async () => ({ status: 'approved', requestGeneration: '1' }),
+      getOwnCgMetaFacts: read,
+    };
+    const list = () => ContextGraphResolveMethods.prototype.listContextGraphsFromProjection.call(
+      host as never, { callerAgentAddress: CALLER_ADDRESS });
+    try {
+      await list();
+      expect(errors).toHaveLength(cap);
+      expect(errors[0]).toMatchObject({ code: 'OXIGRAPH_WORKER_OP_TIMEOUT' });
+      await list();
+      expect(held).toHaveLength(cap);
+      intercept.mockRestore();
+      for (const message of held.splice(0)) post(message);
+      await store.flush();
+      read.mockImplementation(async id => projectedMeta(id));
+      expect((await list()).filter(row => row.joinState)).toHaveLength(cap);
+      expect(read).toHaveBeenCalledTimes(cap * 2);
+    } finally {
+      intercept.mockRestore();
+      for (const message of held) post(message);
+      await store.close();
     }
   });
 

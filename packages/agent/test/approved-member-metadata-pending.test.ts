@@ -322,6 +322,50 @@ describe('a join approval whose member list is pending (#3421)', () => {
   });
 
   describe('the listing row of the caller', () => {
+    it('invalidates both an active and a queued lookup when the approved wallet changes', async () => {
+      const { member, address } = await approvedMember();
+      const approvals = new Map([[CONTEXT_GRAPH, address]]);
+      const row = { id: CONTEXT_GRAPH, callerInvolved: false };
+      let release!: () => void;
+      const held = new Promise<void>(resolve => { release = resolve; });
+      const reads = vi.spyOn(member, 'readRequesterJoinRequestState').mockImplementation(async () => {
+        await held;
+        return { status: 'approved', requestGeneration: '1' };
+      });
+      const run = () => readCallerJoinState(member, approvals, row, address, { concurrency: 1, ms: 500 });
+      const active = run(), waiting = run();
+      await vi.waitFor(() => expect(reads).toHaveBeenCalledOnce());
+      approvals.set(CONTEXT_GRAPH, CURATOR_AGENT);
+      release();
+      for (const result of await Promise.all([active, waiting])) expect(result).toEqual({ row, available: false });
+      expect(reads).toHaveBeenCalledOnce();
+    });
+
+    it('rejects overflow immediately and reuses the place of a timed-out waiter', async () => {
+      const { member, address } = await approvedMember();
+      vi.useFakeTimers();
+      const approvals = new Map([[CONTEXT_GRAPH, address]]);
+      const row = { id: CONTEXT_GRAPH, callerInvolved: false };
+      let release!: () => void;
+      const held = new Promise<void>(resolve => { release = resolve; });
+      const read = vi.spyOn(member, 'readRequesterJoinRequestState').mockImplementation(async () => {
+        await held;
+        return null;
+      });
+      const run = (ms: number) => readCallerJoinState(member, approvals, row, address, { concurrency: 1, ms });
+      const active = run(500), waiter = run(10);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await run(500)).toEqual({ row, available: false });
+      await vi.advanceTimersByTimeAsync(11);
+      expect(await waiter).toEqual({ row, available: false });
+      const next = run(500);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(read).toHaveBeenCalledOnce();
+      release();
+      for (const result of await Promise.all([active, next])) expect(result).toEqual({ row, available: true });
+      expect(read).toHaveBeenCalledTimes(2);
+    });
+
     it('shows the pending approval on a row that does not involve the caller yet', async () => {
       const { member, address } = await approvedMember();
       const row = { id: CONTEXT_GRAPH, callerInvolved: false };
