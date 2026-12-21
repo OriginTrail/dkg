@@ -88,3 +88,11 @@ dkg debug cpu-profile --seconds 30
 - MCP: restart the client after setup and inspect the tool list.
 - Hermes: confirm the gateway is running and `API_SERVER_ENABLED=true`.
 - OpenClaw: restart the gateway after setup if the adapter does not appear.
+
+## Get help
+
+- **Questions:** ask in the [OriginTrail Discord](https://discord.com/invite/xCaY7hvNwD) or the [Telegram group](https://t.me/origintrail).
+- **Bugs and feature requests:** [open a GitHub issue](https://github.com/OriginTrail/dkg/issues). Include your DKG version (`dkg --version`), the network and the relevant log lines.
+- **Security vulnerabilities:** [report them privately on GitHub](https://github.com/OriginTrail/dkg/security/advisories/new), never in a public issue or chat.
+
+Never share your seed phrase, private keys or node auth token with anyone, including people who offer support.

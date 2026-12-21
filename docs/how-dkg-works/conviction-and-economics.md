@@ -93,7 +93,7 @@ The V10 contract model uses discrete lock tiers:
 | 6 months  | 3.5x              |
 | 12 months | 6x                |
 
-This page documents the contract-backed model and economics vocabulary. It is not yet a staker operating guide. Until a public `use-dkg` page covers the complete staker workflow, treat staker conviction as an economics and contract concept rather than a documented operator procedure.
+This page explains the model and its terms. To stake, or to move a V8 stake to V10, follow [Staking & Migration](../active-now/staking-migration.md).
 
 ## Terms
 
