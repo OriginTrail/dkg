@@ -671,14 +671,21 @@ describe('read-graph checks under concurrent writes', () => {
     expect(writes).toBe(2);
   });
 
-  it('stops as interrupted when writes keep overlapping its chunks, and marks nothing', async () => {
-    const { layer, store, wholeVm, observer } = await fullFixture();
+  it.each([false, true])('stops after two interrupted probes of the first member (counting %s)', async (counting) => {
+    const { layer, fixture, store, wholeVm, observer } = await fullFixture();
+    const trace: CheckEvent[] = [];
     observer.before(async (event) => {
-      if (event.kind !== 'probe') return;
-      await layer.runtime.locks.withLocks([wholeVm], async () => undefined);
+      if (event.kind === 'listing') return;
+      trace.push(event);
+      // Leave a third attempt free to succeed if the checker overspends its budget.
+      if (event.kind === 'probe' && trace.length <= 2) {
+        await layer.runtime.locks.withLocks([wholeVm], async () => undefined);
+      }
     });
-    const { value, recorded } = await captureMetrics(() => checkReadGraph(store, wholeVm, 'full', { attempts: 2 }));
+    const { value, recorded } = await captureMetrics(() => checkReadGraph(store, wholeVm, 'full', { attempts: 2, counting }));
     expect(value.outcome).toBe('interrupted');
+    const firstProbe = { kind: 'probe', graph: fixture.root, counting };
+    expect(trace).toEqual([firstProbe, firstProbe]);
     expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('ready');
     expect(recorded.find((entry) => entry.metric === 'dkg.store.read_graph_checks_total')?.attributes)
       .toEqual({ mode: 'full', outcome: 'interrupted', layer: 'vm' });
