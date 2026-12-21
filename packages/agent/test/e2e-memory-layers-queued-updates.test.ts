@@ -4,6 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  assertionLifecycleWriteLockKey, swmKaWriteLockKey,
   resolvePublishedKnowledgeAssetWorkspaceHead,
   resolveKnowledgeAssetOperationPublicQuads,
   FileWorkspacePublicSnapshotStore,
@@ -271,22 +272,26 @@ describe('queued named KA UPDATE retry [GH#2482]', () => {
           const claim = vi.spyOn(agent.store, 'insert').mockImplementation(async (...args) => {
             if (release && args[0].some(q => q.subject === lifecycle
               && q.predicate === 'http://dkg.io/ontology/promoteOperationIntent')) {
-              const locked = vi.spyOn(agent.publisher as any, 'withAssertionLifecycleWriteLock');
-              const locks = vi.spyOn(agent.publisher as any, 'withWriteLocks');
+              const locks = agent.publisher.writeLocks;
+              const lifecycleKey = assertionLifecycleWriteLockKey(cg, name, owner);
+              const assetKey = swmKaWriteLockKey(cg, undefined, intent.kaUal!);
+              const promoting = locks.get(lifecycleKey);
+              const assetBefore = locks.get(assetKey);
+              expect(promoting).toBeDefined();
               const exact = vi.spyOn(agent.publisher, 'clearPublishedKnowledgeAssetSwm');
               try {
                 release();
                 release = undefined;
-                await vi.waitFor(() => expect(locked).toHaveBeenCalledWith(
-                  cg, name, owner, undefined, expect.any(Function),
-                ));
+                await vi.waitFor(() => {
+                  const queued = locks.get(lifecycleKey);
+                  expect(queued).toBeDefined();
+                  expect(queued).not.toBe(promoting);
+                });
                 // Only the lifecycle lock has been requested. The nested KA
                 // lock and the head read cannot start until promotion returns.
-                expect(locks).toHaveBeenCalledOnce();
+                expect(locks.get(assetKey)).toBe(assetBefore);
                 expect(exact).not.toHaveBeenCalled();
               } finally {
-                locked.mockRestore();
-                locks.mockRestore();
                 exact.mockRestore();
               }
             }

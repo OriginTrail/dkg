@@ -1282,6 +1282,11 @@ describe('DKGAgent.publishQueuedKnowledgeAssetVmPublish inline encryption routin
       graphScope: { ual: request.kaUal, assertionVersion: request.assertionVersion },
     });
     expect(agentLike.retireLegacySwmAfterVerifiedVmTwin.calls).toEqual([[{
+      confirmedSeal: expect.objectContaining({
+        kaUal: request.kaUal,
+        assertionVersion: request.assertionVersion,
+        merkleRoot: ethers.getBytes(request.sealMerkleRoot),
+      }),
       contextGraphId: request.contextGraphId,
       kaUal: request.kaUal,
       assertionVersion: request.assertionVersion,
