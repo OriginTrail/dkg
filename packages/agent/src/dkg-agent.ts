@@ -1040,9 +1040,7 @@ export class DKGAgent extends DKGAgentBase {
           // policy snapshots on its first asynchronous pass. Re-enter the
           // idempotent projection boundary after acceptance so restart repair
           // sees the now-authorized lanes and durable author inventories.
-          this.startRfc64SwmCatalogProjectionSupervisorV1(
-            createOperationContext('system'),
-          );
+          projectionOwner.refresh(createOperationContext('system'));
         },
         connectToPeerId: (peerId, options) => this.connectToPeerId(peerId, options),
         queueRecoveryPlan: (plan, onError, delayMs) => this.queueRfc64CatalogRecoveryPlanV1(plan, onError, delayMs),
@@ -1171,7 +1169,8 @@ export class DKGAgent extends DKGAgentBase {
         close: () => this.closeRfc64PublicCatalogMutationPersistenceV1(),
       },
       publicCatalog: this.rfc64PublicCatalogOwnerV1,
-      workloads: [bootstrapOwner, projectionOwner, this.createRfc64OwedShareInventoryOwnerV1(resolveCatalogPartition), this.createReadGraphWorkloadV1()],
+      bootstrap: bootstrapOwner, projection: projectionOwner,
+      workloads: [this.createRfc64OwedShareInventoryOwnerV1(resolveCatalogPartition), this.createReadGraphWorkloadV1()],
     });
   }
 

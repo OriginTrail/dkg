@@ -89,6 +89,10 @@ export interface Rfc64SwmAuthorInventoryShadowStatusV1 {
 }
 
 /** Feature-owned process-local state for detached SWM inventory shadow work. */
+export class InventoryObserverClosedError extends Error {
+  constructor() { super('RFC-64 SWM inventory observer runtime is closed'); }
+}
+
 export class Rfc64SwmInventoryShadowRuntimeV1 {
   readonly #stats = {
     attemptedUpserts: 0,
@@ -156,7 +160,7 @@ export class Rfc64SwmInventoryShadowRuntimeV1 {
 
   runExclusive<T>(assetKey: string, observer: () => Promise<T>): Promise<T> {
     if (this.#closed) {
-      return Promise.reject(new Error('RFC-64 SWM inventory observer runtime is closed'));
+      return Promise.reject(new InventoryObserverClosedError());
     }
     return this.enqueue(assetKey, observer, true);
   }
@@ -188,7 +192,7 @@ export class Rfc64SwmInventoryShadowRuntimeV1 {
 
   runInventoryWriteExclusive<T>(write: Readonly<Rfc64SwmInventoryWriteV1>, observer: () => Promise<T>): Promise<T> {
     if (this.#closed) {
-      return Promise.reject(new Error('RFC-64 SWM inventory observer runtime is closed'));
+      return Promise.reject(new InventoryObserverClosedError());
     }
     return this.enqueue(rfc64SwmInventoryAssetKeyV1(write), observer, true, [], inventoryLaneKeyV1(write));
   }

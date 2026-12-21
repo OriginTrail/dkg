@@ -164,7 +164,7 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
   readonly #fullCatalogs: FullCatalogParkingV1;
   #state: ProjectionSupervisorStateV1 | undefined;
   #admissionClosed = false;
-  #privateAdmissionClosed = false;
+  #privateDrain: Promise<void> | undefined;
   #discoveryPending = false;
 
   constructor(dependencies: ProjectionOwnerDependenciesV1) {
@@ -188,7 +188,13 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
   }
 
   start(ctx: OperationContext): void {
-    this.#admissionClosed = this.#privateAdmissionClosed = false;
+    if (this.#privateDrain) return;
+    this.#admissionClosed = false;
+    this.refresh(ctx);
+  }
+
+  refresh(ctx: OperationContext): void {
+    if (this.#admissionClosed || this.#privateDrain) return;
     const partition = this.#dependencies.resolvePartition();
     const localAuthors = this.#dependencies.listLocalAuthorAddresses();
     const repairs: MutableAuthorRepairStatusV1[] = [];
@@ -284,7 +290,7 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
     /** GH#3081 — told about this waiter's cooldown skips and the attempt that releases it. */
     readonly observer?: CatalogPlacementWaiterObserverV1;
   }>): Rfc64FinalizedPrivatePlacementRepairRequestV1 {
-    if (this.#privateAdmissionClosed) {
+    if (this.#admissionClosed || this.#privateDrain) {
       this.#timing().owed(finalizedPrivateRepairKeyV1(params.repair));
       try { params.observer?.released(); } catch { /* A refusal releases observation without an attempt. */ }
       return Object.freeze({ accepted: false, whenAttempted: Promise.resolve() });
@@ -321,7 +327,7 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
 
   /** Operator action: retain every obligation, clear only scheduling hints for still-owed failed rows. */
   retryFailedPrivate(ctx: OperationContext): number {
-    if (this.#privateAdmissionClosed) throw new Error('Catalog repair owner is closed');
+    if (this.#admissionClosed || this.#privateDrain) throw new Error('Catalog repair owner is closed');
     return this.#ensureState(ctx).privatePlacement.retryFailed();
   }
 
@@ -333,17 +339,22 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
 
   closeAdmission(): void {
     // Already admitted observers can still owe a public projection during their drain.
-    this.#privateAdmissionClosed = true;
+    if (this.#privateDrain) return;
+    this.#privateDrain = this.#state?.privatePlacement.close() ?? Promise.resolve();
+    // Surface a failure at the awaited close stage, even during a long observer drain.
+    void this.#privateDrain.catch(() => {});
   }
 
   async close(): Promise<void> {
     this.closeAdmission();
     this.#admissionClosed = true;
     const state = this.#state;
-    if (state === undefined) return;
-    clearTimeout(state.publicMutationTimer);
-    state.publicMutationTimer = undefined;
-    await Promise.all([state.runner.close(), state.privatePlacement.close()]);
+    if (state) {
+      clearTimeout(state.publicMutationTimer);
+      state.publicMutationTimer = undefined;
+    }
+    await Promise.all([state?.runner.close(), this.#privateDrain]);
+    this.#privateDrain = undefined;
     this.#state = undefined;
   }
 
@@ -390,7 +401,6 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
       closingMessage: 'RFC-64 SWM catalog projection closing',
     });
     const privatePlacement = new FinalizedPrivatePlacementOwnerV1(this.#dependencies, {
-      admissionClosed: () => this.#privateAdmissionClosed,
       retryIntervalMs: finalizedPrivateRetryIntervalMs, timing: this.#timing, fullCatalogs: this.#fullCatalogs, ctx,
     });
     state = {
@@ -573,7 +583,7 @@ export class Rfc64SwmCatalogProjectionSupervisorMethods extends DKGAgentBase {
     this: DKGAgent,
     ctx: OperationContext,
   ): void {
-    projectionOwnerV1(this).start(ctx);
+    projectionOwnerV1(this).refresh(ctx);
   }
 
   /**

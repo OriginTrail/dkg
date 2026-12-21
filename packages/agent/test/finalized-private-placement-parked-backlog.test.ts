@@ -7,12 +7,15 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { createOperationContext, type ContextGraphIdV1 } from '@origintrail-official/dkg-core';
 
+import { Rfc64CatalogRuntimeV1 } from '../src/rfc64/catalog-runtime-v1.js';
+import { CatalogRepairConditionErrorV1 } from '../src/rfc64/catalog-repair-diagnostics-v1.js';
+import { InventoryObserverClosedError } from '../src/rfc64/swm-inventory-shadow-runtime-v1.js';
 import { CatalogPlacementTimingV1 } from '../src/internal/catalog-placement-timing.js';
 import { FinalizedPrivatePlacementOwnerV1 } from '../src/internal/finalized-private-placement-owner.js';
 import { FullCatalogParkingV1 } from '../src/internal/full-catalog-parking.js';
 import type { PrivatePlacementFailureStateV1 } from '../src/rfc64/private-placement-failure-state-v1.js';
 import {
-  BACKLOG_GRAPH,
+  BACKLOG_AUTHOR, BACKLOG_GRAPH,
   backlogV1,
   catalogScopeDigestV1,
   ctx,
@@ -45,12 +48,58 @@ function timerDuringPass(n: ReturnType<typeof node>): { delayMs: () => number } 
 }
 
 describe('a supervisor pass over a parked backlog', () => {
+  it('cancels a scheduled listing and keeps private admission fenced through activation', async () => {
+    const n = node(backlogV1(1));
+    n.full.clear();
+    let release!: () => void;
+    const draining = new Promise<void>(resolve => { release = resolve; });
+    const noop = async () => {};
+    const owner = { start() {}, close: noop, whenIdle: noop };
+    const runtime = new Rfc64CatalogRuntimeV1({
+      bootstrap: owner, projection: n.owner, workloads: [],
+      publicCatalog: { ...owner, closeReceiverAdmission: noop },
+      inventoryObservers: { open() {}, close: () => draining },
+      mutationPersistence: { open() {}, close: noop },
+    });
+    runtime.start(ctx);
+    const stopping = runtime.close();
+    n.owner.refresh(ctx);
+    expect(n.owner.request({ contextGraphId: BACKLOG_GRAPH, authorAddress: BACKLOG_AUTHOR, ctx })).toBe(true);
+    expect(n.owner.requestFinalizedPrivate({ repair: n.state.markers[0]!, ctx }).accepted).toBe(false);
+    await n.owner.whenIdle();
+    expect(n.state.listings).toBe(0);
+    expect(n.calls.place).not.toHaveBeenCalled();
+    release();
+    await stopping;
+    runtime.start(ctx);
+    await runtime.whenIdle();
+    expect(n.calls.place).toHaveBeenCalledOnce();
+    await runtime.close();
+  });
+
+  it('persists a deterministic failure crossing the shutdown fence and stays parked on restart', async () => {
+    const n = node(backlogV1(1));
+    n.full.clear();
+    const key = n.state.markers[0]!.kaUal;
+    n.failures.set(key, { kind: 'signer_mismatch', consecutiveFailures: 2,
+      sameKindFailures: 2, firstFailedAtMs: 1_000, lastFailedAtMs: 2_000, nextAttemptAtMs: 3_000, parked: false });
+    n.calls.place.mockImplementationOnce(async () => {
+      n.owner.closeAdmission();
+      throw new CatalogRepairConditionErrorV1('signer_mismatch', 'wrong signer');
+    });
+    await n.pass();
+    await n.owner.close();
+    expect(n.failures.get(key)).toMatchObject({ kind: 'signer_mismatch', parked: true });
+    await n.pass();
+    expect(n.calls.place).toHaveBeenCalledOnce();
+  });
+
   it('retains queued markers through observer shutdown and admits them again after restart', async () => {
     const n = node(backlogV1(2));
     n.full.clear();
     n.calls.place.mockImplementationOnce(async () => {
       n.owner.closeAdmission();
-      throw new Error('inventory shutting down');
+      throw new InventoryObserverClosedError();
     });
     await n.pass();
     expect(n.calls.place).toHaveBeenCalledOnce();

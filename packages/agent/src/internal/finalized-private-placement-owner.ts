@@ -2,6 +2,7 @@
 import { createOperationContext, type ContextGraphIdV1, type OperationContext } from '@origintrail-official/dkg-core';
 import { withDefaultStoreWorkPriority } from '@origintrail-official/dkg-storage';
 import { CoalescingRecurringTask } from '../coalescing-recurring-task.js';
+import { InventoryObserverClosedError } from '../rfc64/swm-inventory-shadow-runtime-v1.js';
 import { CatalogRepairConditionErrorV1, CatalogRepairLaneInactiveErrorV1, catalogRepairDiagnosticV1 } from '../rfc64/catalog-repair-diagnostics-v1.js';
 import type { Rfc64FinalizedPrivatePlacementRepairV1, Rfc64PrivatePlacementFailureWriteV1 } from '../rfc64/finalized-private-placement-repair-store-v1.js';
 import { resetPrivatePlacementFailureStateV1, summarizePrivatePlacementFailuresV1, type PrivatePlacementFailureStateV1 } from '../rfc64/private-placement-failure-state-v1.js';
@@ -61,7 +62,6 @@ interface Dependencies {
   warn(ctx: OperationContext, message: string): void;
 }
 interface Options {
-  readonly admissionClosed?: () => boolean;
   readonly retryIntervalMs: number;
   readonly timing: () => CatalogPlacementTimingV1;
   readonly fullCatalogs: FullCatalogParkingV1;
@@ -107,7 +107,7 @@ export class FinalizedPrivatePlacementOwnerV1 {
   }
 
   get running(): boolean { return this.#runner.running; }
-  get closed(): boolean { return this.#runner.closed || this.#options.admissionClosed?.() === true; }
+  get closed(): boolean { return this.#runner.closed; }
   requestPass(): boolean { return this.#runner.requestNextTurn(); }
   whenIdle(): Promise<void> { return this.#runner.whenIdle(); }
 
@@ -319,14 +319,14 @@ export class FinalizedPrivatePlacementOwnerV1 {
     const queued: Array<{ repair: Rfc64FinalizedPrivatePlacementRepairV1; key: string }> = [];
     const currentKeys = new Set<string>();
     for (const repair of repairs) {
-      if (signal.aborted || this.closed) return;
+      if (signal.aborted) return;
       const key = finalizedPrivateRepairKeyV1(repair);
       queued.push({ repair, key });
       currentKeys.add(key);
       const pause = checkpoint();
       if (pause) await pause;
     }
-    if (signal.aborted || this.closed) return;
+    if (signal.aborted) return;
     this.#arrivedDuringListing = undefined;
     timing.passStarted(currentKeys);
     for (const key of arrivedDuringListing.keys()) timing.owed(key);
@@ -349,7 +349,7 @@ export class FinalizedPrivatePlacementOwnerV1 {
     for (const { repair, key } of queued) {
       const pause = checkpoint();
       if (pause) { await pause; pass.graphs.clear(); }
-      if (signal.aborted || this.closed) return;
+      if (signal.aborted) return;
       const entry = this.#entry(repair, key);
       // Read durable hints inside the sliced loop. Lane resets still read any
       // not-yet-restored sibling before committing the complete reset batch.
@@ -376,7 +376,8 @@ export class FinalizedPrivatePlacementOwnerV1 {
         placement.end('failed');
         // The attempt may have awaited: its outcome is judged on the lane as it reads now.
         pass.graphs.clear();
-        if (!signal.aborted && !this.closed) {
+        if (!signal.aborted || (!(error instanceof InventoryObserverClosedError)
+          && catalogRepairDiagnosticV1(error).kind !== 'cancelled')) {
           const afterAttempt = this.#reconcileLane(entry, repair, pass, key);
           if (afterAttempt.kind === 'blocked') continue;
           if (afterAttempt.resetCommitted) this.#runner.request();

@@ -40,15 +40,17 @@ function runtimeOptions(
       closeReceiverAdmission: callback('publicCatalog.closeReceiverAdmission'),
       close: callback('publicCatalog.close'),
     },
-    workloads: [{
+    workloads: [],
+    bootstrap: {
       start: vi.fn(() => { calls.push('bootstrap.start'); }),
       whenIdle: callback('bootstrap.whenIdle'),
       close: callback('bootstrap.close'),
-    }, {
+    }, projection: {
+      closeAdmission: vi.fn(),
       start: vi.fn(() => { calls.push('projection.start'); }),
       whenIdle: callback('projection.whenIdle'),
       close: callback('projection.close'),
-    }],
+    },
   };
 }
 
@@ -56,7 +58,7 @@ describe('Rfc64CatalogRuntimeV1', () => {
   it.each([false, true])('fences admissions before observers close and keeps draining on error (%s)', async fail => {
     const calls: string[] = [];
     const options = runtimeOptions(calls);
-    options.workloads[1]!.closeAdmission = () => {
+    options.projection.closeAdmission = () => {
       calls.push('projection.fence');
       if (fail) throw new Error('fence failed');
     };
@@ -89,8 +91,8 @@ describe('Rfc64CatalogRuntimeV1', () => {
     expect(options.inventoryObservers.close).toHaveBeenCalledOnce();
     expect(options.publicCatalog.closeReceiverAdmission).toHaveBeenCalledOnce();
     expect(options.publicCatalog.close).toHaveBeenCalledOnce();
-    expect(options.workloads[0]!.close).toHaveBeenCalledOnce();
-    expect(options.workloads[1]!.close).toHaveBeenCalledOnce();
+    expect(options.bootstrap.close).toHaveBeenCalledOnce();
+    expect(options.projection.close).toHaveBeenCalledOnce();
     expect(options.mutationPersistence.close).toHaveBeenCalledOnce();
     expect(() => runtime.start(createOperationContext('system')))
       .toThrow('cannot start while close is in progress');
@@ -113,11 +115,11 @@ describe('Rfc64CatalogRuntimeV1', () => {
       'projection.start',
     ]);
     expect(options.publicCatalog.start).toHaveBeenCalledWith(ctx);
-    expect(options.workloads[0]!.start).toHaveBeenCalledWith(ctx);
-    expect(options.workloads[1]!.start).toHaveBeenCalledWith(ctx);
+    expect(options.bootstrap.start).toHaveBeenCalledWith(ctx);
+    expect(options.projection.start).toHaveBeenCalledWith(ctx);
     expect(options.publicCatalog.whenIdle).toHaveBeenCalledOnce();
-    expect(options.workloads[0]!.whenIdle).toHaveBeenCalledOnce();
-    expect(options.workloads[1]!.whenIdle).toHaveBeenCalledOnce();
+    expect(options.bootstrap.whenIdle).toHaveBeenCalledOnce();
+    expect(options.projection.whenIdle).toHaveBeenCalledOnce();
   });
 
   it('observes blocked public-catalog work and owns one idempotent close/restart fence', async () => {
@@ -164,12 +166,12 @@ describe('Rfc64CatalogRuntimeV1', () => {
     let releaseProjection!: () => void;
     const projectionGate = new Promise<void>((resolve) => { releaseProjection = resolve; });
     const projection = {
-      ...baseOptions.workloads[1]!,
+      ...baseOptions.projection,
       close: vi.fn(() => projectionGate),
     };
     const options: Rfc64CatalogRuntimeOptionsV1 = {
       ...baseOptions,
-      workloads: [baseOptions.workloads[0]!, projection],
+      projection,
     };
     const runtime = new Rfc64CatalogRuntimeV1(options);
     runtime.start(createOperationContext('system'));
@@ -224,8 +226,8 @@ describe('Rfc64CatalogRuntimeV1', () => {
 
     releaseReceiver();
     await vi.waitFor(() => expect(options.publicCatalog.close).toHaveBeenCalledOnce());
-    expect(options.workloads[0]!.close).toHaveBeenCalledOnce();
-    expect(options.workloads[1]!.close).toHaveBeenCalledOnce();
+    expect(options.bootstrap.close).toHaveBeenCalledOnce();
+    expect(options.projection.close).toHaveBeenCalledOnce();
     expect(options.mutationPersistence.close).not.toHaveBeenCalled();
 
     releasePublicOwner();
@@ -243,7 +245,7 @@ describe('Rfc64CatalogRuntimeV1', () => {
       close: vi.fn(() => publicCloseGate),
     };
     const projection = {
-      ...baseOptions.workloads[1]!,
+      ...baseOptions.projection,
       start: vi.fn(() => {
         if (failStart) throw new Error('projection start failed');
       }),
@@ -251,7 +253,7 @@ describe('Rfc64CatalogRuntimeV1', () => {
     const options: Rfc64CatalogRuntimeOptionsV1 = {
       ...baseOptions,
       publicCatalog,
-      workloads: [baseOptions.workloads[0]!, projection],
+      projection,
     };
     const runtime = new Rfc64CatalogRuntimeV1(options);
     const ctx = createOperationContext('system');
@@ -260,7 +262,7 @@ describe('Rfc64CatalogRuntimeV1', () => {
     // start() itself must arm rollback. Observe every workload retirement
     // before calling close(), so close() cannot be what initiated cleanup.
     await vi.waitFor(() => expect(publicCatalog.close).toHaveBeenCalledOnce());
-    expect(options.workloads[0]!.close).toHaveBeenCalledOnce();
+    expect(options.bootstrap.close).toHaveBeenCalledOnce();
     expect(projection.close).toHaveBeenCalledOnce();
     expect(options.mutationPersistence.close).not.toHaveBeenCalled();
 
@@ -302,10 +304,10 @@ describe('Rfc64CatalogRuntimeV1', () => {
     expect(options.publicCatalog.start).not.toHaveBeenCalled();
     expect(options.publicCatalog.closeReceiverAdmission).not.toHaveBeenCalled();
     expect(options.publicCatalog.close).not.toHaveBeenCalled();
-    expect(options.workloads[0]!.start).not.toHaveBeenCalled();
-    expect(options.workloads[0]!.close).not.toHaveBeenCalled();
-    expect(options.workloads[1]!.start).not.toHaveBeenCalled();
-    expect(options.workloads[1]!.close).not.toHaveBeenCalled();
+    expect(options.bootstrap.start).not.toHaveBeenCalled();
+    expect(options.bootstrap.close).not.toHaveBeenCalled();
+    expect(options.projection.start).not.toHaveBeenCalled();
+    expect(options.projection.close).not.toHaveBeenCalled();
   });
 
   it('retires mutation persistence when its open attempt fails and fences restart', async () => {
@@ -338,10 +340,10 @@ describe('Rfc64CatalogRuntimeV1', () => {
     expect(options.publicCatalog.start).not.toHaveBeenCalled();
     expect(options.publicCatalog.closeReceiverAdmission).not.toHaveBeenCalled();
     expect(options.publicCatalog.close).not.toHaveBeenCalled();
-    expect(options.workloads[0]!.start).not.toHaveBeenCalled();
-    expect(options.workloads[0]!.close).not.toHaveBeenCalled();
-    expect(options.workloads[1]!.start).not.toHaveBeenCalled();
-    expect(options.workloads[1]!.close).not.toHaveBeenCalled();
+    expect(options.bootstrap.start).not.toHaveBeenCalled();
+    expect(options.bootstrap.close).not.toHaveBeenCalled();
+    expect(options.projection.start).not.toHaveBeenCalled();
+    expect(options.projection.close).not.toHaveBeenCalled();
     expect(calls).toEqual([
       'inventoryObservers.open',
       'mutationPersistence.open',
@@ -366,13 +368,13 @@ describe('Rfc64CatalogRuntimeV1', () => {
     const calls: string[] = [];
     const baseOptions = runtimeOptions(calls);
     const firstWorkload = {
-      ...baseOptions.workloads[0]!,
+      ...baseOptions.bootstrap,
       start: vi.fn(() => { throw new Error('bootstrap start failed'); }),
     };
-    const neverAttemptedWorkload = baseOptions.workloads[1]!;
+    const neverAttemptedWorkload = baseOptions.projection;
     const options: Rfc64CatalogRuntimeOptionsV1 = {
       ...baseOptions,
-      workloads: [firstWorkload, neverAttemptedWorkload],
+      bootstrap: firstWorkload, projection: neverAttemptedWorkload,
     };
     const runtime = new Rfc64CatalogRuntimeV1(options);
 
@@ -405,10 +407,10 @@ describe('Rfc64CatalogRuntimeV1', () => {
 
     expect(options.publicCatalog.closeReceiverAdmission).toHaveBeenCalledOnce();
     expect(options.publicCatalog.close).toHaveBeenCalledOnce();
-    expect(options.workloads[0]!.start).not.toHaveBeenCalled();
-    expect(options.workloads[0]!.close).not.toHaveBeenCalled();
-    expect(options.workloads[1]!.start).not.toHaveBeenCalled();
-    expect(options.workloads[1]!.close).not.toHaveBeenCalled();
+    expect(options.bootstrap.start).not.toHaveBeenCalled();
+    expect(options.bootstrap.close).not.toHaveBeenCalled();
+    expect(options.projection.start).not.toHaveBeenCalled();
+    expect(options.projection.close).not.toHaveBeenCalled();
     expect(options.mutationPersistence.close).toHaveBeenCalledOnce();
     expect(options.inventoryObservers.close).toHaveBeenCalledOnce();
   });
