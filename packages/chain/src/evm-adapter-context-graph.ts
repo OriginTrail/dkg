@@ -40,6 +40,14 @@ import { readAdaptiveEvmLogRange } from './evm-log-range.js';
 import { resolveEvmFinalityAnchorBlockV1 } from './evm-finality-anchor.js';
 import { isRetryableRpcError, isRpcEndpointFailoverEligible } from './evm-adapter-rpc.js';
 import { isContextGraphAuthorityIndexRetryableError } from './context-graph-authority-index.js';
+import { contextGraphCreateCall, hasContextGraphPublisherList, publisherListUnsupportedError } from './context-graph-publisher-list.js';
+import {
+  contextGraphsCallFailedError,
+  contextGraphsMethodAbsent,
+  isPreSendCallFailure,
+  isRevertWithoutData,
+} from './context-graph-author-gate.js';
+import type { EvmSigner } from './evm-signer.js';
 import { markContextGraphRegistrationNotSubmitted } from
   './context-graph-registration-error.js';
 import {
@@ -66,6 +74,16 @@ function sendContextGraphAuthorityTransaction<T>(
 ): Promise<T> {
   // Also on failure: a submission whose receipt was lost may still have landed.
   return write().finally(dropProjections);
+}
+
+/**
+ * OT-RFC-76: whether the adapter's ContextGraphs keeps publisher lists (10.1.0 on), as the capability
+ * probe answers it, with a revert without data settled by the bytecode. `undefined` when it cannot be read.
+ */
+function keepsPublisherLists(adapter: unknown): Promise<boolean | undefined> {
+  return hasContextGraphPublisherList(adapter)
+    ? adapter.supportsContextGraphPublisherList().catch(() => undefined)
+    : Promise.resolve(undefined);
 }
 
 export class ContextGraphMethods extends EVMChainAdapterBase {
@@ -614,24 +632,18 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
     }
 
     const contextGraphs = this.contracts.contextGraphs;
-    const createArgs = [
-      params.participantAgents ?? [],
-      params.metadataBatchId ?? 0n,
-      params.accessPolicy,
-      params.publishPolicy,
-      params.publishAuthority ?? ethers.ZeroAddress,
-      params.publishAuthorityAccountId ?? 0n,
-      // OT-RFC-38 / LU-6 Phase B — opt-in wire-id commitment. Default
-      // `bytes32(0)` opts out; the agent supplies a non-zero hash
-      // (typically `keccak256(bytes(cleartextId))`) to enable cores'
-      // chain-event-driven host-mode auto-subscribe path.
-      params.nameHash ?? ethers.ZeroHash,
-    ];
+    // OT-RFC-76: `publishers` selects createContextGraphWithPublishers (context-graph-publisher-list.ts).
+    let createCall: ReturnType<typeof contextGraphCreateCall>;
+    try {
+      createCall = contextGraphCreateCall(params);
+    } catch (invalid) {
+      throw markContextGraphRegistrationNotSubmitted(invalid);
+    }
     const submitCreate = () =>
       this.sendContractTransaction(
         contextGraphs,
-        'createContextGraph',
-        createArgs,
+        createCall.method,
+        createCall.args,
         this.signer,
         'create on-chain context graph',
       );
@@ -653,6 +665,19 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
           // unrelated first-attempt revert (invalid access/publish policy, PCA
           // coherence failure, paused contract, insufficient balance, RPC error)
           // must NOT trigger a state-changing TRAC approval before re-failing.
+          if (params.publishers !== undefined) {
+            // A revert without data is "this facade predates 10.1.0" only when its bytecode lacks the
+            // call; otherwise the gas estimate hit an RPC error, nothing was sent, and it is retryable.
+            const absent = await contextGraphsMethodAbsent(this, contextGraphs, 'createContextGraphWithPublishers', err,
+              (address) => this.readProvider('contextGraphs.getCode', (provider) => provider.getCode(address)),
+            ).catch((readFailure: unknown) => { throw markContextGraphRegistrationNotSubmitted(readFailure); });
+            if (absent) throw markContextGraphRegistrationNotSubmitted(publisherListUnsupportedError());
+            if (isRevertWithoutData(err) && isPreSendCallFailure(err)) {
+              throw markContextGraphRegistrationNotSubmitted(
+                contextGraphsCallFailedError('createContextGraphWithPublishers', err),
+              );
+            }
+          }
           if (!isTooLowAllowanceError(err)) {
             throw err;
           }
@@ -732,18 +757,31 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
     };
   }
 
+  /**
+   * Before 10.1.0 the primary signer may be an authorized curator. Preserve
+   * that signer regardless of the NFT owner's balance. Where only the NFT
+   * owner may edit the roster, prefer the held owner even when gas is low.
+   */
+  private async rosterSigner(contextGraphId: bigint): Promise<EvmSigner> {
+    if (this.signerPool.length < 2) return this.signer;
+    const held = await this.contextGraphOwnerWallet(contextGraphId).then((wallet) => wallet.signer, () => undefined);
+    if (!held || held.address === this.signer.address) return this.signer;
+    return (await keepsPublisherLists(this)) === false ? this.signer : held;
+  }
+
   async addContextGraphParticipantAgent(contextGraphId: bigint, agent: string): Promise<TxResult> {
     await this.init();
     const contextGraphs = this.contracts.contextGraphs;
     if (!contextGraphs) {
       throw new Error('ContextGraphs contract not deployed.');
     }
+    const signer = await this.rosterSigner(contextGraphId);
     const receipt = await sendContextGraphAuthorityTransaction(
       () => this.sendContractTransaction(
         contextGraphs,
         'addParticipantAgent' satisfies ContextGraphAuthorityMutation,
         [contextGraphId, ethers.getAddress(agent)],
-        this.signer,
+        signer,
         'add context graph participant agent',
       ),
       () => this.contextGraphAuthorityIndex?.dropProjections(),
@@ -762,12 +800,13 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
     if (!contextGraphs) {
       throw new Error('ContextGraphs contract not deployed.');
     }
+    const signer = await this.rosterSigner(contextGraphId);
     const receipt = await sendContextGraphAuthorityTransaction(
       () => this.sendContractTransaction(
         contextGraphs,
         'removeParticipantAgent' satisfies ContextGraphAuthorityMutation,
         [contextGraphId, ethers.getAddress(agent)],
-        this.signer,
+        signer,
         'remove context graph participant agent',
       ),
       () => this.contextGraphAuthorityIndex?.dropProjections(),

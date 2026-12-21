@@ -274,3 +274,130 @@ describe('dkg context-graph list / info', () => {
       .rejects.toThrow('process.exit(1)');
   });
 });
+
+describe('dkg context-graph register', () => {
+  const AUTHOR = '0x8ba1f109551bD432803012645Ac136ddd64DBA72';
+  const OTHER = '0x2546BcD3c84621e976D8185a91A922aE77ECEc30';
+  const logLines: string[] = [];
+  let registerContextGraph: ReturnType<typeof vi.fn>;
+  let list: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    logLines.length = 0;
+    vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      logLines.push(args.map(String).join(' '));
+    });
+    registerContextGraph = vi.fn().mockResolvedValue({ registered: 'team', onChainId: '7' });
+    list = vi.fn().mockResolvedValue({ onChainId: '7', publishers: [AUTHOR, OTHER] });
+    vi.spyOn(ApiClient, 'connect').mockResolvedValue({ registerContextGraph, publishers: { list } } as unknown as ApiClient);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('sends each --publisher (OT-RFC-76) and prints the list', async () => {
+    await commandProgram().parseAsync([
+      'node', 'dkg', 'context-graph', 'register', 'team', '--publisher', AUTHOR, '--publisher', OTHER, '--pca-account-id', '3',
+    ]);
+    expect(registerContextGraph).toHaveBeenCalledWith('team', expect.objectContaining({ pcaAccountId: '3', publishers: [AUTHOR, OTHER] }));
+    expect(logLines).toContain(`  Publishers: ${AUTHOR}, ${OTHER}`);
+  });
+
+  it('reports only the active list when a repeated registration requests different publishers', async () => {
+    list.mockResolvedValue({ onChainId: '7', publishers: [AUTHOR] });
+    for (const key of [AUTHOR, OTHER]) {
+      await commandProgram().parseAsync(['node', 'dkg', 'context-graph', 'register', 'team', '--publisher', key]);
+    }
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(logLines.filter((line) => line.includes('Publishers:'))).toEqual(Array(2).fill(`  Publishers: ${AUTHOR}`));
+    expect(logLines.join(' ')).not.toContain(OTHER);
+  });
+
+  it('preserves registration success without claiming an unverified list', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    list.mockRejectedValueOnce(new Error('unavailable')).mockResolvedValueOnce({ onChainId: '8', publishers: [OTHER] });
+    for (let i = 0; i < 2; i++) {
+      await commandProgram().parseAsync(['node', 'dkg', 'context-graph', 'register', 'team', '--publisher', OTHER]);
+    }
+    expect(logLines.join(' ')).not.toContain(OTHER);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('dkg context-graph publishers team'));
+    expect(warn).toHaveBeenCalledTimes(2);
+  });
+
+  it('sends no list without --publisher, so the node lists its own keys', async () => {
+    await commandProgram().parseAsync(['node', 'dkg', 'context-graph', 'register', 'team']);
+    expect(registerContextGraph.mock.calls[0][1]).not.toHaveProperty('publishers');
+    expect(list).not.toHaveBeenCalled();
+    expect(logLines.some((line) => line.includes('Publishers:'))).toBe(false);
+  });
+});
+
+describe('dkg context-graph publishers / add-publisher / remove-publisher (OT-RFC-76)', () => {
+  const AUTHOR = '0x8ba1f109551bD432803012645Ac136ddd64DBA72';
+  const OTHER = '0x2546BcD3c84621e976D8185a91A922aE77ECEc30';
+  const logLines: string[] = [];
+  const errorLines: string[] = [];
+  let publishers: { list: ReturnType<typeof vi.fn>; add: ReturnType<typeof vi.fn>; remove: ReturnType<typeof vi.fn> };
+
+  beforeEach(() => {
+    logLines.length = 0;
+    errorLines.length = 0;
+    vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => { logLines.push(args.map(String).join(' ')); });
+    vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => { errorLines.push(args.map(String).join(' ')); });
+    vi.spyOn(process, 'exit').mockImplementation(((code?: number) => {
+      throw new Error(`process.exit(${code})`);
+    }) as typeof process.exit);
+    publishers = {
+      list: vi.fn().mockResolvedValue({ contextGraphId: 'team', onChainId: '7', publishers: [AUTHOR, OTHER] }),
+      add: vi.fn().mockResolvedValue({ contextGraphId: 'team', onChainId: '7', publishers: [AUTHOR, OTHER], changed: [OTHER], txHash: '0xfeed' }),
+      remove: vi.fn().mockResolvedValue({ contextGraphId: 'team', onChainId: '7', publishers: [], changed: [], txHash: '0xbeef' }),
+    };
+    vi.spyOn(ApiClient, 'connect').mockResolvedValue({ publishers } as unknown as ApiClient);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const run = (...args: string[]) => commandProgram().parseAsync(['node', 'dkg', 'context-graph', ...args]);
+
+  it('prints the list, and says when it is empty', async () => {
+    await run('publishers', 'team');
+    expect(publishers.list).toHaveBeenCalledWith('team');
+    expect(logLines).toEqual(['Publishers of "team" (on-chain id 7):', `  ${AUTHOR}`, `  ${OTHER}`]);
+    publishers.list.mockResolvedValueOnce({ contextGraphId: 'team', onChainId: '7', publishers: [] });
+    logLines.length = 0;
+    await run('publishers', 'team');
+    expect(logLines).toEqual(['"team" lists no publishers: nobody can publish into it while it is curated.']);
+  });
+
+  it('adds each --publisher and prints the change and the list after it', async () => {
+    await run('add-publisher', 'team', '--publisher', AUTHOR, '--publisher', OTHER);
+    expect(publishers.add).toHaveBeenCalledWith('team', [AUTHOR, OTHER]);
+    expect(logLines).toEqual([`Added: ${OTHER}`, '  Transaction: 0xfeed', `  Publishers at receipt block:  ${AUTHOR}, ${OTHER}`]);
+  });
+
+  it('reports an unchanged list and distinguishes an empty list from an unavailable one', async () => {
+    await run('remove-publisher', 'team', '--publisher', AUTHOR);
+    expect(publishers.remove).toHaveBeenCalledWith('team', [AUTHOR]);
+    expect(logLines).toEqual([
+      'No publisher keys changed.',
+      '  Transaction: 0xbeef',
+      '  Publishers at receipt block:  (none)',
+    ]);
+    publishers.add.mockResolvedValueOnce({ contextGraphId: 'team', onChainId: '7', publishers: null, changed: [AUTHOR], txHash: '0xabc' });
+    logLines.length = 0;
+    await run('add-publisher', 'team', '--publisher', AUTHOR);
+    expect(logLines).toEqual([`Added: ${AUTHOR}`, '  Transaction: 0xabc', expect.stringContaining('list unavailable')]);
+  });
+
+  it('exits non-zero without a key, and on a refusal', async () => {
+    await expect(run('add-publisher', 'team')).rejects.toThrow('process.exit(1)');
+    expect(errorLines).toEqual(['Name at least one key with --publisher <address>.']);
+    expect(publishers.add).not.toHaveBeenCalled();
+    publishers.list.mockRejectedValueOnce(new Error('not registered on-chain'));
+    await expect(run('publishers', 'team')).rejects.toThrow('process.exit(1)');
+    expect(errorLines[1]).toBe('not registered on-chain');
+  });
+});

@@ -43,6 +43,7 @@ const routes: Route[] = [
   { name: 'publisher legacy job', path: '/api/publisher/jobs/job', run: handlePublisherRoutes },
   { name: 'publisher legacy payload', path: '/api/publisher/jobs/job/payload', run: handlePublisherRoutes },
   { name: 'publisher scoped inventory', path: `/api/publisher/jobs?contextGraphId=${CG}`, run: handlePublisherRoutes },
+  { name: 'OT-RFC-76 publisher list', path: `/api/context-graph/${CG}/publishers`, run: handleContextGraphRoutes },
   membersRoute,
 ];
 const previousWorker = daemonState.promoteWorkerAvailable;
@@ -73,7 +74,7 @@ function fixture(route: Route, decision: ContextGraphReadAuthorityDecision, oper
     listCclEvaluations: read, evaluateCclPolicy: read, listCclPolicies: read, resolveCclPolicy: read,
     assertion: { history: read, query: read, listPromoteAsyncJobs: vi.fn(async () => []), getPromoteAsyncStatus: vi.fn(async () => job) },
     readContextGraphNamedGraphStats: vi.fn<DKGAgent['readContextGraphNamedGraphStats']>(async () => []),
-    listSubGraphs: vi.fn(async () => []), getContextGraphAllowedAgents: read, query,
+    listSubGraphs: vi.fn(async () => []), getContextGraphAllowedAgents: read, getContextGraphPublishers: read, query,
     canReadContextGraph: vi.fn(async () => decision.outcome === 'allowed'),
   };
   const publisherControl = { describeConfiguredRetryState: () => ({ autoRetryEligible: false }), lookupKnowledgeAssetVmPublishJobByIntent: read,

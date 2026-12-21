@@ -6,7 +6,7 @@ import type { ContextGraphPolicyV1 } from '@origintrail-official/dkg-core';
 import {
   RFC64_POLICY_CELLS_V1,
   classifyRfc64PolicyCellV1,
-} from '../src/rfc64/policy-cell-v1.js';
+} from '../src/index.js';
 
 const OWNER = '0x1111111111111111111111111111111111111111' as const;
 const CURATOR = '0x2222222222222222222222222222222222222222' as const;

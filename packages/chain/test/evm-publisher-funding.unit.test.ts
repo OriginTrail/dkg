@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { reconcilePublisherCandidateFunding, type PublisherFundingSelection, type PublisherPcaPricingEvidence } from '../src/evm-publisher-funding.js';
+import { pcaCoveredCandidatesFirst, reconcilePublisherCandidateFunding, type PublisherFundingSelection, type PublisherPcaPricingEvidence } from '../src/evm-publisher-funding.js';
 import { InsufficientPublisherFundsError, PcaFundingUnknownError } from '../src/evm-adapter-errors.js';
 
 type Candidate = { address: string; publishEpochs: number; tokenAmount: bigint; pcaPricing: PublisherPcaPricingEvidence };
@@ -109,5 +109,26 @@ describe('EVM publish funding candidate ownership', () => {
       reprice, conviction: () => undefined,
     })).rejects.toBe(error);
     expect(reprice).not.toHaveBeenCalled();
+  });
+});
+
+describe('pcaCoveredCandidatesFirst (OT-RFC-76 payer preference)', () => {
+  type Priced = { address: string; pricingSource?: 'pca' | 'direct' };
+
+  it('puts PCA-covered wallets first and keeps the rotation order within each group', () => {
+    const pool: readonly Priced[] = Object.freeze([
+      { address: 'direct-1', pricingSource: 'direct' as const },
+      { address: 'pca-1', pricingSource: 'pca' as const },
+      { address: 'direct-2', pricingSource: 'direct' as const },
+      { address: 'pca-2', pricingSource: 'pca' as const },
+    ]);
+    expect(pcaCoveredCandidatesFirst(pool).map((c) => c.address)).toEqual(['pca-1', 'pca-2', 'direct-1', 'direct-2']);
+    expect(pool.map((c) => c.address)).toEqual(['direct-1', 'pca-1', 'direct-2', 'pca-2']);
+  });
+
+  it('leaves a pool with no PCA-covered wallet, or an unpriced one, in its order', () => {
+    const pool: Priced[] = [{ address: 'a', pricingSource: 'direct' }, { address: 'b' }, { address: 'c', pricingSource: 'direct' }];
+    expect(pcaCoveredCandidatesFirst(pool).map((c) => c.address)).toEqual(['a', 'b', 'c']);
+    expect(pcaCoveredCandidatesFirst([])).toEqual([]);
   });
 });

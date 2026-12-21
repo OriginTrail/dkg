@@ -18,6 +18,11 @@ import {
   type EvmAddressV1,
 } from '@origintrail-official/dkg-core';
 
+/**
+ * Keep the V1 labels stable for existing consumers. On ContextGraphs 10.1.0+
+ * use the graph's publisher list to authorize an author. These labels only
+ * describe the original policy and cannot grant permission on that facade.
+ */
 export type Rfc64VmPublisherAuthorizationModeV1 =
   | 'any-wallet'
   | 'direct-eoa-or-safe'
