@@ -226,8 +226,11 @@ describe('Blazegraph streamed SELECT', () => {
   it('ends the ordinary deadline at dispatch even if fetch setup crosses it', async () => {
     vi.useFakeTimers();
     try {
-      setFetch(() => {
+      setFetch(({ init }) => {
+        const signal = init?.signal;
+        if (!signal) throw new Error('missing signal');
         vi.advanceTimersByTime(25);
+        signal.throwIfAborted();
         return json(answer(1));
       });
       const store = new BlazegraphStore(URL_BASE, { timeout: 20 });
