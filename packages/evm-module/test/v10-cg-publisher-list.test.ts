@@ -193,12 +193,20 @@ describe('@integration OT-RFC-76 — publisher lists gate the KA author', functi
   }
 
   it('a listed author’s KA enters, sent and paid by a wallet that is on no list', async () => {
+    const deposit = ethers.parseEther('100');
+    await f.Params.connect(f.accounts[0]).setContextGraphRegistrationDeposit(deposit);
+    await f.Token.mint(owner.address, deposit);
+    await f.Token.connect(owner).approve(await f.Facade.getAddress(), deposit);
     const cgId = await createCuratedGraph(owner, [author.address]);
     const { params, reservedKaId, tokenAmount } = await publishParams(author, cgId);
     await fund(sender, tokenAmount);
+    const balance = await f.Token.balanceOf(sender.address);
+    expect(await f.CGS.getRegistrationEscrow(cgId)).to.equal(deposit);
 
     await f.KAL.connect(sender).publish(params);
 
+    expect(await f.Token.balanceOf(sender.address)).to.equal(balance - tokenAmount);
+    expect(await f.CGS.getRegistrationEscrow(cgId)).to.equal(deposit);
     expect(await f.KAS.ownerOf(reservedKaId)).to.equal(author.address);
     expect(await f.KAS.getMerkleRootPublisherByIndex(reservedKaId, 0)).to.equal(sender.address);
     expect(await f.CGS.kaToContextGraph(reservedKaId)).to.equal(cgId);
@@ -324,6 +332,12 @@ describe('@integration OT-RFC-76 — publisher lists gate the KA author', functi
     expect(await f.KAL.contextGraphs()).to.equal(addr);
     expect(await next.getPublishers(cgId)).to.deep.equal([owner.address, sender.address, author.address]);
     expect(await next.isAuthorizedAuthor(cgId, pcaOwner.address)).to.equal(false);
+    // A read-only key omitted from the switch roster can regain read access
+    // without ever gaining permission to author into the graph.
+    expect(await next.isAuthorizedAuthor(cgId, stranger.address)).to.equal(false);
+    await next.connect(owner).addParticipantAgent(cgId, stranger.address);
+    expect(await f.CGS.getParticipantAgents(cgId)).to.include(stranger.address);
+    expect(await next.isAuthorizedAuthor(cgId, stranger.address)).to.equal(false);
     const { params, reservedKaId, tokenAmount } = await publishParams(author, cgId);
     await fund(sender, tokenAmount);
     await f.KAL.connect(sender).publish(params);
@@ -395,7 +409,7 @@ describe('@integration OT-RFC-76 — publisher lists gate the KA author', functi
         expect(data.slice(0, 10)).to.equal('0x73e9ea27');
         const to = await f.HubContract.getContractAddress('ContextGraphs');
         const tx = await owner.sendTransaction({ to, data });
-        const receipt = await tx.wait();
+        const receipt: ethers.TransactionReceipt | null = await tx.wait();
         if (!receipt) throw new Error('Missing graph registration receipt');
 
         // The existing worker settles registration from storage's log.

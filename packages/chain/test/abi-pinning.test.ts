@@ -403,6 +403,25 @@ describe('ABI pin digest — detects silent contract surface drift [CH-5]', () =
 });
 
 describe('ABI content sanity — required event/error surfaces are present [CH-5 / CH-6]', () => {
+  it('ContextGraphs keeps the read roster and publisher list in distinct ordered tuple slots', () => {
+    const abi = JSON.parse(readFileSync(join(ABI_DIR, 'ContextGraphs.json'), 'utf8')) as AbiEntry[];
+    const create = abi.find((entry) => entry.type === 'function' && entry.name === 'createContextGraphWithPublishers');
+    expect(create?.inputs).toEqual([
+      expect.objectContaining({
+        type: 'tuple',
+        components: [
+          ['participantAgents', 'address[]'],
+          ['publishers', 'address[]'],
+          ['metadataBatchId', 'uint256'],
+          ['accessPolicy', 'uint8'],
+          ['publishPolicy', 'uint8'],
+          ['sponsorAccountId', 'uint256'],
+          ['nameHash', 'bytes32'],
+        ].map(([name, type]) => expect.objectContaining({ name, type })),
+      }),
+    ]);
+  });
+
   it('PublishingConviction keeps coverPublishingCost input names ABI-stable', () => {
     const abi = JSON.parse(
       readFileSync(join(ABI_DIR, 'PublishingConviction.json'), 'utf8'),

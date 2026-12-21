@@ -1,6 +1,8 @@
 import * as fs from 'fs';
+import * as path from 'path';
 
-import { Interface, getAddress } from 'ethers';
+import { Interface, MaxUint256, ZeroAddress, getAddress } from 'ethers';
+import type { HardhatRuntimeEnvironment } from 'hardhat/types';
 
 /**
  * OT-RFC-76 audited extras: authors to list on existing graphs in the switch
@@ -16,15 +18,32 @@ export function loadExtraPublishers(file: string): ExtraPublishers | undefined {
     contextGraphIds?: unknown;
     publishers?: unknown;
   };
-  const ids = raw.contextGraphIds ?? [];
-  const publishers = raw.publishers ?? [];
+  const ids = raw?.contextGraphIds;
+  const publishers = raw?.publishers;
   if (!Array.isArray(ids) || !Array.isArray(publishers) || ids.length !== publishers.length) {
     throw new Error(`OT-RFC-76: ${file} needs contextGraphIds and publishers of equal length`);
   }
   return {
-    contextGraphIds: ids.map((id) => BigInt(String(id))),
-    publishers: publishers.map((p) => getAddress(String(p))),
+    contextGraphIds: ids.map((id) => {
+      if ((typeof id !== 'string' && !Number.isSafeInteger(id)) || !/^[1-9]\d*$/.test(String(id)) || BigInt(id) > MaxUint256) {
+        throw new Error(`OT-RFC-76: invalid context graph id in ${file}: ${id}`);
+      }
+      return BigInt(id);
+    }),
+    publishers: publishers.map((p) => {
+      const publisher = typeof p === 'string' ? getAddress(p) : ZeroAddress;
+      if (publisher === ZeroAddress) {
+        throw new Error(`OT-RFC-76: invalid publisher in ${file}: ${p}`);
+      }
+      return publisher;
+    }),
   };
+}
+
+/** Preflight in 050a and build the same calls before deploying the facade in 051. */
+export function publisherSwitchCalls(hre: HardhatRuntimeEnvironment): string[] {
+  const file = path.join(hre.config.paths.deployments, `${hre.network.name}_ot_rfc_76_extra_publishers.json`);
+  return existingGraphExtrasCalls(hre.helpers.getAbi('ContextGraphs'), loadExtraPublishers(file));
 }
 
 /**
