@@ -1,3 +1,4 @@
+import { readSyncNotServableReply, type SyncNotServable } from '../not-servable.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 export type { SyncPageFetchOptions } from './sync-page-fetch-options.js';
 import { eligibleDurableBoundarySource, type VerifiedDurableBoundary } from '../durable-recovery-boundary-seed.js';
@@ -182,6 +183,7 @@ function createResponderSessionId(includeSharedMemory: boolean, phase: SyncPhase
 }
 
 interface SyncPageResultFields {
+  refusal?: SyncNotServable;
   quads: Quad[];
   /** Absolute raw responder row coordinate for every retained quad. */
   quadRawOffsets?: number[];
@@ -1217,9 +1219,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     // graph boundaries, materialize only exact KAs, and advance to the last
     // certified offset. Throwing here discarded every accepted page and made
     // an unstable relay replay the entire round forever. Keep this narrowly on
-    // durable DATA transport failures: denials, parse/integrity failures,
-    // responder-session invalidation, metadata, and recovery retain their
-    // existing fail-closed error semantics.
+    // durable DATA transport failures. Keep any refusal for the peer hold.
     if (
       !includeSharedMemory
       && phase === 'data'
@@ -1234,7 +1234,9 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
         `Durable data transport interrupted after ${allQuads.length} accepted triples for "${contextGraphId}"; returning a verifiable prefix at raw offset ${offset}`,
       );
       phaseTelemetry.finish('timed_out', allQuads.length);
+      const refusal = readSyncNotServableReply(err);
       return acceptedIncompletePrefixResult({
+        ...(refusal && { refusal }),
         quads: allQuads,
         ...(hasCompleteQuadRawOffsetMapping
           ? { quadRawOffsets: allQuadRawOffsets }
@@ -1254,10 +1256,8 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     // Selected RFC-64 SWM metadata has a stricter all-or-nothing activation
     // boundary than its transfer boundary. Once at least one page from this
     // exact scoped responder session has passed decode/parse/accumulation
-    // checks, a later retryable TRANSPORT exhaustion may return that validated
-    // prefix to its single in-memory owner. The owner retains it with this
-    // checkpoint/session and never exposes it to Blazegraph until the metadata
-    // response completes and the ordinary SWM verification path runs.
+    // checks, a transport interruption may return a private prefix to its owner.
+    // No rows reach the store before completion and ordinary SWM verification.
     //
     // Keep this narrower than `isSyncBackoffWorthyError`: responder denials,
     // validation/integrity rejection, local request construction/signing, and

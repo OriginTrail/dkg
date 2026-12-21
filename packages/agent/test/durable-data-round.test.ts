@@ -12,6 +12,8 @@ import {
 } from '../src/sync/requester/durable-data-round.js';
 import { planBoundedGraphScopedDurableBatch } from '../src/sync/durable-integrity.js';
 import { estimateQuadHeapBytes } from '../src/sync/memory-telemetry.js';
+import { formatSyncNotServable } from '../src/sync/not-servable.js';
+import { observeSyncPageFetch, SyncPeerGraphHolds } from '../src/sync/requester/peer-graph-holds.js';
 import { fetchSyncPages, type SyncPageProgress } from '../src/sync/requester/page-fetch.js';
 
 const CG_ID = 'durable-round-cg';
@@ -375,7 +377,7 @@ describe('full-graph durable data round boundary', () => {
       .toBeLessThan(manifest.manifestRowCount);
   });
 
-  it.each(['complete', 'bounded', 'transport', 'abort', 'parse'] as const)(
+  it.each(['complete', 'bounded', 'transport', 'refused', 'abort', 'parse'] as const)(
     'retains the verified raw cursor before settlement after %s fetch', async (ending) => {
       const responder = syntheticResponder(syntheticManifest(6, 5));
       const checkpointStore = new MemorySyncCheckpointStore();
@@ -392,6 +394,7 @@ describe('full-graph durable data round boundary', () => {
         shouldStopAfterPage: ending === 'bounded' ? () => true : undefined,
         send: async (...args) => {
           if (++calls === 2) {
+            if (ending === 'refused') throw new Error(formatSyncNotServable('too-large', 60_000));
             if (ending === 'transport') throw new Error('stream reset');
             if (ending === 'abort') { controller.abort(new Error('caller cancelled')); throw controller.signal.reason; }
           }
@@ -409,6 +412,14 @@ describe('full-graph durable data round boundary', () => {
         expect(result.rawResumedFromOffset).toBe(7);
         expect(result.rawNextOffset).toBeGreaterThan(7);
         expect(result.completed).toBe(ending === 'complete');
+        const holds = new SyncPeerGraphHolds();
+        await observeSyncPageFetch(holds, { peerId: remotePeerId, contextGraphId: CG_ID, scope: 'data' }, pending, () => {});
+        if (ending === 'refused') {
+          expect(result.quads.length).toBeGreaterThan(0);
+          expect(holds.current(remotePeerId, CG_ID, 'data')).toMatchObject({ reason: 'too-large', refusals: 1 });
+        } else {
+          expect(holds.snapshot()).toEqual([]);
+        }
       }
       expect(checkpointStore.get(key)).toMatchObject({ offset: 5, responderSessionOffset: 7,
         manifestDigest: DIGEST, manifestPrefixDigest: PREFIX, responderSessionId: 'stored-session' });

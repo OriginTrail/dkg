@@ -186,20 +186,21 @@ export function observeSyncPageFetch(
     /** From {@link syncPeerGraphHoldScope}; `undefined` for a fetch holds do not apply to. */
     readonly scope: string | undefined;
   },
-  outcome: Promise<{ readonly completed: boolean }>,
+  outcome: Promise<{ readonly completed: boolean; readonly refusal?: SyncNotServable }>,
   onHold: (hold: SyncPeerGraphHold) => void,
 ): Promise<void> {
   const { scope } = fetch;
   if (scope === undefined) return outcome.then(() => {}, () => {});
+  const refused = (reply: SyncNotServable | null | undefined) => {
+    const hold = reply && holds.refused(fetch.peerId, fetch.contextGraphId, scope, reply);
+    if (hold) onHold(hold);
+  };
   return outcome.then(
     (result) => {
       if (result.completed) holds.served(fetch.peerId, fetch.contextGraphId, scope);
+      else refused(result.refusal);
     },
-    (error: unknown) => {
-      const reply = readSyncNotServableReply(error);
-      const hold = reply && holds.refused(fetch.peerId, fetch.contextGraphId, scope, reply);
-      if (hold) onHold(hold);
-    },
+    (error: unknown) => refused(readSyncNotServableReply(error)),
   ).catch(() => {
     // Reporting a hold must not turn an observed fetch into an unhandled rejection.
   });
