@@ -557,10 +557,9 @@ contract ContextGraphs is INamed, IVersioned, ContractStatus, IInitializable, Re
         }
     }
 
-    /// @notice Audited extras of the fill: add `publishers[i]` to existing graph
-    ///         `contextGraphIds[i]`. Hub only, before the fill is closed. The
-    ///         graph's own list is written first, so its owner and roster keep
-    ///         their place.
+    /// @notice Audited extras for unwritten legacy curated graphs only. Submit
+    ///         all extras for a graph together, before the fill or owner edits
+    ///         write its list. The graph's owner and roster keep their place.
     function addExistingGraphPublishers(
         uint256[] calldata contextGraphIds,
         address[] calldata publishers
@@ -571,11 +570,22 @@ contract ContextGraphs is INamed, IVersioned, ContractStatus, IInitializable, Re
             revert KnowledgeAssetsLib.InvalidContextGraphConfig("length mismatch");
         }
         uint256 latestId = contextGraphStorage.getLatestContextGraphId();
+        // Validate every target before writing any list. Several entries in
+        // this batch may name the same graph, including non-adjacent entries.
         for (uint256 i; i < contextGraphIds.length; ) {
             uint256 id = contextGraphIds[i];
             if (id == 0 || id > latestId) {
                 revert KnowledgeAssetsLib.InvalidContextGraphConfig("unknown context graph");
             }
+            if (!_isUnwrittenLegacyList(id)) {
+                revert KnowledgeAssetsLib.InvalidContextGraphConfig("not an unwritten legacy graph");
+            }
+            unchecked {
+                ++i;
+            }
+        }
+        for (uint256 i; i < contextGraphIds.length; ) {
+            uint256 id = contextGraphIds[i];
             _settleLegacyList(id);
             list.addPublisher(id, publishers[i]);
             unchecked {

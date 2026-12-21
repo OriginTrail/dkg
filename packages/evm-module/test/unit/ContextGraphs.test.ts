@@ -1137,6 +1137,28 @@ describe('@unit ContextGraphs (facade)', () => {
           .withArgs('unknown context graph');
       });
 
+      it('restricts audited extras to unwritten legacy curated graphs even before fill closure', async () => {
+        const a = await legacyGraph(accounts[1].address, [], 0, accounts[1].address);
+        const b = await legacyGraph(accounts[2].address, [], 0, accounts[2].address);
+        const open = await legacyGraph(accounts[3].address, [], 1, ethers.ZeroAddress);
+        const fresh = await createWithPublishers(accounts[0], [accounts[4].address]);
+        const extras = (ids: bigint[]) => Facade.connect(accounts[0]).addExistingGraphPublishers(
+          ids, ids.map((_, i) => accounts[5 + i].address),
+        );
+        for (const id of [open, fresh]) {
+          await expect(extras([a, id])).to.be.revertedWithCustomError(Facade, 'InvalidContextGraphConfig')
+            .withArgs('not an unwritten legacy graph');
+          expect(await Lists.hasList(a)).to.equal(false);
+        }
+        expect(await Lists.getPublishers(fresh)).to.deep.equal([accounts[4].address]);
+        await extras([a, b, a]);
+        expect(await Lists.getPublishers(a)).to.deep.equal([accounts[1].address, accounts[5].address, accounts[7].address]);
+        await Facade.connect(accounts[1]).removePublishers(a, [accounts[5].address]);
+        await expect(extras([a])).to.be.revertedWithCustomError(Facade, 'InvalidContextGraphConfig')
+          .withArgs('not an unwritten legacy graph');
+        expect(await Facade.isAuthorizedAuthor(a, accounts[5].address)).to.equal(false);
+      });
+
       it('closes for good; a graph still without a list keeps the fallback until its owner’s first change', async () => {
         const cgId = await legacyGraph(accounts[1].address, [], 0, accounts[1].address);
         await expect(Facade.connect(accounts[0]).closeExistingGraphFill()).to.emit(Lists, 'ExistingGraphFillClosed');
