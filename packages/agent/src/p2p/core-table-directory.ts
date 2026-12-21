@@ -21,6 +21,7 @@ export interface CoreTableMember {
   readonly stakeRank: number;
   readonly peerId?: string;
   readonly source?: CoreTablePeerSource;
+  readonly alternatives?: readonly string[];
 }
 
 export interface CoreTableSnapshot {
@@ -38,7 +39,7 @@ export interface CoreTableDirectoryPorts {
   /** Read the table; `fresh` bypasses chain-side caches. */
   readTable(fresh: boolean): Promise<readonly CoreTableNode[]>;
   /** Core profiles from the agents phonebook, newest first. */
-  findCoreProfiles(limit: number): Promise<readonly CoreProfileHint[]>;
+  findCoreProfiles(limit: number, signal?: AbortSignal): Promise<readonly CoreProfileHint[]>;
   /** 0n when the address holds no identity. */
   identityIdForAddress?(address: string): Promise<bigint>;
   /** The publisher's own identity, 0n for none. */
@@ -77,7 +78,7 @@ export class CoreTableDirectory {
   private reading?: Promise<readonly CoreTableNode[]>;
   /** identity → peer, per chain, from ACKs whose signer verified for that identity. */
   private readonly ackPeers = new Map<bigint, string>();
-  private readonly phonebookPeers = new Map<bigint, string>();
+  private readonly phonebookPeers = new Map<bigint, string[]>();
   private readonly addressIdentity = new Map<string, { identityId: bigint; at: number }>();
   private selfIdentity?: { identityId: bigint; at: number };
 
@@ -102,27 +103,31 @@ export class CoreTableDirectory {
    * to or when the cached read is older than {@link CORE_TABLE_CACHE_MS}; a
    * failed read falls back to the last table read, and throws without one.
    */
-  async snapshot(options: { fresh?: boolean } = {}): Promise<CoreTableSnapshot> {
+  async snapshot(options: { fresh?: boolean; signal?: AbortSignal } = {}): Promise<CoreTableSnapshot> {
     const cached = this.cached;
     let fresh = options.fresh === true || !cached || this.now() - cached.readAt >= CORE_TABLE_CACHE_MS;
     let nodes = cached?.nodes ?? [];
     if (fresh) {
       try {
         nodes = await this.read(options.fresh === true);
-        await this.refreshPhonebook(nodes);
+        options.signal?.throwIfAborted();
+        await this.refreshPhonebook(nodes, options.signal);
       } catch (err) {
         if (!cached) throw err;
         fresh = false;
       }
     }
+    options.signal?.throwIfAborted();
     const selfIdentity = await this.ownIdentity();
     const members = nodes.map((node, stakeRank): CoreTableMember => {
       const base = { identityId: node.identityId, stake: node.stake, stakeRank };
       if (selfIdentity === node.identityId) return { ...base, peerId: this.ports.selfPeerId, source: 'self' };
       const ackPeer = this.ackPeers.get(node.identityId);
-      if (ackPeer) return { ...base, peerId: ackPeer, source: 'ack' };
-      const phonebookPeer = this.phonebookPeers.get(node.identityId);
-      return phonebookPeer ? { ...base, peerId: phonebookPeer, source: 'phonebook' } : base;
+      const profiles = this.phonebookPeers.get(node.identityId) ?? [];
+      const peerId = ackPeer ?? profiles[0];
+      if (!peerId) return base;
+      const alternatives = profiles.filter(peer => peer !== peerId);
+      return { ...base, peerId, source: ackPeer ? 'ack' : 'phonebook', ...(alternatives.length ? { alternatives } : {}) };
     });
     return { members, fresh };
   }
@@ -152,31 +157,31 @@ export class CoreTableDirectory {
     return this.selfIdentity.identityId;
   }
 
-  /** Map unmapped members through profile addresses; a failed read keeps the last mapping. */
-  private async refreshPhonebook(nodes: readonly CoreTableNode[]): Promise<void> {
+  /** Keep current routes even for previously verified identities that may change peers. */
+  private async refreshPhonebook(nodes: readonly CoreTableNode[], signal?: AbortSignal): Promise<void> {
     const lookup = this.ports.identityIdForAddress?.bind(this.ports);
     if (!lookup) return;
     const members = new Set(nodes.map((node) => node.identityId));
-    const wanted = new Set([...members].filter((identity) => !this.ackPeers.has(identity)));
-    if (wanted.size === 0) return;
+    if (!members.size) return;
     let profiles: readonly CoreProfileHint[];
     try {
-      profiles = await this.ports.findCoreProfiles(CORE_TABLE_PROFILE_LIMIT);
+      profiles = await this.ports.findCoreProfiles(CORE_TABLE_PROFILE_LIMIT, signal);
     } catch {
       return;
     }
     const now = this.now();
-    const byAddress = new Map<string, string>();
+    const byAddress = new Set<string>();
     for (const profile of profiles) {
       if (!ADDRESS.test(profile.agentAddress) || profile.peerId.length === 0) continue;
       const address = profile.agentAddress.toLowerCase();
-      if (!byAddress.has(address)) byAddress.set(address, profile.peerId);
+      byAddress.add(address);
     }
     const uncached = [...byAddress.keys()].filter((address) => {
       const cached = this.addressIdentity.get(address);
       return !cached || now - cached.at >= CORE_TABLE_ADDRESS_CACHE_MS;
     }).slice(0, CORE_TABLE_LOOKUPS_PER_REFRESH);
     for (let offset = 0; offset < uncached.length; offset += LOOKUP_CONCURRENCY) {
+      signal?.throwIfAborted();
       await Promise.all(uncached.slice(offset, offset + LOOKUP_CONCURRENCY).map(async (address) => {
         try {
           remember(this.addressIdentity, address, { identityId: await lookup(address), at: now });
@@ -185,12 +190,16 @@ export class CoreTableDirectory {
         }
       }));
     }
-    const mapped = new Map<bigint, string>();
-    for (const [address, peerId] of byAddress) {
-      const identityId = this.addressIdentity.get(address)?.identityId;
-      if (identityId !== undefined && wanted.has(identityId) && !mapped.has(identityId)) mapped.set(identityId, peerId);
+    signal?.throwIfAborted();
+    const mapped = new Map<bigint, string[]>();
+    for (const { agentAddress, peerId } of profiles) {
+      const identityId = this.addressIdentity.get(agentAddress.toLowerCase())?.identityId;
+      if (!peerId || !identityId || !members.has(identityId)) continue;
+      const peers = mapped.get(identityId) ?? [];
+      if (peers.length < 3 && !peers.includes(peerId)) peers.push(peerId);
+      mapped.set(identityId, peers);
     }
     for (const identity of this.phonebookPeers.keys()) if (!members.has(identity)) this.phonebookPeers.delete(identity);
-    for (const [identityId, peerId] of mapped) remember(this.phonebookPeers, identityId, peerId);
+    for (const [identityId, peers] of mapped) remember(this.phonebookPeers, identityId, peers);
   }
 }

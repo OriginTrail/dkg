@@ -15,6 +15,7 @@ import { ACKCollector, type ACKRoundSettlement } from '@origintrail-official/dkg
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { DKGAgent, buildAgentProfile } from '../src/index.js';
+import { AGENT_DATED_PEER_PREDICATE } from '../src/agent-profile-updates.js';
 import { PeerSyncSession } from '../src/sync/peer-sync-session.js';
 import type { PeerCapabilityRegistry } from '../src/p2p/peer-capability.js';
 
@@ -93,6 +94,7 @@ async function buildPublisher(opts: {
   candidateSource?: 'sharding-table' | 'connected';
   /** A chain adapter that cannot list its table, or whose read fails. */
   tableRead?: 'missing' | 'failing';
+  denied?: string;
 }) {
   const chain = new MockChainAdapter();
   for (const fixture of opts.table) chain.seedIdentity(fixture.wallet.address, fixture.identityId);
@@ -129,10 +131,10 @@ async function buildPublisher(opts: {
   const cores = new Map(opts.table.map((fixture) => [fixture.peerId, fixture]));
   internals.getPeerProtocols = async (peerId) => cores.has(peerId) ? [PROTOCOL_STORAGE_ACK] : [];
   internals.networkAdmissionCoordinator = {
-    enabled: false,
-    isAcceptedPeer: () => true,
-    isRejectedPeer: () => false,
-    verifiedSameNetworkPeerIds: () => new Set(),
+    enabled: opts.denied !== undefined,
+    isAcceptedPeer: (id: string) => id !== opts.denied,
+    isRejectedPeer: (id: string) => connected.includes(id) && id === opts.denied,
+    verifiedSameNetworkPeerIds: () => new Set(connected.filter(id => id !== opts.denied)),
     preflightPeerAdmission: async (peerIds: Iterable<string>) => ({ checked: [...peerIds].length, admitted: 0, unresolved: 0 }),
   };
   internals.lastKnownRequiredACKs = opts.requiredACKs;
@@ -197,6 +199,18 @@ function incidentTable() {
 afterEach(() => { vi.restoreAllMocks(); });
 
 describe('StorageACK candidates from the sharding table', () => {
+  it('dials a candidate but sends it no ACK request when network admission fails', async () => {
+    const healthy = core(1), denied = core(2), newPeer = core(3);
+    const publisher = await buildPublisher({
+      table: [healthy, denied, newPeer], connected: [healthy], requiredACKs: 2, denied: denied.peerId,
+    });
+    const result = await publisher.collect();
+    expect(publisher.dials).toContain(denied.peerId);
+    expect(publisher.requests.has(denied.peerId)).toBe(false);
+    expect([...publisher.requests.keys()].sort()).toEqual([healthy.peerId, newPeer.peerId]);
+    expect(result.acks).toHaveLength(2);
+  });
+
   it('reaches quorum when most connected Cores decline and healthy table Cores are not connected', async () => {
     const { connected, tableOnly, table } = incidentTable();
     const publisher = await buildPublisher({ table, connected, requiredACKs: 3 });
@@ -309,6 +323,17 @@ describe('agents phonebook for StorageACK rounds', () => {
 
     enabled.mockImplementation(() => { throw new Error('narrow host'); });
     expect(() => agent.primeStorageACKPhonebook()).not.toThrow();
+  });
+
+  it('orders two peers on one wallet by the date of each peer', async () => {
+    const agent = await bareAgent();
+    const agentAddress = '0x' + '21'.repeat(20);
+    for (const [peerId, lastSeen] of [['a-old', '2025-01-01T00:00:00.000Z'], ['z-new', '2025-02-01T00:00:00.000Z']]) {
+      const { quads } = buildAgentProfile({ peerId, agentAddress, name: 'core', skills: [], nodeRole: 'core',
+        lastSeen: '2025-03-01T00:00:00.000Z' });
+      await agent.store.insert([...quads, { ...quads[0]!, predicate: AGENT_DATED_PEER_PREDICATE, object: JSON.stringify(peerId + ' ' + lastSeen) }]);
+    }
+    expect((await agent.discovery.findCoreAgentAddresses({ limit: 2 })).map(p => p.peerId)).toEqual(['z-new', 'a-old']);
   });
 
   it('lists Core profiles that name an address, newest first', async () => {

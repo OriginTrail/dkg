@@ -9,7 +9,7 @@ import {
   computePublishACKDigest,
   computeUpdateACKDigest,
   createGraphKnowledgeAssetScope,
-  withSpan,
+  withSpan, resolveWithinAbort,
   getMetrics,
   type PublishIntentMsg,
   type UpdateIntentMsg,
@@ -47,7 +47,7 @@ export interface ACKCollectorDeps {
    * may return a synchronous pool for backward compatibility or await network
    * admission; consumers must always await the result.
    */
-  getConnectedCorePeers: (protocol?: string) => string[] | Promise<string[]>;
+  getConnectedCorePeers: (protocol?: string, signal?: AbortSignal) => string[] | Promise<string[]>;
   /**
    * Boolean ACK signer pre-flight. Backward-compatible legacy entry
    * point — when only this is provided the rejection log surfaces a
@@ -189,10 +189,16 @@ export class ACKCollector {
   private async resolveConnectedCorePeers(
     protocol: string,
     requiredACKs: number,
+    caller?: AbortSignal,
   ): Promise<string[]> {
+    const limit = AbortSignal.timeout(ACK_TIMEOUT_MS);
+    const signal = caller ? AbortSignal.any([caller, limit]) : limit;
     try {
-      return await this.deps.getConnectedCorePeers(protocol);
+      const peers = await resolveWithinAbort(async () => this.deps.getConnectedCorePeers(protocol, signal), signal);
+      signal.throwIfAborted();
+      return peers ?? [];
     } catch (err) {
+      caller?.throwIfAborted();
       if (err instanceof QuorumUnmetError) throw err;
       const message = err instanceof Error ? err.message : String(err);
       throw new QuorumUnmetError({
@@ -462,7 +468,7 @@ export class ACKCollector {
     // that decode payloads as FinalizationMessages, causing decode errors.
     log(`[ACKCollector] Collecting ACKs via direct P2P (merkleRoot=${ethers.hexlify(merkleRoot).slice(0, 18)}...)`);
 
-    const corePeers = await this.resolveConnectedCorePeers(ackProtocolId, REQUIRED_ACKS);
+    const corePeers = await this.resolveConnectedCorePeers(ackProtocolId, REQUIRED_ACKS, params.signal);
 
     const createDigest = () => {
       log(`[ACKCollector] Requesting ACKs from ${corePeers.length} core peers (need ${REQUIRED_ACKS})`);
@@ -617,7 +623,7 @@ export class ACKCollector {
     const updateAckProtocolId = params.contentScopeVersion === GRAPH_KA_CONTENT_SCOPE_VERSION
       ? PROTOCOL_STORAGE_UPDATE_ACK_V2
       : PROTOCOL_STORAGE_UPDATE_ACK;
-    const corePeers = await this.resolveConnectedCorePeers(updateAckProtocolId, REQUIRED_ACKS);
+    const corePeers = await this.resolveConnectedCorePeers(updateAckProtocolId, REQUIRED_ACKS, params.signal);
 
     // 13-field UPDATE ACK digest — byte-identical to what the peer signs
     // and to `KnowledgeAssetsLifecycle._executeUpdateCore`. The token

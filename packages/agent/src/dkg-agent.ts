@@ -3060,7 +3060,7 @@ export class DKGAgent extends DKGAgentBase {
    */
   private async getACKCandidatePeersAfterAdmission(
     protocol: string | undefined,
-    ctx: OperationContext,
+    ctx: OperationContext, signal?: AbortSignal,
   ): Promise<string[]> {
     const requestedProtocol = protocol ?? PROTOCOL_STORAGE_ACK;
     if (!isStorageACKProtocol(requestedProtocol)) {
@@ -3096,7 +3096,7 @@ export class DKGAgent extends DKGAgentBase {
     });
     const selection = await this.coreTableACKRounds()?.resolve({
       protocol: requestedProtocol, requiredACKs, ackCandidatePeerIds: this.config.ackCandidatePeerIds,
-      localAvailable: this.localACKCandidate().available, resolveRound,
+      localAvailable: this.localACKCandidate().available, resolveRound, signal,
     }) ?? await resolveRound(this.connectedPeerIds());
     return this.logACKCandidatePlan(selection, requestedProtocol, requiredACKs);
   }
@@ -3113,7 +3113,7 @@ export class DKGAgent extends DKGAgentBase {
     const identityIdForAddress = this.chain.getIdentityIdForAddress?.bind(this.chain);
     return coreTableACKRoundsFor(this, this.chain.chainId, () => new CoreTableACKRounds({
       readTable: (fresh) => listTable({ fresh }),
-      findCoreProfiles: (limit) => this.discovery.findCoreAgentAddresses({ limit }),
+      findCoreProfiles: (limit, signal) => this.discovery.findCoreAgentAddresses({ limit, signal }),
       identityIdForAddress,
       selfIdentityId: () => this.chain.getIdentityId(),
       selfPeerId: this.peerId,
@@ -3215,9 +3215,8 @@ export class DKGAgent extends DKGAgentBase {
         await this.gossip.publish(topic, data);
       },
       sendP2P: this.createACKSendP2P(timeoutMs),
-      getConnectedCorePeers: (protocol?: string) => this.getACKCandidatePeersAfterAdmission(
-        protocol,
-        this.ackOperationContext(protocol),
+      getConnectedCorePeers: (protocol?: string, signal?: AbortSignal) => this.getACKCandidatePeersAfterAdmission(
+        protocol, this.ackOperationContext(protocol), signal,
       ),
       log: options.log,
       onRoundSettled: (round) => this.settleACKRound(round),
@@ -3299,9 +3298,8 @@ export class DKGAgent extends DKGAgentBase {
         await this.gossip.publish(topic, data);
       },
       sendP2P: this.createACKSendP2P(undefined, expectedHead),
-      getConnectedCorePeers: (protocol?: string) => this.getACKCandidatePeersAfterAdmission(
-        protocol,
-        this.ackOperationContext(protocol),
+      getConnectedCorePeers: (protocol?: string, signal?: AbortSignal) => this.getACKCandidatePeersAfterAdmission(
+        protocol, this.ackOperationContext(protocol), signal,
       ),
       onRoundSettled: (round) => this.settleACKRound(round),
       verifyIdentity: typeof this.chain.verifyACKIdentity === 'function'
@@ -3448,9 +3446,8 @@ export class DKGAgent extends DKGAgentBase {
         await this.gossip.publish(topic, data);
       },
       sendP2P: this.createACKSendP2P(undefined, expectedHead),
-      getConnectedCorePeers: (protocol?: string) => this.getACKCandidatePeersAfterAdmission(
-        protocol,
-        this.ackOperationContext(protocol),
+      getConnectedCorePeers: (protocol?: string, signal?: AbortSignal) => this.getACKCandidatePeersAfterAdmission(
+        protocol, this.ackOperationContext(protocol), signal,
       ),
       onRoundSettled: (round) => this.settleACKRound(round),
       verifyIdentity: typeof this.chain.verifyACKIdentity === 'function'

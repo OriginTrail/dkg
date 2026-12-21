@@ -191,21 +191,33 @@ export class DiscoveryClient implements AgentPeerDiscovery {
   async findCoreAgentAddresses(options: { limit: number; signal?: AbortSignal }): Promise<{ peerId: string; agentAddress: string }[]> {
     const limit = Math.max(1, Math.min(Math.floor(options.limit), MAX_AGENT_PEER_PAGE_SIZE));
     const result = await this.engine.query(`
-      SELECT DISTINCT (STR(?storedPeerId) AS ?peerId) (STR(?storedAddress) AS ?agentAddress) (STR(?storedLastSeen) AS ?lastSeen) WHERE {
+      SELECT DISTINCT (STR(?storedPeerId) AS ?peerId) (STR(?storedAddress) AS ?agentAddress)
+        (STR(?storedLastSeen) AS ?lastSeen) (STR(?stamp) AS ?datedPeer) WHERE {
         ?agent a <${DKG}Agent> ;
                <${DKG}nodeRole> "core" ;
                <${DKG}peerId> ?storedPeerId ;
                <${DKG}agentAddress> ?storedAddress .
         OPTIONAL { ?agent <${DKG}lastSeen> ?storedLastSeen }
+        OPTIONAL { ?agent <${AGENT_DATED_PEER_PREDICATE}> ?stamp .
+          FILTER(STRSTARTS(STR(?stamp), CONCAT(STR(?storedPeerId), " "))) }
       }
       ORDER BY DESC(?lastSeen)
-      LIMIT ${limit}
+      LIMIT ${MAX_AGENT_PEER_PAGE_SIZE}
     `, { contextGraphId: AGENT_REGISTRY_CONTEXT_GRAPH, signal: options.signal, source: 'discovery.findCoreAgentAddresses' });
     options.signal?.throwIfAborted();
-    return result.bindings.slice(0, limit).map((row) => ({
-      peerId: stripQuotes(row['peerId'] ?? ''),
-      agentAddress: stripQuotes(row['agentAddress'] ?? ''),
-    })).filter((row) => row.peerId.length > 0 && row.agentAddress.length > 0);
+    const now = Date.now();
+    const hints = new Map<string, { peerId: string; agentAddress: string; seen: number }>();
+    for (const row of result.bindings) {
+      const peerId = stripQuotes(row['peerId'] ?? '');
+      const agentAddress = stripQuotes(row['agentAddress'] ?? '');
+      if (!peerId || !agentAddress) continue;
+      const dated = parseAgentDatedPeer(row['datedPeer'] ?? '', now);
+      const seen = dated?.peerId === peerId ? dated.seen.ms : usableLastSeenMs(stripQuotes(row['lastSeen'] ?? ''), now) ?? UNDATED;
+      const key = JSON.stringify([agentAddress, peerId]);
+      if (!hints.has(key) || hints.get(key)!.seen < seen) hints.set(key, { peerId, agentAddress, seen });
+    }
+    return [...hints.values()].sort((a, b) => b.seen - a.seen || a.peerId.localeCompare(b.peerId))
+      .slice(0, limit).map(({ peerId, agentAddress }) => ({ peerId, agentAddress }));
   }
 
   async findAgents(options: {

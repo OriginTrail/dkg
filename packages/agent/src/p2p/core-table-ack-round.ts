@@ -7,7 +7,7 @@
  * that says what happened to every table member.
  */
 
-import { boundedDeclineCodeLabel } from '@origintrail-official/dkg-core';
+import { boundedDeclineCodeLabel, resolveWithinAbort } from '@origintrail-official/dkg-core';
 import type {
   ACKCanonicalCandidatePeerSelectionResult,
   ACKRoundSettlement,
@@ -43,6 +43,7 @@ export interface CoreTableACKRoundsPorts extends CoreTableDirectoryPorts, CoreTa
 }
 
 export interface CoreTableRoundInput {
+  readonly signal?: AbortSignal;
   readonly protocol: string;
   readonly requiredACKs: number;
   readonly ackCandidatePeerIds?: readonly string[];
@@ -84,6 +85,10 @@ function formatCounts(counts: ReadonlyMap<string, number>): string {
   return `{${[...counts].map(([code, n]) => `${code}:${n}`).join(',')}}`;
 }
 
+function routes(member: CoreTableSnapshot['members'][number]): string[] {
+  return member.peerId && member.source !== 'self' ? [member.peerId, ...(member.alternatives ?? [])] : [];
+}
+
 export class CoreTableACKRounds {
   readonly directory: CoreTableDirectory;
   private readonly reachability: CoreTableReachability;
@@ -99,30 +104,47 @@ export class CoreTableACKRounds {
 
   /** The round's candidates; undefined when no table was ever read, so the caller asks connected Cores. */
   async resolve(input: CoreTableRoundInput): Promise<ACKCanonicalCandidatePeerSelectionResult | undefined> {
+    const budget = new AbortController();
+    const signal = input.signal ? AbortSignal.any([input.signal, budget.signal]) : budget.signal;
+    const timer = setTimeout(() => budget.abort(), CORE_TABLE_DIAL_PHASE_MS);
+    try {
+      const result = await resolveWithinAbort(() => this.discover(input, signal), signal);
+      input.signal?.throwIfAborted();
+      return result ?? undefined;
+    } finally { clearTimeout(timer); }
+  }
+
+  private async discover(input: CoreTableRoundInput, signal: AbortSignal): Promise<ACKCanonicalCandidatePeerSelectionResult | undefined> {
+    const deadline = this.now() + CORE_TABLE_DIAL_PHASE_MS;
     let snapshot: CoreTableSnapshot;
     try {
-      snapshot = await this.directory.snapshot();
+      snapshot = await this.directory.snapshot({ signal });
     } catch (err) {
       this.ports.log(`[ACKCollector] Sharding table unavailable, asking connected Cores only: ${message(err)}`, input.protocol);
       return undefined;
     }
-    const deadline = this.now() + CORE_TABLE_DIAL_PHASE_MS;
+    signal.throwIfAborted();
     const connectedBefore = new Set(this.ports.connectedPeers());
     const dialed = new Set<string>();
     const failed = new Map<string, CoreTableUnreachableReason>();
-    await this.dial(snapshot, input, dialed, failed, deadline);
+    await this.dial(snapshot, input, dialed, failed, deadline, signal);
+    signal.throwIfAborted();
     let selection = await this.select(snapshot, input, dialed);
+    signal.throwIfAborted();
     if (selection.peers.length < input.requiredACKs && !snapshot.fresh) {
       // Members may have joined since the cached read: read the chain again
       // before this round is left short of quorum.
-      const known = new Set(snapshot.members.map((member) => member.peerId));
-      const fresh = await this.directory.snapshot({ fresh: true }).catch(() => undefined);
+      const known = new Set(snapshot.members.flatMap(routes));
+      const fresh = await this.directory.snapshot({ fresh: true, signal }).catch(() => undefined);
+      signal.throwIfAborted();
       if (fresh) snapshot = fresh;
-      if (fresh?.members.some((member) => member.peerId && !known.has(member.peerId))) {
-        await this.dial(snapshot, input, dialed, failed, deadline);
+      if (fresh?.members.flatMap(routes).some(peer => !known.has(peer))) {
+        await this.dial(snapshot, input, dialed, failed, deadline, signal);
+        signal.throwIfAborted();
         selection = await this.select(snapshot, input, dialed);
       }
     }
+    signal.throwIfAborted();
     const plan = this.plan(snapshot, input, selection, connectedBefore, dialed, failed);
     if (plan.table > plan.resolved) this.ports.requestPhonebook?.();
     this.plans.set(selection.peers, plan);
@@ -134,15 +156,14 @@ export class CoreTableACKRounds {
     input: CoreTableRoundInput,
     dialed: Set<string>,
     failed: Map<string, CoreTableUnreachableReason>,
-    deadline: number,
+    deadline: number, signal: AbortSignal,
   ): Promise<void> {
     const allowlist = peerIdSet(input.ackCandidatePeerIds);
-    const targets = snapshot.members.flatMap((member) => member.peerId && member.source !== 'self'
-      && !failed.has(member.peerId) && (allowlist.size === 0 || allowlist.has(member.peerId))
-      ? [{ peerId: member.peerId, stakeRank: member.stakeRank }]
-      : []);
+    const targets = snapshot.members.flatMap(member => routes(member)
+      .filter(peerId => !failed.has(peerId) && (!allowlist.size || allowlist.has(peerId)))
+      .map(peerId => ({ peerId, stakeRank: member.stakeRank })));
     if (targets.length === 0) return;
-    const result = await this.reachability.reach(targets, { budgetMs: Math.max(0, deadline - this.now()) });
+    const result = await this.reachability.reach(targets, { budgetMs: Math.max(0, deadline - this.now()), signal });
     for (const peerId of result.dialed) dialed.add(peerId);
     for (const [peerId, reason] of result.unreachable) failed.set(peerId, reason);
   }
@@ -155,9 +176,10 @@ export class CoreTableACKRounds {
     const members = new Set<string>();
     const stakeRank = new Map<string, number>();
     for (const member of snapshot.members) {
-      if (!member.peerId || member.source === 'self') continue;
-      members.add(member.peerId);
-      if (!stakeRank.has(member.peerId)) stakeRank.set(member.peerId, member.stakeRank);
+      for (const peerId of routes(member)) {
+        members.add(peerId);
+        if (!stakeRank.has(peerId)) stakeRank.set(peerId, member.stakeRank);
+      }
     }
     return input.resolveRound(this.ports.connectedPeers(), {
       ackHealthy: this.healthyPeers(), members, dialed, stakeRank,
@@ -196,7 +218,7 @@ export class CoreTableACKRounds {
       const supportsACK = accepted && this.ports.isACKCapable(peerId, input.protocol);
       if (accepted) admitted++;
       if (supportsACK) capable++;
-      if (asked.has(peerId)) continue;
+      if (routes(member).some(peer => asked.has(peer))) continue;
       notAsked.set(member.identityId, allowlist.size > 0 && !allowlist.has(peerId) ? 'not-allowlisted'
         : failed.get(peerId)
           ?? (!live.has(peerId) ? 'dial-failed'

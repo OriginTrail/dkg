@@ -115,6 +115,38 @@ function settlement(
 }
 
 describe('CoreTableACKRounds', () => {
+  it('returns to connected discovery when the chain listing never completes', async () => {
+    vi.useFakeTimers();
+    try {
+      const h = harness();
+      h.readTable.mockImplementationOnce(() => new Promise(() => {}));
+      const round = h.rounds.resolve(h.input());
+      await vi.advanceTimersByTimeAsync(20_001);
+      await expect(round).resolves.toBeUndefined();
+      expect(h.connect).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('preserves cancellation during directory discovery and starts no late dials', async () => {
+    const h = harness();
+    const controller = new AbortController();
+    const reason = new Error('cancelled');
+    const round = h.rounds.resolve({ ...h.input(), signal: controller.signal });
+    controller.abort(reason);
+    await expect(round).rejects.toBe(reason);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(h.connect).not.toHaveBeenCalled();
+  });
+
+  it('can reach the replacement phonebook route for a previously verified identity', async () => {
+    const h = harness({ members: 1, connected: [] });
+    h.rounds.directory.learnACK(1n, 'retired');
+    h.unreachable.add('retired');
+    const selection = await h.rounds.resolve(h.input({ requiredACKs: 1 }));
+    expect(selection?.peers).toContain('core-1');
+    expect(selection?.peers).not.toContain('retired');
+  });
+
   it('dials members it is not connected to, ranks them, and logs one line when the round is decided', async () => {
     const h = harness();
     h.unreachable.add('core-4');

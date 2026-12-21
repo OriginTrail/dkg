@@ -75,8 +75,9 @@ export class CoreTableReachability {
 
   async reach(
     targets: readonly CoreTableDialTarget[],
-    options: { budgetMs?: number } = {},
+    options: { budgetMs?: number; signal?: AbortSignal } = {},
   ): Promise<CoreTableReachResult> {
+    options.signal?.throwIfAborted();
     const deadline = this.now() + (options.budgetMs ?? CORE_TABLE_DIAL_PHASE_MS);
     const dialed = new Set<string>();
     const unreachable = new Map<string, CoreTableUnreachableReason>();
@@ -99,6 +100,7 @@ export class CoreTableReachability {
     let next = 0;
     const worker = async (): Promise<void> => {
       while (next < queue.length) {
+        options.signal?.throwIfAborted();
         const { peerId } = queue[next++];
         const remainingMs = deadline - this.now();
         if (remainingMs <= 0) {
