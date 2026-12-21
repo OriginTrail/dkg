@@ -1,0 +1,23 @@
+PREFIX search: <https://dkg.network/search#>
+PREFIX mp: <https://dkg.network/marketplace#>
+
+# Fixed saved query, no runtime parameters. A bounded catalog is a V1 prerequisite.
+# LIMIT 65 is an overflow sentinel: the Program rejects >64 rows instead of quietly
+# selecting from a truncated provider inventory. Rows are claims, not authorization.
+SELECT DISTINCT ?method ?provider ?serviceId ?offerIri ?manifestDigest
+                ?corpus ?projectionDigest ?snapshotRef ?snapshotPublisher ?snapshotSequence
+WHERE {
+  ?profile a search:SearchCapabilityProfile ;
+    mp:describesOffer ?offerIri ; search:operation ?operation .
+  ?offerIri mp:serviceId ?serviceId .
+  ?operation search:provider ?provider ; search:implementation ?implementation .
+  ?implementation search:indexManifest ?manifest .
+  ?manifest search:corpus ?corpus ; search:manifestDigest ?manifestDigest ;
+    search:projectionDigest ?projectionDigest ; search:method ?algorithm .
+  VALUES (?algorithm ?method) { (search:BM25 "bm25") (search:Cosine "vector") }
+  ?state a search:IndexState ; search:provider ?provider ; search:indexManifest ?manifest ;
+    search:ready true ; search:sourceRevisionManifest ?snapshotRef ;
+    search:snapshotPublisher ?snapshotPublisher ; search:snapshotSequence ?snapshotSequence .
+}
+ORDER BY DESC(?snapshotSequence) ?provider ?serviceId ?offerIri
+LIMIT 65

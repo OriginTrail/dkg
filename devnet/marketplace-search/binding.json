@@ -1,0 +1,4 @@
+{
+  "tool": "urn:dkg:tool:search-bm25",
+  "manifestDigest": "typecheck-only-replaced-in-the-exact-upload-bundle"
+}

@@ -1,0 +1,25 @@
+{
+  "name": "@devnet/marketplace-search",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "demo": "tsx run.ts",
+    "test": "tsx --test test/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@origintrail-official/dkg-core": "workspace:*",
+    "@origintrail-official/dkg-chain": "workspace:*",
+    "@origintrail-official/dkg-marketplace": "workspace:*",
+    "@origintrail-official/dkg-semantic-runtime": "workspace:*",
+    "@origintrail-official/dkg-rdf-utils": "workspace:*",
+    "ethers": "^6",
+    "oxigraph": "^0.5",
+    "@origintrail-official/dkg-query": "workspace:*"
+  },
+  "devDependencies": {
+    "tsx": "^4.21.0",
+    "typescript": "^5.7",
+    "@types/node": "^22"
+  }
+}

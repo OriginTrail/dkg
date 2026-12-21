@@ -263,6 +263,43 @@ importers:
         specifier: ^4.0.18
         version: 4.1.12(@opentelemetry/api@1.9.1)(@types/node@22.19.11)(@vitest/coverage-v8@4.1.12)(happy-dom@21.0.4(bufferutil@4.1.0)(utf-8-validate@5.0.10))(vite@7.3.8(@types/node@22.19.11)(jiti@2.7.0)(tsx@4.21.0)(yaml@2.9.0))
 
+  devnet/marketplace-search:
+    dependencies:
+      '@origintrail-official/dkg-chain':
+        specifier: workspace:*
+        version: link:../../packages/chain
+      '@origintrail-official/dkg-core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      '@origintrail-official/dkg-marketplace':
+        specifier: workspace:*
+        version: link:../../packages/marketplace
+      '@origintrail-official/dkg-query':
+        specifier: workspace:*
+        version: link:../../packages/query
+      '@origintrail-official/dkg-rdf-utils':
+        specifier: workspace:*
+        version: link:../../packages/rdf-utils
+      '@origintrail-official/dkg-semantic-runtime':
+        specifier: workspace:*
+        version: link:../../packages/semantic-runtime
+      ethers:
+        specifier: ^6
+        version: 6.16.0(bufferutil@4.1.0)(utf-8-validate@5.0.10)
+      oxigraph:
+        specifier: ^0.5
+        version: 0.5.5
+    devDependencies:
+      '@types/node':
+        specifier: ^22
+        version: 22.19.11
+      tsx:
+        specifier: ^4.21.0
+        version: 4.21.0
+      typescript:
+        specifier: ^5.7
+        version: 5.9.3
+
   devnet/mixed-version:
     dependencies:
       ethers:

@@ -1,0 +1,20 @@
+PREFIX search: <https://dkg.network/search#>
+SELECT ?label ?serviceId ?seller ?score ?execution ?partial
+WHERE {
+  SERVICE <urn:dkg:search> {
+    ?request a search:Request ;
+      search:text "invoice line items" ;
+      search:profile <urn:prototype:profile> ;
+      search:requestId "demo-search-1" ;
+      search:limit 10 ;
+      search:task <urn:prototype:task:document> ;
+      search:languageTag "sr" ;
+      search:result ?hit ;
+      search:execution ?execution ;
+      search:partial ?partial .
+    ?hit search:label ?label ; search:serviceId ?serviceId ;
+      search:seller ?seller ; search:score ?score .
+  }
+}
+ORDER BY DESC(?score) ASC(?serviceId)
+LIMIT 10

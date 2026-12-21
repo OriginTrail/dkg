@@ -1,0 +1,12 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "rootDir": "../..",
+    "allowImportingTsExtensions": true,
+    "paths": {
+      "@origintrail-official/dkg-graph-computer/program": ["../../packages/graph-computer/src/program.ts"]
+    }
+  },
+  "include": ["*.ts", "programs/*.ts", "test/*.ts"]
+}
