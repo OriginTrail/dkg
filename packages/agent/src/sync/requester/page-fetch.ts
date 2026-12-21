@@ -995,7 +995,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
       );
       const responseBytes = responsePage.bytes;
       const transportDurationMs = Date.now() - transportStartedAt;
-      if (responderSession) responderSession.expiresAt = transportStartedAt + DURABLE_DATA_SYNC_SESSION_TTL_MS;
+      if (responderSession) responderSession.expiresAt = Date.now() + DURABLE_DATA_SYNC_SESSION_TTL_MS;
       throwIfAborted(signal);
       responsePages += 1;
       phaseTelemetry.recordPage();
