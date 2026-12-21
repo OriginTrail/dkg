@@ -21,7 +21,7 @@
  * request it sends today.
  */
 
-import type { QueryOptions, TripleStore } from '../triple-store.js';
+import type { QueryOptions, SelectResult, TripleStore } from '../triple-store.js';
 
 /** How a store with read graphs treats one method of {@link TripleStore}. */
 export type ReadGraphMaintenance =
@@ -196,9 +196,18 @@ export interface SelectRowStream {
   cancel(): Promise<void>;
 }
 
-/** An adapter that declares `memberPages: 'stream'`: it sends one SELECT and streams its rows. */
+/** The reads of an adapter that declares `memberPages: 'stream'`, each admitted like any read of the store. */
 export interface ReadGraphStreamingAdapter {
+  /** One SELECT, its rows streamed. */
   streamSelect(sparql: string, options?: QueryOptions): Promise<SelectRowStream>;
+  /**
+   * One SELECT that may take minutes before it answers, read whole: the count that ends a copy from a streamed read. It
+   * answers from one state of the store, whatever writes land while it runs, and no other request waits for it: once it
+   * is sent it holds none of the store's slots, so it may take longer than the store gives one operation. Nothing bounds
+   * how many run at once: the builder, its one caller, runs one job at a time. Absent, the count is an ordinary `query`
+   * under the read graph's lock, for which the writes to its members wait.
+   */
+  longSelect?(sparql: string, options?: QueryOptions): Promise<SelectResult>;
 }
 
 /** The streamed reads of a store object, or `undefined` when it has none. */
