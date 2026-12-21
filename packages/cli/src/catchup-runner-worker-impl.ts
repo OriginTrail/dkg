@@ -32,7 +32,7 @@ import {
   type CatchupPlaneCompletionEvidence,
 } from './catchup-proof.js';
 import {
-  resolveCatchupStragglerGraceMs, runWaveSettlingOnProof,
+  resolveCatchupStragglerGraceMs, runWaveSettlingOnProof, runWithCatchupSlots,
 } from './catchup-straggler-settle.js';
 import {
   catchupPeerResponded,
@@ -685,61 +685,56 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
     let cursor = 0;
     for (const waveSize of waveSizes) {
       const end = cursor + waveSize;
-      while (cursor < end) {
-        // Keep mandatory coverage even if the last wave filled every slot.
-        // Optional passes can stop instead. Split retries into admitted batches
-        // so a queued retry cannot block the grace for the peers already asked.
-        while (detached.size >= CATCHUP_MAX_CONCURRENT_PEER_SYNCS) {
-          if (pass.mode !== 'initial') return;
-          await Promise.race(detached);
-        }
-        const available = CATCHUP_MAX_CONCURRENT_PEER_SYNCS - detached.size;
-        const wave = walkPeers.slice(cursor, pass.mode === 'retry' ? Math.min(end, cursor + available) : end);
-        cursor += wave.length;
-        const concurrency = Math.min(available, wave.length);
-        // Pass 1 and the retry settle once the graph is proven and the peers still
-        // answering have delivered no row; a continuation pass only fetches more.
-        const rounds = stragglerGraceMs !== undefined && pass.mode !== 'continuation'
-          ? (await runWaveSettlingOnProof({
-            peers: wave,
-            concurrency,
-            run: (peerId) => syncWavePeer(peerId, pass),
-            graceMs: stragglerGraceMs,
-            // Whatever pass 1 proved, the retry is bounded: it stands aside once
-            // its request has gone a grace unanswered.
-            provenWith: (finished) => pass.mode === 'retry' || sharedRounds.provenWith(
-              finished.flatMap((round) => sharedMemoryRound(round) ?? []),
-              prepared.authoritativePeerId !== undefined || authoritativeSharedMemoryPeerIds.size > 0
-                ? { answered: authorityAnswered.sharedMemory }
-                : undefined,
-            ),
-            quiet: (peerIds) => invoke<string[]>(
-              'sharedMemoryPeersQuiet', request.contextGraphId, peerIds, jobStartedAtMs, stragglerGraceMs,
-            ),
-            // The retry asks no durable plane, and every durable answer before it
-            // was counted with its round.
-            mayLeave: (peerId) => !isPlaneAuthority(peerId)
-              && (pass.mode === 'retry' || durableRequests.holdsNoDurableAnswer(peerId)),
-            leave: (peerIds, rounds) => {
-              for (const [peerId, round] of rounds) {
-                leftRounds.set(peerId, { round, pass });
-                detached.add(round);
-                const release = () => detached.delete(round);
-                void round.then(release, release);
-              }
-              if (peerIds.length > 0) {
-                void logPassLine(`Catch-up for "${request.contextGraphId}": proven without ${peerIds.length} `
-                  + `peer(s) still answering after ${stragglerGraceMs}ms; they finish in the background`);
-              }
-            },
-          })).rounds
-          : await mapWithConcurrency(wave, concurrency, (peerId) => syncWavePeer(peerId, pass));
-        // Pass 1 is the mandatory round; the retry and the continuation passes are
-        // extra. See the deferral gate inside `accumulate`.
-        for (const round of rounds) accumulate(round, pass);
-        settleAuthorityForWave();
-        if (CATCHUP_STOP_ON_PROOF && authorityProvedEverything()) return;
+      // Optional passes stop when all slots are occupied. A mandatory pass waits.
+      while (detached.size >= CATCHUP_MAX_CONCURRENT_PEER_SYNCS) {
+        if (pass.mode !== 'initial') return;
+        await Promise.race(detached);
       }
+      const concurrency = CATCHUP_MAX_CONCURRENT_PEER_SYNCS - detached.size;
+      const wave = walkPeers.slice(cursor, end);
+      cursor = end;
+      // Pass 1 and the retry settle once the graph is proven and the peers still
+      // answering have delivered no row; a continuation pass only fetches more.
+      const rounds = stragglerGraceMs !== undefined && pass.mode !== 'continuation'
+        ? (await runWaveSettlingOnProof({
+          peers: wave,
+          concurrency, occupied: detached, optionalRetry: pass.mode === 'retry',
+          run: (peerId) => syncWavePeer(peerId, pass),
+          graceMs: stragglerGraceMs,
+          // Whatever pass 1 proved, the retry is bounded: it stands aside once
+          // its request has gone a grace unanswered.
+          provenWith: (finished) => pass.mode === 'retry' || sharedRounds.provenWith(
+            finished.flatMap((round) => sharedMemoryRound(round) ?? []),
+            prepared.authoritativePeerId !== undefined || authoritativeSharedMemoryPeerIds.size > 0
+              ? { answered: authorityAnswered.sharedMemory }
+              : undefined,
+          ),
+          quiet: (peerIds) => invoke<string[]>(
+            'sharedMemoryPeersQuiet', request.contextGraphId, peerIds, jobStartedAtMs, stragglerGraceMs,
+          ),
+          // The retry asks no durable plane, and every durable answer before it
+          // was counted with its round.
+          mayLeave: (peerId) => !isPlaneAuthority(peerId)
+            && (pass.mode === 'retry' || durableRequests.holdsNoDurableAnswer(peerId)),
+          leave: (peerIds, rounds) => {
+            for (const [peerId, round] of rounds) {
+              leftRounds.set(peerId, { round, pass });
+              detached.add(round);
+              const release = () => detached.delete(round);
+              void round.then(release, release);
+            }
+            if (peerIds.length > 0) {
+              void logPassLine(`Catch-up for "${request.contextGraphId}": proven without ${peerIds.length} `
+                + `peer(s) still answering after ${stragglerGraceMs}ms; they finish in the background`);
+            }
+          },
+        })).rounds
+        : await runWithCatchupSlots(wave, concurrency, detached, (peerId) => syncWavePeer(peerId, pass));
+      // Pass 1 is the mandatory round; the retry and the continuation passes are
+      // extra. See the deferral gate inside `accumulate`.
+      for (const round of rounds) accumulate(round, pass);
+      settleAuthorityForWave();
+      if (CATCHUP_STOP_ON_PROOF && authorityProvedEverything()) return;
     }
   };
 

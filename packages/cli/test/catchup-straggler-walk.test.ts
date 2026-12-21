@@ -500,6 +500,40 @@ describe('a catch-up walk past a straggler, on a public graph that holds nothing
     expect(active).toBe(0);
   });
 
+  it('dispatches a queued retry the moment a detached first pass returns its slot', async () => {
+    const cap = CATCHUP_MAX_CONCURRENT_PEER_SYNCS;
+    const retryPeers = new Set(WALK.slice(0, cap));
+    let active = 0;
+    let peak = 0;
+    let releasedAt = 0;
+    const retries: number[] = [];
+    const node = walkNode(async () => { throw new Error('unexpected fallback'); }, {
+      roundForPeer: async (peerId, attempt, agent) => {
+        const end = askStraggler(agent, peerId);
+        peak = Math.max(peak, ++active);
+        try {
+          if (peerId === WALK.at(-1)) {
+            await sleep(20_000);
+            releasedAt = Date.now();
+            return resetBeforeFirstPage();
+          }
+          if (attempt === 2) retries.push(Date.now());
+          await sleep(attempt === 2 ? 10_000 : ANSWER_MS);
+          return attempt === 1 && retryPeers.has(peerId) ? resetAfterPage() : answeredEmpty(peerId);
+        } finally {
+          active--;
+          end();
+        }
+      },
+    });
+    const { result } = await runJob(node);
+    expect(peak).toBeLessThanOrEqual(cap);
+    expect(retries).toHaveLength(cap);
+    expect(retries.at(-1)!).toBeGreaterThanOrEqual(releasedAt);
+    expect(retries.at(-1)! - releasedAt).toBeLessThanOrEqual(1_000);
+    expect(classify(result)).toMatchObject(SYNCED);
+  });
+
   it('keeps the graph unproven when the retry delivers rows and breaks off again', async () => {
     const node = walkNode(async (attempt, agent) => {
       if (attempt === 1) {

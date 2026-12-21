@@ -16,7 +16,6 @@
 
 import {
   SHARED_MEMORY_DELIVERY_LOOKBACK_MS, type SharedMemoryRequestScope,
-  mapWithConcurrency,
   sharedMemoryPeerDeliveriesFor,
 } from '@origintrail-official/dkg-agent';
 
@@ -43,7 +42,11 @@ export function resolveCatchupStragglerGraceMs(raw: string | undefined): number 
 
 export interface SettleOnProofWave<Round> {
   readonly peers: readonly string[];
+  /** Free slots at entry. Each earlier round returns one more slot on settlement. */
   readonly concurrency: number;
+  readonly occupied?: ReadonlySet<Promise<unknown>>;
+  /** A retry may leave peers unasked when every slot is still occupied after the grace. */
+  readonly optionalRetry?: boolean;
   readonly run: (peerId: string) => Promise<Round>;
   /**
    * Whether the graph is proven by everything the walk holds from before this
@@ -70,8 +73,7 @@ export interface SettledWave<Round> {
 }
 
 /**
- * Run one wave with at most `concurrency` peers in flight, through
- * `mapWithConcurrency`, and settle it early as described above. Nothing is
+ * Run one wave within the job's slot limit, and settle it early as described above. Nothing is
  * cancelled: a peer left running finishes in the agent, its answer unused.
  * The grace starts when every peer of the wave has been asked and the
  * finished ones prove the graph. A failing `run` rejects the wave, unless it
@@ -81,8 +83,7 @@ export interface SettledWave<Round> {
  * observation at a time, in the order they were asked for: one each time a
  * round finishes, one when the last peer is asked, one when the grace ends,
  * and then one every `CATCHUP_STRAGGLER_RECHECK_MS` while a straggler is not
- * quiet yet. Early settlement needs every peer asked, so nothing is left to
- * dispatch once it settles.
+ * quiet yet. Only a retry can settle with peers still queued.
  */
 export function runWaveSettlingOnProof<Round>(
   wave: SettleOnProofWave<Round>,
@@ -102,7 +103,7 @@ export function runWaveSettlingOnProof<Round>(
       .map((_, index) => index)
       .filter((index) => finished.has(index))
       .map((index) => results[index]!);
-    const running = (): string[] => peers.filter((_, index) => !finished.has(index));
+    const running = (): string[] => peers.slice(0, asked).filter((_, index) => !finished.has(index));
     const end = (): boolean => {
       if (settled) return false;
       settled = true;
@@ -111,7 +112,7 @@ export function runWaveSettlingOnProof<Round>(
     };
     const settle = (leftRunning: string[]): void => {
       if (!end()) return;
-      wave.leave(leftRunning, new Map(peers.flatMap((peerId, index) => (
+      wave.leave(leftRunning, new Map(peers.slice(0, asked).flatMap((peerId, index) => (
         finished.has(index) ? [] : [[peerId, runs[index]!] as const]))));
       resolve({ rounds: finishedRounds(), leftRunning });
     };
@@ -122,7 +123,7 @@ export function runWaveSettlingOnProof<Round>(
     const observeOnce = async (): Promise<void> => {
       // A peer not yet asked could hold anything; the graph is not proven
       // without it. A wave whose every peer finished settles below.
-      if (settled || asked < peers.length || finished.size === peers.length) return;
+      if (settled || (!wave.optionalRetry && asked < peers.length) || finished.size === asked) return;
       if (!wave.provenWith(finishedRounds())) return;
       if (!graceElapsed) {
         timer ??= setTimeout(() => {
@@ -132,6 +133,7 @@ export function runWaveSettlingOnProof<Round>(
         }, wave.graceMs);
         return;
       }
+      const askedBeforeCheck = asked;
       const stragglers = running();
       let quiet: readonly string[] = [];
       if (stragglers.every((peerId) => wave.mayLeave(peerId))) {
@@ -143,7 +145,7 @@ export function runWaveSettlingOnProof<Round>(
       }
       // A round that finished meanwhile asked for an observation of its own,
       // which runs next and sees it.
-      if (settled || finished.size + stragglers.length !== peers.length) return;
+      if (settled || asked !== askedBeforeCheck || finished.size + stragglers.length !== asked) return;
       if (stragglers.every((peerId) => quiet.includes(peerId))) {
         settle(stragglers);
         return;
@@ -160,17 +162,57 @@ export function runWaveSettlingOnProof<Round>(
       observing = observing.then(observeOnce).catch(fail);
     };
 
-    mapWithConcurrency(peers, wave.concurrency, async (peerId, index) => {
+    runWithCatchupSlots(peers, wave.concurrency, wave.occupied, async (peerId, index) => {
       asked += 1;
       const round = wave.run(peerId);
       runs[index] = round;
       // Once the last peer is asked, the finished ones may already prove the
       // graph; a wave whose last peers never finish would not ask otherwise.
-      if (asked === peers.length) observe();
+      if (asked === peers.length || wave.optionalRetry) observe();
       results[index] = await round;
       finished.add(index);
       observe();
-    }).then(() => settle([]), fail);
+    }, () => settled).then(() => settle([]), fail);
+  });
+}
+
+/** Keep dispatch ordered and bounded even as earlier waves return their slots. */
+export function runWithCatchupSlots<T>(
+  peers: readonly string[],
+  free: number,
+  occupied: ReadonlySet<Promise<unknown>> | undefined,
+  run: (peerId: string, index: number) => Promise<T>,
+  stopped: () => boolean = () => false,
+): Promise<T[]> {
+  return new Promise((resolve, reject) => {
+    const results: T[] = [];
+    let next = 0;
+    let active = 0;
+    let done = false;
+    const drain = () => {
+      if (done) return;
+      while (!stopped() && free > 0 && next < peers.length) {
+        const index = next++;
+        free--;
+        active++;
+        void run(peers[index]!, index).then((result) => {
+          results[index] = result;
+          active--;
+          free++;
+          drain();
+        }, (error: unknown) => {
+          done = true;
+          reject(error);
+        });
+      }
+      if (!active && (next === peers.length || stopped())) {
+        done = true;
+        resolve(results);
+      }
+    };
+    const release = () => { free++; drain(); };
+    occupied?.forEach((round) => { void round.then(release, release); });
+    drain();
   });
 }
 
