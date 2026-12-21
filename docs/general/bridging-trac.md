@@ -26,6 +26,16 @@ Bridging TRAC between Ethereum and NeuroWeb is no longer supported. In December 
 
 ### Adding TRAC on NeuroWeb to your wallet
 
+To see your balance, first add the NeuroWeb network to your wallet:
+
+| Setting | Value |
+| --- | --- |
+| Network name | NeuroWeb |
+| RPC URL | `https://astrosat-parachain-rpc.origin-trail.network/` |
+| Chain ID | 2043 |
+| Currency symbol | NEURO |
+| Block explorer | https://neuroweb.subscan.io/ |
+
 The TRAC token address is the same on NeuroWeb mainnet and testnet:
 
 ```

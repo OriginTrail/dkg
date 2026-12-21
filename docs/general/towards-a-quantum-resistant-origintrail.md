@@ -48,8 +48,8 @@ AI systems are evolving fast, and OriginTrail is part of that evolution. Our pre
 ### What this means for TRAC owners
 
 - Your TRAC has moved to Ethereum, and you claim it there at [claim.origintrail.io](https://claim.origintrail.io).
-- If an Ethereum-style address (`0x...`) held or staked your TRAC, connect the wallet that manages it and withdraw to the same address on Ethereum. You pay the Ethereum network fee in ETH.
-- If a Polkadot-style address (`gJ...` or `5...`) held your TRAC and it isn't linked to an Ethereum-style address, [register an Ethereum address](https://claim.origintrail.io/register/), and the TRAC is sent there.
+- If an EVM address (`0x...`) held or staked your TRAC, connect the wallet that manages it and withdraw to the same address on Ethereum. You pay the Ethereum network fee in ETH.
+- If a Substrate address (`gJ...` or `5...`) held your TRAC and it isn't linked to an EVM address, [register an Ethereum address](https://claim.origintrail.io/register/), and the TRAC is sent there.
 - Once claimed on Ethereum, TRAC has a more direct path into DKG V10's conviction systems: publisher conviction and staker conviction.
 
 ### Post-quantum readiness

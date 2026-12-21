@@ -9,7 +9,7 @@ description: "TRAC token and DKG V10 Hub contract addresses on Base, Gnosis and 
 # Contract addresses
 
 {% hint style="info" %}
-DKG V10 is live on **Base and Gnosis mainnet** and on **Base Sepolia testnet**. NeuroWeb mainnet is not yet selectable. The checked-in [`network/*.json`](https://github.com/OriginTrail/dkg/tree/HEAD/network) files are the source of truth for network availability and active Hub addresses.
+DKG V10 is live on **Base and Gnosis mainnet** and on **Base Sepolia testnet**. NeuroWeb isn't available for DKG V10: if you held TRAC there, see [Bridging TRAC](bridging-trac.md#neuroweb). The checked-in [`network/*.json`](https://github.com/OriginTrail/dkg/tree/HEAD/network) files are the source of truth for network availability and active Hub addresses.
 {% endhint %}
 
 ## TRAC token

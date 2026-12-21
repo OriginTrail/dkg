@@ -92,9 +92,9 @@ You can stake on Base and Gnosis. TRAC that was held or staked on NeuroWeb moved
 
 Migration moves your existing V8 stake into the V10 conviction model **on the same chain — no bridging, no unstaking first, and without waiting out the 28-day cooldown**. Your V8 TRAC becomes a _migrated balance_ that you then stake into a conviction tier.&#x20;
 
-There is also a one-time **migration credit** (the "sweetener"). TRAC that has been locked since the V8 snapshot — the point at which V8 paused reward distribution — earns roughly a **60-day credit** (the walkthrough cites 60–70 days).&#x20;
+There is also a one-time **migration credit** (the "sweetener"). TRAC that has been locked since the V8 snapshot — the point at which V8 paused reward distribution — gets a **70-day credit**.&#x20;
 
-The credit **shortens the duration of the highest conviction tiers:** placing an eligible balance on a 6- or 12-month lock unlocks about **60 days sooner**. The exact daily credit is calculated on the day the network is fully deployed.&#x20;
+The credit **shortens the duration of the highest conviction tiers:** placing an eligible balance on a 6- or 12-month lock unlocks **70 days sooner**.&#x20;
 
 ### Step A1 — Open Migrate and connect your wallet&#x20;
 
@@ -106,7 +106,7 @@ DKG V10 introduces **conviction staking**. Move your existing V8 stake into V10 
 
 1. **Migrate stake.** One transaction per chain drains your V8 stake.
 2. **It becomes a migrated balance.** Per chain (Base, Gnosis), ready to stake or withdraw.
-3. **Stake it like normal.** At the confirm step, you choose your TRAC source — either wallet or V8-migrated balance. Eligible balance on a 6/12-month lock unlocks 60 days sooner.
+3. **Stake it like normal.** At the confirm step, you choose your TRAC source — either wallet or V8-migrated balance. Eligible balance on a 6/12-month lock unlocks 70 days sooner.
 
 #### **TRAC from NeuroWeb**
 
@@ -128,7 +128,7 @@ The Migrate V8 → V10 screen lists _**Your migrated TRAC**_, one row per chain,
 
 ### Step A3 — Confirm credit eligibility&#x20;
 
-On the confirm step, you'll see **your eligibility spelled out** — your migrated balance on that chain, and how much of it is eligible for the 60-day credit.&#x20;
+On the confirm step, you'll see **your eligibility spelled out** — your migrated balance on that chain, and how much of it is eligible for the 70-day credit.&#x20;
 
 Eligible balance gets the shortened unlock when you place it on a 6- or 12-month tier. So if you intend to claim the credit, stake into the **3.5× (180-day)** or **6× (365-day)** tier.&#x20;
 

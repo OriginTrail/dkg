@@ -20,11 +20,11 @@ Publishing a Knowledge Asset costs TRAC, plus gas in the network's native token.
 TRAC cost = price per KiB per epoch × size in KiB × number of epochs
 ```
 
-- **Price:** the average of the prices that Core Nodes ask, weighted by their stake. The contract reads it when you publish, so it changes over time. On 21 December 2026 it was 0.0008 TRAC on both Base and Gnosis mainnet.
+- **Price:** the average of the prices that Core Nodes ask, weighted by their stake. The contract reads it when you publish, so it changes over time.
 - **Size:** for a public Context Graph, the size of the asset's graph data once it's serialized. One KiB is 1,024 bytes.
 - **Epochs:** how long the network stores the asset. An epoch is 30 days on mainnet and 1 day on testnet. The default is 12 epochs, and `--publish-epochs` changes it.
 
-For example, at that price a 100 KiB asset stored for 12 epochs costs 0.0008 × 100 × 12 = 0.96 TRAC.
+For example, a 100 KiB asset stored for 12 epochs costs the current price × 100 × 12.
 
 To read the current price, call `getStakeWeightedAverageAsk()` on the network's `AskStorage` contract. The answer has 18 decimals. [Contract addresses](../general/contract-addresses.md) shows where to find the contract.
 
