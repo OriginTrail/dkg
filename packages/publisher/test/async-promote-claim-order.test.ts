@@ -120,7 +120,7 @@ describe('claimNext order', () => {
 });
 
 describe('claimNext store sequence', () => {
-  it('reads the expired-lease rows, then the active rows, then writes the one claimed job', async () => {
+  it('checks leases and candidates in one active read before writing the claimed job', async () => {
     const { queue, recorder } = await seeded([
       { id: 'job-1', state: 'queued', enqueuedAt: NOW },
       { id: 'job-2', state: 'queued', enqueuedAt: NOW + 1 },
@@ -128,19 +128,17 @@ describe('claimNext store sequence', () => {
     await recorder.mark('claim', () => queue.claimNext('worker'));
     expect(recorder.calls.map((call) => [call.method, call.source])).toEqual([
       ['createGraph', undefined],
-      ['query', 'publisher.asyncPromote.recoverExpired'],
       ['query', 'publisher.asyncPromote.claimNext.candidates'],
       ['replaceSubject', 'publisher.asyncPromote.writeJob'],
       ['flush', undefined],
     ]);
   });
 
-  it('reads twice and writes nothing when no job is eligible', async () => {
+  it('reads once and writes nothing when no job is eligible', async () => {
     const { queue, recorder } = await seeded([{ id: 'waiting', state: 'failed_retrying', nextRetryAt: NOW + 10_000 }]);
     expect(await recorder.mark('claim', () => queue.claimNext('worker'))).toBeNull();
     expect(recorder.calls.map((call) => [call.method, call.source])).toEqual([
       ['createGraph', undefined],
-      ['query', 'publisher.asyncPromote.recoverExpired'],
       ['query', 'publisher.asyncPromote.claimNext.candidates'],
     ]);
   });

@@ -357,11 +357,12 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
 
       const now = this.now();
       if (this.workScheduler && now < this.nextIdleClaimAt) return null;
-      await this.reconcileExpiredRunning(now);
-      const jobs = await this.listUnlocked(
-        { state: [...ACTIVE_PROMOTE_STATES] },
-        'publisher.asyncPromote.claimNext.candidates',
-      );
+      const active = () => this.listUnlocked({ state: [...ACTIVE_PROMOTE_STATES] }, 'publisher.asyncPromote.claimNext.candidates');
+      let jobs = await active();
+      // The mutation lock covers both recovery and selection. Only a recovery
+      // write can invalidate this snapshot before candidate selection.
+      const recovery = await this.reconcileExpiredRunning(now, jobs.filter(job => job.state === 'running'));
+      if (recovery.reclaimed || recovery.abandoned) jobs = await active();
       const candidates = jobs.filter((j) => {
         if (!isSupportedPromoteFormat(j.formatVersion)) return false;
         if (j.state === 'queued') return true;
@@ -487,11 +488,8 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
     });
   }
 
-  private async reconcileExpiredRunning(now: number): Promise<PromoteRecoverySummary> {
-    const running = await this.listUnlocked(
-      { state: ['running'] },
-      'publisher.asyncPromote.recoverExpired',
-    );
+  private async reconcileExpiredRunning(now: number, snapshot?: PromoteJob[]): Promise<PromoteRecoverySummary> {
+    const running = snapshot ?? await this.listUnlocked({ state: ['running'] }, 'publisher.asyncPromote.recoverExpired');
 
     const summary: PromoteRecoverySummary = { reclaimed: 0, abandoned: 0 };
 

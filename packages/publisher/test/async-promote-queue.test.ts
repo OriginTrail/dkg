@@ -789,7 +789,6 @@ describe('TripleStoreAsyncPromoteQueue', () => {
 
     await expect(queue.claimNext('worker-1')).resolves.toBeNull();
     expect(sources).toEqual([
-      'publisher.asyncPromote.recoverExpired',
       'publisher.asyncPromote.claimNext.candidates',
     ]);
   });

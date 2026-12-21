@@ -47,7 +47,7 @@ const CONTROL_LABELS_BY_OPERATION: Readonly<Record<string, readonly string[]>> =
   'listPage': [`${P}list`, `${P}list.payloads`],
   'listForSelector': [`${P}selectorLookup`],
   'getStats': [`${P}stats`],
-  'claimNext': [`${P}claimNext.candidates`, `${P}recoverExpired`, `${P}writeJob`],
+  'claimNext': [`${P}claimNext.candidates`, `${P}writeJob`],
   'heartbeat': [`${P}readJob`, `${P}writeJob`],
   'recordCommitMarker': [`${P}readJob`, `${P}writeJob`],
   'succeed': [`${P}readJob`, `${P}writeJob`],

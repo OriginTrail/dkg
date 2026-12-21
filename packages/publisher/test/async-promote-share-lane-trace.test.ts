@@ -119,12 +119,17 @@ async function record(variant: (typeof VARIANTS)[number], options: { pathOn: boo
 }
 
 describe.each(VARIANTS)('AC2 lane trace of the share workload, path off ($name branch)', (variant) => {
-  it('equals the multiset the code before the tagging produced', async () => {
+  it('preserves the baseline workload except for the eliminated per-claim recovery query', async () => {
     const { calls, trace } = await record(variant, { pathOn: false });
-    expect(trace).toEqual(BASE[variant.name].trace);
-    expect(calls).toHaveLength(BASE[variant.name].total);
-    // Same store calls, same labels (after the mapping): nothing was added, dropped or relabelled apart from the reader.
-    expect(callShape(calls)).toEqual(BASE[variant.name].shape);
+    const base = BASE[variant.name];
+    const saved = base.shape['query|publisher.asyncPromote.claimNext.candidates'];
+    expect(trace).toEqual({
+      ...base.trace, 'normal|publisher.asyncPromote': base.trace['normal|publisher.asyncPromote'] - saved,
+    });
+    expect(calls).toHaveLength(base.total - saved);
+    expect(callShape(calls)).toEqual({
+      ...base.shape, 'query|publisher.asyncPromote.recoverExpired': base.shape['query|publisher.asyncPromote.recoverExpired'] - saved,
+    });
   });
 
   it('equals the untagged run, where controlQueue is removed at the store boundary', async () => {
