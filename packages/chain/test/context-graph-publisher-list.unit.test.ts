@@ -469,14 +469,9 @@ describe('roster changes from the wallet that owns the graph', () => {
   const SECOND = new ethers.Wallet(SECOND_PK).address;
   const RECEIPT = { hash: '0xbeef', blockNumber: 3, index: 0, status: 1, logs: [] };
 
-  /**
-   * `native`: wallet balances (1 ETH when not given). `facade`: the ContextGraphs a change asks whether it
-   * keeps publisher lists, which happens only when the owner wallet has no gas and the primary signer has some.
-   */
   function pool(
     additionalKeys: string[],
     owner: () => Promise<string>,
-    native: Record<string, bigint | null> = {},
     facade: 'before 10.1.0' | '10.1.0' | 'unreadable' = '10.1.0',
   ): any {
     const adapter: any = new EVMChainAdapter({
@@ -500,10 +495,6 @@ describe('roster changes from the wallet that owns the graph', () => {
     adapter.contracts.contextGraphs = connectable({ isAuthorizedAuthor, target: addressN(197) });
     adapter.contracts.contextGraphStorage = connectable({ getContextGraphOwner: vi.fn(owner) });
     adapter.sendContractTransaction = vi.fn(async () => RECEIPT);
-    adapter.getWalletFunding = vi.fn(async (address: string) => ({
-      native: address in native ? native[address] : 10n ** 18n,
-      trac: null,
-    }));
     return adapter;
   }
 
@@ -536,35 +527,23 @@ describe('roster changes from the wallet that owns the graph', () => {
     ]);
   });
 
-  it('sends from the primary wallet when the owner wallet has no gas and the primary has some, only before 10.1.0', async () => {
-    // Before 10.1.0 a curator may change the roster too.
-    const legacy = pool([SECOND_PK], async () => SECOND, { [SECOND]: 0n }, 'before 10.1.0');
+  it.each([0n, 1n, 10n ** 18n])('keeps the authorized primary curator on legacy facades with %s wei on the secondary owner', async (native) => {
+    const legacy = pool([SECOND_PK], async () => SECOND, 'before 10.1.0');
+    legacy.getWalletFunding = vi.fn(async (address: string) => ({
+      native: address === SECOND ? native : 10n ** 18n, trac: null,
+    }));
     await legacy.addContextGraphParticipantAgent(9n, AUTHOR);
-    // On 10.1.0 only the owner may, so the owner wallet's "insufficient funds" is the accurate answer. So it
-    // stays when a failed RPC call leaves the facade unknown (a revert without data on a facade with the view).
-    const current = pool([SECOND_PK], async () => SECOND, { [SECOND]: 0n }, '10.1.0');
-    await current.addContextGraphParticipantAgent(9n, AUTHOR);
-    const unknownFacade = pool([SECOND_PK], async () => SECOND, { [SECOND]: 0n }, 'unreadable');
-    await unknownFacade.removeContextGraphParticipantAgent(9n, AUTHOR);
-    // Both drained, or a balance that cannot be read: the owner wallet, as before.
-    const bothDrained = pool([SECOND_PK], async () => SECOND, { [SECOND]: 0n, [DEPLOYER]: 0n }, 'before 10.1.0');
-    await bothDrained.addContextGraphParticipantAgent(9n, AUTHOR);
-    const unknownBalance = pool([SECOND_PK], async () => SECOND, { [SECOND]: null }, 'before 10.1.0');
-    await unknownBalance.removeContextGraphParticipantAgent(9n, AUTHOR);
-    expect([
-      ...senders(legacy), ...senders(current), ...senders(unknownFacade), ...senders(bothDrained), ...senders(unknownBalance),
-    ]).toEqual([
-      ['addParticipantAgent', DEPLOYER],
-      ['addParticipantAgent', SECOND],
-      ['removeParticipantAgent', SECOND],
-      ['addParticipantAgent', SECOND],
-      ['removeParticipantAgent', SECOND],
-    ]);
-    expect(legacy.getWalletFunding).toHaveBeenCalledWith(SECOND, { metrics: 'native-only' });
-    // The facade is asked only when the owner wallet has no gas and the primary signer has some.
-    expect(current.contracts.contextGraphs.isAuthorizedAuthor).toHaveBeenCalledWith(0n, ethers.ZeroAddress);
-    expect(unknownFacade.contracts.contextGraphs.isAuthorizedAuthor).toHaveBeenCalledTimes(1);
-    expect(bothDrained.contracts.contextGraphs.isAuthorizedAuthor).not.toHaveBeenCalled();
-    expect(unknownBalance.contracts.contextGraphs.isAuthorizedAuthor).not.toHaveBeenCalled();
+    await legacy.removeContextGraphParticipantAgent(9n, AUTHOR);
+    expect(senders(legacy)).toEqual([['addParticipantAgent', DEPLOYER], ['removeParticipantAgent', DEPLOYER]]);
+    expect(legacy.getWalletFunding).not.toHaveBeenCalled();
+  });
+
+  it.each(['10.1.0', 'unreadable'] as const)('keeps owner-only signing when the facade is %s', async (facade) => {
+    const adapter = pool([SECOND_PK], async () => SECOND, facade);
+    const unfunded = new Error('insufficient funds for gas');
+    adapter.sendContractTransaction.mockRejectedValue(unfunded);
+    await expect(adapter.addContextGraphParticipantAgent(9n, AUTHOR)).rejects.toBe(unfunded);
+    await expect(adapter.removeContextGraphParticipantAgent(9n, AUTHOR)).rejects.toBe(unfunded);
+    expect(senders(adapter)).toEqual([['addParticipantAgent', SECOND], ['removeParticipantAgent', SECOND]]);
   });
 });
