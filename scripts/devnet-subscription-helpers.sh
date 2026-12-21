@@ -31,23 +31,59 @@ else:
 ' "$graph"
 }
 
-# Retry only authority unavailability. A subscribed caller expecting a refusal
-# must still observe a denied catch-up with zero transferred rows.
+# A denial or deferral requires affirmative evidence of zero transfer.
+devnet_catchup_verdict() {
+  python3 -c '
+import sys,json
+d=json.load(sys.stdin)
+status=d.get("jobStatus", d.get("status"))
+result=d.get("result") or {}
+counts=[result.get(k) for k in ("dataSynced", "sharedMemorySynced")]
+zero=all(type(n) is int and n == 0 for n in counts)
+if status in ("denied","deferred") and zero:
+    print(status)
+elif status in ("queued","running") and all(n is None or (type(n) is int and n == 0) for n in counts):
+    print("waiting")
+else:
+    sys.exit(f"Catch-up {status} (dataSynced={counts[0]}, sharedMemorySynced={counts[1]})")
+'
+}
+
+devnet_check_catchup_denied() {
+  local node="$1" graph="$2" timeout="$3" interval="$4" response verdict
+  local until=$((SECONDS + timeout))
+  while (( SECONDS < until )); do
+    response=$(curl -fsS --max-time "$((until - SECONDS))" -G "$node/api/sync/catchup-status" \
+      -H "Authorization: Bearer $TOKEN" --data-urlencode "contextGraphId=$graph") || return 1
+    verdict=$(printf '%s' "$response" | devnet_catchup_verdict) || return 1
+    case "$verdict" in
+      denied) return 0 ;;
+      deferred) return 2 ;;
+      waiting) sleep "$interval" ;;
+      *) return 1 ;;
+    esac
+  done
+  echo "Timed out waiting for catch-up denial on $node" >&2
+  return 1
+}
+
 devnet_wait_subscription() {
-  local node="$1" graph="$2" expected="$3" check="${4:-}" outcome attempt
+  local node="$1" graph="$2" expected="$3" timeout="${4:-150}" interval="${5:-5}" outcome attempt rc
   for attempt in $(seq 1 30); do
     outcome=$(devnet_subscription_outcome "$node" "$graph") || return 1
     case "$outcome" in
       "$expected") return 0 ;;
-      retry)
-        [ "$attempt" -lt 30 ] || return 1
-        sleep 5 ;;
+      retry) outcome="authority unavailable" ;;
       subscribed)
-        [ "$expected" = denied ] && [ -n "$check" ] || return 1
-        "$check" "$node" "$graph"
-        return $? ;;
-      *) return 1 ;;
+        if devnet_check_catchup_denied "$node" "$graph" "$timeout" "$interval"; then return 0; else rc=$?; fi
+        [ "$rc" -eq 2 ] || return 1
+        outcome="catch-up deferred" ;;
+      *) echo "Expected $expected on $node, observed $outcome" >&2; return 1 ;;
     esac
+    if [ "$attempt" -eq 30 ]; then
+      echo "Subscription retries exhausted on $node after 30 attempts ($outcome)" >&2
+      return 1
+    fi
+    sleep 5
   done
-  return 1
 }

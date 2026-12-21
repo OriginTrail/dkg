@@ -48,27 +48,59 @@ for (const [status, body, expected] of [
   });
 }
 
-for (const [response, expected, calls] of [
-  ['denied', 'denied', 'probe'],
-  ['denied', 'subscribed', 'probe'],
-  ['retry', 'subscribed', 'probe sleep probe'],
-  ['subscribed', 'denied', 'probe catchup'],
-  ['error', 'denied', 'probe'],
-]) {
-  test(`waiting for ${expected} with initial ${response}`, () => {
+for (const exit of [0, 28]) {
+  test(`valid 403 body with curl exit ${exit}`, () => {
     const result = spawnSync('bash', ['-c', `
       source "$1"
-      check() { echo catchup >&2; }
+      TOKEN=test
+      curl() {
+        while [ "$1" != -o ]; do shift; done
+        printf '%s' "$BODY" > "$2"
+        printf '403'
+        return "$EXIT"
+      }
+      devnet_subscription_outcome node cg
+    `, 'test', helper], { encoding: 'utf8', env: { PATH: process.env.PATH, EXIT: String(exit), BODY: JSON.stringify(denied) } });
+    assert.equal(result.status === 0, exit === 0);
+    assert.equal(result.stdout.trim(), exit ? '' : 'denied');
+    if (exit) assert.match(result.stderr, /transport failed/);
+  });
+}
+
+for (const [initial, expected, status, data, calls, failure] of [
+  ['denied', 'denied', '', 0, 'probe'],
+  ['denied', 'subscribed', '', 0, 'probe', /Expected subscribed .* observed denied/],
+  ['retry', 'subscribed', '', 0, 'probe sleep probe'],
+  ['subscribed', 'denied', 'denied', 0, 'probe catchup'],
+  ['subscribed', 'denied', 'denied', 1, 'probe catchup', /denied .*dataSynced=1/],
+  ['subscribed', 'denied', 'done', 0, 'probe catchup', /Catch-up done/],
+  ['subscribed', 'denied', 'deferred', 0, 'probe catchup sleep probe'],
+  ['subscribed', 'denied', 'deferred', 1, 'probe catchup', /deferred .*dataSynced=1/],
+  ['always', 'denied', '', 0, 'probe sleep '.repeat(29) + 'probe', /exhausted .*authority unavailable/],
+  ['error', 'denied', '', 0, 'probe', /invalid response/],
+]) {
+  test(`waiting for ${expected} after ${initial} ${status} with ${data} rows`, () => {
+    const result = spawnSync('bash', ['-c', `
+      set -euo pipefail
+      source "$1"
+      TOKEN=test
       probe="$2"
       devnet_subscription_outcome() {
         echo probe >&2
-        [ "$probe" != error ] || return 1
-        echo "$probe"
+        case "$probe" in
+          error) echo "invalid response" >&2; return 1 ;;
+          always) echo retry ;;
+          *) echo "$probe" ;;
+        esac
       }
-      sleep() { echo sleep >&2; probe=subscribed; }
-      devnet_wait_subscription node cg "$3" check
-    `, 'test', helper, response, expected], { encoding: 'utf8' });
-    assert.equal(result.status === 0, response !== 'error' && !(response === 'denied' && expected === 'subscribed'));
-    assert.equal(result.stderr.trim().split(/\s+/).join(' '), calls);
+      curl() { echo catchup >&2; echo "$BODY"; }
+      sleep() { echo sleep >&2; if [ "$probe" != always ]; then probe="$WANTED"; fi; }
+      WANTED="$3"
+      devnet_wait_subscription node cg "$3"
+    `, 'test', helper, initial, expected], { encoding: 'utf8',
+      env: { PATH: process.env.PATH, BODY: JSON.stringify({ status, result: { dataSynced: data, sharedMemorySynced: 0 } }) } });
+    assert.equal(result.status === 0, !failure, result.stderr);
+    if (failure) assert.match(result.stderr, failure);
+    assert.equal(result.stderr.split('\n').filter(x => /^(probe|catchup|sleep)$/.test(x)).join(' '), calls);
   });
 }

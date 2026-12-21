@@ -371,23 +371,7 @@ pre_curator_count=$(store_subject_count 1 "$PRE_SUBJECT") || fail "cannot inspec
 ok "curator stored the historical SWM asset before N2 joined"
 
 hr "Step 3 — N2 attempts to subscribe before being allowlisted (expect: refused)"
-check_catchup_denied() {
-  local node="$1" graph="$2" attempt response status
-  for attempt in $(seq 1 30); do
-    response=$(api "$node" GET "/api/sync/catchup-status?contextGraphId=$graph") || return 1
-    status=$(printf '%s' "$response" | jq_field status) || return 1
-    case "$status" in
-      denied)
-        [ "$(printf '%s' "$response" | jq_field result.dataSynced)" = 0 ] &&
-          [ "$(printf '%s' "$response" | jq_field result.sharedMemorySynced)" = 0 ]
-        return $? ;;
-      done|failed|unreachable) return 1 ;;
-    esac
-    sleep 5
-  done
-  return 1
-}
-devnet_wait_subscription "$N2" "$CG_ID" denied check_catchup_denied ||
+devnet_wait_subscription "$N2" "$CG_ID" denied 150 5 ||
   fail "N2 never received an explicit pre-approval refusal"
 ok "N2 was refused before approval"
 pre_widget_member_count=$(store_subject_count 2 "did:example:widget" \
@@ -655,7 +639,7 @@ done
 ok "N2 holds the curator's exact private SWM triple"
 
 hr "Step 8 — N3 is refused and has no private SWM triple"
-devnet_wait_subscription "$N3" "$CG_ID" denied check_catchup_denied ||
+devnet_wait_subscription "$N3" "$CG_ID" denied 150 5 ||
   fail "N3 never received an explicit authorization refusal"
 ok "N3's subscription was refused by the private graph's agent gate"
 invite_outsider_privacy "$N3" "$TOKEN" "$SUBJECT" "$CG_ID"

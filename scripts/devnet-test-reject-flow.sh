@@ -108,79 +108,18 @@ for a in d.get('agents',[]):
   done
 }
 
-# See devnet-test-invite-flow.sh for the rationale; same helper.
-catchup_refusal() {
-  python3 -c "
-import sys, json
-try:
-    d = json.load(sys.stdin)
-except Exception as e:
-    print(f'<parse-error: {e}>'); sys.exit(0)
-status = d.get('status', '')
-r = d.get('result') or {}
-data, swm = r.get('dataSynced'), r.get('sharedMemorySynced')
-if status == 'denied' and data == 0 and swm == 0:
-    print(f'refused:{status}')
-else:
-    print(f'{status} (dataSynced={data}, sharedMemorySynced={swm})')
-"
-}
-
 # Keep transport failure distinct from the authorization result this scenario
 # is meant to prove. These fixtures run with the live flow on every sweep.
 assert_refusal_classifier_fixtures() {
   local denied unreachable partial
-  denied=$(printf '%s' '{"status":"denied","result":{"dataSynced":0,"sharedMemorySynced":0}}' | catchup_refusal)
-  unreachable=$(printf '%s' '{"status":"unreachable","result":{"dataSynced":0,"sharedMemorySynced":0}}' | catchup_refusal)
-  partial=$(printf '%s' '{"status":"denied","result":{"dataSynced":1,"sharedMemorySynced":0}}' | catchup_refusal)
-  [ "$denied" = refused:denied ] || fail "explicit denied fixture was not classified as refusal"
-  case "$unreachable" in refused:*) fail "transport failure fixture was classified as refusal" ;; esac
-  case "$partial" in refused:*) fail "partial transfer fixture was classified as refusal" ;; esac
+  denied=$(printf '%s' '{"status":"denied","result":{"dataSynced":0,"sharedMemorySynced":0}}' | devnet_catchup_verdict 2>/dev/null || true)
+  unreachable=$(printf '%s' '{"status":"unreachable","result":{"dataSynced":0,"sharedMemorySynced":0}}' | devnet_catchup_verdict 2>/dev/null || true)
+  partial=$(printf '%s' '{"status":"denied","result":{"dataSynced":1,"sharedMemorySynced":0}}' | devnet_catchup_verdict 2>/dev/null || true)
+  [ "$denied" = denied ] || fail "explicit denied fixture was not classified as refusal"
+  case "$unreachable" in denied) fail "transport failure fixture was classified as refusal" ;; esac
+  case "$partial" in denied) fail "partial transfer fixture was classified as refusal" ;; esac
 }
 assert_refusal_classifier_fixtures
-
-# poll_catchup <node> <cg-id> <expect> [timeout]
-# <expect> is a terminal status, or `refused` (see catchup_refusal).
-poll_catchup() {
-  local node="$1" cg_id="$2" expect="$3" timeout="${4:-90}"
-  local start=$(date +%s) last_status=""
-  local encoded=$(urlenc "$cg_id")
-  while :; do
-    local elapsed=$(( $(date +%s) - start ))
-    if [ "$elapsed" -ge "$timeout" ]; then
-      fail "catch-up timed out after ${timeout}s (last=$last_status, expected=$expect)"
-      return 1
-    fi
-    local resp status
-    resp=$(api "$node" GET "/api/sync/catchup-status?contextGraphId=$encoded" 2>/dev/null)
-    status=$(echo "$resp" | python3 -c "import sys,json; 
-try: print(json.load(sys.stdin).get('status',''))
-except: print('')
-")
-    if [ -n "$status" ] && [ "$status" != "$last_status" ]; then
-      note "  t=${elapsed}s status=$status"; last_status="$status"
-    fi
-    case "$status" in
-      done|denied|failed|unreachable|deferred)
-        if [ "$expect" = "refused" ]; then
-          local verdict
-          verdict=$(echo "$resp" | catchup_refusal)
-          case "$verdict" in
-            refused:denied) ok "catch-up denied with zero data transferred (expected)"; return 0 ;;
-          esac
-          if [ "$status" = done ]; then
-            fail "catch-up completed before approval: $resp"
-          fi
-          note "catch-up=$verdict; retrying for explicit authorization refusal"
-          return 2
-        fi
-        if [ "$status" = "$expect" ]; then ok "catch-up=$status (expected)"; return 0; fi
-        fail "catch-up=$status (expected $expect)"; return 1
-        ;;
-    esac
-    sleep 1.5
-  done
-}
 
 ###############################################################################
 
@@ -212,8 +151,7 @@ else
 fi
 
 hr "Step 2 — N2 attempts to subscribe (expect refused)"
-check_catchup_denied() { poll_catchup "$1" "$2" refused 90; }
-devnet_wait_subscription "$N2" "$CG_ID" denied check_catchup_denied ||
+devnet_wait_subscription "$N2" "$CG_ID" denied 90 1.5 ||
   fail "N2 never received an explicit pre-approval refusal"
 ok "N2 was refused before approval"
 
