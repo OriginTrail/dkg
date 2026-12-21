@@ -53,7 +53,7 @@ interface VmReconcileTargetHost {
     target: unknown,
     lifecycleGeneration: number,
     signal?: AbortSignal,
-    refusedReads?: VmReconcileRefusedSliceReads,
+    onReadFailure?: (error: unknown) => void,
   ): Promise<boolean>;
 }
 
@@ -244,6 +244,20 @@ describe('resolveSelectedVmReconcileTarget failure-closed binding proof', () => 
 });
 
 describe('revalidateVmReconcileTarget subscription binding proof', () => {
+  it.each(['abort', 'rotation'])('ignores a failed read after %s', async end => {
+    const fixture = selectedFixture();
+    const target = reverseBoundTarget(fixture);
+    const controller = new AbortController();
+    const report = vi.fn();
+    installFinalizedIndex(fixture, async () => {
+      if (end === 'abort') controller.abort();
+      else fixture.agent.contextGraphBindingState.invalidate(LOCAL_ID);
+      throw new ChainRpcTransportError('RPC_REQUEST_GOVERNOR_QUEUE_FULL', 'local refusal');
+    });
+    expect(await host(fixture).revalidateVmReconcileTarget(LOCAL_ID, target, 0, controller.signal, report)).toBe(false);
+    expect(report).not.toHaveBeenCalled();
+  });
+
   it.each(['RPC_REQUEST_GOVERNOR_QUEUE_FULL', 'RPC_TIMEOUT'] as const)(
     'rejects an unverified target and only parks a locally refused read (%s)', async (code) => {
       const fixture = selectedFixture();
@@ -251,11 +265,12 @@ describe('revalidateVmReconcileTarget subscription binding proof', () => {
       const reads = new VmReconcileRefusedSliceReads();
       const failure = new ChainRpcTransportError(code, 'authority request failed');
       installFinalizedIndex(fixture, async () => { throw failure; });
-      await expect(host(fixture).revalidateVmReconcileTarget(LOCAL_ID, target, 0, undefined, reads))
+      await expect(host(fixture).revalidateVmReconcileTarget(LOCAL_ID, target, 0, undefined, e => reads.ordinalFailed(e, 0)))
         .resolves.toBe(false);
       const local = code === 'RPC_REQUEST_GOVERNOR_QUEUE_FULL';
       expect(reads.met).toBe(local);
-      expect(reads.askAgainFor({ visited: 5, outstanding: 3 })).toBe(local ? failure : undefined);
+      expect(reads.askAgainFor({ visited: 5, outstanding: 3 })).toBeUndefined();
+      expect(reads.askAgainFor({ visited: 1, outstanding: 1 })).toBe(local ? failure : undefined);
     },
   );
 

@@ -499,6 +499,60 @@ describe('VM reconcile that goes on without a read the node did not send', () =>
     }
   });
 
+  it('keeps the first binding refusal and counts a repeated recheck only once', () => {
+    const reads = new VmReconcileRefusedSliceReads();
+    const first = notSent('binding');
+    reads.ordinalFailed(first, 1);
+    reads.ordinalFailed(notSent('recheck'), 1);
+    expect(reads.askAgainFor({ visited: 2, outstanding: 2 })).toBeUndefined();
+    expect(reads.askAgainFor({ visited: 2, outstanding: 1 })).toBe(first);
+  });
+
+  it.each(['scan', 'after fetch', 'mixed'])('rechecks a locally refused binding during %s', async mode => {
+    const size = mode === 'mixed' ? 2 : 1;
+    const host = await subscribedHost({
+      count: scripted<[bigint], bigint>(() => BigInt(size)), assets: size,
+    });
+    const { h, seams, runtime, logged } = host;
+    const refusal = notSent('getBinding');
+    let refused = false;
+    const recheck = vi.fn(async (_cg: string, _target: unknown, _generation: number, _signal: AbortSignal,
+      observe: (error: unknown) => void) => {
+      if (!refused && (mode !== 'after fetch' || h.fetched.length > 0)) {
+        refused = true;
+        observe(refusal);
+        return false;
+      }
+      return true;
+    });
+    Object.assign(h.agent, { revalidateVmReconcileTarget: recheck });
+    const visits: number[] = [];
+    seams.reconcileChainOrdinal = async (_cg, _chain, ordinal, _block, options) => {
+      visits.push(ordinal);
+      if (ordinal !== 0) return { status: 'pending' };
+      const { revalidateTarget } = options as { revalidateTarget(index: number): Promise<boolean> };
+      if (!await revalidateTarget(ordinal)) return { status: 'skip' };
+      if (mode === 'after fetch' && !h.fetched.length) return { status: 'pending', recovery: h.targets[0] };
+      return { status: 'already', blockNumber: 100 };
+    };
+    useFakeClock();
+    try {
+      const first = await runtime.dispatch(localCgId, 'live');
+      expect(first).toMatchObject({ status: 'pending', unresolvedOrdinals: size });
+      expect(refused).toBe(true);
+      expect(h.fetched).toHaveLength(mode === 'after fetch' ? 1 : 0);
+      await vi.advanceTimersByTimeAsync(RETRY_MS - 1);
+      expect(host.count).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      await runtime.waitForIdle();
+      expect(host.count).toHaveBeenCalledTimes(mode === 'mixed' ? 1 : 2);
+      expect(logged.info()).toHaveLength(mode === 'mixed' ? 0 : 1);
+      expect(visits.filter(i => i === 0)).toHaveLength(mode === 'mixed' ? 1 : mode === 'after fetch' ? 3 : 2);
+    } finally {
+      await host.close();
+    }
+  });
+
   it('asks again when an ordinal was not resolved, but not when the chain answered for it', async () => {
     let refused = 1;
     const host = await subscribedHost({
