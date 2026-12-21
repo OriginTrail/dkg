@@ -3,14 +3,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NoChainAdapter } from '@origintrail-official/dkg-chain';
-import { assertionLifecycleUri, contextGraphMetaUri, GRAPH_KA_CONTENT_SCOPE_VERSION, Logger, TypedEventBus, createGraphKnowledgeAssetScope, createOperationContext,
+import { assertionLifecycleUri, contextGraphAssertionUri, contextGraphPrivateUri, buildAssertionSealQuads, contextGraphMetaUri, GRAPH_KA_CONTENT_SCOPE_VERSION, Logger, TypedEventBus, createGraphKnowledgeAssetScope, createOperationContext,
   generateEd25519Keypair, knowledgeAssetLayerGraphUri, MemoryLayer } from '@origintrail-official/dkg-core';
 import { GraphManager, OxigraphStore } from '@origintrail-official/dkg-storage';
 import { DKGPublisher } from '../src/dkg-publisher.js';
 import { FileWorkspacePublicSnapshotStore, workspacePublicQuadsDigest, type WorkspacePublicSnapshotStore } from '../src/workspace-snapshot-store.js';
 import { snapshotReferenceCheck } from '../src/workspace-snapshot-lifecycle.js';
 import { PublishedSnapshotRetirement } from '../src/published-snapshot-retirement.js';
-import { generateGraphKnowledgeAssetMetadata, generateKnowledgeAssetShareMetadata } from '../src/metadata.js';
+import { generateGraphKnowledgeAssetMetadata, generateKnowledgeAssetShareMetadata, withMaterializationLock } from '../src/metadata.js';
 import { storageAckOperationId } from '../src/storage-ack-ledger.js';
 import { swmKaWriteLockKey, withKeyedLocks } from '../src/keyed-lock.js';
 import { resolveKnowledgeAssetWorkspaceHead, storeKnowledgeAssetOperationPublicQuads, storeKnowledgeAssetWorkspaceHead } from '../src/workspace-resolution.js';
@@ -758,6 +758,35 @@ describe('published snapshot cleanup: bounded by the version a publication confi
     expect(stamp).toHaveBeenCalledWith(false, confirmedRoot);
   });
 
+  it.each([1, 3])('archives only the overtaken seal before a new draft (active v%s)', async version => {
+    const f = await fixture();
+    const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: scope, shareOperationId: 'share-v1' };
+    const root = 'b2'.repeat(32);
+    const subject = assertionLifecycleUri(CG, AUTHOR, target.name);
+    const assertionUri = contextGraphAssertionUri(CG, AUTHOR, target.name);
+    const graph = contextGraphMetaUri(CG);
+    await share(f, 2);
+    await recordConfirmed(f, 2);
+    const active = buildAssertionSealQuads({
+      assertionUri, metaGraph: graph, kaUal: UAL, contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
+      assertionVersion: version, reservedKaId: (BigInt(AUTHOR) << 96n) | 61n, merkleRoot: new Uint8Array(32).fill(0xb2),
+      authorAddress: AUTHOR, authorAttestationR: new Uint8Array(32).fill(1), authorAttestationVS: new Uint8Array(32).fill(2),
+      authorSchemeVersion: 1, chainId: 8453n, kav10Address: AUTHOR, finalizedAtIso: new Date(0).toISOString(),
+      publicTripleCount: 1, privateTripleCount: 0,
+    });
+    await f.store.insert([...active, ...Object.entries({
+      reservedUal: UAL, shareOperationId: 'share-v1', wmCurrentAssertion: root, swmCurrentAssertion: root,
+      memoryLayer: MemoryLayer.SharedWorkingMemory,
+    }).map(([p, o]) => ({ graph, subject, predicate: DKG + p, object: JSON.stringify(o) }))]);
+    const stamp = vi.fn(async (_keep: boolean, _root?: string) => {});
+    await f.publisher.stampQueuedPublication(target, root, undefined, stamp);
+    const hasSeal = (graph: string, subject: string) => f.store.query(
+      `ASK { GRAPH <${graph}> { <${subject}> <${DKG}assertionVersion> ?v } }`);
+    expect(await hasSeal(graph, assertionUri)).toMatchObject({ value: version !== 1 });
+    expect(await hasSeal(contextGraphPrivateUri(CG), assertionUri + '/_recovery_seal')).toMatchObject({ value: version === 1 });
+    expect(stamp).toHaveBeenCalledWith(version !== 1, confirmedRoot);
+  });
+
   it('declines to repair a superseded stamp when the name has no binding or a different reservation', async () => {
     const f = await fixture();
     const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: scope, shareOperationId: 'share-v1' };
@@ -779,6 +808,32 @@ describe('published snapshot cleanup: bounded by the version a publication confi
     const stamp = vi.fn(async (_keep: boolean) => {});
     await f.publisher.stampQueuedPublication(target, confirmedRoot, undefined, stamp);
     expect(stamp).toHaveBeenCalledWith(false);
+  });
+
+  it('excludes a second confirmation until a custom-graph lifecycle write finishes', async () => {
+    const f = await fixture();
+    const meta = 'urn:test:locked-metadata';
+    const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: scope,
+      shareOperationId: 'share-v1', targetMetaGraphUri: meta };
+    await recordConfirmed(f, 1, meta);
+    let release!: () => void, entered!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const locked = new Promise<void>(resolve => { entered = resolve; });
+    const writer = vi.fn(async () => {});
+    const stamp = f.publisher.stampQueuedPublication(target, confirmedRoot, undefined, async () => {
+      entered();
+      await gate;
+    });
+    await Promise.race([stamp, locked]);
+    const next = withMaterializationLock(meta, UAL, writer);
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      expect(writer).not.toHaveBeenCalled();
+    } finally {
+      release();
+      await Promise.all([stamp, next]);
+    }
+    expect(writer).toHaveBeenCalledOnce();
   });
 
   it('ignores a v2 stamp after v3 restores the root of v1 and the workspace is gone', async () => {

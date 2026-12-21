@@ -1,5 +1,7 @@
 import { GraphManager, PrivateContentStore } from '@origintrail-official/dkg-storage';
-import { createGraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
+import { HARDHAT_KEYS } from '../../chain/test/evm-test-context.js';
+import { computeFlatKCRootV10 } from '@origintrail-official/dkg-publisher';
+import { AUTHOR_SCHEME_VERSION_V1, buildUpdateAuthorAttestationTypedData, createGraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
 import { describe, it, expect, vi } from 'vitest';
 import { recipientCleanupFor } from '../src/internal/recipient-cleanup.js';
 import { buildKnowledgeAssetUal } from '@origintrail-official/dkg-chain';
@@ -56,6 +58,69 @@ describe('rootless graph-scoped KA lifecycle', () => {
     await expectSharedNames(agent, publishedRoot, 0);
 
     await expectSharedNames(agent, retainedRoot, 1);
+  }, 60_000);
+
+  it('publishes v3 as a named update when a direct v2 overtakes the queued initial tail', async () => {
+    const agent = await createAgent('DirectOvertake');
+    await registerGraph(agent, 'Overtaken creation');
+    const name = 'direct-after-initial';
+    const quad = { subject: `${ENTITY_BASE}:direct`, predicate: 'http://schema.org/name', object: '"initial"' };
+    await writeDraft(agent, name, [quad]);
+    await shareReady(agent, name);
+    const intent = await agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, name);
+    const queue = new TripleStoreAsyncLiftPublisher(agent.store, {
+      knowledgeAssetVmPublishHandler: {
+        execute: ({ request, publishOptions }) => agent.publishQueuedKnowledgeAssetVmPublish(request, publishOptions),
+      },
+    });
+    const cleanup = recipientCleanupFor(agent);
+    const clear = cleanup.clear.bind(cleanup);
+    let release: (() => void) | undefined;
+    const delay = vi.spyOn(cleanup, 'clear').mockImplementationOnce(async run => {
+      await new Promise<void>(resolve => { release = resolve; });
+      return clear(run);
+    });
+    const pending = processIntent(queue, intent);
+    const payload = [{ ...quad, object: '"second"', graph: '' }];
+    const expectedNewMerkleRoot = computeFlatKCRootV10(payload, []);
+    const liveRoot = ethers.hexlify(expectedNewMerkleRoot).slice(2);
+    try {
+      await vi.waitFor(() => expect(release).toBeDefined(), { timeout: 15000 });
+      const scope = createGraphKnowledgeAssetScope(intent.kaUal!, 1);
+      const kaId = (BigInt(scope.agentAddress) << 96n) | BigInt(scope.kaNumber);
+      const signer = new ethers.Wallet(HARDHAT_KEYS.CORE_OP);
+      const chain = (agent as any).chain;
+      const typed = buildUpdateAuthorAttestationTypedData({
+        chainId: await chain.getEvmChainId(), kav10Address: await chain.getKnowledgeAssetsLifecycleAddress(),
+        kaId, newMerkleRoot: expectedNewMerkleRoot, authorAddress: signer.address, schemeVersion: AUTHOR_SCHEME_VERSION_V1,
+      });
+      const sig = ethers.Signature.from(await signer.signTypedData(typed.domain, typed.types, typed.message));
+      const result = await agent.update(kaId, CG_ID, payload, undefined, {
+        precomputedUpdateAttestation: {
+          expectedNewMerkleRoot, authorAddress: signer.address, schemeVersion: AUTHOR_SCHEME_VERSION_V1,
+          signature: { r: ethers.getBytes(sig.r), vs: ethers.getBytes(sig.yParityAndS) },
+        },
+      });
+      expect(result.status).toBe('confirmed');
+    } finally {
+      delay.mockRestore();
+      release?.();
+      await pending;
+    }
+    expect((await pending).processed?.status).toBe('finalized');
+    const history = await agent.assertion.history(CG_ID, name);
+    expect(history.vmCurrentAssertion).toBe(liveRoot);
+    expect(history.publishedUal).toBe(intent.kaUal);
+    expect(history.memoryLayer).toBe(MemoryLayer.VerifiableMemory);
+    // A direct UAL update carries no named author seal. Start a full replacement.
+    await writeDraft(agent, name, [{ ...quad, object: '"third"' }]);
+    await shareReady(agent, name);
+    const next = await agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, name);
+    expect(next.assertionVersion).toBe('3');
+    expect(next.vmCurrentAssertion?.replace(/^0x/, '')).toBe(liveRoot);
+    const update = await processIntent(queue, next);
+    expect(update.processed?.status).toBe('finalized');
+    expect(update.processed?.broadcast?.operationKind).toBe('update');
   }, 60_000);
 
   it('keeps confirmed private v1 immutable and publishes v2 after delayed initial cleanup', async () => {

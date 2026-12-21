@@ -1,7 +1,7 @@
 import {
   deleteMetaForRoot, deletePublishedRootData, deletePublishedRootMetadata, validateCleanupTargets,
 } from './published-root-cleanup.js';
-import { withCurrentConfirmation, publishedShareState, supersedesPublication, type QueuedPublicationTarget } from './queued-publication.js';
+import { queuedStamp, withCurrentConfirmation, publishedShareState, supersedesPublication, type QueuedPublicationTarget } from './queued-publication.js';
 import { assertPromoteSeal } from './assertion-promote-seal.js';
 import { certifyPromoteNoEffectRejection } from './promote-no-effect-rejection.js';
 import { createPromoteOwnershipReader, type PromoteOwnershipReader } from './async-promote-ownership.js';
@@ -102,7 +102,6 @@ import {
   WM_CURRENT_ASSERTION_PRED,
   SWM_CURRENT_ASSERTION_PRED,
   VM_CURRENT_ASSERTION_PRED,
-  RESERVED_UAL_PRED,
   SHARE_OPERATION_ID_PRED,
   PROMOTE_OPERATION_INTENT_PRED,
   toHex,
@@ -6264,7 +6263,7 @@ export class DKGPublisher implements Publisher {
 
   /** Recheck after each wait. Remote staging owns the KA lock, local promotion the lifecycle lock. */
   private withPublishedShareState(
-    target: QueuedPublicationTarget, run: (preserve: boolean, corrupt?: Error, alias?: string) => Promise<void>,
+    target: QueuedPublicationTarget, run: (preserve: boolean, corrupt?: Error, alias?: string, headVersion?: string) => Promise<void>,
   ): Promise<void> {
     const { contextGraphId, subGraphName, graphScope: { ual, assertionVersion } } = target;
     return this.withAssertionLifecycleWriteLock(contextGraphId, target.name, target.agentAddress, subGraphName, () =>
@@ -6285,7 +6284,7 @@ export class DKGPublisher implements Publisher {
         const claimedId = claim.kind === 'complete' ? claim.intent.operationId
           : claim.kind === 'legacy' ? claim.operationId : undefined;
         const { preserve, alias } = publishedShareState(head, BigInt(assertionVersion), target.shareOperationId, claimedId);
-        await run(preserve, undefined, alias);
+        await run(preserve, undefined, alias, head?.assertionVersion);
       }));
   }
 
@@ -6307,33 +6306,30 @@ export class DKGPublisher implements Publisher {
     target: QueuedPublicationTarget, root: string, prior: string | undefined,
     write: (preserveDraft: boolean, newerRoot?: string) => Promise<void>,
   ): Promise<void> {
-    return this.withPublishedShareState(target, newerShare => withCurrentConfirmation(this.store, target, root, async newerRoot => {
+    return this.withPublishedShareState(target, (newerShare, _, _alias, headVersion) => withCurrentConfirmation(this.store, target, root, async (newerRoot, newerVersion) => {
       const { contextGraphId, name, agentAddress, subGraphName } = target;
       const { bindings } = await readAssertionLifecycleRecord(this.store, contextGraphId, agentAddress, name, subGraphName);
-      const value = (predicate: string) => {
-        const rows = bindings.filter(row => row.p === predicate);
-        if (rows.length > 1) throw new Error(`Ambiguous lifecycle pointer for ${name}: ${predicate}`);
-        return stripSparqlLiteral(rows[0]?.o);
-      };
-      const bare = (hex?: string) => hex?.replace(/^0x/i, '').toLowerCase();
-      const vm = bare(value(VM_CURRENT_ASSERTION_PRED));
-      const wm = bare(value(WM_CURRENT_ASSERTION_PRED));
-      const editing = value('http://dkg.io/ontology/memoryLayer') === MemoryLayer.WorkingMemory;
-      const preserve = newerShare || editing || (wm !== undefined && wm !== bare(root));
-      if (newerRoot !== undefined) {
-        // Direct UAL updates can advance VM without writing its named projection.
-        // Repair only the same KA, using the current confirmed root under the lock.
-        const reserved = value(RESERVED_UAL_PRED);
-        const published = value('http://dkg.io/ontology/publishedUal');
-        if ((reserved && reserved !== target.graphScope.ual) || (published && published !== target.graphScope.ual)) {
-          throw new Error('Cannot repair the named lifecycle of a different publication');
-        }
-        if (vm === newerRoot) return;
-        if (!reserved && !published) throw new Error('Cannot verify the name of the superseding publication');
-        return write(preserve, newerRoot);
-      }
-      if (vm && vm !== bare(prior) && vm !== bare(root)) return;
-      await write(preserve);
+      const decision = queuedStamp(target, { root, prior, newerRoot, newerVersion, newerShare, headVersion },
+        predicate => {
+          const values = bindings.filter(row => row.p === predicate);
+          if (values.length > 1) throw new Error(`Ambiguous lifecycle pointer for ${name}: ${predicate}`);
+          return stripSparqlLiteral(values[0]?.o);
+        });
+      if (!decision) return;
+      if (!newerRoot) return write(decision.preserve);
+      if (!decision.archive) return write(decision.preserve, newerRoot);
+      // A direct update carries its own update attestation, not a named seal.
+      // Keep the old signed record for recovery without freezing a fresh draft.
+      const subject = contextGraphAssertionUri(contextGraphId, agentAddress, name, subGraphName);
+      const active = (await this.loadAssertionSeals(contextGraphId, name, agentAddress, subGraphName))
+        .find(item => item.subject === subject);
+      if (!active || active.seal.kaUal !== target.graphScope.ual ||
+          String(active.seal.assertionVersion) !== String(target.graphScope.assertionVersion) ||
+          toHex(active.seal.merkleRoot) !== root.replace(/^0x/i, '').toLowerCase()) return write(true, newerRoot);
+      await write(false, newerRoot);
+      const saved = await this.archiveAssertionSeal(contextGraphId, name, agentAddress, active, subGraphName);
+      await this.clearSwmShareCompleteUnlocked(contextGraphId, name, agentAddress, subGraphName);
+      await this.store.delete(saved.map(q => ({ ...q, subject, graph: contextGraphMetaUri(contextGraphId) })));
     }));
   }
 

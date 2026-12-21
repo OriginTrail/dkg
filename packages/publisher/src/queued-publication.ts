@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-import { contextGraphMetaUri, type GraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
+import { contextGraphMetaUri, MemoryLayer, type GraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
-import { readConfirmedGraphKnowledgeAssetMetadataEnvelope, toHex, withMaterializationLock } from './metadata.js';
+import { VM_CURRENT_ASSERTION_PRED, WM_CURRENT_ASSERTION_PRED, SWM_CURRENT_ASSERTION_PRED, RESERVED_UAL_PRED, readConfirmedGraphKnowledgeAssetMetadataEnvelope, toHex, withMaterializationLock } from './metadata.js';
 import { workspaceHeadIncludesShareOperationId } from './workspace-operation-equivalence.js';
 import type { KnowledgeAssetWorkspaceHead } from './workspace-resolution.js';
 
@@ -37,12 +37,37 @@ export function publishedShareState(
   return { preserve: false, alias: claimedId };
 }
 
+export function queuedStamp(
+  target: QueuedPublicationTarget,
+  current: { root: string; prior?: string; newerRoot?: string; newerVersion?: bigint; newerShare: boolean; headVersion?: string },
+  value: (predicate: string) => string | undefined,
+): { preserve: boolean; archive?: boolean } | undefined {
+  const { root, prior, newerRoot, newerVersion, newerShare, headVersion } = current;
+  const bare = (hex?: string) => hex?.replace(/^0x/i, '').toLowerCase();
+  const vm = bare(value(VM_CURRENT_ASSERTION_PRED));
+  const wm = bare(value(WM_CURRENT_ASSERTION_PRED));
+  const layer = value('http://dkg.io/ontology/memoryLayer');
+  const preserve = newerShare || layer === MemoryLayer.WorkingMemory || (wm !== undefined && wm !== bare(root));
+  if (!newerRoot) return vm && vm !== bare(prior) && vm !== bare(root) ? undefined : { preserve };
+  const reserved = value(RESERVED_UAL_PRED);
+  const published = value('http://dkg.io/ontology/publishedUal');
+  if ((reserved && reserved !== target.graphScope.ual) || (published && published !== target.graphScope.ual)) {
+    throw new Error('Cannot repair the named lifecycle of a different publication');
+  }
+  if (vm === newerRoot) return;
+  if (!reserved && !published) throw new Error('Cannot verify the name of the superseding publication');
+  const direct = layer === MemoryLayer.SharedWorkingMemory && headVersion !== undefined && BigInt(headVersion) === newerVersion
+    && value('http://dkg.io/ontology/shareOperationId') === target.shareOperationId
+    && wm === bare(root) && bare(value(SWM_CURRENT_ASSERTION_PRED)) === bare(root);
+  return { preserve: preserve && !direct, archive: direct };
+}
+
 /**
  * A later version can restore an earlier payload, so the named root alone
  * cannot order confirmations. Keep the durable version stable through the stamp.
  */
 export function withCurrentConfirmation(
-  store: TripleStore, target: QueuedPublicationTarget, root: string, write: (newerRoot?: string) => Promise<void>,
+  store: TripleStore, target: QueuedPublicationTarget, root: string, write: (newerRoot?: string, newerVersion?: bigint) => Promise<void>,
 ): Promise<void> {
   const { contextGraphId, subGraphName, graphScope: { ual, assertionVersion } } = target;
   const targetMetaGraphUri = target.targetMetaGraphUri ?? contextGraphMetaUri(contextGraphId);
@@ -52,7 +77,7 @@ export function withCurrentConfirmation(
       throw new Error('Cannot verify confirmed publication before updating its lifecycle');
     }
     const current = BigInt(result.envelope.assertionVersion);
-    if (current > BigInt(assertionVersion)) return write(toHex(result.envelope.merkleRoot));
+    if (current > BigInt(assertionVersion)) return write(toHex(result.envelope.merkleRoot), current);
     if (current !== BigInt(assertionVersion) || toHex(result.envelope.merkleRoot) !== root.replace(/^0x/i, '').toLowerCase()) {
       throw new Error('Confirmed version or content differs from the queued publication');
     }
