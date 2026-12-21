@@ -182,7 +182,8 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
     }
     const priorAssertion = operationPlan.kind === 'update' ? operationPlan.vmCurrentAssertion : undefined;
     await required(() => publisher.stampQueuedPublication(target, request.sealMerkleRoot, priorAssertion,
-      (preserveDraft, newerRoot) => agent._stampQueuedKnowledgeAssetVmPublishedLifecycle(request, result.ual, {
+      (preserveDraft, newerRoot, inheritedRoots) => agent._stampQueuedKnowledgeAssetVmPublishedLifecycle(request, result.ual, {
+        ...(inheritedRoots ? { inheritedRoots } : {}),
         packedKaId: packedKaId ?? seal.reservedKaId ?? result.onChainResult?.kaId ?? result.kaId,
         priorAssertion, ...(newerRoot ? { merkleRoot: newerRoot } : {}), preserveDraft,
       })), `Failed to stamp queued VM lifecycle marker for <${lifecycleUri}>`, 'lifecycleStamp');

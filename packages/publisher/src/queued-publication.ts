@@ -63,14 +63,19 @@ export function queuedStamp(
   target: QueuedPublicationTarget,
   current: { root: string; prior?: string; newerRoot?: string; newerVersion?: bigint; newerShare: boolean; headVersion?: string },
   value: (predicate: string) => string | undefined, retirementOnly = false,
-): { preserve: boolean; archive?: boolean } | undefined {
+): { preserve: boolean; archive?: boolean; inherited?: { wm?: string; swm?: string } } | undefined {
   const { root, prior, newerRoot, newerVersion, newerShare, headVersion } = current;
   const bare = (hex?: string) => hex?.replace(/^0x/i, '').toLowerCase();
   const vm = bare(value(VM_CURRENT_ASSERTION_PRED));
   const wm = bare(value(WM_CURRENT_ASSERTION_PRED));
   const layer = value('http://dkg.io/ontology/memoryLayer');
   const preserve = newerShare || layer === MemoryLayer.WorkingMemory || (wm !== undefined && wm !== bare(root));
-  if (!newerRoot) return vm && vm !== bare(prior) && vm !== bare(root) ? undefined : { preserve };
+  const swm = bare(value(SWM_CURRENT_ASSERTION_PRED));
+  // A promotion with a different WM root still has to write its SWM pointer.
+  // Only pin the previous VM root for a draft that actually inherited it.
+  const inherited = preserve && vm && vm !== bare(newerRoot ?? root) && (!wm || (wm === vm && !swm))
+    ? { wm: wm ? undefined : vm, swm: swm ? undefined : vm } : undefined;
+  if (!newerRoot) return vm && vm !== bare(prior) && vm !== bare(root) ? undefined : { preserve, inherited };
   const reserved = value(RESERVED_UAL_PRED);
   const published = value('http://dkg.io/ontology/publishedUal');
   if ((reserved && reserved !== target.graphScope.ual) || (published && published !== target.graphScope.ual)) {
@@ -84,11 +89,11 @@ export function queuedStamp(
     && (wm === undefined || wm === bare(root));
   const direct = (pending || retry) && headVersion !== undefined && BigInt(headVersion) === newerVersion
     && value('http://dkg.io/ontology/shareOperationId') === target.shareOperationId
-    && bare(value(SWM_CURRENT_ASSERTION_PRED)) === bare(root);
+    && swm === bare(root);
   if (retirementOnly && (!direct || (!reserved && !published))) return;
   if (!direct && vm === newerRoot) return;
   if (!reserved && !published) throw new Error('Cannot verify the name of the superseding publication');
-  return { preserve: preserve && !direct, archive: direct };
+  return { preserve: preserve && !direct, archive: direct, inherited: direct ? undefined : inherited };
 }
 
 /**

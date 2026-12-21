@@ -269,8 +269,9 @@ describe('rootless graph-scoped KA lifecycle', () => {
         replacement = (await shareReady(agent, name)).shareOperationId;
         expect(replacement).not.toBe(intent.shareOperationId);
         if (mode === 'live') {
-          await expect(agent.publishFromFinalizedAssertion(CG_ID, name))
-            .rejects.toMatchObject({ code: 'KA_VM_CONFIRMATION_PENDING', retryable: true });
+          const pending = { code: 'KA_VM_CONFIRMATION_PENDING', retryable: true };
+          await expect(agent.publishFromFinalizedAssertion(CG_ID, name)).rejects.toMatchObject(pending);
+          await expect(agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, name)).rejects.toMatchObject(pending);
         }
       }
     } finally {

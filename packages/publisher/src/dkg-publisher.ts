@@ -6304,7 +6304,7 @@ export class DKGPublisher implements Publisher {
   /** Confirm VM lineage even when the mutable fields now belong to another draft. */
   stampQueuedPublication(
     target: QueuedPublicationTarget, root: string, prior: string | undefined,
-    write: (preserveDraft: boolean, newerRoot?: string) => Promise<void>,
+    write: (preserveDraft: boolean, newerRoot?: string, inherited?: { wm?: string; swm?: string }) => Promise<void>,
     recovery?: SupersededRecovery,
   ): Promise<void> {
     return this.withPublishedShareState(target, (newerShare, _, _alias, headVersion) => withCurrentConfirmation(this.store, target, root, async (newerRoot, newerVersion) => {
@@ -6317,6 +6317,7 @@ export class DKGPublisher implements Publisher {
           return stripSparqlLiteral(values[0]?.o);
         }, !!recovery);
       if (!decision) return;
+      if (decision.inherited) return write(true, newerRoot, decision.inherited);
       if (!newerRoot) return write(decision.preserve);
       if (!decision.archive) return write(decision.preserve, newerRoot);
       // A direct update carries its own update attestation, not a named seal.

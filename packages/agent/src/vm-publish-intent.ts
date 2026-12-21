@@ -2,7 +2,7 @@ import { PUBLISH_NOT_FULL_SHARE_CODE, PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE } from '
 import type { FinalizedAssertionVmPublishIntentOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { admitQueuedCatalogPublicationV1 } from './internal/queued-catalog-publication-admission.js';
-import { planKnowledgeAssetVmPublication, type KnowledgeAssetVmPublishRequestWithoutIntentKey, createKnowledgeAssetVmPublishIntentKey } from './internal/knowledge-asset-vm-publish-request.js';
+import { checkPendingVmPredecessor, planKnowledgeAssetVmPublication, type KnowledgeAssetVmPublishRequestWithoutIntentKey, createKnowledgeAssetVmPublishIntentKey } from './internal/knowledge-asset-vm-publish-request.js';
 import { assertConfirmedCatalogSealAdmissionV1 } from './internal/confirmed-catalog-obligation.js';
 import { contextGraphMetaUri, contextGraphAssertionUri, parseAssertionSealQuads, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope, ASYNC_PUBLISH_FOREIGN_AUTHOR_CODE, type ContextGraphIdV1 } from '@origintrail-official/dkg-core';
 import { controlStoreOptions, GraphManager } from '@origintrail-official/dkg-storage';
@@ -124,6 +124,11 @@ export class VmPublishIntentMethods extends DKGAgentBase {
       || seal.privateTripleCount === undefined
     ) {
       throw new Error(`Graph-scoped assertion seal for <${assertionUri}> is incomplete`);
+    }
+    if (operationPlan.kind === 'initial') {
+      // Do not persist an immutable create intent while the first VM stamp is pending.
+      await checkPendingVmPredecessor(this.store, contextGraphId,
+        createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion));
     }
     if (opts?.entityProofs === true) {
       throw new Error('Graph-scoped async publish does not support entityProofs');

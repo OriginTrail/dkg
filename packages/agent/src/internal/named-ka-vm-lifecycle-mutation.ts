@@ -12,7 +12,7 @@ import {
 import {
   type Quad,
 } from '@origintrail-official/dkg-storage';
-import { VM_CURRENT_ASSERTION_PRED, WM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
+import { VM_CURRENT_ASSERTION_PRED, WM_CURRENT_ASSERTION_PRED, SWM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
 
 const MEMORY_LAYER_PRED = 'http://dkg.io/ontology/memoryLayer';
 const STATE_PRED = 'http://dkg.io/ontology/state';
@@ -34,6 +34,7 @@ export interface PublishedNamedKaVmLifecycleInput {
   readonly preserveVerifiedVmProof?: boolean;
   /** Another WM draft or SWM share now owns the mutable lifecycle fields. */
   readonly preserveDraft?: boolean;
+  readonly inheritedRoots?: { wm?: string; swm?: string };
 }
 
 import type { StoreMutation } from './store-mutation.js';
@@ -71,6 +72,16 @@ export function buildNamedKaVmLifecycleMutation(input: PublishedNamedKaVmLifecyc
     subject, predicate, object, graph: metaGraph,
   });
   const replacements: Quad[] = [];
+  // Absent mutable pointers inherit VM. Persist the old effective values
+  // before advancing VM, including in the ordered non-SPARQL fallback.
+  if (input.preserveDraft && input.inheritedRoots) {
+    for (const [predicate, root] of [[WM_CURRENT_ASSERTION_PRED, input.inheritedRoots.wm],
+      [SWM_CURRENT_ASSERTION_PRED, input.inheritedRoots.swm]] as const) {
+      if (root === undefined || root === bareMerkleRoot) continue;
+      if (!/^[0-9a-f]{64}$/.test(root)) throw new Error('Invalid inherited assertion root');
+      replacements.push(replacement(lifecycleUri, predicate, sparqlString(root)));
+    }
+  }
   if (!input.preserveVerifiedVmProof) {
     replacements.push(replacement(lifecycleUri, VM_CURRENT_ASSERTION_PRED, sparqlString(bareMerkleRoot)));
   }

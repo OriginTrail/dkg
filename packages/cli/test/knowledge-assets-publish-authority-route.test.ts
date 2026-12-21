@@ -93,6 +93,14 @@ describe('POST /api/knowledge-assets/:name/vm/publish — a briefly unavailable 
       .map((line) => JSON.parse(line.slice('[DKG-Daemon] '.length)));
   }
 
+  it('lets a caller retry while the previous publication is being recorded', async () => {
+    await startWithPublishFailure(Object.assign(new Error('pending'), { code: 'KA_VM_CONFIRMATION_PENDING' }));
+    const res = await postPublish();
+    expect(res.status).toBe(503);
+    expect(res.retryAfter).toBe('1');
+    expect(res.body).toMatchObject({ code: 'KA_VM_CONFIRMATION_PENDING', retryable: true });
+  });
+
   it('answers a retryable 503 with Retry-After when the authority moved while recipient keys resolved', async () => {
     const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
     await startWithPublishFailure(createRecipientAuthorityChangedError(CG_ID, 'revision-moved'));

@@ -19,7 +19,7 @@ import {
 } from '@origintrail-official/dkg-storage';
 import { startOxigraphSparqlEndpoint } from '../../storage/test/helpers/oxigraph-sparql-endpoint.js';
 import {
-  assertionLifecycleUri,
+  assertionLifecycleUri, contextGraphLayerUri,
   contextGraphMetaUri,
   createGraphKnowledgeAssetScope,
   knowledgeAssetLayerGraphUri,
@@ -242,7 +242,7 @@ describe('queued named KA UPDATE retry [GH#2482]', () => {
     };
   }
 
-  it.each(['promoted', 'sealed', 'promoting', 'interrupted', 'editing'])('retains a %s v3 during delayed v2 cleanup and advances VM history', async phase => {
+  it.each(['promoted', 'sealed', 'promoting', 'interrupted', 'editing', 'restored'])('retains a %s v3 during delayed v2 cleanup and advances VM history', async phase => {
     await withUpdateFixture({ label: 'late-v2-' + phase, accessPolicy: 'ownerOnly', sweep: true }, async (fixture) => {
       const { agent, cg, name, root, intent, queue, jobId, settlement } = fixture;
       const owner = intent.agentAddress ?? agent.defaultAgentAddress ?? agent.peerId;
@@ -261,8 +261,13 @@ describe('queued named KA UPDATE retry [GH#2482]', () => {
         await vi.waitFor(() => expect(release).toBeDefined(), { timeout: 15_000 });
         expect(receipt).toHaveBeenCalledOnce();
         await agent.assertion.pullFrom(cg, name, 'vm', { onConflict: 'replace' });
+        if (phase === 'restored') {
+          const scope = createGraphKnowledgeAssetScope(intent.kaUal!, 3);
+          const graph = contextGraphLayerUri(cg, MemoryLayer.WorkingMemory, scope.agentAddress, BigInt(scope.kaNumber));
+          await agent.store.deleteByPattern({ graph, subject: root, predicate: 'http://schema.org/name' });
+        }
         await agent.assertion.write(cg, name, [
-          { subject: root, predicate: 'http://schema.org/name', object: '"full v3"' },
+          { subject: root, predicate: 'http://schema.org/name', object: phase === 'restored' ? '"v1"' : '"full v3"' },
         ]);
         if (phase !== 'editing') expect((await agent.assertion.finalize(cg, name)).assertionVersion).toBe('3');
         if (phase === 'promoting') {
@@ -319,9 +324,13 @@ describe('queued named KA UPDATE retry [GH#2482]', () => {
           } finally {
             seam.mockRestore();
           }
-        } else if (phase === 'promoted') {
+        } else if (phase === 'promoted' || phase === 'restored') {
           expect((await agent.assertion.promote(cg, name, { accessPolicy: 'ownerOnly' })).publishReady).toBe(true);
           expect(await agent.publisher.hasSwmShareComplete(cg, name, owner)).toBe(true);
+          if (phase === 'restored') {
+            const replacement = await agent.resolveFinalizedAssertionVmPublishIntent(cg, name);
+            expect(replacement.sealMerkleRoot.replace(/^0x/, '')).toBe(intent.vmCurrentAssertion!.replace(/^0x/, ''));
+          }
         }
       } finally {
         observe.mockRestore();
@@ -336,6 +345,10 @@ describe('queued named KA UPDATE retry [GH#2482]', () => {
       expect(history.publishedUal).toBe(intent.kaUal);
       const lifecycle = assertionLifecycleUri(cg, owner, name);
       const v1 = intent.vmCurrentAssertion!.replace(/^0x/, '');
+      if (phase === 'restored') {
+        expect(history.wmCurrentAssertion).toBe(v1);
+        expect(history.swmCurrentAssertion).toBe(v1);
+      }
       expect(await agent.store.query(`ASK { GRAPH <${contextGraphMetaUri(cg)}> {
         <${lifecycle}> <http://www.w3.org/ns/prov#wasRevisionOf> <${lifecycle}#assertion-${v1}> .
         <${lifecycle}#assertion-${v1}> <http://dkg.io/ontology/vmCurrentAssertion> "${v1}" .

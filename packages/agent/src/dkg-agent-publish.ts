@@ -10,6 +10,7 @@ import { parseFinalizeGuard, readGuardedFinalizeLifecycle, requireFinalizeMatch 
 import { admitQueuedCatalogPublicationV1 } from './internal/queued-catalog-publication-admission.js';
 import { afterConfirmedGraphScopedVmPublishV1 } from './internal/confirmed-publish-tail.js';
 import { repairPublishedDescriptor, type PublishedDescriptorRepairInput } from './published-descriptor-repair.js';
+import { raceContextGraphBindingAgainstAbort } from './internal/context-graph-binding-abort.js';
 import { incompleteNamedKaLifecycleOwner } from './incomplete-named-ka-lifecycle.js';
 import { tryWithKeyedLocks, withMaterializationLock, readConfirmedGraphKnowledgeAssetMetadataEnvelope, assertionLifecycleWriteLockKey, type PromoteExecutionAuthority } from '@origintrail-official/dkg-publisher';
 
@@ -4204,7 +4205,7 @@ export class PublishMethods extends DKGAgentBase {
     this: DKGAgent,
     request: KnowledgeAssetVmPublishRequest,
     publishedUal: string,
-    options: Pick<PublishedNamedKaVmLifecycleInput, 'packedKaId' | 'priorAssertion' | 'preserveVerifiedVmProof' | 'preserveDraft'>
+    options: Pick<PublishedNamedKaVmLifecycleInput, 'packedKaId' | 'priorAssertion' | 'preserveVerifiedVmProof' | 'preserveDraft' | 'inheritedRoots'>
       & Partial<Pick<PublishedNamedKaVmLifecycleInput, 'merkleRoot'>> = {},
   ): Promise<void> {
     const agentAddress = request.agentAddress ?? this.defaultAgentAddress ?? this.peerId;
@@ -4247,7 +4248,7 @@ export class PublishMethods extends DKGAgentBase {
     this: DKGAgent,
     request: KnowledgeAssetVmPublishRequest,
     onlyReplacement = false,
-  ): Promise<{ author: string; incomplete: boolean; preserveDraft?: boolean } | false> {
+  ): Promise<{ author: string; incomplete: boolean; preserveDraft?: boolean; inheritedRoots?: PublishedNamedKaVmLifecycleInput['inheritedRoots'] } | false> {
     const bareRoot = (value?: string | null): string | undefined => {
       const trimmed = value?.trim().toLowerCase();
       if (!trimmed) return undefined;
@@ -4280,7 +4281,8 @@ export class PublishMethods extends DKGAgentBase {
       // A replacement owns the mutable layers. Only repair the confirmed VM
       // pointer, and only for a name still bound to this exact asset.
       if (!request.kaUal || history.reservedUal !== request.kaUal || history.agentAddress !== agentAddress) return false;
-      return { author: history.agentAddress, incomplete: false, preserveDraft: true };
+      return { author: history.agentAddress, incomplete: false, preserveDraft: true,
+        inheritedRoots: liveWm === liveVm ? { wm: liveVm, swm: liveSwm === liveVm ? liveVm : undefined } : undefined };
     }
 
     // Normal post-publish cleanup removes the mutable lifecycle share pointer,
@@ -4575,14 +4577,16 @@ export class PublishMethods extends DKGAgentBase {
       const lifecycleRepair = await tryWithKeyedLocks(this.writeLocks, [lifecycleKey], async () => {
         throwIfRecoveryDeadlineReached(signal);
         const stale = materialization === 'stale-target';
-        const lifecycleAuthor = await this._resolveRecoveredKnowledgeAssetVmLifecycleAuthor(request, stale);
+        const lifecycleAuthor = await raceContextGraphBindingAgainstAbort(
+          this._resolveRecoveredKnowledgeAssetVmLifecycleAuthor(request, stale), signal);
         throwIfRecoveryDeadlineReached(signal);
         if (lifecycleAuthor && (!stale || lifecycleAuthor.preserveDraft)) {
           const stamp = () => this._stampQueuedKnowledgeAssetVmPublishedLifecycle(
             { ...request, agentAddress: lifecycleAuthor.author }, recovered.localUal,
             { packedKaId: recovered.reservedKaId, merkleRoot: recovered.materialization.merkleRoot,
               preserveVerifiedVmProof: lifecycleAuthor.incomplete,
-              ...(lifecycleAuthor.preserveDraft ? { preserveDraft: true, priorAssertion: request.vmCurrentAssertion } : {}) },
+              ...(lifecycleAuthor.preserveDraft ? { preserveDraft: true, priorAssertion: request.vmCurrentAssertion,
+                inheritedRoots: lifecycleAuthor.inheritedRoots } : {}) },
           );
           if (!lifecycleAuthor.preserveDraft) return stamp();
           // A confirmation can advance between reconciliation and admission
@@ -4593,7 +4597,8 @@ export class PublishMethods extends DKGAgentBase {
             throw Object.assign(new Error(`Named KA recovery will retry: ${reason}`), { code: KA_VM_RECOVERY_INCONSISTENT_CODE });
           };
           await withMaterializationLock(contextGraphMetaUri(contextGraphId), ual, async () => {
-            const current = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(this.store, { contextGraphId, ual });
+            const current = await raceContextGraphBindingAgainstAbort(
+              readConfirmedGraphKnowledgeAssetMetadataEnvelope(this.store, { contextGraphId, ual }), signal);
             throwIfRecoveryDeadlineReached(signal);
             if (current.state !== 'confirmed' || current.envelope.subGraphName !== request.subGraphName
               || !request.assertionVersion) return retry('cannot verify current VM publication');
