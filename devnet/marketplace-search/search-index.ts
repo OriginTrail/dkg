@@ -1,76 +1,14 @@
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import type { Filters, SearchRequest, SearchResponse } from './contracts.js';
+import type { SearchRequest, SearchResponse } from './contracts.js';
+import { validText } from './boundary.js';
+
+export const maxResultBytes = 65536;
 
 export const digest = (value: unknown): string =>
   createHash('sha256').update(JSON.stringify(value)).digest('hex');
-export const tokens = (text: string): string[] =>
-  text
-    .normalize('NFC')
-    .toLowerCase()
-    .match(/[\p{L}\p{N}]+/gu) ?? [];
-export interface Document {
-  documentKey: string;
-  offerIri: string;
-  serviceId: string;
-  seller: string;
-  label: string;
-  sourceRevision: string;
-  text: string;
-  facets: Required<Filters>;
-}
-export interface Snapshot {
-  ref: string;
-  createdAt: string;
-  projectionDigest: string;
-  documents: Document[];
-}
-export function validateFilters(filters: Filters): void {
-  if (!filters || typeof filters !== 'object' || Array.isArray(filters))
-    throw new Error('UNSUPPORTED_FILTER');
-  const allowed = ['serviceKinds', 'tasks', 'inputTypes', 'outputTypes', 'languages', 'sellers'];
-  for (const [key, values] of Object.entries(filters))
-    if (
-      !allowed.includes(key) ||
-      !Array.isArray(values) ||
-      !values.length ||
-      values.some((value) => typeof value !== 'string' || !value)
-    )
-      throw new Error('UNSUPPORTED_FILTER');
-}
-export function matches(document: Document, filters: Filters): boolean {
-  validateFilters(filters);
-  return Object.entries(filters).every(([key, values]) => {
-    if (
-      !Object.hasOwn(document.facets, key) ||
-      !Array.isArray(values) ||
-      !values.length ||
-      values.some((value) => typeof value !== 'string')
-    )
-      throw new Error('UNSUPPORTED_FILTER');
-    return values.some((value) => document.facets[key as keyof Filters].includes(value));
-  });
-}
-
-/** Local vector baseline, not a learned semantic model. Persist its corpus vocabulary. */
-class Tfidf {
-  readonly vocabulary: string[];
-  readonly idf: number[];
-  constructor(documents: Document[]) {
-    const terms = documents.map((d) => new Set(tokens(d.text)));
-    this.vocabulary = [...new Set(terms.flatMap((t) => [...t]))].sort();
-    this.idf = this.vocabulary.map((t) =>
-      Math.log(1 + documents.length / (1 + terms.filter((d) => d.has(t)).length)),
-    );
-  }
-  embed(text: string): number[] {
-    const frequency = new Map<string, number>();
-    for (const token of tokens(text)) frequency.set(token, (frequency.get(token) ?? 0) + 1);
-    const vector = this.vocabulary.map((term, i) => (frequency.get(term) ?? 0) * this.idf[i]);
-    const norm = Math.hypot(...vector);
-    return norm ? vector.map((x) => Math.fround(x / norm)) : vector;
-  }
-}
+import { tokens, matches, validateFilters, Tfidf, type Document, type Snapshot } from './features.js';
+export { tokens, matches, validateFilters, type Document, type Snapshot } from './features.js';
 
 /** Per-provider, persistent, immutable generations; all hard filters precede top-k. */
 export class SearchIndex {
@@ -101,7 +39,7 @@ export class SearchIndex {
     ) {
       throw new Error('INVALID_SNAPSHOT');
     }
-    const expected = 'urn:prototype:snapshot:' + digest({ ...snapshot, ref: undefined });
+    const expected = 'urn:dkg:search:snapshot:' + digest({ ...snapshot, ref: undefined });
     if (snapshot.ref !== expected) throw new Error('SNAPSHOT_CONTENT_MISMATCH');
     const existing = this.db
       .prepare('SELECT manifest, snapshot FROM generations WHERE ref=?')
@@ -111,19 +49,26 @@ export class SearchIndex {
         throw new Error('SNAPSHOT_CONFLICT');
       return;
     }
-    const model = new Tfidf(snapshot.documents);
+    const model = this.method === 'vector' ? new Tfidf(snapshot.documents) : undefined;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const table = 'fts_' + digest(snapshot.ref);
-      this.db.exec(
-        `CREATE VIRTUAL TABLE ${table} USING fts5(text, tokenize='unicode61 remove_diacritics 0')`,
-      );
+      if (this.method === 'bm25')
+        this.db.exec(
+          `CREATE VIRTUAL TABLE ${table} USING fts5(text, tokenize='unicode61 remove_diacritics 0')`,
+        );
       for (const doc of snapshot.documents) {
         if (Buffer.byteLength(doc.text) > 16384) throw new Error('DOCUMENT_TOO_LARGE');
         const row = this.db
           .prepare('INSERT INTO documents(snapshot,key,document,vector) VALUES(?,?,?,?)')
-          .run(snapshot.ref, doc.documentKey, JSON.stringify(doc), JSON.stringify(model.embed(doc.text)));
-        this.db.prepare(`INSERT INTO ${table}(rowid,text) VALUES(?,?)`).run(row.lastInsertRowid, doc.text);
+          .run(
+            snapshot.ref,
+            doc.documentKey,
+            JSON.stringify(doc),
+            model ? JSON.stringify(model.embed(doc.text)) : '',
+          );
+        if (this.method === 'bm25')
+          this.db.prepare(`INSERT INTO ${table}(rowid,text) VALUES(?,?)`).run(row.lastInsertRowid, doc.text);
       }
       this.db
         .prepare('INSERT INTO generations VALUES(?,?,?)')
@@ -149,17 +94,13 @@ export class SearchIndex {
       !Number.isInteger(request.limit) ||
       request.limit < 1 ||
       request.limit > 100 ||
-      !request.text.trim() ||
-      Buffer.byteLength(request.text) > 4096
+      !validText(request.text)
     )
       throw new Error('SEARCH_REQUEST_REJECTED');
     const raw = this.db
       .prepare('SELECT snapshot FROM generations WHERE ref=?')
       .get(request.requiredSnapshotRef)!;
     const snapshot = JSON.parse(String(raw.snapshot)) as Snapshot;
-    const rows = this.db
-      .prepare('SELECT id,document,vector FROM documents WHERE snapshot=?')
-      .all(snapshot.ref);
     let ranked: Array<{ document: Document; score: number }> = [];
     if (this.method === 'bm25') {
       const terms = [...new Set(tokens(request.text))];
@@ -180,7 +121,9 @@ export class SearchIndex {
     } else {
       const query = new Tfidf(snapshot.documents).embed(request.text);
       if (query.some(Boolean))
-        ranked = rows
+        ranked = this.db
+          .prepare('SELECT document,vector FROM documents WHERE snapshot=?')
+          .all(snapshot.ref)
           .map((row) => ({
             document: JSON.parse(String(row.document)) as Document,
             score: (JSON.parse(String(row.vector)) as number[]).reduce((sum, v, i) => sum + v * query[i], 0),
@@ -192,21 +135,29 @@ export class SearchIndex {
     ranked = ranked
       .filter((row) => matches(row.document, request.filters))
       .sort((a, b) => b.score - a.score || (a.document.documentKey < b.document.documentKey ? -1 : 1));
-    return {
+    const response: SearchResponse = {
       manifestDigest: this.manifestDigest,
       generation: digest([this.method, snapshot.ref]),
       sourceRevisionManifest: snapshot.ref,
       indexedAt: snapshot.createdAt,
       method: this.method,
       partial: false,
-      hits: ranked
-        .slice(0, request.limit)
-        .map(({ document: { text: _text, facets: _facets, ...doc }, score }, i) => ({
-          ...doc,
-          score,
-          rank: i + 1,
-        })),
+      hits: [],
     };
+    // The Graph Computer returns a one-element array of JSON strings.
+    // Include escaping and the outer array in the seller's byte budget.
+    for (const {
+      document: { text: _text, facets: _facets, ...doc },
+      score,
+    } of ranked.slice(0, request.limit)) {
+      response.hits.push({ ...doc, score, rank: response.hits.length + 1 });
+      if (Buffer.byteLength(JSON.stringify([JSON.stringify(response)])) > maxResultBytes) {
+        response.hits.pop();
+        response.partial = true;
+        break;
+      }
+    }
+    return response;
   }
   close(): void {
     this.db.close();

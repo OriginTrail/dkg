@@ -2,7 +2,7 @@ import { readFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Wallet, type HDNodeWallet } from 'ethers';
-import { Store, namedNode } from 'oxigraph';
+import { Store } from 'oxigraph';
 import {
   MockChainAdapter,
   marketplaceChainOf,
@@ -38,11 +38,19 @@ import {
   TypeScriptProgramHost,
   type CompiledTypeScriptProgram,
 } from '../../packages/semantic-runtime/src/typescript-programs.js';
-import { SearchIndex, digest, matches, validateFilters, type Snapshot } from './search-index.js';
+import {
+  SearchIndex,
+  digest,
+  matches,
+  validateFilters,
+  maxResultBytes,
+  type Snapshot,
+} from './search-index.js';
 import { project } from './projection.js';
 import { Journal } from './journal.js';
+import { refusal, validText, type SearchInput, type SearchResult } from './boundary.js';
 import { NS, MP, TYPE, iri, value, bindings } from './rdf.js';
-import type { SearchRequest, SearchResponse, Filters } from './contracts.js';
+import type { SearchRequest, SearchResponse } from './contracts.js';
 import type {
   CoordinatorProfile,
   MarketplaceSearchCall,
@@ -231,9 +239,7 @@ export class SearchPrototype {
         stopServingSeconds: DEFAULT_STOP_SERVING_SECONDS,
         tickSeconds: 300,
         services: [],
-        calls: [
-          { pricePerUnit: 10n, capacity: 2, timeoutMs: 30000, maxRows: 100, maxResultBytes: 65536, backend },
-        ],
+        calls: [{ pricePerUnit: 10n, capacity: 2, timeoutMs: 30000, maxRows: 100, maxResultBytes, backend }],
       });
       await seller.load();
       await seller.tick();
@@ -319,7 +325,7 @@ export class SearchPrototype {
       ).key,
     };
     const policy = {
-      iri: 'urn:prototype:profile',
+      iri: 'urn:example:search:strategy:hybrid:v1',
       discoverySelector: 'prototype-search',
       discoveryQueryIri: 'urn:prototype:query',
       corpus: 'urn:prototype:corpus',
@@ -416,6 +422,8 @@ export class SearchPrototype {
       service: p.offer.serviceId,
       inputs: [input.inputs],
     });
+    const rejected = refusal(answer.status, answer.body);
+    if (rejected) return rejected.outcome();
     const body = answer.body as {
       output?: string[];
       marketplace?: { callId: string; seller: number; value: string };
@@ -445,13 +453,14 @@ export class SearchPrototype {
       },
     };
   }
-  async search(
-    requestId: string,
-    request: { text: string; filters: Filters; limit: number },
-    queryDigest?: string,
-  ) {
+  async search(requestId: string, request: SearchInput, queryDigest?: string) {
     validateFilters(request.filters);
-    if (!request.text.trim() || request.limit < 1 || request.limit > 20 || !Number.isInteger(request.limit))
+    if (
+      !validText(request.text) ||
+      request.limit < 1 ||
+      request.limit > 20 ||
+      !Number.isInteger(request.limit)
+    )
       throw new Error('INVALID_REQUEST');
     const input = { ...request, profile: this.profile };
     const previous = this.journal.begin(requestId, {
@@ -459,7 +468,7 @@ export class SearchPrototype {
       queryDigest,
       sourceHash: digestSource(this.coordinator.source),
     });
-    if (previous) return { replayed: true, result: previous.replay, counts: this.counts() };
+    if (previous) return { replayed: true, result: previous.replay as SearchResult, counts: this.counts() };
     try {
       const result = JSON.parse(
         await this.runtime.execute(this.coordinator, JSON.stringify([input]), GRANT, async (effect) => {
@@ -483,12 +492,7 @@ export class SearchPrototype {
             throw new Error('TOOL_NOT_APPROVED');
           });
         }),
-      ) as {
-        status: string;
-        hits: Array<{ documentKey: string; serviceId: string; seller: string }>;
-        partial: boolean;
-        [key: string]: unknown;
-      };
+      ) as SearchResult;
       const { epoch } = await this.gateway.chain.getEpochTimes();
       const current = await this.router.offersOf([epoch]);
       const seen = new Set<string>();
@@ -516,7 +520,7 @@ export class SearchPrototype {
       }
       result.hits = eligible.slice(0, request.limit);
       // Requested truncation is not partial coverage; invalidated candidates are.
-      result.executionIri = 'urn:prototype:execution:' + encodeURIComponent(requestId);
+      result.executionIri = 'urn:sr:execution:' + requestId;
       result.candidatePoolSize = before;
       this.journal.finish(requestId, result);
       return { replayed: false, result, counts: this.counts() };

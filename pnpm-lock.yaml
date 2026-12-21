@@ -271,6 +271,9 @@ importers:
       '@origintrail-official/dkg-core':
         specifier: workspace:*
         version: link:../../packages/core
+      '@origintrail-official/dkg-graph-computer':
+        specifier: workspace:*
+        version: link:../../packages/graph-computer
       '@origintrail-official/dkg-marketplace':
         specifier: workspace:*
         version: link:../../packages/marketplace

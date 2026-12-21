@@ -1,5 +1,6 @@
 /**
- * Executable offline orchestration example; proposed marketplace tool is not installed.
+ * Search orchestration shared by the devnet buyer and the offline test host.
+ * Each host implements the proposed marketplace tool under its own policy.
  * Upload as a bundle with ../contracts.ts, ../coordinator-contracts.ts and ./rrf.ts.
  * Host validates the approved profile before invocation and every marketplace boundary.
  */

@@ -1,20 +1,22 @@
+PREFIX gc: <urn:dkg:gc:>
 PREFIX search: <https://dkg.network/search#>
-SELECT ?label ?serviceId ?seller ?score ?execution ?partial
+SELECT ?offer ?serviceId ?seller ?label ?score ?execution ?partial
 WHERE {
-  SERVICE <urn:dkg:search> {
-    ?request a search:Request ;
-      search:text "invoice line items" ;
-      search:profile <urn:prototype:profile> ;
-      search:requestId "demo-search-1" ;
-      search:limit 10 ;
-      search:task <urn:prototype:task:document> ;
+  SERVICE <urn:dkg:invoke> {
+    <urn:example:operation:marketplace-search:v1>
+      gc:invocationId "9e5fba71-734c-44ab-ad9e-18e3710a564d" ;
+      search:text "Serbian invoice line items" ;
+      search:limit 20 ;
+      search:task <urn:example:projection:document-processing> ;
       search:languageTag "sr" ;
-      search:result ?hit ;
-      search:execution ?execution ;
-      search:partial ?partial .
-    ?hit search:label ?label ; search:serviceId ?serviceId ;
-      search:seller ?seller ; search:score ?score .
+      search:offer ?offer ;
+      search:serviceId ?serviceId ;
+      search:seller ?seller ;
+      search:label ?label ;
+      search:score ?score ;
+      search:partial ?partial ;
+      gc:execution ?execution .
   }
 }
-ORDER BY DESC(?score) ASC(?serviceId)
-LIMIT 10
+ORDER BY DESC(?score) ASC(?serviceId) ASC(?seller)
+LIMIT 20

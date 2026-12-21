@@ -1,0 +1,23 @@
+PREFIX gc: <urn:dkg:gc:>
+PREFIX search: <https://dkg.network/search#>
+
+SELECT ?offer ?serviceId ?seller ?label ?score ?execution ?partial
+WHERE {
+  SERVICE <urn:dkg:invoke> {
+    <urn:example:operation:marketplace-search:v1>
+      gc:invocationId "959f2e70-7af5-4425-baf1-bb61cd33c647" ;
+      search:text "read the stated total in RSD" ;
+      search:limit 1 ;
+      search:task <urn:example:projection:document-processing> ;
+      search:languageTag "sr" ;
+      search:offer ?offer ;
+      search:serviceId ?serviceId ;
+      search:seller ?seller ;
+      search:label ?label ;
+      search:score ?score ;
+      search:partial ?partial ;
+      gc:execution ?execution .
+  }
+}
+ORDER BY DESC(?score) ASC(?serviceId) ASC(?seller)
+LIMIT 1

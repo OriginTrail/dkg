@@ -12,7 +12,7 @@ ex:invoice rdfs:label "Serbian invoice extraction"@en ;
  search:inputType <urn:format:PDF> ; search:outputType <urn:format:JSON> .
 ex:document rdfs:label "General document processing"@en ;
  dct:description "Classify and process business documents."@en ;
- search:task task:document ; search:languageTag "en" ;
+ search:task <urn:example:projection:document-processing> ; search:languageTag "en" ;
  search:inputType <urn:format:PDF> ; search:outputType <urn:format:JSON> .
 ex:invoice-english rdfs:label "Invoice extraction in English"@en ;
  dct:description "Invoice line items and totals for English documents."@en ;
@@ -22,6 +22,6 @@ ex:image rdfs:label "Image classification"@en ;
  dct:description "Label objects in photographs."@en ;
  search:task task:image ; search:languageTag "sr", "en" ;
  search:inputType <urn:format:PNG> ; search:outputType <urn:format:JSON> .
-task:invoice skos:prefLabel "invoice processing"@en ; skos:altLabel "bill extraction"@en ; skos:broader task:document .
-task:document skos:prefLabel "document processing"@en .
+task:invoice skos:prefLabel "invoice processing"@en ; skos:altLabel "bill extraction"@en ; skos:broader <urn:example:projection:document-processing> .
+<urn:example:projection:document-processing> skos:prefLabel "document processing"@en .
 task:image skos:prefLabel "image classification"@en .

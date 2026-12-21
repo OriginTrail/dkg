@@ -3,23 +3,32 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "demo": "tsx run.ts",
+    "devnet:start": "bash local/network.sh start",
+    "devnet:status": "bash local/network.sh status",
+    "devnet:stop": "bash local/network.sh stop",
+    "setup": "tsx local/setup.ts",
+    "demo": "tsx local/demo.ts",
+    "query": "tsx local/demo.ts --query",
+    "audit": "tsx local/audit.ts",
+    "settle": "tsx local/demo.ts --settle",
+    "demo:offline": "tsx run.ts",
     "test": "tsx --test test/*.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@origintrail-official/dkg-core": "workspace:*",
     "@origintrail-official/dkg-chain": "workspace:*",
+    "@origintrail-official/dkg-core": "workspace:*",
+    "@origintrail-official/dkg-graph-computer": "workspace:*",
     "@origintrail-official/dkg-marketplace": "workspace:*",
-    "@origintrail-official/dkg-semantic-runtime": "workspace:*",
+    "@origintrail-official/dkg-query": "workspace:*",
     "@origintrail-official/dkg-rdf-utils": "workspace:*",
+    "@origintrail-official/dkg-semantic-runtime": "workspace:*",
     "ethers": "^6",
-    "oxigraph": "^0.5",
-    "@origintrail-official/dkg-query": "workspace:*"
+    "oxigraph": "^0.5"
   },
   "devDependencies": {
+    "@types/node": "^22",
     "tsx": "^4.21.0",
-    "typescript": "^5.7",
-    "@types/node": "^22"
+    "typescript": "^5.7"
   }
 }

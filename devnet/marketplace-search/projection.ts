@@ -32,6 +32,44 @@ export function project(
   sourceRevision: string,
   now = new Date().toISOString(),
 ): Snapshot {
+  return projectOffers(
+    store,
+    offers.map((offer) => {
+      const documentKey = ['mock:31337', 'prototype-marketplace', String(offer.seller), offer.serviceId].join(
+        '|',
+      );
+      return {
+        ...offer,
+        documentKey,
+        capability: offer.model,
+        serviceKind: 'inference',
+        sellerIri: 'urn:prototype:core:' + offer.seller,
+        offerIri: 'urn:prototype:offer:' + digest([documentKey, offer.signedAt, offer.signature]),
+      };
+    }),
+    sourceRevision,
+    now,
+  );
+}
+
+export interface ProjectedOffer {
+  seller: bigint;
+  sellerIri: string;
+  serviceId: string;
+  signature: string;
+  documentKey: string;
+  offerIri: string;
+  capability: string;
+  serviceKind: string;
+}
+
+// The semantic skill and the concrete offer remain separate identities.
+export function projectOffers(
+  store: Store,
+  offers: ProjectedOffer[],
+  sourceRevision: string,
+  now: string,
+): Snapshot {
   const objects = (subject: string, predicate: string) =>
     store.match(namedNode(subject), namedNode(predicate), null).map((q) => q.object);
   const strings = (subject: string, predicate: string) =>
@@ -52,8 +90,7 @@ export function project(
   }
   const documents: Document[] = offers
     .map((offer) => {
-      // The signed model IRI is the capability subject in this fixture's declared projection.
-      const capability = offer.model;
+      const { capability } = offer;
       const tasks = [...new Set(strings(capability, S + 'task').flatMap((t) => ancestors(t)))].sort();
       const conceptText = tasks.flatMap((t) => [
         ...strings(t, SKOS + 'prefLabel'),
@@ -65,26 +102,25 @@ export function project(
         ...strings(capability, 'http://purl.org/dc/terms/description'),
         ...conceptText,
       ].join('\n');
-      const key = ['mock:31337', 'prototype-marketplace', String(offer.seller), offer.serviceId].join('|');
       return {
-        documentKey: key,
-        offerIri: 'urn:prototype:offer:' + digest([key, offer.signedAt, offer.signature]),
+        documentKey: offer.documentKey,
+        offerIri: offer.offerIri,
         serviceId: offer.serviceId,
         seller: String(offer.seller),
         label: labels[0] ?? capability,
         sourceRevision: digest([sourceRevision, offer.signature]),
         text,
         facets: {
-          serviceKinds: ['inference'],
+          serviceKinds: [offer.serviceKind],
           tasks,
           inputTypes: strings(capability, S + 'inputType'),
           outputTypes: strings(capability, S + 'outputType'),
           languages: strings(capability, S + 'languageTag').map((s) => s.toLowerCase()),
-          sellers: [`urn:prototype:core:${offer.seller}`],
+          sellers: [offer.sellerIri],
         },
       };
     })
     .sort((a, b) => (a.documentKey < b.documentKey ? -1 : 1));
   const content = { createdAt: now, projectionDigest: projectionDigestOf(store), documents };
-  return { ...content, ref: 'urn:prototype:snapshot:' + digest(content) };
+  return { ...content, ref: 'urn:dkg:search:snapshot:' + digest(content) };
 }
