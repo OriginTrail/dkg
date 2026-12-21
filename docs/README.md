@@ -72,4 +72,4 @@ Most builders start with an **Edge Node**, their connection to the DKG for agent
 - Connect an existing application to shared knowledge through authenticated node APIs.
 - Publish useful results with a provenance record that other participants can check.
 
-Start with the [quickstart](getting-started/quickstart.md). Consult the [roadmap](how-dkg-works/roadmap-and-convergence.md) for proposals and the [DKG v10 bounty](active-now/dkg-v10-bounty.md) for the current program.
+Start with the [quickstart](getting-started/quickstart.md). Consult the [roadmap](how-dkg-works/roadmap-and-convergence.md) for proposals.

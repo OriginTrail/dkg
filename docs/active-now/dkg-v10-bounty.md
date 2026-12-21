@@ -1,15 +1,19 @@
 ---
 icon: sack-dollar
-description: "Rules for round 1 of the DKG V10 bounty: which integrations qualify, how to submit yours, how it's judged and the TRAC awards on offer."
+description: "Record of the DKG V10 bounty for integrations, which is now closed: what qualified in round 1, how it was judged and the TRAC awards."
 ---
 
 # DKG V10 Bounty Program
+
+{% hint style="warning" %}
+**The DKG V10 bounty is closed.** It no longer accepts submissions, and rounds 2 and 3 won't go ahead. This page is kept for reference.
+{% endhint %}
 
 <figure><img src="../.gitbook/assets/dkg-memory-hr.png" alt=""><figcaption></figcaption></figure>
 
 ## Round 1 — Call for Integrations
 
-<table data-header-hidden><thead><tr><th width="199"></th><th></th></tr></thead><tbody><tr><td>Theme</td><td><a href="https://github.com/OriginTrail/dkg">DKG v10</a> Working Memory &#x26; Shared Memory × <a href="https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f">LLM-Wiki</a> / <a href="https://github.com/karpathy/autoresearch">Autoresearch</a> agents</td></tr><tr><td>Total bounty pool</td><td>Total of 150,000 $TRAC for 3 rounds, up to 10,000 $TRAC per accepted contribution capped at 50,000 $TRAC in round 1</td></tr><tr><td>Status</td><td>Open</td></tr><tr><td>Issued by</td><td><a href="https://origintrail.io">OriginTrail</a></td></tr></tbody></table>
+<table data-header-hidden><thead><tr><th width="199"></th><th></th></tr></thead><tbody><tr><td>Theme</td><td><a href="https://github.com/OriginTrail/dkg">DKG v10</a> Working Memory &#x26; Shared Memory × <a href="https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f">LLM-Wiki</a> / <a href="https://github.com/karpathy/autoresearch">Autoresearch</a> agents</td></tr><tr><td>Total bounty pool</td><td>Total of 150,000 $TRAC for 3 rounds, up to 10,000 $TRAC per accepted contribution capped at 50,000 $TRAC in round 1</td></tr><tr><td>Status</td><td>Closed</td></tr><tr><td>Issued by</td><td><a href="https://origintrail.io">OriginTrail</a></td></tr></tbody></table>
 
 ### 1. Summary
 
@@ -174,9 +178,9 @@ Figure 1. The three-round progression of the DKG v10 bounty program.
 
 | **Round**                                                                                            | **Focus**                                                        | **Scope**                                                                                                                                                                                                     |
 | ---------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| <p><strong>Round 1 — Working &#x26; Shared Memory</strong></p><p><em>(open now)</em></p>             | Pre-verification integrations, LLM-Wiki, and autoresearch agents | Working and Shared Memory surfaces; priority integration with OpenClaw, Hermes, and comparable research agents. Up to 10,000 TRAC per accepted submission.                                                    |
-| <p><strong>Round 2 — Verifiable Memory &#x26; context oracles</strong></p><p><em>(planned)</em></p>    | Chain-anchoring, trust-gradient verification, oracle pipelines   | The self-attested → endorsed → consensus-verified gradient; oracle pipelines consuming matured Shared Memory artifacts; Conviction-related UX where relevant. Follow-on eligibility for Round 1 contributors. |
-| <p><strong>Round 3 — Agent-ready analytics &#x26; user support</strong></p><p><em>(planned)</em></p> | Agent-legible observability and agent-mediated support           | Analytics surfaces legible to agents rather than only humans; agent-mediated user support spanning the full trust gradient. Builds on verified artifacts and oracle outputs delivered in Round 2.             |
+| <p><strong>Round 1 — Working &#x26; Shared Memory</strong></p><p><em>(closed)</em></p>             | Pre-verification integrations, LLM-Wiki, and autoresearch agents | Working and Shared Memory surfaces; priority integration with OpenClaw, Hermes, and comparable research agents. Up to 10,000 TRAC per accepted submission.                                                    |
+| <p><strong>Round 2 — Verifiable Memory &#x26; context oracles</strong></p><p><em>(not going ahead)</em></p>    | Chain-anchoring, trust-gradient verification, oracle pipelines   | The self-attested → endorsed → consensus-verified gradient; oracle pipelines consuming matured Shared Memory artifacts; Conviction-related UX where relevant. Follow-on eligibility for Round 1 contributors. |
+| <p><strong>Round 3 — Agent-ready analytics &#x26; user support</strong></p><p><em>(not going ahead)</em></p> | Agent-legible observability and agent-mediated support           | Analytics surfaces legible to agents rather than only humans; agent-mediated user support spanning the full trust gradient. Builds on verified artifacts and oracle outputs delivered in Round 2.             |
 
 **Why the sequence matters.**
 
