@@ -904,6 +904,46 @@ describe('marking a read graph dirty', () => {
 });
 
 describe('installing the working-memory identity rule', () => {
+  it('keeps a working-memory invalidation during start while an earlier mark waits', async () => {
+    const { adapter, fixture, layer, context } = await open();
+    const key = fixture.keys[3]!;
+    const target = fixture.readGraphs.agentWm;
+    const first = layerFixture('another-context').readGraphs.agentWm;
+    await installWorkingMemoryIdentity(context, { defaultAgentAddress: AGENT, peerId: 'peer-1' });
+    await adapter.update!(readGraphStateCompareAndSet(undefined, readyRow(first, 4)));
+    layer.runtime.mirror.set(readyRow(first, 4));
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let changing: ReturnType<typeof installWorkingMemoryIdentity> | undefined;
+    let heldFirst = false;
+    let published = false;
+    adapter.onUpdate = sparql => {
+      if (sparql.includes(first) && sparql.includes('"dirty"')) {
+        heldFirst = true;
+        return held;
+      }
+      if (!sparql.includes(target)) return;
+      if (sparql.includes('"ready"')) published = true;
+      if (changing || !sparql.includes('"building"')) return;
+      changing = installWorkingMemoryIdentity(context, { defaultAgentAddress: `0x${'cd'.repeat(20)}`, peerId: 'peer-1' });
+      expect(layer.runtime.mirror.get(target)?.state).toBe('dirty');
+    };
+    try {
+      const result = await buildReadGraph(context, key);
+      expect(heldFirst).toBe(true);
+      expect(result.outcome).toBe('lost');
+      expect(layer.runtime.mirror.get(target)?.state).toBe('dirty');
+      expect(published).toBe(false);
+    } finally {
+      release();
+      await changing;
+      adapter.onUpdate = undefined;
+    }
+    expect((await storedRows(adapter))[target]).toMatch(/^dirty@/);
+    expect((await buildReadGraph(context, key)).outcome).toBe('done');
+    await expectUnion(adapter, layer, fixture, key);
+  });
+
   it('marks dirty the working-memory read graphs whose agent owns other addresses under the new rule, and records it', async () => {
     const { adapter, fixture, layer, context, dataDir } = await open();
     const { wholeVm, agentWm } = fixture.readGraphs;

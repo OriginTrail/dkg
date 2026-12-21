@@ -160,7 +160,8 @@ async function begin(job: ReadGraphJob, key: ReadGraphKey): Promise<Begun<{ read
   const membership = readGraphMembership(key, registry, job.runtime.workingMemoryIdentity);
   const { planned, started, kept } = await job.start(stored, recorded, membership);
   // Where another process changed the row first, the next build starts from the row it left, and a record made under that.
-  if (!sameReadGraphRow(started, planned) || job.restarted()) return { ended: 'lost', row: started };
+  const current = job.runtime.mirror.get(job.readGraph);
+  if (!sameReadGraphRow(started, planned) || job.restarted() || !sameReadGraphRow(current, planned)) return { ended: 'lost', row: current };
   return { started: planned, membership, kept };
 }
 
@@ -721,7 +722,7 @@ class ReadGraphJob extends ReadGraphLifecycle {
         return { row: stored };
       }
       if (stored?.state === 'ready') noteUnstoredReadGraphMark(this.runtime, this.readGraph, stored.generation);
-      // The read-back put ready in the mirror over any invalidation a request that saw the restart first had made.
+      // A restart invalidates membership even if the read-back found the expected row.
       invalidateReadGraphRuntime(this.runtime);
       return { lost: true as const };
     }));

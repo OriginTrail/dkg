@@ -113,7 +113,9 @@ export class ReadGraphLifecycle {
     }
     // The change landed though its request failed.
     if (failure) this.trace.passed(failure.error);
-    setMirror(this.runtime.mirror, this.readGraph, stored.row);
+    // An identity change can mark this row dirty synchronously while its
+    // durable mark waits for another graph. Do not undo that invalidation.
+    if (this.runtime.mirror.get(this.readGraph) === held) setMirror(this.runtime.mirror, this.readGraph, stored.row);
     return stored.row;
   }
 

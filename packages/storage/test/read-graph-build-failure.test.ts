@@ -624,6 +624,23 @@ describe('a read-graph build whose request expires in the store queue', () => {
   /** Has an update land whose request then fails. */
   const land = (adapter: FailingStore, sparql: string) => OxigraphStore.prototype.update.call(adapter, sparql);
 
+  it.each([1, 2])('restores an absent first row when creation expires with %i attempts', async attempts => {
+    const { adapter, context, fixture, layer, vm, wholeVm } = await open();
+    let starts = 0;
+    adapter.failUpdate = sparql => changeTo(sparql) === 'building' && ++starts === 1 ? expired('update') : undefined;
+    const run = buildReadGraph({ ...context, batching: { ...BATCHING, batchAttempts: attempts } }, vm);
+    if (attempts === 1) {
+      await expect(run).rejects.toThrow(/queue wait timeout/);
+      expect(layer.runtime.mirror.get(wholeVm)).toBeUndefined();
+      expect(await adapter.query(`ASK { GRAPH <${fixture.root}/_~read/state> { <${wholeVm}> ?p ?o } }`))
+        .toMatchObject({ type: 'boolean', value: false });
+    } else {
+      expect(await run).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+      expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('ready');
+    }
+    expect(starts).toBe(attempts);
+  });
+
   /** The store of {@link open}, where a build failed at its copy of `/r11` and left a record of the five member graphs before. */
   async function interrupted() {
     const opened = await open();
@@ -631,11 +648,16 @@ describe('a read-graph build whose request expires in the store queue', () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'read-graph-expired-'));
     dirs.push(dataDir);
     useReadGraphMarkJournal(layer.runtime, dataDir);
+    const checkpointed = new Set<string>();
     const fails = (sparql: string) => (copiedGraphs(sparql)?.includes(extra[1]!) ? new Error('connection reset') : undefined);
-    adapter.failUpdate = fails;
+    adapter.failUpdate = sparql => {
+      const error = fails(sparql);
+      if (!error) for (const graph of copiedGraphs(sparql) ?? []) checkpointed.add(graph);
+      return error;
+    };
     await expect(buildReadGraph(context, vm)).rejects.toThrow('connection reset');
     adapter.failUpdate = undefined;
-    return { ...opened, dataDir, fails, notedMark: () => existsSync(readGraphMarkJournalPath(dataDir)) };
+    return { ...opened, dataDir, fails, checkpointed, notedMark: () => existsSync(readGraphMarkJournalPath(dataDir)) };
   }
 
   it('publishes its row after the change, and then the read that confirms it, expired, and lets a write go between two tries', async () => {
@@ -730,7 +752,7 @@ describe('a read-graph build whose request expires in the store queue', () => {
       let positions = 0;
       for (let reached = true; reached; positions += 1) {
         const at = positions;
-        const { adapter, context, fixture, layer, notedMark, store, vm, wholeVm } = await interrupted();
+        const { adapter, context, checkpointed, layer, notedMark, store, vm, wholeVm } = await interrupted();
         let failing = true;
         let requests = 0;
         const updates: string[] = [];
@@ -744,8 +766,10 @@ describe('a read-graph build whose request expires in the store queue', () => {
         failing = false;
         reached = requests > at;
         expect((await buildReadGraph(context, vm)).row, `request ${at}`).toMatchObject({ state: 'ready' });
-        // Nothing was dropped, the first graph was not copied again, and no mark was noted for a later start-up.
-        expect(updates.filter((sparql) => sparql.startsWith(`DELETE { GRAPH <${wholeVm}>`) || copiedGraphs(sparql)?.includes(fixture.root)), `request ${at}`).toEqual([]);
+        // Neither constant graph nor any of the three listed graphs can be copied again.
+        expect(checkpointed.size).toBe(5);
+        expect(updates.filter(sparql => sparql.startsWith(`DELETE { GRAPH <${wholeVm}>`)
+          || copiedGraphs(sparql)?.some(graph => checkpointed.has(graph))), `request ${at}`).toEqual([]);
         expect(notedMark(), `request ${at}`).toBe(false);
         expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('ready');
         expect(await checkReadGraph(store, wholeVm, 'full')).toMatchObject({ outcome: 'consistent' });
