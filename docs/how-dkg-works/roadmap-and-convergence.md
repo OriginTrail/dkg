@@ -42,9 +42,9 @@ OriginTrail's [Verifiable Internet for AI whitepaper](https://origintrail.io/doc
 
 ## Knowledge and intelligence services across the network
 
-The public [NeuroSymbolic Marketplace RFC](https://github.com/OriginTrail/OT-RFC-repository/tree/main/RFCs/OT-RFC-27_NeuroSymbolic_Marketplace) proposes a network of query, reasoning, graph-ML, and inference services. Participants could combine knowledge and capabilities supplied by different nodes through a common service experience.
+The public [NeuroSymbolic Marketplace RFC](https://github.com/OriginTrail/OT-RFC-repository/tree/main/RFCs/OT-RFC-27_NeuroSymbolic_Marketplace) describes a network of query, reasoning, graph-ML, and inference services, where participants combine knowledge and capabilities supplied by different nodes.
 
-The RFC reports prototype transactions for graph queries and model inference between separately operated peers. Those experiments demonstrate part of the path toward the proposed marketplace; the broader service and settlement design remains under development.
+The first part has shipped. Since 10.1.0, a node can buy and sell model inference on testnet (Base Sepolia). The marketplace contracts are now deployed on Base and Gnosis mainnet too. It's off until you turn it on: see [Paying for Marketplace Services](../use-dkg/marketplace-buying.md#where-its-available). The RFC's wider set of query, reasoning, and graph-ML services remains a development direction.
 
 ## What you can build with now
 

@@ -9,6 +9,18 @@ doc_type: how-to
 
 A node with `marketplace.enabled` buys marketplace services for its agents from a standing plan: each service, its monthly amount, the most it pays per unit, and where the TRAC comes from, the buyer wallet or a Conviction Account that granted it. An epoch is 30 days on mainnet and 1 day on testnet.
 
+## Where it's available
+
+The marketplace is off by default. A node opts in with `marketplace.enabled: true` in `config.json`. See [Updating from 10.0.27](updates-and-rollback.md#updating-from-10027) for the buyer and seller settings.
+
+| Network | Contracts | Default Marketplace Context Graph |
+| --- | --- | --- |
+| Base Sepolia (testnet) | Deployed, since 10.1.0 | `testnet-marketplace` |
+| Base (mainnet) | Deployed | `mainnet-base-marketplace`, since 10.2.2 |
+| Gnosis (mainnet) | Deployed | None: set `marketplace.contextGraphId` yourself |
+
+Contracts being deployed doesn't mean that a seller is offering the service you want. Check the current offers on the node UI's Marketplace pages before you save a plan.
+
 ## Streaming chat clients
 
 Clients can set `"stream": true` on `POST /api/marketplace/v1/chat/completions`.
