@@ -4,6 +4,7 @@
  * failures, and one budget bounds a whole fan-out. The scope owner's rules and the lifecycle
  * have their own suites beside this one.
  */
+import { deferred } from './support/rfc64-control-object-store-fixtures.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -625,8 +626,8 @@ describe('RFC-64 catalog head delivery: one budget, bounded waves', () => {
 
   it('ends a fan-out a moment after its budget although the policy check of a send never answers', async () => {
     vi.useFakeTimers();
-    const { delivery, sends, outcomes, hungChecks } = harness();
-    hungChecks.add('hung-check');
+    const { delivery, sends, outcomes, policyChecks } = harness();
+    policyChecks.set('hung-check', new Promise<void>(() => {}));
 
     delivery.deliver({ announcement: head('1'), peers: ['member', 'hung-check'] });
     await settle();
@@ -657,36 +658,32 @@ describe('RFC-64 catalog head delivery: one budget, bounded waves', () => {
 
   it('starts no send while too many sends of earlier fan-outs have not ended', async () => {
     vi.useFakeTimers();
-    const { delivery, sends, outcomes, hungChecks, releaseChecks, transportCalls } = harness({ maxAbandonedSends: 2 });
-    hungChecks.add('hung-a');
-    hungChecks.add('hung-b');
-
-    delivery.deliver({ announcement: head('1'), peers: ['hung-a', 'hung-b'] });
-    await vi.advanceTimersByTimeAsync(BUDGET_MS + RFC64_CATALOG_HEAD_FANOUT_ABORT_GRACE_MS_V1);
-    await settle();
-    // Two sends outlived their fan-out, each on a policy read that cannot be cut short.
-    delivery.deliver({ announcement: head('2'), peers: ['member'] });
-    await settle();
-
-    expect(sends).toEqual([]);
-    expect(outcomes[1]!.announcedPeers).toEqual([]);
-    expect(outcomes[1]!.failedPeers).toEqual([{
-      peerId: 'member',
-      error: 'RFC-64 catalog head sends of earlier fan-outs have not ended: no new send is started',
-    }]);
-    expect(transportCalls).toEqual(['hung-a', 'hung-b']);
-
-    // The old sends have already been cancelled. Finishing their policy
-    // checks must free capacity without reviving either stale announcement.
-    releaseChecks();
-    await settle();
-    expect(sends).toEqual([]);
-    delivery.deliver({ announcement: head('3'), peers: ['member'] });
+    const { delivery, sends, outcomes, policyChecks, transportCalls } = harness({ maxAbandonedSends: 2 });
+    for (const version of [1, 3]) {
+      const check = deferred();
+      policyChecks.set('hung-a', check.promise);
+      policyChecks.set('hung-b', check.promise);
+      delivery.deliver({ announcement: head(String(version)), peers: ['hung-a', 'hung-b'] });
+      await vi.advanceTimersByTimeAsync(BUDGET_MS + RFC64_CATALOG_HEAD_FANOUT_ABORT_GRACE_MS_V1);
+      await settle();
+      delivery.deliver({ announcement: head(String(version + 1)), peers: ['member'] });
+      await settle();
+      expect(outcomes[version]!.announcedPeers).toEqual([]);
+      expect(outcomes[version]!.failedPeers).toEqual([{
+        peerId: 'member',
+        error: 'RFC-64 catalog head sends of earlier fan-outs have not ended: no new send is started',
+      }]);
+      expect(transportCalls.slice(version - 1)).toEqual(['hung-a', 'hung-b']);
+      check.resolve();
+      await settle();
+      expect(sends).toEqual([]);
+    }
+    delivery.deliver({ announcement: head('5'), peers: ['member'] });
     await delivery.whenIdle();
-    expect(transportCalls).toEqual(['hung-a', 'hung-b', 'member']);
-    expect(sends.map(({ peerId, version }) => [peerId, version])).toEqual([['member', '3']]);
-    expect(outcomes).toHaveLength(3);
-    expect(outcomes[2]).toMatchObject({ announcedPeers: ['member'], failedPeers: [] });
+    expect(transportCalls).toEqual(['hung-a', 'hung-b', 'hung-a', 'hung-b', 'member']);
+    expect(sends.map(({ peerId, version }) => [peerId, version])).toEqual([['member', '5']]);
+    expect(outcomes).toHaveLength(5);
+    expect(outcomes[4]).toMatchObject({ announcedPeers: ['member'], failedPeers: [] });
     expect(delivery.pendingScopes).toBe(0);
   });
 

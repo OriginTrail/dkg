@@ -36,6 +36,7 @@ import {
   type Rfc64PublicCatalogReplayOverloadRetryV1,
   type Rfc64PublicCatalogTransportOptionsV1,
 } from '../src/rfc64/public-catalog-transport-v1.js';
+import { deferred } from './support/rfc64-control-object-store-fixtures.js';
 import { createRfc64CatalogAccessPolicyRegistryFixture } from './support/rfc64-catalog-access-policy-fixture.js';
 import { Rfc64CatalogReplaySnapshotChangedErrorV1 } from '../src/rfc64/catalog-replay-provider-contract-v1.js';
 
@@ -198,6 +199,35 @@ function requesterTransportForReplay(
 }
 
 describe('RFC-64 author catalog transport v1', () => {
+  it('stops a canceled announcement before outbound admission when a policy check settles late', async () => {
+    const node = await startNode();
+    const announcement = await stageOpenCatalogHead(await openPersistence('late-policy'));
+    const admitted = vi.fn(async () => false);
+    const checking = deferred();
+    const release = deferred();
+    const transport = new Rfc64PublicCatalogTransportV1(new ProtocolRouter(node, { isPeerAccepted: admitted }), {
+      controlObjects: { getVerifiedObject: async () => null },
+      authorizeCatalogOperation: async () => {
+        checking.resolve();
+        await release.promise;
+        return OPEN_POLICY();
+      },
+      verifyIssuerSignature: verifyControlEnvelopeIssuerSignatureV1,
+      onCatalogHeadAvailable: async () => {},
+    });
+    transports.push(transport);
+    transport.start();
+    const controller = new AbortController();
+    const send = transport.announceCatalogHead(node.peerId, announcement, { signal: controller.signal });
+    await checking.promise;
+    controller.abort();
+    release.resolve();
+    await expect(send).rejects.toMatchObject({ name: 'AbortError' });
+    expect(admitted).not.toHaveBeenCalled();
+    await expect(transport.announceCatalogHead(node.peerId, announcement)).rejects.toThrow('not admitted');
+    expect(admitted).toHaveBeenCalledOnce();
+  });
+
   it.each([
     { accessPolicy: 0 as const, publishPolicy: 0 as const },
     { accessPolicy: 0 as const, publishPolicy: 1 as const },
