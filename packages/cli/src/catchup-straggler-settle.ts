@@ -193,7 +193,7 @@ export class CatchupSlots {
           reject(error);
         } finally {
           this.active--;
-          for (const wake of [...this.waiting]) wake();
+          for (const wake of this.waiting) wake();
         }
       };
       const drain = () => {
