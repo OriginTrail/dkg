@@ -54,9 +54,9 @@ describe('per-peer graph holds', () => {
 
   it('names the fetches a hold applies to, and none for the others', () => {
     const wholeGraph = { includeSharedMemory: false, phase: 'meta' };
-    expect(syncPeerGraphHoldScope(wholeGraph)).toBe('meta');
-    expect(syncPeerGraphHoldScope({ ...wholeGraph, phase: 'data' })).toBe('data');
-    expect(syncPeerGraphHoldScope({ ...wholeGraph, sinceBatchId: '7' })).toBe('meta from a batch id');
+    expect(syncPeerGraphHoldScope(wholeGraph)).toEqual({ label: 'meta', batchData: false });
+    expect(syncPeerGraphHoldScope({ ...wholeGraph, phase: 'data' })).toEqual({ label: 'data', batchData: false });
+    expect(syncPeerGraphHoldScope({ ...wholeGraph, sinceBatchId: '7' })).toEqual({ label: 'meta from a batch id', batchData: false });
     expect(syncPeerGraphHoldScope({ ...wholeGraph, includeSharedMemory: true })).toBeUndefined();
     expect(syncPeerGraphHoldScope({ ...wholeGraph, assetUals: ['did:dkg:x/0x1/1'] })).toBeUndefined();
     expect(syncPeerGraphHoldScope({ ...wholeGraph, recovery: true })).toBeUndefined();
@@ -220,13 +220,17 @@ describe('page fetch outcomes feed the holds', () => {
   it('probes only a live delta prefix once and backs off on another refusal', async () => {
     const { ledger, advance, now } = holds();
     const scope = 'data from a batch id';
-    const observe = (walk: string, remaining: number, hint = 60_000) => observeSyncPageFetch(
-      ledger, { ...wholeGraph, scope: walk },
+    const observe = (walk: string, remaining: number, hint: number | null = 60_000) => observeSyncPageFetch(
+      ledger, { ...wholeGraph, scope: walk, batchData: walk === scope },
       Promise.resolve({ completed: false as const, timedOut: true as const, resumeUntil: now() + remaining,
-        refusal: { reason: 'store-deadline' as const, retryAfterMs: hint } }), () => {},
+        refusal: { reason: 'store-deadline' as const, ...(hint !== null && { retryAfterMs: hint }) } }), () => {},
     );
     await observe('data', 600_000);
     expect(ledger.current(PEER, 'big', 'data')?.heldUntil).toBe(now() + 600_000);
+    await observe(scope, 600_000, null);
+    expect(ledger.current(PEER, 'big', scope, true)?.heldUntil).toBe(now() + 600_000);
+    expect(ledger.current(PEER, 'big', scope, false)).toBeUndefined();
+    ledger.served(PEER, 'big', scope);
     await observe(scope, 595_000, 599_990);
     expect(ledger.current(PEER, 'big', scope)?.heldUntil).toBe(now() + 600_000);
     ledger.served(PEER, 'big', scope);

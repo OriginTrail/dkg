@@ -28,6 +28,7 @@ export interface SyncRequestEnvelope {
   requesterPeerId?: string;
   requestId?: string;
   issuedAtMs?: number;
+  refusalV1?: boolean;
   syncSessionId?: string;
   requesterIdentityId?: string;
   requesterAgentAddress?: string;
@@ -103,6 +104,7 @@ interface BuildSyncRequestParams {
   authSelector?: string;
   sinceBatchId?: string;
   assetUals?: string[];
+  refusalV1?: boolean;
   syncSessionId?: string;
   needsAuth: boolean;
   /**
@@ -229,11 +231,11 @@ export async function buildSyncRequestEnvelope(params: BuildSyncRequestParams): 
           ? '|catalog'
           // Byte-budget tokens make the otherwise implicit DATA phase explicit,
           // so upgraded parsers have an unambiguous start for the keyed tail.
-          : useByteBudgetPage
+          : useByteBudgetPage || params.refusalV1
             ? '|data'
             : '';
     const tail = encodePipeSyncRequestTail({
-      responseEncoding,
+      responseEncoding, refusalV1: params.refusalV1,
       pageMode: useByteBudgetPage ? SYNC_BYTE_BUDGET_PAGE_MODE : undefined,
       pageRowsHint: useByteBudgetPage ? requestedLimit : undefined,
       syncSessionId,
@@ -312,6 +314,7 @@ export async function buildSyncRequestEnvelope(params: BuildSyncRequestParams): 
   if (syncSessionId) request.syncSessionId = syncSessionId;
   if (sinceBatchId) request.sinceBatchId = sinceBatchId;
   if (assetUals) request.assetUals = assetUals;
+  if (params.refusalV1) request.refusalV1 = true;
   if (responseEncoding) request.responseEncoding = responseEncoding;
   if (useByteBudgetPage) {
     request.pageMode = SYNC_BYTE_BUDGET_PAGE_MODE;

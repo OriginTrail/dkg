@@ -23,17 +23,19 @@ export function pageResult(
     timedOut: false,
     ...overrides,
   };
+  if (result.resumeUntil !== undefined && !result.refusal) throw new Error('A resume deadline needs a refusal');
+  if (result.refusal && !result.timedOut) throw new Error('A refused fixture page needs an incomplete timed-out prefix');
   if (result.localYield === true) {
     if (result.completed || result.timedOut) {
       throw new Error('A locally yielded fixture page cannot be completed or timed out');
     }
-    return { ...result, completed: false, timedOut: false, localYield: true };
+    return { ...result, completed: false, timedOut: false, localYield: true, refusal: undefined, resumeUntil: undefined };
   }
   if (result.timedOut === true) {
     if (result.completed) throw new Error('A timed-out fixture page cannot be completed');
-    return { ...result, completed: false, timedOut: true, localYield: undefined };
+    const prefix = { ...result, completed: false, timedOut: true, localYield: undefined } as const;
+    return result.refusal ? { ...prefix, refusal: result.refusal } : { ...prefix, refusal: undefined, resumeUntil: undefined };
   }
-  if (result.refusal) throw new Error('A refused fixture page needs an incomplete timed-out prefix');
   if (result.completed === true) {
     return { ...result, completed: true, timedOut: false, localYield: undefined, refusal: undefined, resumeUntil: undefined };
   }

@@ -57,7 +57,8 @@ import {
 import { resolveSyncResponderRequestProfile } from './page-framing-policy.js';
 import { createBoundedExactAssetExportCache, type ExactAssetExportLease, type ExactAssetExportCache } from './exact-asset-export-cache.js';
 import { createResponderDurableMetaPlanMemo } from './durable-meta-plan.js';
-import { createSyncResponderCooling } from './serve-cooling.js';
+import { encodeSyncRefusal, readSyncNotServable } from '../not-servable.js';
+import { createSyncResponderCooling, syncNotServableReasonOf } from './serve-cooling.js';
 import { raceAgainstAbort, throwIfAborted } from './responder-row-page.js';
 import { encodeResolvedExactSyncResponse } from '../wire-compression.js';
 
@@ -611,20 +612,11 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): { closeA
     span.setAttribute('dkg.protocol_id', protocolSync);
     const signal = options?.signal;
     const handlerStartedAt = Date.now();
-    // Outer guard over ALL pre-limiter work (parse + validation + abort). A
-    // synchronous throw here — e.g. parseSyncRequest on malformed peer bytes —
-    // escapes BEFORE the limiter promise's ok/error recording, so without this
-    // it would be invisible in dkg.sync.response.total. The returned limiter
-    // promise is NOT awaited inside this try, so its async outcomes are still
-    // recorded by its own .then/.catch (no double counting).
+    // The outer guard counts synchronous failures before admission.
     try {
     const request = parseSyncRequest(data);
     const exactExportLeases: ExactAssetExportLease[] = [];
-    // A durable rootless snapshot can legitimately contain millions of rows.
-    // Never clamp a valid cursor: doing so silently replays the row slice at
-    // the clamp boundary forever while the requester keeps advancing its local
-    // offset. That produces duplicates and makes an otherwise valid manifest
-    // fail integrity verification once the snapshot crosses the old 1M cap.
+    // Never clamp a valid cursor: that replays rows and breaks manifest integrity.
     // Exact-graph paging already rejects offsets beyond the plan with an empty
     // page, so accepting every non-negative safe integer remains bounded.
     const requestedOffset = Number(request.offset);
@@ -1044,10 +1036,17 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): { closeA
       getMetrics().syncResponseTotal.add(1, { outcome: 'ok' });
       return guarded;
     }).catch((err) => {
+      const reason = request.refusalV1 === true && syncNotServableReasonOf(err);
+      if (reason) {
+        getMetrics().syncResponseTotal.add(1, { outcome: 'error' });
+        return encodeSyncRefusal({ reason });
+      }
       if (err instanceof SyncResponderBusyError) {
         getMetrics().syncResponseTotal.add(1, { outcome: 'busy' });
         span.setAttribute('dkg.sync_response_outcome', 'busy');
         logDebug(createOperationContext('sync'), `Sync responder busy for "${contextGraphId}" from peer ${peerId} (phase=${phase}): ${err.message}`);
+        const refusal = request.refusalV1 === true && readSyncNotServable(err);
+        if (refusal) return encodeSyncRefusal(refusal);
         throw new QuietRetryableHandlerError(err.message);
       }
       if (err instanceof SyncRowSnapshotLimitError) {

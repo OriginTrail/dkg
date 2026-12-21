@@ -1,5 +1,6 @@
+import { SyncPeerGraphHeldError } from './peer-graph-holds.js';
 import type { SyncFetchHoldOutcome } from './page-outcome.js';
-import { readSyncNotServableReply, type SyncNotServable } from '../not-servable.js';
+import { checkSyncRefusal, readSyncNotServableReply, type SyncNotServable } from '../not-servable.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 export type { SyncPageFetchOptions } from './sync-page-fetch-options.js';
 import { eligibleDurableBoundarySource, type VerifiedDurableBoundary } from '../durable-recovery-boundary-seed.js';
@@ -206,12 +207,7 @@ interface SyncPageResultFields {
   /** Raw responder-session coordinate after the last accepted page. */
   rawNextOffset?: number;
   checkpointKey: string;
-  /**
-   * Retryable transport interruptions this fetch went through: page attempts
-   * that were sent again, and the one that ended the fetch with an accepted
-   * prefix. Omitted when there were none, so a fetch that ran into its
-   * deadline on a quiet transport and one whose stream kept breaking differ.
-   */
+  /** Retried attempts plus any terminal interruption that returned a prefix. */
   transportInterruptions?: number;
 }
 
@@ -229,7 +225,7 @@ export interface SyncPageProgress {
 }
 
 function acceptedIncompletePrefixResult(
-  result: SyncPageResultFields & { refusal?: SyncNotServable; resumeUntil?: number },
+  result: SyncPageResultFields & ({ refusal: SyncNotServable; resumeUntil?: number } | { refusal?: never; resumeUntil?: never }),
 ): SyncPageResult {
   return {
     ...result, completed: false, timedOut: true,
@@ -511,7 +507,7 @@ interface FetchSyncPagesParams {
   maxAcceptedHeapBytesEstimate?: number;
   /** Soft, progress-only page boundary; never interrupts an in-flight request. */
   shouldStopAfterPage?: (progress: SyncPageProgress) => boolean;
-  /** Told the rows of each page as it is accepted; it cannot stop the fetch. */
+  beforePage?: (offset: number) => void;
   onRowsAccepted?: (rows: number) => void;
   /**
    * Told as the transport writes each attempt of a page request to a stream
@@ -813,10 +809,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     // Fetch owns the token's liveness, not durable progress. Keep its raw
     // coordinate paired with the verified starting boundary until settlement
     // commits a new boundary. Fetched progress belongs only to the result.
-    persistUnfinishedSyncResponderSession(checkpointStore, checkpointKey, {
-      ...responderSession,
-      expiresAt: responderSession.expiresAt,
-    }, manifestDigest, manifestPrefixDigestAtOffset?.(resumedFromOffset),
+    persistUnfinishedSyncResponderSession(checkpointStore, checkpointKey, responderSession, manifestDigest, manifestPrefixDigestAtOffset?.(resumedFromOffset),
     !includeSharedMemory && phase === 'data' && manifestDigest !== undefined
       ? rawResumedFromOffset : offset);
   };
@@ -843,14 +836,14 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     }
     : send;
 
+  let probeUntil: number | undefined;
   const requestPage = async (
     requestOffset: number,
     selectPageSize: () => number,
     onRetry: (attempt: number, delay: number, error: unknown) => void,
   ): Promise<{ bytes: Uint8Array; body: string }> => {
-    // Validation and parsing share this one decoded body. Keep it scoped to a
-    // single page request so a rejected retry can never leak its sentinel or
-    // payload into a later accepted attempt.
+    params.beforePage?.(requestOffset);
+    let sentAt = Date.now();
     let decodedBody: string | undefined;
     const bytes = await sendSyncRequest({
       remotePeerId,
@@ -887,11 +880,13 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
           assetUals,
         );
         throwIfAborted(signal);
+        sentAt = Date.now();
         return request;
       },
       send: sendTellingEachAttempt,
       validateResponse: (responseBytes) => {
         decodedBody = decodeSyncResponse(responseBytes);
+        checkSyncRefusal(decodedBody);
         if (decodedBody === LEGACY_SYNC_BUSY_RESPONSE) {
           throw makeLegacySyncBusyError(remotePeerId, contextGraphId, phase);
         }
@@ -900,6 +895,12 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     });
     if (decodedBody === undefined) {
       throw new Error('Sync response validator did not decode the accepted page');
+    }
+    // Prime and regular pages renew locally on receipt. Bound probes by the
+    // earlier send time, allowing a second for dispatch before peer expiry.
+    if (responderSession) {
+      responderSession.expiresAt = Date.now() + DURABLE_DATA_SYNC_SESSION_TTL_MS;
+      probeUntil = sentAt + DURABLE_DATA_SYNC_SESSION_TTL_MS - 1_000;
     }
     return { bytes, body: decodedBody };
   };
@@ -995,7 +996,6 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
       );
       const responseBytes = responsePage.bytes;
       const transportDurationMs = Date.now() - transportStartedAt;
-      if (responderSession) responderSession.expiresAt = Date.now() + DURABLE_DATA_SYNC_SESSION_TTL_MS;
       throwIfAborted(signal);
       responsePages += 1;
       phaseTelemetry.recordPage();
@@ -1158,7 +1158,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
         checkpointStore.delete(checkpointKey);
       }
     } else if (usesPageSession && responderSession && !recovery && !denied) {
-      if (resumedFromOffset > 0 && responsePages === 0) {
+      if (resumedFromOffset > 0 && responsePages === 0 && !(err instanceof SyncPeerGraphHeldError) && !readSyncNotServableReply(err)) {
         // R1 fix (2026-07-07 sync storm). This round RESUMED a saved session at
         // offset>0 and then aborted. The responder supersedes any resume whose
         // session token it no longer holds (a concurrent flow to the same
@@ -1226,7 +1226,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
       && responsePages > 0
       && allQuads.length > 0
       && signal?.aborted !== true
-      && isSyncBackoffWorthyError(err)
+      && (isSyncBackoffWorthyError(err) || err instanceof SyncPeerGraphHeldError)
     ) {
       logWarn(
         ctx,
@@ -1235,7 +1235,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
       phaseTelemetry.finish('timed_out', allQuads.length);
       const refusal = readSyncNotServableReply(err);
       return acceptedIncompletePrefixResult({
-        ...(refusal && { refusal, resumeUntil: responderSession?.expiresAt }),
+        ...(refusal ? { refusal, resumeUntil: probeUntil } : { refusal: undefined, resumeUntil: undefined }),
         quads: allQuads,
         ...(hasCompleteQuadRawOffsetMapping
           ? { quadRawOffsets: allQuadRawOffsets }

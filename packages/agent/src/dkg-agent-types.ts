@@ -208,7 +208,7 @@ export type ACKSignerResolution = {
 };
 
 export interface SyncRequestEnvelope {
-  responseEncoding?: 'gzip-nquads-v1';
+  responseEncoding?: 'gzip-nquads-v1'; refusalV1?: boolean;
   contextGraphId: string;
   offset: number;
   limit: number;

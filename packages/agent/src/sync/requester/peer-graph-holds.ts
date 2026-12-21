@@ -34,9 +34,12 @@ export function syncPeerGraphHoldScope(fetch: {
   readonly assetUals?: readonly string[];
   readonly recovery?: boolean;
   readonly sinceBatchId?: string;
-}): string | undefined {
+}): { label: string; batchData: boolean } | undefined {
   if (fetch.includeSharedMemory || fetch.assetUals !== undefined || fetch.recovery === true) return undefined;
-  return fetch.sinceBatchId === undefined ? fetch.phase : `${fetch.phase} from a batch id`;
+  return {
+    label: fetch.sinceBatchId === undefined ? fetch.phase : `${fetch.phase} from a batch id`,
+    batchData: fetch.phase === 'data' && fetch.sinceBatchId !== undefined,
+  };
 }
 
 /**
@@ -75,8 +78,8 @@ export class SyncPeerGraphHolds {
     this.maxMs = options.maxMs ?? SYNC_PEER_GRAPH_HOLD_MAX_MS;
   }
 
-  private key(peerId: string, contextGraphId: string, scope: string): string {
-    return `${peerId}\u0000${scope}\u0000${contextGraphId}`;
+  private key(peerId: string, contextGraphId: string, scope: string, continuation = false): string {
+    return `${Number(continuation)}:${peerId}\u0000${scope}\u0000${contextGraphId}`;
   }
 
   /**
@@ -89,9 +92,9 @@ export class SyncPeerGraphHolds {
     contextGraphId: string,
     scope: string,
     reply: SyncNotServable,
-    resumeUntil?: number,
+    continuation = false, batchData = false, resumeUntil?: number,
   ): SyncPeerGraphHold | undefined {
-    const key = this.key(peerId, contextGraphId, scope);
+    const key = this.key(peerId, contextGraphId, scope, continuation);
     const at = this.now();
     const previous = this.entries.get(key);
     if (previous && at < previous.heldUntil) return undefined;
@@ -103,7 +106,7 @@ export class SyncPeerGraphHolds {
     // Give a progressing walk one early probe. Repeated refusals back off normally.
     const hint = reply.retryAfterMs ?? 0;
     const probe = resumeUntil !== undefined && at + hint < resumeUntil
-      && scope === 'data from a batch id' && !previous && hint > 0 && hint < own;
+      && batchData && continuation && !previous && hint > 0 && hint < own;
     const period = probe ? hint : Math.min(Math.max(own, hint), this.maxMs);
     const hold: SyncPeerGraphHold = {
       peerId,
@@ -120,14 +123,17 @@ export class SyncPeerGraphHolds {
   }
 
   /** The fetch completed from the peer: nothing is remembered against it. */
-  served(peerId: string, contextGraphId: string, scope: string): void {
-    this.entries.delete(this.key(peerId, contextGraphId, scope));
+  served(peerId: string, contextGraphId: string, scope: string, continuation?: boolean): void {
+    if (continuation !== true) this.entries.delete(this.key(peerId, contextGraphId, scope));
+    if (continuation !== false) this.entries.delete(this.key(peerId, contextGraphId, scope, true));
   }
 
   /** The hold in force for this fetch right now, if any. */
-  current(peerId: string, contextGraphId: string, scope: string): SyncPeerGraphHold | undefined {
+  current(peerId: string, contextGraphId: string, scope: string, continuation?: boolean): SyncPeerGraphHold | undefined {
     if (this.entries.size === 0) return undefined;
-    const hold = this.entries.get(this.key(peerId, contextGraphId, scope));
+    if (continuation === undefined) return this.current(peerId, contextGraphId, scope, false)
+      ?? this.current(peerId, contextGraphId, scope, true);
+    const hold = this.entries.get(this.key(peerId, contextGraphId, scope, continuation));
     return hold !== undefined && this.now() < hold.heldUntil ? hold : undefined;
   }
 
@@ -179,6 +185,24 @@ export class SyncPeerGraphHeldError extends Error {
   }
 }
 
+export function trackSyncWalk(
+  holds: SyncPeerGraphHolds, peerId: string, contextGraphId: string,
+  fetch: Parameters<typeof syncPeerGraphHoldScope>[0],
+) {
+  const scope = syncPeerGraphHoldScope(fetch);
+  let continuation = false;
+  return {
+    peerId, contextGraphId, scope: scope?.label, batchData: scope?.batchData,
+    get continuation() { return continuation; },
+    heldAtStart: scope && fetch.phase !== 'data' && holds.current(peerId, contextGraphId, scope.label),
+    beforePage(offset: number) {
+      continuation = fetch.phase === 'data' && offset > 0;
+      const active = scope && holds.current(peerId, contextGraphId, scope.label, continuation);
+      if (active) throw new SyncPeerGraphHeldError(active);
+    },
+  };
+}
+
 /**
  * Feed the outcome of one page fetch to the holds. Only a fetch with a hold
  * scope says something about "this graph from this peer": a refusal starts or
@@ -192,22 +216,24 @@ export function observeSyncPageFetch(
     readonly contextGraphId: string;
     /** From {@link syncPeerGraphHoldScope}; `undefined` for a fetch holds do not apply to. */
     readonly scope: string | undefined;
+    readonly batchData?: boolean;
+    readonly continuation?: boolean;
   },
   outcome: Promise<SyncFetchHoldOutcome>,
   onHold: (hold: SyncPeerGraphHold) => void,
 ): Promise<void> {
   const { scope } = fetch;
   if (scope === undefined) return outcome.then(() => {}, () => {});
-  const refused = (reply: SyncNotServable | null | undefined, resumeUntil?: number) => {
-    const hold = reply && holds.refused(fetch.peerId, fetch.contextGraphId, scope, reply, resumeUntil);
+  const refused = (reply: SyncNotServable | null | undefined, continuation: boolean, resumeUntil?: number) => {
+    const hold = reply && holds.refused(fetch.peerId, fetch.contextGraphId, scope, reply, continuation, fetch.batchData, resumeUntil);
     if (hold) onHold(hold);
   };
   return outcome.then(
     (result) => {
-      if (result.completed) holds.served(fetch.peerId, fetch.contextGraphId, scope);
-      else refused(result.refusal, result.resumeUntil);
+      if (result.completed) holds.served(fetch.peerId, fetch.contextGraphId, scope, fetch.continuation);
+      else refused(result.refusal, true, result.resumeUntil);
     },
-    (error: unknown) => refused(readSyncNotServableReply(error)),
+    (error: unknown) => refused(readSyncNotServableReply(error), fetch.continuation ?? false),
   ).catch(() => {
     // Reporting a hold must not turn an observed fetch into an unhandled rejection.
   });

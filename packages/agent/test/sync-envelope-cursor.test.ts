@@ -1,3 +1,4 @@
+import { decodePipeSyncRequestTail } from '../src/sync/auth/pipe-request-tail.js';
 import { describe, it, expect } from 'vitest';
 import { buildSyncRequestEnvelope, type SyncRequestEnvelope } from '../src/sync/auth/request-build.js';
 
@@ -39,6 +40,15 @@ const baseParams = (sinceBatchId?: string, syncSessionId?: string) => {
 const EXACT_UAL = 'did:dkg:base:84532/0x0000000000000000000000000000000000000001/7';
 
 describe('Phase C sync envelope — sinceBatchId is unsigned', () => {
+  it('keeps session and delta boundaries when negotiating refusals with either envelope', async () => {
+    const { params } = baseParams('42', 'session-1');
+    for (const needsAuth of [true, false]) {
+      const bytes = await buildSyncRequestEnvelope({ ...params, needsAuth, refusalV1: true });
+      const text = new TextDecoder().decode(bytes);
+      const request = needsAuth ? JSON.parse(text) : decodePipeSyncRequestTail(text.split('|'));
+      expect(request).toMatchObject({ refusalV1: true, syncSessionId: 'session-1', sinceBatchId: '42' });
+    }
+  });
   it('does not feed sinceBatchId or syncSessionId into the signed digest', async () => {
     const without = baseParams(undefined);
     const withHint = baseParams('42', 'session-1');

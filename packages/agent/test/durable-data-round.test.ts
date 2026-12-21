@@ -12,7 +12,9 @@ import {
 } from '../src/sync/requester/durable-data-round.js';
 import { planBoundedGraphScopedDurableBatch } from '../src/sync/durable-integrity.js';
 import { estimateQuadHeapBytes } from '../src/sync/memory-telemetry.js';
-import { formatSyncNotServable } from '../src/sync/not-servable.js';
+import { DKGNode, ProtocolRouter } from '@origintrail-official/dkg-core';
+import { multiaddr } from '@multiformats/multiaddr';
+import { encodeSyncRefusal, formatSyncNotServable } from '../src/sync/not-servable.js';
 import { observeSyncPageFetch, SyncPeerGraphHolds } from '../src/sync/requester/peer-graph-holds.js';
 import { fetchSyncPages, type SyncPageProgress } from '../src/sync/requester/page-fetch.js';
 
@@ -426,6 +428,37 @@ describe('full-graph durable data round boundary', () => {
     },
   );
 
+  it('distinguishes a one-shot refusal from a bare reset after a successful page', async () => {
+    const [client, server] = [0, 1].map(() => new DKGNode({
+      listenAddresses: ['/ip4/127.0.0.1/tcp/0'], enableMdns: false,
+    }));
+    try {
+      await Promise.all([client.start(), server.start()]);
+      const router = new ProtocolRouter(client);
+      const target = new ProtocolRouter(server);
+      await client.libp2p.dial(multiaddr(server.multiaddrs.find(a => a.includes('/tcp/'))!));
+      for (const refused of [true, false]) {
+        const responder = syntheticResponder(syntheticManifest(6, 5));
+        const protocolSync = `/dkg/test/one-shot/${refused}`;
+        target.register(protocolSync, async (bytes, peer) => {
+          if (!responder.requests.length) return responder.send(peer, protocolSync, bytes);
+          if (!refused) throw new Error('stream reset');
+          return encodeSyncRefusal({ reason: 'too-large', retryAfterMs: 900_000 });
+        });
+        const holds = new SyncPeerGraphHolds();
+        const pending = fetchSyncPages(dataFetchParams(responder, {
+          remotePeerId: server.peerId, syncPageSize: 5, protocolSync, forceFreshSession: true,
+          send: (peer, protocol, data) => router.send(peer, protocol, data, { payloadReuse: 'single-use' }),
+        }));
+        await observeSyncPageFetch(holds, { peerId: server.peerId, contextGraphId: CG_ID, scope: 'data' }, pending, () => {});
+        expect(await pending).toMatchObject({ completed: false, nextOffset: 5 });
+        expect(holds.snapshot()).toHaveLength(refused ? 1 : 0);
+      }
+    } finally {
+      await Promise.allSettled([client.stop(), server.stop()]);
+    }
+  }, 30_000);
+
   it('resumes a batch-ID walk after the first advertised cooldown, before session expiry', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
@@ -454,16 +487,22 @@ describe('full-graph durable data round boundary', () => {
       const pending = fetchSyncPages(dataFetchParams(responder, {
         ...params,
         send: async (...args) => {
-          if (++calls === 2) throw new Error(formatSyncNotServable('store-deadline', 60_000));
+          if (++calls === 2) {
+            vi.setSystemTime(Date.now() + 5_000);
+            throw new Error(formatSyncNotServable('store-deadline', 60_000));
+          }
+          vi.setSystemTime(Date.now() + 10_000);
           return responder.send(...args);
         },
       }));
-      await observeSyncPageFetch(holds, { peerId: remotePeerId, contextGraphId: CG_ID, scope }, pending, () => {});
+      await observeSyncPageFetch(holds, { peerId: remotePeerId, contextGraphId: CG_ID, scope, batchData: true }, pending, () => {});
       const first = await pending;
       expect(first.completed).toBe(false);
       expect(first.nextOffset).toBe(5);
       checkpointStore.set(key, first.nextOffset, Date.now(), first.rawNextOffset);
       expect(checkpointStore.get(key)?.responderSessionId).toBe(token);
+      expect(first.resumeUntil).toBe(expires - 1_000);
+      expect(checkpointStore.get(key)?.responderSessionExpiresAtMs).toBe(expires + 10_000);
       expect(holds.current(remotePeerId, CG_ID, scope)).toBeDefined();
       vi.setSystemTime(Date.now() + 60_000);
       expect(holds.current(remotePeerId, CG_ID, scope)).toBeUndefined();

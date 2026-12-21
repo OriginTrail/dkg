@@ -209,6 +209,22 @@ describe('a graph a peer cannot serve is held for that peer', () => {
     expect(syncPeerGraphHoldsFor(agent).current(PEER, 'big', 'meta')).toBeDefined();
   });
 
+  it('lets a new watermark start while holding continuations of the same graph', async () => {
+    const { agent } = lifecycleAgent();
+    const sent: string[] = [];
+    fetchSyncPagesMock.mockImplementation(async ({ contextGraphId, phase, sinceBatchId, beforePage }) => {
+      beforePage?.(sinceBatchId === '5' ? 5 : 0);
+      sent.push(sinceBatchId);
+      if (sinceBatchId === '5') throw toSyncTransportFailureError(new Error(formatSyncNotServable('store-deadline', 60_000)));
+      return page(contextGraphId, phase);
+    });
+    const walk = (sinceBatchId: string) => fetchPages(agent, 'data', false, { sinceBatchId });
+    await expect(walk('5')).rejects.toThrow(/store-deadline/);
+    await expect(walk('10')).resolves.toMatchObject({ completed: true });
+    await expect(walk('5')).rejects.toBeInstanceOf(SyncPeerGraphHeldError);
+    expect(sent).toEqual(['5', '10']);
+  });
+
   it('sends the fetch again when the hold ends: a longer hold if refused, none once served', async () => {
     const { agent, warnings } = lifecycleAgent();
     // The holds read the clock they were created with, so it is replaced first.
