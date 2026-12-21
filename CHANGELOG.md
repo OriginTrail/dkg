@@ -4,6 +4,15 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
+### Changed
+
+- When queued publication cleanup overlaps repeated private recipient
+  checks, new queued graph clears can wait up to four seconds for the
+  final check. Recipient, peer and roster checks still apply.
+- When a replacement share takes ownership before cleanup, the node
+  preserves it and warns if it skips a requested sweep of the remaining
+  shared memory.
+
 ### Fixed
 
 - A read-graph build or removal sizes each batch by the time its own work
@@ -18,9 +27,6 @@ All notable changes to the DKG V10 node are documented here. The format is based
   is longer. HTTP timeouts still apply. Writes can continue during
   the count. A node that goes back to an earlier version while a count
   is due starts that build over.
-- When queued publication cleanup overlaps repeated private recipient
-  checks, new queued graph clears can wait up to four seconds for the
-  final check. Recipient, peer and roster checks still apply.
 
 ## [10.2.2] - 2026-12-18
 
