@@ -44,14 +44,20 @@ export async function readAssertionPromoteEvidence(
     seal: parseAssertionSealQuads(quads, subject),
     hasPersistedIntent: rows('promoteOperationIntent').length > 0,
     readLayer: () => literal('memoryLayer', 'KA_LIFECYCLE_LAYER'),
-    readOperation: (): PersistedPromoteOperation => {
+    readOperation: (confirmedOperationId?: string): PersistedPromoteOperation => {
       if (operation) return operation;
       // Check both cardinalities before literal parsing, retaining the original error precedence.
       if (rows('shareOperationId').length > 1) fail('KA_SHARE_OPERATION_ID_CONFLICT', 'has conflicting durable share operation IDs');
       if (rows('promoteOperationIntent').length > 1) fail('KA_PROMOTE_OPERATION_INTENT_CONFLICT', 'has conflicting durable promote intent');
       const operationId = literal('shareOperationId', 'KA_SHARE_OPERATION_ID');
       const rawIntent = literal('promoteOperationIntent', 'KA_PROMOTE_OPERATION_INTENT');
-      if (!operationId && rawIntent) fail('KA_PROMOTE_OPERATION_INTENT_CONFLICT', 'has promote intent without an operation ID');
+      if (!operationId && rawIntent) {
+        // A queued confirmation can outlive the mutable share ID. Accept only
+        // the complete, independently validated intent for this exact share.
+        // Do not cache this fallback for callers that require the live ID.
+        if (confirmedOperationId) return { kind: 'complete', intent: parsePromoteOperationIntent(rawIntent, confirmedOperationId) };
+        fail('KA_PROMOTE_OPERATION_INTENT_CONFLICT', 'has promote intent without an operation ID');
+      }
       operation = operationId
         ? rawIntent ? { kind: 'complete', intent: parsePromoteOperationIntent(rawIntent, operationId) }
           : { kind: 'legacy', operationId }

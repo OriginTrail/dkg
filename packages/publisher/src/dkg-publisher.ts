@@ -6281,7 +6281,7 @@ export class DKGPublisher implements Publisher {
         const evidence = await readAssertionPromoteEvidence(
           this.store, contextGraphId, target.name, target.agentAddress, subGraphName,
         );
-        const claim = evidence.readOperation();
+        const claim = evidence.readOperation(target.shareOperationId);
         const claimedId = claim.kind === 'complete' ? claim.intent.operationId
           : claim.kind === 'legacy' ? claim.operationId : undefined;
         const differentClaim = claimedId !== undefined && claimedId !== target.shareOperationId

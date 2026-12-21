@@ -762,6 +762,21 @@ describe('published snapshot cleanup: bounded by the version a publication confi
     expect(stamp).toHaveBeenCalledExactlyOnceWith(true);
   });
 
+  it('accepts a drained share only when its retained intent matches the queued confirmation', async () => {
+    const f = await fixture();
+    const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: scope, shareOperationId: 'share-v1' };
+    const intent = { version: 1, operationId: target.shareOperationId, timestampMs: 1,
+      confirmationRequired: true, accessPolicy: 'public', allowedPeers: [] };
+    await f.store.insert([{ graph: contextGraphMetaUri(CG), subject: assertionLifecycleUri(CG, AUTHOR, 'asset'),
+      predicate: DKG + 'promoteOperationIntent', object: JSON.stringify(JSON.stringify(intent)) }]);
+    const clear = vi.fn(async () => {});
+    await expect(f.publisher.withCurrentPublishedShare({ ...target, shareOperationId: 'different' }, clear))
+      .rejects.toThrow('missing or corrupt');
+    expect(clear).not.toHaveBeenCalled();
+    await f.publisher.withCurrentPublishedShare(target, clear);
+    expect(clear).toHaveBeenCalledOnce();
+  });
+
   it('keeps an incomplete replacement even when the confirmed head has not moved', async () => {
     const f = await fixture();
     await share(f, 1);
