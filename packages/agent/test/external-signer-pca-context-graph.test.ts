@@ -8,8 +8,8 @@
  * Graph NFT. With
  * the registration deposit active and the account's commitment above the
  * waiver floor, the deposit is waived and the payers need no TRAC. Every
- * registered agent of the account may publish into the graph: both payers
- * publish in parallel, the account covers the cost and the author owns the
+ * registered agent of the account can pay for the listed author's publish.
+ * Both payers publish in parallel, the account covers the cost and the author owns the
  * assets. A registration the signer refuses to sign sends nothing and leaves
  * the graph unregistered, so it can be registered again.
  */
@@ -242,6 +242,29 @@ describe('PCA-backed curated context graph with an external signer', () => {
     const transactions = fake.calls('eth_signTransaction');
     expect(transactions.length).toBeGreaterThan(0);
     expect(transactions.every((request) => request.authorization === `Bearer ${PAYER_TOKEN}`)).toBe(true);
+  }, 120_000);
+
+  it('waives the deposit for a sponsored open graph with no explicit publisher list', async () => {
+    const waiver = await hubContract('ContextGraphWaiverStorage', [
+      'function waivedCgCount(uint256) view returns (uint256)',
+    ]);
+    const storage = await hubContract('ContextGraphStorage', [
+      'function getRegistrationEscrow(uint256) view returns (uint96)',
+      'function getPublishAuthorityAccountId(uint256) view returns (uint256)',
+    ], true);
+    const before = await waiver.waivedCgCount(accountId);
+    const id = 'external-signer-pca-open';
+    await agent.createContextGraph({ id, name: id, accessPolicy: 0 });
+    const registered = await agent.registerContextGraph(id, { publishPolicy: 1, publishAuthorityAccountId: accountId });
+    const graphId = BigInt(registered.onChainId);
+
+    expect(await pcaOwner.getContextGraphPublishPolicy(graphId)).toEqual({
+      publishPolicy: 1, publishAuthority: ethers.ZeroAddress,
+    });
+    expect(await waiver.waivedCgCount(accountId)).toBe(before + 1n);
+    expect(await storage.getRegistrationEscrow(graphId)).toBe(0n);
+    expect(await storage.getPublishAuthorityAccountId(graphId)).toBe(0n);
+    expect(await tracBalances()).toEqual([0n, 0n]);
   }, 120_000);
 
   it('publishes into the graph from both payers in parallel, covered by the account and owned by the author', async () => {
