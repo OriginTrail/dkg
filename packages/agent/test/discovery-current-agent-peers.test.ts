@@ -114,12 +114,25 @@ describe('the peers to try for a wallet', () => {
     const rows = Array.from({ length: 1_024 }, (_, i) => peerProfile(`peer-${i}`, ago(i * 1_000))).flat();
     const { discovery } = await fixture([
       ...rows,
-      ...buildAgentProfile({ peerId: 'peer-0', name: 'alias', skills: [], agentAddress: WALLET, lastSeen: ago(0) }).quads,
+      ...buildAgentProfile({ peerId: 'peer-0', name: 'alias', skills: [], agentAddress: WALLET, lastSeen: ago(1) }).quads,
     ]);
     const peers = await discovery.findCurrentAgentPeerIds(WALLET, { limit: 1_024, nowMs: NOW });
     expect(peers).toHaveLength(1_024);
     expect(peers.at(-1)).toBe('peer-1023');
     expect(peers.filter(peer => peer === 'peer-0')).toHaveLength(1);
+  });
+
+  it('finds the matching stale date after more than a page of unrelated dates', async () => {
+    const profile = peerProfile('target', ago(0));
+    const dates = Array.from({ length: 1_024 }, (_, i) => `other-${i}`);
+    const { discovery } = await fixture([
+      ...profile,
+      ...[...dates, 'target'].map(peer => ({
+        subject: profile[0]!.subject, predicate: AGENT_DATED_PEER_PREDICATE,
+        object: `"${peer} ${ago(4 * HOUR)}"`, graph: AGENT_REGISTRY_GRAPH,
+      })),
+    ]);
+    expect(await discovery.findCurrentAgentPeerIds(WALLET, { limit: 8, nowMs: NOW, staleAfterMs: HOUR })).toEqual([]);
   });
 
   it('keeps fresh legacy evidence when another subject dates the same peer as stale', async () => {
@@ -172,9 +185,7 @@ describe('the peers to try for a wallet', () => {
   it('skip a row without a peer id', async () => {
     const { discovery } = await fixture([]);
     const engine = {
-      query: async (sparql: string) => (sparql.includes('datedPeer')
-        ? { bindings: [{}] }
-        : { bindings: [{ lastSeen: `"${ago(HOUR)}"` }, { peerId: '"peer-a"' }] }),
+      query: async () => ({ bindings: [{ lastSeen: `"${ago(HOUR)}"` }, { peerId: '"peer-a"' }] }),
     };
     const stubbed = new DiscoveryClient(engine as unknown as DKGQueryEngine);
     await expect(stubbed.findCurrentAgentPeerIds(WALLET, { limit: 8, nowMs: NOW })).resolves.toEqual(['peer-a']);
@@ -212,9 +223,10 @@ describe('the peers to try for a wallet', () => {
 
   it('go by the newest date a peer has, in whatever order the store returns them', async () => {
     const engine = {
-      query: async (sparql: string) => (sparql.includes('datedPeer')
-        ? { bindings: [{ agent: 'urn:one', datedPeer: `"peer-a ${ago(60_000)}"` }, { agent: 'urn:one', datedPeer: `"peer-a ${ago(3 * HOUR)}"` }] }
-        : { bindings: [{ agent: 'urn:one', peerId: '"peer-a"', lastSeen: `"${ago(5 * HOUR)}"` }] }),
+      query: async () => ({ bindings: [{
+        peerId: '"peer-a"', lastSeen: `"${ago(5 * HOUR)}"`,
+        dates: [60_000, 3 * HOUR].map(age => encodeURIComponent(`peer-a ${ago(age)}`)).join(' '),
+      }] }),
     };
     const stubbed = new DiscoveryClient(engine as unknown as DKGQueryEngine);
     await expect(stubbed.findCurrentAgentPeerIds(WALLET, { limit: 8, nowMs: NOW, staleAfterMs: 2 * HOUR })).resolves.toEqual(['peer-a']);

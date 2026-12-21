@@ -8,7 +8,7 @@ import {
 } from '@origintrail-official/dkg-core';
 import { rdfLiteralBody } from '@origintrail-official/dkg-rdf-utils';
 import { AGENT_REGISTRY_CONTEXT_GRAPH } from './profile.js';
-import { AGENT_DATED_PEER_PREDICATE, parseAgentDatedPeer } from './agent-profile-updates.js';
+import { AGENT_DATED_PEER_PREDICATE, agentPeerDates } from './agent-profile-updates.js';
 import { AGENT_PROFILE_STALE_THRESHOLD_MS } from './dkg-agent-constants.js';
 import {
   MAX_AGENT_PEER_PAGE_SIZE,
@@ -327,53 +327,34 @@ export class DiscoveryClient implements AgentPeerDiscovery {
     const staleAfterMs = options.staleAfterMs ?? AGENT_PROFILE_STALE_THRESHOLD_MS;
     const addressMatch = agentAddressMatch(agentAddress);
     const queryOptions = { contextGraphId: AGENT_REGISTRY_CONTEXT_GRAPH, signal: options.signal };
-    // Keep each SELECT and the total work bounded. Distinct subject rows
-    // for a peer (legacy and current profiles) can span the first page.
-    const readPages = async (query: string) => {
-      const rows = [];
-      for (let page = 0; page < 4; page++) {
-        options.signal?.throwIfAborted();
-        const result = await this.engine.query(
-          `${query} LIMIT ${MAX_AGENT_PEER_PAGE_SIZE} OFFSET ${page * MAX_AGENT_PEER_PAGE_SIZE}`, queryOptions,
-        );
-        options.signal?.throwIfAborted();
-        rows.push(...result.bindings);
-        if (result.bindings.length < MAX_AGENT_PEER_PAGE_SIZE) break;
-      }
-      return rows;
-    };
-    const profileRows = await readPages(`
-      SELECT DISTINCT ?agent (STR(?storedPeerId) AS ?peerId) (STR(?storedLastSeen) AS ?lastSeen) WHERE {
-        ?agent a <${DKG}Agent> ;
-               <${DKG}peerId> ?storedPeerId .
+    // One store read pairs each profile with only its own dates. DISTINCT
+    // then collapses identical evidence across aliases before the row limit.
+    // Encode individual literals so a space cannot split a peer/date pair.
+    options.signal?.throwIfAborted();
+    const { bindings: profileRows } = await this.engine.query(`
+      SELECT DISTINCT (STR(?storedPeerId) AS ?peerId) (STR(?storedLastSeen) AS ?lastSeen)
+             (GROUP_CONCAT(DISTINCT ENCODE_FOR_URI(STR(?storedDate)); SEPARATOR=" ") AS ?dates)
+      WHERE {
+        ?agent a <${DKG}Agent> ; <${DKG}peerId> ?storedPeerId .
         ${addressMatch}
         FILTER(STRLEN(STR(?storedPeerId)) > 0)
         OPTIONAL { ?agent <${DKG}lastSeen> ?storedLastSeen }
+        OPTIONAL {
+          ?agent <${AGENT_DATED_PEER_PREDICATE}> ?storedDate .
+          FILTER(STRSTARTS(STR(?storedDate), CONCAT(STR(?storedPeerId), " ")))
+        }
       }
-      ORDER BY DESC(?lastSeen) ?peerId ?agent
-    `);
-    const dateRows = await readPages(`
-      SELECT DISTINCT ?agent (STR(?storedDate) AS ?datedPeer) WHERE {
-        ?agent <${AGENT_DATED_PEER_PREDICATE}> ?storedDate .
-        ${addressMatch}
-      }
-      ORDER BY ?agent ?datedPeer
-    `);
-    // Peer-specific dates override lastSeen only on the subject that published them.
-    const dated = new Map<string, Map<string, number>>();
-    for (const row of dateRows) {
-      const parsed = parseAgentDatedPeer(row['datedPeer'] ?? '', nowMs);
-      const subject = row['agent'];
-      if (!parsed || !subject) continue;
-      const peers = dated.get(subject) ?? new Map<string, number>();
-      peers.set(parsed.peerId, Math.max(parsed.seen.ms, peers.get(parsed.peerId) ?? UNDATED));
-      dated.set(subject, peers);
-    }
+      GROUP BY ?agent ?storedPeerId ?storedLastSeen
+      ORDER BY DESC(?lastSeen) ?peerId ?dates
+      LIMIT ${4 * MAX_AGENT_PEER_PAGE_SIZE}
+    `, queryOptions);
+    options.signal?.throwIfAborted();
     const newestByPeer = new Map<string, number>();
     for (const row of profileRows) {
       const peerId = stripQuotes(row['peerId'] ?? '');
       if (peerId.length === 0) continue;
-      const lastSeenMs = dated.get(row['agent'] ?? '')?.get(peerId)
+      const terms = stripQuotes(row['dates'] ?? '').split(' ').filter(Boolean).map(decodeURIComponent);
+      const lastSeenMs = agentPeerDates(terms, nowMs).get(peerId)?.ms
         ?? usableLastSeenMs(stripQuotes(row['lastSeen'] ?? ''), nowMs) ?? UNDATED;
       if (lastSeenMs >= (newestByPeer.get(peerId) ?? UNDATED)) newestByPeer.set(peerId, lastSeenMs);
     }
