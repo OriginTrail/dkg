@@ -8,11 +8,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DKGQueryEngine } from '@origintrail-official/dkg-query';
 import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
-import { AGENT_LAST_SEEN_CLOCK_SKEW_MS } from '../src/agent-peer-discovery.js';
+import { createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri, MemoryLayer } from '@origintrail-official/dkg-core';
+import { AGENT_LAST_SEEN_CLOCK_SKEW_MS, MAX_AGENT_PEER_PAGE_SIZE } from '../src/agent-peer-discovery.js';
 import { AGENT_DATED_PEER_PREDICATE, storeAgentProfileQuads } from '../src/agent-profile-updates.js';
 import { AGENT_PROFILE_STALE_THRESHOLD_MS } from '../src/dkg-agent-constants.js';
 import { DiscoveryClient } from '../src/discovery.js';
-import { AGENT_REGISTRY_GRAPH, buildAgentProfile } from '../src/profile.js';
+import { AGENT_REGISTRY_CONTEXT_GRAPH, AGENT_REGISTRY_GRAPH, buildAgentProfile } from '../src/profile.js';
 
 const WALLET = '0x00000000000000000000000000000000000000ab';
 const DKG = 'https://dkg.network/ontology#';
@@ -257,12 +258,53 @@ describe('the peers to try for a wallet', () => {
       .resolves.toEqual(['peer-z-live']);
   });
 
-  it('go by the newest date a peer has, in whatever order the store returns them', async () => {
+  it('applies a subject date across registry and VM copies', async () => {
+    const graph = knowledgeAssetLayerGraphUri(AGENT_REGISTRY_CONTEXT_GRAPH, MemoryLayer.VerifiableMemory,
+      createGraphKnowledgeAssetScope(`did:dkg:base:8453/${WALLET}/41`, 1));
+    const root = peerProfile('peer-a', ago(3 * HOUR));
+    const copy = peerProfile('peer-a', ago(60_000)).map(q => ({ ...q, graph }));
+    const { discovery, store } = await fixture([...root, ...copy]);
+    const options = { limit: 1, nowMs: NOW, staleAfterMs: HOUR };
+    expect(await discovery.findCurrentAgentPeerIds(WALLET, options)).toEqual(['peer-a']);
+    await store.insert([{ subject: root[0]!.subject, graph: AGENT_REGISTRY_GRAPH,
+      predicate: AGENT_DATED_PEER_PREDICATE, object: `"peer-a ${ago(3 * HOUR)}"` }]);
+    expect(await discovery.findCurrentAgentPeerIds(WALLET, options)).toEqual([]);
+  });
+
+  it('returns each timestamp once without multiplying the date lists', async () => {
+    const root = peerProfile('peer-a', undefined);
+    const base = { subject: root[0]!.subject, graph: AGENT_REGISTRY_GRAPH };
+    const { store } = await fixture([...root, ...Array.from({ length: 8 }, (_, i) => [
+      { ...base, predicate: `${DKG}lastSeen`, object: `"${ago(i)}"` },
+      { ...base, predicate: AGENT_DATED_PEER_PREDICATE, object: `"peer-a ${ago(3 * HOUR + i)}"` },
+    ]).flat()]);
+    const engine = new DKGQueryEngine(store);
+    const read = vi.spyOn(engine, 'query');
+    expect(await new DiscoveryClient(engine).findCurrentAgentPeerIds(WALLET, { limit: 1, nowMs: NOW, staleAfterMs: HOUR }))
+      .toEqual([]);
+    expect((await read.mock.results[0]!.value).bindings).toHaveLength(16);
+  });
+
+  it('uses the profile timestamp if all matching dates are invalid', async () => {
+    const root = peerProfile('peer-a', ago(2 * HOUR));
+    const { discovery } = await fixture([...root, ...['bad', ago(-AGENT_LAST_SEEN_CLOCK_SKEW_MS - 1)].map(date => ({
+      subject: root[0]!.subject, graph: AGENT_REGISTRY_GRAPH, predicate: AGENT_DATED_PEER_PREDICATE, object: `"peer-a ${date}"`,
+    }))]);
+    expect(await discovery.findCurrentAgentPeerIds(WALLET, { limit: 1, nowMs: NOW, staleAfterMs: HOUR })).toEqual([]);
+    expect(await discovery.findCurrentAgentPeerIds(WALLET, { limit: 1, nowMs: NOW, staleAfterMs: 3 * HOUR })).toEqual(['peer-a']);
+  });
+
+  it('orders distinct peers by freshness before limiting the candidate window', async () => {
+    const old = Array.from({ length: 4 * MAX_AGENT_PEER_PAGE_SIZE }, (_, i) => peerProfile(`a-${i}`, ago(3 * HOUR))).flat();
+    const { discovery } = await fixture([...old, ...peerProfile('z-live', ago(60_000))]);
+    expect(await discovery.findCurrentAgentPeerIds(WALLET, { limit: 1, nowMs: NOW, staleAfterMs: HOUR })).toEqual(['z-live']);
+  }, 30_000);
+
+  it.each([[60_000, 3 * HOUR], [3 * HOUR, 60_000]])('takes the newest date with ages %i and %i', async (a, b) => {
     const engine = {
-      query: async () => ({ bindings: [{
-        peerId: '"peer-a"',
-        observations: encodeURIComponent(ago(5 * HOUR)) + ':' + [60_000, 3 * HOUR].map(age => encodeURIComponent(`peer-a ${ago(age)}`)).join(' '),
-      }] }),
+      query: async () => ({ bindings: [a, b].map(age => ({
+        peerId: '"peer-a"', agent: 'urn:subject', date: `"peer-a ${ago(age)}"`,
+      })) }),
     };
     const stubbed = new DiscoveryClient(engine as unknown as DKGQueryEngine);
     await expect(stubbed.findCurrentAgentPeerIds(WALLET, { limit: 8, nowMs: NOW, staleAfterMs: 2 * HOUR })).resolves.toEqual(['peer-a']);
