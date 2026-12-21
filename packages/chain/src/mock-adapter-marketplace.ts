@@ -168,6 +168,7 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
     spent: new Map<bigint, { window: bigint; topUp: bigint }>(),
     /** transaction hash => the batch it landed. */
     batches: new Map<string, ReceiptBatch>(),
+    fundingRevision: 0,
     /** signed transaction => the batch, hash and nonce it was signed with; and the hashes mined as reverted. */
     signed: new Map<string, { groups: ReceiptGroup[]; hash: string; nonce: number }>(),
     reverted: new Set<string>(),
@@ -474,20 +475,17 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
       .map((g) => ({ ...g, txHash: b.hash, blockNumber: b.blockNumber })));
     return { groups, toBlock: Math.max(fromBlock - 1, ...batches.map((b) => b.blockNumber)) };
   }
-
   async getMinedNonce(address: string): Promise<number> {
     return this.marketplace.sent.get(ethers.getAddress(address)) ?? 0;
   }
-
   async getBaseFee(): Promise<bigint | null> {
     return this.mockBaseFee;
   }
 
-  // The mock has no historical state. Refuse a snapshot that crossed a landing.
   async settlementSnapshot() {
-    const tag = this.marketplace.batches.size;
+    const { fundingRevision, batches: { size } } = this.marketplace;
     const check = (value: bigint) => {
-      if (tag !== this.marketplace.batches.size) throw new Error('Settlement snapshot changed');
+      if (size !== this.marketplace.batches.size || fundingRevision !== this.marketplace.fundingRevision) throw new Error('Settlement snapshot changed');
       return value;
     };
     return {
@@ -692,6 +690,7 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
       epoch: request.epoch, planDigest: request.planDigest, startsAt, endsAt, fundedEpoch: current, fundedWindow: 0, discountBps,
       budgetCount: request.budgets.length, value, cost, spentFromWindow: spent.fromWindow, spentFromTopUp: spent.fromTopUp,
     });
+    this.marketplace.fundingRevision++;
     this.marketplace.budgets.set(key(subscriptionId), request.budgets.map((b) => ({ ...b })));
     return { ...this.txResult(true), subscriptionId, value, cost };
   }
@@ -748,6 +747,7 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
       this.pull(buyer, value);
     }
     this.book(s.epoch, fromAccount, cost);
+    this.marketplace.fundingRevision++;
     for (const [i, v] of added) stored[i]!.value += v;
     stored.push(...appended);
     Object.assign(s, {

@@ -80,7 +80,7 @@ import {
 import { migrateReceipts } from './gateway-receipt-domains.js';
 import { NO_FX, type Fx } from './config.js';
 import type { BuyerLedger } from './buyer-ledger.js';
-import { usedCalls } from './gateway-settlement.js';
+import { availableAtSettlement, usedCalls } from './gateway-settlement.js';
 import { callOutcome, exposureOf, isKept, SOFT_CEILING_PERCENT, type HeldReceipt, type OpenReceipt, type CallOutcome, type UnresolvedReceipt } from './gateway-book.js';
 import { CallerGone, Turns, TurnsFull, type TurnLimits } from './gateway-turns.js';
 import type { AccessKey, AccessKeys } from './keys.js';
@@ -315,32 +315,7 @@ export class Gateway {
 
   /** Budget views are read-only. Only look/tick release holds in the ledger. */
   async availableBudgets(epoch: number, id: string, budgets: readonly { index: number; value: bigint }[]): Promise<bigint[]> {
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const snapshot = this.ledger.budgetSnapshot(budgets.map(b => `${id.toLowerCase()}:${b.index}`));
-      const before = snapshot.views;
-      const balances = (reader: Pick<MarketplaceChainAdapter, 'budgetLeft'>) =>
-        Promise.all(budgets.map(b => reader.budgetLeft(id, b.index)));
-      let reader = before.some(b => b.held > 0n) ? await this.chain.settlementSnapshot?.().catch(() => undefined) : undefined;
-      const left = reader ? await balances(reader).catch(() => {
-        reader = undefined;
-        return balances(this.chain);
-      }) : await balances(this.chain);
-      const overlap = new Set(budgets.filter((b, i) =>
-        reader && before[i]!.held > 0n && left[i]! < b.value).map(b => b.index));
-      const open = overlap.size ? this.ledger.unlandedOf(epoch).filter(r =>
-        r.subscriptionId.toLowerCase() === id.toLowerCase() && overlap.has(r.budgetIndex)) : [];
-      const landed = reader ? await usedCalls(reader, open).catch(() => new Set<string>()) : new Set<string>();
-      if (!snapshot.current()) continue;
-      const released = new Map<number, bigint>();
-      for (const r of open) if (landed.has(r.callId)) {
-        released.set(r.budgetIndex, (released.get(r.budgetIndex) ?? 0n) + exposureOf(r));
-      }
-      return budgets.map((b, i) => {
-        const bound = b.value - snapshot.released[i]!;
-        return (left[i]! < bound ? left[i]! : bound) - before[i]!.held + (released.get(b.index) ?? 0n);
-      });
-    }
-    throw new Error('Buyer reservations changed during the budget read');
+    return availableAtSettlement(this.chain, this.ledger, epoch, id, budgets);
   }
 
   /** Split the unlanded budget exposure into checked receipts and reserved request ceilings. */

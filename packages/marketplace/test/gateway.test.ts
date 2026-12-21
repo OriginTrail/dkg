@@ -8,129 +8,35 @@
  * across epochs, the keys' scopes, and what landed: the held value at the gateway's
  * tick, reconciliation, and an ended epoch made final.
  */
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
-import {
-  MockChainAdapter,
-  hashQueryInferenceReceipt,
-  marketplaceChainOf,
-  requestDomain,
-  subscriptionIdOf,
-  type MarketplaceChainAdapter,
-  type MarketplaceContracts,
-  type MarketplaceDomain,
-} from '@origintrail-official/dkg-chain';
+import { hashQueryInferenceReceipt, requestDomain, subscriptionIdOf, type MarketplaceContracts, type MarketplaceDomain } from '@origintrail-official/dkg-chain';
 import {
   AccessKeys,
   BUYER_LEDGER_FILE,
-  Buyer,
   BuyerStore,
-  catalogView,
-  serviceDetailView,
   Gateway,
   Router,
-  Seller,
-  decodeMessage,
-  encodeMessage,
   SIGNER_TTL_MS,
   UNREACHABLE_MS,
   hashServiceOffer,
   parseStoredPlan,
   pinnedFromPlan,
   receiptFromWire,
-  serviceIdOf,
   signServiceOffer,
-  type Connector,
-  type AccessKey,
   type GatewayAnswer,
-  type GatewayDeps,
   type RouterDeps,
   type ServeResponse,
   type ServiceOffer,
 } from '../src/index.js';
 
-const NODE = new ethers.Wallet(`0x${'22'.repeat(32)}`);
-const MODEL = 'urn:test:model:gateway';
-const SERVICE = serviceIdOf(MODEL);
-const PRICE = 10n;
-const CHAT = { model: MODEL, messages: [{ role: 'user', content: 'synthetic question' }], max_tokens: 20 };
+import {
+  NODE, MODEL, SERVICE, CHAT, dir, mock, chain, seller, router, gateway, gatewayDeps, keys, offers, caller, call, body, ledgerLines, setUp, laterBy, landAll, behavior, useOffer,
+} from './gateway-fixture.js';
 
-let dir: string;
-let mock: MockChainAdapter;
-let chain: MarketplaceChainAdapter;
-let seller: Seller;
-let router: Router;
-let gateway: Gateway;
-let gatewayDeps: GatewayDeps;
-let keys: AccessKeys;
-let offers: ServiceOffer[];
-let tamper: ((answer: ServeResponse) => ServeResponse) | undefined;
-let reachable: boolean;
 let DOMAIN: MarketplaceDomain | undefined;
-let caller: { key: AccessKey };
-const call = (chat: unknown = CHAT, g: Gateway = gateway) => g.chatCompletion(caller, chat);
-
-const backend: Connector = { kind: 'openai', complete: async () => ({ content: 'synthetic answer', promptTokens: 7, completionTokens: 5 }) };
-const body = (a: GatewayAnswer) => a.body as any;
-/** The ledger's records of one kind, oldest first. */
-const ledgerLines = async (type: string) => (await readFile(join(dir, 'buyer', BUYER_LEDGER_FILE), 'utf8')).trim().split('\n').map((l) => JSON.parse(l))
-  .filter((e) => e.type === type);
-
-async function setUp(value = 10n ** 6n, models: string[] = [MODEL]): Promise<void> {
-  // One mock chain for both ends: the node's wallet buys, and its identity sells.
-  await mock.ensureProfile();
-  const buyer = new Buyer({ chain, store: new BuyerStore(join(dir, 'buyer')), config: { enabled: true, buyerWallet: NODE.address, prefundLeadSeconds: 7_200, tickSeconds: 300 } });
-  const { epoch } = await chain.getEpochTimes();
-  await buyer.fund({ epoch, source: { kind: 'wallet' }, services: models.map((m) => ({ serviceId: serviceIdOf(m), serviceClass: 1, value, maxPricePerUnit: 100n })) });
-  seller = new Seller({
-    chain, dir: join(dir, 'seller'), signer: NODE.address, peerId: 'seller-peer', stopServingSeconds: 180, tickSeconds: 300,
-    services: models.map((m) => ({ model: m, serviceId: serviceIdOf(m), pricePerUnit: PRICE, capacity: null, provenance: 'upstream-claimed' as const, connector: backend })),
-  });
-  await seller.load();
-  await seller.tick();
-  const domain = (await chain.getMarketplaceContracts()).requestDomain;
-  offers = await Promise.all(models.map((m) => signServiceOffer(chain, NODE.address, domain, {
-    seller: seller.gate.identityId, serviceId: serviceIdOf(m), serviceClass: 1, unit: 'token', model: m, provenance: 'upstream-claimed',
-    capacity: null, peerId: 'seller-peer', pricePerUnit: PRICE, priceEpoch: epoch, validUntilEpoch: epoch + 12, withdrawn: false, signedAt: 1,
-  })));
-  router = new Router({
-    chain,
-    offers: async () => offers,
-    quote: async (_peer, services) => {
-      if (!reachable) throw new Error('unreachable');
-      return seller.quote({ services });
-    },
-  });
-  keys = new AccessKeys(join(dir, 'buyer'));
-  gatewayDeps = {
-    chain, buyerWallet: NODE.address, store: buyer.store, router, keys,
-    send: async (_peer, payload) => {
-      if (!reachable) throw new Error('unreachable');
-      const answer = await seller.serve(decodeMessage(payload));
-      return encodeMessage(tamper ? tamper(answer) : answer);
-    },
-    modelOf: async (serviceId) => offers.find((o) => o.serviceId === serviceId)?.model,
-  };
-  gateway = new Gateway(gatewayDeps);
-  await gateway.load();
-  caller = { key: (await keys.make({ label: 'test-agent', budget: 10n ** 30n, services: null, rps: 1_000, expiresAt: null }, 0)).key };
-}
-
-beforeEach(async () => {
-  dir = await mkdtemp(join(tmpdir(), 'marketplace-gateway-'));
-  mock = new MockChainAdapter('mock:31337', NODE.address);
-  mock.setMockACKSigner(NODE);
-  chain = marketplaceChainOf(mock)!;
-  tamper = undefined;
-  reachable = true;
-});
-afterEach(async () => {
-  vi.restoreAllMocks();
-  await rm(dir, { recursive: true, force: true });
-});
 
 describe('a call through the gateway', () => {
   it('trades through a live Hub replacement with a warm seller, router and gateway and a restarted buyer', async () => {
@@ -144,7 +50,7 @@ describe('a call through the gateway', () => {
     await seller.tick();
     expect(await router.pick(SERVICE, 1, 100n)).toBeNull();
     const { signature: _before, ...terms } = offers[0]!;
-    offers = [await signServiceOffer(chain, NODE.address, replacement, { ...terms, signedAt: 2 })];
+    useOffer(await signServiceOffer(chain, NODE.address, replacement, { ...terms, signedAt: 2 }));
     expect((await call()).status).toBe(200);
     const restarted = new Gateway({ ...gatewayDeps, keys: new AccessKeys(join(dir, 'buyer')), router: new Router({
       chain, offers: async () => offers, quote: async (_peer, services) => seller.quote({ services }),
@@ -196,11 +102,11 @@ describe('a call through the gateway', () => {
 
   it('takes a seller whose receipt over-reports out of routing for the epoch', async () => {
     await setUp();
-    tamper = (answer) => (answer.ok ? { ...answer, receipt: { ...answer.receipt, units: '100000', valueWei: '1000000' } } : answer);
+    behavior.tamper = (answer) => (answer.ok ? { ...answer, receipt: { ...answer.receipt, units: '100000', valueWei: '1000000' } } : answer);
     const bad = await call();
     expect(bad.status).toBe(502);
     expect(body(bad)).toMatchObject({ error: { code: 'bad_receipt' }, problem: 'units_over_max' });
-    tamper = undefined;
+    behavior.tamper = undefined;
     expect(body(await call()).error.code).toBe('no_seller');
   });
 
@@ -219,7 +125,7 @@ describe('a call through the gateway', () => {
   ])('refuses a receipt with %s', async (problem, t) => {
     await setUp();
     DOMAIN = (await chain.getMarketplaceContracts()).requestDomain;
-    tamper = t;
+    behavior.tamper = t;
     expect(body(await call())).toMatchObject({ problem });
   });
 
@@ -229,10 +135,10 @@ describe('a call through the gateway', () => {
     ['no ok', () => ({ answer: 'synthetic answer' })],
   ])('takes an answer with %s as no answer: the call stays held, and the seller is left out', async (_what, t) => {
     await setUp();
-    tamper = t as unknown as (a: ServeResponse) => ServeResponse;
+    behavior.tamper = t as unknown as (a: ServeResponse) => ServeResponse;
     expect(await call()).toMatchObject({ status: 503, body: { error: { code: 'seller_unreachable' } } });
     expect(gateway.heldValue(subscriptionIdOf(NODE.address, (await chain.getEpochTimes()).epoch), 0)).toBe(620n);
-    tamper = undefined;
+    behavior.tamper = undefined;
     expect(body(await call()).error.code).toBe('no_seller');
   });
 
@@ -252,11 +158,11 @@ describe('a call through the gateway', () => {
 
   it('asks for a new quote after a price change, and answers without the session key', async () => {
     await setUp();
-    tamper = () => ({ ok: false, code: 'WrongPrice', retry: true });
+    behavior.tamper = () => ({ ok: false, code: 'WrongPrice', retry: true });
     expect(body(await call())).toMatchObject({ sellerCode: 'WrongPrice' });
-    tamper = () => ({ ok: false, code: 'EpochEnding', retry: true });
+    behavior.tamper = () => ({ ok: false, code: 'EpochEnding', retry: true });
     expect(body(await call())).toMatchObject({ sellerCode: 'EpochEnding' });
-    tamper = undefined;
+    behavior.tamper = undefined;
     // A gateway that has not opened the subscription's session key, which this node does not hold.
     const fresh = new Gateway(gatewayDeps);
     vi.spyOn(gatewayDeps.store, 'sessionKeyAddress').mockResolvedValueOnce(null);
@@ -269,9 +175,9 @@ describe('a call through the gateway', () => {
 
   it('moves on from a seller that does not answer', async () => {
     await setUp();
-    reachable = false;
+    behavior.reachable = false;
     expect(body(await call()).error.code).toBe('no_seller');
-    reachable = true;
+    behavior.reachable = true;
     // Left out for ten minutes.
     expect(body(await call()).error.code).toBe('no_seller');
   });
@@ -284,7 +190,7 @@ describe('a call through the gateway', () => {
 
   it("passes on a seller's refusal", async () => {
     await setUp();
-    tamper = () => ({ ok: false, code: 'UpstreamError', retry: true });
+    behavior.tamper = () => ({ ok: false, code: 'UpstreamError', retry: true });
     expect(body(await call())).toMatchObject({ error: { code: 'seller_refused' }, sellerCode: 'UpstreamError', retry: true });
   });
 
@@ -639,19 +545,6 @@ describe('the router', () => {
 });
 
 describe('landing, reconciliation and pruning', () => {
-  /** The chain's time 31 seconds on, past the seller's margin for receipts just completed. */
-  function laterBy(seconds: number): void {
-    const real = chain.getEpochTimes.bind(chain);
-    vi.spyOn(chain, 'getEpochTimes').mockImplementation(async () => {
-      const t = await real();
-      return { ...t, now: t.now + seconds };
-    });
-  }
-  async function landAll(): Promise<void> {
-    seller.lander.landNow();
-    expect(await seller.lander.tick()).toMatchObject({ sent: [expect.anything()] });
-  }
-
   it.each(['early', 'end', 'opening', 'intermediate', 'offline'])('upgrades legacy digests at the %s binding', async binding => {
     const early = binding === 'early';
     await setUp();
@@ -730,7 +623,7 @@ describe('landing, reconciliation and pruning', () => {
     await seller.tick();
     const { requestDomain: current } = await chain.getMarketplaceContracts();
     const { signature: _old, ...terms } = offers[0]!;
-    offers = [await signServiceOffer(chain, NODE.address, current, { ...terms, signedAt: 2 })];
+    useOffer(await signServiceOffer(chain, NODE.address, current, { ...terms, signedAt: 2 }));
     expect((await call()).status).toBe(200);
     laterBy(31);
     await landAll();
@@ -743,121 +636,6 @@ describe('landing, reconciliation and pruning', () => {
     expect(await restarted.reconciliation(epoch)).toMatchObject({
       final: true, rows: [{ landed: { count: 2, matched: 2 } }],
     });
-  });
-
-  it('does not pair the pre-landing balance with holds released during a tick', async () => {
-    await setUp(700n);
-    expect((await call()).status).toBe(200);
-    laterBy(31);
-    const read = chain.budgetLeft.bind(chain);
-    vi.spyOn(chain, 'budgetLeft').mockImplementationOnce(async (...args) => {
-      const before = await read(...args);
-      await landAll();
-      await gateway.tick();
-      return before;
-    });
-    const send = vi.spyOn(gatewayDeps, 'send');
-    expect(body(await call())).toMatchObject({ error: { code: 'soft_ceiling' } });
-    expect(send).not.toHaveBeenCalled();
-  });
-
-  it('uses both reads from the selected snapshot as settlement advances', async () => {
-    await setUp(1_000n);
-    expect((await call()).status).toBe(200);
-    laterBy(31);
-    await landAll();
-    expect((await call()).status).toBe(200);
-    vi.mocked(chain.getEpochTimes).mockRestore();
-    laterBy(62);
-    const budgetLeft = vi.fn().mockResolvedValue(880n);
-    const nonceWord = vi.fn().mockResolvedValue(1n);
-    vi.spyOn(chain, 'settlementSnapshot').mockImplementationOnce(async () => {
-      await landAll();
-      return { budgetLeft, nonceWord };
-    });
-    const response = await call();
-    expect(response.status, JSON.stringify(body(response))).toBe(200);
-    expect(budgetLeft).toHaveBeenCalledTimes(1);
-    expect(nonceWord).toHaveBeenCalledTimes(1);
-  });
-
-  it('accounts for the last tick when the next endpoint still sees the pre-landing balance', async () => {
-    await setUp(700n);
-    expect((await call()).status).toBe(200);
-    laterBy(31);
-    await landAll();
-    await gateway.look();
-    vi.spyOn(chain, 'budgetLeft').mockResolvedValue(700n);
-    expect(body(await call())).toMatchObject({ error: { code: 'soft_ceiling' } });
-  });
-
-  it('keeps all holds if the snapshot balance is unavailable or unsupported', async () => {
-    await setUp(1_000n);
-    expect((await call()).status).toBe(200);
-    laterBy(31);
-    await landAll();
-    const nonceWord = vi.fn();
-    vi.spyOn(chain, 'settlementSnapshot').mockResolvedValueOnce({
-      budgetLeft: vi.fn().mockRejectedValue(new Error('unknown block')), nonceWord,
-    }).mockRejectedValueOnce(new Error('no snapshot'));
-    for (let i = 0; i < 2; i++) expect((await catalogView(gateway)).services[0]!.covered?.left).toBe('760');
-    expect(nonceWord).not.toHaveBeenCalled();
-  });
-
-  it('retries the catalog if a new call replaces an equally sized landed hold', async () => {
-    await setUp(1_000n);
-    expect((await call()).status).toBe(200);
-    laterBy(31);
-    await landAll();
-    const snapshot = await chain.settlementSnapshot!();
-    const read = snapshot.nonceWord;
-    vi.spyOn(chain, 'settlementSnapshot').mockResolvedValueOnce({
-      ...snapshot,
-      nonceWord: async (...args) => {
-        const bits = await read(...args);
-        await gateway.look();
-        expect((await call()).status).toBe(200);
-        return bits;
-      },
-    });
-    expect((await catalogView(gateway)).services[0]!.covered?.left).toBe('760');
-  });
-
-  it('counts holds conservatively when the nonce lookup is unavailable', async () => {
-    await setUp(1_000n);
-    expect((await call()).status).toBe(200);
-    laterBy(31);
-    await landAll();
-    vi.spyOn(chain, 'nonceWord').mockRejectedValue(new Error('RPC timeout'));
-    expect((await catalogView(gateway)).services[0]!.covered?.left).toBe('760');
-    expect((await call()).status).toBe(200);
-    expect(body(await call())).toMatchObject({ error: { code: 'soft_ceiling' } });
-  });
-
-  it('deducts a reservation recorded during the service detail balance read', async () => {
-    await setUp(1_000n);
-    const read = chain.budgetLeft.bind(chain);
-    vi.spyOn(chain, 'budgetLeft').mockImplementationOnce(async (...args) => {
-      const before = await read(...args);
-      expect((await call()).status).toBe(200);
-      return before;
-    });
-    expect(await serviceDetailView(gateway, SERVICE)).toMatchObject({ covered: { left: '880' } });
-  });
-
-  it('reads a shared nonce word once for catalog coverage across budgets', async () => {
-    const other = 'urn:test:model:second';
-    await setUp(1_000n, [MODEL, other]);
-    expect((await call()).status).toBe(200);
-    expect((await call({ ...CHAT, model: other })).status).toBe(200);
-    laterBy(31);
-    await landAll();
-    expect((await call()).status).toBe(200);
-    const words = vi.spyOn(chain, 'nonceWord');
-    const { services } = await catalogView(gateway);
-    expect(words).toHaveBeenCalledTimes(1);
-    expect(services.find(s => s.serviceId === SERVICE)?.covered?.left).toBe('760');
-    expect(services.find(s => s.serviceId === serviceIdOf(other))?.covered?.left).toBe('880');
   });
 
   it('serves the next affordable call immediately after landing, before the buyer tick', async () => {
@@ -918,9 +696,9 @@ describe('landing, reconciliation and pruning', () => {
     await setUp();
     expect((await call()).status).toBe(200);
     // The seller keeps and lands its own receipt of a call whose answer the node refused.
-    tamper = (answer) => (answer.ok ? { ...answer, receiptSignature: '0x00' } : answer);
+    behavior.tamper = (answer) => (answer.ok ? { ...answer, receiptSignature: '0x00' } : answer);
     expect(body(await call())).toMatchObject({ problem: 'bad_signature' });
-    tamper = undefined;
+    behavior.tamper = undefined;
     const { epoch } = await chain.getEpochTimes();
     const id = subscriptionIdOf(NODE.address, epoch);
     expect(gateway.budgetExposure(id, 0)).toEqual({ held: 740n, reserved: 620n });

@@ -63,18 +63,23 @@ describe('mock marketplace: wallet subscriptions', () => {
 
     expect(await revertName(chain.fundFromWallet(request))).toBe('ERC20InsufficientAllowance');
     await chain.approveServiceSubscriptionsWallet(150n * TRAC);
+    const initial = await chain.settlementSnapshot();
     const funded = await chain.fundFromWallet(request);
     expect(funded).toMatchObject({ subscriptionId: subscriptionIdOf(SIGNER.address, epoch), value: 100n * TRAC, cost: 100n * TRAC, success: true });
     expect(await chain.getServiceSubscriptionsWalletAllowance(SIGNER.address)).toBe(50n * TRAC);
     expect(await revertName(chain.fundFromWallet(request))).toBe('SubscriptionAlreadyFunded');
     expect(await chain.fundingIn(epoch)).toEqual({ wallet: 100n * TRAC, account: 0n });
 
+    await expect(initial.budgetLeft(funded.subscriptionId, 0)).rejects.toThrow('Settlement snapshot changed');
+    const beforeTopUp = await chain.settlementSnapshot();
+    expect(await beforeTopUp.budgetLeft(funded.subscriptionId, 0)).toBe(100n * TRAC);
     const s = await chain.getSubscription(funded.subscriptionId);
     expect(s).toMatchObject({ accountId: 0n, buyer: SIGNER.address, sessionKey: SESSION.address, epoch, endsAt, value: 100n * TRAC });
     expect(s!.startsAt).toBeGreaterThanOrEqual(startsAt);
 
     const topUp = await chain.topUpFromWallet(funded.subscriptionId, [budget(SERVICE_A, 10n * TRAC), budget(SERVICE_B, 20n * TRAC, SERVICE_CLASS_QUERY)], PLAN);
     expect(topUp).toMatchObject({ value: 30n * TRAC, cost: 30n * TRAC });
+    await expect(beforeTopUp.budgetLeft(funded.subscriptionId, 0)).rejects.toThrow('Settlement snapshot changed');
     expect((await chain.getBudgets(funded.subscriptionId)).map((b) => b.value)).toEqual([110n * TRAC, 20n * TRAC]);
     expect(await chain.budgetLeft(funded.subscriptionId, 1)).toBe(20n * TRAC);
     expect(await revertName(chain.topUpFromWallet(funded.subscriptionId, [{ ...budget(SERVICE_A, TRAC), maxPricePerUnit: 1n }], PLAN)))

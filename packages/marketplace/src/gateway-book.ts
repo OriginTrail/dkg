@@ -73,7 +73,8 @@ export interface BudgetExposure {
   readonly reserved: bigint;
 }
 
-const EMPTY_EXPOSURE: BudgetExposure = Object.freeze({ held: 0n, reserved: 0n });
+type BudgetRecord = BudgetExposure & { readonly released: bigint };
+const EMPTY_EXPOSURE: BudgetRecord = Object.freeze({ held: 0n, reserved: 0n, released: 0n });
 
 function reservedValueOf(row: HeldReceipt): bigint {
   return isKept(row) ? 0n : BigInt(row.request.maxValueWei);
@@ -86,10 +87,7 @@ export class CallBook {
   private readonly byEpoch = new Map<number, Map<string, HeldReceipt>>();
   /** The calls not seen landed, by call id. */
   private readonly unlanded = new Map<string, HeldReceipt>();
-  /** subscription id and budget index => what its calls not seen landed may still cost. */
-  /** A lagging endpoint must still account for charges already released here. */
-  private readonly released = new Map<string, bigint>();
-  private readonly held = new Map<string, BudgetExposure>();
+  private readonly budgets = new Map<string, BudgetRecord>();
   /** The refused and open calls whose most value their key still reserves, by call id. */
   private readonly keyHolds = new Map<string, HeldReceipt>();
   /** Epoch and seller => the calls that seller refused or never answered in it. */
@@ -101,21 +99,23 @@ export class CallBook {
   }
 
   budgetExposure(budget: string): BudgetExposure {
-    return this.held.get(budget) ?? EMPTY_EXPOSURE;
+    const { held, reserved } = this.account(budget);
+    return { held, reserved };
+  }
+
+  private account(budget: string): BudgetRecord {
+    return this.budgets.get(budget) ?? EMPTY_EXPOSURE;
   }
 
   snapshot(budgets: string[]) {
-    const views = budgets.map(key => this.budgetExposure(key));
-    const released = budgets.map(key => this.released.get(key) ?? 0n);
-    return {
-      views, released,
-      current: () => budgets.every((key, i) => views[i] === this.budgetExposure(key)),
-    };
+    const views = budgets.map(key => this.account(key));
+    return { views, current: () => budgets.every((key, i) => views[i] === this.account(key)) };
   }
 
-  private updateExposure(budget: string, remove: HeldReceipt | undefined, add: HeldReceipt | undefined): void {
-    const current = this.budgetExposure(budget);
-    this.held.set(budget, {
+  private updateExposure(budget: string, remove?: HeldReceipt, add?: HeldReceipt, releasedDelta = 0n): void {
+    const current = this.account(budget);
+    this.budgets.set(budget, {
+      released: current.released + releasedDelta,
       held: current.held - (remove ? exposureOf(remove) : 0n) + (add ? exposureOf(add) : 0n),
       reserved: current.reserved - (remove ? reservedValueOf(remove) : 0n) + (add ? reservedValueOf(add) : 0n),
     });
@@ -159,8 +159,7 @@ export class CallBook {
       this.updateExposure(budget, before, r);
     } else {
       // A receipt can replace a ceiling after its nonce has been observed.
-      this.released.set(budget, (this.released.get(budget) ?? 0n) - exposureOf(before) + exposureOf(r));
-      this.updateExposure(budget, undefined, undefined);
+      this.updateExposure(budget, undefined, undefined, exposureOf(r) - exposureOf(before));
     }
     if (isKept(r)) this.keyHolds.delete(r.callId);
     else if (!before || this.keyHolds.has(r.callId)) this.keyHolds.set(r.callId, r);
@@ -172,8 +171,7 @@ export class CallBook {
     if (!kept) return;
     this.unlanded.delete(r.callId);
     const budget = budgetOf(kept);
-    this.released.set(budget, (this.released.get(budget) ?? 0n) + exposureOf(kept));
-    this.updateExposure(budget, kept, undefined);
+    this.updateExposure(budget, kept, undefined, exposureOf(kept));
   }
 
   /**
@@ -206,9 +204,8 @@ export class CallBook {
       if (kept) released.push(kept);
     }
     this.byEpoch.delete(epoch);
-    for (const key of this.held.keys()) if (key.startsWith(subscriptionId)) {
-      this.held.delete(key);
-      this.released.delete(key);
+    for (const key of this.budgets.keys()) if (key.startsWith(subscriptionId)) {
+      this.budgets.delete(key);
     }
     for (const key of this.unsettled.keys()) if (key.startsWith(`${epoch}:`)) this.unsettled.delete(key);
     return released;
