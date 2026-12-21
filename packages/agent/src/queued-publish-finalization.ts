@@ -52,6 +52,7 @@ interface QueuedPublishFinalizationContext {
   readonly operationPlan: ReturnType<typeof planKnowledgeAssetVmPublication>;
   /** Captured before execution; lifecycle ownership can differ from the UAL author. */
   readonly effectiveAuthor: string;
+  readonly targetMetaGraphUri?: string;
   readonly snapshotPrivateRoot?: Uint8Array;
   readonly queuedOnChainContextGraphId?: string;
   readonly onChainCapable: boolean;
@@ -97,7 +98,8 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
   const request = { ...originalRequest, agentAddress };
   const { graphScope } = context;
   const target = { contextGraphId: request.contextGraphId, name: request.name, agentAddress,
-    subGraphName: request.subGraphName, graphScope, shareOperationId: request.shareOperationId };
+    subGraphName: request.subGraphName, graphScope, shareOperationId: request.shareOperationId,
+    targetMetaGraphUri: context.targetMetaGraphUri };
   const assertionUri = contextGraphAssertionUri(request.contextGraphId, agentAddress, request.name, request.subGraphName);
   const lifecycleUri = assertionLifecycleUri(request.contextGraphId, agentAddress, request.name, request.subGraphName);
   const packedKaId = (BigInt(graphScope.agentAddress) << 96n) | BigInt(graphScope.kaNumber);
@@ -167,9 +169,9 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
     }
     const priorAssertion = operationPlan.kind === 'update' ? operationPlan.vmCurrentAssertion : undefined;
     await required(() => publisher.stampQueuedPublication(target, request.sealMerkleRoot, priorAssertion,
-      preserveDraft => agent._stampQueuedKnowledgeAssetVmPublishedLifecycle(request, result.ual, {
+      (preserveDraft, newerRoot) => agent._stampQueuedKnowledgeAssetVmPublishedLifecycle(request, result.ual, {
         packedKaId: packedKaId ?? seal.reservedKaId ?? result.onChainResult?.kaId ?? result.kaId,
-        priorAssertion, preserveDraft,
+        ...(newerRoot ? { merkleRoot: newerRoot } : { priorAssertion }), preserveDraft,
       })), `Failed to stamp queued VM lifecycle marker for <${lifecycleUri}>`, 'lifecycleStamp');
     if (result.onChainResult) {
       // Graph lookup and message construction intentionally precede the best-effort gossip catch.

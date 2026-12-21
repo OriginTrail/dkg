@@ -103,6 +103,7 @@ import {
   WM_CURRENT_ASSERTION_PRED,
   SWM_CURRENT_ASSERTION_PRED,
   VM_CURRENT_ASSERTION_PRED,
+  RESERVED_UAL_PRED,
   SHARE_OPERATION_ID_PRED,
   PROMOTE_OPERATION_INTENT_PRED,
   toHex,
@@ -6307,9 +6308,9 @@ export class DKGPublisher implements Publisher {
   /** Confirm VM lineage even when the mutable fields now belong to another draft. */
   stampQueuedPublication(
     target: QueuedPublicationTarget, root: string, prior: string | undefined,
-    write: (preserveDraft: boolean) => Promise<void>,
+    write: (preserveDraft: boolean, newerRoot?: string) => Promise<void>,
   ): Promise<void> {
-    return this.withPublishedShareState(target, newerShare => withCurrentConfirmation(this.store, target, root, async () => {
+    return this.withPublishedShareState(target, newerShare => withCurrentConfirmation(this.store, target, root, async newerRoot => {
       const { contextGraphId, name, agentAddress, subGraphName } = target;
       const { bindings } = await readAssertionLifecycleRecord(this.store, contextGraphId, agentAddress, name, subGraphName);
       const value = (predicate: string) => {
@@ -6319,11 +6320,23 @@ export class DKGPublisher implements Publisher {
       };
       const bare = (hex?: string) => hex?.replace(/^0x/i, '').toLowerCase();
       const vm = bare(value(VM_CURRENT_ASSERTION_PRED));
-      // A stale completion cannot replace a later confirmation, including a retried create.
-      if (vm && vm !== bare(prior) && vm !== bare(root)) return;
       const wm = bare(value(WM_CURRENT_ASSERTION_PRED));
       const editing = value('http://dkg.io/ontology/memoryLayer') === MemoryLayer.WorkingMemory;
-      await write(newerShare || editing || (wm !== undefined && wm !== bare(root)));
+      const preserve = newerShare || editing || (wm !== undefined && wm !== bare(root));
+      if (newerRoot !== undefined) {
+        // Direct UAL updates can advance VM without writing its named projection.
+        // Repair only the same KA, using the current confirmed root under the lock.
+        const reserved = value(RESERVED_UAL_PRED);
+        const published = value('http://dkg.io/ontology/publishedUal');
+        if ((reserved && reserved !== target.graphScope.ual) || (published && published !== target.graphScope.ual)) {
+          throw new Error('Cannot repair the named lifecycle of a different publication');
+        }
+        if (vm === newerRoot) return;
+        if (!reserved && !published) throw new Error('Cannot verify the name of the superseding publication');
+        return write(preserve, newerRoot);
+      }
+      if (vm && vm !== bare(prior) && vm !== bare(root)) return;
+      await write(preserve);
     }));
   }
 

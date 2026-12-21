@@ -725,12 +725,46 @@ describe('published snapshot cleanup: bounded by the version a publication confi
   });
 
   const confirmedRoot = 'a1'.repeat(32);
-  const recordConfirmed = async (f: Fixture, version: number) => f.store.insert(generateGraphKnowledgeAssetMetadata({
+  const recordConfirmed = async (f: Fixture, version: number, meta = contextGraphMetaUri(CG)) => f.store.insert(generateGraphKnowledgeAssetMetadata({
     contextGraphId: CG, ual: UAL, assertionVersion: String(version), assertionGraph: VM,
     publisherPeerId: 'publisher', merkleRoot: new Uint8Array(32).fill(0xa1),
     timestamp: new Date(0), publicTripleCount: 1, privateTripleCount: 0,
   }, { status: 'confirmed', confirmation: { kind: 'transaction',
-    provenance: { batchId: 61n, txHash: `0x${'11'.repeat(32)}` } } }));
+    provenance: { batchId: 61n, txHash: `0x${'11'.repeat(32)}` } } }).map(q => ({ ...q, graph: meta })));
+
+  it('projects the latest confirmed root if a direct update overtook the initial queued stamp', async () => {
+    const f = await fixture();
+    const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: scope, shareOperationId: 'share-v1' };
+    await recordConfirmed(f, 2);
+    await f.store.insert([{ graph: contextGraphMetaUri(CG), subject: assertionLifecycleUri(CG, AUTHOR, 'asset'),
+      predicate: DKG + 'reservedUal', object: JSON.stringify(UAL) }]);
+    const stamp = vi.fn(async (_keep: boolean, _currentRoot?: string) => {});
+    await f.publisher.stampQueuedPublication(target, 'b2'.repeat(32), undefined, stamp);
+    expect(stamp).toHaveBeenCalledWith(false, confirmedRoot);
+  });
+
+  it('declines to repair a superseded stamp when the name has no binding or a different reservation', async () => {
+    const f = await fixture();
+    const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: scope, shareOperationId: 'share-v1' };
+    await recordConfirmed(f, 2);
+    const stamp = vi.fn(async (_keep: boolean) => {});
+    const finish = () => f.publisher.stampQueuedPublication(target, 'b2'.repeat(32), undefined, stamp);
+    await expect(finish()).rejects.toThrow('Cannot verify the name');
+    await f.store.insert([{ graph: contextGraphMetaUri(CG), subject: assertionLifecycleUri(CG, AUTHOR, 'asset'),
+      predicate: DKG + 'reservedUal', object: JSON.stringify(UAL + '2') }]);
+    await expect(finish()).rejects.toThrow('different publication');
+    expect(stamp).not.toHaveBeenCalled();
+  });
+
+  it('reads a queued create confirmation from its configured metadata graph', async () => {
+    const f = await fixture();
+    const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: scope,
+      shareOperationId: 'share-v1', targetMetaGraphUri: 'urn:test:other-metadata' };
+    await recordConfirmed(f, 1, target.targetMetaGraphUri);
+    const stamp = vi.fn(async (_keep: boolean) => {});
+    await f.publisher.stampQueuedPublication(target, confirmedRoot, undefined, stamp);
+    expect(stamp).toHaveBeenCalledWith(false);
+  });
 
   it('ignores a v2 stamp after v3 restores the root of v1 and the workspace is gone', async () => {
     const f = await fixture();

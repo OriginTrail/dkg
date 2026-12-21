@@ -10,6 +10,7 @@ export interface QueuedPublicationTarget {
   readonly name: string;
   readonly agentAddress: string;
   readonly subGraphName?: string;
+  readonly targetMetaGraphUri?: string;
   readonly graphScope: GraphKnowledgeAssetScope;
   readonly shareOperationId: string;
 }
@@ -28,16 +29,17 @@ export function supersedesPublication(
  * cannot order confirmations. Keep the durable version stable through the stamp.
  */
 export function withCurrentConfirmation(
-  store: TripleStore, target: QueuedPublicationTarget, root: string, write: () => Promise<void>,
+  store: TripleStore, target: QueuedPublicationTarget, root: string, write: (newerRoot?: string) => Promise<void>,
 ): Promise<void> {
   const { contextGraphId, subGraphName, graphScope: { ual, assertionVersion } } = target;
-  return withMaterializationLock(contextGraphMetaUri(contextGraphId), ual, async () => {
-    const result = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(store, { contextGraphId, ual });
+  const targetMetaGraphUri = target.targetMetaGraphUri ?? contextGraphMetaUri(contextGraphId);
+  return withMaterializationLock(targetMetaGraphUri, ual, async () => {
+    const result = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(store, { contextGraphId, ual, targetMetaGraphUri });
     if (result.state !== 'confirmed' || result.envelope.subGraphName !== subGraphName) {
       throw new Error('Cannot verify confirmed publication before updating its lifecycle');
     }
     const current = BigInt(result.envelope.assertionVersion);
-    if (current > BigInt(assertionVersion)) return;
+    if (current > BigInt(assertionVersion)) return write(toHex(result.envelope.merkleRoot));
     if (current !== BigInt(assertionVersion) || toHex(result.envelope.merkleRoot) !== root.replace(/^0x/i, '').toLowerCase()) {
       throw new Error('Confirmed version or content differs from the queued publication');
     }

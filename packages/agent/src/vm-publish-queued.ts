@@ -280,6 +280,7 @@ export class QueuedVmPublishMethods extends DKGAgentBase {
 
     const finalized = await finalizeQueuedKnowledgeAssetVmPublish({
       request, graphScope, seal, result, operationPlan, effectiveAuthor: agentAddress,
+      targetMetaGraphUri: operationPlan.kind === 'update' ? undefined : publishOptions.targetMetaGraphUri,
       snapshotPrivateRoot, queuedOnChainContextGraphId, onChainCapable, ctx,
     }, {
       agent: this, publisher, cleanup: recipientCleanupFor(this), log: this.log,

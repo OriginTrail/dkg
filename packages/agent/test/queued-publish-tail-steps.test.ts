@@ -163,10 +163,25 @@ function harness(options: {
   const execute = (queued: KnowledgeAssetVmPublishRequest = request()) => (
     QueuedVmPublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(host, queued, publishOptions, { onPostConfirmationStep })
   );
-  return { calls, passedOn, execute, host };
+  return { calls, passedOn, execute, host, publishOptions };
 }
 
 describe('the steps a queued executor reports after the confirmation', () => {
+  it('uses the publication metadata graph and the current root when the create is overtaken', async () => {
+    const { host, execute, publishOptions, passedOn } = harness();
+    const targetMetaGraphUri = 'urn:test:other-metadata';
+    publishOptions.targetMetaGraphUri = targetMetaGraphUri;
+    const current = 'af'.repeat(32);
+    const stamp = vi.spyOn(host, '_stampQueuedKnowledgeAssetVmPublishedLifecycle');
+    const confirmed = vi.spyOn(host.publisher, 'stampQueuedPublication').mockImplementation(
+      async (_target, _root, _prior, write) => write(true, current),
+    );
+    expect((await execute()).localFinalizationComplete).toBe(true);
+    expect(passedOn[0]?.targetMetaGraphUri).toBe(targetMetaGraphUri);
+    expect(confirmed.mock.calls[0]?.[0].targetMetaGraphUri).toBe(targetMetaGraphUri);
+    expect(stamp.mock.calls[0]?.[2]).toMatchObject({ merkleRoot: current, preserveDraft: true });
+  });
+
   it('persists the receipt but waits before taking the graph cleanup lock', async () => {
     const { host, calls, execute } = harness();
     const lock = vi.spyOn(host.publisher, 'withCurrentPublishedShare');
