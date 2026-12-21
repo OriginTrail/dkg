@@ -176,9 +176,11 @@ When the context graph's callers are ready, make `merged` the default for reques
 
 ## Shared working memory
 
-The same steps work for `shared-working-memory`, but keeping its read graph costs more on one path. A snapshot import, such as a catch-up from peers, updates the read graph for every asset graph it replaces.
+The same steps work for `shared-working-memory`, but keeping its read graph costs more on one path. On some stores, a snapshot import, such as a catch-up from peers, updates the read graph for every asset graph it replaces.
 
-Measured on a local Blazegraph, importing 1,000 asset graphs of 20 triples each (medians of three runs):
+From 10.2.1, large imports on Blazegraph and embedded Oxigraph skip that work and rebuild the read graph once, as [Shared-memory snapshot catch-up](#shared-memory-snapshot-catch-up) describes. The managed `oxigraph-server`, which new installs use, and other snapshot-isolated HTTP endpoints still update it for every asset graph.
+
+Measured on a local Blazegraph before that change, importing 1,000 asset graphs of 20 triples each (medians of three runs):
 
 | Import | Read graphs off | Shared-memory read graph kept | Extra |
 | --- | --- | --- | --- |
@@ -187,8 +189,8 @@ Measured on a local Blazegraph, importing 1,000 asset graphs of 20 triples each 
 
 Rebuilding the same read graph in one pass took 0.17 s. In every run the read graph equalled the union of its asset graphs.
 
-- **What it means:** keeping the shared-memory read graph roughly doubles a snapshot import. A catch-up of 100,000 asset graphs takes about an hour longer.
-- **Until imports skip per-graph maintenance and rebuild once ([#3831](https://github.com/OriginTrail/dkg/issues/3831)):** keep `shared-working-memory` at `off` on nodes that catch up many asset graphs. A rule per layer does that, for example `"layers": { "verifiable-memory": "serve", "shared-working-memory": "off" }`.
+- **What it means:** where an import updates the read graph for every asset graph, keeping it roughly doubles a snapshot import. A catch-up of 100,000 asset graphs takes about an hour longer.
+- **When to leave it off:** keep `shared-working-memory` at `off` on nodes that catch up many asset graphs and either run a release before 10.2.1 or use `oxigraph-server` or another snapshot-isolated HTTP endpoint. A rule per layer does that, for example `"layers": { "verifiable-memory": "serve", "shared-working-memory": "off" }`.
 
 ## Back out
 

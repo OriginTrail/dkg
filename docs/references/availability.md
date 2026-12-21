@@ -9,7 +9,7 @@ doc_type: reference
 
 <!-- Only the marked capability table is generated; edit scripts/docs/capabilities.json. -->
 
-Use the running node's version and discovered capabilities. A supported baseline is a version reviewed for this guide, not a claim about the first release that introduced a feature. Newer source code and open proposals are separate from installed-package support. Minimum introduction versions remain unclaimed until release evidence establishes them.
+Use the running node's version and discovered capabilities. A supported baseline is a version reviewed for this guide, not a claim about the first release that introduced a feature. Newer source code and open proposals are separate from installed-package support. Minimum introduction versions remain unclaimed until release evidence establishes them. "Released, not validated" means that the feature is in a published release, but nobody has validated it for this guide yet.
 
 <!-- BEGIN GENERATED: capabilities -->
 | Capability | Availability | Supported baseline | Validation recorded | Owner | Reviewed |
@@ -23,11 +23,11 @@ Use the running node's version and discovered capabilities. A supported baseline
 | [Prime Agent chat bridge](../integrations/prime-agent.md) | released baseline | 10.0.23 | Source and released CLI reviewed; live session pending; automatic memory not advertised | DKG maintainers | 2026-10-13 |
 | [MCP clients](../integrations/mcp.md) | released baseline | 10.0.23 | Source reviewed; client conversation pending | DKG maintainers | 2026-10-13 |
 | [Local models](../use-dkg/local-llm.md) | released baseline | 10.0.23 | Source reviewed; model execution pending | DKG maintainers | 2026-10-13 |
-| [External signer](../use-dkg/external-signer.md) | source only | Not a released baseline | Merged after the validated 10.0.23 release ([PR #3177](https://github.com/OriginTrail/dkg/pull/3177)); runtime verification and a released minimum remain unclaimed | DKG maintainers | 2026-10-14 |
-| [Neuro-symbolic reasoning, GNNs, and marketplace direction](../how-dkg-works/roadmap-and-convergence.md) | proposal | Not a released baseline | Public architecture and RFC reviewed; integrated reasoning/GNN services not claimed as released | DKG maintainers | 2026-10-14 |
-| [Single-job queue cleanup CLI](../use-dkg/async-publisher-wallets.md) | source only | testnet-canary | CLI subprocess and authenticated loopback HTTP regression coverage; daemon refusal and offline-write boundaries covered | DKG maintainers | 2026-11-05 |
-| [Ordinary SWM inventory observation recovery](../use-dkg/knowledge-asset-lifecycle.md) | source only | unreleased | Persistent real-agent restart tests cover observation loss, transient backoff and inventory commit before acknowledgement; no live-network campaign claimed | DKG maintainers | 2026-12-01 |
-| [Shared-memory restart readiness](../use-dkg/publish-and-query.md) | source only | Not a released baseline | Regression tests cover pending authority, local-caller grants, policy denials and query retry; installed-node restart smoke pending | DKG maintainers | 2026-12-01 |
+| [External signer](../use-dkg/external-signer.md) | released, not validated | None yet (first released in 10.0.24) | Released after the validated 10.0.23 baseline ([PR #3177](https://github.com/OriginTrail/dkg/pull/3177)); runtime verification pending | DKG maintainers | 2026-10-14 |
+| [Neuro-symbolic reasoning and GNNs](../how-dkg-works/roadmap-and-convergence.md) | proposal | Not a released baseline | Public architecture and RFC reviewed; integrated reasoning/GNN services not claimed as released | DKG maintainers | 2026-10-14 |
+| [Single-job queue cleanup CLI](../use-dkg/async-publisher-wallets.md) | released, not validated | None yet (first released in 10.1.0) | CLI subprocess and authenticated loopback HTTP regression coverage; daemon refusal and offline-write boundaries covered | DKG maintainers | 2026-11-05 |
+| [Ordinary SWM inventory observation recovery](../use-dkg/knowledge-asset-lifecycle.md) | released, not validated | None yet (first released in 10.2.2) | Persistent real-agent restart tests cover observation loss, transient backoff and inventory commit before acknowledgement; no live-network campaign claimed | DKG maintainers | 2026-12-01 |
+| [Shared-memory restart readiness](../use-dkg/publish-and-query.md) | released, not validated | None yet (first released in 10.1.4) | Regression tests cover pending authority, local-caller grants, policy denials and query retry; installed-node restart smoke pending | DKG maintainers | 2026-12-01 |
 <!-- END GENERATED: capabilities -->
 
 The recorded runtime checks used an isolated, unfunded Edge node, the published 10.0.23 package, Oxigraph, and testnet configuration with relays disabled. They establish local CLI/HTTP behavior, not peer replication, a framework conversation, production load, or paid on-chain publication. See the [validation record](https://github.com/OriginTrail/dkg/blob/main/docs/reports/docs-builder-validation.md).
