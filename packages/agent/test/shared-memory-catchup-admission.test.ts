@@ -17,8 +17,10 @@ it.each([
   expect(check).toHaveBeenCalledTimes(expected === 'selected' ? 0 : 1);
 });
 
-it('leaves an old host to its lease and requires explicit legacy permission', async () => {
-  expect(await admitSharedMemoryCatchup({}, 'cg')).toBe('selected');
+it('distinguishes a missing resolver from an inactive graph', async () => {
+  const legacy = vi.fn(async () => true);
+  expect(await admitSharedMemoryCatchup({ canUseLegacySharedMemorySyncForContextGraphV1: legacy }, 'cg')).toBeUndefined();
+  expect(legacy).not.toHaveBeenCalled();
   expect(await admitSharedMemoryCatchup({
     resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => undefined,
   }, 'cg')).toBe('inactive');

@@ -59,7 +59,7 @@ export class SelectedLaneActivationWait {
    * window has passed or the graph has no accepted public policy (any more).
    */
   untilActive(agent: WaitingAgent, contextGraphId: string): Promise<boolean> {
-    const state = selectedCatchupState(agent, contextGraphId);
+    const state = selectedCatchupState(agent, contextGraphId) ?? 'selected';
     if (state !== 'pending') return Promise.resolve(state === 'selected');
     let wait = this.#waits.get(contextGraphId);
     if (wait === undefined) {
@@ -80,7 +80,7 @@ export class SelectedLaneActivationWait {
     const startedAt = Date.now();
     let waited = false;
     for (;;) {
-      const state = selectedCatchupState(agent, contextGraphId);
+      const state = selectedCatchupState(agent, contextGraphId) ?? 'selected';
       const active = state === 'selected';
       const remainingMs = (this.#deadlines.get(contextGraphId) ?? 0) - Date.now();
       if (

@@ -810,6 +810,57 @@ describe('WorkerCatchupRunner agent bridge', () => {
     expect(calls.shared).toHaveLength(0);
   });
 
+  it.each([false, true])('honors a commit between admission and bridge resumption (legacy=%s)', async (allowed) => {
+    let active = false;
+    let resolve!: (ok: boolean) => void;
+    const permission = new Promise<boolean>((done) => { resolve = done; });
+    const states: boolean[] = [];
+    const { agent, calls } = bridgeAgent({
+      resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => {
+        states.push(active);
+        return { lane: active ? 'selected-public' : null, active };
+      },
+      canUseLegacySharedMemorySyncForContextGraphV1: () => {
+        resolve(allowed);
+        // Schedule the commit after the helper resumes but before the caller resumes.
+        queueMicrotask(() => queueMicrotask(() => { active = true; }));
+        return permission;
+      },
+    });
+    const posted = await invokeThroughBridge(
+      agent, 'syncSharedMemory', ['peer-a', 'cg-race', 2000, 'catchup-foreground', true],
+    );
+    expect(posted.error).toBeUndefined();
+    expect(states.slice(0, 3)).toEqual([false, false, true]);
+    expect(calls.selectedShared).toHaveLength(1);
+    expect(calls.shared).toEqual([]);
+  });
+
+  it('does not enter legacy sync if authority returns during a refused lease fallback', async () => {
+    let active = true;
+    let release!: (ok: boolean) => void;
+    const permission = new Promise<boolean>((done) => { release = done; });
+    const check = vi.fn(() => permission);
+    const { agent, calls } = bridgeAgent({
+      resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => ({ lane: active ? 'selected-public' : null, active }),
+      canUseLegacySharedMemorySyncForContextGraphV1: check,
+      syncSelectedSharedMemoryFromPeerDetailed: async (...args: unknown[]) => {
+        calls.selectedShared.push(args);
+        active = false;
+        throw new Rfc64SwmRecoveryTargetRevokedErrorV1('cg-transition');
+      },
+    });
+    const result = invokeThroughBridge(
+      agent, 'syncSharedMemory', ['peer-a', 'cg-transition', 2000, 'catchup-foreground', true],
+    );
+    await vi.waitFor(() => expect(check).toHaveBeenCalledOnce());
+    active = true;
+    release(true);
+    expect((await result).result).toEqual({ kind: 'catchup-plane-not-attempted', reason: 'selected-lane-refused' });
+    expect(calls.selectedShared).toHaveLength(1);
+    expect(calls.shared).toEqual([]);
+  });
+
   it('uses legacy SWM if the kill switch revokes a selected-lane lease mid-call', async () => {
     let selectedActive = true;
     const selectedAuthority = vi.fn(() => ({
@@ -839,7 +890,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
     expect(posted.result).toEqual({ kind: 'legacy-shared-memory-fallback', shared: {} });
     expect(calls.selectedShared).toHaveLength(1);
     expect(calls.shared).toHaveLength(1);
-    expect(selectedAuthority).toHaveBeenCalledTimes(3);
+    expect(selectedAuthority).toHaveBeenCalledTimes(4);
     expect(legacyAdmission).toHaveBeenCalledWith('cg-transition');
   });
 

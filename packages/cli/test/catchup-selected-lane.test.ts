@@ -11,7 +11,7 @@ import {
   type SelectedLaneCallVerdict,
 } from '../src/catchup-selected-lane.js';
 
-type Authority = { lane: string | null; active: boolean };
+type Authority = { lane: 'selected-public' | 'ordinary-private' | null; active: boolean };
 
 /** The public policy is accepted; the selection that activates the lane is not committed. */
 const PENDING: Authority = { lane: 'selected-public', active: false };

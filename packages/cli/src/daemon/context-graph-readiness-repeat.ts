@@ -201,7 +201,7 @@ class ReadinessRepeatSequence {
   /** The last attempt found the graph's selected lane not active, and it is active now. */
   #laneNowActive(): boolean {
     return this.#laneFoundInactive
-      && selectedCatchupState(this.#caller.agent, this.#caller.contextGraphId) === 'selected';
+      && (selectedCatchupState(this.#caller.agent, this.#caller.contextGraphId) ?? 'selected') === 'selected';
   }
 
   /**
