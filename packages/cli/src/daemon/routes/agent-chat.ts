@@ -380,7 +380,8 @@ export async function handleAgentChatRoutes(ctx: RequestContext): Promise<void> 
       return jsonResponse(res, 400, { error: 'Missing "peerId" query param' });
     }
 
-    const diag = await agent.getPeerDiagnostics(peerId);
+    const includeSyncGraphHolds = canAdministerNode(authentication);
+    const diag = await agent.getPeerDiagnostics(peerId, { includeSyncGraphHolds });
     return jsonResponse(res, 200, {
       peerId,
       connected: diag.connected,
@@ -400,6 +401,7 @@ export async function handleAgentChatRoutes(ctx: RequestContext): Promise<void> 
       protocols: diag.protocols,
       syncCapable: diag.syncCapable,
       syncStatus: diag.syncStatus,
+      syncGraphHolds: includeSyncGraphHolds ? diag.syncGraphHolds : undefined,
       lastSeen: diag.health?.lastSeen ?? null,
       latencyMs: diag.health?.latencyMs ?? null,
       health: diag.health,

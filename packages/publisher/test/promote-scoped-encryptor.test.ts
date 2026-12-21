@@ -11,7 +11,7 @@ import {
 } from '@origintrail-official/dkg-core';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import {
-  DKGPublisher, createPromoteRetryableFailure, getPromoteFailureDisposition, type WorkspaceSenderKeyEncryptor,
+  DKGPublisher, createPromoteRetryableFailure, getPromoteFailureDisposition, getPromoteStep, type WorkspaceSenderKeyEncryptor,
 } from '../src/index.js';
 import { finalizeRootlessAssertionForTest } from './_helpers/rootless-lifecycle.js';
 
@@ -74,7 +74,8 @@ describe('promote-scoped Sender Key encryptor', () => {
     const f = await finalizedAsset();
     const binding = await f.publisher.prepareAssertionPromoteRecovery(CG, NAME, AGENT, f.opts, true);
     if ('completedResult' in binding) throw new Error('expected a new recovery binding');
-    const unreadableGate = createPromoteRetryableFailure(new Error('agent gate authority is unavailable'));
+    const cause = new Error('agent gate authority is unavailable');
+    const unreadableGate = createPromoteRetryableFailure(cause);
     const scoped = vi.fn<WorkspaceSenderKeyEncryptor>()
       .mockRejectedValueOnce(unreadableGate)
       .mockResolvedValueOnce(CIPHERTEXT);
@@ -85,7 +86,9 @@ describe('promote-scoped Sender Key encryptor', () => {
     const failure = await attempt().catch((error: unknown) => error);
 
     expect(failure).toBe(unreadableGate);
-    expect((failure as Error).message).toContain('[promote:encodeWorkspaceGossipPayload]');
+    expect(getPromoteStep(failure)).toBe('encodeWorkspaceGossipPayload');
+    expect(unreadableGate.message).toBe('A promote prerequisite is temporarily unavailable');
+    expect(unreadableGate.cause).toBe(cause);
     expect(getPromoteFailureDisposition(failure)).toMatchObject({ classification: 'transient', retryable: true });
     expect(await f.store.hasGraph(f.finalized.sharedGraphUri)).toBe(false);
     expect(await f.publisher.assertionQuery(CG, NAME, AGENT)).toHaveLength(1);
@@ -109,6 +112,8 @@ describe('promote-scoped Sender Key encryptor', () => {
     }).catch((error: unknown) => error);
 
     expect(failure).toBe(rejected);
+    expect(getPromoteStep(failure)).toBe('encodeWorkspaceGossipPayload');
+    expect(rejected.message).toBe('SWM Sender Key setup rejected by 1 agent(s)');
     expect(getPromoteFailureDisposition(failure)).toBeUndefined();
     expect(await f.store.hasGraph(f.finalized.sharedGraphUri)).toBe(false);
   });

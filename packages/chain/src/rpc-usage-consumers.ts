@@ -192,7 +192,7 @@ const RPC_USAGE_SNAPSHOT_RAW_CONSUMERS = [
   'queryInferenceStorage.batchState', 'queryInferenceStorage.nonceWord', 'queryInferenceStorage.budgetUsed',
   'queryInferenceStorage.fundingIn', 'queryInferenceStorage.getEpochTotals', 'queryInferenceStorage.getNodeEpoch',
   'shardingTableStorage.getNode', 'randomSamplingStorage.getNodeEpochScore',
-  'profileStorage.profileExists', 'convictionStakingStorage.getNodeStakeV10', 'parametersStorage.minimumStake',
+  'profileStorage.profileExists', 'profileStorage.getName', 'convictionStakingStorage.getNodeStakeV10', 'parametersStorage.minimumStake',
   'parametersStorage.protocolTreasury', 'marketplace wallet balance', 'marketplace wallet nonce', 'marketplace base fee',
   // The seller's earnings: an epoch's operator fee, and the split a claim made of the node's reward.
   'profileStorage.getOperatorFeePercentageByTimestampReverse', 'parametersStorage.maxOperatorFee',
@@ -259,10 +259,11 @@ const RPC_USAGE_SNAPSHOT_HUB_ASSET_NAMES = [
  * v5 adds the seller earnings' reads: an epoch's operator fee, and the split a
  * claim made of the node's reward, with the `EpochStorageV8` Hub lookup.
  *
+ * v7 adds `profileStorage.getName` for marketplace display names.
  * v6 adds `serviceSubscriptions.version` and `publishingConviction.version`,
  * which the marketplace reads for an account scheduled in full.
  */
-export const RPC_USAGE_SNAPSHOT_CONSUMER_VOCABULARY_VERSION = 6 as const;
+export const RPC_USAGE_SNAPSHOT_CONSUMER_VOCABULARY_VERSION = 7 as const;
 
 /** Complete closed vocabulary that the cumulative diagnostic may serialize. */
 export const RPC_USAGE_SNAPSHOT_CONSUMERS: readonly string[] = Object.freeze(

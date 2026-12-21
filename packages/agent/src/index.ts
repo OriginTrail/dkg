@@ -674,6 +674,12 @@ export {
   selectSwmSnapshotCoverage,
   sharedMemoryRoundFoundNothingMissing,
 } from './sync/shared-memory-diagnostics.js';
+// When each peer last delivered a graph's shared-memory rows: the CLI catch-up
+// walk tells a silent straggler from one that may hold data this node lacks.
+export {
+  SHARED_MEMORY_DELIVERY_LOOKBACK_MS, SharedMemoryRequestScope,
+  sharedMemoryPeerDeliveriesFor,
+} from './sync/shared-memory-peer-deliveries.js';
 // 2026-07-08 sync-storm mitigation (#1233) — resolve the opt-in `agents/_meta`
 // fetch flag. Exported on the public surface so the CLI daemon lifecycle resolves
 // it identically to the in-agent lifecycle, without deep-importing `dist/`.
@@ -697,3 +703,25 @@ export type { PreparedSnapshotCheckpoint, SnapshotCheckpointManifest, VerifiedNa
 export { ListContextGraphsBudgetExceeded, isListContextGraphsBudgetExceeded, type ListContextGraphsBudgetExceededLike } from './context-graph-list-budget-error.js';
 
 export { readableViewSemanticsDeltaReport } from './view-semantics-delta-report.js';
+
+export type { PublishAuthorSelection } from './internal/knowledge-asset-vm-publish-request.js';
+
+export {
+  SwmCatchupRounds, type SwmCatchupDiagnostics, type SwmCatchupRound, type SwmCatchupRoundOptions,
+} from './sync/swm-catchup-rounds.js';
+export {
+  addCatchupPlaneEvidence,
+  catchupPeerPlaneEvidence,
+  catchupPlaneCompletedWithoutFailure,
+  catchupPlaneProvenByAuthorityHostedEmpty,
+  catchupPlaneProvenByData,
+  catchupPlaneProvenByHeldContent,
+  catchupPlaneProvenBySelectedScope,
+  catchupPlaneProvenByUnanimousEmpty,
+  catchupPlaneReady,
+  catchupRoundBrokeOffAnswer,
+  catchupUnanimousEmptyPersistable,
+  type CatchupPhaseProgress,
+  type CatchupPlaneCompletionEvidence,
+  type CatchupPlaneRoundDiagnostics,
+} from './sync/catchup-proof.js';

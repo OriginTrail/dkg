@@ -9,17 +9,16 @@ export function serializeResponderRows(rows: readonly SyncRow[]): string {
   return rows.map(serializeResponderRow).join('\n');
 }
 
-const RESPONDER_ROW_ENCODER = new TextEncoder();
+function wireByteLength(serialized: string): number {
+  return Buffer.byteLength(serialized, 'utf8');
+}
 
 /**
- * Serialized (N-Quads, UTF-8) wire byte length of one responder row — the ONE
- * byte model for response-frame budgets, shared by the byte-budget serializer
- * and the subject-atomic extend so both reason about `maxResponseBytes` the same
- * way (#1916). This is distinct from `estimateStringRowHeapBytes`, which
- * estimates retained HEAP size for snapshot memory budgets only.
+ * Count the same N-Quads bytes as the page serializer for exact reads and
+ * subject-atomic extensions (#1916). Snapshot heap estimates use a separate model.
  */
 export function serializedResponderRowByteLength(row: SyncRow): number {
-  return RESPONDER_ROW_ENCODER.encode(serializeResponderRow(row)).byteLength;
+  return wireByteLength(serializeResponderRow(row));
 }
 
 export function formatTerm(term: string): string {
@@ -68,7 +67,7 @@ export function serializeResponderRowsWithinByteBudget(
   let bytes = 0;
   for (const row of rows) {
     const serialized = serializeResponderRow(row);
-    const rowBytes = serializedResponderRowByteLength(row) + (page.length > 0 ? 1 : 0);
+    const rowBytes = wireByteLength(serialized) + (page.length > 0 ? 1 : 0);
     if (page.length > 0 && bytes + rowBytes > safeMaxBytes) break;
     page.push(serialized);
     bytes += rowBytes;

@@ -239,7 +239,14 @@ const PINNED_DIGESTS: Record<string, string> = {
   //
   // Re-pinned (vendored ABI sync): +`minPcaCommitmentForCgWaiver()` getter and
   // `setMinPcaCommitmentForCgWaiver(uint96)` setter from evm-module/abi.
-  ParametersStorage:            '2cc0ce9f09d974dfd15375c430052d14f6f29f3446c5b8906a68ab71eb476317',
+  //
+  // Re-pinned (ParametersStorage 10.1.0, the marketplace settings): a getter
+  // and a setter each for `lambdaBps`, `maxItemsPerBatch`, `maxGroupsPerBatch`,
+  // `maxBudgetsPerSubscription`, `subscriptionLeadEpochs` and
+  // `baseServiceCapPerWindow`, the `MAX_LAMBDA_BPS`, `MAX_ITEMS_PER_BATCH` and
+  // `MAX_BUDGETS_PER_SUBSCRIPTION` constants, and `InvalidParameter(string)`.
+  // Additive surface change → new digest.
+  ParametersStorage:            '24b022dbcccc3830842120576da8fc1127e08b0e5b76e20082dcc2b892ceac1d',
   // Added PR #470 round 3: pin the V10 NFT-backed PCA contract so that
   // any drift in its events (CostCovered / WindowSettled /
   // AccountFinalSwept / TokensAddedToEpochRange consumers) or errors
@@ -347,11 +354,29 @@ const PINNED_DIGESTS: Record<string, string> = {
   // ServiceSubscriptionsStorage 1.2.0, QueryInferenceSettlement 1.0.0 (receipt
   // batches, the pool) and QueryInferenceStorage 1.0.0. The marketplace mixin
   // (evm-adapter-marketplace.ts) calls all five.
-  ServiceSubscriptions:         'd5fe1b788d129d8e696a5d5d9173d901dc3bdb292ba73ff8b43c020aad872e6a',
-  ServiceSubscriptionsWallet:   '05305a5de9f76efbdabb5ef541d1e2d609ae42f647629c8e291dadcb0548edb6',
-  ServiceSubscriptionsStorage:  '559977bda39ee3a14e4f85c11aadc1035c7b879c412d2c18374f15e30e15024f',
+  // Repinned (the treasury fee on marketplace purchases, OT-RFC-27):
+  // ServiceSubscriptions 1.5.0 and ServiceSubscriptionsWallet 1.1.0 add the
+  // event `SubscriptionFeePaid(bytes32,address,uint96)` and the getter of the
+  // contract each now wires, `convictionStakingStorage()` and
+  // `parametersStorage()`. PublishingConviction 10.5.0 keeps its pin: its
+  // `coverServiceCost` no longer refuses while a treasury is set, and the
+  // spend it returns gains `feeBasis`, the amount the fee is taken on, a tuple
+  // component this digest does not hash. `ServiceFundingPausedTreasuryWired`
+  // stays declared. Every other entry is unchanged. Additive surface change →
+  // new digests.
+  // Repinned (the marketplace settings move into ParametersStorage 10.1.0):
+  // QueryInferenceStorage 1.1.0 drops the `lambdaBps`, `maxItemsPerBatch` and
+  // `maxGroupsPerBatch` getters, their setters and events, and `initialize()`;
+  // ServiceSubscriptionsStorage 1.3.0 drops `setMaxBudgetsPerSubscription`, its
+  // event, `InvalidParameter(string)` and `initialize()`. Both keep the views
+  // the mixin reads, `batchState()` and `maxBudgetsPerSubscription()`, with the
+  // same signatures, answering from ParametersStorage. Removed surface → new
+  // digests.
+  ServiceSubscriptions:         'd7521328a7d67601fddd74e981eca3468c48fd07d706fc8c98241292d8c370cd',
+  ServiceSubscriptionsWallet:   'fdff4b83e4ac375893195823e9baec14e611831cce44c3a1b88d84ae30bde56f',
+  ServiceSubscriptionsStorage:  'e57ea35ed4c461b77bf4a198f37917140c694f4537d5168f8599677ec21fa4ec',
   QueryInferenceSettlement:     'e41753c87b56d297b2fd79470b8844da32e25313a2148e8e2967aaf557154a4b',
-  QueryInferenceStorage:        'c367dfd37f72a07a49a17a88fe4bf7fabd65a9660dd08fa8e8137e88e7747fe5',
+  QueryInferenceStorage:        '38fbf638408330055cdbcf31705c2b41eb02699a4558cbc5f79948f6711ad1b9',
 };
 
 describe('ABI pin digest — detects silent contract surface drift [CH-5]', () => {

@@ -22,10 +22,10 @@
  *   subscription's, a call reads nothing from chain but that subscription:
  *   the chain's time is the last tick's, moved on by this host's clock, and
  *   the request's signer is recovered before the subscription is read. A
- *   subscription once read is kept for its epoch, and an id with none is kept
+ *   subscription is kept until settlement disagrees or the epoch ends. A missing id is kept
  *   as missing for a while; a peer may start only so many reads of
  *   subscriptions not kept, and only so many run at once. A subscription's
- *   budgets are read once its signature checks, and again only when they fund
+ *   budgets are read once its signature checks, and again on invalidation or when they fund
  *   no budget for the call's service. The call is then cut to the units the
  *   request allows, and
  *   its receipt signed by an operational wallet. A call with tools is taken
@@ -104,6 +104,7 @@ import {
   quoteRequestFromWire,
   receiptToWire,
   refusal,
+  requestFromWire,
   requestToWire,
   resultCommitmentOf,
   serveEnvelopeFromWire,
@@ -145,6 +146,18 @@ const PEERS_KEPT = 4_096;
  * again, so it is refused as `BadRequest`, not to retry. Any other failure is `UpstreamError`, to retry.
  */
 const CALL_REFUSED: ReadonlySet<number> = new Set([400, 404, 413, 415, 422]);
+
+/**
+ * One generation of a subscription. A landing fault detaches the whole entry,
+ * including pending work, even if the chain reuses a Subscription object.
+ */
+interface SubscriptionEntry {
+  readonly id: string;
+  readonly read: Promise<Subscription | null>;
+  /** Absent while the read is in flight. */
+  expiry?: { epoch: number } | { missingUntil: number };
+  budgets?: ServiceBudget[];
+}
 
 export interface SellerService {
   /** The model's URN; `serviceId` is its keccak256. */
@@ -216,15 +229,7 @@ export class Seller {
   private lastTimes: { times: EpochTimes; at: number } | undefined;
   /** request digest => the refusal of a call whose backend ran but gave nothing to sign, oldest first. */
   private readonly failed = new Map<string, ServeRefusal>();
-  /**
-   * subscription id => the subscription as read, `null` when there was none: a found one until its epoch has
-   * passed, as nothing a call is checked against changes in it, and a missing one until `missingUntil`.
-   */
-  private readonly subscriptions = new Map<string, { subscription: Subscription | null; missingUntil: number }>();
-  /** subscription id => its read in flight: calls that name it meanwhile wait for that read. */
-  private readonly subscriptionReads = new Map<string, Promise<Subscription | null>>();
-  /** subscription id => its budgets as last read. A top-up only adds to them or appends new ones. */
-  private readonly budgets = new Map<string, ServiceBudget[]>();
+  private readonly subscriptions = new Map<string, SubscriptionEntry>();
   /** peer => the reads of subscriptions not kept it may still start, and when that was counted. */
   private readonly newReads = new Map<string, { left: number; at: number }>();
   private newReadsRunning = 0;
@@ -247,7 +252,10 @@ export class Seller {
     ]));
     this.landing = deps.landing ?? DEFAULT_LANDING;
     this.ledger = new SellerLedger(deps.dir, deps.log);
-    this.lander = new Lander({ chain: deps.chain, ledger: this.ledger, settings: this.landing, ...(deps.log ? { log: deps.log } : {}) });
+    this.lander = new Lander({
+      chain: deps.chain, ledger: this.ledger, settings: this.landing, ...(deps.log ? { log: deps.log } : {}),
+      invalidateSubscription: id => this.subscriptions.delete(id.toLowerCase()),
+    });
     this.calls = new CallServices({
       chain: deps.chain, ledger: this.ledger, signer: deps.signer, services: deps.calls ?? [],
       failedOnce: (digest, refused) => this.failedOnce(digest, refused), ...(deps.log ? { log: deps.log } : {}),
@@ -384,7 +392,18 @@ export class Seller {
     try {
       const identityId = await chain.getIdentityId();
       const open = identityId > 0n && await chain.isShardingTableMember(identityId);
-      this.domain ??= (await chain.getMarketplaceContracts()).requestDomain;
+      const domain = (await chain.getMarketplaceContracts()).requestDomain;
+      const previous = this.domain;
+      this.domain = domain;
+      if (previous && (previous.chainId !== domain.chainId || previous.name !== domain.name
+        || previous.version !== domain.version || previous.verifyingContract.toLowerCase() !== domain.verifyingContract.toLowerCase())) {
+        // Old subscription lookups may still be in flight. Their entry
+        // identity checks prevent a late answer from restoring the cache.
+        this.subscriptions.clear();
+        const outstanding = [...this.ledger.inState('served'), ...this.ledger.inState('sent')];
+        const value = outstanding.reduce((sum, call) => sum + BigInt(call.receipt.valueWei), 0n);
+        this.deps.log?.(`[marketplace] signing domain changed from ${previous.verifyingContract} to ${domain.verifyingContract}. ${outstanding.length} outstanding receipts worth ${value} wei may no longer settle. Already submitted batches still require confirmation.`);
+      }
       this.identityId = identityId;
       this.open = open;
     } catch (err) {
@@ -443,8 +462,11 @@ export class Seller {
     if (!this.open || !this.domain) return refusal('NotServing');
     // The request as this seller would have been named in it: a request for another seller recovers to another key.
     const request: ServiceRequest = { ...call.request, seller: this.identityId };
-    const requestDigest = hashServiceRequest(this.domain, request);
-    const repeat = this.repeatOf(requestDigest, call.signature, from, call.body, startedAt);
+    // Bind the entire call to its request. A tick may replace the gate
+    // while the backend is running, including before the receipt is signed.
+    const domain = this.domain;
+    const requestDigest = hashServiceRequest(domain, request);
+    const repeat = this.repeatOf(domain, request, requestDigest, call.signature, from, call.body, startedAt);
     if (repeat) return repeat;
 
     const chain = this.deps.chain;
@@ -481,13 +503,16 @@ export class Seller {
     if (request.issuedAt > times.now) return refusal('NotYetValid');
     if (this.expiresTooSoon(service, request, times.now)) return refusal('Expired');
     // 4. A subscription of this epoch, whose session key signed the call, and that funds the service under its price cap.
-    const subscription = await this.subscriptionOf(request.subscriptionId, from);
-    if (subscription === 'busy') return refusal('Unavailable');
+    const entry = this.subscriptionEntry(request.subscriptionId, from);
+    if (!entry) return refusal('Unavailable');
+    const subscription = await entry.read;
+    if (!this.isCurrent(entry)) return refusal('Unavailable');
     if (!subscription) return refusal('SubscriptionNotFound');
     if (subscription.epoch !== times.epoch) return refusal('NotCurrentEpoch');
     if (signer !== ethers.getAddress(subscription.sessionKey)) return refusal('BadSignature');
     if (request.issuedAt < subscription.startsAt) return refusal('NotYetValid');
-    const budgets = await this.budgetsOf(request.subscriptionId, request.serviceId);
+    const budgets = await this.budgetsOf(entry, request.serviceId);
+    if (!this.isCurrent(entry)) return refusal('Unavailable');
     const budgetIndex = budgets.findIndex((b) => b.serviceId.toLowerCase() === request.serviceId && (!definition || b.serviceClass === SERVICE_CLASS_QUERY));
     if (budgetIndex < 0) return refusal('ServiceNotFunded', definition ? 'no query-class budget of the subscription funds this call service' : undefined);
     if (request.pricePerUnit > budgets[budgetIndex]!.maxPricePerUnit) return refusal('PriceOverCap');
@@ -499,11 +524,13 @@ export class Seller {
     // One call at a time per subscription: its nonces are one set, whatever the budget.
     return this.lock.run(request.subscriptionId, async () => {
       // A repeat that came while the call it repeats was served gets its answer too.
-      const repeated = this.repeatOf(requestDigest, call.signature, from, call.body, startedAt);
+      const repeated = this.repeatOf(domain, request, requestDigest, call.signature, from, call.body, startedAt);
       if (repeated) return repeated;
       // 6. A nonce new to the ledger. 7. Budget left, less this seller's receipts not landed, covers the call.
       if (this.ledger.nonceUsed(request.subscriptionId, request.nonce.toString())) return refusal('NonceUsed');
       const left = await chain.budgetLeft(request.subscriptionId, budgetIndex);
+      // A call may have waited for its turn across a landing disagreement.
+      if (!this.isCurrent(entry)) return refusal('Unavailable');
       if (left - this.ledger.unlanded(request.subscriptionId, budgetIndex) < request.maxValueWei) return refusal('BudgetExhausted');
       // 4 again, by the time the calls before it took, on this host's clock.
       const inTime = () => !this.expiresTooSoon(service, request, times.now + Math.ceil((Date.now() - readAt) / 1_000));
@@ -513,11 +540,11 @@ export class Seller {
       if (definition) {
         if (unitCap < 1n) return refusal('UnitsTooFew');
         const at = { requestDigest, signature: call.signature, budgetIndex, buyer: subscription.buyer, epoch: times.epoch, from, startedAt, inTime };
-        return this.calls.serve(callService!, definition, request, inputs!, at, this.domain!);
+        return this.calls.serve(callService!, definition, request, inputs!, at, domain);
       }
       const room = unitCap - inputUnitsBound(call.body as InferenceBody);
       if (room <= 0n) return refusal('UnitsTooFew');
-      return this.run(model!, request, call as { signature: string; body: InferenceBody }, { requestDigest, budgetIndex, buyer: subscription.buyer, epoch: times.epoch, unitCap, room, from });
+      return this.run(model!, request, call as { signature: string; body: InferenceBody }, { domain, requestDigest, budgetIndex, buyer: subscription.buyer, epoch: times.epoch, unitCap, room, from });
     });
   }
 
@@ -529,15 +556,20 @@ export class Seller {
     service: SellerService,
     request: ServiceRequest,
     call: { signature: string; body: InferenceBody },
-    at: { requestDigest: string; budgetIndex: number; buyer: string; epoch: number; unitCap: bigint; room: bigint; from: string },
+    at: { domain: MarketplaceDomain; requestDigest: string; budgetIndex: number; buyer: string; epoch: number; unitCap: bigint; room: bigint; from: string },
   ): Promise<ServeResponse> {
     const { requestDigest, unitCap } = at;
+    const minimum = service.connector.minOutputTokens ?? 1;
+    if (call.body.max_tokens < minimum) return refusal('BadRequest', `this service needs at least ${minimum} output tokens`);
+    if (at.room < BigInt(minimum)) return refusal('UnitsTooFew');
     let completion;
     try {
       const { max_tokens: maxTokens, ...body } = call.body;
       // A call with tools refused as made may first wait, within its time limit, for the check of the backend's tools.
       // No more output than the cap pays for once the input takes the most it could.
-      completion = await this.backendFor(service).complete({ ...body, maxTokens: Number(minBig(BigInt(maxTokens), at.room)) });
+      completion = await this.backendFor(service).complete({
+        ...body, maxTokens: Number(minBig(BigInt(maxTokens), at.room)),
+      }, request.subscriptionId);
     } catch (err) {
       // The backend's detail (a missing key's variable, an address, its own words) stays in the log.
       this.deps.log?.(`[marketplace] the backend of ${service.model} failed: ${err instanceof UpstreamError ? err.message : String(err)}`);
@@ -563,7 +595,7 @@ export class Seller {
         valueWei: units * request.pricePerUnit,
         completedAt,
       };
-      const receiptSignature = await this.deps.chain.signTypedDataAs(this.deps.signer, this.domain!, QUERY_INFERENCE_RECEIPT_TYPES, { ...receipt });
+      const receiptSignature = await this.deps.chain.signTypedDataAs(this.deps.signer, at.domain, QUERY_INFERENCE_RECEIPT_TYPES, { ...receipt });
       const served: ServedCall & { result: ServeResult } = {
         requestDigest,
         subscriptionId: request.subscriptionId,
@@ -591,8 +623,20 @@ export class Seller {
    * signature are public once its receipt lands; the stored refusal of one whose backend ran but gave nothing to
    * sign. `undefined` for a call new to the seller.
    */
-  private repeatOf(requestDigest: string, signature: string, from: string, body: unknown, startedAt: number): SellerResponse | Promise<SellerResponse> | undefined {
-    const served = this.ledger.served(requestDigest);
+  private repeatOf(
+    domain: MarketplaceDomain, request: ServiceRequest, requestDigest: string,
+    signature: string, from: string, body: unknown, startedAt: number,
+  ): SellerResponse | Promise<SellerResponse> | undefined {
+    let served = this.ledger.served(requestDigest);
+    if (!served) {
+      // Rotation changes the digest of a byte-for-byte retry. Compare the
+      // complete signed fields under ONE domain, then require the original
+      // signature and peer. Never validate a new call against an old domain.
+      const prior = this.ledger.servedByNonce(request.subscriptionId, request.nonce.toString());
+      if (prior?.signature === signature && hashServiceRequest(domain, requestFromWire(prior.request)) === requestDigest) {
+        served = prior;
+      }
+    }
     if (served) {
       if (served.signature !== signature) return refusal('BadSignature');
       if (served.peerId !== from) return refusal('NonceUsed');
@@ -636,38 +680,44 @@ export class Seller {
     return this.timesNow();
   }
 
-  /**
-   * The subscription `subscriptionId` names, as kept or read now; `null` when it has none. `'busy'`, reading
-   * nothing, when it is not kept and `from` may start no more reads now, or `NEW_READS_AT_ONCE` run already. A read
-   * that fails is not kept.
-   */
-  private async subscriptionOf(subscriptionId: string, from: string): Promise<Subscription | null | 'busy'> {
+  private isCurrent(entry: SubscriptionEntry): boolean {
+    return this.subscriptions.get(entry.id) === entry;
+  }
+
+  /** Share even an unfinished read. Only a fresh one consumes the peer and global allowances. */
+  private subscriptionEntry(subscriptionId: string, from: string): SubscriptionEntry | undefined {
     const id = subscriptionId.toLowerCase();
     const now = Date.now();
     const kept = this.subscriptions.get(id);
-    if (kept && (kept.subscription || kept.missingUntil > now)) return kept.subscription;
-    const reading = this.subscriptionReads.get(id);
-    if (reading) return reading;
-    if (!this.startNewRead(from, now)) return 'busy';
-    const read = (async () => {
-      this.newReadsRunning++;
-      try {
-        const subscription = await this.deps.chain.getSubscription(subscriptionId);
-        this.subscriptions.delete(id);
-        this.subscriptions.set(id, { subscription, missingUntil: Date.now() + SUBSCRIPTION_MISSING_MS });
-        while (this.subscriptions.size > SUBSCRIPTIONS_KEPT) {
-          const oldest = this.subscriptions.keys().next().value!;
-          this.subscriptions.delete(oldest);
-          this.budgets.delete(oldest);
+    if (kept && (!kept.expiry || 'epoch' in kept.expiry || kept.expiry.missingUntil > now)) return kept;
+    if (!this.startNewRead(from, now)) return undefined;
+    this.newReadsRunning++;
+    // Install the entry before calling an adapter that might throw synchronously.
+    const entry: SubscriptionEntry = { id, read: Promise.resolve().then(() => this.loadSubscription(entry)) };
+    this.subscriptions.set(id, entry);
+    return entry;
+  }
+
+  private async loadSubscription(entry: SubscriptionEntry): Promise<Subscription | null> {
+    try {
+      const subscription = await this.deps.chain.getSubscription(entry.id);
+      if (this.isCurrent(entry)) {
+        entry.expiry = subscription ? { epoch: subscription.epoch } : { missingUntil: Date.now() + SUBSCRIPTION_MISSING_MS };
+        // Preserve completion order. Never evict a read that other callers are still joining.
+        this.subscriptions.delete(entry.id);
+        this.subscriptions.set(entry.id, entry);
+        for (const [id, oldest] of this.subscriptions) {
+          if (this.subscriptions.size <= SUBSCRIPTIONS_KEPT) break;
+          if (oldest.expiry) this.subscriptions.delete(id);
         }
-        return subscription;
-      } finally {
-        this.newReadsRunning--;
-        this.subscriptionReads.delete(id);
       }
-    })();
-    this.subscriptionReads.set(id, read);
-    return read;
+      return subscription;
+    } catch (error) {
+      if (this.isCurrent(entry)) this.subscriptions.delete(entry.id);
+      throw error;
+    } finally {
+      this.newReadsRunning--;
+    }
   }
 
   /** Whether `from` may start a read of a subscription not kept now: a token from its allowance, if one is left. */
@@ -682,22 +732,18 @@ export class Seller {
   }
 
   /** A subscription's budgets, once a call its session key signed names it: as kept, unless they fund no `serviceId`. */
-  private async budgetsOf(subscriptionId: string, serviceId: string): Promise<ServiceBudget[]> {
-    const id = subscriptionId.toLowerCase();
-    const kept = this.budgets.get(id);
-    if (kept?.some((b) => b.serviceId.toLowerCase() === serviceId)) return kept;
-    const budgets = await this.deps.chain.getBudgets(subscriptionId);
-    if (this.subscriptions.has(id)) this.budgets.set(id, budgets);
-    return budgets;
+  private async budgetsOf(entry: SubscriptionEntry, serviceId: string): Promise<ServiceBudget[]> {
+    if (entry.budgets?.some((b) => b.serviceId.toLowerCase() === serviceId)) return entry.budgets;
+    entry.budgets = await this.deps.chain.getBudgets(entry.id);
+    return entry.budgets;
   }
 
-  /** Forget the subscriptions of epochs before `epoch`, their budgets, and the ids found missing a while ago. */
+  /** Keep unfinished reads, current subscriptions and recently missing ids. */
   private forgetSubscriptionsBefore(epoch: number): void {
     const now = Date.now();
-    for (const [id, kept] of this.subscriptions) {
-      if (kept.subscription ? kept.subscription.epoch < epoch : kept.missingUntil <= now) {
+    for (const [id, { expiry }] of this.subscriptions) {
+      if (expiry && ('epoch' in expiry ? expiry.epoch < epoch : expiry.missingUntil <= now)) {
         this.subscriptions.delete(id);
-        this.budgets.delete(id);
       }
     }
   }

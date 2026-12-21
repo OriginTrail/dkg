@@ -254,6 +254,29 @@ async function requestStatusWithAgent(
   }
 }
 
+describe('/api/status relay overrides', () => {
+  it.each([
+    { nodeRole: 'edge', enableRelayServer: true },
+    { nodeRole: 'core', enableRelayServer: false },
+  ])('reports the $nodeRole role with enableRelayServer=$enableRelayServer', async ({ nodeRole, enableRelayServer }) => {
+    const getRelayStats = vi.fn(() => ({
+      capacity: 100, reservationCount: 3, activeCircuits: 2, bytesIn: 4n, bytesOut: 5n,
+    }));
+    const { status, body } = await requestStatusWithAgent(
+      { node: { libp2p: { getConnections: () => [] }, getRelayStats } },
+      { nodeRole, enableRelayServer },
+    );
+    expect(status).toBe(200);
+    expect(body.nodeRole).toBe(nodeRole);
+    expect(body.relay.isCore).toBe(nodeRole === 'core');
+    expect(getRelayStats).toHaveBeenCalledTimes(enableRelayServer ? 1 : 0);
+    expect(body.relay).toMatchObject({
+      reservationsHeld: enableRelayServer ? 3 : 0,
+      reservationCapacity: enableRelayServer ? 100 : null,
+    });
+  });
+});
+
 describe('/api/wallets/balances governed transport', () => {
   const hubAddress = '0x1111111111111111111111111111111111111111';
   const tokenAddress = '0x2222222222222222222222222222222222222222';
@@ -1862,6 +1885,18 @@ describe('/api/status effective sync lifecycle switches', () => {
       { vmReconcilerEnabled: false },
     ));
     expect(overridden.body.syncLifecycle.vmReconcilerEnabled).toBe(true);
+  });
+
+  it('only collects graph retry pressure for node administrators', async () => {
+    let calls = 0;
+    const agent = { getVmRefreshPressure() { calls++; return { graphs: [], omittedGraphs: 0 }; } };
+    const guest = await requestStatusWithAgent(agent, {}, '/api/status', null, undefined, undefined,
+      undefined, undefined, requestAuthentication({ kind: 'anonymous' }));
+    expect(guest.status).toBe(200);
+    expect(guest.body).not.toHaveProperty('vmRefreshPressure');
+    expect(calls).toBe(0);
+    expect((await requestStatusWithAgent(agent)).body.vmRefreshPressure).toEqual({ graphs: [], omittedGraphs: 0 });
+    expect(calls).toBe(1);
   });
 
   it('reports the agent VM promotion state and omits it for agents without it', async () => {

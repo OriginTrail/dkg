@@ -14,29 +14,11 @@
 //
 // Exit status: 0 when the command did what it says, 1 otherwise.
 import { readFileSync } from 'node:fs';
-import { quadsToNQuads } from '../packages/storage/dist/index.js';
+import { openLargeCatalogStore, removeLargeCatalogGraphs } from './lib/large-catalog-store.mjs';
 import {
   AGENT, FIXTURE_QUERIES, FIXTURE_READS, SMALL_CONTEXT_GRAPH,
-  expectedSubjects, fixtureAssets, loadLargeCatalog, unrelatedGraphNames,
+  expectedSubjects, fixtureAssets, loadLargeCatalog,
 } from '../packages/query/test-live/large-catalog-fixture.ts';
-
-const SPARQL_UPDATE = 'application/sparql-update; charset=utf-8';
-
-/** Where to send a bulk load and an update, for each store the devnet configures. */
-function storeEndpoints(kind, url) {
-  if (kind === 'blazegraph') return { load: url, loadType: 'text/x-nquads', update: url };
-  if (kind === 'oxigraph-server') {
-    const base = url.replace(/\/+$/, '');
-    return { load: `${base}/store`, loadType: 'application/n-quads', update: `${base}/update` };
-  }
-  throw new Error(`Unknown store kind: ${kind}`);
-}
-
-async function post(url, contentType, body) {
-  const response = await fetch(url, { method: 'POST', headers: { 'Content-Type': contentType }, body,
-    signal: AbortSignal.timeout(300_000) });
-  if (!response.ok) throw new Error(`${url} answered HTTP ${response.status}: ${(await response.text()).slice(0, 300)}`);
-}
 
 function readToken(file) {
   const token = readFileSync(file, 'utf8').split('\n').map(line => line.trim()).find(line => line && !line.startsWith('#'));
@@ -100,31 +82,21 @@ async function waitForSharedMemory(api, token, assets) {
 
 const commands = {
   async load(kind, url) {
-    const { load, loadType } = storeEndpoints(kind, url);
-    const fixture = await loadLargeCatalog({ insert: quads => post(load, loadType, `${quadsToNQuads(quads)}\n`) });
-    console.log(JSON.stringify({ loaded: fixture.graphCount, catalogBytes: fixture.catalogBytes,
-      seconds: Math.round(fixture.loadMs / 100) / 10 }));
-    return true;
+    const store = openLargeCatalogStore(kind, url);
+    try {
+      const fixture = await loadLargeCatalog(store);
+      console.log(JSON.stringify({ loaded: fixture.graphCount, catalogBytes: fixture.catalogBytes,
+        seconds: Math.round(fixture.loadMs / 100) / 10 }));
+      return true;
+    } finally { await store.close(); }
   },
 
   async remove(kind, url) {
-    // By name, a batch at a time: the update touches only the graphs that load wrote.
-    const { update } = storeEndpoints(kind, url);
-    let removed = 0;
-    let batch = [];
-    const flush = async () => {
-      if (!batch.length) return;
-      await post(update, SPARQL_UPDATE, batch.map(graph => `DROP SILENT GRAPH <${graph}>`).join(' ;\n'));
-      removed += batch.length;
-      batch = [];
-    };
-    for (const graph of unrelatedGraphNames()) {
-      batch.push(graph);
-      if (batch.length === 2_000) await flush();
-    }
-    await flush();
-    console.log(JSON.stringify({ removed }));
-    return true;
+    const store = openLargeCatalogStore(kind, url);
+    try {
+      console.log(JSON.stringify({ removed: await removeLargeCatalogGraphs(store) }));
+      return true;
+    } finally { await store.close(); }
   },
 
   async check(api, tokenFile) {

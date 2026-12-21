@@ -6,6 +6,9 @@ import { contextGraphStorageOwnerCandidates, READ_GRAPH_SEGMENT, readGraphIri, r
 import {
   ATOMIC_GRAPH_REPLACE_STAGING_PREFIX,
   BlazegraphStore,
+  ChangelogStore,
+  PreparedSubjectProjection,
+  tryReplaceSubjectProjection,
   GraphSetIndexStore,
   OxigraphStore,
   OxigraphWorkerStore,
@@ -128,12 +131,16 @@ describe('read-graph partition names in storage', () => {
   it('has the HTTP adapters refuse any dataset restriction, an empty one too', async () => {
     const blazegraph = new BlazegraphStore('http://127.0.0.1:1/blazegraph/namespace/kb/sparql');
     const http = new SparqlHttpStore({ queryEndpoint: 'http://127.0.0.1:1/query' });
-    for (const store of [blazegraph, http]) {
+    const fetched = vi.spyOn(globalThis, 'fetch');
+    const every = 'SELECT * WHERE { ?s ?p ?o }';
+    try {
       for (const withheldGraphRoots of [[], ['urn:root']]) {
-        const error = await store.query('SELECT * WHERE { ?s ?p ?o }', { withheldGraphRoots }).then(() => undefined, (caught: unknown) => caught);
-        expect(isQueryDatasetUnrestrictedError(error)).toBe(true);
+        const reads = [blazegraph.query(every, { withheldGraphRoots }), blazegraph.streamSelect(every, { withheldGraphRoots }),
+          blazegraph.longSelect(every, { withheldGraphRoots }), http.query(every, { withheldGraphRoots })];
+        for (const read of reads) expect(isQueryDatasetUnrestrictedError(await read.then(() => undefined, (caught: unknown) => caught))).toBe(true);
       }
-    }
+      expect(fetched).not.toHaveBeenCalled();
+    } finally { fetched.mockRestore(); }
     expect(isQueryDatasetUnrestrictedError(new Error('other'))).toBe(false);
   });
 
@@ -387,6 +394,39 @@ describe('the read-graph partition guard', () => {
     // The adapter lists in its own order, which depends on what was inserted.
     expect((await readGraphPartitionMaintenanceStore(planted).listGraphs()).sort())
       .toEqual((await readGraphPartitionMaintenanceStore(plain).listGraphs()).sort());
+  });
+
+  it.each([false, true])('accepts partition references as data on a factory store with changelog=%s', async changelog => {
+    const store = await createTripleStore({ backend: 'oxigraph', changelog });
+    opened.push(store);
+    const raw = readGraphPartitionMaintenanceStore(store);
+    const root = 'urn:curator';
+    const reference = quad(META, root, STATE);
+    const prepared = new PreparedSubjectProjection({ graph: META, root, keepPredicates: [] }, [reference]);
+    expect(await tryReplaceSubjectProjection(store, prepared)).toBe(true);
+    expect(await raw.query(`ASK { GRAPH <${META}> { <${root}> <urn:p> <${STATE}> } }`))
+      .toEqual({ type: 'boolean', value: true });
+
+    const dispatch = vi.spyOn(raw, 'update');
+    const target = new PreparedSubjectProjection({ graph: STATE, root, keepPredicates: [] }, [quad(STATE, root)]);
+    await expect(tryReplaceSubjectProjection(store, target)).rejects.toBeInstanceOf(ReadGraphPartitionWriteError);
+    // Arbitrary SPARQL still gets the conservative text check, even with an accurate graph hint.
+    await expect(store.update!(PreparedSubjectProjection.read(prepared).statement, {
+      writtenGraphs: [META], touchedGraphs: [META],
+    })).rejects.toBeInstanceOf(ReadGraphPartitionWriteError);
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('refuses a prepared projection targeting a partition before the inner mutation', async () => {
+    const raw = new OxigraphStore();
+    opened.push(raw);
+    const log = new ChangelogStore(raw);
+    const commit = vi.spyOn(log, 'replaceSubjectProjection');
+    const guarded = new ReadGraphPartitionStore(log);
+    const projection = new PreparedSubjectProjection({ graph: STATE, root: 'urn:s', keepPredicates: [] }, []);
+    await expect(guarded.replaceSubjectProjection!(projection)).rejects.toBeInstanceOf(ReadGraphPartitionWriteError);
+    expect(commit).not.toHaveBeenCalled();
+    expect(await log.headSeq()).toBe(0);
   });
 
   it('exposes each optional capability exactly when the store below has it', () => {

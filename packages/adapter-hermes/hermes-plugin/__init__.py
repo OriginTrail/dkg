@@ -30,6 +30,7 @@ from urllib.parse import urlencode
 
 from agent.memory_provider import MemoryProvider
 from tools.registry import tool_error
+from .rdf_object_normalization import is_rdf_term as _is_rdf_term, quote_literal as _quote_literal
 
 logger = logging.getLogger(__name__)
 
@@ -895,6 +896,23 @@ DKG_SUB_GRAPH_LIST_SCHEMA = {
     },
 }
 
+def _sub_graph_scope_error(args: Dict[str, Any]) -> Optional[str]:
+    if "sub_graph_name" not in args:
+        return None
+    name = args["sub_graph_name"]
+    if not isinstance(name, str) or not name or name.startswith("_") or name in ("context", "assertion", "draft") or re.search(r'[<>"{}|^`\\\s/]', name):
+        return '"sub_graph_name" must be a non-empty, non-reserved flat name safe for IRIs.'
+    return None
+
+
+def _concrete_context_graph_id(value: Any) -> str:
+    """The one context graph a value names, normalized; '' when the daemon would read
+    every graph instead (an empty id, or its unscoped 'all' sentinel)."""
+    from .client import _normalize_context_graph_id
+    normalized = _normalize_context_graph_id(value)
+    return "" if normalized == "all" else normalized
+
+
 MEMORY_SEARCH_SCHEMA = {
     "name": "memory_search",
     "description": (
@@ -905,6 +923,7 @@ MEMORY_SEARCH_SCHEMA = {
         "type": "object",
         "properties": {
             "query": {"type": "string", "description": "Free-text search query."},
+            "sub_graph_name": {"type": "string", "description": "Restrict only the project memory layers to this subgraph; agent-context recall keeps its scope."},
             "limit": {"type": "integer", "description": "Max results, default 20, capped at 100."},
             "context_graph_id": {"type": "string", "description": "Optional context graph override. " + EXISTING_CONTEXT_GRAPH_ID_DESCRIPTION},
         },
@@ -1635,8 +1654,13 @@ class DKGMemoryProvider(MemoryProvider):
             return tool_error('"semantics" must be merged or per-asset.')
         if view and not _first_text(args, "context_graph_id"):
             return tool_error(f'"view: {view}" requires "context_graph_id".')
-        if view and _first_text(args, "sub_graph_name"):
-            return tool_error('"sub_graph_name" cannot be combined with view-based dkg_query routing.')
+        scope_error = _sub_graph_scope_error(args)
+        if scope_error:
+            return tool_error(scope_error)
+        if "sub_graph_name" in args and not _concrete_context_graph_id(cg):
+            return tool_error('"sub_graph_name" requires a concrete context graph, not "all" or an empty id.')
+        if args.get("assertion_name") is not None and view != "working-memory":
+            return tool_error('"assertion_name" requires view: working-memory.')
         if args.get("agent_address") is not None and not isinstance(args.get("agent_address"), str):
             return tool_error('"agent_address" must be a string.')
         if isinstance(args.get("agent_address"), str) and not args.get("agent_address", "").strip():
@@ -1663,6 +1687,15 @@ class DKGMemoryProvider(MemoryProvider):
         return json.dumps(result)
 
     def _handle_memory_search(self, args: Dict[str, Any]) -> str:
+        scope_error = _sub_graph_scope_error(args)
+        if scope_error:
+            return tool_error(scope_error)
+        sub_graph_name = args.get("sub_graph_name")
+        project = _first_text(args, "context_graph_id") or self._context_graph
+        if sub_graph_name is not None and _concrete_context_graph_id(project) in ("", AGENT_CONTEXT_GRAPH_ID):
+            return tool_error('"sub_graph_name" requires a project context graph distinct from agent-context, not "all" or an empty id.')
+        if sub_graph_name is not None and (self._offline or not self._client):
+            return tool_error("Project subgraph recall is unavailable while the daemon is offline.")
         query = _first_text(args, "query")
         if len(query) < 2:
             return tool_error("query must be at least 2 characters.")
@@ -1698,6 +1731,7 @@ class DKGMemoryProvider(MemoryProvider):
                     sparql,
                     cg,
                     view=view,
+                    **({"sub_graph_name": sub_graph_name} if sub_graph_name is not None and cg == project_context_graph and cg != "agent-context" else {}),
                     agent_address=agent_address if view == "working-memory" else None,
                 )
                 if _client_result_failed(result):
@@ -1723,6 +1757,8 @@ class DKGMemoryProvider(MemoryProvider):
                     })
 
         if not hits and successful_queries == 0:
+            if sub_graph_name is not None:
+                return tool_error("All memory query layers failed; project subgraph recall is unavailable.")
             fallback = _cache_memory_search(query, self._cache, limit)
             fallback["scope"] = project_context_graph if project_context_graph != "agent-context" else None
             return json.dumps(fallback)
@@ -2718,27 +2754,10 @@ def _is_uri(value: str) -> bool:
     return bool(value) and any(value.startswith(prefix) for prefix in ("http://", "https://", "urn:", "did:"))
 
 
-# #1265 cross-adapter create/write one-shot quad-object contract. Shares the
-# URI/blank-node/literal CLASSIFICATION and angle-bracket stripping with MCP's
-# normalizeRdfObject/isRdfTerm (mcp-dkg assertions.ts) and core's
-# normalizeDkgPublisherObject/isDkgRdfTerm (publisher-extension.ts) — keep that
-# classification in sync. NOTE: literal escaping is Hermes-local (_quote_literal
-# also UCHAR-escapes ASCII control bytes; MCP/core escape only the ECHAR set), so
-# this is not a byte-for-byte parity guarantee for control-byte literals.
-_RDF_URI_SCHEME_RE = re.compile(r"^(?:https?://|urn:|did:)", re.IGNORECASE)
-
-
 def _strip_angle_brackets(term: str) -> str:
     """`<urn:foo>` -> `urn:foo`. Mirrors the MCP/OpenClaw bracket strip applied to
     subject/predicate/object before classification, so a bracketed URI stays a URI."""
     return term[1:-1] if len(term) >= 2 and term.startswith("<") and term.endswith(">") else term
-
-
-def _is_rdf_term(value: str) -> bool:
-    """Object-term predicate for the create/write one-shot (parity with MCP isRdfTerm /
-    core isDkgRdfTerm): a CASE-INSENSITIVE http(s)/urn/did URI, a blank node (`_:`), or an
-    already-quoted literal (`"`). Anything else is a bare literal to quote + ECHAR-escape."""
-    return bool(_RDF_URI_SCHEME_RE.match(value)) or value.startswith("_:") or value.startswith('"')
 
 
 def _escape_sparql(text: str) -> str:
@@ -2863,44 +2882,6 @@ def _normalize_wm_agent_address(agent_address: str) -> str:
 
 def _required_cg_and_name(args: Dict[str, Any]) -> tuple[str, str]:
     return _first_text(args, "context_graph_id"), _first_text(args, "name")
-
-
-_ECHAR_REPLACEMENTS = {
-    "\b": "\\b",
-    "\t": "\\t",
-    "\n": "\\n",
-    "\f": "\\f",
-    "\r": "\\r",
-}
-
-
-def _quote_literal(value: str) -> str:
-    """
-    Wrap a free-text string as an N-Triples literal.
-
-    Escapes the full set the daemon's storage parser requires:
-    * the two structural ECHARs (`\\` and `"`) first, so subsequent
-      escape introducers don't get themselves doubled;
-    * the five common ECHAR control bytes (`\\b`, `\\t`, `\\n`, `\\f`, `\\r`);
-    * every remaining ASCII control byte (0x00-0x1F and 0x7F) as a
-      `\\uXXXX` UCHAR escape — without this, inputs containing NUL,
-      VT, DEL, etc. produce an invalid literal that the parser rejects.
-
-    Mirrors the OpenClaw side of the parity hardening (PR #413, defensive
-    post-pass over `escapeDkgRdfLiteral`). The TypeScript canonical helper
-    has the same gap upstream — see issue #416.
-    """
-    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
-    out: List[str] = []
-    for ch in escaped:
-        code = ord(ch)
-        if ch in _ECHAR_REPLACEMENTS:
-            out.append(_ECHAR_REPLACEMENTS[ch])
-        elif code < 0x20 or code == 0x7F:
-            out.append(f"\\u{code:04X}")
-        else:
-            out.append(ch)
-    return '"' + "".join(out) + '"'
 
 
 def _uri_segment(value: Any, fallback: str) -> str:

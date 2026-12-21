@@ -1,3 +1,4 @@
+import { observeSnapshot, type SnapshotValidationEvidence } from './workspace-snapshot-validation.js';
 import { PressureSnapshotCollector } from './pressure-snapshot-collector.js';
 import { resolveSnapshotGarbageCollectionConfig, snapshotGarbageCollectionWatermarks, DEFAULT_SNAPSHOT_GC_REFERENCE_FILESYSTEM_BYTES, type ResolvedSnapshotGarbageCollectionConfig } from './workspace-snapshot-gc-config.js';
 import { InvalidWorkspaceSnapshotError } from './workspace-snapshot-error.js';
@@ -16,7 +17,7 @@ import type { Dirent } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import type { Quad } from '@origintrail-official/dkg-storage';
-import { withSnapshotSource, readSnapshotSource, readSnapshotFileIdentity, sameSnapshotSource, sameSnapshotFileIdentity, snapshotPath, SnapshotSourceChangedError, type OpenedSnapshotSource, type SnapshotFileSource, type SnapshotFileIdentity, type SnapshotFileReader } from './workspace-snapshot-source.js';
+import { withSnapshotSource, readSnapshotSource, readSnapshotFileIdentity, sameSnapshotFileIdentity, snapshotPath, SnapshotSourceChangedError, type OpenedSnapshotSource, type SnapshotFileIdentity, type SnapshotFileReader } from './workspace-snapshot-source.js';
 import { BoundedLruCache } from '@origintrail-official/dkg-core';
 import { snapshotHash, snapshotLifecycleGate, type WorkspaceSnapshotLifecycle } from './workspace-snapshot-lifecycle.js';
 export interface SharedMemoryPublicSnapshotStorageConfig {
@@ -166,9 +167,7 @@ interface SnapshotPageIndexCore {
 }
 
 export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshotStore {
-  private readonly validationCache = new BoundedLruCache<string, {
-    source: SnapshotFileSource; digest: string; count: number;
-  }>(2048);
+  private readonly validationCache = new BoundedLruCache<string, SnapshotValidationEvidence>(2048);
   private readonly pageIndexCache = new BoundedLruCache<string, Promise<SnapshotPageIndexCore>>(SNAPSHOT_PAGE_INDEX_CACHE_MAX);
   private readonly pendingWrites = new Map<
     string,
@@ -345,7 +344,10 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
 
   /** Lease-free primitive over the source already opened by the owning operation. */
   private async readSnapshot(source: OpenedSnapshotSource, ref: string): Promise<Quad[] | null> {
-    const raw = await readSnapshotSource(source);
+    return this.parseSnapshot(source, ref, await readSnapshotSource(source));
+  }
+
+  private parseSnapshot(source: OpenedSnapshotSource, ref: string, raw: string): Quad[] | null {
     return source.reference.format === 'nq'
       ? parseWorkspacePublicSnapshotNQuads(raw, ref)
       : parseLegacyJsonSnapshot(raw, ref);
@@ -358,17 +360,12 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
     try {
       return await this.withActiveSnapshotSource(hash, async source => {
         if (source === null) { this.validationCache.delete(hash); return false; }
-        const cached = this.validationCache.get(hash);
-        if (cached && sameSnapshotSource(cached.source, source.reference)) {
-          await source.assertCurrent();
-          return cached.digest === expectedDigest && cached.count === expectedCount;
-        }
-        this.validationCache.delete(hash);
-        const quads = await this.readSnapshot(source, ref);
-        if (quads === null) return false;
-        const observed = { count: quads.length, digest: workspacePublicQuadsDigest(quads) };
-        await source.assertCurrent();
-        this.validationCache.set(hash, { source: source.reference, ...observed });
+        const observed = await observeSnapshot(source, this.validationCache.get(hash), raw => {
+          const quads = this.parseSnapshot(source, ref, raw);
+          return quads && { count: quads.length, digest: workspacePublicQuadsDigest(quads) };
+        });
+        if (!observed) { this.validationCache.delete(hash); return false; }
+        this.validationCache.set(hash, observed);
         return observed.digest === expectedDigest && observed.count === expectedCount;
       });
     } catch {

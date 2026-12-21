@@ -235,7 +235,7 @@ async function offAndOn(ctx: Ctx, c: Contracts, S: bigint, C: bigint): Promise<{
   check(
     `switch off: token ${pOff.tokenId}'s claim pays the publishing pool alone, ${fmt(lost)} TRAC less than with the switch on: its share of node ${nOff}'s pool gross in ${S}`,
     lost > 0n && lost === shareWith - shareWithout,
-    `${fmt(claimOff.reward)} TRAC (switch on: ${fmt(claimOn.reward)})`,
+    `${fmt(claimOff.reward)} TRAC (switch on: ${fmt(claimOn.reward)}); lost ${lost} wei, the model's ${shareWith - shareWithout} wei (with ${shareWith}, without ${shareWithout})`,
   );
   check(
     `switch off: the claim split node ${nOff}'s ${S} without the pool`,

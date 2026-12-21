@@ -468,6 +468,37 @@ describe('VM reconcile that goes on without a read the node did not send', () =>
     }
   });
 
+  it.each([false, true])('admits timer sweeps after real pending passes, mixed refusal=%s', async mixed => {
+    const host = await subscribedHost({
+      assets: 2,
+      count: scripted<[bigint], bigint>(() => 2n),
+      ordinal: async (_id, index) => {
+        if (mixed && index === 1n) throw notSent('cgStorage.getContextGraphKaAt');
+        throw reverted();
+      },
+    });
+    let now = 1_000;
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const sweep = async () => {
+      host.runtime.scheduleSweep([localCgId], [], () => true);
+      await host.runtime.waitForIdle();
+    };
+    try {
+      await sweep();
+      await sweep();
+      expect(host.ordinal).toHaveBeenCalledTimes(4);
+      now += 119_999;
+      await sweep();
+      expect(host.ordinal).toHaveBeenCalledTimes(mixed ? 6 : 4);
+      now += 1;
+      await sweep();
+      expect(host.ordinal).toHaveBeenCalledTimes(mixed ? 8 : 6);
+    } finally {
+      clock.mockRestore();
+      await host.close();
+    }
+  });
+
   it('asks again when an ordinal was not resolved, but not when the chain answered for it', async () => {
     let refused = 1;
     const host = await subscribedHost({

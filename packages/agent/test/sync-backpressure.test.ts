@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { backpressureRegistry, createOperationContext, getMetrics } from '@origintrail-official/dkg-core';
 import { getSyncBackpressureSnapshot, resolveSyncGlobalBackpressure, SyncBackpressureBusyError, syncAdmissionWouldBeRefused, withGlobalSyncBackpressure } from '../src/sync/backpressure.js';
 import { LifecycleSyncMethods } from '../src/dkg-agent-lifecycle.js';
@@ -374,11 +374,22 @@ describe('sync backpressure', () => {
     const second = withGlobalSyncBackpressure({ policy, ctx, label: 'second' }, async () => undefined);
     await tick();
     expect(syncAdmissionWouldBeRefused(policy)).toBe(true);
-    expect(syncAdmissionWouldBeRefused(
-      resolveSyncGlobalBackpressure({ syncGlobalMaxInflight: 0 }),
-    )).toBe(false);
-    releaseFirst();
-    await Promise.all([first, second]);
+    // A disabled caller cannot bypass an active process limit. Once drained,
+    // admission may be disabled and the probe again reports no refusal.
+    const disabled = resolveSyncGlobalBackpressure({ syncGlobalMaxInflight: 0 });
+    const work = vi.fn(async () => 'done');
+    const runDisabled = () => withGlobalSyncBackpressure({ policy: disabled, ctx, label: 'disabled' }, work);
+    try {
+      expect(() => syncAdmissionWouldBeRefused(disabled)).toThrow(/Incompatible/);
+      await expect(runDisabled()).rejects.toThrow(/Incompatible/);
+      expect(work).not.toHaveBeenCalled();
+    } finally {
+      releaseFirst();
+      await Promise.all([first, second]);
+    }
+    expect(syncAdmissionWouldBeRefused(disabled)).toBe(false);
+    await expect(runDisabled()).resolves.toBe('done');
+    expect(work).toHaveBeenCalledOnce();
     expect(syncAdmissionWouldBeRefused(policy)).toBe(false);
   });
 

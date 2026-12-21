@@ -1,3 +1,4 @@
+import { programBindingFor } from './semantic-runtime-configuration.js';
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
 import type { SemanticRuntimeConfig } from '@origintrail-official/dkg-semantic-runtime';
 import { canonicalProgramInputs } from './semantic-runtime-bound-invocation.js';
@@ -24,7 +25,7 @@ export function createNativeCallbackAuthority({ agent, runtime, config, graphId,
   config: SemanticRuntimeConfig; graphId: string; caller: string;
 }) {
   const denied = () => new SemanticProgramError('PROGRAM_AUTHORITY_REVOKED', 'Original Program invocation authority is unavailable', 403);
-  const bindingFor = (operationIri: string) => config.programBindings?.find(b => b.contextGraphId === graphId && b.operationIri === operationIri);
+  const bindingFor = (operationIri: string) => programBindingFor(config, graphId, operationIri);
   return {
     capture(workflow: { kaRef: string; sourceHash: string }, invocationId: string, input: unknown): NativeCallbackAuthority {
       const binding = bindingFor(workflow.kaRef);

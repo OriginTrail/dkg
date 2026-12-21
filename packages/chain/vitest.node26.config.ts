@@ -5,7 +5,7 @@ import { defineConfig } from 'vitest/config';
 export default defineConfig({
   test: {
     allowOnly: false,
-    include: ['node26/**/*.test.ts'],
+    include: ['node26/**/*.test.ts', '../http-utils/test/fetch-brotli-refusal.test.ts'],
     testTimeout: 30_000,
     maxWorkers: 1,
   },

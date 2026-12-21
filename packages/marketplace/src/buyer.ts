@@ -9,9 +9,9 @@
  *   what the chain says now: the pool is live, the epoch is the current one or
  *   the next, and for a wallet, its TRAC covers the value. For an account, the
  *   checks of the contracts, in their order: the account can pay for services
- *   (not expired, no treasury wired, and not scheduled in full unless
- *   `ServiceSubscriptions` 1.4.0 or later and `PublishingConviction` 10.4.0
- *   or later are registered), service spending is on, the
+ *   (not expired, no treasury wired before `ServiceSubscriptions` 1.5.0 and
+ *   `PublishingConviction` 10.5.0, which pay its fee, and not scheduled in
+ *   full before 1.4.0 and 10.4.0), service spending is on, the
  *   grant to the buyer wallet is live and lasts past the subscription's start,
  *   the cost fits the grant's limit, and it fits the billing window's allowance
  *   (for an account scheduled in full, its base up to the cap per window, and

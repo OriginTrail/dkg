@@ -5,6 +5,9 @@ export const RFC64_UNIT_TESTS = [
   "test/finalized-private-placement-owner-lanes.test.ts",
   "test/rfc64-catalog-repair-pressure.test.ts",
   "test/rfc64-catalog-repair-diagnostics.test.ts",
+  "test/rfc64-catalog-repair-persisted-revision.integration.test.ts",
+  "test/rfc64-catalog-repair-resolver-diagnostics.test.ts",
+  "test/rfc64-catalog-repair-cancellation.integration.test.ts",
   // #3134 — a full author catalog refuses a new asset once, visibly, and is not retried on a timer.
   "test/rfc64-author-catalog-capacity.test.ts",
   "test/rfc64-full-catalog-parking.test.ts",

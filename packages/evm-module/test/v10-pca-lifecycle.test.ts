@@ -1149,6 +1149,25 @@ describe('@integration V10 PCA lifecycle (DKGPublishingConvictionNFT)', function
       ...overrides,
     });
 
+  for (const delta of [-1, 1]) {
+    it(`initial publish spends wallet TRAC when the lifetime differs from the PCA lock by ${delta} epoch`, async () => {
+      const setup = await setupRegisteredAgentPublish();
+      const epochs = setup.epochs + delta;
+      expect(epochs).to.be.greaterThan(0);
+      const tokenAmount = ethers.parseEther('1000');
+      const { creator } = setup;
+      await Token.mint(creator.address, tokenAmount);
+      await Token.connect(creator).approve(await KAV10.getAddress(), tokenAmount);
+      const before = await Token.balanceOf(creator.address);
+      const params = await buildBasePublishParams(setup, 'pca-explicit-lifetime', {
+        epochs,
+        tokenAmount,
+      });
+      await (await KAV10.connect(creator).publish(params)).wait();
+      expect(before - (await Token.balanceOf(creator.address))).to.equal(tokenAmount);
+    });
+  }
+
   it('greenfield: publish reverts InvalidKnowledgeAssetsAmount unless exactly one KA is minted per tx', async () => {
     const setup = await setupRegisteredAgentPublish();
     // The author attestation does NOT commit to knowledgeAssetsAmount, so the

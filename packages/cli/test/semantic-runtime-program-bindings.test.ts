@@ -1,3 +1,4 @@
+import { SemanticProgramConfiguration } from '../src/semantic-runtime-configuration.js';
 import { createHash } from 'node:crypto';
 
 import { DKGAgent } from '@origintrail-official/dkg-agent';
@@ -124,6 +125,32 @@ function fixture(layer: 'wm' | 'swm' | 'vm' = 'swm') {
 }
 
 describe('tenant Program bindings', () => {
+  it('executes and revokes a selected approval among 5001 grants without catalog scans', async () => {
+    const f = fixture();
+    const runtime = await f.start();
+    const manager = new SemanticProgramConfiguration(runtime.store, f.config);
+    for (let i = 0; i < 5000; i++) {
+      const binding = { ...f.binding, operationIri: `urn:catalog:operation:${String(i).padStart(6, '0')}` };
+      manager.write('binding', dataGraph, binding.operationIri, binding, 0, executor);
+    }
+    const selectedWriteStart = performance.now();
+    manager.write('binding', dataGraph, operation, f.binding, 0, executor);
+    const selectedWriteMs = performance.now() - selectedWriteStart;
+    // A scan or full-array validation is a regression even on fast machines.
+    const array = f.config.programBindings!;
+    const find = vi.spyOn(array, 'find').mockImplementation(() => { throw Error('catalog scan'); });
+    const filter = vi.spyOn(array, 'filter').mockImplementation(() => { throw Error('catalog scan'); });
+    const started = performance.now();
+    await expect(f.invoke(runtime)).resolves.toMatchObject({ persisted: true });
+    const invocationMs = performance.now() - started;
+    expect(f.readData).toHaveBeenCalledOnce();
+    manager.write('binding', dataGraph, operation, { ...f.binding, enabled: false }, 1, executor);
+    await expect(f.invoke(runtime)).rejects.toMatchObject({ code: 'PROGRAM_INVOCATION_FORBIDDEN' });
+    expect(f.readData).toHaveBeenCalledOnce();
+    find.mockRestore(); filter.mockRestore();
+    console.info(JSON.stringify({ catalogSize: 5001, selectedWriteMs, invocationMs, runtime: 'real Wasm; fixture graph transport' }));
+  });
+
   it('executes a wallet-signed inbox operation with real Wasm, retries once and enforces tenant revocation', async () => {
     const f = fixture();
     const privateKey = `0x${'01'.padStart(64, '0')}`;
