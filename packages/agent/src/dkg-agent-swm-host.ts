@@ -2960,9 +2960,9 @@ export class SwmHostModeMethods extends DKGAgentBase {
       // we persist the new on-chain id. A bare `onChainId` overwrite would keep
       // the old `lastReconciledOrdinal`, making the sweep resume at the prior
       // graph's ordinal and permanently skip the new graph's early KAs.
-      this.bindSubscriptionOnChainId(localCgId, existing, numericStr);
-      existing.coreHosted = true;
-      next = existing;
+      if (this.subscribedContextGraphs.get(localCgId) !== existing) return 'namespace-conflict';
+      next = { ...existing, coreHosted: true };
+      this.bindSubscriptionOnChainId(localCgId, next, numericStr);
     } else {
       next = {
         syncMode: 'always-on',

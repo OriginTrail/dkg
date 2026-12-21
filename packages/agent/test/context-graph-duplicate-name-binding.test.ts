@@ -235,6 +235,8 @@ describe('duplicate Context Graph name hash observations', () => {
       accessPolicy: 0, publishPolicy: 1, nameHash: NAME_HASH,
     });
     const replacementId = replacement.contextGraphId.toString();
+    const before = f.internals.subscribedContextGraphs.get(LOCAL_ID)!;
+    const snapshot = { ...before };
     // The mock point-read checks only map membership; model the fixture's
     // retired flag explicitly, as core-fills-gap's verified-rebind control does.
     const active = vi.spyOn(f.chain, 'isContextGraphActiveOnChain')
@@ -245,6 +247,8 @@ describe('duplicate Context Graph name hash observations', () => {
     await f.drainPersistence();
 
     expect(active).toHaveBeenCalledWith(BigInt(OWNED_ID));
+    expect(before).toEqual(snapshot);
+    expect(f.internals.subscribedContextGraphs.get(LOCAL_ID)).not.toBe(before);
     expect(f.internals.subscribedContextGraphs.get(LOCAL_ID)).toMatchObject({
       subscribed: false, coreHosted: true, onChainId: replacementId,
       lastReconciledOrdinal: 0,

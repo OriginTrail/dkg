@@ -290,18 +290,17 @@ describe('a subscription write that changes nothing', () => {
     expect(isContextGraphSubscriptionStoredAgain(second, recreated)).toBe(false);
   });
 
-  it('stores a new row for a caller that changed the stored row in place and writes it back', async () => {
+  it('keeps an unchanged rehydration commit and replaces a changed copy', async () => {
     const { agent, rows } = await node('catalog');
     const contextGraphId = 'in-place-then-write';
     const first = agent.subscribeToContextGraph(contextGraphId, { syncMode: 'always-on' });
 
-    // What recording a hosted graph does: it edits the live row and stores it.
-    first.coreHosted = true;
-    const written = agent.setContextGraphSubscription(contextGraphId, first, { persist: false });
-
+    expect(agent.setContextGraphSubscription(contextGraphId, first, { persist: false })).toBe(first);
+    const written = agent.setContextGraphSubscription(contextGraphId, { ...first, coreHosted: true }, { persist: false });
     expect(written).not.toBe(first);
     expect(rows.get(contextGraphId)).toBe(written);
-    expect(written).toEqual(first);
+    expect(written.coreHosted).toBe(true);
+    expect(first.coreHosted).not.toBe(true);
   });
 
   it('stores a new row when a repeated subscribe changes the lifetime or the binding', async () => {

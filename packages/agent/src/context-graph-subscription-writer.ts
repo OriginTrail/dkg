@@ -52,9 +52,9 @@ export function projectContextGraphSubscriptionWrite(input: {
   };
   // A write that changes nothing keeps the stored row. Work in flight holds
   // that object to learn of a change, and a repeated subscribe is not one.
-  // A caller that hands the stored row itself back may have changed it in
-  // place; what it changed cannot be told, so that write is a new row.
-  const canonicalNext = previous !== undefined && next !== previous
+  // Rehydration can commit an already installed row. A binding change
+  // is prepared on a copy so the previous state remains observable.
+  const canonicalNext = previous !== undefined
     && contextGraphSubscriptionRowsEqual(previous, nextRow)
     ? previous
     : nextRow;
