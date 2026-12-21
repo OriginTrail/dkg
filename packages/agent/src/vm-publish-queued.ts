@@ -6,7 +6,7 @@ import type { DKGAgent } from './dkg-agent.js';
 import { executeSealedKnowledgeAssetVmUpdate, validateVmPublishDeployment } from './vm-publish-workflow.js';
 import { admitQueuedCatalogPublicationV1 } from './internal/queued-catalog-publication-admission.js';
 import { finalizeQueuedKnowledgeAssetVmPublish } from './queued-publish-finalization.js';
-import { planKnowledgeAssetVmPublication, assertionSealFromQueuedKnowledgeAssetVmPublishRequest } from './internal/knowledge-asset-vm-publish-request.js';
+import { checkPendingVmPredecessor, planKnowledgeAssetVmPublication, assertionSealFromQueuedKnowledgeAssetVmPublishRequest } from './internal/knowledge-asset-vm-publish-request.js';
 import { contextGraphMetaUri, assertionLifecycleUri, contextGraphAssertionUri, createOperationContext, type AssertionSeal, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
 import { validateSealedKnowledgeAssetPayload, type PublishOptions, type PublishResult, type AsyncKnowledgeAssetVmPublishExecutionResult, KA_ID_PRED, VM_CURRENT_ASSERTION_PRED, type KnowledgeAssetVmPublishRequest } from '@origintrail-official/dkg-publisher';
 import { pickPublishLifecycleHooks, type PublishLifecycleHooks } from '@origintrail-official/dkg-publisher';
@@ -122,6 +122,7 @@ export class QueuedVmPublishMethods extends DKGAgentBase {
     const stripLit = (v?: string) => v?.replace(/^"/, '').replace(/"(\^\^<[^>]+>)?$/, '');
     const pointerRow = pointerRes.type === 'bindings' ? pointerRes.bindings[0] : undefined;
     const vmCurrent = request.vmCurrentAssertion ?? stripLit(pointerRow?.['vm']);
+    if (!vmCurrent) await checkPendingVmPredecessor(this.store, request.contextGraphId, graphScope, publishOptions.targetMetaGraphUri);
     const operationPlan = planKnowledgeAssetVmPublication({
       vmCurrentAssertion: vmCurrent,
       pricingPolicy: request.pricingPolicy,

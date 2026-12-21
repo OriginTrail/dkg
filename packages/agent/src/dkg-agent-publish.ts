@@ -4488,7 +4488,7 @@ export class PublishMethods extends DKGAgentBase {
           packedKaId: recovered.reservedKaId, priorAssertion: request.vmCurrentAssertion, merkleRoot: newerRoot,
         });
       }, {
-        checkDeadline: () => throwIfRecoveryDeadlineReached(signal),
+        signal, checkDeadline: () => throwIfRecoveryDeadlineReached(signal),
         onBusy: () => { throw Object.assign(new Error('Queued publication writer is busy; recovery will retry'),
           { code: KA_VM_RECOVERY_INCONSISTENT_CODE }); },
       });

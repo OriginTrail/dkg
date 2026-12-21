@@ -761,9 +761,10 @@ describe('published snapshot cleanup: bounded by the version a publication confi
   it.each([
     { version: 1, queued: 1, retry: false },
     { version: 3, queued: 1, retry: false },
+    { version: 1, queued: 1, retry: false, different: true },
     { version: 2, queued: 2, retry: false },
     { version: 2, queued: 2, retry: true },
-  ])('archives only the overtaken seal (active v$version, queued v$queued, retry=$retry)', async ({ version, queued, retry }) => {
+  ])('archives only the overtaken seal (active v$version, queued v$queued, retry=$retry, case $#)', async ({ version, queued, retry, different = false }) => {
     const f = await fixture();
     const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: createGraphKnowledgeAssetScope(UAL, queued),
       shareOperationId: `share-v${queued}` };
@@ -775,7 +776,8 @@ describe('published snapshot cleanup: bounded by the version a publication confi
     await recordConfirmed(f, queued + 1);
     const active = buildAssertionSealQuads({
       assertionUri, metaGraph: graph, kaUal: UAL, contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
-      assertionVersion: version, reservedKaId: (BigInt(AUTHOR) << 96n) | 61n, merkleRoot: new Uint8Array(32).fill(0xb2),
+      assertionVersion: version, reservedKaId: (BigInt(AUTHOR) << 96n) | 61n,
+      merkleRoot: new Uint8Array(32).fill(different ? 0xc3 : 0xb2),
       authorAddress: AUTHOR, authorAttestationR: new Uint8Array(32).fill(1), authorAttestationVS: new Uint8Array(32).fill(2),
       authorSchemeVersion: 1, chainId: 8453n, kav10Address: AUTHOR, finalizedAtIso: new Date(0).toISOString(),
       publicTripleCount: 1, privateTripleCount: 0,
@@ -803,14 +805,14 @@ describe('published snapshot cleanup: bounded by the version a publication confi
       expect(await read(contextGraphPrivateUri(CG), recovery)).toEqual(original);
     }
     await finish();
-    if (version === queued) {
+    if (version === queued && !different) {
       expect(await read(graph, assertionUri)).toBeFalsy();
       expect(await read(contextGraphPrivateUri(CG), recovery)).toEqual(original);
     } else {
       expect(await read(graph, assertionUri)).toEqual(original);
       expect(await read(contextGraphPrivateUri(CG), recovery)).toBeFalsy();
     }
-    expect(stamp).toHaveBeenCalledWith(version !== queued, confirmedRoot);
+    expect(stamp).toHaveBeenCalledWith(version !== queued || different, confirmedRoot);
   });
 
   it('declines to repair a superseded stamp when the name has no binding or a different reservation', async () => {
@@ -834,6 +836,39 @@ describe('published snapshot cleanup: bounded by the version a publication confi
     const stamp = vi.fn(async (_keep: boolean) => {});
     await f.publisher.stampQueuedPublication(target, confirmedRoot, undefined, stamp);
     expect(stamp).toHaveBeenCalledWith(false);
+  });
+
+  it('releases recovery locks on a stalled confirmation read without abandoning a write', async () => {
+    const f = await fixture();
+    const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: scope, shareOperationId: 'share-v1' };
+    await recordConfirmed(f, 2);
+    let release!: () => void, entered!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const reading = new Promise<void>(resolve => { entered = resolve; });
+    const query = f.store.query.bind(f.store);
+    const intercept = vi.spyOn(f.store, 'query').mockImplementation(async (sparql, options) => {
+      if (options?.source === 'publisher.graphMetadata.read') { entered(); await held; }
+      return query(sparql, options);
+    });
+    const controller = new AbortController();
+    const write = vi.fn(async () => {});
+    const attempt = f.publisher.stampQueuedPublication(target, 'b2'.repeat(32), undefined, write, {
+      signal: controller.signal, checkDeadline: () => controller.signal.throwIfAborted(),
+      onBusy: () => { throw new Error('busy'); },
+    });
+    try {
+      await Promise.race([reading, attempt]);
+      controller.abort(new Error('pass expired'));
+      await expect(attempt).rejects.toThrow('pass expired');
+      expect(f.publisher.writeLocks.size).toBe(0);
+      await withMaterializationLock(contextGraphMetaUri(CG), UAL, async () => {},
+        { onBusy: () => { throw new Error('confirmation lock was retained'); } });
+    } finally {
+      intercept.mockRestore();
+      release();
+    }
+    await new Promise(resolve => setImmediate(resolve));
+    expect(write).not.toHaveBeenCalled();
   });
 
   it('excludes a second confirmation until a custom-graph lifecycle write finishes', async () => {

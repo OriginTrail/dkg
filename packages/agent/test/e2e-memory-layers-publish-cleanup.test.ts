@@ -1,6 +1,6 @@
 import { GraphManager, PrivateContentStore } from '@origintrail-official/dkg-storage';
 import { HARDHAT_KEYS } from '../../chain/test/evm-test-context.js';
-import { computeFlatKCRootV10 } from '@origintrail-official/dkg-publisher';
+import { computeFlatKCRootV10, swmKaWriteLockKey, withKeyedLocks } from '@origintrail-official/dkg-publisher';
 import { AUTHOR_SCHEME_VERSION_V1, buildUpdateAuthorAttestationTypedData, createGraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
 import { describe, it, expect, vi } from 'vitest';
 import { recipientCleanupFor } from '../src/internal/recipient-cleanup.js';
@@ -110,7 +110,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
     await expectSharedNames(agent, retainedRoot, 1);
   }, 60_000);
 
-  it.each(['initial', 'update', 'restore', 'replay'])('publishes the next named update after direct confirmation overtakes %s', async mode => {
+  it.each(['initial', 'update', 'restore', 'replay', 'partial'])('publishes the next named update after direct confirmation overtakes %s', async mode => {
     const agent = await createAgent('DirectOvertake');
     await registerGraph(agent, 'Overtaken creation');
     const name = 'direct-after-initial';
@@ -145,12 +145,14 @@ describe('rootless graph-scoped KA lifecycle', () => {
     const owner = intent.agentAddress ?? agent.defaultAgentAddress ?? agent.peerId;
     const subject = contextGraphAssertionUri(CG_ID, owner, name);
     const hasSeal = (graph: string, uri: string) => agent.store.query(
-      `ASK { GRAPH <${graph}> { <${uri}> <http://dkg.io/ontology/assertionVersion> ?v } }`);
+      `ASK { GRAPH <${graph}> { <${uri}> <http://dkg.io/ontology/assertionMerkleRoot> ?v } }`);
     let interrupted = false;
     const remove = agent.store.delete.bind(agent.store);
-    const interrupt = mode === 'replay' ? vi.spyOn(agent.store, 'delete').mockImplementation(async rows => {
+    const replay = mode === 'replay' || mode === 'partial';
+    const interrupt = replay ? vi.spyOn(agent.store, 'delete').mockImplementation(async rows => {
       if (!interrupted && rows.some(row => row.subject === subject && row.predicate.endsWith('assertionVersion'))) {
         interrupted = true;
+        if (mode === 'partial') await remove(rows.filter(row => row.predicate.endsWith('assertionVersion')));
         throw new Error('interrupted seal retirement');
       }
       return remove(rows);
@@ -184,11 +186,18 @@ describe('rootless graph-scoped KA lifecycle', () => {
     }
     interrupt?.mockRestore();
     const { processed } = await pending;
-    if (mode === 'replay') {
+    if (replay) {
       expect(interrupted).toBe(true);
       expect((await agent.assertion.history(CG_ID, name)).vmCurrentAssertion).toBe(liveRoot);
       expect(await hasSeal(contextGraphMetaUri(CG_ID), subject)).toMatchObject({ value: true });
       expect(await hasSeal(contextGraphPrivateUri(CG_ID), subject + '/_recovery_seal')).toMatchObject({ value: true });
+      if (mode === 'replay') {
+        const key = swmKaWriteLockKey(CG_ID, undefined, intent.kaUal!);
+        await withKeyedLocks(agent.publisher.writeLocks, [key], async () => {
+          await expect(replayConfirmed(agent, intent, processed)).rejects.toThrow('writer is busy');
+          expect(await hasSeal(contextGraphMetaUri(CG_ID), subject)).toMatchObject({ value: true });
+        });
+      }
       await replayConfirmed(agent, intent, processed);
       expect(await hasSeal(contextGraphMetaUri(CG_ID), subject)).toMatchObject({ value: false });
       expect(await hasSeal(contextGraphPrivateUri(CG_ID), subject + '/_recovery_seal')).toMatchObject({ value: true });
@@ -259,6 +268,10 @@ describe('rootless graph-scoped KA lifecycle', () => {
         expect(await readOriginal()).toEqual(before);
         replacement = (await shareReady(agent, name)).shareOperationId;
         expect(replacement).not.toBe(intent.shareOperationId);
+        if (mode === 'live') {
+          await expect(agent.publishFromFinalizedAssertion(CG_ID, name))
+            .rejects.toMatchObject({ code: 'KA_VM_CONFIRMATION_PENDING', retryable: true });
+        }
       }
     } finally {
       intercept.mockRestore();

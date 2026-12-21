@@ -1,4 +1,5 @@
-import type { LiftJobTailStepObserver } from '@origintrail-official/dkg-publisher';
+import type { TripleStore } from '@origintrail-official/dkg-storage';
+import { readConfirmedGraphKnowledgeAssetMetadataEnvelope, type LiftJobTailStepObserver } from '@origintrail-official/dkg-publisher';
 // SPDX-License-Identifier: Apache-2.0
 
 import { createHash } from 'node:crypto';
@@ -167,3 +168,18 @@ export interface QueuedKnowledgeAssetVmPublishExecutionOptions {
       /** GH#3081 — observation only: where the queue hears of each step that ends after the confirmation. */
       onPostConfirmationStep?: LiftJobTailStepObserver;
     }
+
+/** A later draft can be numbered from a confirmed record before the queued
+ * predecessor's lifecycle write. Do not turn that interval into a second mint. */
+export async function checkPendingVmPredecessor(
+  store: TripleStore, contextGraphId: string, scope: ReturnType<typeof createGraphKnowledgeAssetScope>,
+  targetMetaGraphUri?: string,
+): Promise<void> {
+  if (BigInt(scope.assertionVersion) <= 1n) return;
+  const { ual } = scope;
+  const current = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(store, { contextGraphId, ual });
+  if (current.state === 'absent' && (!targetMetaGraphUri || (await readConfirmedGraphKnowledgeAssetMetadataEnvelope(
+    store, { contextGraphId, ual, targetMetaGraphUri })).state === 'absent')) return;
+  throw Object.assign(new Error(`The preceding VM confirmation for ${ual} is pending. Retry after its lifecycle is updated.`),
+    { code: 'KA_VM_CONFIRMATION_PENDING', retryable: true });
+}

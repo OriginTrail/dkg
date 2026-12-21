@@ -1,7 +1,7 @@
 import {
   deleteMetaForRoot, deletePublishedRootData, deletePublishedRootMetadata, validateCleanupTargets,
 } from './published-root-cleanup.js';
-import { queuedStamp, withQueuedShareLocks, type SupersededRecovery, withCurrentConfirmation, publishedShareState, supersedesPublication, type QueuedPublicationTarget } from './queued-publication.js';
+import { queuedStamp, preflight, retirementSeal, withQueuedShareLocks, type SupersededRecovery, withCurrentConfirmation, publishedShareState, supersedesPublication, type QueuedPublicationTarget } from './queued-publication.js';
 import { assertPromoteSeal } from './assertion-promote-seal.js';
 import { certifyPromoteNoEffectRejection } from './promote-no-effect-rejection.js';
 import { createPromoteOwnershipReader, type PromoteOwnershipReader } from './async-promote-ownership.js';
@@ -6268,18 +6268,18 @@ export class DKGPublisher implements Publisher {
   ): Promise<void> {
     const { contextGraphId, subGraphName, graphScope: { ual, assertionVersion } } = target;
     return withQueuedShareLocks(this.writeLocks, target, async () => {
-      const resolution = await tryResolveKnowledgeAssetWorkspaceHead({
+      const resolution = await preflight(recovery, () => tryResolveKnowledgeAssetWorkspaceHead({
         store: this.store, graphManager: this.graphManager, contextGraphId, subGraphName, kaUal: ual,
-      });
+      }));
       // A corrupt workspace cannot authorize deletion. VM confirmation is independent.
       if (resolution.status === 'corrupt') return run(true, resolution.error);
       const head = resolution.status === 'resolved' ? resolution.head : undefined;
       // A promotion claims the lifecycle before replacing the graph. If its snapshot
       // write fails, the head can still describe the previous graph. Keep recovery
       // data unless both sources name this publication (or equivalent aliases).
-      const evidence = await readAssertionPromoteEvidence(
-        this.store, contextGraphId, target.name, target.agentAddress, subGraphName,
-      );
+      const evidence = await preflight(recovery, () => readAssertionPromoteEvidence(
+        this.store, contextGraphId, target.name, target.agentAddress, subGraphName, recovery ? 'claim-only' : 'complete',
+      ));
       const claim = evidence.readOperation(target.shareOperationId);
       const claimedId = claim.kind === 'complete' ? claim.intent.operationId
         : claim.kind === 'legacy' ? claim.operationId : undefined;
@@ -6309,7 +6309,7 @@ export class DKGPublisher implements Publisher {
   ): Promise<void> {
     return this.withPublishedShareState(target, (newerShare, _, _alias, headVersion) => withCurrentConfirmation(this.store, target, root, async (newerRoot, newerVersion) => {
       const { contextGraphId, name, agentAddress, subGraphName } = target;
-      const { bindings } = await readAssertionLifecycleRecord(this.store, contextGraphId, agentAddress, name, subGraphName);
+      const { bindings } = await preflight(recovery, () => readAssertionLifecycleRecord(this.store, contextGraphId, agentAddress, name, subGraphName));
       const decision = queuedStamp(target, { root, prior, newerRoot, newerVersion, newerShare, headVersion },
         predicate => {
           const values = bindings.filter(row => row.p === predicate);
@@ -6322,11 +6322,10 @@ export class DKGPublisher implements Publisher {
       // A direct update carries its own update attestation, not a named seal.
       // Keep the old signed record for recovery without freezing a fresh draft.
       const subject = contextGraphAssertionUri(contextGraphId, agentAddress, name, subGraphName);
-      const active = (await this.loadAssertionSeals(contextGraphId, name, agentAddress, subGraphName))
-        .find(item => item.subject === subject);
-      if (!active || active.seal.kaUal !== target.graphScope.ual ||
-          String(active.seal.assertionVersion) !== String(target.graphScope.assertionVersion) ||
-          toHex(active.seal.merkleRoot) !== root.replace(/^0x/i, '').toLowerCase()) return recovery ? undefined : write(true, newerRoot);
+      const archived = this.assertionRecoverySealSubject(contextGraphId, name, agentAddress, subGraphName);
+      const active = await preflight(recovery, async () => retirementSeal(this.store, target, root, subject, archived,
+        await this.loadAssertionSeals(contextGraphId, name, agentAddress, subGraphName), !!recovery));
+      if (!active) return recovery ? undefined : write(true, newerRoot);
       // Stage the recoverable copy first. The exact active seal is the last
       // thing retired, so an interrupted stamp can safely replay every step.
       recovery?.checkDeadline();

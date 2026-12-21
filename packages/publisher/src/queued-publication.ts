@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-import { contextGraphMetaUri, MemoryLayer, type GraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
+import { ASSERTION_SEAL_PREDICATES, type AssertionSeal, contextGraphMetaUri, MemoryLayer, type GraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
 import { tryWithKeyedLocks, withKeyedLocks, swmKaWriteLockKey } from './keyed-lock.js';
 import { assertionLifecycleWriteLockKey } from './store-write-locks.js';
-import type { TripleStore } from '@origintrail-official/dkg-storage';
+import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import { VM_CURRENT_ASSERTION_PRED, WM_CURRENT_ASSERTION_PRED, SWM_CURRENT_ASSERTION_PRED, RESERVED_UAL_PRED, readConfirmedGraphKnowledgeAssetMetadataEnvelope, toHex, withMaterializationLock } from './metadata.js';
 import { workspaceHeadIncludesShareOperationId } from './workspace-operation-equivalence.js';
 import type { KnowledgeAssetWorkspaceHead } from './workspace-resolution.js';
@@ -18,6 +18,7 @@ export interface QueuedPublicationTarget {
 }
 
 export interface SupersededRecovery {
+  readonly signal?: AbortSignal;
   readonly onBusy: () => never;
   readonly checkDeadline: () => void;
 }
@@ -101,7 +102,7 @@ export function withCurrentConfirmation(
   const { contextGraphId, subGraphName, graphScope: { ual, assertionVersion } } = target;
   const targetMetaGraphUri = target.targetMetaGraphUri ?? contextGraphMetaUri(contextGraphId);
   return withMaterializationLock(targetMetaGraphUri, ual, async () => {
-    const result = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(store, { contextGraphId, ual, targetMetaGraphUri });
+    const result = await preflight(recovery, () => readConfirmedGraphKnowledgeAssetMetadataEnvelope(store, { contextGraphId, ual, targetMetaGraphUri }));
     if (recovery) {
       recovery.checkDeadline();
       // The old transaction cannot authorize writing its version over the new
@@ -119,4 +120,48 @@ export function withCurrentConfirmation(
     }
     await write();
   }, { onBusy: recovery?.onBusy });
+}
+
+/** Bound read-only preflight. Never abandon a write which has already started. */
+export async function preflight<T>(recovery: SupersededRecovery | undefined, read: () => Promise<T>): Promise<T> {
+  recovery?.checkDeadline();
+  const signal = recovery?.signal;
+  if (!signal) return read();
+  let abort!: () => void;
+  const expired = new Promise<never>((_, reject) => {
+    abort = () => reject(signal.reason ?? new Error('Recovery deadline reached'));
+    signal.addEventListener('abort', abort, { once: true });
+  });
+  try {
+    signal.throwIfAborted();
+    return await Promise.race([read(), expired]);
+  } finally {
+    signal.removeEventListener('abort', abort);
+  }
+}
+
+interface SealRecord { seal: AssertionSeal; subject: string; quads: Quad[] }
+
+/** If a delete was torn, only remove surviving terms proved to belong to
+ * the exact archived seal. A complete active record always takes priority. */
+export async function retirementSeal(
+  store: TripleStore, target: QueuedPublicationTarget, root: string, subject: string, archived: string,
+  candidates: SealRecord[], partial: boolean,
+): Promise<SealRecord | undefined> {
+  const current = candidates.find(c => c.subject === subject);
+  const record = current ?? (partial ? candidates.find(c => c.subject === archived) : undefined);
+  if (!record || record.seal.kaUal !== target.graphScope.ual
+    || String(record.seal.assertionVersion) !== String(target.graphScope.assertionVersion)
+    || toHex(record.seal.merkleRoot) !== root.replace(/^0x/i, '').toLowerCase()) return;
+  if (current) return current;
+  const graph = contextGraphMetaUri(target.contextGraphId);
+  const result = await store.query(`CONSTRUCT { <${subject}> ?p ?o } WHERE { GRAPH <${graph}> { <${subject}> ?p ?o } }`);
+  if (result.type !== 'quads') throw new Error('Cannot read the active seal during recovery');
+  const fields = new Set<string>(Object.values(ASSERTION_SEAL_PREDICATES));
+  const remaining = result.quads.filter(row => fields.has(row.predicate));
+  const { ASSERTION_MERKLE_ROOT, AUTHOR_ATTESTATION_R, AUTHOR_ATTESTATION_VS } = ASSERTION_SEAL_PREDICATES;
+  if (![ASSERTION_MERKLE_ROOT, AUTHOR_ATTESTATION_R, AUTHOR_ATTESTATION_VS]
+    .every(p => remaining.some(row => row.predicate === p))) return;
+  if (remaining.some(row => !record.quads.some(q => q.predicate === row.predicate && q.object === row.object))) return;
+  return record;
 }

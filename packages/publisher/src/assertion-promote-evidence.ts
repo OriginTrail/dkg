@@ -21,6 +21,7 @@ export function parsePromoteLifecycleLiteral(raw: string | undefined, lifecycle:
 /** Read under the lifecycle lock. Decode operation metadata only after stale-marker cleanup. */
 export async function readAssertionPromoteEvidence(
   store: TripleStore, contextGraphId: string, name: string, agentAddress: string, subGraphName?: string,
+  mode: 'complete' | 'claim-only' = 'complete',
 ) {
   const subject = assertSafeIri(contextGraphAssertionUri(contextGraphId, agentAddress, name, subGraphName));
   const lifecycle = assertSafeIri(assertionLifecycleUri(contextGraphId, agentAddress, name, subGraphName));
@@ -41,7 +42,9 @@ export async function readAssertionPromoteEvidence(
   };
   let operation: PersistedPromoteOperation | undefined;
   return {
-    seal: parseAssertionSealQuads(quads, subject),
+    // The claim is on the lifecycle URI. A partial retirement of the
+    // separate assertion URI must not prevent reading that claim.
+    seal: mode === 'complete' ? parseAssertionSealQuads(quads, subject) : undefined,
     hasPersistedIntent: rows('promoteOperationIntent').length > 0,
     readLayer: () => literal('memoryLayer', 'KA_LIFECYCLE_LAYER'),
     readOperation: (confirmedOperationId?: string): PersistedPromoteOperation => {
