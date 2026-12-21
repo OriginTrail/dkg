@@ -274,6 +274,24 @@ describe('revalidateVmReconcileTarget subscription binding proof', () => {
     },
   );
 
+  it('rechecks the reverse binding on the legacy reader and reports its local refusal', async () => {
+    const fixture = selectedFixture();
+    const target = reverseBoundTarget(fixture);
+    const refused = new ChainRpcTransportError('RPC_REQUEST_GOVERNOR_QUEUE_FULL', 'getBinding');
+    const read = vi.fn().mockRejectedValueOnce(refused).mockResolvedValue({
+      provenance: 'reverse-name-hash', onChainId: target.onChainId, nameHash: target.nameHash,
+    });
+    Object.assign(fixture.agent, { resolveCurrentNameHashContextGraphBinding: read });
+    const reads = new VmReconcileRefusedSliceReads();
+    const check = () => host(fixture).revalidateVmReconcileTarget(
+      LOCAL_ID, target, 0, undefined, error => reads.ordinalFailed(error, 0),
+    );
+    await expect(check()).resolves.toBe(false);
+    expect(reads.askAgainFor({ visited: 1, outstanding: 1 })).toBe(refused);
+    await expect(check()).resolves.toBe(true);
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
   it('re-proves an authoritative binding locally, without reading the finalized index', async () => {
     const fixture = selectedFixture();
     const cursor = createCursorState(0);

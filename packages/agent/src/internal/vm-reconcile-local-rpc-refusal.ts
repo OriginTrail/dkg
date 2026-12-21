@@ -73,9 +73,7 @@ export class VmReconcileLocalRpcRefusalError extends Error {
  */
 export class VmReconcileRefusedSliceReads {
   #headBlock: unknown;
-  #ordinal: unknown;
-  #ordinals = 0;
-  readonly #seen = new Set<number>();
+  readonly #ordinals = new Map<number, unknown>();
 
   /** The head-block read failed with `error`. */
   headBlockFailed(error: unknown): void {
@@ -83,21 +81,16 @@ export class VmReconcileRefusedSliceReads {
   }
 
   /** The reads that resolve one ordinal failed with `error`. */
-  ordinalFailed(error: unknown, ordinal?: number): void {
+  ordinalFailed(error: unknown, ordinal: number): void {
     if (!isLocalRpcRefusal(error)) return;
     // A binding may be checked more than once, including after an exact fetch.
     // Only the affected ordinal is blocked, even though the binding is graph-wide.
-    if (ordinal !== undefined) {
-      if (this.#seen.has(ordinal)) return;
-      this.#seen.add(ordinal);
-    }
-    this.#ordinal ??= error;
-    this.#ordinals += 1;
+    if (!this.#ordinals.has(ordinal)) this.#ordinals.set(ordinal, error);
   }
 
   /** Whether the slice met a refused read at all, asked again for or not. */
   get met(): boolean {
-    return this.#headBlock !== undefined || this.#ordinals > 0;
+    return this.#headBlock !== undefined || this.#ordinals.size > 0;
   }
 
   /**
@@ -108,8 +101,8 @@ export class VmReconcileRefusedSliceReads {
   askAgainFor(slice: { readonly visited: number; readonly outstanding: number }): unknown {
     if (this.#headBlock !== undefined) return this.#headBlock;
     // With no ordinal refused there is no refusal to return either way.
-    return this.#ordinals === slice.visited || this.#ordinals === slice.outstanding
-      ? this.#ordinal
+    return this.#ordinals.size === slice.visited || this.#ordinals.size === slice.outstanding
+      ? this.#ordinals.values().next().value
       : undefined;
   }
 }

@@ -27,6 +27,7 @@ import {
 } from '../src/internal/vm-reconcile-local-rpc-refusal.js';
 import { VmReconcileSchedulingRuntime } from '../src/vm-reconcile-dispatcher.js';
 import type { ContextGraphReconcileResult } from '../src/vm-reconcile-service.js';
+import type { ContextGraphBindingState } from '../src/context-graph-binding-state.js';
 import { createVmRecoveryHostHarness } from './_helpers/vm-recovery-host.js';
 
 const CORE = '12D3KooWLocalRpcRefusalCore';
@@ -89,7 +90,7 @@ async function subscribedHost(reads: {
     targetForOrdinal: (ordinal) => ({
       localCgId, onChainCgId: '1', ordinal, reason: 'no-swm' as const,
       kaId: String(ordinal), merkleRoot: `root-${ordinal}`,
-      ual: `did:dkg:base:84532/0x0000000000000000000000000000000000000001/${ordinal}`,
+      ual: `did:dkg:mock:31337/0x0000000000000000000000000000000000000001/${ordinal}`,
     }),
     onFetch: () => 'found',
   });
@@ -512,29 +513,33 @@ describe('VM reconcile that goes on without a read the node did not send', () =>
     const size = mode === 'mixed' ? 2 : 1;
     const host = await subscribedHost({
       count: scripted<[bigint], bigint>(() => BigInt(size)), assets: size,
+      ordinal: async (_id, ordinal) => {
+        if (ordinal !== 0n) throw reverted();
+        return 0n;
+      },
     });
-    const { h, seams, runtime, logged } = host;
-    const refusal = notSent('getBinding');
+    const { h, seams, runtime, logged, visited: visits } = host;
+    const binding = (h.agent as unknown as { contextGraphBindingState: ContextGraphBindingState }).contextGraphBindingState;
+    const sub = seams.subscribedContextGraphs.get(localCgId) as Parameters<typeof binding.bindReverseCandidate>[1];
+    const nameHash = `0x${'ab'.repeat(32)}`;
+    delete sub.onChainId;
+    binding.bindReverseCandidate(localCgId, sub, h.contextGraphId.toString(), nameHash);
+    h.chainAdapter.getDKGKnowledgeAssetsAddress = async () => '0x0000000000000000000000000000000000000001';
     let refused = false;
-    const recheck = vi.fn(async (_cg: string, _target: unknown, _generation: number, _signal: AbortSignal,
-      observe: (error: unknown) => void) => {
-      if (!refused && (mode !== 'after fetch' || h.fetched.length > 0)) {
-        refused = true;
-        observe(refusal);
-        return false;
-      }
-      return true;
+    Object.assign(h.agent, {
+      resolveCurrentNameHashContextGraphBinding: async () => {
+        if (!refused && visits.length && (mode !== 'after fetch' || h.fetched.length)) {
+          refused = true;
+          throw notSent('getBinding');
+        }
+        return { provenance: 'reverse-name-hash', onChainId: h.contextGraphId.toString(), nameHash };
+      },
+      getOrCreateFinalizationHandler: () => ({
+        classifyChainReconcileLocalCandidate: async () => ({
+          kind: mode === 'after fetch' && !h.fetched.length ? 'none' : 'confirmed-vm',
+        }),
+      }),
     });
-    Object.assign(h.agent, { revalidateVmReconcileTarget: recheck });
-    const visits: number[] = [];
-    seams.reconcileChainOrdinal = async (_cg, _chain, ordinal, _block, options) => {
-      visits.push(ordinal);
-      if (ordinal !== 0) return { status: 'pending' };
-      const { revalidateTarget } = options as { revalidateTarget(index: number): Promise<boolean> };
-      if (!await revalidateTarget(ordinal)) return { status: 'skip' };
-      if (mode === 'after fetch' && !h.fetched.length) return { status: 'pending', recovery: h.targets[0] };
-      return { status: 'already', blockNumber: 100 };
-    };
     useFakeClock();
     try {
       const first = await runtime.dispatch(localCgId, 'live');
@@ -547,6 +552,7 @@ describe('VM reconcile that goes on without a read the node did not send', () =>
       await runtime.waitForIdle();
       expect(host.count).toHaveBeenCalledTimes(mode === 'mixed' ? 1 : 2);
       expect(logged.info()).toHaveLength(mode === 'mixed' ? 0 : 1);
+      expect(h.fetched).toHaveLength(mode === 'after fetch' ? 1 : 0);
       expect(visits.filter(i => i === 0)).toHaveLength(mode === 'mixed' ? 1 : mode === 'after fetch' ? 3 : 2);
     } finally {
       await host.close();
@@ -1100,7 +1106,7 @@ describe('the reads a slice went on without', () => {
     reads.headBlockFailed(head);
     expect(reads.met).toBe(true);
     expect(reads.askAgainFor({ visited: 0, outstanding: 40 })).toBe(head);
-    reads.ordinalFailed(refusal('cgStorage.getContextGraphKaAt'));
+    reads.ordinalFailed(refusal('cgStorage.getContextGraphKaAt'), 0);
     expect(reads.askAgainFor({ visited: 5, outstanding: 40 })).toBe(head);
   });
 
@@ -1108,8 +1114,8 @@ describe('the reads a slice went on without', () => {
     const reads = new VmReconcileRefusedSliceReads();
     expect(reads.askAgainFor({ visited: 0, outstanding: 0 })).toBeUndefined();
     const first = refusal('cgStorage.getContextGraphKaAt');
-    reads.ordinalFailed(first);
-    reads.ordinalFailed(refusal('knowledgeAssets.getLatestMerkleRoot'));
+    reads.ordinalFailed(first, 0);
+    reads.ordinalFailed(refusal('knowledgeAssets.getLatestMerkleRoot'), 1);
     // The slice visited two ordinals and resolved neither; thirteen more wait.
     expect(reads.askAgainFor({ visited: 2, outstanding: 15 })).toBe(first);
     // It visited ten and settled eight: the two are all that is left.
@@ -1126,8 +1132,8 @@ describe('the reads a slice went on without', () => {
   it('do not count a read the chain answered or an endpoint failed', () => {
     const reads = new VmReconcileRefusedSliceReads();
     reads.headBlockFailed(new ChainRpcTransportError('RPC_TIMEOUT', 'getBlockNumber timed out after 4000ms'));
-    reads.ordinalFailed(reverted());
-    reads.ordinalFailed(new RpcEndpointsExhaustedError('all endpoints failed'));
+    reads.ordinalFailed(reverted(), 0);
+    reads.ordinalFailed(new RpcEndpointsExhaustedError('all endpoints failed'), 1);
     expect(reads.askAgainFor({ visited: 2, outstanding: 2 })).toBeUndefined();
     expect(reads.askAgainFor({ visited: 0, outstanding: 0 })).toBeUndefined();
     expect(reads.met).toBe(false);
