@@ -15,7 +15,7 @@ import { contextGraphDataGraphUri, contextGraphMetaGraphUri, contextGraphDataUri
 import { GraphManager, type Quad } from '@origintrail-official/dkg-storage';
 import { assertContextGraphAuthorityIndexId, type ContextGraphAuthorityProjectionServedEvidence, type ContextGraphAuthoritySnapshot } from '@origintrail-official/dkg-chain';
 import { ethers } from 'ethers';
-import { withCallerJoinState } from './internal/context-graph-authority/approved-member-metadata-pending.js';
+import { readCallerJoinState } from './internal/context-graph-authority/approved-member-metadata-pending.js';
 import { buildSyncRequestEnvelope, type SyncPhase } from './sync/auth/request-build.js';
 import { claimedAgentSyncRequestSigner } from './sync/auth/request-signing.js';
 import { normalizeExactSyncResponseEncoding } from './sync/wire-compression.js';
@@ -93,12 +93,12 @@ function mapContextGraphListRows<T, R>(
   fn: (item: T, index: number) => Promise<R>,
 ): Promise<R[]> {
   return mapWithConcurrency(
-    items,
-    DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_CONCURRENCY,
+    items, DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_CONCURRENCY,
     fn,
   );
 }
 
+const joinReadBudget = (ms: number) => ({ ms, concurrency: DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_CONCURRENCY });
 async function mapContextGraphListRowsSettled<T, R>(
   items: readonly T[],
   fn: (item: T, index: number) => Promise<R>,
@@ -179,11 +179,10 @@ async function applyContextGraphListPrivacy(
   const annotated = await mapContextGraphListRows(visibleRows, async (r) => {
     const curatorMatch = agent.curatorDidMatchesChecksumAgent(r.curator, checksum);
     const allowlisted = await agent.callerIsAllowlistedAgentParticipant(r.id, checksum);
-    return withCallerJoinState(agent, { ...r, callerInvolved: curatorMatch || allowlisted }, checksum, { ms: DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_BUDGET_MS });
+    return (await readCallerJoinState(agent, { ...r, callerInvolved: curatorMatch || allowlisted }, checksum, joinReadBudget(DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_BUDGET_MS))).row;
   });
 
-  return annotated
-    .filter((r) => {
+  return annotated.filter((r) => {
       if (r.callerInvolved === true) return true;
       return contextGraphListRowPrivacy(r.accessPolicy) === 'public';
     })
@@ -2563,8 +2562,9 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
       if (!allowlistRead.ok) cacheable = false;
       // Use only the provided caller wallet. Never cache a degraded join-state lookup.
       if (!allowlistRead.ok) return { row: r, privacy };
-      const budget = { ms: rowBudgetMs, onUnavailable: () => { cacheable = false; } };
-      return { row: await withCallerJoinState(this, { ...r, callerInvolved: allowlistRead.value }, checksum, budget), privacy };
+      const join = await readCallerJoinState(this, { ...r, callerInvolved: allowlistRead.value }, checksum, joinReadBudget(rowBudgetMs));
+      if (!join.available) cacheable = false;
+      return { row: join.row, privacy };
     });
     const annotated = annotatedSettled.map((entry, index) => {
       if (entry.status === 'fulfilled') return entry.value;

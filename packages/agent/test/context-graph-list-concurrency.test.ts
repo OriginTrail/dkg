@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { contextGraphDataUri } from '@origintrail-official/dkg-core';
 import { ContextGraphResolveMethods } from '../src/dkg-agent-cg-resolve.js';
 import { DKGAgentBase } from '../src/dkg-agent-base.js';
@@ -72,6 +72,18 @@ describe('context graph list row concurrency', () => {
     expect(rows).toHaveLength(IDS.length);
     expect(probe.peak()).toBeGreaterThan(1);
     expect(probe.peak()).toBeLessThanOrEqual(DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_CONCURRENCY);
+
+    const requests = vi.fn(() => new Promise<never>(() => {}));
+    const blocked = Object.assign(fakeAgent, {
+      localApprovedAgentByCG: new Map(IDS.map(id => [id, CALLER_ADDRESS])),
+      readRequesterJoinRequestState: requests,
+    });
+    for (let pass = 0; pass < 2; pass++) {
+      const degraded = await (ContextGraphResolveMethods.prototype.listContextGraphsFromProjection as any)
+        .call(blocked, { callerAgentAddress: CALLER_ADDRESS });
+      expect(degraded).toEqual(rows);
+      expect(requests).toHaveBeenCalledTimes(DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_CONCURRENCY);
+    }
   });
 
   it('bounds every legacy per-row enrichment wave', async () => {

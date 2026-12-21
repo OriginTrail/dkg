@@ -15,7 +15,7 @@ import {
   readApprovedMemberMetadataPending,
   refuseUnlistedWorkspaceSigner,
   watchCuratorSnapshotForApprovedMember,
-  withCallerJoinState,
+  withCallerJoinState, readCallerJoinState,
 } from '../src/internal/context-graph-authority/approved-member-metadata-pending.js';
 import {
   isContextGraphAuthorityUnavailableMarker,
@@ -350,10 +350,43 @@ describe('a join approval whose member list is pending (#3421)', () => {
       expect(row).not.toHaveProperty('joinState');
     });
 
+    it('does not cache a degraded list or a requester query that returns after its abort', async () => {
+      const { member, address } = await approvedMember();
+      const host = member as unknown as {
+        requesterJoinStateCache(): Map<string, unknown>;
+        store: import('@origintrail-official/dkg-storage').TripleStore;
+      };
+      await host.store.insert(snapshot('public', [CURATOR_AGENT]));
+      host.requesterJoinStateCache().clear();
+      const query = host.store.query.bind(host.store);
+      let release!: () => void;
+      const stalled = new Promise<void>(resolve => { release = resolve; });
+      let requests = 0;
+      let signal: AbortSignal | undefined;
+      vi.spyOn(host.store, 'query').mockImplementation(async (text, options) => {
+        if (text.includes('SELECT ?status ?generation') && ++requests === 1) {
+          signal = options?.signal;
+          await stalled;
+        }
+        return query(text, text.includes('SELECT ?status ?generation') ? undefined : options);
+      });
+      const list = async () => (await member.listContextGraphs({ callerAgentAddress: address }))
+        .find(row => row.id === CONTEXT_GRAPH);
+      const first = await list();
+      expect(first).toMatchObject({ callerInvolved: false });
+      expect(first).not.toHaveProperty('joinState');
+      expect(signal?.aborted).toBe(true);
+      release();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(host.requesterJoinStateCache().size).toBe(0);
+      expect(await list()).toMatchObject({ joinState: 'approved-metadata-pending' });
+      expect(requests).toBe(2);
+    });
+
     it.each(['request', 'metadata'])('aborts a stalled %s read without holding the listing open', async phase => {
       const { member, address } = await approvedMember();
       const row = { id: CONTEXT_GRAPH, callerInvolved: false };
-      const unavailable = vi.fn();
+      const budget = { ms: 10, concurrency: 1 };
       let seen: AbortSignal | undefined;
       const stalled = (signal?: AbortSignal) => {
         seen = signal;
@@ -365,9 +398,10 @@ describe('a join approval whose member list is pending (#3421)', () => {
       } else {
         metadata.mockImplementation((_cg, options) => stalled(options?.signal));
       }
-      await expect(withCallerJoinState(member, row, address, { ms: 10, onUnavailable: unavailable })).resolves.toBe(row);
+      await expect(readCallerJoinState(member, row, address, budget)).resolves.toEqual({ row, available: false });
+      await expect(readCallerJoinState(member, row, address, budget)).resolves.toEqual({ row, available: false });
       expect(seen?.aborted).toBe(true);
-      expect(unavailable).toHaveBeenCalledOnce();
+      if (phase === 'metadata') expect(metadata).toHaveBeenCalledOnce();
       if (phase === 'request') expect(metadata).not.toHaveBeenCalled();
     });
 
