@@ -789,6 +789,7 @@ describe('TripleStoreAsyncPromoteQueue', () => {
 
     await expect(queue.claimNext('worker-1')).resolves.toBeNull();
     expect(sources).toEqual([
+      'publisher.asyncPromote.recoverExpired',
       'publisher.asyncPromote.claimNext.candidates',
     ]);
   });
@@ -1442,35 +1443,6 @@ describe('TripleStoreAsyncPromoteQueue', () => {
     expect(job?.reason).toMatch(/partial promote ambiguity/i);
     expect(job?.lease).toBeUndefined();
     await expect(queue.recover(jobId)).rejects.toThrow(/Cannot recover job .*partial promote ambiguity/i);
-  });
-
-  it.each([true, false])('recovers an expired lease when candidate timeout is %s', async (timeout) => {
-    const queue = createQueue({ leaseMs: 10_000 });
-    const jobId = await queue.enqueue(makeRequest());
-    await queue.claimNext('worker-1');
-    advance(60_000);
-    const failed = new Error('active candidate read timed out');
-    const calls: string[] = [];
-    const read = store.query.bind(store);
-    const active = 'publisher.asyncPromote.claimNext.candidates';
-    const recovery = 'publisher.asyncPromote.recoverExpired';
-    store.query = async (...args) => {
-      const source = args[1]?.source;
-      if (source === active || source === recovery) calls.push(source);
-      if (timeout && source === active) throw failed;
-      return read(...args);
-    };
-    const claim = queue.claimNext('worker-2');
-    if (timeout) {
-      await expect(claim).rejects.toBe(failed);
-      expect(calls).toEqual([active, recovery]);
-      const job = await queue.getStatus(jobId);
-      expect(job?.state).toBe('queued');
-      expect(job?.lease).toBeUndefined();
-    } else {
-      expect((await claim)?.jobId).toBe(jobId);
-      expect(calls).toEqual([active, active]);
-    }
   });
 
   it('26. recoverOnStartup() reclaims expired running jobs when promote never started', async () => {

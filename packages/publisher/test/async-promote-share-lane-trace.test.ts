@@ -25,16 +25,16 @@ const LABEL_MAPPING: Readonly<Record<string, string>> = {
  * candidate (`recoverPostCommit`, as before) and then decides it in a hold that reads the row again by subject
  * (`recoverPostCommit.payloads`, +1). A bound job's commit marker no longer flushes on its own (`commitMarkerDurability`), so
  * the atomic branch's inline `promoteStarted` makes one flush fewer (-1). The candidate read now covers running leases,
- * saving one recoverExpired query per claim (five atomic, four fallback). Every other count is the pre-P4 capture.
+ * saving redundant warm recovery reads (three atomic, two fallback). Every other count is the pre-P4 capture.
  */
 const BASE = {
   atomic: {
-    total: 88,
+    total: 90,
     trace: {
       'background|publisher.queueUsage': 1,
       'normal|(unlabelled createGraph)': 1,
       'normal|(unlabelled flush)': 22,
-      'normal|publisher.asyncPromote': 62,
+      'normal|publisher.asyncPromote': 64,
       'normal|test.share': 2,
     },
     shape: {
@@ -49,7 +49,7 @@ const BASE = {
       'query|publisher.asyncPromote.list.payloads': 3,
       'query|publisher.asyncPromote.readJob': 10,
       'query|publisher.asyncPromote.reconcile': 1,
-      'query|publisher.asyncPromote.recoverExpired': 1,
+      'query|publisher.asyncPromote.recoverExpired': 3,
       'query|publisher.asyncPromote.recoverPostCommit': 1,
       'query|publisher.asyncPromote.recoverPostCommit.payloads': 1,
       'query|publisher.asyncPromote.selectorLookup': 1,
@@ -60,12 +60,12 @@ const BASE = {
     },
   },
   fallback: {
-    total: 91,
+    total: 93,
     trace: {
       'background|publisher.queueUsage': 1,
       'normal|(unlabelled createGraph)': 1,
       'normal|(unlabelled flush)': 18,
-      'normal|publisher.asyncPromote': 69,
+      'normal|publisher.asyncPromote': 71,
       'normal|test.share': 2,
     },
     shape: {
@@ -82,7 +82,7 @@ const BASE = {
       'query|publisher.asyncPromote.list.payloads': 3,
       'query|publisher.asyncPromote.readJob': 8,
       'query|publisher.asyncPromote.reconcile': 1,
-      'query|publisher.asyncPromote.recoverExpired': 1,
+      'query|publisher.asyncPromote.recoverExpired': 3,
       'query|publisher.asyncPromote.recoverPostCommit': 1,
       'query|publisher.asyncPromote.recoverPostCommit.payloads': 1,
       'query|publisher.asyncPromote.selectorLookup': 1,
@@ -120,7 +120,7 @@ async function record(variant: (typeof VARIANTS)[number], options: { pathOn: boo
 }
 
 describe.each(VARIANTS)('AC2 lane trace of the share workload, path off ($name branch)', (variant) => {
-  it('preserves the baseline workload except for the eliminated per-claim recovery query', async () => {
+  it('preserves the baseline workload except for the eliminated warm recovery reads', async () => {
     const { calls, trace } = await record(variant, { pathOn: false });
     const base = BASE[variant.name];
     expect(trace).toEqual(base.trace);

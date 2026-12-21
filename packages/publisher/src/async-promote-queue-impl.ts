@@ -107,6 +107,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
   private workScheduler?: { onWorkAvailable(): void };
   private paused = false;
   private nextIdleClaimAt = 0;
+  private nextLeaseCheck = 0;
   private graphEnsured = false;
   private readonly admissions: PromoteAdmissionCoordinator;
   private readonly admissionTimeoutMs: number;
@@ -244,10 +245,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
     return reconcileRetainedShare(this.store, input, this.graphUri, read => this.withMutationLock('reconcileShare', read));
   }
 
-  private async listUnlocked(
-    filter: PromoteListFilter,
-    source: string,
-  ): Promise<PromoteJob[]> {
+  private async listUnlocked(filter: PromoteListFilter, source: string): Promise<PromoteJob[]> {
     const filters: string[] = [];
     if (filter.state && filter.state.length > 0) {
       const literals = [...new Set(filter.state)].map((s) => literal(s)).join(' ');
@@ -343,9 +341,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
     this.notifyWorkAvailable();
   }
 
-  // ===========================================================================
   // Worker-side surface
-  // ===========================================================================
 
   async claimNext(workerId: string): Promise<PromoteJob | null> {
     if (!workerId || typeof workerId !== 'string') {
@@ -357,14 +353,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
 
       const now = this.now();
       if (this.workScheduler && now < this.nextIdleClaimAt) return null;
-      const active = () => this.listUnlocked({ state: [...ACTIVE_PROMOTE_STATES] }, 'publisher.asyncPromote.claimNext.candidates');
-      let jobs = await active().catch(async (error) => {
-        // A broad read timeout must not strand an expired lease.
-        await this.recoverRunning(now);
-        throw error;
-      });
-      const recovery = await this.reconcileExpiredRunning(now, jobs.filter(job => job.state === 'running'));
-      if (recovery.reclaimed || recovery.abandoned) jobs = await active();
+      const jobs = await this.claimSnapshot(now);
       const candidates = jobs.filter((j) => {
         if (!isSupportedPromoteFormat(j.formatVersion)) return false;
         if (j.state === 'queued') return true;
@@ -396,7 +385,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
 
       // listUnlocked sorted once; filtering preserves the claim order.
       const next = eligible[0]!;
-      const claimed = claimPromoteJob(next, workerId, now, this.effectiveLeaseMs, this.claimTokenGenerator());
+      const claimed = claimPromoteJob(next, workerId, this.now(), this.effectiveLeaseMs, this.claimTokenGenerator());
       await this.writeJob(claimed);
       return claimed;
     });
@@ -485,6 +474,17 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
     });
   }
 
+  private async claimSnapshot(now: number): Promise<PromoteJob[]> {
+    // At startup and on lease expiry, recover before a broad scan can occupy
+    // the FIFO store. A timed-out scan may still be running on its worker.
+    if (now >= this.nextLeaseCheck) await this.recoverRunning(now);
+    const active = () => this.listUnlocked({ state: [...ACTIVE_PROMOTE_STATES] }, 'publisher.asyncPromote.claimNext.candidates');
+    this.nextLeaseCheck = 0;
+    const jobs = await active();
+    const { reclaimed, abandoned } = await this.reconcileExpiredRunning(now, jobs.filter(job => job.state === 'running'));
+    return reclaimed || abandoned ? active() : jobs;
+  }
+
   private async recoverRunning(now: number): Promise<PromoteRecoverySummary> {
     return this.reconcileExpiredRunning(now,
       await this.listUnlocked({ state: ['running'] }, 'publisher.asyncPromote.recoverExpired'));
@@ -493,9 +493,10 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
   private async reconcileExpiredRunning(now: number, running: PromoteJob[]): Promise<PromoteRecoverySummary> {
     const summary: PromoteRecoverySummary = { reclaimed: 0, abandoned: 0 };
 
+    let nextCheck = Infinity;
     for (const job of running) {
       const expiresAt = job.lease?.expiresAt ?? 0;
-      if (expiresAt > now) continue; // lease still valid; worker is fine
+      if (expiresAt > now) { nextCheck = Math.min(nextCheck, expiresAt); continue; }
 
       if (await this.abandonIfMissingStorageLane(job, now)) {
         countLeaseRecovery(summary, 'abandoned');
@@ -503,7 +504,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
       }
 
       const conflicting = await this.findActiveConflict(this.conflictLookupForStoredJob(job), job.jobId);
-      if (conflicting?.kind === 'pending') continue;
+      if (conflicting?.kind === 'pending') { nextCheck = 0; continue; }
       if (conflicting) {
         await this.abandonForManualInspection(
           job,
@@ -567,6 +568,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
       countLeaseRecovery(summary, 'abandoned');
     }
 
+    this.nextLeaseCheck = nextCheck;
     return summary;
   }
 
@@ -599,9 +601,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
     return countPromoteJobsByState(this.listing);
   }
 
-  // ===========================================================================
   // Internals
-  // ===========================================================================
 
   private notifyWorkAvailable(): void {
     this.nextIdleClaimAt = 0;
@@ -697,6 +697,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
 
   private async writeJobWithEvidence(job: PromoteJob, durability: PromoteJobWriteDurability = 'flush'): Promise<PromotePersistenceResult> {
     this.nextIdleClaimAt = 0;
+    if (job.state === 'running') this.nextLeaseCheck = Math.min(this.nextLeaseCheck, job.lease?.expiresAt ?? 0);
     this.admissions.invalidate(job.jobId);
     const result = await persistPromoteJobWithEvidence(this.store, this.graphUri, job, durability);
     if (result.ok) this.admissions.observe(job);

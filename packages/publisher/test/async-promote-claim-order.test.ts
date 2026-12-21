@@ -50,7 +50,7 @@ async function seeded(specs: RowSpec[], clock = NOW) {
   const recorder = recordShareStore(inner);
   let now = clock;
   const queue = new TripleStoreAsyncPromoteQueue(recorder.store, { now: () => now, claimTokenGenerator: () => 't', backoff: () => 1_000 });
-  return { queue, recorder, setNow: (value: number) => { now = value; } };
+  return { queue, recorder, inner, setNow: (value: number) => { now = value; } };
 }
 
 /** Claim until the queue has nothing eligible; the ids in the order the worker was given them. */
@@ -120,7 +120,63 @@ describe('claimNext order', () => {
 });
 
 describe('claimNext store sequence', () => {
-  it('checks leases and candidates in one active read before writing the claimed job', async () => {
+  it('recovers before a timed-out broad scan can occupy the FIFO worker', async () => {
+    const { queue, inner } = await seeded([
+      { id: 'expired', state: 'running', leaseExpiresAt: NOW - 1 },
+      { id: 'other', state: 'queued' }, { id: 'more', state: 'queued' },
+    ]);
+    const timeout = new Error('active scan timed out');
+    const read = inner.query.bind(inner);
+    let blocked = false;
+    const scopes: string[] = [];
+    inner.query = async (query, options) => {
+      if (blocked) throw new Error('worker still executing timed-out scan');
+      const scope = /VALUES \?state\s*\{([^}]+)\}/.exec(query)?.[1];
+      if (scope) {
+        scopes.push(scope);
+        if (scope.includes('queued')) {
+          blocked = true;
+          throw timeout;
+        }
+      }
+      return read(query, options);
+    };
+    await expect(queue.claimNext('worker')).rejects.toBe(timeout);
+    expect(scopes[0]).toContain('running');
+    expect(scopes[0]).not.toContain('queued');
+    expect(scopes.at(-1)).toContain('queued');
+    blocked = false;
+    const job = await queue.getStatus('expired');
+    expect(job?.state).toBe('queued');
+    expect(job?.lease).toBeUndefined();
+  });
+
+  it('starts the new lease after slow recovery and candidate reads', async () => {
+    const { queue, inner, setNow, recorder } = await seeded([{ id: 'expired', state: 'running', leaseExpiresAt: NOW }]);
+    const read = inner.query.bind(inner);
+    let time = NOW;
+    inner.query = async (query, options) => {
+      if (query.includes('VALUES ?state')) setNow(time += 300_000);
+      return read(query, options);
+    };
+    const claimed = await recorder.mark('claim', () => queue.claimNext('worker'));
+    expect(claimed?.jobId).toBe('expired');
+    expect(time).toBeGreaterThanOrEqual(NOW + 600_000);
+    expect(claimed?.lease?.acquiredAt).toBe(time);
+    await queue.heartbeat('expired', claimed!.lease!.claimToken);
+    const calls = recorder.calls.map(call => call.source);
+    expect(calls.indexOf('publisher.asyncPromote.writeJob')).toBeLessThan(calls.indexOf('publisher.asyncPromote.claimNext.candidates'));
+  });
+
+  it('uses one active query on a warm poll with no lease due', async () => {
+    const { queue, recorder } = await seeded([{ id: 'live', state: 'running' }]);
+    await queue.claimNext('worker');
+    const before = recorder.calls.length;
+    await recorder.mark('claim', () => queue.claimNext('worker'));
+    expect(recorder.calls.slice(before).map(call => call.source)).toEqual(['publisher.asyncPromote.claimNext.candidates']);
+  });
+
+  it('checks cold leases then reads candidates before writing the claimed job', async () => {
     const { queue, recorder } = await seeded([
       { id: 'job-1', state: 'queued', enqueuedAt: NOW },
       { id: 'job-2', state: 'queued', enqueuedAt: NOW + 1 },
@@ -128,17 +184,19 @@ describe('claimNext store sequence', () => {
     await recorder.mark('claim', () => queue.claimNext('worker'));
     expect(recorder.calls.map((call) => [call.method, call.source])).toEqual([
       ['createGraph', undefined],
+      ['query', 'publisher.asyncPromote.recoverExpired'],
       ['query', 'publisher.asyncPromote.claimNext.candidates'],
       ['replaceSubject', 'publisher.asyncPromote.writeJob'],
       ['flush', undefined],
     ]);
   });
 
-  it('reads once and writes nothing when no job is eligible', async () => {
+  it('checks cold leases and writes nothing when no job is eligible', async () => {
     const { queue, recorder } = await seeded([{ id: 'waiting', state: 'failed_retrying', nextRetryAt: NOW + 10_000 }]);
     expect(await recorder.mark('claim', () => queue.claimNext('worker'))).toBeNull();
     expect(recorder.calls.map((call) => [call.method, call.source])).toEqual([
       ['createGraph', undefined],
+      ['query', 'publisher.asyncPromote.recoverExpired'],
       ['query', 'publisher.asyncPromote.claimNext.candidates'],
     ]);
   });
