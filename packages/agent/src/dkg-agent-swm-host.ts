@@ -329,7 +329,8 @@ import {
   type ContextGraphAssetFetchResult,
   type ExactAssetFetchEvidence,
 } from './sync/exact-asset-fetch.js';
-import { runVmRefreshWork,
+import { VmRefreshCapacityError, type VmRefreshWork } from './vm-refresh-work.js';
+import {
   type VmRefreshAttempt, type VmRefreshDue,
   type VmRefreshQueue, type VmRefreshTarget,
 } from './vm-refresh.js';
@@ -568,19 +569,15 @@ import {
 // A delayed read must not spend the whole transfer budget. Propagate the
 // step signal through both the adapter and the ambient RPC request owner.
 function readVmRefreshChainStep<T>(
-  owner: object,
+  runner: VmRefreshWork,
   step: 'latest root' | 'version snapshot',
   signal: AbortSignal | undefined,
   read: (stepSignal: AbortSignal) => Promise<T>,
 ): Promise<T> {
-  return runBoundedOperation(stepSignal => withOwnedRpcRequestContext(
+  return runner.run(`VM refresh ${step}`, signal, stepSignal => withOwnedRpcRequestContext(
     { requestClass: 'background', signal: stepSignal },
-    () => runVmRefreshWork(owner, 'read', DKGAgentBase.VM_REFRESH_MAX_WORKERS, () => read(stepSignal)),
-  ), {
-    label: `VM refresh ${step}`,
-    timeoutMs: DKGAgentBase.VM_REFRESH_CHAIN_READ_TIMEOUT_MS,
-    ...(signal ? { signal } : {}),
-  });
+    () => read(stepSignal),
+  ));
 }
 
 const DEFAULT_HOST_MODE_RECONCILE_BATCH_SIZE = 32;
@@ -3761,21 +3758,15 @@ export class SwmHostModeMethods extends DKGAgentBase {
       let attempt: VmRefreshAttempt;
       let failed = false;
       try {
-        attempt = await runBoundedOperation(
-          (attemptSignal) => runVmRefreshWork(this, 'attempt', DKGAgentBase.VM_REFRESH_MAX_WORKERS,
-            () => this.refreshConfirmedVmCopy(target, onChainId, isTargetCurrent, attemptSignal)),
-          {
-            timeoutMs: DKGAgentBase.VM_REFRESH_ATTEMPT_TIMEOUT_MS,
-            label: `VM refresh of ${target.ual}`,
-            ...(signal ? { signal } : {}),
-          },
-        );
+        attempt = await this.vmRefreshAttempts.run(`VM refresh of ${target.ual}`, signal,
+          attemptSignal => this.refreshConfirmedVmCopy(target, onChainId, isTargetCurrent, attemptSignal));
       } catch (err) {
         if (stopped(target)) return;
-        failed = true;
+        failed = !(err instanceof VmRefreshCapacityError);
         attempt = {
           outcome: 'retry',
-          retryReason: isBoundedOperationTimeoutError(err) ? 'timeout' : 'failed',
+          retryReason: err instanceof VmRefreshCapacityError ? 'capacity'
+            : isBoundedOperationTimeoutError(err) ? 'timeout' : 'failed',
           detail: isBoundedOperationTimeoutError(err)
             ? err.message
             : `failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -3832,7 +3823,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       return { outcome: 'not-applicable', detail: 'the chain adapter reads no latest root' };
     }
     let chainRoot = ethers.hexlify(
-      await readVmRefreshChainStep(this, 'latest root', signal,
+      await readVmRefreshChainStep(this.vmRefreshReads, 'latest root', signal,
         step => this.chain.getLatestMerkleRoot!(target.kaId, { signal: step })),
     ).toLowerCase();
     if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
@@ -3937,7 +3928,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     } as const;
     if (typeof this.chain.readKnowledgeAssetVersionSnapshot !== 'function') return current;
     // Without a view the attempt retries, and says why the adapter had none when it reports that.
-    const versionRead = await readVmRefreshChainStep(this, 'version snapshot', signal, step =>
+    const versionRead = await readVmRefreshChainStep(this.vmRefreshReads, 'version snapshot', signal, step =>
       readVmRefreshVersionView(this.chain.readKnowledgeAssetVersionSnapshot!.bind(this.chain), target.kaId, step));
     if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
     if (versionRead.view === null) return { kind: 'settled', attempt: versionRead.retry };
@@ -4245,6 +4236,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
     });
 
     this.workLifetime.track(physicalRun);
+    // The refresh runner already races its deadline and holds capacity for this promise.
+    if (options.exactFetchPurpose === 'vm-update-refresh') return physicalRun;
     return raceVmReconcileAbort(physicalRun, signal);
   }
 

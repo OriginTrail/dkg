@@ -59,7 +59,7 @@ export type VmRefreshDue = VmRefreshTarget & { readonly failures: number };
  */
 export type VmRefreshOutcome = 'current' | 'refreshed' | 'not-applicable' | 'retry';
 
-type RetryReason = 'timeout' | 'failed' | 'chain-behind' | 'version-unavailable' | 'no-current-copy';
+type RetryReason = 'capacity' | 'timeout' | 'failed' | 'chain-behind' | 'version-unavailable' | 'no-current-copy';
 
 interface GraphPressure {
   graphHash: string;
@@ -267,6 +267,11 @@ export class VmRefreshQueue {
       return undefined;
     }
     held.retryReason = decision.retryReason;
+    if (decision.retryReason === 'capacity') {
+      // Nothing ran against this peer window. Keep the rotation and exponent.
+      held.nextAttemptAt = this.#now() + this.#baseBackoffMs;
+      return held.nextAttemptAt;
+    }
     held.failures += 1;
     const exponent = Math.min(held.failures - 1, 16);
     held.nextAttemptAt = this.#now()
@@ -339,28 +344,5 @@ export class VmRefreshQueue {
       failures: record.failures,
       nextAttemptAt: record.nextAttemptAt,
     }));
-  }
-}
-
-// The logical worker can time out while its adapter or transfer ignores
-// cancellation. Charge the underlying promise until it actually settles.
-// Chain reads have a shorter deadline, so they need their own counter.
-const physicalWork = new WeakMap<object, { attempt: number; read: number }>();
-
-export async function runVmRefreshWork<T>(
-  owner: object,
-  phase: 'attempt' | 'read',
-  limit: number,
-  run: () => Promise<T>,
-): Promise<T> {
-  const counts = physicalWork.get(owner) ?? { attempt: 0, read: 0 };
-  if (counts[phase] >= limit) throw new Error(`VM refresh ${phase} capacity occupied by unfinished work`);
-  physicalWork.set(owner, counts);
-  counts[phase]++;
-  try {
-    return await run();
-  } finally {
-    counts[phase]--;
-    if (!counts.attempt && !counts.read) physicalWork.delete(owner);
   }
 }

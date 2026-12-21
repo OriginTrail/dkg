@@ -19,6 +19,7 @@ import {
 import { SwmHostModeMethods } from '../src/dkg-agent-swm-host.js';
 import { packKnowledgeAssetIdFromIdentity } from '../src/ka-identity.js';
 import { versionViewCause } from '../src/named-ka-recovery-diagnostics.js';
+import { VmRefreshWork } from '../src/vm-refresh-work.js';
 import { VmRefreshQueue, type VmRefreshDue } from '../src/vm-refresh.js';
 import {
   AUTHOR,
@@ -64,7 +65,7 @@ afterEach(() => {
 /** The refresh check over a chain that has only the version read. */
 function confirm(readKnowledgeAssetVersionSnapshot: SnapshotRead, signal?: AbortSignal) {
   return SwmHostModeMethods.prototype.confirmVmRefreshCurrentAtEventBlock.call(
-    { chain: { readKnowledgeAssetVersionSnapshot } } as never,
+    { chain: { readKnowledgeAssetVersionSnapshot }, vmRefreshReads: new VmRefreshWork(2, 20_000) } as never,
     TARGET,
     LOCAL,
     () => true,
@@ -144,7 +145,7 @@ describe('VM refresh check — why there is no version view', () => {
     };
 
     const pending = SwmHostModeMethods.prototype.confirmVmRefreshCurrentAtEventBlock.call(
-      { chain } as never, TARGET, LOCAL, () => true, signal,
+      { chain, vmRefreshReads: new VmRefreshWork(2, 20_000) } as never, TARGET, LOCAL, () => true, signal,
     );
     expect(chain.seen).toEqual([[KA_ID, { signal: expect.any(AbortSignal), onUnavailable: expect.any(Function) }]]);
     const child = (chain.seen[0]![1] as { signal: AbortSignal }).signal;
@@ -205,6 +206,8 @@ function refreshWorker(liveRoot: string) {
       }) satisfies SnapshotRead,
     },
     vmRefreshQueue: queue,
+    vmRefreshReads: new VmRefreshWork(2, 20_000),
+    vmRefreshAttempts: new VmRefreshWork(2, 600_000),
     workLifetime: new AgentWorkLifetime(),
     log: {
       debug: () => {},

@@ -1662,6 +1662,70 @@ describe('VM refresh worker (#2858)', () => {
     expect(internals.vmRefreshQueue.size).toBe(0);
   });
 
+  it('retains timed-out transfers and retries the same peer window after capacity returns', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    overrideRefreshBound('VM_REFRESH_ATTEMPT_TIMEOUT_MS', 200);
+    let release!: () => void;
+    const stalled = new Promise<void>(resolve => { release = resolve; });
+    let holding = true;
+    const peers = ['A', 'B', 'C', 'D'].map(id => `12D3KooWRefreshPeer${id}`);
+    const { internals, kas, updateOnChain, fetches } = await bootMember({
+      peers,
+      beforeFetch: async () => {
+        if (!holding) return;
+        await stalled;
+        throw new Error('old transfer retired');
+      },
+    });
+    const ual = kas[0]!.ual;
+    const oldRoot = await localRootHex(internals.store, ual);
+    const root = updateOnChain(7n, { label: 'B', assertionVersion: 2n });
+    await internals.handleKAUpdatedNudge(kas[0]!.kaId, root, ctx);
+    for (const failures of [1, 2, 2]) {
+      await internals.startVmRefreshWorker(CG, CG, () => true);
+      const [pending] = internals.vmRefreshQueue.snapshot();
+      expect(pending!.failures).toBe(failures);
+      expect(pending!.nextAttemptAt).toBeGreaterThan(Date.now());
+      vi.setSystemTime(pending!.nextAttemptAt);
+    }
+    expect(fetches.calls.map(([peer]) => peer)).toEqual([peers[0], peers[3]]);
+    expect(await localRootHex(internals.store, ual)).toBe(oldRoot);
+    holding = false;
+    release();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    await internals.startVmRefreshWorker(CG, CG, () => true);
+    expect(fetches.calls.map(([peer]) => peer)).toEqual([peers[0], peers[3], peers[2]]);
+    expect(await localRootHex(internals.store, ual)).toBe(ethers.hexlify(root));
+    expect(internals.vmRefreshQueue.size).toBe(0);
+  });
+
+  it('shares chain capacity between a stalled version snapshot and a stalled root', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    overrideRefreshBound('VM_REFRESH_CHAIN_READ_TIMEOUT_MS', 100);
+    const { internals, kas, chain, view, updateOnChain } = await bootMember();
+    const root = updateOnChain(7n, { label: 'B', assertionVersion: 2n });
+    await internals.handleKAUpdatedNudge(kas[0]!.kaId, root, ctx);
+    let release!: () => void;
+    const stalled = new Promise<never>((_, reject) => { release = () => reject(new Error('retired')); });
+    const snapshot = vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot').mockImplementationOnce(() => stalled);
+    view.laggingRoot = true;
+    await internals.startVmRefreshWorker(CG, CG, () => true);
+    expect(snapshot).toHaveBeenCalledOnce();
+    view.laggingRoot = false;
+    const latest = vi.spyOn(chain, 'getLatestMerkleRoot').mockImplementationOnce(() => stalled);
+    for (let i = 0; i < 2; i++) {
+      vi.setSystemTime(internals.vmRefreshQueue.snapshot()[0]!.nextAttemptAt);
+      await internals.startVmRefreshWorker(CG, CG, () => true);
+    }
+    expect(latest).toHaveBeenCalledOnce();
+    expect(internals.vmRefreshQueue.snapshot()[0]!.failures).toBe(2);
+    release();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    vi.setSystemTime(internals.vmRefreshQueue.snapshot()[0]!.nextAttemptAt);
+    await internals.startVmRefreshWorker(CG, CG, () => true);
+    expect(internals.vmRefreshQueue.size).toBe(0);
+  });
+
   it('keeps detached reads charged across retries until a physical slot drains', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     overrideRefreshBound('VM_REFRESH_CHAIN_READ_TIMEOUT_MS', 100);
@@ -1675,7 +1739,8 @@ describe('VM refresh worker (#2858)', () => {
     for (let run = 1; run <= 3; run++) {
       await internals.startVmRefreshWorker(CG, CG, () => true);
       const [pending] = internals.vmRefreshQueue.snapshot();
-      expect(pending!.failures).toBe(run);
+      expect(pending!.failures).toBe(Math.min(run, 2));
+      if (run === 3) expect(pending!.nextAttemptAt).toBe(Date.now() + 60_000);
       vi.setSystemTime(pending!.nextAttemptAt);
     }
     expect(read).toHaveBeenCalledTimes(2);

@@ -369,6 +369,7 @@ import {
 import type { ContextGraphReconcileResult } from './vm-reconcile-service.js';
 import { createCursorState, type CursorState } from './reconcile-cursor.js';
 import { VmRefreshQueue } from './vm-refresh.js';
+import { VmRefreshWork } from './vm-refresh-work.js';
 // rc.9 PR-10: JoinApprovalRetryQueue removed — substrate outbox
 // (durable, SQLite-backed) replaces it. We keep a minimal local
 // type alias so listPendingJoinApprovalRetries() retains its old
@@ -1343,12 +1344,11 @@ export class DKGAgentBase {
   protected readonly vmReconcileStreamSetbackPolicy = new VmRecoveryStreamSetbackPolicy();
   /** Confirmed copies behind chain updates; graph workers retry with bounded backoff (#2858). */
   protected readonly vmRefreshQueue = new VmRefreshQueue({
-    maxEntries: DKGAgentBase.VM_REFRESH_MAX_ENTRIES,
-    baseBackoffMs: DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_BASE_MS,
-    maxBackoffMs: DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_MAX_MS,
-    maxAgeMs: DKGAgentBase.VM_REFRESH_MAX_AGE_MS,
+    maxEntries: DKGAgentBase.VM_REFRESH_MAX_ENTRIES, baseBackoffMs: DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_BASE_MS,
+    maxBackoffMs: DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_MAX_MS, maxAgeMs: DKGAgentBase.VM_REFRESH_MAX_AGE_MS,
   });
-  /** #2858 — the running refresh worker of each graph, at most one per graph. */
+  protected readonly vmRefreshAttempts = new VmRefreshWork(DKGAgentBase.VM_REFRESH_MAX_WORKERS, DKGAgentBase.VM_REFRESH_ATTEMPT_TIMEOUT_MS);
+  protected readonly vmRefreshReads = new VmRefreshWork(DKGAgentBase.VM_REFRESH_MAX_WORKERS, DKGAgentBase.VM_REFRESH_CHAIN_READ_TIMEOUT_MS);
   protected readonly vmRefreshWorkers = new Map<string, Promise<void>>();
   /** Last resolved curator peers, used to keep the capped exact-recovery roster authoritative. */
   protected readonly vmReconcileCuratorPeersByCg = new Map<string, string[]>();
