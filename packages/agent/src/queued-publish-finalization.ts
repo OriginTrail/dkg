@@ -25,6 +25,7 @@ export async function retireLegacySwmAfterConfirmedLocalPublish(
   assertionVersion: string,
   subGraphName: string | undefined,
   ctx: OperationContext,
+  confirmedSeal?: AssertionSeal,
 ): Promise<boolean> {
   try {
     await agent.retireLegacySwmAfterVerifiedVmTwin({
@@ -32,6 +33,7 @@ export async function retireLegacySwmAfterConfirmedLocalPublish(
       kaUal,
       assertionVersion,
       subGraphName,
+      ...(confirmedSeal ? { confirmedSeal } : {}),
     });
     return true;
   } catch (err) {
@@ -144,6 +146,7 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
       ), `Failed to write publish receipt for <${assertionUri}>`, 'receiptWrite');
     }
     const operationLabel = operationPlan.kind === 'update' ? 'update' : 'publish';
+    let admitted = false;
     const cleanup = await required(async () => {
       // Each grace wait ends before we acquire any writer lock.
       // A replacement owns its graph. Only clear under both locks after checking
@@ -151,6 +154,7 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
       let cleared = true;
       await services.cleanup.clear(beforeMutation => publisher.withCurrentPublishedShare(target, async alias => {
         beforeMutation();
+        admitted = true;
         cleared = await publisher.clearPublishedKnowledgeAssetSwm(
           request.contextGraphId, sharedMemoryScope, request.subGraphName, ctx, graphScope.ual,
         );
@@ -160,9 +164,9 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
     }, `Failed to clear published SWM graph after confirmed queued ${operationLabel} of <${lifecycleUri}>`,
     'publishedGraphClear');
     // A thrown clear skips retirement; an incomplete clear still attempts its best-effort admission.
-    if (cleanup !== 'failed') {
+    if (admitted && cleanup !== 'failed') {
       await required(() => retireLegacySwmAfterConfirmedLocalPublish(
-        agent, log, request.contextGraphId, graphScope.ual, graphScope.assertionVersion, request.subGraphName, ctx,
+        agent, log, request.contextGraphId, graphScope.ual, graphScope.assertionVersion, request.subGraphName, ctx, seal,
       ), 'Failed to retire the legacy SWM boundary after confirmed local VM publish', 'legacySwmRetire');
     }
     if (request.clearSharedMemoryAfter === true) {

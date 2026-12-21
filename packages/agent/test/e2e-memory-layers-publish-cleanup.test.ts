@@ -8,7 +8,7 @@ import { buildKnowledgeAssetUal } from '@origintrail-official/dkg-chain';
 import { ethers } from 'ethers';
 import { TripleStoreAsyncLiftPublisher } from '@origintrail-official/dkg-publisher';
 import {
-  assertionLifecycleUri,
+  assertionLifecycleUri, contextGraphAssertionUri, contextGraphPrivateUri,
   contextGraphMetaUri,
   contextGraphLayerUri,
   createOperationContext,
@@ -110,7 +110,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
     await expectSharedNames(agent, retainedRoot, 1);
   }, 60_000);
 
-  it.each(['initial', 'update', 'restore'])('publishes the next named update after direct confirmation overtakes %s', async mode => {
+  it.each(['initial', 'update', 'restore', 'replay'])('publishes the next named update after direct confirmation overtakes %s', async mode => {
     const agent = await createAgent('DirectOvertake');
     await registerGraph(agent, 'Overtaken creation');
     const name = 'direct-after-initial';
@@ -123,8 +123,9 @@ describe('rootless graph-scoped KA lifecycle', () => {
         execute: ({ request, publishOptions }) => agent.publishQueuedKnowledgeAssetVmPublish(request, publishOptions),
       },
     });
+    const isUpdate = mode === 'update' || mode === 'restore';
     const initialRoot = intent.sealMerkleRoot.replace(/^0x/, '');
-    if (mode !== 'initial') {
+    if (isUpdate) {
       expect((await processIntent(queue, intent)).processed?.status).toBe('finalized');
       await agent.assertion.pullFrom(CG_ID, name, 'vm', { onConflict: 'replace' });
       await agent.assertion.write(CG_ID, name, [{ ...quad, object: '"queued"' }]);
@@ -141,6 +142,19 @@ describe('rootless graph-scoped KA lifecycle', () => {
       await new Promise<void>(resolve => { release = resolve; });
       return clear(run);
     });
+    const owner = intent.agentAddress ?? agent.defaultAgentAddress ?? agent.peerId;
+    const subject = contextGraphAssertionUri(CG_ID, owner, name);
+    const hasSeal = (graph: string, uri: string) => agent.store.query(
+      `ASK { GRAPH <${graph}> { <${uri}> <http://dkg.io/ontology/assertionVersion> ?v } }`);
+    let interrupted = false;
+    const remove = agent.store.delete.bind(agent.store);
+    const interrupt = mode === 'replay' ? vi.spyOn(agent.store, 'delete').mockImplementation(async rows => {
+      if (!interrupted && rows.some(row => row.subject === subject && row.predicate.endsWith('assertionVersion'))) {
+        interrupted = true;
+        throw new Error('interrupted seal retirement');
+      }
+      return remove(rows);
+    }) : undefined;
     const pending = processIntent(queue, intent);
     const payload = [{ ...quad, object: mode === 'restore' ? quad.object : '"direct"', graph: '' }];
     const expectedNewMerkleRoot = computeFlatKCRootV10(payload, []);
@@ -168,10 +182,20 @@ describe('rootless graph-scoped KA lifecycle', () => {
       release?.();
       await pending;
     }
-    expect((await pending).processed?.status).toBe('finalized');
+    interrupt?.mockRestore();
+    const { processed } = await pending;
+    if (mode === 'replay') {
+      expect(interrupted).toBe(true);
+      expect((await agent.assertion.history(CG_ID, name)).vmCurrentAssertion).toBe(liveRoot);
+      expect(await hasSeal(contextGraphMetaUri(CG_ID), subject)).toMatchObject({ value: true });
+      expect(await hasSeal(contextGraphPrivateUri(CG_ID), subject + '/_recovery_seal')).toMatchObject({ value: true });
+      await replayConfirmed(agent, intent, processed);
+      expect(await hasSeal(contextGraphMetaUri(CG_ID), subject)).toMatchObject({ value: false });
+      expect(await hasSeal(contextGraphPrivateUri(CG_ID), subject + '/_recovery_seal')).toMatchObject({ value: true });
+    } else expect(processed?.status).toBe('finalized');
     const history = await agent.assertion.history(CG_ID, name);
     expect(history.vmCurrentAssertion).toBe(liveRoot);
-    if (mode !== 'initial') {
+    if (isUpdate) {
       expect(liveRoot === initialRoot).toBe(mode === 'restore');
       const lifecycle = assertionLifecycleUri(CG_ID, history.agentAddress, name);
       expect(await agent.store.query(`ASK { GRAPH <${contextGraphMetaUri(CG_ID)}> {
@@ -185,14 +209,14 @@ describe('rootless graph-scoped KA lifecycle', () => {
     await writeDraft(agent, name, [{ ...quad, object: '"third"' }]);
     await shareReady(agent, name);
     const next = await agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, name);
-    expect(next.assertionVersion).toBe(mode === 'initial' ? '3' : '4');
+    expect(next.assertionVersion).toBe(isUpdate ? '4' : '3');
     expect(next.vmCurrentAssertion?.replace(/^0x/, '')).toBe(liveRoot);
     const update = await processIntent(queue, next);
     expect(update.processed?.status).toBe('finalized');
     expect(update.processed?.broadcast?.operationKind).toBe('update');
   }, 60_000);
 
-  it.each(['live', 'recovered'])('keeps confirmed private v1 immutable and publishes v2 after delayed %s cleanup', async mode => {
+  it.each(['live', 'recovered', 'editing'])('keeps confirmed private v1 immutable and publishes v2 after delayed %s cleanup', async mode => {
     const agent = await createAgent('QueuedV1Replacement');
     await registerGraph(agent, 'Queued initial confirmation');
     const name = 'delayed-initial';
@@ -218,7 +242,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
       return clear(run);
     });
     // Stop the live tail at its last write. Replay the chain proof over the durable replacement.
-    const skip = mode === 'recovered' ? vi.spyOn(agent.publisher, 'stampQueuedPublication').mockResolvedValueOnce(undefined) : undefined;
+    const skip = mode !== 'live' ? vi.spyOn(agent.publisher, 'stampQueuedPublication').mockResolvedValueOnce(undefined) : undefined;
     const pending = processIntent(queue, intent);
     let replacement: string | undefined;
     try {
@@ -229,11 +253,13 @@ describe('rootless graph-scoped KA lifecycle', () => {
       await agent.assertion.pullFrom(CG_ID, name, 'swm', { onConflict: 'replace' });
       await agent.assertion.write(CG_ID, name, [{ ...quad, object: '"second"' }]);
       await agent.assertion.write(CG_ID, name, attachment('second-private'));
-      const sealed = await agent.assertion.finalize(CG_ID, name);
-      expect(sealed.assertionVersion).toBe('2');
-      expect(await readOriginal()).toEqual(before);
-      replacement = (await shareReady(agent, name)).shareOperationId;
-      expect(replacement).not.toBe(intent.shareOperationId);
+      if (mode !== 'editing') {
+        const sealed = await agent.assertion.finalize(CG_ID, name);
+        expect(sealed.assertionVersion).toBe('2');
+        expect(await readOriginal()).toEqual(before);
+        replacement = (await shareReady(agent, name)).shareOperationId;
+        expect(replacement).not.toBe(intent.shareOperationId);
+      }
     } finally {
       intercept.mockRestore();
       release?.();
@@ -250,6 +276,12 @@ describe('rootless graph-scoped KA lifecycle', () => {
     expect((await agent.assertion.history(CG_ID, name)).vmCurrentAssertion?.replace(/^0x/, ''))
       .toBe(intent.sealMerkleRoot.replace(/^0x/, ''));
     const owner = intent.agentAddress ?? agent.defaultAgentAddress ?? agent.peerId;
+    if (mode === 'editing') {
+      expect((await agent.assertion.history(CG_ID, name)).memoryLayer).toBe(MemoryLayer.WorkingMemory);
+      await agent.assertion.write(CG_ID, name, [{ ...quad, object: '"second-edited"' }]);
+      expect((await agent.assertion.finalize(CG_ID, name)).assertionVersion).toBe('2');
+      replacement = (await shareReady(agent, name)).shareOperationId;
+    }
     expect(await agent.publisher.hasSwmShareComplete(CG_ID, name, owner)).toBe(true);
     expect((await agent.assertion.history(CG_ID, name)).currentShareOperationId).toBe(replacement);
     const data = await agent.query(`SELECT ?name WHERE { <${root}> <http://schema.org/name> ?name }`,

@@ -4274,7 +4274,8 @@ export class PublishMethods extends DKGAgentBase {
     if (history.kaNumber && request.kaNumber && history.kaNumber !== request.kaNumber) return false;
     if (history.reservedUal && request.reservedUal && history.reservedUal !== request.reservedUal) return false;
     const liveShare = history.currentShareOperationId?.trim();
-    if ((liveSwm && liveSwm !== queuedSeal) || (liveWm && queuedWm && liveWm !== queuedWm)
+    if (history.memoryLayer === MemoryLayer.WorkingMemory
+      || (liveSwm && liveSwm !== queuedSeal) || (liveWm && queuedWm && liveWm !== queuedWm)
       || (liveShare && liveShare !== request.shareOperationId.trim())) {
       // A replacement owns the mutable layers. Only repair the confirmed VM
       // pointer, and only for a name still bound to this exact asset.
@@ -4422,8 +4423,8 @@ export class PublishMethods extends DKGAgentBase {
       }
     }
 
-    // A superseded transaction proves only its own durable receipt. Never let
-    // that old queue item mutate the current assertion or access metadata.
+    // A superseded receipt never authorizes a VM write. Resume retirement
+    // only against the independent, newer local confirmation under lock.
     if (recovered.materialization.superseded) {
       if (typeof this.chain.getKAContextGraphId !== 'function') {
         throw Object.assign(
@@ -4476,10 +4477,25 @@ export class PublishMethods extends DKGAgentBase {
         recovered.receiptBlockNumber,
         recovered.reservedKaId,
       );
+      const agentAddress = request.agentAddress ?? this.defaultAgentAddress ?? this.peerId;
+      await this.publisher.stampQueuedPublication({
+        contextGraphId: request.contextGraphId, agentAddress, name: request.name, subGraphName: request.subGraphName,
+        graphScope: createGraphKnowledgeAssetScope(recovered.localUal, request.assertionVersion),
+        shareOperationId: request.shareOperationId,
+      }, request.sealMerkleRoot, request.vmCurrentAssertion, async (preserveDraft, newerRoot) => {
+        if (preserveDraft || !newerRoot) throw new Error('Expected an exact superseded seal');
+        await this._stampQueuedKnowledgeAssetVmPublishedLifecycle(request, recovered.localUal, {
+          packedKaId: recovered.reservedKaId, priorAssertion: request.vmCurrentAssertion, merkleRoot: newerRoot,
+        });
+      }, {
+        checkDeadline: () => throwIfRecoveryDeadlineReached(signal),
+        onBusy: () => { throw Object.assign(new Error('Queued publication writer is busy; recovery will retry'),
+          { code: KA_VM_RECOVERY_INCONSISTENT_CODE }); },
+      });
       this.log.info(
         ctx,
         `Recovered confirmed named KA publish ${recovered.localUal} from ${job.status} job ${job.jobId}`
-          + ' (receipt only; current superseding version left unchanged)',
+          + ' (newer VM version preserved)',
       );
       return;
     }

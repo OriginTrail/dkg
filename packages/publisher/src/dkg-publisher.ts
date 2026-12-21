@@ -1,7 +1,7 @@
 import {
   deleteMetaForRoot, deletePublishedRootData, deletePublishedRootMetadata, validateCleanupTargets,
 } from './published-root-cleanup.js';
-import { queuedStamp, withCurrentConfirmation, publishedShareState, supersedesPublication, type QueuedPublicationTarget } from './queued-publication.js';
+import { queuedStamp, withQueuedShareLocks, type SupersededRecovery, withCurrentConfirmation, publishedShareState, supersedesPublication, type QueuedPublicationTarget } from './queued-publication.js';
 import { assertPromoteSeal } from './assertion-promote-seal.js';
 import { certifyPromoteNoEffectRejection } from './promote-no-effect-rejection.js';
 import { createPromoteOwnershipReader, type PromoteOwnershipReader } from './async-promote-ownership.js';
@@ -6264,28 +6264,28 @@ export class DKGPublisher implements Publisher {
   /** Recheck after each wait. Remote staging owns the KA lock, local promotion the lifecycle lock. */
   private withPublishedShareState(
     target: QueuedPublicationTarget, run: (preserve: boolean, corrupt?: Error, alias?: string, headVersion?: string) => Promise<void>,
+    recovery?: SupersededRecovery,
   ): Promise<void> {
     const { contextGraphId, subGraphName, graphScope: { ual, assertionVersion } } = target;
-    return this.withAssertionLifecycleWriteLock(contextGraphId, target.name, target.agentAddress, subGraphName, () =>
-      this.withWriteLocks([swmKaWriteLockKey(contextGraphId, subGraphName, ual)], async () => {
-        const resolution = await tryResolveKnowledgeAssetWorkspaceHead({
-          store: this.store, graphManager: this.graphManager, contextGraphId, subGraphName, kaUal: ual,
-        });
-        // A corrupt workspace cannot authorize deletion. VM confirmation is independent.
-        if (resolution.status === 'corrupt') return run(true, resolution.error);
-        const head = resolution.status === 'resolved' ? resolution.head : undefined;
-        // A promotion claims the lifecycle before replacing the graph. If its snapshot
-        // write fails, the head can still describe the previous graph. Keep recovery
-        // data unless both sources name this publication (or equivalent aliases).
-        const evidence = await readAssertionPromoteEvidence(
-          this.store, contextGraphId, target.name, target.agentAddress, subGraphName,
-        );
-        const claim = evidence.readOperation(target.shareOperationId);
-        const claimedId = claim.kind === 'complete' ? claim.intent.operationId
-          : claim.kind === 'legacy' ? claim.operationId : undefined;
-        const { preserve, alias } = publishedShareState(head, BigInt(assertionVersion), target.shareOperationId, claimedId);
-        await run(preserve, undefined, alias, head?.assertionVersion);
-      }));
+    return withQueuedShareLocks(this.writeLocks, target, async () => {
+      const resolution = await tryResolveKnowledgeAssetWorkspaceHead({
+        store: this.store, graphManager: this.graphManager, contextGraphId, subGraphName, kaUal: ual,
+      });
+      // A corrupt workspace cannot authorize deletion. VM confirmation is independent.
+      if (resolution.status === 'corrupt') return run(true, resolution.error);
+      const head = resolution.status === 'resolved' ? resolution.head : undefined;
+      // A promotion claims the lifecycle before replacing the graph. If its snapshot
+      // write fails, the head can still describe the previous graph. Keep recovery
+      // data unless both sources name this publication (or equivalent aliases).
+      const evidence = await readAssertionPromoteEvidence(
+        this.store, contextGraphId, target.name, target.agentAddress, subGraphName,
+      );
+      const claim = evidence.readOperation(target.shareOperationId);
+      const claimedId = claim.kind === 'complete' ? claim.intent.operationId
+        : claim.kind === 'legacy' ? claim.operationId : undefined;
+      const { preserve, alias } = publishedShareState(head, BigInt(assertionVersion), target.shareOperationId, claimedId);
+      await run(preserve, undefined, alias, head?.assertionVersion);
+    }, recovery);
   }
 
   withCurrentPublishedShare(target: QueuedPublicationTarget, write: (alias?: string) => Promise<void>): Promise<void> {
@@ -6305,6 +6305,7 @@ export class DKGPublisher implements Publisher {
   stampQueuedPublication(
     target: QueuedPublicationTarget, root: string, prior: string | undefined,
     write: (preserveDraft: boolean, newerRoot?: string) => Promise<void>,
+    recovery?: SupersededRecovery,
   ): Promise<void> {
     return this.withPublishedShareState(target, (newerShare, _, _alias, headVersion) => withCurrentConfirmation(this.store, target, root, async (newerRoot, newerVersion) => {
       const { contextGraphId, name, agentAddress, subGraphName } = target;
@@ -6314,7 +6315,7 @@ export class DKGPublisher implements Publisher {
           const values = bindings.filter(row => row.p === predicate);
           if (values.length > 1) throw new Error(`Ambiguous lifecycle pointer for ${name}: ${predicate}`);
           return stripSparqlLiteral(values[0]?.o);
-        });
+        }, !!recovery);
       if (!decision) return;
       if (!newerRoot) return write(decision.preserve);
       if (!decision.archive) return write(decision.preserve, newerRoot);
@@ -6325,14 +6326,15 @@ export class DKGPublisher implements Publisher {
         .find(item => item.subject === subject);
       if (!active || active.seal.kaUal !== target.graphScope.ual ||
           String(active.seal.assertionVersion) !== String(target.graphScope.assertionVersion) ||
-          toHex(active.seal.merkleRoot) !== root.replace(/^0x/i, '').toLowerCase()) return write(true, newerRoot);
+          toHex(active.seal.merkleRoot) !== root.replace(/^0x/i, '').toLowerCase()) return recovery ? undefined : write(true, newerRoot);
       // Stage the recoverable copy first. The exact active seal is the last
       // thing retired, so an interrupted stamp can safely replay every step.
+      recovery?.checkDeadline();
       const saved = await this.archiveAssertionSeal(contextGraphId, name, agentAddress, active, subGraphName);
       await write(false, newerRoot);
       await this.clearSwmShareCompleteUnlocked(contextGraphId, name, agentAddress, subGraphName);
       await this.store.delete(saved.map(q => ({ ...q, subject, graph: contextGraphMetaUri(contextGraphId) })));
-    }));
+    }, recovery), recovery);
   }
 
   private async clearSwmShareCompleteUnlocked(

@@ -1218,6 +1218,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       kaUal: string;
       assertionVersion: string | bigint;
       subGraphName?: string;
+      confirmedSeal?: import('@origintrail-official/dkg-core').AssertionSeal;
     }>,
   ): Promise<void> {
     // GH#3081 — nothing a caller does next depends on the marker. It waits a short time for the

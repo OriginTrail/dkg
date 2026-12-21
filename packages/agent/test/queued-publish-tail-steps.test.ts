@@ -345,6 +345,14 @@ describe('the steps a queued executor reports after the confirmation', () => {
     expect(queued.shareOperationId).toBe(id);
   });
 
+  it('keeps the inventory and marker when a replacement owns the graph', async () => {
+    const { host, calls, execute } = harness();
+    vi.spyOn(host.publisher, 'withCurrentPublishedShare').mockResolvedValue(undefined);
+    expect((await execute()).localFinalizationComplete).toBe(true);
+    expect(calls).not.toContain('clearPublishedGraph()');
+    expect(calls).not.toContain('retireLegacySwm()');
+  });
+
   it('reports a skipped sweep when a replacement owns the share', async () => {
     const { host, calls, execute } = harness();
     const log = (host as any).log.warn;
