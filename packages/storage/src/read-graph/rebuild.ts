@@ -72,7 +72,7 @@ import { readGraphLayerOf } from './read-graph-store.js';
 import { markReadGraphDirtyUnderLock } from './dirty-mark.js';
 import { hasUnstoredReadGraphMark, noteUnstoredReadGraphMark, readGraphMarkJournalIds } from './mark-journal.js';
 import { isHeldReadGraph } from './working-memory-hold.js';
-import { isReadGraphSnapshotImportHeld } from './snapshot-import-state.js';
+import { isReadGraphBuildDeferred, isReadGraphPaused } from './registry-fences.js';
 import { invalidateReadGraphRuntime, readGraphRecoveryGeneration, syncReadGraphRuntimeWithRecovery } from './recovery.js';
 import { withReadGraphBackgroundSlot } from './background-slot.js';
 export { withReadGraphBackgroundSlot } from './background-slot.js';
@@ -148,7 +148,7 @@ async function build(job: ReadGraphJob, key: ReadGraphKey): Promise<ReadGraphJob
  * leaves the stored row as it was, with its record, or with the change made whole, which the next try starts from.
  */
 async function begin(job: ReadGraphJob, key: ReadGraphKey): Promise<Begun<{ readonly membership: GraphNameTest; readonly kept: ReadGraphBuildProgress | undefined }>> {
-  if (isReadGraphSnapshotImportHeld(job.runtime, job.readGraph)) return { ended: 'deferred', row: job.runtime.mirror.get(job.readGraph) };
+  if (isReadGraphBuildDeferred(job.runtime, job.readGraph)) return { ended: 'deferred', row: job.runtime.mirror.get(job.readGraph) };
   const stored = await job.reconcile();
   if (stored?.state === 'ready' && isReadGraphRowAccepted(stored, job.versions)) return { ended: 'current', row: stored };
   // A record counts only under the row it was made under, and not while this process holds a dirty mark of the read
@@ -188,7 +188,7 @@ export async function repairReadGraph(
 
 async function repair(job: ReadGraphJob, input: ReadGraphRepairInput): Promise<ReadGraphJobResult> {
   const begun = await job.locked(async (): Promise<Begun> => {
-    if (isReadGraphSnapshotImportHeld(job.runtime, job.readGraph)) return { ended: 'deferred', row: job.runtime.mirror.get(job.readGraph) };
+    if (isReadGraphBuildDeferred(job.runtime, job.readGraph)) return { ended: 'deferred', row: job.runtime.mirror.get(job.readGraph) };
     const stored = await job.reconcile();
     // A row that had to be replaced says nothing about the contents: they need a full build.
     if (job.replacedRow || stored?.state !== 'dirty' || !isReadGraphRowAccepted(stored, job.versions)) return { ended: 'lost', row: stored };
@@ -253,10 +253,10 @@ async function remove(job: ReadGraphJob): Promise<ReadGraphJobResult> {
  * under. A damaged row is replaced by a dirty one; a read graph without a row
  * stays without one. Returns the stored row afterwards, which the mirror holds.
  */
-export async function markReadGraphDirty(context: ReadGraphJobContext, readGraph: string): Promise<ReadGraphStateRow | undefined> {
+export async function markReadGraphDirty(context: ReadGraphJobContext, readGraph: string, reason = 'on request'): Promise<ReadGraphStateRow | undefined> {
   if (!parseReadGraphIri(readGraph)) throw new ReadGraphJobError(`Not a read-graph IRI: ${readGraph}`);
   const job = new ReadGraphJob(context, readGraph, 'mark');
-  return job.locked(() => job.markDirtyHeld());
+  return job.locked(() => job.markDirtyHeld(reason));
 }
 
 /** Reconcile registry facts before background work, using the shared lifecycle owner. */
@@ -350,9 +350,9 @@ class ReadGraphJob extends ReadGraphLifecycle {
   /**
    * Bring the runtime's registry snapshot of a context graph up to what is
    * stored, holding no lock on entry. When the cache holds another snapshot,
-   * every read graph of the context graph with a row is marked dirty under its
-   * lock before the cache takes the new one: the layer maintained it under the
-   * old membership, and a build must not mix the two.
+   * every read graph of the context graph whose membership it moves is marked
+   * dirty under its lock before the cache takes the new one: the layer
+   * maintained it under the old one, and a build must not mix the two.
    */
   async refreshRegistry(contextGraphId: string): Promise<void> {
     this.trace.at('registry refresh');
@@ -371,7 +371,7 @@ class ReadGraphJob extends ReadGraphLifecycle {
   /**
    * Wait for the writes in flight, then read the registry again. A write that
    * began before the row existed passed the registry by, so the membership
-   * the job took may be older than what it left. A change marks this row
+   * the job took may be older than what it left. One that moved marks this row
    * dirty, and the job, no longer in service, must end before it copies.
    * Returns whether the row is still the job's.
    */
@@ -550,7 +550,7 @@ class ReadGraphJob extends ReadGraphLifecycle {
    */
   private async markUnknownCopyHeld(row: ReadGraphStateRow): Promise<void> {
     if (!sameReadGraphRow(this.runtime.mirror.get(this.readGraph), row)) return;
-    await markReadGraphDirtyUnderLock(this.runtime, this.maintenance, row, { source: 'storage.readGraphDirtyMark' });
+    await markReadGraphDirtyUnderLock(this.runtime, this.maintenance, row, { source: 'storage.readGraphDirtyMark' }, 'expected', 'the outcome of a copy into it is unknown');
   }
 
   /**
@@ -761,7 +761,11 @@ class ReadGraphJob extends ReadGraphLifecycle {
       return { lost: true as const };
     }));
     // A dirty mark can win while the ready write or its read-back is in flight.
-    if ('lost' in published || !sameReadGraphRow(this.runtime.mirror.get(this.readGraph), published.row)) return this.lost();
+    if ('lost' in published) return this.lost();
+    // A registry pause deliberately hides a successfully built graph. Its
+    // fence ceases to match if an identity change invalidates the graph.
+    if (!sameReadGraphRow(this.runtime.mirror.get(this.readGraph), published.row)
+      && !isReadGraphPaused(this.runtime, this.readGraph)) return this.lost();
     const done = published.row?.state === 'ready' && published.row.generation === row.generation;
     return this.result(done ? 'done' : 'lost', published.row);
   }

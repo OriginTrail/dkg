@@ -7,7 +7,9 @@ import { noteReadGraphPartitionsOfRuntime } from './data-directories.js';
 import { syncReadGraphRuntimeWithRecovery } from './recovery.js';
 import { noteUnstoredReadGraphMark } from './mark-journal.js';
 import { ReadGraphBuildTrace } from './build-trace.js';
-import type { InMemoryReadGraphStateMirror, ReadGraphBackendRuntime } from './runtime.js';
+import { pauseWhileRegistryUnread } from './registry-fences.js';
+import type { ReadGraphBackendRuntime } from './runtime.js';
+import { logReadGraphs, logReadGraphsMarkedDirty } from './service-log.js';
 import { CURRENT_READ_GRAPH_VERSIONS, newReadGraphGeneration, nextReadGraphState,
   readGraphStateCompareAndSet, readGraphStateReset, rebuildReadGraphFrom,
   type ReadGraphStateRow, type ReadGraphTransition, type ReadGraphVersions } from './state.js';
@@ -30,6 +32,8 @@ export class ReadGraphJobError extends Error {
 }
 
 export { readStoredReadGraphRow };
+
+const DAMAGED = 'its stored state cannot be read';
 
 export class ReadGraphLifecycle {
   readonly runtime: ReadGraphBackendRuntime;
@@ -78,7 +82,7 @@ export class ReadGraphLifecycle {
   ): Promise<ReadGraphStateRow | undefined> {
     const publishing = kind === 'publish-ready';
     this.trace.at(publishing ? 'publish' : 'state transition', publishing ? undefined : { action: kind });
-    if (!publishing) setMirror(this.runtime.mirror, this.readGraph, to);
+    if (!publishing) this.mirrorRow(to);
     const held = this.runtime.mirror.get(this.readGraph);
     let failure: { readonly error: unknown } | undefined;
     try {
@@ -115,7 +119,7 @@ export class ReadGraphLifecycle {
     if (failure) this.trace.passed(failure.error);
     // An identity change can mark this row dirty synchronously while its
     // durable mark waits for another graph. Do not undo that invalidation.
-    if (this.runtime.mirror.get(this.readGraph) === held) setMirror(this.runtime.mirror, this.readGraph, stored.row);
+    if (this.runtime.mirror.get(this.readGraph) === held) this.mirrorRow(stored.row);
     return stored.row;
   }
 
@@ -136,7 +140,7 @@ export class ReadGraphLifecycle {
       || (kind === 'mark-dirty' && stored !== undefined && stored.state !== 'dirty'));
     if (unmarked) noteUnstoredReadGraphMark(this.runtime, this.readGraph, stored!.generation);
     if (this.runtime.mirror.get(this.readGraph) !== held) return;
-    setMirror(this.runtime.mirror, this.readGraph, unmarked ? nextReadGraphState(stored, { kind: 'mark-dirty' }) : stored);
+    this.mirrorRow(unmarked ? nextReadGraphState(stored, { kind: 'mark-dirty' }) : stored);
   }
 
   /**
@@ -152,18 +156,22 @@ export class ReadGraphLifecycle {
   async reconcile(follow = true): Promise<ReadGraphStateRow | undefined> {
     this.trace.at('state transition', { action: 'read' });
     const stored = await this.stored();
-    if (stored.damaged) return this.reset();
+    if (stored.damaged) return this.reset(DAMAGED);
     // A store that went back to an earlier state by now has taken the mirror's row out of service first.
     syncReadGraphRuntimeWithRecovery(this.maintenance, this.runtime);
     const mirrored = this.runtime.mirror.get(this.readGraph);
     if (stored.row === undefined || sameReadGraphRow(stored.row, mirrored) || (!follow && mirrored === undefined)) return stored.row;
-    if (!isBuildsOwnChange(mirrored, stored.row, this.versions)) return this.transition(stored.row, { kind: 'mark-dirty' });
-    setMirror(this.runtime.mirror, this.readGraph, stored.row);
+    if (!isBuildsOwnChange(mirrored, stored.row, this.versions)) {
+      logReadGraphsMarkedDirty(this.runtime, [this.readGraph], `its stored state is ${stored.row.state}, which this process did not expect`);
+      return this.transition(stored.row, { kind: 'mark-dirty' });
+    }
+    this.mirrorRow(stored.row);
     return stored.row;
   }
 
-  /** Replace whatever is stored with a dirty row at a new generation, under the lock the caller holds. */
-  async reset(): Promise<ReadGraphStateRow | undefined> {
+  /** Replace whatever is stored with a dirty row at a new generation, under the lock the caller holds, logged with a `reason` if it has one. */
+  async reset(reason?: string): Promise<ReadGraphStateRow | undefined> {
+    if (reason !== undefined) logReadGraphsMarkedDirty(this.runtime, [this.readGraph], reason);
     const row: ReadGraphStateRow = {
       readGraph: this.readGraph,
       state: 'dirty',
@@ -178,19 +186,27 @@ export class ReadGraphLifecycle {
     await this.send(readGraphStateReset(row));
     const stored = await this.stored();
     if (stored.damaged) throw new ReadGraphJobError(`The state row of ${this.readGraph} is damaged`);
-    setMirror(this.runtime.mirror, this.readGraph, stored.row);
+    this.mirrorRow(stored.row);
     return stored.row;
   }
 
-  /** Mark the read graph dirty from its stored row, under the lock the caller holds. */
-  async markDirtyHeld(): Promise<ReadGraphStateRow | undefined> {
+  /** Mark the read graph dirty from its stored row, under the lock the caller holds. A caller that logs the mark itself gives no `reason`. */
+  async markDirtyHeld(reason?: string): Promise<ReadGraphStateRow | undefined> {
     const stored = await this.stored();
-    if (stored.damaged) return this.reset();
+    if (stored.damaged) return this.reset(DAMAGED);
     if (stored.row === undefined) {
       this.runtime.mirror.remove(this.readGraph);
       return undefined;
     }
+    if (reason !== undefined) logReadGraphsMarkedDirty(this.runtime, [this.readGraph], reason);
     return this.transition(stored.row, { kind: 'mark-dirty' });
+  }
+
+  /** The mirror takes the row. One that becomes ready while its registry is unread is paused in the same step. */
+  private mirrorRow(row: ReadGraphStateRow | undefined): void {
+    if (!row) return this.runtime.mirror.remove(this.readGraph);
+    this.runtime.mirror.set(row);
+    logReadGraphs('Built, and paused until the registry of its context graph can be read', pauseWhileRegistryUnread(this.runtime, this.readGraph));
   }
 
   noteMayHoldPartitions(): void {
@@ -198,11 +214,6 @@ export class ReadGraphLifecycle {
     noteReadGraphBackendPartitions(this.maintenance, this.runtime);
   }
 
-}
-
-function setMirror(mirror: InMemoryReadGraphStateMirror, readGraph: string, row: ReadGraphStateRow | undefined): void {
-  if (row) mirror.set(row);
-  else mirror.remove(readGraph);
 }
 
 /**

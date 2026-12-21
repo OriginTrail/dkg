@@ -150,9 +150,11 @@ export interface ReadGraphAdapterCapabilities {
   /** The planned methods this adapter sends in one request with the data change. */
   readonly methods: readonly ReadGraphPlannedMethod[];
   /**
-   * Whether the engine runs update requests one at a time. When it does, a
-   * request whose response was lost cannot interleave with a later one; when
-   * it does not, the layer marks the read graphs of such a write dirty.
+   * Whether the engine runs update requests one at a time, in the order it
+   * takes them in. When it does, a request whose response was lost cannot
+   * interleave with a later one, and has run or never will once later ones
+   * were answered; when it does not, the layer marks the read graphs of such a
+   * write dirty.
    */
   readonly serialUpdates: boolean;
   /**

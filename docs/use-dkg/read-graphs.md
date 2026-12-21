@@ -134,6 +134,8 @@ Go on only when the context graph's owner and its callers expect those answers.
 
 **Where another process writes the same store,** every writer must use this release's read-graph maintenance layer. Merged reads check the stored membership revision before graph discovery and after query execution. A change forces fresh graph discovery and one retry; another change returns `view_not_ready`. A failed catalog refresh is an error, never a stale successful answer. Direct backend writes that bypass maintenance remain unsupported.
 
+When one process changes which sub-graphs or child context graphs are registered, it marks the read graphs this changes in the store, and the other processes stop serving them. Where it first has to read the registrations to know, the mark follows that read: usually within milliseconds, later when the store is too busy to answer it.
+
 The stored revision is a sorted set of unique commit witnesses. Serialized backends replace it when a member becomes nonempty or empty, in the same transaction as the data. Persistent `oxigraph-server` permits overlapping snapshot transactions, so it replaces witnesses on every maintained member write: a concurrent deletion can invalidate an insert's assumption that its graph was already nonempty. This can require more catalog refreshes under continuous writes. A writer removes only witnesses visible to its transaction, so concurrent witnesses survive until a later writer observes and compacts them. The revision cannot lose an overlapping commit as a numeric counter could.
 
 This changes the read-graph builder version. Existing rows without the new fields are rebuilt before they can serve merged queries. Stable queries perform two indexed state-row reads; full graph discovery is needed only when the observed revision/witnesses have changed or the bounded catalog evidence has been evicted.
@@ -224,6 +226,8 @@ At any step, set the layer back to `off` and restart.
 | Signal | Meaning |
 | --- | --- |
 | A state in `dkg store read-graphs status`: `building`, `ready`, `dirty`, `repairing` or `rebuilding` | Only a `ready` read graph is checked and served. |
+| `[read-graph] Marked dirty, to be rebuilt (…): <…>` in the daemon log | The read graphs it names will be rebuilt, for the reason in brackets. |
+| `[read-graph] Paused until the registry of its context graph is read again (…): <…>` in the daemon log | The store did not answer a write to the context graph's metadata, or did not say after one which sub-graphs and child context graphs the context graph has, so the node cannot tell whether the read graph still has the right member graphs. The read graph shows as `dirty`, and the node keeps it up to date. It serves again as soon as the node can read that list, usually within seconds, with nothing rebuilt: `[read-graph] Back in service with nothing rebuilt (…)`. |
 | `[read-graph-check] Read graph <…> does not equal the union of its member graphs (…)` in the daemon log | A check found a mismatch. The read graph is marked dirty and rebuilt before it serves again. |
 | `dkg.store.read_graph_mismatches_total` | Mismatches, as a counter. Alert on any increase. |
 | `dkg.store.read_graph_checks_total`, `dkg.store.read_graph_check_ms` | Checks by mode, outcome and layer, and how long they take. |
@@ -239,7 +243,7 @@ Metrics are exported once an OTLP endpoint is set; see [Monitor Store and Queue 
 | --- | --- |
 | The daemon stops at start, with `READ_GRAPHS_UNSUPPORTED` in its log | The store cannot maintain read graphs. Set `off`, or move to a store listed above. |
 | `dkg start` refuses: the rollback target is older than the first release that recognizes read graphs | Update so that the rollback target recognizes read graphs, or set `off`. |
-| A read graph stays `dirty` or `rebuilding` | Merged requests get `503` until it is `ready`; per-asset answers keep working. Look for the check line in the daemon log. If it repeats, set `off` and open an issue with those log lines. |
+| A read graph stays `dirty` or `rebuilding` | Merged requests get `503` until it is `ready`; per-asset answers keep working. Look for the `[read-graph]` and `[read-graph-check]` lines in the daemon log, which say why it left service. If they repeat, set `off` and open an issue with those log lines. |
 | Every read graph is rebuilt after a start | Expected after `dkg publisher cancel`, `retry` or `clear` ran while the daemon was down. Nothing maintains read graphs in that process, so it marks them all dirty before it writes. Wait for `ready`; merged requests get `503` until then. |
 | You suspect a read graph's answers | Run `dkg store read-graphs check`. To start one over, run `dkg store read-graphs rebuild -c <id>`. |
 | Writes are slower | Compare the store's queue waits with the layer on and off ([Monitor Store and Queue Pressure](backpressure-observability.md)). Set `off` for the layer if they rise. |
