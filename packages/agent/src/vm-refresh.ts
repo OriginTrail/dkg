@@ -341,3 +341,26 @@ export class VmRefreshQueue {
     }));
   }
 }
+
+// The logical worker can time out while its adapter or transfer ignores
+// cancellation. Charge the underlying promise until it actually settles.
+// Chain reads have a shorter deadline, so they need their own counter.
+const physicalWork = new WeakMap<object, { attempt: number; read: number }>();
+
+export async function runVmRefreshWork<T>(
+  owner: object,
+  phase: 'attempt' | 'read',
+  limit: number,
+  run: () => Promise<T>,
+): Promise<T> {
+  const counts = physicalWork.get(owner) ?? { attempt: 0, read: 0 };
+  if (counts[phase] >= limit) throw new Error(`VM refresh ${phase} capacity occupied by unfinished work`);
+  physicalWork.set(owner, counts);
+  counts[phase]++;
+  try {
+    return await run();
+  } finally {
+    counts[phase]--;
+    if (!counts.attempt && !counts.read) physicalWork.delete(owner);
+  }
+}

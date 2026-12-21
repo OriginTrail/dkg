@@ -329,11 +329,9 @@ import {
   type ContextGraphAssetFetchResult,
   type ExactAssetFetchEvidence,
 } from './sync/exact-asset-fetch.js';
-import type {
-  VmRefreshAttempt,
-  VmRefreshDue,
-  VmRefreshQueue,
-  VmRefreshTarget,
+import { runVmRefreshWork,
+  type VmRefreshAttempt, type VmRefreshDue,
+  type VmRefreshQueue, type VmRefreshTarget,
 } from './vm-refresh.js';
 import { readVmRefreshVersionView } from './vm-refresh-version-view.js';
 import { isBoundedOperationTimeoutError, runBoundedOperation } from './bounded-operation.js';
@@ -570,12 +568,14 @@ import {
 // A delayed read must not spend the whole transfer budget. Propagate the
 // step signal through both the adapter and the ambient RPC request owner.
 function readVmRefreshChainStep<T>(
+  owner: object,
   step: 'latest root' | 'version snapshot',
   signal: AbortSignal | undefined,
   read: (stepSignal: AbortSignal) => Promise<T>,
 ): Promise<T> {
   return runBoundedOperation(stepSignal => withOwnedRpcRequestContext(
-    { requestClass: 'background', signal: stepSignal }, () => read(stepSignal),
+    { requestClass: 'background', signal: stepSignal },
+    () => runVmRefreshWork(owner, 'read', DKGAgentBase.VM_REFRESH_MAX_WORKERS, () => read(stepSignal)),
   ), {
     label: `VM refresh ${step}`,
     timeoutMs: DKGAgentBase.VM_REFRESH_CHAIN_READ_TIMEOUT_MS,
@@ -3762,12 +3762,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
       let failed = false;
       try {
         attempt = await runBoundedOperation(
-          (attemptSignal) => this.refreshConfirmedVmCopy(
-            target,
-            onChainId,
-            isTargetCurrent,
-            attemptSignal,
-          ),
+          (attemptSignal) => runVmRefreshWork(this, 'attempt', DKGAgentBase.VM_REFRESH_MAX_WORKERS,
+            () => this.refreshConfirmedVmCopy(target, onChainId, isTargetCurrent, attemptSignal)),
           {
             timeoutMs: DKGAgentBase.VM_REFRESH_ATTEMPT_TIMEOUT_MS,
             label: `VM refresh of ${target.ual}`,
@@ -3836,7 +3832,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       return { outcome: 'not-applicable', detail: 'the chain adapter reads no latest root' };
     }
     let chainRoot = ethers.hexlify(
-      await readVmRefreshChainStep('latest root', signal,
+      await readVmRefreshChainStep(this, 'latest root', signal,
         step => this.chain.getLatestMerkleRoot!(target.kaId, { signal: step })),
     ).toLowerCase();
     if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
@@ -3941,7 +3937,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     } as const;
     if (typeof this.chain.readKnowledgeAssetVersionSnapshot !== 'function') return current;
     // Without a view the attempt retries, and says why the adapter had none when it reports that.
-    const versionRead = await readVmRefreshChainStep('version snapshot', signal, step =>
+    const versionRead = await readVmRefreshChainStep(this, 'version snapshot', signal, step =>
       readVmRefreshVersionView(this.chain.readKnowledgeAssetVersionSnapshot!.bind(this.chain), target.kaId, step));
     if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
     if (versionRead.view === null) return { kind: 'settled', attempt: versionRead.retry };

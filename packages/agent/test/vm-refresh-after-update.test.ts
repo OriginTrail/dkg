@@ -1662,6 +1662,29 @@ describe('VM refresh worker (#2858)', () => {
     expect(internals.vmRefreshQueue.size).toBe(0);
   });
 
+  it('keeps detached reads charged across retries until a physical slot drains', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    overrideRefreshBound('VM_REFRESH_CHAIN_READ_TIMEOUT_MS', 100);
+    const { internals, kas, chain, updateOnChain } = await bootMember();
+    const root = updateOnChain(7n, { label: 'B', assertionVersion: 2n });
+    await internals.handleKAUpdatedNudge(kas[0]!.kaId, root, ctx);
+    let release!: () => void;
+    const stalled = new Promise<typeof root>(resolve => { release = () => resolve(root); });
+    const read = vi.spyOn(chain, 'getLatestMerkleRoot').mockImplementationOnce(() => stalled)
+      .mockImplementationOnce(() => stalled);
+    for (let run = 1; run <= 3; run++) {
+      await internals.startVmRefreshWorker(CG, CG, () => true);
+      const [pending] = internals.vmRefreshQueue.snapshot();
+      expect(pending!.failures).toBe(run);
+      vi.setSystemTime(pending!.nextAttemptAt);
+    }
+    expect(read).toHaveBeenCalledTimes(2);
+    release();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    await internals.startVmRefreshWorker(CG, CG, () => true);
+    expect(internals.vmRefreshQueue.size).toBe(0);
+  });
+
   it('keeps the target untouched when its reconcile target closes mid-attempt', async () => {
     const { internals, kas, updateOnChain, fetches, rootReads } = await bootMember();
     const rootB = updateOnChain(7n, { label: 'B', assertionVersion: 2n });
