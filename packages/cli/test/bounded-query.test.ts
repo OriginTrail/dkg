@@ -1,4 +1,4 @@
-import { captureAuthorityTargets, observeAuthorityTargets } from '../../../scripts/lib/qa/hub-rotation-authority.mjs';
+import { captureAuthorityTargets, HUB_PROBE_PREDICATE, observeAuthorityTargets } from '../../../scripts/lib/qa/hub-rotation-authority.mjs';
 import { jsonResponse } from '../src/daemon/http-utils.js';
 import { describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
@@ -675,7 +675,7 @@ it('answers a node-side limit with a retryable 503, not the bounded 422 result-s
 it.each([
   { held: 'an empty view', predicate: undefined },
   { held: 'an unrelated triple', predicate: 'urn:example:status' },
-  { held: 'a triple matching the probe pattern', predicate: 'urn:dkg:hub-rotation-probe:absent' },
+  { held: 'a triple matching the probe pattern', predicate: HUB_PROBE_PREDICATE },
 ])('keeps the Hub-rotation count at zero through the route with $held', async ({ predicate }) => {
   const store = new OxigraphStore();
   try {
@@ -695,23 +695,29 @@ it.each([
       });
       return { status: read.res.statusCode, body: result };
     };
-    let reads = 0;
+    const probes: Record<string, unknown>[] = [];
     const request = async (_node: number, path: string, body?: Record<string, unknown>) => {
       if (path === '/api/context-graph/list') {
         return { status: 200, body: { contextGraphs: [{ id: 'test', onChainId: '1' }] } };
       }
       expect(path).toBe('/api/query/bounded');
       if (!body) throw new Error('Missing probe request');
-      // A normal count over the same view must see the fixture.
-      if (reads++ === 0 && predicate) {
-        await readCount({ ...body, sparql: `SELECT (COUNT(*) AS ?n) WHERE { ?s <${predicate}> ?o }` }, 1);
-      }
+      probes.push(body);
       return readCount(body, 0);
     };
     const targets = await captureAuthorityTargets(request, [1]);
     expect(targets).toEqual([{ node: 1, id: 'test' }]);
+    const captured = probes[0]!;
+    // The positive control must count the very same matches as the probe.
+    const pattern = String(captured.sparql).match(/\bWHERE\b[\s\S]*$/i)?.[0];
+    expect(pattern).toBeDefined();
+    await readCount({ ...captured, sparql: `SELECT (COUNT(*) AS ?n) ${pattern}` },
+      predicate === HUB_PROBE_PREDICATE ? 1 : 0);
+    if (predicate && predicate !== HUB_PROBE_PREDICATE) {
+      await readCount({ ...captured, sparql: `SELECT (COUNT(*) AS ?n) WHERE { ?s <${predicate}> ?o }` }, 1);
+    }
     await observeAuthorityTargets(targets, request, { durationMs: 0 });
-    expect(reads).toBe(2);
+    expect(probes).toEqual([captured, captured]);
   } finally { await store.close(); }
 });
 

@@ -10,7 +10,7 @@ import {
 import { emptyImplicitGroupSolution } from '../src/sparql-empty-aggregate.js';
 
 const CG = 'empty-aggregate-parity';
-const BOUNDED_UNBOUND_COUNT = 'SELECT (COUNT(?unbound) AS ?n) WHERE { ?s <urn:dkg:hub-rotation-probe:absent> ?o } LIMIT 2';
+const BOUNDED_UNBOUND_COUNT = 'SELECT (COUNT(?unbound) AS ?n) WHERE { ?s <urn:example:status> ?o } LIMIT 2';
 const ZERO = '"0"^^<http://www.w3.org/2001/XMLSchema#integer>';
 
 /**

@@ -6,13 +6,15 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { readListing } from './context-graph-listing.mjs';
 import { parseObservation } from './query-observation.mjs';
 
+export const HUB_PROBE_PREDICATE = 'urn:dkg:hub-rotation-probe:absent';
+
 // A triple pattern lets a node without verified graphs synthesize a zero row.
 // Count a variable the pattern never binds so matching triples also yield zero.
 // COUNT(*) with a triple and FILTER(false) can drop the entire row on an
 // empty verified view. Keep the selective predicate and the unbound count.
 const probe = contextGraphId => ({ version: 1, contextGraphId, view: 'verifiable-memory',
   mode: 'complete', maxRows: 1,
-  sparql: 'SELECT (COUNT(?unbound) AS ?n) WHERE { ?s <urn:dkg:hub-rotation-probe:absent> ?o }' });
+  sparql: `SELECT (COUNT(?unbound) AS ?n) WHERE { ?s <${HUB_PROBE_PREDICATE}> ?o }` });
 
 function observation(reply, settling = false) {
   const result = parseObservation({ transportExit: 0, httpStatus: reply.status,
