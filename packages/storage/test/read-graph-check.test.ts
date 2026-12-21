@@ -588,6 +588,30 @@ describe('read-graph checks under concurrent writes', () => {
     expect(sizeReads).toBe(1);
   });
 
+  it.each([false, true])('restarts before the size query when a write overlaps the last member count (counting %s)', async (counting) => {
+    const { fixture, store, wholeVm, observer } = await fullFixture();
+    // Use a clean pass to identify the last member for this query form.
+    const members: string[] = [];
+    observer.before(async (event) => {
+      if (event.kind === 'count') members.push(event.graph);
+    });
+    expect((await checkReadGraph(store, wholeVm, 'full', { counting })).outcome).toBe('consistent');
+    expect(members.length).toBeGreaterThan(1);
+
+    let changed = false;
+    const after: CheckEvent['kind'][] = [];
+    observer.before(async (event) => {
+      if (changed) after.push(event.kind);
+      else if (event.kind === 'count' && event.graph === members.at(-1)) {
+        await store.insert([q('urn:s:last', '"changed"', fixture.root)]);
+        changed = true;
+      }
+    });
+    expect((await checkReadGraph(store, wholeVm, 'full', { counting, attempts: 2 })).outcome).toBe('consistent');
+    expect(after[0]).toBe('listing');
+    expect(after.filter(kind => kind === 'size')).toHaveLength(1);
+  });
+
   it.each([false, true])('stops each invalidated count before its next query and exhausts the retry budget (counting %s)', async (counting) => {
     const { fixture, layer, store, wholeVm, observer } = await fullFixture();
     let attempts = 0;
