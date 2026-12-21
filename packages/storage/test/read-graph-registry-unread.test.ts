@@ -170,6 +170,34 @@ const dropsOf = (updates: readonly string[], readGraph: string) =>
   updates.filter((sparql) => sparql.includes('DELETE') && sparql.includes('LIMIT') && sparql.includes(`<${readGraph}>`)).length;
 
 describe('a registry that cannot be read again after a write', () => {
+  it('maintains a replacement and its metadata in one update while the registry is unread', async () => {
+    const opened = await open();
+    const { adapter, store, vm, fixture, meta, stored, serves, publish } = opened;
+    const member = fixture.graphs[1]!;
+    const { wholeVm } = fixture.readGraphs;
+    const before = await stored(wholeVm);
+    const rows = () => readGraphTriples(adapter, fixture, wholeVm);
+    await store.insert([q('urn:s:combined', '"old"', member)]);
+    expect(await rows()).toContain(`urn:s:combined ${P} "old"`);
+    adapter.refuse = 1;
+    await store.update!(`DELETE DATA { GRAPH <${member}> { <urn:s:combined> <${P}> "old" } };
+      INSERT DATA { GRAPH <${member}> { <urn:s:combined> <${P}> "new" }
+                    GRAPH <${meta}> { <urn:asset:combined> <${P}> "published" } }`,
+      { writtenGraphs: [member, meta] });
+    expect(serves(wholeVm)).toBe(false);
+    const check = async () => {
+      const triples = await rows();
+      expect(triples).toContain(`urn:s:combined ${P} "new"`);
+      expect(triples).not.toContain(`urn:s:combined ${P} "old"`);
+      expect(await stored(wholeVm)).toBe(before);
+      await expectUnion(opened, vm);
+    };
+    await check();
+    await publish(2);
+    expect(serves(wholeVm)).toBe(true);
+    await check();
+  });
+
   it('rebuilds nothing: the read graphs leave service, go on being maintained, and return once the registry is read', async () => {
     const opened = await open();
     const { adapter, fixture, store, vm, swm, code, serves, stored, publish, dataDir } = opened;
