@@ -45,6 +45,23 @@ function timerDuringPass(n: ReturnType<typeof node>): { delayMs: () => number } 
 }
 
 describe('a supervisor pass over a parked backlog', () => {
+  it('retains queued markers through observer shutdown and admits them again after restart', async () => {
+    const n = node(backlogV1(2));
+    n.full.clear();
+    n.calls.place.mockImplementationOnce(async () => {
+      n.owner.closeAdmission();
+      throw new Error('inventory shutting down');
+    });
+    await n.pass();
+    expect(n.calls.place).toHaveBeenCalledOnce();
+    expect(n.calls.failureWrites).not.toHaveBeenCalled();
+    expect(n.state.markers).toHaveLength(2);
+    expect((await n.request(n.state.markers[1]!)).accepted).toBe(false);
+    await n.owner.close();
+    await n.pass();
+    expect(n.state.markers).toHaveLength(0);
+  });
+
   it.each([3_500, 10_000])('parks a mixed V1/V2 backlog of %i markers on one refused attempt, then passes over it without work', async (size) => {
     const n = node(backlogV1(size));
     expect(n.state.markers.filter((marker) => marker.version === 2).length).toBe(Math.round((size * 128) / 3534));

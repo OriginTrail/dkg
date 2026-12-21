@@ -330,8 +330,12 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
     await Promise.all([state.runner.whenIdle(), state.privatePlacement.whenIdle()]);
   }
 
-  async close(): Promise<void> {
+  closeAdmission(): void {
     this.#admissionClosed = true;
+  }
+
+  async close(): Promise<void> {
+    this.closeAdmission();
     const state = this.#state;
     if (state === undefined) return;
     clearTimeout(state.publicMutationTimer);
@@ -383,6 +387,7 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
       closingMessage: 'RFC-64 SWM catalog projection closing',
     });
     const privatePlacement = new FinalizedPrivatePlacementOwnerV1(this.#dependencies, {
+      admissionClosed: () => this.#admissionClosed,
       retryIntervalMs: finalizedPrivateRetryIntervalMs, timing: this.#timing, fullCatalogs: this.#fullCatalogs, ctx,
     });
     state = {

@@ -21,6 +21,8 @@ export interface Rfc64CatalogRuntimeOptionsV1 {
 /** Semantic lifecycle surface implemented by each feature-local workload owner. */
 export interface Rfc64CatalogWorkloadOwnerV1 {
   start(ctx: OperationContext): void;
+  /** Synchronously fence admissions that depend on the inventory observers. */
+  closeAdmission?(): void;
   whenIdle(): Promise<void>;
   close(): Promise<void>;
 }
@@ -114,6 +116,10 @@ export class Rfc64CatalogRuntimeV1 {
         if (result.status === 'rejected') failures.push(result.reason);
       }
     };
+    for (const workload of this.#workloadsStartAttempted) {
+      try { workload.closeAdmission?.(); }
+      catch (error) { failures.push(error); }
+    }
     await settle(this.#inventoryObserversStartAttempted
       ? [this.#options.inventoryObservers.close]
       : []);

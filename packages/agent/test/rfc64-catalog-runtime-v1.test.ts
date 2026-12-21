@@ -53,6 +53,23 @@ function runtimeOptions(
 }
 
 describe('Rfc64CatalogRuntimeV1', () => {
+  it.each([false, true])('fences admissions before observers close and keeps draining on error (%s)', async fail => {
+    const calls: string[] = [];
+    const options = runtimeOptions(calls);
+    options.workloads[1]!.closeAdmission = () => {
+      calls.push('projection.fence');
+      if (fail) throw new Error('fence failed');
+    };
+    const runtime = new Rfc64CatalogRuntimeV1(options);
+    runtime.start(createOperationContext('system'));
+    calls.length = 0;
+    const drain = runtime.close();
+    expect(calls).toEqual(['projection.fence', 'inventoryObservers.close']);
+    if (fail) await expect(drain).rejects.toThrow('fence failed');
+    else await drain;
+    expect(calls.at(-1)).toBe('mutationPersistence.close');
+  });
+
   const failurePoints = [
     'inventoryObservers.close',
     'publicCatalog.closeReceiverAdmission',
