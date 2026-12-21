@@ -158,8 +158,9 @@ export async function openBlazegraphSelectStream(request: BlazegraphSelectReques
 }
 
 /**
- * One SELECT that may take minutes before it answers, read whole. Its slot goes back once it is sent, and it ends with
- * a store timeout where it has not ended {@link LONG_SELECT_TIMEOUT_MS} later, whatever the store gives one operation.
+ * One SELECT that may take minutes before it answers, read whole. Its slot goes back once it is sent.
+ * A timer requests cancellation after {@link LONG_SELECT_TIMEOUT_MS}. If a delayed timer loses the race
+ * to a complete response, the count is still usable. The builder checks ownership before publishing.
  */
 export async function readBlazegraphLongSelect(request: BlazegraphSelectRequest): Promise<SelectResult> {
   const select = new BlazegraphSelect(request, LONG_SELECT_SERVER_DEADLINE_MS);

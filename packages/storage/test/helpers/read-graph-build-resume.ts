@@ -765,6 +765,23 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
       } finally { await opened.close(); }
     });
 
+    onEmbedded('counts the saved copy toward the two-start limit when both counts fall short', async () => {
+      const { opened, read, counts, build } = await countTimingOut(1);
+      const { adapter, fixture } = opened;
+      const lost = q('urn:s:big0', '"b0"', fixture.readGraphs.wholeVm);
+      try {
+        await expect(build()).rejects.toMatchObject({ code: 'STORE_OPERATION_TIMEOUT' });
+        // Leave the row current. The saved copy and its one allowed retry
+        // each lack a triple, so only the start limit can stop a third copy.
+        await adapter.delete([lost]);
+        counts.before = async () => {
+          counts.before = () => adapter.delete([lost]);
+        };
+        await expect(build()).rejects.toThrow(/left 1 of its [0-9]+ triples out of the read graph, in each of 2 starts/);
+        expect([counts.sent, read.restarts]).toEqual([3, 1]);
+      } finally { await opened.close(); }
+    });
+
     onEmbedded('ends as overtaken, not as a failed copy, when the count of its last start falls short under a row that moved on', async () => {
       const { opened, read, counts, build } = await countTimingOut(1);
       const { fixture, adapter, context, vm } = opened;
