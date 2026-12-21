@@ -23,11 +23,18 @@ The daemon's `oxigraph-worker` uses an adaptive delay. It ignores
 `store.options.flushDelayMs`. Only callers that construct the embedded
 store directly can set `flushDelayMs`.
 
-A write just after snapshot capture must wait for that save to finish,
-the delay and the next save before it is durable. If each save takes
-three seconds and the delay is five seconds, a crash can lose about
+When both saves succeed, a write just after snapshot capture waits for
+that save to finish, the delay and the next save before it is durable.
+If each save takes three seconds and the delay is five seconds, a crash
+can lose about
 eleven seconds of writes. Longer saves can extend this window. The
 managed Oxigraph server persists data incrementally through RocksDB.
+
+A failed background save leaves pending writes in memory. There is no
+automatic retry timer after failure. On an idle store the loss window
+can keep growing even after disk space is restored. Check the flush
+error, correct its cause and confirm a successful save. The next write
+schedules a retry or an explicit flush can retry immediately.
 
 ## External SPARQL store: `sparql-http`
 
