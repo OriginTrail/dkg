@@ -6,7 +6,7 @@ import type { ContextGraphPolicyV1 } from '@origintrail-official/dkg-core';
 import {
   RFC64_POLICY_CELLS_V1,
   classifyRfc64PolicyCellV1,
-} from '../src/rfc64/policy-cell-v1.js';
+} from '../src/index.js';
 
 const OWNER = '0x1111111111111111111111111111111111111111' as const;
 const CURATOR = '0x2222222222222222222222222222222222222222' as const;
@@ -141,7 +141,7 @@ describe('RFC-64 D26 policy cell classification', () => {
       swmSubmission: 'current-member-only',
       ordinaryPayloadFetch: 'current-member-only',
       providerEligibility: 'current-member-with-provider-role',
-      vmPublisherAuthorization: 'legacy-pca-curator',
+      vmPublisherAuthorization: 'pca-owner-or-registered-agent',
       publishAuthority: CURATOR,
       publishAuthorityAccountId: '7',
       vmExpectedSet: 'finalized-chain-ordinals',
@@ -162,7 +162,7 @@ describe('RFC-64 D26 policy cell classification', () => {
       swmSubmission: 'current-member-only',
       ordinaryPayloadFetch: 'current-member-only',
       providerEligibility: 'current-member-with-provider-role',
-      vmPublisherAuthorization: 'legacy-pca-curator',
+      vmPublisherAuthorization: 'pca-owner-or-registered-agent',
       publishAuthority: CURATOR,
       publishAuthorityAccountId: '7',
       vmExpectedSet: 'none-unregistered',

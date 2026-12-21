@@ -19,16 +19,14 @@ import {
 } from '@origintrail-official/dkg-core';
 
 /**
- * Open contribution, or the curator domain of a curated graph. A curator
- * domain grants nothing by itself: from ContextGraphs 10.1.0 on (OT-RFC-76) a
- * curated graph's publisher list decides who may author. `legacy-pca-curator`
- * is a graph registered before 10.1.0 with a PCA curator, whose owner and
- * registered agents may publish only on an older facade.
+ * Keep the V1 labels stable for existing consumers. On ContextGraphs 10.1.0+
+ * use the graph's publisher list to authorize an author. These labels only
+ * describe the original policy and cannot grant permission on that facade.
  */
 export type Rfc64VmPublisherAuthorizationModeV1 =
   | 'any-wallet'
   | 'direct-eoa-or-safe'
-  | 'legacy-pca-curator';
+  | 'pca-owner-or-registered-agent';
 
 interface Rfc64PolicyCellStaticDescriptorV1 {
   readonly sharing: 'open' | 'invite-only';
@@ -153,7 +151,7 @@ export function classifyRfc64PolicyCellV1(
       ? 'any-wallet'
       : policy.publishAuthorityAccountId === '0'
         ? 'direct-eoa-or-safe'
-        : 'legacy-pca-curator';
+        : 'pca-owner-or-registered-agent';
 
   const writeOnlyVmIngress: Rfc64PolicyCellDescriptorV1['writeOnlyVmIngress'] =
     cellDescriptor.sharing === 'open'
