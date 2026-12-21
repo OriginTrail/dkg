@@ -312,6 +312,22 @@ export class Gateway {
     return this.ledger.heldValue(`${subscriptionId.toLowerCase()}:${budgetIndex}`);
   }
 
+  /** Snapshot the holds before the balance read. A concurrent tick must never
+   * release a hold against a balance from before its landing. */
+  async availableBudget(epoch: number, id: string, index: number, value: bigint): Promise<bigint> {
+    const held = this.heldValue(id, index);
+    const balance = await this.chain.budgetLeft(id, index);
+    if (held === 0n || balance === value) return balance - held;
+    // Only the overlapping budget can count a call twice. Use the same nonce
+    // evidence as the tick, without signalling that the whole epoch was checked.
+    const open = this.ledger.unlandedOf(epoch).filter(r =>
+      r.subscriptionId.toLowerCase() === id.toLowerCase() && r.budgetIndex === index);
+    const landed = await this.usedOf(open);
+    for (const r of open) if (landed.has(r.callId)) this.ledger.landed(r);
+    const remaining = this.heldValue(id, index);
+    return (remaining === held ? balance : await this.chain.budgetLeft(id, index)) - remaining;
+  }
+
   /** Split the unlanded budget exposure into checked receipts and reserved request ceilings. */
   budgetExposure(subscriptionId: string, budgetIndex: number) {
     return this.ledger.budgetExposure(`${subscriptionId.toLowerCase()}:${budgetIndex}`);
@@ -524,7 +540,6 @@ export class Gateway {
   private async callInTurn<Output>(c: BudgetCall<Output>): Promise<PaidAnswer<Output>> {
     // Its client left while it waited: nothing is done for it.
     if (c.signal?.aborted) return gone();
-    const chain = this.deps.chain;
     const picked = await this.deps.router.pickFor(c.serviceId, c.times.epoch, c.budget.maxPricePerUnit, c.shape.needs);
     if (!picked.route) {
       return picked.reason === 'tools_unsupported'
@@ -534,11 +549,11 @@ export class Gateway {
     const route = picked.route;
     const maxUnits = c.shape.maxUnits;
     const maxValueWei = maxUnits * route.pricePerUnit;
-    const used = c.budget.value - await chain.budgetLeft(c.subscriptionId, c.budgetIndex);
-    const held = this.ledger.heldValue(c.budgetKey);
+    const available = await this.availableBudget(c.times.epoch, c.subscriptionId, c.budgetIndex, c.budget.value);
+    const committed = c.budget.value - available;
     const ceiling = (c.budget.value * SOFT_CEILING_PERCENT) / 100n;
-    if (used + held + maxValueWei > ceiling) {
-      const left = ceiling > used + held ? ceiling - used - held : 0n;
+    if (committed + maxValueWei > ceiling) {
+      const left = ceiling > committed ? ceiling - committed : 0n;
       return fail(402, 'soft_ceiling', 'the budget is at its soft ceiling', {
         serviceId: c.serviceId, ...amount('left', left), fork: { topUp: true, nextEpochAt: c.times.endsAt },
       });
@@ -581,15 +596,15 @@ export class Gateway {
       // On disk before it goes, with the key's reservation: a node that stops while it waits still counts it.
       await this.ledger.recordSent({ ...kept, problem: 'sent' });
       sent = true;
-      return await this.sendAndKeep(c, route, domain, request, message, kept, used);
+      return await this.sendAndKeep(c, route, domain, request, message, kept, available);
     } finally {
       if (!sent) this.deps.keys.release(keyId, maxValueWei);
     }
   }
 
   /**
-   * Send a signed call and keep what comes back: its receipt, checked, or the call at its most value. `used` is what
-   * the budget had used on chain before it.
+   * Send a signed call and keep what comes back: its receipt, checked, or the call at its most value. `available` is the
+   * balance after earlier holds at admission.
    */
   private async sendAndKeep<Output>(
     c: BudgetCall<Output>,
@@ -598,7 +613,7 @@ export class Gateway {
     request: ServiceRequest,
     message: Uint8Array,
     kept: OpenReceipt,
-    used: bigint,
+    available: bigint,
   ): Promise<PaidAnswer<Output>> {
     const router = this.deps.router;
     const started = Date.now();
@@ -636,7 +651,7 @@ export class Gateway {
       ...kept, receipt: receiptToWire(receipt), receiptSignature: answer.receiptSignature,
       receiptDigest: hashQueryInferenceReceipt(domain, receipt), state: 'held',
     }, c.times.now);
-    const left = c.budget.value - used - this.ledger.heldValue(c.budgetKey);
+    const left = available - receipt.valueWei;
     const served: ServedForCaller = {
       callId: kept.callId, receipt, seller: route.seller, budgetLeft: left > 0n ? left : 0n, ...(answer.usage ? { usage: answer.usage } : {}),
     };

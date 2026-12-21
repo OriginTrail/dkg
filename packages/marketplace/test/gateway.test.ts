@@ -743,17 +743,19 @@ describe('landing, reconciliation and pruning', () => {
     });
   });
 
-  it('takes the receipts that landed out of the held value at its tick, and matches them to what landed', async () => {
+  it('serves the next affordable call immediately after landing, before the buyer tick', async () => {
     // 1,000 wei: the soft ceiling is 950, and a call costs 120 and may cost 620.
     await setUp(1_000n);
     expect((await call()).status).toBe(200);
     expect((await call()).status).toBe(200);
     laterBy(31);
     await landAll();
-    // Landed, and still held until the tick: 240 used, 240 held and 620 is over 950.
-    expect(body(await call()).error.code).toBe('soft_ceiling');
+    // A landed 240 plus the next 620 fits. Another 620 after the 120 charge does not.
+    const served = await call();
+    expect(served.status).toBe(200);
+    expect(body(served).marketplace.budgetLeft).toBe('640');
+    expect(body(await call())).toMatchObject({ error: { code: 'soft_ceiling' }, left: '590' });
     await gateway.tick();
-    expect((await call()).status).toBe(200);
 
     const { epoch } = await chain.getEpochTimes();
     const reconciled = await gateway.reconciliation();
@@ -874,7 +876,6 @@ describe('landing, reconciliation and pruning', () => {
     expect((await call()).status).toBe(200);
     laterBy(31);
     await landAll();
-    expect(body(await call()).error.code).toBe('soft_ceiling');
     const tick = vi.spyOn(gateway, 'tick');
     await gateway.look();
     // The two that landed leave the held value: a call fits again.
