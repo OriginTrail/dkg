@@ -1314,6 +1314,9 @@ describe('OnDemandAgentsPhonebookFetcher — network phonebook for StorageACK ro
     await h.fetcher.whenIdle();
     await vi.waitFor(() => expect(h.debug.filter((line) => line.includes('trigger=storage-ack'))).toHaveLength(2));
     await h.fetcher.whenIdle();
+    h.fetcher.requestNetworkPhonebook();
+    await h.fetcher.whenIdle();
+    await vi.waitFor(() => expect(h.debug.filter(line => line.includes('trigger=storage-ack'))).toHaveLength(4));
     h.peers.push({ peerId: CORE_A, core: true });
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(h.syncCalls).toEqual([]);

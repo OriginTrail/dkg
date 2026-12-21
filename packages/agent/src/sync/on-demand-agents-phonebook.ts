@@ -400,6 +400,7 @@ export class OnDemandAgentsPhonebookFetcher {
   requestNetworkPhonebook(): void {
     try {
       if (this.#closed || !this.#deps.isEnabled()) return;
+      if (!this.#wantsNetwork && this.#wants.size === 0 && this.#wantedWallets.size === 0) this.#rechecks = 0;
       this.#wantsNetwork = true;
       this.#maybeStart();
     } catch {

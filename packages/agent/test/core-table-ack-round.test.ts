@@ -115,6 +115,27 @@ function settlement(
 }
 
 describe('CoreTableACKRounds', () => {
+  it('reserves probe time when other table dials use the entire dial budget', async () => {
+    vi.useFakeTimers();
+    try {
+      const h = harness({ members: 20, connected: [] });
+      h.state.profiles = h.state.nodes.map(({ identityId }) => ({
+        peerId: `core-${identityId}`, agentAddress: address(Number(identityId)),
+      }));
+      h.ports.now = () => Date.now();
+      h.connect.mockImplementation(async peerId => {
+        if (peerId === 'core-1') h.connected.add(peerId);
+        else await new Promise<void>(() => {});
+      });
+      const selected = h.rounds.resolve(h.input({ resolveRound: (peers, table, signal) => {
+        expect(signal.aborted).toBe(false);
+        return h.resolveRound(peers, table);
+      } }));
+      await vi.advanceTimersByTimeAsync(15_001);
+      expect((await selected)?.peers).toContain('core-1');
+    } finally { vi.useRealTimers(); }
+  });
+
   it('returns to connected discovery when the chain listing never completes', async () => {
     vi.useFakeTimers();
     try {

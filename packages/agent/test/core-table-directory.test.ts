@@ -58,6 +58,30 @@ const peersOf = async (directory: CoreTableDirectory, fresh?: boolean) =>
   (await directory.snapshot({ fresh })).members.map((member) => [member.identityId, member.peerId ?? null, member.source ?? null]);
 
 describe('CoreTableDirectory', () => {
+  it('allows the first caller to leave without cancelling a shared cold read', async () => {
+    const h = harness({ nodes: [{ identityId: 3n, stake: 1n }] });
+    const read = Promise.withResolvers<CoreTableNode[]>();
+    h.readTable.mockImplementationOnce(() => read.promise);
+    const controller = new AbortController();
+    const first = h.directory.snapshot({ signal: controller.signal });
+    const second = h.directory.snapshot();
+    controller.abort();
+    await expect(first).rejects.toMatchObject({ name: 'AbortError' });
+    read.resolve(h.state.nodes);
+    expect((await second).members[0]?.identityId).toBe(3n);
+    expect(h.readTable).toHaveBeenCalledOnce();
+  });
+
+  it('admits a later page replacement even when all cached slots are full', async () => {
+    const profiles = Array.from({ length: CORE_TABLE_LOOKUPS_PER_REFRESH }, (_, i) => ({
+      peerId: `peer-${i}`, agentAddress: address(i < 3 ? 1 : i),
+    }));
+    profiles.push({ peerId: 'replacement', agentAddress: address(1) });
+    const h = harness({ profiles, nodes: [{ identityId: 1n, stake: 1n }], identities: { [address(1)]: 1n } });
+    expect((await h.directory.snapshot()).members[0]?.alternatives).toHaveLength(2);
+    expect((await h.directory.snapshot({ fresh: true })).members[0]?.peerId).toBe('replacement');
+  });
+
   it('reaches an older Core beyond 256 entries with one bounded page per concurrent refresh', async () => {
     const profiles = Array.from({ length: 257 }, (_, i) => ({ peerId: `peer-${i}`, agentAddress: address(i + 1) }));
     const h = harness({
@@ -115,6 +139,7 @@ describe('CoreTableDirectory', () => {
     h.directory.invalidate();
     await h.directory.snapshot();
     expect(h.readTable).toHaveBeenCalledTimes(4);
+    expect(h.readTable).toHaveBeenLastCalledWith(true);
   });
 
   it('keeps the last table when a read fails and throws when no table was ever read', async () => {

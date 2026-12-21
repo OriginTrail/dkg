@@ -124,7 +124,9 @@ export class CoreTableACKRounds {
   }
 
   private async discover(input: CoreTableRoundInput, signal: AbortSignal, probeSignal: AbortSignal): Promise<ACKCanonicalCandidatePeerSelectionResult | undefined> {
-    const deadline = this.now() + CORE_TABLE_DIAL_PHASE_MS;
+    // Leave four seconds of the probe window for connected peers,
+    // including members reached near the end of a slow dial batch.
+    const deadline = this.now() + CORE_TABLE_DIAL_PHASE_MS - 5_000;
     let snapshot: CoreTableSnapshot;
     try {
       snapshot = await this.directory.snapshot({ signal });
@@ -140,11 +142,12 @@ export class CoreTableACKRounds {
     signal.throwIfAborted();
     let selection = await this.select(snapshot, input, dialed, probeSignal);
     signal.throwIfAborted();
-    if (!probeSignal.aborted && selection.peers.length < input.requiredACKs && !snapshot.fresh) {
+    if (this.now() < deadline && !probeSignal.aborted && selection.peers.length < input.requiredACKs && !snapshot.fresh) {
       // Members may have joined since the cached read: read the chain again
       // before this round is left short of quorum.
       const known = new Set(snapshot.members.flatMap(routes));
-      const fresh = await this.directory.snapshot({ fresh: true, signal }).catch(() => undefined);
+      // A slow refresh must not discard the first selection at the hard cutoff.
+      const fresh = await this.directory.snapshot({ fresh: true, signal: probeSignal }).catch(() => undefined);
       signal.throwIfAborted();
       if (fresh) snapshot = fresh;
       if (fresh?.members.flatMap(routes).some(peer => !known.has(peer))) {

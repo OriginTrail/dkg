@@ -38,6 +38,7 @@ interface CoreFixture {
 
 type Internals = {
   node: unknown;
+  discovery: { engine: { query(sparql: string): Promise<unknown> } };
   peerId: string;
   store: { insert(quads: Quad[]): Promise<void> };
   log: { info(...args: unknown[]): void };
@@ -176,7 +177,7 @@ async function buildPublisher(opts: {
     kav10Address: CONTRACT, requiredACKs: opts.requiredACKs, merkleLeafCount: 2, ackMode: { kind: 'public' },
   });
   const logLines = () => info.mock.calls.map((call) => String(call[1]));
-  return { collect, dials, requests, logLines, store: internals.store, transport };
+  return { collect, dials, requests, logLines, store: internals.store, transport, discovery: internals.discovery };
 }
 
 const UNAVAILABLE = STORAGE_ACK_DECLINE_CODES.CORE_TEMPORARILY_UNAVAILABLE;
@@ -201,13 +202,18 @@ afterEach(() => { vi.restoreAllMocks(); });
 describe('StorageACK candidates from the sharding table', () => {
   it('pages past 256 newer phonebook entries and dials an unconnected table Core', async () => {
     const signer = core(1);
-    const { store, transport, dials } = await buildPublisher({ table: [signer], connected: [], requiredACKs: 1 });
+    const { store, transport, dials, discovery } = await buildPublisher({ table: [signer], connected: [], requiredACKs: 1 });
     await store.insert(Array.from({ length: 256 }, (_, i) => buildAgentProfile({
       peerId: `newer-${i}`, name: 'other', skills: [], nodeRole: 'core',
       agentAddress: ethers.getAddress(`0x${(i + 42).toString(16).padStart(40, '0')}`),
       lastSeen: '2026-12-18T00:00:00.000Z',
     }).quads).flat());
+    const calls = vi.spyOn(discovery.engine, 'query');
     for (let i = 0; i < 9 && !dials.length; i++) await transport.getConnectedCorePeers();
+    const pages = calls.mock.calls.map(([query]) => query).filter(query => query.includes('?datedPeer'));
+    expect(pages).toHaveLength(9);
+    for (const page of pages) expect(page).toMatch(/LIMIT\s+32\b/);
+    expect(new Set(pages).size).toBe(9);
     expect(dials).toEqual([signer.peerId]);
     expect(await transport.getConnectedCorePeers()).toContain(signer.peerId);
   });

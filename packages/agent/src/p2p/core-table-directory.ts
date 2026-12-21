@@ -7,6 +7,8 @@
  * A phonebook peer is only a peer to try: it never excludes one, and its ACK is verified like any other.
  */
 
+import { resolveWithinAbort } from '@origintrail-official/dkg-core';
+
 export interface CoreTableNode {
   readonly identityId: bigint;
   readonly stake: bigint;
@@ -85,6 +87,7 @@ export class CoreTableDirectory {
   private readonly phonebookPeers = new Map<bigint, string[]>();
   private readonly addressIdentity = new Map<string, { identityId: bigint; at: number }>();
   private profileCursor?: CoreProfileCursor;
+  private readonly routeCursor = new Map<bigint, number>();
   private selfIdentity?: { identityId: bigint; at: number };
 
   constructor(private readonly ports: CoreTableDirectoryPorts) {}
@@ -109,19 +112,25 @@ export class CoreTableDirectory {
    * failed read falls back to the last table read, and throws without one.
    */
   async snapshot(options: { fresh?: boolean; signal?: AbortSignal } = {}): Promise<CoreTableSnapshot> {
+    options.signal?.throwIfAborted();
     const cached = this.cached;
     let fresh = options.fresh === true || !cached || this.now() - cached.readAt >= CORE_TABLE_CACHE_MS;
     let nodes = cached?.nodes ?? [];
     if (fresh) {
       try {
-        nodes = await this.read(options.fresh === true, options.signal);
+        const bypass = options.fresh === true || cached?.readAt === Number.NEGATIVE_INFINITY;
+        const ranked = await resolveWithinAbort(() => this.read(bypass), options.signal);
+        options.signal?.throwIfAborted();
+        if (!ranked) throw new Error('Core table read cancelled');
+        nodes = ranked;
       } catch (err) {
         if (!cached) throw err;
         fresh = false;
       }
     }
     options.signal?.throwIfAborted();
-    const selfIdentity = await this.ownIdentity();
+    const selfIdentity = await resolveWithinAbort(() => this.ownIdentity(), options.signal);
+    options.signal?.throwIfAborted();
     const members = nodes.map((node, stakeRank): CoreTableMember => {
       const base = { identityId: node.identityId, stake: node.stake, stakeRank };
       if (selfIdentity === node.identityId) return { ...base, peerId: this.ports.selfPeerId, source: 'self' };
@@ -135,20 +144,27 @@ export class CoreTableDirectory {
     return { members, fresh };
   }
 
-  private async read(bypassChainCache: boolean, signal?: AbortSignal): Promise<readonly CoreTableNode[]> {
+  private async read(bypassChainCache: boolean): Promise<readonly CoreTableNode[]> {
     if (!this.reading) {
-      this.reading = this.ports.readTable(bypassChainCache)
-        .then(async (nodes) => {
-          signal?.throwIfAborted();
-          const ranked = rankByStake(nodes);
-          // Publish the table and its routes together. Concurrent publishes
-          // share this page and its bounded set of chain lookups.
-          await this.refreshPhonebook(ranked, signal);
-          signal?.throwIfAborted();
-          this.cached = { nodes: ranked, readAt: this.now() };
-          return ranked;
-        })
-        .finally(() => { this.reading = undefined; });
+      // A caller may stop waiting, but it cannot cancel another publisher's
+      // refresh. Bound the shared work separately, including a hung RPC.
+      const budget = new AbortController();
+      const timer = setTimeout(() => budget.abort(), 15_000);
+      this.reading = resolveWithinAbort(async () => {
+        const nodes = await this.ports.readTable(bypassChainCache);
+        budget.signal.throwIfAborted();
+        const ranked = rankByStake(nodes);
+        await this.refreshPhonebook(ranked, budget.signal);
+        budget.signal.throwIfAborted();
+        this.cached = { nodes: ranked, readAt: this.now() };
+        return ranked;
+      }, budget.signal).then(nodes => {
+        if (!nodes) throw new Error('Core table refresh timed out');
+        return nodes;
+      }).finally(() => {
+        clearTimeout(timer);
+        this.reading = undefined;
+      });
     }
     return this.reading;
   }
@@ -196,7 +212,8 @@ export class CoreTableDirectory {
       signal?.throwIfAborted();
       await Promise.all(uncached.slice(offset, offset + LOOKUP_CONCURRENCY).map(async (address) => {
         try {
-          remember(this.addressIdentity, address, { identityId: await lookup(address), at: now });
+          const identityId = await lookup(address);
+          if (!signal?.aborted) remember(this.addressIdentity, address, { identityId, at: now });
         } catch {
           // An unread address is tried again on the next refresh.
         }
@@ -208,14 +225,23 @@ export class CoreTableDirectory {
       const identityId = this.addressIdentity.get(agentAddress.toLowerCase())?.identityId;
       if (!peerId || !identityId || !members.has(identityId)) continue;
       const peers = mapped.get(identityId) ?? [];
-      if (peers.length < 3 && !peers.includes(peerId)) peers.push(peerId);
+      if (!peers.includes(peerId)) peers.push(peerId);
       mapped.set(identityId, peers);
     }
     for (const identity of this.phonebookPeers.keys()) if (!members.has(identity)) this.phonebookPeers.delete(identity);
     for (const [identityId, peers] of mapped) {
       const previous = this.phonebookPeers.get(identityId) ?? [];
-      const routes = !after ? [...peers, ...previous] : [...previous, ...peers];
-      remember(this.phonebookPeers, identityId, [...new Set(routes)].slice(0, 3));
+      // Always try a route from this page, even when older pages filled
+      // every slot. Rotate the alternatives on unusually large peer sets.
+      const routes = [...new Set([...peers, ...previous])];
+      if (routes.length <= 3) {
+        remember(this.phonebookPeers, identityId, routes);
+      } else {
+        const alternatives = routes.slice(1);
+        const cursor = (this.routeCursor.get(identityId) ?? 0) % alternatives.length;
+        remember(this.phonebookPeers, identityId, [routes[0]!, alternatives[cursor]!, alternatives[(cursor + 1) % alternatives.length]!]);
+        remember(this.routeCursor, identityId, cursor + 2);
+      }
     }
     this.profileCursor = page.next;
   }
