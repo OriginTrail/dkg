@@ -34,6 +34,69 @@ describe('prover with a file WAL', () => {
     for (const method of Object.values(chain)) expect(method).not.toHaveBeenCalled();
   });
 
+  it('refuses a new caller while an admitted tick is draining', async ({ onTestFinished }) => {
+    const dir = await mkdtemp(join(tmpdir(), 'rs-drain-'));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
+    const wal = await FileProverWal.open(join(dir, 'prover.wal'));
+    const started = Promise.withResolvers<void>();
+    const status = Promise.withResolvers<never>();
+    const chain = {
+      getActiveProofPeriodStatus: vi.fn(() => { started.resolve(); return status.promise; }),
+      getNodeChallenge: vi.fn(async () => null),
+      createChallenge: vi.fn(), submitProof: vi.fn(), getKAContextGraphId: vi.fn(),
+    };
+    const prover = new RandomSamplingProver({
+      chain: chain as unknown as ChainAdapter, store: new OxigraphStore(), identityId: key.identityId, wal,
+    });
+    const active = prover.tick();
+    await started.promise;
+    const closing = prover.close();
+    const late = prover.tick();
+    try {
+      const outcome = await Promise.race([
+        late.catch((error: Error) => error.name),
+        new Promise(resolve => setImmediate(() => resolve('joined active tick'))),
+      ]);
+      expect(outcome).toBe('AbortError');
+      expect(chain.getActiveProofPeriodStatus).toHaveBeenCalledOnce();
+    } finally {
+      status.reject(new Error('chain stopped'));
+      await Promise.allSettled([active, late]);
+      await closing;
+    }
+  });
+
+  it('keeps concurrent records intact and drains both before close', async ({ onTestFinished }) => {
+    const dir = await mkdtemp(join(tmpdir(), 'rs-ordered-'));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
+    const path = join(dir, 'prover.wal');
+    const wal = await FileProverWal.open(path);
+    const handle = wal['handle']!;
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    vi.spyOn(handle, 'writeFile').mockImplementationOnce(async (line) => {
+      const text = String(line);
+      await handle.write(text.slice(0, 10));
+      started.resolve();
+      await release.promise;
+      await handle.write(text.slice(10));
+    });
+    const first = wal.append(makeWalEntry(key, 'started'));
+    await started.promise;
+    const second = wal.append(makeWalEntry(key, 'submitted'));
+    await new Promise(resolve => setImmediate(resolve));
+    const closing = wal.close();
+    release.resolve();
+    await Promise.all([first, second, closing]);
+    await expect(wal.append(makeWalEntry(key, 'challenge'))).rejects.toThrow('WAL closed');
+    const reopened = await FileProverWal.open(path);
+    try {
+      expect((await reopened.readAll()).map(entry => entry.status)).toEqual(['started', 'submitted']);
+    } finally {
+      await reopened.close();
+    }
+  });
+
   it.each([false, true])('separates the next record from a torn write (restart=%s)', async (restart) => {
     const dir = await mkdtemp(join(tmpdir(), 'rs-recover-'));
     const path = join(dir, 'prover.wal');

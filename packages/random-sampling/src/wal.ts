@@ -151,6 +151,8 @@ export class FileProverWal implements ProverWal {
   private cache: ProverWalEntry[] = [];
   private handle: fs.FileHandle | null = null;
   private needsSeparator = false;
+  private tail = Promise.resolve();
+  private closing?: Promise<void>;
 
   private constructor(private readonly path: string) {}
 
@@ -179,15 +181,24 @@ export class FileProverWal implements ProverWal {
     return wal;
   }
 
-  async append(entry: ProverWalEntry): Promise<void> {
-    if (!this.handle) throw new Error('WAL closed');
+  append(entry: ProverWalEntry): Promise<void> {
+    const handle = this.handle;
+    if (!handle || this.closing) return Promise.reject(new Error('WAL closed'));
+    // writeFile can split one line across syscalls. Keep the entire record
+    // ordered, and report an error only to the caller whose write failed.
+    const appended = this.tail.then(() => this.writeRecord(handle, entry));
+    this.tail = appended.catch(() => undefined);
+    return appended;
+  }
+
+  private async writeRecord(handle: fs.FileHandle, entry: ProverWalEntry): Promise<void> {
     // A crash or ENOSPC can leave an unterminated prefix. Keep the next
     // successful record parseable even if the process never restarted.
     const line = (this.needsSeparator ? '\n' : '') + JSON.stringify(entry) + '\n';
     this.needsSeparator = true;
-    await this.handle.writeFile(line);
+    await handle.writeFile(line);
     this.needsSeparator = false;
-    await this.handle.sync();
+    await handle.sync();
     this.cache.push(entry);
   }
 
@@ -202,11 +213,12 @@ export class FileProverWal implements ProverWal {
     return undefined;
   }
 
-  async close(): Promise<void> {
-    if (this.handle) {
-      await this.handle.close();
+  close(): Promise<void> {
+    this.closing ??= this.tail.then(async () => {
+      await this.handle?.close();
       this.handle = null;
-    }
+    });
+    return this.closing;
   }
 }
 
