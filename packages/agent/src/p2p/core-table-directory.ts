@@ -35,13 +35,16 @@ export interface CoreProfileHint {
   readonly agentAddress: string;
 }
 
+/** Exact store ordering key, before local deduplication or per-peer date sorting. */
+export type CoreProfileCursor = readonly [seen: string, peer: string, address: string, stamp: string];
+
 export interface CoreTableDirectoryPorts {
   /** Read the table; `fresh` bypasses chain-side caches. */
   readTable(fresh: boolean): Promise<readonly CoreTableNode[]>;
   /** Core profiles from the agents phonebook, newest first. */
-  findCoreProfiles(limit: number, offset: number, signal?: AbortSignal): Promise<{
+  findCoreProfiles(limit: number, after: CoreProfileCursor | undefined, signal?: AbortSignal): Promise<{
     profiles: readonly CoreProfileHint[];
-    nextOffset: number;
+    next?: CoreProfileCursor;
   }>;
   /** 0n when the address holds no identity. */
   identityIdForAddress?(address: string): Promise<bigint>;
@@ -81,7 +84,7 @@ export class CoreTableDirectory {
   private readonly ackPeers = new Map<bigint, string>();
   private readonly phonebookPeers = new Map<bigint, string[]>();
   private readonly addressIdentity = new Map<string, { identityId: bigint; at: number }>();
-  private profileOffset = 0;
+  private profileCursor?: CoreProfileCursor;
   private selfIdentity?: { identityId: bigint; at: number };
 
   constructor(private readonly ports: CoreTableDirectoryPorts) {}
@@ -169,12 +172,11 @@ export class CoreTableDirectory {
     const members = new Set(nodes.map((node) => node.identityId));
     if (!members.size) return;
     // Even if every row needs a lookup, the page fits the chain budget.
-    // Use the store's raw row count so duplicate or invalid hints cannot
-    // strand the cursor on the same page.
-    const offset = this.profileOffset;
+    // Seek past the last raw row, even when that hint was a duplicate.
+    const after = this.profileCursor;
     let page: Awaited<ReturnType<CoreTableDirectoryPorts['findCoreProfiles']>>;
     try {
-      page = await this.ports.findCoreProfiles(CORE_TABLE_LOOKUPS_PER_REFRESH, offset, signal);
+      page = await this.ports.findCoreProfiles(CORE_TABLE_LOOKUPS_PER_REFRESH, after, signal);
     } catch {
       return;
     }
@@ -212,9 +214,9 @@ export class CoreTableDirectory {
     for (const identity of this.phonebookPeers.keys()) if (!members.has(identity)) this.phonebookPeers.delete(identity);
     for (const [identityId, peers] of mapped) {
       const previous = this.phonebookPeers.get(identityId) ?? [];
-      const routes = offset === 0 ? [...peers, ...previous] : [...previous, ...peers];
+      const routes = !after ? [...peers, ...previous] : [...previous, ...peers];
       remember(this.phonebookPeers, identityId, [...new Set(routes)].slice(0, 3));
     }
-    this.profileOffset = page.nextOffset;
+    this.profileCursor = page.next;
   }
 }

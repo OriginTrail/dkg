@@ -53,7 +53,7 @@ function harness(options: { connected?: string[]; allowlist?: string[]; members?
   });
   const ports: CoreTableACKRoundsPorts = {
     readTable,
-    findCoreProfiles: async () => ({ profiles: state.profiles, nextOffset: 0 }),
+    findCoreProfiles: async () => ({ profiles: state.profiles }),
     identityIdForAddress: async (value) => BigInt(Number.parseInt(value.slice(2), 16)),
     selfIdentityId: async () => state.selfIdentity,
     selfPeerId: 'self',

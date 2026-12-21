@@ -1,3 +1,4 @@
+import type { CoreProfileCursor } from './p2p/core-table-directory.js';
 import type { QueryEngine, QueryResult } from '@origintrail-official/dkg-query';
 import {
   DKG_ONTOLOGY,
@@ -189,18 +190,25 @@ export class DiscoveryClient implements AgentPeerDiscovery {
    * prove each one with a signed ACK.
    */
   async findCoreAgentAddresses(options: { limit: number; signal?: AbortSignal }): Promise<{ peerId: string; agentAddress: string }[]> {
-    const page = await this.findCoreAgentAddressPage(MAX_AGENT_PEER_PAGE_SIZE, 0, options.signal);
+    const page = await this.findCoreAgentAddressPage(MAX_AGENT_PEER_PAGE_SIZE, undefined, options.signal);
     return page.profiles.slice(0, Math.max(1, Math.floor(options.limit)));
   }
 
-  async findCoreAgentAddressPage(size: number, offset: number, signal?: AbortSignal) {
-    if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(size) || size < 1) {
-      throw new RangeError('Invalid Core phonebook page');
-    }
+  async findCoreAgentAddressPage(size: number, after?: CoreProfileCursor, signal?: AbortSignal) {
+    if (!Number.isSafeInteger(size) || size < 1) throw new RangeError('Invalid Core phonebook page');
     const limit = Math.min(size, MAX_AGENT_PEER_PAGE_SIZE);
+    // Seek in the exact ORDER BY direction. Optional terms have a stable
+    // empty key so undated profiles also participate in the traversal.
+    let seek = '';
+    if (after) {
+      const [seen, peer, address, stamp] = after.map(value => `"${escapeSparqlLiteral(value)}"`);
+      seek = `FILTER(?lastSeen < ${seen}
+        || (?lastSeen = ${seen} && (?peerId > ${peer}
+          || (?peerId = ${peer} && (?agentAddress > ${address}
+            || (?agentAddress = ${address} && ?datedPeer > ${stamp}))))))`;
+    }
     const result = await this.engine.query(`
-      SELECT DISTINCT (STR(?storedPeerId) AS ?peerId) (STR(?storedAddress) AS ?agentAddress)
-        (STR(?storedLastSeen) AS ?lastSeen) (STR(?stamp) AS ?datedPeer) WHERE {
+      SELECT DISTINCT ?peerId ?agentAddress ?lastSeen ?datedPeer WHERE {
         ?agent a <${DKG}Agent> ;
                <${DKG}nodeRole> "core" ;
                <${DKG}peerId> ?storedPeerId ;
@@ -208,9 +216,14 @@ export class DiscoveryClient implements AgentPeerDiscovery {
         OPTIONAL { ?agent <${DKG}lastSeen> ?storedLastSeen }
         OPTIONAL { ?agent <${AGENT_DATED_PEER_PREDICATE}> ?stamp .
           FILTER(STRSTARTS(STR(?stamp), CONCAT(STR(?storedPeerId), " "))) }
+        BIND(STR(?storedPeerId) AS ?peerId)
+        BIND(STR(?storedAddress) AS ?agentAddress)
+        BIND(COALESCE(STR(?storedLastSeen), "") AS ?lastSeen)
+        BIND(COALESCE(STR(?stamp), "") AS ?datedPeer)
+        ${seek}
       }
       ORDER BY DESC(?lastSeen) ?peerId ?agentAddress ?datedPeer
-      LIMIT ${limit} OFFSET ${offset}
+      LIMIT ${limit}
     `, { contextGraphId: AGENT_REGISTRY_CONTEXT_GRAPH, signal, source: 'discovery.findCoreAgentAddresses' });
     signal?.throwIfAborted();
     const now = Date.now();
@@ -226,7 +239,12 @@ export class DiscoveryClient implements AgentPeerDiscovery {
     }
     const profiles = [...hints.values()].sort((a, b) => b.seen - a.seen || a.peerId.localeCompare(b.peerId))
       .map(({ peerId, agentAddress }) => ({ peerId, agentAddress }));
-    return { profiles, nextOffset: result.bindings.length === limit ? offset + limit : 0 };
+    const last = result.bindings.at(-1);
+    const next: CoreProfileCursor | undefined = last && result.bindings.length === limit
+      ? [stripQuotes(last.lastSeen ?? ''), stripQuotes(last.peerId ?? ''),
+        stripQuotes(last.agentAddress ?? ''), stripQuotes(last.datedPeer ?? '')]
+      : undefined;
+    return { profiles, next };
   }
 
   async findAgents(options: {

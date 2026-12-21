@@ -3115,7 +3115,7 @@ export class DKGAgent extends DKGAgentBase {
     const identityIdForAddress = this.chain.getIdentityIdForAddress?.bind(this.chain);
     return coreTableACKRoundsFor(this, this.chain.chainId, () => new CoreTableACKRounds({
       readTable: (fresh) => listTable({ fresh }),
-      findCoreProfiles: (limit, offset, signal) => this.discovery.findCoreAgentAddressPage(limit, offset, signal),
+      findCoreProfiles: (limit, after, signal) => this.discovery.findCoreAgentAddressPage(limit, after, signal),
       identityIdForAddress,
       selfIdentityId: () => this.chain.getIdentityId(),
       selfPeerId: this.peerId,

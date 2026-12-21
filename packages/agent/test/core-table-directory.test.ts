@@ -35,10 +35,12 @@ function harness(options: {
   const selfIdentityId = vi.fn(async () => state.selfIdentity);
   const ports: CoreTableDirectoryPorts = {
     readTable,
-    findCoreProfiles: async (limit, offset) => {
+    findCoreProfiles: async (limit, after) => {
       if (state.profilesFail) throw new Error('store busy');
+      const offset = after ? state.profiles.findIndex(p => p.peerId === after[1]) + 1 : 0;
       const profiles = state.profiles.slice(offset, offset + limit);
-      return { profiles, nextOffset: profiles.length === limit ? offset + limit : 0 };
+      const last = profiles.at(-1);
+      return { profiles, next: last && profiles.length === limit ? ['', last.peerId, last.agentAddress, ''] : undefined };
     },
     ...(options.lookups === false ? {} : { identityIdForAddress }),
     selfIdentityId,
