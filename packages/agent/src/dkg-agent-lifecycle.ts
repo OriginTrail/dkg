@@ -4987,7 +4987,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     const ctx = createOperationContext('sync');
     if (!durableSyncEnabled(this.config)) {
       this.log.warn(ctx, `Skipping durable sync from ${remotePeerId.slice(-8)} (DKG_DURABLE_SYNC_ENABLED=0)`);
-      return createIncompleteDurableSyncResult();
+      return { ...createIncompleteDurableSyncResult(), notAttempted: true };
     }
     const requestedContextGraphCount = contextGraphIds.length;
     const legacyDurableAllowed = await Promise.all(contextGraphIds.map((contextGraphId) =>
@@ -5001,7 +5001,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         `Skipped ${requestedContextGraphCount - contextGraphIds.length} catalog-authoritative CG(s) from legacy durable sync`,
       );
     }
-    if (contextGraphIds.length === 0) return createIncompleteDurableSyncResult();
+    if (contextGraphIds.length === 0) return { ...createIncompleteDurableSyncResult(), notAttempted: true };
     // OT-RFC-59 — peel off the public CGs this peer serves via the O(delta) changelog
     // lane; the rest fall through to the legacy full-scan lane below. STRICTLY ADDITIVE:
     // gated on this node's `store.changelog` flag, and ANY failure returns every CG to
@@ -6937,7 +6937,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         catchupPeers,
         CATCHUP_MAX_CONCURRENT_PEER_SYNCS,
         async (remotePeerId) => ({
-          durable: durableByPeer.get(remotePeerId) ?? createIncompleteDurableSyncResult(),
+          durable: durableByPeer.get(remotePeerId) ?? { ...createIncompleteDurableSyncResult(), notAttempted: true as const },
           shared: includeSharedMemory
             ? await runCatchupPlaneWithPolicy(
                 stats?.mode ?? 'background',
@@ -7012,7 +7012,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       const peerTimedOut = durableProgress.timedOut || Boolean(sharedProgress?.timedOut);
       // A deferred plane only counts as a response when the peer actually
       // delivered something before local admission pressure stopped the batch.
-      const durableResponded = !durableFailed && (!durableDeferred || (
+      const durableResponded = !r.durable.notAttempted && !durableFailed && (!durableDeferred || (
         r.durable.bytesReceived > 0
         || r.durable.completedPhases > 0
         || r.durable.emptyResponses > 0
@@ -7040,11 +7040,10 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           durableProgress.hasVerifiedPrivateOnlyResponse ? 1 : 0;
         cleanDurableHeldAssets += r.durable.verifiedHeldAssets ?? 0;
       }
-      if (durableResponded || sharedResponded) {
-        peersResponded.add(remotePeerId);
-      }
+      const responded = durableResponded || sharedResponded;
+      if (responded) peersResponded.add(remotePeerId);
       if (
-        !durableFailed &&
+        responded && !durableFailed &&
         !sharedFailed &&
         !durablePhaseFailed &&
         !sharedPhaseFailed &&

@@ -2338,6 +2338,26 @@ describe('DKGAgent sync fetch coalescing', () => {
     }
   });
 
+  it.each([false, true])('counts only real responses when the catalog skips legacy sync (shared=%s)', async shared => {
+    const agent = await createAgentWithSend(async () => new Uint8Array(0));
+    try {
+      await agent.start();
+      const host = agent as any;
+      host.config.syncContextGraphs = [];
+      host.waitForSyncProtocol = async () => true;
+      host.refreshMetaSyncedFlags = async () => undefined;
+      host.resolveRfc64CatalogReceiverAuthorityV1 = () => ({ legacySyncAllowed: false });
+      host.rfc64PrivateRootSwmOnLegacyLaneV1 = async () => false;
+      host.syncSharedMemoryFromPeerDetailed = async () => cleanSharedMemorySyncResult();
+      const result = await host.runCatchupOverPeers('coalesced-cg', shared, [{ toString: () => PEER_A }],
+        { swmCatchupPassConfig: { budgetMs: 0, maxPasses: 1 } });
+      expect(result.peersResponded).toBe(shared ? 1 : 0);
+      expect(result.peersSucceeded).toBe(shared ? 1 : 0);
+    } finally {
+      await agent.stop();
+    }
+  });
+
   it('counts every shared-memory peer attempted by graph-owned durable recovery', async () => {
     const agent = await createAgentWithSend(async () => new Uint8Array(0));
     const peerIds = [PEER_A, PEER_B, '12D3KooWGraphOwnerPeerC'];

@@ -490,7 +490,9 @@ function selectCatchupTerminalStatus(input: {
   if (result.peersTried > 0 && (result.peersResponded ?? result.peersSucceeded) === 0) {
     return {
       jobStatus: 'unreachable',
-      error: "No peer could deliver this project's data — the curator may be offline, or no node currently holds the data. You can still send a signed join request; they will receive it next time they come online.",
+      error: input.isPrivate
+        ? "No peer could deliver this project's data — the curator may be offline, or no node currently holds the data. You can still send a signed join request; they will receive it next time they come online."
+        : 'No peer delivered this context graph’s data. Retry when a peer that hosts the graph is online.',
     };
   }
   if (result.peersTried > 0) {

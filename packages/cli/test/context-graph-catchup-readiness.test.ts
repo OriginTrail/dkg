@@ -1037,12 +1037,12 @@ describe('T16 — terminal readiness strings are byte-identical', () => {
     expect(c.error).toBe('Context-graph catch-up did not complete cleanly for every requested data plane. Retry once the network is healthier.');
   });
 
-  it('pins the no-peer-could-deliver string', () => {
+  it('directs a public graph to a hosting peer without asking the user to join', () => {
     const r = unresponsive();
     r.peersTried = 2; r.peersResponded = 0;
     const c = classify(r);
     expect(c.jobStatus).toBe('unreachable');
-    expect(c.error).toBe("No peer could deliver this project's data — the curator may be offline, or no node currently holds the data. You can still send a signed join request; they will receive it next time they come online.");
+    expect(c.error).toBe('No peer delivered this context graph’s data. Retry when a peer that hosts the graph is online.');
   });
 
   it('pins the all-reachable-peers-failed string', () => {
@@ -1234,7 +1234,7 @@ describe('catch-up terminal status through the bridge and worker', () => {
 
     const classification = classify(result);
     expect(classification.jobStatus).toBe('unreachable');
-    expect(classification.error).toBe("No peer could deliver this project's data — the curator may be offline, or no node currently holds the data. You can still send a signed join request; they will receive it next time they come online.");
+    expect(classification.error).toBe('No peer delivered this context graph’s data. Retry when a peer that hosts the graph is online.');
     expect(result).toMatchObject({
       peersResponded: 0,
       peersSucceeded: 0,

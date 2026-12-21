@@ -1184,10 +1184,9 @@ export interface CatchupSyncDiagnostics {
 export interface DurableSyncResult extends DurableSyncDiagnostics {
   insertedTriples: number;
   deniedPhases: number;
-  /**
-   * True only when every requested Context Graph reached a verified terminal state.
-   * Committed-prefix counters remain observable even when the whole run is incomplete.
-   */
+  /** A disabled or catalog-owned lane made no request of the peer. */
+  notAttempted?: true;
+  /** All requested graphs verified. Incomplete results can still have committed prefixes. */
   complete: boolean;
 }
 
