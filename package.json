@@ -161,8 +161,8 @@
     "@origintrail-official/dkg-core": "workspace:*",
     "@stryker-mutator/core": "10.0.0",
     "@stryker-mutator/vitest-runner": "10.0.0",
-    "@types/node": "^22",
-    "@vitest/coverage-v8": "^4.1.12",
+    "@types/node": "^26",
+    "@vitest/coverage-v8": "^5.1.2",
     "esbench": "^0.8.1",
     "fast-check": "4.9.0",
     "istanbul-lib-coverage": "3.2.2",
@@ -174,8 +174,8 @@
     "tsx": "^4.21.0",
     "turbo": "^2",
     "typescript": "^5.7",
-    "vite": "^7.3.7",
-    "vitest": "^4.1.12",
+    "vite": "^8.4.4",
+    "vitest": "^5.1.2",
     "yaml": "2.9.0"
   },
   "pnpm": {
