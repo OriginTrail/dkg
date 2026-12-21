@@ -395,12 +395,10 @@ describe('a read-graph build that fails says where', () => {
 
   it('in the count that ends a streamed copy of a member graph, after its last window', async () => {
     const { adapter, context, big, vm, wholeVm } = await open(22, 'streamed');
-    // Each window is copied; the count of the graph's triples the read graph holds times out, and goes again alone.
+    // Each window is copied; the count of the graph's triples the read graph holds times out, and is left to the next build.
     adapter.failQuery = (sparql) => (sparql === readGraphHeldTripleCount(wholeVm, big) ? timeout('query') : undefined);
-    const count = 'count after the last window';
     expect(await failure({ ...context, batching: { ...BATCHING, triplesPerCopy: 6 } }, vm)).toEqual({
-      step: 'member window', batch: { action: count, graph: big, send: [2, 2] }, request: QUERY,
-      earlier: [{ step: 'member window', action: count, request: QUERY }], earlierCount: 1,
+      step: 'member window', batch: { action: 'count after the last window', graph: big }, request: QUERY, earlier: [], earlierCount: 0,
     });
   });
 
@@ -417,7 +415,7 @@ describe('a read-graph build that fails says where', () => {
     // The first read of the large graph breaks off after its first rows; the copy reads it again and goes on.
     const streamSelect = streamingAdapterOf(adapter)!.streamSelect.bind(adapter);
     let broken = false;
-    const breaking: ReadGraphStreamingAdapter = {
+    const breaking: Pick<ReadGraphStreamingAdapter, 'streamSelect'> = {
       async streamSelect(sparql, options) {
         const stream = await streamSelect(sparql, options);
         if (sparql !== readGraphMemberStreamQuery(big) || broken) return stream;
@@ -444,7 +442,7 @@ describe('a read-graph build that fails says where', () => {
       const { adapter, context, big, vm } = await open(22, 'streamed');
       const streamSelect = streamingAdapterOf(adapter)!.streamSelect.bind(adapter);
       let reads = 0;
-      const breaking: ReadGraphStreamingAdapter = {
+      const breaking: Pick<ReadGraphStreamingAdapter, 'streamSelect'> = {
         async streamSelect(sparql, options) {
           if (sparql !== readGraphMemberStreamQuery(big)) return streamSelect(sparql, options);
           if (reads > 0 && failureAt === 'reopen') throw timeout('query');

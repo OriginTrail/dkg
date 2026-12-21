@@ -6,10 +6,6 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ### Fixed
 
-- A read-graph build or removal sizes each batch by the time its own work
-  takes, no longer counting its wait for the read graph while writes to
-  the read graph's member graphs go first. On a node with steady writes,
-  that wait alone kept its batches small. (#4296)
 - A read-graph build can now retry its check for remaining triples when
   the store queue times out before sending the query. A brief queue delay
   previously sent the whole build into backoff.
@@ -22,6 +18,18 @@ All notable changes to the DKG V10 node are documented here. The format is based
   as the build publishes the read graph, or as a later build takes over its
   progress. Before, two such failures in a row made the next build empty
   the read graph and start over.
+- A read-graph build or removal sizes each batch by the time its own work
+  takes, no longer counting its wait for the read graph while writes to
+  the read graph's member graphs go first. On a node with steady writes,
+  that wait alone kept its batches small. (#4296)
+- On Blazegraph, a read-graph build no longer copies a large member graph
+  again because the count that ends its copy timed out. The build records
+  that the count is due before it counts, and a later build starts with
+  the count; it copies the graph again only if the count falls short. The
+  count gets 280 seconds or the configured store timeout, whichever
+  is longer. HTTP timeouts still apply. Writes can continue during
+  the count. A node that goes back to an earlier version while a count
+  is due starts that build over.
 
 ## [10.2.2] - 2026-12-18
 
