@@ -1,4 +1,5 @@
-import { describe, it, expect } from 'vitest';
+import type { Worker } from 'node:worker_threads';
+import { describe, it, expect, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -230,23 +231,32 @@ describe('OxigraphWorkerStore resilience', { timeout: 60_000 }, () => {
     }
   });
 
-  it('retains a scoped read slot after the adapter timeout until the worker actually replies', async () => {
-    const store = makeStore({ operationTimeoutMs: 5 });
+  it.each(['timeout', 'abort', 'exit'])('keeps a posted read charged across %s until reply or worker exit', async mode => {
+    const store = makeStore({ operationTimeoutMs: mode === 'abort' ? 30_000 : 20 });
+    const worker: Worker = Reflect.get(store, 'worker');
+    const posted = Promise.withResolvers<unknown>();
+    const controller = new AbortController();
+    const capture = vi.spyOn(worker, 'postMessage').mockImplementation(message => posted.resolve(message));
     try {
-      const busy = store.insert(quads(50_000));
-      let expired!: () => void;
-      const timeout = new Promise<void>(resolve => { expired = resolve; });
-      let returned = false;
+      const caller = Promise.withResolvers<unknown>();
+      let retired = false;
       const read = withWorkerReadDrain(async () => {
-        await expect(store.query(BUSY_QUERY)).rejects.toMatchObject({ code: 'OXIGRAPH_WORKER_OP_TIMEOUT' });
-        expired();
-      }).finally(() => { returned = true; });
-      await Promise.race([timeout, read]);
-      expect(returned).toBe(false);
-      await busy;
+        await store.query(BUSY_QUERY, { signal: controller.signal }).then(caller.reject, caller.resolve);
+      }).finally(() => { retired = true; });
+      const message = await posted.promise;
+      capture.mockRestore();
+      if (mode === 'abort') controller.abort(new Error('caller cancelled'));
+      const error = await caller.promise;
+      if (mode === 'abort') expect(error).toMatchObject({ message: 'caller cancelled' });
+      else expect(error).toMatchObject({ code: 'OXIGRAPH_WORKER_OP_TIMEOUT' });
+      await new Promise(resolve => setImmediate(resolve));
+      expect(retired).toBe(false);
+      if (mode === 'exit') await worker.terminate();
+      else worker.postMessage(message);
       await read;
-      expect(returned).toBe(true);
+      expect(retired).toBe(true);
     } finally {
+      capture.mockRestore();
       await closeQuietly(store);
     }
   });

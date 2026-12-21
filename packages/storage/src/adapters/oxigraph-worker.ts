@@ -681,41 +681,35 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
         if (timer) clearTimeout(timer);
         if (signal && onAbort) signal.removeEventListener('abort', onAbort);
       };
+      // Capture the read scope here. An abort listener runs in the aborter's
+      // async context and cannot rediscover the scope of a posted request.
+      const drain = READ_ONLY_METHODS.has(method) ? trackLateWorkerReply() : undefined;
+      const generation = this.recoveryGeneration;
+      const detach = (error: Error) => {
+        if (!this.pending.delete(id)) return;
+        if (drain) this.pending.set(id, { method, generation, resolve: drain, reject: drain });
+        cleanup();
+        reject(error);
+      };
       if (timeoutMs > 0) {
-        timer = setTimeout(() => {
-          if (this.pending.delete(id)) {
-            const done = trackLateWorkerReply();
-            if (done) this.pending.set(id, { method, generation: this.recoveryGeneration, resolve: done, reject: done });
-            cleanup();
-            reject(createOxigraphWorkerTimeoutError(method, configuredTimeoutMs));
-          }
-        }, timeoutMs);
-        // A pending-op timer must not keep the process alive on its own.
-        if (typeof timer.unref === 'function') timer.unref();
+        timer = setTimeout(() => detach(createOxigraphWorkerTimeoutError(method, configuredTimeoutMs)), timeoutMs);
+        timer.unref?.();
       }
       this.pending.set(id, {
-        method, generation: this.recoveryGeneration,
-        resolve: (v) => { cleanup(); resolve(v as T); },
-        reject: (e) => { cleanup(); reject(e); },
+        method, generation,
+        resolve: (v) => { cleanup(); drain?.(); resolve(v as T); },
+        reject: (e) => { cleanup(); drain?.(); reject(e); },
       });
       if (signal) {
-        onAbort = () => {
-          if (this.pending.delete(id)) {
-            cleanup();
-            reject(asAbortError(signal.reason));
-          }
-        };
+        onAbort = () => detach(asAbortError(signal.reason));
         signal.addEventListener('abort', onAbort, { once: true });
-        if (signal.aborted) {
-          onAbort();
-          return;
-        }
+        if (signal.aborted) { onAbort(); drain?.(); return; }
       }
       try {
         this.worker.postMessage({ id, method, args });
       } catch (err) {
         if (this.pending.delete(id)) {
-          cleanup();
+          cleanup(); drain?.();
           reject(err instanceof Error ? err : new Error(String(err)));
         }
       }

@@ -81,12 +81,20 @@ describe('context graph list row concurrency', () => {
       localApprovedAgentByCG: new Map(IDS.map(id => [id, CALLER_ADDRESS])),
       readRequesterJoinRequestState: requests,
     });
-    for (let pass = 0; pass < 2; pass++) {
-      const degraded = await (ContextGraphResolveMethods.prototype.listContextGraphsFromProjection as any)
-        .call(blocked, { callerAgentAddress: CALLER_ADDRESS });
-      expect(degraded).toEqual(rows);
-      expect(requests).toHaveBeenCalledTimes(DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_CONCURRENCY);
-    }
+    vi.useFakeTimers();
+    try {
+      // First saturate physical slots, then charge queued rows against one
+      // list-wide allowance even when there are many batches.
+      for (let pass = 0; pass < 2; pass++) {
+        const start = Date.now();
+        const listing = (ContextGraphResolveMethods.prototype.listContextGraphsFromProjection as any)
+          .call(blocked, { callerAgentAddress: CALLER_ADDRESS });
+        await vi.runAllTimersAsync();
+        expect(await listing).toEqual(rows);
+        expect(Date.now() - start).toBeLessThanOrEqual(DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_BUDGET_MS + 4 * IDS.length);
+        expect(requests).toHaveBeenCalledTimes(DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_CONCURRENCY);
+      }
+    } finally { vi.useRealTimers(); }
   });
 
   it('keeps projection slots through worker timeouts, then reuses them after the replies', async () => {

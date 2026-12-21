@@ -100,10 +100,12 @@ function mapContextGraphListRows<T, R>(
 
 async function finishCallerRow<Row extends InternalContextGraphListRow>(
   agent: DKGAgent, approvals: ReadonlyMap<string, string>, row: Row, caller: string,
-  privacy: ListContextGraphsPrivacy, ms: number,
+  privacy: ListContextGraphsPrivacy, until: number, involved: boolean | undefined,
 ) {
-  if (row.callerInvolved !== true && privacy !== 'public') return { row: null, available: true };
-  return readCallerJoinState(agent, approvals, row, caller, { ms, concurrency: DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_CONCURRENCY });
+  if (involved !== true && privacy !== 'public') return { row: null, available: involved !== undefined };
+  if (involved === undefined) return { row, available: false };
+  return readCallerJoinState(agent, approvals, { ...row, callerInvolved: involved }, caller,
+    { ms: until - Date.now(), concurrency: DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_CONCURRENCY });
 }
 async function mapContextGraphListRowsSettled<T, R>(
   items: readonly T[],
@@ -182,11 +184,12 @@ async function applyContextGraphListPrivacy(
       .map(({ policyKnown: _policyKnown, ...row }) => row);
   }
 
+  const joinUntil = Date.now() + DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_BUDGET_MS;
   const annotated = await mapContextGraphListRows(visibleRows, async (r) => {
     const curatorMatch = agent.curatorDidMatchesChecksumAgent(r.curator, checksum);
     const callerInvolved = curatorMatch || await agent.callerIsAllowlistedAgentParticipant(r.id, checksum);
-    return (await finishCallerRow(agent, approvals, { ...r, callerInvolved }, checksum,
-      contextGraphListRowPrivacy(r.accessPolicy), DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_BUDGET_MS)).row;
+    return (await finishCallerRow(agent, approvals, r, checksum,
+      contextGraphListRowPrivacy(r.accessPolicy), joinUntil, callerInvolved)).row;
   });
   return annotated.filter(r => r !== null).map(({ policyKnown: _policyKnown, ...row }) => row);
 }
@@ -2542,6 +2545,7 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
       };
     }
 
+    const joinUntil = Date.now() + rowBudgetMs;
     const annotatedSettled = await mapContextGraphListRowsSettled(rows, async (r) => {
       const privacy = rowPrivacy(r);
       if (this.curatorDidMatchesChecksumAgent(r.curator, checksum)) return { ...r, callerInvolved: true };
@@ -2555,10 +2559,8 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
         authBudgetMs,
       );
       if (usedLiveChainAuth) cacheable = false;
-      if (!allowlistRead.ok) cacheable = false;
-      // Use only the provided caller wallet. Never cache a degraded join-state lookup.
-      const row = allowlistRead.ok ? { ...r, callerInvolved: allowlistRead.value } : r;
-      const join = await finishCallerRow(this, this.localApprovedAgentByCG, row, checksum, privacy, rowBudgetMs);
+      const join = await finishCallerRow(this, this.localApprovedAgentByCG, r, checksum, privacy, joinUntil,
+        allowlistRead.ok ? allowlistRead.value : undefined);
       if (!join.available) cacheable = false;
       return join.row;
     });

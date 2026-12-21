@@ -270,6 +270,7 @@ export async function readCallerJoinState<Row extends ListingRow>(
   const candidate = () => approvalCandidate(approvals, row.id, caller);
   const approved = candidate();
   if (!approved) return { row, available: true };
+  if (budget.ms <= 0) return { row, available: false };
   const gate = slots.get(owner) ?? new JoinReadSlots(budget.concurrency);
   slots.set(owner, gate);
   try {
