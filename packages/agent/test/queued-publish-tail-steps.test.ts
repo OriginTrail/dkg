@@ -110,9 +110,11 @@ function harness(options: {
       await options.clearPublishedGraph?.();
       return Object.hasOwn(options, 'cleanupCompletion') ? options.cleanupCompletion : true;
     },
-    withCurrentPublishedShare: async (_cg: string, _name: string, _author: string, _sub: string | undefined, _asset: unknown, run: () => Promise<void>) => run(),
+    withQueuedPublicationLock: async <T>(_target: unknown, run: () => Promise<T>) => run(),
+    withCurrentPublishedShare: async (_target: unknown, run: () => Promise<void>) => run(),
+    stampQueuedPublication: async (_target: unknown, _root: string, _prior: unknown, write: (keep: boolean) => Promise<void>) => write(false),
     clearRemainingSharedMemory: call('clearRemainingSharedMemory()'),
-    clearSwmShareComplete: call('clearShareMarker()'),
+    clearConfirmedShareMarker: call('clearShareMarker()'),
   };
   const host = Object.setPrototypeOf({
     config: confirmedPublicationCatalogConfigV1(false),
@@ -207,7 +209,7 @@ describe('the steps a queued executor reports after the confirmation', () => {
       lifecycleWrites.push(input);
     };
     const clear = vi.spyOn(host.publisher, 'clearPublishedKnowledgeAssetSwm');
-    const marker = vi.spyOn(host.publisher, 'clearSwmShareComplete');
+    const marker = vi.spyOn(host.publisher, 'clearConfirmedShareMarker');
     const lifecycle = vi.spyOn(host as any, '_stampQueuedKnowledgeAssetVmPublishedLifecycle');
     const pointer = vi.spyOn(host as any, '_stampPointer');
     vi.spyOn(host.store, 'insert').mockImplementation(async (quads) => { writtenQuads.push(...quads); });
@@ -216,8 +218,10 @@ describe('the steps a queued executor reports after the confirmation', () => {
     expect(clear).toHaveBeenCalledWith(queued.contextGraphId, {
       kind: 'named-lifecycle', identity: { agentAddress: AUTHOR, kaNumber: KA_NUMBER },
     }, 'documents', expect.any(Object), UAL, '1');
-    expect(marker).toHaveBeenCalledWith(queued.contextGraphId, queued.name, effectiveAuthor, 'documents',
-      expect.objectContaining({ ual: UAL, assertionVersion: '1' }));
+    expect(marker).toHaveBeenCalledWith({
+      contextGraphId: queued.contextGraphId, name: queued.name, agentAddress: effectiveAuthor, subGraphName: 'documents',
+      graphScope: expect.objectContaining({ ual: UAL, assertionVersion: '1' }),
+    });
     const assertionUri = contextGraphAssertionUri(queued.contextGraphId, effectiveAuthor, queued.name, queued.subGraphName);
     expect(writtenQuads.some(quad => quad.subject === assertionUri)).toBe(true);
     expect(lifecycleWrites).toEqual([expect.objectContaining({
@@ -227,7 +231,7 @@ describe('the steps a queued executor reports after the confirmation', () => {
     const laterAuthor = `0x${'33'.repeat(20)}`;
     expect(writtenQuads.some(quad => quad.subject.includes(laterAuthor))).toBe(false);
     expect(lifecycleWrites.some(input => input.agentAddress === laterAuthor)).toBe(false);
-    expect(lifecycle).toHaveBeenCalledWith(expect.objectContaining({ ...queued, agentAddress: effectiveAuthor }), UAL, { packedKaId: PACKED_KA_ID, priorAssertion: queued.vmCurrentAssertion });
+    expect(lifecycle).toHaveBeenCalledWith(expect.objectContaining({ ...queued, agentAddress: effectiveAuthor }), UAL, { packedKaId: PACKED_KA_ID, priorAssertion: queued.vmCurrentAssertion, preserveDraft: false });
     expect(queued).toEqual(originalRequest);
     expect(catalog).toHaveBeenCalledWith(expect.objectContaining({
       contextGraphId: queued.contextGraphId, subGraphName: 'documents', assertionCoordinate: queued.name,
@@ -236,7 +240,7 @@ describe('the steps a queued executor reports after the confirmation', () => {
     if (kind === 'update') {
       expect(calls).toContain('update()');
       expect(pointer).not.toHaveBeenCalled();
-      expect(lifecycleWrites[0]).toMatchObject({ priorAssertion: queued.vmCurrentAssertion });
+      expect(lifecycleWrites[0]).toMatchObject({ priorAssertion: queued.vmCurrentAssertion, preserveDraft: false });
     } else {
       expect(calls).toContain('publish()');
       expect(pointer).not.toHaveBeenCalled();

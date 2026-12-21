@@ -693,10 +693,9 @@ describe('published snapshot cleanup: bounded by the version a publication confi
     const stamped: number[] = [];
     const finish = async (version: number) => {
       const confirmed = createGraphKnowledgeAssetScope(UAL, version);
-      await f.publisher.withCurrentPublishedShare(CG, 'asset', AUTHOR, undefined, confirmed, async () => {
-        stamped.push(version);
-      });
-      await f.publisher.clearSwmShareComplete(CG, 'asset', AUTHOR, undefined, confirmed);
+      const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: confirmed };
+      await f.publisher.withCurrentPublishedShare(target, async () => { stamped.push(version); });
+      await f.publisher.clearConfirmedShareMarker(target);
     };
     await finish(2);
     expect(stamped).toEqual([]);
@@ -745,11 +744,16 @@ describe('published snapshot cleanup: bounded by the version a publication confi
     await replaced;
     const dropGraph = vi.spyOn(f.store, 'dropGraph');
     const clearing = confirm(f, 2);
+    const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: createGraphKnowledgeAssetScope(UAL, 2) };
+    let swept = false;
+    const sweep = f.publisher.withCurrentPublishedShare(target, async () => { swept = true; });
     await new Promise(resolve => setTimeout(resolve, 10));
     expect(dropGraph).not.toHaveBeenCalled();
+    expect(swept).toBe(false);
     resume();
     const v3 = await sharing;
-    await clearing;
+    await Promise.all([clearing, sweep]);
+    expect(swept).toBe(false);
     expect(dropGraph).not.toHaveBeenCalled();
     expect(await f.store.countQuads(SWM)).toBe(v3.quads.length);
     const rows = await metaRows(f);

@@ -278,20 +278,11 @@ export class QueuedVmPublishMethods extends DKGAgentBase {
       });
     }
 
-    // Bind to the same agent as the recipient resolver. Wait outside the
-    // writer locks, including when a new grace starts before the optional sweep.
-    const cleanup = recipientCleanupFor(this);
-    const withCurrentShare = (write: () => Promise<void>) => publisher.withCurrentPublishedShare(
-      request.contextGraphId, request.name, agentAddress, request.subGraphName, graphScope, write,
-    );
     const finalized = await finalizeQueuedKnowledgeAssetVmPublish({
-      request, seal, result, operationPlan, effectiveAuthor: agentAddress,
+      request, graphScope, seal, result, operationPlan, effectiveAuthor: agentAddress,
       snapshotPrivateRoot, queuedOnChainContextGraphId, onChainCapable, ctx,
     }, {
-      agent: this, log: this.log, withCurrentShare,
-      clearPublishedGraph: (...args) => cleanup.clear(() => publisher.clearPublishedKnowledgeAssetSwm(...args)),
-      clearRemaining: (...args) => cleanup.clear(() => withCurrentShare(() => publisher.clearRemainingSharedMemory(...args))),
-      clearMarker: (...args) => publisher.clearSwmShareComplete(...args),
+      agent: this, publisher, cleanup: recipientCleanupFor(this), log: this.log,
       observeConfirmedCatalog: input => afterConfirmedGraphScopedVmPublishV1(this, input),
       onPostConfirmationStep: opts?.onPostConfirmationStep,
     });

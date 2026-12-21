@@ -1044,7 +1044,10 @@ function makeQueuedAgentHarness(options: {
     publisher: {
       publish: publisherPublish,
       clearSwmShareComplete: recorder(async () => undefined),
-      withCurrentPublishedShare: async (_cg: string, _name: string, _author: string, _sg: unknown, _scope: unknown, write: () => Promise<void>) => write(),
+      clearConfirmedShareMarker: recorder(async () => undefined),
+      withQueuedPublicationLock: async <T>(_target: unknown, run: () => Promise<T>) => run(),
+      withCurrentPublishedShare: async (_target: unknown, run: () => Promise<void>) => run(),
+      stampQueuedPublication: async (_target: unknown, _root: string, _prior: unknown, write: (keep: boolean) => Promise<void>) => write(false),
     },
     createV10ACKProvider: recorder(() => undefined),
     _resolveEncryptInlinePayload: recorder(async () => options.encryptInlinePayload),

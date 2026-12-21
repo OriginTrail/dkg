@@ -947,6 +947,14 @@ function isNoDataInSwmFailure(err: unknown): boolean {
   return false;
 }
 
+interface QueuedPublicationTarget {
+  readonly contextGraphId: string;
+  readonly name: string;
+  readonly agentAddress: string;
+  readonly subGraphName?: string;
+  readonly graphScope: GraphKnowledgeAssetScope;
+}
+
 export class DKGPublisher implements Publisher {
   private readonly store: TripleStore;
   private readonly promoteOwnershipReader: PromoteOwnershipReader;
@@ -6255,33 +6263,63 @@ export class DKGPublisher implements Publisher {
     name: string,
     agentAddress: string,
     subGraphName?: string,
-    finalized?: GraphKnowledgeAssetScope,
   ): Promise<void> {
-    const clear = () => this.clearSwmShareCompleteUnlocked(contextGraphId, name, agentAddress, subGraphName);
-    return finalized
-      ? this.withCurrentPublishedShare(contextGraphId, name, agentAddress, subGraphName, finalized, clear)
-      : this.withAssertionLifecycleWriteLock(contextGraphId, name, agentAddress, subGraphName, clear);
+    return this.withAssertionLifecycleWriteLock(contextGraphId, name, agentAddress, subGraphName,
+      () => this.clearSwmShareCompleteUnlocked(contextGraphId, name, agentAddress, subGraphName));
   }
 
-  /**
-   * A queued confirmation can finish after another share, even between its
-   * graph cleanup and its marker clear. Check again at each destructive step.
-   * Take locks in promote order (lifecycle, then KA). An unreadable head
-   * propagates to the caller for recovery. A newer share owns the metadata.
-   */
-  async withCurrentPublishedShare(
-    contextGraphId: string, name: string, agentAddress: string, subGraphName: string | undefined,
-    finalized: GraphKnowledgeAssetScope, write: () => Promise<void>,
+  /** Local promotion holds this lock across graph replacement and head publication.
+   * The exact graph clear takes the per-KA lock itself, in that same order. */
+  withQueuedPublicationLock<T>(target: QueuedPublicationTarget, run: () => Promise<T>): Promise<T> {
+    const { contextGraphId, name, agentAddress, subGraphName } = target;
+    return this.withAssertionLifecycleWriteLock(contextGraphId, name, agentAddress, subGraphName, run);
+  }
+
+  /** Recheck after each wait. Remote staging owns the KA lock, local promotion the lifecycle lock. */
+  private withPublishedShareState(
+    target: QueuedPublicationTarget, run: (newerShare: boolean) => Promise<void>,
   ): Promise<void> {
-    const { ual, assertionVersion } = finalized;
-    return this.withAssertionLifecycleWriteLock(contextGraphId, name, agentAddress, subGraphName, () =>
+    const { contextGraphId, subGraphName, graphScope: { ual, assertionVersion } } = target;
+    return this.withQueuedPublicationLock(target, () =>
       this.withWriteLocks([swmKaWriteLockKey(contextGraphId, subGraphName, ual)], async () => {
         const head = await resolveKnowledgeAssetWorkspaceHead({
           store: this.store, graphManager: this.graphManager, contextGraphId, subGraphName, kaUal: ual,
         });
-        if (head && BigInt(head.assertionVersion) > BigInt(assertionVersion)) return;
-        await write();
+        await run(!!head && BigInt(head.assertionVersion) > BigInt(assertionVersion));
       }));
+  }
+
+  withCurrentPublishedShare(target: QueuedPublicationTarget, write: () => Promise<void>): Promise<void> {
+    return this.withPublishedShareState(target, async newer => { if (!newer) await write(); });
+  }
+
+  clearConfirmedShareMarker(target: QueuedPublicationTarget): Promise<void> {
+    const { contextGraphId, name, agentAddress, subGraphName } = target;
+    return this.withCurrentPublishedShare(target, () =>
+      this.clearSwmShareCompleteUnlocked(contextGraphId, name, agentAddress, subGraphName));
+  }
+
+  /** Confirm VM lineage even when the mutable fields now belong to another draft. */
+  stampQueuedPublication(
+    target: QueuedPublicationTarget, root: string, prior: string | undefined,
+    write: (preserveDraft: boolean) => Promise<void>,
+  ): Promise<void> {
+    return this.withPublishedShareState(target, async newerShare => {
+      const { contextGraphId, name, agentAddress, subGraphName } = target;
+      const { bindings } = await readAssertionLifecycleRecord(this.store, contextGraphId, agentAddress, name, subGraphName);
+      const value = (predicate: string) => {
+        const rows = bindings.filter(row => row.p === predicate);
+        if (rows.length > 1) throw new Error(`Ambiguous lifecycle pointer for ${name}: ${predicate}`);
+        return stripSparqlLiteral(rows[0]?.o);
+      };
+      const bare = (hex?: string) => hex?.replace(/^0x/i, '').toLowerCase();
+      const vm = bare(value(VM_CURRENT_ASSERTION_PRED));
+      // A stale completion cannot replace a later confirmation, including a retried create.
+      if (vm && vm !== bare(prior) && vm !== bare(root)) return;
+      const wm = bare(value(WM_CURRENT_ASSERTION_PRED));
+      const editing = value('http://dkg.io/ontology/memoryLayer') === MemoryLayer.WorkingMemory;
+      await write(newerShare || editing || (wm !== undefined && wm !== bare(root)));
+    });
   }
 
   private async clearSwmShareCompleteUnlocked(

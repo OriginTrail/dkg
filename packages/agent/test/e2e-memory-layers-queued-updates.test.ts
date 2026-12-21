@@ -32,6 +32,7 @@ describe('queued named KA UPDATE retry [GH#2482]', () => {
     allowedPeers?: string[];
     privatePayload?: boolean;
     reopen?: boolean;
+    sweep?: boolean;
   };
 
   const allowList = [' reader-b ', 'reader-a', 'reader-b', ''];
@@ -114,7 +115,10 @@ describe('queued named KA UPDATE retry [GH#2482]', () => {
       allowedPeers: options.allowedPeers,
     });
     expect(promoted.publishReady).toBe(true);
-    const intent = await agent.resolveFinalizedAssertionVmPublishIntent(cg, name);
+    const intent = {
+      ...await agent.resolveFinalizedAssertionVmPublishIntent(cg, name),
+      ...(options.sweep ? { clearSharedMemoryAfter: true } : {}),
+    };
     expect(intent).toMatchObject({
       shareOperationId: promoted.shareOperationId,
       assertionVersion: '2',
@@ -236,8 +240,8 @@ describe('queued named KA UPDATE retry [GH#2482]', () => {
     };
   }
 
-  it('keeps a full v3 share publishable when v2 confirms and waits for the last recipient read', async () => {
-    await withUpdateFixture({ label: 'late-v2-cleanup', accessPolicy: 'ownerOnly' }, async (fixture) => {
+  it.each(['promoted', 'sealed', 'promoting'])('retains a %s v3 during delayed v2 cleanup and advances VM history', async phase => {
+    await withUpdateFixture({ label: 'late-v2-' + phase, accessPolicy: 'ownerOnly', sweep: true }, async (fixture) => {
       const { agent, cg, name, root, intent, queue, jobId, settlement } = fixture;
       const owner = intent.agentAddress ?? agent.defaultAgentAddress ?? agent.peerId;
       const receipt = vi.spyOn(agent, '_writeQueuedKnowledgeAssetVmPublishReceipt');
@@ -258,21 +262,67 @@ describe('queued named KA UPDATE retry [GH#2482]', () => {
           { subject: root, predicate: 'http://schema.org/name', object: '"full v3"' },
         ]);
         expect((await agent.assertion.finalize(cg, name)).assertionVersion).toBe('3');
-        expect((await agent.assertion.promote(cg, name, { accessPolicy: 'ownerOnly' })).publishReady).toBe(true);
-        expect(await agent.publisher.hasSwmShareComplete(cg, name, owner)).toBe(true);
+        if (phase === 'promoting') {
+          // Release the grace after graph replacement, before the v3 head is visible.
+          const publisher = agent.publisher;
+          const locked = vi.spyOn(publisher, 'withQueuedPublicationLock');
+          const exact = vi.spyOn(publisher, 'clearPublishedKnowledgeAssetSwm');
+          const replace = publisher['replaceExactKnowledgeAssetGraph'].bind(publisher);
+          const swm = knowledgeAssetLayerGraphUri(cg, MemoryLayer.SharedWorkingMemory,
+            createGraphKnowledgeAssetScope(intent.kaUal!, 3));
+          const seam = vi.spyOn(publisher as any, 'replaceExactKnowledgeAssetGraph')
+            .mockImplementation(async (...args: unknown[]) => {
+              await replace(...args as Parameters<typeof replace>);
+              if (args[0] !== swm || !release) return;
+              release();
+              release = undefined;
+              await vi.waitFor(() => expect(locked).toHaveBeenCalled());
+              expect(exact).not.toHaveBeenCalled();
+            });
+          try {
+            expect((await agent.assertion.promote(cg, name, { accessPolicy: 'ownerOnly' })).publishReady).toBe(true);
+            expect(release).toBeUndefined();
+          } finally {
+            seam.mockRestore();
+            locked.mockRestore();
+            exact.mockRestore();
+          }
+        } else if (phase === 'promoted') {
+          expect((await agent.assertion.promote(cg, name, { accessPolicy: 'ownerOnly' })).publishReady).toBe(true);
+          expect(await agent.publisher.hasSwmShareComplete(cg, name, owner)).toBe(true);
+        }
       } finally {
         observe.mockRestore();
         release?.();
         await pending;
       }
       expect(await pending).toMatchObject({ status: 'finalized', jobId, inclusion: expect.anything() });
-      expect(settlement).not.toHaveBeenCalled();
+      expect(settlement).toHaveBeenCalledOnce();
+      const v2 = intent.sealMerkleRoot.slice(2);
+      const history = await agent.assertion.history(cg, name);
+      expect(history.vmCurrentAssertion).toBe(v2);
+      expect(history.memoryLayer).toBe(phase === 'sealed' ? MemoryLayer.WorkingMemory : MemoryLayer.SharedWorkingMemory);
+      expect(history.wmCurrentAssertion).toBeDefined();
+      expect(history.wmCurrentAssertion).not.toBe(v2);
+      if (phase === 'sealed') {
+        expect((await agent.assertion.promote(cg, name, { accessPolicy: 'ownerOnly' })).publishReady).toBe(true);
+      }
       expect(await agent.publisher.hasSwmShareComplete(cg, name, owner)).toBe(true);
       const next = await agent.resolveFinalizedAssertionVmPublishIntent(cg, name);
       expect(next.assertionVersion).toBe('3');
+      expect(next.vmCurrentAssertion?.replace(/^0x/, '')).toBe(v2);
       const nextJob = await queue.enqueueKnowledgeAssetVmPublish(next);
       const done = await queue.processNext('wallet-1');
       expect(done, JSON.stringify(done?.failure)).toMatchObject({ jobId: nextJob, status: 'finalized' });
+      expect((await agent.assertion.history(cg, name)).vmCurrentAssertion).toBe(next.sealMerkleRoot.slice(2));
+      expect(settlement.mock.calls.at(-1)?.[2]).toMatchObject({ priorAssertion: next.vmCurrentAssertion });
+      // Replaying the older stamp after v3 is confirmed must not move VM backwards.
+      const stale = vi.fn(async () => {});
+      await agent.publisher.stampQueuedPublication({
+        contextGraphId: cg, name, agentAddress: owner,
+        graphScope: createGraphKnowledgeAssetScope(intent.kaUal!, 2),
+      }, intent.sealMerkleRoot, intent.vmCurrentAssertion, stale);
+      expect(stale).not.toHaveBeenCalled();
     });
   }, 60_000);
 

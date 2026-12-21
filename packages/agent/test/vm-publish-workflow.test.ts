@@ -86,8 +86,10 @@ describe('shared named KA VM publication', () => {
       config: confirmedPublicationCatalogConfigV1(false),
       log: { warn: vi.fn(), info: vi.fn() }, gossip: { publish: vi.fn(async () => {}) },
       publisher: { hasSwmShareComplete: async () => true, clearPublishedKnowledgeAssetSwm: clear,
-        withCurrentPublishedShare: async (_cg: string, _name: string, _author: string, _sub: string | undefined, _asset: unknown, run: () => Promise<void>) => run(),
-        clearSwmShareComplete: marker, clearRemainingSharedMemory: remainingClear },
+        withQueuedPublicationLock: async <T>(_target: unknown, run: () => Promise<T>) => run(),
+        withCurrentPublishedShare: async (_target: unknown, run: () => Promise<void>) => run(),
+        stampQueuedPublication: async (_target: unknown, _root: string, _prior: unknown, write: (keep: boolean) => Promise<void>) => write(false),
+        clearSwmShareComplete: marker, clearConfirmedShareMarker: marker, clearRemainingSharedMemory: remainingClear },
       resolveFinalizedAssertionPublishAuthor: async () => author,
       _loadSelectedSWMQuads: async () => quads,
       _buildPrecomputedUpdateAttestationForSeal: buildAttestation,
@@ -128,8 +130,11 @@ describe('shared named KA VM publication', () => {
           <http://dkg.io/ontology/assertionGraph> <${expectedVm}> ;
           <http://www.w3.org/ns/prov#wasRevisionOf> <${lifecycle}#assertion-${prior}> .
       } }`)).toMatchObject({ type: 'boolean', value: true });
-      expect(marker).toHaveBeenCalledExactlyOnceWith(contextGraphId, name, author, undefined,
-        ...(mode === 'queued' ? [expect.objectContaining({ ual, assertionVersion: '2' })] : []));
+      if (mode === 'queued') expect(marker).toHaveBeenCalledExactlyOnceWith({
+        contextGraphId, name, agentAddress: author, subGraphName: undefined,
+        graphScope: expect.objectContaining({ ual, assertionVersion: '2' }),
+      });
+      else expect(marker).toHaveBeenCalledExactlyOnceWith(contextGraphId, name, author, undefined);
     } finally { await store.close(); }
   });
 });
