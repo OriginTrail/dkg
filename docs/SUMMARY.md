@@ -84,7 +84,7 @@
 * [Collaborate](agent-context/task-packs/collaborate.md)
 * [Invariants](agent-context/invariants.md)
 * [Publish Lifecycle Language](agent-context/publish-lifecycle-language.md)
-* [Publish & Query](agent-context/task-packs/publish-query.md)
+* [Retrieve, Write, Share, and Publish](agent-context/task-packs/publish-query.md)
 * [Operate & Troubleshoot](agent-context/task-packs/operate-troubleshoot.md)
 
 ## Active Now
