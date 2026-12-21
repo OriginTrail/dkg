@@ -371,33 +371,24 @@ pre_curator_count=$(store_subject_count 1 "$PRE_SUBJECT") || fail "cannot inspec
 ok "curator stored the historical SWM asset before N2 joined"
 
 hr "Step 3 — N2 attempts to subscribe before being allowlisted (expect: refused)"
-preapproval_refused=no
-for attempt in $(seq 1 30); do
-  sub_resp=$(devnet_subscription_outcome "$N2" "$CG_ID") || fail "N2 subscription check failed"
-  if [ "$sub_resp" = retry ]; then
-    note "registered authority pending (attempt $attempt/30)"
+check_catchup_denied() {
+  local node="$1" graph="$2" attempt response status
+  for attempt in $(seq 1 30); do
+    response=$(api "$node" GET "/api/sync/catchup-status?contextGraphId=$graph") || return 1
+    status=$(printf '%s' "$response" | jq_field status) || return 1
+    case "$status" in
+      denied)
+        [ "$(printf '%s' "$response" | jq_field result.dataSynced)" = 0 ] &&
+          [ "$(printf '%s' "$response" | jq_field result.sharedMemorySynced)" = 0 ]
+        return $? ;;
+      done|failed|unreachable) return 1 ;;
+    esac
     sleep 5
-    continue
-  fi
-  if [ "$sub_resp" = denied ]; then preapproval_refused=yes; break; fi
-  if [ "$sub_resp" = subscribed ]; then
-    catchup_resp=$(api "$N2" GET "/api/sync/catchup-status?contextGraphId=$CG_ID")
-    catchup_status=$(echo "$catchup_resp" | jq_field status)
-    if [ "$catchup_status" = denied ]; then
-      data_synced=$(echo "$catchup_resp" | jq_field result.dataSynced)
-      swm_synced=$(echo "$catchup_resp" | jq_field result.sharedMemorySynced)
-      [ "$data_synced" = 0 ] && [ "$swm_synced" = 0 ] || fail "pre-approval catch-up denied after transferring data: $catchup_resp"
-      preapproval_refused=yes
-      break
-    fi
-    [ "$catchup_status" != done ] || fail "N2 caught up before approval: $catchup_resp"
-    note "pre-approval catch-up returned ${catchup_status:-pending}; waiting for explicit denial"
-    sleep 5
-    continue
-  fi
-  fail "N2's pre-approval response was not an explicit refusal: $sub_resp"
-done
-[ "$preapproval_refused" = yes ] || fail "N2 never received an explicit pre-approval refusal: $sub_resp"
+  done
+  return 1
+}
+devnet_wait_subscription "$N2" "$CG_ID" denied check_catchup_denied ||
+  fail "N2 never received an explicit pre-approval refusal"
 ok "N2 was refused before approval"
 pre_widget_member_count=$(store_subject_count 2 "did:example:widget" \
   "http://www.w3.org/2000/01/rdf-schema#label") || fail "cannot inspect N2's pre-approval VM store"
@@ -500,15 +491,8 @@ hr "Step 7 — N2 subscribes after approval (retry bounded authority reads)"
 # but a just-started devnet may still have a cold finalized authority index.
 # Retry only the documented transient 503; a foreground job's zero delta
 # needs exact historical data in the member's backing store before it passes.
-subscribed=no
-for attempt in $(seq 1 30); do
-  sub2_resp=$(devnet_subscription_outcome "$N2" "$CG_ID") || fail "N2 subscription check failed"
-  if [ "$sub2_resp" = subscribed ]; then subscribed=yes; break; fi
-  [ "$sub2_resp" = retry ] || fail "N2 subscription denied after approval"
-  note "registered authority pending (attempt $attempt/30)"
-  sleep 5
-done
-[ "$subscribed" = yes ] || fail "N2 never subscribed after approval: $sub2_resp"
+devnet_wait_subscription "$N2" "$CG_ID" subscribed ||
+  fail "N2 did not subscribe after approval"
 ok "N2 subscribed to the registered graph"
 
 catchup_done=no
@@ -671,32 +655,8 @@ done
 ok "N2 holds the curator's exact private SWM triple"
 
 hr "Step 8 — N3 is refused and has no private SWM triple"
-outsider_refused=no
-for attempt in $(seq 1 30); do
-  sub3_resp=$(devnet_subscription_outcome "$N3" "$CG_ID") || fail "N3 subscription check failed"
-  if [ "$sub3_resp" = retry ]; then
-    note "registered authority pending (attempt $attempt/30)"
-    sleep 5
-    continue
-  fi
-  if [ "$sub3_resp" = denied ]; then outsider_refused=yes; break; fi
-  if [ "$sub3_resp" = subscribed ]; then
-    outside_catchup=$(api "$N3" GET "/api/sync/catchup-status?contextGraphId=$CG_ID")
-    outside_status=$(echo "$outside_catchup" | jq_field status)
-    if [ "$outside_status" = denied ]; then
-      [ "$(echo "$outside_catchup" | jq_field result.dataSynced)" = 0 ] &&
-      [ "$(echo "$outside_catchup" | jq_field result.sharedMemorySynced)" = 0 ] ||
-        fail "N3 received private data before denial: $outside_catchup"
-      outsider_refused=yes
-      break
-    fi
-    [ "$outside_status" != done ] || fail "N3 caught up to private data: $outside_catchup"
-    sleep 5
-    continue
-  fi
-  fail "N3 subscription was not an authorization refusal: $sub3_resp"
-done
-[ "$outsider_refused" = yes ] || fail "N3 never returned an explicit authorization refusal: $sub3_resp"
+devnet_wait_subscription "$N3" "$CG_ID" denied check_catchup_denied ||
+  fail "N3 never received an explicit authorization refusal"
 ok "N3's subscription was refused by the private graph's agent gate"
 invite_outsider_privacy "$N3" "$TOKEN" "$SUBJECT" "$CG_ID"
 curator_live_count=$(store_subject_count 1 "$SUBJECT") || fail "cannot inspect curator's live SWM store"

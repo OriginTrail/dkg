@@ -212,26 +212,9 @@ else
 fi
 
 hr "Step 2 — N2 attempts to subscribe (expect refused)"
-refused=no
-for attempt in $(seq 1 30); do
-  sub_resp=$(devnet_subscription_outcome "$N2" "$CG_ID") || fail "N2 subscription check failed"
-  if [ "$sub_resp" = retry ]; then
-    note "registered authority pending (attempt $attempt/30)"
-    sleep 5
-    continue
-  fi
-  if [ "$sub_resp" = denied ]; then refused=yes; break; fi
-  if [ "$sub_resp" = subscribed ]; then
-    if poll_catchup "$N2" "$CG_ID" refused 90; then
-      refused=yes
-      break
-    fi
-    sleep 5
-    continue
-  fi
-  fail "N2's pre-approval response was not an explicit refusal: $sub_resp"
-done
-[ "$refused" = yes ] || fail "N2 never received an explicit pre-approval refusal: $sub_resp"
+check_catchup_denied() { poll_catchup "$1" "$2" refused 90; }
+devnet_wait_subscription "$N2" "$CG_ID" denied check_catchup_denied ||
+  fail "N2 never received an explicit pre-approval refusal"
 ok "N2 was refused before approval"
 
 hr "Step 3 — N2 signs and forwards a join request to N1"
