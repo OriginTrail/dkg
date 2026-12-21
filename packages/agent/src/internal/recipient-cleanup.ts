@@ -45,14 +45,30 @@ class RecipientCleanup {
     };
   }
 
-  async clear<T>(run: () => Promise<T>): Promise<T> {
-    // Wait at most once, before acquiring any SWM write lock. A later
-    // group cannot extend this wait, even if readers keep arriving.
-    if (this.grace) await this.grace.done;
+  async clear<T>(run: (beforeMutation: () => void) => Promise<T>): Promise<T> {
+    // At most one grace wait per clear. A reader can start while the
+    // publisher waits for a writer lock, so recheck under the locks just
+    // before the first mutation. Unwind both locks before waiting.
+    const initial = this.grace;
+    if (initial) await initial.done;
+    const defer = Symbol();
+    let wait: Promise<void> | undefined;
+    const beforeMutation = () => {
+      if (initial || !this.grace) return;
+      wait = this.grace.done;
+      throw defer;
+    };
     this.started++;
     this.running++;
     try {
-      return await run();
+      try {
+        return await run(beforeMutation);
+      } catch (error) {
+        if (error !== defer) throw error;
+      }
+      await wait;
+      // Reacquire and revalidate ownership. A new group cannot renew the wait.
+      return await run(() => {});
     } finally {
       this.running--;
     }

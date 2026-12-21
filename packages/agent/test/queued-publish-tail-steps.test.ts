@@ -295,6 +295,55 @@ describe('the steps a queued executor reports after the confirmation', () => {
     ]);
   });
 
+  it('drops the writer locks before waiting for a late reader and checks ownership again', async () => {
+    const { host, calls, execute } = harness();
+    let release: (() => void) | undefined;
+    let held = false;
+    const lock = vi.spyOn(host.publisher, 'withCurrentPublishedShare').mockImplementationOnce(async (_target, run) => {
+      held = true;
+      try {
+        release = recipientCleanupFor(host).protectLastRead();
+        await run();
+      } finally { held = false; }
+    });
+    const pending = execute();
+    try {
+      await vi.waitFor(() => expect(release).toBeDefined());
+      expect(held).toBe(false);
+      expect(calls).not.toContain('clearPublishedGraph()');
+    } finally { release?.(); }
+    expect((await pending).localFinalizationComplete).toBe(true);
+    expect(lock).toHaveBeenCalledTimes(2);
+    expect(calls.filter(c => c === 'clearPublishedGraph()')).toHaveLength(1);
+  });
+
+  it('uses a verified alias after graph removal without changing the captured share', async () => {
+    const { host, execute } = harness();
+    const queued = request({ clearSharedMemoryAfter: true });
+    const id = queued.shareOperationId;
+    const lock = vi.spyOn(host.publisher, 'withCurrentPublishedShare')
+      .mockImplementationOnce(async (_target, run) => run('confirmed-alias'));
+    const stamp = vi.spyOn(host.publisher, 'stampQueuedPublication');
+    const marker = vi.spyOn(host.publisher, 'clearConfirmedShareMarker');
+    expect((await execute(queued)).localFinalizationComplete).toBe(true);
+    expect(lock.mock.calls[0]?.[0].shareOperationId).toBe(id);
+    expect(lock.mock.calls[1]?.[0].shareOperationId).toBe('confirmed-alias');
+    expect(stamp.mock.calls[0]?.[0].shareOperationId).toBe('confirmed-alias');
+    expect(marker.mock.calls[0]?.[0].shareOperationId).toBe('confirmed-alias');
+    expect(queued.shareOperationId).toBe(id);
+  });
+
+  it('reports a skipped sweep when a replacement owns the share', async () => {
+    const { host, calls, execute } = harness();
+    const log = (host as any).log.warn;
+    vi.spyOn(host.publisher, 'withCurrentPublishedShare')
+      .mockImplementationOnce(async (_target, run) => run())
+      .mockResolvedValueOnce(undefined);
+    expect((await execute(request({ clearSharedMemoryAfter: true }))).localFinalizationComplete).toBe(true);
+    expect(calls).not.toContain('clearRemainingSharedMemory()');
+    expect(log).toHaveBeenCalledWith(expect.anything(), expect.stringContaining('Skipped the requested SWM sweep'));
+  });
+
   it('defers the optional sweep when protection starts after the per-asset clear', async () => {
     let release: (() => void) | undefined;
     const { host, calls, execute } = harness({

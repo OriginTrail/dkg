@@ -717,9 +717,24 @@ describe('published snapshot cleanup: bounded by the version a publication confi
     expect(head?.operationAliases).toHaveLength(2);
     const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: scope,
       shareOperationId: head!.operationAliases[1]!.shareOperationId };
+    const operationId = head!.operationAliases[0]!.shareOperationId;
+    expect(operationId).not.toBe(target.shareOperationId);
+    const intent = { version: 1, operationId, timestampMs: 1, confirmationRequired: true,
+      accessPolicy: 'public', allowedPeers: [] };
+    const graph = contextGraphMetaUri(CG);
+    const subject = assertionLifecycleUri(CG, AUTHOR, 'asset');
+    await f.store.insert([
+      { graph, subject, predicate: DKG + 'shareOperationId', object: JSON.stringify(operationId) },
+      { graph, subject, predicate: DKG + 'promoteOperationIntent', object: JSON.stringify(JSON.stringify(intent)) },
+    ]);
     await f.publisher.markSwmShareComplete(CG, 'asset', AUTHOR);
-    await f.publisher.withCurrentPublishedShare(target, async () => { await confirm(f); });
-    await f.publisher.clearConfirmedShareMarker(target);
+    let confirmedId = target.shareOperationId;
+    await f.publisher.withCurrentPublishedShare(target, async alias => {
+      expect(await confirm(f)).toBe(true);
+      confirmedId = alias ?? confirmedId;
+    });
+    expect(confirmedId).toBe(operationId);
+    await f.publisher.clearConfirmedShareMarker({ ...target, shareOperationId: confirmedId });
     expect(await f.store.countQuads(SWM)).toBe(0);
     expect(await f.publisher.hasSwmShareComplete(CG, 'asset', AUTHOR)).toBe(false);
   });

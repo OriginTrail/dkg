@@ -1,8 +1,7 @@
 import {
   deleteMetaForRoot, deletePublishedRootData, deletePublishedRootMetadata, validateCleanupTargets,
 } from './published-root-cleanup.js';
-import { withCurrentConfirmation, supersedesPublication, type QueuedPublicationTarget } from './queued-publication.js';
-import { workspaceHeadIncludesShareOperationId } from './workspace-operation-equivalence.js';
+import { withCurrentConfirmation, publishedShareState, supersedesPublication, type QueuedPublicationTarget } from './queued-publication.js';
 import { assertPromoteSeal } from './assertion-promote-seal.js';
 import { certifyPromoteNoEffectRejection } from './promote-no-effect-rejection.js';
 import { createPromoteOwnershipReader, type PromoteOwnershipReader } from './async-promote-ownership.js';
@@ -6265,7 +6264,7 @@ export class DKGPublisher implements Publisher {
 
   /** Recheck after each wait. Remote staging owns the KA lock, local promotion the lifecycle lock. */
   private withPublishedShareState(
-    target: QueuedPublicationTarget, run: (preserve: boolean, corrupt?: Error) => Promise<void>,
+    target: QueuedPublicationTarget, run: (preserve: boolean, corrupt?: Error, alias?: string) => Promise<void>,
   ): Promise<void> {
     const { contextGraphId, subGraphName, graphScope: { ual, assertionVersion } } = target;
     return this.withAssertionLifecycleWriteLock(contextGraphId, target.name, target.agentAddress, subGraphName, () =>
@@ -6285,17 +6284,15 @@ export class DKGPublisher implements Publisher {
         const claim = evidence.readOperation(target.shareOperationId);
         const claimedId = claim.kind === 'complete' ? claim.intent.operationId
           : claim.kind === 'legacy' ? claim.operationId : undefined;
-        const differentClaim = claimedId !== undefined && claimedId !== target.shareOperationId
-          && !(head && BigInt(head.assertionVersion) === BigInt(assertionVersion)
-            && workspaceHeadIncludesShareOperationId(head, claimedId));
-        await run(differentClaim || (!!head && supersedesPublication(head, BigInt(assertionVersion), target.shareOperationId)));
+        const { preserve, alias } = publishedShareState(head, BigInt(assertionVersion), target.shareOperationId, claimedId);
+        await run(preserve, undefined, alias);
       }));
   }
 
-  withCurrentPublishedShare(target: QueuedPublicationTarget, write: () => Promise<void>): Promise<void> {
-    return this.withPublishedShareState(target, async (preserve, corrupt) => {
+  withCurrentPublishedShare(target: QueuedPublicationTarget, write: (alias?: string) => Promise<void>): Promise<void> {
+    return this.withPublishedShareState(target, async (preserve, corrupt, alias) => {
       if (corrupt) throw corrupt;
-      if (!preserve) await write();
+      if (!preserve) await write(alias);
     });
   }
 

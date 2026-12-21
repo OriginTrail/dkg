@@ -250,8 +250,9 @@ describe('queued named KA UPDATE retry [GH#2482]', () => {
       const cleanup = recipientCleanupFor(agent);
       const clear = cleanup.clear.bind(cleanup);
       let release: (() => void) | undefined;
-      const observe = vi.spyOn(cleanup, 'clear').mockImplementationOnce(run => {
-        release = cleanup.protectLastRead();
+      const observe = vi.spyOn(cleanup, 'clear').mockImplementationOnce(async run => {
+        // Hold this specific clear until the replacement exists, even on a slow runner.
+        await new Promise<void>(resolve => { release = resolve; });
         return clear(run);
       });
       const pending = queue.processNext('wallet-1');

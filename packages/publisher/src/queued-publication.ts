@@ -24,6 +24,19 @@ export function supersedesPublication(
     && !workspaceHeadIncludesShareOperationId(head, shareOperationId));
 }
 
+/** The clear removes the head that proves two share IDs equivalent.
+ * Retain the confirmed alias for the subsequent locked lifecycle checks. */
+export function publishedShareState(
+  head: KnowledgeAssetWorkspaceHead | undefined, version: bigint, queuedId: string, claimedId?: string,
+): { preserve: boolean; alias?: string } {
+  if (head && supersedesPublication(head, version, queuedId)) return { preserve: true };
+  if (claimedId === undefined || claimedId === queuedId) return { preserve: false };
+  if (!head || BigInt(head.assertionVersion) !== version || !workspaceHeadIncludesShareOperationId(head, claimedId)) {
+    return { preserve: true };
+  }
+  return { preserve: false, alias: claimedId };
+}
+
 /**
  * A later version can restore an earlier payload, so the named root alone
  * cannot order confirmations. Keep the durable version stable through the stamp.

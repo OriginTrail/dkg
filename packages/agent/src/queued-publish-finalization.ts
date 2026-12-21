@@ -74,7 +74,7 @@ type FinalizationAgentCapabilities = {
 /** Existing capabilities only: the phase owns their arguments, order, and failure handling. */
 interface QueuedPublishFinalizationServices {
   readonly agent: FinalizationAgentCapabilities;
-  readonly cleanup: { clear<T>(run: () => Promise<T>): Promise<T> };
+  readonly cleanup: { clear<T>(run: (beforeMutation: () => void) => Promise<T>): Promise<T> };
   readonly publisher: Pick<DKGPublisher, 'clearPublishedKnowledgeAssetSwm' | 'clearRemainingSharedMemory'
     | 'withCurrentPublishedShare' | 'stampQueuedPublication' | 'clearConfirmedShareMarker'>;
   readonly log: Pick<Logger, 'warn' | 'info'>;
@@ -97,7 +97,7 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
   // Leaf writers must retain the captured author rather than re-read a mutable default.
   const request = { ...originalRequest, agentAddress };
   const { graphScope } = context;
-  const target = { contextGraphId: request.contextGraphId, name: request.name, agentAddress,
+  let target = { contextGraphId: request.contextGraphId, name: request.name, agentAddress,
     subGraphName: request.subGraphName, graphScope, shareOperationId: request.shareOperationId,
     targetMetaGraphUri: context.targetMetaGraphUri };
   const assertionUri = contextGraphAssertionUri(request.contextGraphId, agentAddress, request.name, request.subGraphName);
@@ -149,10 +149,12 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
       // A replacement owns its graph. Only clear under both locks after checking
       // the durable claim and head, without re-entering the per-KA lock.
       let cleared = true;
-      await services.cleanup.clear(() => publisher.withCurrentPublishedShare(target, async () => {
+      await services.cleanup.clear(beforeMutation => publisher.withCurrentPublishedShare(target, async alias => {
+        beforeMutation();
         cleared = await publisher.clearPublishedKnowledgeAssetSwm(
           request.contextGraphId, sharedMemoryScope, request.subGraphName, ctx, graphScope.ual,
         );
+        if (cleared && alias) target = { ...target, shareOperationId: alias };
       }));
       return cleared === true;
     }, `Failed to clear published SWM graph after confirmed queued ${operationLabel} of <${lifecycleUri}>`,
@@ -164,8 +166,15 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
       ), 'Failed to retire the legacy SWM boundary after confirmed local VM publish', 'legacySwmRetire');
     }
     if (request.clearSharedMemoryAfter === true) {
-      await required(() => services.cleanup.clear(() => publisher.withCurrentPublishedShare(target, () =>
-        publisher.clearRemainingSharedMemory(request.contextGraphId, request.subGraphName, ctx))), `Failed to clear remaining SWM after confirmed queued publish of <${lifecycleUri}>`, 'remainingSwmClear');
+      let swept = false;
+      const sweep = await required(() => services.cleanup.clear(beforeMutation => publisher.withCurrentPublishedShare(target, async () => {
+        beforeMutation();
+        await publisher.clearRemainingSharedMemory(request.contextGraphId, request.subGraphName, ctx);
+        swept = true;
+      })), `Failed to clear remaining SWM after confirmed queued publish of <${lifecycleUri}>`, 'remainingSwmClear');
+      if (!swept && sweep === 'completed') {
+        log.warn(ctx, `Skipped the requested SWM sweep for <${lifecycleUri}> to preserve a replacement share. Other shares were retained.`);
+      }
     }
     const priorAssertion = operationPlan.kind === 'update' ? operationPlan.vmCurrentAssertion : undefined;
     await required(() => publisher.stampQueuedPublication(target, request.sealMerkleRoot, priorAssertion,

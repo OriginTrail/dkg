@@ -78,8 +78,9 @@ describe('rootless graph-scoped KA lifecycle', () => {
     const cleanup = recipientCleanupFor(agent);
     const clear = cleanup.clear.bind(cleanup);
     let release: (() => void) | undefined;
-    const intercept = vi.spyOn(cleanup, 'clear').mockImplementationOnce(run => {
-      release = cleanup.protectLastRead();
+    const intercept = vi.spyOn(cleanup, 'clear').mockImplementationOnce(async run => {
+      // Hold this specific clear until the replacement exists, even on a slow runner.
+      await new Promise<void>(resolve => { release = resolve; });
       return clear(run);
     });
     const pending = processIntent(queue, intent);
