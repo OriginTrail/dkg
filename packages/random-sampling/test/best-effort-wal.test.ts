@@ -41,6 +41,7 @@ describe('BestEffortProverWal', () => {
 
     await expect(wal.append(makeWalEntry(NEXT_PERIOD, 'challenge'))).resolves.toBeUndefined();
     await wal.append(makeWalEntry(NEXT_PERIOD, 'extracted'));
+    await wal.append(makeWalEntry(PERIOD, 'built'));
     expect(warn).toHaveBeenCalledTimes(2);
     expect(warn).toHaveBeenLastCalledWith('rs.wal.append-failed', expect.objectContaining({
       status: 'challenge', periodStart: '1050',
@@ -63,6 +64,18 @@ describe('BestEffortProverWal', () => {
 
     await expect(wal.append(makeWalEntry(PERIOD, 'challenge'))).resolves.toBeUndefined();
     await expect(wal.append(makeWalEntry(PERIOD, 'extracted'))).resolves.toBeUndefined();
+    expect(warn).toHaveBeenCalledOnce();
+  });
+
+  it('handles an asynchronous log failure without waiting for the logger', async () => {
+    let reject!: (err: Error) => void;
+    const pending = new Promise<void>((_, fail) => { reject = fail; });
+    const warn = vi.fn(() => pending);
+    const wal = new BestEffortProverWal(rejectingWal(enospc()), { warn });
+    await expect(wal.append(makeWalEntry(PERIOD, 'challenge'))).resolves.toBeUndefined();
+    reject(enospc());
+    await new Promise<void>(resolve => setImmediate(resolve));
+    await expect(wal.append(makeWalEntry(PERIOD, 'submitted'))).resolves.toBeUndefined();
     expect(warn).toHaveBeenCalledOnce();
   });
 
