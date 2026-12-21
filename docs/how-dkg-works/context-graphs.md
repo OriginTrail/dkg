@@ -46,6 +46,7 @@ From ContextGraphs 10.1.0 on, a curated graph binds a Knowledge Asset only when 
   ```
 
   The routes are `GET /api/context-graph/{id}/publishers` and `POST /api/context-graph/{id}/add-publishers` or `remove-publishers` with `{ "publishers": [...] }`. The node sends the change from its wallet that owns the graph, and refuses before sending when it holds no such wallet (`CONTEXT_GRAPH_OWNER_NOT_HELD`, HTTP 403). Roster changes go out from that wallet too.
+  The change response includes the transaction hash, the requested keys confirmed by its events (`changed`), and the publisher list at the end of the receipt block. If the RPC cannot serve that block, `publishers` is `null`. Use the GET route to check the current list. An empty array means the list was empty at that block.
 - A list holds at most 64 keys. Removing every key stops all publishing into the graph.
 - Other authors are not listed by default: a member whose assets the curator publishes, or an agent added to the node after registration, must be added first.
 - A curated graph registered before 10.1.0 authorizes its owner and its participant roster (at most 64 keys), never a PCA, until its list is written.

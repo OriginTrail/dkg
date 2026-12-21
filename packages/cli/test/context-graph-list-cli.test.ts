@@ -351,22 +351,21 @@ describe('dkg context-graph publishers / add-publisher / remove-publisher (OT-RF
   it('adds each --publisher and prints the change and the list after it', async () => {
     await run('add-publisher', 'team', '--publisher', AUTHOR, '--publisher', OTHER);
     expect(publishers.add).toHaveBeenCalledWith('team', [AUTHOR, OTHER]);
-    expect(logLines).toEqual([`Added: ${OTHER}`, '  Transaction: 0xfeed', `  Publishers:  ${AUTHOR}, ${OTHER}`]);
+    expect(logLines).toEqual([`Added: ${OTHER}`, '  Transaction: 0xfeed', `  Publishers at receipt block:  ${AUTHOR}, ${OTHER}`]);
   });
 
-  it('says when the list read showed nothing to change, prints the transaction sent anyway, and when the list is left empty', async () => {
+  it('reports an unchanged list and distinguishes an empty list from an unavailable one', async () => {
     await run('remove-publisher', 'team', '--publisher', AUTHOR);
     expect(publishers.remove).toHaveBeenCalledWith('team', [AUTHOR]);
     expect(logLines).toEqual([
-      'No change expected: no key was listed when the list was read.',
+      'No publisher keys changed.',
       '  Transaction: 0xbeef',
-      '  Publishers:  (none: nobody can publish into the graph while it is curated)',
+      '  Publishers at receipt block:  (none)',
     ]);
-    // An answer without a transaction prints no transaction line.
-    publishers.add.mockResolvedValueOnce({ contextGraphId: 'team', onChainId: '7', publishers: [AUTHOR], changed: [] });
+    publishers.add.mockResolvedValueOnce({ contextGraphId: 'team', onChainId: '7', publishers: null, changed: [AUTHOR], txHash: '0xabc' });
     logLines.length = 0;
     await run('add-publisher', 'team', '--publisher', AUTHOR);
-    expect(logLines).toEqual(['No change expected: every key was already listed when the list was read.', `  Publishers:  ${AUTHOR}`]);
+    expect(logLines).toEqual([`Added: ${AUTHOR}`, '  Transaction: 0xabc', expect.stringContaining('list unavailable')]);
   });
 
   it('exits non-zero without a key, and on a refusal', async () => {

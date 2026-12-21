@@ -269,6 +269,8 @@ describe('reading and changing a publisher list', () => {
     const getPublishers = vi.fn(async () => [AUTHOR.toLowerCase(), OTHER]);
     await expect(adapterWith({ getPublishers }).getContextGraphPublishers(9n)).resolves.toEqual([AUTHOR, OTHER]);
     expect(getPublishers).toHaveBeenCalledWith(9n);
+    await adapterWith({ getPublishers }).getContextGraphPublishers(9n, 7);
+    expect(getPublishers).toHaveBeenLastCalledWith(9n, { blockTag: 7 });
     const absent = vi.fn(async () => { throw missingRevertData(); });
     await expect(adapterWith({ getPublishers: absent }).getContextGraphPublishers(9n)).resolves.toBeUndefined();
     // On 10.1.0 the same shape is a failed read, which the caller may retry.
@@ -290,13 +292,38 @@ describe('reading and changing a publisher list', () => {
     const sent = vi.fn(async () => RECEIPT);
     adapter.sendContractTransaction = sent;
     await expect(adapter.changeContextGraphPublishers(9n, 'add', [AUTHOR.toLowerCase()]))
-      .resolves.toEqual({ hash: '0xdef', blockNumber: 7, txIndex: 2, success: true });
+      .resolves.toEqual({ hash: '0xdef', blockNumber: 7, txIndex: 2, success: true, changed: [] });
     await adapter.changeContextGraphPublishers(9n, 'remove', [OTHER]);
     const calls = sent.mock.calls as unknown as [unknown, string, unknown[], { address: string }, string][];
     expect(calls.map(([, method, args, signer, label]) => [method, args, signer.address, label])).toEqual([
       ['addPublishers', [9n, [AUTHOR]], DEPLOYER, 'add context graph publishers'],
       ['removePublishers', [9n, [OTHER]], DEPLOYER, 'remove context graph publishers'],
     ]);
+  });
+
+  it('counts only the requested keys whose graph and operation match the receipt', async () => {
+    const adapter = ownedBy(DEPLOYER);
+    const log = (op: string, id: bigint, key: string) => ({
+      topics: [ethers.id(`ContextGraphPublisher${op}(uint256,address)`), ethers.toBeHex(id, 32), ethers.zeroPadValue(key, 32)],
+      data: '0x',
+    });
+    adapter.sendContractTransaction = vi.fn(async () => ({
+      ...RECEIPT,
+      logs: [log('Added', 9n, DEPLOYER), log('Added', 9n, AUTHOR), log('Removed', 9n, OTHER), log('Added', 8n, OTHER)],
+    }));
+    await expect(adapter.changeContextGraphPublishers(9n, 'add', [AUTHOR, OTHER])).resolves.toMatchObject({ changed: [AUTHOR] });
+    await expect(adapter.changeContextGraphPublishers(9n, 'remove', [AUTHOR, OTHER])).resolves.toMatchObject({ changed: [OTHER] });
+  });
+
+  it('maps the on-chain capacity refusal for this graph to an input error', async () => {
+    const adapter = ownedBy(DEPLOYER);
+    const storage = new ethers.Interface(['error TooManyPublishers(uint256,uint256)']);
+    const failure = { code: 'CALL_EXCEPTION', action: 'estimateGas', data: storage.encodeErrorResult('TooManyPublishers', [9n, 64]) };
+    adapter.sendContractTransaction = vi.fn(async () => { throw failure; });
+    await expect(adapter.changeContextGraphPublishers(9n, 'add', [AUTHOR])).rejects.toMatchObject({
+      code: 'INVALID_CONTEXT_GRAPH_PUBLISHERS',
+    });
+    await expect(adapter.changeContextGraphPublishers(8n, 'add', [AUTHOR])).rejects.toBe(failure);
   });
 
   it('refuses, before sending, an empty or invalid list and a graph whose owner the node does not hold', async () => {

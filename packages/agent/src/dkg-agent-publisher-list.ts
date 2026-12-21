@@ -11,7 +11,6 @@
 import {
   hasContextGraphPublisherListAdmin,
   InvalidContextGraphPublishersError,
-  MAX_CONTEXT_GRAPH_PUBLISHERS,
   normalizeContextGraphPublishers,
   type ContextGraphPublisherListAdmin,
   type ContextGraphPublisherListChange,
@@ -29,15 +28,14 @@ export interface ContextGraphPublisherListView {
   publishers: string[];
 }
 
-export interface ContextGraphPublisherListChangeResult extends ContextGraphPublisherListView {
-  /**
-   * The keys this change added or removed, going by the list read before it.
-   * Empty when that read showed every key already in (add) or out (remove).
-   * The change is sent either way, because the read can lag the chain.
-   */
+export interface ContextGraphPublisherListChangeResult {
+  contextGraphId: string;
+  onChainId: string;
+  /** Keys confirmed in this transaction's publisher events. */
   changed: string[];
-  /** The transaction. */
   txHash: string;
+  /** End of the receipt block. Null when no endpoint can serve that block. */
+  publishers: string[] | null;
 }
 
 function publisherListsUnsupported(): Error {
@@ -45,10 +43,6 @@ function publisherListsUnsupported(): Error {
     new Error("This network's ContextGraphs is older than 10.1.0 and keeps no publisher lists to read or change."),
     { code: PUBLISHER_LISTS_UNSUPPORTED },
   );
-}
-
-function sameAddress(a: string, b: string): boolean {
-  return a.toLowerCase() === b.toLowerCase();
 }
 
 export class PublisherListAgentMethods extends DKGAgentBase {
@@ -61,10 +55,8 @@ export class PublisherListAgentMethods extends DKGAgentBase {
   /**
    * Add `publishers` to the graph's list, or remove them from it, in one
    * transaction. Only the graph's curator on this node may ask; a node wallet
-   * must own the graph. Every key is sent, including one the list read shows
-   * already in (add) or out (remove): that read can lag the chain, and the
-   * contract skips such keys itself. Removing every key freezes a curated
-   * graph: nobody can publish into it.
+   * must own the graph. The contract skips keys already in the requested
+   * state. Removing every key stops publishing into a curated graph.
    */
   async changeContextGraphPublishers(
     this: DKGAgent,
@@ -79,29 +71,23 @@ export class PublisherListAgentMethods extends DKGAgentBase {
     }
     await this.assertContextGraphOwner(contextGraphId, callerAgentAddress, 'change its publisher list');
     const { chain, onChainId } = await this.publisherListTarget(contextGraphId);
-    const current = await readList(chain, onChainId);
-    const isListed = (key: string) => current.some((listed) => sameAddress(listed, key));
-    const changed = requested.filter((key) => isListed(key) === (change === 'remove'));
-    if (change === 'add' && current.length + changed.length > MAX_CONTEXT_GRAPH_PUBLISHERS) {
-      throw new InvalidContextGraphPublishersError(
-        `A graph lists at most ${MAX_CONTEXT_GRAPH_PUBLISHERS} publishers: this one lists ${current.length}, ` +
-          `and the change would add ${changed.length}.`,
-      );
-    }
-    const view = { contextGraphId, onChainId: onChainId.toString() };
-    // Not only the keys the read says would change: a read can miss a change it has not seen yet,
-    // and a removal dropped on its word would leave that author able to publish.
+    // A lagging endpoint can still show 64 keys after a successful removal.
+    // The contract applies the cap and skips duplicate changes atomically.
     const tx = await chain.changeContextGraphPublishers(onChainId, change, requested);
     if (!tx.success) {
       throw new Error(`Changing the publisher list of context graph "${contextGraphId}" failed: transaction ${tx.hash} reverted.`);
     }
-    // The list after this change, from the list read before it: a read now
-    // could reach an endpoint that has not seen the transaction's block yet.
-    // The chain may order the same keys differently after a removal.
-    const after = change === 'add'
-      ? [...current, ...changed]
-      : current.filter((listed) => !changed.some((key) => sameAddress(key, listed)));
-    return { ...view, publishers: after, changed, txHash: tx.hash };
+    // A concurrent transaction can change other entries. Never reconstruct
+    // the list from an earlier read, or turn an unavailable receipt block
+    // into a failed write that the caller might submit a second time.
+    const confirmed = await chain.getContextGraphPublishers(onChainId, tx.blockNumber).catch(() => null);
+    return {
+      contextGraphId,
+      onChainId: onChainId.toString(),
+      publishers: confirmed ?? null,
+      changed: tx.changed,
+      txHash: tx.hash,
+    };
   }
 
   /** The chain capability and the graph's on-chain id, or the error that says which one is missing. */

@@ -7,8 +7,9 @@ export interface ContextGraphPublishersResponse {
   publishers: string[];
 }
 
-/** The list after a change and the keys it added or removed, both going by the list read before it, and its transaction. */
-export interface ContextGraphPublishersChangeResponse extends ContextGraphPublishersResponse {
+/** The receipt's changes and the list at the end of its block, if the RPC can serve it. */
+export interface ContextGraphPublishersChangeResponse extends Omit<ContextGraphPublishersResponse, 'publishers'> {
+  publishers: string[] | null;
   changed: string[];
   txHash?: string;
 }

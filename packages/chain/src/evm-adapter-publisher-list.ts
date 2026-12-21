@@ -30,11 +30,36 @@ import {
 import {
   ContextGraphOwnerNotHeldError,
   InvalidContextGraphPublishersError,
+  MAX_CONTEXT_GRAPH_PUBLISHERS,
   normalizeContextGraphPublishers,
   publisherListUnsupportedError,
   type ContextGraphPublisherListChange,
 } from './context-graph-publisher-list.js';
 import { isNonexistentContextGraphStorageRevert } from './evm-context-graph-storage-enumeration.js';
+
+// ContextGraphPublisherStorage emits these logs during the facade call. A
+// change on a pre-upgrade graph can also initialize its owner and roster.
+// Report only requested keys with a matching graph and operation.
+const publisherStorage = new ethers.Interface([
+  'event ContextGraphPublisherAdded(uint256 indexed contextGraphId, address indexed publisher)',
+  'event ContextGraphPublisherRemoved(uint256 indexed contextGraphId, address indexed publisher)',
+  'error TooManyPublishers(uint256 contextGraphId, uint256 max)',
+]);
+
+function changedPublishers(
+  receipt: ethers.TransactionReceipt,
+  graphId: bigint,
+  change: ContextGraphPublisherListChange,
+  requested: string[],
+): string[] {
+  const event = change === 'add' ? 'ContextGraphPublisherAdded' : 'ContextGraphPublisherRemoved';
+  const topic = publisherStorage.getEvent(event)!.topicHash;
+  const graph = ethers.toBeHex(graphId, 32);
+  const keys = new Set(receipt.logs
+    .filter(({ topics }) => topics[0] === topic && topics[1] === graph)
+    .map(({ topics }) => topics[2]));
+  return requested.filter((key) => keys.has(ethers.zeroPadValue(key, 32).toLowerCase()));
+}
 
 /** A call that failed without revert data or returned nothing: on a facade that has the method, the endpoint failed it. */
 function isEmptyCallFailure(err: unknown): boolean {
@@ -129,10 +154,12 @@ export class PublisherListMethods extends EVMChainAdapterBase {
    * `ContextGraphs.getPublishers`; see `ContextGraphPublisherListAdmin` in
    * context-graph-publisher-list.ts. `undefined` before 10.1.0.
    */
-  async getContextGraphPublishers(contextGraphId: bigint): Promise<string[] | undefined> {
+  async getContextGraphPublishers(contextGraphId: bigint, blockNumber?: number): Promise<string[] | undefined> {
     const publishers = await this.readContextGraphsView<readonly string[]>(
       'getPublishers',
-      (c) => c.getPublishers(contextGraphId),
+      (c) => blockNumber === undefined
+        ? c.getPublishers(contextGraphId)
+        : c.getPublishers(contextGraphId, { blockTag: blockNumber }),
     );
     return publishers?.map((address) => ethers.getAddress(address));
   }
@@ -146,7 +173,7 @@ export class PublisherListMethods extends EVMChainAdapterBase {
     contextGraphId: bigint,
     change: ContextGraphPublisherListChange,
     publishers: readonly string[],
-  ): Promise<TxResult> {
+  ): Promise<TxResult & { changed: string[] }> {
     await this.init();
     const contextGraphs = this.contracts.contextGraphs;
     if (!contextGraphs) throw new Error('ContextGraphs contract not deployed.');
@@ -170,6 +197,10 @@ export class PublisherListMethods extends EVMChainAdapterBase {
         `${change} context graph publishers`,
       );
     } catch (err) {
+      if (change === 'add' && ethers.isError(err, 'CALL_EXCEPTION') &&
+        err.data?.toLowerCase() === publisherStorage.encodeErrorResult('TooManyPublishers', [contextGraphId, MAX_CONTEXT_GRAPH_PUBLISHERS])) {
+        throw new InvalidContextGraphPublishersError(`A graph lists at most ${MAX_CONTEXT_GRAPH_PUBLISHERS} publishers.`);
+      }
       if (await this.contextGraphsLacks(contextGraphs, method, err)) throw publisherListUnsupportedError();
       // A revert without data from the gas estimate: nothing was sent.
       throw isRevertWithoutData(err) && isPreSendCallFailure(err) ? contextGraphsCallFailedError(method, err) : err;
@@ -179,6 +210,7 @@ export class PublisherListMethods extends EVMChainAdapterBase {
       blockNumber: receipt.blockNumber,
       txIndex: receipt.index,
       success: receipt.status === 1,
+      changed: changedPublishers(receipt, contextGraphId, change, list),
     };
   }
 }

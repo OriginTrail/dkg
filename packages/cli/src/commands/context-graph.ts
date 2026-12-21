@@ -361,12 +361,16 @@ for (const change of ['add', 'remove'] as const) {
         const client = await ApiClient.connect();
         const result = await client.publishers[change](contextGraphId, publishers);
         if (result.changed.length === 0) {
-          console.log(`No change expected: ${change === 'add' ? 'every key was already listed' : 'no key was listed'} when the list was read.`);
+          console.log('No publisher keys changed.');
         } else {
           console.log(`${change === 'add' ? 'Added' : 'Removed'}: ${result.changed.join(', ')}`);
         }
         if (result.txHash) console.log(`  Transaction: ${result.txHash}`);
-        console.log(`  Publishers:  ${result.publishers.join(', ') || '(none: nobody can publish into the graph while it is curated)'}`);
+        if (result.publishers === null) {
+          console.log('  Publisher list unavailable at the receipt block. Run dkg context-graph publishers to check the current list.');
+        } else {
+          console.log(`  Publishers at receipt block:  ${result.publishers.join(', ') || '(none)'}`);
+        }
       } catch (err) {
         console.error(toErrorMessage(err));
         process.exit(1);

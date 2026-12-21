@@ -22,7 +22,7 @@ function addressN(n: number): string {
 function standIn(opts: { list?: string[] | undefined; onChainId?: string | null; chain?: unknown; curatorError?: Error } = {}) {
   const chain = opts.chain ?? {
     getContextGraphPublishers: vi.fn(async () => ('list' in opts ? opts.list : [A])),
-    changeContextGraphPublishers: vi.fn(async () => ({ hash: '0xfeed', blockNumber: 5, success: true })),
+    changeContextGraphPublishers: vi.fn(async () => ({ hash: '0xfeed', blockNumber: 5, success: true, changed: [B] })),
   };
   const agent = {
     chain,
@@ -60,32 +60,32 @@ describe('reading a publisher list', () => {
 });
 
 describe('changing a publisher list', () => {
-  it('sends every key it adds, and answers with what the list read shows it changed and the list after it', async () => {
-    const { agent, chain } = standIn({ list: [A] });
+  it('reports receipt events and reads the list at the mined block', async () => {
+    const { agent, chain } = standIn({ list: [A, B] });
     await expect(change(agent, 'add', [A.toLowerCase(), B])).resolves.toEqual({
       contextGraphId: 'cg', onChainId: '9', publishers: [A, B], changed: [B], txHash: '0xfeed',
     });
     expect(chain.changeContextGraphPublishers).toHaveBeenCalledWith(9n, 'add', [A, B]);
+    expect(chain.getContextGraphPublishers).toHaveBeenCalledExactlyOnceWith(9n, 5);
     expect(agent.assertContextGraphOwner).toHaveBeenCalledWith('cg', CURATOR, 'change its publisher list');
   });
 
-  it('sends every key it removes, including one the list read does not show', async () => {
-    const { agent, chain } = standIn({ list: [A, B] });
-    await expect(change(agent, 'remove', [B.toLowerCase(), C])).resolves.toEqual({
-      contextGraphId: 'cg', onChainId: '9', publishers: [A], changed: [B], txHash: '0xfeed',
+  it('includes a concurrent addition even if a lagging read only knows the key being removed', async () => {
+    const { agent, chain } = standIn();
+    chain.getContextGraphPublishers.mockImplementation(async (_: bigint, block?: number) => block === 5 ? [C] : [B]);
+    await expect(change(agent, 'remove', [B.toLowerCase(), A])).resolves.toEqual({
+      contextGraphId: 'cg', onChainId: '9', publishers: [C], changed: [B], txHash: '0xfeed',
     });
-    expect(chain.changeContextGraphPublishers).toHaveBeenCalledWith(9n, 'remove', [B, C]);
+    expect(chain.changeContextGraphPublishers).toHaveBeenCalledWith(9n, 'remove', [B, A]);
   });
 
-  it('sends the change even when the list read shows nothing to change, because the read can lag the chain', async () => {
-    // The read has not seen B's addition yet. The removal still goes out, or B could go on publishing.
-    const { agent, chain } = standIn({ list: [A] });
-    await expect(change(agent, 'remove', [B])).resolves.toEqual({
-      contextGraphId: 'cg', onChainId: '9', publishers: [A], changed: [], txHash: '0xfeed',
+  it('preserves a confirmed transaction when the receipt block cannot be read', async () => {
+    const { agent, chain } = standIn();
+    chain.getContextGraphPublishers.mockRejectedValueOnce(new Error('unknown block'));
+    await expect(change(agent, 'remove', [B])).resolves.toMatchObject({
+      publishers: null, changed: [B], txHash: '0xfeed',
     });
-    expect(chain.changeContextGraphPublishers).toHaveBeenCalledWith(9n, 'remove', [B]);
-    await expect(change(agent, 'add', [A])).resolves.toMatchObject({ publishers: [A], changed: [], txHash: '0xfeed' });
-    expect(chain.changeContextGraphPublishers).toHaveBeenLastCalledWith(9n, 'add', [A]);
+    expect(chain.changeContextGraphPublishers).toHaveBeenCalledTimes(1);
   });
 
   it('checks the keys, then the curator, before it reads the chain', async () => {
@@ -100,14 +100,13 @@ describe('changing a publisher list', () => {
     expect(chain.getContextGraphPublishers).not.toHaveBeenCalled();
   });
 
-  it('refuses growth past 64 keys before sending', async () => {
-    const full = Array.from({ length: 63 }, (_, i) => addressN(i));
-    const { agent, chain } = standIn({ list: full });
-    await expect(change(agent, 'add', [A, B])).rejects.toThrow(
-      'A graph lists at most 64 publishers: this one lists 63, and the change would add 2.',
-    );
-    expect(chain.changeContextGraphPublishers).not.toHaveBeenCalled();
-    await expect(change(agent, 'add', [A])).resolves.toMatchObject({ changed: [A] });
+  it('submits a valid addition even if a lagging read still sees a full list', async () => {
+    const full = Array.from({ length: 64 }, (_, i) => addressN(i));
+    const after = [...full.slice(1), B];
+    const { agent, chain } = standIn();
+    chain.getContextGraphPublishers.mockImplementation(async (_: bigint, block?: number) => block === 5 ? after : full);
+    await expect(change(agent, 'add', [B])).resolves.toMatchObject({ publishers: after, changed: [B] });
+    expect(chain.changeContextGraphPublishers).toHaveBeenCalledWith(9n, 'add', [B]);
   });
 
   it('reports a reverted transaction as a failure', async () => {

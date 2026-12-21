@@ -44,13 +44,15 @@ export interface ContextGraphPublisherListAdmin {
   /**
    * The graph's publisher list as the author check uses it, including the list
    * a graph from before 10.1.0 has until it is written. `undefined` on a
-   * facade before 10.1.0. Rejects when the chain cannot be read.
+   * facade before 10.1.0. Supply a receipt block to read the list at the
+   * end of that block. Rejects when the chain cannot be read.
    */
-  getContextGraphPublishers(contextGraphId: bigint): Promise<string[] | undefined>;
+  getContextGraphPublishers(contextGraphId: bigint, blockNumber?: number): Promise<string[] | undefined>;
   /**
    * Add `publishers` to the list, or remove them from it, in one transaction
    * sent by the node wallet that owns the graph. The chain skips keys already
-   * in (add) or already out of (remove) the list. Throws, before sending,
+   * in (add) or already out of (remove) the list. `changed` contains the
+   * requested keys whose events appear in the receipt. Throws, before sending,
    * {@link InvalidContextGraphPublishersError} for an empty or invalid list and
    * {@link ContextGraphOwnerNotHeldError} when no node wallet owns the graph.
    */
@@ -58,7 +60,7 @@ export interface ContextGraphPublisherListAdmin {
     contextGraphId: bigint,
     change: ContextGraphPublisherListChange,
     publishers: readonly string[],
-  ): Promise<TxResult>;
+  ): Promise<TxResult & { changed: string[] }>;
 }
 
 /** Whether `chain` can read and change publisher lists. */
