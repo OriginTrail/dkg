@@ -482,7 +482,9 @@ type AdapterMethod<K extends keyof ChainAdapter> = NonNullable<ChainAdapter[K]>;
  */
 export interface MarketplaceChainAdapter extends MarketplaceChain {
   /** Both methods read a single identified settlement state or reject. */
-  settlementSnapshot?(): Promise<Pick<MarketplaceChain, 'budgetLeft' | 'nonceWord'>>;
+  settlementSnapshot?(): Promise<SettlementView>;
+  /** For nodes without EIP-1898, verify the canonical hash around each numbered call. */
+  confirmedSettlement?(): Promise<SettlementView>;
   getPublishingConvictionAccountInfo: AdapterMethod<'getPublishingConvictionAccountInfo'>;
   getConvictionAccountLockDurationEpochs: AdapterMethod<'getConvictionAccountLockDurationEpochs'>;
   getPublishingConvictionAgents: AdapterMethod<'getPublishingConvictionAgents'>;
@@ -683,3 +685,5 @@ export function receiptBatchFaultOf(
   const fault = RECEIPT_BATCH_FAULTS[args[args.length - 1]!] ?? 'None';
   return { groupIndex: args[0]!, itemIndex: name === 'ReceiptFault' ? args[1]! : null, fault };
 }
+
+export type SettlementView = Pick<MarketplaceChain, 'budgetLeft' | 'nonceWord'> & Partial<Pick<MarketplaceChain, 'budgetUsed'>>;

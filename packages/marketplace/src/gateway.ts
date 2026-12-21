@@ -315,7 +315,7 @@ export class Gateway {
 
   /** Budget views are read-only. Only look/tick release holds in the ledger. */
   async availableBudgets(epoch: number, id: string, budgets: readonly { index: number; value: bigint }[]): Promise<bigint[]> {
-    return availableAtSettlement(this.chain, this.ledger, epoch, id, budgets);
+    return (await availableAtSettlement(this.chain, this.ledger, epoch, id, budgets)).map(b => b.covered);
   }
 
   /** Split the unlanded budget exposure into checked receipts and reserved request ceilings. */
@@ -539,11 +539,11 @@ export class Gateway {
     const route = picked.route;
     const maxUnits = c.shape.maxUnits;
     const maxValueWei = maxUnits * route.pricePerUnit;
-    const available = (await this.availableBudgets(c.times.epoch, c.subscriptionId, [
+    const { available, funded } = (await availableAtSettlement(this.chain, this.ledger, c.times.epoch, c.subscriptionId, [
       { index: c.budgetIndex, value: c.budget.value },
     ]))[0]!;
-    const committed = c.budget.value - available;
-    const ceiling = (c.budget.value * SOFT_CEILING_PERCENT) / 100n;
+    const committed = funded - available;
+    const ceiling = (funded * SOFT_CEILING_PERCENT) / 100n;
     if (committed + maxValueWei > ceiling) {
       const left = ceiling > committed ? ceiling - committed : 0n;
       return fail(402, 'soft_ceiling', 'the budget is at its soft ceiling', {

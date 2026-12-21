@@ -14,6 +14,7 @@
  * One snapshot per test, as the other adapter suites take.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { readFileSync } from 'node:fs';
 import { Contract, Wallet, ethers } from 'ethers';
 import { EVMChainAdapter } from '../src/evm-adapter.js';
 import { loadAbi } from '../src/evm-adapter-abi.js';
@@ -393,5 +394,25 @@ describe('the marketplace mixin on Hardhat', () => {
     const signed = await sender.signTransaction(await sender.populateTransaction({ to: contracts.queryInferenceSettlement, data, gasLimit: 1_000_000 }));
     await createProvider().broadcastTransaction(signed).catch(() => undefined);
     expect(await seller.getReceiptBatchOutcome(ethers.keccak256(signed))).toEqual({ reverted: true });
+
+    // A Hub rotation does not change the storage bound to the active settlement.
+    // Warm both addresses, install a blank storage and read again.
+    const owner = new Wallet(HARDHAT_KEYS.DEPLOYER, createProvider());
+    const artifact = new URL('../../evm-module/artifacts/contracts/storage/QueryInferenceStorage.sol/QueryInferenceStorage.json', import.meta.url);
+    const { bytecode } = JSON.parse(readFileSync(artifact, 'utf8'));
+    const factory = new ethers.ContractFactory(loadAbi('QueryInferenceStorage'), bytecode, owner);
+    const fresh = await (await factory.deploy(hubAddress)).waitForDeployment();
+    const next = await fresh.getAddress();
+    const previous = await seller.settlementSnapshot();
+    const before = await previous.nonceWord(subscriptionId, sellerId, 0n);
+    expect(before).not.toBe(0n);
+    const admin = new Contract(hubAddress, loadAbi('Hub'), owner);
+    await (await admin.setContractAddress('QueryInferenceStorage', next)).wait();
+    expect(await admin.getContractAddress('QueryInferenceStorage')).toBe(next);
+    expect(await contractAt('QueryInferenceStorage', next).nonceWord(subscriptionId, sellerId, 0n)).toBe(0n);
+    for (const reader of [await seller.settlementSnapshot(), await seller.confirmedSettlement()]) {
+      expect(await reader.nonceWord(subscriptionId, sellerId, 0n)).toBe(before);
+      expect(await reader.budgetLeft(subscriptionId, 0)).toBe(await previous.budgetLeft(subscriptionId, 0));
+    }
   });
 });

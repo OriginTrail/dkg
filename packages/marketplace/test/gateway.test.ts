@@ -32,82 +32,82 @@ import {
   type ServiceOffer,
 } from '../src/index.js';
 
-import {
-  NODE, MODEL, SERVICE, CHAT, dir, mock, chain, seller, router, gateway, gatewayDeps, keys, offers, caller, call, body, ledgerLines, setUp, laterBy, landAll, behavior, useOffer,
-} from './gateway-fixture.js';
+import { NODE, MODEL, SERVICE, CHAT, body, createGatewayFixture } from './gateway-fixture.js';
+let fixture: Awaited<ReturnType<typeof createGatewayFixture>>;
+beforeEach(async () => { fixture = await createGatewayFixture(); return fixture.close; });
 
 let DOMAIN: MarketplaceDomain | undefined;
 
 describe('a call through the gateway', () => {
   it('trades through a live Hub replacement with a warm seller, router and gateway and a restarted buyer', async () => {
-    await setUp();
-    expect((await call()).status).toBe(200);
-    const old = await chain.getMarketplaceContracts();
+    await fixture.setUp();
+    expect((await fixture.call()).status).toBe(200);
+    const old = await fixture.chain.getMarketplaceContracts();
     const replacement = requestDomain(old.chainId, ethers.Wallet.createRandom().address);
-    vi.spyOn(chain, 'getMarketplaceContracts').mockResolvedValue({
+    vi.spyOn(fixture.chain, 'getMarketplaceContracts').mockResolvedValue({
       ...old, requestDomain: replacement, queryInferenceStorage: replacement.verifyingContract,
     });
-    await seller.tick();
-    expect(await router.pick(SERVICE, 1, 100n)).toBeNull();
-    const { signature: _before, ...terms } = offers[0]!;
-    useOffer(await signServiceOffer(chain, NODE.address, replacement, { ...terms, signedAt: 2 }));
-    expect((await call()).status).toBe(200);
-    const restarted = new Gateway({ ...gatewayDeps, keys: new AccessKeys(join(dir, 'buyer')), router: new Router({
-      chain, offers: async () => offers, quote: async (_peer, services) => seller.quote({ services }),
+    await fixture.seller.tick();
+    expect(await fixture.router.pick(SERVICE, 1, 100n)).toBeNull();
+    const { signature: _before, ...terms } = fixture.offers[0]!;
+    fixture.useOffer(await signServiceOffer(fixture.chain, NODE.address, replacement, { ...terms, signedAt: 2 }));
+    expect((await fixture.call()).status).toBe(200);
+    const restarted = new Gateway({ ...fixture.gatewayDeps, keys: new AccessKeys(join(fixture.dir, 'buyer')), router: new Router({
+      chain: fixture.chain, offers: async () => fixture.offers, quote: async (_peer, services) => fixture.seller.quote({ services }),
     }) });
     await restarted.load();
-    expect((await call(CHAT, restarted)).status).toBe(200);
+    expect((await fixture.call(CHAT, restarted)).status).toBe(200);
   });
 
   it('is served by the routed seller, its receipt checked and kept, and the answer is OpenAI-shaped', async () => {
-    await setUp();
-    expect(body(await gateway.models())).toEqual({ object: 'list', data: [{ id: MODEL, object: 'model', owned_by: 'dkg-marketplace', service_id: SERVICE }] });
-    const answer = await call();
+    await fixture.setUp();
+    expect(body(await fixture.gateway.models())).toEqual({ object: 'list', data: [{ id: MODEL, object: 'model', owned_by: 'dkg-marketplace', service_id: SERVICE }] });
+    const answer = await fixture.call();
     expect(answer.status).toBe(200);
     expect(body(answer)).toMatchObject({
       object: 'chat.completion', model: MODEL, choices: [{ message: { role: 'assistant', content: 'synthetic answer' } }], usage: { total_tokens: 12 },
-      marketplace: { serviceId: SERVICE, seller: Number(seller.gate.identityId), units: 12, value: '120' },
+      marketplace: { serviceId: SERVICE, seller: Number(fixture.seller.gate.identityId), units: 12, value: '120' },
     });
     // The next call gets the next nonce; a restart remembers it.
-    const restarted = new Gateway({ ...gatewayDeps, keys: new AccessKeys(join(dir, 'buyer')) });
+    const restarted = new Gateway({ ...fixture.gatewayDeps, keys: new AccessKeys(join(fixture.dir, 'buyer')) });
     await restarted.load();
-    expect((await call(CHAT, restarted)).status).toBe(200);
+    expect((await fixture.call(CHAT, restarted)).status).toBe(200);
   });
 
   it('runs calls on two services of one subscription at once, each with its own nonce', async () => {
     const other = 'urn:test:model:gateway-two';
-    await setUp(10n ** 6n, [MODEL, other]);
-    const answers = await Promise.all([call(), call({ ...CHAT, model: other })]);
+    await fixture.setUp(10n ** 6n, [MODEL, other]);
+    const answers = await Promise.all([fixture.call(), fixture.call({ ...CHAT, model: other })]);
     expect(answers.map((a) => a.status)).toEqual([200, 200]);
-    const nonces = (await ledgerLines('nonce')).map((l) => l.nonce);
+    const nonces = (await fixture.ledgerLines('nonce')).map((l) => l.nonce);
     expect(nonces.sort()).toEqual(['0', '1']);
   });
 
   it('answers without a subscription, at the soft ceiling, and in the boundary gap', async () => {
     // 700 wei: the soft ceiling is 665, and a call reserves 62 units (18 bytes, 24 of allowance, 20 tokens) × 10 wei.
-    await setUp(700n);
-    expect(body(await call({ ...CHAT, model: 'urn:test:model:none' })).error.code).toBe('no_subscription');
-    const first = await call();
+    await fixture.setUp(700n);
+    expect(body(await fixture.call({ ...CHAT, model: 'urn:test:model:none' })).error.code).toBe('no_subscription');
+    const first = await fixture.call();
     expect(first.status).toBe(200);
-    const ceiling = await call();
+    const ceiling = await fixture.call();
     expect(ceiling.status).toBe(402);
     expect(body(ceiling)).toMatchObject({ error: { code: 'soft_ceiling' }, serviceId: SERVICE, fork: { topUp: true } });
 
-    const times = await chain.getEpochTimes();
-    vi.spyOn(chain, 'getEpochTimes').mockResolvedValue({ ...times, now: times.endsAt - 100 });
-    const gap = await call();
+    const times = await fixture.chain.getEpochTimes();
+    vi.spyOn(fixture.chain, 'getEpochTimes').mockResolvedValue({ ...times, now: times.endsAt - 100 });
+    const gap = await fixture.call();
     expect(gap).toMatchObject({ status: 503, headers: { 'Retry-After': '100' } });
     expect(body(gap).error.code).toBe('epoch_ending');
   });
 
   it('takes a seller whose receipt over-reports out of routing for the epoch', async () => {
-    await setUp();
-    behavior.tamper = (answer) => (answer.ok ? { ...answer, receipt: { ...answer.receipt, units: '100000', valueWei: '1000000' } } : answer);
-    const bad = await call();
+    await fixture.setUp();
+    fixture.behavior.tamper = (answer) => (answer.ok ? { ...answer, receipt: { ...answer.receipt, units: '100000', valueWei: '1000000' } } : answer);
+    const bad = await fixture.call();
     expect(bad.status).toBe(502);
     expect(body(bad)).toMatchObject({ error: { code: 'bad_receipt' }, problem: 'units_over_max' });
-    behavior.tamper = undefined;
-    expect(body(await call()).error.code).toBe('no_seller');
+    fixture.behavior.tamper = undefined;
+    expect(body(await fixture.call()).error.code).toBe('no_seller');
   });
 
   it.each([
@@ -123,10 +123,10 @@ describe('a call through the gateway', () => {
       return { ...a, receiptSignature: stranger.signingKey.sign(hashQueryInferenceReceipt(DOMAIN!, receiptFromWire(a.receipt))).serialized };
     }],
   ])('refuses a receipt with %s', async (problem, t) => {
-    await setUp();
-    DOMAIN = (await chain.getMarketplaceContracts()).requestDomain;
-    behavior.tamper = t;
-    expect(body(await call())).toMatchObject({ problem });
+    await fixture.setUp();
+    DOMAIN = (await fixture.chain.getMarketplaceContracts()).requestDomain;
+    fixture.behavior.tamper = t;
+    expect(body(await fixture.call())).toMatchObject({ problem });
   });
 
   it.each([
@@ -134,115 +134,115 @@ describe('a call through the gateway', () => {
     ['a refusal with an unknown code', () => ({ ok: false, code: 'NoSuchCode', retry: true })],
     ['no ok', () => ({ answer: 'synthetic answer' })],
   ])('takes an answer with %s as no answer: the call stays held, and the seller is left out', async (_what, t) => {
-    await setUp();
-    behavior.tamper = t as unknown as (a: ServeResponse) => ServeResponse;
-    expect(await call()).toMatchObject({ status: 503, body: { error: { code: 'seller_unreachable' } } });
-    expect(gateway.heldValue(subscriptionIdOf(NODE.address, (await chain.getEpochTimes()).epoch), 0)).toBe(620n);
-    behavior.tamper = undefined;
-    expect(body(await call()).error.code).toBe('no_seller');
+    await fixture.setUp();
+    fixture.behavior.tamper = t as unknown as (a: ServeResponse) => ServeResponse;
+    expect(await fixture.call()).toMatchObject({ status: 503, body: { error: { code: 'seller_unreachable' } } });
+    expect(fixture.gateway.heldValue(subscriptionIdOf(NODE.address, (await fixture.chain.getEpochTimes()).epoch), 0)).toBe(620n);
+    fixture.behavior.tamper = undefined;
+    expect(body(await fixture.call()).error.code).toBe('no_seller');
   });
 
   it("keeps a receipt whose signer the chain could not check, and retries a lost answer once", async () => {
-    await setUp();
-    vi.spyOn(chain, 'verifyACKIdentityDetailed').mockResolvedValueOnce({ valid: false, reason: 'rpc-error' });
-    expect((await call()).status).toBe(200);
-    const send = gatewayDeps.send;
+    await fixture.setUp();
+    vi.spyOn(fixture.chain, 'verifyACKIdentityDetailed').mockResolvedValueOnce({ valid: false, reason: 'rpc-error' });
+    expect((await fixture.call()).status).toBe(200);
+    const send = fixture.gatewayDeps.send;
     let first = true;
-    gatewayDeps.send = async (peer, payload, messageId) => {
+    fixture.gatewayDeps.send = async (peer, payload, messageId) => {
       if (first) { first = false; return new TextEncoder().encode('RESPONSE_GONE'); }
       expect(messageId.endsWith(':1')).toBe(true);
       return send(peer, payload, messageId);
     };
-    expect((await call()).status).toBe(200);
+    expect((await fixture.call()).status).toBe(200);
   });
 
   it('asks for a new quote after a price change, and answers without the session key', async () => {
-    await setUp();
-    behavior.tamper = () => ({ ok: false, code: 'WrongPrice', retry: true });
-    expect(body(await call())).toMatchObject({ sellerCode: 'WrongPrice' });
-    behavior.tamper = () => ({ ok: false, code: 'EpochEnding', retry: true });
-    expect(body(await call())).toMatchObject({ sellerCode: 'EpochEnding' });
-    behavior.tamper = undefined;
+    await fixture.setUp();
+    fixture.behavior.tamper = () => ({ ok: false, code: 'WrongPrice', retry: true });
+    expect(body(await fixture.call())).toMatchObject({ sellerCode: 'WrongPrice' });
+    fixture.behavior.tamper = () => ({ ok: false, code: 'EpochEnding', retry: true });
+    expect(body(await fixture.call())).toMatchObject({ sellerCode: 'EpochEnding' });
+    fixture.behavior.tamper = undefined;
     // A gateway that has not opened the subscription's session key, which this node does not hold.
-    const fresh = new Gateway(gatewayDeps);
-    vi.spyOn(gatewayDeps.store, 'sessionKeyAddress').mockResolvedValueOnce(null);
-    expect(await call(CHAT, fresh)).toMatchObject({ status: 500, body: { error: { code: 'session_key_missing' } } });
-    expect(fresh.keys).toBe(keys);
+    const fresh = new Gateway(fixture.gatewayDeps);
+    vi.spyOn(fixture.gatewayDeps.store, 'sessionKeyAddress').mockResolvedValueOnce(null);
+    expect(await fixture.call(CHAT, fresh)).toMatchObject({ status: 500, body: { error: { code: 'session_key_missing' } } });
+    expect(fresh.keys).toBe(fixture.keys);
     // Without a subscription, no models.
-    vi.spyOn(chain, 'subscriptionExists').mockResolvedValueOnce(false);
-    expect(body(await gateway.models()).data).toEqual([]);
+    vi.spyOn(fixture.chain, 'subscriptionExists').mockResolvedValueOnce(false);
+    expect(body(await fixture.gateway.models()).data).toEqual([]);
   });
 
   it('moves on from a seller that does not answer', async () => {
-    await setUp();
-    behavior.reachable = false;
-    expect(body(await call()).error.code).toBe('no_seller');
-    behavior.reachable = true;
+    await fixture.setUp();
+    fixture.behavior.reachable = false;
+    expect(body(await fixture.call()).error.code).toBe('no_seller');
+    fixture.behavior.reachable = true;
     // Left out for ten minutes.
-    expect(body(await call()).error.code).toBe('no_seller');
+    expect(body(await fixture.call()).error.code).toBe('no_seller');
   });
 
   it('answers 503 when the quoted seller does not answer the call', async () => {
-    await setUp();
-    gatewayDeps.send = async () => { throw new Error('timed out'); };
-    expect(await call()).toMatchObject({ status: 503, body: { error: { code: 'seller_unreachable' } } });
+    await fixture.setUp();
+    fixture.gatewayDeps.send = async () => { throw new Error('timed out'); };
+    expect(await fixture.call()).toMatchObject({ status: 503, body: { error: { code: 'seller_unreachable' } } });
   });
 
   it("passes on a seller's refusal", async () => {
-    await setUp();
-    behavior.tamper = () => ({ ok: false, code: 'UpstreamError', retry: true });
-    expect(body(await call())).toMatchObject({ error: { code: 'seller_refused' }, sellerCode: 'UpstreamError', retry: true });
+    await fixture.setUp();
+    fixture.behavior.tamper = () => ({ ok: false, code: 'UpstreamError', retry: true });
+    expect(body(await fixture.call())).toMatchObject({ error: { code: 'seller_refused' }, sellerCode: 'UpstreamError', retry: true });
   });
 
   it('refuses a bad body, and a call larger than a seller takes without blaming the seller', async () => {
-    await setUp(10n ** 12n);
+    await fixture.setUp(10n ** 12n);
     for (const bad of [{ ...CHAT, model: '' }, { ...CHAT, stream: 'yes' }, { ...CHAT, messages: [] }, null]) {
-      expect((await call(bad)).status).toBe(400);
+      expect((await fixture.call(bad)).status).toBe(400);
     }
-    const large = await call({ ...CHAT, messages: [{ role: 'user', content: 'x'.repeat(600 * 1024) }] });
+    const large = await fixture.call({ ...CHAT, messages: [{ role: 'user', content: 'x'.repeat(600 * 1024) }] });
     expect(large).toMatchObject({ status: 413, body: { error: { code: 'request_too_large' } } });
-    expect((await call()).status).toBe(200);
+    expect((await fixture.call()).status).toBe(200);
   });
 });
 
 describe('access keys', () => {
   /** A call as the gateway's route makes it: the caller checked first, then the body. */
   const callWith = async (token: string | undefined, chat: unknown = CHAT): Promise<GatewayAnswer> => {
-    const checked = await gateway.callerOf(token);
-    return 'answer' in checked ? checked.answer : gateway.chatCompletion(checked.caller, chat);
+    const checked = await fixture.gateway.callerOf(token);
+    return 'answer' in checked ? checked.answer : fixture.gateway.chatCompletion(checked.caller, chat);
   };
 
   it('are shown once, kept hashed, and hold their scopes: services, budget, rate, expiry, revocation', async () => {
-    await setUp();
+    await fixture.setUp();
     const now = Math.floor(Date.now() / 1000);
-    const { secret, key } = await keys.make({ label: 'test-agent', budget: 700n, services: [SERVICE], rps: 1, expiresAt: now + 3_600 }, now);
+    const { secret, key } = await fixture.keys.make({ label: 'test-agent', budget: 700n, services: [SERVICE], rps: 1, expiresAt: now + 3_600 }, now);
     expect(secret).toMatch(/^dkgmk_[0-9a-f]{48}$/);
     // The id is the secret's first 16 hex digits after the prefix: 64 bits.
     expect(key).toMatchObject({ keyId: secret.slice(0, 22), label: 'test-agent', budget: '700', spent: '0', revoked: false });
-    expect(JSON.stringify(await keys.list())).not.toContain(secret.slice(14));
+    expect(JSON.stringify(await fixture.keys.list())).not.toContain(secret.slice(14));
 
     // Refused before the body is looked at: no key, a key of another node, a node or agent token.
     for (const token of [undefined, `dkgmk_${'00'.repeat(24)}`, 'a-node-or-agent-token']) {
       expect(await callWith(token, null)).toMatchObject({ status: 401 });
     }
     expect((await callWith(secret)).status).toBe(200);
-    expect((await keys.list()).find((k) => k.keyId === key.keyId)!.spent).toBe('120');
+    expect((await fixture.keys.list()).find((k) => k.keyId === key.keyId)!.spent).toBe('120');
     // One call a second.
     expect(body(await callWith(secret)).error.code).toBe('key_rate');
     await new Promise((r) => setTimeout(r, 1_050));
     // Out of its services, before any chain read.
-    const reads = vi.spyOn(chain, 'getEpochTimes');
+    const reads = vi.spyOn(fixture.chain, 'getEpochTimes');
     expect(await callWith(secret, { ...CHAT, model: 'urn:test:model:other' })).toMatchObject({ status: 401, body: { error: { code: 'service_not_allowed' } } });
     expect(reads).not.toHaveBeenCalled();
     await new Promise((r) => setTimeout(r, 1_050));
     // Its budget: 700 wei, 120 spent, and a call may cost 620.
     expect(body(await callWith(secret)).error.code).toBe('key_budget');
 
-    expect(await keys.check(secret, now + 3_600)).toMatchObject({ ok: false, code: 'expired_key' });
-    await keys.revoke(key.keyId, now);
-    expect(await keys.check(secret, now)).toMatchObject({ ok: false, code: 'revoked_key' });
-    expect(await keys.revoke('dkgmk_none', now)).toBeNull();
-    await expect(keys.make({ label: 'x', budget: 1n, services: null, rps: 0, expiresAt: null }, now)).rejects.toThrow(/rps/);
+    expect(await fixture.keys.check(secret, now + 3_600)).toMatchObject({ ok: false, code: 'expired_key' });
+    await fixture.keys.revoke(key.keyId, now);
+    expect(await fixture.keys.check(secret, now)).toMatchObject({ ok: false, code: 'revoked_key' });
+    expect(await fixture.keys.revoke('dkgmk_none', now)).toBeNull();
+    await expect(fixture.keys.make({ label: 'x', budget: 1n, services: null, rps: 0, expiresAt: null }, now)).rejects.toThrow(/rps/);
   });
 });
 
@@ -547,13 +547,13 @@ describe('the router', () => {
 describe('landing, reconciliation and pruning', () => {
   it.each(['early', 'end', 'opening', 'intermediate', 'offline'])('upgrades legacy digests at the %s binding', async binding => {
     const early = binding === 'early';
-    await setUp();
-    const { epoch } = await chain.getEpochTimes();
-    const original = (await chain.getMarketplaceContracts()).requestDomain;
-    expect((await call()).status).toBe(200);
-    laterBy(31);
-    await landAll();
-    const file = join(dir, 'buyer', BUYER_LEDGER_FILE);
+    await fixture.setUp();
+    const { epoch } = await fixture.chain.getEpochTimes();
+    const original = (await fixture.chain.getMarketplaceContracts()).requestDomain;
+    expect((await fixture.call()).status).toBe(200);
+    fixture.laterBy(31);
+    await fixture.landAll();
+    const file = join(fixture.dir, 'buyer', BUYER_LEDGER_FILE);
     const journal = await readFile(file, 'utf8');
     expect(journal).toContain('receiptDigest');
     await writeFile(file, journal.split('\n').map(line => {
@@ -563,32 +563,32 @@ describe('landing, reconciliation and pruning', () => {
       return JSON.stringify(e);
     }).join('\n'));
     const restart = async () => {
-      const keys = new AccessKeys(join(dir, 'buyer'));
+      const keys = new AccessKeys(join(fixture.dir, 'buyer'));
       const snapshots = keys.ledger.callsOf.bind(keys.ledger);
       vi.spyOn(keys.ledger, 'callsOf').mockImplementation(e => snapshots(e).map(r => ({ ...r })));
-      const g = new Gateway({ ...gatewayDeps, keys });
+      const g = new Gateway({ ...fixture.gatewayDeps, keys });
       await g.load();
       return g;
     };
     if (early) await restart();
-    vi.spyOn(mock, 'getEvmChainId').mockResolvedValue((await mock.getEvmChainId()) + 1n);
+    vi.spyOn(fixture.mock, 'getEvmChainId').mockResolvedValue((await fixture.mock.getEvmChainId()) + 1n);
     const upgraded = await restart();
     if (!early) {
       await expect(upgraded.reconciliation(epoch)).rejects.toThrow('historical signing domain');
-      const landed = await chain.listReceiptsLanded(subscriptionIdOf(NODE.address, epoch));
+      const landed = await fixture.chain.listReceiptsLanded(subscriptionIdOf(NODE.address, epoch));
       const block = landed.groups[0]!.blockNumber;
-      const current = (await chain.getMarketplaceContracts()).requestDomain;
+      const current = (await fixture.chain.getMarketplaceContracts()).requestDomain;
       if (binding === 'offline') {
         const preserved = await readFile(file, 'utf8');
         const records = preserved.trim().split('\n').map(line => JSON.parse(line));
         expect(records.map(r => r.type)).toEqual(expect.arrayContaining(['call', 'nonce']));
         expect(records.some(r => r.type === 'final')).toBe(false);
-        mock.__advanceEpoch();
-        mock.__advanceEpoch();
+        fixture.mock.__advanceEpoch();
+        fixture.mock.__advanceEpoch();
         await expect(upgraded.tick()).rejects.toThrow('historical signing domain');
         expect(await readFile(file, 'utf8')).toBe(preserved);
       }
-      chain.marketplaceDomainHistory = async function* (blocks) {
+      fixture.chain.marketplaceDomainHistory = async function* (blocks) {
         expect(blocks).toContain(block);
         if (binding !== 'end') yield current;
         if (binding === 'intermediate') yield { ...current, chainId: current.chainId + 1 };
@@ -600,10 +600,10 @@ describe('landing, reconciliation and pruning', () => {
     if (binding === 'offline') await recovered.tick();
     expect((await recovered.reconciliation(epoch)).rows[0]!.landed.matched).toBe(1);
     if (binding !== 'offline') expect(await readFile(file, 'utf8')).toContain('receiptDigest');
-    delete chain.marketplaceDomainHistory;
+    delete fixture.chain.marketplaceDomainHistory;
     const restarted = await restart();
-    mock.__advanceEpoch();
-    mock.__advanceEpoch();
+    fixture.mock.__advanceEpoch();
+    fixture.mock.__advanceEpoch();
     await restarted.tick();
     expect(await restarted.reconciliation(epoch)).toMatchObject({
       final: true, rows: [{ landed: { count: 1, matched: 1 } }],
@@ -611,27 +611,27 @@ describe('landing, reconciliation and pruning', () => {
   });
 
   it('matches both signing domains after a restart and finalization', async () => {
-    await setUp();
-    const { epoch } = await chain.getEpochTimes();
-    expect((await call()).status).toBe(200);
-    laterBy(31);
-    await landAll();
-    expect((await gateway.reconciliation()).rows[0]!.landed.matched).toBe(1);
-    vi.mocked(chain.getEpochTimes).mockRestore();
+    await fixture.setUp();
+    const { epoch } = await fixture.chain.getEpochTimes();
+    expect((await fixture.call()).status).toBe(200);
+    fixture.laterBy(31);
+    await fixture.landAll();
+    expect((await fixture.gateway.reconciliation()).rows[0]!.landed.matched).toBe(1);
+    vi.mocked(fixture.chain.getEpochTimes).mockRestore();
     // The mock contract derives both its verification and request domains from chainId.
-    vi.spyOn(mock, 'getEvmChainId').mockResolvedValue((await mock.getEvmChainId()) + 1n);
-    await seller.tick();
-    const { requestDomain: current } = await chain.getMarketplaceContracts();
-    const { signature: _old, ...terms } = offers[0]!;
-    useOffer(await signServiceOffer(chain, NODE.address, current, { ...terms, signedAt: 2 }));
-    expect((await call()).status).toBe(200);
-    laterBy(31);
-    await landAll();
-    const restarted = new Gateway({ ...gatewayDeps, keys: new AccessKeys(join(dir, 'buyer')) });
+    vi.spyOn(fixture.mock, 'getEvmChainId').mockResolvedValue((await fixture.mock.getEvmChainId()) + 1n);
+    await fixture.seller.tick();
+    const { requestDomain: current } = await fixture.chain.getMarketplaceContracts();
+    const { signature: _old, ...terms } = fixture.offers[0]!;
+    fixture.useOffer(await signServiceOffer(fixture.chain, NODE.address, current, { ...terms, signedAt: 2 }));
+    expect((await fixture.call()).status).toBe(200);
+    fixture.laterBy(31);
+    await fixture.landAll();
+    const restarted = new Gateway({ ...fixture.gatewayDeps, keys: new AccessKeys(join(fixture.dir, 'buyer')) });
     await restarted.load();
     expect((await restarted.reconciliation(epoch)).rows[0]!.landed).toMatchObject({ count: 2, matched: 2 });
-    mock.__advanceEpoch();
-    mock.__advanceEpoch();
+    fixture.mock.__advanceEpoch();
+    fixture.mock.__advanceEpoch();
     await restarted.tick();
     expect(await restarted.reconciliation(epoch)).toMatchObject({
       final: true, rows: [{ landed: { count: 2, matched: 2 } }],
@@ -640,106 +640,106 @@ describe('landing, reconciliation and pruning', () => {
 
   it('serves the next affordable call immediately after landing, before the buyer tick', async () => {
     // 1,000 wei: the soft ceiling is 950, and a call costs 120 and may cost 620.
-    await setUp(1_000n);
-    expect((await call()).status).toBe(200);
-    expect((await call()).status).toBe(200);
-    laterBy(31);
-    await landAll();
+    await fixture.setUp(1_000n);
+    expect((await fixture.call()).status).toBe(200);
+    expect((await fixture.call()).status).toBe(200);
+    fixture.laterBy(31);
+    await fixture.landAll();
     // A landed 240 plus the next 620 fits. Another 620 after the 120 charge does not.
-    const served = await call();
+    const served = await fixture.call();
     expect(served.status).toBe(200);
     expect(body(served).marketplace.budgetLeft).toBe('640');
-    expect(body(await call())).toMatchObject({ error: { code: 'soft_ceiling' }, left: '590' });
-    await gateway.tick();
+    expect(body(await fixture.call())).toMatchObject({ error: { code: 'soft_ceiling' }, left: '590' });
+    await fixture.gateway.tick();
 
-    const { epoch } = await chain.getEpochTimes();
-    const reconciled = await gateway.reconciliation();
+    const { epoch } = await fixture.chain.getEpochTimes();
+    const reconciled = await fixture.gateway.reconciliation();
     expect(reconciled).toMatchObject({ epoch, final: false });
     expect(reconciled.rows).toEqual([{
-      subscriptionId: expect.any(String), budgetIndex: 0, serviceId: SERVICE, seller: Number(seller.gate.identityId),
+      subscriptionId: expect.any(String), budgetIndex: 0, serviceId: SERVICE, seller: Number(fixture.seller.gate.identityId),
       held: { count: 1, value: '120', valueTrac: '0.00000000000000012' },
       landed: { count: 2, matched: 2, value: '240', valueTrac: '0.00000000000000024', counted: '240', countedTrac: '0.00000000000000024', txs: [expect.any(String)] },
     }]);
     // Read on from where it ended: the next read finds the same groups once.
-    expect((await gateway.reconciliation()).rows[0]!.landed.count).toBe(2);
-    expect((await gateway.reconciliation(epoch + 5)).rows).toEqual([]);
+    expect((await fixture.gateway.reconciliation()).rows[0]!.landed.count).toBe(2);
+    expect((await fixture.gateway.reconciliation(epoch + 5)).rows).toEqual([]);
 
     // The calls, newest first: the two that landed, and the one still held, whose value the held value counts.
     const { subscriptionId } = reconciled.rows[0]!;
-    expect(gateway.heldValue(subscriptionId.toUpperCase().replace('0X', '0x'), 0)).toBe(120n);
-    const { calls } = await gateway.activity();
+    expect(fixture.gateway.heldValue(subscriptionId.toUpperCase().replace('0X', '0x'), 0)).toBe(120n);
+    const { calls } = await fixture.gateway.activity();
     expect(calls.map((c) => c.state)).toEqual(['held', 'landed', 'landed']);
-    expect(calls[0]).toMatchObject({ serviceId: SERVICE, seller: Number(seller.gate.identityId), keyId: caller.key.keyId, units: 12, value: '120' });
-    expect((await gateway.activity(undefined, 'dkgmk_none')).calls).toEqual([]);
+    expect(calls[0]).toMatchObject({ serviceId: SERVICE, seller: Number(fixture.seller.gate.identityId), keyId: fixture.caller.key.keyId, units: 12, value: '120' });
+    expect((await fixture.gateway.activity(undefined, 'dkgmk_none')).calls).toEqual([]);
     // Once the epoch ends, what did not land is missed.
-    mock.__advanceEpoch();
-    expect((await gateway.activity(epoch)).calls.map((c) => c.state)).toEqual(['missed', 'landed', 'landed']);
+    fixture.mock.__advanceEpoch();
+    expect((await fixture.gateway.activity(epoch)).calls.map((c) => c.state)).toEqual(['missed', 'landed', 'landed']);
   });
 
   it('reads what landed from the block its subscription was funded in', async () => {
-    await setUp();
-    expect((await call()).status).toBe(200);
-    const { epoch } = await chain.getEpochTimes();
+    await fixture.setUp();
+    expect((await fixture.call()).status).toBe(200);
+    const { epoch } = await fixture.chain.getEpochTimes();
     const subscriptionId = subscriptionIdOf(NODE.address, epoch);
-    const funded = await gatewayDeps.store.fundingBlock(subscriptionId);
+    const funded = await fixture.gatewayDeps.store.fundingBlock(subscriptionId);
     expect(funded).toBeGreaterThan(0);
-    const reads = vi.spyOn(chain, 'listReceiptsLanded');
-    await gateway.reconciliation();
+    const reads = vi.spyOn(fixture.chain, 'listReceiptsLanded');
+    await fixture.gateway.reconciliation();
     expect(reads).toHaveBeenCalledWith(subscriptionId, funded);
     // Without the record, from the settlement's deployment.
-    const elsewhere = new Gateway({ ...gatewayDeps, store: new BuyerStore(join(dir, 'elsewhere')) });
+    const elsewhere = new Gateway({ ...fixture.gatewayDeps, store: new BuyerStore(join(fixture.dir, 'elsewhere')) });
     await elsewhere.reconciliation();
     expect(reads).toHaveBeenLastCalledWith(subscriptionId, undefined);
   });
 
   it("does not match a receipt it refused, and makes an epoch final once the next one ends", async () => {
-    await setUp();
-    expect((await call()).status).toBe(200);
+    await fixture.setUp();
+    expect((await fixture.call()).status).toBe(200);
     // The seller keeps and lands its own receipt of a call whose answer the node refused.
-    behavior.tamper = (answer) => (answer.ok ? { ...answer, receiptSignature: '0x00' } : answer);
-    expect(body(await call())).toMatchObject({ problem: 'bad_signature' });
-    behavior.tamper = undefined;
-    const { epoch } = await chain.getEpochTimes();
+    fixture.behavior.tamper = (answer) => (answer.ok ? { ...answer, receiptSignature: '0x00' } : answer);
+    expect(body(await fixture.call())).toMatchObject({ problem: 'bad_signature' });
+    fixture.behavior.tamper = undefined;
+    const { epoch } = await fixture.chain.getEpochTimes();
     const id = subscriptionIdOf(NODE.address, epoch);
-    expect(gateway.budgetExposure(id, 0)).toEqual({ held: 740n, reserved: 620n });
-    laterBy(31);
-    await landAll();
-    await gateway.tick();
-    expect(gateway.budgetExposure(id, 0)).toEqual({ held: 0n, reserved: 0n });
-    await gateway.tick();
-    expect(gateway.budgetExposure(id, 0)).toEqual({ held: 0n, reserved: 0n });
-    const rows = (await gateway.reconciliation()).rows;
+    expect(fixture.gateway.budgetExposure(id, 0)).toEqual({ held: 740n, reserved: 620n });
+    fixture.laterBy(31);
+    await fixture.landAll();
+    await fixture.gateway.tick();
+    expect(fixture.gateway.budgetExposure(id, 0)).toEqual({ held: 0n, reserved: 0n });
+    await fixture.gateway.tick();
+    expect(fixture.gateway.budgetExposure(id, 0)).toEqual({ held: 0n, reserved: 0n });
+    const rows = (await fixture.gateway.reconciliation()).rows;
     expect(rows).toMatchObject([{ held: { count: 0 }, landed: { count: 2, matched: 0, value: '240' } }]);
 
-    mock.__advanceEpoch();
-    expect(await gateway.reconciliation(epoch)).toEqual({ epoch, final: true, rows });
-    await gateway.tick();
+    fixture.mock.__advanceEpoch();
+    expect(await fixture.gateway.reconciliation(epoch)).toEqual({ epoch, final: true, rows });
+    await fixture.gateway.tick();
     // Two calls, each with its record from before it was sent and what came back in its place.
-    const records = await ledgerLines('call');
+    const records = await fixture.ledgerLines('call');
     expect(records.map((r) => r.state)).toEqual(['open', 'held', 'open', 'refused']);
     expect(new Set(records.map((r) => r.callId)).size).toBe(2);
-    mock.__advanceEpoch();
-    await gateway.tick();
+    fixture.mock.__advanceEpoch();
+    await fixture.gateway.tick();
     // Its rows kept, its receipts and nonce counters gone, and the keys' costs folded in. The call whose receipt the
     // node refused landed too: its key is charged the most its request allowed (620), all the node can tell of it.
-    expect(await ledgerLines('final')).toEqual([{ type: 'final', epoch, rows }]);
-    expect(await ledgerLines('call')).toEqual([]);
-    expect(await ledgerLines('nonce')).toEqual([]);
-    expect(await ledgerLines('key')).toMatchObject([{ type: 'key', spent: '740' }]);
-    expect((await keys.list())[0]).toMatchObject({ spent: '740', lastUsedAt: expect.any(Number) });
-    const restarted = new Gateway({ ...gatewayDeps, keys: new AccessKeys(join(dir, 'buyer')) });
+    expect(await fixture.ledgerLines('final')).toEqual([{ type: 'final', epoch, rows }]);
+    expect(await fixture.ledgerLines('call')).toEqual([]);
+    expect(await fixture.ledgerLines('nonce')).toEqual([]);
+    expect(await fixture.ledgerLines('key')).toMatchObject([{ type: 'key', spent: '740' }]);
+    expect((await fixture.keys.list())[0]).toMatchObject({ spent: '740', lastUsedAt: expect.any(Number) });
+    const restarted = new Gateway({ ...fixture.gatewayDeps, keys: new AccessKeys(join(fixture.dir, 'buyer')) });
     await restarted.load();
     expect(await restarted.reconciliation(epoch)).toEqual({ epoch, final: true, rows });
   });
 
   it('runs its job at start and on a timer, and logs a tick that fails, which has not looked which calls landed', async () => {
-    await setUp();
+    await fixture.setUp();
     const logs: string[] = [];
-    const job = new Gateway({ ...gatewayDeps, log: (m) => logs.push(m) });
+    const job = new Gateway({ ...fixture.gatewayDeps, log: (m) => logs.push(m) });
     await job.load();
     let looked = false;
     void job.looked.then(() => { looked = true; });
-    vi.spyOn(chain, 'getEpochTimes').mockRejectedValueOnce(new Error('socket hang up'));
+    vi.spyOn(fixture.chain, 'getEpochTimes').mockRejectedValueOnce(new Error('socket hang up'));
     job.start(3_600);
     job.start(3_600);
     await vi.waitFor(() => expect(logs).toEqual([expect.stringMatching(/gateway tick failed: socket hang up/)]));
@@ -752,48 +752,48 @@ describe('landing, reconciliation and pruning', () => {
   });
 
   it('has looked which calls landed only once a tick has read their nonces', async () => {
-    await setUp();
-    expect((await call()).status).toBe(200);
+    await fixture.setUp();
+    expect((await fixture.call()).status).toBe(200);
     let looked = false;
-    void gateway.looked.then(() => { looked = true; });
-    vi.spyOn(chain, 'nonceWord').mockRejectedValueOnce(new Error('socket hang up'));
-    await expect(gateway.tick()).rejects.toThrow('socket hang up');
+    void fixture.gateway.looked.then(() => { looked = true; });
+    vi.spyOn(fixture.chain, 'nonceWord').mockRejectedValueOnce(new Error('socket hang up'));
+    await expect(fixture.gateway.tick()).rejects.toThrow('socket hang up');
     expect(looked).toBe(false);
-    await gateway.tick();
-    await gateway.looked;
+    await fixture.gateway.tick();
+    await fixture.gateway.looked;
     expect(looked).toBe(true);
   });
 
   it('looks which calls landed when asked, the first step of its tick, without the rest of it', async () => {
     // 1,000 wei: the soft ceiling is 950, and a call costs 120 and may cost 620.
-    await setUp(1_000n);
-    expect((await call()).status).toBe(200);
-    expect((await call()).status).toBe(200);
-    laterBy(31);
-    await landAll();
-    const id = subscriptionIdOf(NODE.address, (await chain.getEpochTimes()).epoch);
-    const tick = vi.spyOn(gateway, 'tick');
-    expect(gateway.heldValue(id, 0)).toBe(240n);
-    await gateway.look();
-    expect(gateway.heldValue(id, 0)).toBe(0n);
+    await fixture.setUp(1_000n);
+    expect((await fixture.call()).status).toBe(200);
+    expect((await fixture.call()).status).toBe(200);
+    fixture.laterBy(31);
+    await fixture.landAll();
+    const id = subscriptionIdOf(NODE.address, (await fixture.chain.getEpochTimes()).epoch);
+    const tick = vi.spyOn(fixture.gateway, 'tick');
+    expect(fixture.gateway.heldValue(id, 0)).toBe(240n);
+    await fixture.gateway.look();
+    expect(fixture.gateway.heldValue(id, 0)).toBe(0n);
     // The two that landed leave the held value: a call fits again.
-    expect((await call()).status).toBe(200);
+    expect((await fixture.call()).status).toBe(200);
     expect(tick).not.toHaveBeenCalled();
   });
 
   it('keeps a revocation when it folds the keys', async () => {
-    await setUp();
-    const { key } = await keys.make({ label: 'revoked', budget: 1n, services: null, rps: 1, expiresAt: null }, 5);
-    expect((await call()).status).toBe(200);
-    await keys.revoke(key.keyId, 9);
-    const before = await keys.list();
+    await fixture.setUp();
+    const { key } = await fixture.keys.make({ label: 'revoked', budget: 1n, services: null, rps: 1, expiresAt: null }, 5);
+    expect((await fixture.call()).status).toBe(200);
+    await fixture.keys.revoke(key.keyId, 9);
+    const before = await fixture.keys.list();
     // The keys are folded when an epoch is made final.
-    mock.__advanceEpoch();
-    mock.__advanceEpoch();
-    await gateway.tick();
-    expect(await keys.list()).toEqual(before);
-    expect((await ledgerLines('key')).map((l) => l.keyId)).toEqual([caller.key.keyId, key.keyId]);
-    expect((await ledgerLines('revoke')).map((l) => l.keyId)).toEqual([key.keyId]);
-    expect(await new AccessKeys(join(dir, 'buyer')).list()).toEqual(before);
+    fixture.mock.__advanceEpoch();
+    fixture.mock.__advanceEpoch();
+    await fixture.gateway.tick();
+    expect(await fixture.keys.list()).toEqual(before);
+    expect((await fixture.ledgerLines('key')).map((l) => l.keyId)).toEqual([fixture.caller.key.keyId, key.keyId]);
+    expect((await fixture.ledgerLines('revoke')).map((l) => l.keyId)).toEqual([key.keyId]);
+    expect(await new AccessKeys(join(fixture.dir, 'buyer')).list()).toEqual(before);
   });
 });

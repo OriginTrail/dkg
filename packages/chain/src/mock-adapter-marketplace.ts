@@ -24,6 +24,7 @@
  */
 import { ethers } from 'ethers';
 import type { IdentityReadOptions, TxResult, V10PublishingConvictionAccountInfo } from './chain-adapter.js';
+import { mockSettlementReader } from './mock-settlement-reader.js';
 import type { MockChainAdapter } from './mock-adapter.js';
 import { MockMarketplaceVersionMethods } from './mock-adapter-marketplace-versions.js';
 import { enrichEvmError, getErrorInterface } from './evm-adapter-errors.js';
@@ -482,18 +483,13 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
     return this.mockBaseFee;
   }
 
-  async settlementSnapshot() {
-    const { fundingRevision, batches: { size } } = this.marketplace;
-    const check = (value: bigint) => {
-      if (size !== this.marketplace.batches.size || fundingRevision !== this.marketplace.fundingRevision) throw new Error('Settlement snapshot changed');
-      return value;
-    };
-    return {
-      budgetLeft: (id: string, i: number) => this.budgetLeft(id, i).then(check),
-      nonceWord: (id: string, seller: bigint, word: bigint) => this.nonceWord(id, seller, word).then(check),
-    };
+  async settlementSnapshot() { return this.confirmedSettlement(); }
+  async confirmedSettlement() {
+    const m = this.marketplace;
+    return mockSettlementReader(this, () => `${m.fundingRevision}/${m.batches.size}`, (id, i) => this.remaining(id, i));
   }
-  async budgetLeft(subscriptionId: string, budgetIndex: number): Promise<bigint> {
+  async budgetLeft(id: string, i: number): Promise<bigint> { return this.remaining(id, i); }
+  private remaining(subscriptionId: string, budgetIndex: number): bigint {
     const budget = this.marketplace.budgets.get(key(subscriptionId))?.[budgetIndex];
     return budget ? budget.value - (this.marketplace.budgetUsed.get(key(subscriptionId, budgetIndex)) ?? 0n) : 0n;
   }

@@ -647,10 +647,11 @@ export class MarketplaceMethods extends EVMChainAdapterBase {
     const [{ endEpoch }, epoch] = await Promise.all([this.readKnowledgeAssetUpdateContext(kas, kaId), paidIn().catch(() => undefined)]);
     return { ...txResultOf(receipt), tokenAmount, endEpoch: Number(endEpoch), ...(epoch === undefined ? {} : { epoch }) };
   }
-  async settlementSnapshot() {
+  async settlementSnapshot() { return this.readSettlement('hash'); }
+  async confirmedSettlement() { return this.readSettlement('height'); }
+  private async readSettlement(mode: 'hash' | 'height') {
     await this.init();
-    return settlementReader(await this.resolveContract('QueryInferenceSettlement'), await this.resolveContract('QueryInferenceStorage'),
-      (label, read) => this.readTipProvider(label, read));
+    return settlementReader(this.hubAddress, (label, read) => this.readTipProvider(label, read), mode);
   }
   async budgetLeft(subscriptionId: string, budgetIndex: number): Promise<bigint> {
     await this.init();
@@ -684,7 +685,6 @@ export class MarketplaceMethods extends EVMChainAdapterBase {
     const s = await this.readContract(qis, 'queryInferenceStorage.batchState', 'batchState');
     return { activationEpoch: Number(s.activation), paused: Boolean(s.isPaused), maxGroups: Number(s.maxGroups), maxItems: Number(s.maxItems) };
   }
-
   async nonceWord(subscriptionId: string, identityId: bigint, word: bigint): Promise<bigint> {
     await this.init();
     const qis = await this.resolveContract('QueryInferenceStorage');

@@ -73,8 +73,8 @@ export interface BudgetExposure {
   readonly reserved: bigint;
 }
 
-type BudgetRecord = BudgetExposure & { readonly released: bigint };
-const EMPTY_EXPOSURE: BudgetRecord = Object.freeze({ held: 0n, reserved: 0n, released: 0n });
+type BudgetRecord = BudgetExposure & { readonly total: bigint };
+const EMPTY_EXPOSURE: BudgetRecord = Object.freeze({ held: 0n, reserved: 0n, total: 0n });
 
 function reservedValueOf(row: HeldReceipt): bigint {
   return isKept(row) ? 0n : BigInt(row.request.maxValueWei);
@@ -112,10 +112,10 @@ export class CallBook {
     return { views, current: () => budgets.every((key, i) => views[i] === this.account(key)) };
   }
 
-  private updateExposure(budget: string, remove?: HeldReceipt, add?: HeldReceipt, releasedDelta = 0n): void {
+  private updateExposure(budget: string, remove?: HeldReceipt, add?: HeldReceipt, totalDelta = 0n): void {
     const current = this.account(budget);
     this.budgets.set(budget, {
-      released: current.released + releasedDelta,
+      total: current.total + totalDelta,
       held: current.held - (remove ? exposureOf(remove) : 0n) + (add ? exposureOf(add) : 0n),
       reserved: current.reserved - (remove ? reservedValueOf(remove) : 0n) + (add ? reservedValueOf(add) : 0n),
     });
@@ -153,10 +153,10 @@ export class CallBook {
     const budget = budgetOf(r);
     if (!before) {
       this.unlanded.set(r.callId, r);
-      this.updateExposure(budget, undefined, r);
+      this.updateExposure(budget, undefined, r, exposureOf(r));
     } else if (this.unlanded.has(r.callId)) {
       this.unlanded.set(r.callId, r);
-      this.updateExposure(budget, before, r);
+      this.updateExposure(budget, before, r, exposureOf(r) - exposureOf(before));
     } else {
       // A receipt can replace a ceiling after its nonce has been observed.
       this.updateExposure(budget, undefined, undefined, exposureOf(r) - exposureOf(before));
@@ -171,7 +171,7 @@ export class CallBook {
     if (!kept) return;
     this.unlanded.delete(r.callId);
     const budget = budgetOf(kept);
-    this.updateExposure(budget, kept, undefined, exposureOf(kept));
+    this.updateExposure(budget, kept);
   }
 
   /**

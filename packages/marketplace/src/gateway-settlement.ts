@@ -27,35 +27,63 @@ export async function usedCalls(
   return used;
 }
 
-/** A balance covers exactly the charges whose nonces this same block reports. */
+type Budget = { index: number; value: bigint };
+type Reader = Awaited<ReturnType<NonNullable<MarketplaceChainAdapter['settlementSnapshot']>>>;
+type Balance = { left: bigint; credit: bigint; used?: bigint };
+
+/** Only a single settlement state can say which local charges a balance includes.
+ * A nonce failure leaves every charge in place without discarding a good balance. */
+async function readBalances(
+  chain: MarketplaceChainAdapter, ledger: BuyerLedger, epoch: number, id: string,
+  budgets: readonly Budget[], charges: readonly { total: bigint; held: bigint }[],
+): Promise<Balance[]> {
+  const balances = (reader: Pick<Reader, 'budgetLeft'>) =>
+    Promise.all(budgets.map(b => reader.budgetLeft(id, b.index)));
+  const read = async (reader: Reader, releasedOnly: boolean): Promise<Balance[]> => {
+    const left = await balances(reader);
+    // The on-chain funded value is left + used at this block. A concurrent
+    // top-up can make left equal to (or larger than) the earlier budget.
+    const used = await Promise.all(budgets.map((b, i) =>
+      charges[i]!.total > 0n ? reader.budgetUsed?.(id, b.index) : 0n));
+    const overlap = new Set(budgets.filter((_, i) => used[i] !== 0n).map(b => b.index));
+    const pending = releasedOnly ? new Set(ledger.unlandedOf(epoch).map(r => r.callId)) : undefined;
+    const calls = overlap.size ? ledger.callsOf(epoch).filter(r =>
+      r.subscriptionId.toLowerCase() === id.toLowerCase() && overlap.has(r.budgetIndex) && !pending?.has(r.callId)) : [];
+    const landed = await usedCalls(reader, calls).catch(() => new Set<string>());
+    const credit = new Map<number, bigint>();
+    for (const r of calls) if (landed.has(r.callId)) {
+      credit.set(r.budgetIndex, (credit.get(r.budgetIndex) ?? 0n) + exposureOf(r));
+    }
+    return budgets.map((b, i) => ({ left: left[i]!, used: charges[i]!.total > 0n ? used[i] : undefined, credit: credit.get(b.index) ?? 0n }));
+  };
+  if (charges.some(b => b.total > 0n)) {
+    const primary = await chain.settlementSnapshot?.().then(r => read(r, false)).catch(() => undefined);
+    if (primary) return primary;
+    if (charges.some(b => b.total > b.held)) {
+      const fallback = await chain.confirmedSettlement?.().then(r => read(r, true)).catch(() => undefined);
+      if (fallback) return fallback;
+    }
+  }
+  return (await balances(chain)).map(left => ({ left, credit: 0n }));
+}
+
 export async function availableAtSettlement(
   chain: MarketplaceChainAdapter, ledger: BuyerLedger, epoch: number, id: string,
-  budgets: readonly { index: number; value: bigint }[],
-): Promise<bigint[]> {
+  budgets: readonly Budget[],
+): Promise<{ funded: bigint; available: bigint; covered: bigint }[]> {
+  const keys = budgets.map(b => `${id.toLowerCase()}:${b.index}`);
   for (let attempt = 0; attempt < 3; attempt++) {
-    const snapshot = ledger.budgetSnapshot(budgets.map(b => `${id.toLowerCase()}:${b.index}`));
-    const charges = snapshot.views.map(row => row.held + row.released);
-    const balances = (reader: Pick<MarketplaceChainAdapter, 'budgetLeft'>) =>
-      Promise.all(budgets.map(b => reader.budgetLeft(id, b.index)));
-    let reader = charges.some(value => value > 0n) ? await chain.settlementSnapshot?.().catch(() => undefined) : undefined;
-    const left = reader ? await balances(reader).catch(() => {
-      reader = undefined;
-      return balances(chain);
-    }) : await balances(chain);
-    const overlap = new Set(budgets.filter((b, i) =>
-      reader && charges[i]! > 0n && left[i]! < b.value).map(b => b.index));
-    // A tick can see a later block than this reader. Check released calls too.
-    const calls = overlap.size ? ledger.callsOf(epoch).filter(r =>
-      r.subscriptionId.toLowerCase() === id.toLowerCase() && overlap.has(r.budgetIndex)) : [];
-    const landed = reader ? await usedCalls(reader, calls).catch(() => new Set<string>()) : new Set<string>();
+    const snapshot = ledger.budgetSnapshot(keys);
+    const result = await readBalances(chain, ledger, epoch, id, budgets, snapshot.views);
     if (!snapshot.current()) continue;
-    const included = new Map<number, bigint>();
-    for (const r of calls) if (landed.has(r.callId)) {
-      included.set(r.budgetIndex, (included.get(r.budgetIndex) ?? 0n) + exposureOf(r));
-    }
-    return budgets.map((b, i) => {
-      const bound = b.value;
-      return (left[i]! < bound ? left[i]! : bound) - charges[i]! + (included.get(b.index) ?? 0n);
+    return result.map(({ left, credit, used }, i) => {
+      const bound = budgets[i]!.value;
+      const pending = snapshot.views[i]!.total - credit;
+      // Catalog rows describe the captured budget. Admission can use a newer
+      // ceiling only with the exact spend from the same settlement block.
+      const covered = (left < bound ? left : bound) - pending;
+      return used === undefined ? { covered, funded: bound, available: covered }
+        : { covered, funded: left + used, available: left - pending };
     });
   }
   throw new Error('Buyer reservations changed during the budget read');
