@@ -686,6 +686,26 @@ describe('published snapshot cleanup: bounded by the version a publication confi
     return rows;
   };
 
+  it('skips stale lifecycle and completion writes but lets the current share finish', async () => {
+    const f = await fixture();
+    await share(f, 3);
+    await f.publisher.markSwmShareComplete(CG, 'asset', AUTHOR);
+    const stamped: number[] = [];
+    const finish = async (version: number) => {
+      const confirmed = createGraphKnowledgeAssetScope(UAL, version);
+      await f.publisher.withCurrentPublishedShare(CG, 'asset', AUTHOR, undefined, confirmed, async () => {
+        stamped.push(version);
+      });
+      await f.publisher.clearSwmShareComplete(CG, 'asset', AUTHOR, undefined, confirmed);
+    };
+    await finish(2);
+    expect(stamped).toEqual([]);
+    expect(await f.publisher.hasSwmShareComplete(CG, 'asset', AUTHOR)).toBe(true);
+    await finish(3);
+    expect(stamped).toEqual([3]);
+    expect(await f.publisher.hasSwmShareComplete(CG, 'asset', AUTHOR)).toBe(false);
+  });
+
   it('leaves version 3, its StorageACK copy and its snapshot in place when version 2 confirms after version 3 was shared', async () => {
     const f = await fixture();
     const v2 = await share(f, 2); // its publication is queued and waits for confirmation

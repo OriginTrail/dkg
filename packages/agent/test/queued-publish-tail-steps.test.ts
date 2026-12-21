@@ -110,6 +110,7 @@ function harness(options: {
       await options.clearPublishedGraph?.();
       return Object.hasOwn(options, 'cleanupCompletion') ? options.cleanupCompletion : true;
     },
+    withCurrentPublishedShare: async (_cg: string, _name: string, _author: string, _sub: string | undefined, _asset: unknown, run: () => Promise<void>) => run(),
     clearRemainingSharedMemory: call('clearRemainingSharedMemory()'),
     clearSwmShareComplete: call('clearShareMarker()'),
   };
@@ -215,7 +216,8 @@ describe('the steps a queued executor reports after the confirmation', () => {
     expect(clear).toHaveBeenCalledWith(queued.contextGraphId, {
       kind: 'named-lifecycle', identity: { agentAddress: AUTHOR, kaNumber: KA_NUMBER },
     }, 'documents', expect.any(Object), UAL, '1');
-    expect(marker).toHaveBeenCalledWith(queued.contextGraphId, queued.name, effectiveAuthor, 'documents');
+    expect(marker).toHaveBeenCalledWith(queued.contextGraphId, queued.name, effectiveAuthor, 'documents',
+      expect.objectContaining({ ual: UAL, assertionVersion: '1' }));
     const assertionUri = contextGraphAssertionUri(queued.contextGraphId, effectiveAuthor, queued.name, queued.subGraphName);
     expect(writtenQuads.some(quad => quad.subject === assertionUri)).toBe(true);
     expect(lifecycleWrites).toEqual([expect.objectContaining({
@@ -270,6 +272,21 @@ describe('the steps a queued executor reports after the confirmation', () => {
       'clearShareMarker()', 'ended:shareMarkerClear',
       'catalogObserver()', 'ended:catalogObserver',
     ]);
+  });
+
+  it('defers the optional sweep when protection starts after the per-asset clear', async () => {
+    let release: (() => void) | undefined;
+    const { host, calls, execute } = harness({
+      retireLegacySwm: async () => { release = recipientCleanupFor(host).protectLastRead(); },
+    });
+    const pending = execute(request({ clearSharedMemoryAfter: true }));
+    try {
+      await vi.waitFor(() => expect(calls).toContain('ended:legacySwmRetire'));
+      expect(calls).toContain('ended:publishedGraphClear');
+      expect(calls).not.toContain('clearRemainingSharedMemory()');
+    } finally { release?.(); }
+    expect((await pending).localFinalizationComplete).toBe(true);
+    expect(calls.filter(call => call === 'clearRemainingSharedMemory()')).toHaveLength(1);
   });
 
   it('reports the clear of the rest of shared memory when the request asks for it', async () => {

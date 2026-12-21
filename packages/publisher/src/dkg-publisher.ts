@@ -6255,14 +6255,33 @@ export class DKGPublisher implements Publisher {
     name: string,
     agentAddress: string,
     subGraphName?: string,
+    finalized?: GraphKnowledgeAssetScope,
   ): Promise<void> {
-    return this.withAssertionLifecycleWriteLock(
-      contextGraphId,
-      name,
-      agentAddress,
-      subGraphName,
-      () => this.clearSwmShareCompleteUnlocked(contextGraphId, name, agentAddress, subGraphName),
-    );
+    const clear = () => this.clearSwmShareCompleteUnlocked(contextGraphId, name, agentAddress, subGraphName);
+    return finalized
+      ? this.withCurrentPublishedShare(contextGraphId, name, agentAddress, subGraphName, finalized, clear)
+      : this.withAssertionLifecycleWriteLock(contextGraphId, name, agentAddress, subGraphName, clear);
+  }
+
+  /**
+   * A queued confirmation can finish after another share, even between its
+   * graph cleanup and its marker clear. Check again at each destructive step.
+   * Take locks in promote order (lifecycle, then KA). An unreadable head
+   * propagates to the caller for recovery. A newer share owns the metadata.
+   */
+  async withCurrentPublishedShare(
+    contextGraphId: string, name: string, agentAddress: string, subGraphName: string | undefined,
+    finalized: GraphKnowledgeAssetScope, write: () => Promise<void>,
+  ): Promise<void> {
+    const { ual, assertionVersion } = finalized;
+    return this.withAssertionLifecycleWriteLock(contextGraphId, name, agentAddress, subGraphName, () =>
+      this.withWriteLocks([swmKaWriteLockKey(contextGraphId, subGraphName, ual)], async () => {
+        const head = await resolveKnowledgeAssetWorkspaceHead({
+          store: this.store, graphManager: this.graphManager, contextGraphId, subGraphName, kaUal: ual,
+        });
+        if (head && BigInt(head.assertionVersion) > BigInt(assertionVersion)) return;
+        await write();
+      }));
   }
 
   private async clearSwmShareCompleteUnlocked(

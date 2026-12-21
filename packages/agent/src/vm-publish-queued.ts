@@ -1,3 +1,4 @@
+import { recipientCleanupFor } from './internal/recipient-cleanup.js';
 import { afterConfirmedGraphScopedVmPublishV1 } from './internal/confirmed-publish-tail.js';
 import { CG_NOT_REGISTERED_CODE } from '@origintrail-official/dkg-core';
 import type { QueuedKnowledgeAssetVmPublishExecutionOptions } from './internal/knowledge-asset-vm-publish-request.js';
@@ -277,11 +278,20 @@ export class QueuedVmPublishMethods extends DKGAgentBase {
       });
     }
 
+    // Bind to the same agent as the recipient resolver. Wait outside the
+    // writer locks, including when a new grace starts before the optional sweep.
+    const cleanup = recipientCleanupFor(this);
+    const withCurrentShare = (write: () => Promise<void>) => publisher.withCurrentPublishedShare(
+      request.contextGraphId, request.name, agentAddress, request.subGraphName, graphScope, write,
+    );
     const finalized = await finalizeQueuedKnowledgeAssetVmPublish({
       request, seal, result, operationPlan, effectiveAuthor: agentAddress,
       snapshotPrivateRoot, queuedOnChainContextGraphId, onChainCapable, ctx,
     }, {
-      agent: this, publisher, log: this.log,
+      agent: this, log: this.log, withCurrentShare,
+      clearPublishedGraph: (...args) => cleanup.clear(() => publisher.clearPublishedKnowledgeAssetSwm(...args)),
+      clearRemaining: (...args) => cleanup.clear(() => withCurrentShare(() => publisher.clearRemainingSharedMemory(...args))),
+      clearMarker: (...args) => publisher.clearSwmShareComplete(...args),
       observeConfirmedCatalog: input => afterConfirmedGraphScopedVmPublishV1(this, input),
       onPostConfirmationStep: opts?.onPostConfirmationStep,
     });

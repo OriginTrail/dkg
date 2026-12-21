@@ -46,10 +46,13 @@ describe('queued cleanup during the last recipient check', () => {
     await vi.advanceTimersByTimeAsync(3999);
     const late = subject.protectLastRead();
     expect(run).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(1);
-    expect(await first).toBe(true);
+    // Expire the old group and open the next before the waiter resumes.
+    vi.advanceTimersByTime(1);
     const next = subject.protectLastRead();
     const second = subject.clear(run);
+    await Promise.resolve();
+    expect(run).toHaveBeenCalledOnce();
+    expect(await first).toBe(true);
     stalled();
     late();
     await Promise.resolve();

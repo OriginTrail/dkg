@@ -86,6 +86,7 @@ describe('shared named KA VM publication', () => {
       config: confirmedPublicationCatalogConfigV1(false),
       log: { warn: vi.fn(), info: vi.fn() }, gossip: { publish: vi.fn(async () => {}) },
       publisher: { hasSwmShareComplete: async () => true, clearPublishedKnowledgeAssetSwm: clear,
+        withCurrentPublishedShare: async (_cg: string, _name: string, _author: string, _sub: string | undefined, _asset: unknown, run: () => Promise<void>) => run(),
         clearSwmShareComplete: marker, clearRemainingSharedMemory: remainingClear },
       resolveFinalizedAssertionPublishAuthor: async () => author,
       _loadSelectedSWMQuads: async () => quads,
@@ -127,7 +128,8 @@ describe('shared named KA VM publication', () => {
           <http://dkg.io/ontology/assertionGraph> <${expectedVm}> ;
           <http://www.w3.org/ns/prov#wasRevisionOf> <${lifecycle}#assertion-${prior}> .
       } }`)).toMatchObject({ type: 'boolean', value: true });
-      expect(marker).toHaveBeenCalledExactlyOnceWith(contextGraphId, name, author, undefined);
+      expect(marker).toHaveBeenCalledExactlyOnceWith(contextGraphId, name, author, undefined,
+        ...(mode === 'queued' ? [expect.objectContaining({ ual, assertionVersion: '2' })] : []));
     } finally { await store.close(); }
   });
 });

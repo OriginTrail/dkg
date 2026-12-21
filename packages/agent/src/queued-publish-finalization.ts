@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { recipientCleanupFor } from './internal/recipient-cleanup.js';
 import {
   GRAPH_KA_CONTENT_SCOPE_VERSION, contextGraphFinalizationTopic, encodeFinalizationMessage,
   type AssertionSeal, type FinalizationMessageMsg, type Logger, type OperationContext,
@@ -73,8 +72,10 @@ type FinalizationAgentCapabilities = {
 /** Existing capabilities only: the phase owns their arguments, order, and failure handling. */
 interface QueuedPublishFinalizationServices {
   readonly agent: FinalizationAgentCapabilities;
-  readonly publisher: Pick<DKGPublisher,
-    'clearPublishedKnowledgeAssetSwm' | 'clearRemainingSharedMemory' | 'clearSwmShareComplete'>;
+  readonly clearPublishedGraph: DKGPublisher['clearPublishedKnowledgeAssetSwm'];
+  readonly clearRemaining: DKGPublisher['clearRemainingSharedMemory'];
+  readonly clearMarker: DKGPublisher['clearSwmShareComplete'];
+  readonly withCurrentShare: (write: () => Promise<void>) => Promise<void>;
   readonly log: Pick<Logger, 'warn' | 'info'>;
   readonly observeConfirmedCatalog: (input: ConfirmedCatalogObligationInputV1) => Promise<void>;
   readonly onPostConfirmationStep?: LiftJobTailStepObserver;
@@ -102,7 +103,7 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
     kind: 'named-lifecycle',
     identity: { agentAddress: graphScope.agentAddress, kaNumber: BigInt(graphScope.kaNumber) },
   };
-  const { agent, publisher, log } = services;
+  const { agent, log } = services;
   const ended = (step: LiftJobTailStep): void => {
     try { services.onPostConfirmationStep?.(step); } catch { /* observation only */ }
   };
@@ -140,10 +141,10 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
     }
     const operationLabel = operationPlan.kind === 'update' ? 'update' : 'publish';
     const cleanup = await required(async () => {
-      const cleared = await recipientCleanupFor(agent).clear(() => publisher.clearPublishedKnowledgeAssetSwm(
+      const cleared = await services.clearPublishedGraph(
         request.contextGraphId, sharedMemoryScope, request.subGraphName, ctx,
         graphScope.ual, graphScope.assertionVersion,
-      ));
+      );
       return cleared === true;
     }, `Failed to clear published SWM graph after confirmed queued ${operationLabel} of <${lifecycleUri}>`,
     'publishedGraphClear');
@@ -154,15 +155,15 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
       ), 'Failed to retire the legacy SWM boundary after confirmed local VM publish', 'legacySwmRetire');
     }
     if (request.clearSharedMemoryAfter === true) {
-      await required(() => publisher.clearRemainingSharedMemory(
+      await required(() => services.clearRemaining(
         request.contextGraphId, request.subGraphName, ctx,
       ), `Failed to clear remaining SWM after confirmed queued publish of <${lifecycleUri}>`, 'remainingSwmClear');
     }
-    await required(() => agent._stampQueuedKnowledgeAssetVmPublishedLifecycle(
+    await required(() => services.withCurrentShare(() => agent._stampQueuedKnowledgeAssetVmPublishedLifecycle(
       request, result.ual,
       { packedKaId: packedKaId ?? seal.reservedKaId ?? result.onChainResult?.kaId ?? result.kaId,
         priorAssertion: operationPlan.kind === 'update' ? operationPlan.vmCurrentAssertion : undefined },
-    ), `Failed to stamp queued VM lifecycle marker for <${lifecycleUri}>`, 'lifecycleStamp');
+    )), `Failed to stamp queued VM lifecycle marker for <${lifecycleUri}>`, 'lifecycleStamp');
     if (result.onChainResult) {
       // Graph lookup and message construction intentionally precede the best-effort gossip catch.
       const broadcastCgId = queuedOnChainContextGraphId ?? (onChainCapable
@@ -203,8 +204,8 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
       }
       ended('finalizationGossip');
     }
-    await required(() => publisher.clearSwmShareComplete(
-      request.contextGraphId, request.name, agentAddress, request.subGraphName,
+    await required(() => services.clearMarker(
+      request.contextGraphId, request.name, agentAddress, request.subGraphName, graphScope,
     ), `Failed to clear swmShareComplete after queued publish of <${lifecycleUri}>`, 'shareMarkerClear');
   }
   // Records the durable obligation without awaiting private catalog placement. Called for tentative results too.

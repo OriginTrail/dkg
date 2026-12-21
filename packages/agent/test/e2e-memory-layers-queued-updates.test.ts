@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
+import { recipientCleanupFor } from '../src/internal/recipient-cleanup.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -234,6 +235,46 @@ describe('queued named KA UPDATE retry [GH#2482]', () => {
       readWorkspace, dispatch, writeAhead, confirmations, settlement,
     };
   }
+
+  it('keeps a full v3 share publishable when v2 confirms and waits for the last recipient read', async () => {
+    await withUpdateFixture({ label: 'late-v2-cleanup', accessPolicy: 'ownerOnly' }, async (fixture) => {
+      const { agent, cg, name, root, intent, queue, jobId, settlement } = fixture;
+      const owner = intent.agentAddress ?? agent.defaultAgentAddress ?? agent.peerId;
+      const receipt = vi.spyOn(agent, '_writeQueuedKnowledgeAssetVmPublishReceipt');
+      await queue.retryDetailed({ jobId });
+      const cleanup = recipientCleanupFor(agent);
+      const clear = cleanup.clear.bind(cleanup);
+      let release: (() => void) | undefined;
+      const observe = vi.spyOn(cleanup, 'clear').mockImplementationOnce(run => {
+        release = cleanup.protectLastRead();
+        return clear(run);
+      });
+      const pending = queue.processNext('wallet-1');
+      try {
+        await vi.waitFor(() => expect(release).toBeDefined(), { timeout: 15_000 });
+        expect(receipt).toHaveBeenCalledOnce();
+        await agent.assertion.pullFrom(cg, name, 'vm', { onConflict: 'replace' });
+        await agent.assertion.write(cg, name, [
+          { subject: root, predicate: 'http://schema.org/name', object: '"full v3"' },
+        ]);
+        expect((await agent.assertion.finalize(cg, name)).assertionVersion).toBe('3');
+        expect((await agent.assertion.promote(cg, name, { accessPolicy: 'ownerOnly' })).publishReady).toBe(true);
+        expect(await agent.publisher.hasSwmShareComplete(cg, name, owner)).toBe(true);
+      } finally {
+        observe.mockRestore();
+        release?.();
+        await pending;
+      }
+      expect(await pending).toMatchObject({ status: 'finalized', jobId, inclusion: expect.anything() });
+      expect(settlement).not.toHaveBeenCalled();
+      expect(await agent.publisher.hasSwmShareComplete(cg, name, owner)).toBe(true);
+      const next = await agent.resolveFinalizedAssertionVmPublishIntent(cg, name);
+      expect(next.assertionVersion).toBe('3');
+      const nextJob = await queue.enqueueKnowledgeAssetVmPublish(next);
+      const done = await queue.processNext('wallet-1');
+      expect(done, JSON.stringify(done?.failure)).toMatchObject({ jobId: nextJob, status: 'finalized' });
+    });
+  }, 60_000);
 
   it.each<RetryCase>([
     { label: 'owner-only', accessPolicy: 'ownerOnly' },

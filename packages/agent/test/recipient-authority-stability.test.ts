@@ -867,13 +867,19 @@ describe('recipient stability loop under sustained authority churn (GH#3067)', (
         },
       });
       await ready;
+      // A missing release must fail here even if the fallback timer would
+      // eventually let the clear proceed. Do not advance it until teardown.
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       try {
         if (change === 'stable') expectRecipients(await resolve(host), 2);
         else await expect(resolve(host)).rejects.toMatchObject(change === 'roster' ? TRANSPORT_CHANGED : REVISION_MOVED);
+        await Promise.resolve();
+        expect(started).toBe(3);
       } finally {
+        vi.advanceTimersByTime(4_000);
+        vi.useRealTimers();
         await Promise.all(clears);
       }
-      expect(started).toBe(3);
       expect(host.resolveSwmTransportAuthority).toHaveBeenCalledTimes(4);
     },
   );
