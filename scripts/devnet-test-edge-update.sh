@@ -66,7 +66,7 @@ fail() { echo "[edge-update] FAIL: $*" >&2; exit 1; }
 # Tunables (env-overridable).
 # ---------------------------------------------------------------------------
 
-VERDACCIO_PORT="${VERDACCIO_PORT:-4873}"
+source "$REPO_ROOT/scripts/lib/edge-update-registry.sh"
 # Allow the operator to pre-create a scratch root (useful for debugging
 # state between runs); otherwise mktemp.
 SCRATCH_ROOT="${EDGE_UPDATE_SCRATCH:-$(mktemp -d -t dkg-edge-update.XXXXXX)}"
@@ -74,18 +74,15 @@ KEEP_SCRATCH="${EDGE_UPDATE_KEEP_SCRATCH:-0}"
 
 NPM_PREFIX="$SCRATCH_ROOT/npm-global"
 DKG_HOME_DIR="$SCRATCH_ROOT/dkg-home"
-VERDACCIO_STORAGE="$SCRATCH_ROOT/verdaccio-storage"
-VERDACCIO_CONFIG="$SCRATCH_ROOT/verdaccio-config.yaml"
 VERDACCIO_LOG="$SCRATCH_ROOT/verdaccio.log"
-NPMRC="$SCRATCH_ROOT/.npmrc"
 TARBALL_DIR="$SCRATCH_ROOT/tarballs"
 
-mkdir -p "$NPM_PREFIX" "$DKG_HOME_DIR" "$VERDACCIO_STORAGE" "$TARBALL_DIR"
+mkdir -p "$NPM_PREFIX" "$DKG_HOME_DIR" "$TARBALL_DIR"
 
 log "scratch root: $SCRATCH_ROOT"
 log "npm prefix:   $NPM_PREFIX"
 log "DKG_HOME:     $DKG_HOME_DIR"
-log "verdaccio:    http://127.0.0.1:$VERDACCIO_PORT (log: $VERDACCIO_LOG)"
+log "verdaccio:    $EDGE_REGISTRY_URL (log: $VERDACCIO_LOG)"
 
 # ---------------------------------------------------------------------------
 # Cleanup trap.
@@ -127,45 +124,13 @@ trap cleanup EXIT
 # the publish ACL.
 # ---------------------------------------------------------------------------
 
-cat > "$VERDACCIO_CONFIG" <<EOF
-storage: $VERDACCIO_STORAGE
-auth:
-  htpasswd:
-    file: $SCRATCH_ROOT/htpasswd
-    # max_users: -1 disables registration but does NOT disable
-    # anonymous access — \$anonymous below still works.
-    max_users: -1
-uplinks:
-  npmjs:
-    url: https://registry.npmjs.org/
-packages:
-  # First match owns this scope. A missing local tarball must fail.
-  '@origintrail-official/*':
-    access: \$anonymous
-    publish: \$anonymous
-    unpublish: \$anonymous
-  '**':
-    proxy: npmjs
-    access: \$anonymous
-    # Block accidental publishes of unrelated packages.
-    publish: \$authenticated
-log:
-  type: stdout
-  format: pretty
-  level: warn
-EOF
-
-cat > "$NPMRC" <<EOF
-registry=http://127.0.0.1:$VERDACCIO_PORT/
-//127.0.0.1:$VERDACCIO_PORT/:_authToken=anon-token-for-verdaccio
-@origintrail-official:registry=http://127.0.0.1:$VERDACCIO_PORT/
-EOF
+render_edge_registry "$SCRATCH_ROOT"
 
 # PUBLIC_REGISTRY is the upstream we fetch verdaccio's own package
 # from. Required because once `NPM_CONFIG_REGISTRY` flips to the
 # scratch verdaccio (below, after it's up), a cold `npx -y
 # verdaccio@<pin>` would chicken-and-egg itself — npx would try to
-# fetch verdaccio's tarball from `http://127.0.0.1:$VERDACCIO_PORT/`
+# fetch verdaccio's tarball from `${EDGE_REGISTRY_URL}`
 # and get ECONNREFUSED before the registry has been launched.
 PUBLIC_REGISTRY="https://registry.npmjs.org/"
 
@@ -174,7 +139,7 @@ PUBLIC_REGISTRY="https://registry.npmjs.org/"
 # CI without any change in this repo. Bump deliberately by editing
 # this constant; verify the new version against the manual runbook
 # in docs/devnet/EDGE_UPDATE_VALIDATION.md before merging.
-VERDACCIO_VERSION="${VERDACCIO_VERSION:-6.7.2}"
+# The default version is shared with the cold-install test in the registry helper.
 
 # DKG_HOME, NPM_CONFIG_PREFIX, NPM_CONFIG_USERCONFIG can be exported
 # unconditionally — they don't affect the `npx verdaccio` fetch
@@ -197,13 +162,13 @@ log "stage 1: launching verdaccio@$VERDACCIO_VERSION (npx fetch via $PUBLIC_REGI
 # (after verdaccio is reachable) then flips NPM_CONFIG_REGISTRY to
 # the scratch instance for all subsequent npm/dkg invocations.
 NPM_CONFIG_REGISTRY="$PUBLIC_REGISTRY" nohup npx -y "verdaccio@$VERDACCIO_VERSION" \
-  --listen "127.0.0.1:$VERDACCIO_PORT" --config "$VERDACCIO_CONFIG" \
+  --listen "$EDGE_REGISTRY_BIND" --config "$VERDACCIO_CONFIG" \
   >"$VERDACCIO_LOG" 2>&1 &
 VERDACCIO_PID=$!
 
 # Wait for verdaccio to be ready.
 for i in $(seq 1 60); do
-  if curl -fsS "http://127.0.0.1:$VERDACCIO_PORT/-/ping" >/dev/null 2>&1; then
+  if curl -fsS "${EDGE_REGISTRY_URL}-/ping" >/dev/null 2>&1; then
     log "verdaccio up after ${i}s (pid=$VERDACCIO_PID)"
     break
   fi
@@ -212,14 +177,14 @@ for i in $(seq 1 60); do
   fi
   sleep 1
 done
-if ! curl -fsS "http://127.0.0.1:$VERDACCIO_PORT/-/ping" >/dev/null 2>&1; then
+if ! curl -fsS "${EDGE_REGISTRY_URL}-/ping" >/dev/null 2>&1; then
   fail "verdaccio did not respond to /-/ping within 60s — see $VERDACCIO_LOG"
 fi
 
 # Verdaccio is now serving — safe to flip the default registry. Every
 # subsequent npm / dkg invocation in this shell now uses the scratch
 # verdaccio for resolution + publish.
-export NPM_CONFIG_REGISTRY="http://127.0.0.1:$VERDACCIO_PORT/"
+export NPM_CONFIG_REGISTRY="${EDGE_REGISTRY_URL}"
 
 # ---------------------------------------------------------------------------
 # Stage 2 — pack every public workspace package, then a v2 of just the CLI.
@@ -331,7 +296,7 @@ log "published all tarballs"
 # `repository.url` fields), and direct interpolation into `node -e`
 # would let bash expand them before Node ever parses the script.
 # Single-quoting the node script keeps bash out of its body entirely.
-VERSIONS_JSON="$(curl -fsS "http://127.0.0.1:$VERDACCIO_PORT/@origintrail-official%2Fdkg" \
+VERSIONS_JSON="$(curl -fsS "${EDGE_REGISTRY_URL}@origintrail-official%2Fdkg" \
   || fail "verdaccio metadata fetch failed for @origintrail-official/dkg")"
 printf '%s' "$VERSIONS_JSON" | \
   V1_VERSION="$V1_VERSION" V2_VERSION="$V2_VERSION" node -e '
