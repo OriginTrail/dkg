@@ -273,6 +273,17 @@ describe('read-graph checks under concurrent writes', () => {
     expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('ready');
   });
 
+  it('rejects invalid full-check chunk sizes before probing members', async () => {
+    const { store, wholeVm, observer } = await fullFixture();
+    const queries = vi.fn(async () => undefined);
+    observer.before(queries);
+    for (const chunkGraphs of [2.1, 0, -1, Infinity, NaN]) {
+      await expect(checkReadGraph(store, wholeVm, 'full', { chunkGraphs }))
+        .rejects.toThrow('Invalid read-graph check chunk size');
+    }
+    expect(queries).not.toHaveBeenCalled();
+  });
+
   it('yields between stale member rechecks at the configured chunk boundary', async () => {
     const { fixture, store, wholeVm, observer } = await fullFixture();
     let listings = 0, probes = 0, rechecks = 0;

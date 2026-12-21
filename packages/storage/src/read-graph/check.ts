@@ -231,6 +231,7 @@ async function sampled(context: CheckContext, options: ReadGraphCheckOptions): P
 async function full(context: CheckContext, options: ReadGraphCheckOptions): Promise<Verdict> {
   const { reads, layer, target, root } = context;
   const chunk = options.chunkGraphs ?? DEFAULTS.chunkGraphs;
+  if (!Number.isSafeInteger(chunk) || chunk < 1) throw new Error(`Invalid read-graph check chunk size: ${chunk}`);
   const listing = memberGraphListingQuery(target, root);
   const members = await storedMemberGraphs(reads, listing);
   return layer.runtime.locks.observeScope(reads.readGraph, async (scope): Promise<Verdict> => {
