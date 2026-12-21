@@ -371,7 +371,7 @@ pre_curator_count=$(store_subject_count 1 "$PRE_SUBJECT") || fail "cannot inspec
 ok "curator stored the historical SWM asset before N2 joined"
 
 hr "Step 3 — N2 attempts to subscribe before being allowlisted (expect: refused)"
-devnet_wait_subscription "$N2" "$CG_ID" denied 150 5 ||
+devnet_expect_refusal "$N2" "$CG_ID" 150 5 ||
   fail "N2 never received an explicit pre-approval refusal"
 ok "N2 was refused before approval"
 pre_widget_member_count=$(store_subject_count 2 "did:example:widget" \
@@ -475,7 +475,7 @@ hr "Step 7 — N2 subscribes after approval (retry bounded authority reads)"
 # but a just-started devnet may still have a cold finalized authority index.
 # Retry only the documented transient 503; a foreground job's zero delta
 # needs exact historical data in the member's backing store before it passes.
-devnet_wait_subscription "$N2" "$CG_ID" subscribed ||
+devnet_expect_subscription "$N2" "$CG_ID" ||
   fail "N2 did not subscribe after approval"
 ok "N2 subscribed to the registered graph"
 
@@ -639,7 +639,7 @@ done
 ok "N2 holds the curator's exact private SWM triple"
 
 hr "Step 8 — N3 is refused and has no private SWM triple"
-devnet_wait_subscription "$N3" "$CG_ID" denied 150 5 ||
+devnet_expect_refusal "$N3" "$CG_ID" 150 5 ||
   fail "N3 never received an explicit authorization refusal"
 ok "N3's subscription was refused by the private graph's agent gate"
 invite_outsider_privacy "$N3" "$TOKEN" "$SUBJECT" "$CG_ID"

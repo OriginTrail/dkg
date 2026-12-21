@@ -13,6 +13,8 @@ for (const [status, body, expected] of [
   [403, { ...denied, error: 'changed copy' }, 'denied'],
   [503, pending, 'retry'],
   [200, { subscribed: 'cg' }, 'subscribed'],
+  [200, { subscribed: 'cg', catchup: { jobId: 'job-a' } }, 'subscribed:job-a'],
+  [200, { subscribed: 'cg', catchup: { jobId: 'a b' } }],
   [403, { error: 'not authorized' }],
   [503, denied],
   [403, pending],
@@ -25,11 +27,14 @@ for (const [status, body, expected] of [
   [0, denied],
 ]) {
   test(`subscription HTTP ${status} ${JSON.stringify(body)}`, async t => {
-    const server = createServer((request, response) => {
+    const server = createServer(async (request, response) => {
       if (!status) return request.socket.destroy();
       assert.equal(request.method, 'POST');
       assert.equal(request.url, '/api/context-graph/subscribe');
       assert.equal(request.headers.authorization, 'Bearer test');
+      let raw = '';
+      for await (const chunk of request) raw += chunk;
+      assert.deepEqual(JSON.parse(raw), { contextGraphId: 'cg' });
       response.writeHead(status);
       response.end(typeof body === 'string' ? body : JSON.stringify(body));
     });
@@ -67,19 +72,26 @@ for (const exit of [0, 28]) {
   });
 }
 
-for (const [initial, expected, status, data, calls, failure] of [
-  ['denied', 'denied', '', 0, 'probe'],
-  ['denied', 'subscribed', '', 0, 'probe', /Expected subscribed .* observed denied/],
-  ['retry', 'subscribed', '', 0, 'probe sleep probe'],
-  ['subscribed', 'denied', 'denied', 0, 'probe catchup'],
-  ['subscribed', 'denied', 'denied', 1, 'probe catchup', /denied .*dataSynced=1/],
-  ['subscribed', 'denied', 'done', 0, 'probe catchup', /Catch-up done/],
-  ['subscribed', 'denied', 'deferred', 0, 'probe catchup sleep probe'],
-  ['subscribed', 'denied', 'deferred', 1, 'probe catchup', /deferred .*dataSynced=1/],
-  ['always', 'denied', '', 0, 'probe sleep '.repeat(29) + 'probe', /exhausted .*authority unavailable/],
-  ['error', 'denied', '', 0, 'probe', /invalid response/],
+for (const [initial, expected, status, data, shared, calls, failure] of [
+  ['denied', 'denied', '', 0, 0, 'probe'],
+  ['denied', 'subscribed', '', 0, 0, 'probe', /Expected subscribed .* observed denied/],
+  ['retry', 'subscribed', '', 0, 0, 'probe sleep probe'],
+  ['subscribed', 'denied', 'denied', 0, 0, 'probe catchup'],
+  ['subscribed', 'denied', 'denied', 1, 0, 'probe catchup', /denied .*dataSynced=1/],
+  ['subscribed', 'denied', 'done', 0, 0, 'probe catchup', /Catch-up done/],
+  ['subscribed', 'denied', 'deferred', 0, 0, 'probe catchup sleep probe'],
+  ['subscribed', 'denied', 'deferred', 1, 0, 'probe catchup', /deferred .*dataSynced=1/],
+  ['subscribed', 'subscribed', '', 0, 0, 'probe'],
+  ['subscribed', 'denied', 'denied', 0, 1, 'probe catchup', /sharedMemorySynced=1/],
+  ['subscribed', 'denied', 'deferred', 0, 1, 'probe catchup', /sharedMemorySynced=1/],
+  ['subscribed', 'denied', 'unreachable', 0, 0, 'probe catchup sleep probe'],
+  ['subscribed', 'denied', 'unreachable', 1, 0, 'probe catchup', /dataSynced=1/],
+  ['subscribed', 'denied', 'unreachable', 0, undefined, 'probe catchup', /sharedMemorySynced=None/],
+  ['missing', 'denied', '', 0, 0, 'probe', /Expected denial or catch-up job/],
+  ['always', 'denied', '', 0, 0, 'probe sleep '.repeat(29) + 'probe', /exhausted .*authority unavailable/],
+  ['error', 'denied', '', 0, 0, 'probe', /invalid response/],
 ]) {
-  test(`waiting for ${expected} after ${initial} ${status} with ${data} rows`, () => {
+  test(`waiting for ${expected} after ${initial} ${status} with ${data} regular and ${shared} shared rows`, () => {
     const result = spawnSync('bash', ['-c', `
       set -euo pipefail
       source "$1"
@@ -90,17 +102,39 @@ for (const [initial, expected, status, data, calls, failure] of [
         case "$probe" in
           error) echo "invalid response" >&2; return 1 ;;
           always) echo retry ;;
+          missing) echo subscribed ;;
+          subscribed) echo subscribed:job-a ;;
           *) echo "$probe" ;;
         esac
       }
-      curl() { echo catchup >&2; echo "$BODY"; }
+      curl() {
+        [[ " $* " == *" --data-urlencode contextGraphId=cg "* ]] || return 3
+        [[ " $* " == *" --data-urlencode jobId=job-a "* ]] || return 4
+        [[ " $* " =~ " --max-time "[1-9][0-9]*" " ]] || return 5
+        echo catchup >&2
+        echo "$BODY"
+      }
       sleep() { echo sleep >&2; if [ "$probe" != always ]; then probe="$WANTED"; fi; }
       WANTED="$3"
-      devnet_wait_subscription node cg "$3"
+      if [ "$3" = subscribed ]; then devnet_expect_subscription node cg
+      else devnet_expect_refusal node cg 15 1; fi
     `, 'test', helper, initial, expected], { encoding: 'utf8',
-      env: { PATH: process.env.PATH, BODY: JSON.stringify({ status, result: { dataSynced: data, sharedMemorySynced: 0 } }) } });
+      env: { PATH: process.env.PATH, BODY: JSON.stringify({ status, contextGraphId: 'cg', jobId: 'job-a',
+        result: { dataSynced: data, sharedMemorySynced: shared } }) } });
     assert.equal(result.status === 0, !failure, result.stderr);
     if (failure) assert.match(result.stderr, failure);
     assert.equal(result.stderr.split('\n').filter(x => /^(probe|catchup|sleep)$/.test(x)).join(' '), calls);
   });
 }
+
+test('an expired deadline never starts a catch-up request', () => {
+  const result = spawnSync('bash', ['-c', `
+    source "$1"
+    TOKEN=test
+    curl() { echo unexpected >&2; return 1; }
+    devnet_check_catchup_denied node cg job-a 0 1
+  `, 'test', helper], { encoding: 'utf8' });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Timed out/);
+  assert.doesNotMatch(result.stderr, /unexpected/);
+});

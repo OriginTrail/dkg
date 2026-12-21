@@ -151,7 +151,7 @@ else
 fi
 
 hr "Step 2 — N2 attempts to subscribe (expect refused)"
-devnet_wait_subscription "$N2" "$CG_ID" denied 90 1.5 ||
+devnet_expect_refusal "$N2" "$CG_ID" 90 1.5 ||
   fail "N2 never received an explicit pre-approval refusal"
 ok "N2 was refused before approval"
 
