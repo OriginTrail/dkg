@@ -534,13 +534,13 @@ export {
   type ViewSemantics,
   type ViewSemanticsSettings,
 } from './read-graph/settings.js';
+export { withReadGraphBackgroundSlot } from './read-graph/background-slot.js';
 export {
   DEFAULT_READ_GRAPH_BATCHING,
   ReadGraphJobError,
   buildReadGraph,
   markReadGraphDirty,
   refreshReadGraphRegistry,
-  withReadGraphBackgroundSlot,
   readGraphEnumerationRoots,
   readStoredReadGraphRow,
   removeReadGraph,

@@ -8,7 +8,7 @@ import { OxigraphStore } from '../src/adapters/oxigraph.js';
 import { GraphSetIndexStore } from '../src/graph-set-index-store.js';
 import { checkReadGraph, memberGraphListingQuery, readGraphCheckCounting } from '../src/read-graph/check.js';
 import { ReadGraphCheckSchedule, startReadGraphChecks } from '../src/read-graph/check-schedule.js';
-import { withReadGraphBackgroundSlot } from '../src/read-graph/rebuild.js';
+import { withReadGraphBackgroundSlot } from '../src/read-graph/background-slot.js';
 import { missingReadGraphMethods } from '../src/read-graph/adapter-contract.js';
 import { parseReadGraphIri } from '@origintrail-official/dkg-core';
 import { readGraphMembership } from '../src/read-graph/membership.js';

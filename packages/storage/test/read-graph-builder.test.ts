@@ -8,6 +8,7 @@ import { MemoryLayer, readGraphIri, readScope, type ReadGraphKey } from '@origin
 import { OxigraphStore } from '../src/adapters/oxigraph.js';
 import { mayHoldReadGraphPartitions } from '../src/read-graph-partition-marker.js';
 import { missingReadGraphMethods } from '../src/read-graph/adapter-contract.js';
+import { withReadGraphBackgroundSlot } from '../src/read-graph/background-slot.js';
 import { guardReadGraphPartition, storeMayHoldReadGraphPartitions } from '../src/read-graph-partition-store.js';
 import { ReadGraphBuilder } from '../src/read-graph/builder.js';
 import { checkReadGraph, memberGraphListingQuery } from '../src/read-graph/check.js';
@@ -30,7 +31,6 @@ import {
   removeReadGraph,
   repairReadGraph,
   ReadGraphJobError,
-  withReadGraphBackgroundSlot,
   type ReadGraphJobContext,
 } from '../src/read-graph/rebuild.js';
 import { readReadGraphRegistry } from '../src/read-graph/registry.js';
@@ -61,6 +61,7 @@ import {
   recordedWorkingMemoryIdentity,
 } from '../src/read-graph/working-memory-identity.js';
 import { noteReadGraphStoreRestored } from '../src/read-graph/store-restored.js';
+import { StoreOperationTimeoutError } from '../src/store-operation-timeout.js';
 import { registerStoreRecoveryGeneration } from '../src/store-recovery-generation.js';
 import type { Quad, QueryOptions, TripleStore, UpdateOptions } from '../src/triple-store.js';
 import { AGENT, isLayerMember, layerFixture, P, q, readyRow, type LayerFixture } from './helpers/read-graph-layer-conformance.js';
@@ -343,9 +344,10 @@ describe('building a read graph', () => {
     expect(seen).toEqual(['building']);
     expect((await readStoredReadGraphRow(adapter, readGraph)).row?.state).toBe('ready');
     expect(layer.runtime.mirror.get(readGraph)?.state).toBe('building');
-    // The next build finds the stored row and the mirror apart, marks the row dirty and builds it again.
-    expect(await buildReadGraph(context, key)).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
-    expect(seen).toEqual(['building', 'rebuilding']);
+    // Writes go on being maintained. The next build finds the first one's publication stored, and has nothing left to do.
+    await context.store.insert([q('urn:s:between', '"written between the two builds"', fixture.root)]);
+    expect(await buildReadGraph(context, key)).toMatchObject({ outcome: 'current', batches: 0, row: { state: 'ready' } });
+    expect(seen).toEqual(['building']);
     expect(layer.runtime.mirror.get(readGraph)?.state).toBe('ready');
     await expectUnion(adapter, layer, fixture, key);
   });
@@ -902,6 +904,47 @@ describe('marking a read graph dirty', () => {
 });
 
 describe('installing the working-memory identity rule', () => {
+  it.each(['building', 'ready'])('keeps a working-memory invalidation during the %s write while an earlier mark waits', async state => {
+    const { adapter, fixture, layer, context } = await open();
+    const key = fixture.keys[3]!;
+    const target = fixture.readGraphs.agentWm;
+    const first = layerFixture('another-context').readGraphs.agentWm;
+    await installWorkingMemoryIdentity(context, { defaultAgentAddress: AGENT, peerId: 'peer-1' });
+    await adapter.update!(readGraphStateCompareAndSet(undefined, readyRow(first, 4)));
+    layer.runtime.mirror.set(readyRow(first, 4));
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let changing: ReturnType<typeof installWorkingMemoryIdentity> | undefined;
+    let heldFirst = false;
+    let published = false;
+    adapter.onUpdate = sparql => {
+      if (sparql.includes(first) && sparql.includes('"dirty"')) {
+        heldFirst = true;
+        return held;
+      }
+      if (!sparql.includes(target)) return;
+      if (sparql.includes('"ready"')) published = true;
+      if (changing || !sparql.includes(`"${state}"`)) return;
+      changing = installWorkingMemoryIdentity(context, { defaultAgentAddress: `0x${'cd'.repeat(20)}`, peerId: 'peer-1' });
+      expect(layer.runtime.mirror.get(target)?.state).toBe('dirty');
+    };
+    try {
+      const result = await buildReadGraph(context, key);
+      expect(heldFirst).toBe(true);
+      expect(result.outcome).toBe('lost');
+      expect(layer.runtime.mirror.get(target)?.state).toBe('dirty');
+      expect(servingReadGraphGeneration(layer.runtime.mirror.get(target))).toBeUndefined();
+      expect(published).toBe(state === 'ready');
+    } finally {
+      release();
+      await changing;
+      adapter.onUpdate = undefined;
+    }
+    expect((await storedRows(adapter))[target]).toMatch(/^dirty@/);
+    expect((await buildReadGraph(context, key)).outcome).toBe('done');
+    await expectUnion(adapter, layer, fixture, key);
+  });
+
   it('marks dirty the working-memory read graphs whose agent owns other addresses under the new rule, and records it', async () => {
     const { adapter, fixture, layer, context, dataDir } = await open();
     const { wholeVm, agentWm } = fixture.readGraphs;
@@ -1112,6 +1155,38 @@ describe('installing the working-memory identity rule', () => {
     expect((await storedRows(adapter))[readGraphIri(working)]).toMatch(/^ready@/);
   });
 
+  it('reaches a first build at any point: what serves after it holds only the drafts its agent owns then', async () => {
+    const first = { defaultAgentAddress: AGENT, peerId: 'peer-1' };
+    const second = { defaultAgentAddress: `0x${'cd'.repeat(20)}`, peerId: 'peer-1' };
+    let at = 0;
+    // The last round is a build that ends before look number `at`.
+    for (let reached = true; reached;) {
+      at += 1;
+      const { adapter, fixture, layer, context } = await open();
+      const working = fixture.keys.find((key) => key.layer === MemoryLayer.WorkingMemory)!;
+      // A draft written under the peer ID: AGENT owns it under the first identity, and no longer under the second.
+      await adapter.insert([q('urn:s:peer', '"peer"', `${fixture.root}/_working_memory/peer-1/8`)]);
+      expect(await installWorkingMemoryIdentity(context, first)).toEqual({ marked: [], recorded: true });
+      // The second is installed as soon as the code that takes look number `at` at the registry awaits anything.
+      const { registries } = layer.runtime;
+      const look = registries.get.bind(registries);
+      let installing: Promise<unknown> | undefined;
+      let taken = 0;
+      registries.get = (contextGraphId) => {
+        if ((taken += 1) === at) queueMicrotask(() => { installing = installWorkingMemoryIdentity(context, second); });
+        return look(contextGraphId);
+      };
+      await buildReadGraph(context, working);
+      registries.get = look;
+      reached = installing !== undefined;
+      await installing;
+      if (servingReadGraphGeneration(layer.runtime.mirror.get(readGraphIri(working))) !== undefined) await expectUnion(adapter, layer, fixture, working);
+      expect(await buildReadGraph(context, working), `look ${at}`).toMatchObject({ row: { state: 'ready' } });
+      await expectUnion(adapter, layer, fixture, working);
+    }
+    expect(at).toBeGreaterThan(2);
+  });
+
   it('holds working-memory read graphs while the record of the identity before cannot be reached, as while it cannot be removed', async () => {
     const { fixture, context, dataDir } = await open();
     const working = fixture.keys.find((key) => key.layer === MemoryLayer.WorkingMemory)!;
@@ -1223,6 +1298,53 @@ describe('removing a read graph', () => {
     await store.insert([q('urn:s:after', '"a"', fixture.graphs[1]!)]);
     expect(await triplesOf(adapter, wholeVm)).toEqual([]);
     expect(await removeReadGraph(context, wholeVm)).toMatchObject({ outcome: 'current' });
+  });
+
+  it.each([
+    ['removed its row and confirmation failed', undefined, 'current', false],
+    ['left its row and confirmation failed', 'dirty', 'done', false],
+    ['removed its row and confirmed it', undefined, 'current', true],
+  ] as const)('checks the row after a removal timeout when the store %s', async (_, left, again, confirmed) => {
+    const { adapter, fixture, layer, store, context } = await open();
+    const [vm] = fixture.keys as [ReadGraphKey];
+    const { wholeVm } = fixture.readGraphs;
+    expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'done' });
+    const timeout = (operation: 'query' | 'update') => new StoreOperationTimeoutError({ backend: 'oxigraph', operation, outcome: 'indeterminate' });
+    let sent = false;
+    adapter.onUpdate = async (sparql) => {
+      if (!sparql.includes('?field ?value')) return;
+      sent = true;
+      if (left === undefined) await OxigraphStore.prototype.update.call(adapter, sparql);
+      throw timeout('update');
+    };
+    const query = adapter.query.bind(adapter);
+    const readFailure = timeout('query');
+    let verified = false;
+    const reads = vi.spyOn(adapter, 'query').mockImplementation(async (sparql, options) => {
+      if (sent && sparql === readGraphStateRowQuery(wholeVm)) {
+        verified = true;
+        if (!confirmed) throw readFailure;
+      }
+      return query(sparql, options);
+    });
+    const removal = removeReadGraph(context, wholeVm);
+    if (confirmed) await expect(removal).resolves.toMatchObject({ outcome: 'done', row: undefined });
+    else await expect(removal).rejects.toBe(readFailure);
+    expect(sent).toBe(true);
+    expect(verified).toBe(true);
+    adapter.onUpdate = undefined;
+    reads.mockRestore();
+    expect(layer.runtime.mirror.get(wholeVm)).toBeUndefined();
+    // No write fills it again, and the builder, which wants no read graph, builds none.
+    await store.insert([q('urn:s:after', '"a"', fixture.graphs[1]!)]);
+    const builder = new ReadGraphBuilder({ store, wanted: () => [], intervalMs: 60_000, batching: context.batching });
+    builder.start();
+    await builder.whenIdle();
+    await builder.close();
+    expect(await triplesOf(adapter, wholeVm)).toEqual([]);
+    expect((await readStoredReadGraphRow(adapter, wholeVm)).row?.state).toBe(left);
+    expect(await removeReadGraph(context, wholeVm)).toMatchObject({ outcome: again, row: undefined });
+    expect(await storedRows(adapter)).toEqual({});
   });
 
   it('ends a drop whose fence no longer matches the stored row, which no batch could then empty', async () => {

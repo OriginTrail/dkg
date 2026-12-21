@@ -6,6 +6,18 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ### Fixed
 
+- A read-graph build can now retry its check for remaining triples when
+  the store queue times out before sending the query. A brief queue delay
+  previously sent the whole build into backoff.
+- A read-graph build now sends a copy or drop batch again when the batch
+  waited too long in the node's store queue and was never sent. Before, one
+  such wait ended the build, and the next one read a large member graph
+  again from its start. Its other steps are taken again the same way, and
+  writes to its member graphs go on between two tries.
+- A read-graph build no longer loses what it copied when the store fails
+  as the build publishes the read graph, or as a later build takes over its
+  progress. Before, two such failures in a row made the next build empty
+  the read graph and start over.
 - A read-graph build or removal sizes each batch by the time its own work
   takes, no longer counting its wait for the read graph while writes to
   the read graph's member graphs go first. On a node with steady writes,
