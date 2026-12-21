@@ -21,7 +21,7 @@
  * request it sends today.
  */
 
-import type { QueryOptions, TripleStore } from '../triple-store.js';
+import type { QueryOptions, SelectResult, TripleStore } from '../triple-store.js';
 
 /** How a store with read graphs treats one method of {@link TripleStore}. */
 export type ReadGraphMaintenance =
@@ -178,8 +178,8 @@ export interface ReadGraphAdapterCapabilities {
    */
   readonly memberPages?: 'offset' | 'stream';
   /**
-   * The time one batch of a read-graph job should take on this engine (`ReadGraphBatching.targetBatchMs` in
-   * `./rebuild.ts`), where the job's own batching names none. Absent means the job's default. A batch grows only while
+   * The time one batch of a read-graph job should take on this engine (`ReadGraphBatching.targetBatchMs`), where the
+   * job's own batching names none. Absent, or not a positive number, means the job's default. A batch grows only while
    * it takes under a quarter of its target and halves when it takes longer, so an engine whose smallest batch takes
    * about that quarter declares a longer target: at the default its batches shrink to one member graph and stay there.
    */
@@ -194,9 +194,18 @@ export interface SelectRowStream {
   cancel(): Promise<void>;
 }
 
-/** An adapter that declares `memberPages: 'stream'`: it sends one SELECT and streams its rows. */
+/** The reads of an adapter that declares `memberPages: 'stream'`, each admitted like any read of the store. */
 export interface ReadGraphStreamingAdapter {
+  /** One SELECT, its rows streamed. */
   streamSelect(sparql: string, options?: QueryOptions): Promise<SelectRowStream>;
+  /**
+   * One SELECT that may take minutes before it answers, read whole: the count that ends a copy from a streamed read. It
+   * answers from one state of the store, whatever writes land while it runs, and no other request waits for it: once it
+   * is sent it holds none of the store's slots, so it may take longer than the store gives one operation. Nothing bounds
+   * how many run at once: the builder, its one caller, runs one job at a time. Absent, the count is an ordinary `query`
+   * under the read graph's lock, for which the writes to its members wait.
+   */
+  longSelect?(sparql: string, options?: QueryOptions): Promise<SelectResult>;
 }
 
 /** The streamed reads of a store object, or `undefined` when it has none. */
@@ -215,6 +224,12 @@ export function readGraphCapabilitiesOf(store: unknown): ReadGraphAdapterCapabil
   if (typeof store !== 'object' || store === null || !('readGraphCapabilities' in store)) return undefined;
   const capabilities = (store as Partial<ReadGraphCapableAdapter>).readGraphCapabilities;
   return typeof capabilities === 'object' && capabilities !== null ? capabilities : undefined;
+}
+
+/** The batch target an adapter declares ({@link ReadGraphAdapterCapabilities.batchTargetMs}), where it is a positive number. */
+export function declaredBatchTargetMs(capabilities: ReadGraphAdapterCapabilities | undefined): number | undefined {
+  const ms = capabilities?.batchTargetMs;
+  return ms !== undefined && Number.isFinite(ms) && ms > 0 ? ms : undefined;
 }
 
 /**
