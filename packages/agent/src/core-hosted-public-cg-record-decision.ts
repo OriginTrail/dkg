@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { isAdmittedContextGraphSubscription } from './context-graph-subscription-policy.js';
 import type { ContextGraphSub } from './dkg-agent-types.js';
 
 /**
@@ -80,4 +81,18 @@ export function isCoreHostedPublicCgRecorded(
   onChainId: string,
 ): boolean {
   return existing?.coreHosted === true && existing.onChainId === onChainId;
+}
+
+/** Check the same live row before each chain read and before committing. */
+export function classifyCoreHosting(
+  existing: ContextGraphSub | undefined, id: string,
+  facts: { installing: boolean; dormant: boolean; verified: boolean; nameConflict(): boolean },
+): 'already-recorded' | 'namespace-conflict' | 'binding-pending' | 'dormant' | undefined {
+  if (facts.installing) return 'dormant';
+  if (isCoreHostedPublicCgRecorded(existing, id)) return 'already-recorded';
+  if (facts.nameConflict()) return 'namespace-conflict';
+  if (facts.dormant && !isAdmittedContextGraphSubscription(existing)) return 'dormant';
+  if (!existing?.subscribed) return undefined;
+  if (existing.onChainId === undefined) return facts.verified ? undefined : 'binding-pending';
+  return existing.onChainId === id ? undefined : 'namespace-conflict';
 }

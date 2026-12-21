@@ -226,7 +226,7 @@ describe('duplicate Context Graph name hash observations', () => {
     expect(f.internals.onChainContextGraphFacts.get(FOREIGN_ID)?.owner).toBe(FOREIGN_OWNER);
   });
 
-  it.each(['metadata', 'member', 'host', 'recorded', 'reinstalled'] as const)(
+  it.each(['metadata', 'member', 'host', 'recorded', 'reinstalled', 'recreated'] as const)(
     'checks the current %s row after a suspended retired-host liveness read', async (change) => {
       const f = await fixture(true);
       const target = await f.chain.createOnChainContextGraph({ accessPolicy: 0, publishPolicy: 1, nameHash: NAME_HASH });
@@ -237,6 +237,8 @@ describe('duplicate Context Graph name hash observations', () => {
         value === BigInt(OWNED_ID) ? retirement : true);
       const attempt = f.internals.recordCoreHostedPublicCg(id, LOCAL_ID, { nudge: false });
       await vi.waitFor(() => expect(active).toHaveBeenCalledWith(BigInt(OWNED_ID)));
+      const generation = f.internals.contextGraphBindingState.capture(LOCAL_ID);
+      if (change === 'recreated') f.internals.subscribedContextGraphs.delete(LOCAL_ID);
       if (change === 'reinstalled') {
         const other = { ...f.subscription };
         f.internals.bindSubscriptionOnChainId(LOCAL_ID, other, '978');
@@ -247,13 +249,17 @@ describe('duplicate Context Graph name hash observations', () => {
       }
       const row = f.internals.setContextGraphSubscription(LOCAL_ID, {
         ...f.subscription, name: 'New display name', subscribed: change === 'member',
-        onChainId: change === 'metadata' || change === 'reinstalled' ? OWNED_ID : change === 'recorded' ? id : '978',
+        onChainId: change === 'metadata' || change === 'reinstalled' || change === 'recreated' ? OWNED_ID : change === 'recorded' ? id : '978',
       });
       await f.drainPersistence();
       const saves = f.save.mock.calls.length;
       expect(saves).toBeGreaterThan(0);
       const cursor = { ...f.cursor };
       f.internals.reconcileCursors.set(LOCAL_ID, cursor);
+      if (change === 'recreated') {
+        expect(row.onChainId).toBe(OWNED_ID);
+        expect(f.internals.contextGraphBindingState.capture(LOCAL_ID)).toBe(generation);
+      }
       release(false);
       const outcome = await attempt;
       await f.drainPersistence();
@@ -266,7 +272,7 @@ describe('duplicate Context Graph name hash observations', () => {
         expect(f.internals.reconcileCursors.has(LOCAL_ID)).toBe(false);
         expect(f.save).toHaveBeenLastCalledWith(expect.objectContaining({ onChainId: id, name: 'New display name' }));
       } else {
-        expect(outcome).toBe({ member: 'namespace-conflict', reinstalled: 'binding-pending', host: 'binding-pending', recorded: 'already-recorded' }[change]);
+        expect(outcome).toBe({ member: 'namespace-conflict', reinstalled: 'binding-pending', recreated: 'binding-pending', host: 'binding-pending', recorded: 'already-recorded' }[change]);
         expect(f.internals.subscribedContextGraphs.get(LOCAL_ID)).toBe(row);
         expect(f.internals.reconcileCursors.get(LOCAL_ID)).toBe(cursor);
         expect(f.save).toHaveBeenCalledTimes(saves);

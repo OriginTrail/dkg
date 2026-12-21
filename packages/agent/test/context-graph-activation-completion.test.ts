@@ -109,6 +109,27 @@ it.each(['synced', 'metaSynced'] as const)('rolls back an owned provisional row 
   expect(events).toHaveLength(1);
 });
 
+it('defers StorageACK hosting until the persisted activation releases its row', async () => {
+  const { a, row, id, events } = await fixture();
+  vi.spyOn(a, 'vmReconcileEnabled').mockReturnValue(true);
+  vi.spyOn(a, 'readCoreHostedPublicCgAccessPolicy').mockResolvedValue(0);
+  const gate = Promise.withResolvers<void>();
+  const activation = a.activatePersistedContextGraphSubscriptionRecord(row, { prepare: () => gate.promise });
+  const waiting = a.contextGraphSubscriptionActivations.wait(id, new AbortController().signal);
+  const provisional = a.subscribedContextGraphs.get(id);
+  const ack = () => a.recordCoreHostedPublicCg('7', id, { nudge: false });
+  await expect(ack()).resolves.toBe('dormant');
+  expect(a.subscribedContextGraphs.get(id)).toBe(provisional);
+  gate.resolve();
+  const committed = await activation;
+  await expect(waiting).resolves.toEqual({ kind: 'committed', subscription: committed });
+  expect(events).toHaveLength(1);
+  expect(a.contextGraphSubscriptionDormancyById.has(id)).toBe(false);
+  await expect(ack()).resolves.toBe('recorded');
+  expect(a.subscribedContextGraphs.get(id)).toMatchObject({ subscribed: true, coreHosted: true, onChainId: '7' });
+  expect(committed.coreHosted).not.toBe(true);
+});
+
 it('preserves an installing activation across an ordinary no-op persistence acknowledgement', async () => {
   const { a, id, row, events } = await fixture();
   const gate = Promise.withResolvers<void>();
@@ -121,7 +142,7 @@ it('preserves an installing activation across an ordinary no-op persistence ackn
   expect(events).toEqual([]);
   gate.resolve();
   const committed = await activation;
-  expect(committed).toEqual(provisional);
+  expect(committed).toBe(provisional);
   expect(a.subscribedContextGraphs.get(id)).toBe(committed);
   await expect(waiting).resolves.toEqual({ kind: 'committed', subscription: committed });
   expect(events).toEqual([{ dormant: false, pending: false, slot: true, activated: 1 }]);

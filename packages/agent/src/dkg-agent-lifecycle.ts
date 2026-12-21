@@ -7762,7 +7762,6 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     return this.writeContextGraphSubscription(contextGraphId, next, options).subscription;
   }
 
-  /** Project once, then apply all effects synchronously through their existing owners. */
   writeContextGraphSubscription(this: DKGAgent,
     contextGraphId: string, next: ContextGraphSubInput, options?: ContextGraphSubscriptionWriteOptions,
   ): SubscriptionWriteResult {
@@ -7782,6 +7781,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       this.log.info(createOperationContext('system'),
         `Promoted wire-only Context Graph ${adoptedWire.id.slice(0, 18)}… to local identity "${contextGraphId}"`);
     }
+    if (previous && options?.verifiedHostBinding) this.bindSubscriptionOnChainId(contextGraphId, { ...previous }, options.verifiedHostBinding);
     if (plan.continuesLine) continueContextGraphSubscriptionLine(previous!, canonicalNext);
     const bindingFacts = this.contextGraphBindingState.applySubscriptionTransition(contextGraphId, previous, canonicalNext, nextWireId);
     if (previousWireId !== nextWireId && this.wireIdToLocalCgId.get(previousWireId) === contextGraphId)
@@ -8606,8 +8606,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       persistMembership: (id) => this.persistLocalNodeMembership(id, 'rehydrated-subscription'),
       persistBinding: (id, subscription, syncScoped, isCurrent) =>
         this.persistContextGraphSubscriptionStrict(id, subscription, syncScoped, isCurrent),
-      commit: (id) => {
-        const { subscription, adoptedWire } = this.writeContextGraphSubscription(id, { ...this.subscribedContextGraphs.get(id)! }, {
+      commit: (id, current) => {
+        const { subscription, adoptedWire } = this.writeContextGraphSubscription(id, current, { activationCommit: true,
           persist: false, preserveAdmittedWireBinding: true, retireNamePlaceholder: true,
         });
         if (adoptedWire) void this.persistContextGraphSubscription(id, { retiredNamePredecessor: adoptedWire });

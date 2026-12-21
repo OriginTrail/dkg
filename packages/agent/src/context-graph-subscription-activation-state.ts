@@ -324,6 +324,10 @@ export class ContextGraphSubscriptionActivations {
       throw error;
     }
   }
+  isInstalling(id: string): boolean {
+    return this.pending.get(id)?.phase.kind === 'installing';
+  }
+
   private isInstalled(attempt: ActivationAttempt): boolean {
     const phase = attempt.phase;
     const live = this.ports.subscribedContextGraphs.get(attempt.intent.id);
@@ -354,11 +358,13 @@ export class ContextGraphSubscriptionActivations {
     if (sameSubscriptionIntent(attempt.intent, record)) attempt.repaired = { ...record };
   }
   /** One owner commits bookkeeping, settles waiters, then publishes activation. */
-  private commit(attempt: ActivationAttempt, write: (id: string) => ContextGraphSub): ContextGraphSub {
+  private commit(attempt: ActivationAttempt, write: (id: string, current: ContextGraphSub) => ContextGraphSub): ContextGraphSub {
     const ports = this.ports, id = attempt.intent.id;
     // Fence the old owner before the verified transition retires any wire custody.
     this.assertInstalled(attempt);
-    const live = write(id);
+    const current = ports.subscribedContextGraphs.get(id);
+    if (!current) throw changed();
+    const live = write(id, current);
     // The canonical setter may legitimately start a new line when it adopts
     // verified Core hosting. The canonical write returns its committed row.
     if (this.pending.get(id) !== attempt || ports.subscribedContextGraphs.get(id) !== live

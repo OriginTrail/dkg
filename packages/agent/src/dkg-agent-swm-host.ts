@@ -156,7 +156,7 @@ import {
 } from '@origintrail-official/dkg-query';
 import { DKGAgentWallet, type AgentWallet } from './agent-wallet.js';
 import {
-  isCoreHostedPublicCgRecorded,
+  classifyCoreHosting, isCoreHostedPublicCgRecorded,
   resolveCoreHostedPublicCgLocalId,
   type CoreHostedPublicCgRecordOutcome,
 } from './core-hosted-public-cg-record-decision.js';
@@ -2888,47 +2888,22 @@ export class SwmHostModeMethods extends DKGAgentBase {
     const alreadyRecorded = () => options.durable === true
       ? this.persistCoreHostedPublicCgStrict(localCgId, numericStr, recordingGeneration)
       : Promise.resolve('already-recorded' as const);
-    // Pre-read guards that need no chain: a dormant persisted row, and a
-    // member subscription whose own binding is missing or points elsewhere.
-    const blocked = (): CoreHostedPublicCgRecordOutcome | undefined => {
-      // A cleartext namespace for a graph whose committed name hash this node
-      // already holds (a #2744 name-hash placeholder, or a bound cleartext
-      // row) must be that name; anything else would split the graph across
-      // namespaces. The placeholder is then left alone.
-      if (localCgId !== numericStr) {
-        const mapped = this.resolveLocalCgIdByOnChainId(numeric);
-        const committed = mapped === null ? undefined : this.subscribedContextGraphs.get(mapped)?.onChainHash;
-        if (
-          committed !== undefined
-          && this.contextGraphWireId(committed) !== this.contextGraphNameCommitment(localCgId)
-        ) {
-          return 'namespace-conflict';
-        }
-      }
-      const existing = this.subscribedContextGraphs.get(localCgId);
-      if (this.contextGraphSubscriptionDormancyById.has(localCgId)
-        && !isAdmittedContextGraphSubscription(existing)) return 'dormant';
-      if (existing === undefined) return undefined;
-      if (!existing.subscribed) return undefined;
-      if (existing.onChainId === undefined) {
-        return options.namespaceVerified === true || localCgId === numericStr ? undefined : 'binding-pending';
-      }
-      return existing.onChainId === numericStr ? undefined : 'namespace-conflict';
+    const check = (row: ContextGraphSub | undefined) => {
+      const outcome = classifyCoreHosting(row, numericStr, {
+        installing: this.contextGraphSubscriptionActivations.isInstalling(localCgId),
+        dormant: this.contextGraphSubscriptionDormancyById.has(localCgId),
+        verified: options.namespaceVerified === true || localCgId === numericStr,
+        nameConflict: () => {
+          if (localCgId === numericStr) return false;
+          const mapped = this.resolveLocalCgIdByOnChainId(numeric);
+          const committed = mapped === null ? undefined : this.subscribedContextGraphs.get(mapped)?.onChainHash;
+          return committed !== undefined && this.contextGraphWireId(committed) !== this.contextGraphNameCommitment(localCgId);
+        },
+      });
+      return outcome === 'already-recorded' ? alreadyRecorded() : outcome;
     };
-
-    // Chain-free early-out BEFORE the reads. This hook fires ahead of EVERY
-    // StorageACK sign, so checking "already recorded" only after the liveness +
-    // policy reads cost two RPC requests per ACK forever on a hosted public CG,
-    // just to reach a no-op. Nothing is decided here: the row was recorded from
-    // a live-then-policy read on its first observation, and an already-recorded
-    // row is left untouched whatever the chain says now. Every path that can
-    // still RECORD a graph falls through to the fresh reads below.
-    if (isCoreHostedPublicCgRecorded(
-      this.subscribedContextGraphs.get(localCgId),
-      numericStr,
-    )) return alreadyRecorded();
-    const blockedBeforeRead = blocked();
-    if (blockedBeforeRead !== undefined) return blockedBeforeRead;
+    const before = check(this.subscribedContextGraphs.get(localCgId));
+    if (before !== undefined) return before;
 
     // Existence-gated read when the adapter exposes liveness; otherwise use
     // the ACK-backed compatibility path because signing a StorageACK proves
@@ -2941,8 +2916,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     // Re-checked after the await: a concurrent first ACK may have recorded it,
     // or rehydration may have activated the namespace's persisted row.
     let existing = this.subscribedContextGraphs.get(localCgId);
-    if (isCoreHostedPublicCgRecorded(existing, numericStr)) return alreadyRecorded();
-    const blockedAfterRead = blocked();
+    const blockedAfterRead = check(existing);
     if (blockedAfterRead !== undefined) return blockedAfterRead;
     if (existing?.onChainId !== undefined && existing.onChainId !== numericStr) {
       // A host-only binding can only be replaced once its graph is retired.
@@ -2951,28 +2925,15 @@ export class SwmHostModeMethods extends DKGAgentBase {
       const previousLive = await this.isCoreHostedGraphStillLive(checkedId);
       if (this.coreHostRecordingGeneration !== recordingGeneration) return 'closed';
       existing = this.subscribedContextGraphs.get(localCgId);
-      if (isCoreHostedPublicCgRecorded(existing, numericStr)) return alreadyRecorded();
-      const conflict = blocked();
+      const conflict = check(existing);
       if (conflict !== undefined) return conflict;
       if (existing?.onChainId !== checkedId || !isContextGraphSubscriptionStoredAgain(checked, existing)
         || !this.contextGraphBindingState.isGenerationCurrent(localCgId, generation)) return 'binding-pending';
       if (previousLive) return 'namespace-conflict';
     }
-    let next: ContextGraphSub;
-    if (existing) {
-      // Preserve current metadata and reset progress on a copy before committing the binding.
-      next = { ...existing, coreHosted: true };
-      this.bindSubscriptionOnChainId(localCgId, next, numericStr);
-    } else {
-      next = {
-        syncMode: 'always-on',
-        subscribed: false,
-        synced: false,
-        onChainId: numericStr,
-        coreHosted: true,
-      };
-    }
-    this.setContextGraphSubscription(localCgId, next);
+    this.setContextGraphSubscription(localCgId, existing ?? {
+      syncMode: 'always-on', subscribed: false, synced: false,
+    }, { verifiedHostBinding: numericStr });
     this.log.info(
       createOperationContext('system'),
       `Phase D: marked public cg=${numericStr} as core-hosted under "${localCgId}" ` +

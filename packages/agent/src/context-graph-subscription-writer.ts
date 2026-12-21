@@ -8,6 +8,8 @@ import { projectContextGraphWireAdoption, normalizeContextGraphSubscriptionTrans
 export type ContextGraphSubscriptionWriteOptions = Readonly<{
   persist?: boolean;
   updateRehydrationStatus?: boolean;
+  activationCommit?: boolean;
+  verifiedHostBinding?: string;
   preserveAdmittedWireBinding?: boolean;
   deferWireAdoption?: boolean;
   rollbackSlotRelease?: ContextGraphSubscriptionRollbackSlotRelease;
@@ -32,7 +34,12 @@ export function projectContextGraphSubscriptionWrite(input: {
   syncScoped: boolean;
   options?: ContextGraphSubscriptionWriteOptions;
 }) {
-  const { contextGraphId, previous, next, wireOnlySubscription, localWireId, normalizeWireId, options } = input;
+  const { contextGraphId, previous, wireOnlySubscription, localWireId, normalizeWireId, options } = input;
+  const hosted = options?.verifiedHostBinding;
+  const next = hosted === undefined ? input.next : {
+    ...input.next, coreHosted: true, onChainId: hosted,
+    ...(previous?.onChainId !== undefined && previous.onChainId !== hosted && { lastReconciledOrdinal: 0 }),
+  };
   const explicitNextWireId = next.onChainHash === undefined ? undefined : normalizeWireId(next.onChainHash);
   const adoption = projectContextGraphWireAdoption(next,
     options?.deferWireAdoption === true ? undefined : wireOnlySubscription?.subscription,
@@ -54,7 +61,7 @@ export function projectContextGraphSubscriptionWrite(input: {
   // that object to learn of a change, and a repeated subscribe is not one.
   // A caller that hands the stored row itself back may have changed it in
   // place; what it changed cannot be told, so that write is a new row.
-  const canonicalNext = previous !== undefined && next !== previous
+  const canonicalNext = previous !== undefined && (options?.activationCommit || next !== previous)
     && contextGraphSubscriptionRowsEqual(previous, nextRow)
     ? previous
     : nextRow;
