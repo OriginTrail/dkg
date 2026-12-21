@@ -74,7 +74,7 @@ function policyDenied(message: string): Rfc64PublicCatalogTransportErrorV1 {
  *
  * The policy is the two sets: a peer in `refused` gets a plain no, and for a peer in
  * `undecidable` the decision cannot be made, as when an identity lookup fails. For a peer in
- * `hungChecks` the transport's own check before the send never answers.
+ * `hungChecks` the transport's pre-send check waits for release.
  */
 export function harness(
   overrides: Partial<Rfc64CatalogHeadDeliveryOptionsV1> & { readonly ackDelayMs?: number } = {},
@@ -88,6 +88,12 @@ export function harness(
   const refused = new Set<string>();
   const undecidable = new Set<string>();
   const hungChecks = new Set<string>();
+  const blocked = new Set<() => void>();
+  const releaseChecks = () => {
+    hungChecks.clear();
+    for (const resume of blocked) resume();
+    blocked.clear();
+  };
   /** Every peer the policy was asked about without a send, in order. */
   const decisions: string[] = [];
   const inFlightByAuthor = new Map<string, number>();
@@ -105,6 +111,8 @@ export function harness(
     announcement: Rfc64PublicCatalogHeadAnnouncementV1,
     sendOptions: SendOptions,
   ): Promise<'ack' | 'denied'> => {
+    // The wire adapter rejects an already-aborted request before dispatch.
+    sendOptions.signal?.throwIfAborted();
     sends.push({
       peerId,
       version: announcement.catalogVersion,
@@ -144,7 +152,7 @@ export function harness(
     transportCalls.push(peerId);
     const reply = await withCurrentRfc64CatalogPolicyV1(
       async () => {
-        if (hungChecks.has(peerId)) await new Promise(() => undefined);
+        if (hungChecks.has(peerId)) await new Promise<void>(resume => { blocked.add(resume); });
         if (!authorizes(peerId)) throw policyDenied('catalog operation is not access-policy authorized');
       },
       () => exchange(peerId, announcement, sendOptions),
@@ -169,6 +177,7 @@ export function harness(
     refused,
     undecidable,
     hungChecks,
+    releaseChecks,
     decisions,
     mostInFlightByAuthor,
   };

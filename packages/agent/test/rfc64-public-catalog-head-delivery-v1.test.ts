@@ -657,7 +657,7 @@ describe('RFC-64 catalog head delivery: one budget, bounded waves', () => {
 
   it('starts no send while too many sends of earlier fan-outs have not ended', async () => {
     vi.useFakeTimers();
-    const { delivery, sends, outcomes, hungChecks } = harness({ maxAbandonedSends: 2 });
+    const { delivery, sends, outcomes, hungChecks, releaseChecks, transportCalls } = harness({ maxAbandonedSends: 2 });
     hungChecks.add('hung-a');
     hungChecks.add('hung-b');
 
@@ -674,6 +674,20 @@ describe('RFC-64 catalog head delivery: one budget, bounded waves', () => {
       peerId: 'member',
       error: 'RFC-64 catalog head sends of earlier fan-outs have not ended: no new send is started',
     }]);
+    expect(transportCalls).toEqual(['hung-a', 'hung-b']);
+
+    // The old sends have already been cancelled. Finishing their policy
+    // checks must free capacity without reviving either stale announcement.
+    releaseChecks();
+    await settle();
+    expect(sends).toEqual([]);
+    delivery.deliver({ announcement: head('3'), peers: ['member'] });
+    await delivery.whenIdle();
+    expect(transportCalls).toEqual(['hung-a', 'hung-b', 'member']);
+    expect(sends.map(({ peerId, version }) => [peerId, version])).toEqual([['member', '3']]);
+    expect(outcomes).toHaveLength(3);
+    expect(outcomes[2]).toMatchObject({ announcedPeers: ['member'], failedPeers: [] });
+    expect(delivery.pendingScopes).toBe(0);
   });
 
   it('takes the times stated for 4, 11 and 64 peers that acknowledge, are refused, stall, or a third each', async () => {
