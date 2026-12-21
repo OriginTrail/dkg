@@ -4,31 +4,12 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
-### Added
-
-- Marketplace sellers can set `backend.api` to `responses` for an OpenAI
-  service and choose `reasoningEffortWithTools` for tool calls. Buyers
-  keep the same API. Reported output usage includes reasoning tokens.
-  Existing services continue to use Chat Completions. (#4248)
-
-### Changed
-
-- The node UI shows its Marketplace section to every user. Opening the UI
-  once with `?marketplace` in its address is no longer needed.
-- Base mainnet nodes use `mainnet-base-marketplace` as their Marketplace
-  Context Graph, as testnet nodes use `testnet-marketplace`. A node that
-  turns the marketplace on needs no `contextGraphId` in its settings; a node
-  that names its own graph keeps it.
-- A read-graph build that fails now says where, at the end of its
-  warning: the step, the batch (its member graphs, the triples counted
-  for it, which window of a large member graph, which send of the
-  batch), how long the failed request ran and waited in the node's store
-  queue, and the failures the build went on from before it. On
-  Blazegraph it also names the update's `queryId` and whether its cancel
-  was answered. Only the warning changes; builds do not.
-
 ### Fixed
 
+- A read-graph build or removal sizes each batch by the time its own work
+  takes, no longer counting its wait for the read graph while writes to
+  the read graph's member graphs go first. On a node with steady writes,
+  that wait alone kept its batches small. (#4296)
 - A read-graph build can now retry its check for remaining triples when
   the store queue times out before sending the query. A brief queue delay
   previously sent the whole build into backoff.
@@ -41,21 +22,421 @@ All notable changes to the DKG V10 node are documented here. The format is based
   as the build publishes the read graph, or as a later build takes over its
   progress. Before, two such failures in a row made the next build empty
   the read graph and start over.
+
+## [10.2.2] - 2026-12-18
+
+10.2.2 opens the marketplace to every node UI user and makes read graphs
+on Blazegraph faster and steadier. Sellers can list a new service from
+the running epoch and serve OpenAI models through the Responses API, chat
+calls can ask for a streamed answer, and marketplace answers name each
+seller's node. Read-graph builds copy about 13 times faster on
+Blazegraph, copy large graphs in bounded pieces and go on where they
+stopped, and Blazegraph containers get a bounded heap: new ones from
+`dkg init`, older ones through `dkg store blazegraph-heap`. A newly
+subscribed public context graph becomes writable sooner when a peer
+stalls, and a node that serves syncing peers uses less CPU. A node now
+follows `enableRelayServer` on either role and keeps its default agent's
+token and keys after a store reset.
+
+### Added
+
+- Marketplace sellers can set `backend.api` to `responses` for an OpenAI
+  service and choose `reasoningEffortWithTools` for tool calls. Buyers
+  keep the same API. Reported output usage includes reasoning tokens.
+  Existing services continue to use Chat Completions. A Responses service
+  needs at least 16 output tokens per call and refuses smaller requests
+  before they reach the backend. (#4248, #4256)
+- Marketplace chat calls (`POST /api/marketplace/v1/chat/completions` and
+  `POST /api/marketplace/agent/chat`) now accept `"stream": true`, which
+  they refused with 400 before. The node waits for the paid answer, then
+  sends it as server-sent events: a `chat.completion.chunk` with the whole
+  text or the tool calls (each with `index`), one with `finish_reason`,
+  one with `usage` and `marketplace`, then `[DONE]`. Charges are
+  unchanged, refusals keep their status and JSON body, and a `stream` that
+  is not a boolean is refused with 400. (#4227)
+- Marketplace answers now carry a seller's node name beside its numeric
+  id: `sellerName` on offers in the catalog, service and seller answers,
+  on `activity` calls and on `reconciliation` rows, and `name` on seller
+  storefronts and on `GET /api/marketplace/seller`. The name comes from
+  the seller's on-chain profile, without control characters and cut to
+  100 characters, or is `null`. It is display text only: two sellers can
+  share a name, and routing and accounting keep using the id. RPC usage
+  diagnostics now list `profileStorage.getName` (version 7). (#4274)
+- `GET /api/status` now shows a node admin the node's pending Verifiable
+  Memory refreshes in `vmRefreshPressure`: for up to 32 context graphs,
+  `graphHash` (the first 16 hex digits of the SHA-256 of the graph id),
+  `held`, `retrying`, `oldestAgeMs` and `nextRetry` with `at`, `failures`
+  and `reason` (`timeout`, `failed`, `chain-behind`, `version-unavailable`
+  or `no-current-copy`), and `omittedGraphs` for the rest. Other callers
+  do not get it. (#4239)
+- `GET /api/peer-info?peerId=...` now shows a node admin, in
+  `syncGraphHolds`, the context graphs the node holds back from that peer
+  after it could not serve a whole-graph sync: `total`, and up to 64
+  `entries`, soonest release first, each with `contextGraphId`, `scope`,
+  `reason` (`store-deadline` or `too-large`), `refusals` and `heldUntil`
+  (epoch milliseconds). Other callers do not get it. (#4241)
+- A context graph now accepts any number of Program approvals made through
+  the API. Before, the 257th was refused with
+  `PROGRAM_CONFIGURATION_LIMIT`, and running a Program checked the same
+  cap. Routes, approvals in `config.json` and single runs keep their
+  limits. With `page=true`, `GET /api/programs/bindings` and the
+  graph-computer SDK's `programs.listApprovalsPage` return enabled
+  approvals a page at a time as `{ items, nextCursor }`: 50 by default, up
+  to 256 with `limit`, with optional `cursor`, `search` and
+  `excludeProgramPrefix`. (#4051)
+- `GET /api/sub-graph/list` on the node's chat context graph now gives a
+  node operator a `rootMemory` link to the node's chat sessions. Chat
+  turns are kept outside sub-graphs, so an empty `subGraphs` list could
+  look like lost chat history. The API reference shows how to list chat
+  sessions and read one. The link holds no session ids or content.
+  (#4276)
+
+### Changed
+
+- The node UI shows its Marketplace section to every user. Opening the UI
+  once with `?marketplace` in its address is no longer needed. (#4245)
+- The node UI opens every marketplace page in one NS Marketplace tab. The
+  address decides the page, so links to a page, Back and Forward work, and
+  the tab reopens on its page after a reload; a workspace saved with the
+  old per-page tabs moves to the one tab once. Headings use the full name,
+  NeuroSymbolic Marketplace, the text says what each action does and why,
+  Operate's Landing view is now called Settlement, and the node UI no
+  longer separates values with middle dots. (#4147)
+- The node UI's Marketplace section now calls its key page and keys "API
+  keys" instead of "Access" and "access keys", and its top-up
+  confirmations are reworded. The page keeps its address. (#4278)
+- Base mainnet nodes use `mainnet-base-marketplace` as their Marketplace
+  Context Graph, as testnet nodes use `testnet-marketplace`. A node that
+  turns the marketplace on needs no `contextGraphId` in its settings; a
+  node that names its own graph keeps it. (#4245)
+- `dkg marketplace add-service` and
+  `POST /api/marketplace/seller/offerings` now list a new service from the
+  running epoch when no `fromEpoch` is given, and accept the running epoch
+  or a later one. Before, only a later epoch was accepted, so a new
+  service could wait up to a whole epoch (about 30 days on mainnet) before
+  anyone could buy it. The node still starts serving a service after a
+  restart, and a price change of a listed service still takes effect from
+  the next epoch. (#4253)
+- `ServiceSubscriptions` 1.6.0 first checks whether consent to a buyer
+  grant was signed with the party's own key, and only then asks an address
+  with code for an ERC-1271 answer. An account that delegates to code
+  under EIP-7702 has code, so 1.5.0 accepted its consent only through that
+  code; 1.6.0 also accepts its own signature. A contract wallet consents
+  through ERC-1271 as before. The ABI is unchanged, and like 1.5.0 it
+  needs `PublishingConviction` 10.5.0 or later. It takes effect on a
+  network once it is deployed there. (#4267)
+- A node that serves context graph snapshots to syncing peers now uses
+  less CPU for it and answers its other queries sooner. On the embedded
+  Oxigraph store, a snapshot read takes 16 graphs a batch instead of 32,
+  and answers from the Oxigraph server that `dkg init` sets up decode
+  faster. In a local test with 1,000 public graphs on the embedded store,
+  a node served 27% more rows a second, each snapshot took 27% less CPU,
+  and the 99th percentile of short queries run at the same time fell from
+  43 ms to 7 ms. (#4264, #4265, #4266)
+- A catch-up job's `result.diagnostics.sharedMemory` now has the same
+  counters whether or not the job ran a shared-memory round. A job
+  without one now also lists `localYieldFailedPhases`, `insertedTriples`,
+  `backoffWorthyFailures`, `metadataContinuationYields`,
+  `resolvedSnapshotPlaneIncomplete`, `resolvedMetadataContinuationYields`,
+  `alreadyHeldAssets`, `catalogDeferredAssets` and
+  `supersededUnprovenAssets`, all 0. Job statuses and verdicts are
+  unchanged. (#4111)
+- An app that runs several agents in one process must now give the same
+  sync admission limits to all agents that run at the same time. If an
+  agent's limits differ, its `start()` fails with
+  `Incompatible process-wide sync admission policy`; stop the other agents
+  and let their sync work finish first. Before, the agents shared one
+  queue that reported the limits resolved last, while each request was
+  checked against its own. A node started with `dkg start` runs one agent
+  at a time and is not affected. (#4224)
+- `POST /api/knowledge-assets/{name}/vm/publish-async` and
+  `dkg ka publish-async` now refuse an update whose author none of the
+  node's publisher wallets can sign for with 409
+  `PUBLISH_AUTHOR_NOT_CUSTODIAL`, before a job is created. Before, the
+  node answered 202 and the job then failed with `authority_forbidden`.
+  If a wallet may be able to sign, or the check cannot tell, the update is
+  accepted as before, and its job can still fail that way. (#4218)
+- `dkg ka publish`, `dkg ka publish-async` and
+  `dkg publisher publish-async` now print a warning on stderr whenever
+  `--publish-epochs` is given. A Publishing Conviction Account pays for an
+  initial publish only when its lifetime equals the account's lock
+  exactly; a shorter or longer lifetime is charged to the signing wallet
+  at the full, undiscounted price. The request and the output are
+  unchanged. The option's help and the PCA guide now explain this. (#4277)
+- When a publish from shared memory is confirmed, the node now clears the
+  published root entities from shared memory in batches of up to 64 roots
+  per graph, where it made several store requests for each root. Clearing
+  1,000 roots takes 32 store updates. The publish still answers only once
+  the cleanup is done. (#4202)
+- When a share reads back its claim on an asset and finds something other
+  than its own claim, the error now says what it found:
+  `Promote claim readback conflicting`, `corrupt` or `inconclusive`, with
+  what it read for the operation id and intent, and the node logs that
+  line. Before, the error said that a different promote operation had
+  already claimed the assertion, also when the readback found no claim at
+  all. Error codes are unchanged. (#4226)
+- A node on the default embedded store (`oxigraph-worker`) saves its store
+  file less often under steady writes. A background save now waits four
+  times as long as the last save took, 50 ms to 5 s, instead of 50 ms; in
+  a local test with 100,000 quads and 50 write bursts it saved once
+  instead of six times, with 394 ms of CPU instead of 1,780 ms. A normal
+  stop still saves everything, but a crash or power loss can now lose
+  writes not yet saved, such as Working Memory edits, from up to about 5 s
+  plus one save, where it was about 50 ms. `store.options.flushDelayMs`
+  still sets a fixed delay instead. (#3960)
+- A read-graph build that fails now says where, at the end of its
+  warning: the step, the batch (its member graphs, the triples counted
+  for it, which window of a large member graph, which send of the
+  batch), how long the failed request ran and waited in the node's store
+  queue, and the failures the build went on from before it. On
+  Blazegraph it also names the update's `queryId` and whether its cancel
+  was answered. Only the warning changes; builds do not. (#4290)
+- On Blazegraph, a query that the node runs across several graphs, and in
+  which it counts a match held by more than one graph once, now applies
+  the query's FILTERs before removing those duplicates when they use only
+  deterministic SPARQL functions. Before, Blazegraph kept every match for
+  that step, even the ones a selective FILTER then dropped. Answers are
+  unchanged. Oxigraph, and FILTERs with `RAND`, `NOW`, `UUID`, `BNODE`,
+  casts or other functions, keep the earlier order. (#4118)
+- The node UI now sends its scripts and styles gzip-compressed to browsers
+  that accept it, so they download faster. The Network and Operations
+  views keep the data they last showed for up to a minute; when a user
+  comes back to a view, it shows that data at once and marks it as
+  refreshing while it loads it again. The kept data stays in the browser
+  tab, and is dropped when the UI's token changes or the node refuses a
+  read. (#4255)
+- The `node-ui.db` cleanup now finds expired operation phases and finished
+  chat persistence jobs through two new indexes, instead of reading those
+  tables 1,000 rows at a time. The first start after the update builds the
+  indexes before the daemon serves: on a 2.2 GB test database with a
+  million rows in each table that took about 5 seconds. Each new row in
+  those tables costs one more index write. (#4223)
+- A node now follows `enableRelayServer` in `config.json` on either role:
+  `false` runs a Core without a relay server, and `true` lets an Edge
+  serve relay. Until now the daemon ignored the setting and decided by
+  role. Without the setting, or with `null`, a Core serves and an Edge
+  does not; any other value that is not a boolean logs a warning and keeps
+  that default. `false` with `relayCapable: true` stops the node at start.
+  A Core with relay off uses the Edge connection limit and holds relay
+  reservations through other nodes. `GET /api/relay/stats` and the relay
+  figures in `/api/status` follow the setting, and `relay.isCore` still
+  gives the role. (#4268, #4294)
+- A node now refuses to start when `agent-keystore.json` cannot be read,
+  is empty, is not valid JSON or has an entry it does not recognise, and
+  names the file and what to do. Before, it read such a file as empty and
+  could overwrite it. Except on Windows, the file must be a regular file
+  owned by the user the node runs as, and the node sets its mode to 0600.
+  With an empty store, the node also refuses to start when the keystore
+  has agents but none for its first operational wallet. (#3991)
+- A node writes far fewer log lines for queries and for peers it cannot
+  identify. A query no longer logs a line when it starts, completed
+  queries are logged at most once a minute with the time taken and how
+  many were left out, and query log lines no longer include SPARQL text.
+  A peer whose network identity probe keeps failing the same way gets one
+  warning a minute, and at most 120 such warnings are logged a minute; in
+  a ten-minute local test one such peer logged 20 warnings instead of
+  1,200. (#4203)
+
+### Fixed
+
+- A running node now follows a replacement of the marketplace contracts in
+  the Hub without a restart. Before, its seller, router and gateway kept
+  signing for the contract they read at start: restarted nodes and nodes
+  still running then refused each other's offers and requests, and a
+  seller that had not restarted could not land its receipts
+  (`BadSignature`). A seller now signs and publishes its offers again at
+  its next periodic check, and logs how many receipts it holds for the
+  old contract and their value, since they may no longer settle. (#4254)
+- A marketplace seller now reads a buyer's subscription again when
+  settlement disagrees with it: after a fault in a settlement receipt or
+  group, or a reverted settlement batch, it drops the session key, budgets
+  and pending read it kept for that subscription. Before, it kept a
+  subscription it had read for the whole epoch, so when a chain
+  reorganization funded the same subscription again with another session
+  key or budget, it went on with the old ones. Calls caught in the change
+  are refused as `Unavailable` and can be retried. (#4230)
+- A newly subscribed public context graph becomes writable sooner when a
+  peer stalls. Once the answers so far prove the graph's shared memory,
+  the catch-up job no longer waits for a stalled peer: one that is not the
+  graph's authority, has sent no rows and has left a request unanswered
+  for 10 s. That peer finishes in the background. Before, writes could
+  answer `503 CONTEXT_GRAPH_NOT_WRITABLE` for up to 120 s while the job
+  waited. `DKG_CATCHUP_STRAGGLER_GRACE_MS` sets the grace; `off` waits for
+  every peer as before. (#4234)
+- A member node no longer loses a private shared-memory write that it
+  could not apply at once, for example while its store was busy. It used
+  up the message's Sender Key position before applying the write, so a
+  later delivery of the same message was refused as a replay. It now
+  keeps that key for a retry, among the 64 keys it already keeps, until
+  the write is applied or refused for good. A message that fails
+  authentication no longer changes the node's key state, and a sender's
+  messages are applied one at a time. (#3993)
+- On a context graph with older shared-memory assets still waiting to be
+  retired, a node now treats an announced catalog version that it has
+  already applied as done, so work waiting for the graph's catalog goes
+  on. Before, it kept fetching that version again and replaying it, up to
+  12 times over about 15 minutes, and each new announcement of it, on
+  every connect, replayed it again. A replay that succeeded is now not
+  repeated for a minute unless the assets waiting to be retired change.
+  (#4138)
+- A node that serves sync requests while other sync sessions hold most of
+  its snapshot memory budget now bounds a new snapshot by the room that is
+  left before it reads it. Before, it read, mapped and sorted the whole
+  snapshot and only then refused it, and did that work again on each
+  immediate retry. Shared-memory snapshots filtered by expiry are also
+  read more cheaply: in a local Oxigraph test, a cold read that took over
+  21 seconds now completes, with the rest of its test, in 2.7 seconds.
+  (#4212)
+- A node now sweeps a context graph less often while its Verifiable Memory
+  reconcile pass makes no progress there. When a timed pass checks the
+  graph's whole gap, resolves nothing, and finds the same chain head and
+  watermark as the pass before, the next timed sweeps skip the graph for
+  2 minutes, then 4, then at most 5. Before, every sweep, once a minute by
+  default, checked it again and spent store time on it. A pass started by
+  a chain event or by an operator, a new binding or any progress brings
+  the graph back at once. (#4229)
+- A Verifiable Memory refresh, which brings a held copy up to date after
+  an update, now gives each of its chain reads (the asset's latest root
+  and the version it pins) at most 20 seconds and cancels a read that runs
+  over. Before, only the 10-minute limit on the whole attempt applied, so
+  a chain read that never answered held a refresh slot for 10 minutes. A
+  refresh whose read times out gives its slot back and is retried as
+  usual. (#4235)
+- A node keeps the context graph authority it has indexed from the chain
+  when the Hub changes a contract address. Before, the change cleared the
+  node's cached contract deployment blocks, and the search that followed
+  could restart the authority index from a later block and drop earlier
+  history. On development chains the nodes then logged that each
+  registered context graph `has no finalized indexed authority` until they
+  restarted, and shares into those graphs were not recorded in the
+  author's catalog. (#3959)
+- Refreshing a context graph's curator settings now replaces the access
+  definition and its agent delegations in one store update. Before, the
+  node wrote new delegations first and the definition last, so a refresh
+  whose new definition it then refused left the new delegations in place
+  under the old definition. A refresh also rewrote the agent revocations
+  recorded on the node, and could undo one recorded meanwhile; they now
+  stay in place. (#3966)
+- A node that bootstraps a public context graph from a Core's checkpoint
+  no longer fails a valid checkpoint because other compression work holds
+  the node's shared compression budget at that moment. Verification now
+  waits for room, checking every 25 ms, until the job is cancelled,
+  another verification lane fails or the job's deadline passes. Other
+  compression errors still fail the checkpoint. (#3651)
+- A share into a private context graph no longer fails for good when the
+  writer's own node cannot read the graph's agent gate in time, for
+  example while a chain read times out. Setting up the share's Sender Key
+  epoch then failed with a fatal error on the first attempt. The share now
+  fails as retryable (`PROMOTE_RETRYABLE_FAILURE`) and the share queue
+  tries again with a new epoch, as it already did when a member's node
+  gave that answer. A publication in the same case is now reported as
+  retryable (`authority_unavailable`). (#4211)
+- An async share (`share-async`) or other share made outside the
+  synchronous share route now gets its catalog inventory entry even if the
+  node restarts right after it. A restart could lose the note that the
+  share's signed inventory row was still owed. A node with a data
+  directory now keeps a marker from before such a share commits, and
+  refuses the share with `KA_SHARE_INVENTORY_SIGNER_UNAVAILABLE` if it
+  cannot sign as the author. Earlier versions cannot finish these markers:
+  let this version finish them before you downgrade. (#3957)
+- A node now keeps a public share whose only recipients are connected
+  Cores, and sends it again for up to 30 minutes, when none of them
+  confirms it: the send failed, timed out or was still queued, or a Core
+  refused it for now. It logs that the share was `not confirmed by any
+  connected Core it went to`. Before, it kept such a share only when every
+  Core refused it, and otherwise relied on the share's delivery tracking,
+  which stops after five minutes. (#4029)
+- A share whose catalog handoff has to wait no longer holds up its request
+  or the node's shutdown for long. The check the request runs to reopen
+  the graph's catalog lane now runs at background priority and gives up
+  after 5 seconds, leaving the share's recovery job to retry as before.
+  The node's catalog responsibility work also stops as soon as shutdown
+  begins, before the node drains its HTTP requests. (#4157)
+- A one-shot create (`POST /api/knowledge-assets` with `alsoShareSwm`)
+  whose share step fails now says in its 207 answer whether the share can
+  be retried. The `swm-share` entry in `errors` carries the failure's
+  `code` and `retryable`, for example `PROMOTE_RETRYABLE_FAILURE` and
+  `retryable: true` when a share prerequisite was briefly unavailable;
+  before, it carried only the message. Retry such a share with the same
+  asset name. (#4125)
+- `vm/publish` with `clearAfter`, which clears the remaining shared memory
+  after a confirmed publish, now marks the asset as published before it
+  clears. Before, the clear ran first, and if it failed after the
+  transaction was confirmed, the asset's record was left without its
+  published state and Verifiable Memory pointer. The clear's error is
+  still returned. (#4137)
+- A Knowledge Asset update that the node acknowledges itself now builds
+  that acknowledgement from the token amount, context graph, contract
+  address and root count it resolved for the transaction. Before, it read
+  them again, so a change between the two reads could make the
+  acknowledgement disagree with the transaction. When the Hub's contracts
+  change while an update is prepared, checked again just before signing,
+  the update now stops with `Hub bindings changed while preparing the
+  update. Resolve the update again.` (#4244)
+- A node no longer reuses a cached check of a publisher snapshot file that
+  was changed in place without changing its size. On some file systems,
+  WSL among them, such a write can leave the file's identity and
+  timestamps unchanged, so the node could accept changed bytes on the
+  strength of an earlier check, or keep refusing a file after it was
+  repaired. It now compares a hash of the file's bytes before it reuses a
+  result; in a local test a cached check of a 2.5 MB file took about
+  2 ms. (#4214)
+- The publish pick-up figures now end a publisher wallet's busy time when
+  its lease expires. A job could become ready after a wallet's lease ran
+  out but before the node next read or swept that wallet's lock. Such a
+  job was counted as waiting for a busy wallet: it was left out of
+  `lift_pickup_free_*` in the async usage log line, and the
+  `dkg.async_lift.pickup_ms` metric could label it `worker_free=false`.
+  How wallets are claimed is unchanged. (#3961)
 - A Blazegraph container that `dkg init` creates now has a bounded heap
   and restarts when Blazegraph runs out of it. Before, an out-of-memory
   error could leave Blazegraph running without answering, and Docker never
   restarted it. The heap is 40% of the memory Docker reports, kept within
-  2–8 GiB; `DKG_BLAZEGRAPH_HEAP_MB` sets it in MiB instead. Containers
-  created before this change keep the settings they were created with.
+  2–8 GiB; `DKG_BLAZEGRAPH_HEAP_MB` sets it in MiB instead, and a value
+  that is not a whole number stops `dkg init`. Containers created before
+  this change keep the settings they were created with. (#4209)
 - `dkg store blazegraph-heap` moves a Blazegraph container that `dkg init`
   created before this release onto the bounded heap. Without `--apply` it
   only shows what it would do. With `--apply`, and the node stopped, it
-  creates the container again on its journal volume with the same settings
-  and networks plus the heap options, checks the new Java options and that
-  the store holds as many statements as before, and puts the old container
-  back if a check fails. It does not change a container that keeps its
-  journal inside itself (created before 10.0.13), and says how to back that
-  journal up.
+  creates the container again on its journal volume with the same
+  settings and networks plus the heap options, checks the new Java options
+  and that the store holds as many statements as before, and puts the old
+  container back if a check fails. The old container's Docker logs go with
+  it, so save them first. It does not change a container that keeps its
+  journal inside itself (created before 10.0.13), and says how to back
+  that journal up. (#4213)
+- A read-graph build now copies at most 50,000 triples per store update.
+  A batch of member graphs is halved until it fits, and a larger member
+  graph is copied in parts; on Blazegraph the parts come from one streamed
+  read of the graph. Before, one large member graph went to Blazegraph in
+  one update that it held whole in its heap: in a local test a
+  1,000,000-triple graph failed to build on a 256 MB heap, and now builds
+  in about a minute. On a SPARQL HTTP store, the Oxigraph server
+  `dkg init` sets up among them, a large graph still goes whole. (#4210)
+- A read-graph build on Blazegraph or the embedded Oxigraph store now
+  fails, and is retried with backoff, when a member graph holds more than
+  50,000 triples with a blank-node subject and the same predicate, or with
+  a blank-node object under the same subject and predicate: those cannot
+  be copied in parts. Merged queries of that scope then answer not ready;
+  per-asset queries are not affected. Only working-memory assertions
+  written as they are keep blank nodes. (#4210)
+- On Blazegraph, a SPARQL update that the node gives up on, at its
+  deadline or when its job stops, is now cancelled at the store. The node
+  waits up to 5 s for the cancel before it sends its next request. Before,
+  Blazegraph went on with the update and committed it, and later updates,
+  a retry of the same copy among them, queued behind it. A cancelled
+  update's outcome stays unknown, since the cancel can arrive after the
+  commit. (#4210)
+- A read-graph build or removal on Blazegraph sizes its batches to take
+  up to about one second each instead of 200 ms. At 200 ms its copies
+  shrank to one member graph and its drops to 500 triples, and stayed
+  there: a batch grows only when it takes under a quarter of its target,
+  and one member graph's count and copy take Blazegraph longer than that.
+  In a local test with 1,500 member graphs, a build now copies about
+  570,000 triples a minute instead of 44,000 and empties about 138,000
+  instead of 79,000. Blazegraph runs one update at a time, so while the
+  job runs any write to the store, not only one to a member graph, can
+  wait for about one batch. (#4289)
 - A read-graph build or rebuild that fails now goes on where it stopped.
   It keeps the member graphs it had copied and copies only the rest,
   instead of emptying the read graph and copying them all again. Until the
@@ -70,24 +451,87 @@ All notable changes to the DKG V10 node are documented here. The format is based
   SPARQL-over-HTTP stores, it still starts over after a restart. A copy or
   drop batch that times out at the store is sent again, with fewer graphs
   or triples, and a part of a large member graph, or the count that ends
-  its copy, as it was, up to four times in all before the job fails. On a SPARQL endpoint that may still
-  apply a request after its deadline, only a batch it never received is
-  sent again, and a build whose copy it may still apply starts over. So
-  does a build the node marked out of date while the store refused the
-  mark, after a restart too.
-- A read-graph build or removal on Blazegraph sizes its batches to take
-  up to about one second each instead of 200 ms. At 200 ms its copies
-  shrank to one member graph and its drops to 500 triples, and stayed
-  there: a batch grows only when it takes under a quarter of its target,
-  and one member graph's count and copy take Blazegraph longer than that.
-  In a local test with 1,500 member graphs, a build now copies about
-  570,000 triples a minute instead of 44,000 and empties about 138,000
-  instead of 79,000. A write to a member graph can wait for about one
-  batch while the job runs.
-- A read-graph build or removal sizes each batch by the time its own work
-  takes, no longer counting its wait for the read graph while writes to
-  the read graph's member graphs go first. On a node with steady writes,
-  that wait alone kept its batches small.
+  its copy, as it was, up to four times in all before the job fails. On a
+  SPARQL endpoint that may still apply a request after its deadline, only
+  a batch it never received is sent again, and a build whose copy it may
+  still apply starts over. So does a build the node marked out of date
+  while the store refused the mark, after a restart too. (#4196)
+- On Blazegraph, `dkg store read-graphs check` and the sampled check the
+  node runs in the background now count joins, which Blazegraph streams,
+  instead of anti-joins that held a whole member graph in its heap. With a
+  1,000,000-triple member graph, the full check ran a 256 MB heap out of
+  memory and now takes about 9 s; on a 1 GB heap it takes 7.9 s instead
+  of 26.7 s, and the sampled check 2.2 s instead of 17.2 s. The sampled
+  check now probes at most 50,000 triples of a subject; the full check
+  still counts all. Verdicts, logs and alerts are unchanged. (#4220)
+- A node short of disk space no longer deletes shared-memory snapshots
+  that its metadata still refers to. The pressure cleanup removed old
+  snapshot files by age alone, so a later read could find one gone and had
+  to fetch it from a peer, or failed when no peer held a copy. The cleanup
+  now checks a file's references before it removes it, at most 32 files
+  per pass, and keeps referenced ones. When they keep it from freeing
+  enough space, new snapshot writes are refused with
+  `SNAPSHOT_STORAGE_CAPACITY` instead. (#3982)
+- The node UI no longer treats a public context graph as one of the user's
+  projects only because the node once synced it. A graph the user has
+  unsubscribed from, or one a Core only hosts, now shows as a
+  Browse/Subscribe row, and opening it no longer makes it the target of
+  chat and attachments. (#4271)
+- A node that starts with an empty store, for example after a store reset,
+  now restores its default agent from `agent-keystore.json` with the token
+  and encryption keys saved there. Before, it registered the default agent
+  again with a new token and new keys, replacing the saved ones.
+  Registering an agent, and rotating or revoking its credentials, now
+  saves the keystore first and fails if that save fails; changes that
+  reached the keystore but not the store are written to the store at the
+  next start. (#3991)
+- A node with a relay list no longer walks the DHT for a relay while one
+  of its relay slots is free. Such a walk could not find a usable relay,
+  since the node reconnects its listed relays itself, but it ran for as
+  long as the slot stayed free, for example while the node's only
+  configured relay was away. The node still dials its listed relays at
+  start and through its reconnect watchdog, and its other DHT use is
+  unchanged. After a long outage the watchdog, whose interval grows to
+  five minutes, may be the first to reach a relay. (#4237)
+- `dkg_query` in the MCP server and the OpenClaw and Hermes adapters now
+  takes a sub-graph with any memory view (`subGraphName` in MCP,
+  `sub_graph_name` in OpenClaw and Hermes); Hermes refused it with a view
+  before. It also takes an exact assertion or verified graph. Memory
+  search can be limited to a sub-graph of a project and answers an error
+  when every layer fails, instead of an empty result. A node query for one
+  verified graph of a sub-graph now reads that sub-graph's graph, not the
+  root graph's. (#4158)
+- Building the node from source no longer fails on a slow machine where
+  the catch-up worker takes more than 10 seconds to load; automatic
+  updates of a git-based install run the same build. The build checks the
+  packaged worker: it now allows 30 seconds for loading the worker and
+  keeps 10 seconds each for starting it and for its first request. When
+  the check fails, it names the step that ran out of time. (#4225)
+- The import manifest helper that the `dkg-importer` skill describes
+  (`scripts/lib/manifest.mjs`) works with current nodes again. It shared
+  the manifest with a list of root entities, which nodes refuse with
+  `400 KA_ATOMIC_SHARE_REQUIRED`, so every `createImportManifest` and
+  `markPartitionStatus` call failed. The manifest is now a few small
+  Knowledge Assets, each shared once, and each status change is a new
+  asset; `markPartitionStatuses` records a batch in one. Manifests written
+  by the old helper are not read. (#3611)
+
+### Tests and tooling
+
+- The Base Sepolia deployment record lists the marketplace contracts
+  deployed on testnet. (#4205, #4232)
+- The marketplace deploy reads past base spends from
+  `BaseServiceSpendRecorded` events, and its rehearsal on a local fork of
+  Base or Gnosis mainnet now lands with its checks. (#4267)
+- An advisory six-node devnet runs every night. (#4221)
+- The devnet marketplace suite follows the running-epoch listing rule.
+  (#4295)
+- The disabled-test gate also checks Playwright suppressions and brace
+  exclusions. (#4000)
+- The RDF term helpers of the TypeScript packages and the Hermes plugin
+  are generated from one policy file and checked for freshness. (#4169)
+- The memory-layer lifecycle tests run as 11 focused suites. (#4217)
+- The Node 26 CI lane runs the full http-utils refusal suite. (#4061)
 
 ## [10.2.1] - 2026-12-14
 
