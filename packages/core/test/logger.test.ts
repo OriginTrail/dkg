@@ -1,4 +1,5 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { Writable } from 'node:stream';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import {
   Logger,
   createOperationContext,
@@ -53,6 +54,24 @@ function captureBoth<T>(fn: () => T): { result: T; stdout: string[]; stderr: str
 }
 
 describe('Logger', () => {
+  it('survives an asynchronous ENOSPC warning on redirected stderr', async () => {
+    const disk = new Writable({
+      write(_chunk, _encoding, done) {
+        setImmediate(() => done(Object.assign(new Error('disk full'), { code: 'ENOSPC' })));
+      },
+    });
+    const closed = new Promise<void>(resolve => disk.once('close', resolve));
+    const stderr = vi.spyOn(process, 'stderr', 'get').mockReturnValue(disk as typeof process.stderr);
+    try {
+      vi.resetModules();
+      const { Logger: IsolatedLogger } = await import('../src/logger.js');
+      new IsolatedLogger('sampling').warn(ctx(), 'rs.wal.append-failed');
+    } finally { stderr.mockRestore(); }
+    await closed;
+    expect(disk.errored).toMatchObject({ code: 'ENOSPC' });
+    expect(disk.listenerCount('error')).toBe(0);
+  });
+
   afterEach(() => {
     Logger.setSink(null);
   });

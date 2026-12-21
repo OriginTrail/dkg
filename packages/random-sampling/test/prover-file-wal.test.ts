@@ -86,7 +86,15 @@ describe('prover with a file WAL', () => {
     const second = wal.append(makeWalEntry(key, 'submitted'));
     await new Promise(resolve => setImmediate(resolve));
     const closing = wal.close();
-    release.resolve();
+    try {
+      const pending = await Promise.race([
+        closing.then(() => false), new Promise<boolean>(resolve => setImmediate(() => resolve(true))),
+      ]);
+      expect(pending).toBe(true);
+      await expect(wal.append(makeWalEntry(key, 'challenge'))).rejects.toThrow('WAL closed');
+    } finally {
+      release.resolve();
+    }
     await Promise.all([first, second, closing]);
     await expect(wal.append(makeWalEntry(key, 'challenge'))).rejects.toThrow('WAL closed');
     const reopened = await FileProverWal.open(path);
@@ -95,6 +103,24 @@ describe('prover with a file WAL', () => {
     } finally {
       await reopened.close();
     }
+  });
+
+  it('snapshots a mutable entry before queueing it, including nested error fields', async ({ onTestFinished }) => {
+    const dir = await mkdtemp(join(tmpdir(), 'rs-snapshot-'));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
+    const path = join(dir, 'prover.wal');
+    const wal = await FileProverWal.open(path);
+    const entry = makeWalEntry(key, 'failed', { error: { code: 'IO', message: 'original' } });
+    const first = wal.append(entry);
+    entry.error!.message = 'mutated';
+    entry.status = 'submitted';
+    delete entry.error;
+    await Promise.all([first, wal.append(entry)]);
+    const expected = [{ status: 'failed', error: { message: 'original' } }, { status: 'submitted' }];
+    expect(await wal.readAll()).toMatchObject(expected);
+    await wal.close();
+    const reopened = await FileProverWal.open(path);
+    try { expect(await reopened.readAll()).toMatchObject(expected); } finally { await reopened.close(); }
   });
 
   it.each([false, true])('separates the next record from a torn write (restart=%s)', async (restart) => {

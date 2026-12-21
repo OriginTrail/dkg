@@ -148,20 +148,18 @@ export class InMemoryProverWal implements ProverWal {
  * A future rotate-by-epoch-window pass is on the plan but not v1.
  */
 export class FileProverWal implements ProverWal {
-  private cache: ProverWalEntry[] = [];
-  private handle: fs.FileHandle | null = null;
+  private readonly cache: ProverWalEntry[] = [];
   private needsSeparator = false;
   private tail = Promise.resolve();
   private closing?: Promise<void>;
 
-  private constructor(private readonly path: string) {}
+  private constructor(private readonly handle: fs.FileHandle) {}
 
   static async open(path: string): Promise<FileProverWal> {
-    const wal = new FileProverWal(path);
     await mkdirP(path);
-    // Read existing entries, then open for append.
+    const wal = new FileProverWal(await fs.open(path, 'a+'));
     try {
-      const existing = await fs.readFile(path, 'utf8');
+      const existing = await wal.handle.readFile('utf8');
       wal.needsSeparator = existing.length > 0 && !existing.endsWith('\n');
       for (const line of existing.split('\n')) {
         if (!line.trim()) continue;
@@ -173,32 +171,32 @@ export class FileProverWal implements ProverWal {
           // can produce a partial last line — we discard it.
         }
       }
-    } catch (err: unknown) {
-      const e = err as { code?: string };
-      if (e.code !== 'ENOENT') throw err;
+    } catch (err) {
+      await wal.handle.close();
+      throw err;
     }
-    wal.handle = await fs.open(path, 'a');
     return wal;
   }
 
   append(entry: ProverWalEntry): Promise<void> {
-    const handle = this.handle;
-    if (!handle || this.closing) return Promise.reject(new Error('WAL closed'));
+    if (this.closing) return Promise.reject(new Error('WAL closed'));
+    // Capture the transition now, before the caller can reuse the entry.
+    const snapshot = { ...entry, ...(entry.error && { error: { ...entry.error } }) };
     // writeFile can split one line across syscalls. Keep the entire record
     // ordered, and report an error only to the caller whose write failed.
-    const appended = this.tail.then(() => this.writeRecord(handle, entry));
+    const appended = this.tail.then(() => this.writeRecord(snapshot));
     this.tail = appended.catch(() => undefined);
     return appended;
   }
 
-  private async writeRecord(handle: fs.FileHandle, entry: ProverWalEntry): Promise<void> {
+  private async writeRecord(entry: ProverWalEntry): Promise<void> {
     // A crash or ENOSPC can leave an unterminated prefix. Keep the next
     // successful record parseable even if the process never restarted.
     const line = (this.needsSeparator ? '\n' : '') + JSON.stringify(entry) + '\n';
     this.needsSeparator = true;
-    await handle.writeFile(line);
+    await this.handle.writeFile(line);
     this.needsSeparator = false;
-    await handle.sync();
+    await this.handle.sync();
     this.cache.push(entry);
   }
 
@@ -214,10 +212,7 @@ export class FileProverWal implements ProverWal {
   }
 
   close(): Promise<void> {
-    this.closing ??= this.tail.then(async () => {
-      await this.handle?.close();
-      this.handle = null;
-    });
+    this.closing ??= this.tail.then(() => this.handle.close());
     return this.closing;
   }
 }
