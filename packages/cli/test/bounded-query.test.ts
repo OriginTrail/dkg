@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { boundSelect, boundedResult } from '../src/daemon/bounded-query.js';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
+import { emptyResultForSparql } from '@origintrail-official/dkg-query';
 import { DKGQueryEngine } from '../../query/src/dkg-query-engine.js';
 import { DKGAgent } from '@origintrail-official/dkg-agent';
 import { handleBoundedQueryRoutes } from '../src/daemon/routes/bounded-query.js';
@@ -709,6 +710,14 @@ it.each([
     expect(targets).toEqual([{ node: 1, id: 'test' }]);
     await observeAuthorityTargets(targets, request, { durationMs: 0 });
     expect(requests).toHaveLength(2);
+    if (!predicate) {
+      // With no candidates the engine bypasses the store. Check that path
+      // with the same bounded SPARQL that the route passes to the engine.
+      const { sparql, maxRows } = requests[0]!;
+      expect(emptyResultForSparql(boundSelect(sparql, maxRows).sparql).bindings).toEqual([
+        { n: '"0"^^<http://www.w3.org/2001/XMLSchema#integer>' },
+      ]);
+    }
     // Prove the verified view can actually see the fixture.
     if (predicate) await readCount({ ...requests[0],
       sparql: `SELECT (COUNT(*) AS ?n) WHERE { ?s <${predicate}> ?o }` }, 1);
