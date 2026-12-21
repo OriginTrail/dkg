@@ -1126,10 +1126,12 @@ export class ContextGraphMethods extends DKGAgentBase {
       participantAgents: (contextGraphId) => this.getContextGraphParticipantAgentAddresses(contextGraphId),
     };
     let publishAuthority: string | undefined;
-    if (publishPolicy === EVM_PUBLISH_CURATED && sponsor) {
-      // A sponsored graph's curator was checked above against the sending wallet, not a publish authority,
-      // so the checks below do not apply. A curator that signs no transaction joins the roster, as with a PCA-curated graph.
-      if (sponsor.externalAuthorCurator) participantAgents = await addExternalAuthorCuratorAsParticipant(roster, id, ownerAddress, sponsor.signer, (message) => this.log.info(ctx, message), sponsor.nodeHeldCurator);
+    if (sponsor) {
+      // A private graph's curator needs read access even with open contribution.
+      // Keep the existing curator roster entry for public curated graphs too.
+      if (sponsor.externalAuthorCurator && (isCuratedRegistration || publishPolicy === EVM_PUBLISH_CURATED)) {
+        participantAgents = await addExternalAuthorCuratorAsParticipant(roster, id, ownerAddress, sponsor.signer, (message) => this.log.info(ctx, message), sponsor.nodeHeldCurator);
+      }
     } else if (publishPolicy === EVM_PUBLISH_CURATED) {
       if (isPcaCurated) {
         publishAuthority = await lookupPcaOwner(this.chain, publishAuthorityAccountId);

@@ -244,7 +244,7 @@ describe('PCA-backed curated context graph with an external signer', () => {
     expect(transactions.every((request) => request.authorization === `Bearer ${PAYER_TOKEN}`)).toBe(true);
   }, 120_000);
 
-  it('waives the deposit for a sponsored open graph with no explicit publisher list', async () => {
+  it.each([0, 1] as const)('waives the deposit and preserves curator access for open contribution (accessPolicy %i)', async (accessPolicy) => {
     const waiver = await hubContract('ContextGraphWaiverStorage', [
       'function waivedCgCount(uint256) view returns (uint256)',
     ]);
@@ -253,8 +253,8 @@ describe('PCA-backed curated context graph with an external signer', () => {
       'function getPublishAuthorityAccountId(uint256) view returns (uint256)',
     ], true);
     const before = await waiver.waivedCgCount(accountId);
-    const id = 'external-signer-pca-open';
-    await agent.createContextGraph({ id, name: id, accessPolicy: 0 });
+    const id = `external-signer-pca-open-${accessPolicy}`;
+    await agent.createContextGraph({ id, name: id, accessPolicy });
     const registered = await agent.registerContextGraph(id, { publishPolicy: 1, publishAuthorityAccountId: accountId });
     const graphId = BigInt(registered.onChainId);
 
@@ -264,6 +264,10 @@ describe('PCA-backed curated context graph with an external signer', () => {
     expect(await waiver.waivedCgCount(accountId)).toBe(before + 1n);
     expect(await storage.getRegistrationEscrow(graphId)).toBe(0n);
     expect(await storage.getPublishAuthorityAccountId(graphId)).toBe(0n);
+    if (accessPolicy === 1) {
+      expect(await pcaOwner.getContextGraphParticipantAgents(graphId)).toContain(author.address);
+      expect(await agent.canReadContextGraph(id, { callerAgentAddress: author.address, allowSubscriptionFallback: false })).toBe(true);
+    }
     expect(await tracBalances()).toEqual([0n, 0n]);
   }, 120_000);
 
