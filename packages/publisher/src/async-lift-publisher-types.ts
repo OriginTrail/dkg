@@ -642,7 +642,6 @@ export type AsyncLiftChainProofResolution =
   | { status: 'not-found' }
   /** Publisher-only: nothing was established. Never absence, never proof. */
   | { status: 'inconclusive'; reason?: AsyncLiftChainProofInconclusiveReason };
-
 /**
  *  - `wallet-adapter-missing`: no adapter is configured for the recorded wallet.
  *  - `publish-lookup-unsupported`: the adapter lacks the tri-state lookup.
@@ -652,7 +651,8 @@ export type AsyncLiftChainProofResolution =
  *    release the job is not established (absence is never proof for an UPDATE; for a CREATE the signed nonce
  *    is not provably spent, the pinned identity is minted or unreadable, or the snapshot could not be read).
  */
-export const CHAIN_PROOF_REASONS = ['rpc-unavailable', 'absence-unproven', 'wallet-adapter-missing', 'publish-lookup-unsupported'] as const;
+const LOOKUP_UNAVAILABLE = ['wallet-adapter-missing', 'publish-lookup-unsupported'] as const;
+export const CHAIN_PROOF_REASONS = ['rpc-unavailable', 'absence-unproven', ...LOOKUP_UNAVAILABLE] as const;
 export type AsyncLiftChainProofInconclusiveReason = typeof CHAIN_PROOF_REASONS[number];
 
 /**
@@ -868,7 +868,7 @@ export interface AsyncLiftPublisherConfig {
    */
   chainProofCapableForWallet?: {
     (walletId: string, operationKind: 'create' | 'update' | undefined): boolean;
-    lookupUnavailable?(walletId: string): LiftJobRetryBlocker['lookupUnavailable'];
+    assess?(walletId: string, kind: 'create' | 'update' | undefined): boolean | typeof LOOKUP_UNAVAILABLE[number];
   };
   knowledgeAssetVmPublishRecoveryResolver?: AsyncKnowledgeAssetVmPublishRecoveryResolver;
   /**

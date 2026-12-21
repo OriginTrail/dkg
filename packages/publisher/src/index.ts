@@ -645,4 +645,3 @@ export { GRAPH_KNOWLEDGE_ASSET_LOCAL_CONTROL_PREDICATES, GRAPH_KNOWLEDGE_ASSET_R
 export { isPromoteRetirementApproval, type PromoteJobRetirer, type PromoteRetirementApproval, type PromoteRetirementResult } from './promote-job-retirement.js';
 
 export { readOrdinarySwmObservationIntent, type PreparedSwmObservation } from './ordinary-swm-observation.js';
-export { liftJobCheckedSigner } from './async-lift-publisher-utils.js';

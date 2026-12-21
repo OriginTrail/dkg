@@ -659,7 +659,7 @@ export class TripleStoreAsyncLiftPublisher
     this.heldJobSettlement = resolveHeldJobSettlementCapability({
       hasChainProofResolver: config.chainProofResolver !== undefined,
       ...(config.chainProofCapableForWallet
-        ? { capableForWallet: config.chainProofCapableForWallet }
+        ? { capableForWallet: config.chainProofCapableForWallet.assess ?? config.chainProofCapableForWallet }
         : {}),
       hasNamedRecoveryResolver: config.knowledgeAssetVmPublishRecoveryResolver !== undefined,
     });
@@ -2372,8 +2372,7 @@ export class TripleStoreAsyncLiftPublisher
     // 3825614002 — and per OPERATION KIND. Which policy answers was decided once, by role, when
     // this instance was built; this asks it directly rather than re-deriving the role from which
     // collaborators happen to be installed.
-    return this.heldJobSettlement(job, walletId, liftJobOperationKindMarker(job))
-      || this.chainProofCapableForWallet?.lookupUnavailable?.(walletId) || false;
+    return this.heldJobSettlement(job, walletId, liftJobOperationKindMarker(job));
   }
 
   private async dispatchFailedJobsOnChainProof(

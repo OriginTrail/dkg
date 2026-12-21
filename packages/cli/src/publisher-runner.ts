@@ -74,8 +74,7 @@ import {
   asLiftJobHex,
   chainAdaptersForWallets,
   createChainProofResolver,
-  hasChainPublishLookup, lookupUnavailableFor,
-  hasChainRecoveryCapabilityFor,
+  hasChainPublishLookup, assessWalletRecovery,
   mapOnChainPublishResultToLiftRecovery,
   verifyCanonicalUpdateFacts,
   type PublisherChainAdapters,
@@ -459,30 +458,27 @@ export function createPublisherInspectorFromStore(
   };
 }
 
-// Admission reads the live runtime because it starts before the dispatcher.
-export function createRuntimeRecoveryCapability(
-  chainAdapters: PublisherChainAdapters,
-): (walletId: string, operationKind: 'create' | 'update' | undefined) => boolean {
-  return (walletId, operationKind) => {
-    const chain = chainAdapters.get(walletId);
-    return chain !== undefined && hasChainRecoveryCapabilityFor(chain, operationKind);
-  };
+type RecoveryProbe = NonNullable<import('@origintrail-official/dkg-publisher').AsyncLiftPublisherConfig['chainProofCapableForWallet']>;
+
+// Boolean consumers (including receipt detachment) must opt in only on true.
+function recoveryProbe(assess: NonNullable<RecoveryProbe['assess']>): RecoveryProbe {
+  const capable: RecoveryProbe = (wallet, kind) => assess(wallet, kind) === true;
+  return Object.assign(capable, { assess });
+}
+
+export function createRuntimeRecoveryCapability(chainAdapters: PublisherChainAdapters): RecoveryProbe {
+  return recoveryProbe((wallet, kind) => assessWalletRecovery(chainAdapters, wallet, kind));
 }
 
 export function createAdmissionRecoveryCapabilityProbe(
-  readState: () => { availability?: AsyncPublisherAvailability; runtime?: {
-    canSettleHeldJob: ReturnType<typeof createRuntimeRecoveryCapability>;
-    lookupUnavailable?: (wallet: string) => ReturnType<typeof lookupUnavailableFor>;
-  } | null },
-) {
-  const probe: ReturnType<typeof createRuntimeRecoveryCapability> = (wallet, kind) =>
-    readState().runtime?.canSettleHeldJob(wallet, kind) ?? false;
-  return Object.assign(probe, { lookupUnavailable(wallet: string) {
+  readState: () => { availability?: AsyncPublisherAvailability; runtime?: { canSettleHeldJob: RecoveryProbe } | null },
+): RecoveryProbe {
+  return recoveryProbe((wallet, kind) => {
     const { availability, runtime } = readState();
-    if (runtime) return runtime.lookupUnavailable?.(wallet);
+    if (runtime) return (runtime.canSettleHeldJob.assess ?? runtime.canSettleHeldJob)(wallet, kind);
     return availability?.available === false && availability.reason === 'no_publisher_wallets'
-      ? 'wallet-adapter-missing' as const : undefined;
-  } });
+      ? 'wallet-adapter-missing' : false;
+  });
 }
 
 export function createPublisherControlFromStore(
@@ -503,10 +499,7 @@ export function createPublisherControlFromStore(
      * must ask the lane that would actually do the work rather than infer from its own wiring.
      * Late-bound on purpose: the runtime starts after this instance is built.
      */
-    chainProofCapableForWallet?: (
-      walletId: string,
-      operationKind: 'create' | 'update' | undefined,
-    ) => boolean;
+    chainProofCapableForWallet?: RecoveryProbe;
   } = {},
 ): VmPublisherControl {
   // The daemon admission instance also serves the #1828 recovery lookup (route)
@@ -630,9 +623,7 @@ async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): P
     const chainAdapters = chainAdaptersForWallets(wallets);
     const hasChainRecovery = [...chainAdapters.values()].some(hasChainPublishLookup);
     // Runtime and daemon admission share one recovery-capability closure.
-    const canSettleHeldJob = Object.assign(createRuntimeRecoveryCapability(chainAdapters), {
-      lookupUnavailable: (wallet: string) => lookupUnavailableFor(chainAdapters, wallet),
-    });
+    const canSettleHeldJob = createRuntimeRecoveryCapability(chainAdapters);
 
     const scopedKnowledgeAssetVmPublishHandler = scopeKnowledgeAssetVmPublishHandler(
       publishers,
@@ -724,7 +715,6 @@ async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): P
       ),
       // Admission and diagnostic reads use the same live adapter map.
       canSettleHeldJob,
-      lookupUnavailable: canSettleHeldJob.lookupUnavailable,
       stop: () => stopping ??= (async () => {
         // Stop every owner even if an earlier cleanup fails. Normal shutdown
         // reports failures; startup rollback below preserves its original error.

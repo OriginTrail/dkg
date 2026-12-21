@@ -115,15 +115,24 @@ export function hasChainRecoveryCapabilityFor(
 export type PublisherChainAdapters = ReadonlyMap<string, ChainAdapter>;
 
 /** A configuration gap is observable even when there is no dispatcher to produce a lastCheck. */
+export function adapterForSigner(adapters: PublisherChainAdapters, walletId: string) {
+  const exact = adapters.get(walletId);
+  if (exact || !/^0x[0-9a-f]{40}$/i.test(walletId)) return exact;
+  for (const [address, adapter] of adapters) {
+    if (address.toLowerCase() === walletId.toLowerCase()) return adapter;
+  }
+}
+
 function walletLookup(adapters: PublisherChainAdapters, walletId: string) {
-  const chain = adapters.get(walletId);
+  const chain = adapterForSigner(adapters, walletId);
   if (!chain) return { reason: 'wallet-adapter-missing' } as const;
   if (!hasChainPublishLookup(chain)) return { reason: 'publish-lookup-unsupported' } as const;
   return { chain } as const;
 }
 
-export function lookupUnavailableFor(adapters: PublisherChainAdapters, walletId: string) {
-  return walletLookup(adapters, walletId).reason;
+export function assessWalletRecovery(adapters: PublisherChainAdapters, wallet: string, kind: 'create' | 'update' | undefined) {
+  const { reason, chain } = walletLookup(adapters, wallet);
+  return reason ?? hasChainRecoveryCapabilityFor(chain!, kind);
 }
 
 /** The wallet→adapter map for the recovery factories, from the wallets the runtime configured. */
@@ -264,7 +273,7 @@ export async function verifyCanonicalUpdateFacts(
   adapters: PublisherChainAdapters,
   options?: { readonly signal?: AbortSignal },
 ): Promise<CanonicalUpdateFacts | null> {
-  const chain = adapters.get(lookup.walletId);
+  const chain = adapterForSigner(adapters, lookup.walletId);
   if (!chain?.verifyKAUpdate || !chain.isReceiptBlockFinalAndCanonical) return null;
   if (lookup.publishIdentityKaId === undefined || lookup.intendedUpdateRoot === undefined) {
     return null;
@@ -322,7 +331,7 @@ async function resolveCanonicalUpdateRecognition(
   adapters: PublisherChainAdapters,
   options?: { readonly signal?: AbortSignal },
 ): Promise<AsyncLiftChainProofResolution> {
-  const chain = adapters.get(lookup.walletId);
+  const chain = adapterForSigner(adapters, lookup.walletId);
   if (!chain?.getDKGKnowledgeAssetsAddress) return { status: 'inconclusive' };
   const facts = await verifyCanonicalUpdateFacts(lookup, adapters, options);
   if (!facts) return { status: 'inconclusive' };
@@ -377,7 +386,7 @@ async function isPublishProvenAbsent(
 ): Promise<boolean> {
   if (lookup.nonce === undefined) return false;
   if (lookup.publishIdentityKaId === undefined) return false;
-  const chain = adapters.get(lookup.walletId);
+  const chain = adapterForSigner(adapters, lookup.walletId);
   if (!chain?.readFinalizedChainProofSnapshot) return false;
   let kaId: bigint;
   try {

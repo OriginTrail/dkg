@@ -1,15 +1,15 @@
 import type { ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
 import { generateEd25519Keypair } from '@origintrail-official/dkg-core';
-import { MockChainAdapter } from '@origintrail-official/dkg-chain';
+import { DEFAULT_CONTROL_GRAPH_URI, jobSubject, serializeJob } from '../../publisher/src/async-lift-control-plane.js';
 import { Wallet } from 'ethers';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { QuorumUnmetError, type LiftJob } from '@origintrail-official/dkg-publisher';
-import { createChainProofResolver, lookupUnavailableFor, type PublisherChainAdapters } from '../src/publisher-chain-proof.js';
+import { createChainProofResolver, type PublisherChainAdapters } from '../src/publisher-chain-proof.js';
 import { createPublisherRuntimeFromAgent, createRuntimeRecoveryCapability, createAdmissionRecoveryCapabilityProbe, createPublisherControlFromStore, type AsyncPublisherAvailability } from '../src/publisher-runner.js';
 import { handlePublisherRoutes } from '../src/daemon/routes/publisher.js';
 import type { RequestContext } from '../src/daemon/routes/context.js';
@@ -381,7 +381,7 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
   describe('the latest chain re-check, from the running publisher (GH#2945)', () => {
     const OBSERVATION = { outcome: 'rpc-unavailable', at: 1_234_567 } as const;
 
-    async function heldJob(capable: boolean | ReturnType<typeof createAdmissionRecoveryCapabilityProbe>): Promise<{ control: Control; jobId: string }> {
+    async function heldJob(capable: boolean | ReturnType<typeof createAdmissionRecoveryCapabilityProbe>) {
       const store = new OxigraphStore();
       stores.push(store);
       const control = createPublisherControlFromStore(store, {
@@ -396,7 +396,7 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
         failedFromState: 'broadcast',
         errorPayloadRef: `urn:dkg:test:error:${jobId}`,
       });
-      return { control, jobId };
+      return { control, jobId, store };
     }
 
     const runtimeWith = (lastChainProofCheck: ((job: { jobId: string }) => unknown) | undefined) => ({
@@ -408,7 +408,6 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
       const wallet = Wallet.createRandom();
       const store = new OxigraphStore();
       stores.push(store);
-      const original = Object.getOwnPropertyDescriptor(MockChainAdapter.prototype, 'resolvePublishTransaction')!;
       let runtime: Awaited<ReturnType<typeof createPublisherRuntimeFromAgent>> | undefined;
       try {
         await writeFile(join(dataDir, 'publisher-wallets.json'), JSON.stringify({ wallets: [
@@ -417,19 +416,30 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
         runtime = await createPublisherRuntimeFromAgent({
           dataDir, store, chainBase: undefined, keypair: await generateEd25519Keypair(),
         });
-        Object.defineProperty(MockChainAdapter.prototype, 'resolvePublishTransaction', { ...original, value: undefined });
-        const { control, jobId } = await heldJob(createAdmissionRecoveryCapabilityProbe(() => ({ runtime })));
-        const job = (await control.getStatus(jobId))!;
-        const detail = async () => (await request(control, 'GET', `/api/publisher/job?id=${jobId}`, '', { available: true }, runtime)).body.retryState;
-        expect((await detail()).blocker.lookupUnavailable).toBe('wallet-adapter-missing');
+        const { control, jobId, store: journal } = await heldJob(createAdmissionRecoveryCapabilityProbe(() => ({ runtime })));
+        const job = await control.getStatus(jobId);
+        if (job?.status !== 'failed') throw new Error('missing held job');
+        const path = `/api/publisher/job?id=${jobId}`;
+        const detail = async (url: string) => (await request(control, 'GET', url, '', { available: true }, runtime)).body;
+        expect((await detail(path)).retryState.blocker.lookupUnavailable).toBe('wallet-adapter-missing');
+        const signer = wallet.address.toLowerCase();
         const recovered = { ...job, broadcast: undefined, recovery: {
           action: 'reset_to_accepted', recoveredFromStatus: 'broadcast', txHashChecked: TX_HASH,
-          walletIdChecked: wallet.address, operationKind: 'create', nonceChecked: 7,
-        } };
-        vi.spyOn(control, 'getStatus').mockResolvedValueOnce(recovered as never);
-        expect((await detail()).blocker.lookupUnavailable).toBe('publish-lookup-unsupported');
+          walletIdChecked: signer, operationKind: 'create', nonceChecked: 7,
+        }, failure: { ...job.failure, failedFromState: 'claimed', code: 'workspace_unavailable' } } as LiftJob;
+        await journal.deleteByPattern({ subject: jobSubject(jobId), graph: DEFAULT_CONTROL_GRAPH_URI });
+        await journal.insert(serializeJob(recovered, DEFAULT_CONTROL_GRAPH_URI, { payloadSchema: 'legacy-v0' }));
+        expect(await control.getStatus(jobId)).toMatchObject({
+          claim: { walletId: 'wallet-rpc' }, recovery: { walletIdChecked: signer },
+        });
+        const blocker = { code: 'recovery_not_configured', lookupUnavailable: 'publish-lookup-unsupported' };
+        for (const route of [path, `/api/publisher/jobs/${jobId}`]) {
+          expect((await detail(route)).retryState).toMatchObject({ autoRetryEligible: false, blocker });
+        }
+        await expect(control.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest('rpc'))).rejects.toMatchObject({
+          retryable: false, blocker,
+        });
       } finally {
-        Object.defineProperty(MockChainAdapter.prototype, 'resolvePublishTransaction', original);
         await runtime?.stop();
         await rm(dataDir, { recursive: true, force: true });
       }
@@ -454,7 +464,6 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
         const runtime = {
           publisher: {},
           canSettleHeldJob: createRuntimeRecoveryCapability(adapters),
-          lookupUnavailable: (id: string) => lookupUnavailableFor(adapters, id),
         };
         const { control, jobId } = await heldJob(createAdmissionRecoveryCapabilityProbe(() => ({ runtime })));
         await expect(control.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest('rpc'))).rejects.toMatchObject({

@@ -41,7 +41,7 @@ import type {
 // Type-only, and erased at emit — the reverse edge (types importing `LiftJobRetryProjection`
 // from here) is type-only too, so nothing circular survives into the JavaScript. The verdict
 // vocabulary stays defined once, beside the resolver contract that produces it.
-import type { AsyncLiftChainProofResolution, AsyncLiftLastChainCheck } from './async-lift-publisher-types.js';
+import type { AsyncLiftChainProofResolution, AsyncLiftLastChainCheck, AsyncLiftPublisherConfig } from './async-lift-publisher-types.js';
 
 /**
  * Might a transaction have been submitted for this job? Keyed on persisted EVIDENCE, never on the
@@ -352,11 +352,12 @@ export function needsPendingTransactionOverride(job: PersistedLiftJob): boolean 
  * happened to be installed, so the same oracle meant different things depending on whether a
  * resolver sat beside it and a reader had to reconstruct constructor combinations to know which.
  */
+type WalletCapability = NonNullable<AsyncLiftPublisherConfig['chainProofCapableForWallet']>;
 export type HeldJobSettlementCapability = (
   job: PersistedFailedJob,
   walletId: string,
   operationKind: 'create' | 'update' | undefined,
-) => boolean;
+) => SettlementCapability;
 
 /** Neither a local lane nor an oracle: this instance genuinely has no automatic exit to offer. */
 export const NO_HELD_JOB_SETTLEMENT: HeldJobSettlementCapability = () => false;
@@ -368,7 +369,7 @@ export const NO_HELD_JOB_SETTLEMENT: HeldJobSettlementCapability = () => false;
  * named-recovery resolver here would ask this instance about a collaborator only the runtime has.
  */
 export function delegatedHeldJobSettlement(
-  capableForWallet: (walletId: string, operationKind: 'create' | 'update' | undefined) => boolean,
+  capableForWallet: NonNullable<WalletCapability['assess']>,
 ): HeldJobSettlementCapability {
   return (_job, walletId, operationKind) => capableForWallet(walletId, operationKind);
 }
@@ -384,11 +385,12 @@ export function delegatedHeldJobSettlement(
  * mined create is held forever while the response promised convergence.
  */
 export function localHeldJobSettlement(options: {
-  readonly capableForWallet?: (walletId: string, operationKind: 'create' | 'update' | undefined) => boolean;
+  readonly capableForWallet?: NonNullable<WalletCapability['assess']>;
   readonly hasNamedRecoveryResolver: boolean;
 }): HeldJobSettlementCapability {
   return (job, walletId, operationKind) => {
-    if (options.capableForWallet && !options.capableForWallet(walletId, operationKind)) return false;
+    const capability = options.capableForWallet?.(walletId, operationKind) ?? true;
+    if (capability !== true) return capability;
     if (!isKnowledgeAssetVmPublishJobRequest(job.request)) return true;
     return options.hasNamedRecoveryResolver;
   };
@@ -400,7 +402,7 @@ export function localHeldJobSettlement(options: {
  */
 export function resolveHeldJobSettlementCapability(wiring: {
   readonly hasChainProofResolver: boolean;
-  readonly capableForWallet?: (walletId: string, operationKind: 'create' | 'update' | undefined) => boolean;
+  readonly capableForWallet?: NonNullable<WalletCapability['assess']>;
   readonly hasNamedRecoveryResolver: boolean;
 }): HeldJobSettlementCapability {
   if (!wiring.hasChainProofResolver) {
@@ -569,7 +571,7 @@ export type LiftJobRetryBlockerCode =
 
 export interface LiftJobRetryBlocker {
   readonly code: LiftJobRetryBlockerCode;
-  readonly lookupUnavailable?: 'wallet-adapter-missing' | 'publish-lookup-unsupported';
+  readonly lookupUnavailable?: Exclude<SettlementCapability, boolean>;
   readonly summary: string;
   /** Held job with an incomplete record: EVERY gap, in the order the headline code was chosen. */
   readonly missing?: readonly HeldRecoveryGap[];
@@ -673,7 +675,7 @@ function blockerOf(code: LiftJobRetryBlockerCode, missing?: readonly HeldRecover
 }
 
 /** Report record gaps before considering the current runtime's recovery capabilities. */
-type SettlementCapability = boolean | NonNullable<LiftJobRetryBlocker['lookupUnavailable']>;
+type SettlementCapability = ReturnType<NonNullable<WalletCapability['assess']>>;
 export function describeHeldBlocker(
   job: PersistedFailedJob,
   canSettleHeldJob: ((job: PersistedFailedJob) => SettlementCapability) | undefined,

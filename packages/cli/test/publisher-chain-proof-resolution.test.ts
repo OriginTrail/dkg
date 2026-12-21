@@ -98,6 +98,14 @@ function proofSnapshot(
 
 describe('GH#2270 runner chain-proof resolution', () => {
   describe('reports the chain fact instead of collapsing it', () => {
+    it('matches persisted EVM signer casing without folding other wallet identifiers', async () => {
+      const chain = triStateAdapter({ status: 'pending' }) as unknown as ChainAdapter;
+      const address = '0x' + 'aB'.repeat(20);
+      const resolve = createChainProofResolver(new Map([[address, chain], ['Wallet-A', chain]]));
+      expect(await resolve({ ...lookup, walletId: address.toLowerCase() })).toEqual({ status: 'pending' });
+      expect(await resolve({ ...lookup, walletId: 'wallet-a' })).toEqual({ status: 'inconclusive', reason: 'wallet-adapter-missing' });
+    });
+
     // Each of these produced the SAME `null` before. They pass through untouched: none of them is
     // an absence claim, so none needs earning.
     it.each([
