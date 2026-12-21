@@ -206,14 +206,32 @@ describe('retrying authority reads inside one daemon deadline', () => {
   ] as const)('keeps the original answer for %s %s at %i ms', async (method, path, ms, seconds) => {
     const response = busy(seconds);
     const send = vi.fn(async () => response);
-    expect(await fetchDaemonReadWithRetry(method, path, ms, new AbortController().signal, send)).toBe(response);
+    expect(await fetchDaemonReadWithRetry(method === 'GET' || path === '/api/query', () => ms, new AbortController().signal, send)).toBe(response);
     expect(send).toHaveBeenCalledOnce();
     expect(await response.json()).toMatchObject({ retryable: true });
   });
 
+  it('waits for Retry-After and checks the original budget again before sending', async () => {
+    const response = busy('2');
+    const send = vi.fn().mockResolvedValueOnce(response).mockResolvedValueOnce(Response.json({ ok: true }));
+    const start = performance.now();
+    const result = await fetchDaemonReadWithRetry(true, () => 30_000, new AbortController().signal, send);
+    expect(performance.now() - start).toBeGreaterThanOrEqual(1_980);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(result.status).toBe(200);
+  });
+
+  it('keeps the original response when waiting consumes the reserve', async () => {
+    const response = busy('1');
+    const remaining = vi.fn().mockReturnValueOnce(4_000).mockReturnValue(800);
+    const send = vi.fn().mockResolvedValue(response);
+    expect(await fetchDaemonReadWithRetry(true, remaining, new AbortController().signal, send)).toBe(response);
+    expect(send).toHaveBeenCalledOnce();
+  });
+
   it('leaves unrelated and malformed errors readable', async () => {
     const response = new Response('busy', { status: 503 });
-    const result = await fetchDaemonReadWithRetry('GET', '/test', 30_000, new AbortController().signal, async () => response);
+    const result = await fetchDaemonReadWithRetry(true, () => 30_000, new AbortController().signal, async () => response);
     expect(await result.text()).toBe('busy');
   });
 });

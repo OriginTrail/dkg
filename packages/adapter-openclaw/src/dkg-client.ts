@@ -87,7 +87,7 @@ export class DkgDaemonOutcomeUnknownError extends Error {
   }
 }
 
-type RequestTimeoutClass = 'default' | 'longMutation';
+type RequestTimeoutClass = 'default' | 'longMutation' | 'readOnly';
 
 /**
  * Node's fetch (undici) stops waiting on its own after 300 s without response
@@ -542,7 +542,7 @@ export class DkgDaemonClient {
       subGraphName: opts?.subGraphName,
       verifiedGraph: opts?.verifiedGraph,
       minTrust: opts?.minTrust,
-    });
+    }, opts?.retryAuthority === false ? 'default' : 'readOnly');
   }
 
   // ---------------------------------------------------------------------------
@@ -1189,8 +1189,8 @@ export class DkgDaemonClient {
     init: RequestInit,
     timeoutClass: RequestTimeoutClass = 'default',
   ): Promise<T> {
-    return this.withDeadline(path, timeoutClass, async (signal) => {
-      const res = await fetchDaemonReadWithRetry(init.method, path, this.timeoutMs, signal,
+    return this.withDeadline(path, timeoutClass, async (signal, remaining) => {
+      const res = await fetchDaemonReadWithRetry(init.method === 'GET' || timeoutClass === 'readOnly', remaining, signal,
         () => fetch(`${this.baseUrl}${path}`, { ...init, signal }));
       if (!res.ok) {
         const text = await res.text().catch(() => '');
@@ -1208,12 +1208,12 @@ export class DkgDaemonClient {
   private async withDeadline<T>(
     path: string,
     timeoutClass: RequestTimeoutClass,
-    run: (signal: AbortSignal) => Promise<T>,
+    run: (signal: AbortSignal, remaining: () => number) => Promise<T>,
   ): Promise<T> {
     const timeoutMs = timeoutClass === 'longMutation' ? this.longMutationTimeoutMs : this.timeoutMs;
-    const signal = AbortSignal.timeout(timeoutMs);
+    const until = performance.now() + timeoutMs, signal = AbortSignal.timeout(timeoutMs);
     try {
-      return await run(signal);
+      return await run(signal, () => until - performance.now());
     } catch (err) {
       if (
         timeoutClass === 'longMutation'

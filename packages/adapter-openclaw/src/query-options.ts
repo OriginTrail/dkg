@@ -3,6 +3,8 @@ import type { ViewQuerySemantics } from '@origintrail-official/dkg-core';
 
 /** Options of `DkgDaemonClient.query`, forwarded to the daemon's `/api/query`. */
 export interface DkgQueryOptions {
+  /** Disable authority retries for the short before-prompt recall window. */
+  retryAuthority?: boolean;
   contextGraphId?: string;
   graphSuffix?: string;
   includeSharedMemory?: boolean;

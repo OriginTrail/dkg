@@ -302,8 +302,8 @@ export class DkgMemorySearchManager implements MemorySearchManager {
           .query(plan.sparql, {
             contextGraphId: plan.contextGraphId,
             ...(plan.subGraphName !== undefined ? { subGraphName: plan.subGraphName } : {}),
-            view: plan.view,
-            agentAddress,
+            view: plan.view, agentAddress,
+            ...(options?.caller === 'hook' ? { retryAuthority: false } : {}),
           })
           .then(r => ({ plan, bindings: extractBindings(r), succeeded: true }))
           .catch(err => {

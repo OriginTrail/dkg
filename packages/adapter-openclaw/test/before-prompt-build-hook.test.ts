@@ -53,6 +53,28 @@ describe('handleBeforePromptBuild (W3 auto-recall)', () => {
     vi.restoreAllMocks();
   });
 
+  it('keeps the successful recall layer when another layer returns a retryable 503', async () => {
+    const { plugin } = mkPlugin();
+    vi.spyOn((plugin as any).memorySessionResolver, 'getDefaultAgentAddress').mockReturnValue('12D3KooWAgent');
+    let queries = 0;
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (!String(url).endsWith('/api/query')) return Response.json({});
+      if (++queries === 1) return Response.json({
+        code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true,
+      }, { status: 503 });
+      return Response.json({ result: { bindings: [{ text: 'favorite color is teal', uri: 'urn:teal' }] } });
+    }));
+    try {
+      const result = await (plugin as any).handleBeforePromptBuild(
+        { messages: [{ role: 'user', content: 'favorite color' }] }, { sessionKey: 'recall-test' },
+      );
+      expect(queries).toBeGreaterThan(1);
+      expect(result?.appendSystemContext).toContain('favorite color is teal');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('returns undefined when memory module disabled', async () => {
     const { plugin } = mkPlugin(false);
     const result = await (plugin as any).handleBeforePromptBuild(

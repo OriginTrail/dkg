@@ -5,8 +5,7 @@ import type { Dispatcher } from 'undici';
 import {
   DAEMON_AUTHORITY_UNAVAILABLE_CODE,
   DAEMON_RETRYABLE_AUTHORITY_CODES,
-  daemonAuthorityRetryDelayMs,
-  isRetryableDaemonAuthorityAnswer,
+  daemonAuthorityRetryWaitMs,
 } from '@origintrail-official/dkg-core/daemon-request-deadlines';
 
 /**
@@ -23,9 +22,6 @@ export const REPEATS_ON_ANY_AUTHORITY_ANSWER: readonly string[] = DAEMON_RETRYAB
  * marker rethrown from later in the request says nothing about what it sent.
  */
 export const REPEATS_ON_OWN_AUTHORITY_ANSWER: readonly string[] = Object.freeze([DAEMON_AUTHORITY_UNAVAILABLE_CODE]);
-
-/** How much of the deadline a repeat must leave for itself, so it is not cut off unanswered. */
-const AUTHORITY_RETRY_DEADLINE_MARGIN_MS = 1_000;
 
 export interface RequestDeadline {
   /** Overrides the method's default deadline. */
@@ -58,7 +54,5 @@ export function authorityRetryWaitMs(
   repeatOn: readonly string[],
   remainingMs: number,
 ): number | null {
-  if (!isRetryableDaemonAuthorityAnswer(res.status, body, repeatOn)) return null;
-  const waitMs = daemonAuthorityRetryDelayMs(retry, res.headers.get('retry-after'));
-  return waitMs !== null && waitMs + AUTHORITY_RETRY_DEADLINE_MARGIN_MS < remainingMs ? waitMs : null;
+  return daemonAuthorityRetryWaitMs(res, body, retry, repeatOn, remainingMs);
 }

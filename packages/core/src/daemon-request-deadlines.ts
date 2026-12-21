@@ -146,24 +146,31 @@ export {
   authorityRetryDelayMs as daemonAuthorityRetryDelayMs,
 } from '../runtime/daemon-authority-retry.mjs';
 
-/** Repeat only read requests. A mutation can report the same 503 after its side effects. */
+const RETRY_RESERVE_MS = 1_000;
+
+export function daemonAuthorityRetryWaitMs(
+  response: Pick<Response, 'status' | 'headers'>, body: unknown, retry: number,
+  repeatOn: readonly string[] | undefined, remainingMs: number,
+): number | null {
+  if (!isRetryableAuthorityAnswer(response.status, body, repeatOn)) return null;
+  const wait = authorityRetryDelayMs(retry, response.headers.get('retry-after'));
+  return wait !== null && wait + RETRY_RESERVE_MS < remainingMs ? wait : null;
+}
+
+/** Only the caller knows whether replay is harmless. Preserve the original deadline. */
 export async function fetchDaemonReadWithRetry(
-  method: string | undefined, path: string, timeoutMs: number, signal: AbortSignal,
+  eligible: boolean, remaining: () => number, signal: AbortSignal,
   send: () => Promise<Response>,
 ): Promise<Response> {
-  if (method !== 'GET' && !(method === 'POST' && path === '/api/query')) return send();
-  const until = performance.now() + timeoutMs;
+  if (!eligible) return send();
   for (let retry = 0; ; retry++) {
     signal.throwIfAborted();
     const response = await send();
     if (response.status !== 503) return response;
-    const wait = authorityRetryDelayMs(retry, response.headers.get('retry-after'));
-    if (wait === null) return response;
     const answer: unknown = await response.clone().json().catch(() => null);
-    if (!isRetryableAuthorityAnswer(response.status, answer) || performance.now() + wait + 1_000 >= until) {
-      return response;
-    }
+    const wait = daemonAuthorityRetryWaitMs(response, answer, retry, undefined, remaining());
+    if (wait === null) return response;
     await delay(wait, undefined, { signal });
-    if (performance.now() + 1_000 >= until) return response;
+    if (remaining() <= RETRY_RESERVE_MS) return response;
   }
 }

@@ -463,15 +463,15 @@ export class DkgClient {
     method: HttpMethod,
     route: string,
     body?: unknown,
-    opts: { longMutation?: boolean } = {},
+    opts: { longMutation?: boolean; readOnly?: boolean } = {},
   ): Promise<T> {
     const headers: Record<string, string> = {};
     if (this.token) headers['Authorization'] = `Bearer ${this.token}`;
     if (body !== undefined) headers['Content-Type'] = 'application/json';
 
-    return this.withDeadline(method, route, opts.longMutation === true, async (signal) => {
+    return this.withDeadline(method, route, opts.longMutation === true, async (signal, remaining) => {
       const payload = body !== undefined ? JSON.stringify(body) : undefined;
-      const res = await fetchDaemonReadWithRetry(method, route, this.deadlines.timeoutMsFor({ method, path: route }), signal,
+      const res = await fetchDaemonReadWithRetry(method === 'GET' || opts.readOnly === true, remaining, signal,
         () => this.fetcher(`${this.api}${route}`, { method, headers, body: payload, signal }));
       const text = await res.text();
       let parsed: unknown = undefined;
@@ -502,12 +502,13 @@ export class DkgClient {
     method: HttpMethod,
     route: string,
     longMutation: boolean,
-    run: (signal: AbortSignal) => Promise<T>,
+    run: (signal: AbortSignal, remaining: () => number) => Promise<T>,
   ): Promise<T> {
     const timeoutMs = this.deadlines.timeoutMsFor({ method, path: route });
+    const until = performance.now() + timeoutMs;
     const signal = AbortSignal.timeout(timeoutMs);
     try {
-      return await run(signal);
+      return await run(signal, () => until - performance.now());
     } catch (err) {
       if (longMutation && !(err instanceof DkgHttpError) && (signal.aborted || isDispatcherTimeout(err))) {
         throw new DkgOutcomeUnknownError(method, route, timeoutMs);
@@ -562,7 +563,7 @@ export class DkgClient {
     if (args.agentAddress) body.agentAddress = args.agentAddress;
     if (args.minTrust != null) body.minTrust = args.minTrust;
 
-    const r = await this.request<{ result?: unknown }>('POST', '/api/query', body);
+    const r = await this.request<{ result?: unknown }>('POST', '/api/query', body, { readOnly: true });
     return normalizeDaemonQueryResult(r.result, args.sparql);
   }
 
