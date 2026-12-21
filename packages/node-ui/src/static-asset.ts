@@ -9,9 +9,12 @@ import { MIME } from './static-content-types.js';
 export function acceptsGzip(header: string): boolean {
   const weights = new Map<string, number>();
   for (const item of header.toLowerCase().split(',')) {
-    const [name, ...params] = item.split(';').map((part) => part.trim());
+    // An item is a name and at most one parameter, q. Anything else after the first semicolon,
+    // an empty value or a second parameter, makes the whole rest fail the anchored match: weight 0.
+    const cut = item.indexOf(';');
+    const name = (cut === -1 ? item : item.slice(0, cut)).trim();
     if (!name) continue;
-    const weight = params.length === 0 ? 1 : Number(/^q=(0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/.exec(params.join(';'))?.[1]);
+    const weight = cut === -1 ? 1 : Number(/^q=(0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/.exec(item.slice(cut + 1).trim())?.[1]);
     weights.set(name, Number.isFinite(weight) ? weight : 0);
   }
   const gzip = weights.get('gzip') ?? weights.get('*') ?? 0;
