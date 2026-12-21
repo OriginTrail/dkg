@@ -439,7 +439,7 @@ type CatchupTerminalStatus = Pick<
 
 /** Select one terminal job outcome after readiness derivation has completed. */
 function selectCatchupTerminalStatus(input: {
-  result: CatchupJobResult;
+  result: CatchupJobResult; includeSharedMemory: boolean;
   isPrivate: boolean;
   registration?: 'unregistered';
   peerDenied: boolean;
@@ -492,7 +492,9 @@ function selectCatchupTerminalStatus(input: {
       jobStatus: 'unreachable',
       error: input.isPrivate
         ? "No peer could deliver this project's data — the curator may be offline, or no node currently holds the data. You can still send a signed join request; they will receive it next time they come online."
-        : 'No peer delivered this context graph’s data. Retry when a peer that hosts the graph is online.',
+        : !input.includeSharedMemory && result.planesNotAttempted?.durable === 'catalog-owned'
+          ? 'The RFC-64 catalog owns durable sync for this graph. Check catalog recovery and wait for verified data.'
+          : 'No peer delivered this context graph’s data. Retry when a peer that hosts the graph is online.',
     };
   }
   if (result.peersTried > 0) {
@@ -592,7 +594,7 @@ function classifyCatchupReadiness(
   }
 
   const terminal = selectCatchupTerminalStatus({
-    result,
+    result, includeSharedMemory: input.includeSharedMemory,
     isPrivate,
     registration,
     peerDenied,

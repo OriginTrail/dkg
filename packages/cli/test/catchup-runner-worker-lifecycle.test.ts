@@ -877,6 +877,15 @@ describe('WorkerCatchupRunner agent bridge', () => {
     expect(posted.error).toBe('stream reset by peer');
   });
 
+  it('distinguishes a disabled durable lane from a silent peer when legacy sync is allowed', async () => {
+    const { agent } = bridgeAgent({
+      resolveRfc64CatalogReceiverAuthorityV1: () => ({ legacySyncAllowed: true }),
+      syncFromPeerDetailed: async () => ({ insertedTriples: 0, complete: false, notAttempted: true }),
+    });
+    const posted = await invokeThroughBridge(agent, 'syncDurable', ['peer-a', 'cg-legacy']);
+    expect(posted.result).toEqual({ kind: 'catchup-plane-not-attempted', reason: 'durable-skipped' });
+  });
+
   it('does not run legacy durable sync for a catalog-authoritative graph', async () => {
     const recoveryCalls: unknown[][] = [];
     const legacySyncAllowed = new Map([['cg-catalog', false], ['cg-legacy', true]]);

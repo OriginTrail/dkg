@@ -35,8 +35,7 @@ import {
   resolveCatchupStragglerGraceMs, runWaveSettlingOnProof,
 } from './catchup-straggler-settle.js';
 import {
-  catchupPeerResponded,
-  catchupPeerSucceeded,
+  catchupPeerVerdict,
   isCatchupPlaneNotAttempted,
   type CatchupJobResult,
   type CatchupPlaneNotAttempted,
@@ -614,16 +613,7 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
       deniedPeers.add(peerId);
     }
 
-    if (catchupPeerResponded(durable, shared)) {
-      peersResponded.add(peerId);
-    }
-
-    // Count peers that completed a sync round without a transport
-    // failure/denial and either made phase/checkpoint progress, or cleanly
-    // completed with no timeout. Mirrors the inline
-    // `syncContextGraphFromConnectedPeers` path so both runners report the
-    // same shape.
-    if (catchupPeerSucceeded(
+    const verdict = catchupPeerVerdict(
       durable,
       shared,
       peerDenied,
@@ -634,9 +624,9 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
           terminalBoundaryRequired: sharedResult.terminalBoundaryRequired,
         }
         : undefined,
-    )) {
-      peersSucceeded.add(peerId);
-    }
+    );
+    if (verdict.responded) peersResponded.add(peerId);
+    if (verdict.succeeded) peersSucceeded.add(peerId);
     return sharedEvidence;
   };
 

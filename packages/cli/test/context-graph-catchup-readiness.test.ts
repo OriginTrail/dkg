@@ -1037,6 +1037,14 @@ describe('T16 — terminal readiness strings are byte-identical', () => {
     expect(c.error).toBe('Context-graph catch-up did not complete cleanly for every requested data plane. Retry once the network is healthier.');
   });
 
+  it('directs an unverified catalog-owned durable job to catalog recovery', () => {
+    const result = { ...unresponsive(), peersTried: 2, peersResponded: 0, planesNotAttempted: { durable: 'catalog-owned' as const } };
+    const outcome = classify(result, { includeSharedMemory: false });
+    expect(outcome.jobStatus).toBe('unreachable');
+    expect(outcome.error).toContain('catalog recovery');
+    expect(outcome.readinessPatch).toBeUndefined();
+  });
+
   it('directs a public graph to a hosting peer without asking the user to join', () => {
     const r = unresponsive();
     r.peersTried = 2; r.peersResponded = 0;

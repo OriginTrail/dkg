@@ -6911,7 +6911,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // and the result array is unchanged (input order, one entry per peer) — the
     // load is just staggered into waves.
     let results: Array<{
-      durable: DurableSyncResult;
+      durable: DurableSyncResult | undefined;
       shared: SharedMemorySyncResult | null;
     }>;
     if (coordinatedRecovery && syncCapable.length > 0) {
@@ -6937,7 +6937,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         catchupPeers,
         CATCHUP_MAX_CONCURRENT_PEER_SYNCS,
         async (remotePeerId) => ({
-          durable: durableByPeer.get(remotePeerId) ?? { ...createIncompleteDurableSyncResult(), notAttempted: true as const },
+          durable: durableByPeer.get(remotePeerId),
           shared: includeSharedMemory
             ? await runCatchupPlaneWithPolicy(
                 stats?.mode ?? 'background',
@@ -6992,8 +6992,10 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       // or cleanly completed empty. Empty responses still count as a
       // legitimate host response, but a no-progress timeout must not make the
       // subscribe/VM catch-up path report a successful peer.
-      const durableProgress = classifyDurableProgress(r.durable, {
-        complete: r.durable.complete,
+      const attempted = r.durable?.notAttempted ? undefined : r.durable;
+      const durable = attempted ?? createIncompleteDurableSyncResult();
+      const durableProgress = classifyDurableProgress(durable, {
+        complete: durable.complete,
       });
       const sharedProgress = r.shared ? classifyDurableProgress(r.shared) : null;
       if (r.shared) sharedRounds.fold(remotePeerId, r.shared);
@@ -7012,8 +7014,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       const peerTimedOut = durableProgress.timedOut || Boolean(sharedProgress?.timedOut);
       // A deferred plane only counts as a response when the peer actually
       // delivered something before local admission pressure stopped the batch.
-      const durableResponded = catchupPhaseResponded(r.durable);
-      const sharedResponded = catchupPhaseResponded(r.shared);
+      const durableResponded = catchupPhaseResponded(attempted, durableProgress);
+      const sharedResponded = catchupPhaseResponded(r.shared, sharedProgress);
       // Readiness is a per-plane, per-peer proof. Keep aggregate failures in
       // diagnostics, but do not let a stale/denied peer erase the completed
       // snapshot delivered by another peer. Requiring the inserts and clean
@@ -7023,10 +7025,10 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       // cannot stand as readiness evidence either.
       const durableCompletedCleanly = durableProgress.completedReadinessCleanly;
       if (durableCompletedCleanly) {
-        cleanDurableDataSynced += r.durable.insertedDataTriples;
+        cleanDurableDataSynced += durable.insertedDataTriples;
         cleanDurablePrivateOnlyCompletions +=
           durableProgress.hasVerifiedPrivateOnlyResponse ? 1 : 0;
-        cleanDurableHeldAssets += r.durable.verifiedHeldAssets ?? 0;
+        cleanDurableHeldAssets += durable.verifiedHeldAssets ?? 0;
       }
       const responded = durableResponded || sharedResponded;
       if (responded) peersResponded.add(remotePeerId);
@@ -7045,27 +7047,27 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       ) {
         peersSucceeded.add(remotePeerId);
       }
-      dataSynced += r.durable.insertedDataTriples;
-      diagnostics.durable.fetchedMetaTriples += r.durable.fetchedMetaTriples;
-      diagnostics.durable.fetchedDataTriples += r.durable.fetchedDataTriples;
-      diagnostics.durable.insertedMetaTriples += r.durable.insertedMetaTriples;
-      diagnostics.durable.insertedDataTriples += r.durable.insertedDataTriples;
-      diagnostics.durable.bytesReceived += r.durable.bytesReceived;
-      diagnostics.durable.resumedPhases += r.durable.resumedPhases;
-      diagnostics.durable.timedOutPhases += r.durable.timedOutPhases;
-      diagnostics.durable.completedPhases += r.durable.completedPhases;
-      diagnostics.durable.checkpointAdvances += r.durable.checkpointAdvances;
-      diagnostics.durable.emptyResponses += r.durable.emptyResponses;
-      diagnostics.durable.metaOnlyResponses += r.durable.metaOnlyResponses;
+      dataSynced += durable.insertedDataTriples;
+      diagnostics.durable.fetchedMetaTriples += durable.fetchedMetaTriples;
+      diagnostics.durable.fetchedDataTriples += durable.fetchedDataTriples;
+      diagnostics.durable.insertedMetaTriples += durable.insertedMetaTriples;
+      diagnostics.durable.insertedDataTriples += durable.insertedDataTriples;
+      diagnostics.durable.bytesReceived += durable.bytesReceived;
+      diagnostics.durable.resumedPhases += durable.resumedPhases;
+      diagnostics.durable.timedOutPhases += durable.timedOutPhases;
+      diagnostics.durable.completedPhases += durable.completedPhases;
+      diagnostics.durable.checkpointAdvances += durable.checkpointAdvances;
+      diagnostics.durable.emptyResponses += durable.emptyResponses;
+      diagnostics.durable.metaOnlyResponses += durable.metaOnlyResponses;
       diagnostics.durable.verifiedPrivateOnlyResponses +=
-        r.durable.verifiedPrivateOnlyResponses;
-      diagnostics.durable.dataRejectedMissingMeta += r.durable.dataRejectedMissingMeta;
-      diagnostics.durable.rejectedKcs += r.durable.rejectedKcs;
-      diagnostics.durable.failedPeers += r.durable.failedPeers;
-      diagnostics.durable.failedPhases += r.durable.failedPhases ?? 0;
+        durable.verifiedPrivateOnlyResponses;
+      diagnostics.durable.dataRejectedMissingMeta += durable.dataRejectedMissingMeta;
+      diagnostics.durable.rejectedKcs += durable.rejectedKcs;
+      diagnostics.durable.failedPeers += durable.failedPeers;
+      diagnostics.durable.failedPhases += durable.failedPhases ?? 0;
       diagnostics.durable.deferredBackpressure = (diagnostics.durable.deferredBackpressure ?? 0)
-        + (r.durable.deferredBackpressure ?? 0);
-      deferredBackpressure += r.durable.deferredBackpressure ?? 0;
+        + (durable.deferredBackpressure ?? 0);
+      deferredBackpressure += durable.deferredBackpressure ?? 0;
       let peerDenied = durableProgress.denied;
       if (r.shared) {
         deferredBackpressure += r.shared.deferredBackpressure ?? 0;
@@ -7082,14 +7084,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       sharedRounds.fold(remotePeerId, shared);
       deferredBackpressure += shared.deferredBackpressure ?? 0;
 
-      const responded = !progress.transportFailed
-        && (!progress.deferredByBackpressure || (
-          shared.bytesReceived > 0
-          || shared.completedPhases > 0
-          || shared.emptyResponses > 0
-          || shared.insertedMetaTriples > 0
-          || shared.insertedDataTriples > 0
-        ));
+      const responded = catchupPhaseResponded(shared, progress);
       if (responded) peersResponded.add(remotePeerId);
       if (
         !progress.transportFailed

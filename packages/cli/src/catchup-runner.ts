@@ -561,7 +561,7 @@ export function classifyDurableCatchupRequest(
   };
 }
 
-export function catchupPeerSucceeded(
+export function catchupPeerVerdict(
   durable: CatchupPhaseProgress | null | undefined,
   shared: CatchupPhaseProgress | null | undefined,
   peerDenied: boolean,
@@ -571,31 +571,37 @@ export function catchupPeerSucceeded(
     /** This lane requires an explicit terminal boundary, not just clean I/O. */
     terminalBoundaryRequired: boolean;
   },
-): boolean {
+) {
   const durableProgress = classifyDurableProgress(durable, { complete: durableComplete });
   const sharedProgress = shared
     ? sharedCompletion?.progress ?? classifyDurableProgress(shared)
     : null;
+  const responded = catchupPhaseResponded(durable, durableProgress) || catchupPhaseResponded(shared, sharedProgress);
+  const failed = { responded, succeeded: false };
   if (
-    !catchupPeerResponded(durable, shared)
+    !responded
     || peerDenied
     || durableProgress.denied
     || Boolean(sharedProgress?.denied)
-  ) return false;
-  if (durableProgress.deferredByBackpressure || sharedProgress?.deferredByBackpressure) return false;
+  ) return failed;
+  if (durableProgress.deferredByBackpressure || sharedProgress?.deferredByBackpressure) return failed;
   const peerTransportFailed = durableProgress.transportFailed || Boolean(sharedProgress?.transportFailed);
-  if (peerTransportFailed) return false;
+  if (peerTransportFailed) return failed;
   const peerPhaseFailed = durableProgress.phaseFailed || Boolean(sharedProgress?.phaseFailed);
-  if (peerPhaseFailed) return false;
-  if (durableProgress.integrityRejected || sharedProgress?.integrityRejected) return false;
+  if (peerPhaseFailed) return failed;
+  if (durableProgress.integrityRejected || sharedProgress?.integrityRejected) return failed;
   if (sharedCompletion?.terminalBoundaryRequired
-    && !sharedCompletion.progress.completedWithoutFailure) return false;
+    && !sharedCompletion.progress.completedWithoutFailure) return failed;
   const peerMadeProgress = durableProgress.madeReadinessProgress
     || Boolean(sharedProgress?.madeReadinessProgress);
   const peerMetadataOnly = !peerMadeProgress
     && (durableProgress.hasMetadataEvidence || Boolean(sharedProgress?.hasMetadataEvidence));
   const peerTimedOut = durableProgress.timedOut || Boolean(sharedProgress?.timedOut);
-  return !peerTimedOut && (peerMadeProgress || !peerMetadataOnly);
+  return { responded, succeeded: !peerTimedOut && (peerMadeProgress || !peerMetadataOnly) };
+}
+
+export function catchupPeerSucceeded(...args: Parameters<typeof catchupPeerVerdict>): boolean {
+  return catchupPeerVerdict(...args).succeeded;
 }
 
 export function catchupPeerResponded(

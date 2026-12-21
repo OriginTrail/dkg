@@ -469,9 +469,10 @@ export function createFailedPeerDurableSyncResult(): InitializedDurableSyncResul
 /** A locally deferred plane counts only if the peer answered before the deferral. */
 export function catchupPhaseResponded(
   phase: (DurableProgressSummary & { bytesReceived?: number; emptyResponses?: number; notAttempted?: true }) | null | undefined,
+  verdict?: DurableProgressClassification | null,
 ): boolean {
   if (!phase || phase.notAttempted) return false;
-  const progress = classifyDurableProgress(phase);
+  const progress = verdict ?? classifyDurableProgress(phase);
   return !progress.transportFailed && (!progress.deferredByBackpressure
     || (phase.bytesReceived ?? 0) > 0 || (phase.completedPhases ?? 0) > 0
     || (phase.emptyResponses ?? 0) > 0 || (phase.insertedMetaTriples ?? 0) > 0
