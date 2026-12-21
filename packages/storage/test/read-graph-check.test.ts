@@ -58,7 +58,7 @@ async function hooked() {
   return { adapter, fixture, layer, store };
 }
 
-type CheckEvent = { kind: 'listing' | 'size' } | { kind: 'probe' | 'count'; graph: string };
+type CheckEvent = { kind: 'listing' | 'size' } | { kind: 'probe' | 'count'; graph: string; counting: boolean };
 
 function observeFullCheck(
   { adapter, fixture, layer }: Awaited<ReturnType<typeof hooked>>,
@@ -73,10 +73,10 @@ function observeFullCheck(
   events.set(readGraphSizeQuery(readGraph), { kind: 'size' });
   events.set(memberGraphListingQuery(adapter, fixture.root), { kind: 'listing' });
   for (const graph of [...fixture.graphs, ...extra]) {
-    events.set(readGraphMissingTripleAsk(readGraph, graph), { kind: 'probe', graph });
-    events.set(readGraphHeldTripleCount(readGraph, graph), { kind: 'probe', graph });
-    events.set(readGraphFirstHolderCountQuery(target, graph), { kind: 'count', graph });
-    events.set(readGraphEarlierHeldCount(target, graph), { kind: 'count', graph });
+    events.set(readGraphMissingTripleAsk(readGraph, graph), { kind: 'probe', graph, counting: false });
+    events.set(readGraphHeldTripleCount(readGraph, graph), { kind: 'probe', graph, counting: true });
+    events.set(readGraphFirstHolderCountQuery(target, graph), { kind: 'count', graph, counting: false });
+    events.set(readGraphEarlierHeldCount(target, graph), { kind: 'count', graph, counting: true });
   }
   return {
     before(handle: (event: CheckEvent) => Promise<void>) {
@@ -256,6 +256,7 @@ describe('read-graph checks under concurrent writes', () => {
     const rechecked: string[] = [];
     const probes: string[] = [];
     observer.before(async (event) => {
+      if ('counting' in event) expect(event.counting, event.kind).toBe(counting);
       if (event.kind === 'listing') listings++;
       if (event.kind !== 'probe') return;
       if (listings > 1) rechecked.push(event.graph);
@@ -272,11 +273,31 @@ describe('read-graph checks under concurrent writes', () => {
     expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('ready');
   });
 
+  it('yields between stale member rechecks at the configured chunk boundary', async () => {
+    const { fixture, store, wholeVm, observer } = await fullFixture();
+    let listings = 0, probes = 0, rechecks = 0;
+    let yielded = false;
+    observer.before(async (event) => {
+      if (event.kind === 'listing') listings++;
+      if (event.kind !== 'probe') return;
+      if (listings === 1 && ++probes === 3) {
+        await store.insert([q('urn:s:invalidate', '"new"', fixture.graphs[1]!)]);
+      } else if (listings === 2) {
+        if (++rechecks === 1) setImmediate(() => { yielded = true; });
+        else expect(yielded).toBe(true);
+      }
+    });
+    const result = await checkReadGraph(store, wholeVm, 'full', { chunkGraphs: 1, attempts: 2 });
+    expect(result.outcome).toBe('consistent');
+    expect(rechecks).toBe(2);
+  });
+
   it.each([false, true])('restarts at the listing after a write during a recheck (counting %s)', async (counting) => {
     const { fixture, layer, store, wholeVm, observer } = await fullFixture();
     let listings = 0, probes = 0;
     const trace: CheckEvent[] = [];
     observer.before(async (event) => {
+      if ('counting' in event) expect(event.counting, event.kind).toBe(counting);
       if (event.kind === 'listing') listings++;
       if (listings > 1) trace.push(event);
       if (event.kind !== 'probe') return;
@@ -287,7 +308,7 @@ describe('read-graph checks under concurrent writes', () => {
     });
     const result = await checkReadGraph(store, wholeVm, 'full', { counting, attempts: 2 });
     expect(trace.slice(0, 3)).toEqual([
-      { kind: 'listing' }, { kind: 'probe', graph: fixture.graphs[0] }, { kind: 'listing' },
+      { kind: 'listing' }, { kind: 'probe', graph: fixture.graphs[0], counting }, { kind: 'listing' },
     ]);
     expect(listings).toBe(3);
     expect(result.outcome).toBe('consistent');
@@ -391,6 +412,7 @@ describe('read-graph checks under concurrent writes', () => {
     let writer: Promise<void> | undefined;
     const calls: string[] = [];
     observer.before(async (event) => {
+      if ('counting' in event) expect(event.counting, event.kind).toBe(counting);
       if (writer) { calls.push(event.kind); return; }
       if (event.kind !== 'count') return;
       writer = layer.runtime.locks.withLocks([wholeVm], async () => {
@@ -463,6 +485,7 @@ describe('read-graph checks under concurrent writes', () => {
     const { adapter, fixture, layer, store, wholeVm, observer } = await fullFixture();
     let counts = 0;
     observer.before(async (event) => {
+      if ('counting' in event) expect(event.counting, event.kind).toBe(counting);
       if (event.kind !== 'count' || ++counts !== 2) return;
       await layer.runtime.locks.withLocks([wholeVm], async () => {
         await adapter.delete([q('urn:s:0', '"v0"', fixture.root)]);
@@ -527,6 +550,7 @@ describe('read-graph checks under concurrent writes', () => {
     let sizeReads = 0;
     let writeCompleted = false;
     observer.before(async (event) => {
+      if ('counting' in event) expect(event.counting, event.kind).toBe(counting);
       if (event.kind === 'size') sizeReads++;
       if (event.kind !== 'count') return;
       counts.push(event.graph);
@@ -547,6 +571,7 @@ describe('read-graph checks under concurrent writes', () => {
     let attempts = 0;
     let counts = 0;
     observer.before(async (event) => {
+      if ('counting' in event) expect(event.counting, event.kind).toBe(counting);
       if (event.kind === 'listing') attempts++;
       if (event.kind === 'size') throw new Error('stale size query');
       if (event.kind !== 'count') return;
