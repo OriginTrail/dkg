@@ -1247,7 +1247,7 @@ export class JoinRequestMethods extends DKGAgentBase {
             <${subject}> <${REQUESTER_JOIN_STATE_CURATOR_ERA}> ?curatorAuthorityEra .
           }
         }
-      } LIMIT 1`, { signal },
+      } LIMIT 1`,
     );
     signal?.throwIfAborted();
     if (result.type !== 'bindings' || result.bindings.length === 0) return null;

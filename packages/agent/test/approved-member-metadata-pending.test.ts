@@ -15,7 +15,7 @@ import {
   readApprovedMemberMetadataPending,
   refuseUnlistedWorkspaceSigner,
   watchCuratorSnapshotForApprovedMember,
-  withCallerJoinState, readCallerJoinState,
+  readCallerJoinState,
 } from '../src/internal/context-graph-authority/approved-member-metadata-pending.js';
 import {
   isContextGraphAuthorityUnavailableMarker,
@@ -326,9 +326,9 @@ describe('a join approval whose member list is pending (#3421)', () => {
       const { member, address } = await approvedMember();
       const row = { id: CONTEXT_GRAPH, callerInvolved: false };
 
-      await expect(withCallerJoinState(member, row, address))
+      await expect(readCallerJoinState(member, new Map([[CONTEXT_GRAPH, address]]), row, address, { concurrency: 1, ms: 500 }).then(r => r.row))
         .resolves.toEqual({ ...row, joinState: 'approved-metadata-pending' });
-      await expect(withCallerJoinState(member, row, CURATOR_AGENT)).resolves.toBe(row);
+      await expect(readCallerJoinState(member, new Map([[CONTEXT_GRAPH, address]]), row, CURATOR_AGENT, { concurrency: 1, ms: 500 }).then(r => r.row)).resolves.toBe(row);
     });
 
     it('is what the context-graph listing shows the caller', async () => {
@@ -375,7 +375,7 @@ describe('a join approval whose member list is pending (#3421)', () => {
       const first = await list();
       expect(first).toMatchObject({ callerInvolved: false });
       expect(first).not.toHaveProperty('joinState');
-      expect(signal?.aborted).toBe(true);
+      expect(signal).toBeUndefined();
       release();
       await new Promise<void>(resolve => setImmediate(resolve));
       expect(host.requesterJoinStateCache().size).toBe(0);
@@ -398,9 +398,10 @@ describe('a join approval whose member list is pending (#3421)', () => {
       } else {
         metadata.mockImplementation((_cg, options) => stalled(options?.signal));
       }
-      await expect(readCallerJoinState(member, row, address, budget)).resolves.toEqual({ row, available: false });
-      await expect(readCallerJoinState(member, row, address, budget)).resolves.toEqual({ row, available: false });
-      expect(seen?.aborted).toBe(true);
+      await expect(readCallerJoinState(member, new Map([[CONTEXT_GRAPH, address]]), row, address, budget)).resolves.toEqual({ row, available: false });
+      await expect(readCallerJoinState(member, new Map([[CONTEXT_GRAPH, address]]), row, address, budget)).resolves.toEqual({ row, available: false });
+      if (phase === 'request') expect(seen?.aborted).toBe(true);
+      else expect(seen).toBeUndefined();
       if (phase === 'metadata') expect(metadata).toHaveBeenCalledOnce();
       if (phase === 'request') expect(metadata).not.toHaveBeenCalled();
     });
@@ -409,12 +410,12 @@ describe('a join approval whose member list is pending (#3421)', () => {
       const { member, address } = await approvedMember();
       const ownFacts = vi.spyOn(member, 'getOwnCgMetaFacts');
       const involved = { id: CONTEXT_GRAPH, callerInvolved: true };
-      await expect(withCallerJoinState(member, involved, address)).resolves.toBe(involved);
+      await expect(readCallerJoinState(member, new Map([[CONTEXT_GRAPH, address]]), involved, address, { concurrency: 1, ms: 500 }).then(r => r.row)).resolves.toBe(involved);
       expect(ownFacts).not.toHaveBeenCalled();
 
       ownFacts.mockRejectedValue(new Error('store fault'));
       const row = { id: CONTEXT_GRAPH, callerInvolved: false };
-      await expect(withCallerJoinState(member, row, address)).resolves.toBe(row);
+      await expect(readCallerJoinState(member, new Map([[CONTEXT_GRAPH, address]]), row, address, { concurrency: 1, ms: 500 }).then(r => r.row)).resolves.toBe(row);
     });
   });
 

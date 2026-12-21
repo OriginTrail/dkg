@@ -150,7 +150,7 @@ function provenProjectedOnChainId(
 
 async function applyContextGraphListPrivacy(
   agent: DKGAgent,
-  rows: InternalContextGraphListRow[],
+  rows: InternalContextGraphListRow[], approvals: ReadonlyMap<string, string>,
   opts?: { callerAgentAddress?: string | null },
 ): Promise<ListContextGraphsRow[]> {
   const scopedList = opts !== undefined;
@@ -179,14 +179,12 @@ async function applyContextGraphListPrivacy(
   const annotated = await mapContextGraphListRows(visibleRows, async (r) => {
     const curatorMatch = agent.curatorDidMatchesChecksumAgent(r.curator, checksum);
     const allowlisted = await agent.callerIsAllowlistedAgentParticipant(r.id, checksum);
-    return (await readCallerJoinState(agent, { ...r, callerInvolved: curatorMatch || allowlisted }, checksum, joinReadBudget(DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_BUDGET_MS))).row;
+    const row = { ...r, callerInvolved: curatorMatch || allowlisted };
+    if (!row.callerInvolved && contextGraphListRowPrivacy(r.accessPolicy) !== 'public') return null;
+    return (await readCallerJoinState(agent, approvals, row, checksum,
+      joinReadBudget(DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_BUDGET_MS))).row;
   });
-
-  return annotated.filter((r) => {
-      if (r.callerInvolved === true) return true;
-      return contextGraphListRowPrivacy(r.accessPolicy) === 'public';
-    })
-    .map(({ policyKnown: _policyKnown, ...row }) => row);
+  return annotated.filter(r => r !== null).map(({ policyKnown: _policyKnown, ...row }) => row);
 }
 
 /** Where a resolved catch-up sync peer came from; see {@link resolveCuratorSyncPeer}. */
@@ -506,7 +504,7 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
       filter,
     );
     return annotateContextGraphListRows(
-      await applyContextGraphListPrivacy(this, local, opts),
+      await applyContextGraphListPrivacy(this, local, this.localApprovedAgentByCG, opts),
       wireOnly,
       chainState,
       filter,
@@ -2562,7 +2560,9 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
       if (!allowlistRead.ok) cacheable = false;
       // Use only the provided caller wallet. Never cache a degraded join-state lookup.
       if (!allowlistRead.ok) return { row: r, privacy };
-      const join = await readCallerJoinState(this, { ...r, callerInvolved: allowlistRead.value }, checksum, joinReadBudget(rowBudgetMs));
+      const row = { ...r, callerInvolved: allowlistRead.value };
+      if (!row.callerInvolved && privacy !== 'public') return { row, privacy };
+      const join = await readCallerJoinState(this, this.localApprovedAgentByCG, row, checksum, joinReadBudget(rowBudgetMs));
       if (!join.available) cacheable = false;
       return { row: join.row, privacy };
     });

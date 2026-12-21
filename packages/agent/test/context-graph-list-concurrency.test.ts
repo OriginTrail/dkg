@@ -63,6 +63,7 @@ describe('context graph list row concurrency', () => {
         accessPolicy: 'public',
       }),
       curatorDidMatchesChecksumAgent: () => false,
+      localApprovedAgentByCG: new Map<string, string>(),
       callerIsAllowlistedAgentParticipant: async () => probe.run(false),
     };
 
@@ -83,6 +84,70 @@ describe('context graph list row concurrency', () => {
         .call(blocked, { callerAgentAddress: CALLER_ADDRESS });
       expect(degraded).toEqual(rows);
       expect(requests).toHaveBeenCalledTimes(DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_CONCURRENCY);
+    }
+  });
+
+  it.each([false, true])('shares the projection read cap across callers (timeout %s)', async timeout => {
+    vi.useFakeTimers();
+    const cap = DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_CONCURRENCY;
+    const other = '0x2222222222222222222222222222222222222222';
+    const first = IDS.slice(0, cap);
+    const second = IDS[cap]!;
+    const hidden = IDS[cap + 1]!;
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let active = 0;
+    let peak = 0;
+    const reads: string[] = [];
+    const host = {
+      contextGraphMetaProjection: { listDeclaredContextGraphIds: async () => [...first, second, hidden] },
+      subscribedContextGraphs: new Map(), wireIdToLocalCgId: new Map(), onChainContextGraphFacts: new Map(),
+      store: { listGraphsByPrefix: async () => [] },
+      getCgMeta: async (id: string) => ({ ...projectedMeta(id), accessPolicy: id === hidden ? 'private' : 'public' }),
+      curatorDidMatchesChecksumAgent: () => false,
+      callerIsAllowlistedAgentParticipant: async () => false,
+      localApprovedAgentByCG: new Map([...first, second, hidden].map(id => [id, first.includes(id) ? CALLER_ADDRESS : other])),
+      readRequesterJoinRequestState: async () => ({ status: 'approved', requestGeneration: '1' }),
+      getOwnCgMetaFacts: async (id: string, options?: { signal?: AbortSignal }) => {
+        reads.push(id);
+        peak = Math.max(++active, peak);
+        const backend = held.finally(() => { active--; });
+        // An aborted caller can return before the worker releases this physical slot.
+        const signal = options?.signal;
+        if (signal) await Promise.race([backend, new Promise((_, reject) =>
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true }))]);
+        else await backend;
+        return projectedMeta(id);
+      },
+    };
+    const list = (callerAgentAddress: string) =>
+      ContextGraphResolveMethods.prototype.listContextGraphsFromProjection.call(host as never, { callerAgentAddress });
+    try {
+      const a = list(CALLER_ADDRESS);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(active).toBe(cap);
+      const b = list(other);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reads).toHaveLength(cap);
+      if (timeout) {
+        await vi.advanceTimersByTimeAsync(DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_BUDGET_MS + 1);
+        for (const row of [...await a, ...await b]) expect(row.joinState).toBeUndefined();
+        const again = list(other);
+        await vi.advanceTimersByTimeAsync(DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_BUDGET_MS + 1);
+        await again;
+        expect(reads).toHaveLength(cap);
+      }
+      release();
+      await vi.advanceTimersByTimeAsync(0);
+      if (!timeout) expect((await a).filter(r => r.joinState)).toHaveLength(cap);
+      const rows = await (timeout ? list(other) : b);
+      expect(rows.find(r => r.id === second)?.joinState).toBe('approved-metadata-pending');
+      expect(rows.some(r => r.id === hidden)).toBe(false);
+      expect(reads).not.toContain(hidden);
+      expect(peak).toBe(cap);
+    } finally {
+      release();
+      vi.useRealTimers();
     }
   });
 
@@ -111,6 +176,7 @@ describe('context graph list row concurrency', () => {
       getContextGraphCurator: async () => probe.run(undefined),
       isPrivateContextGraph: async () => probe.run(false),
       curatorDidMatchesChecksumAgent: () => false,
+      localApprovedAgentByCG: new Map<string, string>(),
       callerIsAllowlistedAgentParticipant: async () => probe.run(false),
     };
 

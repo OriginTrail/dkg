@@ -42,6 +42,8 @@ import { createContextGraphAuthorityError } from './context-graph-authority.js';
 export const APPROVED_METADATA_PENDING_JOIN_STATE = 'approved-metadata-pending' as const;
 
 /** What the pending state reads and changes of the agent. */
+type JoinReads = Pick<ApprovedMemberMetadataAgent, 'readRequesterJoinRequestState' | 'getOwnCgMetaFacts'>;
+
 interface ApprovedMemberMetadataAgent {
   readonly localApprovedAgentByCG: Map<string, string>;
   readonly localAgents: ReadonlyMap<string, { readonly agentAddress: string; readonly privateKey?: string }>;
@@ -105,13 +107,16 @@ export async function isApprovedMemberMetadataConfirmed(
  * state the member's delegation in it is in.
  */
 async function ownMetadataNamesMember(
-  agent: ApprovedMemberMetadataAgent,
+  agent: JoinReads,
   contextGraphId: string,
   agentAddress: string,
   signal?: AbortSignal,
 ): Promise<boolean> {
   signal?.throwIfAborted();
-  const facts = await agent.getOwnCgMetaFacts(contextGraphId, { signal });
+  // A worker can reject its caller on abort while it is still using the store.
+  // Keep the physical query attached to this slot and bound the listing separately.
+  const facts = await agent.getOwnCgMetaFacts(contextGraphId);
+  signal?.throwIfAborted();
   return [facts.allowedAgents, facts.participantAgents, facts.revokedAgents]
     .some((agents) => agents.some((listed) => listed.toLowerCase() === agentAddress));
 }
@@ -135,12 +140,12 @@ export async function readApprovedMemberMetadataPending(
 }
 
 function approvalCandidate(agent: ApprovedMemberMetadataAgent, id: string, caller?: string): string | undefined {
-  const address = agent.localApprovedAgentByCG?.get(id)?.toLowerCase();
+  const address = agent.localApprovedAgentByCG.get(id)?.toLowerCase();
   return caller === undefined || caller.toLowerCase() === address ? address : undefined;
 }
 
 async function readCandidate(
-  agent: ApprovedMemberMetadataAgent, contextGraphId: string, approved: string, signal?: AbortSignal,
+  agent: JoinReads, contextGraphId: string, approved: string, signal?: AbortSignal,
 ): Promise<ApprovedMemberMetadataPending | undefined> {
   const request = await agent.readRequesterJoinRequestState(contextGraphId, approved, signal);
   if (request?.status !== 'approved') return undefined;
@@ -214,44 +219,63 @@ export async function answerJoinFromHeldApproval(
   return { delivered: 0, errors: [], alreadyMember: true, approvedMetadataPending: true };
 }
 
-const activeReads = new WeakMap<object, number>();
+class JoinReadSlots {
+  private active = 0;
+  private readonly waiting = new Set<() => void>();
+
+  async run<T>(limit: number, signal: AbortSignal, work: () => Promise<T>): Promise<T> {
+    signal.throwIfAborted();
+    if (this.active < limit) this.active++;
+    else {
+      if (this.waiting.size >= limit) throw new Error('Join-state read queue full');
+      await new Promise<void>((resolve, reject) => {
+        const resume = () => {
+          signal.removeEventListener('abort', cancel);
+          resolve();
+        };
+        const cancel = () => {
+          this.waiting.delete(resume);
+          reject(signal.reason);
+        };
+        this.waiting.add(resume);
+        signal.addEventListener('abort', cancel, { once: true });
+      });
+    }
+    try {
+      signal.throwIfAborted();
+      return await work();
+    } finally {
+      const next = this.waiting.values().next().value;
+      if (next) {
+        this.waiting.delete(next);
+        next();
+      } else this.active--;
+    }
+  }
+}
+
+const slots = new WeakMap<JoinReads, JoinReadSlots>();
 type ListingRow = { readonly id: string; readonly callerInvolved?: boolean };
 type Enriched<Row> = Row & { joinState?: typeof APPROVED_METADATA_PENDING_JOIN_STATE };
 
-/** Cache only complete reads. A timed-out worker retains its slot until it actually settles. */
+/** Share one deadline for queuing and both reads. Only complete answers can be cached. */
 export async function readCallerJoinState<Row extends ListingRow>(
-  owner: object, row: Row, caller: string, budget?: { ms: number; concurrency: number },
+  owner: JoinReads, approvals: ReadonlyMap<string, string>, row: Row, caller: string,
+  budget: { ms: number; concurrency: number },
 ): Promise<{ row: Enriched<Row>; available: boolean }> {
-  const agent = owner as ApprovedMemberMetadataAgent;
   if (row.callerInvolved !== false) return { row, available: true };
+  const approved = approvals.get(row.id)?.toLowerCase();
+  if (!approved || caller.toLowerCase() !== approved) return { row, available: true };
+  const gate = slots.get(owner) ?? new JoinReadSlots();
+  slots.set(owner, gate);
   try {
-    const approved = approvalCandidate(agent, row.id, caller);
-    if (!approved) return { row, available: true };
-    const read = async (signal?: AbortSignal) => {
-      const active = activeReads.get(owner) ?? 0;
-      if (budget && active >= budget.concurrency) throw new Error('Join-state reads still draining');
-      activeReads.set(owner, active + 1);
-      try {
-        return await readCandidate(agent, row.id, approved, signal);
-      } finally {
-        const left = (activeReads.get(owner) ?? 1) - 1;
-        if (left) activeReads.set(owner, left);
-        else activeReads.delete(owner);
-      }
-    };
-    const pending = budget ? await runBoundedOperation(read, {
-      timeoutMs: budget.ms, label: 'Context graph join state',
-    }) : await read();
+    const pending = await runBoundedOperation(signal =>
+      gate.run(budget.concurrency, signal, () => readCandidate(owner, row.id, approved, signal)),
+    { timeoutMs: budget.ms, label: 'Context graph join state' });
     return { row: pending ? { ...row, joinState: APPROVED_METADATA_PENDING_JOIN_STATE } : row, available: true };
   } catch {
     return { row, available: false };
   }
-}
-
-export async function withCallerJoinState<Row extends ListingRow>(
-  owner: object, row: Row, caller: string,
-): Promise<Enriched<Row>> {
-  return (await readCallerJoinState(owner, row, caller)).row;
 }
 
 /**
