@@ -2,6 +2,8 @@
 
 DKG V10 smart contracts and deployment scripts. Forked from the V8 `dkg-evm-module` and adapted for the V10 architecture. This is a Hardhat project — it compiles Solidity, runs tests, and deploys to EVM chains.
 
+For the OT-RFC-76 contract upgrade, follow the [nOS registration cutover runbook](scripts/RFC76_NOS_CUTOVER_RUNBOOK.md) before switching the Hub.
+
 ## Features
 
 - **Solidity contracts** — Knowledge Asset registry, contextGraph management, staking, token contracts, and access control
