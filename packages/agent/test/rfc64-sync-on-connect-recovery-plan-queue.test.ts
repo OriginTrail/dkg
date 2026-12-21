@@ -254,7 +254,7 @@ describe('RFC-64 recovery-plan queue authorization', () => {
       bootstrapRfc64CatalogContextGraphMetadataFromPeersV1: bootstrapMetadata,
       // Author of record for this graph: the activation push is allowed.
       localContextGraphProvenance: { hasLocalCreate: () => true },
-      startRfc64SwmCatalogProjectionSupervisorV1: startSupervisor,
+      refreshRfc64SwmCatalogProjectionSupervisorV1: startSupervisor,
     };
     const handle = LifecycleSyncMethods.prototype
       .handleRfc64CatalogReceiverSelectionTransitionV1;
@@ -332,7 +332,7 @@ describe('RFC-64 recovery-plan queue authorization', () => {
       replayRfc64CatalogToConnectedPeersV1: pushReplay,
       bootstrapRfc64CatalogContextGraphMetadataFromPeersV1: bootstrapMetadata,
       localContextGraphProvenance: { hasLocalCreate: () => false },
-      startRfc64SwmCatalogProjectionSupervisorV1: startSupervisor,
+      refreshRfc64SwmCatalogProjectionSupervisorV1: startSupervisor,
     };
     LifecycleSyncMethods.prototype.handleRfc64CatalogReceiverSelectionTransitionV1
       .call(agent as never, RFC64_ROLLOUT_CONTEXT_GRAPH_ID, {

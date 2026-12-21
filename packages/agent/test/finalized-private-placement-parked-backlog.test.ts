@@ -71,6 +71,8 @@ describe('a supervisor pass over a parked backlog', () => {
     expect(n.calls.place).not.toHaveBeenCalled();
     release();
     await stopping;
+    n.owner.refresh(ctx);
+    expect(n.owner.requestFinalizedPrivate({ repair: n.state.markers[0]!, ctx }).accepted).toBe(false);
     runtime.start(ctx);
     await runtime.whenIdle();
     expect(n.calls.place).toHaveBeenCalledOnce();

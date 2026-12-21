@@ -578,12 +578,17 @@ export class Rfc64SwmCatalogProjectionSupervisorMethods extends DKGAgentBase {
     projectionOwnersV1.get(this)?.observeLaneAvailability(contextGraphId);
   }
 
-  /** Rediscover signed inventory ownership and selected local-author scopes. */
+  /** Activation can request discovery but cannot reopen a stopped supervisor. */
+  refreshRfc64SwmCatalogProjectionSupervisorV1(this: DKGAgent, ctx: OperationContext): void {
+    projectionOwnerV1(this).refresh(ctx);
+  }
+
+  /** Explicit startup, including a completed standalone close/restart. */
   startRfc64SwmCatalogProjectionSupervisorV1(
     this: DKGAgent,
     ctx: OperationContext,
   ): void {
-    projectionOwnerV1(this).refresh(ctx);
+    projectionOwnerV1(this).start(ctx);
   }
 
   /**

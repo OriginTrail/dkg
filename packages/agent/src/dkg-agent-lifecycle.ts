@@ -8057,7 +8057,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       }
       // The observed inactive edge makes this recovery eligible immediately,
       // including retryIntervalMs=0; duplicate active starts retain cooldown.
-      this.startRfc64SwmCatalogProjectionSupervisorV1(
+      this.refreshRfc64SwmCatalogProjectionSupervisorV1(
         createOperationContext('system'),
       );
     }
