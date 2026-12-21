@@ -280,6 +280,7 @@ describe('dkg context-graph register', () => {
   const OTHER = '0x2546BcD3c84621e976D8185a91A922aE77ECEc30';
   const logLines: string[] = [];
   let registerContextGraph: ReturnType<typeof vi.fn>;
+  let list: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
     logLines.length = 0;
@@ -287,7 +288,8 @@ describe('dkg context-graph register', () => {
       logLines.push(args.map(String).join(' '));
     });
     registerContextGraph = vi.fn().mockResolvedValue({ registered: 'team', onChainId: '7' });
-    vi.spyOn(ApiClient, 'connect').mockResolvedValue({ registerContextGraph } as unknown as ApiClient);
+    list = vi.fn().mockResolvedValue({ onChainId: '7', publishers: [AUTHOR, OTHER] });
+    vi.spyOn(ApiClient, 'connect').mockResolvedValue({ registerContextGraph, publishers: { list } } as unknown as ApiClient);
   });
 
   afterEach(() => {
@@ -302,9 +304,31 @@ describe('dkg context-graph register', () => {
     expect(logLines).toContain(`  Publishers: ${AUTHOR}, ${OTHER}`);
   });
 
+  it('reports only the active list when a repeated registration requests different publishers', async () => {
+    list.mockResolvedValue({ onChainId: '7', publishers: [AUTHOR] });
+    for (const key of [AUTHOR, OTHER]) {
+      await commandProgram().parseAsync(['node', 'dkg', 'context-graph', 'register', 'team', '--publisher', key]);
+    }
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(logLines.filter((line) => line.includes('Publishers:'))).toEqual(Array(2).fill(`  Publishers: ${AUTHOR}`));
+    expect(logLines.join(' ')).not.toContain(OTHER);
+  });
+
+  it('preserves registration success without claiming an unverified list', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    list.mockRejectedValueOnce(new Error('unavailable')).mockResolvedValueOnce({ onChainId: '8', publishers: [OTHER] });
+    for (let i = 0; i < 2; i++) {
+      await commandProgram().parseAsync(['node', 'dkg', 'context-graph', 'register', 'team', '--publisher', OTHER]);
+    }
+    expect(logLines.join(' ')).not.toContain(OTHER);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('dkg context-graph publishers team'));
+    expect(warn).toHaveBeenCalledTimes(2);
+  });
+
   it('sends no list without --publisher, so the node lists its own keys', async () => {
     await commandProgram().parseAsync(['node', 'dkg', 'context-graph', 'register', 'team']);
     expect(registerContextGraph.mock.calls[0][1]).not.toHaveProperty('publishers');
+    expect(list).not.toHaveBeenCalled();
     expect(logLines.some((line) => line.includes('Publishers:'))).toBe(false);
   });
 });

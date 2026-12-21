@@ -222,10 +222,19 @@ contextGraphCmd
       console.log(`  ID:         ${id}`);
       console.log(`  On-chain:   ${result.onChainId}`);
       if (pcaAccountId) {
-        console.log(`  PCA account id: ${pcaAccountId}`);
+        console.log(`  Requested PCA account id: ${pcaAccountId}`);
       }
       if (publishers.length > 0) {
-        console.log(`  Publishers: ${publishers.join(', ')}`);
+        // An idempotent retry can return an existing graph without applying
+        // any creation options. Report only its observed publisher list.
+        try {
+          const current = await client.publishers.list(id);
+          if (current.onChainId !== result.onChainId) throw new Error('Graph registration changed during lookup.');
+          console.log(`  Publishers: ${current.publishers.join(', ') || '(none)'}`);
+        } catch (err) {
+          console.warn(`  Could not verify publishers: ${toErrorMessage(err)}. Run 'dkg context-graph publishers ${id}'.`);
+        }
+        console.log('  Registering an existing graph leaves its publisher list unchanged.');
       }
       console.log(`  ${result.hint ?? 'You can now publish SWM to Verifiable Memory.'}`);
     } catch (err) {
