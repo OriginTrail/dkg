@@ -187,7 +187,6 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
       requestDomain: requestDomain(chainId, ADDRESSES.queryInferenceStorage),
       grantDomain: grantDomain(chainId, ADDRESSES.serviceSubscriptions) };
   }
-
   async getEpochTimes(): Promise<EpochTimes> {
     const epoch = Number(await this.getCurrentEpoch());
     const startsAt = this.epochStart(epoch);
@@ -206,7 +205,6 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
     else this.marketplace.spending.delete(accountId);
     return this.txResult(true);
   }
-
   async addBuyer(terms: BuyerGrantTerms, ownerSignature: string, buyerSignature: string, opts?: MarketplaceWriteOptions): Promise<TxResult> {
     const sender = this.senderOf(opts);
     const owner = await this.requireSpendingOn(terms.accountId);
@@ -230,7 +228,6 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
     this.marketplace.grantDigests.set(key(terms.accountId, buyer, expected), digest);
     return this.txResult(true);
   }
-
   async removeBuyer(accountId: bigint, buyer: string, opts?: MarketplaceWriteOptions): Promise<TxResult> {
     await this.requireOwner(accountId, this.senderOf(opts));
     const grant = this.marketplace.grants.get(key(accountId, buyer));
@@ -240,7 +237,6 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
     this.marketplace.grantNonces.set(accountId, (this.marketplace.grantNonces.get(accountId) ?? 0n) + 1n);
     return this.txResult(true);
   }
-
   async setBuyerLimits(accountId: bigint, buyer: string, limits: BuyerLimits, opts?: MarketplaceWriteOptions): Promise<TxResult> {
     const sender = this.senderOf(opts);
     await this.requireOwner(accountId, sender);
@@ -254,20 +250,17 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
     grant.expiresAt = limits.expiresAt;
     return this.txResult(true);
   }
-
   async advanceGrantNonce(accountId: bigint, opts?: MarketplaceWriteOptions): Promise<TxResult> {
     await this.requireOwner(accountId, this.senderOf(opts));
     this.marketplace.grantNonces.set(accountId, (this.marketplace.grantNonces.get(accountId) ?? 0n) + 1n);
     return this.txResult(true);
   }
-
   async signBuyerGrant(terms: BuyerGrantTerms): Promise<{ digest: string; signature: string }> {
     const domain = grantDomain(await this.getEvmChainId(), ADDRESSES.serviceSubscriptions);
     const t = { accountId: terms.accountId, buyer: terms.buyer, maxCostPerEpoch: terms.maxCostPerEpoch, expiresAt: terms.expiresAt, nonce: terms.nonce };
     const signature = compactSignature(await this.signTypedDataAs(terms.buyer, domain, BUYER_GRANT_TYPES, t));
     return { digest: hashBuyerGrant(domain, t), signature };
   }
-
   async fundFromAccount(request: AccountFundingRequest, opts?: MarketplaceWriteOptions): Promise<SubscriptionFunding> {
     return this.fund(request, request.accountId, this.senderOf(opts));
   }
@@ -496,7 +489,13 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
     return this.mockBaseFee;
   }
 
-  async budgetLeft(subscriptionId: string, budgetIndex: number): Promise<bigint> {
+  // The mock has no historical state. Refuse a snapshot that crossed a landing.
+  async settlementBlock(): Promise<number> { return this.marketplace.batches.size; }
+  private checkSettlement(tag?: number): void {
+    if (tag !== undefined && tag !== this.marketplace.batches.size) throw new Error('Settlement snapshot changed');
+  }
+  async budgetLeft(subscriptionId: string, budgetIndex: number, blockTag?: number): Promise<bigint> {
+    this.checkSettlement(blockTag);
     const budget = this.marketplace.budgets.get(key(subscriptionId))?.[budgetIndex];
     return budget ? budget.value - (this.marketplace.budgetUsed.get(key(subscriptionId, budgetIndex)) ?? 0n) : 0n;
   }
@@ -530,7 +529,8 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
     return { ...BATCH_STATE };
   }
 
-  async nonceWord(subscriptionId: string, identityId: bigint, word: bigint): Promise<bigint> {
+  async nonceWord(subscriptionId: string, identityId: bigint, word: bigint, blockTag?: number): Promise<bigint> {
+    this.checkSettlement(blockTag);
     let bits = 0n;
     for (const nonce of this.marketplace.usedNonces.get(key(subscriptionId, identityId)) ?? []) {
       if (nonce >> 8n === word) bits |= 1n << (nonce & 0xffn);

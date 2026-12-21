@@ -650,12 +650,12 @@ export class MarketplaceMethods extends EVMChainAdapterBase {
     const [{ endEpoch }, epoch] = await Promise.all([this.readKnowledgeAssetUpdateContext(kas, kaId), paidIn().catch(() => undefined)]);
     return { ...txResultOf(receipt), tokenAmount, endEpoch: Number(endEpoch), ...(epoch === undefined ? {} : { epoch }) };
   }
+  settlementBlock(): Promise<number> { return this.getBlockNumber(); }
 
-
-  async budgetLeft(subscriptionId: string, budgetIndex: number): Promise<bigint> {
+  async budgetLeft(subscriptionId: string, budgetIndex: number, blockTag?: number): Promise<bigint> {
     await this.init();
     const qs = await this.resolveContract('QueryInferenceSettlement');
-    return BigInt(await this.readContract(qs, 'queryInferenceSettlement.budgetLeft', 'budgetLeft', subscriptionId, budgetIndex));
+    return BigInt(await this.readContract(qs, 'queryInferenceSettlement.budgetLeft', 'budgetLeft', subscriptionId, budgetIndex, { blockTag }));
   }
 
   async stakeFactor(identityId: bigint): Promise<bigint> {
@@ -685,10 +685,10 @@ export class MarketplaceMethods extends EVMChainAdapterBase {
     return { activationEpoch: Number(s.activation), paused: Boolean(s.isPaused), maxGroups: Number(s.maxGroups), maxItems: Number(s.maxItems) };
   }
 
-  async nonceWord(subscriptionId: string, identityId: bigint, word: bigint): Promise<bigint> {
+  async nonceWord(subscriptionId: string, identityId: bigint, word: bigint, blockTag?: number): Promise<bigint> {
     await this.init();
     const qis = await this.resolveContract('QueryInferenceStorage');
-    return BigInt(await this.readContract(qis, 'queryInferenceStorage.nonceWord', 'nonceWord', subscriptionId, identityId, word));
+    return BigInt(await this.readContract(qis, 'queryInferenceStorage.nonceWord', 'nonceWord', subscriptionId, identityId, word, { blockTag }));
   }
 
   async budgetUsed(subscriptionId: string, budgetIndex: number): Promise<bigint> {

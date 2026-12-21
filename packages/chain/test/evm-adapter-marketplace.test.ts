@@ -352,6 +352,9 @@ describe('the marketplace mixin on Hardhat', () => {
     expect(await seller.budgetLeft(subscriptionId, 0)).toBe(10n ** 9n - 500_000n);
     expect(await seller.budgetLeft(subscriptionId, 1)).toBe(0n);
     expect(await seller.nonceWord(subscriptionId, sellerId, 0n)).toBe(0b111n);
+    expect(await seller.settlementBlock()).toBeGreaterThanOrEqual(batch.blockNumber);
+    expect(await seller.budgetLeft(subscriptionId, 0, batch.blockNumber - 1)).toBe(10n ** 9n);
+    expect(await seller.nonceWord(subscriptionId, sellerId, 0n, batch.blockNumber - 1)).toBe(0n);
     const node = await seller.getNodeEpoch(sellerId, epoch);
     expect(node.servedValue).toBe(batch.counted);
     expect((await seller.getEpochTotals(epoch)).totalServed).toBe(batch.counted);

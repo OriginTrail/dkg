@@ -312,20 +312,28 @@ export class Gateway {
     return this.ledger.heldValue(`${subscriptionId.toLowerCase()}:${budgetIndex}`);
   }
 
-  /** Snapshot the holds before the balance read. A concurrent tick must never
-   * release a hold against a balance from before its landing. */
-  async availableBudget(epoch: number, id: string, index: number, value: bigint): Promise<bigint> {
-    const held = this.heldValue(id, index);
-    const balance = await this.chain.budgetLeft(id, index);
-    if (held === 0n || balance === value) return balance - held;
-    // Only the overlapping budget can count a call twice. Use the same nonce
-    // evidence as the tick, without signalling that the whole epoch was checked.
-    const open = this.ledger.unlandedOf(epoch).filter(r =>
-      r.subscriptionId.toLowerCase() === id.toLowerCase() && r.budgetIndex === index);
-    const landed = await this.usedOf(open);
-    for (const r of open) if (landed.has(r.callId)) this.ledger.landed(r);
-    const remaining = this.heldValue(id, index);
-    return (remaining === held ? balance : await this.chain.budgetLeft(id, index)) - remaining;
+  /** Budget views are read-only. Only look/tick release holds in the ledger. */
+  async availableBudgets(epoch: number, id: string, budgets: readonly { index: number; value: bigint }[]): Promise<bigint[]> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      // CallBook replaces an exposure object on every change, even for equal totals.
+      const before = budgets.map(b => this.budgetExposure(id, b.index));
+      const tag = before.some(b => b.held > 0n) ? await this.chain.settlementBlock?.() : undefined;
+      const left = await Promise.all(budgets.map(b => this.chain.budgetLeft(id, b.index, tag)));
+      const overlap = new Set(budgets.filter((b, i) =>
+        tag !== undefined && before[i]!.held > 0n && left[i]! < b.value).map(b => b.index));
+      const open = overlap.size ? this.ledger.unlandedOf(epoch).filter(r =>
+        r.subscriptionId.toLowerCase() === id.toLowerCase() && overlap.has(r.budgetIndex)) : [];
+      // A failed opportunistic read can only lower availability. Never reuse a
+      // partial nonce scan or apply a newer nonce to an older balance.
+      const landed = await this.usedOf(open, tag).catch(() => new Set<string>());
+      if (budgets.some((b, i) => before[i] !== this.budgetExposure(id, b.index))) continue;
+      const released = new Map<number, bigint>();
+      for (const r of open) if (landed.has(r.callId)) {
+        released.set(r.budgetIndex, (released.get(r.budgetIndex) ?? 0n) + exposureOf(r));
+      }
+      return budgets.map((b, i) => left[i]! - before[i]!.held + (released.get(b.index) ?? 0n));
+    }
+    throw new Error('Buyer reservations changed during the budget read');
   }
 
   /** Split the unlanded budget exposure into checked receipts and reserved request ceilings. */
@@ -549,7 +557,9 @@ export class Gateway {
     const route = picked.route;
     const maxUnits = c.shape.maxUnits;
     const maxValueWei = maxUnits * route.pricePerUnit;
-    const available = await this.availableBudget(c.times.epoch, c.subscriptionId, c.budgetIndex, c.budget.value);
+    const available = (await this.availableBudgets(c.times.epoch, c.subscriptionId, [
+      { index: c.budgetIndex, value: c.budget.value },
+    ]))[0]!;
     const committed = c.budget.value - available;
     const ceiling = (c.budget.value * SOFT_CEILING_PERCENT) / 100n;
     if (committed + maxValueWei > ceiling) {
@@ -710,13 +720,13 @@ export class Gateway {
   }
 
   /** The call ids of `receipts` whose nonces the chain shows used. */
-  private async usedOf(receipts: readonly HeldReceipt[]): Promise<Set<string>> {
+  private async usedOf(receipts: readonly HeldReceipt[], tag?: number): Promise<Set<string>> {
     const words = new Map<string, bigint>();
     const used = new Set<string>();
     for (const r of receipts) {
       const nonce = BigInt(r.request.nonce);
       const key = `${r.subscriptionId}:${r.seller}:${nonce >> 8n}`;
-      if (!words.has(key)) words.set(key, await this.deps.chain.nonceWord(r.subscriptionId, BigInt(r.seller), nonce >> 8n));
+      if (!words.has(key)) words.set(key, await this.deps.chain.nonceWord(r.subscriptionId, BigInt(r.seller), nonce >> 8n, tag));
       if ((words.get(key)! >> (nonce & 0xffn)) & 1n) used.add(r.callId);
     }
     return used;

@@ -28,6 +28,8 @@ import {
   BUYER_LEDGER_FILE,
   Buyer,
   BuyerStore,
+  catalogView,
+  serviceDetailView,
   Gateway,
   Router,
   Seller,
@@ -743,6 +745,74 @@ describe('landing, reconciliation and pruning', () => {
     });
   });
 
+  it('does not pair the pre-landing balance with holds released during a tick', async () => {
+    await setUp(700n);
+    expect((await call()).status).toBe(200);
+    laterBy(31);
+    const read = chain.budgetLeft.bind(chain);
+    vi.spyOn(chain, 'budgetLeft').mockImplementationOnce(async (...args) => {
+      const before = await read(...args);
+      await landAll();
+      await gateway.tick();
+      return before;
+    });
+    const send = vi.spyOn(gatewayDeps, 'send');
+    expect(body(await call())).toMatchObject({ error: { code: 'soft_ceiling' } });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('keeps nonce evidence at the balance block even when the latest state is newer', async () => {
+    await setUp(1_000n);
+    expect((await call()).status).toBe(200);
+    laterBy(31);
+    await landAll();
+    await gateway.look();
+    expect((await call()).status).toBe(200);
+    expect((await call()).status).toBe(200);
+    const tag = await chain.settlementBlock!();
+    const words = vi.spyOn(chain, 'nonceWord').mockImplementation(async (_id, _seller, _word, block) =>
+      block === tag ? 0n : 255n);
+    expect(body(await call())).toMatchObject({ error: { code: 'soft_ceiling' } });
+    expect(words.mock.calls[0]![3]).toBe(tag);
+  });
+
+  it('counts holds conservatively when the nonce lookup is unavailable', async () => {
+    await setUp(1_000n);
+    expect((await call()).status).toBe(200);
+    laterBy(31);
+    await landAll();
+    vi.spyOn(chain, 'nonceWord').mockRejectedValue(new Error('RPC timeout'));
+    expect((await catalogView(gateway)).services[0]!.covered?.left).toBe('760');
+    expect((await call()).status).toBe(200);
+    expect(body(await call())).toMatchObject({ error: { code: 'soft_ceiling' } });
+  });
+
+  it('deducts a reservation recorded during the service detail balance read', async () => {
+    await setUp(1_000n);
+    const read = chain.budgetLeft.bind(chain);
+    vi.spyOn(chain, 'budgetLeft').mockImplementationOnce(async (...args) => {
+      const before = await read(...args);
+      expect((await call()).status).toBe(200);
+      return before;
+    });
+    expect(await serviceDetailView(gateway, SERVICE)).toMatchObject({ covered: { left: '880' } });
+  });
+
+  it('reads a shared nonce word once for catalog coverage across budgets', async () => {
+    const other = 'urn:test:model:second';
+    await setUp(1_000n, [MODEL, other]);
+    expect((await call()).status).toBe(200);
+    expect((await call({ ...CHAT, model: other })).status).toBe(200);
+    laterBy(31);
+    await landAll();
+    expect((await call()).status).toBe(200);
+    const words = vi.spyOn(chain, 'nonceWord');
+    const { services } = await catalogView(gateway);
+    expect(words).toHaveBeenCalledTimes(1);
+    expect(services.find(s => s.serviceId === SERVICE)?.covered?.left).toBe('760');
+    expect(services.find(s => s.serviceId === serviceIdOf(other))?.covered?.left).toBe('880');
+  });
+
   it('serves the next affordable call immediately after landing, before the buyer tick', async () => {
     // 1,000 wei: the soft ceiling is 950, and a call costs 120 and may cost 620.
     await setUp(1_000n);
@@ -876,8 +946,11 @@ describe('landing, reconciliation and pruning', () => {
     expect((await call()).status).toBe(200);
     laterBy(31);
     await landAll();
+    const id = subscriptionIdOf(NODE.address, (await chain.getEpochTimes()).epoch);
     const tick = vi.spyOn(gateway, 'tick');
+    expect(gateway.heldValue(id, 0)).toBe(240n);
     await gateway.look();
+    expect(gateway.heldValue(id, 0)).toBe(0n);
     // The two that landed leave the held value: a call fits again.
     expect((await call()).status).toBe(200);
     expect(tick).not.toHaveBeenCalled();
