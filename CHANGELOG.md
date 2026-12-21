@@ -10,6 +10,8 @@ All notable changes to the DKG V10 node are documented here. The format is based
   takes, no longer counting its wait for the read graph while writes to
   the read graph's member graphs go first. On a node with steady writes,
   that wait alone kept its batches small. (#4296)
+- The authority probe always returns a zero count on a readable graph,
+  even if the graph contains triples that match the probe pattern.
 
 ## [10.2.2] - 2026-12-18
 
