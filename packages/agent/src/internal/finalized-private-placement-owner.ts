@@ -197,12 +197,10 @@ class PrivatePlacementRun {
         try { await this.#runPass(signal); }
         catch (error) { failed = true; throw error; }
         finally {
-          const listingFailed = failed && this.#arrivedDuringListing !== undefined;
-          this.#arrivedDuringListing = undefined;
           options.timing().passEnded();
           options.fullCatalogs.passEnded();
           // Failed queue reads must not spin on an already-due waiter.
-          this.#scheduleWaiterWake(failed, listingFailed);
+          this.#scheduleWaiterWake(failed);
         }
       },
       onError: error => this.#warn('catalog_private_repair_pass_failed', error),
@@ -227,7 +225,11 @@ class PrivatePlacementRun {
   }
 
   policyReady(id: string): void {
-    if (!this.closed && this.#lanes.get(id)?.awaitingPolicy) this.requestPass();
+    if (this.closed || !this.#lanes.get(id)?.awaitingPolicy) return;
+    // The previous due timer was consumed while waiting for policy. Give the
+    // acceptance wake the same bounded listing retry as a restored deadline.
+    this.#restored.observe(id, Date.now());
+    this.requestPass();
   }
 
   /** A confirmed inactive edge may precede the very first authority read. */
@@ -460,12 +462,7 @@ class PrivatePlacementRun {
     }
   }
 
-  async #runPass(signal: AbortSignal): Promise<void> {
-    if (this.closed) return;
-    const timing = this.#options.timing();
-    const arrivedDuringListing = new Map<string, ContextGraphIdV1>();
-    this.#arrivedDuringListing = arrivedDuringListing;
-    timing.passReading();
+  async #loadSnapshot(signal: AbortSignal) {
     const repairs = await this.#dependencies.listFinalizedPrivateRepairsAsync(signal);
     const checkpoint = createMainThreadTimeSlice({ sliceMs: 8, maxIterations: 32 });
     const queued: Array<{ repair: Rfc64FinalizedPrivatePlacementRepairV1; key: string }> = [];
@@ -479,7 +476,27 @@ class PrivatePlacementRun {
       if (pause) await pause;
     }
     if (signal.aborted) return;
-    this.#arrivedDuringListing = undefined;
+    return { queued, currentKeys, checkpoint };
+  }
+
+  async #runPass(signal: AbortSignal): Promise<void> {
+    if (this.closed) return;
+    const timing = this.#options.timing();
+    const arrivedDuringListing = new Map<string, ContextGraphIdV1>();
+    this.#arrivedDuringListing = arrivedDuringListing;
+    timing.passReading();
+    let snapshot;
+    try {
+      snapshot = await this.#loadSnapshot(signal);
+    } catch (error) {
+      const now = Date.now();
+      this.#restored.listingFailed(now, now + (this.retryIntervalMs || 5_000), this.retryIntervalMs > 0);
+      throw error;
+    } finally {
+      this.#arrivedDuringListing = undefined;
+    }
+    if (!snapshot || signal.aborted) return;
+    const { queued, currentKeys, checkpoint } = snapshot;
     timing.passStarted(currentKeys);
     for (const key of arrivedDuringListing.keys()) timing.owed(key);
     // Establish every queued sibling before the first awaited placement. A lane
@@ -548,12 +565,11 @@ class PrivatePlacementRun {
     }
   }
 
-  #scheduleWaiterWake(failed: boolean, listingFailed: boolean): void {
+  #scheduleWaiterWake(failed: boolean): void {
     clearTimeout(this.#waiterTimer); this.#waiterTimer = undefined;
     if (this.closed) return;
     const now = Date.now();
     const retryAt = now + (this.#options.retryIntervalMs || 5_000);
-    if (listingFailed) this.#restored.listingFailed(now, retryAt, this.#options.retryIntervalMs > 0);
     let earliest = this.#restored.earliest();
     for (const key of this.#waiters.keys()) {
       const due = this.#retries.get(key)?.retry.nextAttemptAtMs ?? now;

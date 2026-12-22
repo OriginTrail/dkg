@@ -600,6 +600,9 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
       config: this.config, service: this.rfc64PublicCatalogServiceV1 }, contextGraphId, subGraphName);
     if (applicability.status === 'excluded') return Object.freeze({ status: 'inactive' });
     if (applicability.status === 'unavailable') return applicability;
+    if ('suspensionReason' in applicability.authority && applicability.authority.suspensionReason === 'authority-refresh') {
+      return Object.freeze({ status: 'unavailable', error: new SwmCatalogAuthorityNotReady('authority-inactive') });
+    }
     if (!applicability.authority.authoringAllowed) return Object.freeze({ status: 'inactive' });
     const authoringPolicy = this.config.rfc64CatalogAuthoringPolicy;
     const exactControl = authoringPolicy?.byContextGraph[contextGraphId];

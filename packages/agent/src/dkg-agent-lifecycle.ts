@@ -1,3 +1,4 @@
+import { prepareCatalogSelection } from './internal/catalog-selection-transition.js';
 import { SwmCatchupRounds } from './sync/swm-catchup-rounds.js';
 import { runSyncSendAttempt } from './sync/send-attempt.js';
 import { backgroundWorkRetirementOf } from './background-work-retirement.js';
@@ -7782,8 +7783,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       this.log.info(createOperationContext('system'),
         `Promoted wire-only Context Graph ${adoptedWire.id.slice(0, 18)}… to local identity "${contextGraphId}"`);
     }
-    const wasAuthoring = previous?.subscribed === true && !canonicalNext.subscribed
-      && this.isRfc64PrivatePlacementAuthoringActiveV1(contextGraphId);
+    const publishSelection = prepareCatalogSelection(this, this.config, contextGraphId, { kind: 'subscription',
+      previousSubscribed: previous?.subscribed === true, nextSubscribed: canonicalNext.subscribed === true });
     if (plan.continuesLine) continueContextGraphSubscriptionLine(previous!, canonicalNext);
     const bindingFacts = this.contextGraphBindingState.applySubscriptionTransition(contextGraphId, previous, canonicalNext, nextWireId);
     if (previousWireId !== nextWireId && this.wireIdToLocalCgId.get(previousWireId) === contextGraphId)
@@ -7802,11 +7803,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       this.log.info(createOperationContext('init'),
         `Rehydrated context-graph subscription "${contextGraphId}" released its rolling activation slot`);
 
-    if (this.config.rfc64CatalogExecutionPlan.selectedAuthority[contextGraphId] !== undefined
-      && (this.config.nodeRole ?? 'edge') === 'edge') {
-      this.handleRfc64CatalogReceiverSelectionTransitionV1(contextGraphId, { kind: 'subscription',
-        previousSubscribed: previous?.subscribed === true, nextSubscribed: canonicalNext.subscribed === true, wasAuthoring });
-    }
+    publishSelection?.();
     if (plan.reconcilesResponsibility) this.scheduleRfc64CatalogResponsibilityReconciliationV1(contextGraphId);
     if (bindingFacts.reverseCandidateCleared) this.forceClearVmReconcileStateForContextGraph(contextGraphId);
     else if (!bindingFacts.admitted) this.clearVmReconcileStateForContextGraph(contextGraphId);
@@ -7964,14 +7961,11 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     this.invalidateListContextGraphsCache();
     this.forceClearVmReconcileStateForContextGraph(contextGraphId);
     const previous = this.subscribedContextGraphs.get(contextGraphId);
-    const wasAuthoring = previous?.subscribed === true && this.isRfc64PrivatePlacementAuthoringActiveV1(contextGraphId);
+    const publishSelection = prepareCatalogSelection(this, this.config, contextGraphId, { kind: 'subscription',
+      previousSubscribed: previous?.subscribed === true, nextSubscribed: false });
     const deleted = this.subscribedContextGraphs.delete(contextGraphId);
     if (deleted) {
-      if (this.config.rfc64CatalogExecutionPlan.selectedAuthority[contextGraphId] !== undefined
-        && (this.config.nodeRole ?? 'edge') === 'edge') {
-        this.handleRfc64CatalogReceiverSelectionTransitionV1(contextGraphId, { kind: 'subscription',
-          previousSubscribed: previous?.subscribed === true, nextSubscribed: false, wasAuthoring });
-      }
+      publishSelection?.();
       this.scheduleRfc64CatalogResponsibilityReconciliationV1(contextGraphId);
     }
     // Every in-flight binding continuation also captures the subscription

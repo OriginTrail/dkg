@@ -98,7 +98,7 @@ describe('confirmed VM catalog completion certificate', () => {
   it('lets a queued public confirmation hand off projection during the observer drain', async () => {
     const { deps, params } = await fixture();
     const inventory = rfc64SwmInventoryShadowRuntimeV1(deps.owner);
-    const { owner } = parkedBacklogNodeV1([]);
+    const { owner, calls } = parkedBacklogNodeV1([]);
     const noop = async () => {};
     const runtime = new Rfc64CatalogRuntimeV1({
       workloads: [owner],
@@ -112,7 +112,7 @@ describe('confirmed VM catalog completion certificate', () => {
     const gate = new Promise<void>(resolve => { release = resolve; });
     deps.removeInventory = async () => {
       entered(); await gate;
-      return { status: 'applied', attempts: 1, snapshot: null };
+      return { status: 'applied', attempts: 1, headObjectDigest: null };
     };
     const request = vi.spyOn(owner, 'request');
     deps.requestProjection = input => owner.request({ ...input, ctx: params.ctx });
@@ -129,6 +129,9 @@ describe('confirmed VM catalog completion certificate', () => {
     } finally {
       release(); await closing;
     }
+    expect(calls.reconcile).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      contextGraphId: params.contextGraphId, authorAddress: AUTHOR,
+    }));
   });
 
   it.each(['applied', 'throws'] as const)('fences author retirement behind queued public confirmation (%s)', async (outcome) => {

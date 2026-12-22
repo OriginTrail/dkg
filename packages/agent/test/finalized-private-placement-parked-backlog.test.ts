@@ -5,7 +5,8 @@
  * every durable obligation, lane reset and capacity rule it had.
  */
 import { LifecycleSyncMethods } from '../src/dkg-agent-lifecycle.js';
-import { Rfc64CatalogMethods } from '../src/dkg-agent-rfc64-catalog.js';
+import { Rfc64SwmCatalogProjectionMethods } from '../src/dkg-agent-rfc64-swm-catalog-projection.js';
+import { finalizeRfc64AuthorityAcceptanceV1, Rfc64CatalogMethods } from '../src/dkg-agent-rfc64-catalog.js';
 import { bindRfc64SwmCatalogProjectionOwnerV1, Rfc64SwmCatalogProjectionSupervisorMethods } from '../src/dkg-agent-rfc64-swm-catalog-projection-supervisor.js';
 import { admittedPlacement } from './support/admitted-placement.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -57,6 +58,55 @@ function receiver(n: ReturnType<typeof node>) {
       kind: 'subscription', previousSubscribed: !subscribed, nextSubscribed: subscribed, wasAuthoring,
     });
   };
+}
+
+function selectionHost(n: ReturnType<typeof node>, explicit: boolean) {
+  const catalog = Rfc64CatalogMethods.prototype;
+  const supervisor = Rfc64SwmCatalogProjectionSupervisorMethods.prototype;
+  const subscriptions = new Map([[BACKLOG_GRAPH, { subscribed: true }]]);
+  const graph = BACKLOG_GRAPH;
+  const host = {
+    config: { networkIdentity: { chainId: 'otp:20430' }, rfc64CatalogExecutionPlan: {
+      selectedAuthority: explicit ? { [graph]: { selected: true } } : {}, contextGraphModes: {},
+      responsibilityDefaultMode: 'catalog', killSwitchActive: false,
+    } },
+    node: { libp2p: { getConnections: () => [] } },
+    subscribedContextGraphs: subscriptions, contextGraphBindingState: { delete() {} },
+    forceClearVmReconcileStateForContextGraph() {}, invalidateListContextGraphsCache() {},
+    scheduleRfc64CatalogResponsibilityReconciliationV1() {}, requestRfc64OwedShareInventoryDrainV1() {},
+    clearRfc64CatalogOperationalTargetsV1() {}, invalidateRfc64PublicCatalogBootstrapPassV1() {},
+    queueSharedMemoryGossipSubscription() {}, requestRfc64CatalogBootstrapPassV1() {},
+    isRfc64PrivatePlacementAuthoringActiveV1: supervisor.isRfc64PrivatePlacementAuthoringActiveV1,
+    observeRfc64SwmCatalogProjectionLaneAvailabilityV1: supervisor.observeRfc64SwmCatalogProjectionLaneAvailabilityV1,
+    notifyRfc64PrivatePlacementPolicyReadyV1: supervisor.notifyRfc64PrivatePlacementPolicyReadyV1,
+    handleRfc64CatalogReceiverSelectionTransitionV1: LifecycleSyncMethods.prototype.handleRfc64CatalogReceiverSelectionTransitionV1,
+    projectRfc64CatalogSubscriptionTransitionV1: (_: string, t: { nextSubscribed: boolean }) => ({
+      receiverChanged: true, recoveryChanged: false, nextReceiverActive: t.nextSubscribed,
+    }),
+    resolveRfc64CatalogReceiverAuthorityV1: catalog.resolveRfc64ResponsibilityAuthorityWithRefreshFenceV1,
+  } as unknown as import('../src/dkg-agent.js').DKGAgent;
+  bindRfc64SwmCatalogProjectionOwnerV1(host, n.owner);
+  const commit = (reason: 'private-membership' | null) =>
+    catalog['commitRfc64CatalogResponsibilityV1'].call(host, graph, reason);
+  const authority = () => catalog.resolveRfc64ResponsibilityAuthorityWithRefreshFenceV1.call(host, graph);
+  const current = n.calls.authority.getMockImplementation()!;
+  if (!explicit) commit('private-membership');
+  n.calls.authority.mockImplementation(id => {
+    n.state.active = explicit ? subscriptions.has(graph) : authority().selected;
+    return current(id);
+  });
+  return {
+    host, authority, commit,
+    remove: () => explicit ? LifecycleSyncMethods.prototype.deleteContextGraphSubscription.call(host, graph) : commit(null),
+    restore: () => explicit ? subscriptions.set(graph, { subscribed: true }) : commit('private-membership'),
+  };
+}
+
+function acceptComposed(host: import('../src/dkg-agent.js').DKGAgent) {
+  finalizeRfc64AuthorityAcceptanceV1(host, BACKLOG_GRAPH, {
+    state: 'accepted', retainsAcceptedAuthorityDuringRefresh: false, source: null,
+    policyDigest: null, policyEra: null, reason: null, updatedAtMs: Date.now(),
+  });
 }
 
 /** A timer set inside the pass, at its first applied-head read: how late it fires. */
@@ -142,7 +192,8 @@ describe('a supervisor pass over a parked backlog', () => {
     await n.owner.close();
   });
 
-  it.each([true, false])('retains one inactive edge during observer drain (initial scan finished %s)', async scanned => {
+  it.each([true, false].flatMap(scanned => [true, false].map(explicit => ({ scanned, explicit }))))(
+    'retains an inactive edge during observer drain (scanned=$scanned, explicit=$explicit)', async ({ scanned, explicit }) => {
     const n = node(backlogV1(1));
     n.full.clear();
     const key = n.state.markers[0]!.kaUal;
@@ -156,16 +207,16 @@ describe('a supervisor pass over a parked backlog', () => {
       mutationPersistence: { open() {}, close: noop },
       publicCatalog: { start() {}, close: noop, whenIdle: noop, closeReceiverAdmission: noop },
     });
+    const selected = selectionHost(n, explicit);
     runtime.start(ctx);
     if (scanned) await runtime.whenIdle();
     expect(n.calls.place).not.toHaveBeenCalled();
     const stopping = runtime.close();
     try {
       await n.owner.whenIdle();
-      const select = receiver(n);
-      select(false);
+      selected.remove();
       if (!scanned) expect(n.state.listings).toBe(0);
-      select(true);
+      selected.restore();
       n.owner.refresh(ctx);
       await n.owner.whenIdle();
       expect(n.calls.place).not.toHaveBeenCalled();
@@ -251,7 +302,39 @@ describe('a supervisor pass over a parked backlog', () => {
     } finally { vi.useRealTimers(); }
   });
 
-  it.each(['direct', 'composed'])('resumes a restored repair on %s policy acceptance', async path => {
+  it('holds a restored retry across the release-native refresh fence, then wakes on acceptance', async () => {
+    vi.useFakeTimers();
+    try {
+      const n = node(backlogV1(1), { full: [] });
+      const { host, authority, remove } = selectionHost(n, false);
+      const key = n.state.markers[0]!.kaUal;
+      const saved = { kind: 'unknown' as const, consecutiveFailures: 1, sameKindFailures: 1,
+        firstFailedAtMs: Date.now(), lastFailedAtMs: Date.now(), nextAttemptAtMs: Date.now() + 5_000, parked: false };
+      n.failures.set(key, saved);
+      Object.assign(host, { rfc64PublicCatalogServiceV1: {
+        acceptedPolicySnapshot: () => ({ policy: { ...scopeBaseV1(BACKLOG_GRAPH), accessPolicy: 1, source: { kind: 'finalized-chain' } } }),
+        deactivateReceiverContextGraph() {},
+      } });
+      const resolveLane = () => Rfc64SwmCatalogProjectionMethods.prototype['resolveRfc64CatalogAuthoringLaneDecisionV1']
+        .call(host, BACKLOG_GRAPH, null);
+      n.calls.authority.mockImplementation(resolveLane);
+      expect(authority()).toMatchObject({ suspensionReason: 'authority-refresh' });
+      await n.pass();
+      await vi.advanceTimersByTimeAsync(6_000);
+      await n.owner.whenIdle();
+      expect(n.failures.get(key)).toEqual(saved);
+      expect(n.calls.place).not.toHaveBeenCalled();
+      acceptComposed(host);
+      expect(authority().authoringAllowed).toBe(true);
+      await n.owner.whenIdle();
+      expect(n.calls.place).toHaveBeenCalledOnce();
+      remove();
+      expect(resolveLane().status).toBe('inactive');
+      await n.owner.close();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(['direct', 'composed', 'transient'])('resumes a restored repair on %s policy acceptance', async path => {
     vi.useFakeTimers();
     try {
       const n = node(backlogV1(1));
@@ -283,12 +366,14 @@ describe('a supervisor pass over a parked backlog', () => {
         composeRfc64CatalogAccessAuthorityV1: vi.fn(async () => {
           await composition;
           n.state.unavailable = undefined;
+          acceptComposed(host);
           return { policy: { contextGraphId: BACKLOG_GRAPH } };
         }),
         requireRfc64PublicCatalogServiceV1: () => ({ acceptedPolicySnapshot: () => null, acceptPolicySnapshot: () => ({}) }),
         notifyRfc64PrivatePlacementPolicyReadyV1: Rfc64SwmCatalogProjectionSupervisorMethods.prototype.notifyRfc64PrivatePlacementPolicyReadyV1,
       } as unknown as import('../src/dkg-agent.js').DKGAgent;
       bindRfc64SwmCatalogProjectionOwnerV1(host, n.owner);
+      if (path === 'transient') n.calls.list.mockRejectedValueOnce(new Error('transient read'));
       if (path === 'composed') {
         const pending = Rfc64CatalogMethods.prototype.reconcileRfc64CatalogAccessAuthorityV1.call(host, BACKLOG_GRAPH);
         await vi.advanceTimersByTimeAsync(1);
@@ -305,14 +390,19 @@ describe('a supervisor pass over a parked backlog', () => {
         } as never);
       }
       await n.owner.whenIdle();
+      if (path === 'transient') {
+        expect(n.calls.place).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(5_001);
+        await n.owner.whenIdle();
+      }
       expect(n.calls.place).toHaveBeenCalledOnce();
       expect(n.failures.get(key)?.consecutiveFailures).toBe(2);
       await vi.advanceTimersByTimeAsync(20_000);
-      expect(n.state.listings).toBe(4);
+      expect(n.calls.list).toHaveBeenCalledTimes(path === 'transient' ? 5 : 4);
       await n.owner.close();
       await Rfc64CatalogMethods.prototype.reconcileRfc64CatalogAccessAuthorityV1.call(host, BACKLOG_GRAPH);
       await vi.advanceTimersByTimeAsync(10_000);
-      expect(n.state.listings).toBe(4);
+      expect(n.calls.list).toHaveBeenCalledTimes(path === 'transient' ? 5 : 4);
     } finally { vi.useRealTimers(); }
   });
 

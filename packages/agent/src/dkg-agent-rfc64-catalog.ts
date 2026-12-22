@@ -1,3 +1,4 @@
+import { prepareCatalogSelection } from './internal/catalog-selection-transition.js';
 import type { Rfc64CatalogSelectionV1, Rfc64CatalogRuntimeSelectionStatusV1 } from './rfc64/catalog-selection-types-v1.js';
 export type { Rfc64CatalogSelectionV1, Rfc64CatalogConnectionReplayStatusV1, Rfc64CatalogRuntimeSelectionStatusV1 } from './rfc64/catalog-selection-types-v1.js';
 import { selectCatalogReplayGraphsV1, resolveCatalogReplayRolesV1, type CatalogReplayRolesV1 } from './rfc64/catalog-replay-selection-v1.js';
@@ -745,6 +746,15 @@ function isCurrentRfc64CatalogResponsibilityRevisionV1(
   revision: number,
 ): boolean {
   return rfc64CatalogResponsibilityRevisionsV1.get(agent)?.get(contextGraphId) === revision;
+}
+
+export function finalizeRfc64AuthorityAcceptanceV1(agent: DKGAgent, id: string,
+  accepted: 'snapshot' | 'open' | (Rfc64CatalogAuthorityProgressV1 & { state: 'accepted' })): void {
+  if (typeof accepted === 'string') {
+    markRfc64DirectAcceptedCompatibilityV1(agent, id);
+    if (accepted === 'snapshot') noteRfc64AcceptedAuthorityOriginV1(agent, id, 'authenticated');
+  } else setRfc64CatalogAuthorityProgressV1(agent, id, accepted);
+  agent.notifyRfc64PrivatePlacementPolicyReadyV1(id);
 }
 
 function setRfc64CatalogAuthorityProgressV1(
@@ -2093,27 +2103,13 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     reason: Parameters<Rfc64CatalogResponsibilityRegistryV1['setResponsibility']>[1],
   ): Rfc64CatalogResponsibilitySelectionV1 {
     const registry = rfc64CatalogResponsibilityRegistryForV1(this, this.config.rfc64CatalogExecutionPlan);
-    const wasAuthoring = reason === null && registry.read(contextGraphId).active
-      && this.isRfc64PrivatePlacementAuthoringActiveV1(contextGraphId);
+    const publishSelection = prepareCatalogSelection(this, this.config, contextGraphId, { kind: 'responsibility',
+      previousActive: registry.read(contextGraphId).active, removing: reason === null });
     const transition = registry.setResponsibility(contextGraphId, reason);
-    if (
-      transition.changed
-      && rfc64CatalogResponsibilityOwnsAuthorityWorkloadV1(
-        this.config.rfc64CatalogExecutionPlan,
-        contextGraphId,
-      )
-    ) {
-      this.handleRfc64CatalogReceiverSelectionTransitionV1(
-        contextGraphId,
-        {
-          kind: 'responsibility', wasAuthoring,
-          previousReceiverActive:
-            transition.previous.active && transition.previous.mode !== 'legacy',
-          nextReceiverActive:
-            transition.next.active && transition.next.mode !== 'legacy',
-        },
-      );
-    }
+    if (transition.changed) publishSelection?.(
+      transition.previous.active && transition.previous.mode !== 'legacy',
+      transition.next.active && transition.next.mode !== 'legacy',
+    );
     // Authority acceptance has its own wake; responsibility only wakes on activation.
     if (transition.changed && transition.next.active && transition.next.mode !== 'legacy') {
       this.requestRfc64OwedShareInventoryDrainV1();
@@ -2797,10 +2793,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
   ): Promise<Rfc64ReleaseNativeAuthoritySnapshotV1 | null> {
     for (let retry = 0; ; retry += 1) {
       const outcome = await this.composeRfc64CatalogAccessAuthorityV1(contextGraphId, signal, authorityRequest);
-      if (!(outcome instanceof Rfc64AuthorityFactsMovedV1)) {
-        if (outcome) this.notifyRfc64PrivatePlacementPolicyReadyV1(contextGraphId);
-        return outcome;
-      }
+      if (!(outcome instanceof Rfc64AuthorityFactsMovedV1)) return outcome;
       const retryDelayMs = RFC64_AUTHORITY_FACTS_MOVED_RETRY_DELAYS_MS_V1[retry];
       if (retryDelayMs === undefined) {
         this.log.warn(
@@ -3311,7 +3304,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
         service.deactivateReceiverContextGraph(contextGraphId);
         this.clearRfc64CatalogOperationalTargetsV1(contextGraphId);
       }
-      setRfc64CatalogAuthorityProgressV1(this, contextGraphId, {
+      finalizeRfc64AuthorityAcceptanceV1(this, contextGraphId, {
         state: 'accepted',
         retainsAcceptedAuthorityDuringRefresh: false,
         source: authority.source,
@@ -4192,8 +4185,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
       service.deactivateReceiverContextGraph(input.contextGraphId);
       this.clearRfc64CatalogOperationalTargetsV1(input.contextGraphId);
     }
-    markRfc64DirectAcceptedCompatibilityV1(this, input.contextGraphId);
-    this.notifyRfc64PrivatePlacementPolicyReadyV1(input.contextGraphId);
+    finalizeRfc64AuthorityAcceptanceV1(this, input.contextGraphId, 'open');
     return accepted;
   }
 
@@ -4216,9 +4208,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
       service.deactivateReceiverContextGraph(input.policy.contextGraphId);
       this.clearRfc64CatalogOperationalTargetsV1(input.policy.contextGraphId);
     }
-    markRfc64DirectAcceptedCompatibilityV1(this, input.policy.contextGraphId);
-    noteRfc64AcceptedAuthorityOriginV1(this, input.policy.contextGraphId, 'authenticated');
-    this.notifyRfc64PrivatePlacementPolicyReadyV1(input.policy.contextGraphId);
+    finalizeRfc64AuthorityAcceptanceV1(this, input.policy.contextGraphId, 'snapshot');
     return accepted;
   }
 
@@ -4263,8 +4253,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
       issuedAt: params.policyIssuedAt,
       effectiveAt: params.policyEffectiveAt,
     });
-    markRfc64DirectAcceptedCompatibilityV1(this, params.contextGraphId);
-    this.notifyRfc64PrivatePlacementPolicyReadyV1(params.contextGraphId);
+    finalizeRfc64AuthorityAcceptanceV1(this, params.contextGraphId, 'open');
     const scope: AuthorCatalogScopeV1 = {
       networkId: params.networkId,
       contextGraphId: params.contextGraphId,
