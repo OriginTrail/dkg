@@ -29,6 +29,7 @@ export function waitForOperation<T, Cancelled>(
 ): Promise<T | Cancelled> {
   return new Promise<T | Cancelled>((resolve, reject) => {
     const abort = () => {
+      signal.removeEventListener('abort', abort);
       try { resolve(cancelled()); } catch (error) { reject(error); }
     };
     if (signal.aborted) return abort();
