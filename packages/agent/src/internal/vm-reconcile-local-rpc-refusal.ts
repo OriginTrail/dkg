@@ -59,6 +59,27 @@ export class VmReconcileLocalRpcRefusalError extends Error {
   }
 }
 
+export type VmReadRefusal = {
+  readonly reason: { code: 'RPC_REQUEST_GOVERNOR_QUEUE_FULL' };
+  readonly confirmedVm: boolean;
+};
+export type VmRecoveryObservation = {
+  readonly refusal?: VmReadRefusal;
+  readonly committed: boolean;
+};
+
+/** Capture observations locally while concurrent ordinal checks are running.
+ * The caller settles these in ordinal order after its currency check. */
+export async function observeVmRead<T>(
+  read: (record: (error: unknown, confirmedVm: boolean) => void) => Promise<T>,
+) {
+  let refusal: VmReadRefusal | undefined;
+  const outcome = await read((reason, confirmedVm) => {
+    if (isRpcRequestGovernorQueueFullError(reason)) refusal = { reason, confirmedVm };
+  });
+  return { outcome, refusal };
+}
+
 /**
  * The reads of one slice that failed where the pass goes on without them: the
  * head block, and the reads that resolve one ordinal.
@@ -82,18 +103,18 @@ export class VmReconcileRefusedSliceReads {
   }
 
   /** The final local check supersedes any earlier observation for that ordinal. */
-  afterRecovery(ordinal: number, error: unknown, localCopy: boolean): void {
+  afterRecovery(ordinal: number, observation: VmRecoveryObservation): void {
     this.#ordinals.delete(ordinal);
-    this.ordinalFailed(error, ordinal, localCopy);
+    const { refusal, committed } = observation;
+    if (!refusal) return;
+    this.#sawLocalRefusal = true;
+    if (refusal.confirmedVm || committed) this.#ordinals.set(ordinal, refusal.reason);
   }
 
-  ordinalFailed(error: unknown, ordinal: number, retryEligible = true): void {
+  /** During the scan no recovery has been attempted yet. */
+  ordinalFailed(error: unknown, ordinal: number): void {
     if (!isLocalRpcRefusal(error)) return;
     this.#sawLocalRefusal = true;
-    // A confirmed miss or interrupted fetch still needs ordinary peer recovery.
-    if (!retryEligible) return;
-    // A binding may be checked more than once, including after an exact fetch.
-    // Only the affected ordinal is blocked, even though the binding is graph-wide.
     if (!this.#ordinals.has(ordinal)) this.#ordinals.set(ordinal, error);
   }
 

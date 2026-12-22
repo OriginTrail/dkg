@@ -291,7 +291,7 @@ import {
 import {
   askVmReconcileAgainAfterLocalRpcRefusal,
   VmReconcileLocalRpcRefusalError,
-  VmReconcileRefusedSliceReads,
+  VmReconcileRefusedSliceReads, observeVmRead, type VmRecoveryObservation,
 } from './internal/vm-reconcile-local-rpc-refusal.js';
 import {
   askVmReconcileAgainAfterOvertakenPass,
@@ -642,8 +642,8 @@ type VmReconcileExecution = {
   refusedReads?: VmReconcileRefusedSliceReads;
 };
 
-type VmOrdinalAttempt = OrdinalOutcome & { readFailure?: { reason: unknown; confirmed: boolean } };
 type VmReconcileOrdinalOptions = {
+  recordRead?: (error: unknown, confirmedVm: boolean) => void;
   /** Re-check a captured local/on-chain binding around slow fetch work. */
   isTargetCurrent?: () => boolean;
   /** Re-prove operation-local selected bindings immediately before materialization. */
@@ -696,7 +696,8 @@ type VmRecoveryBatchExecutionResult =
   | { readonly kind: 'local-admission-deferred' }
   | {
     readonly kind: 'completed';
-    readonly outcomes: readonly (readonly [number, VmOrdinalAttempt])[];
+    readonly outcomes: readonly (readonly [number, OrdinalOutcome])[];
+    readonly observations: ReadonlyMap<number, VmRecoveryObservation>;
     readonly handledOrdinals: readonly number[];
     readonly attemptedOrdinals: readonly number[];
     readonly providerDisposition: VmRecoveryUalDisposition;
@@ -5042,14 +5043,13 @@ export class SwmHostModeMethods extends DKGAgentBase {
         return headBlock;
       },
       reconcileOrdinal: async (lcg, ocg, ordinal, headBlock, context) => {
-        const outcome = await this.reconcileChainOrdinal(lcg, ocg, ordinal, headBlock, {
+        return this.reconcileChainOrdinal(lcg, ocg, ordinal, headBlock, {
+          recordRead: reason => refusedReads?.ordinalFailed(reason, ordinal),
           isTargetCurrent,
           revalidateTarget,
           rememberFinalizedEvidence: context === undefined
             || context.headOrdinal - ordinal <= DKGAgentBase.VM_RECONCILE_BATCH_SIZE,
         });
-        if (outcome.readFailure) refusedReads?.ordinalFailed(outcome.readFailure.reason, ordinal);
-        return outcome;
       },
       recoverPendingOrdinals: async (lcg, ocg, targets, headBlock) => {
         return this.recoverVmReconcileBatch(
@@ -6104,7 +6104,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
 
     const handledOrdinals: number[] = [];
     const attemptedOrdinals: number[] = [];
-    const outcomes: Array<readonly [number, VmOrdinalAttempt]> = [];
+    const observations = new Map<number, VmRecoveryObservation>();
+    const outcomes: Array<readonly [number, OrdinalOutcome]> = [];
     let workStarted = false;
     const onWorkStarted = (): void => {
       if (workStarted || !isRecoveryCurrent()) return;
@@ -6262,28 +6263,26 @@ export class SwmHostModeMethods extends DKGAgentBase {
     // only once the ones in flight have finished: nothing here outlives the
     // pass. They are settled in order below: each step still sees the rotation
     // state its predecessor left.
-    const revalidateBatch = (): Promise<VmOrdinalAttempt[]> => mapWithConcurrencyDrained(
+    const revalidateBatch = () => mapWithConcurrencyDrained(
       attempts,
       DKGAgentBase.VM_RECONCILE_ORDINAL_CONCURRENCY,
-      (attempt) => this.reconcileChainOrdinal(
+      (attempt) => observeVmRead(recordRead => this.reconcileChainOrdinal(
         localCgId,
         onChainCgId,
         attempt.entry.target.ordinal,
         headBlock,
         {
-          isTargetCurrent: isRecoveryCurrent,
-          revalidateTarget,
+          isTargetCurrent: isRecoveryCurrent, recordRead, revalidateTarget,
         },
-      ),
+      )),
     );
     const revalidated = await (phases ? phases.measure('post-fetch', revalidateBatch) : revalidateBatch());
     if (!isRecoveryCurrent()) return { kind: 'stale-after-attempt' };
     for (const [attemptIndex, attempt] of attempts.entries()) {
       const batchTarget = attempt.entry.target;
-      const outcome = revalidated[attemptIndex]!;
-      const failure = outcome.readFailure;
-      outcomes.push([batchTarget.ordinal, failure && committed?.has(batchTarget.ual)
-        ? { ...outcome, readFailure: { ...failure, confirmed: true } } : outcome]);
+      const { outcome, refusal } = revalidated[attemptIndex]!;
+      observations.set(batchTarget.ordinal, { refusal, committed: committed?.has(batchTarget.ual) ?? false });
+      outcomes.push([batchTarget.ordinal, outcome]);
       const perTargetDisposition: VmRecoveryUalDisposition = (
         outcome.status === 'reconciled' || outcome.status === 'already'
       )
@@ -6326,7 +6325,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     }
     return {
       kind: 'completed',
-      outcomes,
+      outcomes, observations,
       handledOrdinals,
       attemptedOrdinals,
       providerDisposition: disposition,
@@ -6945,7 +6944,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         transport: exactRecoveryTransportMode, streamAdvertised: streamAdvertisedCount,
         streamPeers: experimentalStreamPeerIds.size, registeredAuthority: passAuthority.label });
       for (const [ordinal, outcome] of execution.outcomes) {
-        refusedReads?.afterRecovery(ordinal, outcome.readFailure?.reason, outcome.readFailure?.confirmed ?? false);
+        refusedReads?.afterRecovery(ordinal, execution.observations.get(ordinal)!);
         outcomes.set(ordinal, outcome);
       }
       for (const ordinal of execution.handledOrdinals) handledBatchOrdinals.add(ordinal);
@@ -7089,7 +7088,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     ordinal: number,
     headBlock: number | undefined,
     options: VmReconcileOrdinalOptions = {},
-  ): Promise<VmOrdinalAttempt> {
+  ): Promise<OrdinalOutcome> {
     const ctx = createOperationContext('system');
     const versionBlock = headBlock ?? 0;
     this.pruneVmReconcileState();
@@ -7098,10 +7097,11 @@ export class SwmHostModeMethods extends DKGAgentBase {
       return { status: 'skip' };
     }
 
-    const unresolvable = (err: unknown): VmOrdinalAttempt => {
+    const unresolvable = (err: unknown): OrdinalOutcome => {
       // RPC lag / unknown kaId — leave for the next sweep.
       this.log.info(ctx, `Phase B: ordinal ${ordinal} of cg ${onChainCgId} not resolvable yet: ${err instanceof Error ? err.message : String(err)}`);
-      return { status: 'pending', readFailure: { reason: err, confirmed: false } };
+      options.recordRead?.(err, false);
+      return { status: 'pending' };
     };
     let kaId: bigint;
     let storageAddr: string | undefined;
@@ -7121,13 +7121,14 @@ export class SwmHostModeMethods extends DKGAgentBase {
     // A core that holds only its StorageACK copy of a sub-graph KA has no
     // lifecycle or VM metadata naming the sub-graph; its ledger does.
     const ledgerSubGraphName = await this.storageAckLedgerSubGraphName(localCgId, ual);
-    const blocked = async (): Promise<VmOrdinalAttempt | undefined> => {
+    const blocked = async (): Promise<OrdinalOutcome | undefined> => {
       if (options.isTargetCurrent && !options.isTargetCurrent()) return { status: 'skip' };
       if (!options.revalidateTarget) return;
       try {
         if (!await options.revalidateTarget()) return { status: 'skip' };
       } catch (reason) {
-        return { status: 'skip', readFailure: { reason, confirmed: localCandidate.kind === 'confirmed-vm' } };
+        options.recordRead?.(reason, localCandidate.kind === 'confirmed-vm');
+        return { status: 'skip' };
       }
     };
 

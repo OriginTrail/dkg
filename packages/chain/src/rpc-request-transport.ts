@@ -54,6 +54,7 @@ interface RpcAttemptProgress {
   inFlight: number;
   readonly timeoutSignal?: AbortSignal;
   dispatched?: boolean;
+  responseStatus?: number;
   readonly enclosing?: RpcAttemptProgress;
 }
 
@@ -216,6 +217,7 @@ export async function withRpcRequestTimeout<T>(
   timeoutMs: number,
   label: string,
   fn: () => Promise<T>,
+  admission: 'while-queued' | 'before-dispatch' = 'while-queued',
 ): Promise<T> {
   const timeoutController = new AbortController();
   const parentSignal = activeRpcRequestAbortSignal();
@@ -238,6 +240,7 @@ export async function withRpcRequestTimeout<T>(
       if (
         timeoutController.signal.aborted
         && progress.inFlight === 0
+        && (admission === 'while-queued' || !progress.dispatched)
         && progress.waitingForAdmission > 0
       ) {
         reject(createRpcAdmissionTimeoutError(
@@ -261,10 +264,24 @@ export async function withRpcRequestTimeout<T>(
       onProgress: captureRpcActivityObserver(),
     }, progress, fn));
     return await Promise.race([attempt, aborted]);
+  } catch (cause) {
+    if (admission !== 'before-dispatch' || !progress.dispatched
+      || errorCode(cause) !== 'RPC_REQUEST_GOVERNOR_QUEUE_FULL') throw cause;
+    // A refused physical retry after a response must not hide the first
+    // endpoint failure. Preserve its transient disposition and status.
+    if (timeoutController.signal.aborted) throw timeoutError;
+    throw Object.assign(new Error(`${label}: retry refused after endpoint dispatch`, { cause }), {
+      code: 'SERVER_ERROR', status: progress.responseStatus,
+    });
   } finally {
     clearTimeout(timer);
     if (onAbort) signal.removeEventListener('abort', onAbort);
   }
+}
+
+/** For logical reads whose caller distinguishes a wholly unsent request. */
+export function withRpcReadDeadline<T>(timeoutMs: number, label: string, read: () => Promise<T>): Promise<T> {
+  return withRpcRequestTimeout(timeoutMs, label, read, 'before-dispatch');
 }
 
 /** Wait for shared physical work without allowing this waiter to cancel it. */
@@ -517,6 +534,7 @@ function createRpcProviderRequest(
       const response = responsePolicy === undefined
         ? await fetchResponse()
         : await withRpcRequestTimeout(responsePolicy.timeoutMs, 'RPC response', fetchResponse);
+      noteAttemptProgress(progress, attempt => { attempt.responseStatus = response.statusCode; });
       answered = response.statusCode >= 200 && response.statusCode < 300;
       return response;
     } catch (error) {

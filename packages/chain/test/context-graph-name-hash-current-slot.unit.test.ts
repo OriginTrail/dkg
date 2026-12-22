@@ -242,6 +242,65 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
     }
   });
 
+  it('keeps high-water failure transient after an endpoint throttles and the retry queue is full', async () => {
+    const rpc = await startLoopbackRpc({ throttle: ['eth_call'] });
+    const admission = { acquireActiveRequest: vi.fn()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValue(Object.assign(new Error('queue full'), { code: 'RPC_REQUEST_GOVERNOR_QUEUE_FULL' })) };
+    const provider = createRpcRequestProvider(rpc.url, { maxRetries: 1, admission });
+    const { adapter } = providerQuorumFixture({
+      providers: [provider], readHighWater: async () => {
+        await provider._send({ id: 1, jsonrpc: '2.0', method: 'eth_call', params: [{}, 'latest'] });
+        throw new Error('unexpected high-water answer');
+      },
+    });
+    try {
+      const error = await adapter.resolveContextGraphIdByNameHash(NAME_HASH).catch((reason: unknown) => reason);
+      expect(rpc.hits('eth_call')).toBe(1);
+      expect(admission.acquireActiveRequest).toHaveBeenCalledTimes(2);
+      expect(error).toMatchObject({ code: 'SERVER_ERROR', status: 429 });
+      expect(classifyRpcRetryDisposition(error)).toBe('failover');
+      expect(isRpcRequestGovernorQueueFullError(error)).toBe(false);
+    } finally { provider.destroy(); await rpc.close(); }
+  }, 8_000);
+
+  it.each(['capture', 'revalidate'])('fences a historical head after a throttled %s waits on readmission', async phase => {
+    const method = 'eth_getBlockByNumber';
+    const rpc = await startLoopbackRpc({ throttle: [method] });
+    const governor = new RpcRequestGovernor({
+      maxRequestsPerSecond: 0.1, foregroundReservePercent: 0, burstRequests: 1, maxQueueSize: 1, startupJitterMs: 0,
+    });
+    const client = createRpcRequestProvider(rpc.url, { maxRetries: 1, admission: governor });
+    const { adapter, provider, resolveContractDeployBlock } = historicalFixture();
+    const getBlock = async (number: number) => {
+      await client._send({ id: 1, jsonrpc: '2.0', method, params: [ethers.toQuantity(number), false] });
+      throw new Error('unexpected anchor response');
+    };
+    if (phase === 'capture') {
+      resolveContractDeployBlock.mockResolvedValue({
+        fromBlock: 100, head: 101, scanProviders: [
+          { provider: { getBlock }, backendHead: 101 }, { provider, backendHead: 101 },
+        ],
+      });
+    } else {
+      provider.getBlock.mockResolvedValueOnce({ number: 101, hash: `0x${'33'.repeat(32)}` })
+        .mockImplementation(getBlock);
+    }
+    const schedule = globalThis.setTimeout;
+    const timer = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn, ms, ...args) =>
+      schedule(fn, ms === CONTEXT_GRAPH_NAME_HASH_GOVERNED_READ_TIMEOUT_MS ? 3_500 : ms, ...args)) as typeof setTimeout);
+    try {
+      const lookup = adapter.resolveContextGraphIdByNameHash(NAME_HASH).catch((error: unknown) => error);
+      await vi.waitFor(() => expect(governor.snapshot().foregroundQueued).toBe(1), { timeout: 3_000 });
+      const result = await lookup;
+      if (phase === 'capture') expect(result).toBe(42n);
+      else expect(result).toMatchObject({ code: 'RPC_TIMEOUT' });
+      expect(provider.getBlock).toHaveBeenCalledWith(101);
+      expect(rpc.hits(method)).toBe(1);
+      expect(governor.snapshot()).toMatchObject({ foregroundQueued: 0, cancelled: 1 });
+    } finally { timer.mockRestore(); client.destroy(); await rpc.close(); }
+  }, 8_000);
+
   it.each(['deadline', 'sibling'])('retains an endpoint 429 when the queued retry meets a %s', async mode => {
     const rpc = await startLoopbackRpc({ throttle: ['eth_call'] });
     const governor = new RpcRequestGovernor({
