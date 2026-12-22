@@ -443,11 +443,11 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
   }
 
   // Startup and expired leases
-  async recoverOnStartup(): Promise<PromoteRecoverySummary> {
-    return this.withMutationLock('recoverOnStartup', async () => {
+  async recoverOnStartup(onInspection?: PromoteWorkScheduler['onInspectionRequired']): Promise<PromoteRecoverySummary> {
+    return this.inspections.run('startup', collect => this.withMutationLock('recoverOnStartup', async () => {
       await this.ensureGraph();
-      return this.leases.recoverRunning(this.now(), this.recovery);
-    });
+      return this.leases.recoverRunning(this.now(), { ...this.recovery, collect });
+    }), onInspection);
   }
 
   private async recoverExpiredJob(job: PromoteJob, now: number): Promise<'reclaimed' | 'abandoned' | 'pending'> {

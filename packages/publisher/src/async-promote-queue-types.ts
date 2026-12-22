@@ -331,7 +331,7 @@ export interface AsyncPromoteQueue {
   succeedWithShareEvidence?(jobId: string, claimToken: string, result: PromoteResult & { shareEvidence: ShareCompletionEvidence }): Promise<void>;
   fail(jobId: string, claimToken: string, error: PromoteAttemptError): Promise<PromoteFailureTransition>;
   // Startup / lifecycle.
-  recoverOnStartup(): Promise<PromoteRecoverySummary>;
+  recoverOnStartup(onInspection?: PromoteWorkScheduler['onInspectionRequired']): Promise<PromoteRecoverySummary>;
   /**
    * Requeue terminal post-commit failures for the publisher's idempotent
    * replay, bounded by each job's retry budget with the queue backoff. The

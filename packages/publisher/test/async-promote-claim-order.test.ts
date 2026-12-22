@@ -233,6 +233,50 @@ describe('claimNext store sequence', () => {
     expect((await queue.claimNext('worker'))?.jobId).toBe('valid');
   });
 
+  it.each([true, false])('a throwing observer getter preserves the claim result (fails=%s)', async fails => {
+    const { queue, inner } = await seeded([{ id: 'valid', state: 'queued' }]);
+    await inner.insert([{ graph: DEFAULT_PROMOTE_CONTROL_GRAPH_URI, subject: jobSubject('broken'),
+      predicate: PROMOTE_STATE, object: '"queued"' }]);
+    const failure = new Error('write failed');
+    const probe = probeInspections(queue, fails ? failure : undefined);
+    let reads = 0;
+    queue.workScheduling.attachScheduler({ onWorkAvailable() {},
+      get onInspectionRequired(): never { reads++; throw new Error('observer unavailable'); },
+    });
+    const claim = queue.claimNext('test');
+    if (fails) await expect(claim).rejects.toBe(failure);
+    else await expect(claim).resolves.toMatchObject({ jobId: 'valid', state: 'running' });
+    expect(probe.entered).toBe(true);
+    expect(reads).toBe(1);
+  });
+
+  it('delivers startup disputes after a sibling recovery write rejects outside the lock', async () => {
+    const { queue, inner } = await seeded([{ id: 'valid', state: 'running', leaseExpiresAt: NOW - 1 }]);
+    const subject = jobSubject('broken');
+    await inner.insert([{ graph: DEFAULT_PROMOTE_CONTROL_GRAPH_URI, subject, predicate: PROMOTE_STATE, object: '"running"' }]);
+    const failure = new Error('expired lease write failed');
+    const probe = probeInspections(queue, failure);
+    await expect(queue.recoverOnStartup(probe.observe)).rejects.toBe(failure);
+    expect(probe.seen).toEqual([{ held: false, record: { subject, reason: 'unreadable-payload' } }]);
+  });
+
+  it('keeps queued dispute history when an intervening pass checks only running leases', async () => {
+    const { queue, inner, recorder, setNow } = await seeded([]);
+    const subject = jobSubject('broken');
+    const triple = { graph: DEFAULT_PROMOTE_CONTROL_GRAPH_URI, subject, predicate: PROMOTE_STATE, object: '"queued"' };
+    await inner.insert([triple]);
+    const probe = probeInspections(queue);
+    queue.workScheduling.attachScheduler({ onWorkAvailable() {}, onInspectionRequired: probe.observe });
+    await queue.claimNext('test');
+    const start = recorder.calls.length;
+    await inner.insert([{ ...triple, predicate: 'urn:revision' }]);
+    await queue.claimNext('test');
+    expect(recorder.calls.slice(start).map(call => call.source)).toEqual(['publisher.asyncPromote.recoverExpired']);
+    setNow(NOW + 1_001);
+    await queue.claimNext('test');
+    expect(probe.seen).toEqual([{ held: false, record: { subject, reason: 'unreadable-payload' } }]);
+  });
+
   it('delivers claim disputes outside the lock even when a sibling claim fails', async () => {
     const { queue, inner } = await seeded([{ id: 'valid', state: 'queued' }]);
     const subject = jobSubject('broken');

@@ -953,6 +953,55 @@ describe('the post-commit sweep reads only its candidates and decides them as be
       expect(await storedAs(store, 'Y')).toMatchObject({ state: 'failed_retrying' });
     });
 
+    it('inspects both payloads already present before paging and recovers the valid sibling', async () => {
+      const raw = openStore();
+      const graph = DEFAULT_PROMOTE_CONTROL_GRAPH_URI;
+      const subject = jobSubject('conflict');
+      await seedShareRows(raw, [failed('conflict', 1, { name: 'first' }), failed('valid', 2)]);
+      await raw.insert(serializeJobRecord(shareRow(failed('conflict', 3, { name: 'second' })), graph)
+        .jobQuads.filter(q => q.predicate === PROMOTE_PAYLOAD));
+      const read = async () => expectBindings(await raw.query(`SELECT ?p ?o WHERE { GRAPH <${graph}> {
+        <${subject}> ?p ?o } } ORDER BY ?p ?o`));
+      const before = await read();
+      expect(before.filter(row => row.p === PROMOTE_PAYLOAD)).toHaveLength(2);
+      const { queue, setNow } = queueOver(raw);
+      setNow(NOW + 5_000);
+      const seen: unknown[] = [];
+      const events = await queue.recoverPostCommitFailures(record => { seen.push(record); });
+      expect(events.map(event => event.jobId)).toEqual(['valid']);
+      expect(seen).toEqual([{ subject, reason: 'conflicting-payloads' }]);
+      expect(await read()).toEqual(before);
+      expect(await storedAs(raw, 'valid')).toMatchObject({ state: 'failed_retrying' });
+    });
+
+    it('never lets subject A schedule a late B by naming B in its payload', async () => {
+      const raw = openStore();
+      const graph = DEFAULT_PROMOTE_CONTROL_GRAPH_URI;
+      const subject = jobSubject('A');
+      const late = failed('B', 1, { name: 'late' });
+      const claimsB = serializeJobRecord(shareRow(late), graph).jobQuads.map(quad => ({ ...quad, subject }));
+      await raw.insert(claimsB);
+      await seedShareRows(raw, [failed('valid', 2, { name: 'valid' })]);
+      let inserted = false;
+      const tapped = tapStore(raw, { before: async call => {
+        if (call.source !== 'publisher.asyncPromote.recoverPostCommit.payloads' || inserted) return;
+        inserted = true;
+        await putShareRow(raw, late);
+      } });
+      const { queue, setNow } = queueOver(tapped.store);
+      setNow(NOW + 5_000);
+      const seen: unknown[] = [];
+      const read = async (id: string) => expectBindings(await raw.query(`SELECT ?p ?o WHERE { GRAPH <${graph}> {
+        <${jobSubject(id)}> ?p ?o } } ORDER BY ?p ?o`));
+      const before = await read('A');
+      const events = await queue.recoverPostCommitFailures(record => { seen.push(record); });
+      expect(seen).toEqual([{ subject, reason: 'subject-mismatch' }]);
+      expect(events.map(event => event.jobId)).toEqual(['valid']);
+      expect(await read('A')).toEqual(before);
+      expect(await read('B')).toEqual(before);
+      expect((await queue.recoverPostCommitFailures()).map(event => event.jobId)).toEqual(['B']);
+    });
+
     it.each([true, false])('reports a replay dispute outside the lock and preserves both bindings (write fails=%s)', async fails => {
       const raw = openStore();
       const graph = DEFAULT_PROMOTE_CONTROL_GRAPH_URI;

@@ -81,7 +81,12 @@ export function buildPromoteJobPageQuery(
   if (!Number.isSafeInteger(read.pageSize) || read.pageSize < 1) throw new RangeError('page size must be a positive integer');
   // DISTINCT: a record with a second state triple (corruption, the queue never writes one) would otherwise come back once per triple, and a repeated key
   // is indistinguishable here from a store that ignores the cursor, so every walk of an unfiltered queue would fail. A real reordering still does.
-  return `SELECT DISTINCT ?job ?enq${contains ? ' ?payload' : ''} WHERE { GRAPH <${graphUri}> { ${where.join(' ')} } } ORDER BY ?enq ?job LIMIT ${read.pageSize + 1}`;
+  // Filtered replay discovery takes one ranking hint per stored key. A
+  // second payload cannot split a cursor page or suppress a valid sibling.
+  // The decision read inspects every binding before authorizing any write.
+  const projection = contains ? '?job ?enq (SAMPLE(?payload) AS ?hint)' : 'DISTINCT ?job ?enq';
+  const group = contains ? ' GROUP BY ?job ?enq' : '';
+  return `SELECT ${projection} WHERE { GRAPH <${graphUri}> { ${where.join(' ')} } }${group} ORDER BY ?enq ?job LIMIT ${read.pageSize + 1}`;
 }
 
 function buildPayloadQuery(graphUri: string, jobIds: readonly string[]): string {
@@ -187,18 +192,26 @@ export async function readPromoteRetryTimes(host: PromoteListingHost, source: st
   return times;
 }
 
-/** Read one page: its keys, then the payloads of its rows (or the payload that came with them). Call it inside `host.locked`. */
-export async function readPromoteJobPage(
-  host: PromoteListingHost, filter: Pick<PromoteListFilter, 'state' | 'contextGraphId'>, read: PromotePageRead,
-): Promise<PromoteJobKeyPage> {
-  if (read.kind === 'filtered-payloads' && read.payloadContainsAny.length === 0) throw new TypeError('A filtered payload page needs at least one filter');
+export async function readPromoteReplayCandidates(
+  host: PromoteListingHost, filter: Pick<PromoteListFilter, 'state'>,
+  read: Extract<PromotePageRead, { kind: 'filtered-payloads' }>,
+) {
+  if (read.payloadContainsAny.length === 0) throw new TypeError('A filtered payload page needs at least one filter');
   const { page, next } = await readKeyRows(host, filter, { ...read, source: read.sources.keys });
-  let payloads: Array<string | undefined>;
-  if (read.kind === 'filtered-payloads') payloads = page.map(({ row }) => row['payload']);
-  else if (page.length === 0) payloads = [];
-  else {
-    const found = await fetchPayloads(host, page.map(({ key }) => key), read.sources.payloads);
-    payloads = page.map(({ key }) => found.get(jobSubject(key.jobId)));
-  }
+  return { next, candidates: page.map(({ key, row }) => {
+    const hint = parseJobPayload(row['hint']);
+    return hint?.jobId === key.jobId
+      ? { jobId: key.jobId, enqueuedAt: hint.enqueuedAt, attempt: { nextRetryAt: hint.attempt.nextRetryAt } }
+      : { jobId: key.jobId, enqueuedAt: key.enqueuedAt, attempt: {} };
+  }) };
+}
+
+/** Read one listing page, with the payloads corresponding to those keys. */
+export async function readPromoteJobPage(
+  host: PromoteListingHost, filter: Pick<PromoteListFilter, 'state' | 'contextGraphId'>, read: Extract<PromotePageRead, { kind: 'listing' }>,
+): Promise<PromoteJobKeyPage> {
+  const { page, next } = await readKeyRows(host, filter, { ...read, source: read.sources.keys });
+  const found = page.length ? await fetchPayloads(host, page.map(({ key }) => key), read.sources.payloads) : undefined;
+  const payloads = page.map(({ key }) => found?.get(jobSubject(key.jobId)));
   return { jobs: decodeJobs(host, filter, payloads), ...(next ? { next } : {}) };
 }

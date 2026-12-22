@@ -5,7 +5,7 @@ import { readWorkerSnapshot } from './promote-worker-snapshot.js';
 import { countLeaseRecovery } from './async-promote-recovery-policy.js';
 
 export interface RecoveryWork {
-  collect?(records: readonly PromoteRecordInspection[]): void;
+  collect?(records: readonly PromoteRecordInspection[], coverage: 'active' | 'running'): void;
   observe(job: PromoteJob): void;
   recover(job: PromoteJob, now: number): Promise<'reclaimed' | 'abandoned' | 'pending'>;
 }
@@ -43,23 +43,16 @@ export class PromoteLeaseSchedule {
       nextRetryAt !== undefined && nextRetryAt > now ? Math.min(deadline, nextRetryAt) : deadline, now + 1_000);
   }
 
-  #plan(now: number, scheduled: boolean) {
-    const idle = scheduled && now < this.idleUntil;
-    if (this.revisions?.writeRevisionCoverage !== 'all-writers') {
-      return idle && now < this.observedExpiry ? 'skip' : idle ? 'running' : 'both';
-    }
+  #needsRecovery(now: number, idle: boolean) {
+    if (this.revisions?.writeRevisionCoverage !== 'all-writers') return !idle || now >= this.observedExpiry;
     const hint = this.hints.get(this.graph);
-    if (!hint || now >= hint.next || hint.revision !== this.revision()) return idle ? 'running' : 'both';
-    return idle ? 'skip' : 'active';
+    return !hint || now >= hint.next || hint.revision !== this.revision();
   }
 
   async claimSnapshot(now: number, work: RecoveryWork, scheduled: boolean) {
-    const plan = this.#plan(now, scheduled);
-    if (plan === 'skip') return null;
-    if (plan !== 'active') {
-      const running = await this.#scan('running', now, work);
-      if (plan === 'running' && !running.changed) return null;
-    }
+    const idle = scheduled && now < this.idleUntil;
+    const recovery = this.#needsRecovery(now, idle) ? await this.#scan('running', now, work) : undefined;
+    if (idle && !recovery?.changed) return null;
     const { snapshot, changed } = await this.#scan('active', now, work);
     // A reclaimed lease can turn the very same row into a candidate.
     return changed ? this.#read('active', work) : snapshot;
@@ -71,7 +64,7 @@ export class PromoteLeaseSchedule {
 
   async #read(scope: 'active' | 'running', work: RecoveryWork) {
     const snapshot = await readWorkerSnapshot(this.store, this.graph, scope);
-    work.collect?.(snapshot.inspection);
+    work.collect?.(snapshot.inspection, scope);
     for (const job of snapshot.jobs) work.observe(job);
     return snapshot;
   }

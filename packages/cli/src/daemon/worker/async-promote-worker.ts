@@ -773,12 +773,11 @@ export function createPromoteWorkerSupervisor(config: PromoteWorkerConfig): Prom
       claimFailureBackoff.reset();
       let recovering = true;
       try {
-        const summary = await config.agent.promoteQueue.recoverOnStartup();
+        const summary = await config.agent.promoteQueue.recoverOnStartup(inspect('recoverOnStartup'));
         recovering = false;
         if (summary.reclaimed > 0 || summary.abandoned > 0) {
           log(`recoverOnStartup: reclaimed=${summary.reclaimed} abandoned=${summary.abandoned}`);
         }
-        summary.inspection?.forEach(inspect('recoverOnStartup'));
         await runPostCommitRecoverySweep('startup');
         if (shuttingDown) {
           started = false;
