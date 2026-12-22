@@ -380,9 +380,9 @@ it('reconciles the surviving ordinal after a later registration disappears from 
 it('only retires an empty finalized batch when the reader covered the observed event', async () => {
   const chain = new MockChainAdapter();
   let through = 99;
-  const read = vi.fn(async () => Object.assign(new Map(), { throughBlock: through }));
+  const read = vi.fn(async () => ({ snapshots: new Map(), throughBlock: through }));
   Object.assign(chain, { contextGraphAuthorityIndexRevisionReader: {
-    whenIdle: async () => {}, resolveFinalizedContextGraphAuthoritySnapshotsByNameHashes: read,
+    whenIdle: async () => {}, readFinalizedNameBatch: read,
   } });
   const agent = await DKGAgent.create({ name: 'FinalizedDiscovery', chainAdapter: chain, rfc64CatalogActivation: { enabled: false } });
   const state = agent as unknown as TimerInternals;
@@ -415,7 +415,7 @@ it('accepts a surviving registration after the old tip loses a later one to a re
     .mockResolvedValueOnce(1n).mockResolvedValueOnce(1n);
   let tip = 101;
   const chain = { getContextGraphKCCountAtBlock: pinned, getBlockNumber: async () => tip };
-  const read = () => readVmInventoryCount(42n, chain, hints.lookup(42n), 5);
+  const read = () => readVmInventoryCount(42n, chain, hints.lookup(42n), 5, chain.getBlockNumber);
   const first = await read();
   hints.recordCount(42n, hints.lookup(42n), first.count, first.block);
   tip = 106;
@@ -433,7 +433,7 @@ it('keeps newer registration evidence across an older pinned read and a failed p
   expect(hints.match('42')).toBe(true);
   expect(hints.match('42')).toBe(false);
   const observed = hints.lookup(42n);
-  const count = async () => (await readVmInventoryCount(42n, chain, hints.lookup(42n), 5)).count;
+  const count = async () => (await readVmInventoryCount(42n, chain, hints.lookup(42n), 5, chain.getBlockNumber)).count;
   const first = count();
   hints.observe('42', 105);
   hints.observe('42', 102);
@@ -452,8 +452,8 @@ it('keeps newer registration evidence across an older pinned read and a failed p
 
 it('retries a stale count equal to the watermark until the chain covers the registration', async () => {
   const chain = new MockChainAdapter();
-  let head = 99;
-  const count = vi.fn(async () => head === 99 ? 1n : 2n);
+  let head = 99, observed = 1n;
+  const count = vi.fn(async () => observed);
   // Exercise the fallback for adapters that have no block-pinned count method.
   Object.assign(chain, { getBlockNumber: async () => head, getContextGraphKCCount: count,
     getContextGraphKCCountAtBlock: undefined });
@@ -473,11 +473,15 @@ it('retries a stale count equal to the watermark until the chain covers the regi
     head = 110;
     state.scheduleVmReconcileSweep();
     await runtime.waitForIdle();
-    expect(sub.lastReconciledOrdinal).toBe(2);
-    expect(ordinal).toHaveBeenCalledOnce();
+    expect(count).toHaveBeenCalledTimes(2);
+    expect(ordinal).not.toHaveBeenCalled();
+    // The independent head is current, while the count endpoint still lags.
+    observed = 2n;
     state.scheduleVmReconcileSweep();
     await runtime.waitForIdle();
-    expect(count).toHaveBeenCalledTimes(2);
+    expect(sub.lastReconciledOrdinal).toBe(2);
+    expect(ordinal).toHaveBeenCalledOnce();
+    expect(count).toHaveBeenCalledTimes(3);
   } finally { await runtime.close(); await agent.stop(); }
 });
 
@@ -559,9 +563,10 @@ it('reconciles an on-demand registration replacing an already scanned live block
   } finally { await agent.stop(); vi.restoreAllMocks(); }
 }, 15_000);
 
-it('restores an unfinished registration after its event has been checkpointed', async () => {
+it.each(['inventory', 'flush'])('restores a checkpointed registration after a failed %s', async failure => {
   const chain = new MockChainAdapter();
-  const count = vi.spyOn(chain, 'getContextGraphKCCountAtBlock').mockRejectedValue(new Error('node lagging'));
+  const count = vi.spyOn(chain, 'getContextGraphKCCountAtBlock').mockResolvedValue(1n);
+  if (failure === 'inventory') count.mockRejectedValue(new Error('node lagging'));
   const cursors = new Map<string, number>();
   // The checkpoint is past the replay window. Recovery must use the retained intent.
   Object.assign(chain, { getBlockNumber: async () => 100 });
@@ -577,6 +582,16 @@ it('restores an unfinished registration after its event has been checkpointed', 
   try {
     const sub = { subscribed: true, syncMode: 'on-demand', synced: false, onChainId: '42', lastReconciledOrdinal: 0 };
     state.subscribedContextGraphs.set('checkpoint', sub);
+    const store = (agent as unknown as { store: { flush?: (options?: { source?: string }) => Promise<void> } }).store;
+    const original = store.flush?.bind(store);
+    let flushFailures = 0, recovered = false;
+    store.flush = async options => {
+      if (options?.source === 'agent.vmReconcile.materialization.flush' && failure === 'flush' && !recovered) {
+        flushFailures++;
+        throw new Error('materialization flush failed');
+      }
+      await original?.(options);
+    };
     vi.spyOn(agent, 'canReadContextGraph').mockResolvedValue(true);
     const ordinal = vi.spyOn(agent, 'reconcileChainOrdinal').mockResolvedValue({ status: 'reconciled', blockNumber: 1 });
     const intake = vi.spyOn(agent, 'handleKARegisteredNudge');
@@ -585,13 +600,19 @@ it('restores an unfinished registration after its event has been checkpointed', 
     await vi.waitFor(() => expect(count).toHaveBeenCalled(), { timeout: 5000 });
     await state.vmReconcileScheduling!.waitForIdle();
     expect(intake).toHaveBeenCalledOnce();
-    expect(ordinal).not.toHaveBeenCalled();
+    // A concurrent startup sweep may also retry before stop. Fail every
+    // materialization flush until the graph has actually been restarted.
+    expect(flushFailures > 0).toBe(failure === 'flush');
+    expect(ordinal).toHaveBeenCalledTimes(flushFailures);
+    expect(sub.lastReconciledOrdinal).toBe(0);
     expect(cursors.get('vmReconcile')).toBeGreaterThanOrEqual(intake.mock.calls[0]![4]!);
     await agent.stop();
-    count.mockResolvedValue(1n);
+    recovered = true;
+    count.mockClear().mockResolvedValue(1n);
     await agent.start();
     await vi.waitFor(() => expect(sub.lastReconciledOrdinal).toBe(1), { timeout: 5000 });
-    expect(ordinal).toHaveBeenCalledOnce();
+    expect(count).toHaveBeenCalled();
+    expect(ordinal).toHaveBeenCalledTimes(flushFailures + 1);
     expect(intake).toHaveBeenCalledOnce();
   } finally {
     Object.defineProperty(DKGAgentBase, 'VM_RECONCILE_STARTUP_MAX_DELAY_MS', startup);

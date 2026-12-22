@@ -141,7 +141,7 @@ import {
   validateReadOnlySparql,
   type QueryRequest, type QueryResponse, type QueryAccessConfig, type LookupType,
 } from '@origintrail-official/dkg-query';
-import { finalizedTargetPlan, projectFinalizedTargets, peekFinalizedTargets } from './internal/context-graph-authority/finalized-target-projection.js';
+import { finalizedBatchReader, finalizedTargetPlan, projectFinalizedTargets, peekFinalizedTargets } from './internal/context-graph-authority/finalized-target-projection.js';
 import { isRfc64AuthorityRpcCircuitOpenErrorV1 } from
   './rfc64/authority-rpc-circuit-breaker-v1.js';
 import {
@@ -785,7 +785,7 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
       return { kind: 'finalized-index', targets };
     }
 
-    const resolveSnapshots = indexReader.resolveFinalizedContextGraphAuthoritySnapshotsByNameHashes;
+    const resolveSnapshots = finalizedBatchReader(indexReader);
     if (resolveSnapshots !== undefined) {
       options.signal?.throwIfAborted();
       onRpcRead?.();
@@ -794,10 +794,9 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
       // background RPC reserve until the authority read's fail-closed deadline
       // expires; use the same bounded foreground authority lane as explicit
       // security reads, while retaining the caller's cancellation signal.
-      const snapshotsByNameHash = await withRpcRequestContext(
+      const batch = await withRpcRequestContext(
         { requestClass: 'foreground', admissionPriority: 'authority', signal: options.signal },
-        () => resolveSnapshots.call(
-          indexReader,
+        () => resolveSnapshots(
           reverseBindingTargets.map(({ expectedNameHash }) => expectedNameHash),
           chainReadOptions,
         ),
@@ -805,7 +804,7 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
       // Custom readers may not honor cancellation or may return a superset.
       // Publish only exact logical targets after the caller's final fence.
       options.signal?.throwIfAborted();
-      return projectFinalizedTargets(plan, snapshotsByNameHash);
+      return projectFinalizedTargets(plan, batch);
     }
 
     if (reverseBindingTargets.length === 1) {

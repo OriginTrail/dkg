@@ -5033,6 +5033,23 @@ export class SwmHostModeMethods extends DKGAgentBase {
     const capturedCursor = execution?.identityCursor ?? target.cursor;
     const refusedReads = execution?.refusedReads;
     const inventory = execution?.inventory ?? new VmInventoryPass(this.vmRegistrationHints);
+    // Share one successful tip for count and ordinal confirmation. Failures hold the watermark.
+    let sampled: number | undefined;
+    const readInventoryHead = async () => {
+      if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
+      if (sampled !== undefined) return sampled;
+      if (typeof this.chain.getBlockNumber !== 'function') return undefined;
+      let headBlock: number;
+      try {
+        headBlock = await this.chain.getBlockNumber();
+      } catch (err) {
+        refusedReads?.headBlockFailed(err);
+        throw err;
+      }
+      if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
+      sampled = headBlock;
+      return headBlock;
+    };
     const isTargetCurrent = (): boolean => this.isVmReconcileTargetCurrent(
       localCgId,
       target,
@@ -5048,19 +5065,10 @@ export class SwmHostModeMethods extends DKGAgentBase {
     return {
       getKCCount: cg => inventory.read(cg, this.chain, DKGAgentBase.VM_RECONCILE_CONFIRMATION_DEPTH, () => {
         if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
-      }, localCgId),
+      }, localCgId, readInventoryHead),
       getHeadBlock: async () => {
-        // Capability-absent chains disable the reorg gate; transient RPC
-        // failures still throw so the durable watermark cannot advance.
-        if (typeof this.chain.getBlockNumber !== 'function') return undefined;
-        let headBlock: number;
-        try {
-          headBlock = await this.chain.getBlockNumber();
-        } catch (err) {
-          // The engine holds the watermark and ends the slice; its pass is told why.
-          refusedReads?.headBlockFailed(err);
-          throw err;
-        }
+        // The confirmation stage can resume after a binding change, even on a cached read.
+        const headBlock = await readInventoryHead();
         if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
         return headBlock;
       },

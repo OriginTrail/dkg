@@ -3,7 +3,8 @@ import type { ContextGraphAuthorityReadOptions, ContextGraphAuthoritySnapshot } 
 import type { ContextGraphAuthorityIndexId } from './context-graph-authority-index-id.js';
 
 /** The projection height also covers absent names. Legacy maps carry no height. */
-export interface FinalizedNameSnapshots extends ReadonlyMap<string, ContextGraphAuthoritySnapshot> {
+export interface FinalizedNameSnapshots {
+  readonly snapshots: ReadonlyMap<string, ContextGraphAuthoritySnapshot>;
   readonly throughBlock?: number;
 }
 
@@ -44,6 +45,11 @@ export interface ContextGraphAuthorityIndexRevisionReader {
    * ambiguity fails the whole projection closed.
    */
   resolveFinalizedContextGraphAuthoritySnapshotsByNameHashes?(
+    nameHashes: readonly string[],
+    options?: ContextGraphAuthorityReadOptions,
+  ): Promise<ReadonlyMap<string, ContextGraphAuthoritySnapshot>>;
+  /** Like the legacy map read, with coverage even for a negative result. */
+  readFinalizedNameBatch?(
     nameHashes: readonly string[],
     options?: ContextGraphAuthorityReadOptions,
   ): Promise<FinalizedNameSnapshots>;

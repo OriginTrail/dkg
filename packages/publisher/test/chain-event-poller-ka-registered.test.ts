@@ -60,6 +60,18 @@ describe('ChainEventPoller — KnowledgeAssetRegisteredToContextGraph', () => {
     head++;
     await tick();
     expect(seen).toHaveLength(2);
+    // Same transaction and log slot in two distinct canonical blocks.
+    for (const blockHash of ['0xaaa', '0xbbb']) {
+      events.splice(0, events.length, {
+        type: 'KnowledgeAssetRegisteredToContextGraph', blockNumber: 100,
+        data: { contextGraphId: '42', kaId: '7', txHash: '0xabc', blockHash, logIndex: 4 },
+      });
+      head++;
+      await tick();
+      head++;
+      await tick();
+    }
+    expect(seen).toEqual(['42/7@100', '42/8@100', '42/7@100', '42/7@100']);
   });
 
   it('subscribes to the event and dispatches parsed fields to the callback', async () => {

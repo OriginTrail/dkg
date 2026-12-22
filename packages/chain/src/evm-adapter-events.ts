@@ -245,6 +245,8 @@ export class EventsMethods extends EVMChainAdapterBase {
                   kaId: parsed.args.kaId.toString(),
                   txHash: log.transactionHash,
                   txIndex,
+                  blockHash: log.blockHash,
+                  logIndex: 'logIndex' in log ? log.logIndex : (log as ethers.Log).index,
                 },
               };
             }

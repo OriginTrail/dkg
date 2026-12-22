@@ -895,14 +895,14 @@ describe('Context Graph authority index over the one log', () => {
       );
       expect([...ids]).toEqual([[NAME_HASH, 7n]]);
       const lookup = async (names: string[]) =>
-        reader.resolveFinalizedContextGraphAuthoritySnapshotsByNameHashes!(names, bounded);
+        reader.readFinalizedNameBatch!(names, bounded);
       const absent = await lookup([ABSENT_NAME_HASH]);
-      expect(absent.size).toBe(0);
+      expect(absent.snapshots.size).toBe(0);
       expect(LIVE_HEAD).toBeGreaterThan(HEAD);
       expect(absent.throughBlock).toBe(HEAD);
       const snapshots = await lookup([ABSENT_NAME_HASH, NAME_HASH]);
       expect(snapshots.throughBlock).toBe(HEAD);
-      expect([...snapshots.keys()]).toEqual([NAME_HASH]);
+      expect([...snapshots.snapshots.keys()]).toEqual([NAME_HASH]);
       expect(calls.getLogs).toBe(0);
       expect(calls.getBlock).toBe(0);
     });

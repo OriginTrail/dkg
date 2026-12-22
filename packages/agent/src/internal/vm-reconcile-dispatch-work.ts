@@ -1,4 +1,5 @@
-import type { VmReconcileSource } from '../vm-reconcile-service.js';
+import type { VmReconcileAbsentTargetBackoff } from './vm-reconcile-absent-target-backoff.js';
+import { ContextGraphNameAbsentError, type VmReconcileSource } from '../vm-reconcile-service.js';
 
 export class VmDispatchSources {
   private readonly requested = new Set<VmReconcileSource>();
@@ -32,6 +33,18 @@ export class VmLiveRetry {
   private intent?: LiveIntent;
   private held = false;
 
+  constructor(private readonly key: string, private readonly retain?: (key: string) => boolean,
+    private readonly absent?: VmReconcileAbsentTargetBackoff) {}
+
+  private failure(error: unknown, claimed?: LiveIntent): 'covered-miss' | 'retain' | 'release' {
+    if (this.absent && error instanceof ContextGraphNameAbsentError) {
+      this.absent.noteAbsent(this.key);
+      if (claimed?.kind === 'discovery' && (claimed.block === undefined ||
+        (error.throughBlock !== undefined && error.throughBlock >= claimed.block))) return 'covered-miss';
+    }
+    return this.retain?.(this.key) ? 'retain' : 'release';
+  }
+
   get blocked(): boolean { return this.held; }
   get pending(): boolean { return this.intent !== undefined; }
   get needed(): boolean { return this.pending || this.held; }
@@ -53,16 +66,16 @@ export class VmLiveRetry {
     const released = this.released;
     const owns = () => claimed && this.intent?.revision === claimed.revision;
     return {
-      discovery: claimed?.kind === 'discovery' ? claimed : undefined,
       complete: (unfinished: boolean) => {
         this.resume();
         if (owns()) this.forget();
         // A fresh manual or sweep pass can itself create a live obligation.
         if (unfinished && !this.intent) this.observe();
       },
-      fail: (absent: boolean, retain: boolean) => {
-        if (owns() && (absent || !retain)) this.forget();
-        if (absent) this.resume();
+      fail: (error: unknown) => {
+        const outcome = this.failure(error, claimed);
+        if (owns() && outcome !== 'retain') this.forget();
+        if (outcome === 'covered-miss') this.resume();
         else if (sources.automatic && released === this.released) this.held = true;
       },
     };

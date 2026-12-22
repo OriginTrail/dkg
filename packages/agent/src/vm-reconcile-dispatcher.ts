@@ -18,7 +18,6 @@ import { VmReconcileLocalRpcRefusalWindow } from './internal/vm-reconcile-local-
 import type { VmReconcileSweepAdmission } from './internal/vm-reconcile-sweep-admission.js';
 import { VmReconcileSweepPlanner } from './internal/vm-reconcile-sweep.js';
 import {
-  ContextGraphNameAbsentError,
   VmReconcileQueueClosedError,
   VmReconcileQueueFullError,
   type VmReconcileSource, type ContextGraphReconcileResult,
@@ -82,6 +81,7 @@ export class VmReconcileDispatcher<T> {
     private readonly run: (key: string, source: VmReconcileSource) => Promise<T>,
     private readonly onFailure: (key: string, error: unknown) => void,
     private readonly options: VmReconcileSchedulingOptions<T> = {},
+    private readonly absent?: VmReconcileAbsentTargetBackoff,
   ) {
     const {
       concurrency = 1,
@@ -310,7 +310,7 @@ export class VmReconcileDispatcher<T> {
   private stateFor(key: string): VmReconcileDispatchState<T> {
     let state = this.states.get(key);
     if (!state) {
-      state = { retry: new VmLiveRetry() };
+      state = { retry: new VmLiveRetry(key, this.options.retainLive, this.absent) };
       this.states.set(key, state);
     }
     return state;
@@ -440,8 +440,6 @@ export class VmReconcileDispatcher<T> {
     for (const resolve of waiters) resolve();
   }
 
-  protected settleFailure(_key: string, _error: unknown, _discovery?: { block?: number }): boolean { return false; }
-
   private drain(): void {
     while (!this.closed && this.active < this.concurrency && this.pending.length > 0) {
       const work = this.takeNext();
@@ -461,7 +459,7 @@ export class VmReconcileDispatcher<T> {
           },
           (error) => {
             failure = error;
-            claim.fail(this.settleFailure(work.key, error, claim.discovery), !!this.options.retainLive?.(work.key));
+            claim.fail(error);
             if (work.sources.automatic) {
               try {
                 this.onFailure(work.key, error);
@@ -511,10 +509,10 @@ class VmReconcileRuntimeDispatcher<T> extends VmReconcileDispatcher<T> {
     run: (key: string, source: VmReconcileSource) => Promise<T>,
     onFailure: (key: string, error: unknown) => void,
     policy: VmReconcileSchedulingOptions<T>,
-    private readonly absent: VmReconcileAbsentTargetBackoff,
+    absent: VmReconcileAbsentTargetBackoff,
     installSweepAdmission: (admission: VmReconcileSweepAdmission<T>) => void,
   ) {
-    super(run, onFailure, { ...policy, retainLive: policy.retainLive ?? (() => true) });
+    super(run, onFailure, { ...policy, retainLive: policy.retainLive ?? (() => true) }, absent);
     installSweepAdmission(Object.freeze({
       tryAdmit: (key: string) => this.tryDispatchPeriodic(key),
       tryAdmitBoundTimer: (key: string) => this.tryDispatchPeriodicBoundTimer(key),
@@ -522,13 +520,6 @@ class VmReconcileRuntimeDispatcher<T> extends VmReconcileDispatcher<T> {
       isClosed: () => this.closed,
       retainCapacity: (signal: AbortSignal) => this.retainPeriodicCapacity(signal),
     }));
-  }
-
-  protected override settleFailure(key: string, error: unknown, discovery?: { block?: number }): boolean {
-    if (!(error instanceof ContextGraphNameAbsentError)) return false;
-    this.absent.noteAbsent(key);
-    return !!discovery && (discovery.block === undefined
-      || (error.throughBlock !== undefined && error.throughBlock >= discovery.block));
   }
 
   retryLive(key: string): boolean { return this.tryDispatchLive(key, 'timer') !== undefined; }
@@ -613,6 +604,13 @@ export class VmReconcileSchedulingRuntime<T> {
       registrations.retain(targets.liveBindings, targets.liveOnly);
       for (const [key, id] of targets.liveBindings) {
         if (registrations.match(id, key)) this.dispatcher.remember(key);
+      }
+      for (const [key, id] of targets.candidates) {
+        const hint = registrations.candidate(id, key);
+        if (hint) {
+          this.absentTargets.clear(key);
+          this.dispatcher.remember(key, { block: hint.block });
+        }
       }
       const candidates = registrations.discover(targets.discovery);
       const block = registrations.discoveryBlock();

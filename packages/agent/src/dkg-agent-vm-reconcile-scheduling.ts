@@ -27,7 +27,7 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
       && !Object.hasOwn(this.config.rfc64CatalogExecutionPlan.selectedAuthority, id);
     if (!liveOnly) return { id, mode: 'periodic', kind: bound ? 'bound' : 'unbound' };
     if (binding?.bindingKind === 'authoritative') return { id, mode: 'live', kind: 'authoritative', onChainId: binding.onChainId };
-    return { id, mode: 'live', kind: binding ? 'reverse' : 'unbound' };
+    return binding ? { id, mode: 'live', kind: 'reverse', onChainId: binding.onChainId } : { id, mode: 'live', kind: 'unbound' };
   }
 
   isLiveOnlyVmTarget(this: DKGAgent, id: string): boolean {

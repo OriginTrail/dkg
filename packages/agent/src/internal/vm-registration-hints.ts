@@ -9,6 +9,7 @@ interface Entry { registration: Registration; owner?: string; offered: boolean }
 export class VmRegistrationHints {
   private readonly hints = new Map<string, Entry>();
   private readonly selected = new Map<string, Entry>();
+  private readonly reverseOffers = new Map<string, number>();
   private readonly visited = new Map<string, number>();
   private generation = 0;
   private revision = 0;
@@ -34,9 +35,18 @@ export class VmRegistrationHints {
 
   retain(bindings: ReadonlyMap<string, string>, live: readonly string[]): void {
     const selected = new Set(live);
+    for (const key of this.reverseOffers.keys()) if (!selected.has(key)) this.reverseOffers.delete(key);
     for (const [id, { owner }] of this.selected) {
       if (owner && (!selected.has(owner) || (bindings.has(owner) && bindings.get(owner) !== id))) this.selected.delete(id);
     }
+  }
+
+  /** A reverse hint may request a proof, but cannot claim an inventory or consume a name lookup. */
+  candidate(id: string, key: string): Registration | undefined {
+    const hint = (this.selected.get(id) ?? this.hints.get(id))?.registration;
+    if (!hint || this.reverseOffers.get(key) === hint.revision) return;
+    this.reverseOffers.set(key, hint.revision);
+    return hint;
   }
 
   match(id: string, owner?: string): boolean {
@@ -97,6 +107,12 @@ export class VmRegistrationHints {
     entry.registration = Object.freeze({ ...current, inventory: Object.freeze({ count, block }) });
   }
 
+  reoffer(id: bigint, observed: Registration): void {
+    const entry = this.entry(id);
+    if (!entry || entry.registration.revision !== observed.revision) return;
+    this.observe(String(id), observed.block, entry.owner);
+  }
+
   acknowledge(id: bigint, observed: Registration | undefined): void {
     if (!observed || this.lookup(id)?.revision !== observed.revision) return;
     this.selected.delete(String(id));
@@ -106,6 +122,7 @@ export class VmRegistrationHints {
   /** The event cursor survives same-instance shutdown. Reoffer every unfinished registration. */
   restart(): void {
     this.visited.clear();
+    this.reverseOffers.clear();
     for (const hint of this.hints.values()) hint.offered = false;
     for (const entry of this.selected.values()) entry.offered = false;
   }
