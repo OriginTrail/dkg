@@ -3,7 +3,6 @@ import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
   authoritativeSyncPeerId, SharedMemoryRequestScope,
-  catchupPhaseResponded, catchupPeerVerdict,
   normalizeDurableSyncResult,
   normalizeSyncAdmissionSource,
   type DKGAgent,
@@ -21,7 +20,7 @@ const DURABLE_CATCHUP_PHASE_HEADROOM_MS = 1_000;
 const MIN_DURABLE_CATCHUP_PHASE_BUDGET_MS = 1_000;
 const DURABLE_CATCHUP_SETTLEMENT_GRACE_MS = 30_000;
 
-import type { CatchupPhaseProgress, CatchupPlaneCompletionEvidence } from './catchup-proof.js';
+import type { CatchupPlaneCompletionEvidence } from './catchup-proof.js';
 import { catalogOwnsDurablePlane, legacyDurableSyncAllowed, type CatchupPlanesNotAttempted } from './catchup-durable-lane.js';
 import { catchupPeersQuietForGrace, catchupPeersThatDeliveredRows } from './catchup-straggler-settle.js';
 import {
@@ -91,6 +90,7 @@ export interface CatchupJobResult {
   };
   /** Requested planes no peer was asked for; see `CatchupPlanesNotAttempted`. */
   planesNotAttempted?: CatchupPlanesNotAttempted;
+  durableSyncDisabled?: true;
   diagnostics?: {
     noProtocolPeers: number;
     durable: {
@@ -139,6 +139,7 @@ export interface CatchupRunRequest {
 export type CatchupPlaneNotAttemptedReason =
   | 'catalog-authoritative'
   | 'selected-lane-refused'
+  | 'durable-disabled'
   | 'durable-skipped';
 
 /**
@@ -560,19 +561,9 @@ export function classifyDurableCatchupRequest(
   };
 }
 
-export { catchupPeerVerdict };
-
-export function catchupPeerSucceeded(...args: Parameters<typeof catchupPeerVerdict>): boolean {
-  return catchupPeerVerdict(...args).succeeded;
-}
-
-export function catchupPeerResponded(
-  durable: CatchupPhaseProgress | null | undefined,
-  shared: CatchupPhaseProgress | null | undefined,
-): boolean {
-  // A plane the walk deliberately skipped (already proven by an earlier peer)
-  // is absent, not silent: it must not be read as this peer having answered.
-  return catchupPhaseResponded(durable) || catchupPhaseResponded(shared);
+function durablePlane(result: DurableSyncResult): DurableSyncResult | CatchupPlaneNotAttempted {
+  if (!result.notAttempted) return result;
+  return catchupPlaneNotAttempted(result.notAttempted === 'durable-disabled' ? 'durable-disabled' : 'durable-skipped');
 }
 
 export interface CatchupRunner {
@@ -843,7 +834,7 @@ class WorkerCatchupRunner implements CatchupRunner {
             ),
           },
         );
-        return result.notAttempted ? catchupPlaneNotAttempted('durable-skipped') : result;
+        return durablePlane(result);
       }
       case 'syncDurableRecovery': {
         const [peerId, contextGraphId] = args as [string, string];
@@ -854,7 +845,7 @@ class WorkerCatchupRunner implements CatchupRunner {
           candidatePeerIds: [peerId],
           candidatesAreSyncCapable: true,
         });
-        return recovery.result.notAttempted ? catchupPlaneNotAttempted('durable-skipped') : recovery.result;
+        return durablePlane(recovery.result);
       }
       case 'syncSharedMemory': {
         const [peerId, contextGraphId, priority, source, selected] = args as [

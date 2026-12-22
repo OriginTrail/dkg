@@ -452,7 +452,7 @@ export function normalizeDurableSyncResult(
   return {
     ...normalizeDurableSyncDiagnostics(result),
     complete: result.complete === true,
-    ...(result.notAttempted ? { notAttempted: true } : {}),
+    ...(result.notAttempted ? { notAttempted: result.notAttempted } : {}),
   };
 }
 
@@ -468,7 +468,7 @@ export function createFailedPeerDurableSyncResult(): InitializedDurableSyncResul
 
 /** A locally deferred plane counts only if the peer answered before the deferral. */
 export function catchupPhaseResponded(
-  phase: (DurableProgressSummary & { bytesReceived?: number; emptyResponses?: number; notAttempted?: true }) | null | undefined,
+  phase: (DurableProgressSummary & { bytesReceived?: number; emptyResponses?: number; notAttempted?: DurableSyncResult['notAttempted'] }) | null | undefined,
   verdict?: DurableProgressClassification | null,
 ): boolean {
   if (!phase || phase.notAttempted) return false;

@@ -1233,7 +1233,7 @@ describe('catch-up terminal status through the bridge and worker', () => {
   );
 
   it.each(['graph', 'peer'])('counts no answer or completion with disabled %s recovery', async owner => {
-    const disabled = vi.fn(async () => ({ ...createIncompleteDurableSyncResult(), notAttempted: true }));
+    const disabled = vi.fn(async () => ({ ...createIncompleteDurableSyncResult(), notAttempted: 'durable-disabled' as const }));
     const { agent } = nodeAgent({
       isPrivate: false, legacySyncAllowed: true, selectedLane: { lane: null, active: false },
       durable: disabled,
@@ -1246,8 +1246,15 @@ describe('catch-up terminal status through the bridge and worker', () => {
     expect(disabled).toHaveBeenCalledTimes(attempts);
     expect(result).toMatchObject({ peersTried: attempts, peersResponded: 0, peersSucceeded: 0 });
     expect(result.planesNotAttempted).toBeUndefined();
-    expect(result.cleanPlaneCompletions?.durable).toMatchObject({ verifiedDataPeers: 0, emptyPeers: 0 });
+    expect(result.durableSyncDisabled).toBe(true);
+    expect(result.cleanPlaneCompletions?.durable).toEqual({
+      verifiedDataPeers: 0, verifiedPrivateOnlyPeers: 0, emptyPeers: 0, authorityEmptyPeers: 0,
+    });
     expect(result.diagnostics?.durable.completedPhases).toBe(0);
+    expect(classifyContextGraphCatchupReadiness({
+      inspection: { kind: 'current', metadata: { kind: 'absent' }, authority: { outcome: 'allowed' } },
+      result, includeSharedMemory: false, readinessBeforeCatchup: before,
+    })).toMatchObject({ jobStatus: 'failed', error: expect.stringContaining('DKG_DURABLE_SYNC_ENABLED') });
   });
 
   it('ends an outsider unreachable with the join-request hint, not failed', async () => {

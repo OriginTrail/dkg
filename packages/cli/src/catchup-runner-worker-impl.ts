@@ -24,7 +24,7 @@ import {
 import {
   addCatchupPlaneEvidence,
   catchupPeerPlaneEvidence,
-  catchupPlaneCompletedWithoutFailure,
+  catchupPeerVerdict, classifyCatchupPlane,
   catchupPlaneProvenByAuthorityHostedEmpty,
   catchupPlaneProvenByData,
   catchupPlaneProvenBySelectedScope,
@@ -35,7 +35,6 @@ import {
   resolveCatchupStragglerGraceMs, runWaveSettlingOnProof,
 } from './catchup-straggler-settle.js';
 import {
-  catchupPeerVerdict,
   isCatchupPlaneNotAttempted,
   type CatchupJobResult,
   type CatchupPlaneNotAttempted,
@@ -545,7 +544,7 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
     pass: CatchupPass,
   ): CatchupPlaneCompletionEvidence | undefined => {
     const { peerId, durable, shared: sharedResult, fromDurableAuthority, fromSharedMemoryAuthority } = round;
-    let peerDenied = false;
+    const durablePlane = classifyCatchupPlane(durable, durable?.complete);
     let sharedEvidence: CatchupPlaneCompletionEvidence | undefined;
     const shared = sharedResult?.payload ?? null;
     const sharedCompletedWithoutFailure = sharedResult?.progress.completedWithoutFailure ?? false;
@@ -573,17 +572,16 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
       deferredBackpressure += durable.deferredBackpressure ?? 0;
       diagnostics.durable.deniedPhases =
         (diagnostics.durable.deniedPhases ?? 0) + (durable.deniedPhases ?? 0);
-      peerDenied = peerDenied || durable.deniedPhases > 0;
 
       const durableEvidence = catchupPeerPlaneEvidence(durable, {
-        complete: durable.complete,
+        completedWithoutFailure: durablePlane?.progress.completedWithoutFailure,
         fromAuthority: fromDurableAuthority,
         plane: 'durable',
       });
       addCatchupPlaneEvidence(cleanPlaneCompletions.durable, durableEvidence);
       if (fromDurableAuthority) {
         addCatchupPlaneEvidence(authorityEvidence.durable, durableEvidence);
-        if (catchupPlaneCompletedWithoutFailure(durable, durable.complete)) {
+        if (durablePlane?.progress.completedWithoutFailure) {
           authorityAnswered.durable = true;
         }
       }
@@ -597,7 +595,6 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
       if (pass.mode === 'initial') {
         deferredBackpressure += shared.deferredBackpressure ?? 0;
       }
-      peerDenied = peerDenied || shared.deniedPhases > 0;
 
       // Pass 1 only: such a peer gets one short retry after the walk.
       if (sharedEvidence.brokeOffWithoutRowsPeers && pass.mode === 'initial') brokeOffPeers.push(peerId);
@@ -609,22 +606,8 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
       }
     }
 
-    if (peerDenied) {
-      deniedPeers.add(peerId);
-    }
-
-    const verdict = catchupPeerVerdict(
-      durable,
-      shared,
-      peerDenied,
-      durable?.complete,
-      sharedResult
-        ? {
-          progress: sharedResult.progress,
-          terminalBoundaryRequired: sharedResult.terminalBoundaryRequired,
-        }
-        : undefined,
-    );
+    const verdict = catchupPeerVerdict(durablePlane, sharedResult ?? undefined);
+    if (verdict.denied) deniedPeers.add(peerId);
     if (verdict.responded) peersResponded.add(peerId);
     if (verdict.succeeded) peersSucceeded.add(peerId);
     return sharedEvidence;

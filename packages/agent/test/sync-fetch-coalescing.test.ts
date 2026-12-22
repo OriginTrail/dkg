@@ -2457,6 +2457,7 @@ describe('DKGAgent sync fetch coalescing', () => {
       expect(result.diagnostics.sharedMemory.swmCoverage).toEqual(coverage(3));
       expect(result.diagnostics.sharedMemory.continuationPasses).toBe(1);
       expect(result.diagnostics.sharedMemory.continuationStopReason).toBe('no-capable-peers');
+      expect(recovery.peersSucceeded).toBe(1);
       expect(recovery.cleanSharedMemoryPeerIds).toEqual([PEER_A]);
     } finally {
       await agent.stop().catch(() => {});
@@ -2513,6 +2514,7 @@ describe('DKGAgent sync fetch coalescing', () => {
 
       expect(sharedCalls).toBe(2);
       expect(result.diagnostics.sharedMemory.continuationPasses).toBe(1);
+      expect(result.peersSucceeded).toBe(0);
       expect(result.cleanSharedMemoryPeerIds).toEqual([]);
     } finally {
       await agent.stop().catch(() => {});

@@ -577,43 +577,28 @@ export function catchupPlaneReady(
     || catchupPlaneProvenByUnanimousEmpty(completion, diagnostics, options);
 }
 
+interface CatchupPeerPlane {
+  readonly payload: CatchupPhaseProgress;
+  readonly progress: DurableProgressClassification;
+  readonly terminalBoundaryRequired?: boolean;
+}
+
+export function classifyCatchupPlane(
+  payload: (CatchupPhaseProgress & { notAttempted?: true | 'durable-disabled' }) | null | undefined,
+  complete?: boolean,
+): CatchupPeerPlane | undefined {
+  if (!payload || payload.notAttempted) return undefined;
+  return { payload, progress: classifyDurableProgress(payload, { complete }) };
+}
+
 /** Shared by initial, continuation and worker-backed catch-up rounds. */
-export function catchupPeerVerdict(
-  durable: (CatchupPhaseProgress & { notAttempted?: true }) | null | undefined,
-  shared: CatchupPhaseProgress | null | undefined,
-  peerDenied: boolean,
-  durableComplete?: boolean,
-  sharedCompletion?: {
-    progress: DurableProgressClassification;
-    /** This lane requires an explicit terminal boundary, not just clean I/O. */
-    terminalBoundaryRequired: boolean;
-  },
-) {
-  const attempted = durable?.notAttempted ? undefined : durable;
-  const durableProgress = classifyDurableProgress(attempted, { complete: attempted ? durableComplete : undefined });
-  const sharedProgress = shared
-    ? sharedCompletion?.progress ?? classifyDurableProgress(shared)
-    : null;
-  const responded = catchupPhaseResponded(attempted, durableProgress) || catchupPhaseResponded(shared, sharedProgress);
-  const failed = { responded, succeeded: false };
-  if (
-    !responded
-    || peerDenied
-    || durableProgress.denied
-    || Boolean(sharedProgress?.denied)
-  ) return failed;
-  if (durableProgress.deferredByBackpressure || sharedProgress?.deferredByBackpressure) return failed;
-  const peerTransportFailed = durableProgress.transportFailed || Boolean(sharedProgress?.transportFailed);
-  if (peerTransportFailed) return failed;
-  const peerPhaseFailed = durableProgress.phaseFailed || Boolean(sharedProgress?.phaseFailed);
-  if (peerPhaseFailed) return failed;
-  if (durableProgress.integrityRejected || sharedProgress?.integrityRejected) return failed;
-  if (sharedCompletion?.terminalBoundaryRequired
-    && !sharedCompletion.progress.completedWithoutFailure) return failed;
-  const peerMadeProgress = durableProgress.madeReadinessProgress
-    || Boolean(sharedProgress?.madeReadinessProgress);
-  const peerMetadataOnly = !peerMadeProgress
-    && (durableProgress.hasMetadataEvidence || Boolean(sharedProgress?.hasMetadataEvidence));
-  const peerTimedOut = durableProgress.timedOut || Boolean(sharedProgress?.timedOut);
-  return { responded, succeeded: !peerTimedOut && (peerMadeProgress || !peerMetadataOnly) };
+export function catchupPeerVerdict(durable?: CatchupPeerPlane, shared?: CatchupPeerPlane) {
+  const planes = [durable, shared].filter((plane): plane is CatchupPeerPlane => plane !== undefined);
+  const responded = planes.some(({ payload, progress }) => catchupPhaseResponded(payload, progress));
+  const denied = planes.some(({ progress }) => progress.denied);
+  const blocked = planes.some(({ progress, terminalBoundaryRequired }) =>
+    progress.hasBlockingFailure || (terminalBoundaryRequired && !progress.completedWithoutFailure));
+  const metadataOnly = !planes.some(({ progress }) => progress.madeReadinessProgress)
+    && planes.some(({ progress }) => progress.hasMetadataEvidence);
+  return { responded, denied, succeeded: responded && !blocked && !metadataOnly };
 }

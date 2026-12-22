@@ -2,7 +2,7 @@
 export {
   addCatchupPlaneEvidence,
   catchupPeerPlaneEvidence,
-  catchupPeerVerdict,
+  catchupPeerVerdict, classifyCatchupPlane,
   catchupPlaneCompletedWithoutFailure,
   catchupPlaneProvenByAuthorityHostedEmpty,
   catchupPlaneProvenByData,

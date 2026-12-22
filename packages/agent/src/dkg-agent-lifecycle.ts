@@ -1,4 +1,4 @@
-import { catchupPeerVerdict } from './sync/catchup-proof.js';
+import { catchupPeerVerdict, classifyCatchupPlane } from './sync/catchup-proof.js';
 import { SwmCatchupRounds } from './sync/swm-catchup-rounds.js';
 import { runSyncSendAttempt } from './sync/send-attempt.js';
 import { backgroundWorkRetirementOf } from './background-work-retirement.js';
@@ -298,7 +298,6 @@ import {
   applySelectedSwmFreshnessResolution,
 } from './sync/shared-memory-freshness.js';
 import {
-  classifyDurableProgress,
   createDurableSyncAccumulator,
   createFailedPeerDurableSyncResult,
   createIncompleteDurableSyncResult,
@@ -4988,7 +4987,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     const ctx = createOperationContext('sync');
     if (!durableSyncEnabled(this.config)) {
       this.log.warn(ctx, `Skipping durable sync from ${remotePeerId.slice(-8)} (DKG_DURABLE_SYNC_ENABLED=0)`);
-      return { ...createIncompleteDurableSyncResult(), notAttempted: true };
+      return { ...createIncompleteDurableSyncResult(), notAttempted: 'durable-disabled' };
     }
     const requestedContextGraphCount = contextGraphIds.length;
     const legacyDurableAllowed = await Promise.all(contextGraphIds.map((contextGraphId) =>
@@ -6558,7 +6557,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
   ): Promise<DurableRecoveryExecution> {
     if (!durableSyncEnabled(this.config)) {
       return {
-        outcome: 'no-progress', result: { ...createIncompleteDurableSyncResult(), notAttempted: true },
+        outcome: 'no-progress', result: { ...createIncompleteDurableSyncResult(), notAttempted: 'durable-disabled' },
         peerResults: [], slices: 0, safeOffset: 0,
       };
     }
@@ -7001,10 +7000,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       // subscribe/VM catch-up path report a successful peer.
       const attempted = r.durable?.notAttempted ? undefined : r.durable;
       const durable = attempted ?? createIncompleteDurableSyncResult();
-      const durableProgress = classifyDurableProgress(durable, {
-        complete: durable.complete,
-      });
-      const sharedProgress = r.shared ? classifyDurableProgress(r.shared) : null;
+      const durablePlane = classifyCatchupPlane(attempted, durable.complete);
+      const verdict = catchupPeerVerdict(durablePlane, classifyCatchupPlane(r.shared));
       if (r.shared) sharedRounds.fold(remotePeerId, r.shared);
       // Readiness is a per-plane, per-peer proof. Keep aggregate failures in
       // diagnostics, but do not let a stale/denied peer erase the completed
@@ -7013,14 +7010,12 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       // against promoting a partially inserted, subsequently timed-out round.
       // A plane deferred by local admission pressure did not complete, so it
       // cannot stand as readiness evidence either.
-      const durableCompletedCleanly = durableProgress.completedReadinessCleanly;
-      if (durableCompletedCleanly) {
+      if (durablePlane?.progress.completedReadinessCleanly) {
         cleanDurableDataSynced += durable.insertedDataTriples;
         cleanDurablePrivateOnlyCompletions +=
-          durableProgress.hasVerifiedPrivateOnlyResponse ? 1 : 0;
+          durablePlane.progress.hasVerifiedPrivateOnlyResponse ? 1 : 0;
         cleanDurableHeldAssets += durable.verifiedHeldAssets ?? 0;
       }
-      const verdict = catchupPeerVerdict(attempted, r.shared, false, attempted?.complete);
       if (verdict.responded) peersResponded.add(remotePeerId);
       if (verdict.succeeded) peersSucceeded.add(remotePeerId);
       dataSynced += durable.insertedDataTriples;
@@ -7044,26 +7039,21 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       diagnostics.durable.deferredBackpressure = (diagnostics.durable.deferredBackpressure ?? 0)
         + (durable.deferredBackpressure ?? 0);
       deferredBackpressure += durable.deferredBackpressure ?? 0;
-      let peerDenied = durableProgress.denied;
-      if (r.shared) {
-        deferredBackpressure += r.shared.deferredBackpressure ?? 0;
-        peerDenied = peerDenied || Boolean(sharedProgress?.denied);
-      }
-      if (peerDenied) accessDeniedPeers.add(remotePeerId);
+      deferredBackpressure += r.shared?.deferredBackpressure ?? 0;
+      if (verdict.denied) accessDeniedPeers.add(remotePeerId);
     }
 
     const accumulateContinuationShared = (
       remotePeerId: string,
       shared: SharedMemorySyncResult,
     ): void => {
-      const progress = classifyDurableProgress(shared);
       sharedRounds.fold(remotePeerId, shared);
       deferredBackpressure += shared.deferredBackpressure ?? 0;
 
-      const verdict = catchupPeerVerdict(undefined, shared, false);
+      const verdict = catchupPeerVerdict(undefined, classifyCatchupPlane(shared));
       if (verdict.responded) peersResponded.add(remotePeerId);
       if (verdict.succeeded) peersSucceeded.add(remotePeerId);
-      if (progress.denied) accessDeniedPeers.add(remotePeerId);
+      if (verdict.denied) accessDeniedPeers.add(remotePeerId);
 
     };
 

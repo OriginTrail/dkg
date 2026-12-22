@@ -69,6 +69,7 @@ function isRefusal(answer: DurableAnswer): answer is CatchupPlaneNotAttempted {
  */
 export class CatchupDurableRequests {
   #refusedAsCatalogAuthoritative = 0;
+  #disabled = false;
 
   #attempted = 0;
 
@@ -105,6 +106,7 @@ export class CatchupDurableRequests {
    */
   record(answer: DurableAnswer): DurableAnswer {
     if (isRefusal(answer)) {
+      if (answer.reason === 'durable-disabled') this.#disabled = true;
       if (answer.reason === 'catalog-authoritative') this.#refusedAsCatalogAuthoritative += 1;
       return answer;
     }
@@ -121,9 +123,12 @@ export class CatchupDurableRequests {
    */
   async report(
     catalogOwns: () => Promise<unknown>,
-  ): Promise<{ planesNotAttempted?: CatchupPlanesNotAttempted }> {
-    if (this.#refusedAsCatalogAuthoritative === 0 || this.#attempted > 0) return {};
-    const owned = await catalogOwns().then((answer) => answer === true, () => false);
-    return owned ? { planesNotAttempted: { durable: 'catalog-owned' } } : {};
+  ): Promise<{ planesNotAttempted?: CatchupPlanesNotAttempted; durableSyncDisabled?: true }> {
+    if (this.#attempted > 0) return {};
+    if (this.#refusedAsCatalogAuthoritative > 0
+      && await catalogOwns().then(answer => answer === true, () => false)) {
+      return { planesNotAttempted: { durable: 'catalog-owned' } };
+    }
+    return this.#disabled ? { durableSyncDisabled: true } : {};
   }
 }

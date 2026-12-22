@@ -1185,7 +1185,7 @@ export interface DurableSyncResult extends DurableSyncDiagnostics {
   insertedTriples: number;
   deniedPhases: number;
   /** A disabled or catalog-owned lane made no request of the peer. */
-  notAttempted?: true;
+  notAttempted?: true | 'durable-disabled';
   /** All requested graphs verified. Incomplete results can still have committed prefixes. */
   complete: boolean;
 }

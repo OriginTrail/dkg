@@ -546,6 +546,12 @@ function classifyCatchupReadiness(
   }
   const registration = authority.registration;
   const { result } = input;
+  if (registration !== 'unregistered' && result.durableSyncDisabled && !input.includeSharedMemory) {
+    return {
+      jobStatus: 'failed',
+      error: 'Durable sync is disabled on this node. Enable DKG_DURABLE_SYNC_ENABLED and retry.',
+    };
+  }
   const durableDataProgress = result.dataSynced > 0;
   const sharedMemoryProgress = result.sharedMemorySynced > 0;
   const servedUsableData = durableDataProgress || sharedMemoryProgress;
