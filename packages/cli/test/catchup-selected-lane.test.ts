@@ -141,7 +141,7 @@ describe('SelectedLaneActivationWait', () => {
     await vi.advanceTimersByTimeAsync(60);
     expect(call.value).toBeUndefined();
     controller.abort();
-    await vi.advanceTimersByTimeAsync(50);
+    await vi.advanceTimersByTimeAsync(0);
     expect(call.value).toBe(false);
   });
 

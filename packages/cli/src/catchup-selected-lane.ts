@@ -130,8 +130,14 @@ export async function dispatchSelectedCatchup(
   { agent, peerId, graph, admission, activation, coverage, signal }: SelectedCatchupDispatch,
 ): Promise<Transfer | { kind: 'inactive' }> {
   const inactive = { kind: 'inactive' } as const;
-  const legacy = () => tryDispatchLegacyCatchup(agent, graph,
-    () => agent.syncSharedMemoryFromPeerDetailed(peerId, [graph], admission), () => signal.aborted);
+  // The same budget applies after a selected lease is revoked.
+  let remaining = 2;
+  const legacy = () => {
+    if (!remaining) return { kind: 'skipped' } as const;
+    remaining--;
+    return tryDispatchLegacyCatchup(agent, graph,
+      () => agent.syncSharedMemoryFromPeerDetailed(peerId, [graph], admission), () => signal.aborted);
+  };
 
   // Called in the same turn as the final selected-authority check.
   const selected = async (): Promise<Transfer | typeof inactive> => {
@@ -155,17 +161,15 @@ export async function dispatchSelectedCatchup(
 
   // At most two legacy checks and one activation window. After the retry
   // is spent, only fresh selected authority may dispatch a transfer.
-  let checks = 0;
   let waited = false;
   while (!signal.aborted) {
     if (selectedCatchupState(agent, graph) === 'selected') return selected();
-    if (checks === 2) return inactive;
-    checks++;
+    if (!remaining) return inactive;
     const check = await legacy();
     if (check.kind === 'dispatched') return { kind: 'legacy', result: check.value };
     if (signal.aborted) return inactive;
     if (selectedCatchupState(agent, graph) === 'selected') return selected();
-    if (check.kind === 'preempted' && checks < 2) continue;
+    if (check.kind === 'preempted' && remaining > 0) continue;
     if (waited || !await activation.waitForActivation(agent, graph)) return inactive;
     waited = true;
   }

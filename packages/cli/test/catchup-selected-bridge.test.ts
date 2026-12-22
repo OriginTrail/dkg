@@ -265,6 +265,36 @@ describe('WorkerCatchupRunner selected SWM bridge', () => {
     expect(calls.selectedShared).toHaveLength(0);
   });
 
+  it.each([1, 2])('shares the legacy budget when the lease is refused after %i checks', async checks => {
+    let active = false;
+    let flash = false;
+    const permission = vi.fn(async () => {
+      active = true;
+      flash = permission.mock.calls.length < checks;
+      return true;
+    });
+    const selected = vi.fn(async () => {
+      active = false;
+      permission.mockResolvedValue(true);
+      throw new Rfc64SwmRecoveryTargetRevokedErrorV1('cg');
+    });
+    const { agent, calls } = bridgeAgent({
+      canUseLegacySharedMemorySyncForContextGraphV1: permission,
+      syncSelectedSharedMemoryFromPeerDetailed: selected,
+      resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => {
+        const state = { lane: 'selected-public', active };
+        if (flash) active = flash = false;
+        return state;
+      },
+    });
+    const reply = await invokeThroughBridge(agent, 'syncSharedMemory', ['peer', 'cg', undefined, undefined, true]);
+    expect(selected).toHaveBeenCalledTimes(1);
+    expect(reply.result).toMatchObject(checks === 1 ? { kind: 'legacy-shared-memory-fallback' }
+      : { kind: 'catchup-plane-not-attempted', reason: 'selected-lane-refused' });
+    expect(permission).toHaveBeenCalledTimes(2);
+    expect(calls.shared).toHaveLength(checks === 1 ? 1 : 0);
+  });
+
   it('rejects withdrawn activation after both legacy grants were preempted', async () => {
     vi.useFakeTimers();
     try {
@@ -500,6 +530,39 @@ describe('WorkerCatchupRunner selected SWM bridge', () => {
     await reply;
     expect(calls.shared).toEqual([]);
     expect(calls.selectedShared).toEqual([]);
+  });
+
+  it.each(['exit', 'error'])('cancels a pending legacy retry on worker %s', async event => {
+    let flash = false;
+    const entered = deferred<void>();
+    const grant = deferred<boolean>();
+    const permission = vi.fn(async () => { entered.resolve(); return grant.promise; })
+      .mockImplementationOnce(async () => { flash = true; return true; });
+    const { agent, calls } = bridgeAgent({
+      resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => {
+        const active = flash;
+        flash = false;
+        return { lane: 'selected-public', active };
+      },
+      canUseLegacySharedMemorySyncForContextGraphV1: permission,
+    });
+    const { runner, worker } = withWorker(() => createCatchupRunner(agent));
+    const request = { contextGraphId: 'cg', includeSharedMemory: true };
+    const settled = runner.run(request).catch((error: Error) => error);
+    const reply = worker.invoke(1, 'syncSharedMemory', ['peer', 'cg', undefined, undefined, true]);
+    await entered.promise;
+    expect(permission).toHaveBeenCalledTimes(2);
+    const failure = new Error('worker failed');
+    worker.emitEvent(event, event === 'exit' ? 42 : failure);
+    const cause = await settled;
+    if (event === 'exit') expect(cause).toMatchObject({ message: expect.stringContaining('code 42') });
+    else expect(cause).toBe(failure);
+    grant.resolve(true);
+    await reply;
+    expect(calls.shared).toEqual([]);
+    expect(calls.selectedShared).toEqual([]);
+    await runner.close();
+    await expect(runner.run(request)).rejects.toBe(cause);
   });
 
   it('rejects stale fallback after lease refusal and renewed authority', async () => {

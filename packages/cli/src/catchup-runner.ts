@@ -666,6 +666,7 @@ class WorkerCatchupRunner implements CatchupRunner {
     const workerUrl = existsSync(fileURLToPath(jsWorkerUrl)) ? jsWorkerUrl : tsWorkerUrl;
     this.worker = new Worker(fileURLToPath(workerUrl), { env: workerThreadEnv() });
     this.worker.on('message', (message: WorkerMessage) => {
+      if (this.workerFailure) return;
       if (message.type === 'run-result') {
         const pending = this.pendingRuns.get(message.runId);
         if (!pending) return;
@@ -696,7 +697,9 @@ class WorkerCatchupRunner implements CatchupRunner {
 
   /** Latch the terminal failure and settle everything waiting on the worker. */
   private fail(error: Error): void {
-    this.workerFailure ??= error;
+    if (this.workerFailure) return;
+    this.workerFailure = error;
+    this.lifetime.abort();
     const pending = [...this.pendingRuns.values()];
     this.pendingRuns.clear();
     for (const run of pending) run.reject(error);
@@ -725,7 +728,7 @@ class WorkerCatchupRunner implements CatchupRunner {
   }
 
   async close(): Promise<void> {
-    this.lifetime.abort();
+    this.fail(new Error('Catch-up worker exited on close before the run completed'));
     await this.worker.terminate();
   }
 
