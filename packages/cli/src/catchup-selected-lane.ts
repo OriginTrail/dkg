@@ -3,6 +3,7 @@
 // The selected SWM lane of a catch-up job: whether it may run for a graph, and
 // the bounded wait of a job whose graph is about to get its RFC-64 authority.
 
+import type { CatchupLegacySharedMemoryFallback } from './catchup-runner.js';
 import type { DKGAgent, SyncAdmissionSource } from '@origintrail-official/dkg-agent';
 import { tryDispatchLegacyCatchup, selectedCatchupState, type SharedMemoryCatchupAuthority, type SelectedSharedMemorySyncResult } from '@origintrail-official/dkg-agent';
 
@@ -121,14 +122,12 @@ interface SelectedCatchupDispatch {
   coverage: SelectedLaneCoverage;
 }
 
-type Transfer =
-  | { kind: 'selected'; result: SelectedSharedMemorySyncResult }
-  | { kind: 'legacy'; result: Awaited<ReturnType<DKGAgent['syncSharedMemoryFromPeerDetailed']>> }
-  | { kind: 'lease-refused' };
+type DispatchResult = SelectedSharedMemorySyncResult | CatchupLegacySharedMemoryFallback
+  | { kind: 'lease-refused' } | { kind: 'inactive' };
 
 export async function dispatchSelectedCatchup(
   { agent, peerId, graph, admission, activation, coverage, signal }: SelectedCatchupDispatch,
-): Promise<Transfer | { kind: 'inactive' }> {
+): Promise<DispatchResult> {
   const inactive = { kind: 'inactive' } as const;
   // The same budget applies after a selected lease is revoked.
   let remaining = 2;
@@ -140,7 +139,7 @@ export async function dispatchSelectedCatchup(
   };
 
   // Called in the same turn as the final selected-authority check.
-  const selected = async (): Promise<Transfer | typeof inactive> => {
+  const selected = async (): Promise<DispatchResult> => {
     if (signal.aborted) return inactive;
     try {
       const result = await agent.syncSelectedSharedMemoryFromPeerDetailed(peerId, [graph], {
@@ -149,12 +148,12 @@ export async function dispatchSelectedCatchup(
         coveredElsewhere: id => coverage.covered(id),
       });
       coverage.note(graph, result);
-      return { kind: 'selected', result };
+      return result;
     } catch (error) {
       if (!isRfc64SwmRecoveryLeaseRefusal(error)) throw error;
       if (signal.aborted) return inactive;
       const fallback = await legacy();
-      if (fallback.kind === 'dispatched') return { kind: 'legacy', result: fallback.value };
+      if (fallback.kind === 'dispatched') return { kind: 'legacy-shared-memory-fallback', shared: fallback.value };
       return signal.aborted ? inactive : { kind: 'lease-refused' };
     }
   };
@@ -166,7 +165,7 @@ export async function dispatchSelectedCatchup(
     if (selectedCatchupState(agent, graph) === 'selected') return selected();
     if (!remaining) return inactive;
     const check = await legacy();
-    if (check.kind === 'dispatched') return { kind: 'legacy', result: check.value };
+    if (check.kind === 'dispatched') return { kind: 'legacy-shared-memory-fallback', shared: check.value };
     if (signal.aborted) return inactive;
     if (selectedCatchupState(agent, graph) === 'selected') return selected();
     if (check.kind === 'preempted' && remaining > 0) continue;

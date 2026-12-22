@@ -25,6 +25,7 @@ export class FakeWorker {
   private readonly pending = new Map<number, (reply: Answer) => void>();
   readonly posted: unknown[] = [];
   terminated = false;
+  termination?: Promise<void>;
 
   constructor(_path: string, readonly options?: { env?: NodeJS.ProcessEnv }) {}
 
@@ -49,6 +50,7 @@ export class FakeWorker {
 
   async terminate() {
     this.terminated = true;
+    if (this.termination) await this.termination;
     this.emitEvent('exit', 1);
     return 1;
   }

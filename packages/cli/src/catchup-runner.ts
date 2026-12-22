@@ -733,6 +733,8 @@ class WorkerCatchupRunner implements CatchupRunner {
   }
 
   private async handleInvoke(message: Extract<WorkerMessage, { type: 'invoke' }>): Promise<void> {
+    const { signal } = this.lifetime;
+    if (signal.aborted) return;
     try {
       const { method, args, runId } = message;
       const pending = runId === undefined ? undefined : this.pendingRuns.get(runId);
@@ -742,8 +744,9 @@ class WorkerCatchupRunner implements CatchupRunner {
       const scope = pending && method === 'syncSharedMemory' ? new SharedMemoryRequestScope() : undefined;
       if (scope && pending) pending.scopes.set(args[0] as string, scope);
       const result = await (scope ? scope.run(invoke) : invoke());
-      this.worker.postMessage({ type: 'invoke-result', invokeId: message.invokeId, result });
+      if (!signal.aborted) this.worker.postMessage({ type: 'invoke-result', invokeId: message.invokeId, result });
     } catch (error) {
+      if (signal.aborted) return;
       this.worker.postMessage({
         type: 'invoke-result',
         invokeId: message.invokeId,
@@ -910,8 +913,8 @@ class WorkerCatchupRunner implements CatchupRunner {
           signal: this.lifetime.signal, activation: this.selectedLaneWait, coverage: this.selectedLaneCoverage,
         });
         switch (outcome.kind) {
-          case 'selected': return outcome.result;
-          case 'legacy': return { kind: 'legacy-shared-memory-fallback', shared: outcome.result } satisfies CatchupLegacySharedMemoryFallback;
+          case 'selected-shared-memory':
+          case 'legacy-shared-memory-fallback': return outcome;
           case 'lease-refused': return this.selectedLaneNotAttempted(contextGraphId, 'refused by its RFC-64 recovery lease');
           case 'inactive': return {
             ...this.selectedLaneNotAttempted(contextGraphId, 'has no active RFC-64 public policy'),

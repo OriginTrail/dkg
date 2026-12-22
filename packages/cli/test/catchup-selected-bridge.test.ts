@@ -522,12 +522,20 @@ describe('WorkerCatchupRunner selected SWM bridge', () => {
       canUseLegacySharedMemorySyncForContextGraphV1: () => { entered.resolve(); return grant.promise; },
     });
     const { worker, runner } = withWorker(() => createCatchupRunner(agent));
-    const reply = worker.invoke(1, 'syncSharedMemory', ['peer', 'cg', undefined, undefined, true]);
+    const exit = deferred<void>();
+    worker.termination = exit.promise;
+    void worker.invoke(1, 'syncSharedMemory', ['peer', 'cg', undefined, undefined, true]);
     await entered.promise;
-    await runner.close();
+    const closing = runner.close();
+    expect(worker.terminated).toBe(true);
     active = selected;
     grant.resolve(true);
-    await reply;
+    await new Promise(resolve => setImmediate(resolve));
+    expect(worker.posted).toEqual([]);
+    expect(calls.shared).toEqual([]);
+    expect(calls.selectedShared).toEqual([]);
+    exit.resolve();
+    await closing;
     expect(calls.shared).toEqual([]);
     expect(calls.selectedShared).toEqual([]);
   });
@@ -549,7 +557,7 @@ describe('WorkerCatchupRunner selected SWM bridge', () => {
     const { runner, worker } = withWorker(() => createCatchupRunner(agent));
     const request = { contextGraphId: 'cg', includeSharedMemory: true };
     const settled = runner.run(request).catch((error: Error) => error);
-    const reply = worker.invoke(1, 'syncSharedMemory', ['peer', 'cg', undefined, undefined, true]);
+    void worker.invoke(1, 'syncSharedMemory', ['peer', 'cg', undefined, undefined, true]);
     await entered.promise;
     expect(permission).toHaveBeenCalledTimes(2);
     const failure = new Error('worker failed');
@@ -558,7 +566,8 @@ describe('WorkerCatchupRunner selected SWM bridge', () => {
     if (event === 'exit') expect(cause).toMatchObject({ message: expect.stringContaining('code 42') });
     else expect(cause).toBe(failure);
     grant.resolve(true);
-    await reply;
+    await new Promise(resolve => setImmediate(resolve));
+    expect(worker.posted).not.toContainEqual(expect.objectContaining({ type: 'invoke-result' }));
     expect(calls.shared).toEqual([]);
     expect(calls.selectedShared).toEqual([]);
     await runner.close();
