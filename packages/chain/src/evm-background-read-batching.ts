@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { activePhysicalOwner, withPhysicalWork } from '@origintrail-official/dkg-core';
 import { captureRpcActivityObserver, notifyRpcActivity } from './rpc-activity-observer.js';
 /**
  * Background contract views through Multicall3.
@@ -51,7 +52,7 @@ import {
   activeRpcRequestContext,
   bindActiveRpcRequestScope,
   waitForActiveRpcRequest,
-  withDetachedRpcRequestContext, withRpcRequestContext,
+  withDetachedRpcRequestContext,
 } from './rpc-request-transport.js';
 
 import { MULTICALL3_ADDRESS, MULTICALL3_RUNTIME_CODE_HASH, createMulticall3, staticAggregate3, decodeContractResult } from './evm-multicall-wire.js';
@@ -262,7 +263,7 @@ export class BackgroundContractReadBatching {
       // A fallback runs under its caller's own request policy and attribution.
       direct: bindActiveRpcRequestScope(read.direct),
       signals: [request.signal, read.opts?.signal],
-      trackPhysical: request.trackPhysical,
+      trackPhysical: activePhysicalOwner(),
       onBatched: () => {
         notifyRpcActivity(observer, request.signal);
       },
@@ -362,7 +363,7 @@ export class BackgroundContractReadBatching {
     // So nothing but its own policy bounds how long it stays out, and it has
     // somewhere to fall back to (the reads themselves) even on a node with one
     // endpoint, where a plain point read is left uncapped.
-    return withDetachedRpcRequestContext('background', () => withRpcRequestContext({ trackPhysical }, () => this.#deps.readContract(
+    return withDetachedRpcRequestContext('background', () => withPhysicalWork(trackPhysical, () => this.#deps.readContract(
       this.#descriptor,
       this.#multicall3,
       (multicall3) => staticAggregate3(multicall3, calls),

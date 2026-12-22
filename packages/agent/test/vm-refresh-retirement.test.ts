@@ -1,5 +1,6 @@
 /// <reference lib="es2024.promise" />
 // SPDX-License-Identifier: Apache-2.0
+import { adapterOver } from '../../chain/test/fixtures/version-snapshot-adapter.js';
 import { countingReads } from './support/counting-vm-reads.js';
 import { describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
@@ -129,6 +130,36 @@ describe('VM refresh physical retirement', () => {
     expect(internals.vmRefreshQueue.size).toBe(0);
   });
 
+  it('charges both timed-out transfers across assets until one retires', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    overrideRefreshBound('VM_REFRESH_ATTEMPT_TIMEOUT_MS', 150);
+    const gates = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+    let starts = 0;
+    const { internals, kas, updateOnChain } = await bootMember({
+      kaNumbers: [7n, 8n, 9n], beforeFetch: async () => { await gates[starts++]?.promise; },
+    });
+    const publish = async (index: number, version = 2n) => {
+      const ka = kas[index]!;
+      await internals.handleKAUpdatedNudge(ka.kaId,
+        updateOnChain(ka.kaNumber, { label: 'B' + version, assertionVersion: version }), ctx);
+      await internals.startVmRefreshWorker(CG, CG, () => true);
+    };
+    try {
+      await publish(0);
+      await publish(1);
+      expect(starts).toBe(2);
+      await publish(2);
+      expect(starts).toBe(2);
+      gates[0]!.resolve();
+      await new Promise(resolve => setImmediate(resolve));
+      await publish(2, 3n);
+      expect(starts).toBe(3);
+    } finally {
+      for (const gate of gates) gate.resolve();
+      await internals.workLifetime.drain();
+    }
+  });
+
   it('shares both read slots across different roots and snapshots until retirement', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     overrideRefreshBound('VM_REFRESH_CHAIN_READ_TIMEOUT_MS', 100);
@@ -167,10 +198,17 @@ describe('VM refresh physical retirement', () => {
 
   it.each(['operator', 'shared'])('rejects an %s exact fetch on abort and drains the physical proof at shutdown', async path => {
     const { internals, kas, chain } = await bootMember();
-    const proof = Promise.withResolvers<never>(), started = Promise.withResolvers<void>();
-    vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot').mockImplementationOnce(() => {
-      started.resolve(); return proof.promise;
-    });
+    const { adapter, providers } = adapterOver([{ blockNumber: 500, latestRoot: `0x${'aa'.repeat(32)}`, rootCount: 2n }]);
+    const gate = Promise.withResolvers<void>(), started = Promise.withResolvers<void>();
+    const provider = providers[0]!;
+    const getBlock = provider.getBlock.bind(provider);
+    provider.getBlock = async tag => {
+      started.resolve();
+      await gate.promise;
+      return getBlock(tag);
+    };
+    const snapshot = vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot')
+      .mockImplementationOnce((id, options) => adapter.readKnowledgeAssetVersionSnapshot(id, options));
     const controller = new AbortController();
     const result = path === 'operator'
       ? agent!.fetchContextGraphAssets(CG, [kas[0]!.ual])
@@ -182,13 +220,14 @@ describe('VM refresh physical retirement', () => {
       if (path === 'operator') internals.workLifetime.close();
       else controller.abort();
       await expect(result).rejects.toMatchObject({ name: 'VmReconcileQueueClosedError' });
+      await expect(snapshot.mock.results[0]!.value).resolves.toBeNull();
       let drained = false;
       const done = internals.workLifetime.drain().then(() => { drained = true; });
       await new Promise(resolve => setImmediate(resolve));
       expect(drained).toBe(false);
-      proof.reject(new Error('retired'));
+      gate.resolve();
       await done;
-    } finally { proof.reject(new Error('retired')); }
+    } finally { gate.resolve(); }
   });
 
   it('retains an aborted Multicall3 request from the real refresh worker', async () => {
@@ -247,7 +286,7 @@ describe('VM refresh physical retirement', () => {
     expect(internals.vmRefreshQueue.size).toBe(0);
   });
 
-  it('observes shutdown in a proof sibling after a prompt lookup failure', async () => {
+  it('aborts a proof sibling and returns capacity after prompt lookup failure without closing the agent', async () => {
     const { internals, kas, chain, updateOnChain } = await bootMember();
     const root = updateOnChain(7n, { label: 'B', assertionVersion: 2n });
     await internals.handleKAUpdatedNudge(kas[0]!.kaId, root, ctx);
@@ -261,10 +300,11 @@ describe('VM refresh physical retirement', () => {
     try {
       await internals.startVmRefreshWorker(CG, CG, () => true);
       expect(internals.vmRefreshQueue.pressure().graphs[0]?.nextRetry?.reason).toBe('failed');
-      expect(aborted).not.toHaveBeenCalled();
-      internals.workLifetime.close();
       expect(aborted).toHaveBeenCalledOnce();
       await internals.workLifetime.drain();
+      vi.setSystemTime(internals.vmRefreshQueue.snapshot()[0]!.nextAttemptAt);
+      await internals.startVmRefreshWorker(CG, CG, () => true);
+      expect(internals.vmRefreshQueue.size).toBe(0);
     } finally { sibling.reject(new Error('retired')); }
   });
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { withPhysicalWork } from '@origintrail-official/dkg-core';
 import { withOwnedRpcRequestContext } from '@origintrail-official/dkg-chain';
 import type { AgentWorkLifetime } from './agent-work-lifetime.js';
 import { runBoundedOperation } from './bounded-operation.js';
@@ -20,11 +21,15 @@ export class VmRefreshWork {
       const owner = new PhysicalWork();
       // A failed sibling can end the bounded wait before shutdown. Link
       // the operation directly to its lifetime until the last dependency retires.
-      const physicalSignal = AbortSignal.any([step, ...(signal ? [signal] : []),
+      const failed = new AbortController();
+      const physicalSignal = AbortSignal.any([failed.signal, step, ...(signal ? [signal] : []),
         ...(this.lifetime ? [this.lifetime.signal] : [])]);
-      const result = withOwnedRpcRequestContext({
-        requestClass: 'background', signal: physicalSignal, trackPhysical: owner.track,
-      }, async () => start(physicalSignal));
+      const result = withPhysicalWork(owner.track, () => withOwnedRpcRequestContext({
+        requestClass: 'background', signal: physicalSignal,
+      }, async () => start(physicalSignal)));
+      // A proof can fail before a parallel read returns. Cancel that sibling
+      // promptly, while keeping its physical work charged through retirement.
+      void result.catch(error => failed.abort(error));
       const retire = async () => {
         await owner.drain();
         this.active.delete(asset);

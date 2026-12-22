@@ -6,7 +6,7 @@ import { resolveCapMs } from './rpc-read-timeout-policy.js';
 import { runRpcProviderPass } from './rpc-provider-pass.js';
 import { withRpcResponseStallScope } from './rpc-read-lifecycle.js';
 import {
-  activeRpcRequestAbortSignal, activeRpcRequestContext,
+  activeRpcRequestAbortSignal,
   isRpcRequestTimeout,
   withRpcRequestContext,
 } from './rpc-request-transport.js';
@@ -58,11 +58,7 @@ export async function readFirstProviderWithTransientRetry<TProvider, TResult>(
         throw error;
       }
     };
-    const result = opts.awaitPhysicalSettlement ? await read() : await resolveWithinAbort(() => {
-      const operation = read();
-      activeRpcRequestContext().trackPhysical?.(operation);
-      return operation;
-    }, signal);
+    const result = opts.awaitPhysicalSettlement ? await read() : await resolveWithinAbort(read, signal);
     return signal?.aborted ? null : result;
   });
 }

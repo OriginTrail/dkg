@@ -329,7 +329,7 @@ import {
   type ContextGraphAssetFetchResult,
   type ExactAssetFetchEvidence,
 } from './sync/exact-asset-fetch.js';
-import { trackPhysical } from './physical-work.js';
+import { trackPhysical, withPhysicalWork, activePhysicalOwner } from '@origintrail-official/dkg-core';
 import { VmRefreshCapacityError, type VmRefreshWork } from './vm-refresh-work.js';
 import {
   type VmRefreshAttempt, type VmRefreshDue,
@@ -4077,7 +4077,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       step: (stepSignal: AbortSignal | undefined) => Promise<T>,
     ): Promise<T> => (peerStepTimeoutMs === undefined
       ? step(signal)
-      : runBoundedOperation(s => trackPhysical(step(s)), {
+      : runBoundedOperation(step, {
         timeoutMs: peerStepTimeoutMs,
         label,
         ...(signal ? { signal } : {}),
@@ -4094,7 +4094,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
 
     const ctx = createOperationContext('system');
     const finalizer = this.getOrCreateFinalizationHandler();
-    const physicalRun = runExactAssetFetch({
+    const physicalRun = withPhysicalWork(activePhysicalOwner() ?? this.workLifetime.track, () => runExactAssetFetch({
       contextGraphId: localCgId,
       requestedUals,
       ...(options.peerIds === undefined ? {} : { peerIds: options.peerIds }),
@@ -4219,7 +4219,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         });
       },
       log: (message) => this.log.info(ctx, message),
-    }).catch((error) => {
+    })).catch((error) => {
       if (error instanceof VmReconcileQueueClosedError
         || error instanceof ExactAssetFetchLifecycleClosedError) {
         throw new VmReconcileQueueClosedError();

@@ -25,6 +25,7 @@
  * waiting, and the ones that arrive, go out directly until one comes back.
  */
 
+import { withPhysicalWork } from '@origintrail-official/dkg-core';
 import { AsyncResource } from 'node:async_hooks';
 
 import { rpcRequestAbortReason } from './rpc-request-abort.js';
@@ -347,7 +348,7 @@ export class ContractReadBatcher {
     if (pending.settled) return false;
     let direct: Promise<unknown>;
     try {
-      direct = Promise.resolve(pending.read.direct());
+      direct = Promise.resolve(withPhysicalWork(pending.read.trackPhysical, pending.read.direct));
     } catch (error) {
       direct = Promise.reject(error);
     }

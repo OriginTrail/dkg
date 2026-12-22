@@ -46,7 +46,7 @@ function chainAnswer(target: string, callData: string): string {
   return contractInterface.encodeFunctionResult(fragment, values[fragment.name]!);
 }
 
-export const countingAdapterConfig = () => ({
+const countingAdapterConfig = () => ({
     rpcUrl: 'http://127.0.0.1:59998',
     privateKey: DEPLOYER_PK,
     hubAddress: '0x0000000000000000000000000000000000000001',
@@ -59,7 +59,7 @@ export function makeAdapter(beforeAggregate?: () => Promise<void>) {
   return instrumentAdapter(new EVMChainAdapter(countingAdapterConfig()), beforeAggregate);
 }
 
-export function instrumentAdapter<T>(adapter: T, beforeAggregate?: () => Promise<void>, beforeDirect?: () => Promise<void>) {
+function instrumentAdapter<T extends Pick<EVMChainAdapter, 'getLatestMerkleRoot'>>(adapter: T, beforeAggregate?: () => Promise<void>, beforeDirect?: () => Promise<void>) {
   /** The label of every physical request, in order. */
   const requests: string[] = [];
   /** The read policy each contract read was issued with, by label. */
@@ -117,9 +117,21 @@ export function instrumentAdapter<T>(adapter: T, beforeAggregate?: () => Promise
 
 /** An adapter whose Multicall3 bytecode check has passed. */
 export async function checkedAdapter(beforeAggregate?: () => Promise<void>) {
-  const made = makeAdapter(beforeAggregate);
-  await background(() => made.adapter.getLatestMerkleRoot(1n));
+  return checkedRuntimeAdapter(config => new EVMChainAdapter(config), background, beforeAggregate);
+}
+
+/** Use the adapter and RPC context from the same package instance as the caller. */
+export async function checkedRuntimeAdapter<T extends Pick<EVMChainAdapter, 'getLatestMerkleRoot'>>(
+  create: (config: EVMAdapterConfig) => T, run: typeof background,
+  beforeAggregate?: () => Promise<void>, beforeDirect?: () => Promise<void>,
+) {
+  let armed = false;
+  const made = instrumentAdapter(create(countingAdapterConfig()),
+    async () => { if (armed) await beforeAggregate?.(); },
+    async () => { if (armed) await beforeDirect?.(); });
+  await run(() => made.adapter.getLatestMerkleRoot(1n));
   await turn();
+  armed = true;
   made.requests.length = 0;
   return made;
 }

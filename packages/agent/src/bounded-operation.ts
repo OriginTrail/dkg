@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { trackPhysical } from '@origintrail-official/dkg-core';
+
 /** A timeout raised by {@link runBoundedOperation}. */
 export class BoundedOperationTimeoutError extends Error {
   readonly code = 'BOUNDED_OPERATION_TIMEOUT';
@@ -48,6 +50,7 @@ export function throwIfOperationAborted(signal: AbortSignal | undefined): void {
  */
 export function untilOperationAborted<T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
   if (signal === undefined) return work;
+  trackPhysical(work);
   return new Promise<T>((resolve, reject) => {
     const onAbort = () => reject(createAbortError(signal.reason));
     if (signal.aborted) onAbort();
@@ -117,7 +120,7 @@ export function runBoundedOperation<T>(
 
     let work: Promise<T>;
     try {
-      work = Promise.resolve(start(operationController.signal));
+      work = trackPhysical(Promise.resolve(start(operationController.signal)));
     } catch (error) {
       finish(() => reject(error));
       return;

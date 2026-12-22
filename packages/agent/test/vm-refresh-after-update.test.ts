@@ -40,7 +40,7 @@ import {
   type ChainEvent,
   type EventFilter,
 } from '@origintrail-official/dkg-chain';
-import { MemoryLayer, TypedEventBus, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
+import { resolveWithinAbort, MemoryLayer, TypedEventBus, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
 import { ChainEventPoller, PublishHandler, resolveKnowledgeAssetWorkspaceHead } from '@origintrail-official/dkg-publisher';
 import { GraphManager, OxigraphStore, StoreSchedulerBusyError } from '@origintrail-official/dkg-storage';
 import { DKGAgent } from '../src/index.js';
@@ -67,7 +67,6 @@ import {
   restores,
   overrideRefreshBound,
   refreshWorkerSettled,
-  never,
   logLines,
   bootMember,
   nudgeOptions,
@@ -1400,6 +1399,7 @@ describe('VM refresh worker (#2858)', () => {
 describe('restarted member (#2858)', () => {
   it('converges from v1 to v3 when its target is queued after the copy was classified not current', async () => {
     overrideRefreshBound('VM_REFRESH_PEER_STEP_TIMEOUT_MS', 200);
+    const dial = Promise.withResolvers<void>();
     const CURATOR = '12D3KooWRefreshCuratorNotConnected';
     const CORE = '12D3KooWRefreshCoreHolder';
     let openCoreTransfer!: () => void;
@@ -1412,7 +1412,9 @@ describe('restarted member (#2858)', () => {
       curators: [CURATOR],
       peers: [CORE],
       holders: [CORE],
-      connect: (peerId) => (peerId === CURATOR ? never() : Promise.resolve()),
+      connect: async (peerId, signal) => {
+        if (peerId === CURATOR) await resolveWithinAbort(() => dial.promise, signal);
+      },
       beforeFetch: (peerId) => (peerId === CORE ? coreTransfer : Promise.resolve()),
     });
     const ual = kas[0]!.ual;
@@ -1449,6 +1451,16 @@ describe('restarted member (#2858)', () => {
     openCoreTransfer();
     await refreshWorkerSettled(internals);
 
+    // The identity fallback stops waiting at the preparation deadline. The
+    // caller can use the core, but shutdown must still account for the dial.
+    const retired = vi.fn();
+    const draining = internals.workLifetime.drain().then(retired);
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      expect(retired).not.toHaveBeenCalled();
+    } finally { dial.resolve(); }
+    await draining;
+    expect(retired).toHaveBeenCalledOnce();
     // The unreachable curator cost one bounded step; the core served v3.
     expect(connects.calls.map(([peerId]) => peerId)).toEqual([CURATOR, CORE]);
     expect(fetches.calls.map(([peerId]) => peerId)).toEqual([CORE]);

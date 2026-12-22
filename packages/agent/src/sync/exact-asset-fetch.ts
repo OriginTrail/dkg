@@ -3,7 +3,7 @@
 import type { KnowledgeAssetVersionSnapshotUnavailable } from '@origintrail-official/dkg-chain';
 import { parseDeterministicKnowledgeAssetUal } from '@origintrail-official/dkg-core';
 
-import { trackPhysical } from '../physical-work.js';
+import { trackPhysical } from '@origintrail-official/dkg-core';
 import { packKnowledgeAssetIdFromIdentity } from '../ka-identity.js';
 import { versionViewCause } from '../named-ka-recovery-diagnostics.js';
 import { MAX_EXACT_SYNC_ASSETS } from './exact-assets.js';

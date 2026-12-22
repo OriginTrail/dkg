@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { trackPhysical } from './physical-work.js';
+
 /**
  * THE one lazy abort boundary for read-only resolution work (PR #2373 r6 3882186074 — promoted
  * from a publisher-internal helper to the dependency-neutral shared home so transport and
@@ -22,7 +24,7 @@ export async function resolveWithinAbort<T>(
     signal.addEventListener('abort', onAbort, { once: true });
   });
   try {
-    return await Promise.race([work(signal), aborted]);
+    return await Promise.race([trackPhysical(work(signal)), aborted]);
   } finally {
     signal.removeEventListener('abort', onAbort);
   }

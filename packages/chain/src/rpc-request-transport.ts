@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { trackPhysical } from '@origintrail-official/dkg-core';
 import { captureRpcActivityObserver, notifyRpcActivity, withRpcActivityObserver, type RpcActivityObserver } from './rpc-activity-observer.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { chainRpcFetch } from './rpc-http1-dispatcher.js';
@@ -77,8 +78,6 @@ export interface RpcRequestContext {
   readonly admissionPriority?: RpcRequestAdmissionPriority;
   readonly signal?: AbortSignal;
   readonly responseStallPolicy?: RpcResponseStallPolicy;
-  /** Register work that may outlive this request's result deadline. */
-  readonly trackPhysical?: (operation: Promise<unknown>) => void;
   /** Set by {@link withRpcRequestTimeout}; nested scopes inherit it. */
   readonly attemptProgress?: RpcAttemptProgress;
 }
@@ -90,8 +89,6 @@ export interface RpcRequestContextInput {
   /** Compatibility input; normalized into the separate activity scope. Null explicitly clears it. */
   readonly onProgress?: RpcActivityObserver | null;
   readonly responseStallPolicy?: RpcResponseStallPolicy;
-  /** Register work that may outlive this request's result deadline. */
-  readonly trackPhysical?: (operation: Promise<unknown>) => void;
 }
 
 const rpcRequestContext = new AsyncLocalStorage<RpcRequestContext>();
@@ -114,14 +111,12 @@ export function withRpcRequestContext<T>(input: RpcRequestContextInput, fn: () =
       ? inheritedSignal
       : AbortSignal.any([inheritedSignal, input.signal]);
   const observer = input.onProgress === undefined ? captureRpcActivityObserver() : input.onProgress ?? undefined;
-  const trackPhysical = input.trackPhysical ?? parent.trackPhysical;
   const responseStallPolicy = input.responseStallPolicy ?? parent.responseStallPolicy;
   return withRpcActivityObserver(observer, () => rpcRequestContext.run({
     requestClass: input.requestClass ?? parent.requestClass,
     ...(admissionPriority === undefined ? {} : { admissionPriority }),
     ...(signal === undefined ? {} : { signal }),
     ...(responseStallPolicy === undefined ? {} : { responseStallPolicy }),
-    ...(trackPhysical === undefined ? {} : { trackPhysical }),
     ...(parent.attemptProgress === undefined ? {} : { attemptProgress: parent.attemptProgress }),
   }, fn));
 }
@@ -154,7 +149,6 @@ function runOwnedRpcRequestContext<T>(
     // Shared owners must explicitly choose their own response policy; never
     // inherit a first waiter's endpoint controller or physical deadline.
     ...(input.responseStallPolicy === undefined ? {} : { responseStallPolicy: input.responseStallPolicy }),
-    ...(input.trackPhysical === undefined ? {} : { trackPhysical: input.trackPhysical }),
     ...(attemptProgress === undefined ? {} : { attemptProgress }),
   }, fn));
 }
@@ -218,7 +212,7 @@ export async function withRpcRequestTimeout<T>(
     ? timeoutController.signal
     : AbortSignal.any([parentSignal, timeoutController.signal]);
   const timeoutError = createRpcTimeoutError(`${label} timed out after ${timeoutMs}ms`);
-  const { attemptProgress: enclosing, trackPhysical } = activeRpcRequestContext();
+  const { attemptProgress: enclosing } = activeRpcRequestContext();
   const progress: RpcAttemptProgress = {
     waitingForAdmission: 0,
     inFlight: 0,
@@ -254,9 +248,8 @@ export async function withRpcRequestTimeout<T>(
     const attempt = Promise.resolve(runOwnedRpcRequestContext({
       signal,
       onProgress: captureRpcActivityObserver(),
-      trackPhysical,
     }, progress, fn));
-    trackPhysical?.(attempt);
+    trackPhysical(attempt);
     return await Promise.race([attempt, aborted]);
   } finally {
     clearTimeout(timer);

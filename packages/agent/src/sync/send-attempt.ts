@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { recordSyncAttempt, recordSyncAttemptRequestBytes, recordSyncAttemptResponseBytes,
   type SyncAttemptOutcome, syncAttemptAttributes } from './attempt-telemetry.js';
-import { trackPhysical } from '../physical-work.js';
+import { trackPhysical } from '@origintrail-official/dkg-core';
 import { toSyncValidationRejectionError } from './error-tags.js';
 
 interface AttemptInput {
