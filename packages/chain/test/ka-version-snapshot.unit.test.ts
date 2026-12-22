@@ -498,14 +498,18 @@ describe('EVMChainAdapter.readKnowledgeAssetVersionSnapshot [GH#2270 PR#2300]', 
     };
     const controller = new AbortController();
     let retired = false;
-    const pending = adapter.readKnowledgeAssetVersionSnapshot(KA_ID,
-      { signal: controller.signal, awaitPhysicalSettlement: true }).finally(() => { retired = true; });
+    let physical: Promise<unknown> | undefined;
+    const pending = adapter.readKnowledgeAssetVersionSnapshot(KA_ID, {
+      signal: controller.signal, trackPhysical: work => { physical = work.finally(() => { retired = true; }); },
+    });
     await entered.promise;
     controller.abort();
     await new Promise(resolve => setImmediate(resolve));
+    await expect(pending).resolves.toBeNull();
     expect(retired).toBe(false);
     release.resolve();
-    await expect(pending).resolves.toBeNull();
+    await physical;
+    expect(retired).toBe(true);
   });
 
   it('an abort after the primary starts completes the snapshot without asking fallback1', async () => {

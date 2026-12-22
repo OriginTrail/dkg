@@ -84,6 +84,7 @@ const PEER = '12D3KooWRefreshProviderPeer';
 const kaIdOf = (kaNumber: bigint) => packKnowledgeAssetIdFromIdentity({ agentAddress: AUTHOR, kaNumber });
 
 interface RefreshInternals {
+  workLifetime: import('../src/agent-work-lifetime.js').AgentWorkLifetime;
   store: TripleStore;
   chain: MockChainAdapter;
   subscribedContextGraphs: Map<string, {
@@ -1676,8 +1677,11 @@ describe('VM refresh worker (#2858)', () => {
     await internals.handleKAUpdatedNudge(kas[0]!.kaId, root, ctx);
     const sibling = Promise.withResolvers<never>();
     const snapshot = vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot').mockImplementationOnce(() => sibling.promise);
+    const warn = vi.spyOn(internals.log, 'warn');
     vi.spyOn(chain, 'getKAContextGraphId').mockRejectedValueOnce(new Error('slot lookup failed'));
     await internals.startVmRefreshWorker(CG, CG, () => true);
+    expect(internals.vmRefreshQueue.pressure().graphs[0]?.nextRetry).toMatchObject({ reason: 'failed', failures: 1 });
+    expect(logLines(warn).join(' ')).toContain('slot lookup failed');
     vi.setSystemTime(internals.vmRefreshQueue.snapshot()[0]!.nextAttemptAt);
     await internals.startVmRefreshWorker(CG, CG, () => true);
     expect(snapshot).toHaveBeenCalledOnce();
@@ -1823,9 +1827,17 @@ describe('VM refresh worker (#2858)', () => {
       vi.setSystemTime(pending!.nextAttemptAt);
     }
     expect(read).toHaveBeenCalledTimes(1);
-    release();
+    const lifetime = internals.workLifetime;
+    lifetime.close();
+    let drained = false;
+    const closing = lifetime.drain().then(() => { drained = true; });
     await new Promise<void>(resolve => setImmediate(resolve));
-    await internals.startVmRefreshWorker(CG, CG, () => true);
+    expect(drained).toBe(false);
+    release();
+    await closing;
+    lifetime.open();
+    await internals.startVmRefreshWorker(CG, CG, () => true, lifetime.signal);
+    expect(read).toHaveBeenCalledTimes(2);
     expect(internals.vmRefreshQueue.size).toBe(0);
   });
 

@@ -16,6 +16,7 @@ import type {
   KnowledgeAssetVersionSnapshot,
   KnowledgeAssetVersionSnapshotUnavailable,
 } from '@origintrail-official/dkg-chain';
+import { physicalOwner } from './physical-work.js';
 import { versionViewCause } from './named-ka-recovery-diagnostics.js';
 import type { VmRefreshAttempt } from './vm-refresh.js';
 
@@ -32,7 +33,7 @@ export async function readVmRefreshVersionView(
 ): Promise<VmRefreshVersionView> {
   const versionRead: { unavailable?: KnowledgeAssetVersionSnapshotUnavailable } = {};
   const view = await read(kaId, {
-    signal, awaitPhysicalSettlement: true,
+    signal, trackPhysical: physicalOwner(),
     onUnavailable: (report) => { versionRead.unavailable = report; },
   });
   if (view !== null) return { view };

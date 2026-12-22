@@ -46,7 +46,7 @@ function chainAnswer(target: string, callData: string): string {
   return contractInterface.encodeFunctionResult(fragment, values[fragment.name]!);
 }
 
-export function makeAdapter() {
+export function makeAdapter(beforeAggregate?: () => Promise<void>) {
   const adapter = new EVMChainAdapter({
     rpcUrl: 'http://127.0.0.1:59998',
     privateKey: DEPLOYER_PK,
@@ -86,6 +86,7 @@ export function makeAdapter() {
     requests.push(label);
     policies.set(label, opts?.policy);
     if (contract.target === MULTICALL3_ADDRESS) {
+      await beforeAggregate?.();
       return fn({
         aggregate3: {
           staticCall: async (calls: Array<{ target: string; callData: string }>) => calls.map(
@@ -109,8 +110,8 @@ export function makeAdapter() {
 }
 
 /** An adapter whose Multicall3 bytecode check has passed. */
-export async function checkedAdapter() {
-  const made = makeAdapter();
+export async function checkedAdapter(beforeAggregate?: () => Promise<void>) {
+  const made = makeAdapter(beforeAggregate);
   await background(() => made.adapter.getLatestMerkleRoot(1n));
   await turn();
   made.requests.length = 0;

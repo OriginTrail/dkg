@@ -1347,8 +1347,8 @@ export class DKGAgentBase {
     maxEntries: DKGAgentBase.VM_REFRESH_MAX_ENTRIES, baseBackoffMs: DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_BASE_MS,
     maxBackoffMs: DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_MAX_MS, maxAgeMs: DKGAgentBase.VM_REFRESH_MAX_AGE_MS,
   });
-  protected readonly vmRefreshAttempts = new VmRefreshWork(DKGAgentBase.VM_REFRESH_MAX_WORKERS, DKGAgentBase.VM_REFRESH_ATTEMPT_TIMEOUT_MS);
-  protected readonly vmRefreshReads = new VmRefreshWork(DKGAgentBase.VM_REFRESH_MAX_WORKERS, DKGAgentBase.VM_REFRESH_CHAIN_READ_TIMEOUT_MS);
+  protected readonly vmRefreshAttempts = new VmRefreshWork(DKGAgentBase.VM_REFRESH_MAX_WORKERS, DKGAgentBase.VM_REFRESH_ATTEMPT_TIMEOUT_MS, this.workLifetime);
+  protected readonly vmRefreshReads = new VmRefreshWork(DKGAgentBase.VM_REFRESH_MAX_WORKERS, DKGAgentBase.VM_REFRESH_CHAIN_READ_TIMEOUT_MS, this.workLifetime);
   protected readonly vmRefreshWorkers = new Map<string, Promise<void>>();
   /** Last resolved curator peers, used to keep the capped exact-recovery roster authoritative. */
   protected readonly vmReconcileCuratorPeersByCg = new Map<string, string[]>();

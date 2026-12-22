@@ -1368,6 +1368,8 @@ export interface SignedTransactionEnvelope {
 }
 
 export interface ChainReadOptions {
+  /** Registers physical RPCs that may outlive a cancelled waiter. */
+  trackPhysical?: (operation: Promise<unknown>) => void;
   signal?: AbortSignal;
 }
 

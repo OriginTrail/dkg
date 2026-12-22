@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { recordSyncAttempt, recordSyncAttemptRequestBytes, recordSyncAttemptResponseBytes,
   type SyncAttemptOutcome, syncAttemptAttributes } from './attempt-telemetry.js';
+import { trackPhysical } from '../physical-work.js';
 import { toSyncValidationRejectionError } from './error-tags.js';
 
 interface AttemptInput {
@@ -28,7 +29,7 @@ export async function runSyncSendAttempt(input: AttemptInput & ResponsePolicy): 
   recordSyncAttemptRequestBytes(input.attributes, bytes.byteLength);
   try {
     let response: Uint8Array;
-    try { response = await send(); }
+    try { response = await trackPhysical(send()); }
     catch (error) {
       outcome = input.signal?.aborted === true ? 'cancelled' : 'transport_error';
       throw input.mapSendFailure ? input.mapSendFailure(error) : error;

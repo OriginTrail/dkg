@@ -329,7 +329,8 @@ import {
   type ContextGraphAssetFetchResult,
   type ExactAssetFetchEvidence,
 } from './sync/exact-asset-fetch.js';
-import { trackRefreshOperation, VmRefreshCapacityError, type VmRefreshWork } from './vm-refresh-work.js';
+import { physicalOwner, trackPhysical } from './physical-work.js';
+import { VmRefreshCapacityError, type VmRefreshWork } from './vm-refresh-work.js';
 import {
   type VmRefreshAttempt, type VmRefreshDue,
   type VmRefreshQueue, type VmRefreshTarget,
@@ -3818,7 +3819,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     }
     let chainRoot = ethers.hexlify(
       await readVmRefreshChainStep(this.vmRefreshReads, target.ual, 'latest root', signal,
-        step => this.chain.getLatestMerkleRoot!(target.kaId, { signal: step })),
+        step => this.chain.getLatestMerkleRoot!(target.kaId, { signal: step, trackPhysical: physicalOwner() })),
     ).toLowerCase();
     if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
     let chainVersion: bigint | undefined;
@@ -4080,7 +4081,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       step: (stepSignal: AbortSignal | undefined) => Promise<T>,
     ): Promise<T> => (peerStepTimeoutMs === undefined
       ? step(signal)
-      : runBoundedOperation(step, {
+      : runBoundedOperation(s => trackPhysical(step(s)), {
         timeoutMs: peerStepTimeoutMs,
         label,
         ...(signal ? { signal } : {}),
@@ -4111,10 +4112,9 @@ export class SwmHostModeMethods extends DKGAgentBase {
       signal,
       isCurrent,
       getKAContextGraphId: (kaId, readSignal) =>
-        trackRefreshOperation(getKAContextGraphId(kaId, { signal: readSignal })),
+        trackPhysical(getKAContextGraphId(kaId, { signal: readSignal, trackPhysical: physicalOwner() })),
       readKnowledgeAssetVersionSnapshot: (kaId, readSignal, onUnavailable) =>
-        trackRefreshOperation(readKnowledgeAssetVersionSnapshot(kaId, { signal: readSignal, onUnavailable,
-          ...(options.exactFetchPurpose === 'vm-update-refresh' && { awaitPhysicalSettlement: true }) })),
+        trackPhysical(readKnowledgeAssetVersionSnapshot(kaId, { signal: readSignal, onUnavailable, trackPhysical: physicalOwner() })),
       verifyLocalContextGraph: (onChainCgId) =>
         this.requireLocalCgMatchesOnChainSlot(
           localCgId,

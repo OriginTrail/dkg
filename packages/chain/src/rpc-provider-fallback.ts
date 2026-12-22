@@ -28,6 +28,7 @@ export async function readFirstProviderWithTransientRetry<TProvider, TResult>(
     signal?: AbortSignal;
     /** Retain caller-owned admission/drain until the provider pass physically settles. */
     awaitPhysicalSettlement?: boolean;
+    trackPhysical?: (operation: Promise<unknown>) => void;
   },
 ): Promise<TResult | null> {
   return withRpcRequestContext({ signal: opts.signal }, async () => {
@@ -58,7 +59,11 @@ export async function readFirstProviderWithTransientRetry<TProvider, TResult>(
         throw error;
       }
     };
-    const result = opts.awaitPhysicalSettlement ? await read() : await resolveWithinAbort(read, signal);
+    const result = opts.awaitPhysicalSettlement ? await read() : await resolveWithinAbort(() => {
+      const operation = read();
+      opts.trackPhysical?.(operation);
+      return operation;
+    }, signal);
     return signal?.aborted ? null : result;
   });
 }

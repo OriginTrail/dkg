@@ -50,6 +50,7 @@ export interface BatchableContractRead<T> {
   readonly direct: () => Promise<T>;
   /** Any of these ends this caller's wait. The shared request is not cancelled. */
   readonly signals?: readonly (AbortSignal | undefined)[];
+  readonly trackPhysical?: (operation: Promise<unknown>) => void;
   /** Called once when the read was answered from a batch, not by `direct`. */
   readonly onBatched?: () => void;
 }
@@ -274,7 +275,9 @@ export class ContractReadBatcher {
     }
     let results: readonly BatchedContractCallResult[];
     try {
-      results = await this.#options.aggregate(batch.calls);
+      const operation = this.#options.aggregate(batch.calls);
+      for (const { pending } of batch.entries) pending.read.trackPhysical?.(operation);
+      results = await operation;
       if (results.length !== batch.calls.length) {
         throw new Error(
           `Aggregate call answered ${results.length} of ${batch.calls.length} calls`,
@@ -344,6 +347,7 @@ export class ContractReadBatcher {
     } catch (error) {
       direct = Promise.reject(error);
     }
+    pending.read.trackPhysical?.(direct);
     direct.then(
       (value) => this.#settle(pending, () => pending.resolve(value)),
       (error) => this.#settle(pending, () => pending.reject(error)),

@@ -262,6 +262,7 @@ export class BackgroundContractReadBatching {
       // A fallback runs under its caller's own request policy and attribution.
       direct: bindActiveRpcRequestScope(read.direct),
       signals: [request.signal, read.opts?.signal],
+      trackPhysical: read.opts?.trackPhysical,
       onBatched: () => {
         notifyRpcActivity(observer, request.signal);
       },
