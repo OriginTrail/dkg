@@ -1,62 +1,69 @@
 // SPDX-License-Identifier: Apache-2.0
 type Listener = (...args: unknown[]) => void;
+type Answer = { type: 'invoke-result'; invokeId: number; result?: any; error?: string };
 
-export const workerControl = (() => {
-  type Answer = { type: 'invoke-result'; invokeId: number; result?: any; error?: string };
-  const pending = new Map<number, (reply: Answer) => void>();
-  const state = {
-    listeners: new Map<string, Listener[]>(),
-    posted: [] as unknown[],
-    terminated: false,
-    options: undefined as { env?: NodeJS.ProcessEnv } | undefined,
-  };
-  class FakeWorker {
-    constructor(_path: string, options?: { env?: NodeJS.ProcessEnv }) {
-      state.options = options;
-      state.listeners.clear();
-      state.posted.length = 0;
-      state.terminated = false;
-    }
+export function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
 
-    on(event: string, listener: Listener) {
-      const existing = state.listeners.get(event) ?? [];
-      existing.push(listener);
-      state.listeners.set(event, existing);
-    }
+// Capture only the synchronous construction. Event delivery and replies stay
+// on the instance, even when another runner starts before a reply arrives.
+let capture: ((worker: FakeWorker) => void) | undefined;
+export function withWorker<T>(create: () => T) {
+  const previous = capture;
+  let worker: FakeWorker | undefined;
+  capture = instance => { worker = instance; };
+  try {
+    const runner = create();
+    if (!worker) throw new Error('Runner did not construct a worker');
+    return { runner, worker: worker as FakeWorker };
+  } finally {
+    capture = previous;
+  }
+}
 
-    /** Test-only: deliver a message as if the worker had sent it. */
-    static emitToRunner(message: unknown) {
-      for (const listener of state.listeners.get('message') ?? []) listener(message);
-    }
+export class FakeWorker {
+  private readonly listeners = new Map<string, Listener[]>();
+  private readonly pending = new Map<number, (reply: Answer) => void>();
+  readonly posted: unknown[] = [];
+  terminated = false;
 
-    /** Test-only: raise an arbitrary worker event (`error`, `exit`, …). */
-    static emitEvent(event: string, ...args: unknown[]) {
-      for (const listener of state.listeners.get(event) ?? []) listener(...args);
-    }
+  constructor(_path: string, readonly options?: { env?: NodeJS.ProcessEnv }) {
+    capture?.(this);
+  }
 
-    postMessage(message: unknown) {
-      state.posted.push(message);
-      const reply = message as Answer;
-      if (reply.type === 'invoke-result') {
-        pending.get(reply.invokeId)?.(reply);
-        pending.delete(reply.invokeId);
-      }
-    }
+  on(event: string, listener: Listener) {
+    const existing = this.listeners.get(event) ?? [];
+    existing.push(listener);
+    this.listeners.set(event, existing);
+  }
 
-    async terminate() {
-      state.terminated = true;
-      // Node emits 'exit' for a terminated worker, with code 1. It does NOT
-      // emit 'error' — which is exactly why the 'exit' handler is needed.
-      for (const listener of state.listeners.get('exit') ?? []) listener(1);
-      return 1;
+  emitEvent(event: string, ...args: unknown[]) {
+    for (const listener of this.listeners.get(event) ?? []) listener(...args);
+  }
+
+  postMessage(message: unknown) {
+    this.posted.push(message);
+    const reply = message as Answer;
+    if (reply.type === 'invoke-result') {
+      this.pending.get(reply.invokeId)?.(reply);
+      this.pending.delete(reply.invokeId);
     }
   }
-  function invoke(invokeId: number, method: string, args: unknown[]): Promise<Answer> {
-    if (pending.has(invokeId)) throw new Error('Duplicate invocation ' + invokeId);
+
+  async terminate() {
+    this.terminated = true;
+    this.emitEvent('exit', 1);
+    return 1;
+  }
+
+  invoke(invokeId: number, method: string, args: unknown[]): Promise<Answer> {
+    if (this.pending.has(invokeId)) throw new Error('Duplicate invocation ' + invokeId);
     return new Promise(resolve => {
-      pending.set(invokeId, resolve);
-      FakeWorker.emitToRunner({ type: 'invoke', invokeId, method, args });
+      this.pending.set(invokeId, resolve);
+      this.emitEvent('message', { type: 'invoke', invokeId, method, args });
     });
   }
-  return { state, FakeWorker, invoke };
-})();
+}

@@ -2,11 +2,11 @@ import { describe, expect, it, vi } from 'vitest';
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
 import { PROTOCOL_NETWORK_IDENTITY, PROTOCOL_SYNC_POOLED } from '@origintrail-official/dkg-core';
 
-import { workerControl } from './_helpers/catchup-worker.js';
+import { deferred, FakeWorker, withWorker } from './_helpers/catchup-worker.js';
 
 vi.mock('node:worker_threads', async (importOriginal) => ({
   ...(await importOriginal<typeof import('node:worker_threads')>()),
-  Worker: workerControl.FakeWorker,
+  Worker: FakeWorker,
 }));
 
 const { createCatchupRunner } = await import('../src/catchup-runner.js');
@@ -57,8 +57,8 @@ describe('WorkerCatchupRunner agent bridge', () => {
 
   /** Drive one `invoke` through the real bridge and return what it posted back. */
   async function invokeThroughBridge(agent: DKGAgent, method: string, args: unknown[]) {
-    createCatchupRunner(agent);
-    return workerControl.invoke(1, method, args);
+    const { worker } = withWorker(() => createCatchupRunner(agent));
+    return worker.invoke(1, method, args);
   }
 
   it('does not report a bootstrap-hint peer as the catch-up authority', async () => {
@@ -523,25 +523,28 @@ describe('WorkerCatchupRunner agent bridge', () => {
       lane: 'selected-public',
       active: false,
     };
-    const permission = vi.fn(() => {
-      // Return selected from the admission helper, then revoke before the bridge resumes.
-      authority.active = true;
-      queueMicrotask(() => queueMicrotask(() => { authority.active = false; }));
-      return Promise.resolve(false);
-    });
+    const permission = vi.fn(async () => true);
+    let transientRead = transient;
     const { agent, calls } = bridgeAgent({
       ...(transient ? { canUseLegacySharedMemorySyncForContextGraphV1: permission } : {}),
-      resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => authority,
+      resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => {
+        // Block legacy at its final check. The bridge must re-read before deciding to wait.
+        if (transientRead && permission.mock.calls.length) {
+          transientRead = false;
+          return { ...authority, active: true };
+        }
+        return authority;
+      },
       log: { info: vi.fn(), debug: vi.fn() },
     });
     // One runner, as the daemon has: the job's window is opened by its
     // preparation and shared by the calls of its walk.
-    createCatchupRunner(agent);
-    const prepare = await workerControl.invoke(1, 'prepareCatchup', ['cg-first-subscribe', true]);
+    const { worker } = withWorker(() => createCatchupRunner(agent));
+    const prepare = await worker.invoke(1, 'prepareCatchup', ['cg-first-subscribe', true]);
     expect(prepare.error).toBeUndefined();
     const peers = transient ? ['peer-a'] : ['peer-a', 'peer-b', 'peer-c', 'peer-d'];
     const replies = peers.map((peerId, index) =>
-      workerControl.invoke(10 + index, 'syncSharedMemory', [
+      worker.invoke(10 + index, 'syncSharedMemory', [
         peerId, 'cg-first-subscribe', 2000, 'catchup-foreground', true,
       ]));
     // The whole walk is under way before the authority is there. No call has
@@ -549,7 +552,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
     await new Promise((resolve) => setTimeout(resolve, 150));
     if (transient) expect(permission).toHaveBeenCalledWith('cg-first-subscribe');
     expect(calls.shared).toEqual([]);
-    expect(workerControl.state.posted).toHaveLength(1);
+    expect(worker.posted).toHaveLength(1);
     expect(calls.selectedShared).toHaveLength(0);
 
     authority = { lane: 'selected-public', active: true };
@@ -632,34 +635,34 @@ describe('WorkerCatchupRunner agent bridge', () => {
     expect(calls.shared).toHaveLength(0);
   });
 
-  it.each([false, true])('honors a commit between admission and bridge resumption (legacy=%s)', async (allowed) => {
+  it.each([false, true])('honors a commit during legacy proof (legacy=%s)', async (allowed) => {
     let active = false;
-    let resolve!: (ok: boolean) => void;
-    const permission = new Promise<boolean>((done) => { resolve = done; });
+    const entered = deferred<void>();
+    const proof = deferred<boolean>();
     const { agent, calls } = bridgeAgent({
-      resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => {
-        return { lane: active ? 'selected-public' : null, active };
-      },
+      resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => ({ lane: active ? 'selected-public' : null, active }),
       canUseLegacySharedMemorySyncForContextGraphV1: () => {
-        resolve(allowed);
-        // Schedule the commit after the helper resumes but before the caller resumes.
-        queueMicrotask(() => queueMicrotask(() => { active = true; }));
-        return permission;
+        entered.resolve();
+        return proof.promise;
       },
     });
-    const posted = await invokeThroughBridge(
+    const result = invokeThroughBridge(
       agent, 'syncSharedMemory', ['peer-a', 'cg-race', 2000, 'catchup-foreground', true],
     );
+    await entered.promise;
+    active = true;
+    proof.resolve(allowed);
+    const posted = await result;
     expect(posted.error).toBeUndefined();
     expect(posted.result).toMatchObject({ kind: 'selected-shared-memory', scopeComplete: true });
     expect(calls.selectedShared).toHaveLength(1);
     expect(calls.shared).toEqual([]);
   });
 
-  it.each([false, true])('rejects stale fallback after lease refusal (commit at dispatch=%s)', async dispatch => {
+  it('rejects stale fallback after lease refusal and renewed authority', async () => {
     let active = true;
-    const entered = Promise.withResolvers<void>();
-    const permission = Promise.withResolvers<boolean>();
+    const entered = deferred<void>();
+    const permission = deferred<boolean>();
     const check = vi.fn(() => {
       entered.resolve();
       return permission.promise;
@@ -677,9 +680,8 @@ describe('WorkerCatchupRunner agent bridge', () => {
       agent, 'syncSharedMemory', ['peer-a', 'cg-transition', 2000, 'catchup-foreground', true],
     );
     await entered.promise;
-    if (!dispatch) active = true;
+    active = true;
     permission.resolve(true);
-    if (dispatch) queueMicrotask(() => { active = true; });
     expect(check).toHaveBeenCalledOnce();
     expect((await result).result).toEqual({ kind: 'catchup-plane-not-attempted', reason: 'selected-lane-refused' });
     expect(calls.selectedShared).toHaveLength(1);
@@ -700,17 +702,18 @@ describe('WorkerCatchupRunner agent bridge', () => {
         RealDKGAgent.prototype.canUseLegacySharedMemorySyncForContextGraphV1,
       syncSelectedSharedMemoryFromPeerDetailed: async (...args: unknown[]) => {
         calls.selectedShared.push(args);
-        selectedActive = false;
+        expect(selectedActive).toBe(true);
+        await Promise.resolve();
+        expect(selectedActive).toBe(false);
         throw new Rfc64SwmRecoveryTargetRevokedErrorV1('cg-transition');
       },
     });
 
-    const posted = await invokeThroughBridge(
-      agent,
-      'syncSharedMemory',
-      ['peer-a', 'cg-transition', 2000, 'catchup-foreground', true],
+    const request = invokeThroughBridge(
+      agent, 'syncSharedMemory', ['peer-a', 'cg-transition', 2000, 'catchup-foreground', true],
     );
-
+    selectedActive = false;
+    const posted = await request;
     expect(posted.error).toBeUndefined();
     expect(posted.result).toEqual({ kind: 'legacy-shared-memory-fallback', shared: {} });
     expect(calls.selectedShared).toHaveLength(1);

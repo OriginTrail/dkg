@@ -11,14 +11,24 @@
 // handler wiring, not Node's (documented) 'exit'-on-terminate behaviour.
 import { describe, expect, it, vi } from 'vitest';
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
-import { workerControl } from './_helpers/catchup-worker.js';
+import { FakeWorker, withWorker } from './_helpers/catchup-worker.js';
 
 vi.mock('node:worker_threads', async (importOriginal) => ({
   ...(await importOriginal<typeof import('node:worker_threads')>()),
-  Worker: workerControl.FakeWorker,
+  Worker: FakeWorker,
 }));
 
 const { createCatchupRunner } = await import('../src/catchup-runner.js');
+
+it('routes simultaneous invocation 1 replies to the originating workers', async () => {
+  const a = new FakeWorker('a');
+  const b = new FakeWorker('b');
+  const both = Promise.all([a.invoke(1, 'a', []), b.invoke(1, 'b', [])]);
+  for (const worker of [b, a]) {
+    worker.postMessage({ type: 'invoke-result', invokeId: 1, result: worker === b ? 'b' : 'a' });
+  }
+  expect((await both).map(reply => reply.result)).toEqual(['a', 'b']);
+});
 
 const stubAgent = {} as unknown as DKGAgent;
 
@@ -32,19 +42,19 @@ function withinTick<T>(promise: Promise<T>): Promise<T | 'still-pending'> {
 
 describe('WorkerCatchupRunner lifecycle', () => {
   it('starts the worker with the environment that keeps the native addon out of the thread', async () => {
-    const runner = createCatchupRunner(stubAgent);
-    expect(workerControl.state.options?.env?.WS_NO_BUFFER_UTIL).toBe('1');
+    const { runner, worker } = withWorker(() => createCatchupRunner(stubAgent));
+    expect(worker.options?.env?.WS_NO_BUFFER_UTIL).toBe('1');
     await runner.close();
   });
 
   it('rejects an in-flight run when the worker exits instead of leaving it pending forever', async () => {
-    const runner = createCatchupRunner(stubAgent);
+    const { runner, worker } = withWorker(() => createCatchupRunner(stubAgent));
     const run = runner.run({ contextGraphId: 'cg-hang', includeSharedMemory: false });
     const settled = run.then(() => 'resolved' as const, (error: Error) => error);
 
     // The run was dispatched and is awaiting a `run-result` that will never come.
-    expect(workerControl.state.posted).toHaveLength(1);
-    expect(workerControl.state.posted[0]).toMatchObject({ type: 'run' });
+    expect(worker.posted).toHaveLength(1);
+    expect(worker.posted[0]).toMatchObject({ type: 'run' });
 
     await runner.close();
 
@@ -57,9 +67,9 @@ describe('WorkerCatchupRunner lifecycle', () => {
     // The pending-run case alone is not enough: the runner is constructed once
     // per daemon, and `postMessage` to a dead worker neither throws nor
     // delivers, so without the latch every LATER subscribe hung too.
-    const runner = createCatchupRunner(stubAgent);
+    const { runner, worker } = withWorker(() => createCatchupRunner(stubAgent));
     await runner.close();
-    const postedBeforeLaterRun = workerControl.state.posted.length;
+    const postedBeforeLaterRun = worker.posted.length;
 
     const later = runner.run({ contextGraphId: 'cg-later', includeSharedMemory: false })
       .then(() => 'resolved' as const, (error: Error) => error);
@@ -68,7 +78,7 @@ describe('WorkerCatchupRunner lifecycle', () => {
     expect(outcome).toBeInstanceOf(Error);
     expect((outcome as Error).message).toContain('exited');
     // …and it must not have queued work onto the dead worker.
-    expect(workerControl.state.posted).toHaveLength(postedBeforeLaterRun);
+    expect(worker.posted).toHaveLength(postedBeforeLaterRun);
   });
 
   it('latches a worker `error` for the in-flight run AND every later one', async () => {
@@ -78,29 +88,29 @@ describe('WorkerCatchupRunner lifecycle', () => {
     // behaviour would let a LATER subscribe post into a dead worker again, which
     // is the half of #2006's hang that made every subsequent job stick at
     // `running`.
-    const runner = createCatchupRunner(stubAgent);
+    const { runner, worker } = withWorker(() => createCatchupRunner(stubAgent));
     const inFlight = runner.run({ contextGraphId: 'cg-crash', includeSharedMemory: false })
       .then(() => 'resolved' as const, (error: Error) => error);
-    expect(workerControl.state.posted).toHaveLength(1);
+    expect(worker.posted).toHaveLength(1);
 
-    workerControl.FakeWorker.emitEvent('error', new Error('boom'));
+    worker.emitEvent('error', new Error('boom'));
 
     const first = await withinTick(inFlight);
     expect(first).toBeInstanceOf(Error);
     expect((first as Error).message).toContain('boom');
 
     // The latch, not just this run: a later run must fail fast…
-    const postedBeforeLater = workerControl.state.posted.length;
+    const postedBeforeLater = worker.posted.length;
     const later = runner.run({ contextGraphId: 'cg-after-crash', includeSharedMemory: false })
       .then(() => 'resolved' as const, (error: Error) => error);
     const second = await withinTick(later);
     expect(second).toBeInstanceOf(Error);
     // …and must not have queued work onto the dead worker.
-    expect(workerControl.state.posted).toHaveLength(postedBeforeLater);
+    expect(worker.posted).toHaveLength(postedBeforeLater);
   });
 
   it('rejects every pending run exactly once', async () => {
-    const runner = createCatchupRunner(stubAgent);
+    const { runner } = withWorker(() => createCatchupRunner(stubAgent));
     const first = runner.run({ contextGraphId: 'cg-a', includeSharedMemory: false })
       .then(() => 'resolved' as const, () => 'rejected' as const);
     const second = runner.run({ contextGraphId: 'cg-b', includeSharedMemory: true })

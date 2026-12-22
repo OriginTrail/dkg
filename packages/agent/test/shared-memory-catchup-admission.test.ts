@@ -47,3 +47,21 @@ it('uses the active selected lane if activation occurs during the membership pro
   await expect(result).resolves.toBeUndefined();
   expect(start).not.toHaveBeenCalled();
 });
+
+it('starts legacy in the same turn as the final authority read', async () => {
+  let active = false;
+  let granted = false;
+  const events: string[] = [];
+  await tryDispatchLegacyCatchup({
+    resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => {
+      if (granted) {
+        events.push('final check');
+        queueMicrotask(() => { active = true; });
+      }
+      return { lane: 'selected-public', active };
+    },
+    canUseLegacySharedMemorySyncForContextGraphV1: async () => { granted = true; return true; },
+  }, 'cg', async () => { events.push(active ? 'stale' : 'started'); });
+  expect(events).toEqual(['final check', 'started']);
+  expect(active).toBe(true);
+});

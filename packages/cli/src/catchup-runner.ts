@@ -921,10 +921,12 @@ class WorkerCatchupRunner implements CatchupRunner {
           // The walk can be over before that commit, so the calls of a job
           // whose graph has an accepted public policy wait for it, together
           // and bounded (`SelectedLaneActivationWait`).
-          const legacy = await dispatchLegacy();
-          if (legacy) return legacy;
-          if (!mayRequestSelectedCatchup(selectedCatchupState(this.agent, contextGraphId))) {
-            if (!await this.selectedLaneWait.untilActive(agent, contextGraphId)) {
+          // An active lane must acquire its lease before the first yield.
+          const selectedNow = () => mayRequestSelectedCatchup(selectedCatchupState(this.agent, contextGraphId));
+          if (!selectedNow()) {
+            const legacy = await dispatchLegacy();
+            if (legacy) return legacy;
+            if (!selectedNow() && !await this.selectedLaneWait.untilActive(agent, contextGraphId)) {
               return { ...this.selectedLaneNotAttempted(contextGraphId, 'has no active RFC-64 public policy'),
                 selectedLaneFoundInactive: true };
             }
