@@ -353,6 +353,23 @@ describe('claimNext store sequence', () => {
     for (const id of ['a', 'b']) expect((await queue.getStatus(id))?.state).toBe('queued');
   });
 
+  it('claims an independent job while an earlier inspection is still pending', async () => {
+    const { queue, inner } = await seeded([{ id: 'free', state: 'queued' }]);
+    const graph = DEFAULT_PROMOTE_CONTROL_GRAPH_URI;
+    const job = row({ id: 'problem', state: 'running' });
+    await inner.insert(serializeJobRecord(job, graph).jobQuads);
+    const subject = jobSubject('problem');
+    await inner.insert([{ subject, graph, predicate: PROMOTE_STATE, object: '"queued"' }]);
+    const gate = Promise.withResolvers<void>();
+    const seen: unknown[] = [];
+    const observer = (record: unknown) => { seen.push(record); return gate.promise; };
+    try {
+      expect((await queue.claimNext('one', observer))?.jobId).toBe('free');
+      expect(await queue.claimNext('two', observer)).toBeNull();
+      expect(seen).toEqual([{ subject, reason: 'conflicting-states' }]);
+    } finally { gate.resolve(); }
+  });
+
   it('reserves a live mismatched holder’s lane while permitting unrelated work', async () => {
     const { queue, inner } = await seeded([
       { id: 'blocked', name: 'shared', state: 'queued' }, { id: 'other', state: 'queued' },

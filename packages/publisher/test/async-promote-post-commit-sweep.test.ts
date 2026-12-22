@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { PromoteAdmissionCoordinator } from '../src/promote-admission.js';
 import { probeInspections } from './_helpers/promote-inspection-probe.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OxigraphStore, type TripleStore } from '@origintrail-official/dkg-storage';
@@ -316,6 +317,25 @@ describe('the post-commit sweep reads only its candidates and decides them as be
       expect(probe.seen).toEqual([{ held: false, record: { subject, reason: 'conflicting-payloads' } }]);
       expect(before.filter(row => row.p === PROMOTE_PAYLOAD)).toHaveLength(2);
       expect(await bindings()).toEqual(before);
+    });
+
+    it('observes a terminal decision reread even when it cannot be replayed', async () => {
+      const raw = openStore();
+      const original = failed('finished', 2);
+      const done = { ...original, state: 'succeeded' as const, lastError: undefined };
+      await seedShareRows(raw, [original]);
+      const tapped = tapStore(raw, { before: async call => {
+        if (call.source === 'publisher.asyncPromote.recoverPostCommit.payloads') await putShareRow(raw, done);
+      } });
+      const { queue } = queueOver(tapped.store);
+      const observed = vi.spyOn(PromoteAdmissionCoordinator.prototype, 'observe');
+      try {
+        expect(await queue.recoverPostCommitFailures()).toEqual([]);
+        expect(observed.mock.calls.map(([job]) => [job.jobId, job.state])).toEqual([
+          ['finished', 'failed'], ['finished', 'succeeded'],
+        ]);
+        expect(await storedAs(raw, 'finished')).toEqual(shareRow(done));
+      } finally { observed.mockRestore(); }
     });
 
     it('judges a candidate on the row as it is when its turn comes: one that left the failed state since it was found is not touched', async () => {

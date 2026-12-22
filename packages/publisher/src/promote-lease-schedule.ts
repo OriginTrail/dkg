@@ -1,5 +1,8 @@
 import { asGraphWriteRevisionSource, type TripleStore } from '@origintrail-official/dkg-storage';
-import type { PromoteJob } from './async-promote-queue-types.js';
+import type { PromoteJob, PromoteRecoverySummary } from './async-promote-queue-types.js';
+import { countLeaseRecovery } from './async-promote-recovery-policy.js';
+import { readWorkerSnapshot } from './promote-worker-snapshot.js';
+import type { InspectionScan } from './promote-record-inspection.js';
 
 // A queue's hint belongs to its store and graph. Alternate wrappers rely on
 // all-writer generation changes. Local coverage may skip scans only during the bounded idle window.
@@ -12,7 +15,7 @@ export class PromoteLeaseSchedule {
   private idleUntil = 0;
   private observedExpiry = 0;
 
-  constructor(store: TripleStore, private readonly graph: string) {
+  constructor(private readonly store: TripleStore, private readonly graph: string) {
     this.hints = storeHints.get(store) ?? new Map<string, Hint>();
     storeHints.set(store, this.hints);
     this.revisions = asGraphWriteRevisionSource(store);
@@ -40,13 +43,13 @@ export class PromoteLeaseSchedule {
     return !hint || now >= hint.next || hint.revision !== this.revision();
   }
 
-  plan(now: number, scheduled: boolean) {
+  private plan(now: number, scheduled: boolean) {
     const idle = scheduled && now < this.idleUntil && now < this.observedExpiry;
     return { idle, checkRunning: this.#needsRecovery(now, idle) };
   }
 
   /** Only an unchanged, stable all-writers snapshot can skip the next recovery read. */
-  beginRead() {
+  private beginRead() {
     this.hints.delete(this.graph);
     const revision = this.revision();
     return (next: number, changed: boolean) => {
@@ -57,4 +60,54 @@ export class PromoteLeaseSchedule {
       }
     };
   }
+  reconcile(now: number, work: RecoveryWork, scan: InspectionScan) {
+    const read = async (scope: 'active' | 'running') => {
+      const snapshot = await readWorkerSnapshot(this.store, this.graph, scope);
+      scan.collect(snapshot.inspection);
+      for (const job of snapshot.jobs) work.observe(job);
+      return snapshot;
+    };
+    const reconcile = async (scope: 'running' | 'active') => {
+      const finish = this.beginRead();
+      const snapshot = await read(scope);
+      const summary: PromoteRecoverySummary = { reclaimed: 0, abandoned: 0 };
+      if (snapshot.inspection.length) summary.inspection = snapshot.inspection;
+      let next = Infinity;
+      for (const job of snapshot.recoverable) {
+        const expiresAt = job.lease?.expiresAt ?? 0;
+        if (expiresAt > now) { next = Math.min(next, expiresAt); continue; }
+        const result = await work.recover(job, now);
+        if (result === 'pending') { next = 0; continue; }
+        countLeaseRecovery(summary, result);
+      }
+      const changed = summary.reclaimed + summary.abandoned > 0;
+      finish(next, changed);
+      return { summary, changed, snapshot };
+    };
+    const leases = this;
+    return {
+      async startup() {
+        const { summary } = await reconcile('running');
+        scan.complete();
+        return summary;
+      },
+      async candidates(scheduled: boolean) {
+        const { idle, checkRunning } = leases.plan(now, scheduled);
+        // Recover due jobs before risking a timeout in the broader scan.
+        const recovered = checkRunning && (await reconcile('running')).changed;
+        if (idle && !recovered) return null;
+        const active = await reconcile('active');
+        // A recovery write invalidates the claim view. A fresh read must not
+        // publish a lease hint until it has itself been checked for expiry.
+        const snapshot = active.changed ? await read('active') : active.snapshot;
+        scan.complete();
+        return snapshot;
+      },
+    };
+  }
+}
+
+export interface RecoveryWork {
+  observe(job: PromoteJob): void;
+  recover(job: PromoteJob, now: number): Promise<'reclaimed' | 'abandoned' | 'pending'>;
 }

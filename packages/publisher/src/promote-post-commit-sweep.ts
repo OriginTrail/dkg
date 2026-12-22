@@ -1,7 +1,7 @@
 import type { PromoteJob, PromotePostCommitRecoveryEvent } from './async-promote-queue-types.js';
 import { comparePromoteJobs, postCommitRecoveryExhaustedReason, type PromoteReadyOrder } from './async-promote-queue-utils.js';
 import { isAutomaticallyRecoverablePostCommitFailure } from './async-promote-recovery-policy.js';
-import { readReplayDiscovery, readConsistentFailures } from './promote-replay-reader.js';
+import { readReplayDiscovery, readReplayDecisions } from './promote-replay-reader.js';
 import { type PromoteListingHost } from './promote-job-page.js';
 import type { PromoteJobCursor } from './promote-list-cursor.js';
 import type { InspectionScan } from './promote-record-inspection.js';
@@ -49,7 +49,7 @@ export async function sweepPostCommitFailures(host: PromoteListingHost, ops: Pos
   do {
     cursor = await host.locked('sweepCandidates', async () => {
       const page = await readReplayDiscovery(host, pageSize, cursor);
-      ops.collect(page.inspection, page.next ? 'replay-page' : 'replay-complete');
+      ops.collect(page.inspection);
       for (const job of page.jobs) {
         // Settle every consistent admission before ranking competing failures.
         host.observe(job);
@@ -66,8 +66,8 @@ export async function sweepPostCommitFailures(host: PromoteListingHost, ops: Pos
     const turn = candidates.slice(at, at + pageSize);
     await host.locked('sweepDecisions', async () => {
       const now = host.now();
-      const { jobs, inspection } = await readConsistentFailures(host.store, host.graphUri, turn.map(row => row.jobId));
-      ops.collect(inspection, 'replay-page');
+      const { jobs, inspection } = await readReplayDecisions(host.store, host.graphUri, turn.map(row => row.jobId));
+      ops.collect(inspection);
       for (const job of jobs) {
         host.observe(job);
         if (!isAutomaticallyRecoverablePostCommitFailure(job)) continue;
@@ -98,5 +98,6 @@ export async function sweepPostCommitFailures(host: PromoteListingHost, ops: Pos
       }
     });
   }
+  ops.complete();
   return events;
 }

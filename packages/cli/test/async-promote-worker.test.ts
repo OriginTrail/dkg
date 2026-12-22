@@ -1860,7 +1860,8 @@ describe('createPromoteWorkerSupervisor', () => {
       }
     }
 
-    it('reports a queued record excluded by a conflicting index without claiming it', async () => {
+    it.each(['throw', 'reject'] as const)('retries delivery of a disputed queued record after logger %s', async mode => {
+      let attempts = 0;
       const id = await queue.enqueue(makeRequest('disputed-queued'));
       const subject = jobSubject(id);
       const graph = DEFAULT_PROMOTE_CONTROL_GRAPH_URI;
@@ -1872,12 +1873,20 @@ describe('createPromoteWorkerSupervisor', () => {
       const sup = createPromoteWorkerSupervisor({
         agent: makeAgentStub(async () => ({ promotedCount: 0 })),
         workerConcurrency: 1, pollIntervalMs: 20, postCommitRecoveryIntervalMs: 0,
-        heartbeatIntervalMs: 0, log: message => logs.push(message), workerIdPrefix: 'test',
+        heartbeatIntervalMs: 0, workerIdPrefix: 'test',
+        log: message => {
+          if (message.includes('claimNext: manual inspection required') && ++attempts === 1) {
+            if (mode === 'throw') throw new Error('temporarily unavailable');
+            return Promise.reject(new Error('temporarily unavailable'));
+          }
+          logs.push(message);
+        },
       });
       try {
         await sup.start();
         await waitFor(() => logs.some(m => m.includes('claimNext: manual inspection required')
           && m.includes(subject) && m.includes('conflicting-states')), 'disputed queued job');
+        expect(attempts).toBe(2);
         expect(await states()).toEqual(before);
         expect(await queue.getStatus(id)).toMatchObject({ state: 'queued' });
       } finally { await sup.stop(); }

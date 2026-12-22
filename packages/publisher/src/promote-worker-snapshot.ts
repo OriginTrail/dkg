@@ -1,9 +1,6 @@
 import { controlStoreOptions, type TripleStore } from '@origintrail-official/dkg-storage';
-import type { InspectionScan } from './promote-record-inspection.js';
 import { promoteRecordTerms, claimRecord } from './promote-records.js';
-import type { PromoteLeaseSchedule } from './promote-lease-schedule.js';
-import { countLeaseRecovery } from './async-promote-recovery-policy.js';
-import type { PromoteJob, PromoteRecordInspection, PromoteRecoverySummary } from './async-promote-queue-types.js';
+import type { PromoteJob, PromoteRecordInspection } from './async-promote-queue-types.js';
 import { ACTIVE_PROMOTE_STATES, PROMOTE_PAYLOAD, PROMOTE_STATE, comparePromoteJobs,
   expectBindings, literal } from './async-promote-queue-utils.js';
 
@@ -39,48 +36,4 @@ export async function readWorkerSnapshot(store: TripleStore, graphUri: string, s
     if (assessed.job.state === 'running') recoverable.push(assessed.job);
   }
   return { inspection, jobs: jobs.sort(comparePromoteJobs), holders, recoverable: recoverable.sort(comparePromoteJobs) };
-}
-
-export interface RecoveryWork {
-  observe(job: PromoteJob): void;
-  recover(job: PromoteJob, now: number): Promise<'reclaimed' | 'abandoned' | 'pending'>;
-}
-
-export function leaseReconciliation(store: TripleStore, graph: string, leases: PromoteLeaseSchedule, now: number, work: RecoveryWork, scan: InspectionScan) {
-  const read = async (scope: 'active' | 'running') => {
-    const snapshot = await readWorkerSnapshot(store, graph, scope);
-    scan.collect(snapshot.inspection, scope);
-    for (const job of snapshot.jobs) work.observe(job);
-    return snapshot;
-  };
-  const reconcile = async (scope: 'running' | 'active') => {
-    const finish = leases.beginRead();
-    const snapshot = await read(scope);
-    const summary: PromoteRecoverySummary = { reclaimed: 0, abandoned: 0 };
-    if (snapshot.inspection.length) summary.inspection = snapshot.inspection;
-    let next = Infinity;
-    for (const job of snapshot.recoverable) {
-      const expiresAt = job.lease?.expiresAt ?? 0;
-      if (expiresAt > now) { next = Math.min(next, expiresAt); continue; }
-      const result = await work.recover(job, now);
-      if (result === 'pending') { next = 0; continue; }
-      countLeaseRecovery(summary, result);
-    }
-    const changed = summary.reclaimed + summary.abandoned > 0;
-    finish(next, changed);
-    return { summary, changed, snapshot };
-  };
-  return {
-    startup: async () => (await reconcile('running')).summary,
-    async candidates(scheduled: boolean) {
-      const { idle, checkRunning } = leases.plan(now, scheduled);
-      // Recover due jobs before risking a timeout in the broader scan.
-      const recovered = checkRunning && (await reconcile('running')).changed;
-      if (idle && !recovered) return null;
-      const active = await reconcile('active');
-      // A recovery write invalidates the claim view. A fresh read must not
-      // publish a lease hint until it has itself been checked for expiry.
-      return active.changed ? read('active') : active.snapshot;
-    },
-  };
 }

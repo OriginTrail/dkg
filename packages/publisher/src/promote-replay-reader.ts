@@ -37,7 +37,7 @@ function assess(subjects: string[], rows: readonly Record<string, string>[]) {
     if (record.state.kind === 'missing' && record.payload.kind === 'missing') continue;
     const { job, inspection: problem } = workerRecord(subject, record);
     if (problem) inspection.push(problem);
-    if (job?.state === 'failed') jobs.push(job);
+    if (job) jobs.push(job);
   }
   return { jobs, inspection };
 }
@@ -59,11 +59,11 @@ async function readReplayPage(
 ) {
   const keys = promoteKeyQuery(host.graphUri, where, page);
   const rows = await readReplayRecords(host.store, host.graphUri, `{ ${keys} }`, 'publisher.asyncPromote.recoverPostCommit', true);
-  const selected = promoteKeyPage(rows, page);
-  return { ...assess(selected.keys.map(key => jobSubject(key.jobId)), rows), next: selected.next };
+  const { selected, next } = promoteKeyPage(rows, page);
+  return { ...assess(selected.map(row => row.job), selected), next };
 }
 
-export async function readConsistentFailures(store: TripleStore, graph: string, ids: string[]) {
+export async function readReplayDecisions(store: TripleStore, graph: string, ids: string[]) {
   const subjects = ids.map(jobSubject);
   const keys = `VALUES ?job { ${subjects.map(id => `<${id}>`).join(' ')} }`;
   return assess(subjects, await readReplayRecords(store, graph, keys, 'publisher.asyncPromote.recoverPostCommit.payloads', false));

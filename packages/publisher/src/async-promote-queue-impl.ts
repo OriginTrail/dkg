@@ -19,8 +19,7 @@ import type { PromoteListingHost } from './promote-job-page.js';
 import { sweepPostCommitFailures } from './promote-post-commit-sweep.js';
 import { isBoundPromoteJob, snapshotPromoteRequest, claimPromoteJob } from './bound-promote-job.js';
 import { DEFAULT_PROMOTE_RETRY_TUNING } from './promote-retry-policy.js';
-import { PromoteLeaseSchedule } from './promote-lease-schedule.js';
-import { leaseReconciliation, type RecoveryWork } from './promote-worker-snapshot.js';
+import { PromoteLeaseSchedule, type RecoveryWork } from './promote-lease-schedule.js';
 import { isAutomaticallyRecoverablePostCommitFailure, missingStorageLaneForAuthorOnlyJob, promoteFailureTransition, requiresManualInspection } from './async-promote-recovery-policy.js';
 /** RDF queue: immutable bound replay or conservative legacy recovery; one owner per assertion. */
 
@@ -336,7 +335,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
       if (this.paused) return null;
 
       const now = this.now();
-      const leases = leaseReconciliation(this.store, this.graphUri, this.leases, now, this.recovery, scan);
+      const leases = this.leases.reconcile(now, this.recovery, scan);
       const snapshot = await leases.candidates(!!this.workScheduler);
       if (!snapshot) return null;
       const { jobs, holders } = snapshot;
@@ -448,7 +447,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
   async recoverOnStartup(onInspection?: PromoteInspectionObserver): Promise<PromoteRecoverySummary> {
     return this.inspections.run('startup', scan => this.withMutationLock('recoverOnStartup', async () => {
       await this.ensureGraph();
-      return leaseReconciliation(this.store, this.graphUri, this.leases, this.now(), this.recovery, scan).startup();
+      return this.leases.reconcile(this.now(), this.recovery, scan).startup();
     }), onInspection);
   }
 

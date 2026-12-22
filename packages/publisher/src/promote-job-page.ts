@@ -105,8 +105,8 @@ async function readKeyRows(
   return promoteKeyPage(rows, read);
 }
 
-export function promoteKeyPage(rows: readonly KeyRow[], read: PromoteKeyRead): PromoteKeyPage {
-  const keyed = rows.flatMap((row, i) => { const key = keyOf(row); return key ? [{ key, onPage: i < read.pageSize }] : []; });
+export function promoteKeyPage(rows: readonly KeyRow[], read: PromoteKeyRead) {
+  const keyed = rows.flatMap((row, i) => { const key = keyOf(row); return key ? [{ key, row, onPage: i < read.pageSize }] : []; });
   for (let i = 0; i < keyed.length; i++) {
     const before = i === 0 ? read.cursor : keyed[i - 1]!.key;
     if (before && comparePromoteJobCursors(before, keyed[i]!.key) >= 0) {
@@ -116,7 +116,7 @@ export function promoteKeyPage(rows: readonly KeyRow[], read: PromoteKeyRead): P
   const page = keyed.filter(({ onPage }) => onPage);
   const more = rows.length > read.pageSize;
   if (more && page.length === 0) throw new PromoteListStoredRowError('unresumable_page', 'Share job listing: a full page held no share job to continue from');
-  return { keys: page.map(({ key }) => key), ...(more ? { next: page[page.length - 1]!.key } : {}) };
+  return { selected: page.map(({ row }) => row), keys: page.map(({ key }) => key), ...(more ? { next: page[page.length - 1]!.key } : {}) };
 }
 
 /** The payload text of each given job, by subject. A job with no payload triple is absent from the map. */

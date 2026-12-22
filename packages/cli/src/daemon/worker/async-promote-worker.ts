@@ -501,8 +501,10 @@ export function createPromoteWorkerSupervisor(config: PromoteWorkerConfig): Prom
   const postCommitRecoveryIntervalMs = Math.max(0, config.postCommitRecoveryIntervalMs ?? 30_000);
   const now = config.now ?? (() => Date.now());
   const log = normalizePromoteWorkerLogger(config.log);
+  // The tracker isolates sink failures and retries undelivered alerts on the next scan.
+  const inspectionSink = config.log ?? defaultPromoteWorkerLogger;
   const inspect: PromoteInspectionObserver = (record, source) =>
-    log(`${source}: manual inspection required ${JSON.stringify(record)}`);
+    inspectionSink(`${source}: manual inspection required ${JSON.stringify(record)}`);
   const workerIdPrefix = config.workerIdPrefix ?? `daemon-${process.pid}`;
   const slots: WorkerSlot[] = Array.from({ length: concurrency }, (_, i) => ({
     workerId: `${workerIdPrefix}-slot-${i}`,
