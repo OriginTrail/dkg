@@ -21,12 +21,12 @@
  * then it is staged (not red) so the shared chain suite stays green during S1.
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import type { FetchResponse } from 'ethers';
+import { FetchResponse } from 'ethers';
 import { boundedRetryFetchRequest } from '../src/evm-adapter-rpc.js';
 
 const URL = 'https://rpc.example/key';
-// retryFunc ignores req/response; a bare stub satisfies the signature.
-const RESP = undefined as unknown as FetchResponse;
+// Retry clones retain the rejecting response status until the next dispatch.
+const RESP = new FetchResponse(429, 'Too Many Requests', {}, null);
 
 async function decideWithFakeTimers(
   fn: NonNullable<ReturnType<typeof boundedRetryFetchRequest>['retryFunc']>,
@@ -35,7 +35,7 @@ async function decideWithFakeTimers(
 ): Promise<boolean> {
   // The retry DECISION resolves only after the internal backoff sleep; drive
   // fake timers so a "retry=true" verdict returns without real wall time.
-  const pending = fn(req, RESP, attempt);
+  const pending = fn(req.clone(), RESP, attempt);
   await vi.advanceTimersByTimeAsync(2_000);
   return pending;
 }
