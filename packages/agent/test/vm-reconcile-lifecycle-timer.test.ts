@@ -1,4 +1,5 @@
 import { ChainEventPoller } from '@origintrail-official/dkg-publisher';
+import { readVmInventoryCount } from '../src/internal/vm-registration-inventory.js';
 import { VmRegistrationHints } from '../src/internal/vm-registration-hints.js';
 import { expect, it, vi } from 'vitest';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
@@ -101,7 +102,10 @@ it.each([false, true])('runs lifecycle startup and later interval admissions wit
 it('reconciles a registration seen before binding, then advances its watermark after confirmation', async () => {
   const chain = new MockChainAdapter();
   let head = 100;
-  Object.assign(chain, { getBlockNumber: async () => head, getContextGraphKCCount: async () => 1n });
+  const latest = vi.fn(async () => 0n);
+  const pinned = vi.fn(async () => 1n);
+  Object.assign(chain, { getBlockNumber: async () => head, getContextGraphKCCount: latest,
+    getContextGraphKCCountAtBlock: pinned });
   const agent = await DKGAgent.create({ name: 'EarlyRegistration', chainAdapter: chain, rfc64CatalogActivation: { enabled: false } });
   const state = agent as unknown as TimerInternals;
   const sub = { subscribed: true, syncMode: 'on-demand' as const, synced: false, lastReconciledOrdinal: 0 };
@@ -115,7 +119,7 @@ it('reconciles a registration seen before binding, then advances its watermark a
   try {
     const resolve = vi.spyOn(agent, 'resolveContextGraphOnChainIdBinding')
       .mockResolvedValue({ onChainId: '42', provenance: 'authoritative' });
-    await agent.handleKARegisteredNudge('42', 1n, createOperationContext('system'));
+    await agent.handleKARegisteredNudge('42', 1n, createOperationContext('system'), undefined, 100);
     expect(resolve).not.toHaveBeenCalled();
     await tick();
     expect(resolve).toHaveBeenCalled();
@@ -127,6 +131,8 @@ it('reconciles a registration seen before binding, then advances its watermark a
     head = 105;
     await tick();
     expect(await execute.mock.results[1]!.value).toMatchObject({ watermarkBefore: 0, watermarkAfter: 1 });
+    expect(pinned.mock.calls).toEqual([[42n, 100], [42n, 105]]);
+    expect(latest).not.toHaveBeenCalled();
     await tick();
     expect(ordinal).toHaveBeenCalledOnce();
     expect(execute.mock.calls.map(([, source]) => source)).toEqual(['live', 'live']);
@@ -313,9 +319,32 @@ it('bounds registration hints, refreshes duplicates and only discovers one batch
   expect(hints.discover(['a', 'b', 'c'])).toEqual(['a', 'b']);
   expect(hints.discover(['a', 'b', 'c'])).toEqual(['c']);
   expect(hints.discover(['a', 'b', 'c'])).toEqual([]);
-  hints.clear();
-  expect(hints.match('513')).toBe(false);
-  expect(hints.discover(['a'])).toEqual([]);
+  hints.restart();
+  expect(hints.match('513')).toBe(true);
+  expect(hints.discover(['a'])).toEqual(['a']);
+});
+
+it('offers the ninth unresolved graph while registrations arrive between ticks', async () => {
+  const agent = await DKGAgent.create({ name: 'RegistrationRotation', chainAdapter: new MockChainAdapter(),
+    rfc64CatalogActivation: { enabled: false } });
+  const state = agent as unknown as TimerInternals;
+  state.subscribedContextGraphs.clear();
+  for (let n = 0; n < 9; n++) state.subscribedContextGraphs.set('ui-' + n, { subscribed: true, syncMode: 'on-demand' });
+  const execute = vi.spyOn(agent, 'executeVmReconcileForCg').mockImplementation(async (contextGraphId, source) => ({
+    contextGraphId, source, onChainId: '42', status: 'current', attempted: true,
+    headOrdinal: 0, watermarkBefore: 0, watermarkAfter: 0, reconciledOrdinals: 0, unresolvedOrdinals: 0,
+  }));
+  const runtime = agent.ensureVmReconcileScheduling();
+  try {
+    for (let tick = 0; tick < 2; tick++) {
+      const before = execute.mock.calls.length;
+      await agent.handleKARegisteredNudge(String(100 + tick), 1n, createOperationContext('system'));
+      state.scheduleVmReconcileSweep();
+      await runtime.waitForIdle();
+      expect(execute.mock.calls.length - before).toBeLessThanOrEqual(8);
+    }
+    expect(execute).toHaveBeenCalledWith('ui-8', 'live');
+  } finally { await runtime.close(); await agent.stop(); }
 });
 
 it('keeps newer registration evidence across an older pinned read and a failed provider', async () => {
@@ -326,15 +355,21 @@ it('keeps newer registration evidence across an older pinned read and a failed p
   hints.observe('42', 101);
   expect(hints.match('42')).toBe(true);
   expect(hints.match('42')).toBe(false);
-  const first = hints.count(42n, chain);
+  const observed = hints.lookup(42n);
+  const count = () => readVmInventoryCount(42n, chain, hints.lookup(42n));
+  const first = count();
   hints.observe('42', 105);
   hints.observe('42', 102);
   pending.resolve(1n);
   expect(await first).toBe(1);
-  await expect(hints.count(42n, chain)).rejects.toThrow('tip behind');
-  expect(await hints.count(42n, chain)).toBe(2);
+  hints.acknowledge(42n, observed);
+  await expect(count()).rejects.toThrow('tip behind');
+  expect(await count()).toBe(2);
   expect(pinned.mock.calls).toEqual([[42n, 103], [42n, 105], [42n, 105]]);
-  expect(await hints.count(42n, chain)).toBe(3);
+  pinned.mockResolvedValueOnce(1n);
+  await expect(count()).rejects.toThrow('fell behind an unfinished registration');
+  hints.acknowledge(42n, hints.lookup(42n));
+  expect(await count()).toBe(3);
 });
 
 it('retries a stale count equal to the watermark until the chain covers the registration', async () => {
@@ -403,8 +438,50 @@ it.each([true, false])('retains registrations through same-instance startup (alr
     state.scheduleVmReconcileSweep();
     await state.vmReconcileScheduling!.waitForIdle('ui');
     expect(ordinal).toHaveBeenCalledOnce();
-    expect(pinned).toHaveBeenCalledWith(42n, expect.any(Number));
+    const eventBlock = intake.mock.calls[0]![4];
+    expect(eventBlock).toEqual(expect.any(Number));
+    expect(pinned.mock.calls[0]![1]).toBeGreaterThanOrEqual(eventBlock!);
     expect(row.onChainId).toBe('42');
     expect(row.lastReconciledOrdinal).toBe(1);
   } finally { vi.restoreAllMocks(); await agent.stop(); }
+}, 30_000);
+
+it('restores an unfinished registration after its event has been checkpointed', async () => {
+  const chain = new MockChainAdapter();
+  const count = vi.spyOn(chain, 'getContextGraphKCCountAtBlock').mockRejectedValue(new Error('node lagging'));
+  const cursors = new Map<string, number>();
+  Object.assign(chain, { getBlockNumber: async () => 10 });
+  const agent = await DKGAgent.create({ name: 'Checkpoint', listenHost: '127.0.0.1', chainAdapter: chain,
+    chainEventCursorStore: {
+      loadLane: async lane => cursors.get(lane),
+      saveLane: async (lane, block) => { cursors.set(lane, block); },
+    },
+    rfc64CatalogActivation: { enabled: false } });
+  const state = agent as unknown as TimerInternals;
+  const startup = Object.getOwnPropertyDescriptor(DKGAgentBase, 'VM_RECONCILE_STARTUP_MAX_DELAY_MS')!;
+  Object.defineProperty(DKGAgentBase, 'VM_RECONCILE_STARTUP_MAX_DELAY_MS', { ...startup, value: 1 });
+  try {
+    const sub = { subscribed: true, syncMode: 'on-demand', synced: false, onChainId: '42', lastReconciledOrdinal: 0 };
+    state.subscribedContextGraphs.set('checkpoint', sub);
+    vi.spyOn(agent, 'canReadContextGraph').mockResolvedValue(true);
+    const ordinal = vi.spyOn(agent, 'reconcileChainOrdinal').mockResolvedValue({ status: 'reconciled', blockNumber: 1 });
+    const intake = vi.spyOn(agent, 'handleKARegisteredNudge');
+    chain.__emitKARegisteredToContextGraph(42n, 3n);
+    await agent.start();
+    await vi.waitFor(() => expect(count).toHaveBeenCalled(), { timeout: 5000 });
+    await state.vmReconcileScheduling!.waitForIdle();
+    expect(intake).toHaveBeenCalledOnce();
+    expect(ordinal).not.toHaveBeenCalled();
+    expect(cursors.get('vmReconcile')).toBeGreaterThanOrEqual(intake.mock.calls[0]![4]!);
+    await agent.stop();
+    count.mockResolvedValue(1n);
+    await agent.start();
+    await vi.waitFor(() => expect(sub.lastReconciledOrdinal).toBe(1), { timeout: 5000 });
+    expect(ordinal).toHaveBeenCalledOnce();
+    expect(intake).toHaveBeenCalledOnce();
+  } finally {
+    Object.defineProperty(DKGAgentBase, 'VM_RECONCILE_STARTUP_MAX_DELAY_MS', startup);
+    vi.restoreAllMocks();
+    await agent.stop();
+  }
 }, 30_000);

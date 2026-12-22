@@ -1074,7 +1074,7 @@ describe('VmReconcileDispatcher scheduling', () => {
       seen.push(key + '/' + source);
       if (key === 'ui') await gate.promise;
     }, () => {}, { concurrency: 1, maxPending: 1, periodicBoundBatchSize: 1 });
-    const targets = { bound: ['ui', 'bound'], unbound: ['idle'], liveOnly: ['ui', 'idle'],
+    const targets = { periodicBound: ['bound'], periodicUnbound: [], discovery: ['idle'], liveOnly: ['ui', 'idle'],
       liveBindings: new Map<string, string>(), isLifecycleCurrent: () => true };
     runtime.timerTick(targets, new Set(['ui']), () => false);
     const complete = runtime.completeSweep(['explicit'], [], () => true);

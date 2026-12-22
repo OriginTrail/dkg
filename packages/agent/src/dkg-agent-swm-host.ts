@@ -556,6 +556,7 @@ import type { CuratorPeerIdsResolution } from './dkg-agent-lifecycle.js';
 import type {
   ContextGraphBindingTarget,
 } from './context-graph-binding-state.js';
+import { readVmInventoryCount } from './internal/vm-registration-inventory.js';
 import { resolveExactBatchStreamEnabled, resolveVmReconcilerEnabled } from './sync/backpressure.js';
 import { mapWithConcurrencyDrained } from './map-with-concurrency.js';
 import { VM_RECOVERY_SYNC_PRIORITY } from './sync/catchup-policy.js';
@@ -4393,6 +4394,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         ahead: new Map(target.cursor.ahead),
         scanOrdinal: target.cursor.scanOrdinal,
       };
+      const registration = this.vmRegistrationHints?.lookup(target.onChainCgId);
       let pendingWatermark: number | undefined;
       let result: VmReconcileEngineResult;
       let engineTimings: ReconcilePassTimings | undefined;
@@ -4456,6 +4458,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       target.cursor.ahead = new Map(workingCursor.ahead);
       target.cursor.scanOrdinal = workingCursor.scanOrdinal;
       const response = this.toContextGraphReconcileResult(localCgId, source, target, result);
+      if (response.status === 'current' && !result.pending) this.vmRegistrationHints?.acknowledge(target.onChainCgId, registration);
       this.emitVmReconcileTelemetry(localCgId, target, result, response.status);
       observeVmRecoveryTiming(() => {
         const timings = engineTimings;
@@ -5048,7 +5051,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     );
     return {
       getKCCount: async (cg) => {
-        const head = await this.vmRegistrationHints.count(cg, this.chain);
+        const head = await readVmInventoryCount(cg, this.chain, this.vmRegistrationHints?.lookup(cg));
         if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
         if (!Number.isSafeInteger(head) || head < 0) {
           throw new Error(`Invalid on-chain KC count for context graph "${localCgId}": ${head}`);
@@ -5789,11 +5792,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
 
   closeVmReconcileRotationState(this: DKGAgent): void {
     this.vmReconcileRotationClosed = true;
-    this.vmRegistrationHints?.clear();
+    this.vmRegistrationHints?.restart();
     this.vmReconcileScheduling?.resetSweep();
-    // Some lifecycle tests intentionally construct a narrow partial agent
-    // without running the base constructor. Shutdown must remain best-effort
-    // for that supported test seam and never mask later teardown failures.
     this.vmReconcileRotationPolicy?.clear();
     this.vmReconcileTransportBudgetPolicy?.clear();
     this.vmReconcileStreamSetbackPolicy?.clear();

@@ -605,7 +605,7 @@ export class VmReconcileSchedulingRuntime<T> {
     this.dispatcher.nudgeLive(key);
   }
 
-  timerTick(targets: { bound: string[]; unbound: string[]; liveOnly: string[]; liveBindings: Map<string, string>; registrations?: VmRegistrationHints;
+  timerTick(targets: { periodicBound: string[]; periodicUnbound: string[]; discovery: string[]; liveOnly: string[]; liveBindings: Map<string, string>; registrations?: VmRegistrationHints;
     isLifecycleCurrent: () => boolean }, due: ReadonlySet<string>, refreshing: (key: string) => boolean): void {
     if (!targets.isLifecycleCurrent()) return;
     const registrations = targets.registrations;
@@ -613,14 +613,11 @@ export class VmReconcileSchedulingRuntime<T> {
       for (const [key, id] of targets.liveBindings) {
         if (registrations.match(id)) this.dispatcher.remember(key);
       }
-      const live = new Set(targets.liveOnly);
-      const candidates = registrations.discover(targets.unbound.filter(key => live.has(key)));
+      const candidates = registrations.discover(targets.discovery);
       for (const key of candidates) this.dispatcher.remember(key);
     }
     this.revisitLiveOnly(targets.liveOnly, due, refreshing);
-    const idle = new Set(targets.liveOnly);
-    this.scheduleSweep(targets.bound.filter(key => !idle.has(key)),
-      targets.unbound.filter(key => !idle.has(key)), targets.isLifecycleCurrent);
+    this.scheduleSweep(targets.periodicBound, targets.periodicUnbound, targets.isLifecycleCurrent);
   }
 
   revisitLiveOnly(keys: readonly string[], due: ReadonlySet<string>, refreshing: (key: string) => boolean): void {

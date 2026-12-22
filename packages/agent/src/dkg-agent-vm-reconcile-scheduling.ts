@@ -18,7 +18,8 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
   }
 
   protected selectVmReconcileTargets(this: DKGAgent) {
-    const bound = new Set<string>();
+    const bound: string[] = [];
+    const periodicBound: string[] = [], periodicUnbound: string[] = [], discovery: string[] = [];
     const liveOnly: string[] = [];
     const liveBindings = new Map<string, string>();
     const unbound: string[] = [];
@@ -36,17 +37,20 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
       // Unbound local creations and accepted off-chain authorities have no VM inventory.
       if (!binding && this.localContextGraphProvenance.hasLocalCreate(localCgId)) continue;
       if (binding?.bindingKind !== 'authoritative' && this.hasAcceptedRfc64UnregisteredAuthorityV1(localCgId)) continue;
-      if (catalog.has(localCgId) || binding) bound.add(localCgId);
-      else if (sub?.subscribed) unbound.push(localCgId);
-      if (!catalog.has(localCgId) && this.isLiveOnlyVmTarget(localCgId)) {
+      const isBound = catalog.has(localCgId) || !!binding;
+      if (!isBound && !sub?.subscribed) continue;
+      (isBound ? bound : unbound).push(localCgId);
+      if (catalog.has(localCgId) || !this.isLiveOnlyVmTarget(localCgId)) {
+        (isBound ? periodicBound : periodicUnbound).push(localCgId);
+      } else {
         liveOnly.push(localCgId);
         if (binding?.bindingKind === 'authoritative') liveBindings.set(localCgId, binding.onChainId);
+        else if (!isBound) discovery.push(localCgId);
       }
     }
-    return {
-      liveOnly, liveBindings, registrations: this.vmRegistrationHints, bound: [...bound],
-      unbound: unbound.filter(key => !bound.has(key)),
-    };
+    return { bound, unbound, timer: {
+      liveOnly, liveBindings, discovery, registrations: this.vmRegistrationHints, periodicBound, periodicUnbound,
+    } };
   }
 
   /** Whether a graph is selected for VM reconciliation, including unbound subscriptions.
@@ -73,7 +77,7 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
   protected scheduleVmReconcileSweep(this: DKGAgent): void {
     const sweep = this.prepareVmReconcileSweep();
     if (!sweep) return;
-    sweep.scheduling.timerTick(sweep, new Set(this.vmRefreshQueue.dueContextGraphIds()), id => this.vmRefreshWorkers.has(id));
+    sweep.scheduling.timerTick({ ...sweep.timer, isLifecycleCurrent: sweep.isLifecycleCurrent }, new Set(this.vmRefreshQueue.dueContextGraphIds()), id => this.vmRefreshWorkers.has(id));
   }
 
   /** Complete one finite selected rotation and its bounded discovery allowance. */
