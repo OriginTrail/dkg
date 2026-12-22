@@ -284,6 +284,7 @@ export default defineConfig({
           // lane, on its own with fake timers; the job-level cases stay in the
           // bridge suite above.
           'test/catchup-selected-lane.test.ts',
+          'test/shared-memory-catchup-admission.test.ts',
           // A job whose graph one peer gave whole ends with the first pass of a
           // relay that keeps resetting its streams. Bridge, worker and the
           // agent's continuation policy, on fake time.

@@ -67,6 +67,8 @@ export class SelectedLaneActivationWait {
     if (wait === undefined) {
       wait = this.#poll(agent, contextGraphId);
       this.#waits.set(contextGraphId, wait);
+      const release = () => { this.#waits.delete(contextGraphId); };
+      void wait.result.then(release, release);
     }
     return await wait.result && !this.signal.aborted;
   }
@@ -75,10 +77,12 @@ export class SelectedLaneActivationWait {
     const startedAt = Date.now();
     let timer: ReturnType<typeof setTimeout>;
     let stop!: () => void;
+    let settled = false;
     const result = new Promise<boolean>((resolve, reject) => {
       const finish = (active: boolean) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
-        if (!this.#waits.delete(contextGraphId)) return;
         try {
           this.logActivation?.(
             `Catch-up for "${contextGraphId}": the selected SWM lane `
@@ -98,7 +102,7 @@ export class SelectedLaneActivationWait {
               schedule();
             } else finish(state === 'selected');
           } catch (error) {
-            this.#waits.delete(contextGraphId);
+            settled = true;
             reject(error);
           }
         }, Math.min(this.pollMs, Math.max(0, remaining)));
@@ -136,8 +140,8 @@ export async function dispatchSelectedCatchup(
   const inactive = { kind: 'inactive' } as const;
   const refused = { kind: 'lease-refused' } as const;
   let selectedRefused = false;
-  let needActivation = false;
-  let remaining = 2;
+  let next: 'check-permission' | 'await-activation' = 'check-permission';
+  let checksLeft = 2;
   let waited = false;
   // One selected attempt, two permission checks and a single activation
   // window. A preempted grant is never reused after authority withdraws.
@@ -145,6 +149,9 @@ export async function dispatchSelectedCatchup(
     if (selectedCatchupState(agent, graph) === 'selected') {
       if (signal.aborted) return inactive;
       if (selectedRefused) return refused;
+      // Starting selected work consumes any outstanding activation request.
+      // A revoked lease can only fall back through a new permission check.
+      next = 'check-permission';
       try {
         const result = await agent.syncSelectedSharedMemoryFromPeerDetailed(peerId, [graph], {
           ...admission, selectedSwmPriority: true,
@@ -159,20 +166,21 @@ export async function dispatchSelectedCatchup(
         continue;
       }
     }
-    if (needActivation) {
+    if (next === 'await-activation') {
       if (waited || !await activation.waitForActivation(agent, graph)) return inactive;
       waited = true;
-      needActivation = false;
+      next = 'check-permission';
       continue;
     }
-    if (!remaining) return selectedRefused ? refused : inactive;
-    remaining--;
+    if (!checksLeft) return selectedRefused ? refused : inactive;
+    checksLeft--;
     const check = await tryDispatchLegacyCatchup(agent, graph,
       () => agent.syncSharedMemoryFromPeerDetailed(peerId, [graph], admission), () => signal.aborted);
     if (check.kind === 'dispatched') return { kind: 'legacy-shared-memory-fallback', shared: check.value };
     if (signal.aborted) return inactive;
-    needActivation = check.kind !== 'preempted' || remaining === 0;
-    if (selectedRefused && needActivation) return refused;
+    if (check.kind === 'preempted' && checksLeft > 0) continue;
+    if (selectedRefused) return refused;
+    next = 'await-activation';
   }
   return inactive;
 }

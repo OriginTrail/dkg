@@ -289,8 +289,8 @@ describe('WorkerCatchupRunner selected SWM bridge', () => {
     });
     const reply = await invokeThroughBridge(agent, 'syncSharedMemory', ['peer', 'cg', undefined, undefined, true]);
     expect(selected).toHaveBeenCalledTimes(1);
-    expect(reply.result).toMatchObject(checks === 1 ? { kind: 'legacy-shared-memory-fallback' }
-      : { kind: 'catchup-plane-not-attempted', reason: 'selected-lane-refused' });
+    if (checks === 1) expect(reply.result).toMatchObject({ kind: 'legacy-shared-memory-fallback' });
+    else expect(reply.result).toEqual({ kind: 'catchup-plane-not-attempted', reason: 'selected-lane-refused' });
     expect(permission).toHaveBeenCalledTimes(2);
     expect(calls.shared).toHaveLength(checks === 1 ? 1 : 0);
   });
@@ -598,6 +598,29 @@ describe('WorkerCatchupRunner selected SWM bridge', () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it.each([true, false])('checks fresh permission after activation during a denial and lease loss (grant=%s)', async grant => {
+    let active = false;
+    const permission = vi.fn(async () => grant).mockImplementationOnce(async () => {
+      active = true;
+      return false;
+    });
+    const selected = vi.fn(async () => {
+      active = false;
+      throw new Rfc64SwmRecoveryTargetRevokedErrorV1('cg');
+    });
+    const { agent, calls } = bridgeAgent({
+      canUseLegacySharedMemorySyncForContextGraphV1: permission,
+      syncSelectedSharedMemoryFromPeerDetailed: selected,
+      resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => ({ lane: active ? 'selected-public' : null, active }),
+    });
+    const reply = await invokeThroughBridge(agent, 'syncSharedMemory', ['peer', 'cg', undefined, undefined, true]);
+    if (grant) expect(reply.result).toMatchObject({ kind: 'legacy-shared-memory-fallback' });
+    else expect(reply.result).toEqual({ kind: 'catchup-plane-not-attempted', reason: 'selected-lane-refused' });
+    expect(permission).toHaveBeenCalledTimes(2);
+    expect(selected).toHaveBeenCalledOnce();
+    expect(calls.shared).toHaveLength(grant ? 1 : 0);
+  });
+
   it.each([true, false])('rechecks permission after preemption of a refused lease (fresh grant=%s)', async grant => {
     let active = true;
     const permission = vi.fn(async () => {
@@ -618,8 +641,8 @@ describe('WorkerCatchupRunner selected SWM bridge', () => {
       },
     });
     const reply = await invokeThroughBridge(agent, 'syncSharedMemory', ['peer', 'cg', undefined, undefined, true]);
-    expect(reply.result).toMatchObject(grant ? { kind: 'legacy-shared-memory-fallback' }
-      : { kind: 'catchup-plane-not-attempted', reason: 'selected-lane-refused' });
+    if (grant) expect(reply.result).toMatchObject({ kind: 'legacy-shared-memory-fallback' });
+    else expect(reply.result).toEqual({ kind: 'catchup-plane-not-attempted', reason: 'selected-lane-refused' });
     expect(permission).toHaveBeenCalledTimes(2);
     expect(selected).toHaveBeenCalledOnce();
     expect(calls.shared).toHaveLength(grant ? 1 : 0);
