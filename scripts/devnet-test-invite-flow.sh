@@ -475,12 +475,9 @@ hr "Step 7 — N2 subscribes after approval (retry bounded authority reads)"
 # but a just-started devnet may still have a cold finalized authority index.
 # Retry only the documented transient 503; a foreground job's zero delta
 # needs exact historical data in the member's backing store before it passes.
-catchup_job=$(devnet_expect_subscription "$N2" "$CG_ID") ||
-  fail "N2 did not subscribe after approval"
+catchup_resp=$(devnet_approved_catchup "$N2" "$CG_ID") ||
+  fail "N2 did not subscribe and finish the approved historical catch-up"
 ok "N2 subscribed to the registered graph"
-
-catchup_resp=$(devnet_approved_catchup "$N2" "$CG_ID" "$catchup_job") ||
-  fail "approved member's historical catch-up did not complete"
 historical_synced=$(echo "$catchup_resp" | jq_field result.sharedMemorySynced)
 if ! [[ "$historical_synced" =~ ^[1-9][0-9]*$ ]]; then
   # The on-connect lane can deliver SWM independently of this foreground

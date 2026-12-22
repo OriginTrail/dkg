@@ -9,7 +9,16 @@ const helper = fileURLToPath(new URL('../../devnet-subscription-helpers.sh', imp
 const denied = { code: 'CONTEXT_GRAPH_READ_DENIED' };
 const pending = { code: 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE' };
 
-for (const [status, body, expected] of [
+const release = { version: '10.2.2', commit: '53646b80c47a1041b10b8b773c196bc48146b62e' };
+const legacy = { error: 'This node has no agent authorized to read this project. Ask the curator to invite an agent first.' };
+
+for (const [status, body, expected, build] of [
+  [403, legacy, 'denied', release],
+  [403, { error: `Your agent (0x${'a'.repeat(40)}) is not authorized to read this project. Ask the curator to invite you first.` }, 'denied', release],
+  [403, legacy, undefined, { ...release, version: '10.2.3' }],
+  [403, legacy, undefined, { ...release, commit: 'different' }],
+  [403, { error: 'no access' }, undefined, release],
+  [403, { ...legacy, code: 'OTHER' }, undefined, release],
   [403, { ...denied, error: 'changed copy' }, 'denied'],
   [503, pending, 'retry'],
   [200, { subscribed: 'cg' }, 'subscribed'],
@@ -28,6 +37,11 @@ for (const [status, body, expected] of [
 ]) {
   test(`subscription HTTP ${status} ${JSON.stringify(body)}`, async t => {
     const server = createServer(async (request, response) => {
+      if (request.url === '/api/status') {
+        assert.equal(request.method, 'GET');
+        assert.equal(request.headers.authorization, 'Bearer test');
+        return response.end(JSON.stringify(build));
+      }
       if (!status) return request.socket.destroy();
       assert.equal(request.method, 'POST');
       assert.equal(request.url, '/api/context-graph/subscribe');
@@ -72,11 +86,12 @@ for (const exit of [0, 28]) {
   });
 }
 
-for (const [initial, expected, status, data, shared, calls, failure, graph = 'cg', job = 'job-a'] of [
+for (const [initial, expected, status, data, shared, calls, failure, graph = 'cg', job = 'job-a', jobStatus] of [
   ['denied', 'denied', '', 0, 0, 'probe'],
   ['denied', 'subscribed', '', 0, 0, 'probe', /Expected subscribed .* observed denied/],
   ['retry', 'subscribed', '', 0, 0, 'probe sleep probe'],
   ['subscribed', 'denied', 'denied', 0, 0, 'probe catchup'],
+  ['subscribed', 'denied', 'unreachable', 0, 0, 'probe catchup', /Catch-up partial/, 'cg', 'job-a', 'partial'],
   ['subscribed', 'denied', 'denied', 0, 0, 'probe catchup', /did not match the requested graph and job/, 'other', 'job-a'],
   ['subscribed', 'denied', 'denied', 0, 0, 'probe catchup', /did not match the requested graph and job/, 'cg', 'job-b'],
   ['subscribed', 'denied', 'denied', 1, 0, 'probe catchup', /denied .*dataSynced=1/],
@@ -123,7 +138,7 @@ for (const [initial, expected, status, data, shared, calls, failure, graph = 'cg
       if [ "$3" = subscribed ]; then devnet_expect_subscription node cg
       else devnet_expect_refusal node cg 15 1; fi
     `, 'test', helper, initial, expected], { encoding: 'utf8',
-      env: { PATH: process.env.PATH, BODY: JSON.stringify({ status, contextGraphId: graph, jobId: job,
+      env: { PATH: process.env.PATH, BODY: JSON.stringify({ status, jobStatus, contextGraphId: graph, jobId: job,
         result: { dataSynced: data, sharedMemorySynced: shared } }) } });
     assert.equal(result.status, initial === 'always' ? 2 : failure ? 1 : 0, result.stderr);
     if (failure) assert.match(result.stderr, failure);
@@ -143,13 +158,19 @@ test('an expired deadline never starts a catch-up request', () => {
   assert.doesNotMatch(result.stderr, /unexpected/);
 });
 
-test('a matching unreachable result is distinct from denial and from partial transfer', () => {
-  const classify = dataSynced => spawnSync('bash', ['-c', 'source "$1"; devnet_catchup_verdict cg job-a', 'test', helper], {
-    encoding: 'utf8', input: JSON.stringify({ status: 'unreachable', contextGraphId: 'cg', jobId: 'job-a',
-      result: { dataSynced, sharedMemorySynced: 0 } }),
-  });
-  assert.equal(classify(0).stdout.trim(), 'unreachable');
-  assert.match(classify(1).stderr, /dataSynced=1/);
+test('refusal requests receive only the time left on the deadline', () => {
+  const result = spawnSync('bash', ['-c', `
+    source "$1"
+    TOKEN=test
+    clock=0
+    devnet_poll_clock() { echo "$clock"; }
+    sleep() { clock=$((clock + $1)); }
+    devnet_capture() { echo "limit $DKG_OBSERVATION_MAXTIME" >&2; printf '0\\n503\\n{}'; }
+    devnet_check_catchup_denied node cg job-a 5 2
+  `, 'test', helper], { encoding: 'utf8', timeout: 5000 });
+  assert.equal(result.status, 1);
+  assert.deepEqual(result.stderr.match(/limit \d+/g), ['limit 5', 'limit 3', 'limit 1']);
+  assert.match(result.stderr, /Timed out/);
 });
 
 test('one exhausted authority retry preserves the transient exit code', () => {
@@ -165,10 +186,15 @@ test('one exhausted authority retry preserves the transient exit code', () => {
 const job = (jobId, status) => ({ contextGraphId: 'cg', jobId, status,
   result: { dataSynced: 0, sharedMemorySynced: 0 } });
 const subscribed = jobId => ({ subscribed: 'cg', catchup: { jobId } });
-const approved = 'id=$(devnet_expect_subscription "$2" cg) && devnet_approved_catchup "$2" cg "$id" 4 0';
+const approved = 'devnet_approved_catchup "$2" cg 4 0';
 const refusal = 'devnet_check_catchup_denied "$2" cg a 5 0';
 
 for (const [name, command, sequence, expected, exit = 0] of [
+  ['approved job lost on restart', approved, [subscribed('a'), 404, subscribed('b'), job('b', 'done')],
+    ['subscribe', 'a', 'subscribe', 'b']],
+  ['lost refusal job', refusal, [404], ['a'], 1],
+  ['permanent refusal poll error', refusal, [403], ['a'], 1],
+  ['permanent approved poll error', approved, [subscribed('a'), 403], ['subscribe', 'a'], 1],
   ['approved replacement', approved, [subscribed('a'), job('a', 'deferred'), subscribed('b'), job('b', 'done')],
     ['subscribe', 'a', 'subscribe', 'b']],
   ['authority unavailable on replacement', approved, [subscribed('a'), job('a', 'deferred'), 503, job('a', 'done')],
@@ -197,7 +223,8 @@ for (const [name, command, sequence, expected, exit = 0] of [
       const reply = sequence[calls.length];
       calls.push(post ? 'subscribe' : url.searchParams.get('jobId'));
       if (reply === 'reset') return request.socket.destroy();
-      response.writeHead(reply === 503 ? 503 : 200);
+      response.writeHead(typeof reply === 'number' ? reply : 200);
+      if (reply === 404) return response.end(JSON.stringify({ error: 'Catch-up job "a" not found' }));
       response.end(JSON.stringify(reply === 503 ? pending : reply));
     });
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
