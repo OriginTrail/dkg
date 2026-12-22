@@ -295,6 +295,7 @@ type VerifiedGraphScopedConfirmation =
       txHash: string;
       publisherAddress: string;
       blockNumber: number;
+      verifiedAssertionVersion?: string;
       materializedVersion: MaterializedVersion;
     }
   | {
@@ -1632,6 +1633,7 @@ export class FinalizationHandler {
       confirmation: {
         kind: 'transaction',
         txHash: trustedAssertionEvidence.transactionHash,
+        verifiedAssertionVersion: trustedAssertionEvidence.assertionVersion,
         publisherAddress: evidencePublisherAddress,
         blockNumber: evidenceBlockNumber,
         materializedVersion,
@@ -1911,6 +1913,7 @@ export class FinalizationHandler {
       confirmation: {
         kind: 'transaction',
         txHash: evidence.transactionHash,
+        verifiedAssertionVersion: evidence.assertionVersion,
         publisherAddress: evidence.publisherAddress,
         blockNumber: evidence.blockNumber,
         materializedVersion: { blockNumber: evidence.blockNumber, txIndex: evidence.txIndex },
@@ -1995,11 +1998,7 @@ export class FinalizationHandler {
     const outcome = await withMaterializationLock(metaGraph, scope.ual, async () => {
       const currentAssertion = await readCurrentAssertionVersion(this.store, metaGraph, scope.ual);
       if (currentAssertion !== undefined && currentAssertion > BigInt(scope.assertionVersion)) return 'stale' as const;
-      const currentMaterializedVersion = await readMaterializedVersion(
-        this.store,
-        metaGraph,
-        scope.ual,
-      );
+      const currentMaterializedVersion = await readMaterializedVersion(this.store, metaGraph, scope.ual);
       const confirmedAssertionVersion = source === 'chain-reconcile' || contentAlreadyMaterialized
         ? await this.confirmedGraphScopedAssertionVersionForRoot({
           contextGraphId,
@@ -2021,7 +2020,9 @@ export class FinalizationHandler {
         return 'stale' as const;
       }
       const preserveConfirmedMetadata = confirmedAssertionVersion !== undefined
-        && confirmedAssertionVersion !== scope.assertionVersion;
+        && confirmedAssertionVersion !== scope.assertionVersion
+        && !(confirmation.kind === 'transaction' && confirmation.verifiedAssertionVersion === scope.assertionVersion
+          && BigInt(confirmedAssertionVersion) < BigInt(scope.assertionVersion));
       const metadataAccessPolicy = source === 'chain-reconcile'
         && requestedAccess === undefined
         ? 'ownerOnly'
@@ -2029,10 +2030,8 @@ export class FinalizationHandler {
       const metadataAllowedPeers = metadataAccessPolicy === 'allowList'
         ? safeAccess.allowedPeers
         : [];
-      // A chain sweep knows the latest root, but not which assertion version or
-      // access envelope produced it. Identical-content updates share a root and
-      // physical VM graph, so a newer mutable head must not broaden confirmed
-      // access metadata without assertion-specific finalization evidence.
+      // Same-root updates share a VM graph. Only a verified receipt for the
+      // incoming assertion can advance policy here. A sweep only knows the root.
       if (preserveConfirmedMetadata) {
         if (!contentAlreadyMaterialized) {
           const vmQuads = verifiedQuads.map((quad) => ({ ...quad, graph: vmGraph }));

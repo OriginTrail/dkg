@@ -6315,7 +6315,7 @@ export class DKGPublisher implements Publisher {
       if (retirementOnly && (!newerVersion || !headVersion || BigInt(headVersion) !== newerVersion)) return;
       const { contextGraphId, name, agentAddress, subGraphName } = target;
       const { bindings } = await preflight(recovery, () => readAssertionLifecycleRecord(this.store, contextGraphId, agentAddress, name, subGraphName));
-      const { decision, outcome: planned } = planQueuedStamp(target, { root, prior, newerRoot, newerVersion, newerShare, headVersion },
+      const { decision, outcome: planned, stamped } = planQueuedStamp(target, { root, prior, newerRoot, newerVersion, newerShare, headVersion },
         bindings, stripSparqlLiteral, !!recovery || !!retirementOnly);
       outcome = planned;
       if (!decision) return;
@@ -6329,8 +6329,8 @@ export class DKGPublisher implements Publisher {
       const archived = this.assertionRecoverySealSubject(contextGraphId, name, agentAddress, subGraphName);
       const active = await preflight(recovery, async () => retirementSeal(this.store, target, root, subject, archived,
         await this.loadAssertionSeals(contextGraphId, name, agentAddress, subGraphName), !!recovery || !!retirementOnly));
-      if (!active) {
-        outcome = undefined;
+      if (!active || active === 'archived-only') {
+        if (!active || !stamped) outcome = undefined;
         return recovery || retirementOnly ? undefined : write(true, newerRoot);
       }
       // Stage the recoverable copy first. The exact active seal is the last

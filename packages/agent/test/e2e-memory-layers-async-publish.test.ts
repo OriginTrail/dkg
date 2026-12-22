@@ -3,9 +3,10 @@ import { describe, it, expect, vi } from 'vitest';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createProvider } from '../../chain/test/evm-test-context.js';
+import { createProvider, HARDHAT_KEYS } from '../../chain/test/evm-test-context.js';
 import { ethers } from 'ethers';
 import {
+  readConfirmedGraphKnowledgeAssetMetadataEnvelope,
   FileWorkspacePublicSnapshotStore,
   TripleStoreAsyncLiftPublisher,
   type AsyncKnowledgeAssetVmPublishRecoveryEvidence,
@@ -247,7 +248,8 @@ describe('rootless graph-scoped KA lifecycle', () => {
     expect(vmRows.bindings.map((row) => row['name'])).toContain('"Queued Async VM"');
   }, 60_000);
 
-  it('recovers a real confirmed queued transaction after catalog journal refusal without another submission', async () => {
+  it.each(['catalog journal refusal', 'same-content policy update'])('recovers a real confirmed queued transaction after %s without another submission', async scenario => {
+    const update = scenario === 'same-content policy update';
     const dataDir = await mkdtemp(join(tmpdir(), 'dkg-confirmed-catalog-obligation-'));
     const publicSnapshotStore = new FileWorkspacePublicSnapshotStore(join(dataDir, 'snapshots'), undefined,
       { gc: { enabled: false } });
@@ -270,8 +272,23 @@ describe('rootless graph-scoped KA lifecycle', () => {
       await agent.assertion.write(CG_ID, name, [
         { subject: 'urn:confirmed:catalog', predicate: 'http://schema.org/name', object: '"Confirmed"' },
       ]);
-      await agent.assertion.promote(CG_ID, name);
-      const request = await agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, name);
+      await agent.assertion.promote(CG_ID, name, { accessPolicy: 'ownerOnly' });
+      const first = await agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, name);
+      if (update) {
+        expect(first.accessPolicy).toBe('ownerOnly');
+        expect((await agent.publishQueuedKnowledgeAssetVmPublish(first, {
+          quads: [{ subject: 'urn:confirmed:catalog', predicate: 'http://schema.org/name', object: '"Confirmed"', graph: '' }],
+          publisherPeerId: agent.peerId, accessPolicy: first.accessPolicy,
+        })).status).toBe('confirmed');
+        await agent.assertion.pullFrom(CG_ID, name, 'vm', { onConflict: 'replace' });
+        await agent.assertion.write(CG_ID, name, [
+          { subject: 'urn:confirmed:catalog', predicate: 'http://schema.org/name', object: '"Confirmed"' },
+        ]);
+        await agent.assertion.finalize(CG_ID, name);
+        await agent.assertion.promote(CG_ID, name, { accessPolicy: 'public' });
+      }
+      const request = update ? await agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, name) : first;
+      expect(request.sealMerkleRoot).toBe(first.sealMerkleRoot);
       const host = agent as unknown as {
         chain: import('@origintrail-official/dkg-chain').ChainAdapter;
         rfc64PersistenceV1: { finalizedPrivatePlacementRepairs: Rfc64FinalizedPrivatePlacementRepairStoreV1 };
@@ -279,7 +296,14 @@ describe('rootless graph-scoped KA lifecycle', () => {
       };
       const repairs = host.rfc64PersistenceV1.finalizedPrivatePlacementRepairs;
       const put = repairs.put.bind(repairs);
-      let refusing = true;
+      let refusing = !update;
+      if (update) {
+        const submit = host.chain.updateKnowledgeCollectionV10!.bind(host.chain);
+        vi.spyOn(host.chain, 'updateKnowledgeCollectionV10').mockImplementationOnce(async input => {
+          await submit(input);
+          throw new Error('worker interrupted before local update materialization');
+        });
+      }
       host.rfc64PersistenceV1.finalizedPrivatePlacementRepairs = Object.freeze({
         list: () => repairs.list(),
         delete: (repair) => repairs.delete(repair),
@@ -290,14 +314,15 @@ describe('rootless graph-scoped KA lifecycle', () => {
       });
       // Authority readiness is independent of recording the chain-confirmed obligation.
       vi.spyOn(host, 'resolveRfc64CatalogAuthoringLaneV1').mockImplementation(() => null);
-      const adapters = new Map([['wallet-1', host.chain]]);
+      const walletId = new ethers.Wallet(HARDHAT_KEYS.CORE_OP).address;
+      const adapters = new Map([[walletId, host.chain]]);
       const execute = vi.fn(({ request, publishOptions }) =>
         agent.publishQueuedKnowledgeAssetVmPublish(request, publishOptions));
       const publisher = new TripleStoreAsyncLiftPublisher(agent.store, {
         publicSnapshotStore,
         chainProofResolver: createChainProofResolver(adapters),
         knowledgeAssetVmPublishRecoveryResolver: async (_job, lookup) => {
-          const resolution = await host.chain.resolveCanonicalFinalizationReceipt!(lookup.txHash);
+          const resolution = await host.chain.resolveCanonicalFinalizationReceipt!(lookup.txHash, { includeKnowledgeAssetUpdates: update });
           if (resolution.status !== 'confirmed') return null;
           const receipt = resolution.receipt;
           const recovery: AsyncKnowledgeAssetVmPublishRecoveryEvidence = {
@@ -310,7 +335,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
               publisherAddress: receipt.publisherAddress as `0x${string}` },
             publishProof: { merkleRoot: ethers.hexlify(receipt.merkleRoot) as `0x${string}`,
               authorAddress: receipt.authorAddress as `0x${string}`, txIndex: receipt.txIndex,
-              operationKind: 'create' },
+              operationKind: update ? 'update' : 'create', merkleRootCount: receipt.assertionVersion?.toString() },
           };
           return recovery;
         },
@@ -321,16 +346,32 @@ describe('rootless graph-scoped KA lifecycle', () => {
         },
       });
       const jobId = await publisher.enqueueKnowledgeAssetVmPublish(request);
-      await publisher.processNext('wallet-1');
+      await publisher.processNext(walletId);
       const held = await publisher.getStatus(jobId);
       expect(held?.status).not.toBe('finalized');
       const txHash = held?.broadcast?.txHash ?? held?.recovery?.txHashChecked;
       if (txHash === undefined) throw new Error(JSON.stringify(held));
       expect(txHash).toMatch(/^0x[0-9a-f]{64}$/i);
-      const canonical = await host.chain.resolveCanonicalFinalizationReceipt!(txHash!);
+      const canonical = await host.chain.resolveCanonicalFinalizationReceipt!(txHash!, { includeKnowledgeAssetUpdates: update });
       expect(canonical.status).toBe('confirmed');
       if (canonical.status !== 'confirmed') throw new Error('expected real confirmed receipt');
       expect(canonical.receipt.kaId.toString()).toBe(request.seal.reservedKaId);
+      if (update) {
+        const metadata = () => readConfirmedGraphKnowledgeAssetMetadataEnvelope(agent.store,
+          { contextGraphId: CG_ID, ual: request.kaUal! });
+        const policy = () => agent.store.query(`SELECT ?policy WHERE { GRAPH <${contextGraphMetaUri(CG_ID)}> {
+          <${request.kaUal}> <http://dkg.io/ontology/accessPolicy> ?policy } }`);
+        expect(await metadata()).toMatchObject({ state: 'confirmed', envelope: { assertionVersion: '1' } });
+        expect(await policy()).toMatchObject({ bindings: [{ policy: '"ownerOnly"' }] });
+        expect(canonical.receipt.assertionVersion).toBe(2n);
+        expect(await publisher.recover()).toBe(1);
+        expect((await publisher.getStatus(jobId))?.status).toBe('finalized');
+        expect(await metadata()).toMatchObject({ state: 'confirmed', envelope: { assertionVersion: '2' } });
+        expect(await policy()).toMatchObject({ bindings: [{ policy: '"public"' }] });
+        expect(execute).toHaveBeenCalledOnce();
+        expect(host.chain.updateKnowledgeCollectionV10).toHaveBeenCalledOnce();
+        return;
+      }
       expect(repairs.list()).toEqual([]);
       const provider = createProvider();
       const signed = await provider.getTransaction(txHash!);
@@ -342,7 +383,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
       expect((await publisher.getStatus(jobId))?.status).toBe('finalized');
       expect(repairs.list()).toHaveLength(1);
       expect(repairs.list()[0]).toMatchObject({ version: 2, inventoryScope: null, kaUal: request.kaUal });
-      expect(await publisher.processNext('wallet-1')).toBeNull();
+      expect(await publisher.processNext(walletId)).toBeNull();
       expect(execute).toHaveBeenCalledTimes(1);
       expect(await provider.getTransactionCount(signed!.from)).toBe(nonceAfterConfirmation);
 

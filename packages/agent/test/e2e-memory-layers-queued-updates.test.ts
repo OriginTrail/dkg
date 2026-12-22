@@ -252,11 +252,20 @@ describe('queued named KA UPDATE retry [GH#2482]', () => {
       const cleanup = recipientCleanupFor(agent);
       const clear = cleanup.clear.bind(cleanup);
       let release: (() => void) | undefined;
-      const observe = vi.spyOn(cleanup, 'clear').mockImplementationOnce(async run => {
-        // Hold this specific clear until the replacement exists, even on a slow runner.
-        await new Promise<void>(resolve => { release = resolve; });
-        return clear(run);
-      });
+      const guard = agent.publisher.withCurrentPublishedShare.bind(agent.publisher);
+      const erase = vi.spyOn(agent.publisher, 'clearPublishedKnowledgeAssetSwm');
+      const observe = phase === 'promoted'
+        ? vi.spyOn(agent.publisher, 'withCurrentPublishedShare').mockImplementationOnce((target, run) =>
+          guard(target, async alias => {
+            // Real ownership was granted for v2. Start a reader before the
+            // mutation so this attempt drops its locks and v3 can take over.
+            release = cleanup.protectLastRead();
+            await run(alias);
+          }))
+        : vi.spyOn(cleanup, 'clear').mockImplementationOnce(async run => {
+          await new Promise<void>(resolve => { release = resolve; });
+          return clear(run);
+        });
       const pending = queue.processNext('wallet-1');
       try {
         await vi.waitFor(() => expect(release).toBeDefined(), { timeout: 15_000 });
@@ -347,9 +356,14 @@ describe('queued named KA UPDATE retry [GH#2482]', () => {
           }
         }
       } finally {
-        observe.mockRestore();
         release?.();
         await pending;
+        if (phase === 'promoted') {
+          expect(observe.mock.calls.length).toBeGreaterThanOrEqual(2);
+          expect(erase).not.toHaveBeenCalled();
+        }
+        observe.mockRestore();
+        erase.mockRestore();
       }
       expect(await pending).toMatchObject({ status: 'finalized', jobId, inclusion: expect.anything() });
       expect(settlement).toHaveBeenCalledOnce();
@@ -398,6 +412,22 @@ describe('queued named KA UPDATE retry [GH#2482]', () => {
       expect(done, JSON.stringify(done?.failure)).toMatchObject({ jobId: nextJob, status: 'finalized' });
       expect((await agent.assertion.history(cg, name)).vmCurrentAssertion).toBe(next.sealMerkleRoot.slice(2));
       expect(settlement.mock.calls.at(-1)?.[2]).toMatchObject({ priorAssertion: next.vmCurrentAssertion });
+      if (phase === 'same-content') {
+        // v3 is confirmed with v2's content. A delayed v2 must fail preflight.
+        const execute = vi.fn(async () => { throw new Error('unexpected stale submission'); });
+        const late = new TripleStoreAsyncLiftPublisher(agent.store, {
+          graphUri: 'urn:test:stale-v2-job',
+          knowledgeAssetVmPublishHandler: {
+            preflight: ({ request }) => agent.preflightQueuedKnowledgeAssetVmPublishExecution(request),
+            execute,
+          },
+        });
+        const lateJob = await late.enqueueKnowledgeAssetVmPublish(intent);
+        expect(await late.processNext('wallet-2')).toMatchObject({
+          jobId: lateJob, status: 'failed', failure: { code: 'publish_intent_stale' },
+        });
+        expect(execute).not.toHaveBeenCalled();
+      }
       // Replaying the older stamp after v3 is confirmed must not move VM backwards.
       const stale = vi.fn(async () => {});
       await agent.publisher.stampQueuedPublication({

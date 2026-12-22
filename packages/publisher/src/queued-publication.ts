@@ -4,6 +4,7 @@ import { tryWithKeyedLocks, withKeyedLocks, swmKaWriteLockKey } from './keyed-lo
 import { assertionLifecycleWriteLockKey } from './store-write-locks.js';
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import { VM_CURRENT_ASSERTION_PRED, WM_CURRENT_ASSERTION_PRED, SWM_CURRENT_ASSERTION_PRED, RESERVED_UAL_PRED, readConfirmedGraphKnowledgeAssetMetadataEnvelope, toHex, withMaterializationLock } from './metadata.js';
+import { SWM_SHARE_COMPLETE_PRED } from './shared-memory-author-seal.js';
 import { workspaceHeadIncludesShareOperationId } from './workspace-operation-equivalence.js';
 import type { KnowledgeAssetWorkspaceHead } from './workspace-resolution.js';
 
@@ -76,7 +77,13 @@ export function planQueuedStamp(
     && read(VM_CURRENT_ASSERTION_PRED)?.replace(/^0x/i, '').toLowerCase() === current.newerRoot
     && read('http://dkg.io/ontology/shareOperationId') !== target.shareOperationId;
   const outcome = decision ? 'completed' as const : obsolete ? 'obsolete' as const : undefined;
-  return { decision, outcome };
+  // The last store delete may have committed before the process could
+  // acknowledge the record. Require both the lifecycle and archive proof.
+  const stamped = retirementOnly && decision?.archive && current.newerRoot
+    && read('http://dkg.io/ontology/memoryLayer') === MemoryLayer.VerifiableMemory
+    && read(VM_CURRENT_ASSERTION_PRED)?.replace(/^0x/i, '').toLowerCase() === current.newerRoot
+    && !bindings.some(row => row.p === SWM_SHARE_COMPLETE_PRED);
+  return { decision, outcome, stamped };
 }
 
 function queuedStamp(
@@ -185,7 +192,7 @@ interface SealRecord { seal: AssertionSeal; subject: string; quads: Quad[] }
 export async function retirementSeal(
   store: TripleStore, target: QueuedPublicationTarget, root: string, subject: string, archived: string,
   candidates: SealRecord[], partial: boolean,
-): Promise<SealRecord | undefined> {
+): Promise<SealRecord | 'archived-only' | undefined> {
   const current = candidates.find(c => c.subject === subject);
   const record = current ?? (partial ? candidates.find(c => c.subject === archived) : undefined);
   if (!record || record.seal.kaUal !== target.graphScope.ual
@@ -197,7 +204,7 @@ export async function retirementSeal(
   if (result.type !== 'quads') throw new Error('Cannot read the active seal during recovery');
   const fields = new Set<string>(Object.values(ASSERTION_SEAL_PREDICATES));
   const remaining = result.quads.filter(row => fields.has(row.predicate));
-  if (!remaining.length) return;
+  if (!remaining.length) return 'archived-only';
   if (remaining.some(row => !record.quads.some(q => q.predicate === row.predicate && q.object === row.object))) return;
   // A torn deletion may have removed either signature field. The exact
   // asset, version and root also identify this archived publication. Never

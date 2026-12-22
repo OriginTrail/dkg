@@ -112,7 +112,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
     await expectSharedNames(agent, retainedRoot, 1);
   }, 60_000);
 
-  it.each(['initial', 'update', 'policy-only', 'restore', 'replay', 'partial', 'signature', 'staged', 'restart', 'restart-torn', 'archive-failure', 'rejected', 'early-rejection', 'settled', 'settled-missing', 'draft-recovery', 'draft-recovery-ordered', 'lagging', 'lagging-draft', 'duplicate'])('publishes the next named update after direct confirmation overtakes %s', async mode => {
+  it.each(['initial', 'update', 'policy-only', 'restore', 'replay', 'partial', 'signature', 'staged', 'restart', 'restart-torn', 'restart-ack', 'restart-ambiguous', 'archive-failure', 'rejected', 'early-rejection', 'settled', 'settled-missing', 'draft-recovery', 'draft-recovery-ordered', 'lagging', 'lagging-draft', 'duplicate'])('publishes the next named update after direct confirmation overtakes %s', async mode => {
     const agent = await createAgent('DirectOvertake');
     await registerGraph(agent, 'Overtaken creation');
     const name = 'direct-after-initial';
@@ -156,7 +156,14 @@ describe('rootless graph-scoped KA lifecycle', () => {
     const remove = agent.store.delete.bind(agent.store);
     const replay = mode === 'replay' || mode === 'partial' || mode === 'signature';
     const tornRestart = mode === 'restart-torn';
-    const interrupt = replay || tornRestart ? vi.spyOn(agent.store, 'delete').mockImplementation(async rows => {
+    const lostAck = mode === 'restart-ack' || mode === 'restart-ambiguous';
+    const interrupt = lostAck ? vi.spyOn(agent.store, 'delete').mockImplementation(async rows => {
+      if (rows.some(row => row.graph === 'urn:dkg:publisher:pending-retirement')) {
+        interrupted = true;
+        throw new Error('interrupted before acknowledging completed retirement');
+      }
+      return remove(rows);
+    }) : replay || tornRestart ? vi.spyOn(agent.store, 'delete').mockImplementation(async rows => {
       if (!interrupted && rows.some(row => row.subject === subject && row.predicate.endsWith('assertionVersion'))) {
         interrupted = true;
         if (mode === 'partial') await remove(rows.filter(row => row.predicate.endsWith('assertionVersion')));
@@ -429,6 +436,10 @@ describe('rootless graph-scoped KA lifecycle', () => {
         expect(await hasSeal(contextGraphPrivateUri(CG_ID), subject + '/_recovery_seal')).toMatchObject({ value: true });
         expect(await agent.store.query(`ASK { GRAPH <${contextGraphMetaUri(CG_ID)}> {
           <${subject}> <http://dkg.io/ontology/authorAttestationR> ?r } }`)).toMatchObject({ value: false });
+      } else if (lostAck) {
+        expect(interrupted).toBe(true);
+        expect(await hasSeal(contextGraphMetaUri(CG_ID), subject)).toMatchObject({ value: false });
+        expect(await agent.publisher.hasSwmShareComplete(CG_ID, name, owner)).toBe(false);
       } else expect(failedArchive).toBe(true);
       expect(await marker()).toMatchObject({ value: true });
       const store = new OxigraphStore();
@@ -456,7 +467,18 @@ describe('rootless graph-scoped KA lifecycle', () => {
       const remaining = (await pendingRecords()).filter(row => row.o !== original[0].o);
       expect(remaining).toHaveLength(tornRestart ? 1 : 0);
       if (tornRestart) expect(remaining[0].s).toBe(original[0].s);
+      if (mode === 'restart-ambiguous') {
+        // A lone root cannot establish ownership, even if it matches the archive.
+        await store.insert([{ graph: contextGraphMetaUri(CG_ID), subject,
+          predicate: 'http://dkg.io/ontology/assertionMerkleRoot', object: JSON.stringify(initialRoot) }]);
+      }
       const restarted = await createAgent('RestartedPublisher', { store });
+      if (mode === 'restart-ambiguous') {
+        expect(await pendingRecords()).toEqual(original);
+        expect(await store.query(`ASK { GRAPH <${contextGraphMetaUri(CG_ID)}> {
+          <${subject}> <http://dkg.io/ontology/assertionMerkleRoot> ?v } }`)).toMatchObject({ value: true });
+        return;
+      }
       expect(await pendingRecords()).toEqual(remaining);
       expect(await store.query(`ASK { GRAPH <${contextGraphMetaUri(CG_ID)}> {
         <${subject}> <http://dkg.io/ontology/assertionMerkleRoot> ?v } }`)).toMatchObject({ value: false });
