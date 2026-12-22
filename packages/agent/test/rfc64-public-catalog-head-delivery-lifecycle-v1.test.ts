@@ -28,7 +28,7 @@ describe('RFC-64 catalog head delivery: close', () => {
     const sends: string[] = [];
     let unwinding = 0;
     const { delivery, outcomes } = harness({
-      send: (peerId, announcement, options) => new Promise<void>((resolve, reject) => {
+      onWire: (peerId, announcement, options) => new Promise<void>((resolve, reject) => {
         sends.push(`${peerId}@${announcement.catalogVersion}`);
         if (peerId === 'quick-peer') {
           resolve();
