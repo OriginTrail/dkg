@@ -1,5 +1,6 @@
 /** Unit rows for the one lazy abort boundary (beside its module, r7 3877794566). */
 import { describe, expect, it } from 'vitest';
+import { activePhysicalOwner, withPhysicalWork } from '../src/physical-work.js';
 import { resolveWithinAbort } from '../src/abort-boundary.js';
 
 describe('resolveWithinAbort', () => {
@@ -29,4 +30,28 @@ describe('resolveWithinAbort', () => {
     expect(added).toHaveLength(1);
     expect(removed).toEqual(added);
   });
+});
+
+it('retains the physical operation after cancellation and isolates concurrent owners', async () => {
+  const controller = new AbortController();
+  const tracked: Promise<unknown>[] = [];
+  let finish!: (value: string) => void;
+  const work = new Promise<string>(resolve => { finish = resolve; });
+  const owner = (pending: Promise<unknown>) => { tracked.push(pending); };
+  const logical = withPhysicalWork(owner, async () => {
+    await Promise.resolve();
+    expect(activePhysicalOwner()).toBe(owner);
+    return resolveWithinAbort(() => work, controller.signal);
+  });
+  await withPhysicalWork(undefined, async () => {
+    await Promise.resolve();
+    expect(activePhysicalOwner()).toBeUndefined();
+  });
+  controller.abort();
+  expect(await logical).toBeNull();
+  expect(tracked).toHaveLength(1);
+  expect(tracked[0]).toBe(work);
+  finish('retired');
+  expect(await tracked[0]).toBe('retired');
+  expect(activePhysicalOwner()).toBeUndefined();
 });
