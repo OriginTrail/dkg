@@ -73,8 +73,9 @@ const STREAM_KEEP_ALIVE_ROWS = 180_000;
 /**
  * The most heap the rows a streamed read holds may take while it reads ahead of the copy, as {@link tripleHeapBytes}
  * estimates it: the next window it reads before the copy asks, and the keep-alive's batches. Past it the read waits for
- * the copy, which still reads the window it asks for whole. Rows of a few hundred characters reach
- * {@link STREAM_KEEP_ALIVE_ROWS} first; wider rows reach this, so the read waits sooner.
+ * the copy, which still reads the window it asks for whole. A batch is counted in rows, so the batch that reaches it can
+ * take the read past it by up to {@link STREAM_BATCH} rows of any width: no further. Rows of a few hundred characters
+ * reach {@link STREAM_KEEP_ALIVE_ROWS} first; wider rows reach this, so the read waits sooner.
  */
 const STREAM_AHEAD_BYTES = 128 * 1024 * 1024;
 /** The heap a triple the read holds takes besides its characters: the array, and the headers of its three strings. */
@@ -338,7 +339,7 @@ export class MemberStreamCopy extends WindowKeysCopy {
       if (this.windows === undefined) {
         this.previous = undefined;
         this.context.trace.at('member window', { graph: this.graph, action: this.breaks > 0 ? 'reopen' : 'open' });
-        this.windows = new StreamWindows(await this.reads.streamSelect(readGraphMemberStreamQuery(this.graph), options), budget);
+        this.windows = new StreamWindows(await this.reads.streamSelect(readGraphMemberStreamQuery(this.graph), options), budget, undefined, options.signal);
         // A read is a start once it opened, unless it goes on from one that broke off.
         if (this.breaks === 0) {
           this.starts += 1;
@@ -350,7 +351,7 @@ export class MemberStreamCopy extends WindowKeysCopy {
       try {
         // A window whose copy failed came from this read, which stays open until the window is copied.
         if (this.failed === undefined) this.context.trace.at('member window', { graph: this.graph, action: 'read' });
-        window = this.failed ?? await this.windows.take(options.signal);
+        window = this.failed ?? await this.windows.take();
       } catch (error) {
         if (!(error instanceof StreamBrokeOff) || options.signal?.aborted) throw error;
         this.windows = undefined;
@@ -450,13 +451,14 @@ export interface StreamKeepAlive {
  * answer on through the connection, and the store can send again.
  *
  * What the read takes before the copy asks for it, the next window included,
- * also stops at `keepAlive.bytes` of heap, by default 128 MiB as
+ * also stops once it reaches `keepAlive.bytes` of heap, by default 128 MiB as
  * {@link tripleHeapBytes} estimates it: rows with wide literals reach it long
- * before the row cap. A take that waits for its window reads on past it until
- * the window is whole. Room ahead comes back only as the copy takes windows:
- * a copy that takes rows more slowly than the keep-alive reads them, over many
- * windows, fills the room, and the read then waits, and can lose its
- * connection, as without the keep-alive.
+ * before the row cap. The batch that reaches it is the last, so the read goes
+ * past it by at most that batch. A take that waits for its window reads on
+ * past it until the window is whole. Room ahead comes back only as the copy
+ * takes windows: a copy that takes rows more slowly than the keep-alive reads
+ * them, over many windows, fills the room, and the read then waits, and can
+ * lose its connection, as without the keep-alive.
  *
  * @internal Exported for tests; not part of the package's supported API.
  */
@@ -474,10 +476,12 @@ export class StreamWindows {
   /** The wait after which a read held back takes one more batch. */
   private keepingAlive: ReturnType<typeof setTimeout> | undefined;
 
+  /** `signal` is the copy's job's: once it aborts, a read that broke off hands out no more windows. */
   constructor(
     private readonly stream: SelectRowStream,
     private readonly size: number,
     private readonly keepAlive: StreamKeepAlive = { intervalMs: STREAM_KEEP_ALIVE_MS, rows: STREAM_KEEP_ALIVE_ROWS },
+    private readonly signal?: AbortSignal,
   ) {
     void stream.read(STREAM_BATCH, (rows) => this.receive(rows)).then(
       () => undefined,
@@ -492,9 +496,9 @@ export class StreamWindows {
   /**
    * The next window, and the triple after it: none after the last window. A read that broke off still hands out the
    * windows it read whole, each with the triple after it, and fails once fewer rows wait; it fails at once where the copy
-   * cancelled it, or `signal`, the copy's job's, aborted.
+   * cancelled it, or its job stopped.
    */
-  async take(signal?: AbortSignal): Promise<StreamWindow> {
+  async take(): Promise<StreamWindow> {
     while (this.waiting.length <= this.size && !this.ended) {
       await new Promise<void>((resolve) => {
         this.wakeTaker = resolve;
@@ -502,7 +506,7 @@ export class StreamWindows {
       });
       this.wakeTaker = undefined;
     }
-    if (this.failure !== undefined && (this.waiting.length <= this.size || this.cancelled || signal?.aborted === true)) {
+    if (this.failure !== undefined && (this.waiting.length <= this.size || this.cancelled || this.signal?.aborted === true)) {
       throw new StreamBrokeOff(this.failure.error);
     }
     const triples = this.waiting.splice(0, this.size);

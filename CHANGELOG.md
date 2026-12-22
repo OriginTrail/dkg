@@ -23,9 +23,10 @@ All notable changes to the DKG V10 node are documented here. The format is based
   started the graph's copy over, so under steady writes a graph of a
   few million triples could fail to copy. The read now takes another
   1,000 rows every second while the copy waits, so Blazegraph no longer
-  closes it after 30 idle seconds. It reads at most 180,000 rows, and
-  at most about 128 MiB, ahead of the copy: about three minutes of
-  waiting for typical rows, less for wide literals. That room comes
+  closes it after 30 idle seconds. It reads at most 180,000 rows ahead
+  of the copy, and stops once they take 128 MiB, or the 1,000-row batch
+  that reaches it: about three minutes of waiting for typical rows,
+  less for wide literals. That room comes
   back only as the copy takes rows, so a copy that stays slower than
   the read over many windows still runs out of it, after about five
   minutes with a window taken every two minutes. Blazegraph then closes

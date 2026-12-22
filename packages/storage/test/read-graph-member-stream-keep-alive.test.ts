@@ -32,18 +32,18 @@ async function waits(count: number, ms = 5_000): Promise<void> {
 /**
  * A streamed read of `total` rows in the store's order, handed over in batches of the size asked, or of `batch`, as the
  * consumer takes them. With `breakAt` it breaks off there, as a store that closed the connection; with `width`, each
- * literal is that many characters wider.
+ * literal is that many characters wider, or as many as `width` gives for its row.
  */
-function fakeRead(total: number, { batch, breakAt, width = 0 }: { batch?: number; breakAt?: number; width?: number } = {}) {
+function fakeRead(total: number, { batch, breakAt, width = 0 }: { batch?: number; breakAt?: number; width?: Width } = {}) {
   const seen = { rows: 0, batches: 0, cancelled: false, ended: false };
-  const filler = 'x'.repeat(width);
+  const fillerOf = fillers(width);
   const stream: SelectRowStream = {
     async read(size, consume) {
       try {
         const step = batch ?? size;
         for (let at = 0; at < total && !seen.cancelled; at += step) {
           if (breakAt !== undefined && at >= breakAt) throw new TypeError('terminated', { cause: new Error('other side closed') });
-          const rows = Array.from({ length: Math.min(step, total - at) }, (_, i) => row(at + i, filler));
+          const rows = Array.from({ length: Math.min(step, total - at) }, (_, i) => row(at + i, fillerOf(at + i)));
           seen.rows += rows.length;
           seen.batches += 1;
           await consume(rows);
@@ -215,14 +215,14 @@ describe('read-graph member stream keep-alive', () => {
     // A copy whose job stopped, or that cancelled its read, gets the break at once, though a whole window waits.
     for (const stop of ['abort', 'cancel'] as const) {
       const broken = fakeRead(20_000, { breakAt: 6_000 });
-      const stopped = new StreamWindows(broken.stream, 2_500, KEEP);
+      const job = new AbortController();
+      const stopped = new StreamWindows(broken.stream, 2_500, KEEP, job.signal);
       await stopped.take();
       await waits(2);
       expect(broken.seen).toMatchObject({ rows: 6_000, ended: true });
-      const job = new AbortController();
       if (stop === 'abort') job.abort();
       else await stopped.cancel();
-      await expect(stopped.take(job.signal)).rejects.toMatchObject({ message: 'A streamed read broke off' });
+      await expect(stopped.take()).rejects.toMatchObject({ message: 'A streamed read broke off' });
     }
 
     // The copy: windows of six triples, the first read breaking off at row 15 while the copy waits after its first window.
@@ -235,22 +235,7 @@ describe('read-graph member stream keep-alive', () => {
         return reads.at(-1)!.stream;
       },
     };
-    // A store that holds the graph's one triple of each subject, and in the read graph the triples of each copy sent.
-    const subjectsIn = (sparql: string) => [...new Set([...sparql.matchAll(/<urn:s(\d+)>/g)].map(([, i]) => Number(i)))].sort((a, b) => a - b);
-    const held = new Set<number>();
-    const sent: number[][] = [];
-    const store = {
-      async query(sparql: string): Promise<QueryResult> {
-        const named = subjectsIn(sparql);
-        const n = sparql.includes(`GRAPH <${readGraph}>`) ? named.filter((i) => held.has(i)).length : named.length;
-        return { type: 'bindings', bindings: [{ n: `"${n}"` }] };
-      },
-    } as unknown as TripleStore;
-    const send = async (update: string) => {
-      const copied = subjectsIn(update);
-      sent.push(copied);
-      for (const i of copied) held.add(i);
-    };
+    const { store, send, held, sent } = copyStore(readGraph);
     const context: MemberWindowCopyContext = {
       store, options: {}, readGraph, fence: { state: 'building', generation: 1 }, budget: 6, send, trace: new ReadGraphBuildTrace(),
     };
@@ -274,6 +259,26 @@ describe('read-graph member stream keep-alive', () => {
     expect(sent).toEqual([rows(0, 6), rows(6, 12), rows(12, 18), rows(18, 20)]);
     expect([...held].sort((a, b) => a - b)).toEqual(rows(0, 20));
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('sends no window of a read that broke off once its job stopped', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const readGraph = readGraphIri({ scope: readScope('keepalive'), layer: MemoryLayer.VerifiableMemory });
+    const read = fakeRead(20, { batch: 5, breakAt: 15 });
+    const streaming: ReadGraphStreamingAdapter = { streamSelect: async () => read.stream };
+    const { store, send, sent } = copyStore(readGraph);
+    const job = new AbortController();
+    const context: MemberWindowCopyContext = {
+      store, options: { signal: job.signal }, readGraph, fence: { state: 'building', generation: 1 }, budget: 6, send, trace: new ReadGraphBuildTrace(),
+    };
+    const copy = new MemberStreamCopy(context, 'urn:graph:big', streaming);
+    expect(await copy.advance()).toBe(false);
+    await waits(2);
+    // A whole window and the row after it wait in the read that broke off, but the job stopped: the copy stops with it.
+    expect(read.seen).toMatchObject({ rows: 15, ended: true });
+    job.abort();
+    await expect(copy.advance()).rejects.toMatchObject({ message: 'A streamed read broke off' });
+    expect(sent).toEqual([[0, 1, 2, 3, 4, 5]]);
   });
 
   it('keeps a read alive with its defaults: a batch every second, up to 180,000 rows beyond a window', async () => {
@@ -356,6 +361,36 @@ describe('read-graph member stream keep-alive', () => {
     await windows.cancel();
   });
 
+  it('goes past its bytes by at most the batch that reaches them, also where that batch is far wider than the rows before it', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    // Narrow rows, but for one batch of literals of 128 Ki characters each: about 256 KiB a row as estimated.
+    const bytes = 128 * 1024 * 1024;
+    const width = (i: number) => (i >= 51_000 && i < 52_000 ? 131_072 : 0);
+    const { stream, seen } = fakeRead(200_000, { width });
+    const windows = new StreamWindows(stream, 50_000);
+    await windows.take();
+    await settle();
+    expect(seen.rows).toBe(51_000);
+    // The 1,000 narrow rows ahead of the copy are far below the bytes, so the first wait reads one more batch: the wide one.
+    expect(wideBytes(50_000, 51_000, width)).toBeLessThan(bytes / 100);
+    await waits(1, 1_000);
+    expect(seen.rows).toBe(52_000);
+    // That batch takes what the read holds ahead of the copy to about 250 MiB: past the bytes by the batch, and no more.
+    const held = wideBytes(50_000, 52_000, width);
+    expect(held).toBeGreaterThan(bytes);
+    expect(held).toBeLessThanOrEqual(bytes + wideBytes(51_000, 52_000, width));
+    expect(held).toBeLessThan(251 * 1024 * 1024);
+    expect(vi.getTimerCount()).toBe(0);
+    await waits(30, 1_000);
+    expect(seen.rows).toBe(52_000);
+    // The copy asks for the next window: the read takes it whole, the wide rows in it, in order.
+    const next = await windows.take();
+    expect(shape(next)).toEqual({ from: 50_000, size: 50_000, first: triple(50_000), next: triple(100_000) });
+    expect(next.triples.slice(999, 1_002).map(([s]) => s)).toEqual(['urn:s50999', 'urn:s51000', 'urn:s51001']);
+    expect(next.triples[1_000]![2]).toHaveLength(131_080);
+    await windows.cancel();
+  });
+
   it('runs out of room ahead under repeated pauses: a window taken every two minutes stops the read 290 s in', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     // With the defaults, the copy takes a window of 50,000 rows every 120 s; the keep-alive reads 1,000 rows a second.
@@ -389,15 +424,49 @@ describe('read-graph member stream keep-alive', () => {
   });
 });
 
-/** The heap the wide rows `from` up to `to` take, as the read estimates it. */
-function wideBytes(from: number, to: number): number {
-  const filler = 'x'.repeat(1_000);
+/** How many characters wider each row's literal is: the same for every row, or as given for each. */
+type Width = number | ((index: number) => number);
+
+/** The filler of each row's literal: one string for each width, which the rows of that width share. */
+function fillers(width: Width): (index: number) => string {
+  const made = new Map<number, string>();
+  return (index) => {
+    const size = typeof width === 'number' ? width : width(index);
+    let filler = made.get(size);
+    if (filler === undefined) made.set(size, (filler = 'x'.repeat(size)));
+    return filler;
+  };
+}
+
+/** The heap the rows `from` up to `to` take, as the read estimates it: wide rows, by default, of 1,000 characters more. */
+function wideBytes(from: number, to: number, width: Width = 1_000): number {
+  const fillerOf = fillers(width);
   let bytes = 0;
   for (let i = from; i < to; i += 1) {
-    const { s, p, o } = row(i, filler);
+    const { s, p, o } = row(i, fillerOf(i));
     bytes += tripleHeapBytes([s, p, o]);
   }
   return bytes;
+}
+
+/** A store that holds the graph's one triple of each subject, and in `readGraph` the triples of each copy sent. */
+function copyStore(readGraph: string) {
+  const subjectsIn = (sparql: string) => [...new Set([...sparql.matchAll(/<urn:s(\d+)>/g)].map(([, i]) => Number(i)))].sort((a, b) => a - b);
+  const held = new Set<number>();
+  const sent: number[][] = [];
+  const store = {
+    async query(sparql: string): Promise<QueryResult> {
+      const named = subjectsIn(sparql);
+      const n = sparql.includes(`GRAPH <${readGraph}>`) ? named.filter((i) => held.has(i)).length : named.length;
+      return { type: 'bindings', bindings: [{ n: `"${n}"` }] };
+    },
+  } as unknown as TripleStore;
+  const send = async (update: string) => {
+    const copied = subjectsIn(update);
+    sent.push(copied);
+    for (const i of copied) held.add(i);
+  };
+  return { store, send, held, sent };
 }
 
 /** A Blazegraph-like answer: SPARQL JSON, about 300 bytes a row, written in parts of 16 KB. */
