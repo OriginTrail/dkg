@@ -18,6 +18,7 @@ import {
 
 import { Rfc64SwmCatalogProjectionOwnerV1 } from '../../src/dkg-agent-rfc64-swm-catalog-projection-supervisor.js';
 import { AuthorCatalogFullErrorV1 } from '../../src/internal/author-catalog-capacity.js';
+import { placeWithInventoryV1 } from '../../src/rfc64/swm-inventory-shadow-runtime-v1.js';
 import type { FinalizedPlacementAuthorityV1 } from '../../src/internal/finalized-placement-decision.js';
 import {
   snapshotRfc64FinalizedPrivatePlacementRepairV1,
@@ -137,7 +138,7 @@ export function parkedBacklogNodeV1(markers: Marker[], options: { full?: readonl
     listFinalizedPrivateRepairsAsync: async () => { state.listings += 1; return state.markers; },
     readPrivateFailure: calls.failureReads,
     writePrivateFailures: calls.failureWrites,
-    repairFinalizedPrivatePlacement: calls.place,
+    repairFinalizedPrivatePlacement: row => placeWithInventoryV1(() => calls.place(row)),
     reconcile: async () => null,
     readAppliedCatalogHead: calls.head as never,
     warn: () => {},

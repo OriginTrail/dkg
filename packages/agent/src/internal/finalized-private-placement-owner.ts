@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createOperationContext, type ContextGraphIdV1, type OperationContext } from '@origintrail-official/dkg-core';
 import { withDefaultStoreWorkPriority } from '@origintrail-official/dkg-storage';
-import { InventoryAdmissionClosedV1 } from '../rfc64/swm-inventory-shadow-runtime-v1.js';
+import { DeferredCatalogResetV1 } from '../rfc64/catalog-runtime-v1.js';
 import { CoalescingRecurringTask } from '../coalescing-recurring-task.js';
 import { CatalogRepairConditionErrorV1, CatalogRepairLaneInactiveErrorV1, catalogRepairDiagnosticV1 } from '../rfc64/catalog-repair-diagnostics-v1.js';
 import type { Rfc64FinalizedPrivatePlacementRepairV1, Rfc64PrivatePlacementFailureWriteV1 } from '../rfc64/finalized-private-placement-repair-store-v1.js';
@@ -56,7 +56,7 @@ interface Dependencies {
   listFinalizedPrivateRepairsAsync(signal: AbortSignal): Promise<readonly Rfc64FinalizedPrivatePlacementRepairV1[]>;
   listFinalizedPrivateRepairs(): readonly Rfc64FinalizedPrivatePlacementRepairV1[];
   readFinalizedPlacementAuthority(contextGraphId: string): FinalizedPlacementAuthorityV1;
-  repairFinalizedPrivatePlacement(repair: Rfc64FinalizedPrivatePlacementRepairV1, placement: CatalogPlacementAttemptV1): Promise<void>;
+  repairFinalizedPrivatePlacement(repair: Rfc64FinalizedPrivatePlacementRepairV1, placement: CatalogPlacementAttemptV1): Promise<void | 'deferred'>;
   readPrivateFailure(repair: Rfc64FinalizedPrivatePlacementRepairV1): PrivatePlacementFailureStateV1 | null;
   writePrivateFailures(entries: readonly Rfc64PrivatePlacementFailureWriteV1[]): void;
   warn(ctx: OperationContext, message: string): void;
@@ -80,14 +80,15 @@ export class FinalizedPrivatePlacementOwnerV1 {
   readonly #retries = new Map<string, RetryEntry>();
   readonly #lanes = new Map<string, GraphLane>();
   readonly #waiters = new FinalizedPrivatePlacementWaitersV1();
-  readonly #runner?: NextTurnRecurringTaskV1;
+  readonly #pendingResets: Set<string>;
+  readonly #runner: NextTurnRecurringTaskV1;
   #arrivedDuringListing: Map<string, ContextGraphIdV1> | undefined;
   #waiterTimer: ReturnType<typeof setTimeout> | undefined;
 
-  constructor(dependencies: Dependencies, options: Options, admissionOpen = true) {
+  constructor(dependencies: Dependencies, options: Options, pendingResets = new Set<string>()) {
     this.#dependencies = dependencies;
     this.#options = options;
-    if (!admissionOpen) return; // Public work may initialize during observer drain.
+    this.#pendingResets = pendingResets;
     this.#runner = new NextTurnRecurringTaskV1(new CoalescingRecurringTask({
       retryIntervalMs: options.retryIntervalMs,
       runPass: async signal => {
@@ -107,10 +108,10 @@ export class FinalizedPrivatePlacementOwnerV1 {
     }));
   }
 
-  get running(): boolean { return this.#runner?.running ?? false; }
-  get closed(): boolean { return this.#runner?.closed ?? true; }
-  requestPass(): boolean { return this.#runner?.requestNextTurn() ?? false; }
-  whenIdle(): Promise<void> { return this.#runner?.whenIdle() ?? Promise.resolve(); }
+  get running(): boolean { return this.#runner.running; }
+  get closed(): boolean { return this.#runner.closed; }
+  requestPass(): boolean { return this.#runner.requestNextTurn(); }
+  whenIdle(): Promise<void> { return this.#runner.whenIdle(); }
 
   #drain?: Promise<void>;
   #disposed = false;
@@ -120,7 +121,7 @@ export class FinalizedPrivatePlacementOwnerV1 {
     if (this.#disposed) return;
     let lane = this.#lanes.get(contextGraphId);
     if (!lane) {
-      lane = { id: contextGraphId as ContextGraphIdV1, entries: new Set(), resetPending: false };
+      lane = { id: contextGraphId as ContextGraphIdV1, entries: new Set(), resetPending: this.#pendingResets.has(contextGraphId) };
       this.#lanes.set(contextGraphId, lane);
     }
     try {
@@ -146,7 +147,7 @@ export class FinalizedPrivatePlacementOwnerV1 {
     }
     finally {
       // A refused durable marker still needs a bounded liveness pass.
-      if (!laneAccepts && this.#options.retryIntervalMs > 0) this.#runner?.schedule(this.#options.retryIntervalMs);
+      if (!laneAccepts && this.#options.retryIntervalMs > 0) this.#runner.schedule(this.#options.retryIntervalMs);
     }
     if (!laneAccepts) {
       try { this.observeLaneAvailability(repair.contextGraphId); }
@@ -179,7 +180,7 @@ export class FinalizedPrivatePlacementOwnerV1 {
   }
 
   closeAdmission(): void {
-    if (!this.#runner || this.#drain) return;
+    if (this.#drain) return;
     clearTimeout(this.#waiterTimer);
     this.#waiterTimer = undefined;
     this.#drain = this.#runner.close().finally(() => this.#waiters.releaseAll());
@@ -191,18 +192,34 @@ export class FinalizedPrivatePlacementOwnerV1 {
     this.closeAdmission();
     this.#disposed = true;
     await this.#drain;
-    // Aborting a listing loses its snapshot. Flush observed lane edges against
-    // all still-owed siblings before retiring this run, without admitting work.
-    const pending = new Set([...this.#lanes.values()]
-      .filter(lane => lane.resetPending && this.#readAuthority(lane.id).status !== 'unavailable')
-      .map(lane => lane.id));
-    if (pending.size) {
-      this.#commitResets(this.#dependencies.listFinalizedPrivateRepairs()
-        .filter(repair => pending.has(repair.contextGraphId))
-        .map(repair => this.#prepareReset(repair, finalizedPrivateRepairKeyV1(repair))));
+    // The supervisor owns these edges across runs. The public service may
+    // already be detached, so unavailable authority leaves the reset owed.
+    for (const lane of this.#lanes.values()) if (lane.resetPending) this.#pendingResets.add(lane.id);
+    try {
+      if (this.#pendingResets.size) {
+        const repairs = this.#dependencies.listFinalizedPrivateRepairs();
+        this.#registerSnapshot(repairs.map(repair => ({ repair, key: finalizedPrivateRepairKeyV1(repair) })));
+        for (const id of this.#pendingResets) {
+          const lane = this.#lanes.get(id);
+          if (lane) this.#commitLaneReset(lane, laneRevisionV1(this.#readAuthority(id)));
+        }
+      }
+    } catch (cause) {
+      throw new DeferredCatalogResetV1('Private lane reset deferred until catalog restart', { cause });
+    } finally {
+      this.#retries.clear();
+      this.#lanes.clear();
     }
-    this.#retries.clear();
-    this.#lanes.clear();
+  }
+
+  #registerSnapshot(queued: readonly { repair: Rfc64FinalizedPrivatePlacementRepairV1; key: string }[],
+    currentKeys = new Set(queued.map(row => row.key)), arrivingGraphs = new Set<string>()): void {
+    for (const { repair, key } of queued) this.#entry(repair, key);
+    for (const key of this.#retries.keys()) if (!currentKeys.has(key)) this.#forget(key, true);
+    for (const [graph, lane] of this.#lanes) {
+      if (lane.entries.size === 0 && !arrivingGraphs.has(graph)) this.#lanes.delete(graph);
+    }
+    for (const graph of this.#pendingResets) if (!this.#lanes.has(graph)) this.#pendingResets.delete(graph);
   }
 
   #entry(repair: Rfc64FinalizedPrivatePlacementRepairV1, key = finalizedPrivateRepairKeyV1(repair)): RetryEntry {
@@ -212,7 +229,7 @@ export class FinalizedPrivatePlacementOwnerV1 {
       this.#retries.set(key, entry);
       let lane = this.#lanes.get(repair.contextGraphId);
       if (!lane) {
-        lane = { id: repair.contextGraphId, entries: new Set(), resetPending: false };
+        lane = { id: repair.contextGraphId, entries: new Set(), resetPending: this.#pendingResets.has(repair.contextGraphId) };
         this.#lanes.set(repair.contextGraphId, lane);
       }
       lane.entries.add(entry);
@@ -246,6 +263,7 @@ export class FinalizedPrivatePlacementOwnerV1 {
     this.#commitResets([...lane.entries].map(entry => this.#prepareReset(entry.repair, entry.key)));
     // Publish the graph transition only after the complete durable batch commits.
     lane.revision = revision;
+    this.#pendingResets.delete(lane.id);
     lane.resetPending = false;
     return true;
   }
@@ -354,15 +372,7 @@ export class FinalizedPrivatePlacementOwnerV1 {
     for (const key of arrivedDuringListing.keys()) timing.owed(key);
     // Establish every queued sibling before the first awaited placement. A lane
     // notification during that attempt must also reset later parked siblings.
-    for (const { repair, key } of queued) this.#entry(repair, key);
-    for (const key of this.#retries.keys()) if (!currentKeys.has(key)) this.#forget(key, true);
-    // One lane record owns observed revisions, including before discovery. A
-    // successful snapshot retires absent graphs unless a late request needs the
-    // next snapshot; failed listings leave observations intact.
-    const arrivingGraphs = new Set<string>(arrivedDuringListing.values());
-    for (const [graph, lane] of this.#lanes) {
-      if (lane.entries.size === 0 && !arrivingGraphs.has(graph)) this.#lanes.delete(graph);
-    }
+    this.#registerSnapshot(queued, currentKeys, new Set<string>(arrivedDuringListing.values()));
     for (const key of this.#waiters.keys()) if (!currentKeys.has(key) && !arrivedDuringListing.has(key)) this.#waiters.release(key);
     this.#options.fullCatalogs.passStarted(currentKeys);
     const pass: PassState = { blockedGraphs: new Set(), graphs: new Map() };
@@ -391,34 +401,34 @@ export class FinalizedPrivatePlacementOwnerV1 {
         // No await separates the reconciled authority from admission.
         if (lane.decision.status === 'inactive') throw new CatalogRepairLaneInactiveErrorV1();
         if (lane.decision.status === 'unavailable') throw lane.decision.error;
-        await withDefaultStoreWorkPriority('background', () => this.#dependencies.repairFinalizedPrivatePlacement(repair, placement.attempt));
+        const result = await withDefaultStoreWorkPriority('background', () =>
+          this.#dependencies.repairFinalizedPrivatePlacement(repair, placement.attempt));
+        if (result === 'deferred') { placement.end('failed'); continue; }
         placement.end('completed');
         this.#forget(key);
       } catch (error) {
         placement.end('failed');
         // The attempt may have awaited: its outcome is judged on the lane as it reads now.
         pass.graphs.clear();
-        if (!(error instanceof InventoryAdmissionClosedV1)) {
-          const { kind } = catalogRepairDiagnosticV1(error);
-          const afterAttempt = this.#reconcileLane(entry, repair, pass, key);
-          if (afterAttempt.kind === 'blocked') continue;
-          if (afterAttempt.resetCommitted) this.#runner?.request();
-          if (attemptGeneration !== entry.retry.generation) continue;
-          const historyRead = this.#restoreFailureHistory(entry);
-          const capacityOwned = this.#options.fullCatalogs.placementRefused(key, repair, error, afterAttempt.decision.capacityScope);
-          const recorded = capacityOwned
-            ? entry.retry.recordCapacityFailure(attemptGeneration, Date.now())
-            : entry.retry.fail(attemptGeneration, Date.now(), this.#options.retryIntervalMs, kind);
-          if (recorded) {
-            try {
-              if (!historyRead) throw new Error('Private placement failure history is unread');
-              this.#dependencies.writePrivateFailures([{ repair, state: entry.retry.snapshot()! }]);
-            }
-            catch { this.#warnFailure(new CatalogRepairConditionErrorV1('persistence_unavailable',
-              'Private placement failure history could not persist; owed work is retained'), entry); }
+        const { kind } = catalogRepairDiagnosticV1(error);
+        const afterAttempt = this.#reconcileLane(entry, repair, pass, key);
+        if (afterAttempt.kind === 'blocked') continue;
+        if (afterAttempt.resetCommitted) this.#runner.request();
+        if (attemptGeneration !== entry.retry.generation) continue;
+        const historyRead = this.#restoreFailureHistory(entry);
+        const capacityOwned = this.#options.fullCatalogs.placementRefused(key, repair, error, afterAttempt.decision.capacityScope);
+        const recorded = capacityOwned
+          ? entry.retry.recordCapacityFailure(attemptGeneration, Date.now())
+          : entry.retry.fail(attemptGeneration, Date.now(), this.#options.retryIntervalMs, kind);
+        if (recorded) {
+          try {
+            if (!historyRead) throw new Error('Private placement failure history is unread');
+            this.#dependencies.writePrivateFailures([{ repair, state: entry.retry.snapshot()! }]);
           }
-          if (!capacityOwned) this.#warnFailure(error, entry);
+          catch { this.#warnFailure(new CatalogRepairConditionErrorV1('persistence_unavailable',
+            'Private placement failure history could not persist; owed work is retained'), entry); }
         }
+        if (!capacityOwned) this.#warnFailure(error, entry);
       } finally { pass.graphs.clear(); this.#waiters.release(key, placement); }
     }
   }
@@ -431,7 +441,7 @@ export class FinalizedPrivatePlacementOwnerV1 {
     if (!Number.isFinite(earliest)) return;
     this.#waiterTimer = setTimeout(() => {
       this.#waiterTimer = undefined;
-      if (!this.closed) this.#runner?.request();
+      if (!this.closed) this.#runner.request();
     }, Math.min(2_147_483_647, Math.max(minimumDelayMs, earliest - Date.now())));
     this.#waiterTimer.unref?.();
   }

@@ -144,7 +144,7 @@ interface ProjectionOwnerDependenciesV1 {
   readonly repairFinalizedPrivatePlacement: (
     repair: Readonly<Rfc64FinalizedPrivatePlacementRepairV1>,
     placement: CatalogPlacementAttemptV1,
-  ) => Promise<void>;
+  ) => Promise<void | 'deferred'>;
   readonly reconcile: (params: Readonly<{
     readonly contextGraphId: ContextGraphIdV1;
     readonly authorAddress: EvmAddressV1;
@@ -163,6 +163,7 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
   readonly #timing: () => CatalogPlacementTimingV1;
   readonly #fullCatalogs: FullCatalogParkingV1;
   #state: ProjectionSupervisorStateV1 | undefined;
+  readonly #pendingResets = new Set<string>();
   #phase: 'open' | 'draining-observers' | 'closing' | 'closed' = 'open';
 
   get #publicClosed(): boolean {
@@ -415,7 +416,8 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
     });
     const privatePlacement = new FinalizedPrivatePlacementOwnerV1(this.#dependencies, {
       retryIntervalMs: finalizedPrivateRetryIntervalMs, timing: this.#timing, fullCatalogs: this.#fullCatalogs, ctx,
-    }, this.#phase === 'open');
+    }, this.#pendingResets);
+    if (this.#phase !== 'open') privatePlacement.closeAdmission();
     state = {
       retryIntervalMs,
       repairs,

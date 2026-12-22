@@ -36,6 +36,9 @@ export interface Rfc64PublicCatalogRuntimeOwnerV1 extends Rfc64CatalogWorkloadOw
   closeReceiverAdmission(): Promise<void>;
 }
 
+// Only a failed reset after a completed drain is retryable on this instance.
+export class DeferredCatalogResetV1 extends Error {}
+
 export class Rfc64CatalogRuntimeV1 {
   readonly #options: Rfc64CatalogRuntimeOptionsV1;
   #inventoryObserversStartAttempted = false;
@@ -88,17 +91,18 @@ export class Rfc64CatalogRuntimeV1 {
 
   #armClose(closing: Promise<void>): void {
     this.#close = closing;
-    void closing.then(() => {
+    const retired = () => {
       if (this.#close === closing) this.#close = null;
       this.#started = false;
       this.#inventoryObserversStartAttempted = false;
       this.#mutationPersistenceStartAttempted = false;
       this.#publicCatalogStartAttempted = false;
       this.#workloadsStartAttempted.clear();
-    }, () => {
-      // A failed owner did not prove that its resource closed. Keep the
-      // rejected close promise as a permanent fence: callers may observe the
-      // failure again, but same-instance restart cannot reopen partial state.
+    };
+    void closing.then(retired, error => {
+      // A failed resource close still fences restart, including a second
+      // failure alongside a recoverable reset (reported as AggregateError).
+      if (error instanceof DeferredCatalogResetV1) retired();
     });
   }
 

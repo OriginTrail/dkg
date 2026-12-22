@@ -1,3 +1,4 @@
+import { Rfc64CatalogRuntimeV1 } from '../src/rfc64/catalog-runtime-v1.js';
 import { pinnedPrivatePlacementAuthorityV1 } from './support/finalized-placement-decision-fixture.js';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createOperationContext, type ContextGraphIdV1, type EvmAddressV1 } from '@origintrail-official/dkg-core';
@@ -333,6 +334,48 @@ it('flushes parked siblings when an observed transition crosses an aborted listi
   for (const row of rows) expect(f.records.get(row.assertionCoordinate)).toMatchObject({ parked: false });
   await f.pass();
   expect(f.attempt).toHaveBeenCalledTimes(2);
+});
+
+it.each(['detached', 'failed write'] as const)('retries an interrupted reset after full catalog restart (%s)', async mode => {
+  const rows = [repair('first'), repair('second')];
+  const listing = deferred();
+  const publicDrain = deferred();
+  const f = fixture(rows, listing.promise);
+  for (const row of rows) f.records.set(row.assertionCoordinate, parked);
+  const persistenceClosed = vi.fn(async () => {});
+  const runtime = new Rfc64CatalogRuntimeV1({
+    workloads: [f.owner],
+    publicCatalog: {
+      start() { f.failAuthority(false); }, whenIdle: async () => {}, closeReceiverAdmission: async () => {},
+      close: async () => { f.failAuthority(mode === 'detached'); await publicDrain.promise; },
+    },
+    inventoryObservers: { open() {}, close: async () => {} },
+    mutationPersistence: { open() {}, close: persistenceClosed },
+  });
+  runtime.start(ctx);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.list).toHaveBeenCalledOnce();
+  const stopping = runtime.close();
+  f.setActive(false); f.owner.observeLaneAvailability(graph);
+  f.setActive(true); f.owner.observeLaneAvailability(graph);
+  f.failWrites(mode === 'failed write');
+  listing.resolve();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.syncList).toHaveBeenCalledOnce();
+  expect(persistenceClosed).not.toHaveBeenCalled();
+  expect(f.write).toHaveBeenCalledTimes(mode === 'failed write' ? 1 : 0);
+  publicDrain.resolve();
+  if (mode === 'failed write') await expect(stopping).rejects.toThrow(/reset deferred/);
+  else await stopping;
+  expect(persistenceClosed).toHaveBeenCalledOnce();
+  expect(f.attempt).not.toHaveBeenCalled();
+  for (const row of rows) expect(f.records.get(row.assertionCoordinate)?.parked).toBe(true);
+  f.failWrites(false);
+  runtime.start(ctx);
+  await runtime.whenIdle();
+  expect(f.write.mock.calls.at(-1)?.[0]).toHaveLength(2);
+  expect(f.attempt).toHaveBeenCalledTimes(2);
+  await runtime.close();
 });
 
 it('retains the observed transition across a failed listing and failed durable reset', async () => {

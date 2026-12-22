@@ -90,6 +90,14 @@ export interface Rfc64SwmAuthorInventoryShadowStatusV1 {
 
 /** Feature-owned process-local state for detached SWM inventory shadow work. */
 /** Admission was refused before the inventory operation started. */
+export async function placeWithInventoryV1(place: () => Promise<unknown>): Promise<void | 'deferred'> {
+  try { await place(); }
+  catch (error) {
+    if (error instanceof InventoryAdmissionClosedV1) return 'deferred';
+    throw error;
+  }
+}
+
 export class InventoryAdmissionClosedV1 extends Error {
   constructor() {
     super('RFC-64 SWM inventory observer runtime is closed');
