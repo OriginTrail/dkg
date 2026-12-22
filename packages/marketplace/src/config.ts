@@ -94,9 +94,9 @@ export interface SellerConfig {
   /** How often the seller checks its gate, shares its offers and lands, from the epoch's start. Default 300. */
   tickSeconds?: number;
   /**
-   * How many calls of one subscription run at once for a service, from 1 to 16, said in its quotes. Default 4. A
-   * service that states a `capacity` keeps one place of it for its other buyers, and one on llama.cpp that states none
-   * runs one call at a time.
+   * How many calls of one subscription run at once for a service, from 1 to 16, said in its quotes. Default 4. One
+   * subscription never gets all of a `capacity` of more than one. A service on llama.cpp runs one of its calls at a
+   * time unless this is set and the service states a `capacity`.
    */
   parallelCalls?: number;
   /** The landing loop; each setting has its default. */
@@ -235,7 +235,8 @@ export interface ResolvedSellerConfig {
   calls: ResolvedSellerCall[];
   stopServingSeconds: number;
   tickSeconds: number;
-  parallelCalls: number;
+  /** As set; absent when it is not. */
+  parallelCalls?: number;
   landing: LandingSettings;
 }
 
@@ -359,8 +360,8 @@ export function resolveSellerConfig(config: MarketplaceConfig | undefined): Reso
   const tick = seller.tickSeconds ?? DEFAULT_TICK_SECONDS;
   if (!Number.isInteger(tick) || tick < 1) throw new Error('marketplace.seller.tickSeconds must be a positive integer');
   return {
-    contextGraphId: config?.contextGraphId, services, calls, stopServingSeconds: stop, tickSeconds: tick,
-    parallelCalls: parallelCallsFrom(seller.parallelCalls, 'marketplace.seller.parallelCalls'), landing: resolveLanding(seller.landing),
+    contextGraphId: config?.contextGraphId, services, calls, stopServingSeconds: stop, tickSeconds: tick, landing: resolveLanding(seller.landing),
+    ...(seller.parallelCalls == null ? {} : { parallelCalls: parallelCallsFrom(seller.parallelCalls, 'marketplace.seller.parallelCalls') }),
   };
 }
 

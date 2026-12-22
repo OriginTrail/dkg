@@ -4,7 +4,8 @@
  * The calls a seller serves at once (OT-RFC-27).
  * - **How many.** As many of one subscription's calls as its quote says run at
  *   once for a service (`parallelCallsFor`). More wait for a place, first come
- *   first served.
+ *   first served, and one whose turn comes too late for its buyer is refused
+ *   (seller.ts).
  * - **Paid for.** A call is served only while its budget covers the most it may
  *   cost: what the chain says is left, less this seller's receipts that have
  *   not landed, less the most the other calls being served may cost. The check
@@ -31,20 +32,23 @@ export interface ServingCall {
 export class ServingCalls {
   private readonly places = new Places();
 
-  /** @param most the setting `marketplace.seller.parallelCalls` */
+  /** @param set the setting `marketplace.seller.parallelCalls`, when the operator made it */
   constructor(
     private readonly chain: Pick<MarketplaceChainAdapter, 'budgetLeft'>,
     private readonly ledger: SellerLedger,
-    private readonly most: number = DEFAULT_PARALLEL_CALLS,
+    private readonly set?: number,
   ) {}
 
   /**
-   * How many calls of one subscription run at once for a service. One that states how many calls it takes at once
-   * keeps a place for its other buyers. One on llama.cpp that states none runs one: its server may have a single slot.
+   * How many calls of one subscription run at once for a service: as many as set, but not all that the service says it
+   * takes at once, when that is more than one. One on llama.cpp runs one, as its server may have a single slot, unless
+   * the operator both set how many run and stated how many the service takes. The second alone is not enough: the node
+   * UI fills in a number.
    */
-  parallelCallsFor(service: { capacity: number | null; connector?: { kind: string } }): number {
-    const capacity = service.capacity ?? (service.connector?.kind === 'llamacpp' ? 1 : null);
-    return capacity === null ? this.most : Math.min(this.most, shareOf(capacity));
+  parallelCallsFor({ capacity, connector }: { capacity: number | null; connector?: { kind: string } }): number {
+    if (connector?.kind === 'llamacpp' && (this.set === undefined || capacity === null)) return 1;
+    const most = this.set ?? DEFAULT_PARALLEL_CALLS;
+    return capacity === null ? most : Math.min(most, shareOf(capacity));
   }
 
   /**

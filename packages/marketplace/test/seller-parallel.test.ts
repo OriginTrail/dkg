@@ -170,17 +170,36 @@ describe('calls of one subscription at once', () => {
     expect((await Promise.all(calls)).map(codeOf)).toEqual(['ok', 'ok', 'ok', 'ok']);
   });
 
-  it('are quoted by service: fewer where a capacity is stated, one on llama.cpp that states none', async () => {
+  it('are quoted by service: fewer where a capacity is stated, and one on llama.cpp unless the operator set more', async () => {
     const ledger = {} as never;
-    const of = (most: number, capacity: number | null, kind?: string) =>
-      new ServingCalls(chain, ledger, most).parallelCallsFor({ capacity, ...(kind ? { connector: { kind } } : {}) });
-    expect(new ServingCalls(chain, ledger).parallelCallsFor({ capacity: null })).toBe(4);
-    expect(of(8, null, 'openai')).toBe(8);
-    // One place of a stated capacity stays for the service's other buyers.
-    expect([of(4, 16), of(4, 4), of(4, 2), of(4, 1)]).toEqual([4, 3, 1, 1]);
-    expect([of(4, null, 'llamacpp'), of(4, 4, 'llamacpp')]).toEqual([1, 3]);
-    await sellWith({ services: [service(MODEL_A, { capacity: 2 }), service(MODEL_B, { connector: connector(MODEL_B, 'llamacpp') })] });
+    const of = (set: number | undefined, capacity: number | null, kind?: string) =>
+      new ServingCalls(chain, ledger, set).parallelCallsFor({ capacity, ...(kind ? { connector: { kind } } : {}) });
+    expect([of(undefined, null), of(8, null, 'openai')]).toEqual([4, 8]);
+    // One subscription never gets all of a stated capacity.
+    expect([of(undefined, 16), of(undefined, 4), of(4, 2), of(4, 1)]).toEqual([4, 3, 1, 1]);
+    // A capacity alone may be the number the node UI fills in, and a setting alone says nothing of the server's slots.
+    expect([of(undefined, null, 'llamacpp'), of(undefined, 4, 'llamacpp'), of(4, null, 'llamacpp'), of(4, 4, 'llamacpp')]).toEqual([1, 1, 1, 3]);
+    await sellWith({ services: [service(MODEL_A, { capacity: 2 }), service(MODEL_B, { capacity: 4, connector: connector(MODEL_B, 'llamacpp') })] });
     expect((await seller.quote({ services: [A, B] })).offers.map((o) => o.parallelCalls)).toEqual([1, 1]);
+  });
+
+  it('are refused, not served, once their buyer would have stopped waiting by the time they are answered', async () => {
+    // It runs fewer than the quote these calls came under said, and a backend may take a minute of the two a buyer waits.
+    await sellWith({ parallelCalls: 1 });
+    const id = await fund(10n ** 6n);
+    const calls = [0n, 1n, 2n].map((nonce) => serve(requestFor(id, { nonce })));
+    await until(() => running.length === 1 && waiting() === 2);
+    const real = Date.now.bind(Date);
+    let later = 59_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => real() + later);
+    running[0]!.end();
+    // The second still fits. The third gets its place two seconds later, and its request has eight minutes left.
+    await until(() => running.length === 1 && waiting() === 1);
+    later = 61_000;
+    running[0]!.end();
+    expect((await Promise.all(calls)).map(codeOf)).toEqual(['ok', 'ok', 'Expired']);
+    expect(ran).toBe(2);
+    expect(seller.ledger.owed(id, 0)).toBe(2n * COST);
   });
 });
 

@@ -129,6 +129,8 @@ export const DEFAULT_BACKEND_TIMEOUT_MS = 60_000;
  * A call service's is `MAX_CALL_TIMEOUT_MS` (seller-call.ts).
  */
 export const MAX_BACKEND_TIMEOUT_MS = PEER_LIMITS.serveTimeoutMs - 10_000;
+/** How long a service's backend may take, in ms. */
+const timeoutOf = (s: SellerService | SellerCallService): number => ('connector' in s ? s.backendTimeoutMs ?? DEFAULT_BACKEND_TIMEOUT_MS : s.timeoutMs);
 /** What a call needs after its backend answers, before its request expires: the chain's time, the receipt signed and stored. */
 const RECEIPT_SECONDS = 5;
 /** Calls whose backend ran but gave nothing to sign, kept so a repeat does not run it again: the newest this many. */
@@ -196,7 +198,7 @@ export interface SellerDeps {
   wallets?: readonly string[];
   stopServingSeconds: number;
   tickSeconds: number;
-  /** How many calls of one subscription run at once for a service, at most; `DEFAULT_PARALLEL_CALLS` otherwise. */
+  /** How many calls of one subscription run at once for a service, at most, as the operator set it (seller-serving.ts). */
   parallelCalls?: number;
   /** The landing loop's settings; the defaults otherwise. */
   landing?: LandingSettings;
@@ -254,7 +256,7 @@ export class Seller {
     }));
     this.backends = new Map(deps.services.map((s) => [
       s.serviceId.toLowerCase(),
-      new ServiceBackend(s.connector, { model: s.model, takesTools: s.tools === true, timeoutMs: s.backendTimeoutMs ?? DEFAULT_BACKEND_TIMEOUT_MS }, deps.log),
+      new ServiceBackend(s.connector, { model: s.model, takesTools: s.tools === true, timeoutMs: timeoutOf(s) }, deps.log),
     ]));
     this.landing = deps.landing ?? DEFAULT_LANDING;
     this.ledger = new SellerLedger(deps.dir, deps.log);
@@ -540,9 +542,10 @@ export class Seller {
         // A call may have waited for its place across a landing disagreement.
         if (!this.isCurrent(entry)) return refusal('Unavailable');
         if (!covered) return refusal('BudgetExhausted');
-        // 4 again, by the time the calls before it took, on this host's clock.
+        // 4 again, by the time the calls before it took, on this host's clock. A model's call is refused too when its
+        // buyer may have stopped waiting by its answer, and would still pay for it. A call service checks that itself.
         const inTime = () => !this.expiresTooSoon(service, request, times.now + Math.ceil((Date.now() - readAt) / 1_000));
-        if (!inTime()) return refusal('Expired');
+        if (!inTime() || (model && Date.now() - startedAt + timeoutOf(model) > PEER_LIMITS.serveTimeoutMs)) return refusal('Expired');
         // 8. Units for an answer: a call service's call is one unit; a model's, more than the most its input could take.
         const unitCap = minBig(request.maxUnits, request.maxValueWei / request.pricePerUnit);
         if (definition) {
@@ -771,8 +774,7 @@ export class Seller {
 
   /** Whether `request` expires before the service's backend could answer and its receipt be signed, at chain time `now`. */
   private expiresTooSoon(service: SellerService | SellerCallService, request: ServiceRequest, now: number): boolean {
-    const timeoutMs = 'connector' in service ? service.backendTimeoutMs ?? DEFAULT_BACKEND_TIMEOUT_MS : service.timeoutMs;
-    return request.expiry - now < Math.ceil(timeoutMs / 1_000) + RECEIPT_SECONDS;
+    return request.expiry - now < Math.ceil(timeoutOf(service) / 1_000) + RECEIPT_SECONDS;
   }
 
   private serviceOf(serviceId: string): SellerService | SellerCallService {

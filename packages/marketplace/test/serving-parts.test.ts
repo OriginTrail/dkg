@@ -329,7 +329,10 @@ describe('the journal and the lock', () => {
 
 describe("the seller's settings", () => {
   it('run as many calls of a subscription at once as set', () => {
-    expect(resolveSellerConfig({ seller: { enabled: true, services: [service], parallelCalls: 16 } })!.parallelCalls).toBe(16);
+    const set = (parallelCalls?: number) => resolveSellerConfig({ seller: { enabled: true, services: [service], parallelCalls } })!;
+    expect(set(16).parallelCalls).toBe(16);
+    // Not set is told apart from set to the default: only a number the operator chose counts for llama.cpp.
+    for (const none of [undefined, null as never]) expect(set(none)).not.toHaveProperty('parallelCalls');
   });
 
   const service = { model: 'urn:test:model:a', pricePerUnit: '1000', backend: { kind: 'llamacpp' as const, baseUrl: 'http://127.0.0.1:8080/v1', model: 'm' } };
@@ -338,7 +341,7 @@ describe("the seller's settings", () => {
     expect(resolveSellerConfig(undefined)).toBeNull();
     expect(resolveSellerConfig({ seller: { services: [service] } })).toBeNull();
     expect(resolveSellerConfig({ contextGraphId: 'cg', seller: { enabled: true, services: [service] } })).toEqual({
-      contextGraphId: 'cg', stopServingSeconds: 180, tickSeconds: 300, parallelCalls: 4, landing: DEFAULT_LANDING,
+      contextGraphId: 'cg', stopServingSeconds: 180, tickSeconds: 300, landing: DEFAULT_LANDING,
       // A llama.cpp backend takes no tool calls unless the settings say it does.
       services: [{ model: 'urn:test:model:a', serviceId: serviceIdOf('urn:test:model:a'), pricePerUnit: 1000n, capacity: null, provenance: 'weights-pinned', tools: false, backend: service.backend }],
       calls: [],
