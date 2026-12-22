@@ -290,6 +290,7 @@ async function unknownJobAnswer(
   const unknownJobId = 'z'.repeat(jobId.length);
   const unknown = await caller.catchupStatusByJobId(unknownJobId);
   expect(unknown.status).toBe(404);
+  expect(JSON.parse(unknown.text)).toEqual({ code: 'CATCHUP_JOB_NOT_FOUND', error: `Catch-up job "${unknownJobId}" not found` });
   return { ...unknown, text: unknown.text.replace(unknownJobId, jobId) };
 }
 

@@ -867,7 +867,7 @@ export async function handleQueryRoutes(ctx: RequestContext): Promise<void> {
     const job = catchupTracker.jobs.get(jobId);
     if (!job || (jobIdParam !== null && !await mayReadCatchupJobById(agent, job, caller))) {
       return jsonResponse(res, 404, {
-        error: `Catch-up job "${jobId}" not found`,
+        code: "CATCHUP_JOB_NOT_FOUND", error: `Catch-up job "${jobId}" not found`,
       });
     }
 

@@ -59,37 +59,39 @@ export function subscriptionFlow({ graph, request, now = () => performance.now()
     throw new Error('Unexpected subscription response (HTTP ' + reply.status + ')');
   }
 
-  async function poll(job, timeout, approved) {
+  async function poll(job, timeout) {
     const query = new URLSearchParams({ contextGraphId: graph });
     if (job) query.set('jobId', job);
     const reply = await request({ path: '/api/sync/catchup-status?' + query, timeout });
     if ([6, 7, 18, 28, 52, 55, 56].includes(reply.exit)
-      || (!reply.exit && [408, 429, 502, 503, 504].includes(reply.status))) return { kind: 'waiting' };
+      || (!reply.exit && [408, 429, 502, 503, 504].includes(reply.status))) {
+      return { kind: 'transient', observation: reply.exit ? 'curl exit ' + reply.exit : 'HTTP ' + reply.status };
+    }
     if (reply.exit) throw new Error('Catch-up transport failed');
     const data = decode(reply);
-    if (approved && job && reply.status === 404 && Object.keys(data).length === 1
-      && data.error === 'Catch-up job "' + job + '" not found') return { kind: 'missing' };
+    if (job && reply.status === 404 && (data.code === 'CATCHUP_JOB_NOT_FOUND'
+      || (Object.keys(data).length === 1 && data.error === 'Catch-up job "' + job + '" not found'))) {
+      return { kind: 'missing', observation: 'job ' + job + ' missing' };
+    }
     if (reply.status !== 200) throw new Error('Catch-up poll failed (HTTP ' + reply.status + ')');
     if (data.contextGraphId !== graph || (job && data.jobId !== job)) {
       throw new Error('Catch-up did not match the requested graph and job');
     }
     const status = Object.hasOwn(data, 'jobStatus') ? data.jobStatus : data.status;
-    if (approved) {
-      if (status === 'done') return { kind: 'done', data: { ...data, status } };
-      if (['partial', 'failed', 'deferred', 'unreachable'].includes(status)) return { kind: 'replace' };
-      if (['queued', 'running'].includes(status)) return { kind: 'waiting' };
-    } else {
-      const { dataSynced, sharedMemorySynced } = data.result ?? {};
-      const counts = [dataSynced, sharedMemorySynced];
-      if (['denied', 'deferred', 'unreachable'].includes(status) && counts.every(n => n === 0)) {
-        return { kind: status };
-      }
-      if (['queued', 'running'].includes(status) && counts.every(n => n == null || n === 0)) {
-        return { kind: 'waiting' };
-      }
-      throw new Error('Catch-up ' + status + ' (dataSynced=' + dataSynced + ', sharedMemorySynced=' + sharedMemorySynced + ')');
+    return { kind: 'status', status, data, observation: 'job ' + (data.jobId ?? job) + ' ' + status };
+  }
+
+  function refusalStatus(result) {
+    if (result.kind === 'transient') return 'waiting';
+    if (result.kind === 'missing') throw new Error('Refusal catch-up job disappeared');
+    const { data, status } = result;
+    const { dataSynced, sharedMemorySynced } = data.result ?? {};
+    const counts = [dataSynced, sharedMemorySynced];
+    if (['denied', 'deferred', 'unreachable', 'failed'].includes(status) && counts.every(n => n === 0)) {
+      return status;
     }
-    throw new Error('Unexpected approved catch-up status ' + status);
+    if (['queued', 'running'].includes(status) && counts.every(n => n == null || n === 0)) return 'waiting';
+    throw new Error('Catch-up ' + status + ' (dataSynced=' + dataSynced + ', sharedMemorySynced=' + sharedMemorySynced + ')');
   }
 
   async function checkDenied(job, timeout, interval) {
@@ -97,8 +99,8 @@ export function subscriptionFlow({ graph, request, now = () => performance.now()
     for (;;) {
       const remaining = deadline - now();
       if (remaining <= 0.001) break;
-      const result = await poll(job, Math.floor(remaining * 1000) / 1000, false);
-      if (result.kind !== 'waiting') return result.kind === 'denied';
+      const status = refusalStatus(await poll(job, Math.floor(remaining * 1000) / 1000));
+      if (status !== 'waiting') return status === 'denied';
       const pause = Math.min(interval, deadline - now());
       if (pause < 0) break;
       await sleep(pause);
@@ -115,7 +117,7 @@ export function subscriptionFlow({ graph, request, now = () => performance.now()
       else {
         if (!result.job) throw new Error('Expected denial or catch-up job');
         if (await checkDenied(result.job, timeout, interval)) return;
-        reason = 'catch-up deferred or unreachable';
+        reason = 'catch-up deferred, failed or unreachable';
       }
       if (attempt < 30) await sleep(5);
     }
@@ -135,18 +137,22 @@ export function subscriptionFlow({ graph, request, now = () => performance.now()
   async function approvedCatchup(polls = 90, interval = 3) {
     let job = await admit();
     let replacements = 0;
+    let last;
     for (let attempt = 1; attempt <= polls; attempt++) {
-      const result = await poll(job, 30, true);
-      if (result.kind === 'done') return result.data;
-      if (result.kind === 'missing' || result.kind === 'replace') {
-        if (++replacements > 3) throw new Error('Approved catch-up kept failing');
+      const result = await poll(job, statusTimeout);
+      last = result.observation;
+      if (result.kind === 'status' && result.status === 'done') return { ...result.data, status: result.status };
+      if (result.kind === 'missing' || ['partial', 'failed', 'deferred', 'unreachable'].includes(result.status)) {
+        if (++replacements > 3) throw new Error('Approved catch-up kept failing after ' + last);
         const next = await subscribe();
         if (next.kind === 'subscribed' && next.job) job = next.job;
         else if (next.kind !== 'pending') throw new Error('Expected a replacement job');
+      } else if (result.kind === 'status' && !['queued', 'running'].includes(result.status)) {
+        throw new Error('Unexpected approved catch-up status ' + result.status);
       }
       if (attempt < polls) await sleep(interval);
     }
-    throw new Error('Approved catch-up did not finish within ' + polls + ' polls');
+    throw new Error('Approved catch-up did not finish within ' + polls + ' polls. Last observation was ' + last);
   }
   return { subscribe, checkDenied, admit, expectRefusal, approvedCatchup };
 }

@@ -86,7 +86,7 @@ const scenarios = [
   { name: 'wrong job', replies: [admission, poll('denied', { jobId: 'job-b' })], trace: read, exit: 1, error: /did not match/ },
   { name: 'done is not a refusal', replies: [admission, poll('done')], trace: read, exit: 1, error: /Catch-up done/ },
   { name: 'admitted', approved: true, replies: [admission], trace: probe, exit: 0 },
-  ...['denied', 'deferred', 'unreachable'].flatMap(status => [
+  ...['denied', 'deferred', 'unreachable', 'failed'].flatMap(status => [
     { name: status + ' transferred data', replies: [admission, transferred(status, 1, 0)], trace: read, exit: 1, error: /dataSynced=1/ },
     { name: status + ' transferred shared rows', replies: [admission, transferred(status, 0, 1)], trace: read, exit: 1, error: /sharedMemorySynced=1/ },
   ]),
@@ -153,6 +153,13 @@ for (const [name, command, sequence, expected, exit = 0] of [
   ['reject flow rejects transferred data', rejectFlow,
     [subscribed('a'), job('a', 'running'), job('a', 'denied', { result: { dataSynced: 1, sharedMemorySynced: 0 } })],
     ['subscribe', 'a', 'a'], 1],
+  ['failed without transfers waits for an actual denial', refusal,
+    [subscribed('a'), job('a', 'failed'), { http: 403, body: denied }], ['subscribe', 'a', 'subscribe']],
+  ['failed with missing transfer count', refusal,
+    [subscribed('a'), job('a', 'failed', { result: { sharedMemorySynced: 0 } })], ['subscribe', 'a'], 1],
+  ['coded job absence replaces the pinned job', approved,
+    [subscribed('a'), { http: 404, body: { code: 'CATCHUP_JOB_NOT_FOUND' } }, subscribed('b'), job('b', 'done')],
+    ['subscribe', 'a', 'subscribe', 'b']],
   ['unrelated 404 does not replace a job', approved,
     [subscribed('a'), { http: 404, body: { error: 'route not found' } }], ['subscribe', 'a'], 1],
   ['approved job lost on restart', approved, [subscribed('a'), missing, subscribed('b'), job('b', 'done')],
@@ -203,5 +210,30 @@ for (const [name, command, sequence, expected, exit = 0] of [
     assert.equal(result.code, exit, result.stderr);
     assert.deepEqual(calls, expected);
     if (exit === 0 && command === approved) assert.equal(JSON.parse(result.stdout).status, 'done');
+  });
+}
+
+test('a complete denial JSON body on a truncated curl transfer is a transport error', async t => {
+  const body = JSON.stringify(denied);
+  const server = createServer((_, response) => {
+    response.writeHead(403, { 'Content-Length': Buffer.byteLength(body) + 10, Connection: 'close' });
+    response.end(body);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const request = curlRequest(`http://127.0.0.1:${server.address().port}`, 'test');
+  await assert.rejects(subscriptionFlow({ graph: 'cg', request }).expectRefusal(), /transport failed/);
+});
+
+for (const [statusTimeout, last, detail] of [[undefined, response(200, job('a', 'running')), /job a running/],
+  [7.5, busy, /HTTP 503/]]) {
+  test('approved poll reports ' + detail + ' and respects observation timeout', async () => {
+    const calls = [];
+    const flow = subscriptionFlow({ graph: 'cg', statusTimeout, request: async options => {
+      calls.push(options);
+      return calls.length === 1 ? response(200, subscribed('a')) : last;
+    } });
+    await assert.rejects(flow.approvedCatchup(1), detail);
+    assert.equal(calls[1].timeout, statusTimeout ?? 30);
   });
 }
