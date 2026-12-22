@@ -367,6 +367,35 @@ describe('bounded admission wait', () => {
     expect(events[1]?.operationId).toBe(events[0]?.operationId);
   });
 
+  it('rearms an early timer until the monotonic deadline while the owner still holds the lock', async () => {
+    const queues = new Map<string, ClaimLockQueue>();
+    const release = deferred();
+    const owner = withClaimDomainLock(queues, 'graph', 'claim', () => release.promise);
+    const work = vi.fn(async () => {});
+    const refusal = new Error('withdrawn');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+    try {
+      const settled = vi.fn();
+      const call = withClaimDomainLock(queues, 'graph', 'admission', work, undefined, { timeoutMs: 40, refusal });
+      void call.then(settled, settled);
+      clock.mockReturnValue(39.5);
+      await vi.advanceTimersByTimeAsync(40);
+      expect(settled).not.toHaveBeenCalled();
+      clock.mockReturnValue(40.5);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toHaveBeenCalledExactlyOnceWith(refusal);
+      await expect(call).rejects.toBe(refusal);
+    } finally {
+      clock.mockRestore();
+      vi.useRealTimers();
+      release.resolve();
+      await owner;
+    }
+    expect(work).not.toHaveBeenCalled();
+    expect(queues.size).toBe(0);
+  });
+
   it('skips overdue waiters at handoff before delayed timers can run', async () => {
     const queues = new Map<string, ClaimLockQueue>();
     const release = deferred();

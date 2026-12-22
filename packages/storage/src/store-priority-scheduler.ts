@@ -414,8 +414,8 @@ export class StorePriorityScheduler extends ObservableScheduler {
         'DKG_STORE_QUEUE_WAIT_TIMEOUT_MS',
         DEFAULT_STORE_QUEUE_WAIT_TIMEOUT_MS,
       );
-    // Truncate like Node, but check for overflow first to avoid a 1 ms timer.
-    const delay = Number.isFinite(waitMs) && waitMs > 0 && waitMs <= MAX_NODE_TIMER_DELAY_MS
+    // Keep Node’s 1 ms floor for finite constructor delays. Check overflow before truncation.
+    const delay = Number.isFinite(waitMs) && waitMs <= MAX_NODE_TIMER_DELAY_MS
       ? Math.max(1, Math.trunc(waitMs)) : waitMs;
     const resolvedQueueWaitTimeoutMs = resolveNodeTimerDelayMs(delay, DEFAULT_STORE_QUEUE_WAIT_TIMEOUT_MS);
     const queues: Record<StoreWorkPriority, Array<QueueEntry<unknown>>> = { ack: [], health: [], normal: [], background: [] };
