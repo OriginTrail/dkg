@@ -144,7 +144,7 @@ interface ProjectionOwnerDependenciesV1 {
   readonly repairFinalizedPrivatePlacement: (
     repair: Readonly<Rfc64FinalizedPrivatePlacementRepairV1>,
     placement: CatalogPlacementAttemptV1,
-  ) => Promise<void | 'deferred'>;
+  ) => Promise<void | 'repaired' | 'already-complete'>;
   readonly reconcile: (params: Readonly<{
     readonly contextGraphId: ContextGraphIdV1;
     readonly authorAddress: EvmAddressV1;

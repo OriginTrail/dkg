@@ -361,7 +361,7 @@ it.each(['detached', 'failed write'] as const)('retries an interrupted reset aft
   f.failWrites(mode === 'failed write');
   listing.resolve();
   await vi.advanceTimersByTimeAsync(0);
-  expect(f.syncList).toHaveBeenCalledOnce();
+  expect(f.syncList).toHaveBeenCalledTimes(mode === 'detached' ? 0 : 1);
   expect(persistenceClosed).not.toHaveBeenCalled();
   expect(f.write).toHaveBeenCalledTimes(mode === 'failed write' ? 1 : 0);
   publicDrain.resolve();

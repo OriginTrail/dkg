@@ -9,7 +9,8 @@ import { createOperationContext, type ContextGraphIdV1 } from '@origintrail-offi
 
 import { Rfc64CatalogRuntimeV1 } from '../src/rfc64/catalog-runtime-v1.js';
 import { CatalogRepairConditionErrorV1 } from '../src/rfc64/catalog-repair-diagnostics-v1.js';
-import { Rfc64SwmInventoryShadowRuntimeV1 } from '../src/rfc64/swm-inventory-shadow-runtime-v1.js';
+import { DKGAgent } from '../src/dkg-agent.js';
+import { rfc64SwmInventoryShadowRuntimeV1 } from '../src/rfc64/swm-inventory-shadow-runtime-v1.js';
 import { CatalogPlacementTimingV1 } from '../src/internal/catalog-placement-timing.js';
 import { FinalizedPrivatePlacementOwnerV1 } from '../src/internal/finalized-private-placement-owner.js';
 import { FullCatalogParkingV1 } from '../src/internal/full-catalog-parking.js';
@@ -140,16 +141,19 @@ describe('a supervisor pass over a parked backlog', () => {
   it('retains queued markers through observer shutdown and admits them again after restart', async () => {
     const n = node(backlogV1(2));
     n.full.clear();
-    const inventory = new Rfc64SwmInventoryShadowRuntimeV1();
-    n.calls.place.mockImplementationOnce(async () => {
+    const agent: DKGAgent = Object.assign(Object.create(DKGAgent.prototype), {
+      rfc64PersistenceV1: { finalizedPrivatePlacementRepairs: {} },
+    });
+    n.calls.place.mockImplementationOnce(async repair => {
       n.owner.closeAdmission();
-      await inventory.closeAndDrain();
-      await inventory.runExclusive('held', async () => undefined);
+      await rfc64SwmInventoryShadowRuntimeV1(agent).closeAndDrain();
+      await agent.repairRfc64FinalizedPrivateCatalogPlacementV1(repair);
     });
     await n.pass();
     expect(n.calls.place).toHaveBeenCalledOnce();
     expect(n.calls.failureWrites).not.toHaveBeenCalled();
     expect(n.state.markers).toHaveLength(2);
+    expect(n.owner.status()?.finalizedPrivatePlacement?.pending).toBe(2);
     expect((await n.request(n.state.markers[1]!)).accepted).toBe(false);
     await n.owner.close();
     await n.pass();

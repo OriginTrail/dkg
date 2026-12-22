@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createOperationContext, type ContextGraphIdV1, type OperationContext } from '@origintrail-official/dkg-core';
 import { withDefaultStoreWorkPriority } from '@origintrail-official/dkg-storage';
+import { InventoryAdmissionClosedV1 } from '../rfc64/swm-inventory-shadow-runtime-v1.js';
 import { DeferredCatalogResetV1 } from '../rfc64/catalog-runtime-v1.js';
 import { CoalescingRecurringTask } from '../coalescing-recurring-task.js';
 import { CatalogRepairConditionErrorV1, CatalogRepairLaneInactiveErrorV1, catalogRepairDiagnosticV1 } from '../rfc64/catalog-repair-diagnostics-v1.js';
@@ -33,7 +34,6 @@ interface GraphLane {
   readonly id: ContextGraphIdV1;
   readonly entries: Set<RetryEntry>;
   revision?: string;
-  resetPending: boolean;
 }
 /** GH#3134 — one graph's authority as a pass read it since its last await. */
 interface GraphRead {
@@ -56,7 +56,7 @@ interface Dependencies {
   listFinalizedPrivateRepairsAsync(signal: AbortSignal): Promise<readonly Rfc64FinalizedPrivatePlacementRepairV1[]>;
   listFinalizedPrivateRepairs(): readonly Rfc64FinalizedPrivatePlacementRepairV1[];
   readFinalizedPlacementAuthority(contextGraphId: string): FinalizedPlacementAuthorityV1;
-  repairFinalizedPrivatePlacement(repair: Rfc64FinalizedPrivatePlacementRepairV1, placement: CatalogPlacementAttemptV1): Promise<void | 'deferred'>;
+  repairFinalizedPrivatePlacement(repair: Rfc64FinalizedPrivatePlacementRepairV1, placement: CatalogPlacementAttemptV1): Promise<void | 'repaired' | 'already-complete'>;
   readPrivateFailure(repair: Rfc64FinalizedPrivatePlacementRepairV1): PrivatePlacementFailureStateV1 | null;
   writePrivateFailures(entries: readonly Rfc64PrivatePlacementFailureWriteV1[]): void;
   warn(ctx: OperationContext, message: string): void;
@@ -121,7 +121,7 @@ export class FinalizedPrivatePlacementOwnerV1 {
     if (this.#disposed) return;
     let lane = this.#lanes.get(contextGraphId);
     if (!lane) {
-      lane = { id: contextGraphId as ContextGraphIdV1, entries: new Set(), resetPending: this.#pendingResets.has(contextGraphId) };
+      lane = { id: contextGraphId as ContextGraphIdV1, entries: new Set() };
       this.#lanes.set(contextGraphId, lane);
     }
     try {
@@ -194,14 +194,20 @@ export class FinalizedPrivatePlacementOwnerV1 {
     await this.#drain;
     // The supervisor owns these edges across runs. The public service may
     // already be detached, so unavailable authority leaves the reset owed.
-    for (const lane of this.#lanes.values()) if (lane.resetPending) this.#pendingResets.add(lane.id);
     try {
-      if (this.#pendingResets.size) {
+      // A detached service has no usable revision. Carry the edge into
+      // startup's full pass without scanning a potentially large backlog.
+      const ready = new Map<string, string>();
+      for (const id of this.#pendingResets) {
+        const revision = laneRevisionV1(this.#readAuthority(id));
+        if (revision !== undefined) ready.set(id, revision);
+      }
+      if (ready.size) {
         const repairs = this.#dependencies.listFinalizedPrivateRepairs();
         this.#registerSnapshot(repairs.map(repair => ({ repair, key: finalizedPrivateRepairKeyV1(repair) })));
-        for (const id of this.#pendingResets) {
+        for (const [id, revision] of ready) {
           const lane = this.#lanes.get(id);
-          if (lane) this.#commitLaneReset(lane, laneRevisionV1(this.#readAuthority(id)));
+          if (lane) this.#commitLaneReset(lane, revision);
         }
       }
     } catch (cause) {
@@ -229,7 +235,7 @@ export class FinalizedPrivatePlacementOwnerV1 {
       this.#retries.set(key, entry);
       let lane = this.#lanes.get(repair.contextGraphId);
       if (!lane) {
-        lane = { id: repair.contextGraphId, entries: new Set(), resetPending: this.#pendingResets.has(repair.contextGraphId) };
+        lane = { id: repair.contextGraphId, entries: new Set() };
         this.#lanes.set(repair.contextGraphId, lane);
       }
       lane.entries.add(entry);
@@ -252,11 +258,11 @@ export class FinalizedPrivatePlacementOwnerV1 {
 
   #commitLaneReset(lane: GraphLane, revision: string | undefined): boolean {
     if (revision === undefined) return false;
-    lane.resetPending ||= lane.revision !== undefined && lane.revision !== revision;
+    if (lane.revision !== undefined && lane.revision !== revision) this.#pendingResets.add(lane.id);
     // Initial discovery can yield before any siblings are registered. Remember
     // every observed edge, but defer its durable reset until the complete snapshot
-    // is registered. Even an inactive/active round trip must retain resetPending.
-    if (this.#arrivedDuringListing || lane.entries.size === 0 || !lane.resetPending) {
+    // is registered. Even an inactive/active round trip must retain the obligation.
+    if (this.#arrivedDuringListing || lane.entries.size === 0 || !this.#pendingResets.has(lane.id)) {
       lane.revision = revision;
       return false;
     }
@@ -264,7 +270,6 @@ export class FinalizedPrivatePlacementOwnerV1 {
     // Publish the graph transition only after the complete durable batch commits.
     lane.revision = revision;
     this.#pendingResets.delete(lane.id);
-    lane.resetPending = false;
     return true;
   }
 
@@ -331,7 +336,7 @@ export class FinalizedPrivatePlacementOwnerV1 {
     const read = this.#graphRead(contextGraphId, pass);
     if (read.blocked) return BLOCKED;
     const lane = this.#lanes.get(contextGraphId)!;
-    if (read.authority.status === 'unavailable' && lane.resetPending) {
+    if (read.authority.status === 'unavailable' && this.#pendingResets.has(lane.id)) {
       this.#releaseLaneWaiters(lane, inFlightKey);
       // Until the next await nothing reads differently or adds a waiter.
       read.blocked = true;
@@ -401,13 +406,14 @@ export class FinalizedPrivatePlacementOwnerV1 {
         // No await separates the reconciled authority from admission.
         if (lane.decision.status === 'inactive') throw new CatalogRepairLaneInactiveErrorV1();
         if (lane.decision.status === 'unavailable') throw lane.decision.error;
-        const result = await withDefaultStoreWorkPriority('background', () =>
+        await withDefaultStoreWorkPriority('background', () =>
           this.#dependencies.repairFinalizedPrivatePlacement(repair, placement.attempt));
-        if (result === 'deferred') { placement.end('failed'); continue; }
         placement.end('completed');
         this.#forget(key);
       } catch (error) {
         placement.end('failed');
+        // A refused admission did no work. Keep the marker and retry history intact.
+        if (error instanceof InventoryAdmissionClosedV1) continue;
         // The attempt may have awaited: its outcome is judged on the lane as it reads now.
         pass.graphs.clear();
         const { kind } = catalogRepairDiagnosticV1(error);
