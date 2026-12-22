@@ -9,7 +9,7 @@ type Enriched<Row> = Row & { joinState?: typeof APPROVED_METADATA_PENDING_JOIN_S
 
 export class ListingJoinState {
   private readonly slots: StorePriorityScheduler;
-  private readonly progress = new Map<string, { next: string }>();
+  private readonly progress = new Map<string, { next: string; late?: string }>();
 
   constructor(private readonly limit: number) {
     this.slots = new StorePriorityScheduler({
@@ -18,17 +18,14 @@ export class ListingJoinState {
     });
   }
 
-  private async process<T>(items: readonly T[], signal: AbortSignal, read: (item: T, immediate: boolean) => Promise<void>) {
+  private async process<T>(items: readonly T[], signal: AbortSignal, expired: () => boolean, read: (item: T) => Promise<void>) {
     let next = 0;
-    // Only a slot available at the listing's start offers a full turn.
-    // A queued admission that times out remains first for the next call.
-    const available = this.limit - this.slots.snapshot.normalInflight;
     const consume = async () => {
-      while (next < items.length && !signal.aborted) {
-        const index = next++;
+      while (next < items.length && !expired()) {
+        const item = items[next++]!;
         try {
-          await this.slots.run('normal', 'join-state', () => read(items[index]!, index < available), signal);
-        } catch { return; } // Queue full or listing cancelled.
+          await this.slots.run('normal', 'join-state', () => expired() ? Promise.resolve() : read(item), signal);
+        } catch { return; }
       }
     };
     await Promise.all(Array.from({ length: Math.min(items.length, this.limit) }, consume));
@@ -51,26 +48,45 @@ export class ListingJoinState {
 
     // Rotate admission after an incomplete listing. Keep the output in input order.
     const key = caller.toLowerCase() + scope;
-    const next = this.progress.get(key)?.next;
+    const previous = this.progress.get(key);
+    const next = previous?.next;
     const start = Math.max(0, candidates.findIndex(({ row }) => row.id === next));
     const work = candidates.slice(start).concat(candidates.slice(0, start));
     // Install the owner once. A late admission from an older listing cannot reclaim this cursor.
     this.progress.delete(key);
     if (this.progress.size >= 64) this.progress.delete(this.progress.keys().next().value!);
-    const cursor = { next: work[0]!.row.id };
+    const cursor = { next: work[0]!.row.id, late: previous?.late };
     this.progress.set(key, cursor);
-    // The first wave gets the full budget. Advancing by later, partial
-    // waves can start the same unlucky row near the deadline forever.
+    const deadline = performance.now() + ms;
+    // Only advance for rows that actually enter the store, in the first
+    // concurrent group. One late start may keep its place for a full turn,
+    // but it must then yield to the next row even if the queue stays busy.
+    let firstWave = true;
     let admitted = 0;
+    const queued = this.slots.snapshot.normalInflight >= this.limit;
     try {
-      await runBoundedOperation(signal => this.process(work, signal, async (item, immediate) => {
-        if (immediate) cursor.next = work[++admitted % work.length]!.row.id;
-        try {
-          const pending = await withRetainedQueryReads(owner.store,
-            () => readCandidate(owner, item.row.id, item.approved, signal), { signal });
-          if (!signal.aborted) item.pending = !!pending;
-        } catch { /* Preserve other completed rows. */ }
-      }), { timeoutMs: ms, label: 'Context graph join state' });
+      await runBoundedOperation(signal => {
+        const expired = () => signal.aborted || performance.now() >= deadline;
+        const checkTime = () => { if (expired()) throw new Error('Join lookup budget expired'); };
+        return this.process(work, signal, expired, async item => {
+          try {
+            const pending = await withRetainedQueryReads(owner.store, async () => {
+              checkTime();
+              if (firstWave) {
+                admitted++;
+                if (queued && admitted === 1 && cursor.late !== item.row.id) cursor.late = item.row.id;
+                else {
+                  cursor.next = work[admitted % work.length]!.row.id;
+                  cursor.late = undefined;
+                }
+              }
+              try { return await readCandidate(owner, item.row.id, item.approved, signal, checkTime); }
+              finally { firstWave = false; }
+            }, { signal });
+            if (!expired()) item.pending = !!pending;
+          } catch { /* Preserve other completed rows. */ }
+        });
+      }, { timeoutMs: ms, label: 'Context graph join state' });
     } catch { /* Timed-out reads retain their physical slots until retired. */ }
 
     for (const item of candidates) {
@@ -84,11 +100,13 @@ export class ListingJoinState {
 }
 
 export function listingJoinStates(limit: number) {
-  const listings = new WeakMap<JoinQueries, ListingJoinState>();
-  return (owner: JoinQueries, getApprovedAgent: JoinReads['getApprovedAgent']) => {
+  const listings = new WeakMap<JoinQueries, ReturnType<ListingJoinState['bind']>>();
+  return (owner: JoinQueries) => {
     let listing = listings.get(owner);
-    if (!listing) listings.set(owner, listing = new ListingJoinState(limit));
-    const reads = joinReads(owner, getApprovedAgent);
-    return listing.bind(reads);
+    if (!listing) {
+      listing = new ListingJoinState(limit).bind(joinReads(owner));
+      listings.set(owner, listing);
+    }
+    return listing;
   };
 }

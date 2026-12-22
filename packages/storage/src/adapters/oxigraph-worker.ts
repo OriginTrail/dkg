@@ -3,7 +3,7 @@ import { serializableQueryOptions } from './serializable-query-options.js';
 import { registerStoreRecoveryGeneration, storeWorkerExecutionFailure } from '../store-recovery-generation.js';
 import { runTrackedStoreWrite } from '../tracked-store-write.js';
 import { assertSubjectAndInsertPayload } from '../atomic-subject-insert.js';
-import { retainDetachedQuery, retainingQueryReads } from '../query-read-admission-capability.js';
+import { queryRetirementOwner, retainDetachedQuery, retainingQueryReads } from '../query-read-admission-capability.js';
 import { Worker } from 'node:worker_threads';
 import { existsSync } from 'node:fs';
 import { sep } from 'node:path';
@@ -164,6 +164,7 @@ type WorkerLifecycle =
 const TERMINAL: ReadonlySet<WorkerLifecycle> = new Set<WorkerLifecycle>(['closed', 'gave_up', 'in_memory_lost']);
 
 export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter {
+  readonly [queryRetirementOwner] = this;
   readonly atomicSparqlModify = true as const;
   readonly readGraphCapabilities = OXIGRAPH_WORKER_READ_GRAPH_CAPABILITIES;
   readonly graphEnumerationVisibility = storeGraphEnumerationVisibility;
@@ -683,8 +684,8 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
       // A retained plan waits for the reply or worker exit. The query
       // itself still reports its first timeout or cancellation promptly.
       let release: (() => void) | undefined;
-      if (method === 'query' && retainingQueryReads()) {
-        retainDetachedQuery(new Promise<void>(done => { release = done; }));
+      if (method === 'query' && retainingQueryReads(this)) {
+        retainDetachedQuery(this, new Promise<void>(done => { release = done; }));
       }
       const retire = () => { this.pending.delete(id); cleanup(); release?.(); };
       const fail = (error: Error) => { retire(); reject(error); };

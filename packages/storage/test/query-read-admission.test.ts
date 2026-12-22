@@ -3,6 +3,7 @@ import { setImmediate } from 'node:timers/promises';
 import { withAdmittedReadCancellation } from '../src/admitted-read-cancellation.js';
 import { QueryReadAdmission } from '../src/query-read-admission.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { SparqlHttpStore } from '../src/adapters/sparql-http.js';
 import { BlazegraphStore } from '../src/adapters/blazegraph.js';
 import { StorePriorityScheduler } from '../src/store-priority-scheduler.js';
 import { ChangelogStore } from '../src/changelog-store.js';
@@ -20,6 +21,30 @@ function fixture(timeout = 2000) {
 function response() { return new Response(JSON.stringify({ head: { vars: [] }, results: { bindings: [] } })); }
 
 describe('query read admission', () => {
+  it('does not detach a read on a different HTTP store inside a retained plan', async () => {
+    const owner = new SparqlHttpStore({ queryEndpoint: 'http://listing.test/query' });
+    const other = new SparqlHttpStore({ queryEndpoint: 'http://other.test/query' });
+    const controller = new AbortController();
+    let started!: () => void;
+    const sent = new Promise<void>(resolve => { started = resolve; });
+    const abort = vi.fn();
+    vi.stubGlobal('fetch', vi.fn((_url, init) => new Promise<Response>((_, reject) => {
+      init.signal.addEventListener('abort', () => { abort(); reject(init.signal.reason); });
+      started();
+    })));
+    try {
+      const work = withRetainedQueryReads(new ChangelogStore(owner), async () => {
+        await other.query('SELECT ?x WHERE { ?s ?p ?x }', { signal: controller.signal });
+      });
+      const rejected = expect(work).rejects.toBeDefined();
+      await sent;
+      controller.abort();
+      await setImmediate();
+      expect(abort).toHaveBeenCalledOnce();
+      await rejected;
+    } finally { await other.close(); await owner.close(); }
+  });
+
   it('retains a Blazegraph listing admission across requester and metadata reads', async () => {
     const { store, scheduler } = fixture();
     const order: string[] = [];

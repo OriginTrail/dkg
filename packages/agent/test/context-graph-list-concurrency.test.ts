@@ -2,7 +2,7 @@ import { Rfc64AuthorityReadCoordinatorV1 } from '../src/rfc64/authority-rpc-circ
 import { ListingJoinState } from '../src/internal/context-graph-authority/listing-join-state.js';
 import { describe, expect, it, vi } from 'vitest';
 import type { Worker } from 'node:worker_threads';
-import { OxigraphWorkerStore, SparqlHttpStore } from '@origintrail-official/dkg-storage';
+import { OxigraphStore, StorePriorityScheduler, OxigraphWorkerStore, SparqlHttpStore, createManagedOxigraphSparqlStoreV1 } from '@origintrail-official/dkg-storage';
 import { contextGraphDataUri } from '@origintrail-official/dkg-core';
 import { JoinRequestMethods } from '../src/dkg-agent-join.js';
 import { ContextGraphMetaProjection } from '../src/context-graph-meta-projection.js';
@@ -135,6 +135,87 @@ describe('context graph list row concurrency', () => {
       expect(starts).toEqual(['a', 'b', 'b', 'b', 'a']);
       await vi.runAllTimersAsync();
     } finally { vi.useRealTimers(); }
+  });
+
+  it('rotates beyond a repeatedly delayed first admission under continuous polling', async () => {
+    vi.useFakeTimers();
+    const rows = ['a', 'b', 'c'].map(id => ({ id, callerInvolved: false }));
+    const starts: string[] = [];
+    const listing = new ListingJoinState(1).bind({
+      getApprovedAgent: () => CALLER_ADDRESS,
+      readRequesterJoinRequestState: async id => {
+        starts.push(id);
+        await new Promise(resolve => setTimeout(resolve, id === 'a' ? 110 : id === 'b' ? 200 : 1));
+        return { status: 'approved', requestGeneration: '1' };
+      },
+      getOwnCgMetaFacts: async id => projectedMeta(id),
+    });
+    try {
+      let approved = false;
+      for (let i = 0; i < 6; i++) {
+        const pending = listing.enrich(rows, CALLER_ADDRESS, 100);
+        await vi.advanceTimersByTimeAsync(100);
+        const { annotated } = await pending;
+        expect(annotated.map(row => row.id)).toEqual(['a', 'b', 'c']);
+        if (annotated[2]!.joinState === 'approved-metadata-pending') { approved = true; break; }
+      }
+      expect(approved).toBe(true);
+      expect(starts.slice(0, 4)).toEqual(['a', 'b', 'b', 'c']);
+      await vi.runAllTimersAsync();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('advances only after store admission when the listing has more slots than the store', async () => {
+    vi.useFakeTimers();
+    const slots = new StorePriorityScheduler({ maxConcurrent: 1, ackReservedSlots: 0,
+      normalReservedSlots: 0, healthReservedSlots: 0, backgroundReservedSlots: 0 });
+    const store = Object.assign(new OxigraphStore(), {
+      withQueryReadAdmission: <T>(work: () => Promise<T>, options?: { signal?: AbortSignal }) =>
+        slots.run('normal', 'query', work, options?.signal),
+    });
+    const rows = ['slow', 'fast'].map(id => ({ id, callerInvolved: false }));
+    const starts: string[] = [];
+    const listing = new ListingJoinState(2).bind({
+      store, getApprovedAgent: () => CALLER_ADDRESS,
+      readRequesterJoinRequestState: async id => {
+        starts.push(id);
+        if (id === 'slow') await new Promise(resolve => setTimeout(resolve, 110));
+        return { status: 'approved', requestGeneration: '1' };
+      },
+      getOwnCgMetaFacts: async id => projectedMeta(id),
+    });
+    const run = () => listing.enrich(rows, CALLER_ADDRESS, 100, 'same');
+    try {
+      const first = run();
+      await vi.advanceTimersByTimeAsync(110);
+      expect((await first).complete).toBe(false);
+      expect(starts).toEqual(['slow']);
+      const retry = run();
+      await vi.advanceTimersByTimeAsync(110);
+      const { annotated } = await retry;
+      expect(annotated.map(row => row.id)).toEqual(['slow', 'fast']);
+      expect(annotated[1]!.joinState).toBe('approved-metadata-pending');
+    } finally { vi.useRealTimers(); await store.close(); }
+  });
+
+  it('checks elapsed time across synchronous reads without waiting for an abort timer', async () => {
+    let elapsed = 0;
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => elapsed);
+    const rows = Array.from({ length: 6 }, (_, index) => ({ id: String(index), callerInvolved: false }));
+    const metadata = vi.fn(async (id: string) => projectedMeta(id));
+    const requester = vi.fn(async () => {
+      elapsed += 40;
+      return { status: 'approved', requestGeneration: '1' };
+    });
+    const listing = new ListingJoinState(1).bind({ getApprovedAgent: () => CALLER_ADDRESS,
+      readRequesterJoinRequestState: requester, getOwnCgMetaFacts: metadata });
+    try {
+      const { annotated, complete } = await listing.enrich(rows, CALLER_ADDRESS, 100);
+      expect(complete).toBe(false);
+      expect(requester).toHaveBeenCalledTimes(3);
+      expect(metadata).toHaveBeenCalledTimes(2);
+      expect(annotated.filter(row => row.joinState).map(row => row.id)).toEqual(['0', '1']);
+    } finally { clock.mockRestore(); }
   });
 
   it('rotates a mixed-duration schedule before C can repeatedly miss the same deadline', async () => {
@@ -303,7 +384,11 @@ describe('context graph list row concurrency', () => {
 
   it.each([true, false])('holds HTTP listing slots through the response body (managed %s)', async managedByDkg => {
     vi.useFakeTimers();
-    const store = new SparqlHttpStore({ queryEndpoint: 'http://listing.test/query', managedByDkg });
+    const recover = vi.fn();
+    const options = { queryEndpoint: 'http://127.0.0.1:7878/query', timeout: 500, now: () => performance.now() };
+    const store = managedByDkg ? createManagedOxigraphSparqlStoreV1({ ...options,
+      managedRecovery: { readState: () => ({ recovering: false, generation: 0 }), recover },
+    }) : new SparqlHttpStore(options);
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
     let active = 0, peak = 0, headers = 0;
@@ -355,6 +440,19 @@ describe('context graph list row concurrency', () => {
       expect(result.annotated.map(row => row.joinState)).toEqual(Array(2).fill('approved-metadata-pending'));
       expect(fetch).toHaveBeenCalledTimes(4);
       expect(peak).toBe(2);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(recover).not.toHaveBeenCalled();
+      if (managedByDkg) {
+        fetch.mockImplementationOnce((_url, init) => new Promise<Response>((_, reject) =>
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason))));
+        const abandoned = listing.enrich(rows.slice(0, 1), CALLER_ADDRESS, 100);
+        await vi.advanceTimersByTimeAsync(100);
+        expect((await abandoned).complete).toBe(false);
+        await vi.advanceTimersByTimeAsync(399);
+        expect(recover).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(recover).toHaveBeenCalledExactlyOnceWith('query');
+      }
     } finally {
       release();
       vi.useRealTimers();

@@ -13,13 +13,18 @@ export function asQueryReadAdmissionCapability(store: unknown): QueryReadAdmissi
 // A read plan can own its external concurrency slot beyond logical cancellation.
 // Only requests launched in this plan participate. Ordinary queries keep their
 // existing cancellation and store scheduling behavior.
-const plans = new AsyncLocalStorage<{ open: boolean; draining: Set<Promise<unknown>> }>();
+export const queryRetirementOwner = Symbol('queryRetirementOwner');
+type Lifetime = { readonly [queryRetirementOwner]: object };
+const plans = new AsyncLocalStorage<{ owner?: object; open: boolean; draining: Set<Promise<unknown>> }>();
 
-export function retainingQueryReads(): boolean { return plans.getStore()?.open === true; }
-
-export function retainDetachedQuery(request: Promise<unknown>): void {
+export function retainingQueryReads(owner: object): boolean {
   const plan = plans.getStore();
-  if (!plan?.open) return;
+  return plan?.open === true && plan.owner === owner;
+}
+
+export function retainDetachedQuery(owner: object, request: Promise<unknown>): void {
+  const plan = plans.getStore();
+  if (!plan?.open || plan.owner !== owner) return;
   plan.draining.add(request);
   const done = () => { plan.draining.delete(request); };
   void request.then(done, done);
@@ -29,7 +34,9 @@ export async function withRetainedQueryReads<T>(
   store: unknown, work: () => Promise<T>, options?: QueryOptions,
 ): Promise<T> {
   const owner = asQueryReadAdmissionCapability(store);
-  const plan = { open: true, draining: new Set<Promise<unknown>>() };
+  const retirement = findTripleStoreCapability(store, (candidate): candidate is Lifetime =>
+    typeof candidate === 'object' && candidate !== null && queryRetirementOwner in candidate);
+  const plan = { owner: retirement?.[queryRetirementOwner], open: true, draining: new Set<Promise<unknown>>() };
   return plans.run(plan, async () => {
     try {
       options?.signal?.throwIfAborted();

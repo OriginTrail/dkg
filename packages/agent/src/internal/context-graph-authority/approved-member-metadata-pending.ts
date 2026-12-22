@@ -44,13 +44,19 @@ export const APPROVED_METADATA_PENDING_JOIN_STATE = 'approved-metadata-pending' 
 export type JoinQueries = Pick<ApprovedMemberMetadataAgent, 'readRequesterJoinRequestState' | 'getOwnCgMetaFacts'> & { readonly store?: TripleStore };
 export type JoinReads = JoinQueries & { getApprovedAgent(id: string): string | undefined };
 
-export function joinReads(queries: JoinQueries, getApprovedAgent: JoinReads['getApprovedAgent']): JoinReads {
-  return {
+const readers = new WeakMap<JoinQueries, JoinReads>();
+export function joinReads(queries: JoinQueries): JoinReads {
+  const cached = readers.get(queries);
+  if (cached) return cached;
+  const agent = queries as ApprovedMemberMetadataAgent;
+  const reads: JoinReads = {
     get store() { return queries.store; },
-    getApprovedAgent,
+    getApprovedAgent: id => agent.localApprovedAgentByCG?.get(id),
     readRequesterJoinRequestState: (...args) => queries.readRequesterJoinRequestState(...args),
     getOwnCgMetaFacts: (...args) => queries.getOwnCgMetaFacts(...args),
   };
+  readers.set(queries, reads);
+  return reads;
 }
 
 interface ApprovedMemberMetadataAgent {
@@ -141,7 +147,7 @@ export async function readApprovedMemberMetadataPending(
   signal?: AbortSignal,
 ): Promise<ApprovedMemberMetadataPending | undefined> {
   const agent = agentObject as ApprovedMemberMetadataAgent;
-  const reads = joinReads(agent, id => agent.localApprovedAgentByCG?.get(id));
+  const reads = joinReads(agent);
   const approved = approvalCandidate(reads, contextGraphId, agentAddress);
   if (approved === undefined) return undefined;
   return readCandidate(reads, contextGraphId, approved, signal);
@@ -153,12 +159,16 @@ export function approvalCandidate(owner: JoinReads, id: string, caller?: string)
 }
 
 export async function readCandidate(
-  agent: JoinReads, contextGraphId: string, approved: string, signal?: AbortSignal,
+  agent: JoinReads, contextGraphId: string, approved: string, signal?: AbortSignal, checkTime?: () => void,
 ): Promise<ApprovedMemberMetadataPending | undefined> {
+  checkTime?.();
   if (approvalCandidate(agent, contextGraphId, approved) !== approved) throw new Error('Approval changed before join read');
   const request = await agent.readRequesterJoinRequestState(contextGraphId, approved, signal);
+  checkTime?.();
   if (request?.status !== 'approved') return undefined;
-  if (await ownMetadataNamesMember(agent, contextGraphId, approved, signal)) return undefined;
+  const named = await ownMetadataNamesMember(agent, contextGraphId, approved, signal);
+  if (approvalCandidate(agent, contextGraphId, approved) !== approved) throw new Error('Approval changed during join read');
+  if (named) return undefined;
   return {
     agentAddress: approved,
     requestGeneration: request.requestGeneration,
