@@ -15,26 +15,10 @@
     "--outputFile=<report>"
   ],
   "exitCode": 1,
-  "rawReportSha256": "e70f32fb7135c655eb8ce6b0fd833ff32bce122f1489f877a9dd67a29b1d9ace",
-  "assertions": [
-    {
-      "ancestorTitles": [
-        "an agent answering a peer's replay request it cannot serve now"
-      ],
-      "fullName": "an agent answering a peer's replay request it cannot serve now GH-3502: a change before the first replay after an empty owner restart triggers the real notice receiver",
-      "status": "failed",
-      "title": "GH-3502: a change before the first replay after an empty owner restart triggers the real notice receiver",
-      "duration": 1278.0995839999996,
-      "failureMessages": [
-        "AssertionError: GH-3502: late replay must trigger a fresh owner pull without another write or resubscribe: expected \"syncSharedMemoryFromPeerDetailed\" to be called with arguments: [ \u2026(3) ]\n\nNumber of calls: 0\n\n    at Proxy.<anonymous> (file://<checkout>/node_modules/.pnpm/@vitest+expect@4.1.12/node_modules/@vitest/expect/dist/index.js:1487:10)\n    at Proxy.<anonymous> (file://<checkout>/node_modules/.pnpm/@vitest+expect@4.1.12/node_modules/@vitest/expect/dist/index.js:1156:15)\n    at Proxy.methodWrapper (file://<checkout>/node_modules/.pnpm/chai@6.2.2/node_modules/chai/index.js:1700:25)\n    at <checkout>/packages/agent/test/rfc64-catalog-head-replay-peers.test.ts:237:8\n    at processTicksAndRejections (node:internal/process/task_queues:103:5)\n    at file://<checkout>/node_modules/.pnpm/@vitest+runner@4.1.12/node_modules/@vitest/runner/dist/chunk-artifact.js:1903:20"
-      ],
-      "meta": {},
-      "tags": []
-    }
-  ],
+  "rawReportSha256": "01e724eb0ba180e45395293f793a059449258b78a9e1703c7802ea08ac34460b",
   "retainedReport": {
     "file": "test-policy/incidents/evidence/GH-3502/red-report.json",
-    "sha256": "933ece2ffa00975f2b75a1f293e9ff21e19e0479660f45be6a32e7eaf7891868",
+    "sha256": "260f46ec7ccdca1b2711618643214762115c91808be9359c519f9413bf9890b1",
     "normalization": "checkout paths replaced with <checkout>; JSON formatted"
   }
 }
