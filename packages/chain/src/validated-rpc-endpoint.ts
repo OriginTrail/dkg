@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-import { activePhysicalOwner, withPhysicalWork } from '@origintrail-official/dkg-core';
 import type { JsonRpcProvider } from 'ethers';
 import { AbortableKeyedSingleFlight } from './keyed-ttl-single-flight-cache.js';
 import { CONFIGURED_CHAIN_ID_VALIDATION_TIMEOUT_MS } from './evm-adapter-constants.js';
@@ -17,7 +16,7 @@ export interface RpcEndpoint {
 export class ValidatedRpcEndpoint implements RpcEndpoint {
   private validatedAt: number | undefined;
   // Admission classes cannot borrow each other's physical validation work.
-  private readonly flights = new AbortableKeyedSingleFlight<RpcRequestClass, void>();
+  private readonly flights = new AbortableKeyedSingleFlight<RpcRequestClass, void>({ trackRetirement: true });
 
   constructor(
     private readonly provider: JsonRpcProvider,
@@ -40,8 +39,7 @@ export class ValidatedRpcEndpoint implements RpcEndpoint {
     const requestClass = activeRpcRequestContext().requestClass;
     return this.flights.run(
       requestClass,
-      (signal, retain) => withPhysicalWork(retain, () =>
-        withOwnedRpcRequestContext({ requestClass, signal }, () => withRpcRequestTimeout(
+      signal => withOwnedRpcRequestContext({ requestClass, signal }, () => withRpcRequestTimeout(
           CONFIGURED_CHAIN_ID_VALIDATION_TIMEOUT_MS,
           'configured chainId validation',
           async () => {
@@ -50,11 +48,10 @@ export class ValidatedRpcEndpoint implements RpcEndpoint {
               throw new Error(`Configured chainId ${this.expectedChainId} does not match RPC chainId ${live}`);
             }
           },
-        ))),
+        )),
       activeRpcRequestAbortSignal(),
       () => { this.validatedAt = this.now(); },
       'Configured chainId validation has no active waiters',
-      activePhysicalOwner(),
     );
   }
 

@@ -25,7 +25,7 @@
  * waiting, and the ones that arrive, go out directly until one comes back.
  */
 
-import { activePhysicalOwner, trackPhysical, withPhysicalWork } from '@origintrail-official/dkg-core';
+import { PhysicalWork, activePhysicalOwner, trackPhysical, withPhysicalWork } from '@origintrail-official/dkg-core';
 import { AsyncResource } from 'node:async_hooks';
 
 import { rpcRequestAbortReason } from './rpc-request-abort.js';
@@ -277,10 +277,9 @@ export class ContractReadBatcher {
     try {
       const owners = new Set(batch.entries.flatMap(({ pending }) =>
         pending.owner ? [pending.owner] : []));
-      const track = (operation: Promise<unknown>) => { for (const owner of owners) owner(operation); };
-      const operation = withPhysicalWork(owners.size ? track : undefined, () => this.#options.aggregate(batch.calls));
-      track(operation);
-      results = await operation;
+      const operation = PhysicalWork.start(() => this.#options.aggregate(batch.calls));
+      for (const owner of owners) owner(operation.retirement);
+      results = await operation.result;
       if (results.length !== batch.calls.length) {
         throw new Error(
           `Aggregate call answered ${results.length} of ${batch.calls.length} calls`,

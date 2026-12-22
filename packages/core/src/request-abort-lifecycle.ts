@@ -22,7 +22,7 @@ export interface RequestAbortLifecycle {
    * `release()`, with that signal's reason.
    */
   readonly signal: AbortSignal;
-  /** Aborts only when the deadline passes, with a `TimeoutError`. */
+  /** Aborts only when the deadline passes, by default with a `TimeoutError`. */
   readonly deadline: AbortSignal;
   /**
    * Stops following the linked signals and removes this lifecycle's
@@ -30,6 +30,8 @@ export interface RequestAbortLifecycle {
    * `signal`, as `AbortSignal.timeout` did. Idempotent.
    */
   release(): void;
+  /** End an owned operation, including its pending deadline. */
+  dispose(): void;
 }
 
 /** Transport deadlines may surface directly or as the cause of a read abort. */
@@ -45,6 +47,7 @@ export function isTransportTimeoutError(error: unknown): boolean {
 export function startRequestAbortLifecycle(
   timeoutMs: number,
   linked: ReadonlyArray<AbortSignal | undefined>,
+  timeoutReason?: () => Error,
 ): RequestAbortLifecycle {
   const deadlineController = new AbortController();
   const controller = new AbortController();
@@ -58,7 +61,7 @@ export function startRequestAbortLifecycle(
     { once: true },
   );
   const timer = setTimeout(() => {
-    deadlineController.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
+    deadlineController.abort(timeoutReason?.() ?? new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
   }, Math.min(Math.max(0, timeoutMs), MAX_TIMER_DELAY_MS));
   timer.unref?.();
 
@@ -74,11 +77,11 @@ export function startRequestAbortLifecycle(
     detachers.push(() => source.removeEventListener('abort', onAbort));
   }
 
+  const release = () => { for (const detach of detachers.splice(0)) detach(); };
   return {
     signal: controller.signal,
     deadline: deadlineController.signal,
-    release: () => {
-      for (const detach of detachers.splice(0)) detach();
-    },
+    release,
+    dispose: () => { clearTimeout(timer); release(); },
   };
 }

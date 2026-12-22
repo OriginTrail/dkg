@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { withPhysicalWork } from '@origintrail-official/dkg-core';
+import { trackPhysical, withPhysicalWork } from '@origintrail-official/dkg-core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -286,10 +286,12 @@ describe('ContractReadBatcher', () => {
 
   it('ends one caller\'s wait on its signal without cancelling the request for the others', async () => {
     const gate = deferred<void>();
+    const provider = deferred<void>();
     const requests: string[][] = [];
     const batcher = new ContractReadBatcher({
       aggregate: async (calls) => {
         requests.push(calls.map(({ callData }) => callData));
+        trackPhysical(provider.promise);
         await gate.promise;
         return calls.map(({ callData }) => ({ success: true, returnData: callData }));
       },
@@ -314,10 +316,12 @@ describe('ContractReadBatcher', () => {
     await turn();
     expect(retired).not.toHaveBeenCalled();
     gate.resolve();
+    await expect(stayed).resolves.toBe('batched:0x02');
+    await turn();
+    expect(retired).not.toHaveBeenCalled();
+    provider.resolve();
     await shared;
     expect(retired).toHaveBeenCalledOnce();
-
-    await expect(stayed).resolves.toBe('batched:0x02');
     expect(requests).toEqual([['0x01', '0x02']]);
     expect(leaving.direct).not.toHaveBeenCalled();
   });

@@ -62,7 +62,7 @@ import { isRedundantLimitedConnection, syncOpenedPeerConnection, syncClosedPeerC
 import { isLegacySyncGraphCandidateV1 } from './sync/legacy-sync-graph-candidate.js';
 import { ProtocolRouter, GossipSubManager, DKGEvent,
   registerExperimentalExactBatchResponder,
-  LibP2PNetwork, PeerResolver, StubNetworkStateRegistry, resolveWithinAbort,
+  LibP2PNetwork, PeerResolver, StubNetworkStateRegistry,
   PROTOCOL_ACCESS, PROTOCOL_SYNC, PROTOCOL_SYNC_POOLED, PROTOCOL_SYNC_CHANGELOG, PROTOCOL_QUERY_REMOTE, PROTOCOL_GET_CIPHERTEXT_CHUNK, PROTOCOL_VERIFY_PROPOSAL, PROTOCOL_JOIN_REQUEST,
   PROTOCOL_NETWORK_IDENTITY, advertisesSyncProtocol,
   PROTOCOL_SWM_SENDER_KEY, PROTOCOL_SWM_UPDATE, PROTOCOL_SWM_SHARE_ACK, PROTOCOL_SWM_HOST_CATCHUP, PROTOCOL_MESSAGE,
@@ -1676,17 +1676,10 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       network,
       registry: new StubNetworkStateRegistry(),
       agentDirectory: {
-        // Keep the query enrolled until it actually retires even if the
-        // resolver advances to the next step at its own deadline.
-        findRelayForPeer: (peerId, opts) => resolveWithinAbort(async signal =>
-          (await this.discovery.findAgentByPeerId(peerId, { signal }))?.relayAddress ?? null, opts?.signal),
-        // PR feat/chain-agents-cg-phonebook: richer lookup that
-        // returns direct multiaddrs + relayAddress + lastSeen so the
-        // resolver can prime the peerStore with current dialable
-        // addrs and filter by freshness. The resolver falls through
-        // to `findRelayForPeer` if this returns null.
-        findAgentDialAddresses: (peerId, opts) => resolveWithinAbort(async signal => {
-          const agent = await this.discovery.findAgentByPeerId(peerId, { signal });
+        findRelayForPeer: async (peerId, opts) =>
+          (await this.discovery.findAgentByPeerId(peerId, { signal: opts?.signal }))?.relayAddress ?? null,
+        findAgentDialAddresses: async (peerId, opts) => {
+          const agent = await this.discovery.findAgentByPeerId(peerId, { signal: opts?.signal });
           if (!agent) return null;
           const lastSeenMs = agent.lastSeen ? Date.parse(agent.lastSeen) : undefined;
           return {
@@ -1694,7 +1687,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             relayAddress: agent.relayAddress,
             lastSeenMs: Number.isFinite(lastSeenMs) ? lastSeenMs : undefined,
           };
-        }, opts?.signal),
+        },
       },
       agentDirectoryStaleThresholdMs: AGENT_PROFILE_STALE_THRESHOLD_MS,
       // Bootstrap is a libp2p-startup concern (`bootstrap({ list })` in

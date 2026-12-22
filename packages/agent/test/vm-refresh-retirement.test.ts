@@ -370,8 +370,10 @@ describe('VM refresh physical retirement', () => {
     const gate = stall<never>(), entered = stall<void>();
     const engine = Reflect.get(agent.discovery, 'engine') as import('@origintrail-official/dkg-query').QueryEngine;
     const original = engine.query.bind(engine);
+    let directorySignal: AbortSignal | undefined;
     const query = vi.spyOn(engine, 'query').mockImplementation((text, options) => {
       if (!text.includes(peer)) return original(text, options);
+      directorySignal = options?.signal;
       entered.resolve();
       return gate.promise;
     });
@@ -382,8 +384,10 @@ describe('VM refresh physical retirement', () => {
     const stopped = vi.fn();
     try {
       await entered.promise;
+      expect(directorySignal?.aborted).toBe(false);
       controller.abort(new Error('stop preparing'));
       await expect(prepare).rejects.toThrow();
+      expect(directorySignal?.aborted).toBe(true);
       await new Promise(resolve => setImmediate(resolve));
       await expect(attempts.run('asset', 'next refresh', undefined, async () => 1)).rejects.toThrow(/capacity/);
       const closing = agent.stop().then(stopped);

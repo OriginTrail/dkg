@@ -74,7 +74,17 @@ export function adapterOver(
   }));
 
   const validated: number[] = [];
-  const a: any = new EVMChainAdapter(minimalConfig(opts.finalityConfirmations));
+  const adapter = new EVMChainAdapter(minimalConfig(opts.finalityConfirmations));
+  type Provider = (typeof providers)[number];
+  // Only the stubbed implementation needs access to private adapter internals.
+  const a = adapter as unknown as {
+    validatedRpcEndpoint(provider: Provider): unknown;
+    initialized: boolean;
+    init(): Promise<void>;
+    providers: Provider[];
+    contracts: { knowledgeAssetStorage?: { target: string } };
+    rebindContract(contract: unknown, provider: Provider): object;
+  };
   const endpointFor = a.validatedRpcEndpoint.bind(a);
   a.validatedRpcEndpoint = (provider: (typeof providers)[number]) => {
     // Observe the actual endpoint boundary. Dynamic-network mode still relies
@@ -119,5 +129,5 @@ export function adapterOver(
       },
     };
   };
-  return { adapter: a, reads, attempts, validated, providers, storage };
+  return { adapter, reads, attempts, validated, providers, storage };
 }

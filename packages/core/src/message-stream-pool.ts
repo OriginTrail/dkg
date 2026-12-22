@@ -80,8 +80,8 @@ import {
   type DecodedFrame,
 } from './message-frame.js';
 import type { DKGNode } from './node.js';
-import { composeAbortSignalsScoped } from './scoped-abort-signals.js';
-import { PhysicalWork, trackPhysical, withPhysicalWork, type TrackedOperation } from './physical-work.js';
+import { startRequestAbortLifecycle } from './request-abort-lifecycle.js';
+import { PhysicalWork, trackPhysical, type TrackedOperation } from './physical-work.js';
 import { resolveWithinAbort } from './abort-boundary.js';
 
 /** Protocol id for the pooled, framed transport. */
@@ -719,32 +719,27 @@ export class MessageStreamPool {
     this.openingLifetime.signal.throwIfAborted();
     let opening = this.openLocks.get(peerIdStr);
     if (!opening) {
-      const owner = new PhysicalWork();
-      const result = withPhysicalWork(owner.track, () => this.openBeforeDeadline(peerIdStr));
-      opening = owner.operation(result);
+      opening = PhysicalWork.start(() => this.openBeforeDeadline(peerIdStr));
       this.openLocks.set(peerIdStr, opening);
       const release = () => {
         if (this.openLocks.get(peerIdStr) === opening) this.openLocks.delete(peerIdStr);
       };
-      void result.then(release, release);
+      // Keep timed-out dials coalesced until even an uncooperative transport settles.
+      void opening.retirement.then(release);
     }
     trackPhysical(opening.retirement);
     return opening.result;
   }
 
   private async openBeforeDeadline(peerIdStr: string): Promise<PerPeerState> {
-    const deadline = new AbortController();
-    const timer = setTimeout(() => deadline.abort(new PooledStreamResetError('pooled negotiation timed out')), this.openTimeoutMs);
-    const lifetime = composeAbortSignalsScoped(this.openingLifetime.signal, this.node.stopSignal);
-    const scope = composeAbortSignalsScoped(lifetime.signal, deadline.signal);
-    const signal = scope.signal!;
+    const lifetime = startRequestAbortLifecycle(this.openTimeoutMs, [this.openingLifetime.signal, this.node.stopSignal],
+      () => new PooledStreamResetError('pooled negotiation timed out'));
+    const { signal } = lifetime;
     try {
       const state = await resolveWithinAbort(() => this.negotiate(peerIdStr, signal), signal);
       if (!state) throw signal.reason;
       return state;
     } finally {
-      clearTimeout(timer);
-      scope.dispose();
       lifetime.dispose();
     }
   }

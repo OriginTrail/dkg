@@ -120,7 +120,7 @@ function makeFakeNode(opts: {
    * Returning `null` simulates a dial failure (test passes the
    * thrown error in).
    */
-  onDial?: (peerIdStr: string) => Promise<FakeStream | null>;
+  onDial?: (peerIdStr: string, signal?: AbortSignal) => Promise<FakeStream | null>;
 } = {}): FakeNode {
   const state: FakeNodeState = {
     dials: new Map(),
@@ -136,7 +136,7 @@ function makeFakeNode(opts: {
           typeof peerId === 'string' ? peerId : (peerId as { toString: () => string }).toString();
         state.dials.set(peerIdStr, (state.dials.get(peerIdStr) ?? 0) + 1);
         if (opts.onDial) {
-          const s = await opts.onDial(peerIdStr);
+          const s = await opts.onDial(peerIdStr, _options?.signal);
           if (s === null) throw new Error('dial rejected');
           state.streams.set(peerIdStr, s);
           return s as unknown as import('@libp2p/interface').Stream;
@@ -196,13 +196,17 @@ describe('MessageStreamPool', () => {
     vi.useRealTimers();
   });
 
-  it('releases a stalled negotiation at the pool deadline after just one caller aborts', async () => {
+  it('times out callers but holds a shared slot through late dial cleanup', async () => {
     vi.useFakeTimers();
     let finish!: (stream: FakeStream) => void;
     let dials = 0;
     let signal!: AbortSignal;
-    const node = makeFakeNode({ onDial: async () => ++dials === 1
-      ? new Promise<FakeStream>(resolve => { finish = resolve; }) : new FakeStream() });
+    let primary!: AbortSignal;
+    const node = makeFakeNode({ onDial: async (_id, dialSignal) => {
+      if (++dials > 1) return new FakeStream();
+      primary = dialSignal!;
+      return new Promise<FakeStream>(resolve => { finish = resolve; });
+    } });
     const pool = new MessageStreamPool(node, { peerIdFromString: stubPeerIdFromString, openTimeoutMs: 50,
       primePeer: async (_key, opts) => { signal = opts!.signal!; }, idleTimeoutMs: 0, keepaliveIntervalMs: 0 });
     try {
@@ -214,18 +218,25 @@ describe('MessageStreamPool', () => {
       await expect(left).rejects.toThrow(/aborted/);
       await vi.advanceTimersByTimeAsync(49);
       expect(signal.aborted).toBe(false);
+      expect(primary.aborted).toBe(false);
       const timedOut = expect(stayed).rejects.toThrow(/timed out/);
       await vi.advanceTimersByTimeAsync(1);
       await timedOut;
       expect(signal.aborted).toBe(true);
-      const retry = pool.send(PEER_A, new Uint8Array([3]));
-      await flush();
-      expect(dials).toBe(2);
-      const fresh = node.state.streams.get(PEER_A)!;
+      expect(primary.aborted).toBe(true);
+      for (let n = 0; n < 4; n++) {
+        await expect(pool.send(PEER_A, new Uint8Array([3]))).rejects.toBeInstanceOf(PooledStreamResetError);
+        await vi.advanceTimersByTimeAsync(50);
+      }
+      expect(dials).toBe(1);
       const late = new FakeStream();
       finish(late);
       await flush();
       expect(late.abortReason).not.toBeNull();
+      const retry = pool.send(PEER_A, new Uint8Array([3]));
+      await flush();
+      expect(dials).toBe(2);
+      const fresh = node.state.streams.get(PEER_A)!;
       fresh.feed(encodeFrame(FrameType.RESPONSE, new Uint8Array([7])));
       await expect(retry).resolves.toEqual(new Uint8Array([7]));
     } finally { await pool.close(); vi.useRealTimers(); }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { PhysicalWork } from '@origintrail-official/dkg-core';
+import { PhysicalWork, trackPhysical } from '@origintrail-official/dkg-core';
 
 import { abortError, waitForSignal } from './wait-for-signal.js';
 
@@ -181,7 +181,7 @@ export class KeyedSingleFlight<K, I = K> {
   }
 }
 
-type FlightLoader<V> = (signal: AbortSignal, retain: (work: Promise<unknown>) => void) => Promise<V>;
+type FlightLoader<V> = (signal: AbortSignal) => Promise<V>;
 
 interface AbortableKeyedFlightState<V> {
   readonly retirement: Promise<void>;
@@ -194,6 +194,7 @@ interface AbortableKeyedFlightState<V> {
 }
 
 interface AbortableKeyedFlightCoreOptions {
+  readonly trackRetirement?: boolean;
   readonly defer: (dispatch: () => void) => void;
   readonly detachOnDispatch: boolean;
   readonly abandonmentMessage: string;
@@ -225,7 +226,6 @@ class AbortableKeyedFlightCore<K, V> {
     waiterSignal?: AbortSignal,
     onSuccess?: (value: V) => void,
     abandonmentMessage = this.#options.abandonmentMessage,
-    onRetirement?: (retirement: Promise<void>) => void,
   ): Promise<AbortableKeyedFlightResult<V>> {
     waiterSignal?.throwIfAborted();
     let state = this.#inflight.get(key);
@@ -234,7 +234,7 @@ class AbortableKeyedFlightCore<K, V> {
     else state.waiters += 1;
 
     try {
-      onRetirement?.(state.retirement);
+      if (this.#options.trackRetirement) trackPhysical(state.retirement);
       const value = await waitForSignal(state.outcome, waiterSignal);
       if (state.invalidated !== undefined) throw state.invalidated;
       return { initiated, value };
@@ -315,7 +315,7 @@ class AbortableKeyedFlightCore<K, V> {
         // Invoke synchronously inside the scheduled dispatch. Callers that
         // wait one microtask before invalidating must know the loader has
         // already subscribed to the physical signal.
-        loaded = load(controller.signal, scope.track);
+        loaded = this.#options.trackRetirement ? scope.run(() => load(controller.signal)) : load(controller.signal);
       } catch (error) {
         complete(() => rejectOutcome(error));
         return;
@@ -397,11 +397,15 @@ export class AbortableDeferredKeyedFlight<K, V> {
  * completed before its result could be delivered.
  */
 export class AbortableKeyedSingleFlight<K, V> {
-  readonly #core = new AbortableKeyedFlightCore<K, V>({
-    defer: (dispatch) => queueMicrotask(dispatch),
-    detachOnDispatch: false,
-    abandonmentMessage: 'Shared request has no active waiters',
-  });
+  readonly #core: AbortableKeyedFlightCore<K, V>;
+  constructor(options: { trackRetirement?: boolean } = {}) {
+    this.#core = new AbortableKeyedFlightCore({
+      defer: (dispatch) => queueMicrotask(dispatch),
+      detachOnDispatch: false,
+      abandonmentMessage: 'Shared request has no active waiters',
+      trackRetirement: options.trackRetirement,
+    });
+  }
 
   async run(
     key: K,
@@ -409,7 +413,6 @@ export class AbortableKeyedSingleFlight<K, V> {
     waiterSignal?: AbortSignal,
     onSuccess?: (value: V) => void,
     abandonmentMessage = 'Shared request has no active waiters',
-    onRetirement?: (retirement: Promise<void>) => void,
   ): Promise<V> {
     return (await this.#core.run(
       key,
@@ -417,7 +420,6 @@ export class AbortableKeyedSingleFlight<K, V> {
       waiterSignal,
       onSuccess,
       abandonmentMessage,
-      onRetirement,
     )).value;
   }
 

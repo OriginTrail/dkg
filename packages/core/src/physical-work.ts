@@ -37,6 +37,12 @@ export class PhysicalWork {
     void operation.then(done, done);
     return operation;
   };
+  /** Share only the drain promise with callers, including work registered after dispatch. */
+  static start<T>(run: () => Promise<T>): TrackedOperation<T> {
+    const scope = new PhysicalWork();
+    return scope.operation(scope.run(run));
+  }
+  run<T>(run: () => T): T { return withPhysicalWork(this.track, run); }
   operation<T>(result: Promise<T>): TrackedOperation<T> {
     const drain = () => this.drain();
     return { result, retirement: result.then(drain, drain) };
