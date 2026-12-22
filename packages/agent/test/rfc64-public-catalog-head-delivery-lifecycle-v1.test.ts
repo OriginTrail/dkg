@@ -173,8 +173,9 @@ describe('RFC-64 catalog head delivery: close', () => {
 
   it('waits at close only a moment for a send whose policy check never answers', async () => {
     vi.useFakeTimers();
-    const { delivery, sends, outcomes, holdPolicyCheck } = harness();
-    holdPolicyCheck('hung-check');
+    const { delivery, sends, outcomes } = harness({
+      policyCheck: peer => peer === 'hung-check' ? new Promise<void>(() => {}) : undefined,
+    });
 
     delivery.deliver({ announcement: head('1'), peers: ['hung-check'] });
     await settle();

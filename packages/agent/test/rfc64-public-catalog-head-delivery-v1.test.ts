@@ -626,8 +626,9 @@ describe('RFC-64 catalog head delivery: one budget, bounded waves', () => {
 
   it('ends a fan-out a moment after its budget although the policy check of a send never answers', async () => {
     vi.useFakeTimers();
-    const { delivery, sends, outcomes, holdPolicyCheck } = harness();
-    holdPolicyCheck('hung-check');
+    const { delivery, sends, outcomes } = harness({
+      policyCheck: peer => peer === 'hung-check' ? new Promise<void>(() => {}) : undefined,
+    });
 
     delivery.deliver({ announcement: head('1'), peers: ['member', 'hung-check'] });
     await settle();
@@ -658,16 +659,17 @@ describe('RFC-64 catalog head delivery: one budget, bounded waves', () => {
 
   it.each(['before-send', 'after-ack'] as const)('observes the original transport settling after a hung %s check', async stage => {
     vi.useFakeTimers();
-    const { delivery, holdPolicyCheck, outcomes, sends } = harness();
-    const check = holdPolicyCheck('a', stage);
+    const gate = Promise.withResolvers<void>();
+    const policyCheck = vi.fn((_peer: string, phase: string) => phase === stage ? gate.promise : undefined);
+    const { delivery, send, outcomes, sends } = harness({ policyCheck });
     delivery.deliver({ announcement: head('1'), peers: ['a'] });
     await settle();
-    const original = check.original;
+    const original = send.mock.results[0]!.value as Promise<void>;
     const settled = vi.fn();
     void original.then(settled, settled);
     const sent = stage === 'after-ack' ? ['a'] : [];
     try {
-      expect(check.entered).toBe(true);
+      expect(policyCheck).toHaveBeenCalledWith('a', stage);
       await vi.advanceTimersByTimeAsync(BUDGET_MS + RFC64_CATALOG_HEAD_FANOUT_ABORT_GRACE_MS_V1);
       await delivery.whenIdle();
       expect(outcomes).toMatchObject([{ announcedPeers: [], failedPeers: [{
@@ -675,7 +677,7 @@ describe('RFC-64 catalog head delivery: one budget, bounded waves', () => {
       }] }]);
       expect(settled).not.toHaveBeenCalled();
       expect(sends.map(send => send.peerId)).toEqual(sent);
-    } finally { check.release(); }
+    } finally { gate.resolve(); }
     if (stage === 'before-send') await expect(original).rejects.toBeDefined();
     else await expect(original).resolves.toBeUndefined();
     await settle();

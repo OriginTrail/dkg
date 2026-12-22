@@ -218,9 +218,15 @@ describe('RFC-64 author catalog transport v1', () => {
     transport.start();
     const controller = new AbortController();
     const send = transport.announceCatalogHead(node.peerId, announcement, { signal: controller.signal });
-    await checking.promise;
-    controller.abort();
-    release.resolve();
+    const settled = vi.fn();
+    void send.then(settled, settled);
+    try {
+      await checking.promise;
+      controller.abort();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(settled).not.toHaveBeenCalled();
+      expect(admitted).not.toHaveBeenCalled();
+    } finally { release.resolve(); }
     await expect(send).rejects.toMatchObject({ name: 'AbortError' });
     expect(admitted).not.toHaveBeenCalled();
     await expect(transport.announceCatalogHead(node.peerId, announcement)).rejects.toThrow('not admitted');
