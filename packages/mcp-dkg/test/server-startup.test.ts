@@ -1,5 +1,6 @@
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { z } from 'zod';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { DkgClient } from '../src/client.js';
@@ -217,6 +218,51 @@ it.each(['backoff', 'read', 'publish'] as const)('honors cancellation after call
     release(Response.json({}));
     vi.restoreAllMocks();
     vi.useRealTimers();
+    await client.close();
+    await server.close();
+  }
+});
+
+it('isolates overlapping calls and leaves non-tool reads outside tool cancellation', async () => {
+  const [transport, endpoint] = InMemoryTransport.createLinkedPair();
+  const server = new DkgToolServer({ name: 'overlap', version: '1' });
+  const client = new Client({ name: 'caller', version: '1' });
+  const calls: Array<{ signal: AbortSignal; resolve: (response: Response) => void }> = [];
+  const daemon = new DkgClient({
+    config: makeConfig(), readRequestSignal: server.readRequestSignal,
+    fetcher: async (_url, init) => new Promise<Response>((resolve, reject) => {
+      const signal = init!.signal!;
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      calls.push({ signal, resolve });
+    }),
+  });
+  const read = async () => {
+    await daemon.listProjects();
+    return { content: [{ type: 'text' as const, text: 'done' }] };
+  };
+  server.registerTool('empty', {}, read);
+  const other = server.registerTool('input', { inputSchema: { id: z.string() } }, async () => ({ content: [] }));
+  other.update({ callback: read });
+  server.registerResource('info', 'dkg://info', {}, async uri => ({
+    contents: [{ uri: uri.href, text: server.readRequestSignal() ? 'tool' : 'resource' }],
+  }));
+  try {
+    await server.connect(endpoint);
+    await client.connect(transport);
+    const cancel = new AbortController();
+    const first = client.callTool({ name: 'empty', arguments: {} }, undefined, { signal: cancel.signal });
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+    const second = client.callTool({ name: 'input', arguments: { id: 'second' } });
+    await vi.waitFor(() => expect(calls).toHaveLength(2));
+    cancel.abort();
+    await expect(first).rejects.toBeDefined();
+    await vi.waitFor(() => expect(calls[0]!.signal.aborted).toBe(true));
+    expect(calls[1]!.signal.aborted).toBe(false);
+    calls[1]!.resolve(Response.json({ contextGraphs: [] }));
+    await expect(second).resolves.toMatchObject({ content: [{ type: 'text', text: 'done' }] });
+    await expect(client.readResource({ uri: 'dkg://info' })).resolves.toMatchObject({ contents: [{ text: 'resource' }] });
+  } finally {
+    for (const call of calls) call.resolve(Response.json({}));
     await client.close();
     await server.close();
   }

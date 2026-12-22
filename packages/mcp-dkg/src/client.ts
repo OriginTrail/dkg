@@ -512,6 +512,8 @@ export class DkgClient {
         throw new DkgOutcomeUnknownError(method, route, timeoutMs);
       }
       throw err;
+    } finally {
+      budget.release?.();
     }
   }
 

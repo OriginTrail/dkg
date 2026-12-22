@@ -5,6 +5,7 @@
  * a request the daemon answered with its retryable authority 503.
  */
 
+import { startRequestAbortLifecycle } from './request-abort-lifecycle.js';
 import { authorityRetryDelayMs, isRetryableAuthorityAnswer } from '../runtime/daemon-authority-retry.mjs';
 import { MAX_NODE_TIMER_DELAY_MS } from './node-timer.js';
 
@@ -159,14 +160,17 @@ export function daemonAuthorityRetryWaitMs(
 export interface DaemonRequestBudget {
   readonly signal: AbortSignal;
   readonly caller?: AbortSignal;
+  release?(): void;
   remainingMs(): number;
 }
 
 export function daemonRequestBudget(timeoutMs: number, caller?: AbortSignal): DaemonRequestBudget {
   const end = performance.now() + timeoutMs;
-  const deadline = AbortSignal.timeout(timeoutMs);
-  const signal = caller ? AbortSignal.any([caller, deadline]) : deadline;
-  return { signal, caller, remainingMs: () => end - performance.now() };
+  const remainingMs = () => end - performance.now();
+  if (!caller) return { signal: AbortSignal.timeout(timeoutMs), remainingMs };
+  // Keep the deadline alive independently of the combined signal on older Node releases.
+  const { signal, release } = startRequestAbortLifecycle(timeoutMs, [caller]);
+  return { signal, caller, release, remainingMs };
 }
 
 export function decodeDaemonBody(text: string): unknown {

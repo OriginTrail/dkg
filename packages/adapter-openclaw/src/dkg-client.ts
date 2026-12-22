@@ -43,8 +43,8 @@ export class DkgDaemonHttpError extends Error {
  * undefined (the raw text still appears in the message). The message format is
  * fixed -- do NOT change it without auditing the `responded ` substring checks.
  */
-function daemonHttpError(message: string, status: number, text: string): DkgDaemonHttpError {
-  return new DkgDaemonHttpError(message, status, decodeDaemonBody(text));
+function daemonHttpError(path: string, status: number, text: string, body: unknown): DkgDaemonHttpError {
+  return new DkgDaemonHttpError(`DKG daemon ${path} responded ${status}: ${text}`, status, body);
 }
 
 /** Deadline for reads and quick mutations, which answer from local daemon state. */
@@ -773,11 +773,7 @@ export class DkgDaemonClient {
       });
       if (!res.ok) {
         const text = await res.text().catch(() => '');
-        throw daemonHttpError(
-          `DKG daemon /api/knowledge-assets/${name}/wm/import-file responded ${res.status}: ${text}`,
-          res.status,
-          text,
-        );
+        throw daemonHttpError(`/api/knowledge-assets/${name}/wm/import-file`, res.status, text, decodeDaemonBody(text));
       }
       return (await res.json()) as Record<string, unknown>;
     });
@@ -1189,9 +1185,7 @@ export class DkgDaemonClient {
     return this.withDeadline(path, timeoutClass, async budget => {
       const res = await fetchDaemonReadWithRetry(repeatOn, budget,
         signal => fetch(`${this.baseUrl}${path}`, { ...init, signal }),
-        (response, body, text) => new DkgDaemonHttpError(
-          `DKG daemon ${path} responded ${response.status}: ${text}`, response.status, body,
-        ));
+        (response, body, text) => daemonHttpError(path, response.status, text, body));
       return (await res.json()) as T;
     });
   }

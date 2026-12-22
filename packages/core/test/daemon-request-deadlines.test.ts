@@ -244,6 +244,39 @@ describe('retrying authority reads inside one daemon deadline', () => {
     expect(response.bodyUsed).toBe(true);
   });
 
+  it.each(['caller', 'deadline'])('honors %s cancellation while consuming a streaming 503', async source => {
+    const caller = new AbortController();
+    const budget = daemonRequestBudget(source === 'deadline' ? 60 : 30_000, caller.signal);
+    const reason = new Error('cancelled by caller');
+    const send = vi.fn(async (signal: AbortSignal) => new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"retryable":'));
+        signal.addEventListener('abort', () => controller.error(signal.reason), { once: true });
+      },
+    }), { status: 503 }));
+    try {
+      const result = fetchDaemonReadWithRetry([DAEMON_READ_AUTHORITY_UNAVAILABLE_CODE], budget, send, failure);
+      await new Promise(resolve => setImmediate(resolve));
+      if (source === 'caller') {
+        caller.abort(reason);
+        await expect(result).rejects.toBe(reason);
+      } else {
+        await expect(result).rejects.toMatchObject({ response: { status: 503 } });
+        expect(budget.signal.reason.name).toBe('TimeoutError');
+        expect(caller.signal.aborted).toBe(false);
+      }
+      expect(send).toHaveBeenCalledOnce();
+    } finally { budget.release?.(); }
+  });
+
+  it('stops following the caller after a completed read releases the budget', () => {
+    const caller = new AbortController();
+    const budget = daemonRequestBudget(30_000, caller.signal);
+    budget.release?.();
+    caller.abort();
+    expect(budget.signal.aborted).toBe(false);
+  });
+
   it('cancels a retry wait on the original caller signal', async () => {
     const caller = new AbortController();
     const send = vi.fn(async () => busy('2'));
