@@ -404,13 +404,14 @@ describe('sync handler with cooling', () => {
   }
 
   it('returns a bounded refusal only to requesters that opt in', async () => {
-    const { cgId, store, cap, meta } = await fixture();
+    const { cgId, store, cap, meta, state } = await fixture();
     const read = () => cap.invoke({ contextGraphId: cgId, phase: 'meta', offset: 0, limit: 100,
       includeSharedMemory: false, syncSessionId: 'new', refusalV1: true });
     try {
       expect(await read()).toMatch(/^__DKG_SYNC_REFUSAL_V1__store-deadline:\d+$/);
       expect(await read()).toMatch(/^__DKG_SYNC_REFUSAL_V1__store-deadline:\d+$/);
       await expect(meta(cgId, 'legacy')).rejects.toMatchObject({ name: 'QuietRetryableHandlerError' });
+      expect(state.metaReads).toBe(1);
     } finally { await store.close(); }
   });
 

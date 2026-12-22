@@ -189,3 +189,16 @@ export function resolveManifestResumePlan(input: {
   }
   return finish({ checkpointAction: 'keep', seeded: false }, checkpoint?.offset ?? 0, decision);
 }
+
+/** A held page or explicit refusal does not invalidate a resumed generation.
+ * A failed prime never established its new token. A reset can hide token loss. */
+export function resolveFailedPageSession(input: {
+  session: boolean; limitExceeded: boolean; invalidToken: boolean; retainable: boolean;
+  firstResume: boolean; priming: boolean; refused: boolean; loss: ResponderSessionLossCleanup;
+}): ResponderSessionLossCleanup | 'retain' | 'none' {
+  if (!input.session) return 'none';
+  if (input.limitExceeded) return 'clear-checkpoint';
+  if (input.invalidToken) return input.loss;
+  if (!input.retainable) return 'none';
+  return input.firstResume && (input.priming || !input.refused) ? input.loss : 'retain';
+}

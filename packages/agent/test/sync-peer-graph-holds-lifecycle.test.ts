@@ -152,7 +152,7 @@ describe('a graph a peer cannot serve is held for that peer', () => {
       `^Context graph "big" \\(meta\\) is not syncable from peer ${PEER.slice(-8)} right now `
       + '\\(store-deadline, 1 in a row\\); asking again in about 1[0-2] min$',
     ));
-    expect(syncPeerGraphHoldsFor(agent).current(PEER, 'big', 'meta')).toMatchObject({ refusals: 1 });
+    expect(syncPeerGraphHoldsFor(agent).current({ peerId: PEER, contextGraphId: 'big', phase: 'meta', selection: 'full', stage: 'walk' })).toMatchObject({ refusals: 1 });
 
     fetchSyncPagesMock.mockClear();
     const second = await runRound(agent, ['big', 'small']);
@@ -206,18 +206,23 @@ describe('a graph a peer cannot serve is held for that peer', () => {
     await expect(fetchPages(agent, 'data')).resolves.toMatchObject({ completed: true });
     expect(fetchSyncPagesMock).toHaveBeenCalledTimes(1);
     // Its completion says nothing about the metadata walk.
-    expect(syncPeerGraphHoldsFor(agent).current(PEER, 'big', 'meta')).toBeDefined();
+    expect(syncPeerGraphHoldsFor(agent).current({ peerId: PEER, contextGraphId: 'big', phase: 'meta', selection: 'full', stage: 'walk' })).toBeDefined();
   });
 
   it('lets a new watermark start while holding continuations of the same graph', async () => {
     const { agent } = lifecycleAgent();
     const sent: string[] = [];
-    fetchSyncPagesMock.mockImplementation(async ({ contextGraphId, phase, sinceBatchId, pageHold }) =>
-      pageHold(sinceBatchId === '5' ? 5 : 0, undefined, async () => {
+    fetchSyncPagesMock.mockImplementation(async ({ contextGraphId, phase, sinceBatchId, pageHold }) => {
+      const admission = pageHold(sinceBatchId === '5' ? 5 : 0);
       sent.push(sinceBatchId);
-      if (sinceBatchId === '5') throw toSyncTransportFailureError(new Error(formatSyncNotServable('store-deadline', 60_000)));
+      if (sinceBatchId === '5') {
+        const error = toSyncTransportFailureError(new Error(formatSyncNotServable('store-deadline', 60_000)));
+        admission.failed(error);
+        throw error;
+      }
+      admission.served();
       return page(contextGraphId, phase);
-    }));
+    });
     const walk = (sinceBatchId: string) => fetchPages(agent, 'data', false, { sinceBatchId });
     await expect(walk('5')).rejects.toThrow(/store-deadline/);
     await expect(walk('10')).resolves.toMatchObject({ completed: true });
@@ -262,7 +267,7 @@ describe('a graph a peer cannot serve is held for that peer', () => {
     expect(warnings).toEqual([]);
 
     await expect(fetchPages(agent, 'meta')).rejects.toThrow(/request not servable/);
-    expect(syncPeerGraphHoldsFor(agent).current(PEER, 'big', 'meta')).toBeDefined();
+    expect(syncPeerGraphHoldsFor(agent).current({ peerId: PEER, contextGraphId: 'big', phase: 'meta', selection: 'full', stage: 'walk' })).toBeDefined();
     // Those fetches are not held by it either: they are still sent.
     fetchSyncPagesMock.mockClear();
     await expect(fetchPages(agent, 'meta', true)).rejects.toThrow(/request not servable/);

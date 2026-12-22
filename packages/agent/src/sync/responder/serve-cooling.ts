@@ -153,7 +153,7 @@ export function createSyncResponderCooling(options: SyncResponderCoolingOptions)
       const cooling = entries.get(key);
       if (cooling && startedAt < cooling.until) {
         const retryAfterMs = cooling.until - startedAt;
-        throw new SyncCoolingFailure({ reason: cooling.reason, retryAfterMs },
+        throw new SyncCoolingFailure('cooling', { reason: cooling.reason, retryAfterMs },
           options.busyError(formatSyncNotServable(cooling.reason, retryAfterMs)));
       }
       const startedTick = (tick += 1);
@@ -167,7 +167,7 @@ export function createSyncResponderCooling(options: SyncResponderCoolingOptions)
         return result;
       } catch (error) {
         const refusal = record(shape, key, startedTick, error);
-        throw refusal ? new SyncCoolingFailure(refusal, error) : error;
+        throw refusal ? new SyncCoolingFailure('failed', refusal, error) : error;
       }
     },
     /** Shapes cooling right now, for tests and diagnostics. */
@@ -183,7 +183,7 @@ export function createSyncResponderCooling(options: SyncResponderCoolingOptions)
 export type SyncResponderCooling = ReturnType<typeof createSyncResponderCooling>;
 
 export class SyncCoolingFailure extends Error {
-  constructor(readonly refusal: SyncNotServable, cause: unknown) {
+  constructor(readonly kind: 'failed' | 'cooling', readonly refusal: SyncNotServable, cause: unknown) {
     super(cause instanceof Error ? cause.message : String(cause), { cause });
   }
 }

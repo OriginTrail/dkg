@@ -1037,39 +1037,37 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): { closeA
       return guarded;
     }).catch((failure) => {
       const err = failure instanceof SyncCoolingFailure ? failure.cause : failure;
-      if (request.refusalV1 === true && failure instanceof SyncCoolingFailure) {
-        const outcome = err instanceof SyncResponderBusyError ? 'busy' : 'error';
-        getMetrics().syncResponseTotal.add(1, { outcome });
-        span.setAttribute('dkg.sync_response_outcome', outcome);
-        return encodeSyncRefusal(failure.refusal);
-      }
+      // Count and log the cause once. Wire negotiation changes only delivery.
+      const outcome = failure instanceof SyncCoolingFailure && failure.kind === 'cooling'
+        || err instanceof SyncResponderBusyError ? 'busy'
+        : err instanceof SyncRowSnapshotLimitError || err instanceof SyncRowSnapshotBudgetError ? 'limit' : 'error';
+      getMetrics().syncResponseTotal.add(1, { outcome });
+      span.setAttribute('dkg.sync_response_outcome', outcome);
+      const deliver = (legacy: unknown): Uint8Array => {
+        if (request.refusalV1 === true && failure instanceof SyncCoolingFailure) return encodeSyncRefusal(failure.refusal);
+        throw legacy;
+      };
       if (err instanceof SyncResponderBusyError) {
-        getMetrics().syncResponseTotal.add(1, { outcome: 'busy' });
-        span.setAttribute('dkg.sync_response_outcome', 'busy');
         logDebug(createOperationContext('sync'), `Sync responder busy for "${contextGraphId}" from peer ${peerId} (phase=${phase}): ${err.message}`);
-        throw new QuietRetryableHandlerError(err.message);
+        return deliver(new QuietRetryableHandlerError(err.message));
       }
       if (err instanceof SyncRowSnapshotLimitError) {
-        getMetrics().syncResponseTotal.add(1, { outcome: 'limit' });
-        span.setAttribute('dkg.sync_response_outcome', 'limit');
         logWarn(
           createOperationContext('sync'),
           `Sync responder snapshot limit for "${contextGraphId}" from peer ${peerId} (phase=${phase}, workspace=${isWorkspace}): active=${err.activeEntries}/${err.maxEntries} cached=${err.cachedEntries} inflight=${err.inflightEntries} key=${err.key}`,
         );
-        throw new QuietRetryableHandlerError(
+        return deliver(new QuietRetryableHandlerError(
           `sync responder snapshot limit exceeded (active=${err.activeEntries}/${err.maxEntries})`,
-        );
+        ));
       }
       if (err instanceof SyncRowSnapshotBudgetError) {
-        getMetrics().syncResponseTotal.add(1, { outcome: 'limit' });
-        span.setAttribute('dkg.sync_response_outcome', 'limit');
         logWarn(
           createOperationContext('sync'),
           `Sync responder snapshot memory budget for "${contextGraphId}" from peer ${peerId} ` +
           `(phase=${phase}, workspace=${isWorkspace}, reason=${err.reason}, rows=${err.rows}, ` +
           `bytesEstimate=${err.bytesEstimate}, key=${err.key})`,
         );
-        throw new QuietRetryableHandlerError(err.message);
+        return deliver(new QuietRetryableHandlerError(err.message));
       }
       if (err instanceof DurableMetaPageFrameError) {
         // Loud, non-retryable failure (#1788/#1916): an oversized `_meta` subject
@@ -1077,17 +1075,14 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): { closeA
         // byte-fitting it would be a silent short=EOF metadata loss. Retrying
         // cannot help — surface it as a hard error so the round fails visibly
         // rather than completing with partial metadata. Root fix: #1921.
-        getMetrics().syncResponseTotal.add(1, { outcome: 'error' });
-        span.setAttribute('dkg.sync_response_outcome', 'error');
         logWarn(
           createOperationContext('sync'),
           `Sync responder cannot serve durable meta frame-safe to a non-negotiated (legacy) `
           + `requester for "${contextGraphId}" from peer ${peerId}: ${err.message}`,
         );
-        throw err;
+        return deliver(err);
       }
-      getMetrics().syncResponseTotal.add(1, { outcome: 'error' });
-      throw err;
+      return deliver(err);
     }).finally(() => {
       for (const lease of exactExportLeases) lease.release();
     });

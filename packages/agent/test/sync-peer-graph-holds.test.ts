@@ -44,28 +44,28 @@ function observeSyncPageFetch(
 describe('per-peer graph holds', () => {
   it('holds one graph for one peer and leaves other graphs and peers alone', () => {
     const { ledger, now } = holds();
-    const hold = ledger.refused(PEER, 'big', META, { reason: 'store-deadline' });
+    const hold = ledger.refused({ peerId: PEER, contextGraphId: 'big', phase: 'meta', selection: 'full', stage: 'walk' }, { reason: 'store-deadline' });
     expect(hold).toEqual({
       peerId: PEER,
       contextGraphId: 'big',
-      scope: META,
+      scope: META, phase: META, selection: 'full', stage: 'walk',
       reason: 'store-deadline',
       refusals: 1,
       heldUntil: now() + SYNC_PEER_GRAPH_HOLD_BASE_MS,
     });
-    expect(ledger.current(PEER, 'big', META)).toEqual(hold);
-    expect(ledger.current(PEER, 'small', META)).toBeUndefined();
-    expect(ledger.current(OTHER_PEER, 'big', META)).toBeUndefined();
+    expect(ledger.current({ peerId: PEER, contextGraphId: 'big', phase: 'meta', selection: 'full', stage: 'walk' })).toEqual(hold);
+    expect(ledger.current({ peerId: PEER, contextGraphId: 'small', phase: 'meta', selection: 'full', stage: 'walk' })).toBeUndefined();
+    expect(ledger.current({ peerId: OTHER_PEER, contextGraphId: 'big', phase: 'meta', selection: 'full', stage: 'walk' })).toBeUndefined();
     // Another fetch of the same graph from the same peer is not held either.
-    expect(ledger.current(PEER, 'big', 'data')).toBeUndefined();
+    expect(ledger.current({ peerId: PEER, contextGraphId: 'big', phase: 'data', selection: 'full', stage: 'continuation' })).toBeUndefined();
     expect(ledger.snapshot()).toEqual([hold]);
   });
 
   it('names the fetches a hold applies to, and none for the others', () => {
     const wholeGraph = { includeSharedMemory: false, phase: 'meta' };
-    expect(syncPeerGraphHoldScope(wholeGraph)).toEqual({ label: 'meta', batchData: false });
-    expect(syncPeerGraphHoldScope({ ...wholeGraph, phase: 'data' })).toEqual({ label: 'data', batchData: false });
-    expect(syncPeerGraphHoldScope({ ...wholeGraph, sinceBatchId: '7' })).toEqual({ label: 'meta from a batch id', batchData: false });
+    expect(syncPeerGraphHoldScope(wholeGraph)).toEqual({ phase: 'meta', selection: 'full' });
+    expect(syncPeerGraphHoldScope({ ...wholeGraph, phase: 'data' })).toEqual({ phase: 'data', selection: 'full' });
+    expect(syncPeerGraphHoldScope({ ...wholeGraph, sinceBatchId: '7' })).toEqual({ phase: 'meta', selection: 'batch' });
     expect(syncPeerGraphHoldScope({ ...wholeGraph, includeSharedMemory: true })).toBeUndefined();
     expect(syncPeerGraphHoldScope({ ...wholeGraph, assetUals: ['did:dkg:x/0x1/1'] })).toBeUndefined();
     expect(syncPeerGraphHoldScope({ ...wholeGraph, recovery: true })).toBeUndefined();
@@ -75,14 +75,14 @@ describe('per-peer graph holds', () => {
     const { ledger, now, advance } = holds();
     const periods: number[] = [];
     for (let refusal = 1; refusal <= 5; refusal += 1) {
-      const hold = ledger.refused(PEER, 'big', META, { reason: 'store-deadline' })!;
+      const hold = ledger.refused({ peerId: PEER, contextGraphId: 'big', phase: 'meta', selection: 'full', stage: 'walk' }, { reason: 'store-deadline' })!;
       expect(hold.refusals).toBe(refusal);
       periods.push(hold.heldUntil - now());
       advance(hold.heldUntil - now() - 1);
-      expect(ledger.current(PEER, 'big', META)).toEqual(hold);
+      expect(ledger.current({ peerId: PEER, contextGraphId: 'big', phase: 'meta', selection: 'full', stage: 'walk' })).toEqual(hold);
       advance(1);
       // The hold is over: the fetch is sent again.
-      expect(ledger.current(PEER, 'big', META)).toBeUndefined();
+      expect(ledger.current({ peerId: PEER, contextGraphId: 'big', phase: 'meta', selection: 'full', stage: 'walk' })).toBeUndefined();
       expect(ledger.snapshot()).toEqual([]);
     }
     expect(periods).toEqual([
@@ -96,58 +96,58 @@ describe('per-peer graph holds', () => {
 
   it('starts over once the graph syncs from the peer', () => {
     const { ledger, now, advance } = holds();
-    ledger.refused(PEER, 'big', META, { reason: 'store-deadline' });
+    ledger.refused({ peerId: PEER, contextGraphId: 'big', phase: 'meta', selection: 'full', stage: 'walk' }, { reason: 'store-deadline' });
     advance(SYNC_PEER_GRAPH_HOLD_BASE_MS);
-    ledger.refused(PEER, 'big', META, { reason: 'store-deadline' });
-    ledger.served(PEER, 'big', META);
-    expect(ledger.current(PEER, 'big', META)).toBeUndefined();
-    const hold = ledger.refused(PEER, 'big', META, { reason: 'too-large' })!;
+    ledger.refused({ peerId: PEER, contextGraphId: 'big', phase: 'meta', selection: 'full', stage: 'walk' }, { reason: 'store-deadline' });
+    ledger.begin({ peerId: PEER, contextGraphId: 'big', phase: 'meta', selection: 'full', stage: 'walk' }).served();
+    expect(ledger.current({ peerId: PEER, contextGraphId: 'big', phase: 'meta', selection: 'full', stage: 'walk' })).toBeUndefined();
+    const hold = ledger.refused({ peerId: PEER, contextGraphId: 'big', phase: 'meta', selection: 'full', stage: 'walk' }, { reason: 'too-large' })!;
     expect(hold.refusals).toBe(1);
     expect(hold.heldUntil - now()).toBe(SYNC_PEER_GRAPH_HOLD_BASE_MS);
   });
 
   it('treats a refusal that arrives during a hold as the same refusal', () => {
     const { ledger, advance } = holds();
-    const first = ledger.refused(PEER, 'big', META, { reason: 'store-deadline' })!;
+    const first = ledger.refused({ peerId: PEER, contextGraphId: 'big', phase: 'meta', selection: 'full', stage: 'walk' }, { reason: 'store-deadline' })!;
     advance(1_000);
-    expect(ledger.refused(PEER, 'big', META, { reason: 'store-deadline' })).toBeUndefined();
+    expect(ledger.refused({ peerId: PEER, contextGraphId: 'big', phase: 'meta', selection: 'full', stage: 'walk' }, { reason: 'store-deadline' })).toBeUndefined();
     expect(ledger.snapshot()).toEqual([first]);
   });
 
   it('honours the time the responder asks for, up to its own cap', () => {
     const { ledger, now } = holds();
-    const longer = ledger.refused(PEER, 'a', META, { reason: 'store-deadline', retryAfterMs: 25 * 60_000 })!;
+    const longer = ledger.refused({ peerId: PEER, contextGraphId: 'a', phase: 'meta', selection: 'full', stage: 'walk' }, { reason: 'store-deadline', retryAfterMs: 25 * 60_000 })!;
     expect(longer.heldUntil - now()).toBe(25 * 60_000);
-    const shorter = ledger.refused(PEER, 'b', META, { reason: 'store-deadline', retryAfterMs: 1_000 })!;
+    const shorter = ledger.refused({ peerId: PEER, contextGraphId: 'b', phase: 'meta', selection: 'full', stage: 'walk' }, { reason: 'store-deadline', retryAfterMs: 1_000 })!;
     expect(shorter.heldUntil - now()).toBe(SYNC_PEER_GRAPH_HOLD_BASE_MS);
-    const absurd = ledger.refused(PEER, 'c', META, { reason: 'store-deadline', retryAfterMs: 10 ** 11 })!;
+    const absurd = ledger.refused({ peerId: PEER, contextGraphId: 'c', phase: 'meta', selection: 'full', stage: 'walk' }, { reason: 'store-deadline', retryAfterMs: 10 ** 11 })!;
     expect(absurd.heldUntil - now()).toBe(SYNC_PEER_GRAPH_HOLD_MAX_MS);
   });
 
   it('only ever lengthens a hold with jitter', () => {
     const { ledger, now } = holds(1);
-    const hold = ledger.refused(PEER, 'big', META, { reason: 'store-deadline' })!;
+    const hold = ledger.refused({ peerId: PEER, contextGraphId: 'big', phase: 'meta', selection: 'full', stage: 'walk' }, { reason: 'store-deadline' })!;
     expect(hold.heldUntil - now()).toBe(SYNC_PEER_GRAPH_HOLD_BASE_MS * (1 + SYNC_PEER_GRAPH_HOLD_JITTER));
   });
 
   it('forgets a hold that was not followed by another attempt within a whole cap', () => {
     const { ledger, advance } = holds();
-    ledger.refused(PEER, 'big', META, { reason: 'store-deadline' });
+    ledger.refused({ peerId: PEER, contextGraphId: 'big', phase: 'meta', selection: 'full', stage: 'walk' }, { reason: 'store-deadline' });
     advance(SYNC_PEER_GRAPH_HOLD_BASE_MS + SYNC_PEER_GRAPH_HOLD_MAX_MS);
     // Any later refusal prunes the stale record.
-    ledger.refused(PEER, 'another', META, { reason: 'store-deadline' });
-    expect(ledger.refused(PEER, 'big', META, { reason: 'store-deadline' })!.refusals).toBe(1);
+    ledger.refused({ peerId: PEER, contextGraphId: 'another', phase: 'meta', selection: 'full', stage: 'walk' }, { reason: 'store-deadline' });
+    expect(ledger.refused({ peerId: PEER, contextGraphId: 'big', phase: 'meta', selection: 'full', stage: 'walk' }, { reason: 'store-deadline' })!.refusals).toBe(1);
   });
 
   it('stays bounded: the oldest hold is dropped once more are recorded than it keeps', () => {
     const { ledger } = holds();
     for (let index = 0; index <= 4_096; index += 1) {
-      ledger.refused(PEER, `graph-${index}`, META, { reason: 'store-deadline' });
+      ledger.refused({ peerId: PEER, contextGraphId: `graph-${index}`, phase: 'meta', selection: 'full', stage: 'walk' }, { reason: 'store-deadline' });
     }
     expect(ledger.snapshot()).toHaveLength(4_096);
-    expect(ledger.current(PEER, 'graph-0', META)).toBeUndefined();
-    expect(ledger.current(PEER, 'graph-1', META)).toBeDefined();
-    expect(ledger.current(PEER, 'graph-4096', META)).toBeDefined();
+    expect(ledger.current({ peerId: PEER, contextGraphId: 'graph-0', phase: 'meta', selection: 'full', stage: 'walk' })).toBeUndefined();
+    expect(ledger.current({ peerId: PEER, contextGraphId: 'graph-1', phase: 'meta', selection: 'full', stage: 'walk' })).toBeDefined();
+    expect(ledger.current({ peerId: PEER, contextGraphId: 'graph-4096', phase: 'meta', selection: 'full', stage: 'walk' })).toBeDefined();
   });
 
   it('keeps one ledger per agent object', () => {
@@ -158,7 +158,7 @@ describe('per-peer graph holds', () => {
 
   it('describes a hold for the log without the full peer id', () => {
     const { ledger, now } = holds();
-    const hold = ledger.refused(PEER, 'big', META, { reason: 'store-deadline' })!;
+    const hold = ledger.refused({ peerId: PEER, contextGraphId: 'big', phase: 'meta', selection: 'full', stage: 'walk' }, { reason: 'store-deadline' })!;
     expect(describeSyncPeerGraphHold(hold, now())).toBe(
       `Context graph "big" (meta) is not syncable from peer ${PEER.slice(-8)} right now `
       + '(store-deadline, 1 in a row); asking again in about 10 min',
@@ -167,7 +167,7 @@ describe('per-peer graph holds', () => {
 
   it('fails a held fetch with an error nothing reads as a peer or transport failure', () => {
     const { ledger, now } = holds();
-    const hold = ledger.refused(PEER, 'big', META, { reason: 'store-deadline' })!;
+    const hold = ledger.refused({ peerId: PEER, contextGraphId: 'big', phase: 'meta', selection: 'full', stage: 'walk' }, { reason: 'store-deadline' })!;
     const error = new SyncPeerGraphHeldError(hold, now());
     expect(error.name).toBe('SyncPeerGraphHeldError');
     expect(error.hold).toBe(hold);
@@ -196,7 +196,7 @@ describe('page fetch outcomes feed the holds', () => {
       Promise.reject(replied(formatSyncNotServable('store-deadline', 20 * 60_000))),
       (hold) => reported.push(hold),
     );
-    expect(ledger.current(PEER, 'big', META)).toBeDefined();
+    expect(ledger.current({ peerId: PEER, contextGraphId: 'big', phase: 'meta', selection: 'full', stage: 'walk' })).toBeDefined();
     expect(reported).toHaveLength(1);
     expect(reported[0]).toMatchObject({ scope: META, reason: 'store-deadline', refusals: 1 });
   });
@@ -210,7 +210,7 @@ describe('page fetch outcomes feed the holds', () => {
       Promise.reject(replied('oxigraph-server query exceeded its store deadline after 30000ms')),
       onHold,
     );
-    expect(ledger.current(PEER, 'big', META)).toBeDefined();
+    expect(ledger.current({ peerId: PEER, contextGraphId: 'big', phase: 'meta', selection: 'full', stage: 'walk' })).toBeDefined();
     expect(onHold).toHaveBeenCalledTimes(1);
   });
 
@@ -230,23 +230,23 @@ describe('page fetch outcomes feed the holds', () => {
     const { ledger, advance, now } = holds();
     const scope = 'data from a batch id';
     const observe = (walk: string, remaining: number, hint: number | null = 60_000) => ledger.refused(
-      PEER, 'big', walk, { reason: 'store-deadline', ...(hint !== null && { retryAfterMs: hint }) },
-      { stage: 'continuation', probeUntil: walk === scope ? now() + remaining : undefined },
+      { peerId: PEER, contextGraphId: 'big', phase: 'data', selection: walk === scope ? 'batch' : 'full', stage: 'continuation' },
+      { reason: 'store-deadline', ...(hint !== null && { retryAfterMs: hint }) }, now() + remaining,
     );
     await observe('data', 600_000);
-    expect(ledger.current(PEER, 'big', 'data')?.heldUntil).toBe(now() + 600_000);
+    expect(ledger.current({ peerId: PEER, contextGraphId: 'big', phase: 'data', selection: 'full', stage: 'continuation' })?.heldUntil).toBe(now() + 600_000);
     await observe(scope, 600_000, null);
-    expect(ledger.current(PEER, 'big', scope, true)?.heldUntil).toBe(now() + 600_000);
-    expect(ledger.current(PEER, 'big', scope, false)).toBeUndefined();
-    ledger.served(PEER, 'big', scope);
+    expect(ledger.current({ peerId: PEER, contextGraphId: 'big', phase: 'data', selection: 'batch', stage: 'continuation' })?.heldUntil).toBe(now() + 600_000);
+    expect(ledger.current({ peerId: PEER, contextGraphId: 'big', phase: 'data', selection: 'batch', stage: 'start' })).toBeUndefined();
+    ledger.begin({ peerId: PEER, contextGraphId: 'big', phase: 'data', selection: 'batch', stage: 'continuation' }).served();
     await observe(scope, 595_000, 599_990);
-    expect(ledger.current(PEER, 'big', scope)?.heldUntil).toBe(now() + 600_000);
-    ledger.served(PEER, 'big', scope);
+    expect(ledger.current({ peerId: PEER, contextGraphId: 'big', phase: 'data', selection: 'batch', stage: 'continuation' })?.heldUntil).toBe(now() + 600_000);
+    ledger.begin({ peerId: PEER, contextGraphId: 'big', phase: 'data', selection: 'batch', stage: 'continuation' }).served();
     await observe(scope, 600_000);
-    expect(ledger.current(PEER, 'big', scope)?.heldUntil).toBe(now() + 60_000);
+    expect(ledger.current({ peerId: PEER, contextGraphId: 'big', phase: 'data', selection: 'batch', stage: 'continuation' })?.heldUntil).toBe(now() + 60_000);
     advance(60_000);
     await observe(scope, 540_000);
-    expect(ledger.current(PEER, 'big', scope)?.heldUntil).toBe(now() + 1_200_000);
+    expect(ledger.current({ peerId: PEER, contextGraphId: 'big', phase: 'data', selection: 'batch', stage: 'continuation' })?.heldUntil).toBe(now() + 1_200_000);
   });
 
   it('never rejects, even when reporting the hold throws', async () => {
@@ -257,7 +257,7 @@ describe('page fetch outcomes feed the holds', () => {
       Promise.reject(replied(formatSyncNotServable('too-large', 1))),
       () => { throw new Error('logger failed'); },
     )).resolves.toBeUndefined();
-    expect(ledger.current(PEER, 'big', META)).toBeDefined();
+    expect(ledger.current({ peerId: PEER, contextGraphId: 'big', phase: 'meta', selection: 'full', stage: 'walk' })).toBeDefined();
   });
 
   it('ignores other failures, and fetches that holds do not apply to', async () => {
@@ -276,17 +276,17 @@ describe('page fetch outcomes feed the holds', () => {
 
   it('clears the hold when that same fetch completes, and only then', async () => {
     const { ledger, advance } = holds();
-    ledger.refused(PEER, 'big', META, { reason: 'store-deadline' });
+    ledger.refused({ peerId: PEER, contextGraphId: 'big', phase: 'meta', selection: 'full', stage: 'walk' }, { reason: 'store-deadline' });
     advance(SYNC_PEER_GRAPH_HOLD_BASE_MS);
     const onHold = vi.fn();
     // Another fetch of the graph completing, or this one ending incomplete,
     // says nothing about the walk that was refused.
     await observeSyncPageFetch(ledger, { ...wholeGraph, scope: 'data' }, Promise.resolve({ completed: true }), onHold);
     await observeSyncPageFetch(ledger, wholeGraph, Promise.resolve({ completed: false }), onHold);
-    expect(ledger.refused(PEER, 'big', META, { reason: 'store-deadline' })!.refusals).toBe(2);
+    expect(ledger.refused({ peerId: PEER, contextGraphId: 'big', phase: 'meta', selection: 'full', stage: 'walk' }, { reason: 'store-deadline' })!.refusals).toBe(2);
     advance(2 * SYNC_PEER_GRAPH_HOLD_BASE_MS);
     await observeSyncPageFetch(ledger, wholeGraph, Promise.resolve({ completed: true }), onHold);
-    expect(ledger.refused(PEER, 'big', META, { reason: 'store-deadline' })!.refusals).toBe(1);
+    expect(ledger.refused({ peerId: PEER, contextGraphId: 'big', phase: 'meta', selection: 'full', stage: 'walk' }, { reason: 'store-deadline' })!.refusals).toBe(1);
   });
 });
 
