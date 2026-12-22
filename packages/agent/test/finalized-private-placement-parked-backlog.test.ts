@@ -478,7 +478,7 @@ describe('a pass that hands the event loop back between markers', () => {
         for (const entry of entries) failures.set(entry.repair.kaUal, entry.state);
       },
       warn: () => {},
-    }, { timing: () => timing, fullCatalogs: new FullCatalogParkingV1({ warn: () => {} }) }, () => 0);
+    }, { accepting: () => true, timing: () => timing, fullCatalogs: new FullCatalogParkingV1({ warn: () => {} }) }, () => 0);
     owners.push(owner);
     owner.refresh(createOperationContext('system'), 0);
     await owner.whenIdle();

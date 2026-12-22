@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 import { type CatalogRepairFailureKindV1, PRIVATE_REPAIR_MAX_BACKOFF_MS, isDeterministicPrivateRepairFailureV1, parsePrivatePlacementFailureStateV1, type PrivatePlacementFailureStateV1 } from '../rfc64/private-placement-failure-state-v1.js';
 
+type RetryDisposition =
+  | { kind: 'attempt' }
+  | { kind: 'defer' }
+  | { kind: 'cooldown'; unattendedWakeAtMs: number | null };
+
 /** Exact durable identity owns one failure record and its attempt-generation fence. */
 export class FinalizedPrivateRepairRetryV1 {
   #generation = 0;
@@ -9,10 +14,10 @@ export class FinalizedPrivateRepairRetryV1 {
 
   /** Only a restored cooldown needs a one-shot wake without a live waiter.
    * A loading authority leaves an expired restore due for the next refresh. */
-  schedule(nowMs: number, loading: boolean): 'attempt' | 'defer' | 'cooldown' | number {
-    if (this.parked) return 'defer';
-    if (!this.eligible(nowMs)) return this.#restoredDeadline ?? 'cooldown';
-    return loading && this.#restoredDeadline !== null ? 'defer' : 'attempt';
+  schedule(nowMs: number, loading: boolean): RetryDisposition {
+    if (this.parked) return { kind: 'defer' };
+    if (!this.eligible(nowMs)) return { kind: 'cooldown', unattendedWakeAtMs: this.#restoredDeadline };
+    return loading && this.#restoredDeadline !== null ? { kind: 'defer' } : { kind: 'attempt' };
   }
 
   get generation(): number { return this.#generation; }

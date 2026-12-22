@@ -38,17 +38,19 @@ function fixture(rows: readonly Rfc64FinalizedPrivatePlacementRepairV1[], listin
   });
   const list = vi.fn(async (_signal: AbortSignal) => { await listing; return pending; });
   const syncList = vi.fn(() => pending);
+  const reconcile = vi.fn(async () => null);
   const owner = new Rfc64SwmCatalogProjectionOwnerV1({
     resolvePartition: () => ({ retryIntervalMs: 0, track2Policies: [], track2Targets: [], recoveryProviderPeerIds: [] }),
-    listDurableInventoryScopes: () => [], listLocalAuthorAddresses: () => [], acceptsPublicRootLane: () => true,
+    listDurableInventoryScopes: () => [], listLocalAuthorAddresses: () => [], acceptsPublicRootLane: id => !inactive.has(id),
     readFinalizedPlacementAuthority: contextGraphId => pinnedPrivatePlacementAuthorityV1(repair('authority', contextGraphId as ContextGraphIdV1), !inactive.has(contextGraphId), unavailable.has(contextGraphId) ? new CatalogRepairConditionErrorV1('policy_conflict', 'authority unavailable') : undefined),
-    readRepairObservation: () => ({ kind: 'inactive' }), listFinalizedPrivateRepairs: syncList,
+    readRepairObservation: id => inactive.has(id) ? { kind: 'inactive' }
+      : { kind: 'active', revision: { scopeIdentity: id, headRevision: 'same' } }, listFinalizedPrivateRepairs: syncList,
     listFinalizedPrivateRepairsAsync: list,
     readPrivateFailure: row => records.get(row.assertionCoordinate) ?? null, writePrivateFailures: write,
-    repairFinalizedPrivatePlacement: attempt, reconcile: async () => null, warn: vi.fn(),
+    repairFinalizedPrivatePlacement: attempt, reconcile, warn: vi.fn(),
   });
   owners.push(owner);
-  return { owner, records, attempt, write, list, syncList,
+  return { owner, records, attempt, write, list, syncList, reconcile,
     setActive: (value: boolean, id = graph) => { if (value) inactive.delete(id); else inactive.add(id); },
     setRows: (value: readonly Rfc64FinalizedPrivatePlacementRepairV1[]) => { pending = value; },
     failWrites: (value: boolean) => { refuseWrites = value; },
@@ -499,4 +501,98 @@ it.each([false, true])('retains observations for a late arrival omitted by the s
     expect(f.attempt).toHaveBeenCalledTimes(1);
     expect(f.records.get(row.assertionCoordinate)).toMatchObject({ parked: false, consecutiveFailures: 0 });
   } finally { held.resolve(); }
+});
+
+it.each(['standalone', 'observer'])('discards a superseded failure during %s shutdown', async mode => {
+  const row = repair('admitted');
+  const f = fixture([row]);
+  const attempt = deferred(), observers = deferred();
+  f.records.set(row.assertionCoordinate, { ...parked, consecutiveFailures: 2, sameKindFailures: 2,
+    parked: false, nextAttemptAtMs: Date.now() });
+  f.attempt.mockImplementationOnce(async () => {
+    await attempt.promise;
+    throw new CatalogRepairConditionErrorV1('signer_mismatch', 'obsolete signer');
+  });
+  const noop = async () => {};
+  const runtime = new Rfc64CatalogRuntimeV1({
+    workloads: [f.owner], publicCatalog: { start() {}, close: noop, whenIdle: noop, closeReceiverAdmission: noop },
+    inventoryObservers: { open() {}, close: () => observers.promise },
+    mutationPersistence: { open() {}, close: noop },
+  });
+  const owner = mode === 'standalone' ? f.owner : runtime;
+  owner.start(ctx);
+  await vi.advanceTimersByTimeAsync(0);
+  const stopping = owner.close();
+  try {
+    expect(f.attempt).toHaveBeenCalledOnce();
+    f.setActive(false); f.owner.observeLaneAvailability(graph);
+    f.setActive(true); f.owner.observeLaneAvailability(graph);
+    expect(f.owner.requestFinalizedPrivate({ ctx, repair: row }).accepted).toBe(false);
+    const reset = f.records.get(row.assertionCoordinate);
+    expect(reset).toMatchObject({ consecutiveFailures: 0, sameKindFailures: 0, parked: false, nextAttemptAtMs: null });
+    attempt.resolve();
+    await f.owner.whenIdle();
+    expect(f.records.get(row.assertionCoordinate)).toEqual(reset);
+  } finally {
+    attempt.resolve(); observers.resolve(); await stopping;
+  }
+  await f.pass();
+  expect(f.attempt).toHaveBeenCalledTimes(2);
+});
+
+it('refreshes a failed public repair during observer drain without reopening private admission', async () => {
+  const f = fixture([]);
+  const drain = deferred();
+  const noop = async () => {};
+  const runtime = new Rfc64CatalogRuntimeV1({
+    workloads: [f.owner], publicCatalog: { start() {}, close: noop, whenIdle: noop, closeReceiverAdmission: noop },
+    inventoryObservers: { open() {}, close: () => drain.promise },
+    mutationPersistence: { open() {}, close: noop },
+  });
+  runtime.start(ctx);
+  f.reconcile.mockRejectedValueOnce(new Error('transient'));
+  f.owner.request({ contextGraphId: graph, authorAddress: author, ctx });
+  await f.owner.whenIdle();
+  expect(f.reconcile).toHaveBeenCalledOnce();
+  const stopping = runtime.close();
+  try {
+    const listings = f.list.mock.calls.length;
+    f.setActive(false); f.owner.observeLaneAvailability(graph);
+    f.setActive(true); f.owner.refresh(ctx);
+    await f.owner.whenIdle();
+    expect(f.reconcile).toHaveBeenCalledTimes(2);
+    expect(f.list).toHaveBeenCalledTimes(listings);
+    expect(f.owner.requestFinalizedPrivate({ ctx, repair: repair('late') }).accepted).toBe(false);
+  } finally { drain.resolve(); await stopping; }
+});
+
+it('bounds a restored listing retry and leaves the overdue marker eligible on refresh', async () => {
+  const f = fixture([repair('due')]);
+  f.records.set('due', { ...parked, kind: 'unknown', parked: false, nextAttemptAtMs: Date.now() + 500 });
+  await f.pass();
+  const unavailable = new Error('queue unavailable');
+  f.list.mockRejectedValueOnce(unavailable).mockRejectedValueOnce(unavailable);
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(f.list).toHaveBeenCalledTimes(3);
+  expect(f.attempt).not.toHaveBeenCalled();
+  expect(vi.getTimerCount()).toBe(0);
+  f.owner.refresh(ctx); await f.owner.whenIdle();
+  expect(f.attempt).toHaveBeenCalledOnce();
+});
+
+it('keeps a second graph’s restored wake when the earlier graph cannot reset', async () => {
+  const later = repair('later', 'separate' as ContextGraphIdV1);
+  const f = fixture([repair('blocked'), later]);
+  f.records.set('blocked', { ...parked, kind: 'unknown', parked: false, nextAttemptAtMs: Date.now() + 500 });
+  f.records.set('later', { ...parked, kind: 'unknown', parked: false, nextAttemptAtMs: Date.now() + 900 });
+  await f.pass();
+  f.failWrites(true);
+  f.setActive(false); f.owner.observeLaneAvailability(graph);
+  f.setActive(true); f.owner.observeLaneAvailability(graph);
+  await vi.advanceTimersByTimeAsync(899);
+  expect(f.attempt).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  await f.owner.whenIdle();
+  expect(f.attempt.mock.calls.map(([row]) => row)).toEqual([later]);
+  f.failWrites(false);
 });

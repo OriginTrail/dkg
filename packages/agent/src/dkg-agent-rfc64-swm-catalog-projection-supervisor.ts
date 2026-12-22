@@ -169,12 +169,14 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
     const timing = dependencies.placementTiming ?? (() => catalogPlacementTimingV1(this));
     this.#fullCatalogs = new FullCatalogParkingV1(dependencies);
     this.#privatePlacement = new FinalizedPrivatePlacementOwnerV1(dependencies,
-      { timing, fullCatalogs: this.#fullCatalogs },
+      { timing, fullCatalogs: this.#fullCatalogs, accepting: () => this.#phase === 'open' },
       () => dependencies.resolvePartition()?.retryIntervalMs ?? DEFAULT_PROJECTION_RETRY_INTERVAL_MS_V1);
   }
 
   /** Observe a real inactive edge without reopening admission or starting work. */
   observeLaneAvailability(contextGraphId: string): void {
+    // An already admitted attempt can still persist a failure during close.
+    this.#privatePlacement.observeLaneAvailability(contextGraphId);
     if (this.#publicClosed) return;
     for (const repair of this.#state?.repairs ?? []) {
       if (repair.contextGraphId !== contextGraphId) continue;
@@ -184,19 +186,17 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
         }
       } catch { /* Scheduling hints must not reject a subscription transition. */ }
     }
-    this.#privatePlacement.observeLaneAvailability(contextGraphId);
   }
 
   start(ctx: OperationContext): void {
     if (this.#phase === 'closing' || this.#phase === 'draining-observers') return;
     this.#closing = undefined;
     this.#phase = 'open';
-    this.#privatePlacement.start();
     this.refresh(ctx);
   }
 
   refresh(ctx: OperationContext): void {
-    if (this.#phase !== 'open') return;
+    if (this.#publicClosed) return;
     const partition = this.#dependencies.resolvePartition();
     const localAuthors = this.#dependencies.listLocalAuthorAddresses();
     const repairs: MutableAuthorRepairStatusV1[] = [];
