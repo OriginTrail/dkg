@@ -17,7 +17,7 @@ import {
   type SyncAttemptPlane,
 } from '../sync/attempt-telemetry.js';
 import { SyncPeerGraphHeldError } from '../sync/requester/peer-graph-holds.js';
-import { readSyncNotServableReply } from '../sync/not-servable.js';
+import { readSyncNotServableReply } from '../sync/error-tags.js';
 import type { Messenger } from './messenger.js';
 
 /**
@@ -168,11 +168,11 @@ export async function sendSyncRequest(params: SyncSendParams): Promise<Uint8Arra
           catch (error) { throw toSyncLocalRequestFailureError(error); }
         },
         admit: (requestBytes) => {
-          params.assertPageAvailable?.();
           const requestedTimeoutMs = params.attemptTimeoutMs?.(attempt)
             ?? (typeof params.timeoutMs === 'function' ? params.timeoutMs(attempt.remainingAttempts) : params.timeoutMs);
           const timeoutMs = workAdmission.admitTimeout(requestedTimeoutMs);
           const messageId = randomUUID();
+          params.assertPageAvailable?.();
           return () => params.send(params.remotePeerId, params.protocolId, requestBytes, timeoutMs, messageId, params.signal);
         },
         mapSendFailure: toSyncTransportFailureError,

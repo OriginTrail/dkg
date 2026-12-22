@@ -4,12 +4,16 @@ import {
 } from '@origintrail-official/dkg-core';
 import { isChainRpcTransportError } from '@origintrail-official/dkg-chain';
 
-import type { SyncNotServable } from './not-servable.js';
+import { SyncRefusalResponse, readSyncNotServable, type SyncNotServable } from './not-servable.js';
 
-export class SyncRefusalResponse extends Error {
-  constructor(readonly details: SyncNotServable) {
-    super(`Sync request refused: ${details.reason}`);
-  }
+/**
+ * A not-servable reply that came back from the peer: the failure of a request
+ * that was sent. The same words in a failure of this node's own making (building
+ * a request can read the local store) say nothing about the peer.
+ */
+export function readSyncNotServableReply(error: unknown): SyncNotServable | null {
+  if (error instanceof SyncRefusalResponse) return error.details;
+  return isSyncTransportFailure(error) ? readSyncNotServable(error) : null;
 }
 
 type SyncErrorTag =
@@ -161,7 +165,8 @@ function syncErrorMessage(error: unknown): string {
  */
 export function isKnownRetryableSyncTransportInterruption(error: unknown): boolean {
   if (
-    isSyncValidationRejection(error)
+    readSyncNotServableReply(error) !== null
+    || isSyncValidationRejection(error)
     || didSyncPeerRespond(error)
     || isChainRpcTransportError(error)
     || isSyncLocalRequestFailure(error)
@@ -213,7 +218,7 @@ export function isSyncTargetSupersededError(error: unknown): error is SyncTarget
 }
 
 export function isSyncBackoffWorthyError(error: unknown): boolean {
-  if (error instanceof SyncRefusalResponse) return false;
+  if (readSyncNotServableReply(error)) return false;
   if (
     isSyncTransportFailure(error)
     || isChainRpcTransportError(error)

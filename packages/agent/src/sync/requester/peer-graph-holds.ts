@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-import { readSyncNotServableReply, type SyncNotServable, type SyncNotServableReason } from '../not-servable.js';
+import { readSyncNotServableReply } from '../error-tags.js';
+import { type SyncNotServable, type SyncNotServableReason } from '../not-servable.js';
 
 /** First hold after a peer could not serve a whole-graph sync of a graph. */
 export const SYNC_PEER_GRAPH_HOLD_BASE_MS = 10 * 60_000;

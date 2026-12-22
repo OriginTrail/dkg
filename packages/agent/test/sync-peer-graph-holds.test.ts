@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { toSyncTransportFailureError } from '../src/sync/error-tags.js';
-import { formatSyncNotServable, readSyncNotServableReply } from '../src/sync/not-servable.js';
+import { readSyncNotServableReply } from '../src/sync/error-tags.js';
+import { formatSyncNotServable } from '../src/sync/not-servable.js';
 import { sendSyncRequest } from '../src/p2p/sync-transport.js';
 import {
   describeSyncPeerGraphHold,
@@ -220,7 +221,11 @@ describe('page fetch outcomes feed the holds', () => {
     // The same words from this node's own store, met while building a request.
     const local = new Error('oxigraph-server query exceeded its store deadline after 30000ms');
     expect(readSyncNotServableReply(local)).toBeNull();
-    expect(readSyncNotServableReply(replied(local.message))).toEqual({ reason: 'store-deadline' });
+    const legacy = replied(local.message);
+    expect(readSyncNotServableReply(legacy)).toEqual({ reason: 'store-deadline' });
+    expect(isSyncBackoffWorthyError(legacy)).toBe(false);
+    expect(isKnownRetryableSyncTransportInterruption(legacy)).toBe(false);
+    expect(isSyncBackoffWorthyError(replied('stream reset'))).toBe(true);
     await observeSyncPageFetch(ledger, wholeGraph, Promise.reject(local), onHold);
     expect(ledger.snapshot()).toEqual([]);
     expect(onHold).not.toHaveBeenCalled();

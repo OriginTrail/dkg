@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-import { SyncRefusalResponse, isSyncTransportFailure } from './error-tags.js';
 
 /**
  * "This request cannot be served here right now": the reply of a sync responder
@@ -52,14 +51,10 @@ export function readSyncNotServable(error: unknown): SyncNotServable | null {
   return retryAfter ? { reason, retryAfterMs: Number(retryAfter[1]) } : { reason };
 }
 
-/**
- * A not-servable reply that came back from the peer: the failure of a request
- * that was sent. The same words in a failure of this node's own making (building
- * a request can read the local store) say nothing about the peer.
- */
-export function readSyncNotServableReply(error: unknown): SyncNotServable | null {
-  if (error instanceof SyncRefusalResponse) return error.details;
-  return isSyncTransportFailure(error) ? readSyncNotServable(error) : null;
+export class SyncRefusalResponse extends Error {
+  constructor(readonly details: SyncNotServable) {
+    super(`Sync request refused: ${details.reason}`);
+  }
 }
 
 // Reserved outside the N-Quads grammar. Never forward raw store error text.

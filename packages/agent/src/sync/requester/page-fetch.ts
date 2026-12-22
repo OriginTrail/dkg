@@ -1,5 +1,6 @@
 import { SyncPeerGraphHeldError, type trackSyncWalk } from './peer-graph-holds.js';
-import { checkSyncRefusal, readSyncNotServableReply } from '../not-servable.js';
+import { readSyncNotServableReply } from '../error-tags.js';
+import { checkSyncRefusal } from '../not-servable.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 export type { SyncPageFetchOptions } from './sync-page-fetch-options.js';
 import { eligibleDurableBoundarySource, type VerifiedDurableBoundary } from '../durable-recovery-boundary-seed.js';
@@ -693,18 +694,23 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
   // A held first page must leave the old checkpoint and token byte-for-byte intact.
   const admit = (offset: number) => ({ offset, hold: params.pageHold?.(offset) });
   const firstPage = admit(plan.resume.kind === 'prime' ? 0 : plan.resume.rawOffset);
-  if (plan.checkpointAction === 'reset' || plan.checkpointAction === 'replace') {
-    deleteSyncPageCheckpoint(checkpointStore, checkpointKey);
-  }
-  if (plan.checkpointAction === 'replace' || plan.checkpointAction === 'upgrade') {
-    const update = plan.update;
-    checkpointStore.setManifestBoundOffset(checkpointKey, update.offset, update.manifestDigest,
-      update.nowMs, update.manifestPrefixDigest);
-    if (existingCheckpoint?.manifestDigest !== update.manifestDigest) logInfo(ctx,
-      `Reusing verified durable prefix for "${contextGraphId}" through offset ${update.offset} after META generation change`);
-  }
-  const checkpoint = checkpointStore.get(checkpointKey);
-  if (!checkpoint) unfinishedSyncResponderSessions.delete(checkpointKey);
+  let admitted = false;
+  const applyCheckpoint = () => {
+    if (admitted) return;
+    admitted = true;
+    if (plan.checkpointAction === 'reset' || plan.checkpointAction === 'replace') {
+      deleteSyncPageCheckpoint(checkpointStore, checkpointKey);
+    }
+    if (plan.checkpointAction === 'replace' || plan.checkpointAction === 'upgrade') {
+      const update = plan.update;
+      checkpointStore.setManifestBoundOffset(checkpointKey, update.offset, update.manifestDigest,
+        update.nowMs, update.manifestPrefixDigest);
+      if (existingCheckpoint?.manifestDigest !== update.manifestDigest) logInfo(ctx,
+        `Reusing verified durable prefix for "${contextGraphId}" through offset ${update.offset} after META generation change`);
+    }
+    const checkpoint = checkpointStore.get(checkpointKey);
+    if (!checkpoint) unfinishedSyncResponderSessions.delete(checkpointKey);
+  };
   const savedResponderSession = plan.checkpointAction === 'reset' || plan.checkpointAction === 'replace'
     ? undefined : existingSession;
   const responderSessionStartedFresh = savedResponderSession === undefined;
@@ -717,10 +723,10 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
   const verifiedResumePrefixDigest = resumedFromOffset > 0
     ? manifestPrefixDigestAtOffset?.(resumedFromOffset)
     : undefined;
-  const responderSessionLossCleanup = resolveResponderSessionLossCleanup({
+  const responderSessionLossCleanup = () => resolveResponderSessionLossCleanup({
     usesPageSession,
     hasExactAssetFilter: assetUals !== undefined,
-    checkpoint,
+    checkpoint: checkpointStore.get(checkpointKey),
     manifestDigest,
     verifiedOffset: resumedFromOffset,
     rawOffset: rawResumedFromOffset,
@@ -817,12 +823,12 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     : undefined;
 
   const retainResponderSession = () => {
-    if (!responderSession) return;
+    if (!admitted || !responderSession) return;
     // Fetch owns the token's liveness, not durable progress. Keep its raw
     // coordinate paired with the verified starting boundary until settlement
     // commits a new boundary. Fetched progress belongs only to the result.
     persistUnfinishedSyncResponderSession(checkpointStore, checkpointKey, responderSession, manifestDigest, manifestPrefixDigestAtOffset?.(resumedFromOffset),
-    !includeSharedMemory && phase === 'data' && manifestDigest !== undefined
+    !includeSharedMemory && phase === 'data' && (manifestDigest !== undefined || sinceBatchId !== undefined)
       ? rawResumedFromOffset : offset);
   };
 
@@ -861,7 +867,10 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     let sentAt = Date.now();
     let decodedBody: string | undefined;
     const sendPage = () => sendSyncRequest({
-      assertPageAvailable: admission?.assertAvailable,
+      assertPageAvailable: () => {
+        admission?.assertAvailable();
+        applyCheckpoint();
+      },
       remotePeerId,
       // Leave part of this round for a fresh request after a stalled attempt.
       // Recompute after authentication on every retry; transport admission then
@@ -931,6 +940,37 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     };
   };
 
+  const validatePage = async (page: Awaited<ReturnType<typeof requestPage>>, prime: boolean) => {
+    throwIfAborted(signal);
+    const nextBytes = bytesReceived + page.bytes.byteLength;
+    // Wire bytes include gzip padding. Bound them separately from inflated bytes.
+    if (admittedByteLimit !== undefined && nextBytes > admittedByteLimit) {
+      throw toSyncPeerRespondedError(new SyncPageAccumulationLimitError('bytes', nextBytes, admittedByteLimit));
+    }
+    try {
+      const started = Date.now();
+      const body = await decodePage(page);
+      const decodeDurationMs = Date.now() - started;
+      bytesReceived = nextBytes;
+      if (body === syncDeniedResponse || extraDeniedResponses?.includes(body)) {
+        const where = prime ? 'while priming the new responder generation for' : 'for';
+        throw Object.assign(new Error(`Sync denied by ${remotePeerId} ${where} "${contextGraphId}" (${phase})`), { syncDenied: true });
+      }
+      if (!body) {
+        if (prime) throw new Error(`Durable sync session returned an empty generation-prime page for nonzero offset ${resumedFromOffset}`);
+        return null;
+      }
+      const parseStart = Date.now();
+      const parsed: { quads: Quad[]; totalQuads: number; sourceIndexes?: number[] } =
+        await parseAndFilter(body, graphUri, contextGraphId);
+      throwIfAborted(signal);
+      if (prime && !parsed.totalQuads) throw new Error('Invalid DATA probe with no parsed rows');
+      return { parsed, decodeDurationMs, parseDurationMs: Date.now() - parseStart };
+    } catch (error) {
+      throw toSyncPeerRespondedError(error);
+    }
+  };
+
   try {
     if (
       responderSessionNeedsPriming
@@ -957,44 +997,8 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
           );
         },
       );
-      const primeBytes = primePage.bytes;
-      throwIfAborted(signal);
-      const nextBytesReceived = bytesReceived + primeBytes.byteLength;
-      if (admittedByteLimit !== undefined && nextBytesReceived > admittedByteLimit) {
-        throw toSyncPeerRespondedError(new SyncPageAccumulationLimitError(
-          'bytes', nextBytesReceived, admittedByteLimit,
-        ));
-      }
-      let primeBody: string;
-      try {
-        primeBody = await decodePage(primePage);
-      } catch (error) {
-        // The priming response crossed the wire too. A malformed compressed
-        // body or resource refusal cannot be treated as a retryable transport
-        // interruption merely because this page precedes the main parse loop.
-        throw toSyncPeerRespondedError(error);
-      }
-      if (
-        primeBody === syncDeniedResponse
-        || (extraDeniedResponses && extraDeniedResponses.includes(primeBody))
-      ) {
-        const error = new Error(
-          `Sync denied by ${remotePeerId} while priming the new responder generation for "${contextGraphId}" (${phase})`,
-        );
-        (error as Error & { syncDenied?: boolean }).syncDenied = true;
-        throw error;
-      }
-      if (!primeBody) {
-        throw new Error(
-          `Durable sync session returned an empty generation-prime page for nonzero offset ${resumedFromOffset}`,
-        );
-      }
-      if (params.pageHold) {
-        const prime = await parseAndFilter(primeBody, graphUri, contextGraphId).catch(error => { throw toSyncPeerRespondedError(error); });
-        throwIfAborted(signal);
-        primePage.accepted(prime.totalQuads);
-      }
-      bytesReceived = nextBytesReceived;
+      const prime = await validatePage(primePage, true);
+      primePage.accepted(prime!.parsed.totalQuads);
       responsePages += 1;
       phaseTelemetry.recordPage();
       adaptivePageSizer.onPageSuccess();
@@ -1025,43 +1029,14 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
           logWarn(ctx, `Sync page retry ${attempt}/${syncPageRetryAttempts} for offset ${offset} (delay ${Math.round(delay)}ms${pageSizeNote}): ${err instanceof Error ? err.message : String(err)}`);
         },
       );
-      const responseBytes = responsePage.bytes;
       const transportDurationMs = Date.now() - transportStartedAt;
       throwIfAborted(signal);
       responsePages += 1;
       phaseTelemetry.recordPage();
-
-      const nextBytesReceived = bytesReceived + responseBytes.byteLength;
-      // Bound physical traffic independently of inflation. Gzip permits zero
-      // padding, so a tiny decoded page can still occupy a full wire frame.
-      if (admittedByteLimit !== undefined && nextBytesReceived > admittedByteLimit) {
-        throw toSyncPeerRespondedError(new SyncPageAccumulationLimitError(
-          'bytes', nextBytesReceived, admittedByteLimit,
-        ));
-      }
-
-      let parsed: { quads: Quad[]; totalQuads: number; sourceIndexes?: number[] };
-      let decodeDurationMs = 0;
-      let parseDurationMs = 0;
+      const page = await validatePage(responsePage, false);
+      if (!page) { responsePage.accepted('eof'); break; }
+      const { parsed, decodeDurationMs, parseDurationMs } = page;
       try {
-        const decodeStartedAt = Date.now();
-        const nquadsText = await decodePage(responsePage);
-        decodeDurationMs = Date.now() - decodeStartedAt;
-        bytesReceived = nextBytesReceived;
-        if (
-          nquadsText === syncDeniedResponse ||
-          (extraDeniedResponses && extraDeniedResponses.includes(nquadsText))
-        ) {
-          const error = new Error(`Sync denied by ${remotePeerId} for "${contextGraphId}" (${phase})`);
-          (error as Error & { syncDenied?: boolean }).syncDenied = true;
-          throw error;
-        }
-        if (!nquadsText) { responsePage.accepted('eof'); break; }
-
-        const parseStartedAt = Date.now();
-        parsed = await parseAndFilter(nquadsText, graphUri, contextGraphId);
-        throwIfAborted(signal);
-        parseDurationMs = Date.now() - parseStartedAt;
         phaseTelemetry.recordQuads(parsed.quads);
         const nextAcceptedQuads = allQuads.length + parsed.quads.length;
         if (maxAcceptedQuads !== undefined && nextAcceptedQuads > maxAcceptedQuads) {
@@ -1168,13 +1143,13 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     }
     const denied = (err as Error & { syncDenied?: boolean }).syncDenied === true;
     const held = err instanceof SyncPeerGraphHeldError || readSyncNotServableReply(err) !== null;
-    const action = resolveFailedPageSession({
+    const action = !admitted ? 'none' : resolveFailedPageSession({
       session: usesPageSession, resume: responderResumeDecision, observedPage: responsePages > 0,
       failure: err instanceof SyncPageAccumulationLimitError ? 'limit'
         : isSyncResponderSessionInvalidError(err) ? 'invalid-token'
         : denied ? 'denied' : held ? 'held' : 'other',
       retainable: Boolean(responderSession && !recovery),
-      loss: responderSessionLossCleanup,
+      loss: responderSessionLossCleanup(),
     });
     if (action === 'retain') retainResponderSession();
     if (action === 'clear-session') forgetUnfinishedSyncResponderSession(checkpointStore, checkpointKey);
