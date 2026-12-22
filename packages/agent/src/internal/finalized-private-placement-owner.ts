@@ -2,7 +2,6 @@
 import { createOperationContext, type ContextGraphIdV1, type OperationContext } from '@origintrail-official/dkg-core';
 import { withDefaultStoreWorkPriority } from '@origintrail-official/dkg-storage';
 import { CoalescingRecurringTask } from '../coalescing-recurring-task.js';
-import { InventoryObserverClosedError } from '../rfc64/swm-inventory-shadow-runtime-v1.js';
 import { CatalogRepairConditionErrorV1, CatalogRepairLaneInactiveErrorV1, catalogRepairDiagnosticV1 } from '../rfc64/catalog-repair-diagnostics-v1.js';
 import type { Rfc64FinalizedPrivatePlacementRepairV1, Rfc64PrivatePlacementFailureWriteV1 } from '../rfc64/finalized-private-placement-repair-store-v1.js';
 import { resetPrivatePlacementFailureStateV1, summarizePrivatePlacementFailuresV1, type PrivatePlacementFailureStateV1 } from '../rfc64/private-placement-failure-state-v1.js';
@@ -111,9 +110,12 @@ export class FinalizedPrivatePlacementOwnerV1 {
   requestPass(): boolean { return this.#runner.requestNextTurn(); }
   whenIdle(): Promise<void> { return this.#runner.whenIdle(); }
 
-  /** Observe an inactive edge without admitting a placement. */
+  #drain?: Promise<void>;
+  #disposed = false;
+
+  /** An inactive edge during observer drain must still reset a parked lane. */
   observeLaneAvailability(contextGraphId: string): void {
-    if (this.closed) return;
+    if (this.#disposed) return;
     let lane = this.#lanes.get(contextGraphId);
     if (!lane) {
       lane = { id: contextGraphId as ContextGraphIdV1, entries: new Set(), resetPending: false };
@@ -174,11 +176,19 @@ export class FinalizedPrivatePlacementOwnerV1 {
     return resets.length;
   }
 
-  async close(): Promise<void> {
+  closeAdmission(): void {
+    if (this.#drain) return;
     clearTimeout(this.#waiterTimer);
     this.#waiterTimer = undefined;
-    await this.#runner.close();
-    this.#waiters.releaseAll();
+    this.#drain = this.#runner.close().finally(() => this.#waiters.releaseAll());
+    // close() observes the rejection after the inventory observers drain.
+    void this.#drain.catch(() => {});
+  }
+
+  async close(): Promise<void> {
+    this.closeAdmission();
+    this.#disposed = true;
+    await this.#drain;
     this.#retries.clear();
     this.#lanes.clear();
   }
@@ -376,8 +386,8 @@ export class FinalizedPrivatePlacementOwnerV1 {
         placement.end('failed');
         // The attempt may have awaited: its outcome is judged on the lane as it reads now.
         pass.graphs.clear();
-        if (!signal.aborted || (!(error instanceof InventoryObserverClosedError)
-          && catalogRepairDiagnosticV1(error).kind !== 'cancelled')) {
+        const { kind } = catalogRepairDiagnosticV1(error);
+        if (!signal.aborted || kind !== 'cancelled') {
           const afterAttempt = this.#reconcileLane(entry, repair, pass, key);
           if (afterAttempt.kind === 'blocked') continue;
           if (afterAttempt.resetCommitted) this.#runner.request();
@@ -386,7 +396,7 @@ export class FinalizedPrivatePlacementOwnerV1 {
           const capacityOwned = this.#options.fullCatalogs.placementRefused(key, repair, error, afterAttempt.decision.capacityScope);
           const recorded = capacityOwned
             ? entry.retry.recordCapacityFailure(attemptGeneration, Date.now())
-            : entry.retry.fail(attemptGeneration, Date.now(), this.#options.retryIntervalMs, catalogRepairDiagnosticV1(error).kind);
+            : entry.retry.fail(attemptGeneration, Date.now(), this.#options.retryIntervalMs, kind);
           if (recorded) {
             try {
               if (!historyRead) throw new Error('Private placement failure history is unread');

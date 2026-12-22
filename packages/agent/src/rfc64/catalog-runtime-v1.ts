@@ -14,14 +14,12 @@ export interface Rfc64CatalogRuntimeOptionsV1 {
     close: () => Promise<void>;
   }>;
   readonly publicCatalog: Rfc64PublicCatalogRuntimeOwnerV1;
-  readonly bootstrap: Rfc64CatalogWorkloadOwnerV1;
-  readonly projection: Rfc64CatalogWorkloadOwnerV1 & { closeAdmission(): void };
-  /** Other workloads started after bootstrap and projection. */
   readonly workloads: readonly Rfc64CatalogWorkloadOwnerV1[];
 }
 
 /** Semantic lifecycle surface implemented by each feature-local workload owner. */
 export interface Rfc64CatalogWorkloadOwnerV1 {
+  closeAdmission?(): void;
   start(ctx: OperationContext): void;
   whenIdle(): Promise<void>;
   close(): Promise<void>;
@@ -47,10 +45,7 @@ export class Rfc64CatalogRuntimeV1 {
   #started = false;
   #close: Promise<void> | null = null;
 
-  readonly #workloads: readonly Rfc64CatalogWorkloadOwnerV1[];
-
   constructor(options: Rfc64CatalogRuntimeOptionsV1) {
-    this.#workloads = [options.bootstrap, options.projection, ...options.workloads];
     this.#options = options;
   }
 
@@ -66,7 +61,7 @@ export class Rfc64CatalogRuntimeV1 {
       this.#options.mutationPersistence.open();
       this.#publicCatalogStartAttempted = true;
       this.#options.publicCatalog.start(ctx);
-      for (const workload of this.#workloads) {
+      for (const workload of this.#options.workloads) {
         this.#workloadsStartAttempted.add(workload);
         workload.start(ctx);
       }
@@ -80,7 +75,7 @@ export class Rfc64CatalogRuntimeV1 {
   async whenIdle(): Promise<void> {
     await Promise.all([
       this.#options.publicCatalog.whenIdle(),
-      ...this.#workloads.map((workload) => workload.whenIdle()),
+      ...this.#options.workloads.map((workload) => workload.whenIdle()),
     ]);
   }
 
@@ -119,8 +114,8 @@ export class Rfc64CatalogRuntimeV1 {
         if (result.status === 'rejected') failures.push(result.reason);
       }
     };
-    if (this.#workloadsStartAttempted.has(this.#options.projection)) {
-      try { this.#options.projection.closeAdmission(); }
+    for (const owner of this.#workloadsStartAttempted) {
+      try { owner.closeAdmission?.(); }
       catch (error) { failures.push(error); }
     }
     await settle(this.#inventoryObserversStartAttempted

@@ -9,7 +9,7 @@ import { createOperationContext, type ContextGraphIdV1 } from '@origintrail-offi
 
 import { Rfc64CatalogRuntimeV1 } from '../src/rfc64/catalog-runtime-v1.js';
 import { CatalogRepairConditionErrorV1 } from '../src/rfc64/catalog-repair-diagnostics-v1.js';
-import { InventoryObserverClosedError } from '../src/rfc64/swm-inventory-shadow-runtime-v1.js';
+import { Rfc64SwmInventoryShadowRuntimeV1 } from '../src/rfc64/swm-inventory-shadow-runtime-v1.js';
 import { CatalogPlacementTimingV1 } from '../src/internal/catalog-placement-timing.js';
 import { FinalizedPrivatePlacementOwnerV1 } from '../src/internal/finalized-private-placement-owner.js';
 import { FullCatalogParkingV1 } from '../src/internal/full-catalog-parking.js';
@@ -56,7 +56,7 @@ describe('a supervisor pass over a parked backlog', () => {
     const noop = async () => {};
     const owner = { start() {}, close: noop, whenIdle: noop };
     const runtime = new Rfc64CatalogRuntimeV1({
-      bootstrap: owner, projection: n.owner, workloads: [],
+      workloads: [owner, n.owner],
       publicCatalog: { ...owner, closeReceiverAdmission: noop },
       inventoryObservers: { open() {}, close: () => draining },
       mutationPersistence: { open() {}, close: noop },
@@ -76,6 +76,43 @@ describe('a supervisor pass over a parked backlog', () => {
     runtime.start(ctx);
     await runtime.whenIdle();
     expect(n.calls.place).toHaveBeenCalledOnce();
+    await runtime.close();
+  });
+
+  it('observes a lane reset during observer drain without admitting a private placement', async () => {
+    const n = node(backlogV1(1));
+    n.full.clear();
+    const key = n.state.markers[0]!.kaUal;
+    n.failures.set(key, { kind: 'signer_mismatch', consecutiveFailures: 3, sameKindFailures: 3,
+      firstFailedAtMs: 1_000, lastFailedAtMs: 2_000, nextAttemptAtMs: null, parked: true });
+    let release!: () => void;
+    const drain = new Promise<void>(resolve => { release = resolve; });
+    const noop = async () => {};
+    const runtime = new Rfc64CatalogRuntimeV1({
+      workloads: [n.owner], inventoryObservers: { open() {}, close: () => drain },
+      mutationPersistence: { open() {}, close: noop },
+      publicCatalog: { start() {}, close: noop, whenIdle: noop, closeReceiverAdmission: noop },
+    });
+    runtime.start(ctx);
+    await runtime.whenIdle();
+    expect(n.calls.place).not.toHaveBeenCalled();
+    const stopping = runtime.close();
+    try {
+      await n.owner.whenIdle();
+      n.state.active = false;
+      n.owner.observeLaneAvailability(BACKLOG_GRAPH);
+      n.state.active = true;
+      n.owner.observeLaneAvailability(BACKLOG_GRAPH);
+      n.owner.refresh(ctx);
+      expect(n.calls.place).not.toHaveBeenCalled();
+    } finally {
+      release();
+      await stopping;
+    }
+    runtime.start(ctx);
+    await runtime.whenIdle();
+    expect(n.calls.place).toHaveBeenCalledOnce();
+    expect(n.state.markers).toHaveLength(0);
     await runtime.close();
   });
 
@@ -99,9 +136,11 @@ describe('a supervisor pass over a parked backlog', () => {
   it('retains queued markers through observer shutdown and admits them again after restart', async () => {
     const n = node(backlogV1(2));
     n.full.clear();
+    const inventory = new Rfc64SwmInventoryShadowRuntimeV1();
     n.calls.place.mockImplementationOnce(async () => {
       n.owner.closeAdmission();
-      throw new InventoryObserverClosedError();
+      await inventory.closeAndDrain();
+      await inventory.runExclusive('held', async () => undefined);
     });
     await n.pass();
     expect(n.calls.place).toHaveBeenCalledOnce();
