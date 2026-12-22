@@ -404,8 +404,8 @@ export class FinalizedPrivatePlacementOwnerV1 {
         timing.cooldownSkipped(); this.#waiters.cooldownSkipped(key); continue;
       }
       const attemptGeneration = entry.retry.generation;
-      entry.attempts += 1;
       const placement = timing.admit(key);
+      let admitted = true;
       try {
         // No await separates the reconciled authority from admission.
         if (lane.decision.status === 'inactive') throw new CatalogRepairLaneInactiveErrorV1();
@@ -413,13 +413,14 @@ export class FinalizedPrivatePlacementOwnerV1 {
         const completion = withDefaultStoreWorkPriority('background', () =>
           this.#dependencies.repairFinalizedPrivatePlacement(repair, placement.attempt));
         if (!completion) {
-          placement.end('failed');
+          admitted = false;
           continue;
         }
         await completion;
         placement.end('completed');
         this.#forget(key);
       } catch (error) {
+        entry.attempts += 1;
         placement.end('failed');
         // The attempt may have awaited: its outcome is judged on the lane as it reads now.
         pass.graphs.clear();
@@ -442,7 +443,7 @@ export class FinalizedPrivatePlacementOwnerV1 {
             'Private placement failure history could not persist; owed work is retained'), entry); }
         }
         if (!capacityOwned) this.#warnFailure(error, entry);
-      } finally { pass.graphs.clear(); this.#waiters.release(key, placement); }
+      } finally { pass.graphs.clear(); this.#waiters.release(key, admitted ? placement : undefined); }
     }
   }
 

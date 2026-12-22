@@ -1,4 +1,5 @@
-import { InventoryAdmissionClosedV1, rfc64SwmInventoryShadowRuntimeV1 } from '../src/rfc64/swm-inventory-shadow-runtime-v1.js';
+/// <reference lib="es2024.promise" />
+import { InventoryAdmissionClosedV1, rfc64SwmInventoryAssetKeyV1, rfc64SwmInventoryShadowRuntimeV1 } from '../src/rfc64/swm-inventory-shadow-runtime-v1.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -403,16 +404,20 @@ describe('RFC-64 local SWM catalog projection repair', () => {
     const queue = rfc64SwmInventoryShadowRuntimeV1(agent);
     if (closed) await queue.closeAndDrain();
     else publish.mockRejectedValueOnce(new InventoryAdmissionClosedV1());
-    const request = agent.requestRfc64FinalizedPrivateCatalogPlacementRepairV1({ repair });
+    const observer = { cooldownSkipped: vi.fn(), released: vi.fn() };
+    const request = agent.requestRfc64FinalizedPrivateCatalogPlacementRepairV1({ repair }, observer);
     expect(request.accepted).toBe(true);
     await request.whenAttempted;
     await agent.whenRfc64SwmCatalogProjectionSupervisorIdleV1();
     expect(store.list()).toContainEqual(repair);
+    expect(observer.released).toHaveBeenCalledOnce();
     if (!closed) {
+      expect(observer.released.mock.calls[0]![0].record.failed).toBe(true);
       expect(publish).toHaveBeenCalledOnce();
       expect(store.readFailure(repair)?.consecutiveFailures).toBe(2);
       return;
     }
+    expect(observer.released.mock.calls[0]![0]).toBeUndefined();
     const status = () => agent.readRfc64SwmCatalogProjectionSupervisorStatusV1()?.finalizedPrivatePlacement;
     expect(status()).toMatchObject({ pending: 1, waiters: 0 });
     await expect(agent.repairRfc64FinalizedPrivateCatalogPlacementV1(repair)).rejects.toThrow(InventoryAdmissionClosedV1);
@@ -425,6 +430,44 @@ describe('RFC-64 local SWM catalog projection repair', () => {
     expect(publish).toHaveBeenCalledOnce();
     expect(store.list()).not.toContainEqual(repair);
     expect(status()).toMatchObject({ pending: 0, waiters: 0 });
+  });
+
+  it('drains a queued placement and persists its failure before catalog close returns', async () => {
+    const { agent, repair } = await placementFixture();
+    const store = (agent as any).rfc64PersistenceV1.finalizedPrivatePlacementRepairs;
+    const queue = rfc64SwmInventoryShadowRuntimeV1(agent);
+    const key = rfc64SwmInventoryAssetKeyV1(repair);
+    const gate = Promise.withResolvers<void>();
+    const blocking = queue.runExclusive(key, () => gate.promise);
+    const admission = vi.spyOn(queue, 'tryRunExclusive');
+    const close = vi.spyOn(queue, 'closeAndDrain');
+    const publish = vi.spyOn(agent as any, 'publishRfc64FinalizedPrivateCatalogPlacementV1')
+      .mockRejectedValue(new Error('queued placement failed'));
+    const observer = { released: vi.fn(), cooldownSkipped: vi.fn() };
+    const request = agent.requestRfc64FinalizedPrivateCatalogPlacementRepairV1({ repair }, observer);
+    let drained = false;
+    try {
+      await vi.waitFor(() => expect(admission).toHaveBeenCalledWith(key, expect.any(Function)));
+      expect(request.accepted).toBe(true);
+      expect(admission.mock.results[0]!.value).toBeInstanceOf(Promise);
+      const stopping = agent.closeRfc64CatalogRuntimeV1().then(() => {
+        drained = true;
+        expect(store.readFailure(repair)?.consecutiveFailures).toBe(1);
+      });
+      await vi.waitFor(() => expect(close).toHaveBeenCalled());
+      expect(publish).not.toHaveBeenCalled();
+      expect(observer.released).not.toHaveBeenCalled();
+      expect(drained).toBe(false);
+      gate.resolve();
+      await stopping;
+      await request.whenAttempted;
+      expect(publish).toHaveBeenCalledOnce();
+      expect(observer.released.mock.calls[0]![0].record.failed).toBe(true);
+      expect(store.list()).toContainEqual(repair);
+    } finally {
+      gate.resolve();
+      await blocking;
+    }
   });
 
   it('settles a finalized-private repair without waiting for an unrelated projection', async () => {

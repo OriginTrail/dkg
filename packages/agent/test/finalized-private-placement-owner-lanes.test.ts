@@ -414,10 +414,20 @@ it.each(['detached', 'failed write'] as const)('retries an interrupted reset aft
   expect(persistenceClosed).toHaveBeenCalledOnce();
   expect(f.attempt).not.toHaveBeenCalled();
   for (const row of rows) expect(f.records.get(row.assertionCoordinate)?.parked).toBe(true);
+  const writesBeforeRestart = f.write.mock.calls.length;
+  const place = f.attempt.getMockImplementation()!;
+  const beforePlacement: unknown[] = [];
+  f.attempt.mockImplementation(async row => {
+    beforePlacement.push(rows.map(item => f.records.get(item.assertionCoordinate)));
+    await place(row);
+  });
   f.failWrites(false);
   runtime.start(ctx);
   await runtime.whenIdle();
-  expect(f.write.mock.calls.at(-1)?.[0]).toHaveLength(2);
+  const retried = f.write.mock.calls.slice(writesBeforeRestart);
+  expect(retried.map(([batch]) => batch.map(item => item.repair))).toEqual([rows]);
+  const cleared = expect.objectContaining({ parked: false, consecutiveFailures: 0 });
+  expect(beforePlacement).toEqual([[cleared, cleared], [cleared, cleared]]);
   expect(f.attempt).toHaveBeenCalledTimes(2);
   await runtime.close();
 });
