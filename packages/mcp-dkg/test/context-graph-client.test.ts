@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DkgClient } from '../src/client.js';
+import { DkgClient, DkgHttpError } from '../src/client.js';
 import { FakeServer, makeConfig } from './harness.js';
 import { registerAssertionTools } from '../src/tools/assertions.js';
 
@@ -164,3 +164,20 @@ it('keeps the original read deadline while consuming an incomplete 200 response'
   expect(caller.signal.aborted).toBe(false);
   expect(attempts).toBe(1);
 }, 2_000);
+
+it('reports the original HTTP status once when a read loses the error body', async () => {
+  let requests = 0;
+  const client = new DkgClient({ config: makeConfig(), fetcher: async () => {
+    requests++;
+    return new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"error":"busy'));
+        queueMicrotask(() => controller.error(new TypeError('stream interrupted')));
+      },
+    }), { status: 503 });
+  } });
+  const read = client.query({ sparql: 'SELECT * WHERE { ?s ?p ?o }' });
+  await expect(read).rejects.toBeInstanceOf(DkgHttpError);
+  await expect(read).rejects.toMatchObject({ status: 503 });
+  expect(requests).toBe(1);
+});

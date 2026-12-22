@@ -407,6 +407,10 @@ export interface PeerInfo {
 }
 
 
+type UnknownOutcome =
+  | { reason: 'request-timeout'; status?: never; cause?: unknown }
+  | { reason: 'response-body-timeout' | 'response-body-failure'; status: number; cause: unknown };
+
 /**
  * A long Knowledge Asset mutation reached the daemon but no response arrived
  * before the client deadline. The daemon does not abort the operation when the
@@ -415,13 +419,17 @@ export interface PeerInfo {
  */
 export class DkgOutcomeUnknownError extends Error {
   readonly code = 'OUTCOME_UNKNOWN';
-  constructor(readonly method: string, readonly route: string, readonly timeoutMs: number, readonly status?: number,
-    readonly reason: 'response-body-timeout' | 'request-timeout' | 'response-body-failure' =
-      status === undefined ? 'request-timeout' : 'response-body-timeout', cause?: unknown) {
+  readonly status?: number;
+  readonly reason: UnknownOutcome['reason'];
+  constructor(readonly method: string, readonly route: string, readonly timeoutMs: number,
+    outcome: UnknownOutcome = { reason: 'request-timeout' }) {
+    const { reason, status, cause } = outcome;
     const detail = status === undefined ? `did not respond within ${Math.round(timeoutMs / 1000)}s`
       : `→ HTTP ${status}. Response body ${reason === 'response-body-timeout' ? 'timed out' : 'was interrupted'}`;
     super(`${method} ${route} ${detail}; outcome unknown. The operation may still complete.`, { cause });
     this.name = 'DkgOutcomeUnknownError';
+    this.reason = reason;
+    this.status = status;
   }
 }
 
@@ -498,7 +506,7 @@ export class DkgClient {
         if (err.phase === 'body') {
           if (!longMutation) return status < 300 ? cause : new DkgHttpError(status, undefined, err.message);
           const reason = signal.aborted || isDispatcherTimeout(cause) ? 'response-body-timeout' : 'response-body-failure';
-          return new DkgOutcomeUnknownError(method, route, timeoutMs, status, reason, cause);
+          return new DkgOutcomeUnknownError(method, route, timeoutMs, { status, reason, cause });
         }
         const parsed = data === undefined && text ? { raw: text } : data;
         const detail = typeof parsed === 'object' && parsed && 'error' in parsed ? parsed.error : parsed;
@@ -506,7 +514,7 @@ export class DkgClient {
           `${method} ${route} → ${status}: ${typeof detail === 'string' ? detail : JSON.stringify(detail)}${missingTokenHttpHint(status, this.token)}`);
       }
       return longMutation && !(err instanceof DkgHttpError) && (signal.aborted || isDispatcherTimeout(err))
-        ? new DkgOutcomeUnknownError(method, route, timeoutMs, undefined, 'request-timeout', err) : err;
+        ? new DkgOutcomeUnknownError(method, route, timeoutMs, { reason: 'request-timeout', cause: err }) : err;
     }, caller);
   }
 
