@@ -142,7 +142,7 @@ async function startRoute(
   const catchupStatus = (contextGraphId: string) =>
     getCatchupStatus(`contextGraphId=${encodeURIComponent(contextGraphId)}`);
   const catchupStatusByJobId = (jobId: string) => getCatchupStatus(`jobId=${encodeURIComponent(jobId)}`);
-  return { subscribe, catchupStatus, catchupStatusByJobId };
+  return { subscribe, catchupStatus, catchupStatusByJobId, getCatchupStatus };
 }
 
 /**
@@ -177,6 +177,16 @@ async function nodeWithNameHashJob(options: { resolveDuringCatchup: boolean }) {
 }
 
 describe('catch-up status looked up by a resolved name hash', () => {
+  it('keeps a missing pinned job a coded 404 even when the requested graph has a job', async () => {
+    const node = await nodeWithNameHashJob({ resolveDuringCatchup: true });
+    expect((await node.operator.catchupStatus(NAME_HASH)).status).toBe(200);
+    const reply = await node.operator.getCatchupStatus(new URLSearchParams({
+      jobId: 'never-issued', contextGraphId: NAME_HASH,
+    }).toString());
+    expect(reply.status).toBe(404);
+    expect(JSON.parse(reply.text)).toMatchObject({ code: 'CATCHUP_JOB_NOT_FOUND' });
+  }, 60_000);
+
   it('shows a job that continued under the cleartext id to the operator and an admitted agent only', async () => {
     const node = await nodeWithNameHashJob({ resolveDuringCatchup: true });
     expect(node.catchupTracker.jobs.get(node.jobId)).toMatchObject({

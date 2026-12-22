@@ -371,7 +371,9 @@ pre_curator_count=$(store_subject_count 1 "$PRE_SUBJECT") || fail "cannot inspec
 ok "curator stored the historical SWM asset before N2 joined"
 
 hr "Step 3 — N2 attempts to subscribe before being allowlisted (expect: refused)"
-devnet_expect_refusal "$N2" "$CG_ID" 150 5 ||
+# Each refusal gets a single deadline across admissions and interrupted jobs.
+refusal_timeout_seconds=150
+devnet_expect_refusal "$N2" "$CG_ID" "$refusal_timeout_seconds" 5 ||
   fail "N2 never received an explicit pre-approval refusal"
 ok "N2 was refused before approval"
 pre_widget_member_count=$(store_subject_count 2 "did:example:widget" \
@@ -615,7 +617,7 @@ done
 ok "N2 holds the curator's exact private SWM triple"
 
 hr "Step 8 — N3 is refused and has no private SWM triple"
-devnet_expect_refusal "$N3" "$CG_ID" 150 5 ||
+devnet_expect_refusal "$N3" "$CG_ID" "$refusal_timeout_seconds" 5 ||
   fail "N3 never received an explicit authorization refusal"
 ok "N3's subscription was refused by the private graph's agent gate"
 invite_outsider_privacy "$N3" "$TOKEN" "$SUBJECT" "$CG_ID"

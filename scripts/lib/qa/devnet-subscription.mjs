@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { execFile } from 'node:child_process';
 import { setTimeout as wait } from 'node:timers/promises';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const legacyReleases = new Map([
   ['10.2.1', 'f36eba97989b55219a60ed1b510e6c324b56aa7b'],
@@ -11,20 +11,29 @@ const noAgent = 'This node has no agent authorized to read this project. Ask the
 const notInvited = /^Your agent \(0x[0-9a-fA-F]{40}\) is not authorized to read this project\. Ask the curator to invite you first\.$/;
 const exhausted = message => Object.assign(new Error(message), { exitCode: 2 });
 
-/** Keep curl's transport status independent from any partially received HTTP body. */
+const capture = fileURLToPath(new URL('../../devnet-observation-helpers.sh', import.meta.url));
+
 export function curlRequest(node, token) {
   return ({ path, timeout, body }) => new Promise((resolve, reject) => {
-    const args = ['-sS', '--connect-timeout', '5', '--max-time', String(timeout),
-      '-H', '@-', '-w', '\n%{http_code}', '--globoff'];
+    const args = ['-H', '@-', '--globoff'];
     if (body) args.push('-H', 'Content-Type: application/json', '--data', JSON.stringify(body));
-    const child = execFile('curl', [...args, '--', node + path], (error, stdout) => {
-      if (error && typeof error.code !== 'number') return reject(error);
-      const end = stdout.lastIndexOf('\n');
-      resolve({ exit: error?.code ?? 0, status: Number(stdout.slice(end + 1)), text: stdout.slice(0, end) });
+    const env = { ...process.env, DKG_OBSERVATION_MAXTIME: String(timeout) };
+    delete env.TOKEN;
+    delete env.DEVNET_CAPTURE_HEADERS;
+    const child = execFile('bash', ['-ec', 'source "$1"; shift; devnet_capture "$@"',
+      'capture', capture, ...args, '--', node + path], { env }, (error, frame) => {
+      if (error) return reject(error);
+      const parsed = /^(\d+)\n(\d{3})\n/.exec(frame);
+      if (!parsed) return reject(new Error('Invalid devnet capture frame'));
+      resolve({ exit: Number(parsed[1]), status: Number(parsed[2]), text: frame.slice(parsed[0].length) });
     });
     child.stdin.on('error', error => { if (error.code !== 'EPIPE') reject(error); });
     child.stdin.end('Authorization: Bearer ' + token + '\n');
   });
+}
+
+function daemonCode(data) {
+  return typeof data.code === 'string' && /^[A-Z][A-Z0-9_]{0,95}$/.test(data.code) ? ' ' + data.code : '';
 }
 
 function decode(reply) {
@@ -35,8 +44,14 @@ function decode(reply) {
 
 export function subscriptionFlow({ graph, request, now = () => performance.now() / 1000,
   sleep = seconds => wait(seconds * 1000), subscribeTimeout = 150, statusTimeout = 30 }) {
-  async function subscribe() {
-    const reply = await request({ path: '/api/context-graph/subscribe', timeout: subscribeTimeout,
+  function remaining(deadline, max) {
+    const seconds = Math.floor((deadline - now()) * 1000) / 1000;
+    if (seconds < 0.001) throw exhausted('Timed out waiting for subscription refusal');
+    return Math.min(seconds, max);
+  }
+
+  async function subscribe(deadline = Infinity) {
+    const reply = await request({ path: '/api/context-graph/subscribe', timeout: remaining(deadline, subscribeTimeout),
       body: { contextGraphId: graph } });
     if (reply.exit) throw new Error('Subscription transport failed');
     const data = decode(reply);
@@ -53,13 +68,13 @@ export function subscriptionFlow({ graph, request, now = () => performance.now()
     }
     if (reply.status === 403 && Object.keys(data).length === 1 && typeof data.error === 'string'
       && (data.error === noAgent || notInvited.test(data.error))) {
-      const build = await request({ path: '/api/status', timeout: statusTimeout });
+      const build = await request({ path: '/api/status', timeout: remaining(deadline, statusTimeout) });
       if (!build.exit && build.status === 200) {
         const version = decode(build);
         if (legacyReleases.has(version.version) && version.commit === legacyReleases.get(version.version)) return { kind: 'denied' };
       }
     }
-    throw new Error('Unexpected subscription response (HTTP ' + reply.status + ')');
+    throw new Error('Unexpected subscription response (HTTP ' + reply.status + ')' + daemonCode(data));
   }
 
   async function poll(job, timeout) {
@@ -68,7 +83,11 @@ export function subscriptionFlow({ graph, request, now = () => performance.now()
     const reply = await request({ path: '/api/sync/catchup-status?' + query, timeout });
     if ([6, 7, 18, 28, 52, 55, 56].includes(reply.exit)
       || (!reply.exit && [408, 429, 502, 503, 504].includes(reply.status))) {
-      return { kind: 'transient', observation: reply.exit ? 'curl exit ' + reply.exit : 'HTTP ' + reply.status };
+      let diagnostic = '';
+      if (!reply.exit) {
+        try { diagnostic = daemonCode(decode(reply)); } catch { /* Proxy failures may have no JSON. */ }
+      }
+      return { kind: 'transient', observation: reply.exit ? 'curl exit ' + reply.exit : 'HTTP ' + reply.status + diagnostic };
     }
     if (reply.exit) throw new Error('Catch-up transport failed');
     const data = decode(reply);
@@ -76,7 +95,7 @@ export function subscriptionFlow({ graph, request, now = () => performance.now()
       || (Object.keys(data).length === 1 && data.error === 'Catch-up job "' + job + '" not found'))) {
       return { kind: 'missing', observation: 'job ' + job + ' missing' };
     }
-    if (reply.status !== 200) throw new Error('Catch-up poll failed (HTTP ' + reply.status + ')');
+    if (reply.status !== 200) throw new Error('Catch-up poll failed (HTTP ' + reply.status + ')' + daemonCode(data));
     if (data.contextGraphId !== graph || (job && data.jobId !== job)) {
       throw new Error('Catch-up did not match the requested graph and job');
     }
@@ -100,12 +119,14 @@ export function subscriptionFlow({ graph, request, now = () => performance.now()
     throw new Error('Catch-up ' + status + ' (dataSynced=' + dataSynced + ', sharedMemorySynced=' + sharedMemorySynced + ')');
   }
 
-  async function checkDenied(job, timeout, interval) {
-    const deadline = now() + timeout;
+  const checkDenied = (job, timeout, interval) => pollDenied(job, now() + timeout, interval);
+
+  async function pollDenied(job, deadline, interval) {
     for (;;) {
       const remaining = deadline - now();
       if (remaining <= 0.001) break;
       const status = refusalStatus(await poll(job, Math.min(statusTimeout, Math.floor(remaining * 1000) / 1000)));
+      if (now() > deadline) break;
       if (status !== 'waiting') return status === 'denied';
       const pause = Math.min(interval, deadline - now());
       if (pause < 0) break;
@@ -114,28 +135,38 @@ export function subscriptionFlow({ graph, request, now = () => performance.now()
     throw new Error('Timed out waiting for catch-up denial');
   }
 
-  async function initialSubscription(attempts, refusal) {
+  async function initialSubscription(attempts, deadline, decide) {
     let reason;
     for (let attempt = 1; attempt <= attempts; attempt++) {
-      const result = await subscribe();
+      const result = await subscribe(deadline);
+      if (now() > deadline) throw exhausted('Timed out waiting for subscription refusal');
       if (result.kind === 'pending') reason = 'authority unavailable';
-      else if (refusal) {
-        if (result.kind === 'denied') return;
-        if (!result.job) throw new Error('Expected denial or catch-up job');
-        if (await checkDenied(result.job, refusal.timeoutSeconds, refusal.intervalSeconds)) return;
-        reason = 'catch-up deferred, failed or unreachable';
-      } else {
-        if (result.kind === 'subscribed') return result.job;
-        throw new Error('Expected subscribed, observed ' + result.kind);
+      else {
+        const decision = await decide(result);
+        if (decision.kind === 'accepted') return decision.value;
+        reason = decision.reason;
       }
-      if (attempt < attempts) await sleep(5);
+      if (attempt < attempts) await sleep(remaining(deadline, 5));
     }
     throw exhausted('Subscription retries exhausted after ' + attempts + ' attempts (' + reason + ')');
   }
 
-  const admit = (attempts = 30) => initialSubscription(attempts);
-  const expectRefusal = ({ timeoutSeconds = 90, intervalSeconds = 1.5 } = {}) =>
-    initialSubscription(30, { timeoutSeconds, intervalSeconds });
+  function admit(attempts = 30) {
+    return initialSubscription(attempts, Infinity, result => {
+      if (result.kind !== 'subscribed') throw new Error('Expected subscribed, observed ' + result.kind);
+      return { kind: 'accepted', value: result.job };
+    });
+  }
+
+  function expectRefusal({ timeoutSeconds = 90, intervalSeconds = 1.5 } = {}) {
+    const deadline = now() + timeoutSeconds;
+    return initialSubscription(30, deadline, async result => {
+      if (result.kind === 'denied') return { kind: 'accepted' };
+      if (!result.job) throw new Error('Expected denial or catch-up job');
+      if (await pollDenied(result.job, deadline, intervalSeconds)) return { kind: 'accepted' };
+      return { kind: 'retry', reason: 'catch-up deferred, failed or unreachable' };
+    });
+  }
 
   async function approvedCatchup({ polls = 90, intervalSeconds = 3 } = {}) {
     let job = await admit();

@@ -150,7 +150,7 @@ test('one exhausted authority retry preserves the transient exit code', async ()
 });
 
 const approved = 'devnet_approved_catchup "$2" cg 4 0';
-const refusal = 'devnet_expect_refusal "$2" cg 5 0';
+const refusal = 'devnet_expect_refusal "$2" cg 12 0';
 const rejectFlow = 'devnet_expect_refusal "$2" cg 90 1.5';
 const missing = { http: 404, body: { error: 'Catch-up job "a" not found' } };
 
@@ -280,10 +280,12 @@ set -eu
 cat >/dev/null
 while [ "$1" != '--max-time' ]; do shift; done
 echo "$2" >> "$TRACE"
+while [ "$1" != '-o' ]; do shift; done
+out="$2"
 case "$*" in
   */subscribe) echo '{"subscribed":"cg","catchup":{"jobId":"a"}}' ;;
   *) echo '{"contextGraphId":"cg","jobId":"a","status":"denied","result":{"dataSynced":0,"sharedMemorySynced":0}}' ;;
-esac
+esac > "$out"
 printf 200
 `, { mode: 0o755 });
   await promisify(execFile)('bash', ['-ec', 'source "$1"; TOKEN=test; devnet_expect_refusal http://localhost cg 30 0',
@@ -291,3 +293,27 @@ printf 200
       DKG_SUBSCRIBE_MAXTIME: '13', DKG_OBSERVATION_MAXTIME: '1.5' } });
   assert.equal(readFileSync(trace, 'utf8'), '13\n1.5\n');
 });
+
+test('refusal has one deadline across interrupted jobs, admissions and retry sleeps', async () => {
+  let clock = 0;
+  const limits = [];
+  const flow = subscriptionFlow({ graph: 'cg', now: () => clock,
+    sleep: async seconds => { clock += seconds; },
+    request: async ({ body, timeout }) => {
+      limits.push(timeout);
+      clock += body ? 1 : 3;
+      return body ? admission : poll('deferred');
+    } });
+  await assert.rejects(flow.expectRefusal({ timeoutSeconds: 15 }), { exitCode: 2, message: /Timed out/ });
+  assert.deepEqual(limits, [15, 14, 6, 5]);
+  assert.equal(clock, 15);
+});
+
+for (const code of [undefined, 'GRAPH_UNAVAILABLE']) {
+  test('terminal subscription and poll diagnostics preserve daemon code ' + code, async () => {
+    const flow = subscriptionFlow({ graph: 'cg', request: async () => response(409, { code }) });
+    const expected = code ? /HTTP 409[)] GRAPH_UNAVAILABLE$/ : /HTTP 409[)]$/;
+    await assert.rejects(flow.subscribe(), expected);
+    await assert.rejects(flow.checkDenied('job-a', 10, 1), expected);
+  });
+}
