@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { copyFileSync, readdirSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -8,7 +8,9 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { startRegistry, configureRegistry, prepareBinary, workspaceBinary } from '../edge-update-registry.mjs';
+import { Writable } from 'node:stream';
+import { runOwnedCommand } from '../../testing/owned-process.mjs';
+import { runStages, startRegistry, configureRegistry, prepareBinary, workspaceBinary } from '../edge-update-registry.mjs';
 import test from 'node:test';
 import { parse } from 'yaml';
 
@@ -142,13 +144,55 @@ if (process.env.QUIT) setInterval(() => { if (existsSync(process.env.QUIT)) proc
   return binary;
 }
 
+function running(pid) {
+  // kill(pid, 0) succeeds for exited grandchildren waiting to be reaped by PID 1.
+  const ps = spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' });
+  if (ps.error) throw ps.error;
+  if (ps.status === 1 && !ps.stdout.trim() && !ps.stderr.trim()) return false;
+  assert.equal(ps.status, 0, ps.stderr);
+  return !ps.stdout.trim().startsWith('Z');
+}
+
 async function assertGone(pid) {
   for (let i = 0; i < 80; i++) {
-    try { process.kill(pid, 0); }
-    catch (error) { if (error.code === 'ESRCH') return; throw error; }
+    if (!running(pid)) return;
     await delay(50);
   }
   assert.fail('Process survived shutdown: ' + pid);
+}
+
+test('a timed out command reports diagnostics and stops its worker', async t => {
+  const root = scratch(t);
+  const marker = join(root, 'running');
+  const command = runOwnedCommand('slow', 'sh', ['-c', 'trap "" TERM; echo $$ > "$1"; exec sleep 30', 'sh', marker],
+    {}, undefined, 1000);
+  const rejection = assert.rejects(command, /timed out/);
+  for (let i = 0; i < 60 && !readdirSync(root).includes('running'); i++) await delay(10);
+  const pid = Number(readFileSync(marker, 'utf8'));
+  assert.ok(running(pid));
+  await rejection;
+  await assertGone(pid);
+});
+
+for (const failStop of [true, false]) {
+  test('log closes and scratch retention follows process shutdown, stop failure=' + failStop, async t => {
+    const parent = scratch(t);
+    let stopped = false;
+    const log = new Writable({
+      write(chunk, encoding, callback) { callback(failStop ? undefined : new Error('log unavailable')); },
+    });
+    const owner = { closed: new Promise(() => {}), async stop() {
+      stopped = true;
+      if (failStop) throw new Error('stop failed');
+    } };
+    await assert.rejects(runStages(parent, new AbortController(), {
+      env: { EDGE_UPDATE_SCRATCH: parent }, openLog: () => log,
+      start: async () => ({ owner }), exercise: async () => { log.write('entry'); },
+    }), failStop ? /stop failed/ : /log unavailable/);
+    assert.equal(stopped, true);
+    assert.equal(log.closed, true);
+    assert.equal(readdirSync(parent).length, failStop ? 1 : 0);
+  });
 }
 
 for (const silent of [false, true]) {
@@ -171,17 +215,12 @@ async function interruptWorker(t, task, marker, interrupt = () => task.child.kil
     await delay(50);
   }
   assert.ok(Number.isSafeInteger(pid) && pid > 1, 'worker never announced its PID');
-  const live = () => {
-    try { process.kill(pid, 0); return true; }
-    catch (error) { if (error.code === 'ESRCH') return false; throw error; }
-  };
   let stopped = false;
-  t.after(() => { if (!stopped && live()) process.kill(pid, 'SIGKILL'); });
-  assert.ok(live());
+  t.after(() => { if (!stopped && running(pid)) process.kill(pid, 'SIGKILL'); });
+  assert.ok(running(pid));
   await interrupt();
-  for (let i = 0; i < 80 && live(); i++) await delay(50);
-  stopped = !live();
-  assert.ok(stopped, 'descendant outlived the shutdown window');
+  await assertGone(pid);
+  stopped = true;
 }
 
 test('a stalled registry override install is cancelled before listener startup', { timeout: 15_000 }, async t => {
@@ -194,7 +233,7 @@ test('a stalled registry override install is cancelled before listener startup',
   const result = task.catch(error => error);
   await interruptWorker(t, task, marker);
   const failure = await result;
-  assert.match(failure.stderr, /Verdaccio install closed/);
+  assert.match(failure.stderr, /AbortError|operation was aborted/);
   assert.deepEqual(readdirSync(env.EDGE_UPDATE_SCRATCH), []);
 });
 
@@ -206,7 +245,7 @@ for (const interrupt of [false, 'v1', 'v2', 'registry-exit']) {
     const pkg = join(repo, 'packages/cli');
     mkdirSync(join(scripts, 'lib'), { recursive: true });
     mkdirSync(join(pkg, 'dist'), { recursive: true });
-    for (const file of ['devnet-test-edge-update.sh', 'lib/edge-update-stages.sh', 'lib/edge-update-registry.mjs']) {
+    for (const file of ['devnet-test-edge-update.sh', 'lib/edge-update-stages.mjs', 'lib/edge-update-registry.mjs']) {
       copyFileSync(resolve(dirname(shell), file), join(scripts, file));
     }
     writeFileSync(join(repo, 'package.json'), '{"private": true}');
@@ -234,13 +273,14 @@ if [ "$INTERRUPT" = v1 ] || [ "$INTERRUPT" = registry-exit ]; then
   echo $$ > "$MARKER"
   exec sleep 30
 fi
+EDGE_UPDATE_SCRATCH=$(dirname "$3")
 mkdir -p "$EDGE_UPDATE_SCRATCH/v1/package"
 cp -R package.json dist "$EDGE_UPDATE_SCRATCH/v1/package/"
-tar -czf "$3/origintrail-official-dkg-$version.tgz" -C "$EDGE_UPDATE_SCRATCH/v1" package
+tar -czf "$3" -C "$EDGE_UPDATE_SCRATCH/v1" package
 `, { mode: 0o755 });
     writeFileSync(join(repo, 'tar'), `#!/bin/sh
 set -eu
-if [ "$INTERRUPT" = v2 ] && [ "$1" = -czf ] && [ "$4" = "$EDGE_UPDATE_SCRATCH/cli-v2" ]; then
+if [ "$INTERRUPT" = v2 ] && [ "$1" = -czf ] && [ "$4" -ef "$PWD/cli-v2" ]; then
   trap '' TERM
   echo $$ > "$MARKER"
   exec sleep 30
@@ -249,6 +289,8 @@ exec "$REAL_TAR" "$@"
 `, { mode: 0o755 });
     writeFileSync(join(repo, 'npm'), `#!/bin/sh
 set -eu
+EDGE_UPDATE_SCRATCH=$(dirname "$NPM_CONFIG_CACHE")
+EDGE_REGISTRY_URL=$NPM_CONFIG_REGISTRY
 if [ "$1" = publish ]; then
   [ "$3" = "$NPM_CONFIG_REGISTRY" ]
   [ "$("$REAL_NPM" config get registry)" = "$EDGE_REGISTRY_URL" ]

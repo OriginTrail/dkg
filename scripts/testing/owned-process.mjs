@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 
 /** Attach immediately after spawn. Services supply readiness; this utility owns lifetime. */
@@ -44,7 +45,9 @@ export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killT
         catch {
           kill('SIGKILL');
           // Never delete a service's files or claim teardown before close.
-          await deadline(closed, killTimeoutMs);
+          await deadline(closed, killTimeoutMs).catch(error => {
+            throw new ShutdownError(error.message, { cause: error });
+          });
         }
       })();
       return stopping;
@@ -105,4 +108,26 @@ export function ownProcessGroup(child, options = {}) {
   };
   child.once('exit', () => kill('SIGKILL'));
   return ownProcess(child, { ...options, kill });
+}
+
+export class ShutdownError extends Error {}
+
+/** Run one command to completion. An abort or timeout waits for the group to retire. */
+export async function runOwnedCommand(label, command, args, options, signal, timeoutMs) {
+  signal?.throwIfAborted();
+  const child = spawn(command, args, { ...options, detached: true });
+  const owner = ownProcessGroup(child, { label });
+  const abort = () => { void owner.stop().catch(() => {}); };
+  signal?.addEventListener('abort', abort, { once: true });
+  try {
+    const result = await owner.waitForExit(timeoutMs);
+    signal?.throwIfAborted();
+    return result;
+  } catch (error) {
+    if (error instanceof ShutdownError) throw error;
+    if (signal?.aborted) throw signal.reason;
+    throw error;
+  } finally {
+    signal?.removeEventListener('abort', abort);
+  }
 }

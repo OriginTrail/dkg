@@ -6,25 +6,10 @@ import { finished } from 'node:stream/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stringify } from 'yaml';
-import { ownProcessGroup } from '../testing/owned-process.mjs';
+import { exerciseEdgeUpdate } from './edge-update-stages.mjs';
+import { runOwnedCommand, ShutdownError, ownProcessGroup } from '../testing/owned-process.mjs';
 
 export const workspaceBinary = fileURLToPath(new URL('../../node_modules/.bin/verdaccio', import.meta.url));
-
-// Both stages and override installation can fork. A closed leader alone
-// cannot tell us that its detached process group is empty.
-function runGroup(label, cmd, args, options, signal, timeoutMs) {
-  signal?.throwIfAborted();
-  const child = spawn(cmd, args, { ...options, detached: true });
-  const owner = ownProcessGroup(child, { label });
-  const stop = () => owner.stop();
-  const abort = () => { void stop().catch(() => {}); };
-  signal?.addEventListener('abort', abort, { once: true });
-  const done = owner.waitForExit(timeoutMs).finally(async () => {
-    signal?.removeEventListener('abort', abort);
-    await stop();
-  });
-  return { done, stop };
-}
 
 function clientEnv(env, root, rc, url) {
   const client = { ...env };
@@ -42,9 +27,9 @@ export async function prepareBinary(root, env, signal) {
     mkdirSync(prefix, { recursive: true });
     const rc = resolve(root, 'override.npmrc');
     writeFileSync(rc, 'bin-links=true\n');
-    await runGroup('Verdaccio install', 'npm', ['install', '--registry=https://registry.npmjs.org/', '--prefix', prefix,
+    await runOwnedCommand('Verdaccio install', 'npm', ['install', '--registry=https://registry.npmjs.org/', '--prefix', prefix,
       '--ignore-scripts', '--no-fund', '--no-audit', 'verdaccio@' + env.VERDACCIO_VERSION],
-    { cwd: prefix, env: clientEnv(env, root, rc, 'https://registry.npmjs.org/'), stdio: ['ignore', 2, 2] }, signal, 60_000).done;
+    { cwd: prefix, env: clientEnv(env, root, rc, 'https://registry.npmjs.org/'), stdio: ['ignore', 2, 2] }, signal, 60_000);
     signal?.throwIfAborted();
     binary = join(prefix, 'node_modules/.bin/verdaccio');
   }
@@ -96,7 +81,7 @@ export async function startRegistry({ root, env, uplink, binary = workspaceBinar
       if (res.ok) return true;
     } catch { /* Probe again until the owned listener serves HTTP. */ }
   }, { timeoutMs, signal }).catch(error => {
-    if (!listening && !signal?.aborted) {
+    if (!(error instanceof ShutdownError) && !listening && !signal?.aborted) {
       throw new Error('Verdaccio did not send verdaccio_started=true over IPC. Check EDGE_VERDACCIO_BIN or VERDACCIO_VERSION. ' + error.message, { cause: error });
     }
     throw error;
@@ -113,36 +98,45 @@ async function runGate(repo) {
   finally { for (const event of events) process.off(event, cancel); }
 }
 
-async function runStages(repo, controller) {
+export async function runStages(repo, controller, {
+  env = process.env, openLog = createWriteStream, start = startRegistry, exercise = exerciseEdgeUpdate,
+} = {}) {
   const { signal } = controller;
-  const parent = resolve(process.env.EDGE_UPDATE_SCRATCH || tmpdir());
+  const parent = resolve(env.EDGE_UPDATE_SCRATCH || tmpdir());
   mkdirSync(parent, { recursive: true });
   const root = mkdtempSync(join(parent, 'dkg-edge-update-'));
-  const log = createWriteStream(join(root, 'verdaccio.log'));
-  log.on('error', error => controller.abort(error));
-  let registry, stages;
+  const errors = new Set();
+  let log, registry, retain = env.EDGE_UPDATE_KEEP_SCRATCH === '1';
   try {
-    const binary = await prepareBinary(root, process.env, signal);
-    registry = await startRegistry({ root, port: Number(process.env.VERDACCIO_PORT || 4873), binary,
-      env: process.env, uplink: process.env.EDGE_REGISTRY_UPLINK || undefined, signal, log });
-    signal.throwIfAborted();
-    const env = { ...registry.env, EDGE_UPDATE_SCRATCH: root, EDGE_REGISTRY_URL: registry.url };
-    stages = runGroup('Edge stages', 'bash', [join(repo, 'scripts/lib/edge-update-stages.sh')],
-      { cwd: repo, env, stdio: 'inherit' }, signal, 1_200_000);
-    await Promise.race([stages.done, registry.owner.closed.then(() => {
-      throw new Error('Verdaccio quit during the edge update');
-    })]);
-    signal.throwIfAborted();
+    log = openLog(join(root, 'verdaccio.log'));
+    log.on('error', error => controller.abort(error));
+    const binary = await prepareBinary(root, env, signal);
+    registry = await start({ root, port: Number(env.VERDACCIO_PORT || 4873), binary,
+      env, uplink: env.EDGE_REGISTRY_UPLINK || undefined, signal, log });
+    const stages = new AbortController();
+    registry.owner.closed.then(() => stages.abort(new Error('Verdaccio quit during the edge update')));
+    const stageSignal = AbortSignal.any([signal, stages.signal, AbortSignal.timeout(1_200_000)]);
+    await exercise({ repo, root, url: registry.url, env: registry.env, signal: stageSignal });
+    stageSignal.throwIfAborted();
+  } catch (error) {
+    retain ||= error instanceof ShutdownError;
+    errors.add(error);
   } finally {
-    try { await stages?.stop(); }
-    finally {
-      await registry?.owner.stop();
-      log.end();
-      await finished(log);
-      if (process.env.EDGE_UPDATE_KEEP_SCRATCH !== '1') rmSync(root, { recursive: true, force: true });
-      else console.log('Kept edge scratch at ' + root);
-    }
+    try { await registry?.owner.stop(); }
+    catch (error) { retain = true; errors.add(error); }
+    try {
+      if (log) {
+        log.end();
+        await finished(log);
+      }
+    } catch (error) { errors.add(error); }
+    try {
+      if (retain) console.log('Kept edge scratch at ' + root);
+      else rmSync(root, { recursive: true, force: true });
+    } catch (error) { errors.add(error); }
   }
+  if (errors.size > 1) throw new AggregateError(errors, 'Edge update and cleanup failed');
+  if (errors.size) throw [...errors][0];
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) await runGate(resolve(process.argv[2]));
