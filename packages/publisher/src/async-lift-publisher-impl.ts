@@ -299,7 +299,7 @@ function finishChainProofLookup(
   const operationKind = queuedLiftOperationKind(job);
   const queued = isKnowledgeAssetVmPublishJobRequest(job.request) ? job.request.knowledgeAssetVmPublish : undefined;
   const binding = recoveryBinding(job);
-  const bound = binding.kind === 'sealed' ? { ...base, sealChainId: binding.sealChainId, sealKav10Address: queued?.sealKav10Address } : base;
+  const bound = binding.kind === 'sealed' ? { ...base, sealChainId: binding.sealChainId, sealKav10Address: binding.sealKav10Address } : base;
   if (operationKind === 'create') return { ...bound, operationKind };
   return { ...bound, operationKind, ...(queued?.sealMerkleRoot ? { intendedUpdateRoot: queued.sealMerkleRoot } : {}) };
 }

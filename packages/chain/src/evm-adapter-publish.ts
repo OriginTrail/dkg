@@ -14,7 +14,8 @@ import { BATCHABLE_CONTRACT_VIEWS } from './evm-contract-view.js';
 import { EVMChainAdapterBase, decodeConvictionCostCovered, type EvmSigner } from './evm-adapter-base.js';
 import { numericChainIdOf } from './evm-adapter-storage-reads.js';
 import { ethers, Contract } from 'ethers';
-import { sealedCreateStorage, storageAtReceipt, storageAtSpentNonce } from './sealed-recovery-storage.js';
+import { activeRpcRequestContext } from './rpc-request-transport.js';
+import { canonicalBlock, sealedCreateStorage, storageAtReceipt, storageAtSpentNonce } from './sealed-recovery-storage.js';
 
 import type {
   BatchMintParams,
@@ -92,6 +93,13 @@ function isNonexistentTokenRevert(err: unknown): boolean {
  * that must fail over — from a transport error or an abort, which the retry
  * machinery classifies itself.
  */
+interface ReceiptStorageSource {
+  available: boolean;
+  v9?: Contract;
+  v10(receipt: ethers.TransactionReceipt): Promise<Contract | undefined>;
+  current(storage: Contract | undefined): boolean;
+}
+
 class ChainProofAnchorUnavailableError extends Error {
   override readonly name = 'ChainProofAnchorUnavailableError';
 }
@@ -360,14 +368,13 @@ export class PublishMethods extends EVMChainAdapterBase {
     publisherAddress: string,
     options: PublishReceiptReadOptions = {},
   ): Promise<KAUpdateVerification> {
-    const sealed = options.sealedLifecycleAddress !== undefined;
-    if (!sealed) await this.init();
-    if (!sealed && !this.contracts.knowledgeAssetsStorage && !this.contracts.knowledgeAssetStorage) return { verified: false };
+    const source = await this.receiptSource(options);
+    if (!source.available) return { verified: false };
     try {
       const receipt = await this.getTransactionReceiptWithFailover(txHash, { signal: options.signal });
       if (!receipt || receipt.status !== 1) return { verified: false };
-      const storage = await this.receiptStorage(receipt, options, sealed);
-      const facts = await this.firstMatchingUpdateReceiptFacts(receipt, batchId, storage, sealed ? undefined : this.contracts.knowledgeAssetsStorage);
+      const storage = await source.v10(receipt);
+      const facts = await this.firstMatchingUpdateReceiptFacts(receipt, batchId, storage, source.v9);
       return facts ? await this.authenticateUpdateReceipt(receipt, facts, publisherAddress, options, storage) : { verified: false };
     } catch (error) {
       if (isChainRpcTransportError(error)) throw error;
@@ -537,13 +544,12 @@ export class PublishMethods extends EVMChainAdapterBase {
     txHash: string,
     options: PublishReceiptReadOptions = {},
   ): Promise<OnChainPublishResult | null> {
-    const sealed = options.sealedLifecycleAddress !== undefined;
-    if (!sealed) await this.init();
+    const source = await this.receiptSource(options);
 
     try {
       // Projection: receipt-only, one RPC round trip. Every non-confirmed state is discarded
       // here anyway, so this surface never pays for the transaction-presence lookup.
-      const { receipt, publish } = await this.readPublishReceipt(txHash, options, sealed);
+      const { receipt, publish } = await this.readPublishReceipt(txHash, options, source);
       return receipt && receipt.status === 1 ? publish : null;
     } catch (err: any) {
       const msg = err?.message ?? '';
@@ -580,10 +586,9 @@ export class PublishMethods extends EVMChainAdapterBase {
     txHash: string,
     options: PublishReceiptReadOptions = {},
   ): Promise<PublishTransactionResolution> {
-    const sealed = options.sealedLifecycleAddress !== undefined;
-    if (!sealed) await this.init();
+    const source = await this.receiptSource(options);
 
-    const { receipt, publish } = await this.readPublishReceipt(txHash, options, sealed);
+    const { receipt, publish } = await this.readPublishReceipt(txHash, options, source);
     if (receipt) {
       if (!(await this.isReceiptBlockFinalAndCanonical(receipt, options))) {
         // Mined but not yet at the operator-selected confirmation depth: a pending shape of
@@ -614,12 +619,8 @@ export class PublishMethods extends EVMChainAdapterBase {
    * larger value pins `latest - confirmations + 1`. This keeps found-transaction
    * proof and missing-transaction proof on one explicit finality policy.
    *
-   * Everything happens inside ONE `readProvider` callback, so all three reads — the finalized
-   * block identity, the account nonce and the minted state — are served by the SAME endpoint, and
-   * the two state reads are pinned to that block's NUMBER rather than re-evaluating `finalized`
-   * (which can advance between calls). A transport failure inside the callback fails over to the
-   * next endpoint as a whole, so a snapshot is never spliced across two providers; if no endpoint
-   * can produce the pinned pair the answer is `null`, and the caller holds.
+   * A provider supplies an entire snapshot. On sealed reads, bracket the
+   * number-pinned evidence with uncached checks of the canonical block hash.
    *
    * The minted classification (PR #2300 r1 — private to the adapter now; the public
    * `isKnowledgeAssetMinted` it came from is deleted): ERC-721 `ownerOf` REVERTS for an unminted
@@ -644,11 +645,10 @@ export class PublishMethods extends EVMChainAdapterBase {
       return await this.readProviderRetryingNull(
         'confirmation-depth chain-proof snapshot',
         async (provider) => {
-          // In a sealed pass the failover client already checked this endpoint live.
-          const expectedChainId = sealed ? undefined : numericChainIdOf(this.chainId);
+          const expectedChainId = activeRpcRequestContext().expectedChainId === undefined ? numericChainIdOf(this.chainId) : undefined;
           if (expectedChainId !== undefined) {
-            const network = await provider.getNetwork();
-            if (BigInt(network.chainId) !== expectedChainId) return null;
+            const actual = sealed ? await provider.send('eth_chainId', []) : (await provider.getNetwork()).chainId;
+            if (BigInt(actual) !== expectedChainId) return null;
           }
           // Reject a provider that answers at another height before combining any evidence.
           const block = await resolveEvmFinalityAnchorBlockV1({
@@ -659,16 +659,12 @@ export class PublishMethods extends EVMChainAdapterBase {
               `chain-proof snapshot anchor: ${detail}`,
             ),
           }).catch((error: unknown) => {
-            // ONLY the resolver's own fail-closed verdicts become an empty view
-            // (`readProviderRetryingNull` fails over on null without a thrown
-            // sentinel polluting stickiness). A transport failure or an abort
-            // still propagates to the failover machinery exactly as it did
-            // before this path used the shared resolver.
             if (error instanceof ChainProofAnchorUnavailableError) return null;
             throw error;
           });
           if (block === null) return null;
           const accountNonce = await provider.getTransactionCount(params.address, block.number);
+          if (sealed && !await canonicalBlock(provider, block.number, block.hash)) return null;
           let kaMinted: boolean | null = null;
           const storage = sealed
             ? await sealedCreateStorage(provider, block.number, params.lifecycleAddress, () => this.sealedStorageAt(provider, block.number))
@@ -685,12 +681,7 @@ export class PublishMethods extends EVMChainAdapterBase {
               const ownerAddress = ethers.getAddress(owner);
               kaMinted = ownerAddress === ethers.ZeroAddress ? null : true;
             } catch (err) {
-              // A revert (CALL_EXCEPTION) or a decode failure (BAD_DATA) is a CHAIN answer for
-              // this endpoint and classifies in place. Anything else — NETWORK_ERROR, a timeout,
-              // a bare fetch failure — is an absence of information about THIS endpoint, so it
-              // RETHROWS and the whole pinned snapshot fails over to the next one; swallowing it
-              // as `null` would let one flaky read on an otherwise healthy endpoint block a
-              // provable release, and no fallback here can splice (the snapshot restarts whole).
+              // A chain answer classifies locally. Transport failures restart the whole snapshot.
               const code = (err as { code?: unknown })?.code;
               if (code !== 'CALL_EXCEPTION' && code !== 'BAD_DATA') throw err;
               kaMinted = isNonexistentTokenRevert(err) ? false : null;
@@ -698,6 +689,7 @@ export class PublishMethods extends EVMChainAdapterBase {
           }
           if (sealed && kaMinted === false && !await storageAtSpentNonce(provider, this.hubAddress, params,
             block.number, accountNonce, String(storage!.target))) return null;
+          if (sealed && !await canonicalBlock(provider, block.number, block.hash)) return null;
           return { blockNumber: block.number, blockHash: block.hash, accountNonce, kaMinted };
         },
         { signal: options.signal },
@@ -710,11 +702,6 @@ export class PublishMethods extends EVMChainAdapterBase {
   /**
    * GH#2270 PR-3 r2 — the ONE receipt read the three publish-resolution surfaces project from.
    *
-   * They had drifted into three separate walks of the same data: two shared a helper, the canonical
-   * one re-implemented the receipt fetch, the status check and the V10/V9 parse fallthrough
-   * inline. Three copies of "what does this receipt say about a publish" is three places for the
-   * V9 fallback, or the meaning of `status !== 1`, to be updated in two.
-   *
    * What it returns is deliberately RAW: the receipt as fetched, plus the parsed publish when one
    * could be read. Every judgement — is a missing receipt an absence, does a mismatched block hash
    * mean reorg, is an unparseable publish a rejection or merely unrecognized — belongs to the
@@ -726,7 +713,7 @@ export class PublishMethods extends EVMChainAdapterBase {
    */
   private async readPublishReceipt(
     txHash: string,
-    options: PublishReceiptReadOptions, sealed: boolean,
+    options: PublishReceiptReadOptions, source: ReceiptStorageSource,
     logLabel?: string,
   ): Promise<{
     receipt: ethers.TransactionReceipt | null;
@@ -739,17 +726,28 @@ export class PublishMethods extends EVMChainAdapterBase {
     });
     if (!receipt || receipt.status !== 1) return { receipt, publish: null };
 
-    const storage = await this.receiptStorage(receipt, options, sealed);
+    const storage = await source.v10(receipt);
     const facts = (storage ? this.decodeV10PublishReceipt(receipt, storage) : null)
-      ?? (!sealed && this.contracts.knowledgeAssetsStorage ? this.decodeV9PublishReceipt(receipt) : null);
+      ?? (source.v9 ? this.decodeV9PublishReceipt(receipt) : null);
     return { receipt, storage, publish: facts ? await this.enrichPublishReceipt(receipt, facts, options) : null };
   }
 
-  private async receiptStorage(receipt: ethers.TransactionReceipt, options: PublishReceiptReadOptions, sealed: boolean) {
-    if (!sealed) return this.contracts.knowledgeAssetStorage;
-    return this.readProvider('Hub.getAssetStorageAddress(DKGKnowledgeAssets)',
-      provider => storageAtReceipt(provider, this.hubAddress, receipt, options.sealedLifecycleAddress),
-      { signal: options.signal, isEmptyResult: value => value == null });
+  private async receiptSource(options: PublishReceiptReadOptions): Promise<ReceiptStorageSource> {
+    const lifecycle = options.sealedLifecycleAddress;
+    if (lifecycle !== undefined) return {
+      available: true,
+      v10: receipt => this.readProvider('Hub.getAssetStorageAddress(DKGKnowledgeAssets)',
+        provider => storageAtReceipt(provider, this.hubAddress, receipt, lifecycle),
+        { signal: options.signal, isEmptyResult: value => value == null }),
+      current: () => true,
+    };
+    await this.init();
+    return {
+      available: !!(this.contracts.knowledgeAssetStorage || this.contracts.knowledgeAssetsStorage),
+      v9: this.contracts.knowledgeAssetsStorage,
+      v10: async () => this.contracts.knowledgeAssetStorage,
+      current: storage => storage === this.contracts.knowledgeAssetStorage,
+    };
   }
 
   /**
@@ -799,12 +797,11 @@ export class PublishMethods extends EVMChainAdapterBase {
     txHash: string,
     options: CanonicalFinalizationReceiptReadOptions = {},
   ): Promise<CanonicalFinalizationReceiptResolution> {
-    const sealed = options.sealedLifecycleAddress !== undefined;
-    if (!sealed) await this.init();
+    const source = await this.receiptSource(options);
     const { receipt, storage, publish: parsedPublish } = await this.readPublishReceipt(
       txHash,
       options,
-      sealed, 'canonical finalization receipt',
+      source, 'canonical finalization receipt',
     );
     if (!receipt) {
       const transaction = await this.getTransactionWithFailover(txHash, options);
@@ -832,7 +829,7 @@ export class PublishMethods extends EVMChainAdapterBase {
     if (canonicalReceipt && updateFacts) {
       const update = await this.authenticateUpdateReceipt(receipt, updateFacts, canonicalReceipt.publisherAddress, options, storage);
       if (!update.verified || update.merkleRootCount === undefined || update.merkleRootCount <= 1n
-        || (!sealed && this.contracts.knowledgeAssetStorage !== storage)) return { status: 'rejected' };
+        || !source.current(storage)) return { status: 'rejected' };
       // The existing verifier excludes prior blocks and refuses same-block duplicate matches.
       // A latest count or repeated author signature cannot bind this receipt to its version.
       canonicalReceipt.assertionVersion = update.merkleRootCount;

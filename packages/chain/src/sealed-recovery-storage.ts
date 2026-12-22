@@ -1,7 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
-import { Contract, Interface, isError, ZeroAddress, getAddress, type JsonRpcProvider, type TransactionReceipt } from 'ethers';
+import { isHistoricalStateUnavailable } from './evm-adapter-base.js';
+import { toQuantity, Contract, Interface, isError, ZeroAddress, getAddress, type JsonRpcProvider, type TransactionReceipt } from 'ethers';
 import { hubRotationDecoder } from './chain-index/hub-rotation-log.js';
 import { loadAbi } from './evm-adapter-abi.js';
+
+// Bypass ethers' short-lived request cache on both sides of a number-pinned
+// read. A reorg must invalidate the whole set of evidence from this endpoint.
+export async function canonicalBlock(provider: JsonRpcProvider, height: number, expected: string) {
+  const header = await provider.send('eth_getBlockByNumber', [toQuantity(height), false]);
+  return header?.number === toQuantity(height) && header.hash === expected;
+}
+
+async function nonceAt(provider: JsonRpcProvider, address: string, height: number) {
+  const value = await provider.send('eth_getTransactionCount', [address, toQuantity(height)]);
+  if (typeof value !== 'string' || !/^0x[0-9a-f]+$/i.test(value)) throw new Error('Invalid account nonce');
+  return BigInt(value);
+}
 
 /** An unminted token at a replacement registry cannot release an old signed create. */
 export async function sealedCreateStorage(
@@ -71,7 +85,13 @@ export async function storageAtSpentNonce(
   }
   const block = await provider.getBlock(high);
   if (!block?.hash || block.number !== high) return false;
-  return await stableStorage(provider, hub, lifecycleAddress, high, block.hash) === getAddress(storage);
+  // Search results can be stale. Re-read the actual transition from the node.
+  const [before, after] = await Promise.all([
+    nonceAt(provider, params.address, low), nonceAt(provider, params.address, high),
+  ]);
+  if (before > signedNonce || after <= signedNonce || after > accountNonce) return false;
+  return await stableStorage(provider, hub, lifecycleAddress, high, block.hash) === getAddress(storage)
+    && await canonicalBlock(provider, high, block.hash);
 }
 
 export async function storageAtReceipt(
@@ -91,9 +111,10 @@ export async function storageAtReceipt(
   if (receipt.blockNumber < 1 || !await canonical()) return;
   const address = await stableStorage(provider, hubAddress, lifecycle, receipt.blockNumber, receipt.blockHash, receipt.index)
     .catch(error => {
+      if (isHistoricalStateUnavailable(error)) return undefined;
       if (isError(error, 'BAD_DATA') && error.value === '0x') return undefined;
       throw error;
     });
-  if (!address || !await canonical()) return;
+  if (!address || !await canonicalBlock(provider, receipt.blockNumber, receipt.blockHash)) return;
   return new Contract(address, loadAbi('DKGKnowledgeAssets'), provider);
 }

@@ -22,7 +22,7 @@
  * a resend of a transaction that may be in flight.
  */
 import { bindRecovery, walletResources, type WalletResources } from './publisher-wallet-index.js';
-import { recoveryBinding } from '@origintrail-official/dkg-publisher';
+import { recoveryBinding, type RecoveryBinding } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { withRpcRequestContext, buildKnowledgeAssetUal, isChainRpcTransportError } from '@origintrail-official/dkg-chain';
 import type {
@@ -161,21 +161,16 @@ export class RecoveryChains {
 
 type RecoveryJob = Parameters<typeof recoveryBinding>[0];
 
-function recoveryTarget<T>(wallets: WalletResources<T>, wallet: string, queued?: string, recorded?: string) {
+function recoveryTarget<T>(wallets: WalletResources<T>, wallet: string, queued?: RecoveryBinding, recorded?: AsyncLiftChainProofLookup) {
   const signer = wallets.recover(wallet);
   return { configured: signer.value, target: bindRecovery(signer, queued, recorded) };
-}
-
-function queuedChain(job?: RecoveryJob) {
-  const binding = job && recoveryBinding(job);
-  return binding?.kind === 'sealed' ? binding.sealChainId : undefined;
 }
 
 /** Once repair has crossed the mutation boundary it must not inherit a read pass deadline. */
 export function runRecoveryRepair<T, R>(
   publishers: WalletResources<T>, input: { walletId: string; job: RecoveryJob }, repair: (publisher: T) => R,
 ): R {
-  const { target } = recoveryTarget(publishers, input.walletId, queuedChain(input.job));
+  const { target } = recoveryTarget(publishers, input.walletId, recoveryBinding(input.job));
   if (!target) throw new Error(`No publisher configured for wallet and chain ${input.walletId}`);
   return withRpcRequestContext({ expectedChainId: target.expectedChainId }, () => repair(target.value));
 }
@@ -185,6 +180,17 @@ interface RecoveryWallets {
   observations: RecoveryChains;
 }
 export type RecoveryWalletSource = PublisherChainAdapters | RecoveryWallets;
+
+/** Resolve the UAL address. Only the original receipt field is evidence of its emitter. */
+export async function recoveryStorageAddress(chain: ChainAdapter,
+  receipt: { knowledgeAssetsContract?: string; blockNumber: number }) {
+  if (receipt.knowledgeAssetsContract) return receipt.knowledgeAssetsContract;
+  try {
+    return chain.getDKGKnowledgeAssetsAddressAtBlock
+      ? await chain.getDKGKnowledgeAssetsAddressAtBlock(receipt.blockNumber)
+      : await chain.getDKGKnowledgeAssetsAddress?.();
+  } catch { return undefined; }
+}
 
 export function receiptOptions(lookup: AsyncLiftChainProofLookup, options?: { readonly signal?: AbortSignal }) {
   return lookup.sealKav10Address ? { ...options, sealedLifecycleAddress: lookup.sealKav10Address } : options;
@@ -201,12 +207,12 @@ export function recoverySource(source: RecoveryWalletSource, observations?: Reco
 /** Live validation is required for proof. Repair uses the same binding without inheriting its deadline. */
 export async function readRecoveryTarget(source: RecoveryWallets,
   lookup: AsyncLiftChainProofLookup, signal?: AbortSignal, job?: RecoveryJob) {
-  const binding = recoveryTarget(source.signers, lookup.walletId, queuedChain(job), lookup.sealChainId);
+  const binding = recoveryTarget(source.signers, lookup.walletId, job && recoveryBinding(job), lookup);
   return validateRecoveryTarget(source, binding.configured, binding.target, lookup, signal);
 }
 
-function selectLookup(source: RecoveryWallets, wallet: string, seal?: string) {
-  const { configured, target } = recoveryTarget(source.signers, wallet, seal);
+function selectLookup(source: RecoveryWallets, wallet: string, binding?: RecoveryBinding, lookup?: AsyncLiftChainProofLookup) {
+  const { configured, target } = recoveryTarget(source.signers, wallet, binding, lookup);
   if (!configured) return { status: 'unavailable', reason: 'wallet-adapter-missing' } as const;
   if (!hasChainPublishLookup(configured)) return { status: 'unavailable', reason: 'publish-lookup-unsupported' } as const;
   return { status: 'selected', chain: configured, target } as const;
@@ -225,7 +231,7 @@ async function validateRecoveryTarget<T extends ChainAdapter>(source: RecoveryWa
       return { status: isTypedRpcTransportFailure(error) ? 'outage' : 'blocked' } as const;
     }
   }
-  return { status: 'ready', chain, lookup: { ...lookup, walletId: address },
+  return { status: 'ready', chain, lookup: { ...lookup, ...target.identity, walletId: address },
     run: <R>(read: () => R) => withRpcRequestContext({ expectedChainId, signal }, read),
   } as const;
 }
@@ -233,7 +239,7 @@ async function validateRecoveryTarget<T extends ChainAdapter>(source: RecoveryWa
 export function walletRecoveryProbe(adapters: RecoveryWalletSource, observations?: RecoveryChains): import('@origintrail-official/dkg-publisher').RecoveryProbe {
   const source = recoverySource(adapters, observations);
   return (wallet, kind, binding = { kind: 'capability' }) => {
-    const selected = selectLookup(source, wallet, binding.kind === 'sealed' ? binding.sealChainId : undefined);
+    const selected = selectLookup(source, wallet, binding);
     if (selected.status === 'unavailable') return { available: false, lookupUnavailable: selected.reason };
     const { chain, target } = selected;
     const capable = supportsRecovery(chain, kind);
@@ -277,7 +283,7 @@ export function createChainProofResolver(
   // dropped here and the abandoned RPC kept running while `recover()` moved on. Every adapter
   // read below now carries it, so a cancelled pass actually cancels its work.
   return async (recorded, options) => {
-    const selected = selectLookup(source, recorded.walletId, recorded.sealChainId);
+    const selected = selectLookup(source, recorded.walletId, undefined, recorded);
     if (selected.status === 'unavailable') return { status: 'inconclusive', lookupUnavailable: selected.reason };
     const target = await validateRecoveryTarget(source, selected.chain, selected.target, recorded, options?.signal);
     if (target.status === 'unavailable') return { status: 'inconclusive', lookupUnavailable: target.reason };
@@ -446,14 +452,8 @@ async function resolveCanonicalUpdateRecognition(
 ): Promise<AsyncLiftChainProofResolution> {
   const facts = await verifyCanonicalUpdateFacts(lookup, chain, options);
   if (!facts) return { status: 'inconclusive' };
-  let knowledgeAssetsContract: string;
-  try {
-    const storage = facts.knowledgeAssetsContract ?? await chain.getDKGKnowledgeAssetsAddress?.(facts.blockNumber);
-    if (!storage) return { status: 'inconclusive' };
-    knowledgeAssetsContract = storage;
-  } catch {
-    return { status: 'inconclusive' };
-  }
+  const knowledgeAssetsContract = await recoveryStorageAddress(chain, facts);
+  if (!knowledgeAssetsContract) return { status: 'inconclusive' };
   const publisherAddress = asLiftJobHex(lookup.walletId);
   if (!publisherAddress) return { status: 'inconclusive' };
   const blockHash = facts.blockHash ? asLiftJobHex(facts.blockHash) : null;
@@ -564,14 +564,7 @@ async function mapConfirmedPublishToLiftRecovery(
   chain: ChainAdapter,
   options?: { readonly signal?: AbortSignal },
 ): Promise<AsyncLiftPublisherRecoveryResult | null> {
-  let knowledgeAssetsContract = publish.knowledgeAssetsContract;
-  if (!knowledgeAssetsContract && chain.getDKGKnowledgeAssetsAddress) {
-    try {
-      knowledgeAssetsContract = await chain.getDKGKnowledgeAssetsAddress(publish.blockNumber);
-    } catch {
-      return null;
-    }
-  }
+  const knowledgeAssetsContract = await recoveryStorageAddress(chain, publish);
   if (!knowledgeAssetsContract) return null;
   const recovery = mapOnChainPublishResultToLiftRecovery(
     publish,

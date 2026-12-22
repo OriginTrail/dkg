@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { ValidatedRpcEndpointPool, type RpcEndpoint } from './validated-rpc-endpoint.js';
-
 import { captureRpcActivityObserver, withRpcActivityObserver } from './rpc-activity-observer.js';
 import { readTip } from './rpc-tip-read.js';
-
 /**
  * Shared base class for the EVMChainAdapter mixin split. Holds ALL instance
  * state (providers, signers, caches, config), the constructor, low-level
@@ -529,7 +527,7 @@ function isTransientThrottle(err: unknown): boolean {
  * longer gates degrade-vs-throw on it (it degrades on everything except a
  * transient throttle, letting the genesis scan arbitrate).
  */
-function isHistoricalStateUnavailable(err: unknown): boolean {
+export function isHistoricalStateUnavailable(err: unknown): boolean {
   if (isTransientThrottle(err)) return false;
 
   const msg = collectEvmErrorText(err);
@@ -3347,11 +3345,12 @@ export class EVMChainAdapterBase {
     return new Contract(address, loadAbi('DKGKnowledgeAssets'), provider);
   }
 
-  async getDKGKnowledgeAssetsAddress(blockTag?: number): Promise<string> {
-    if (activeRpcRequestContext().expectedChainId !== undefined) {
-      return this.readProvider('Hub.getAssetStorageAddress(DKGKnowledgeAssets)', async provider =>
-        String((await this.sealedStorageAt(provider, blockTag ?? 'latest')).target));
-    }
+  async getDKGKnowledgeAssetsAddressAtBlock(blockNumber: number): Promise<string> {
+    return this.readProvider('Hub.getAssetStorageAddress(DKGKnowledgeAssets)', async provider =>
+      String((await this.sealedStorageAt(provider, blockNumber)).target));
+  }
+
+  async getDKGKnowledgeAssetsAddress(): Promise<string> {
     if (!this.contracts.knowledgeAssetStorage) throw new Error('DKGKnowledgeAssets not deployed on this chain.');
     return this.contracts.knowledgeAssetStorage.target as string;
   }

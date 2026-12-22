@@ -16,6 +16,7 @@ export type RpcProviderPassResult<T> =
   | {
       readonly status: 'exhausted';
       readonly lastError?: unknown;
+      readonly excluded?: { readonly error: unknown };
       readonly empty: { readonly value: T } | null;
       readonly stopped: boolean;
     };
@@ -60,11 +61,9 @@ export async function runRpcProviderPass<P, T>(
       options.onFailure?.(attempt, error, index);
     }
   }
-  // A mismatch cannot turn an eligible empty answer into a transport failure.
-  // If all providers were excluded, preserve the reason for exhaustion.
-  if (!empty && lastError === undefined) lastError = excluded;
   return {
     status: 'exhausted',
+    ...(excluded === undefined ? {} : { excluded: { error: excluded } }),
     ...(lastError === undefined ? {} : { lastError }),
     empty,
     stopped,

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+import { isAddress, ZeroAddress } from 'ethers';
+import type { RecoveryBinding } from '@origintrail-official/dkg-publisher';
 import type { PublisherWalletResources } from './publisher-wallet-resources.js';
 
 export interface RecoverySigner<T> {
@@ -60,13 +62,24 @@ function parseSeal(id: string) {
   } catch { return undefined; }
 }
 
-/** All lookup and repair paths reconcile chain identity before following a signer alias. */
-export function bindRecovery<T>(signer: RecoverySigner<T>, queued?: string, recorded?: string) {
+type RecordedIdentity = { sealChainId?: string; sealKav10Address?: string };
+
+/** Validate aliases and reconcile journal and lookup identity before any read or repair.
+ * A chain-only record validates endpoints but keeps legacy storage selection. */
+export function bindRecovery<T>(signer: RecoverySigner<T>, binding?: RecoveryBinding, recorded?: RecordedIdentity) {
   const { value, address, alias } = signer;
   if (value === undefined) return;
-  const seal = queued ?? recorded;
-  if (seal === undefined) return alias ? undefined : { value, address, expectedChainId: undefined };
+  const queued = binding?.kind === 'sealed' ? binding : undefined;
+  const seal = queued?.sealChainId ?? recorded?.sealChainId;
+  const lifecycle = queued?.sealKav10Address ?? recorded?.sealKav10Address;
+  if (seal === undefined) return alias || lifecycle !== undefined ? undefined
+    : { value, address, expectedChainId: undefined, identity: {} };
   const expectedChainId = parseSeal(seal);
-  if (expectedChainId === undefined || (recorded !== undefined && parseSeal(recorded) !== expectedChainId)) return;
-  return { value, address, expectedChainId };
+  if (expectedChainId === undefined || (recorded?.sealChainId !== undefined
+    && parseSeal(recorded.sealChainId) !== expectedChainId)) return;
+  if (lifecycle !== undefined && (!isAddress(lifecycle) || lifecycle === ZeroAddress
+    || (recorded?.sealKav10Address !== undefined
+      && lifecycle.toLowerCase() !== recorded.sealKav10Address.toLowerCase()))) return;
+  return { value, address, expectedChainId, identity: { sealChainId: seal,
+    ...(lifecycle === undefined ? {} : { sealKav10Address: lifecycle }) } };
 }

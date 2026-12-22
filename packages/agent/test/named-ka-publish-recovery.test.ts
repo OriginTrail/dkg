@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import {
   MockChainAdapter,
@@ -347,6 +347,25 @@ describe('normalizeRecoveredNamedKaPublish — accepted representations (GH#1966
         publishProof: { merkleRoot: SEAL_MERKLE_ROOT, authorAddress: AUTHOR, txIndex: 4, merkleRootCount: '1' },
       }),
     })).rejects.toThrow(/could not be established from a single coherent chain view/);
+  });
+
+  it('defers a coherent snapshot from another deployment without consulting the standalone root', async () => {
+    const latest = vi.fn(async () => SEAL_MERKLE_ROOT);
+    const chain = Object.assign(seededChain(), {
+      getLatestMerkleRoot: latest,
+      readKnowledgeAssetVersionSnapshot: async () => ({
+        latestRoot: SEAL_MERKLE_ROOT, rootCount: 1n, latestAuthor: AUTHOR, latestPublisher: PUBLISHER,
+        blockNumber: 120, knowledgeAssetStorageAddress: '0x' + '33'.repeat(20),
+      }),
+    });
+    await expect(normalizeRecoveredNamedKaPublish({
+      chain, request: baseRequest(), queued: queuedTx(),
+      recovery: recoveryEvidence(GRAPH_LOCAL_UAL, { publishProof: {
+        merkleRoot: SEAL_MERKLE_ROOT, authorAddress: AUTHOR, txIndex: 4, merkleRootCount: '1',
+        knowledgeAssetsContract: '0x' + '22'.repeat(20),
+      } }),
+    })).rejects.toThrow(/could not be established from a single coherent chain view/);
+    expect(latest).not.toHaveBeenCalled();
   });
 
   it('does not need the standalone root read when it has a view [r12]', async () => {

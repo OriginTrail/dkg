@@ -102,8 +102,15 @@ describe('named KA publisher recovery wiring', () => {
       ...job.request.knowledgeAssetVmPublish, sealChainId: '31338' as const,
     } } };
     expect(await resolver(otherJob, lookup, verdictRecovery)).toBeNull();
+    const lifecycle = '0x3333333333333333333333333333333333333333';
+    const sealed = { ...job, request: { ...job.request, knowledgeAssetVmPublish: {
+      ...job.request.knowledgeAssetVmPublish, sealKav10Address: lifecycle as `0x${string}`,
+    } } };
+    expect(await resolver(sealed, { ...lookup, sealKav10Address: walletId }, verdictRecovery)).toBeNull();
     expect(resolveCanonicalFinalizationReceipt).not.toHaveBeenCalled();
-    const resolved = await resolver(job, lookup, verdictRecovery);
+    const resolved = await resolver(sealed, lookup, verdictRecovery);
+    expect(resolveCanonicalFinalizationReceipt).toHaveBeenCalledWith(txHash,
+      expect.objectContaining({ sealedLifecycleAddress: lifecycle }));
 
     // r24 (3820376690) — this read now carries the pass deadline as a second argument, so the
     // PAYLOAD is the observable rather than the call's arity.
@@ -461,7 +468,8 @@ describe('named KA publisher recovery wiring', () => {
         blockTimestamp: 1_700_000_009,
         publisherAddress: walletId,
       })),
-      getDKGKnowledgeAssetsAddress: vi.fn(async (height?: number) => height === 9 ? '0x2222222222222222222222222222222222222222' : walletId),
+      getDKGKnowledgeAssetsAddress: vi.fn(async () => walletId),
+      getDKGKnowledgeAssetsAddressAtBlock: vi.fn(async (height?: number) => height === 9 ? '0x2222222222222222222222222222222222222222' : walletId),
     };
     const publisher = chain as unknown as ChainAdapter;
 
@@ -470,7 +478,8 @@ describe('named KA publisher recovery wiring', () => {
       { txHash, walletId },
     );
 
-    expect(chain.getDKGKnowledgeAssetsAddress.mock.calls).toEqual([[9]]);
+    expect(chain.getDKGKnowledgeAssetsAddress).not.toHaveBeenCalled();
+    expect(chain.getDKGKnowledgeAssetsAddressAtBlock.mock.calls).toEqual([[9]]);
     expect(resolved?.finalization.ual).toBe(
       `did:dkg:evm:31337/0x2222222222222222222222222222222222222222/${kaId}`,
     );

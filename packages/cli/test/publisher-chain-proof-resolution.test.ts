@@ -12,6 +12,9 @@
  */
 import { GRAPH_KA_CONTENT_SCOPE_VERSION } from '@origintrail-official/dkg-core';
 import { describe, expect, it, vi } from 'vitest';
+import { EVMChainAdapter } from '@origintrail-official/dkg-chain';
+import { Interface } from 'ethers';
+import { startLoopbackRpc } from '../../chain/test/loopback-rpc-harness.js';
 import type { ChainAdapter, PublishTransactionResolution } from '@origintrail-official/dkg-chain';
 import {
   activeRpcRequestAbortSignal, activeRpcRequestContext,
@@ -101,7 +104,7 @@ describe('GH#2270 runner chain-proof resolution', () => {
   it('resolves missing CREATE deployment metadata at the receipt block', async () => {
     const address = vi.fn(async (height?: number) => height === 77 ? KA_CONTRACT : WALLET);
     const publish = { ...onChainPublish(), knowledgeAssetsContract: undefined };
-    const adapter = triStateAdapter({ status: 'confirmed', publish: publish as never }, { getDKGKnowledgeAssetsAddress: address });
+    const adapter = triStateAdapter({ status: 'confirmed', publish: publish as never }, { getDKGKnowledgeAssetsAddressAtBlock: address });
     const result = await createChainProofResolver(publishersWith(adapter))({
       ...lookup, publishIdentityKaId: KA_ID.toString(),
     });
@@ -494,7 +497,7 @@ describe('GH#2270 runner chain-proof resolution', () => {
       const lookup = vi.fn(async (height?: number) => height === 88 ? KA_CONTRACT : WALLET);
       const adapter = updateChain({
         verifyKAUpdate: async () => ({ ...verifiedAnswer(), ...(carried && { knowledgeAssetsContract: KA_CONTRACT }) }),
-        getDKGKnowledgeAssetsAddress: lookup,
+        getDKGKnowledgeAssetsAddressAtBlock: lookup,
       });
       const result = await createChainProofResolver(publishersWith(adapter))(updateLookup);
       expect(result.status === 'recovered' && result.recovery.finalization.ual.toLowerCase())
@@ -1059,15 +1062,53 @@ describe('GH#2270 runner chain-proof resolution', () => {
       expect((await held.status())?.status).toBe(evmId === 31337n ? 'accepted' : 'failed');
     });
 
-    it.each([undefined, WALLET])('holds CREATE when the sealed deployment cannot be matched (%s)', async lifecycle => {
-      const adapter = triStateAdapter({ status: 'not-found' }, {
-        readFinalizedChainProofSnapshot: vi.fn(async ({ lifecycleAddress }: { lifecycleAddress?: string }) =>
-          lifecycle && lifecycleAddress === lifecycle ? { accountNonce: SIGNED_NONCE + 1, kaMinted: false } : null),
+    it.each(['matching', 'mismatch', 'reorg'])('checks deployed CREATE storage before requeue (%s)', async mode => {
+      const hub = '0x' + '1'.repeat(40);
+      const lifecycle = '0x' + '2'.repeat(40);
+      const storage = '0x' + '3'.repeat(40);
+      const revert = new Interface(['error Error(string)']).encodeErrorResult('Error', ['ERC721: invalid token ID']);
+      const lifecycleReads: unknown[] = [];
+      let nonceRead = false;
+      const rpc = await startLoopbackRpc({
+        results: { eth_getTransactionByHash: null, eth_getTransactionReceipt: null, eth_getLogs: [] },
+        errorFor: ({ method, params }) => method === 'eth_call' && (params[0] as { to: string }).to === storage
+          ? { code: 3, message: 'execution reverted', data: revert } : undefined,
+        respond: ({ method, params }) => {
+          if (method === 'eth_getBlockByNumber') return {
+            number: params[0] === 'latest' ? '0x10' : params[0],
+            hash: nonceRead && mode === 'reorg' ? TX_HASH : '0x' + 'ba'.repeat(32),
+            parentHash: TX_HASH, timestamp: '0x1', nonce: '0x0000000000000000',
+            gasLimit: '0x5208', gasUsed: '0x5208', difficulty: '0x1', extraData: '0x', miner: hub, transactions: [],
+          };
+          if (method === 'eth_getTransactionCount') {
+            nonceRead = true;
+            return Number(params[1]) >= 15 ? '0x2a' : '0x29';
+          }
+          if (method !== 'eth_call') return;
+          const { to } = params[0] as { to: string };
+          if (to === lifecycle) lifecycleReads.push(params[1]);
+          const changed = mode === 'mismatch' && to === lifecycle && Number(params[1]) <= 15;
+          return '0x' + (changed ? hub : storage).slice(2).padStart(64, '0');
+        },
       });
-      const held = await heldJobOn(adapter, SIGNED_NONCE);
-      await held.publisher.recover();
-      expect((adapter as unknown as ChainAdapter).readFinalizedChainProofSnapshot).toHaveBeenCalledOnce();
-      expect((await held.status())?.status).toBe('failed');
+      const adapter = new EVMChainAdapter({
+        hubAddress: hub, rpcUrl: rpc.url, chainId: 'evm:31337', allowNoAdminSigner: true,
+        privateKey: '0x' + '11'.repeat(32),
+      });
+      try {
+        const held = await heldJobOn({
+          chainId: adapter.chainId,
+          resolvePublishTransaction: adapter.resolvePublishTransaction.bind(adapter),
+          readFinalizedChainProofSnapshot: adapter.readFinalizedChainProofSnapshot.bind(adapter),
+        }, SIGNED_NONCE);
+        await held.publisher.recover();
+        expect(nonceRead).toBe(true);
+        if (mode !== 'reorg') expect(lifecycleReads).toEqual(expect.arrayContaining(['0xf', '0x10']));
+        expect((await held.status())?.status).toBe(mode === 'matching' ? 'accepted' : 'failed');
+      } finally {
+        adapter.destroy();
+        await rpc.close();
+      }
     });
 
     it('keeps a held job held when a LEGACY adapter cannot see the mempool', async () => {

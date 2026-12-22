@@ -7,7 +7,8 @@ import {
   withRpcRequestTimeout, type RpcRequestClass,
 } from './rpc-request-transport.js';
 
-export class SealedEndpointMismatch extends Error {}
+import { validateSealedEndpoint } from './sealed-endpoint-validation.js';
+export { SealedEndpointMismatch } from './sealed-endpoint-validation.js';
 
 export interface RpcEndpoint {
   readonly rpcUrl: string;
@@ -32,18 +33,7 @@ export class ValidatedRpcEndpoint implements RpcEndpoint {
   async providerForRequest(): Promise<JsonRpcProvider> {
     const { expectedChainId } = activeRpcRequestContext();
     if (expectedChainId === undefined) await this.validate();
-    else {
-      // Sealed recovery must fence dynamic-network backups too. A cached
-      // configuration check cannot attest to a particular job's network.
-      if (this.expectedChainId !== undefined && this.expectedChainId !== expectedChainId) {
-        throw new SealedEndpointMismatch('Sealed chainId conflicts with configured chainId');
-      }
-      const live = await withRpcRequestTimeout(CONFIGURED_CHAIN_ID_VALIDATION_TIMEOUT_MS, 'sealed chainId validation',
-        async () => BigInt(await this.provider.send('eth_chainId', [])));
-      if (live !== expectedChainId) {
-        throw new SealedEndpointMismatch(`Sealed chainId ${expectedChainId} does not match RPC chainId ${live}`);
-      }
-    }
+    else await validateSealedEndpoint(this.provider, this.expectedChainId, expectedChainId);
     activeRpcRequestAbortSignal()?.throwIfAborted();
     return this.provider;
   }

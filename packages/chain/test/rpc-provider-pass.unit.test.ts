@@ -148,9 +148,9 @@ it.each([false, true])('excludes mismatches without losing eligible results (fir
   const options = { ...retryAll, isExcluded: (error: unknown) => error === mismatch, isEmptyResult: () => true, onFailure };
   for (const value of [null, failure]) {
     const result = await runRpcProviderPass(first ? [mismatch, value] : [value, mismatch], read, options);
-    expect(result).toEqual({ status: 'exhausted', stopped: false, empty: value ? null : { value: null },
+    expect(result).toEqual({ status: 'exhausted', stopped: false, excluded: { error: mismatch }, empty: value ? null : { value: null },
       ...(value ? { lastError: failure } : {}) });
   }
-  expect(await runRpcProviderPass([mismatch], read, options)).toMatchObject({ lastError: mismatch, empty: null });
+  expect(await runRpcProviderPass([mismatch], read, options)).toEqual({ status: 'exhausted', stopped: false, excluded: { error: mismatch }, empty: null });
   expect(onFailure).toHaveBeenCalledTimes(1);
 });

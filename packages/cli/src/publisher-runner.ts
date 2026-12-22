@@ -72,7 +72,7 @@ import { PublisherStartupAdmission } from './publisher-startup-admission.js';
 import {
   asLiftJobBigInt,
   asLiftJobHex,
-  recoveryWallets, recoverySource, receiptOptions, readRecoveryTarget, runRecoveryRepair, RecoveryChains, type RecoveryWalletSource,
+  recoveryWallets, recoverySource, recoveryStorageAddress, receiptOptions, readRecoveryTarget, runRecoveryRepair, RecoveryChains, type RecoveryWalletSource,
   createChainProofResolver,
   hasChainPublishLookup, walletRecoveryProbe,
   mapOnChainPublishResultToLiftRecovery,
@@ -1151,14 +1151,7 @@ async function resolveCanonicalOnChainPublish(
     return null;
   }
 
-  let knowledgeAssetsContract = resolution.receipt.knowledgeAssetsContract;
-  if (!knowledgeAssetsContract && chain.getDKGKnowledgeAssetsAddress) {
-    try {
-      knowledgeAssetsContract = await chain.getDKGKnowledgeAssetsAddress(resolution.receipt.blockNumber);
-    } catch {
-      return null;
-    }
-  }
+  const knowledgeAssetsContract = await recoveryStorageAddress(chain, resolution.receipt);
   return knowledgeAssetsContract
     ? { receipt: resolution.receipt, chainId: chain.chainId, knowledgeAssetsContract }
     : null;

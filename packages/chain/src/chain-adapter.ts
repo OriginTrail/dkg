@@ -20,7 +20,6 @@ import type { ContextGraphAuthorityProjectionServedEvidence } from
   './context-graph-authority-index-projection.js';
 export type { ContextGraphAuthorityIndexId } from
   './context-graph-authority-index-id.js';
-
 /**
  * The Publishing-Conviction-Account read methods the funded-wallet selector
  * needs from the conviction mixin. Declared as a shared interface so a rename or
@@ -38,7 +37,6 @@ export interface ConvictionReader {
   /** @deprecated Use requestBrowserWalletRpc for new browser-read features. */
   requestPublishingConvictionRpc?(method: PcaRpcMethod, params?: unknown[]): Promise<unknown>;
 }
-
 /** Inputs for one adapter-owned, cost-aware publisher planning decision. */
 export interface PublisherPublishPlanRequest {
   contextGraphId: bigint;
@@ -59,7 +57,6 @@ export interface PublisherPublishPlanRequest {
   /** Exact signer pin for an explicit publisher address/private key. */
   publisherAddress?: string;
 }
-
 /** Normalize the current and deprecated planning names to one exact quantity. */
 export function publisherPublishPlanByteSize(
   request: PublisherPublishPlanRequest,
@@ -76,14 +73,12 @@ export function publisherPublishPlanByteSize(
   }
   return request.billableByteSize ?? request.effectiveByteSize;
 }
-
 /** Final signer-dependent values that must be fixed before publish side effects. */
 export interface PublisherPublishPlan {
   publisherAddress: string;
   publishEpochs: number;
   tokenAmount: bigint;
 }
-
 /** A PCA the node relates to (GAP-1): `owned` (a node wallet holds the NFT),
  *  `agent` (a node op wallet is its registered publishing agent), or `both`. */
 export type PcaRelation = 'owned' | 'agent' | 'both';
@@ -1406,6 +1401,8 @@ export interface KnowledgeAssetVersionSnapshot {
   blockHash?: string;
   knowledgeAssetStorageAddress?: string;
   knowledgeAssetStorageGeneration?: number;
+  /** Only receipt-pinned reads carry this identity, independent of live cache generations. */
+  receiptStorageAddress?: string;
 }
 
 /** Options honored only by the shared live-authority read. */
@@ -2075,7 +2072,9 @@ export interface ChainAdapter extends MarketplaceCapability {
   getMaxKaNumberForAuthor?(author: string): Promise<bigint>;
 
   /** Deployed `DKGKnowledgeAssets` (or legacy `KnowledgeCollectionStorage`) address. */
-  getDKGKnowledgeAssetsAddress?(blockTag?: number): Promise<string>;
+  getDKGKnowledgeAssetsAddress?(): Promise<string>;
+  /** Fallback for old receipts without an emitter. Never use this as proof of the emitter. */
+  getDKGKnowledgeAssetsAddressAtBlock?(blockNumber: number): Promise<string>;
 
   /**
    * Live ERC-721 owner of a V10 Knowledge Asset. Update preparation requires

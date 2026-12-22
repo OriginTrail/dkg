@@ -87,7 +87,7 @@ const EVM_INTERNAL_METHODS = new Set<string>([
   // the public capabilities from its event state without ethers logs or root history.
   // Sealed reads resolve a Hub storage contract at the receipt block.
   // These private/protected bindings have no offline contract handle to mirror.
-  'receiptStorage',
+  'receiptSource',
   'sealedStorageAt',
   'snapshotBlock', // Private endpoint check and confirmed header read.
   'snapshotStoragePolicy', // Private binding policy for version reads.

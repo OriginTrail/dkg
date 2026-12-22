@@ -47,7 +47,7 @@ export class StorageReadMethods extends EVMChainAdapterBase {
       // The receipt proves which history to query, independently of the live cache.
       const address = ethers.getAddress(receiptStorageAddress).toLowerCase();
       return {
-        kind: 'receipt' as const, address, generation: 0,
+        kind: 'receipt' as const, address,
         current: (expected = address) => address === expected && address !== ethers.ZeroAddress,
         at: (provider: JsonRpcProvider) => new Contract(address, loadAbi('DKGKnowledgeAssets'), provider),
       };
@@ -55,12 +55,13 @@ export class StorageReadMethods extends EVMChainAdapterBase {
     await this.init();
     const kas = this.contracts.knowledgeAssetStorage;
     const address = this.knowledgeAssetStorageBindingAddress(kas);
+    if (!kas || !address) return null;
     const generation = this.knowledgeAssetStorageBindingGeneration;
     return {
       kind: 'live' as const, address, generation,
       current: (expected = address, revision = generation) => address === expected && revision === generation
         && this.knowledgeAssetStorageBindingIsCurrent(kas, address, generation),
-      at: (provider: JsonRpcProvider) => this.rebindContract(kas as Contract, provider),
+      at: (provider: JsonRpcProvider) => this.rebindContract(kas, provider),
     };
   }
 
@@ -174,7 +175,7 @@ export class StorageReadMethods extends EVMChainAdapterBase {
       onUnavailable: options.onUnavailable,
       cancelled: () => options.signal?.aborted === true || callerSignal?.aborted === true,
     });
-    if (!bindingPolicy.address) return trace.unavailable('no-storage-contract');
+    if (!bindingPolicy) return trace.unavailable('no-storage-contract');
     const readOne = trace.observe(async (provider: JsonRpcProvider, signal: AbortSignal, step) => {
       signal.throwIfAborted();
       if (!bindingPolicy.current()) return null;
@@ -205,7 +206,8 @@ export class StorageReadMethods extends EVMChainAdapterBase {
         blockNumber,
         blockHash,
         knowledgeAssetStorageAddress: storageAddress,
-        knowledgeAssetStorageGeneration: bindingPolicy.generation,
+        ...(bindingPolicy.kind === 'live' ? { knowledgeAssetStorageGeneration: bindingPolicy.generation }
+          : { receiptStorageAddress: storageAddress }),
       };
     });
     const view = await readFirstProviderWithTransientRetry(this.providers, readOne, {
@@ -233,15 +235,17 @@ export class StorageReadMethods extends EVMChainAdapterBase {
       || typeof snapshotBlockHash !== 'string'
       || !ethers.isHexString(snapshotBlockHash, 32)
       || typeof snapshotStorageAddress !== 'string'
-      || !ethers.isAddress(snapshotStorageAddress)
-      || !Number.isSafeInteger(snapshotStorageGeneration)
-      || snapshotStorageGeneration! < 0) return false;
+      || !ethers.isAddress(snapshotStorageAddress)) return false;
 
     const bindingPolicy = await this.snapshotStoragePolicy(options.receiptStorageAddress);
     options.signal?.throwIfAborted();
     activeRpcRequestAbortSignal()?.throwIfAborted();
     const expectedAddress = ethers.getAddress(snapshotStorageAddress).toLowerCase();
-    const current = () => bindingPolicy.current(expectedAddress, snapshotStorageGeneration);
+    if (!bindingPolicy) return false;
+    const current = () => bindingPolicy.kind === 'receipt'
+      ? snapshot.receiptStorageAddress === expectedAddress && bindingPolicy.current(expectedAddress)
+      : snapshot.receiptStorageAddress === undefined && Number.isSafeInteger(snapshotStorageGeneration)
+        && snapshotStorageGeneration! >= 0 && bindingPolicy.current(expectedAddress, snapshotStorageGeneration);
     if (!current()) return false;
 
     const readOne = async (provider: JsonRpcProvider, signal: AbortSignal) => {
