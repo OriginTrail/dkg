@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Worker } from 'node:worker_threads';
 import { OxigraphWorkerStore } from '@origintrail-official/dkg-storage';
 import { contextGraphDataUri } from '@origintrail-official/dkg-core';
+import { JoinRequestMethods } from '../src/dkg-agent-join.js';
+import { ContextGraphMetaProjection } from '../src/context-graph-meta-projection.js';
 import { ContextGraphResolveMethods } from '../src/dkg-agent-cg-resolve.js';
 import { DKGAgentBase } from '../src/dkg-agent-base.js';
 
@@ -97,49 +99,60 @@ describe('context graph list row concurrency', () => {
     } finally { vi.useRealTimers(); }
   });
 
-  it('keeps projection slots through worker timeouts, then reuses them after the replies', async () => {
-    const store = new OxigraphWorkerStore(undefined, { operationTimeoutMs: 5 });
+  it.each(['requester', 'metadata'])('holds the real %s query slot through a worker timeout', async phase => {
+    const store = new OxigraphWorkerStore(undefined, { operationTimeoutMs: 80 });
     const worker: Worker = Reflect.get(store, 'worker');
     const post = worker.postMessage.bind(worker);
     const held: unknown[] = [];
-    const intercept = vi.spyOn(worker, 'postMessage').mockImplementation(message => { held.push(message); });
     const cap = DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_CONCURRENCY;
     const ids = IDS.slice(0, cap);
-    const errors: unknown[] = [];
-    const read = vi.fn(async (id: string, options: import('@origintrail-official/dkg-storage').WorkerReadOptions) => {
-      await store.query('ASK { GRAPH <urn:test:g> { <urn:test:s> ?p ?o } }', options).catch(error => {
-        errors.push(error);
-        throw error;
-      });
-      return projectedMeta(id);
-    });
+    const projection = new ContextGraphMetaProjection(store);
+    vi.spyOn(projection, 'listDeclaredContextGraphIds').mockResolvedValue(ids);
+    const cache = new Map();
     const host = {
-      contextGraphMetaProjection: { listDeclaredContextGraphIds: async () => ids },
+      contextGraphMetaProjection: projection,
       subscribedContextGraphs: new Map(), wireIdToLocalCgId: new Map(), onChainContextGraphFacts: new Map(),
-      store: { listGraphsByPrefix: async () => [] },
+      store, requesterJoinStateCache: () => cache, fenceRequesterJoinStateChange() {},
       getCgMeta: async (id: string) => ({ ...projectedMeta(id), accessPolicy: 'public' }),
       curatorDidMatchesChecksumAgent: () => false, callerIsAllowlistedAgentParticipant: async () => false,
       localApprovedAgentByCG: new Map(ids.map(id => [id, CALLER_ADDRESS])),
-      readRequesterJoinRequestState: async () => ({ status: 'approved', requestGeneration: '1' }),
-      getOwnCgMetaFacts: read,
+      readRequesterJoinRequestState: JoinRequestMethods.prototype.readRequesterJoinRequestState,
+      getOwnCgMetaFacts: ContextGraphResolveMethods.prototype.getOwnCgMetaFacts,
     };
     const list = () => ContextGraphResolveMethods.prototype.listContextGraphsFromProjection.call(
       host as never, { callerAgentAddress: CALLER_ADDRESS });
+    const errors: unknown[] = [];
+    const query = store.query.bind(store);
+    const trace = vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
+      try { return await query(sparql, options); }
+      catch (error) { errors.push(error); throw error; }
+    });
+    const intercept = vi.spyOn(worker, 'postMessage');
     try {
+      for (const id of ids) await JoinRequestMethods.prototype.writeRequesterJoinRequestState.call(
+        host as never, id, CALLER_ADDRESS, { status: 'approved', requestGeneration: '0x' + 'ab'.repeat(32) });
+      await store.flush();
+      cache.clear();
+      intercept.mockImplementation(message => {
+        const { method, args } = message as { method: string; args: string[] };
+        if (method === 'query' && args[0]!.includes(phase === 'requester' ? 'SELECT ?status ?generation' : 'SELECT ?p ?o WHERE')) {
+          held.push(message);
+        } else post(message);
+      });
       await list();
       expect(errors).toHaveLength(cap);
       expect(errors[0]).toMatchObject({ code: 'OXIGRAPH_WORKER_OP_TIMEOUT' });
+      expect(trace.mock.calls.filter(([q, options]) => q.includes('SELECT ?status ?generation') && options?.signal)).toHaveLength(cap);
       await list();
       expect(held).toHaveLength(cap);
       intercept.mockRestore();
       for (const message of held.splice(0)) post(message);
       await store.flush();
-      read.mockImplementation(async id => projectedMeta(id));
       expect((await list()).filter(row => row.joinState)).toHaveLength(cap);
-      expect(read).toHaveBeenCalledTimes(cap * 2);
     } finally {
       intercept.mockRestore();
       for (const message of held) post(message);
+      trace.mockRestore();
       await store.close();
     }
   });
@@ -168,12 +181,8 @@ describe('context graph list row concurrency', () => {
       getOwnCgMetaFacts: async (id: string, options?: { signal?: AbortSignal }) => {
         reads.push(id);
         peak = Math.max(++active, peak);
-        const backend = held.finally(() => { active--; });
-        // An aborted caller can return before the worker releases this physical slot.
-        const signal = options?.signal;
-        if (signal) await Promise.race([backend, new Promise((_, reject) =>
-          signal.addEventListener('abort', () => reject(signal.reason), { once: true }))]);
-        else await backend;
+        expect(options?.signal).toBeInstanceOf(AbortSignal);
+        await held.finally(() => { active--; });
         return projectedMeta(id);
       },
     };
@@ -212,8 +221,13 @@ describe('context graph list row concurrency', () => {
     vi.useFakeTimers();
     const probe = concurrencyProbe();
     const gate = Promise.withResolvers<void>();
+    let started: number | undefined;
     const read = vi.fn(async () => {
-      if (stalled) await gate.promise;
+      if (stalled) {
+        started ??= performance.now();
+        vi.setSystemTime(Date.now() - 60_000);
+        await gate.promise;
+      }
       return { status: 'approved', requestGeneration: '1' };
     });
     const fakeAgent = {
@@ -251,6 +265,7 @@ describe('context graph list row concurrency', () => {
       const list = (ContextGraphResolveMethods.prototype as any).listContextGraphsUncached.call(fakeAgent, CALLER_ADDRESS, true);
       await vi.runAllTimersAsync();
       const result = await list;
+      if (stalled) expect(performance.now() - started!).toBe(DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_BUDGET_MS);
       expect(result.rows).toHaveLength(IDS.length);
       expect(read).toHaveBeenCalledTimes(stalled ? DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_CONCURRENCY : IDS.length);
       expect(result.rows.filter((row: { joinState?: string }) => row.joinState)).toHaveLength(stalled ? 0 : IDS.length);

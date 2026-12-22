@@ -240,8 +240,8 @@ describe('OxigraphWorkerStore resilience', { timeout: 60_000 }, () => {
     try {
       const caller = Promise.withResolvers<unknown>();
       let retired = false;
-      const read = withWorkerReadDrain(async options => {
-        await store.query(BUSY_QUERY, { ...options, signal: controller.signal }).then(caller.reject, caller.resolve);
+      const read = withWorkerReadDrain(controller.signal, async () => {
+        await store.query(BUSY_QUERY, { signal: controller.signal }).then(caller.reject, caller.resolve);
       }).finally(() => { retired = true; });
       const message = await posted.promise;
       capture.mockRestore();
@@ -295,15 +295,25 @@ describe('OxigraphWorkerStore resilience', { timeout: 60_000 }, () => {
     try {
       const worker: Worker = Reflect.get(store, 'worker');
       const post = vi.spyOn(worker, 'postMessage');
-      await expect(withWorkerReadDrain(options => store.query(BUSY_QUERY, {
-        ...options, signal: abortDuringListenerRegistration('listener registration aborted'),
-      }))).rejects.toThrow(/listener registration aborted/);
+      const signal = abortDuringListenerRegistration('listener registration aborted');
+      await expect(withWorkerReadDrain(signal, () => store.query(BUSY_QUERY, { signal }))).rejects.toThrow(/listener registration aborted/);
       expect(post).not.toHaveBeenCalled();
       expect(Reflect.get(store, 'pending').size).toBe(0);
       post.mockRestore();
     } finally {
       await closeQuietly(store);
     }
+  });
+
+  it('retires a scoped request when dispatch throws before posting', async () => {
+    const store = makeStore();
+    const worker: Worker = Reflect.get(store, 'worker');
+    const post = vi.spyOn(worker, 'postMessage').mockImplementationOnce(() => { throw new Error('post failed'); });
+    const { signal } = new AbortController();
+    try {
+      await expect(withWorkerReadDrain(signal, () => store.query(BUSY_QUERY, { signal }))).rejects.toThrow('post failed');
+      expect(Reflect.get(store, 'pending').size).toBe(0);
+    } finally { post.mockRestore(); await closeQuietly(store); }
   });
 
   it('does NOT bound mutations — a large insert under a tiny timeout still completes', async () => {

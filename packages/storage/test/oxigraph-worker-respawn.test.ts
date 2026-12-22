@@ -1,10 +1,10 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Worker } from 'node:worker_threads';
 import {
-  OxigraphWorkerStore,
+  OxigraphWorkerStore, withWorkerReadDrain,
   asGraphWriteRevisionSource,
   asStoreRecoveryGenerationReader,
   type Quad,
@@ -216,6 +216,46 @@ describe('OxigraphWorkerStore respawn after unexpected worker exit', () => {
     } finally {
       await store.close().catch(() => {});
     }
+  }, 15_000);
+
+  it('skips expired reads during backoff and drains a cancelled read posted to the replacement', async () => {
+    const store = makeStore(path);
+    const expired = new AbortController(), active = new AbortController();
+    const posted = Promise.withResolvers<unknown>(), detached = Promise.withResolvers<void>();
+    let restore = () => {};
+    try {
+      await store.insert(quads(1));
+      await store.flush();
+      await killWorker(store);
+      await killWorker(store);
+      const replacement = internals(store).respawnPromise!;
+      const observe = replacement.then(() => {
+        const spy = vi.spyOn(internals(store).worker, 'postMessage').mockImplementation(message => posted.resolve(message));
+        restore = () => spy.mockRestore();
+        return spy;
+      });
+      const query = (signal: AbortSignal) => store.query('ASK { GRAPH <urn:test:g> { ?s ?p ?o } }', { signal });
+      const skipped = withWorkerReadDrain(expired.signal, () => query(expired.signal));
+      expired.abort(new Error('listing expired'));
+      await expect(skipped).rejects.toThrow('listing expired');
+      expect(internals(store).respawnPromise).toBe(replacement);
+      let retired = false;
+      const read = withWorkerReadDrain(active.signal, async () => {
+        await expect(query(active.signal)).rejects.toThrow('listing cancelled');
+        detached.resolve();
+      }).finally(() => { retired = true; });
+      const spy = await observe;
+      const message = await posted.promise;
+      expect(spy).toHaveBeenCalledOnce();
+      active.abort(new Error('listing cancelled'));
+      await detached.promise;
+      await new Promise(resolve => setImmediate(resolve));
+      expect(retired).toBe(false);
+      restore();
+      internals(store).worker.postMessage(message);
+      await read;
+      expect(retired).toBe(true);
+    } finally { restore(); await store.close().catch(() => {}); }
   }, 15_000);
 
   it('a successful op resets the crash-loop counter', async () => {

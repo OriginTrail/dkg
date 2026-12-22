@@ -1,4 +1,5 @@
 import { storeGraphEnumerationVisibility } from '../graph-enumeration-visibility.js';
+import { registerWorkerRead } from '../worker-read-drain.js';
 import { serializableQueryOptions } from './serializable-query-options.js';
 import { registerStoreRecoveryGeneration, storeWorkerExecutionFailure } from '../store-recovery-generation.js';
 import { runTrackedStoreWrite } from '../tracked-store-write.js';
@@ -680,13 +681,15 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
         if (timer) clearTimeout(timer);
         if (signal && onAbort) signal.removeEventListener('abort', onAbort);
       };
-      const options = method === 'query' ? args[1] as TripleStoreQueryOptions | undefined : undefined;
-      if (method === 'query') args[1] = serializableQueryOptions(options);
-      let drain: (() => void) | undefined;
-      if (options?.trackWorkerRead) options.trackWorkerRead(new Promise<void>(done => { drain = done; }));
-      const generation = this.recoveryGeneration;
+      const drain = registerWorkerRead(signal);
+      const retire = () => {
+        this.pending.delete(id);
+        cleanup();
+        drain?.();
+      };
+      const fail = (error: Error) => { retire(); reject(error); };
       const detach = (error: Error) => {
-        if (!drain) this.pending.delete(id);
+        if (!drain) return fail(error);
         cleanup();
         reject(error);
       };
@@ -695,22 +698,19 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
         timer.unref?.();
       }
       this.pending.set(id, {
-        method, generation,
-        resolve: (v) => { cleanup(); drain?.(); resolve(v as T); },
-        reject: (e) => { cleanup(); drain?.(); reject(e); },
+        method, generation: this.recoveryGeneration,
+        resolve: (v) => { retire(); resolve(v as T); },
+        reject: fail,
       });
-      if (signal) {
-        onAbort = () => detach(asAbortError(signal.reason));
-        signal.addEventListener('abort', onAbort, { once: true });
-        if (signal.aborted) { this.pending.delete(id); onAbort(); drain?.(); return; }
-      }
       try {
+        if (signal) {
+          onAbort = () => detach(asAbortError(signal.reason));
+          signal.addEventListener('abort', onAbort, { once: true });
+          if (signal.aborted) return fail(asAbortError(signal.reason));
+        }
         this.worker.postMessage({ id, method, args });
       } catch (err) {
-        if (this.pending.delete(id)) {
-          cleanup(); drain?.();
-          reject(err instanceof Error ? err : new Error(String(err)));
-        }
+        fail(err instanceof Error ? err : new Error(String(err)));
       }
     });
   }
@@ -810,7 +810,7 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
     );
   }
   async query(sparql: string, options?: TripleStoreQueryOptions): Promise<QueryResult> {
-    return this.callWithTimeout<QueryResult>(this.operationTimeoutMs, options?.signal, 'query', sparql, options);
+    return this.callWithTimeout<QueryResult>(this.operationTimeoutMs, options?.signal, 'query', sparql, serializableQueryOptions(options));
   }
   async hasGraph(graphUri: string, options?: TripleStoreQueryOptions): Promise<boolean> {
     return this.callWithTimeout<boolean>(this.operationTimeoutMs, options?.signal, 'hasGraph', graphUri);

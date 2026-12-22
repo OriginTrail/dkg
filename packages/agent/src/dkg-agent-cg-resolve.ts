@@ -15,7 +15,7 @@ import { contextGraphDataGraphUri, contextGraphMetaGraphUri, contextGraphDataUri
 import { GraphManager, type Quad } from '@origintrail-official/dkg-storage';
 import { assertContextGraphAuthorityIndexId, type ContextGraphAuthorityProjectionServedEvidence, type ContextGraphAuthoritySnapshot } from '@origintrail-official/dkg-chain';
 import { ethers } from 'ethers';
-import { readCallerJoinState } from './internal/context-graph-authority/approved-member-metadata-pending.js';
+import { readCallerJoinState } from './internal/context-graph-authority/listing-join-state.js';
 import { buildSyncRequestEnvelope, type SyncPhase } from './sync/auth/request-build.js';
 import { claimedAgentSyncRequestSigner } from './sync/auth/request-signing.js';
 import { normalizeExactSyncResponseEncoding } from './sync/wire-compression.js';
@@ -110,10 +110,10 @@ async function scopedCallerRows<Row extends InternalContextGraphListRow>(
     if (check.value !== true && privacy(row) !== 'public') return [];
     return [check.value === undefined ? row : { ...row, callerInvolved: check.value }];
   });
-  const until = Date.now() + DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_BUDGET_MS;
+  const until = performance.now() + DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_BUDGET_MS;
   const results = await mapContextGraphListRows(visible, row =>
     readCallerJoinState(agent, approvals, row, caller, {
-      ms: until - Date.now(), concurrency: DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_CONCURRENCY,
+      ms: Math.ceil(until - performance.now()), concurrency: DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_CONCURRENCY,
     }));
   return {
     annotated: results.map(result => result.row),

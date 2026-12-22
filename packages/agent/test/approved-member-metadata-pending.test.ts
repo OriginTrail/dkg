@@ -15,8 +15,8 @@ import {
   readApprovedMemberMetadataPending,
   refuseUnlistedWorkspaceSigner,
   watchCuratorSnapshotForApprovedMember,
-  readCallerJoinState,
 } from '../src/internal/context-graph-authority/approved-member-metadata-pending.js';
+import { readCallerJoinState } from '../src/internal/context-graph-authority/listing-join-state.js';
 import {
   isContextGraphAuthorityUnavailableMarker,
   isRetryableContextGraphAuthorityUnavailableReason,
@@ -441,7 +441,7 @@ describe('a join approval whose member list is pending (#3421)', () => {
       const first = await list();
       expect(first).toMatchObject({ callerInvolved: false });
       expect(first).not.toHaveProperty('joinState');
-      expect(signal).toBeUndefined();
+      expect(signal?.aborted).toBe(true);
       release();
       await new Promise<void>(resolve => setImmediate(resolve));
       expect(host.requesterJoinStateCache().size).toBe(0);
@@ -466,8 +466,7 @@ describe('a join approval whose member list is pending (#3421)', () => {
       }
       await expect(readCallerJoinState(member, new Map([[CONTEXT_GRAPH, address]]), row, address, budget)).resolves.toEqual({ row, available: false });
       await expect(readCallerJoinState(member, new Map([[CONTEXT_GRAPH, address]]), row, address, budget)).resolves.toEqual({ row, available: false });
-      if (phase === 'request') expect(seen?.aborted).toBe(true);
-      else expect(seen).toBeUndefined();
+      expect(seen?.aborted).toBe(true);
       if (phase === 'metadata') expect(metadata).toHaveBeenCalledOnce();
       if (phase === 'request') expect(metadata).not.toHaveBeenCalled();
     });

@@ -1,5 +1,4 @@
 import type { PreparedSubjectProjection } from './subject-projection.js';
-import type { WorkerReadOptions } from './worker-read-drain.js';
 import type { MeasuredGraphInventory } from './graph-inventory-materialization.js';
 import { configureStoreGraphCatalogMaxBytes } from './graph-catalog-internal-limit.js';
 /**
@@ -96,7 +95,7 @@ export interface StorePressureSnapshot {
   backgroundInflightLimit?: number;
 }
 
-export interface QueryOptions extends WorkerReadOptions {
+export interface QueryOptions {
   /** Internal durable membership fence: a catalog must have scanned after observing this revision. */
   graphInventoryRevision?: Readonly<{ key: string; revision: string }>;
   /** Wait for a due graph-catalog revalidation even when warm reads normally refresh in the background. */

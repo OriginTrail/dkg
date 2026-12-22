@@ -22,8 +22,6 @@
  * reaches the curator.
  */
 
-import { withWorkerReadDrain, type WorkerReadOptions } from '@origintrail-official/dkg-storage';
-import { runBoundedOperation } from '../../bounded-operation.js';
 import {
   contextGraphDataGraphUri,
   createOperationContext,
@@ -43,7 +41,7 @@ import { createContextGraphAuthorityError } from './context-graph-authority.js';
 export const APPROVED_METADATA_PENDING_JOIN_STATE = 'approved-metadata-pending' as const;
 
 /** What the pending state reads and changes of the agent. */
-type JoinReads = Pick<ApprovedMemberMetadataAgent, 'readRequesterJoinRequestState' | 'getOwnCgMetaFacts'> & { callerJoinSlots?: JoinReadSlots };
+export type JoinReads = Pick<ApprovedMemberMetadataAgent, 'readRequesterJoinRequestState' | 'getOwnCgMetaFacts'>;
 
 interface ApprovedMemberMetadataAgent {
   readonly localApprovedAgentByCG: Map<string, string>;
@@ -53,7 +51,7 @@ interface ApprovedMemberMetadataAgent {
     info(ctx: OperationContext, message: string): void;
     warn(ctx: OperationContext, message: string): void;
   };
-  readRequesterJoinRequestState(contextGraphId: string, agentAddress: string, resultGuard?: AbortSignal, reads?: WorkerReadOptions): Promise<{
+  readRequesterJoinRequestState(contextGraphId: string, agentAddress: string, resultGuard?: AbortSignal): Promise<{
     readonly requestGeneration: string;
     readonly status: string;
     readonly curatorPeerId?: string;
@@ -65,7 +63,7 @@ interface ApprovedMemberMetadataAgent {
     appliedStatus: 'approved',
     curatorPeerId: string,
   ): Promise<boolean>;
-  getOwnCgMetaFacts(contextGraphId: string, options?: WorkerReadOptions & { signal?: AbortSignal }): Promise<{
+  getOwnCgMetaFacts(contextGraphId: string, options?: { signal?: AbortSignal }): Promise<{
     readonly allowedAgents: readonly string[];
     readonly participantAgents: readonly string[];
     readonly revokedAgents: readonly string[];
@@ -111,12 +109,12 @@ async function ownMetadataNamesMember(
   agent: JoinReads,
   contextGraphId: string,
   agentAddress: string,
-  signal?: AbortSignal, reads?: WorkerReadOptions,
+  signal?: AbortSignal,
 ): Promise<boolean> {
   signal?.throwIfAborted();
   // A worker can reject its caller on abort while it is still using the store.
   // Keep the physical query attached to this slot and bound the listing separately.
-  const facts = await agent.getOwnCgMetaFacts(contextGraphId, reads);
+  const facts = await agent.getOwnCgMetaFacts(contextGraphId, { signal });
   signal?.throwIfAborted();
   return [facts.allowedAgents, facts.participantAgents, facts.revokedAgents]
     .some((agents) => agents.some((listed) => listed.toLowerCase() === agentAddress));
@@ -140,17 +138,17 @@ export async function readApprovedMemberMetadataPending(
   return readCandidate(agent, contextGraphId, approved, signal);
 }
 
-function approvalCandidate(approvals: ReadonlyMap<string, string>, id: string, caller?: string): string | undefined {
+export function approvalCandidate(approvals: ReadonlyMap<string, string>, id: string, caller?: string): string | undefined {
   const address = approvals.get(id)?.toLowerCase();
   return caller === undefined || caller.toLowerCase() === address ? address : undefined;
 }
 
-async function readCandidate(
-  agent: JoinReads, contextGraphId: string, approved: string, signal?: AbortSignal, reads?: WorkerReadOptions,
+export async function readCandidate(
+  agent: JoinReads, contextGraphId: string, approved: string, signal?: AbortSignal,
 ): Promise<ApprovedMemberMetadataPending | undefined> {
-  const request = await agent.readRequesterJoinRequestState(contextGraphId, approved, signal, reads);
+  const request = await agent.readRequesterJoinRequestState(contextGraphId, approved, signal);
   if (request?.status !== 'approved') return undefined;
-  if (await ownMetadataNamesMember(agent, contextGraphId, approved, signal, reads)) return undefined;
+  if (await ownMetadataNamesMember(agent, contextGraphId, approved, signal)) return undefined;
   return {
     agentAddress: approved,
     requestGeneration: request.requestGeneration,
@@ -218,71 +216,6 @@ export async function answerJoinFromHeldApproval(
       + 'approved it already; fetching the graph\'s member list from the curator again',
   );
   return { delivered: 0, errors: [], alreadyMember: true, approvedMetadataPending: true };
-}
-
-class JoinReadSlots {
-  constructor(private readonly limit: number) {}
-
-  private active = 0;
-  private readonly waiting = new Set<() => void>();
-
-  async run<T>(signal: AbortSignal, work: (reads: WorkerReadOptions) => Promise<T>): Promise<T> {
-    signal.throwIfAborted();
-    if (this.active < this.limit) this.active++;
-    else {
-      if (this.waiting.size >= this.limit) throw new Error('Join-state read queue full');
-      await new Promise<void>((resolve, reject) => {
-        const resume = () => {
-          signal.removeEventListener('abort', cancel);
-          resolve();
-        };
-        const cancel = () => {
-          this.waiting.delete(resume);
-          reject(signal.reason);
-        };
-        this.waiting.add(resume);
-        signal.addEventListener('abort', cancel, { once: true });
-      });
-    }
-    try {
-      signal.throwIfAborted();
-      return await withWorkerReadDrain(work);
-    } finally {
-      const next = this.waiting.values().next().value;
-      if (next) {
-        this.waiting.delete(next);
-        next();
-      } else this.active--;
-    }
-  }
-}
-
-type ListingRow = { readonly id: string; readonly callerInvolved?: boolean };
-type Enriched<Row> = Row & { joinState?: typeof APPROVED_METADATA_PENDING_JOIN_STATE };
-
-/** Share one deadline for queuing and both reads. Only complete answers can be cached. */
-export async function readCallerJoinState<Row extends ListingRow>(
-  owner: JoinReads, approvals: ReadonlyMap<string, string>, row: Row, caller: string,
-  budget: { ms: number; concurrency: number },
-): Promise<{ row: Enriched<Row>; available: boolean }> {
-  if (row.callerInvolved !== false) return { row, available: true };
-  const candidate = () => approvalCandidate(approvals, row.id, caller);
-  const approved = candidate();
-  if (!approved) return { row, available: true };
-  if (budget.ms <= 0) return { row, available: false };
-  const gate = owner.callerJoinSlots ??= new JoinReadSlots(budget.concurrency);
-  try {
-    const pending = await runBoundedOperation(signal =>
-      gate.run(signal, async reads => {
-        if (candidate() !== approved) throw new Error('Approval changed before join read');
-        return readCandidate(owner, row.id, approved, signal, reads);
-      }),
-    { timeoutMs: budget.ms, label: 'Context graph join state' });
-    if (candidate() !== approved) return { row, available: false };
-    return { row: pending ? { ...row, joinState: APPROVED_METADATA_PENDING_JOIN_STATE } : row, available: true };
-  } catch {
-    return { row, available: false };
-  }
 }
 
 /**
