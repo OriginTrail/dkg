@@ -109,7 +109,10 @@ function literalBody(term: string): string {
 
 /** The peer and date of a `dkg:datedPeer` literal; undefined when it holds no usable date. */
 export function parseAgentDatedPeer(term: string, nowMs: number): { readonly peerId: string; readonly seen: Seen } | undefined {
-  const body = literalBody(term);
+  return parseDatedLexical(literalBody(term), nowMs);
+}
+
+function parseDatedLexical(body: string, nowMs: number) {
   const space = body.lastIndexOf(' ');
   if (space <= 0) return undefined;
   const iso = body.slice(space + 1);
@@ -127,14 +130,21 @@ export class ProfilePeerDates {
   get newest(): Seen | undefined { return this.latest; }
 
   observeDatedPeer(term: string): void {
-    const parsed = parseAgentDatedPeer(term, this.nowMs);
+    this.observeDatedLexical(literalBody(term));
+  }
+
+  observeDatedLexical(value: string): void {
+    const parsed = parseDatedLexical(value, this.nowMs);
     if (parsed && parsed.seen.ms > (this.peers.get(parsed.peerId)?.ms ?? -Infinity)) {
       this.peers.set(parsed.peerId, parsed.seen);
     }
   }
 
   observeLastSeen(term: string): void {
-    const iso = literalBody(term);
+    this.observeSeenLexical(literalBody(term));
+  }
+
+  observeSeenLexical(iso: string): void {
     const ms = usableLastSeenMs(iso, this.nowMs);
     if (ms !== undefined && ms > (this.latest?.ms ?? -Infinity)) this.latest = { iso, ms };
   }

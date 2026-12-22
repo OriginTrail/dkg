@@ -42,8 +42,9 @@ describe('the peers to try for a wallet', () => {
     const store = new OxigraphStore();
     stores.push(store);
     await store.insert(quads);
-    const discovery = new DiscoveryClient(new DKGQueryEngine(store));
-    return { store, discovery };
+    const engine = new DKGQueryEngine(store);
+    const discovery = new DiscoveryClient(engine);
+    return { store, engine, discovery };
   }
 
   it('resolve a wallet with both stale and live peers to the live one first', async () => {
@@ -333,13 +334,23 @@ describe('the peers to try for a wallet', () => {
       .toEqual(['legacy', 'legacy-older']);
   }, 30_000);
 
-  it('rejects one oversized date group before decoding incomplete evidence', async () => {
+  it.each(['group', 'length', 'partial', 'partial-length'])('suppresses an oversized %s before returning date evidence', async kind => {
     const root = peerProfile('oversized', ago(0));
-    const { discovery } = await fixture([...root, ...Array.from({ length: 1025 }, (_, i) => ({
-      subject: root[0]!.subject, graph: AGENT_REGISTRY_GRAPH, predicate: AGENT_DATED_PEER_PREDICATE,
-      object: `"oversized ${ago(i + HOUR)}"`,
+    const graph = kind.startsWith('partial') ? knowledgeAssetLayerGraphUri(AGENT_REGISTRY_CONTEXT_GRAPH,
+      MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(`did:dkg:base:8453/${WALLET}/41`, 1)) : AGENT_REGISTRY_GRAPH;
+    const { engine, discovery } = await fixture([...root, ...Array.from({ length: kind.endsWith('length') ? 1 : 1025 }, (_, i) => ({
+      subject: root[0]!.subject, graph,
+      predicate: kind === 'group' ? AGENT_DATED_PEER_PREDICATE : `${DKG}lastSeen`,
+      object: `"${kind.endsWith('length') ? 'X'.repeat(1025) : (kind === 'group' ? 'oversized ' : '') + ago(i + HOUR)}"`,
     }))]);
-    await expect(discovery.findCurrentAgentPeerIds(WALLET, { limit: 1, nowMs: NOW })).rejects.toThrow(/evidence.*budget/);
+    const read = vi.spyOn(engine, 'query');
+    const result = discovery.findCurrentAgentPeerIds(WALLET, { limit: 1, nowMs: NOW }).catch(e => e);
+    const failure = await result;
+    const { bindings } = await read.mock.results[0]!.value;
+    expect(bindings).toHaveLength(1);
+    expect(bindings[0].overflow).toContain('over');
+    for (const field of ['dates', 'seen']) expect(bindings[0][field].replaceAll('"', '')).toBe('');
+    expect(failure.message).toMatch(/evidence.*budget/);
   });
 
   it('keeps a current peer when equivalent stale aliases would exceed the raw row budget', async () => {
@@ -356,11 +367,49 @@ describe('the peers to try for a wallet', () => {
     expect(await discovery.findCurrentAgentPeerIds(WALLET, { limit: 1, nowMs: NOW, staleAfterMs: HOUR })).toEqual(['live']);
   }, 60_000);
 
+  it('keeps other registries and private partitions out of the timestamp set', async () => {
+    const root = peerProfile('local', ago(0));
+    const { discovery } = await fixture([...root, ...['did:dkg:context-graph:unrelated', `${AGENT_REGISTRY_GRAPH}/_private`].map(graph => ({
+      subject: root[0]!.subject, graph, predicate: AGENT_DATED_PEER_PREDICATE, object: `"local ${ago(4 * HOUR)}"`,
+    }))]);
+    expect(await discovery.findCurrentAgentPeerIds(WALLET, { limit: 1, nowMs: NOW, staleAfterMs: HOUR }))
+      .toEqual(['local']);
+  });
+
+  it('treats quote characters in a lexical timestamp as data', async () => {
+    const root = peerProfile('quoted', undefined);
+    const { discovery } = await fixture([...root, {
+      subject: root[0]!.subject, graph: AGENT_REGISTRY_GRAPH, predicate: `${DKG}lastSeen`,
+      object: JSON.stringify(`"${ago(3 * HOUR)}"`),
+    }]);
+    expect(await discovery.findCurrentAgentPeerIds(WALLET, { limit: 1, nowMs: NOW, staleAfterMs: HOUR }))
+      .toEqual(['quoted']);
+  });
+
+  it('rejects an over-budget store response with small groups of short literals', async () => {
+    // Each subject has 900 distinct dates of fewer than 900 characters.
+    // Percent-encoding the spaces alone puts 8 groups over 16 MiB.
+    const groups = Array.from({ length: 8 }, (_, n) => {
+      const quads = peerProfile(`peer-${n}`, undefined);
+      return [...quads, ...Array.from({ length: 900 }, (_, i) => ({
+        subject: quads[0]!.subject, graph: AGENT_REGISTRY_GRAPH, predicate: `${DKG}lastSeen`,
+        object: `"${' '.repeat(820)}${i}"`,
+      }))];
+    });
+    const { discovery } = await fixture(groups.flat());
+    await expect(discovery.findCurrentAgentPeerIds(WALLET, { limit: 1, nowMs: NOW }))
+      .rejects.toMatchObject({ code: 'STORE_RESPONSE_TOO_LARGE', maxBytes: 16 * 1024 * 1024 });
+  }, 30_000);
+
   it('accepts 32,768 distinct profile observations and rejects one more on the real registry', async () => {
     const profile = peerProfile('a', ago(0));
     const term = profile.find(q => q.predicate === `${DKG}peerId`)!;
     const rows = Array.from({ length: 32_767 }, (_, i) => ({ ...term, object: `"peer-${i}"` }));
-    const { discovery, store } = await fixture([...profile, ...rows]);
+    const older = { ...term, predicate: `${DKG}lastSeen`, object: `"${ago(HOUR)}"` };
+    // Reverse the insertion order on the alias of peer a. It has the
+    // same date set, so its evidence must not consume the last row.
+    const alias = [...profile, older].reverse().map(q => ({ ...q, subject: 'urn:alias:reverse' }));
+    const { discovery, store } = await fixture([...profile, older, ...rows, ...alias]);
     const options = { limit: 1, nowMs: NOW };
     expect(await discovery.findCurrentAgentPeerIds(WALLET, options)).toEqual(['a']);
     await store.insert([{ ...term, object: '"overflow"' }]);

@@ -290,7 +290,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       datasetGraphs, { boundByDataset: boundByGraphDataset(this.sparqlEngine, initialGraphScope, datasetGraphs) })));
     const resolve = (target: { root: string; family: 'data' | 'shared-memory' }) => resolveLegacyRouteScope(
       routedScope, { ...target, discover: prefix => this.discoverGraphsByPrefix(prefix, reads),
-        fallbackPolicy: plan.fallbackPolicy, engine: this.sparqlEngine, authorizedDataset: datasetGraphs,
+        fallbackPolicy: plan.fallbackPolicy, engine: this.sparqlEngine, authorizedDataset: datasetGraphs, mergeAgentRegistry: options?.mergeAgentRegistry,
         selectHeld: this.sparqlEngine === 'oxigraph' && requiresHeldGraphDataset(initialGraphScope)
           ? candidates => heldGraphSelection(candidates, catalogReads, options?.signal) : undefined });
     const route = plan.policy.execution;

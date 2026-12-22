@@ -15,6 +15,8 @@ export interface QueryResult {
 }
 
 export interface QueryOptions extends StoreQueryOptions {
+  /** Collect one profile's timestamps across the agents registry and its VM copies. */
+  mergeAgentRegistry?: boolean;
   /**
    * Query-wide ceiling for the cumulative decoded store results retained while
    * evaluating one logical query. Unlike the transport-level

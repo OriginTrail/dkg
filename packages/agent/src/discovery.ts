@@ -1,4 +1,4 @@
-import type { QueryEngine, QueryResult } from '@origintrail-official/dkg-query';
+import type { QueryEngine } from '@origintrail-official/dkg-query';
 import {
   DKG_ONTOLOGY,
   escapeSparqlLiteral,
@@ -8,7 +8,7 @@ import {
 } from '@origintrail-official/dkg-core';
 import { rdfLiteralBody } from '@origintrail-official/dkg-rdf-utils';
 import { AGENT_REGISTRY_CONTEXT_GRAPH } from './profile.js';
-import { AGENT_DATED_PEER_PREDICATE, ProfilePeerDates } from './agent-profile-updates.js';
+import { currentPeerRegistry } from './current-peer-registry.js';
 import { AGENT_PROFILE_STALE_THRESHOLD_MS } from './dkg-agent-constants.js';
 import {
   MAX_AGENT_PEER_PAGE_SIZE,
@@ -325,20 +325,7 @@ export class DiscoveryClient implements AgentPeerDiscovery {
     const nowMs = options.nowMs ?? Date.now();
     const staleAfterMs = options.staleAfterMs ?? AGENT_PROFILE_STALE_THRESHOLD_MS;
     const addressMatch = agentAddressMatch(agentAddress);
-    const queryOptions = {
-      contextGraphId: AGENT_REGISTRY_CONTEXT_GRAPH, signal: options.signal,
-      maxResponseBytes: PEER_EVIDENCE_BYTES, maxMaterializedBytes: PEER_EVIDENCE_BYTES,
-      maxLiteralHydrationBytes: PEER_EVIDENCE_BYTES,
-    };
-    options.signal?.throwIfAborted();
-    const { bindings } = await this.engine.query(currentPeerQuery(addressMatch), queryOptions);
-    if (bindings.length > MAX_PEER_EVIDENCE_ROWS) throw new Error('Agent peer evidence exceeds the registry read budget');
-    options.signal?.throwIfAborted();
-    return currentPeerWindow(bindings, nowMs)
-      .filter(({ peer, observed }) => observed === UNDATED || nowMs - observed <= staleAfterMs || options.isLive?.(peer) === true)
-      .sort((a, b) => b.observed - a.observed || comparePeers(a, b))
-      .slice(0, options.limit)
-      .map(({ peer }) => peer);
+    return currentPeerRegistry(this.engine, { ...options, addressMatch, nowMs, staleAfterMs });
   }
 
   async findSkillOfferings(options: SkillSearchOptions = {}): Promise<DiscoveredOffering[]> {
@@ -482,78 +469,6 @@ export class DiscoveryClient implements AgentPeerDiscovery {
       lastSeen: row['lastSeen'] ? stripQuotes(row['lastSeen']) : undefined,
     };
   }
-}
-
-/** Sorts after every dated peer: a profile without a usable `dkg:lastSeen`. */
-const UNDATED = Number.NEGATIVE_INFINITY;
-
-const CURRENT_PEER_WINDOW = 4 * MAX_AGENT_PEER_PAGE_SIZE;
-// Fail the whole read on overflow. Partial evidence can make an expired peer look current.
-const MAX_PEER_EVIDENCE_ROWS = 8 * CURRENT_PEER_WINDOW;
-const PEER_EVIDENCE_BYTES = 16 * 1024 * 1024;
-const MAX_PROFILE_DATES = 1024;
-const MAX_DATE_LENGTH = 1024;
-
-function currentPeerQuery(addressMatch: string): string {
-  const profile = `?agent a <${DKG}Agent> ; <${DKG}peerId> ?storedPeerId .
-    ${addressMatch}
-    FILTER(STRLEN(STR(?storedPeerId)) > 0)`;
-  const evidence = `{ ?agent <${DKG}lastSeen> ?lastSeen }
-    UNION { ?agent <${AGENT_DATED_PEER_PREDICATE}> ?date }
-    FILTER(!BOUND(?date) || STRSTARTS(STR(?date), CONCAT(STR(?storedPeerId), " ")))`;
-  // Count before concatenation. Preserve an overflow row so incomplete
-  // timestamps can never turn an expired profile into an undated candidate.
-  return `SELECT DISTINCT (STR(?storedPeerId) AS ?peerId) ?overflow
-    (GROUP_CONCAT(DISTINCT COALESCE(ENCODE_FOR_URI(STR(?date)), ""); SEPARATOR="|") AS ?dates)
-    (GROUP_CONCAT(DISTINCT COALESCE(ENCODE_FOR_URI(STR(?lastSeen)), ""); SEPARATOR="|") AS ?seen)
-    WHERE {
-      { SELECT ?agent ?storedPeerId
-          (IF(COUNT(DISTINCT ?date) + COUNT(DISTINCT ?lastSeen) > ${MAX_PROFILE_DATES}
-            || MAX(STRLEN(COALESCE(STR(?date), STR(?lastSeen), ""))) > ${MAX_DATE_LENGTH}, "over", "") AS ?overflow)
-        WHERE { ${profile} OPTIONAL { ${evidence} } }
-        GROUP BY ?agent ?storedPeerId }
-      OPTIONAL { ${evidence} FILTER(?overflow = "") }
-    } GROUP BY ?agent ?storedPeerId ?overflow LIMIT ${MAX_PEER_EVIDENCE_ROWS + 1}`;
-}
-
-interface ProfileObservation {
-  readonly peer: string;
-  readonly rank: string;
-  readonly observed: number;
-}
-
-function comparePeers(a: ProfileObservation, b: ProfileObservation): number {
-  return a.peer === b.peer ? 0 : a.peer < b.peer ? -1 : 1;
-}
-
-// Each binding contains one complete subject/peer group. Only combine aliases
-// after applying the dated-peer fallback independently to each subject.
-function currentPeerWindow(rows: QueryResult['bindings'], nowMs: number): ProfileObservation[] {
-  const peers = new Map<string, ProfileObservation>();
-  const values = (term?: string) => {
-    const joined = stripQuotes(term ?? '');
-    return joined ? joined.split('|').filter(Boolean).map(decodeURIComponent) : [];
-  };
-  for (const row of rows) {
-    if (stripQuotes(row.overflow ?? '') === 'over') throw new Error('Agent profile evidence exceeds the registry read budget');
-    const peer = stripQuotes(row.peerId ?? '');
-    if (!peer) continue;
-    const before = peers.get(peer);
-    const dates = new ProfilePeerDates(nowMs);
-    for (const date of values(row.dates)) dates.observeDatedPeer(date);
-    let rank = before?.rank ?? '';
-    for (const seen of values(row.seen)) {
-      dates.observeLastSeen(seen);
-      if (rank < seen) rank = seen;
-    }
-    const observed = Math.max(before?.observed ?? UNDATED, dates.forPeer(peer)?.ms ?? UNDATED);
-    peers.set(peer, { peer, rank, observed });
-  }
-  const ranked = [...peers.values()];
-  if (ranked.length > CURRENT_PEER_WINDOW) {
-    ranked.sort((a, b) => a.rank === b.rank ? comparePeers(a, b) : a.rank > b.rank ? -1 : 1);
-  }
-  return ranked.slice(0, CURRENT_PEER_WINDOW);
 }
 
 function agentAddressMatch(agentAddress: string): string {
