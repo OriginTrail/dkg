@@ -2,10 +2,11 @@ import { Worker } from 'node:worker_threads';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
-  admitSharedMemoryCatchup, mayRequestSelectedCatchup, selectedCatchupState, authoritativeSyncPeerId, SharedMemoryRequestScope,
+  authoritativeSyncPeerId, SharedMemoryRequestScope,
   classifyDurableProgress,
   normalizeDurableSyncResult,
   normalizeSyncAdmissionSource,
+  admitSharedMemoryCatchup, mayRequestSelectedCatchup, selectedCatchupState,
   type DKGAgent,
   type SwmCatchupDiagnostics,
   type DurableProgressClassification,
