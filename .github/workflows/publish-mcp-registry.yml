@@ -73,8 +73,9 @@ jobs:
       - name: Validate server.json
         run: ./mcp-publisher validate server.json
 
-      # Requires the registry's diagnostic for the missing field, so a file
-      # or network error can't pass as a rejection.
+      # Requires a registry diagnostic located at the name field, so a file or
+      # network error can't pass as a rejection. mcp-publisher sends a missing
+      # name as an empty string, which the registry rejects at "body.name".
       - name: Check that a server.json without a name is rejected
         run: |
           set -euo pipefail
@@ -88,8 +89,8 @@ jobs:
             echo "mcp-publisher accepted a server.json without a name" >&2
             exit 1
           fi
-          if ! grep -q 'expected required property name to be present' <<<"$output"; then
-            echo "mcp-publisher failed, but not with the missing-name diagnostic" >&2
+          if ! grep -qF '"location":"body.name"' <<<"$output"; then
+            echo "mcp-publisher failed, but not with a registry diagnostic for the name field" >&2
             exit 1
           fi
 
