@@ -26,12 +26,11 @@ import {
 } from '@origintrail-official/dkg-publisher';
 import { withDefaultStoreWorkPriority } from '@origintrail-official/dkg-storage';
 import { withOwnedRpcRequestContext, withRpcRequestContext } from '@origintrail-official/dkg-chain';
-import { ethers } from 'ethers';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
 import {
   resolveCoreHostedPublicCgLocalId,
-  type CoreHostedPublicCgRecordOutcome, type AckNamespaceEvidence,
+  type CoreHostedPublicCgRecordOutcome, type AckRecordingTarget,
 } from './core-hosted-public-cg-record-decision.js';
 import { DEFAULT_SWM_TTL_MS } from './dkg-agent-constants.js';
 import { noteCoreHostedStorageAck } from './core-hosted-definition.js';
@@ -161,16 +160,12 @@ export class VmPromotionMethods extends DKGAgentBase {
     if ('ok' in binding) return binding;
     let outcome: CoreHostedPublicCgRecordOutcome;
     try {
-      const flightKey = JSON.stringify([request.contextGraphId, request.swmGraphId ?? '', binding.source, binding.source === 'chain' && binding.commitment]);
+      const flightKey = JSON.stringify(binding);
       let flight = this.storageAckVmPromotionFlights.get(flightKey) as
         Promise<CoreHostedPublicCgRecordOutcome> | undefined;
       if (flight === undefined) {
         const started: Promise<CoreHostedPublicCgRecordOutcome> = this.awaitTrackedCoreHostRecording(
-          this.recordCoreHostedPublicCg(
-            request.contextGraphId,
-            request.swmGraphId,
-            { durable: true, namespace: binding },
-          ),
+          this.recordCoreHostedPublicCg(binding),
         ).finally(() => {
           if (this.storageAckVmPromotionFlights.get(flightKey) === started) {
             this.storageAckVmPromotionFlights.delete(flightKey);
@@ -189,10 +184,7 @@ export class VmPromotionMethods extends DKGAgentBase {
       return unavailable('core-hosted record unavailable');
     }
     // The namespace the recorder keyed the row (and its dormancy) under.
-    const localCgId = resolveCoreHostedPublicCgLocalId({
-      onChainId: request.contextGraphId,
-      swmGraphId: request.swmGraphId,
-    });
+    const { localCgId } = binding;
     if (outcome === 'activating') return unavailable('the graph subscription is being installed');
     if (outcome !== 'dormant') this.storageAckDormantSince.delete(localCgId);
     switch (outcome) {
@@ -1272,12 +1264,13 @@ export class VmPromotionMethods extends DKGAgentBase {
   async checkStorageAckNamespaceBinding(
     this: DKGAgent,
     request: StorageAckVmPromotionRequest,
-  ): Promise<StorageAckVmPromotionVerdict | AckNamespaceEvidence> {
+  ): Promise<Extract<StorageAckVmPromotionVerdict, { ok: false }> | AckRecordingTarget> {
     const namespace = request.swmGraphId;
     const cgId = request.contextGraphId;
-    if (namespace === undefined || namespace === '' || namespace === cgId) return { source: 'numeric' };
-    if (!isCanonicalOnChainContextGraphId(cgId)) return { source: 'numeric' };
-    const disabled = (message: string): StorageAckVmPromotionVerdict => ({
+    const target = { contextGraphId: cgId, localCgId: resolveCoreHostedPublicCgLocalId({ onChainId: cgId, swmGraphId: namespace }) };
+    if (!isCanonicalOnChainContextGraphId(cgId)) return { ...target, source: 'defer-id-validation' };
+    if (!namespace || namespace === cgId) return { ...target, source: 'numeric' };
+    const disabled = (message: string): Extract<StorageAckVmPromotionVerdict, { ok: false }> => ({
       ok: false,
       code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_DISABLED,
       message,
@@ -1287,10 +1280,10 @@ export class VmPromotionMethods extends DKGAgentBase {
     }
     const bindingKey = `${namespace}\0${cgId}`;
     const cached = this.storageAckNamespaceBindings.get(bindingKey);
-    if (cached) return { source: 'chain', commitment: cached };
+    if (cached) return { ...target, source: 'chain', commitment: cached };
     const row = this.subscribedContextGraphs.get(namespace);
     if (row?.onChainId === cgId && (row.coreHosted === true || row.subscribed === true)) {
-      return { source: 'local' };
+      return { ...target, source: 'local' };
     }
     let committed: string | null = null;
     const readNameHash = this.chain.getContextGraphNameHash;
@@ -1309,10 +1302,10 @@ export class VmPromotionMethods extends DKGAgentBase {
       }
     }
     if (typeof committed === 'string') {
-      if (committed.toLowerCase() === ethers.keccak256(ethers.toUtf8Bytes(namespace)).toLowerCase()) {
+      if (committed.toLowerCase() === this.contextGraphNameCommitment(namespace)) {
         const commitment = committed.toLowerCase();
         this.storageAckNamespaceBindings.set(bindingKey, commitment);
-        return { source: 'chain', commitment };
+        return { ...target, source: 'chain', commitment };
       }
       return disabled(`SWM graph id "${namespace}" is not the on-chain name of context graph ${cgId}`);
     }
@@ -1323,7 +1316,7 @@ export class VmPromotionMethods extends DKGAgentBase {
       }).catch(() => null);
     }
     if (local === cgId) {
-      return { source: 'local' };
+      return { ...target, source: 'local' };
     }
     if (local !== null) {
       return disabled(`SWM graph id "${namespace}" is bound to context graph ${local} on this core, not ${cgId}`);

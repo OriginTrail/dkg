@@ -156,7 +156,7 @@ import {
 } from '@origintrail-official/dkg-query';
 import { DKGAgentWallet, type AgentWallet } from './agent-wallet.js';
 import {
-  inspectCoreHosting, type RetirementRead, type AckNamespaceEvidence, isCoreHostedPublicCgRecorded,
+  inspectCoreHosting, retirementCandidate, buildHostedSubscription, type RetirementRead, type AckRecordingTarget, isCoreHostedPublicCgRecorded,
   resolveCoreHostedPublicCgLocalId,
   type CoreHostedPublicCgRecordOutcome,
 } from './core-hosted-public-cg-record-decision.js';
@@ -2858,14 +2858,13 @@ export class SwmHostModeMethods extends DKGAgentBase {
    */
   async recordCoreHostedPublicCg(
     this: DKGAgent,
-    cgId: string,
+    input: string | AckRecordingTarget,
     swmGraphId?: string,
-    options: {
-      durable?: boolean;
-      nudge?: boolean;
-      namespace?: AckNamespaceEvidence;
-    } = {},
+    options: { durable?: boolean; nudge?: boolean } = {},
   ): Promise<CoreHostedPublicCgRecordOutcome> {
+    const target = typeof input === 'string' ? undefined : input;
+    const cgId = typeof input === 'string' ? input : input.contextGraphId;
+    const durable = target !== undefined || options.durable === true;
     if (this.coreHostRecordingsClosed) return 'closed';
     if (!this.vmReconcileEnabled()) return 'vm-reconcile-disabled';
     const recordingGeneration = this.coreHostRecordingGeneration;
@@ -2878,17 +2877,20 @@ export class SwmHostModeMethods extends DKGAgentBase {
     if (numeric <= 0n) return 'invalid-id';
 
     const numericStr = numeric.toString();
-    const localCgId = resolveCoreHostedPublicCgLocalId({ onChainId: numeric, swmGraphId });
-    const alreadyRecorded = () => options.durable === true
+    const localCgId = target?.localCgId ?? resolveCoreHostedPublicCgLocalId({ onChainId: numeric, swmGraphId });
+    const alreadyRecorded = () => durable
       ? this.persistCoreHostedPublicCgStrict(localCgId, numericStr, recordingGeneration)
       : Promise.resolve('already-recorded' as const);
-    const inspect = (retirement?: RetirementRead) => {
-      const predecessor = this.resolveWireOnlyContextGraphSubscription(localCgId);
+    const inspect = () => {
       const installing = (id: string) => this.contextGraphSubscriptionActivations.isInstalling(id);
       return inspectCoreHosting(this.subscribedContextGraphs.get(localCgId), numericStr, {
-        installing: installing(localCgId) || (predecessor !== null && installing(predecessor.localId)),
+        installing: installing(localCgId),
+        predecessorInstalling: () => {
+          const predecessor = this.resolveWireOnlyContextGraphSubscription(localCgId);
+          return predecessor !== null && installing(predecessor.localId);
+        },
         dormant: this.contextGraphSubscriptionDormancyById.has(localCgId),
-        numeric: localCgId === numericStr, evidence: options.namespace,
+        numeric: localCgId === numericStr, target,
         generation: this.contextGraphBindingState.capture(localCgId),
         commitment: () => this.contextGraphNameCommitment(localCgId),
         wireId: name => this.contextGraphWireId(name),
@@ -2898,7 +2900,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
           const committed = mapped === null ? undefined : this.subscribedContextGraphs.get(mapped)?.onChainHash;
           return committed !== undefined && this.contextGraphWireId(committed) !== this.contextGraphNameCommitment(localCgId);
         },
-      }, retirement);
+      });
     };
     const before = inspect();
     if (typeof before === 'string') return before === 'already-recorded' ? alreadyRecorded() : before;
@@ -2914,15 +2916,19 @@ export class SwmHostModeMethods extends DKGAgentBase {
     // Re-checked after the await: a concurrent first ACK may have recorded it,
     // or rehydration may have activated the namespace's persisted row.
     let decision = inspect();
-    if (typeof decision !== 'string' && decision.kind === 'retire') {
-      const live = await this.isCoreHostedGraphStillLive(decision.id);
-      if (this.coreHostRecordingGeneration !== recordingGeneration) return 'closed';
-      decision = inspect({ host: decision, live });
-    }
     if (typeof decision === 'string') return decision === 'already-recorded' ? alreadyRecorded() : decision;
-    if (decision.kind !== 'write') return 'binding-pending';
-    const { hosted, bind } = decision;
-    if (bind) this.bindSubscriptionOnChainId(localCgId, hosted, numericStr);
+    const host = retirementCandidate(decision);
+    let retirement: RetirementRead | undefined;
+    if (host) {
+      const live = await this.isCoreHostedGraphStillLive(host.id);
+      if (this.coreHostRecordingGeneration !== recordingGeneration) return 'closed';
+      retirement = { host, live };
+      decision = inspect();
+      if (typeof decision === 'string') return decision === 'already-recorded' ? alreadyRecorded() : decision;
+    }
+    const hosted = buildHostedSubscription(decision, retirement);
+    if (typeof hosted === 'string') return hosted;
+    if (decision.existing) this.bindSubscriptionOnChainId(localCgId, hosted, numericStr);
     this.setContextGraphSubscription(localCgId, hosted);
     this.log.info(
       createOperationContext('system'),
@@ -2932,7 +2938,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     // A Core serves the owner's definition of the graphs it hosts to their
     // subscribers; fetched in the background, retried while it is missing.
     void ensureCoreHostedDefinition(this, localCgId, 'recorded');
-    const outcome = options.durable === true
+    const outcome = durable
       ? await this.persistCoreHostedPublicCgStrict(localCgId, numericStr, recordingGeneration)
       : 'recorded';
     // Nudge a reconcile now so the first hosted publish lands promptly; the

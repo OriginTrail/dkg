@@ -84,53 +84,77 @@ export function isCoreHostedPublicCgRecorded(
   return existing?.coreHosted === true && existing.onChainId === onChainId;
 }
 
-export type AckNamespaceEvidence =
-  | { source: 'numeric' | 'local' }
-  | { source: 'chain'; commitment: string };
+export type AckRecordingTarget = Readonly<{
+  contextGraphId: string;
+  localCgId: string;
+} & (
+  | { source: 'numeric' | 'local' | 'defer-id-validation' }
+  | { source: 'chain'; commitment: string }
+)>;
 
-type RetiringHost = { kind: 'retire'; row: ContextGraphSub; generation: number; id: string };
-export type RetirementRead = { host: RetiringHost; live: boolean };
-type Inspection = 'already-recorded' | 'namespace-conflict' | 'binding-pending' | 'dormant' | 'activating'
-  | RetiringHost | { kind: 'write'; hosted: ContextGraphSub; bind: boolean };
+interface HostingFacts {
+  installing: boolean;
+  predecessorInstalling(): boolean;
+  dormant: boolean;
+  numeric: boolean;
+  target?: AckRecordingTarget;
+  generation: number;
+  nameConflict(): boolean;
+  commitment(): string;
+  wireId(name: string): string;
+}
 
-/** Same eligibility check before and after every asynchronous read. */
+type EligibleHost = { existing?: ContextGraphSub; id: string; facts: HostingFacts };
+type HostingStop = 'already-recorded' | 'namespace-conflict' | 'binding-pending' | 'dormant' | 'activating';
+
+/** Read the same eligibility conditions on each side of an asynchronous boundary. */
 export function inspectCoreHosting(
-  existing: ContextGraphSub | undefined, id: string,
-  facts: {
-    installing: boolean; dormant: boolean; numeric: boolean; evidence?: AckNamespaceEvidence;
-    generation: number; nameConflict(): boolean; commitment(): string; wireId(name: string): string;
-  },
-  retirement?: RetirementRead,
-): Inspection {
+  existing: ContextGraphSub | undefined, id: string, facts: HostingFacts,
+): HostingStop | EligibleHost {
   if (facts.installing) return 'activating';
   if (isCoreHostedPublicCgRecorded(existing, id)) return 'already-recorded';
+  // Only a write can adopt the wire predecessor.
+  if (facts.predecessorInstalling()) return 'activating';
   if (facts.nameConflict()) return 'namespace-conflict';
   if (facts.dormant && !isAdmittedContextGraphSubscription(existing)) return 'dormant';
   if (existing?.subscribed) {
-    if (existing.onChainId === undefined && !facts.evidence && !facts.numeric) return 'binding-pending';
+    if (existing.onChainId === undefined && !facts.target && !facts.numeric) return 'binding-pending';
     if (existing.onChainId !== undefined && existing.onChainId !== id) return 'namespace-conflict';
   }
+  if (existing?.onChainId !== undefined && existing.onChainId !== id && facts.target?.source === 'local') {
+    return 'binding-pending';
+  }
+  return { existing, id, facts };
+}
+
+export function retirementCandidate({ existing, id, facts }: EligibleHost) {
+  return existing?.onChainId !== undefined && existing.onChainId !== id
+    ? { row: existing, id: existing.onChainId, generation: facts.generation }
+    : undefined;
+}
+
+export type RetirementRead = {
+  host: NonNullable<ReturnType<typeof retirementCandidate>>;
+  live: boolean;
+};
+
+/** Build exactly one write from the latest eligible row. */
+export function buildHostedSubscription(
+  { existing, id, facts }: EligibleHost, retirement?: RetirementRead,
+): ContextGraphSub | 'binding-pending' | 'namespace-conflict' {
   if (retirement) {
     const { host, live } = retirement;
     if (!existing || host.generation !== facts.generation || existing.onChainId !== host.id
       || !isContextGraphSubscriptionStoredAgain(host.row, existing)) return 'binding-pending';
     if (live) return 'namespace-conflict';
   }
-  const hosted: ContextGraphSub = existing ? { ...existing, coreHosted: true } : {
-    syncMode: 'always-on', subscribed: false, synced: false, coreHosted: true, onChainId: id,
-  };
-  if (existing?.onChainId !== undefined && existing.onChainId !== id) {
-    // A local ACK admission cannot authorize rebinding a different row.
-    if (facts.evidence?.source === 'local') return 'binding-pending';
-    if (!retirement) return { kind: 'retire', row: existing, id: existing.onChainId, generation: facts.generation };
+  if (!existing) return { syncMode: 'always-on', subscribed: false, synced: false, coreHosted: true, onChainId: id };
+  if (!retirement && existing.onChainId !== undefined && existing.onChainId !== id) return 'binding-pending';
+  const hosted = { ...existing, coreHosted: true };
+  if (retirement) {
     if (facts.numeric) delete hosted.onChainHash;
-    else {
-      const target = facts.commitment();
-      if (facts.evidence?.source === 'chain') {
-        if (facts.evidence.commitment !== target) return 'binding-pending';
-        hosted.onChainHash = target;
-      } else if (hosted.onChainHash && facts.wireId(hosted.onChainHash) !== target) return 'binding-pending';
-    }
+    else if (facts.target?.source === 'chain') hosted.onChainHash = facts.target.commitment;
+    else if (hosted.onChainHash && facts.wireId(hosted.onChainHash) !== facts.commitment()) return 'binding-pending';
   }
-  return { kind: 'write', hosted, bind: existing !== undefined };
+  return hosted;
 }

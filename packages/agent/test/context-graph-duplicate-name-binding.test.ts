@@ -282,6 +282,59 @@ describe('duplicate Context Graph name hash observations', () => {
     },
   );
 
+  it('keeps both rows if the target acquires a conflicting name during retirement', async () => {
+    const f = await fixture(true);
+    const retirement = Promise.withResolvers<boolean>();
+    const active = vi.spyOn(f.chain, 'isContextGraphActiveOnChain').mockImplementation(async id =>
+      id === BigInt(OWNED_ID) ? retirement.promise : true);
+    vi.spyOn(f.agent, 'readCoreHostedPublicCgAccessPolicy').mockResolvedValue(0);
+    const pending = f.internals.recordCoreHostedPublicCg(FOREIGN_ID, LOCAL_ID, { nudge: false });
+    const other = 'another-name';
+    let mapped: ContextGraphSub;
+    try {
+      await vi.waitFor(() => expect(active).toHaveBeenCalledWith(BigInt(OWNED_ID)));
+      mapped = f.internals.setContextGraphSubscription(other, {
+        ...f.subscription, onChainId: FOREIGN_ID, onChainHash: ethers.id(other),
+      }, { persist: false });
+    } finally { retirement.resolve(false); }
+    await expect(pending).resolves.toBe('namespace-conflict');
+    await f.drainPersistence();
+    expect(f.internals.subscribedContextGraphs.get(LOCAL_ID)).toBe(f.subscription);
+    expect(f.internals.subscribedContextGraphs.get(other)).toBe(mapped);
+    expect(f.internals.reconcileCursors.get(LOCAL_ID)).toBe(f.cursor);
+    expect(f.save).not.toHaveBeenCalled();
+  });
+
+  it('keeps successful fallback lookup local across the policy read and retry', async () => {
+    const f = await fixture(true);
+    f.internals.subscribedContextGraphs.delete(LOCAL_ID);
+    const nameRead = vi.spyOn(f.chain, 'getContextGraphNameHash').mockResolvedValue(null);
+    const lookup = Promise.withResolvers<string>();
+    const readLocal = vi.spyOn(f.agent, 'getContextGraphOnChainId').mockReturnValue(lookup.promise);
+    const policy = Promise.withResolvers<0>();
+    const gate = vi.spyOn(f.agent, 'readCoreHostedPublicCgAccessPolicy').mockReturnValue(policy.promise);
+    const ack = () => f.internals.ensureStorageAckVmPromotion({
+      contextGraphId: FOREIGN_ID, swmGraphId: LOCAL_ID, operation: 'publish',
+    });
+    const pending = ack();
+    let restored: ContextGraphSub;
+    try {
+      await vi.waitFor(() => expect(readLocal).toHaveBeenCalledOnce());
+      lookup.resolve(FOREIGN_ID);
+      await vi.waitFor(() => expect(gate).toHaveBeenCalledOnce());
+      restored = f.internals.setContextGraphSubscription(LOCAL_ID, {
+        ...f.subscription, onChainHash: undefined,
+      }, { persist: false });
+    } finally { lookup.resolve(FOREIGN_ID); policy.resolve(0); }
+    await expect(pending).resolves.toMatchObject({ ok: false, message: expect.stringContaining('no on-chain binding') });
+    await expect(ack()).resolves.toMatchObject({ ok: false });
+    await f.drainPersistence();
+    expect(nameRead).toHaveBeenCalledTimes(2);
+    expect(f.internals.subscribedContextGraphs.get(LOCAL_ID)).toBe(restored);
+    expect(restored.onChainId).toBe(OWNED_ID);
+    expect(f.save).not.toHaveBeenCalled();
+  });
+
   it('does not promote a local ACK binding into on-chain evidence across an awaited policy read', async () => {
     const f = await fixture(true);
     vi.spyOn(f.chain, 'isContextGraphActiveOnChain').mockImplementation(async id => id !== BigInt(OWNED_ID));

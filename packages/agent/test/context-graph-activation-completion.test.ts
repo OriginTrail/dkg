@@ -139,6 +139,10 @@ it.each(['before', 'during'])('defers a verified rebind when wire activation sta
   try {
     expect(a.contextGraphSubscriptionActivations.isInstalling(wire)).toBe(true);
     expect(a.resolveWireOnlyContextGraphSubscription(local)?.localId).toBe(wire);
+    a.coreHostedDurableRecords.add(`${local}\0${'5'}`);
+    await expect(a.ensureStorageAckVmPromotion({ contextGraphId: '5', swmGraphId: local, operation: 'publish' }))
+      .resolves.toEqual({ ok: true });
+    expect(a.subscribedContextGraphs.get(wire)).toBe(provisional);
     liveness.resolve(false);
     await expect(pending ?? ack())
       .resolves.toMatchObject({ ok: false, message: expect.stringContaining('being installed'), code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_UNAVAILABLE });
@@ -174,7 +178,7 @@ it.each(['in-flight', 'hosted', 'rollback', 'fresh'])('defers an ACK during inst
   const inFlight = mode === 'in-flight';
   const { a, row, id } = await fixture();
   vi.spyOn(a, 'vmReconcileEnabled').mockReturnValue(true);
-  vi.spyOn(a, 'checkStorageAckNamespaceBinding').mockResolvedValue({ source: 'local' });
+  vi.spyOn(a, 'checkStorageAckNamespaceBinding').mockResolvedValue({ contextGraphId: '7', localCgId: id, source: 'local' });
   const save = vi.spyOn(a, 'persistCoreHostedPublicCgStrict').mockResolvedValue('already-recorded');
   const entered = Promise.withResolvers<void>(), policy = Promise.withResolvers<number>();
   vi.spyOn(a, 'readCoreHostedPublicCgAccessPolicy').mockImplementation(() => {
