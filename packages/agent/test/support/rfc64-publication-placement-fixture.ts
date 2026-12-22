@@ -15,7 +15,7 @@ import type { ConfirmedCatalogTransactionEvidenceV1 } from '../../src/confirmed-
  * without sending one, the two chain-proof resolvers answer `recovered`, the recovery finalizer's
  * chain normalization answers as it does for a publish that is the asset's current version (the
  * test file mocks the normalizer module for that; see {@link recoveredNamedKaPublishV1}), and the
- * agent's own finalization handler gives a staged answer about the VM content and writes none.
+ * simulated finalization handler records confirmed metadata only when it reports promotion.
  * Queued publications retain normal created/promoted lifecycle metadata. Recovery must prove
  * and stamp their descriptors before finalizing, independently of deferred catalog placement.
  * Observer-only fixtures exercise catalog obligations without enqueueing a named publication.
@@ -46,6 +46,7 @@ import {
   TripleStoreAsyncLiftPublisher,
   generateAssertionCreatedMetadata,
   generateAssertionPromotedMetadata,
+  generateGraphKnowledgeAssetMetadata,
   type AsyncKnowledgeAssetVmPublishRecoveryEvidence,
   type AsyncLiftPublisherConfig,
   type KnowledgeAssetVmPublishRequest,
@@ -705,11 +706,27 @@ export function createPublicationPathV1(
   };
   const path: Pick<PublicationPathV1, 'materialization'> = { materialization: 'promoted' };
   vi.spyOn(agent, 'getContextGraphOnChainId').mockResolvedValue('1');
-  // Recovery asks the agent's own finalization handler whether the VM content is there; only that
-  // answer is staged.
-  vi.spyOn(agent.getOrCreateFinalizationHandler(), 'handleChainReconciledKC').mockImplementation(async () => {
-    fixture.record(`vm-materialization:${path.materialization}`);
-    return path.materialization;
+  // Recovery re-reads the confirmed version under the materialization lock.
+  // Simulate the durable result of promotion, leaving pending outcomes untouched.
+  vi.spyOn(agent.getOrCreateFinalizationHandler(), 'handleChainReconciledKC').mockImplementation(async input => {
+    const outcome = path.materialization;
+    fixture.record(`vm-materialization:${outcome}`);
+    if (outcome === 'promoted') {
+      const { contextGraphId, ual, batchId, merkleRoot } = input;
+      const entry = [...queued.values()].find(({ asset }) => asset.seal.kaUal === ual);
+      if (!entry) throw new Error('Missing queued asset for catalog recovery');
+      const { seal } = entry.asset;
+      const scope = createGraphKnowledgeAssetScope(ual, seal.assertionVersion!);
+      await agent.store.insert(generateGraphKnowledgeAssetMetadata({
+        contextGraphId, ual, assertionVersion: scope.assertionVersion, merkleRoot,
+        assertionGraph: knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.VerifiableMemory, scope),
+        publicTripleCount: Number(seal.publicTripleCount), privateTripleCount: Number(seal.privateTripleCount),
+        publisherPeerId: agent.peerId, timestamp: new Date(seal.finalizedAtIso),
+      }, { status: 'confirmed', confirmation: { kind: 'finalized-materialization', provenance: {
+        batchId, materializedVersion: { blockNumber: input.versionBlock, txIndex: 4 },
+      } } }));
+    }
+    return outcome;
   });
 
   const publisher = new TripleStoreAsyncLiftPublisher(agent.store, {

@@ -12,11 +12,12 @@ import { afterConfirmedGraphScopedVmPublishV1 } from './internal/confirmed-publi
 import { repairPublishedDescriptor, type PublishedDescriptorRepairInput } from './published-descriptor-repair.js';
 import { raceContextGraphBindingAgainstAbort } from './internal/context-graph-binding-abort.js';
 import { incompleteNamedKaLifecycleOwner } from './incomplete-named-ka-lifecycle.js';
-import { tryWithKeyedLocks, withMaterializationLock, readConfirmedGraphKnowledgeAssetMetadataEnvelope, assertionLifecycleWriteLockKey, type PromoteExecutionAuthority } from '@origintrail-official/dkg-publisher';
+import { tryWithKeyedLocks, readConfirmedGraphKnowledgeAssetMetadataEnvelope, assertionLifecycleWriteLockKey, type PromoteExecutionAuthority } from '@origintrail-official/dkg-publisher';
 
 import { createPromoteRetryableFailure, rejectUserAuthoredProtocolMetadata } from '@origintrail-official/dkg-publisher';
 import { isTransientInventorySignerFailure } from './internal/promote/share-inventory-signing-capability.js';
 import { resolvePromoteRecipientsWithinBound } from './internal/promote/assertion-promote-precommit.js';
+import { withRecoveryVmRead } from './internal/catalog-vm-read.js';
 import { takeQueuedPredecessor } from './internal/staged-update-retirement.js';
 import { retireLegacySwmAfterConfirmedLocalPublish } from './queued-publish-finalization.js';
 
@@ -4625,7 +4626,7 @@ export class PublishMethods extends DKGAgentBase {
           const retry = (reason: string): never => {
             throw Object.assign(new Error(`Named KA recovery will retry: ${reason}`), { code: KA_VM_RECOVERY_INCONSISTENT_CODE });
           };
-          await withMaterializationLock(contextGraphMetaUri(contextGraphId), ual, async () => {
+          await withRecoveryVmRead(this.store, contextGraphMetaUri(contextGraphId), ual, async () => {
             const current = await raceContextGraphBindingAgainstAbort(
               readConfirmedGraphKnowledgeAssetMetadataEnvelope(this.store, { contextGraphId, ual }), signal);
             throwIfRecoveryDeadlineReached(signal);
