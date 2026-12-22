@@ -1,4 +1,4 @@
-import { retainDetachedQuery } from '../query-read-admission-capability.js';
+import { retainDetachedQuery, retainingQueryReads } from '../query-read-admission-capability.js';
 import { graphCatalogFlightKey } from '../graph-catalog-flight-key.js';
 import { registerStoreRecoveryGeneration } from '../store-recovery-generation.js';
 import { isReadOnlyStoreOperation } from '../store-operation-outcome.js';
@@ -564,7 +564,9 @@ export class SparqlHttpStore implements TripleStore, BoundedQueryResponseCapabil
     // finished; a long one is streaming, so it is cancelled and its recovery
     // stays retained), see `relayAnswer`.
     const detach = policy.kind === 'detach-on-caller-abort'
-      && recoveryToken !== null
+      // A retained listing also owns generic requests through the HTTP
+      // answer or transport deadline. Only managed stores can be restarted.
+      && (recoveryToken !== null || retainingQueryReads())
       && policy.work.callerSignal !== undefined
       ? { work: policy.work, callerSignal: policy.work.callerSignal }
       : undefined;
@@ -650,7 +652,7 @@ export class SparqlHttpStore implements TripleStore, BoundedQueryResponseCapabil
         // withdrawn as soon as the server has visibly finished. A request whose
         // answer was cancelled (longer than the drain budget) or failed never
         // shows that, so its retention stays.
-        const retention = timeoutSignal.aborted
+        const retention = timeoutSignal.aborted || recoveryToken === null
           ? null
           : this.managedAbandonedWorkRecovery.retain(operation, deadline, recoveryToken);
         const settled = () => {

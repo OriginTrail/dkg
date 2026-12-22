@@ -1,73 +1,47 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { withRetainedQueryReads } from '@origintrail-official/dkg-storage';
+import { StorePriorityScheduler, withRetainedQueryReads } from '@origintrail-official/dkg-storage';
 import { runBoundedOperation } from '../../bounded-operation.js';
 import { approvalCandidate, readCandidate, APPROVED_METADATA_PENDING_JOIN_STATE, joinReads, type JoinQueries, type JoinReads } from './approved-member-metadata-pending.js';
-
-class JoinReadSlots {
-  constructor(private readonly limit: number) {}
-
-  private active = 0;
-  private readonly waiting = new Set<() => void>();
-
-  async process<T>(items: readonly T[], signal: AbortSignal, read: (item: T) => Promise<void>) {
-    let next = 0;
-    const consume = async () => {
-      while (next < items.length && !signal.aborted) {
-        const item = items[next++]!;
-        try { await this.run(signal, () => read(item)); }
-        catch { return; } // No space to queue, or listing cancelled.
-      }
-    };
-    await Promise.all(Array.from({ length: Math.min(items.length, this.limit) }, consume));
-  }
-
-  private async run<T>(signal: AbortSignal, work: () => Promise<T>): Promise<T> {
-    signal.throwIfAborted();
-    if (this.active < this.limit) this.active++;
-    else {
-      if (this.waiting.size >= this.limit) throw new Error('Join-state read queue full');
-      await new Promise<void>((resolve, reject) => {
-        const resume = () => {
-          signal.removeEventListener('abort', cancel);
-          resolve();
-        };
-        const cancel = () => {
-          this.waiting.delete(resume);
-          reject(signal.reason);
-        };
-        this.waiting.add(resume);
-        signal.addEventListener('abort', cancel, { once: true });
-      });
-    }
-    try {
-      signal.throwIfAborted();
-      return await work();
-    } finally {
-      const next = this.waiting.values().next().value;
-      if (next) {
-        this.waiting.delete(next);
-        next();
-      } else this.active--;
-    }
-  }
-}
 
 type ListingRow = { readonly id: string; readonly callerInvolved?: boolean };
 type Enriched<Row> = Row & { joinState?: typeof APPROVED_METADATA_PENDING_JOIN_STATE };
 
 export class ListingJoinState {
-  private readonly slots: JoinReadSlots;
+  private readonly slots: StorePriorityScheduler;
   private readonly progress = new Map<string, { next: string }>();
 
-  constructor(private readonly owner: JoinReads, private readonly limit: number) {
-    this.slots = new JoinReadSlots(limit);
+  constructor(private readonly limit: number) {
+    this.slots = new StorePriorityScheduler({
+      controlId: 'listing.join-reads', maxConcurrent: limit, queueLimits: limit,
+      ackReservedSlots: 0, healthReservedSlots: 0, normalReservedSlots: 0, backgroundReservedSlots: 0,
+    });
   }
 
-  async enrich<Row extends ListingRow>(
-    rows: readonly Row[], caller: string, ms: number, scope = '',
+  private async process<T>(items: readonly T[], signal: AbortSignal, read: (item: T, immediate: boolean) => Promise<void>) {
+    let next = 0;
+    // Only a slot available at the listing's start offers a full turn.
+    // A queued admission that times out remains first for the next call.
+    const available = this.limit - this.slots.snapshot.normalInflight;
+    const consume = async () => {
+      while (next < items.length && !signal.aborted) {
+        const index = next++;
+        try {
+          await this.slots.run('normal', 'join-state', () => read(items[index]!, index < available), signal);
+        } catch { return; } // Queue full or listing cancelled.
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(items.length, this.limit) }, consume));
+  }
+
+  bind(owner: JoinReads) {
+    return { enrich: <Row extends ListingRow>(rows: readonly Row[], caller: string, ms: number, scope?: string) =>
+      this.enrich(owner, rows, caller, ms, scope) };
+  }
+
+  private async enrich<Row extends ListingRow>(
+    owner: JoinReads, rows: readonly Row[], caller: string, ms: number, scope = '',
   ) {
-    const { owner } = this;
     const annotated: Enriched<Row>[] = rows.slice();
     const candidates = rows.flatMap((row, index) => {
       const approved = row.callerInvolved === false && approvalCandidate(owner, row.id, caller);
@@ -89,8 +63,8 @@ export class ListingJoinState {
     // waves can start the same unlucky row near the deadline forever.
     let admitted = 0;
     try {
-      await runBoundedOperation(signal => this.slots.process(work, signal, async item => {
-        if (admitted < this.limit) cursor.next = work[++admitted % work.length]!.row.id;
+      await runBoundedOperation(signal => this.process(work, signal, async (item, immediate) => {
+        if (immediate) cursor.next = work[++admitted % work.length]!.row.id;
         try {
           const pending = await withRetainedQueryReads(owner.store,
             () => readCandidate(owner, item.row.id, item.approved, signal), { signal });
@@ -111,9 +85,10 @@ export class ListingJoinState {
 
 export function listingJoinStates(limit: number) {
   const listings = new WeakMap<JoinQueries, ListingJoinState>();
-  return (owner: JoinQueries): ListingJoinState => {
+  return (owner: JoinQueries, getApprovedAgent: JoinReads['getApprovedAgent']) => {
     let listing = listings.get(owner);
-    if (!listing) listings.set(owner, listing = new ListingJoinState(joinReads(owner), limit));
-    return listing;
+    if (!listing) listings.set(owner, listing = new ListingJoinState(limit));
+    const reads = joinReads(owner, getApprovedAgent);
+    return listing.bind(reads);
   };
 }

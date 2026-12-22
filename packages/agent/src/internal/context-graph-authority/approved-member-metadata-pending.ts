@@ -44,20 +44,13 @@ export const APPROVED_METADATA_PENDING_JOIN_STATE = 'approved-metadata-pending' 
 export type JoinQueries = Pick<ApprovedMemberMetadataAgent, 'readRequesterJoinRequestState' | 'getOwnCgMetaFacts'> & { readonly store?: TripleStore };
 export type JoinReads = JoinQueries & { getApprovedAgent(id: string): string | undefined };
 
-const boundReads = new WeakMap<JoinQueries, JoinReads>();
-
-export function joinReads(queries: JoinQueries): JoinReads {
-  const cached = boundReads.get(queries);
-  if (cached) return cached;
-  const agent = queries as ApprovedMemberMetadataAgent;
-  const reads: JoinReads = {
+export function joinReads(queries: JoinQueries, getApprovedAgent: JoinReads['getApprovedAgent']): JoinReads {
+  return {
     get store() { return queries.store; },
-    getApprovedAgent: id => agent.localApprovedAgentByCG?.get(id),
+    getApprovedAgent,
     readRequesterJoinRequestState: (...args) => queries.readRequesterJoinRequestState(...args),
     getOwnCgMetaFacts: (...args) => queries.getOwnCgMetaFacts(...args),
   };
-  boundReads.set(queries, reads);
-  return reads;
 }
 
 interface ApprovedMemberMetadataAgent {
@@ -148,7 +141,7 @@ export async function readApprovedMemberMetadataPending(
   signal?: AbortSignal,
 ): Promise<ApprovedMemberMetadataPending | undefined> {
   const agent = agentObject as ApprovedMemberMetadataAgent;
-  const reads = joinReads(agent);
+  const reads = joinReads(agent, id => agent.localApprovedAgentByCG?.get(id));
   const approved = approvalCandidate(reads, contextGraphId, agentAddress);
   if (approved === undefined) return undefined;
   return readCandidate(reads, contextGraphId, approved, signal);

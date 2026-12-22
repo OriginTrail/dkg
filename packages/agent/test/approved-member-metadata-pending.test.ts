@@ -96,8 +96,7 @@ async function readCallerJoinState(
   owner: Parameters<typeof listingJoinStateOf>[0], approvals: Map<string, string>,
   row: { id: string; callerInvolved: boolean }, caller: string, budget: { ms: number },
 ) {
-  Object.assign(owner, { localApprovedAgentByCG: approvals });
-  const listing = listingJoinStateOf(owner);
+  const listing = listingJoinStateOf(owner, id => approvals.get(id));
   const result = await listing.enrich([row], caller, budget.ms);
   return { row: result.annotated[0]!, available: result.complete };
 }

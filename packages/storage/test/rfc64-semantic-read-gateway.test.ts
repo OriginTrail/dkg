@@ -636,7 +636,7 @@ describe('SyncSemanticStoreV1', () => {
         undefined,
         'query',
         ['SELECT {}'],
-        1_000, false,
+        1_000,
       );
     } finally {
       internals.respawnPromise = null;

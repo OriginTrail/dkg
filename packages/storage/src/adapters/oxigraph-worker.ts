@@ -3,7 +3,7 @@ import { serializableQueryOptions } from './serializable-query-options.js';
 import { registerStoreRecoveryGeneration, storeWorkerExecutionFailure } from '../store-recovery-generation.js';
 import { runTrackedStoreWrite } from '../tracked-store-write.js';
 import { assertSubjectAndInsertPayload } from '../atomic-subject-insert.js';
-import { retainingQueryReads } from '../query-read-admission-capability.js';
+import { retainDetachedQuery, retainingQueryReads } from '../query-read-admission-capability.js';
 import { Worker } from 'node:worker_threads';
 import { existsSync } from 'node:fs';
 import { sep } from 'node:path';
@@ -585,15 +585,11 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
     method: string,
     ...args: unknown[]
   ): Promise<T> {
-    return this.dispatch<T>(timeoutMs, signal, method, args);
-  }
-
-  private dispatch<T>(timeoutMs: number, signal: AbortSignal | undefined, method: string, args: unknown[], waitForRetirement = false): Promise<T> {
     if (this.respawnPromise) {
       const deadlineAt = timeoutMs > 0 ? performance.now() + timeoutMs : undefined;
-      return this.callAfterRespawn<T>(timeoutMs, deadlineAt, signal, method, args, waitForRetirement);
+      return this.callAfterRespawn<T>(timeoutMs, deadlineAt, signal, method, args);
     }
-    return this.postToWorker<T>(timeoutMs, signal, method, args, timeoutMs, waitForRetirement);
+    return this.postToWorker<T>(timeoutMs, signal, method, args, timeoutMs);
   }
 
   /**
@@ -608,7 +604,7 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
     deadlineAt: number | undefined,
     signal: AbortSignal | undefined,
     method: string,
-    args: unknown[], waitForRetirement: boolean,
+    args: unknown[],
   ): Promise<T> {
     while (this.respawnPromise) {
       const remainingMs = deadlineAt === undefined
@@ -635,7 +631,7 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
     if (deadlineAt !== undefined && remainingMs <= 0) {
       throw createOxigraphWorkerTimeoutError(method, timeoutMs);
     }
-    return this.postToWorker<T>(remainingMs, signal, method, args, timeoutMs, waitForRetirement);
+    return this.postToWorker<T>(remainingMs, signal, method, args, timeoutMs);
   }
 
   private postToWorker<T>(
@@ -643,7 +639,7 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
     signal: AbortSignal | undefined,
     method: string,
     args: unknown[],
-    configuredTimeoutMs = timeoutMs, waitForRetirement = false,
+    configuredTimeoutMs = timeoutMs,
   ): Promise<T> {
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
@@ -684,15 +680,18 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
         if (timer) clearTimeout(timer);
         if (signal && onAbort) signal.removeEventListener('abort', onAbort);
       };
-      // The listing has a separate deadline. Hold only this query's slot until
-      // its reply or worker exit, preserving the first observed cancellation.
-      let cancelled: Error | undefined;
-      const retire = () => { this.pending.delete(id); cleanup(); };
-      const fail = (error: Error) => { retire(); reject(cancelled ?? error); };
+      // A retained plan waits for the reply or worker exit. The query
+      // itself still reports its first timeout or cancellation promptly.
+      let release: (() => void) | undefined;
+      if (method === 'query' && retainingQueryReads()) {
+        retainDetachedQuery(new Promise<void>(done => { release = done; }));
+      }
+      const retire = () => { this.pending.delete(id); cleanup(); release?.(); };
+      const fail = (error: Error) => { retire(); reject(error); };
       const detach = (error: Error) => {
-        if (!waitForRetirement) return fail(error);
-        cancelled ??= error;
+        if (!release) return fail(error);
         cleanup();
+        reject(error);
       };
       if (timeoutMs > 0) {
         timer = setTimeout(() => detach(createOxigraphWorkerTimeoutError(method, configuredTimeoutMs)), timeoutMs);
@@ -700,7 +699,7 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
       }
       this.pending.set(id, {
         method, generation: this.recoveryGeneration,
-        resolve: (v) => { retire(); if (cancelled) reject(cancelled); else resolve(v as T); },
+        resolve: (v) => { retire(); resolve(v as T); },
         reject: fail,
       });
       try {
@@ -811,8 +810,8 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
     );
   }
   async query(sparql: string, options?: TripleStoreQueryOptions): Promise<QueryResult> {
-    return this.dispatch<QueryResult>(this.operationTimeoutMs, options?.signal, 'query',
-      [sparql, serializableQueryOptions(options)], retainingQueryReads());
+    return this.callWithTimeout<QueryResult>(this.operationTimeoutMs, options?.signal, 'query',
+      sparql, serializableQueryOptions(options));
   }
   async hasGraph(graphUri: string, options?: TripleStoreQueryOptions): Promise<boolean> {
     return this.callWithTimeout<boolean>(this.operationTimeoutMs, options?.signal, 'hasGraph', graphUri);

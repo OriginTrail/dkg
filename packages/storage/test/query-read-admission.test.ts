@@ -1,4 +1,4 @@
-import { asQueryReadAdmissionCapability } from '../src/query-read-admission-capability.js';
+import { asQueryReadAdmissionCapability, withRetainedQueryReads } from '../src/query-read-admission-capability.js';
 import { setImmediate } from 'node:timers/promises';
 import { withAdmittedReadCancellation } from '../src/admitted-read-cancellation.js';
 import { QueryReadAdmission } from '../src/query-read-admission.js';
@@ -20,6 +20,33 @@ function fixture(timeout = 2000) {
 function response() { return new Response(JSON.stringify({ head: { vars: [] }, results: { bindings: [] } })); }
 
 describe('query read admission', () => {
+  it('retains a Blazegraph listing admission across requester and metadata reads', async () => {
+    const { store, scheduler } = fixture();
+    const order: string[] = [];
+    const competitor = 'SELECT ?competitor WHERE {}';
+    let admit!: () => void, resume!: () => void;
+    const entered = new Promise<void>(resolve => { admit = resolve; });
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    const requester = 'SELECT ?requester WHERE {}', metadata = 'SELECT ?metadata WHERE {}';
+    vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
+      order.push(String(init.body));
+      if (order.length === 1) { admit(); await gate; }
+      return response();
+    }));
+    const run = vi.spyOn(scheduler, 'run');
+    const pending = withRetainedQueryReads(store, async () => {
+      await store.query(requester, options);
+      await store.query(metadata, options);
+      expect(order).toEqual([requester, metadata]);
+    }, options);
+    await entered;
+    const waiting = store.query(competitor, options);
+    resume();
+    await Promise.all([pending, waiting]);
+    expect(order).toEqual([requester, metadata, competitor]);
+    expect(run).toHaveBeenCalledTimes(2);
+  });
+
   it('keeps fresh authority and caller reads together behind the original lane, through decorators', async () => {
     const { store: adapter, scheduler } = fixture();
     const store = new ChangelogStore(new GraphSetIndexStore(new SharedMemoryLiteralBlobStore(adapter,
