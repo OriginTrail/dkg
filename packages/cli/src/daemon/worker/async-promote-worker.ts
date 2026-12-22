@@ -774,10 +774,10 @@ export function createPromoteWorkerSupervisor(config: PromoteWorkerConfig): Prom
         const summary = await config.agent.promoteQueue.recoverOnStartup();
         recovering = false;
         if (summary.reclaimed > 0 || summary.abandoned > 0) {
-          log(
-            `recoverOnStartup: reclaimed=${summary.reclaimed} abandoned=${summary.abandoned}`,
-          );
+          log(`recoverOnStartup: reclaimed=${summary.reclaimed} abandoned=${summary.abandoned}`);
         }
+        for (const record of summary.inspection ?? [])
+          log(`recoverOnStartup: manual inspection required ${JSON.stringify(record)}`);
         await runPostCommitRecoverySweep('startup');
         if (shuttingDown) {
           started = false;

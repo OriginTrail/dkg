@@ -125,7 +125,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
     config: AsyncPromoteQueueConfig = {},
   ) {
     this.graphUri = config.graphUri ?? DEFAULT_PROMOTE_CONTROL_GRAPH_URI;
-    this.leases = PromoteLeaseSchedule.for(store, this.graphUri);
+    this.leases = new PromoteLeaseSchedule(store, this.graphUri);
     this.admissions = PromoteAdmissionCoordinator.for(store, this.graphUri);
     this.admissionTimeoutMs = config.admissionTimeoutMs ?? 10_000;
     if (!Number.isFinite(this.admissionTimeoutMs) || this.admissionTimeoutMs <= 0) {
@@ -334,8 +334,10 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
       if (this.paused) return null;
 
       const now = this.now();
-      if (this.workScheduler && now < this.nextIdleClaimAt && !this.leases.due(now)) return null;
-      const { jobs, holders } = await this.leases.claimSnapshot(now, this.recovery);
+      const idle = !!this.workScheduler && now < this.nextIdleClaimAt;
+      const snapshot = await this.leases.claimSnapshot(now, this.recovery, idle);
+      if (!snapshot) return null;
+      const { jobs, holders } = snapshot;
       const candidates = jobs.filter((j) => {
         if (!isSupportedPromoteFormat(j.formatVersion)) return false;
         if (j.state === 'queued') return true;
@@ -451,7 +453,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
     });
   }
 
-  private async recoverExpiredJob(job: PromoteJob, now: number): Promise<keyof PromoteRecoverySummary | 'pending'> {
+  private async recoverExpiredJob(job: PromoteJob, now: number): Promise<'reclaimed' | 'abandoned' | 'pending'> {
     if (await this.abandonIfMissingStorageLane(job, now)) {
       return 'abandoned';
     }
@@ -644,11 +646,10 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
 
   private async writeJobWithEvidence(job: PromoteJob, durability: PromoteJobWriteDurability = 'flush'): Promise<PromotePersistenceResult> {
     this.nextIdleClaimAt = 0;
-    this.leases.include(job);
+    this.leases.invalidate();
     this.admissions.invalidate(job.jobId);
     const result = await persistPromoteJobWithEvidence(this.store, this.graphUri, job, durability);
     if (result.ok) this.admissions.observe(job);
-    else this.leases.invalidate();
     return result;
   }
 

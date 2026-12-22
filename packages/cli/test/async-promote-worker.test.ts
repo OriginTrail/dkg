@@ -1767,6 +1767,9 @@ describe('createPromoteWorkerSupervisor', () => {
     await recoverableQueue.recordCommitMarker(staleJobId, claimed!.lease!.claimToken, 'promoteStarted');
     nowFn += 60_000; // lease expired
 
+    const recover = recoverableQueue.recoverOnStartup.bind(recoverableQueue);
+    recoverableQueue.recoverOnStartup = async () => ({ ...await recover(),
+      inspection: [{ subject: 'urn:disputed', reason: 'conflicting-states' }] });
     const sup = createPromoteWorkerSupervisor({
       agent: { promoteQueue: recoverableQueue, assertion: { prepareQueuedShare: async (job: any) => ({ job }), promote: async () => ({ promotedCount: 1 }) } } as any,
       workerConcurrency: 1,
@@ -1780,6 +1783,7 @@ describe('createPromoteWorkerSupervisor', () => {
     expect((await recoverableQueue.getStats()).failed).toBe(1);
     expect((await recoverableQueue.getStats()).running).toBe(0);
     expect(logs.some((m) => m.includes('abandoned=1'))).toBe(true);
+    expect(logs.some(m => m.includes('urn:disputed') && m.includes('conflicting-states'))).toBe(true);
     await sup.stop();
   });
 

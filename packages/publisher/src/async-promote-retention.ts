@@ -1,3 +1,4 @@
+import { promoteRecordTerms } from './promote-records.js';
 /**
  * Retention of terminal async-promote (share) jobs: the core (OT-RFC-73 P10a, D-6, AC7).
  *
@@ -372,19 +373,14 @@ class ShareRetentionImpl implements ShareRetention {
         const startedAt = this.mono();
         b.phase = 'verify';
         const rows = expectBindings(await this.ctx.store.query(buildRetentionVerifyQuery(this.cfg.graphUri, slice.map(s => s.iri)), controlStoreOptions('share', VERIFY_SOURCE)));
-        const payloads = new Map<string, Set<string>>(), states = new Map<string, Set<string>>();
-        for (const row of rows) {
-          if (row['job'] === undefined) continue;
-          if (row['payload'] !== undefined) (payloads.get(row['job']) ?? payloads.set(row['job'], new Set()).get(row['job'])!).add(row['payload']);
-          if (row['state'] !== undefined) (states.get(row['job']) ?? states.set(row['job'], new Set()).get(row['job'])!).add(row['state']);
-        }
+        const records = promoteRecordTerms(rows, 'retention');
         const doomed: Array<{ row: SliceRow; entry: ShareRetentionJob }> = [];
         for (const c of slice) {
-          const payload = payloads.get(c.iri);
-          if (payload === undefined) { this.keep(b, c, keepPromoteRetention('vanished')); continue; }
+          const payload = records.get(c.iri)?.payloads;
+          if (!payload?.size) { this.keep(b, c, keepPromoteRetention('vanished')); continue; }
           const parsed = payload.size === 1 ? classifyJobPayload([...payload][0]!) : undefined;
           if (parsed?.kind !== 'job' || parsed.job.jobId !== c.jobId || !Number.isFinite(parsed.job.updatedAt)) { this.keep(b, c, keepPromoteRetention('unreadable')); continue; }
-          const stored = states.get(c.iri);
+          const stored = records.get(c.iri)?.states;
           if (stored === undefined || stored.size !== 1 || termString([...stored][0]) !== parsed.job.state) { this.keep(b, c, keepPromoteRetention('index_mismatch')); continue; }
           let decision;
           try { decision = decidePromoteRetention(parsed.job, now, this.cfg.policy, id => admissions.hasPendingJob(id)); }

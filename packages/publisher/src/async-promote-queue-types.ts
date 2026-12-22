@@ -250,7 +250,13 @@ export type PromoteSelector = Pick<PromoteRequest, 'contextGraphId' | 'subGraphN
  *                  inspects and either cancels or manually `recover()`s
  *                  after verifying SWM.
  */
+export interface PromoteRecordInspection {
+  subject: string;
+  reason: 'conflicting-states' | 'conflicting-payloads' | 'unreadable-payload' | 'subject-mismatch' | 'state-mismatch';
+}
+
 export interface PromoteRecoverySummary {
+  inspection?: PromoteRecordInspection[];
   reclaimed: number;
   abandoned: number;
 }

@@ -24,17 +24,16 @@ const LABEL_MAPPING: Readonly<Record<string, string>> = {
  * `listPage` pages are two reads each (+4), and `listForSelector` is one `selectorLookup` (+1). The post-commit sweep finds its one
  * candidate (`recoverPostCommit`, as before) and then decides it in a hold that reads the row again by subject
  * (`recoverPostCommit.payloads`, +1). A bound job's commit marker no longer flushes on its own (`commitMarkerDurability`), so
- * the atomic branch's inline `promoteStarted` makes one flush fewer (-1). The candidate read now covers running leases,
- * saving redundant warm recovery reads (three atomic, two fallback). Every other count is the pre-P4 capture.
+ * the atomic branch's inline `promoteStarted` makes one flush fewer (-1). Every other count is the pre-P4 capture.
  */
 const BASE = {
   atomic: {
-    total: 90,
+    total: 93,
     trace: {
       'background|publisher.queueUsage': 1,
       'normal|(unlabelled createGraph)': 1,
       'normal|(unlabelled flush)': 22,
-      'normal|publisher.asyncPromote': 64,
+      'normal|publisher.asyncPromote': 67,
       'normal|test.share': 2,
     },
     shape: {
@@ -49,7 +48,7 @@ const BASE = {
       'query|publisher.asyncPromote.list.payloads': 3,
       'query|publisher.asyncPromote.readJob': 10,
       'query|publisher.asyncPromote.reconcile': 1,
-      'query|publisher.asyncPromote.recoverExpired': 3,
+      'query|publisher.asyncPromote.recoverExpired': 6,
       'query|publisher.asyncPromote.recoverPostCommit': 1,
       'query|publisher.asyncPromote.recoverPostCommit.payloads': 1,
       'query|publisher.asyncPromote.selectorLookup': 1,
@@ -60,12 +59,12 @@ const BASE = {
     },
   },
   fallback: {
-    total: 93,
+    total: 95,
     trace: {
       'background|publisher.queueUsage': 1,
       'normal|(unlabelled createGraph)': 1,
       'normal|(unlabelled flush)': 18,
-      'normal|publisher.asyncPromote': 71,
+      'normal|publisher.asyncPromote': 73,
       'normal|test.share': 2,
     },
     shape: {
@@ -82,7 +81,7 @@ const BASE = {
       'query|publisher.asyncPromote.list.payloads': 3,
       'query|publisher.asyncPromote.readJob': 8,
       'query|publisher.asyncPromote.reconcile': 1,
-      'query|publisher.asyncPromote.recoverExpired': 3,
+      'query|publisher.asyncPromote.recoverExpired': 5,
       'query|publisher.asyncPromote.recoverPostCommit': 1,
       'query|publisher.asyncPromote.recoverPostCommit.payloads': 1,
       'query|publisher.asyncPromote.selectorLookup': 1,
@@ -120,12 +119,12 @@ async function record(variant: (typeof VARIANTS)[number], options: { pathOn: boo
 }
 
 describe.each(VARIANTS)('AC2 lane trace of the share workload, path off ($name branch)', (variant) => {
-  it('preserves the baseline workload except for the eliminated warm recovery reads', async () => {
+  it('equals the multiset the code before the tagging produced', async () => {
     const { calls, trace } = await record(variant, { pathOn: false });
-    const base = BASE[variant.name];
-    expect(trace).toEqual(base.trace);
-    expect(calls).toHaveLength(base.total);
-    expect(callShape(calls)).toEqual(base.shape);
+    expect(trace).toEqual(BASE[variant.name].trace);
+    expect(calls).toHaveLength(BASE[variant.name].total);
+    // Same store calls, same labels (after the mapping): nothing was added, dropped or relabelled apart from the reader.
+    expect(callShape(calls)).toEqual(BASE[variant.name].shape);
   });
 
   it('equals the untagged run, where controlQueue is removed at the store boundary', async () => {

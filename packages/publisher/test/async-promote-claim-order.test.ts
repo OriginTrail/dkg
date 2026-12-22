@@ -120,11 +120,16 @@ describe('claimNext order', () => {
 });
 
 describe('claimNext store sequence', () => {
-  it('recovers before a timed-out broad scan can occupy the FIFO worker', async () => {
-    const { queue, inner } = await seeded([
-      { id: 'expired', state: 'running', leaseExpiresAt: NOW - 1 },
-      { id: 'other', state: 'queued' }, { id: 'more', state: 'queued' },
-    ]);
+  it.each([false, true])('recovers before a timed-out broad scan can occupy the FIFO worker (warm=%s)', async warm => {
+    const { queue, inner } = await seeded([]);
+    if (warm) {
+      queue.workScheduling.attachScheduler({ onWorkAvailable() {} });
+      expect(await queue.claimNext('watcher')).toBeNull();
+    }
+    for (const job of [
+      row({ id: 'expired', state: 'running', leaseExpiresAt: NOW - 1 }),
+      row({ id: 'other', state: 'queued' }), row({ id: 'more', state: 'queued' }),
+    ]) await inner.insert(serializeJobRecord(job, DEFAULT_PROMOTE_CONTROL_GRAPH_URI).jobQuads);
     const timeout = new Error('active scan timed out');
     const read = inner.query.bind(inner);
     let blocked = false;
@@ -132,11 +137,12 @@ describe('claimNext store sequence', () => {
     inner.query = async (query, options) => {
       if (blocked) throw new Error('worker still executing timed-out scan');
       if (options?.source) scopes.push(options.source);
-      if (options?.source === 'publisher.asyncPromote.claimNext.candidates') {
+      const result = await read(query, options);
+      if (result.type === 'bindings' && result.bindings.some(binding => binding['job'] === jobSubject('other'))) {
         blocked = true;
         throw timeout;
       }
-      return read(query, options);
+      return result;
     };
     await expect(queue.claimNext('worker')).rejects.toBe(timeout);
     expect(scopes[0]).toBe('publisher.asyncPromote.recoverExpired');
@@ -145,6 +151,35 @@ describe('claimNext store sequence', () => {
     const job = await queue.getStatus('expired');
     expect(job?.state).toBe('queued');
     expect(job?.lease).toBeUndefined();
+  });
+
+  it('notices a shortened lease written through a different wrapper without a claim scan', async () => {
+    const { queue, recorder, inner, now, setNow } = await seeded([{ id: 'live', state: 'running' }]);
+    const writer = new TripleStoreAsyncPromoteQueue(recordShareStore(inner).store, { now, leaseMs: 50 });
+    queue.workScheduling.attachScheduler({ onWorkAvailable() {} });
+    expect(await queue.claimNext('watcher')).toBeNull();
+    await writer.heartbeat('live', 'other:live:t');
+    const offset = recorder.calls.length;
+    setNow(NOW + 51);
+    expect((await queue.claimNext('watcher'))?.jobId).toBe('live');
+    const calls = recorder.calls.slice(offset).map(call => call.source);
+    expect(calls[0]).toBe('publisher.asyncPromote.recoverExpired');
+    expect(calls.indexOf('publisher.asyncPromote.claimNext.candidates')).toBeGreaterThan(1);
+  });
+
+  it('reports and preserves a terminal sibling of an expired running job and reserves its lane', async () => {
+    const { queue, inner } = await seeded([
+      { id: 'conflict', state: 'running', leaseExpiresAt: NOW - 1, name: 'shared' },
+      { id: 'blocked', state: 'queued', name: 'shared' },
+    ]);
+    await inner.insert([{ graph: DEFAULT_PROMOTE_CONTROL_GRAPH_URI, subject: jobSubject('conflict'),
+      predicate: PROMOTE_STATE, object: '"failed"' }]);
+    const before = await retained(inner, 'conflict');
+    expect(before).toHaveLength(2);
+    expect(await queue.recoverOnStartup()).toEqual({ reclaimed: 0, abandoned: 0,
+      inspection: [{ subject: jobSubject('conflict'), reason: 'conflicting-states' }] });
+    expect(await queue.claimNext('worker')).toBeNull();
+    expect(await retained(inner, 'conflict')).toEqual(before);
   });
 
   it.each([[false, false], [false, true], [true, true]])(
@@ -215,6 +250,23 @@ describe('claimNext store sequence', () => {
     expect(await retained(inner, 'ambiguous')).toEqual(before);
   });
 
+  it.each(['conflicting-payloads', 'unreadable-payload', 'subject-mismatch', 'state-mismatch'])(
+    'surfaces %s on a running index without replacing the record', async reason => {
+      const { queue, inner } = await seeded([]);
+      const graph = DEFAULT_PROMOTE_CONTROL_GRAPH_URI;
+      const subject = jobSubject('check');
+      const job = row({ id: reason === 'subject-mismatch' ? 'different' : 'check',
+        state: reason === 'state-mismatch' ? 'queued' : 'running', leaseExpiresAt: NOW - 1 });
+      const payload = serializeJobRecord(job, graph).jobQuads.find(q => q.predicate === PROMOTE_PAYLOAD)!.object;
+      const values = reason === 'conflicting-payloads' ? [payload, '"bad"'] : [reason === 'unreadable-payload' ? '"bad"' : payload];
+      await inner.insert([{ graph, subject, predicate: PROMOTE_STATE, object: '"running"' },
+        ...values.map(object => ({ graph, subject, predicate: PROMOTE_PAYLOAD, object }))]);
+      const before = await retained(inner, 'check');
+      expect((await queue.recoverOnStartup()).inspection).toEqual([{ subject, reason }]);
+      expect(await retained(inner, 'check')).toEqual(before);
+    },
+  );
+
   it('leaves a mismatched state index untouched while recovering a consistent expired row', async () => {
     const { queue, inner } = await seeded([]);
     expect(await queue.claimNext('worker')).toBeNull();
@@ -246,6 +298,18 @@ describe('claimNext store sequence', () => {
     await queue.heartbeat('expired', claimed!.lease!.claimToken);
     const calls = recorder.calls.map(call => call.source);
     expect(calls.indexOf('publisher.asyncPromote.writeJob')).toBeLessThan(calls.indexOf('publisher.asyncPromote.claimNext.candidates'));
+  });
+
+  it('keeps recovery first on stores with only process-local revision coverage', async () => {
+    const { inner, recorder } = await seeded([]);
+    Object.defineProperty(inner, 'writeRevisionCoverage', { value: 'process-local' });
+    const reader = new TripleStoreAsyncPromoteQueue(recorder.store, { now: () => NOW });
+    await reader.claimNext('worker');
+    const before = recorder.calls.length;
+    await recorder.mark('claim', () => reader.claimNext('worker'));
+    expect(recorder.calls.slice(before).map(call => call.source)).toEqual([
+      'publisher.asyncPromote.recoverExpired', 'publisher.asyncPromote.claimNext.candidates',
+    ]);
   });
 
   it('uses one active query on a warm poll with no lease due', async () => {

@@ -1,4 +1,4 @@
-import type { TripleStore } from '@origintrail-official/dkg-storage';
+import { asGraphWriteRevisionSource, type TripleStore } from '@origintrail-official/dkg-storage';
 import type { PromoteJob, PromoteRecoverySummary } from './async-promote-queue-types.js';
 
 import { readWorkerSnapshot } from './promote-worker-snapshot.js';
@@ -6,41 +6,44 @@ import { countLeaseRecovery } from './async-promote-recovery-policy.js';
 
 export interface RecoveryWork {
   observe(job: PromoteJob): void;
-  recover(job: PromoteJob, now: number): Promise<keyof PromoteRecoverySummary | 'pending'>;
+  recover(job: PromoteJob, now: number): Promise<'reclaimed' | 'abandoned' | 'pending'>;
 }
 
-// Different wrappers can share the graph mutex and the underlying FIFO store.
-// Only the last observer can skip recovery. Eviction costs one narrow read and
-// retains neither the queue nor the store for an inactive graph.
-const lastObserver = new Map<string, symbol>();
-const workers = new WeakMap<TripleStore, Map<string, PromoteLeaseSchedule>>();
+// Only an unchanged, all-writer revision can authorize a warm read. The
+// bounded entry owns both the observation and its lease expiry deadline.
+const hints = new Map<string, { owner: symbol; revision: number; next: number }>();
+const identities = new WeakMap<TripleStore, symbol>();
 
-// Accessed under the same graph lock as claims. A failed scan or uncertain
-// write must leave the next worker on the running-only recovery path.
 export class PromoteLeaseSchedule {
-  static for(store: TripleStore, graph: string): PromoteLeaseSchedule {
-    let graphs = workers.get(store);
-    if (!graphs) { graphs = new Map(); workers.set(store, graphs); }
-    let schedule = graphs.get(graph);
-    if (!schedule) { schedule = new PromoteLeaseSchedule(store, graph); graphs.set(graph, schedule); }
-    return schedule;
+  private readonly owner: symbol;
+  private readonly revisions;
+
+  constructor(private readonly store: TripleStore, private readonly graph: string) {
+    this.owner = identities.get(store) ?? Symbol();
+    identities.set(store, this.owner);
+    this.revisions = asGraphWriteRevisionSource(store);
   }
 
-  readonly #identity = Symbol();
-  #next = 0;
-
-  private constructor(private readonly store: TripleStore, private readonly graph: string) {}
-
-  due(now: number): boolean { return lastObserver.get(this.graph) !== this.#identity || now >= this.#next; }
-  invalidate(): void { lastObserver.delete(this.graph); this.#next = 0; }
-
-  include(job: PromoteJob): void {
-    if (lastObserver.get(this.graph) !== this.#identity) this.invalidate();
-    if (job.state === 'running') this.#next = Math.min(this.#next, job.lease?.expiresAt ?? 0);
+  private revision(): number | undefined {
+    if (this.revisions?.writeRevisionCoverage !== 'all-writers') return;
+    const revision = this.revisions.getWriteRevision(this.graph);
+    return revision.stable ? revision.generation : undefined;
   }
 
-  async claimSnapshot(now: number, work: RecoveryWork) {
-    if (this.due(now)) await this.recoverRunning(now, work);
+  private due(now: number): boolean {
+    const hint = hints.get(this.graph);
+    return !hint || hint.owner !== this.owner || now >= hint.next || hint.revision !== this.revision();
+  }
+
+  invalidate(): void { hints.delete(this.graph); }
+
+  async claimSnapshot(now: number, work: RecoveryWork, idle: boolean) {
+    // Idle readers still check changed leases. Only actual recovery needs
+    // an early candidate scan before the independent idle deadline.
+    if (this.due(now)) {
+      const summary = await this.recoverRunning(now, work);
+      if (idle && !summary.reclaimed && !summary.abandoned) return null;
+    } else if (idle) return null;
     return (await this.#scan('active', now, work)).snapshot;
   }
 
@@ -50,6 +53,7 @@ export class PromoteLeaseSchedule {
 
   async #scan(scope: 'active' | 'running', now: number, work: RecoveryWork) {
     this.invalidate();
+    const revision = this.revision();
     const read = async () => {
       const snapshot = await readWorkerSnapshot(this.store, this.graph, scope);
       for (const job of snapshot.jobs) work.observe(job);
@@ -58,9 +62,11 @@ export class PromoteLeaseSchedule {
     const before = await read();
     const { next, changed, summary } = await this.#reconcile(now, before.recoverable, work);
     const snapshot = changed && scope === 'active' ? await read() : before;
-    this.#next = next;
-    if (lastObserver.size >= 512) lastObserver.delete(lastObserver.keys().next().value!);
-    lastObserver.set(this.graph, this.#identity);
+    if (before.inspection.length) summary.inspection = before.inspection;
+    if (revision !== undefined && !changed && this.revision() === revision) {
+      if (hints.size >= 512) hints.delete(hints.keys().next().value!);
+      hints.set(this.graph, { owner: this.owner, revision, next });
+    }
     return { snapshot, summary };
   }
 
