@@ -295,6 +295,8 @@ describe('isNoCatchupJobReply', () => {
   });
 
   it.each([
+    ['missing error on coded absence', 404, { code: 'CATCHUP_GRAPH_JOB_NOT_FOUND' }],
+    ['wrong error on coded absence', 404, { code: 'CATCHUP_GRAPH_JOB_NOT_FOUND', error: 'Not found' }],
     ['a dangling graph index', 404, { code: 'CATCHUP_GRAPH_JOB_EVICTED', error: 'Indexed catch-up job unavailable' }],
     ['a contradictory eviction code', 404, { code: 'CATCHUP_GRAPH_JOB_EVICTED', error: NO_CATCHUP_JOB_ERROR }],
     ['another status with the same message', 400, { error: NO_CATCHUP_JOB_ERROR }],

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { legacyMissing } from '../qa/devnet-subscription-legacy.mjs';
+import { legacyMissing, verifiedLegacyBuilds } from '../qa/devnet-subscription-legacy.mjs';
 import { decodeCaptureFrame } from '../qa/capture-frame.mjs';
 import { subscriptionFlow, curlRequest } from '../qa/devnet-subscription.mjs';
 import { execFile } from 'node:child_process';
@@ -24,6 +24,8 @@ for (const [status, body, expected, build, lookupFailure] of [
   [403, legacy, undefined, release, 'truncated'],
   [403, legacy, 'denied', release],
   [403, legacy, 'denied', previous],
+  [403, legacy, 'denied', { version: '10.2.0', commit: '993908eea3013942ae36a08fafefd59a35af161d' }],
+  [403, legacy, undefined, { version: '10.2.0', commit: previous.commit }],
   [403, legacy, undefined, { ...previous, commit: release.commit }],
   [403, { error: 'no access' }, undefined, previous],
   [403, { error: `Your agent (0x${'a'.repeat(40)}) is not authorized to read this project. Ask the curator to invite you first.` }, 'denied', release],
@@ -103,7 +105,42 @@ const transferred = (status, dataSynced, sharedMemorySynced) => poll(status, { r
 const probe = 'probe';
 const read = 'probe catchup';
 const retry = 'probe catchup sleep probe';
+test('an explicitly configured older build must match the complete pin', async () => {
+  const commit = '1'.repeat(40);
+  const legacyBuilds = verifiedLegacyBuilds('10.1.0@' + commit);
+  const subscribe = (sha, body = legacy) => subscriptionFlow({ graph: 'cg', legacyBuilds,
+    request: async ({ path }) => path === '/api/status'
+      ? response(200, { version: '10.1.0', commit: sha }) : response(403, body),
+  }).subscribe();
+  assert.deepEqual(await subscribe(commit), { kind: 'denied' });
+  await assert.rejects(subscribe(previous.commit), /HTTP 403/);
+  await assert.rejects(subscribe(commit, { error: 'not authorized' }), /HTTP 403/);
+  assert.throws(() => verifiedLegacyBuilds('10.1.0@abc'), /Invalid/);
+  assert.throws(() => verifiedLegacyBuilds('10.2.2@' + commit), /conflicting/);
+});
+
+test('refusal polls the replacement job and rejects transferred data there', async () => {
+  const calls = [];
+  const replies = [admission, poll('failed'), response(200, subscribed('job-b')),
+    response(200, job('job-b', 'denied', { result: { dataSynced: 0, sharedMemorySynced: 5 } }))];
+  const flow = subscriptionFlow({ graph: 'cg', sleep: async () => {}, request: async ({ path }) => {
+    calls.push(path);
+    return replies.shift();
+  } });
+  await assert.rejects(flow.expectRefusal({ timeoutSeconds: 10, intervalSeconds: 0 }), /sharedMemorySynced=5/);
+  assert.deepEqual(calls, ['a', 'b'].flatMap(id => ['/api/context-graph/subscribe',
+    '/api/sync/catchup-status?contextGraphId=cg&jobId=job-' + id]));
+});
+
 const scenarios = [
+  ...[401, 200].flatMap(status => {
+    const invalid = { exit: 0, status, text: 'proxy response' };
+    const error = new RegExp('Invalid daemon response .*HTTP ' + status);
+    return [
+      { name: 'non-JSON subscription ' + status, replies: [invalid], trace: probe, exit: 1, error },
+      { name: 'non-JSON poll ' + status, replies: [admission, invalid], trace: read, exit: 1, error },
+    ];
+  }),
   { name: 'direct denial', replies: [refuse], trace: probe, exit: 0 },
   { name: 'wrong admission', approved: true, replies: [refuse], trace: probe, exit: 1, error: /observed denied/ },
   { name: 'authority catches up', approved: true, replies: [busy, admission], trace: 'probe sleep probe', exit: 0 },

@@ -9,7 +9,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { graphJobMissing, graphJobEvicted, pinnedJobMissing } from '../../../packages/cli/scripts/catchup-status-wire.mjs';
-import { legacyDenial, legacyMissing } from './devnet-subscription-legacy.mjs';
+import { legacyDenial, legacyMissing, verifiedLegacyBuilds } from './devnet-subscription-legacy.mjs';
 const exhausted = message => Object.assign(new Error(message), { exitCode: 2 });
 
 const capture = fileURLToPath(new URL('../../devnet-observation-helpers.sh', import.meta.url));
@@ -45,12 +45,14 @@ function daemonCode(data) {
 }
 
 function decode(reply) {
-  const data = JSON.parse(reply.text);
-  if (!data || Array.isArray(data) || typeof data !== 'object') throw new Error('Invalid daemon response');
+  let data;
+  try { data = JSON.parse(reply.text); }
+  catch { throw new Error('Invalid daemon response (HTTP ' + reply.status + ')'); }
+  if (!data || Array.isArray(data) || typeof data !== 'object') throw new Error('Invalid daemon response (HTTP ' + reply.status + ')');
   return data;
 }
 
-export function subscriptionFlow({ graph, request, now = () => performance.now() / 1000,
+export function subscriptionFlow({ graph, request, legacyBuilds, now = () => performance.now() / 1000,
   sleep = seconds => wait(seconds * 1000), subscribeTimeout = 150, statusTimeout = 30 }) {
   function refusalBudget(seconds) {
     const end = now() + seconds;
@@ -101,16 +103,14 @@ export function subscriptionFlow({ graph, request, now = () => performance.now()
     if (reply.status === 403 && await legacyDenial(data, async () => {
       const build = await send({ path: '/api/status', timeout: statusTimeout });
       return !build.exit && build.status === 200 ? decode(build) : null;
-    })) return { kind: 'denied' };
+    }, legacyBuilds)) return { kind: 'denied' };
     throw new Error('Unexpected subscription response (HTTP ' + reply.status + ')' + daemonCode(data));
   }
 
   /**
    * @typedef {{kind: 'transient', observation: string}
    *   | {kind: 'missing', observation: string}
-   *   | {kind: 'active' | 'interrupted' | 'done' | 'denied' | 'partial' | 'unexpected',
-   *     observation: string, status: string, data: object,
-   *     dataSynced?: number, sharedMemorySynced?: number}} CatchupObservation
+   *   | {kind: 'job', observation: string, status: string, data: object}} CatchupObservation
    */
   const targetFor = job => job ? { kind: 'pinned', job } : { kind: 'graph' };
 
@@ -144,11 +144,7 @@ export function subscriptionFlow({ graph, request, now = () => performance.now()
       throw new Error('Catch-up did not match the requested graph and job');
     }
     const status = Object.hasOwn(data, 'jobStatus') ? data.jobStatus : data.status;
-    const state = ['queued', 'running'].includes(status) ? 'active'
-      : ['failed', 'deferred', 'unreachable'].includes(status) ? 'interrupted'
-      : ['done', 'denied', 'partial'].includes(status) ? status : 'unexpected';
-    const { dataSynced, sharedMemorySynced } = data.result ?? {};
-    return { kind: state, status, data, dataSynced, sharedMemorySynced, observation: 'job ' + (data.jobId ?? job) + ' ' + status };
+    return { kind: 'job', status, data, observation: 'job ' + (data.jobId ?? job) + ' ' + status };
   }
 
   const checkDenied = (job, timeout, interval) => pollDenied(job, refusalBudget(timeout).catchup, interval);
@@ -161,15 +157,16 @@ export function subscriptionFlow({ graph, request, now = () => performance.now()
         await phase.wait(interval);
         continue;
       }
-      const { kind: state, status, dataSynced, sharedMemorySynced } = result;
+      const { status } = result;
+      const { dataSynced, sharedMemorySynced } = result.data.result ?? {};
       const counts = [dataSynced, sharedMemorySynced];
-      if (state === 'active' && counts.every(n => n == null || n === 0)) {
+      if (['queued', 'running'].includes(status) && counts.every(n => n == null || n === 0)) {
         await phase.wait(interval);
         continue;
       }
       if (counts.every(n => n === 0)) {
-        if (state === 'denied') return 'denied';
-        if (state === 'interrupted') return 'retry-subscription';
+        if (status === 'denied') return 'denied';
+        if (['failed', 'deferred', 'unreachable'].includes(status)) return 'retry-subscription';
       }
       throw new Error('Catch-up ' + status + ' (dataSynced=' + dataSynced + ', sharedMemorySynced=' + sharedMemorySynced + ')');
     }
@@ -223,9 +220,10 @@ export function subscriptionFlow({ graph, request, now = () => performance.now()
     for (let attempt = 1; attempt <= polls; attempt++) {
       const result = await poll(target);
       last = result.observation;
-      if (result.kind === 'done') return { ...result.data, status: result.status };
+      if (result.kind === 'job' && result.status === 'done') return { ...result.data, status: result.status };
       let delay = intervalSeconds;
-      if (['missing', 'partial', 'interrupted'].includes(result.kind)) {
+      if (result.kind === 'missing' || (result.kind === 'job'
+        && ['failed', 'deferred', 'unreachable', 'partial'].includes(result.status))) {
         if (attempt === polls) break;
         if (replacements >= 3) throw new Error('Approved catch-up kept failing after ' + last);
         const next = await subscribe({ spacing: intervalSeconds });
@@ -235,7 +233,7 @@ export function subscriptionFlow({ graph, request, now = () => performance.now()
         } else if (next.kind === 'pending') {
           delay = delayUntilRetry(next);
         } else throw new Error('Expected a replacement job');
-      } else if (!['transient', 'active'].includes(result.kind)) {
+      } else if (result.kind === 'job' && !['queued', 'running'].includes(result.status)) {
         throw new Error('Unexpected approved catch-up status ' + result.status);
       }
       if (attempt < polls) await waitForAuthority(delay);
@@ -257,7 +255,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     if (![subscribeTimeout, statusTimeout].every(n => n === undefined || (Number.isFinite(n) && n >= 0.001))) {
       throw new Error('Invalid request timeout');
     }
-    const flow = subscriptionFlow({ graph, request: curlRequest(node, process.env.TOKEN), subscribeTimeout, statusTimeout });
+    const legacyBuilds = verifiedLegacyBuilds(process.env.DEVNET_LEGACY_DENIAL_BUILDS);
+    const flow = subscriptionFlow({ graph, request: curlRequest(node, process.env.TOKEN), subscribeTimeout, statusTimeout, legacyBuilds });
     const intervalSeconds = +interval;
     if (mode === 'approved') console.log(JSON.stringify(await flow.approvedCatchup({ polls: +limit, intervalSeconds })));
     else if (mode === 'refusal') await flow.expectRefusal({ timeoutSeconds: +limit, intervalSeconds });

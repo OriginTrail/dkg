@@ -797,7 +797,7 @@ export async function handleQueryRoutes(ctx: RequestContext): Promise<void> {
     };
     const result = await lookupCatchupStatus(agent, catchupTracker, contextGraphId, jobIdParam, caller);
     if (result.kind !== 'found') {
-      if (jobIdParam !== null) return jsonResponse(res, 404, pinnedJobMissing(jobIdParam));
+      if (result.kind === 'pinned-missing') return jsonResponse(res, 404, pinnedJobMissing(result.jobId));
       return jsonResponse(res, 404, result.kind === 'evicted' ? graphJobEvicted : graphJobMissing);
     }
     const { job } = result;
