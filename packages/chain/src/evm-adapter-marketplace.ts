@@ -647,24 +647,24 @@ export class MarketplaceMethods extends EVMChainAdapterBase {
     const [{ endEpoch }, epoch] = await Promise.all([this.readKnowledgeAssetUpdateContext(kas, kaId), paidIn().catch(() => undefined)]);
     return { ...txResultOf(receipt), tokenAmount, endEpoch: Number(endEpoch), ...(epoch === undefined ? {} : { epoch }) };
   }
-  async settlementSnapshot() { return this.readSettlement('hash'); }
-  async confirmedSettlement() { return this.readSettlement('height'); }
-  private async readSettlement(mode: 'hash' | 'height') {
+  async settlementSnapshot() {
     await this.init();
-    return settlementReader(this.hubAddress, (label, read) => this.readTipProvider(label, read), mode);
+    return settlementReader(this.hubAddress, (label, read) => this.readTipProvider(label, read), 'hash');
+  }
+  async confirmedSettlement() {
+    await this.init();
+    return settlementReader(this.hubAddress, (label, read) => this.readTipProvider(label, read), 'height');
   }
   async budgetLeft(subscriptionId: string, budgetIndex: number): Promise<bigint> {
     await this.init();
     const qs = await this.resolveContract('QueryInferenceSettlement');
     return BigInt(await this.readContract(qs, 'queryInferenceSettlement.budgetLeft', 'budgetLeft', subscriptionId, budgetIndex));
   }
-
   async stakeFactor(identityId: bigint): Promise<bigint> {
     await this.init();
     const qs = await this.resolveContract('QueryInferenceSettlement');
     return BigInt(await this.readContract(qs, 'queryInferenceSettlement.stakeFactor', 'stakeFactor', identityId));
   }
-
   async epochPool(epoch: number): Promise<bigint> {
     await this.init();
     const qs = await this.resolveContract('QueryInferenceSettlement');
