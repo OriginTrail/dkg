@@ -1,0 +1,164 @@
+{
+  "numTotalTestSuites": 4,
+  "numPassedTestSuites": 2,
+  "numFailedTestSuites": 2,
+  "numPendingTestSuites": 0,
+  "numTotalTests": 11,
+  "numPassedTests": 0,
+  "numFailedTests": 1,
+  "numPendingTests": 10,
+  "numTodoTests": 0,
+  "snapshot": {
+    "added": 0,
+    "failure": false,
+    "filesAdded": 0,
+    "filesRemoved": 0,
+    "filesRemovedList": [],
+    "filesUnmatched": 0,
+    "filesUpdated": 0,
+    "matched": 0,
+    "total": 0,
+    "unchecked": 0,
+    "uncheckedKeysByFile": [],
+    "unmatched": 0,
+    "updated": 0,
+    "didUpdate": false
+  },
+  "startTime": 1797926985858,
+  "success": false,
+  "testResults": [
+    {
+      "assertionResults": [
+        {
+          "ancestorTitles": [
+            "answering a request to replay a graph's catalog heads"
+          ],
+          "fullName": "answering a request to replay a graph's catalog heads makes the peer a follower even when the replay is answered busy",
+          "status": "skipped",
+          "title": "makes the peer a follower even when the replay is answered busy",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "answering a request to replay a graph's catalog heads"
+          ],
+          "fullName": "answering a request to replay a graph's catalog heads makes the peer a follower before its replay runs, and says what the replay announced",
+          "status": "skipped",
+          "title": "makes the peer a follower before its replay runs, and says what the replay announced",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "answering a request to replay a graph's catalog heads"
+          ],
+          "fullName": "answering a request to replay a graph's catalog heads says nothing for a replay that announced nothing",
+          "status": "skipped",
+          "title": "says nothing for a replay that announced nothing",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "answering a request to replay a graph's catalog heads"
+          ],
+          "fullName": "answering a request to replay a graph's catalog heads keeps the peer a follower, and warns, when its replay fails",
+          "status": "skipped",
+          "title": "keeps the peer a follower, and warns, when its replay fails",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "answering a request to replay a graph's catalog heads"
+          ],
+          "fullName": "answering a request to replay a graph's catalog heads leaves the logging to the request that queued a replay another one joins",
+          "status": "skipped",
+          "title": "leaves the logging to the request that queued a replay another one joins",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "answering a request to replay a graph's catalog heads"
+          ],
+          "fullName": "answering a request to replay a graph's catalog heads records no follower for a graph under another policy, or one this node holds none for",
+          "status": "skipped",
+          "title": "records no follower for a graph under another policy, or one this node holds none for",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "answering a request to replay a graph's catalog heads"
+          ],
+          "fullName": "answering a request to replay a graph's catalog heads passes on a peer the request made a follower: not one it already counted, nor one it did not record",
+          "status": "skipped",
+          "title": "passes on a peer the request made a follower: not one it already counted, nor one it did not record",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "a peer that gave no answer to this node's replay request"
+          ],
+          "fullName": "a peer that gave no answer to this node's replay request is said at debug with its reason, and the error is handed back to throw",
+          "status": "skipped",
+          "title": "is said at debug with its reason, and the error is handed back to throw",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "an agent answering a peer's replay request it cannot serve now"
+          ],
+          "fullName": "an agent answering a peer's replay request it cannot serve now answers busy and still counts the requesting peer among the graph's followers",
+          "status": "skipped",
+          "title": "answers busy and still counts the requesting peer among the graph's followers",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "an agent answering a peer's replay request it cannot serve now"
+          ],
+          "fullName": "an agent answering a peer's replay request it cannot serve now tells its change notifier of a peer the request made a follower, once",
+          "status": "skipped",
+          "title": "tells its change notifier of a peer the request made a follower, once",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "an agent answering a peer's replay request it cannot serve now"
+          ],
+          "fullName": "an agent answering a peer's replay request it cannot serve now GH-3502: a change before the first replay after an empty owner restart triggers the real notice receiver",
+          "status": "failed",
+          "title": "GH-3502: a change before the first replay after an empty owner restart triggers the real notice receiver",
+          "duration": 1470.793583999999,
+          "failureMessages": [
+            "AssertionError: GH-3502: late replay must trigger a fresh owner pull without another write or resubscribe: expected \"syncSharedMemoryFromPeerDetailed\" to be called with arguments: [ \u2026(3) ]\n\nNumber of calls: 0\n\n    at Proxy.<anonymous> (file://<checkout>/node_modules/.pnpm/@vitest+expect@4.1.12/node_modules/@vitest/expect/dist/index.js:1487:10)\n    at Proxy.<anonymous> (file://<checkout>/node_modules/.pnpm/@vitest+expect@4.1.12/node_modules/@vitest/expect/dist/index.js:1156:15)\n    at Proxy.methodWrapper (file://<checkout>/node_modules/.pnpm/chai@6.2.2/node_modules/chai/index.js:1700:25)\n    at <checkout>/packages/agent/test/rfc64-catalog-head-replay-peers.test.ts:232:8\n    at processTicksAndRejections (node:internal/process/task_queues:103:5)\n    at file://<checkout>/node_modules/.pnpm/@vitest+runner@4.1.12/node_modules/@vitest/runner/dist/chunk-artifact.js:1903:20"
+          ],
+          "meta": {},
+          "tags": []
+        }
+      ],
+      "startTime": 1797926996355,
+      "endTime": 1797926997825.7937,
+      "status": "failed",
+      "message": "",
+      "name": "<checkout>/packages/agent/test/rfc64-catalog-head-replay-peers.test.ts"
+    }
+  ]
+}
