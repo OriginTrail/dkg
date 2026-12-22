@@ -52,14 +52,14 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-async function fixture(role: 'member' | 'host', options: { target?: 'member' | 'host'; foreign?: boolean; reverse?: boolean; ordinal?: number } = {}) {
+async function fixture(role: 'member' | 'host', options: { target?: 'member' | 'host'; foreign?: boolean; reverse?: boolean; ordinal?: number; ack?: boolean } = {}) {
   const saved: ContextGraphSubscriptionRecord = {
     id: LOCAL, subscribed: options.target !== 'host', coreHosted: options.target === 'host' ? true : undefined, synced: true, sharedMemorySynced: true,
     metaSynced: true, syncScoped: true, onChainId: SLOT, onChainHash: HASH,
     lastReconciledOrdinal: options.ordinal ?? 77,
   };
   const wire = { ...saved, id: HASH, subscribed: role === 'member', coreHosted: role === 'host', onChainId: options.foreign ? '323' : SLOT, lastReconciledOrdinal: options.ordinal ?? 17 };
-  let retained: ContextGraphSubscriptionRecord[] = options.reverse ? [saved, wire] : [wire, saved];
+  let retained: ContextGraphSubscriptionRecord[] = options.ack ? [wire] : options.reverse ? [saved, wire] : [wire, saved];
   const originalRetained = retained.map(row => ({ ...row }));
   const save = vi.fn(async (row: ContextGraphSubscriptionRecord) => { retained = [...retained.filter(old => old.id !== row.id), { ...row }]; });
   const remove = vi.fn(async (id: string) => { retained = retained.filter(row => row.id !== id); });
@@ -90,7 +90,7 @@ async function fixture(role: 'member' | 'host', options: { target?: 'member' | '
   if (core) await agent.initializeSwmHostModeStore();
   if (options.reverse) await agent.rehydrateContextGraphSubscriptions(null);
   state.setContextGraphSubscription(HASH, { ...wire, syncMode: 'always-on' }, { persist: false });
-  if (role === 'member') agent.subscribeToContextGraph(HASH, { persist: false, trackSyncScope: options.foreign === true });
+  if (role === 'member') agent.subscribeToContextGraph(HASH, { persist: false, trackSyncScope: options.foreign === true || options.ack === true });
   if (!options.reverse) await agent.rehydrateContextGraphSubscriptions(null);
   if (role === 'host') {
     await expect(agent.enableSwmHostModeFor(HASH)).resolves.toMatchObject({ subscribed: true, hostingEnabled: true });
@@ -102,7 +102,7 @@ async function fixture(role: 'member' | 'host', options: { target?: 'member' | '
       if (core) await agent.awaitHostModePersistence(id);
     }
   };
-  for (const id of [LOCAL, HASH]) await agent.upsertContextGraphMember({
+  for (const id of options.ack ? [HASH] : [LOCAL, HASH]) await agent.upsertContextGraphMember({
     contextGraphId: id, principalType: 'node', principalId: agent.peerId,
     role: 'subscriber', status: 'active', source: 'subscription', metadata: { onChainId: SLOT },
   }, { strict: true });
@@ -146,6 +146,44 @@ async function fixture(role: 'member' | 'host', options: { target?: 'member' | '
 }
 
 describe('persisted activation commits admitted wire adoption after successful effects', () => {
+  it('retains a saved member and its wire route across a host-only ACK, refresh and restart', async () => {
+    const f = await fixture('member', { target: 'host', ack: true });
+    const { agent, state, chain } = f;
+    vi.spyOn(agent as any, 'vmReconcileEnabled').mockReturnValue(true);
+    await expect(agent.recordCoreHostedPublicCg(SLOT, LOCAL, { durable: true, nudge: false })).resolves.toBe('recorded');
+    await f.drain();
+    const host = state.subscribedContextGraphs.get(LOCAL)!;
+    expect(host).toMatchObject({ subscribed: false, coreHosted: true, onChainHash: HASH });
+    state.setContextGraphSubscription(LOCAL, { ...host, synced: !host.synced }, { persist: false });
+    expect(state.subscribedContextGraphs.get(HASH)).toBe(f.originalWire);
+    expect(state.wireIdToLocalCgId.get(HASH)).toBe(HASH);
+    expect(f.retainedRows()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: HASH, subscribed: true, syncScoped: true }),
+      expect.objectContaining({ id: LOCAL, subscribed: false, coreHosted: true, onChainId: SLOT }),
+    ]));
+    expect(f.retainedMembers()).toEqual(expect.arrayContaining(f.originalMembers));
+    const dir = await mkdtemp(join(tmpdir(), 'dkg-restart-custody-'));
+    tempDirs.push(dir);
+    const restored = await DKGAgent.create({
+      name: 'RestartCustody', chainAdapter: chain, nodeRole: 'core', dataDir: dir,
+      rfc64CatalogActivation: { enabled: false }, syncContextGraphs: [HASH], contextGraphSubscriptionRehydrationEnabled: true,
+      contextGraphSubscriptionStore: { loadAll: async () => f.retainedRows(), save: async () => {}, delete: f.remove },
+      contextGraphMembershipStore: { loadAll: async () => f.retainedMembers(), upsert: async () => {}, delete: f.memberRemove },
+    });
+    agents.push(restored);
+    const runtime = restored as unknown as Internals;
+    (restored as any).node = (agent as any).node;
+    (restored as any).gossip = new Gossip();
+    const sync = vi.spyOn(restored, 'trackSyncContextGraph');
+    await restored.rehydrateContextGraphSubscriptions(f.retainedMembers());
+    expect(sync).toHaveBeenCalledWith(HASH);
+    expect(runtime.subscribedContextGraphs.get(HASH)).toMatchObject({ subscribed: true, onChainId: SLOT });
+    expect(runtime.subscribedContextGraphs.get(LOCAL)).toMatchObject({ coreHosted: true, onChainId: SLOT });
+    expect(runtime.config.syncContextGraphs).toContain(HASH);
+    expect(runtime.wireIdToLocalCgId.get(HASH)).toBe(HASH);
+    expect(f.remove).not.toHaveBeenCalledWith(HASH);
+  });
+
   const ordinaryCases = [false, true].flatMap(reverse => (['always-on', 'on-demand'] as const).map(syncMode => ({ reverse, syncMode })));
   it.each(ordinaryCases)('preserves admitted Core custody through ordinary dormant subscribe/unsubscribe reverse=$reverse mode=$syncMode', async ({ reverse, syncMode }) => {
     const f = await fixture('host', { reverse, ordinal: 0 });

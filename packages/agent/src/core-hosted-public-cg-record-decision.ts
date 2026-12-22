@@ -84,9 +84,8 @@ export function isCoreHostedPublicCgRecorded(
   return existing?.coreHosted === true && existing.onChainId === onChainId;
 }
 
-export type NamespaceEvidence =
-  | { source: 'numeric' | 'local' | 'legacy' | 'ledger' | 'verify' }
-  | { source: 'chain'; commitment: string };
+export type NamespaceProof = { source: 'local' | 'caller' } | { source: 'chain'; commitment: string };
+export type NamespaceEvidence = NamespaceProof | { source: 'numeric' | 'legacy' | 'ledger' | 'verify' };
 
 export interface CoreHostingRequest {
   contextGraphId: string;
@@ -111,7 +110,9 @@ interface HostingFacts {
   installing: boolean;
   dormant: boolean;
   numeric: boolean;
-  evidence: NamespaceEvidence;
+  proof: NamespaceProof | undefined;
+  needsLookup(existing: ContextGraphSub | undefined): boolean;
+  phase: 'initial' | 'verified' | 'policy';
   generation: number;
   nameConflict(): boolean;
   commitment(): string;
@@ -132,17 +133,18 @@ export function inspectCoreHosting(
   if (isCoreHostedPublicCgRecorded(existing, id)) return 'already-recorded';
   if (facts.nameConflict()) return 'namespace-conflict';
   if (facts.dormant && !isAdmittedContextGraphSubscription(existing)) return 'dormant';
-  if (!facts.numeric && (facts.evidence.source === 'verify' || (facts.evidence.source === 'ledger'
-    && existing?.onChainHash && existing.onChainId !== undefined && existing.onChainId !== id
-    && facts.wireId(existing.onChainHash) !== facts.commitment()))) return { action: 'verify' };
+  if (!facts.numeric && !facts.proof && facts.needsLookup(existing)) {
+    // A new conflict discovered across a policy/retirement await belongs
+    // to a new attempt. Only the initial snapshot may start verification.
+    return facts.phase === 'initial' ? { action: 'verify' } : 'binding-pending';
+  }
   if (existing?.subscribed) {
-    const verified = facts.evidence.source === 'local' || facts.evidence.source === 'chain';
-    if (existing.onChainId === undefined && !verified && !facts.numeric) return 'binding-pending';
+    if (existing.onChainId === undefined && !facts.proof && !facts.numeric) return 'binding-pending';
     if (existing.onChainId !== undefined && existing.onChainId !== id) return 'namespace-conflict';
   }
   if (retirement) return finishCoreHostingRetirement(existing, facts, retirement.host, retirement.live);
   if (existing?.onChainId !== undefined && existing.onChainId !== id) {
-    if (facts.evidence.source === 'local') return 'binding-pending';
+    if (facts.proof?.source === 'local') return 'binding-pending';
     return { action: 'check-retirement', row: existing, id: existing.onChainId, generation: facts.generation };
   }
   if (!existing) return { action: 'write', hosted: {
@@ -160,7 +162,7 @@ function finishCoreHostingRetirement(
     || !isContextGraphSubscriptionStoredAgain(host.row, existing)) return 'binding-pending';
   if (live) return 'namespace-conflict';
   const hosted = { ...existing, coreHosted: true };
-  if (facts.evidence.source === 'chain') hosted.onChainHash = facts.evidence.commitment;
+  if (facts.proof?.source === 'chain') hosted.onChainHash = facts.proof.commitment;
   else if (facts.numeric) delete hosted.onChainHash;
   else if (hosted.onChainHash && facts.wireId(hosted.onChainHash) !== facts.commitment()) return 'binding-pending';
   return { action: 'write', hosted };

@@ -23,7 +23,7 @@ interface SubscriptionWrite {
   contextGraphId: string;
   previous: ContextGraphSub | undefined;
   next: ContextGraphSubInput;
-  hostRecording?: boolean;
+  hostingBlockedBy?: (id: string) => boolean;
   wireOnlySubscription: { localId: string; subscription: ContextGraphSub } | null;
   localWireId: string;
   /** Pure canonical hash normalization supplied by the existing identity owner. */
@@ -65,15 +65,17 @@ export function projectContextGraphSubscriptionWrite(input: SubscriptionWrite) {
     && contextGraphSubscriptionRowsEqual(previous, nextRow)
     ? previous
     : nextRow;
-  // Host-only recording cannot transfer a member's sync scope or gossip topics.
-  const preservesMember = input.hostRecording && !next.subscribed && adoptsWireOnlySubscription
-    && wireOnlySubscription?.subscription.subscribed === true;
   const predecessor = adoptsWireOnlySubscription
     ? { ...wireOnlySubscription!.subscription, id: wireOnlySubscription!.localId } : undefined;
+  // Enrichment above does not imply transfer of membership. Once recorded,
+  // every ordinary host refresh must keep the same wire owner as the ACK.
+  const custody = !predecessor ? { kind: 'none' } as const
+    : input.hostingBlockedBy?.(predecessor.id) ? { kind: 'defer' } as const
+    : !canonicalNext.subscribed && canonicalNext.coreHosted && predecessor.subscribed ? { kind: 'keep' } as const
+    : { kind: 'retire', predecessor } as const;
   const retainsInactiveBinding = retainsInactiveContextGraphBinding(previous, canonicalNext);
   return {
-    subscription: canonicalNext, adoptedWire: preservesMember ? undefined : predecessor,
-    hostPredecessor: input.hostRecording ? predecessor?.id : undefined, preservesMember,
+    subscription: canonicalNext, custody,
     previousWireId, nextWireId, retainsInactiveBinding,
     continuesLine: previous !== undefined && canonicalNext !== previous
       && previous.subscribed === canonicalNext.subscribed

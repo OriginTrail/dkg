@@ -309,6 +309,24 @@ describe('duplicate Context Graph name hash observations', () => {
     await expect(ack).resolves.toEqual({ ok: true });
   });
 
+  it('accepts caller-verified membership on a lookup outage while network ACKs wait', async () => {
+    const f = await fixture(true);
+    f.internals.setContextGraphSubscription(LOCAL_ID, {
+      ...f.subscription, onChainId: undefined, onChainHash: undefined, subscribed: true, coreHosted: false,
+    }, { persist: false });
+    vi.spyOn(f.chain, 'getContextGraphAccessPolicy').mockResolvedValue(0);
+    vi.spyOn(f.chain, 'isContextGraphActiveOnChain').mockResolvedValue(true);
+    vi.spyOn(f.chain, 'getContextGraphNameHash').mockRejectedValue(new Error('unavailable'));
+    await expect(f.agent.ensureStorageAckVmPromotion({
+      contextGraphId: FOREIGN_ID, swmGraphId: LOCAL_ID, operation: 'publish',
+    })).resolves.toMatchObject({ ok: false });
+    expect(f.save).not.toHaveBeenCalled();
+    await expect(f.agent.recordCoreHostedPublicCg(FOREIGN_ID, LOCAL_ID, {
+      durable: true, namespaceVerified: true, nudge: false,
+    })).resolves.toBe('recorded');
+    expect(f.save).toHaveBeenCalledWith(expect.objectContaining({ id: LOCAL_ID, subscribed: true, onChainId: FOREIGN_ID }));
+  });
+
   it.each([LOCAL_ID, '99'])('checks the positional namespace %s before binding an unbound member', async local => {
     const f = await fixture(true);
     const row = f.internals.setContextGraphSubscription(local, {

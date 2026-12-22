@@ -698,6 +698,33 @@ describe('core VM-promotion guarantees', () => {
       expect(name).not.toHaveBeenCalled();
     });
 
+    it('leaves a stale ledger binding untouched when the replacement names a different graph', async () => {
+      const agent = await boot() as Internals & Record<string, any>;
+      const namespace = nameHash('literal named graph');
+      const stale = nameHash('retired graph');
+      agent.chain.getContextGraphAccessPolicy = async () => 0;
+      agent.chain.getKAContextGraphId = async () => 0n;
+      agent.chain.isContextGraphActiveOnChain = async id => id === 7n;
+      const name = vi.fn(async () => nameHash('another graph'));
+      agent.chain.getContextGraphNameHash = name;
+      await agent.ensureStorageAckLedgerReady();
+      await seedCopy(agent.store, { namespace, n: 85, ageMs: 0, target: '7' });
+      const before = agent.setContextGraphSubscription(namespace, {
+        syncMode: 'always-on', subscribed: false, synced: false, coreHosted: false,
+        onChainId: '5', onChainHash: stale, lastReconciledOrdinal: 17,
+      }, { persist: false });
+      const generation = agent.contextGraphBindingState.capture(namespace);
+      const cursor = { watermark: 17, ahead: new Map(), scanOrdinal: 18 };
+      agent.reconcileCursors.set(namespace, cursor);
+      expect(await agent.runVmPromotionAudit()).toMatchObject({ backfilledGraphs: 0, unresolvedGraphs: 1 });
+      expect(name).toHaveBeenCalledWith(7n);
+      expect(agent.contextGraphBindingState.capture(namespace)).toBe(generation);
+      expect(agent.subscribedContextGraphs.get(namespace)).toBe(before);
+      expect(agent.reconcileCursors.get(namespace)).toBe(cursor);
+      expect(agent.wireIdToLocalCgId.get(stale)).toBe(namespace);
+      expect(saved.some(record => record.id === namespace)).toBe(false);
+    });
+
     it.each(['5', '005'])('repairs a stale wire hash from retired ledger graph %s without a new ACK', async retired => {
       const agent = await boot() as Internals & Record<string, any>;
       const namespace = nameHash('literal named graph');

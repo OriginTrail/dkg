@@ -234,31 +234,24 @@ export class ContextGraphBindingState {
     localCgId: string,
     subscription: ContextGraphBindingSubscription,
     newOnChainId: string,
+    prior: ContextGraphBindingSubscription = subscription,
   ): ContextGraphBindingTransition {
-    const plan = this.projectAuthoritative(localCgId, subscription, newOnChainId);
-    plan.commit();
-    subscription.onChainId = plan.transition.current.onChainId;
-    return plan.transition;
-  }
-
-  /** Project without touching the binding so the canonical writer can check wire custody first. */
-  projectAuthoritative(localCgId: string, subscription: ContextGraphBindingSubscription, newOnChainId: string) {
     const current: AuthoritativeContextGraphBinding = {
       bindingKind: 'authoritative', onChainId: requireCanonicalAuthoritativeContextGraphId(newOnChainId),
     };
-    const previous = this.currentBindingFor(localCgId, subscription);
-    const previousId = subscription.onChainId ?? previous?.onChainId;
+    const previous = this.currentBindingFor(localCgId, prior);
+    const previousId = prior.onChainId ?? previous?.onChainId;
     const transition = {
       current, previous, changed: !bindingsEqual(previous, current),
       onChainIdChanged: previousId !== undefined && previousId !== current.onChainId,
     };
-    return { transition, commit: () => {
-      this.reverseCandidates.delete(localCgId);
-      if (transition.changed) {
-        this.forgetChainAttestedResolutionsForLocalId(localCgId);
-        this.bump(localCgId);
-      }
-    } };
+    this.reverseCandidates.delete(localCgId);
+    if (transition.changed) {
+      this.forgetChainAttestedResolutionsForLocalId(localCgId);
+      this.bump(localCgId);
+    }
+    if (subscription.onChainId !== current.onChainId) subscription.onChainId = current.onChainId;
+    return transition;
   }
 
   bindReverseCandidate(

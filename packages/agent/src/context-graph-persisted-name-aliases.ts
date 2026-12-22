@@ -8,7 +8,13 @@ import {
 } from './context-graph-name-candidate.js';
 import type { ContextGraphMembershipStore, ContextGraphSub, ContextGraphSubscriptionRecord, ContextGraphSubscriptionStore } from './dkg-agent-types.js';
 
-type PersistedNameBinding = Pick<ContextGraphSubscriptionRecord, 'id' | 'onChainHash' | 'onChainId'>;
+type PersistedNameBinding = Pick<ContextGraphSubscriptionRecord, 'id' | 'onChainHash' | 'onChainId'>
+  & Partial<Pick<ContextGraphSubscriptionRecord, 'subscribed' | 'coreHosted'>>;
+
+// Hosting a copy under its name does not transfer an independently saved subscription.
+function coexistingMember(destination: PersistedNameBinding, predecessor: PersistedNameBinding): boolean {
+  return destination.coreHosted === true && destination.subscribed === false && predecessor.subscribed === true;
+}
 type ContextGraphNameRetirementIdentity = PersistedNameBinding & Pick<ContextGraphSubscriptionRecord, 'coreHosted'>;
 
 /** Identity verification needs no membership activity or durable sync scope. */
@@ -41,7 +47,7 @@ export function persistedContextGraphIdAliases(
     if (competing !== undefined && (
       !isCanonicalAuthoritativeContextGraphId(row.onChainId)
       || competing.some((placeholder) => (
-        !isCanonicalAuthoritativeContextGraphId(placeholder.onChainId)
+        coexistingMember(row, placeholder) || !isCanonicalAuthoritativeContextGraphId(placeholder.onChainId)
         || row.onChainId !== placeholder.onChainId
       ))
     )) continue;
@@ -88,7 +94,7 @@ export function matchingContextGraphNamePredecessors<T extends ContextGraphNameR
       && capturedHash === normalizeContextGraphNameHash(row.id)
       && captured?.onChainId === row.onChainId;
     const source = nameRetirementIdentity(repaired ? { ...row, onChainHash: capturedHash } : row);
-    return !source || source.onChainId !== identity.onChainId || source.onChainHash !== hash
+    return coexistingMember(destination, row) || !source || source.onChainId !== identity.onChainId || source.onChainHash !== hash
       || (row.coreHosted === true && !hostingPreserved);
   }) ? null : predecessors;
 }

@@ -284,6 +284,27 @@ it.each(['in-flight', 'hosted', 'rollback', 'fresh'])('defers an ACK during inst
   expect(save).toHaveBeenCalledOnce();
 });
 
+it('keeps an already installing ledger namespace eligible after rollback', async () => {
+  const { a, row, id } = await fixture();
+  vi.spyOn(a, 'vmReconcileEnabled').mockReturnValue(true);
+  vi.spyOn(a, 'queryStorageAckLedgerNamespaces').mockResolvedValue({ namespaces: [id] });
+  vi.spyOn(agent!, 'resolveStorageAckNamespaceTargets').mockResolvedValue(new Map([[id, '7']]));
+  vi.spyOn(a, 'readCoreHostedPublicCgAccessPolicy').mockResolvedValue(0);
+  const gate = Promise.withResolvers<void>();
+  const installing = a.activatePersistedContextGraphSubscriptionRecord(row, { prepare: () => gate.promise });
+  const pass = (now: number) => a.backfillCoreHostedStorageAckGraphs(now, () => true);
+  try {
+    expect(a.contextGraphSubscriptionActivations.isInstalling(id)).toBe(true);
+    await expect(pass(1)).resolves.toMatchObject({ unresolved: 1, pending: 1 });
+    expect(a.vmPromotionBackfillSettled.has(id)).toBe(false);
+  } finally {
+    gate.reject(new Error('rolled back'));
+    await expect(installing).rejects.toThrow('rolled back');
+  }
+  await expect(pass(1_000_000)).resolves.toMatchObject({ pending: 1 });
+  expect(a.vmPromotionBackfillSettled.has(id)).toBe(false);
+});
+
 it('backs off a ledger namespace that starts installing after backfill selection', async () => {
   const { a, row, id } = await fixture();
   vi.spyOn(a, 'vmReconcileEnabled').mockReturnValue(true);

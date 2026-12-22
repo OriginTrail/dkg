@@ -29,7 +29,7 @@ import { withOwnedRpcRequestContext, withRpcRequestContext } from '@origintrail-
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
 import {
-  type CoreHostedPublicCgRecordOutcome, type CoreHostingRequest, type NamespaceEvidence, ackFlightKey, hostingRequest,
+  type CoreHostedPublicCgRecordOutcome, type CoreHostingRequest, type NamespaceEvidence, type NamespaceProof, ackFlightKey, hostingRequest,
 } from './core-hosted-public-cg-record-decision.js';
 import { DEFAULT_SWM_TTL_MS } from './dkg-agent-constants.js';
 import { noteCoreHostedStorageAck } from './core-hosted-definition.js';
@@ -1281,7 +1281,7 @@ export class VmPromotionMethods extends DKGAgentBase {
   }
 
   protected async resolveHostingNamespace(this: DKGAgent, cgId: string, namespace: string):
-    Promise<NamespaceEvidence | { kind: 'conflict' | 'unavailable'; message: string }> {
+    Promise<NamespaceProof | { kind: 'conflict' | 'unavailable'; message: string }> {
     const conflict = (message: string) => ({ kind: 'conflict' as const, message });
     const bindingKey = `${namespace}\0${cgId}`;
     const cached = this.storageAckNamespaceBindings.get(bindingKey);
