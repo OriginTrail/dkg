@@ -166,9 +166,16 @@ test('a timed out command reports diagnostics and stops its worker', async t => 
   const command = spawnProcessGroup('sh', ['-c', 'trap "" TERM; echo $$ > "$1"; exec sleep 30', 'sh', marker],
     {}, { label: 'slow' }).waitForExit(1000);
   const rejection = assert.rejects(command, /timed out/);
-  for (let i = 0; i < 60 && !readdirSync(root).includes('running'); i++) await delay(10);
-  const pid = Number(readFileSync(marker, 'utf8'));
-  assert.ok(running(pid));
+  // Opening the marker precedes the shell's write. Wait for a complete PID.
+  let pid;
+  for (let i = 0; i < 60; i++) {
+    if (readdirSync(root).includes('running')) {
+      const value = readFileSync(marker, 'utf8');
+      if (/^\d+\n$/.test(value)) { pid = Number(value); break; }
+    }
+    await delay(10);
+  }
+  assert.ok(Number.isSafeInteger(pid) && pid > 1 && running(pid));
   await rejection;
   await assertGone(pid);
 });
@@ -251,9 +258,9 @@ for (const silent of [false, true]) {
   });
 }
 
-async function interruptWorker(t, task, marker, interrupt = () => task.child.kill('SIGTERM')) {
+async function interruptWorker(t, task, marker, interrupt = () => task.child.kill('SIGTERM'), attempts = 200) {
   let pid;
-  for (let i = 0; i < 200 && task.child.exitCode === null; i++) {
+  for (let i = 0; i < attempts && task.child.exitCode === null; i++) {
     try { pid = Number(readFileSync(marker, 'utf8')); if (pid > 1) break; } catch {}
     await delay(50);
   }
@@ -264,6 +271,7 @@ async function interruptWorker(t, task, marker, interrupt = () => task.child.kil
   await interrupt();
   await assertGone(pid);
   stopped = true;
+  return pid;
 }
 
 test('a stalled registry override install is cancelled before listener startup', { timeout: 15_000 }, async t => {
@@ -433,7 +441,7 @@ test('registry exit interrupts a stalled pack and reaps descendants', { timeout:
   for (const pid of JSON.parse(readFileSync(env.PIDS))) await assertGone(pid);
 });
 
-test('real npm installs both repacked CLI versions with their workspace dependency', { timeout: 170_000 }, async t => {
+test('real npm installs both repacked CLI versions with their workspace dependency', { timeout: 260_000 }, async t => {
   const repo = scratch(t);
   const cli = join(repo, 'packages/cli');
   const dependency = join(repo, 'packages/edge-helper');
@@ -459,10 +467,16 @@ require('node:assert/strict').equal(require(dependency), '1.2.3');
 require('node:assert/strict').equal(dependencies[dependency], '1.2.3');
 const previous = process.env.DKG_HOME + '/previous-version';
 const action = process.argv[2];
-if (action === 'rollback' && process.env.IGNORE_ROLLBACK) process.exit(0);
 if (action === '--version') console.log(version);
 else {
-  if (action === 'update') fs.writeFileSync(previous, version);
+  const config = JSON.parse(fs.readFileSync(process.env.DKG_HOME + '/config.json', 'utf8'));
+  require('node:assert/strict').equal(config.nodeRole, 'edge');
+  require('node:assert/strict').equal(config.autoUpdate.source, 'npm');
+  if (action === 'rollback' && process.env.IGNORE_ROLLBACK) process.exit(0);
+  if (action === 'update') {
+    fs.writeFileSync(previous, version);
+    if (process.env.STALL_UPGRADE) process.env.NODE_OPTIONS = '--require=' + JSON.stringify(process.env.STALL_UPGRADE);
+  }
   const target = action === 'rollback' ? fs.readFileSync(previous, 'utf8') : process.argv[3];
   execFileSync('npm', ['install', '-g', name + '@' + target], { stdio: 'inherit' });
 }
@@ -472,6 +486,26 @@ else {
     npm_config_audit: 'false', npm_config_fund: 'false', EDGE_UPDATE_TIMEOUT_MS: '75000' };
   await run('pnpm', ['install', '--offline', '--ignore-scripts', '--no-frozen-lockfile'],
     { cwd: repo, env, timeout: 10_000 });
+  // Pause the real upgrade npm process after exec. The initial install and
+  // publishes run normally and the CLI remains blocked on its child.
+  const marker = join(repo, 'upgrade.pid');
+  const stall = join(repo, 'pause-upgrade.cjs');
+  writeFileSync(stall, `
+    require('node:fs').writeFileSync(process.env.UPGRADE_PID, String(process.pid));
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000);
+  `);
+  const task = run(process.execPath, [helper, repo], {
+    env: { ...env, STALL_UPGRADE: stall, UPGRADE_PID: marker }, timeout: 80_000,
+  });
+  const cancelled = task.then(() => assert.fail('interrupted gate succeeded'), error => error);
+  const pid = await interruptWorker(t, task, marker, async () => {
+    assert.ok(task.child.kill('SIGTERM'));
+    const failure = await cancelled;
+    assert.doesNotMatch(failure.stdout, /PASS|\[edge-result\]/);
+    assert.equal(running(Number(readFileSync(marker, 'utf8'))), false);
+  }, 1200);
+  assert.equal(running(pid), false);
+  assert.deepEqual(readdirSync(env.EDGE_UPDATE_SCRATCH), []);
   const { stdout } = await run(process.execPath, [helper, repo], { env, timeout: 80_000 });
   const target = '1.0.0-edge-update-test.1';
   await assert.rejects(run(process.execPath, [helper, repo], {

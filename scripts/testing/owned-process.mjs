@@ -2,12 +2,14 @@ import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 
 /** Attach immediately after spawn. Services supply readiness; this utility owns lifetime. */
-export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killTimeoutMs = 2000, kill = signal => child.kill(signal), reapOnExit = false } = {}) {
+export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killTimeoutMs = 2000, kill: terminate, reapOnExit = false } = {}) {
   let stdout = '';
   let stderr = '';
   let spawnError;
   let result;
   let stopping;
+  let shutdownError;
+  const kill = terminate ?? (signal => child.kill(signal));
   const capture = (previous, chunk) => (previous + chunk.toString()).slice(-2 * 1024 * 1024);
   const onStdout = (chunk) => { stdout = capture(stdout, chunk); };
   const onStderr = (chunk) => { stderr = capture(stderr, chunk); };
@@ -20,7 +22,8 @@ export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killT
   const { promise: closed, resolve: finish, reject: fail } = Promise.withResolvers();
   closed.catch(() => {}); // A service may be between readiness and stop.
   const shutdownFailure = cause => {
-    const error = cause instanceof ShutdownError ? cause
+    if (shutdownError) return shutdownError;
+    shutdownError = cause instanceof ShutdownError ? cause
       : new ShutdownError(cause?.message ?? String(cause), { cause });
     // Failed teardown has no bounded close to await. Drop our own event-loop
     // handles, preserving the error and the caller's scratch files for diagnosis.
@@ -30,8 +33,8 @@ export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killT
     child.channel?.unref();
     if (child.connected) child.disconnect();
     for (const stream of [child.stdin, child.stdout, child.stderr]) stream?.destroy();
-    fail(error);
-    return error;
+    fail(shutdownError);
+    return shutdownError;
   };
   child.once('close', (code, signal) => {
     result = { code, signal, error: spawnError };
@@ -41,6 +44,7 @@ export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killT
     finish(result);
   });
   if (reapOnExit) child.once('exit', () => {
+    if (shutdownError) return;
     try { kill('SIGKILL'); }
     catch (cause) { shutdownFailure(cause); }
   });
@@ -86,7 +90,11 @@ export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killT
     get stderr() { return stderr; },
     stop() {
       stopping ??= (async () => {
-        if (result || child.exitCode != null || child.signalCode != null) {
+        if (shutdownError) throw shutdownError;
+        // exit precedes close when a descendant inherits a pipe. A caller's
+        // group terminator still owns it unless the exit hook already ran.
+        const exited = child.exitCode != null || child.signalCode != null;
+        if (result || (exited && (!terminate || reapOnExit))) {
           await deadline(closed, killTimeoutMs);
           return;
         }

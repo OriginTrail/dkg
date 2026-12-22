@@ -133,13 +133,42 @@ for (const action of ['stop', 'ready', 'waitForExit']) {
   });
 }
 
-test('a process group kill error on exit reaches waitForExit and stop', async () => {
+test('a process group kill error on exit reaches waitForExit and stop', async t => {
   const cause = new Error('cannot stop descendants');
   const owner = spawnProcessGroup(process.execPath, ['-e', 'process.exit(0)'], {}, { kill: () => { throw cause; } });
-  await assert.rejects(owner.waitForExit(3000), error => error instanceof ShutdownError && error.cause === cause);
-  await assert.rejects(owner.stop(), error => error instanceof ShutdownError && error.cause === cause);
-  await assert.rejects(owner.closed, ShutdownError);
+  const release = t.mock.method(owner.child, 'unref');
+  const error = await owner.closed.catch(error => error);
+  assert.ok(error instanceof ShutdownError);
+  assert.equal(error.cause, cause);
+  for (const observed of [owner.waitForExit(3000), owner.stop(), owner.ready(async () => undefined), owner.stop()]) {
+    await assert.rejects(observed, reason => reason === error);
+  }
+  assert.equal(release.mock.callCount(), 1);
 });
+
+test('a direct owner can stop a worker holding stdout after the launcher exits',
+  { skip: process.platform === 'win32', timeout: 6000 }, async t => {
+    const launcher = spawn(process.execPath, ['-e', `
+      const worker = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(()=>{},15000)'],
+        { stdio: ['ignore', 'inherit', 'inherit'] });
+      console.log(worker.pid);
+      worker.unref();
+    `], { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const signals = [];
+    const kill = signal => {
+      try { process.kill(-launcher.pid, signal); }
+      catch (error) { if (error.code !== 'ESRCH') throw error; }
+    };
+    t.after(() => kill('SIGKILL'));
+    const owner = ownProcess(launcher, { kill(signal) { signals.push(signal); kill(signal); } });
+    await new Promise(resolve => launcher.once('exit', resolve));
+    await owner.stop();
+    const pid = Number(owner.stdout.trim());
+    assert.ok(Number.isSafeInteger(pid) && pid > 1);
+    assert.deepEqual(signals, ['SIGTERM']);
+    for (let i = 0; i < 100 && running(pid); i++) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(running(pid), false);
+  });
 
 test('leader exit reaps a descendant holding output open', { skip: process.platform === 'win32', timeout: 5000 }, async () => {
   const cmd = `require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(()=>{}, 1000)'], {
