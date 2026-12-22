@@ -654,7 +654,8 @@ class WorkerCatchupRunner implements CatchupRunner {
   private readonly pendingRuns = new Map<number, PendingRun>();
   /** Set once the worker dies; every later run fails fast instead of hanging. */
   private workerFailure: Error | undefined;
-  private readonly selectedLaneWait = new SelectedLaneActivationWait(undefined, undefined, message => {
+  private readonly lifetime = new AbortController();
+  private readonly selectedLaneWait = new SelectedLaneActivationWait(this.lifetime.signal, undefined, undefined, message => {
     (this.agent as any).log?.info?.(createOperationContext('sync'), message);
   });
   private readonly selectedLaneCoverage = new SelectedLaneCoverage();
@@ -724,7 +725,7 @@ class WorkerCatchupRunner implements CatchupRunner {
   }
 
   async close(): Promise<void> {
-    this.selectedLaneWait.close();
+    this.lifetime.abort();
     await this.worker.terminate();
   }
 
@@ -903,7 +904,7 @@ class WorkerCatchupRunner implements CatchupRunner {
         if (selected !== true) return this.agent.syncSharedMemoryFromPeerDetailed(peerId, [contextGraphId], admission);
         const outcome = await dispatchSelectedCatchup({
           graph: contextGraphId, agent: this.agent, peerId, admission,
-          activation: this.selectedLaneWait, coverage: this.selectedLaneCoverage,
+          signal: this.lifetime.signal, activation: this.selectedLaneWait, coverage: this.selectedLaneCoverage,
         });
         switch (outcome.kind) {
           case 'selected': return outcome.result;

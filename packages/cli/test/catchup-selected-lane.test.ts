@@ -20,13 +20,14 @@ const ACTIVE: Authority = { lane: 'selected-public', active: true };
 const NONE: Authority = { lane: null, active: false };
 
 function waitingNode(initial: Authority = PENDING) {
+  const controller = new AbortController();
   let authority = initial;
   const info = vi.fn();
   return {
     agent: { resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => authority },
     info,
     // A window of one second, looked at every 50 ms.
-    wait: new SelectedLaneActivationWait(1_000, 50, info),
+    controller, wait: new SelectedLaneActivationWait(controller.signal, 1_000, 50, info),
     becomes: (next: Authority) => { authority = next; },
   };
 }
@@ -133,13 +134,13 @@ describe('SelectedLaneActivationWait', () => {
   });
 
   it('ends the wait of a job that is still in its window when the runner closes', async () => {
-    const { agent, wait } = waitingNode();
+    const { agent, wait, controller } = waitingNode();
 
     wait.begin('cg-closing');
     const call = outcome(wait.waitForActivation(agent, 'cg-closing'));
     await vi.advanceTimersByTimeAsync(60);
     expect(call.value).toBeUndefined();
-    wait.close();
+    controller.abort();
     await vi.advanceTimersByTimeAsync(50);
     expect(call.value).toBe(false);
   });

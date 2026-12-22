@@ -34,10 +34,8 @@ export class SelectedLaneActivationWait {
 
   readonly #waits = new Map<string, Promise<boolean>>();
 
-  #closed = false;
-  get closed(): boolean { return this.#closed; }
-
   constructor(
+    private readonly signal: AbortSignal,
     private readonly waitMs: number = SELECTED_LANE_ACTIVATION_WAIT_MS,
     private readonly pollMs: number = SELECTED_LANE_ACTIVATION_POLL_MS,
     private readonly logActivation?: (message: string) => void,
@@ -54,7 +52,7 @@ export class SelectedLaneActivationWait {
 
   /** Share an activation observation. Each caller must recheck its own lease before dispatch. */
   async waitForActivation(agent: SharedMemoryCatchupAuthority, contextGraphId: string): Promise<boolean> {
-    if (this.#closed) return false;
+    if (this.signal.aborted) return false;
     const state = selectedCatchupState(agent, contextGraphId);
     if (state === 'selected') return true;
     if (state !== 'pending' || (this.#deadlines.get(contextGraphId) ?? 0) <= Date.now()) return false;
@@ -64,13 +62,7 @@ export class SelectedLaneActivationWait {
         .finally(() => { this.#waits.delete(contextGraphId); });
       this.#waits.set(contextGraphId, wait);
     }
-    return await wait && !this.#closed;
-  }
-
-  /** The runner is closing: waiting calls end now. */
-  close(): void {
-    this.#closed = true;
-    this.#deadlines.clear();
+    return await wait && !this.signal.aborted;
   }
 
   async #poll(agent: SharedMemoryCatchupAuthority, contextGraphId: string): Promise<boolean> {
@@ -82,7 +74,7 @@ export class SelectedLaneActivationWait {
       const remainingMs = (this.#deadlines.get(contextGraphId) ?? 0) - Date.now();
       if (
         state !== 'pending'
-        || this.#closed
+        || this.signal.aborted
         || remainingMs <= 0
       ) {
         // One line a job that waited, at info: it says why a subscribe took
@@ -98,7 +90,15 @@ export class SelectedLaneActivationWait {
       }
       waited = true;
       await new Promise<void>((resolve) => {
-        setTimeout(resolve, Math.min(this.pollMs, remainingMs)).unref?.();
+        const done = () => {
+          clearTimeout(timer);
+          this.signal.removeEventListener('abort', done);
+          resolve();
+        };
+        const timer = setTimeout(done, Math.min(this.pollMs, remainingMs));
+        timer.unref?.();
+        this.signal.addEventListener('abort', done, { once: true });
+        if (this.signal.aborted) done();
       });
     }
   }
@@ -116,6 +116,7 @@ interface SelectedCatchupDispatch {
   peerId: string;
   graph: string;
   admission: { priority?: number; source: SyncAdmissionSource };
+  signal: AbortSignal;
   activation: SelectedLaneActivationWait;
   coverage: SelectedLaneCoverage;
 }
@@ -124,18 +125,17 @@ type Transfer =
   | { kind: 'selected'; result: SelectedSharedMemorySyncResult }
   | { kind: 'legacy'; result: Awaited<ReturnType<DKGAgent['syncSharedMemoryFromPeerDetailed']>> }
   | { kind: 'lease-refused' };
-type Attempt = Transfer | { kind: 'preempted' } | { kind: 'inactive' };
 
 export async function dispatchSelectedCatchup(
-  { agent, peerId, graph, admission, activation, coverage }: SelectedCatchupDispatch,
+  { agent, peerId, graph, admission, activation, coverage, signal }: SelectedCatchupDispatch,
 ): Promise<Transfer | { kind: 'inactive' }> {
   const inactive = { kind: 'inactive' } as const;
   const legacy = () => tryDispatchLegacyCatchup(agent, graph,
-    () => agent.syncSharedMemoryFromPeerDetailed(peerId, [graph], admission), () => activation.closed);
+    () => agent.syncSharedMemoryFromPeerDetailed(peerId, [graph], admission), () => signal.aborted);
 
   // Called in the same turn as the final selected-authority check.
   const selected = async (): Promise<Transfer | typeof inactive> => {
-    if (activation.closed) return inactive;
+    if (signal.aborted) return inactive;
     try {
       const result = await agent.syncSelectedSharedMemoryFromPeerDetailed(peerId, [graph], {
         ...admission, selectedSwmPriority: true,
@@ -146,33 +146,30 @@ export async function dispatchSelectedCatchup(
       return { kind: 'selected', result };
     } catch (error) {
       if (!isRfc64SwmRecoveryLeaseRefusal(error)) throw error;
-      if (activation.closed) return inactive;
+      if (signal.aborted) return inactive;
       const fallback = await legacy();
       if (fallback.kind === 'dispatched') return { kind: 'legacy', result: fallback.value };
-      return activation.closed ? inactive : { kind: 'lease-refused' };
+      return signal.aborted ? inactive : { kind: 'lease-refused' };
     }
   };
 
-  const attempt = async (): Promise<Attempt> => {
-    if (activation.closed) return inactive;
+  // At most two legacy checks and one activation window. After the retry
+  // is spent, only fresh selected authority may dispatch a transfer.
+  let checks = 0;
+  let waited = false;
+  while (!signal.aborted) {
     if (selectedCatchupState(agent, graph) === 'selected') return selected();
+    if (checks === 2) return inactive;
+    checks++;
     const check = await legacy();
     if (check.kind === 'dispatched') return { kind: 'legacy', result: check.value };
-    if (activation.closed) return inactive;
-    // A grant or denial may have raced fresh activation, even after the poll.
+    if (signal.aborted) return inactive;
     if (selectedCatchupState(agent, graph) === 'selected') return selected();
-    return check.kind === 'preempted' ? { kind: 'preempted' } : inactive;
-  };
-
-  // At most one immediate retry and one wait in the job's activation window.
-  const first = await attempt();
-  const retried = first.kind === 'preempted';
-  const outcome = retried ? await attempt() : first;
-  if (outcome.kind !== 'inactive' && outcome.kind !== 'preempted') return outcome;
-  if (activation.closed || !await activation.waitForActivation(agent, graph)) return inactive;
-  if (retried) return !activation.closed && selectedCatchupState(agent, graph) === 'selected' ? selected() : inactive;
-  const awakened = await attempt();
-  return awakened.kind === 'preempted' ? inactive : awakened;
+    if (check.kind === 'preempted' && checks < 2) continue;
+    if (waited || !await activation.waitForActivation(agent, graph)) return inactive;
+    waited = true;
+  }
+  return inactive;
 }
 
 /** What one selected call of a job says about the graph it asked for. */

@@ -279,6 +279,7 @@ export default defineConfig({
           'test/catchup-runner-worker-impl.test.ts',
           'test/catchup-runner-worker-lifecycle.test.ts',
           'test/catchup-runner-agent-bridge.test.ts',
+          'test/catchup-selected-bridge.test.ts',
           // The bounded wait of a catch-up job for its graph's selected SWM
           // lane, on its own with fake timers; the job-level cases stay in the
           // bridge suite above.
