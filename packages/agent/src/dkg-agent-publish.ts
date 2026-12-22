@@ -2282,7 +2282,17 @@ export class PublishMethods extends DKGAgentBase {
       );
     if (result.status === 'confirmed' && direct) {
       try {
-        await direct.confirmed();
+        for (const previous of direct.takeConfirmedPredecessors()) {
+          const { target, root, prior, packedKaId, publishedUal } = previous;
+          await this.publisher.stampQueuedPublication(target, root, prior, async (preserveDraft, newerRoot, inheritedRoots, retireOvertakenShare) => {
+            if (!newerRoot) throw new Error('Expected the confirmed direct update');
+            await this.publishedNamedKaVmLifecycleWriter({
+              contextGraphId, agentAddress: target.agentAddress, name: target.name, subGraphName: target.subGraphName,
+              publishedUal, packedKaId, priorAssertion: prior, merkleRoot: newerRoot,
+              preserveDraft, inheritedRoots, retireOvertakenShare,
+            });
+          }, undefined, true);
+        }
       } catch (error) {
         // A local cleanup failure must never prompt a second broadcast.
         this.log.warn(ctx, `Queued predecessor retirement after direct confirmation failed: ${String(error)}`);
@@ -4220,7 +4230,7 @@ export class PublishMethods extends DKGAgentBase {
     this: DKGAgent,
     request: KnowledgeAssetVmPublishRequest,
     publishedUal: string,
-    options: Pick<PublishedNamedKaVmLifecycleInput, 'packedKaId' | 'priorAssertion' | 'preserveVerifiedVmProof' | 'preserveDraft' | 'inheritedRoots'>
+    options: Pick<PublishedNamedKaVmLifecycleInput, 'packedKaId' | 'priorAssertion' | 'preserveVerifiedVmProof' | 'preserveDraft' | 'inheritedRoots' | 'retireOvertakenShare'>
       & Partial<Pick<PublishedNamedKaVmLifecycleInput, 'merkleRoot'>> = {},
   ): Promise<void> {
     const agentAddress = request.agentAddress ?? this.defaultAgentAddress ?? this.peerId;
@@ -4286,7 +4296,12 @@ export class PublishMethods extends DKGAgentBase {
     const liveWm = bareRoot(history.wmCurrentAssertion);
     const liveSwm = bareRoot(history.swmCurrentAssertion);
     const liveVm = bareRoot(history.vmCurrentAssertion);
-    if (!queuedSeal || (liveVm && liveVm !== queuedSeal && liveVm !== queuedVm)) return false;
+    if (!queuedSeal) return false;
+    // A direct predecessor can advance the confirmed version before the
+    // named pointer catches up. Admit that mismatch only for the exact asset.
+    const lagging = liveVm && liveVm !== queuedSeal && liveVm !== queuedVm;
+    if (lagging && (!queuedVm || !request.kaUal || history.reservedUal !== request.kaUal
+      || history.agentAddress !== agentAddress || (history.publishedUal && history.publishedUal !== request.kaUal))) return false;
     if (history.kaNumber && request.kaNumber && history.kaNumber !== request.kaNumber) return false;
     if (history.reservedUal && request.reservedUal && history.reservedUal !== request.reservedUal) return false;
     const liveShare = history.currentShareOperationId?.trim();
@@ -4499,11 +4514,11 @@ export class PublishMethods extends DKGAgentBase {
         contextGraphId: request.contextGraphId, agentAddress, name: request.name, subGraphName: request.subGraphName,
         graphScope: createGraphKnowledgeAssetScope(recovered.localUal, request.assertionVersion),
         shareOperationId: request.shareOperationId,
-      }, request.sealMerkleRoot, request.vmCurrentAssertion, async (preserveDraft, newerRoot, inheritedRoots) => {
+      }, request.sealMerkleRoot, request.vmCurrentAssertion, async (preserveDraft, newerRoot, inheritedRoots, retireOvertakenShare) => {
         if (!newerRoot) throw new Error('Expected a superseding VM confirmation');
         if (preserveDraft) throwIfRecoveryDeadlineReached(signal);
         await this._stampQueuedKnowledgeAssetVmPublishedLifecycle(request, recovered.localUal, {
-          ...(preserveDraft ? { preserveDraft, inheritedRoots } : {}),
+          preserveDraft, inheritedRoots, retireOvertakenShare,
           packedKaId: recovered.reservedKaId, priorAssertion: request.vmCurrentAssertion, merkleRoot: newerRoot,
         });
       }, {
@@ -4602,10 +4617,11 @@ export class PublishMethods extends DKGAgentBase {
             { ...request, agentAddress: lifecycleAuthor.author }, recovered.localUal,
             { packedKaId: recovered.reservedKaId, merkleRoot: recovered.materialization.merkleRoot,
               preserveVerifiedVmProof: lifecycleAuthor.incomplete,
-              ...(lifecycleAuthor.preserveDraft ? { preserveDraft: true, priorAssertion: request.vmCurrentAssertion,
+              ...(lifecycleAuthor.incomplete ? {} : { priorAssertion: request.vmCurrentAssertion }),
+              ...(lifecycleAuthor.preserveDraft ? { preserveDraft: true,
                 inheritedRoots: lifecycleAuthor.inheritedRoots } : {}) },
           );
-          if (!lifecycleAuthor.preserveDraft) return stamp();
+          if (lifecycleAuthor.incomplete) return stamp();
           // A confirmation can advance between reconciliation and admission
           // here. Do not wait for a writer while holding the queue claim.
           const { contextGraphId } = request;

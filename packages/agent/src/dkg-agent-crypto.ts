@@ -1614,13 +1614,22 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
       // moved collects again and is accepted when the exact (agent,key,peer) set
       // and the transport authority are stable. The last window never accepts a
       // snapshot whose check failed (GH#3067).
-      let release: (() => void) | undefined;
-      try {
-        for (
-          let attempt = 0;
-          attempt < SWM_RECIPIENT_AUTHORITY_STABILITY_ATTEMPTS;
-          attempt += 1
-        ) {
+      for (let attempt = 0; attempt < SWM_RECIPIENT_AUTHORITY_STABILITY_ATTEMPTS; attempt++) {
+        const lastAttempt = attempt + 1 === SWM_RECIPIENT_AUTHORITY_STABILITY_ATTEMPTS;
+        const release = lastAttempt && attempt > 0 && overlappedCleanup?.()
+          ? recipientCleanupFor(this).protectLastRead() : undefined;
+        try {
+          if (attempt > 0) {
+            const retried = await resolveWithPhonebookHydration();
+            const sameRecipients = snapshot.resolution.requiresEncryption
+              ? retried.resolution.requiresEncryption
+                && hasExactWorkspaceRecipientSet(snapshot.resolution, retried.resolution)
+              : !retried.resolution.requiresEncryption;
+            if (!sameRecipients) {
+              throw createRecipientAuthorityChangedError(input.contextGraphId, 'recipient-set-changed');
+            }
+            snapshot = retried;
+          }
           const currentTransport = await withRpcUsageSite(
             CG_AUTH_RPC_SITES.recipients,
             () => this.resolveSwmTransportAuthority(input.contextGraphId, {
@@ -1647,25 +1656,12 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
           if (!transportStayedCurrent) {
             throw createRecipientAuthorityChangedError(input.contextGraphId, 'transport-changed');
           }
-          if (attempt + 1 >= SWM_RECIPIENT_AUTHORITY_STABILITY_ATTEMPTS) {
+          if (lastAttempt) {
             throw createRecipientAuthorityChangedError(input.contextGraphId, 'revision-moved');
           }
-
-          if (attempt + 2 === SWM_RECIPIENT_AUTHORITY_STABILITY_ATTEMPTS && overlappedCleanup?.()) {
-            release = recipientCleanupFor(this).protectLastRead();
-          }
-          const retried = await resolveWithPhonebookHydration();
-          const recipientSnapshotStayedCurrent = snapshot.resolution.requiresEncryption
-            ? retried.resolution.requiresEncryption
-              && hasExactWorkspaceRecipientSet(snapshot.resolution, retried.resolution)
-            : !retried.resolution.requiresEncryption;
-          if (!recipientSnapshotStayedCurrent) {
-            throw createRecipientAuthorityChangedError(input.contextGraphId, 'recipient-set-changed');
-          }
-          snapshot = retried;
+        } finally {
+          release?.();
         }
-      } finally {
-        release?.();
       }
     }
     return snapshot.resolution;

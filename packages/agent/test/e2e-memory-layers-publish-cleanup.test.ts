@@ -110,7 +110,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
     await expectSharedNames(agent, retainedRoot, 1);
   }, 60_000);
 
-  it.each(['initial', 'update', 'restore', 'replay', 'partial', 'signature', 'staged', 'rejected', 'settled', 'draft-recovery', 'lagging', 'duplicate'])('publishes the next named update after direct confirmation overtakes %s', async mode => {
+  it.each(['initial', 'update', 'restore', 'replay', 'partial', 'signature', 'staged', 'rejected', 'settled', 'draft-recovery', 'lagging', 'lagging-draft', 'duplicate'])('publishes the next named update after direct confirmation overtakes %s', async mode => {
     const agent = await createAgent('DirectOvertake');
     await registerGraph(agent, 'Overtaken creation');
     const name = 'direct-after-initial';
@@ -123,6 +123,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
         execute: ({ request, publishOptions }) => agent.publishQueuedKnowledgeAssetVmPublish(request, publishOptions),
       },
     });
+    const lagging = mode === 'lagging' || mode === 'lagging-draft';
     const isUpdate = mode === 'update' || mode === 'restore' || mode === 'draft-recovery';
     const initialRoot = intent.sealMerkleRoot.replace(/^0x/, '');
     if (isUpdate) {
@@ -182,10 +183,10 @@ describe('rootless graph-scoped KA lifecycle', () => {
       : undefined;
     try {
       await vi.waitFor(() => expect(release).toBeDefined(), { timeout: 15000 });
-      if (mode === 'settled' || mode === 'draft-recovery' || mode === 'lagging') {
+      if (mode === 'settled' || mode === 'draft-recovery' || lagging) {
         // In the second case the draft opens during the paused confirmation,
         // then the queued tail stops before writing its named VM pointer.
-        if (mode === 'settled' || mode === 'lagging') {
+        if (mode === 'settled' || lagging) {
           release?.();
           expect((await pending).processed?.status).toBe('finalized');
         }
@@ -201,7 +202,8 @@ describe('rootless graph-scoped KA lifecycle', () => {
         // Stop at entry to the create path. No second transaction is sent.
         const create = vi.spyOn(agent, 'publishFromSharedMemory').mockRejectedValueOnce(new Error('entered create path'));
         try {
-          await agent.publishFromFinalizedAssertion(CG_ID, name).catch(() => undefined);
+          await expect(agent.publishFromFinalizedAssertion(CG_ID, name)).rejects
+            .toMatchObject({ code: 'KA_VM_CONFIRMATION_PENDING', retryable: true });
           expect(create).not.toHaveBeenCalled();
         } finally {
           create.mockRestore();
@@ -223,7 +225,24 @@ describe('rootless graph-scoped KA lifecycle', () => {
           signature: { r: ethers.getBytes(sig.r), vs: ethers.getBytes(sig.yParityAndS) },
         },
       });
-      const updateAttempt = attempt();
+      if (mode === 'settled') {
+        // Confirm v2 after v1 reconciliation, before its final lifecycle check.
+        const receipt = agent._writeQueuedKnowledgeAssetVmPublishReceipt.bind(agent);
+        const barrier = vi.spyOn(agent, '_writeQueuedKnowledgeAssetVmPublishReceipt').mockImplementationOnce(async (...args) => {
+          await receipt(...args);
+          expect((await attempt()).status).toBe('confirmed');
+        });
+        const stamp = vi.spyOn(agent, '_stampQueuedKnowledgeAssetVmPublishedLifecycle');
+        try {
+          await replayConfirmed(agent, intent, (await pending).processed);
+          expect(barrier).toHaveBeenCalledOnce();
+          expect(stamp).not.toHaveBeenCalled();
+        } finally {
+          barrier.mockRestore();
+          stamp.mockRestore();
+        }
+      }
+      const updateAttempt = mode === 'settled' ? undefined : attempt();
       if (mode === 'rejected') {
         await expect(updateAttempt).rejects.toThrow('direct update rejected before broadcast');
         expect((await agent.assertion.history(CG_ID, name)).vmCurrentAssertion).toBe(initialRoot);
@@ -235,7 +254,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
         expect(await agent.publisher.hasSwmShareComplete(CG_ID, name, owner)).toBe(false);
         return;
       }
-      expect((await updateAttempt).status).toBe('confirmed');
+      if (updateAttempt) expect((await updateAttempt).status).toBe('confirmed');
       if (staged) expect(staged).toHaveBeenCalledOnce();
     } finally {
       staged?.mockRestore();
@@ -245,7 +264,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
     }
     interrupt?.mockRestore();
     const { processed } = await pending;
-    if (mode === 'settled' || mode === 'draft-recovery' || mode === 'lagging') {
+    if (mode === 'settled' || mode === 'draft-recovery' || lagging) {
       if (mode === 'draft-recovery') {
         await replayConfirmed(agent, intent, processed);
         const after = await agent.assertion.history(CG_ID, name);
@@ -258,7 +277,13 @@ describe('rootless graph-scoped KA lifecycle', () => {
       const successor = await agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, name);
       expect(successor.assertionVersion).toBe(expectedVersion);
       expect(successor.vmCurrentAssertion?.replace(/^0x/, '')).toBe(liveRoot);
-      const stop = mode === 'lagging'
+      const openDraft = mode === 'lagging-draft' ? vi.spyOn(cleanup, 'clear').mockImplementationOnce(async run => {
+        // The v3 transaction is confirmed, but its queued cleanup has not begun.
+        await agent.assertion.pullFrom(CG_ID, name, 'swm', { onConflict: 'replace' });
+        await agent.assertion.write(CG_ID, name, [{ ...quad, object: '"draft after v3"' }]);
+        return clear(run);
+      }) : undefined;
+      const stop = lagging
         ? vi.spyOn(agent.publisher, 'stampQueuedPublication').mockResolvedValueOnce(undefined) : undefined;
       const job = await processIntent(queue, successor);
       expect(job.processed?.status).toBe('finalized');
@@ -267,6 +292,12 @@ describe('rootless graph-scoped KA lifecycle', () => {
         stop.mockRestore();
         expect((await agent.assertion.history(CG_ID, name)).vmCurrentAssertion).toBe(initialRoot);
         await replayConfirmed(agent, successor, job.processed);
+        if (openDraft) {
+          expect(openDraft).toHaveBeenCalledOnce();
+          openDraft.mockRestore();
+          expect((await agent.assertion.history(CG_ID, name)).memoryLayer).toBe(MemoryLayer.WorkingMemory);
+          expect((await agent.assertion.finalize(CG_ID, name)).assertionVersion).toBe('4');
+        }
       }
       expect((await agent.assertion.history(CG_ID, name)).vmCurrentAssertion).toBe(successor.sealMerkleRoot.slice(2));
       return;

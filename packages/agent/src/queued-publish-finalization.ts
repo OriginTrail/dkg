@@ -11,7 +11,7 @@ import {
 } from '@origintrail-official/dkg-publisher';
 import type { SharedMemoryGraphScope } from '@origintrail-official/dkg-storage';
 import type { ConfirmedCatalogObligationInputV1 } from './confirmed-catalog-obligation-error.js';
-import { retryAfterDirectConfirmation } from './internal/staged-update-retirement.js';
+import { rememberQueuedPredecessor } from './internal/staged-update-retirement.js';
 import type { DKGAgent } from './dkg-agent.js';
 import type {
   GraphScopedKnowledgeAssetVmPublishRequest, planKnowledgeAssetVmPublication,
@@ -182,15 +182,16 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
       }
     }
     const priorAssertion = operationPlan.kind === 'update' ? operationPlan.vmCurrentAssertion : undefined;
-    const stamp: Parameters<DKGPublisher['stampQueuedPublication']>[3] = async (preserveDraft, newerRoot, inheritedRoots) => {
+    const stamp: Parameters<DKGPublisher['stampQueuedPublication']>[3] = async (preserveDraft, newerRoot, inheritedRoots, retireOvertakenShare) => {
       await agent._stampQueuedKnowledgeAssetVmPublishedLifecycle(request, result.ual, {
         ...(inheritedRoots ? { inheritedRoots } : {}),
         packedKaId: packedKaId ?? seal.reservedKaId ?? result.onChainResult?.kaId ?? result.kaId,
-        priorAssertion, ...(newerRoot ? { merkleRoot: newerRoot } : {}), preserveDraft,
+        priorAssertion, ...(newerRoot ? { merkleRoot: newerRoot, retireOvertakenShare } : {}), preserveDraft,
       });
       if (preserveDraft && !newerRoot) {
-        retryAfterDirectConfirmation(agent, request.contextGraphId, request.subGraphName, graphScope, target.shareOperationId,
-          () => publisher.stampQueuedPublication(target, request.sealMerkleRoot, priorAssertion, stamp, undefined, true));
+        rememberQueuedPredecessor(agent, {
+          target, root: request.sealMerkleRoot, prior: priorAssertion, publishedUal: result.ual, packedKaId,
+        });
       }
     };
     await required(() => publisher.stampQueuedPublication(target, request.sealMerkleRoot, priorAssertion, stamp),

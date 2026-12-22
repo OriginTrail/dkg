@@ -6,9 +6,9 @@ import type { DKGAgent } from './dkg-agent.js';
 import { executeSealedKnowledgeAssetVmUpdate, validateVmPublishDeployment } from './vm-publish-workflow.js';
 import { admitQueuedCatalogPublicationV1 } from './internal/queued-catalog-publication-admission.js';
 import { finalizeQueuedKnowledgeAssetVmPublish } from './queued-publish-finalization.js';
-import { resolveVmPredecessor, planKnowledgeAssetVmPublication, assertionSealFromQueuedKnowledgeAssetVmPublishRequest } from './internal/knowledge-asset-vm-publish-request.js';
+import { readVmLifecyclePointers, resolveVmPredecessor, planKnowledgeAssetVmPublication, assertionSealFromQueuedKnowledgeAssetVmPublishRequest } from './internal/knowledge-asset-vm-publish-request.js';
 import { contextGraphMetaUri, assertionLifecycleUri, contextGraphAssertionUri, createOperationContext, type AssertionSeal, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
-import { validateSealedKnowledgeAssetPayload, type PublishOptions, type PublishResult, type AsyncKnowledgeAssetVmPublishExecutionResult, KA_ID_PRED, VM_CURRENT_ASSERTION_PRED, RESERVED_UAL_PRED, type KnowledgeAssetVmPublishRequest } from '@origintrail-official/dkg-publisher';
+import { validateSealedKnowledgeAssetPayload, type PublishOptions, type PublishResult, type AsyncKnowledgeAssetVmPublishExecutionResult, type KnowledgeAssetVmPublishRequest } from '@origintrail-official/dkg-publisher';
 import { pickPublishLifecycleHooks, type PublishLifecycleHooks } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { normalizeOptionalContextGraphId, prepareQueuedKnowledgeAssetVmPublishOptions, queuedKnowledgeAssetAccessEnvelope } from './vm-publish-workflow-helpers.js';
@@ -112,24 +112,15 @@ export class QueuedVmPublishMethods extends DKGAgentBase {
       },
     );
 
-    const pointerRes = await this.store.query(
-      `SELECT ?vm ?kaNum ?reservation WHERE { GRAPH <${metaGraph}> {
-        OPTIONAL { <${lifecycleUri}> <${VM_CURRENT_ASSERTION_PRED}> ?vm }
-        OPTIONAL { <${lifecycleUri}> <${KA_ID_PRED}> ?kaNum }
-        OPTIONAL { <${lifecycleUri}> <${RESERVED_UAL_PRED}> ?reservation }
-      } } LIMIT 1`,
-      { source: 'agent.asyncVmPublish.lifecyclePointer' },
-    );
-    const stripLit = (v?: string) => v?.replace(/^"/, '').replace(/"(\^\^<[^>]+>)?$/, '');
-    const pointerRow = pointerRes.type === 'bindings' ? pointerRes.bindings[0] : undefined;
+    const pointers = await readVmLifecyclePointers(this.store, metaGraph, lifecycleUri, 'agent.asyncVmPublish.lifecyclePointer');
     const vmCurrent = await resolveVmPredecessor(this.store, request.contextGraphId, graphScope,
-      request.vmCurrentAssertion ?? stripLit(pointerRow?.['vm']),
-      { reservedUal: stripLit(pointerRow?.['reservation']), subGraphName: request.subGraphName }, publishOptions.targetMetaGraphUri);
+      request.vmCurrentAssertion ?? pointers.vm,
+      { reservedUal: pointers.reservedUal, subGraphName: request.subGraphName }, publishOptions.targetMetaGraphUri);
     const operationPlan = planKnowledgeAssetVmPublication({
       vmCurrentAssertion: vmCurrent,
       pricingPolicy: request.pricingPolicy,
     });
-    const stampedNumberStr = request.kaNumber ?? stripLit(pointerRow?.['kaNum']);
+    const stampedNumberStr = request.kaNumber ?? pointers.kaNumber;
 
     if (graphScope.agentAddress.toLowerCase() !== seal.authorAddress.toLowerCase()) {
       throw new Error(

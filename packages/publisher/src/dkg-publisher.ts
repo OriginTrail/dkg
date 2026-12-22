@@ -6304,7 +6304,7 @@ export class DKGPublisher implements Publisher {
   /** Confirm VM lineage even when the mutable fields now belong to another draft. */
   stampQueuedPublication(
     target: QueuedPublicationTarget, root: string, prior: string | undefined,
-    write: (preserveDraft: boolean, newerRoot?: string, inherited?: { wm?: string; swm?: string }) => Promise<void>,
+    write: (preserveDraft: boolean, newerRoot?: string, inherited?: { wm?: string; swm?: string }, retireOvertakenShare?: true) => Promise<void>,
     recovery?: SupersededRecovery,
     retirementOnly = false,
   ): Promise<void> {
@@ -6333,7 +6333,7 @@ export class DKGPublisher implements Publisher {
       // thing retired, so an interrupted stamp can safely replay every step.
       recovery?.checkDeadline();
       const saved = await this.archiveAssertionSeal(contextGraphId, name, agentAddress, active, subGraphName);
-      await write(false, newerRoot);
+      await write(false, newerRoot, undefined, true);
       await this.clearSwmShareCompleteUnlocked(contextGraphId, name, agentAddress, subGraphName);
       await this.store.delete(saved.map(q => ({ ...q, subject, graph: contextGraphMetaUri(contextGraphId) })));
     }, recovery), recovery);

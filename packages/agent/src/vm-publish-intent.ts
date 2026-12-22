@@ -61,30 +61,6 @@ export class VmPublishIntentMethods extends DKGAgentBase {
         `publishFromFinalizedAssertion: assertion "${name}" in context graph "${contextGraphId}" is not finalized or does not exist.`,
       );
     }
-    // GH#1786 — an UPDATE of an author this node cannot re-sign for is a permanent caller
-    // condition that the async worker only discovers AFTER the job is accepted (the client
-    // would get 202 and then a doomed job). Refuse it here instead — but ONLY on evidence
-    // that is sound at ENQUEUE time.
-    //
-    // Custodial keys are node-global (`localAgents`), so their ABSENCE is sound here. The
-    // publisher-EOA fallback is NOT: the async lane defers wallet selection, so whichever
-    // wallet later claims the job brings its own scoped publisher with its own EOA. Judging
-    // capability from this node's default publisher would both accept jobs a different
-    // wallet cannot sign AND — worse — reject updates that the claiming wallet could have
-    // signed. So the EOA arm is only consulted when the caller named the publisher that
-    // will actually execute (`publisherOverride`); otherwise capability is INDETERMINATE and
-    // the enqueue proceeds with the worker authoritative, exactly as when the lookup fails.
-    const operationPlan = planKnowledgeAssetVmPublication({
-      vmCurrentAssertion: history.vmCurrentAssertion,
-      pricingPolicy: opts?.pricingPolicy,
-    });
-    if (operationPlan.kind === 'update' && opts?.publisherOverride) {
-      try { await this._resolveUpdateAttestationSigner(agentAddress, opts.publisherOverride); }
-      catch (error) {
-        // Unknown signer capability still admits the job; only a proved refusal blocks it.
-        if ((error as { code?: unknown } | null)?.code === PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE) throw error;
-      }
-    }
     if (!(await publisher.hasSwmShareComplete(contextGraphId, name, agentAddress, opts?.subGraphName))) {
       throw Object.assign(
         new Error(
@@ -129,6 +105,30 @@ export class VmPublishIntentMethods extends DKGAgentBase {
     const predecessor = await resolveVmPredecessor(this.store, contextGraphId,
       createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion), history.vmCurrentAssertion ?? undefined,
       { reservedUal: history.reservedUal, subGraphName: opts?.subGraphName });
+    // GH#1786 — an UPDATE of an author this node cannot re-sign for is a permanent caller
+    // condition that the async worker only discovers AFTER the job is accepted (the client
+    // would get 202 and then a doomed job). Refuse it here instead — but ONLY on evidence
+    // that is sound at ENQUEUE time.
+    //
+    // Custodial keys are node-global (`localAgents`), so their ABSENCE is sound here. The
+    // publisher-EOA fallback is NOT: the async lane defers wallet selection, so whichever
+    // wallet later claims the job brings its own scoped publisher with its own EOA. Judging
+    // capability from this node's default publisher would both accept jobs a different
+    // wallet cannot sign AND — worse — reject updates that the claiming wallet could have
+    // signed. So the EOA arm is only consulted when the caller named the publisher that
+    // will actually execute (`publisherOverride`); otherwise capability is INDETERMINATE and
+    // the enqueue proceeds with the worker authoritative, exactly as when the lookup fails.
+    const operationPlan = planKnowledgeAssetVmPublication({
+      vmCurrentAssertion: predecessor,
+      pricingPolicy: opts?.pricingPolicy,
+    });
+    if (operationPlan.kind === 'update' && opts?.publisherOverride) {
+      try { await this._resolveUpdateAttestationSigner(agentAddress, opts.publisherOverride); }
+      catch (error) {
+        // Unknown signer capability still admits the job; only a proved refusal blocks it.
+        if ((error as { code?: unknown } | null)?.code === PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE) throw error;
+      }
+    }
     if (opts?.entityProofs === true) {
       throw new Error('Graph-scoped async publish does not support entityProofs');
     }
@@ -251,7 +251,7 @@ export class VmPublishIntentMethods extends DKGAgentBase {
       ...(history.wmCurrentAssertion ? { wmCurrentAssertion: history.wmCurrentAssertion } : {}),
       ...(history.swmCurrentAssertion ? { swmCurrentAssertion: history.swmCurrentAssertion } : {}),
       ...(operationPlan.kind === 'update'
-        ? { vmCurrentAssertion: predecessor ?? operationPlan.vmCurrentAssertion }
+        ? { vmCurrentAssertion: operationPlan.vmCurrentAssertion }
         : {}),
       ...(history.kaNumber ? { kaNumber: history.kaNumber } : {}),
       ...(history.reservedUal ? { reservedUal: history.reservedUal } : {}),

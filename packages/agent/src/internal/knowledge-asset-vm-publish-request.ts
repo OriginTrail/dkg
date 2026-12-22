@@ -1,5 +1,5 @@
 import type { TripleStore } from '@origintrail-official/dkg-storage';
-import { readConfirmedGraphKnowledgeAssetMetadataEnvelope, type LiftJobTailStepObserver } from '@origintrail-official/dkg-publisher';
+import { KA_ID_PRED, VM_CURRENT_ASSERTION_PRED, RESERVED_UAL_PRED, readConfirmedGraphKnowledgeAssetMetadataEnvelope, type LiftJobTailStepObserver } from '@origintrail-official/dkg-publisher';
 // SPDX-License-Identifier: Apache-2.0
 
 import { createHash } from 'node:crypto';
@@ -175,7 +175,9 @@ export async function resolveVmPredecessor(
   store: TripleStore, contextGraphId: string, scope: ReturnType<typeof createGraphKnowledgeAssetScope>,
   namedRoot: string | undefined, binding: { reservedUal?: string; subGraphName?: string }, targetMetaGraphUri?: string,
 ): Promise<string | undefined> {
-  if (BigInt(scope.assertionVersion) <= 1n) return namedRoot;
+  // The first publication may already be confirmed while its named VM
+  // pointer is still empty. In that gap even a v1 create needs proof of absence.
+  if (namedRoot && BigInt(scope.assertionVersion) <= 1n) return namedRoot;
   const { ual } = scope;
   const current = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(store, { contextGraphId, ual });
   if (namedRoot) {
@@ -190,4 +192,27 @@ export async function resolveVmPredecessor(
     store, { contextGraphId, ual, targetMetaGraphUri })).state === 'absent')) return;
   throw Object.assign(new Error(`The preceding VM confirmation for ${ual} is pending. Retry after its lifecycle is updated.`),
     { code: 'KA_VM_CONFIRMATION_PENDING', retryable: true });
+}
+
+/** Both execution paths read the same lifecycle record before selecting create or update. */
+export async function readVmLifecyclePointers(
+  store: TripleStore, metaGraph: string, lifecycleUri: string,
+  source: 'agent.vmPublish.lifecyclePointer' | 'agent.asyncVmPublish.lifecyclePointer',
+) {
+  const pointerRes = await store.query(
+    `SELECT ?vm ?kaNum ?reservation WHERE { GRAPH <${metaGraph}> {
+      OPTIONAL { <${lifecycleUri}> <${VM_CURRENT_ASSERTION_PRED}> ?vm }
+      OPTIONAL { <${lifecycleUri}> <${KA_ID_PRED}> ?kaNum }
+      OPTIONAL { <${lifecycleUri}> <${RESERVED_UAL_PRED}> ?reservation }
+    } } LIMIT 1`,
+    { source },
+  );
+  const stripLit = (v?: string) => v?.replace(/^"/, '').replace(/"(\^\^<[^>]+>)?$/, '');
+  const pointerRow = pointerRes.type === 'bindings' ? pointerRes.bindings[0] : undefined;
+
+  return {
+    vm: stripLit(pointerRow?.['vm']),
+    reservedUal: stripLit(pointerRow?.['reservation']),
+    kaNumber: stripLit(pointerRow?.['kaNum']),
+  };
 }

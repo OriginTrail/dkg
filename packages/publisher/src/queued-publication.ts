@@ -91,11 +91,13 @@ export function queuedStamp(
   // An update can restore an old root. A pointer alone also cannot prove
   // retirement finished if the last clear failed after the pointer write.
   const pending = layer === MemoryLayer.SharedWorkingMemory && wm === bare(root);
+  // Interrupted retirement can leave the old seal after the pointers have
+  // converged. Still require the exact operation, workspace head and seal.
   const retry = layer === MemoryLayer.VerifiableMemory && vm === newerRoot
     && (wm === undefined || wm === bare(root));
   const direct = (pending || retry) && headVersion !== undefined && BigInt(headVersion) === newerVersion
     && value('http://dkg.io/ontology/shareOperationId') === target.shareOperationId
-    && swm === bare(root);
+    && (swm === bare(root) || (retry && swm === undefined && wm === undefined));
   if (retirementOnly && (!direct || (!reserved && !published))) {
     // A working draft excludes seal retirement. A newer durable confirmation
     // still owns VM for this exact name, even if the old tail never stamped it.

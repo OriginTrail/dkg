@@ -1,8 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { GraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
 
-type Retry = () => Promise<void>;
-type Staged = { version: bigint; retries: Map<string, Retry> };
+import type { DKGPublisher } from '@origintrail-official/dkg-publisher';
+
+interface Predecessor {
+  readonly target: Parameters<DKGPublisher['stampQueuedPublication']>[0];
+  readonly root: string;
+  readonly prior?: string;
+  readonly publishedUal: string;
+  readonly packedKaId: bigint;
+}
+type Staged = { version: bigint; predecessors: Map<string, Predecessor> };
 const staged = new WeakMap<object, Map<string, Staged>>();
 const key = (cg: string, sub: string | undefined, ual: string) => JSON.stringify([cg, sub, ual]);
 
@@ -15,22 +23,29 @@ export function beginDirectUpdate(
   const table = staged.get(agent) ?? new Map<string, Staged>();
   staged.set(agent, table);
   const id = key(cg, sub, scope.ual);
-  const entry: Staged = { version: BigInt(scope.assertionVersion), retries: new Map() };
+  const version = BigInt(scope.assertionVersion);
+  const previous = table.get(id);
+  // A rejected attempt leaves its staged head in place. Keep its predecessor
+  // check until that same version confirms or a different version replaces it.
+  const entry: Staged = previous?.version === version ? previous : { version, predecessors: new Map() };
   table.set(id, entry);
-  const close = () => { if (table.get(id) === entry) table.delete(id); };
   return {
-    close,
-    async confirmed() {
-      close();
-      for (const retry of entry.retries.values()) await retry();
+    close() {
+      if (table.get(id) === entry && !entry.predecessors.size) table.delete(id);
+    },
+    takeConfirmedPredecessors(): Predecessor[] {
+      if (table.get(id) !== entry) return [];
+      table.delete(id);
+      return [...entry.predecessors.values()];
     },
   };
 }
 
-export function retryAfterDirectConfirmation(
-  agent: object, cg: string, sub: string | undefined, scope: GraphKnowledgeAssetScope,
-  shareOperationId: string, retry: Retry,
-): void {
-  const entry = staged.get(agent)?.get(key(cg, sub, scope.ual));
-  if (entry && entry.version === BigInt(scope.assertionVersion) + 1n) entry.retries.set(shareOperationId, retry);
+/** Keep only identity and lineage, never the payload or the finalizer closure. */
+export function rememberQueuedPredecessor(agent: object, predecessor: Predecessor): void {
+  const { contextGraphId, subGraphName, graphScope, shareOperationId } = predecessor.target;
+  const entry = staged.get(agent)?.get(key(contextGraphId, subGraphName, graphScope.ual));
+  if (entry && entry.version === BigInt(graphScope.assertionVersion) + 1n) {
+    entry.predecessors.set(shareOperationId, predecessor);
+  }
 }

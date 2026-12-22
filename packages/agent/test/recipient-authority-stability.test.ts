@@ -835,7 +835,7 @@ describe('recipient stability loop under sustained authority churn (GH#3067)', (
     expect(host.resolveSwmTransportAuthority).toHaveBeenCalledTimes(2);
   });
 
-  it.each(['stable', 'revocation', 'gate', 'roster'] as const)(
+  it.each(['stable', 'collection', 'revocation', 'gate', 'roster'] as const)(
     'gives a last private check priority over queued clears and still checks %s',
     async (change) => {
       const stack = createChurnStack();
@@ -851,6 +851,10 @@ describe('recipient stability loop under sustained authority churn (GH#3067)', (
         withStack: stack,
         during: async (read, context) => {
           if (read === 1) return;
+          if (change === 'collection' && read === 4) {
+            expect(started).toBe(2);
+            return;
+          }
           const clear = recipientCleanupFor(host).clear(async () => {
             started++;
             await stack.store.dropGraph(contextGraphDataUri(CONTEXT_GRAPH_ID) + '/_shared_memory/test-' + read);
@@ -867,11 +871,22 @@ describe('recipient stability loop under sustained authority churn (GH#3067)', (
         },
       });
       await ready;
+      if (change === 'collection') {
+        const readGate = host.getContextGraphAllowedPeers.getMockImplementation()!;
+        host.getContextGraphAllowedPeers.mockImplementation(async () => {
+          if (host.getContextGraphAllowedPeers.mock.calls.length === 3) {
+            clears.push(recipientCleanupFor(host).clear(async () => { started++; }));
+            await Promise.resolve();
+            expect(started).toBe(2);
+          }
+          return readGate();
+        });
+      }
       // A missing release must fail here even if the fallback timer would
       // eventually let the clear proceed. Do not advance it until teardown.
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       try {
-        if (change === 'stable') expectRecipients(await resolve(host), 2);
+        if (change === 'stable' || change === 'collection') expectRecipients(await resolve(host), 2);
         else await expect(resolve(host)).rejects.toMatchObject(change === 'roster' ? TRANSPORT_CHANGED : REVISION_MOVED);
         await Promise.resolve();
         expect(started).toBe(3);
