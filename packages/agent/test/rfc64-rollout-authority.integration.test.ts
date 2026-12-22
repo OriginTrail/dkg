@@ -113,6 +113,7 @@ import {
   mintRfc64UnregisteredReplicaAuthorityEvidenceV1,
 } from '../src/rfc64/unregistered-replica-authority-v1.js';
 import {
+  applyOpenReplayGenesis,
   createRfc64RolloutAgentHarness,
   RFC64_ROLLOUT_AUTHOR as AUTHOR,
   RFC64_ROLLOUT_AUTHOR_WALLET as AUTHOR_WALLET,
@@ -224,46 +225,7 @@ async function startAppliedOpenReplayProvider(name: string, activationInput?: Re
     name, activation: activationInput,
     config: activationInput ? {} : { rfc64CatalogDeploymentProfile: DEPLOYMENT },
   });
-  const signer = Object.freeze({
-    address: AUTHOR,
-    signMessage: (digest: Uint8Array) => AUTHOR_WALLET.signMessage(digest),
-  });
-  const publication = await provider.publishOpenAuthorCatalogGenesisV1({
-    networkId: NETWORK_ID,
-    contextGraphId: CONTEXT_GRAPH_ID,
-    author: signer,
-    peers: [],
-    issuedAt: '1773900000000' as TimestampMsV1,
-    catalogIssuerDelegationEffectiveAt: '1773899999000' as TimestampMsV1,
-    catalogIssuerDelegationExpiresAt: '1893456000000' as TimestampMsV1,
-  });
-  const scope = Object.freeze({
-    networkId: NETWORK_ID,
-    contextGraphId: CONTEXT_GRAPH_ID,
-    governanceChainId: null,
-    governanceContractAddress: null,
-    ownershipTransitionDigest: null,
-    subGraphName: null,
-    authorAddress: AUTHOR,
-    era: '0',
-    bucketCount: '1',
-  }) as AuthorCatalogScopeV1;
-  const catalogScopeDigest = computeAuthorCatalogScopeDigestV1(scope);
-  const persistence = (provider as any).rfc64PersistenceV1;
-  if (persistence === undefined) throw new Error('test provider has no RFC-64 persistence');
-  const applied = persistence.inventory.compareAndSwapAppliedCatalogHeadV1({
-    catalogScopeDigest,
-    authorAddress: AUTHOR,
-    expectedCurrentCatalogHeadDigest: null,
-    currentCatalogHeadDigest: publication.headObjectDigest,
-    appliedInventoryDigest: computeRfc64AppliedInventoryDigestV1({
-      catalogScopeDigest,
-      rows: [],
-    }),
-    catalogVersion: publication.announcement.catalogVersion,
-    inventoryRowCount: '0',
-  }).snapshot;
-  return Object.freeze({ provider, persistence, publication, scope, applied });
+  return applyOpenReplayGenesis(provider);
 }
 
 afterEach(async () => {

@@ -5,6 +5,9 @@ import { join } from 'node:path';
 import {
   assertUnsignedContextGraphPolicyEnvelopeV1,
   computeNetworkId,
+  computeAuthorCatalogScopeDigestV1,
+  type AuthorCatalogScopeV1,
+  type TimestampMsV1,
   type CatalogSealDeploymentProfileV1,
   type ContextGraphIdV1,
   type EvmAddressV1,
@@ -13,6 +16,8 @@ import {
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 
+import { computeRfc64AppliedInventoryDigestV1 } from
+  '../../src/rfc64/public-catalog-inventory-completeness-v1.js';
 import { DKGAgent } from '../../src/index.js';
 import {
   buildOpenOwnerContextGraphPolicyV1,
@@ -156,4 +161,47 @@ export function createRfc64RolloutAgentHarness() {
   };
 
   return { createDataDir, startAgent, stopAgent, restartAgent, cleanup };
+}
+
+export async function applyOpenReplayGenesis(provider: DKGAgent) {
+  const signer = Object.freeze({
+    address: RFC64_ROLLOUT_AUTHOR,
+    signMessage: (digest: Uint8Array) => RFC64_ROLLOUT_AUTHOR_WALLET.signMessage(digest),
+  });
+  const publication = await provider.publishOpenAuthorCatalogGenesisV1({
+    networkId: RFC64_ROLLOUT_NETWORK_ID,
+    contextGraphId: RFC64_ROLLOUT_CONTEXT_GRAPH_ID,
+    author: signer,
+    peers: [],
+    issuedAt: '1773900000000' as TimestampMsV1,
+    catalogIssuerDelegationEffectiveAt: '1773899999000' as TimestampMsV1,
+    catalogIssuerDelegationExpiresAt: '1893456000000' as TimestampMsV1,
+  });
+  const scope = Object.freeze({
+    networkId: RFC64_ROLLOUT_NETWORK_ID,
+    contextGraphId: RFC64_ROLLOUT_CONTEXT_GRAPH_ID,
+    governanceChainId: null,
+    governanceContractAddress: null,
+    ownershipTransitionDigest: null,
+    subGraphName: null,
+    authorAddress: RFC64_ROLLOUT_AUTHOR,
+    era: '0',
+    bucketCount: '1',
+  }) as AuthorCatalogScopeV1;
+  const catalogScopeDigest = computeAuthorCatalogScopeDigestV1(scope);
+  const persistence = (provider as any).rfc64PersistenceV1;
+  if (persistence === undefined) throw new Error('test provider has no RFC-64 persistence');
+  const applied = persistence.inventory.compareAndSwapAppliedCatalogHeadV1({
+    catalogScopeDigest,
+    authorAddress: RFC64_ROLLOUT_AUTHOR,
+    expectedCurrentCatalogHeadDigest: null,
+    currentCatalogHeadDigest: publication.headObjectDigest,
+    appliedInventoryDigest: computeRfc64AppliedInventoryDigestV1({
+      catalogScopeDigest,
+      rows: [],
+    }),
+    catalogVersion: publication.announcement.catalogVersion,
+    inventoryRowCount: '0',
+  }).snapshot;
+  return Object.freeze({ provider, persistence, publication, scope, applied });
 }

@@ -97,6 +97,10 @@ export async function agentWith(options: {
       configurable: true,
     });
   }
+  return { agent, host, share: shareDriver(agent, graph, sent) };
+}
+
+export function shareDriver(agent: DKGAgent, graph: string, sent: string[]) {
   let shares = 0;
   const share = async (subGraphName: string | null | undefined): Promise<string[]> => {
     sent.length = 0;
@@ -114,5 +118,5 @@ export async function agentWith(options: {
     await agent.awaitInFlightSubstrateFanOuts();
     return [...sent].sort();
   };
-  return { agent, host, share };
+  return share;
 }
