@@ -154,7 +154,7 @@ An interrupted promotion must finish through its existing share operation before
 inventory observation can proceed. Corrupt or permanently failing evidence is kept
 for inspection. Completed and deliberately excluded markers are removed automatically.
 
-This source change applies to new local ordinary shares. It does not infer signing
+From 10.2.2, this applies to new local ordinary shares. It does not infer signing
 ownership from remote captures, legacy records or already completed shares without
 an observation marker. The queue accepts old version-1 records; new write-ahead
 records use version 2. Drain pending version-2 records with this version before
