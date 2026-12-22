@@ -1185,6 +1185,7 @@ describe('catch-up terminal status through the bridge and worker', () => {
     isPrivate: boolean;
     pinnedCurator?: string;
     legacySyncAllowed: boolean;
+    current?: boolean;
     /** The graph's RFC-64 catalog governs its transport; off unless a test says so. */
     catalogTransportActive?: boolean;
     /** Read on every resolver call, so a test can change it mid-job. */
@@ -1200,6 +1201,7 @@ describe('catch-up terminal status through the bridge and worker', () => {
     const calls = { durable: 0, selectedSharedMemory: 0, ordinarySharedMemory: 0 };
     const agent = {
       isPrivateContextGraph: async () => node.isPrivate,
+      ...(node.current ? { durableSyncRefusalV1: async () => undefined } : {}),
       resolveSyncPeerWithProvenance: async () => node.pinnedCurator
         ? { peerId: node.pinnedCurator, provenance: 'metadata' }
         : { peerId: undefined, provenance: 'bootstrap-hint' },
@@ -1258,6 +1260,42 @@ describe('catch-up terminal status through the bridge and worker', () => {
       readinessBeforeCatchup: before,
     })
   );
+
+  it.each(['graph', 'peer'])('keeps a current %s refusal even when the compatibility check disagrees', async owner => {
+    const durable = vi.fn(async () => skippedDurableSync('durable-disabled'));
+    const { agent } = nodeAgent({
+      current: true, isPrivate: false, peers: ['peer'], legacySyncAllowed: false,
+      selectedLane: { lane: null, active: false }, durable,
+    });
+    if (owner === 'peer') Object.assign(agent, { syncDurableRecoveryContextGraph: undefined, syncFromPeerDetailed: durable });
+    const result = await runCatchupThroughBridge(agent, { contextGraphId: CG, includeSharedMemory: false });
+    expect(durable).toHaveBeenCalledTimes(1);
+    expect(result.planesNotAttempted).toEqual({ durable: 'disabled' });
+    expect(result.peersResponded).toBe(0);
+  });
+
+  it.each(['graph', 'peer'])('keeps committed %s counters but stops deferring the job after a refusal', async owner => {
+    const durable = vi.fn()
+      .mockResolvedValueOnce({ ...createIncompleteDurableSyncResult(), deferredBackpressure: 1,
+        bytesReceived: 80, checkpointAdvances: 1, insertedDataTriples: 3 })
+      .mockResolvedValue(skippedDurableSync('catalog-authoritative'));
+    const { agent } = nodeAgent({
+      current: true, isPrivate: false, peers: ['peer'], legacySyncAllowed: true,
+      selectedLane: { lane: 'selected-public', active: true }, durable,
+      selectedSharedMemory: async () => ({
+        kind: 'selected-shared-memory', scopeComplete: true,
+        shared: { ...emptySharedMemorySyncResult(), insertedTriples: 4, fetchedDataTriples: 4,
+          insertedDataTriples: 4, bytesReceived: 400, completedPhases: 2 },
+      }),
+    });
+    if (owner === 'peer') Object.assign(agent, { syncDurableRecoveryContextGraph: undefined, syncFromPeerDetailed: durable });
+    const result = await runCatchupThroughBridge(agent, { contextGraphId: CG, includeSharedMemory: true });
+    expect(durable).toHaveBeenCalledTimes(2);
+    expect(result).toMatchObject({ dataSynced: 3, deferredBackpressure: 0, sharedMemorySynced: 4,
+      diagnostics: { durable: { bytesReceived: 80, checkpointAdvances: 1, deferredBackpressure: 1 } } });
+    expect(result.cleanPlaneCompletions?.durable.verifiedDataPeers).toBe(0);
+    expect(classify(result, true).readinessPatch).toMatchObject({ durableVerified: false, sharedMemoryVerified: true });
+  });
 
   it.each(['graph', 'peer'])('preserves earlier %s progress when catalog authority refuses a retry', async owner => {
     const durable = vi.fn()
@@ -1711,14 +1749,14 @@ describe('catch-up terminal status through the bridge and worker', () => {
   // for is the subscription's `synced`, which no round of that graph could set.
   // The graph's VM is its RFC-64 catalog's, so the job asks no peer for it, and
   // with its shared memory proven the job is done; the VM earns no readiness.
-  const registeredEmptyGraphNode = (catalogTransportActive: boolean, legacySyncAllowed = false) => {
+  const registeredEmptyGraphNode = (catalogTransportActive: boolean, legacySyncAllowed = false, disabled = false) => {
     const walk = Array.from({ length: 16 }, (_, index) => `peer-${index}`);
     return nodeAgent({
       isPrivate: false,
       legacySyncAllowed,
-      catalogTransportActive,
+      catalogTransportActive, current: disabled,
       selectedLane: { lane: 'selected-public', active: true },
-      durable: async () => createIncompleteDurableSyncResult(),
+      durable: async () => disabled ? skippedDurableSync('durable-disabled') : createIncompleteDurableSyncResult(),
       selectedSharedMemory: async (peerId) => (peerId === walk[11]
         ? {
           kind: 'selected-shared-memory',
@@ -1733,6 +1771,16 @@ describe('catch-up terminal status through the bridge and worker', () => {
       peers: walk,
     });
   };
+
+  it('retains catalog ownership when legacy sync is disabled at the current agent', async () => {
+    const { agent, calls } = registeredEmptyGraphNode(true, false, true);
+    const result = await runCatchupThroughBridge(agent, { contextGraphId: CG, includeSharedMemory: true });
+    expect(calls.durable).toBeGreaterThan(0);
+    expect(result.planesNotAttempted).toEqual({ durable: 'catalog-owned' });
+    expect(classify(result, true)).toMatchObject({
+      jobStatus: 'done', readinessPatch: { durableVerified: false, sharedMemoryVerified: true },
+    });
+  });
 
   it('makes a registered empty graph writable past a peer that resets before its first page', async () => {
     const { agent, calls } = registeredEmptyGraphNode(true);

@@ -13,7 +13,7 @@ import type { CatchupPlaneNotAttempted } from './catchup-runner.js';
  * skipped as already proven.
  *
  * `durable: 'catalog-owned'`: the graph's active RFC-64 catalog receiver owns
- * its VM here, so the agent refused the legacy durable lane on every request
+ * its VM here, including when legacy sync is disabled. The host declined every request
  * of the run and no peer ran it. The catalog delivers the VM on its own. The
  * run holds no evidence about the VM either way, and nothing marks the plane
  * verified from it.
@@ -73,7 +73,7 @@ function isRefusal(answer: DurableReply): answer is CatchupPlaneNotAttempted {
 /**
  * The host's answers to one run's durable requests. The run reports its VM
  * plane as the catalog's only when no peer ran the plane (a failed attempt
- * ran it), the host refused its durable requests as catalog-authoritative,
+ * ran it), the host reported a disabled or catalog-authoritative lane,
  * and the host confirms ownership once the walk is over.
  */
 export class CatchupDurableRequests {
@@ -136,7 +136,7 @@ export class CatchupDurableRequests {
     catalogOwns: () => Promise<unknown>,
   ): Promise<{ planesNotAttempted?: CatchupPlanesNotAttempted }> {
     if (this.#attempted > 0) return {};
-    if (this.#refusedAsCatalogAuthoritative > 0
+    if ((this.#refusedAsCatalogAuthoritative > 0 || this.#disabled)
       && await catalogOwns().then(answer => answer === true, () => false)) {
       return { planesNotAttempted: { durable: 'catalog-owned' } };
     }

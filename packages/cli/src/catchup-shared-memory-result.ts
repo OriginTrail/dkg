@@ -1,5 +1,6 @@
-import { classifyCatchupPlane, type CatchupPeerPlane } from './catchup-proof.js';
+import { attemptedCatchupPlane, type CatchupPeerPlane } from './catchup-proof.js';
 import {
+  classifySharedMemoryFreshness, classifyDurableProgress,
   type SharedMemorySyncResult, type SelectedSharedMemorySyncResult,
 } from '@origintrail-official/dkg-agent';
 import type { CatchupLegacySharedMemoryFallback, CatchupPlaneNotAttempted } from './catchup-runner.js';
@@ -66,13 +67,12 @@ export function normalizeCatchupSharedMemoryResult(
   // replace multi-peer union convergence. A complete-provider request that
   // receives an older/raw host response remains fail-closed.
   const terminalBoundaryRequired = policy.terminalBoundaryRequired && !legacyFallback;
-  const plane = policy.selectedSchedulingRequested && !legacyFallback
-    ? classifyCatchupPlane(payload, !terminalBoundaryRequired || selected?.scopeComplete === true, { terminalBoundaryRequired })
-    : classifyCatchupPlane(payload);
-  if (!plane) throw new Error('Missing shared-memory result');
+  const progress = policy.selectedSchedulingRequested && !legacyFallback
+    ? classifySharedMemoryFreshness(payload, { complete: !terminalBoundaryRequired || selected?.scopeComplete === true })
+    : classifyDurableProgress(payload);
   return {
-    payload, ...plane, terminalBoundaryRequired,
-    selectedScopeProven: terminalBoundaryRequired && selected?.scopeComplete === true && plane.progress.completedWithoutFailure,
+    payload, ...attemptedCatchupPlane(payload, progress, terminalBoundaryRequired),
+    selectedScopeProven: terminalBoundaryRequired && selected?.scopeComplete === true && progress.completedWithoutFailure,
     legacyFallback: legacyFallback !== undefined,
     deferredBackpressure: payload.deferredBackpressure,
   };

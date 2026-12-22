@@ -465,11 +465,12 @@ function oneSlotNode(steps: Record<string, Step[]>, options: { selected?: readon
 }
 
 /** One owner: its first slice leaves a missing asset to it, its exact request comes back as `exact`, and any later slice completes the graph. */
-async function ownerWithExactRequest(exact: ExactRecoveryActionOutcome) {
+async function ownerWithExactRequest(exact: ExactRecoveryActionOutcome, disableAfterSlice = false) {
   const runner = new DurableRecoveryRunner({ turns: new DurableRecoveryTurns(manualClock().clock) });
   const slices: Array<{ peerId: string; ownerFetchesMissingAssets?: boolean }> = [];
   const warnings: string[] = [];
   let exactRequests = 0;
+  const assets: string[] = [];
   const execution = await runner.run({ contextGraphId: 'g', dependencies: {
     checkpointStore: new MemorySyncCheckpointStore(), isRunning: () => true, resolvePreferredPeerId: async () => undefined,
     connectRequestedPeer: async () => {}, primeConnections: async () => {}, liveConnectionPeerIds: () => PEERS,
@@ -481,10 +482,11 @@ async function ownerWithExactRequest(exact: ExactRecoveryActionOutcome) {
         ? { result: createIncompleteDurableSyncResult(), decision: { strategy: 'exact-missing', batches: [[ASSET]] } }
         : { result: { ...createIncompleteDurableSyncResult(), complete: true }, decision: { strategy: 'legacy' } });
     },
-    executeExactSlice: async () => { exactRequests += 1; return exact; },
+    graphRoundRefusal: async () => disableAfterSlice && slices.length > 0 ? 'durable-disabled' : undefined,
+    executeExactSlice: async (_peer, batch) => { exactRequests += 1; assets.push(...batch); return exact; },
     logDebug: () => {}, logInfo: () => {}, logWarn: (message) => { warnings.push(message); },
   } });
-  return { execution, slices, warnings, exactRequests, health: peerHealth(runner, 'g', PEERS[0]!) };
+  return { execution, slices, warnings, exactRequests, assets, health: peerHealth(runner, 'g', PEERS[0]!) };
 }
 
 describe('durable recovery under local backpressure', () => {
@@ -801,6 +803,14 @@ describe('durable recovery under local backpressure', () => {
     expect(node.attempts).toEqual([{ graph: 'g', peerId: PEERS[0] }, { graph: 'g', peerId: 'exact' }]);
     expect(node.warnings).toEqual([]);
     expect(node.health('g', PEERS[0])).toMatchObject({ attempts: 1 });
+  });
+
+  it('finishes a queued exact request after graph eligibility changes and declines graph fallback', async () => {
+    const result = await ownerWithExactRequest(
+      exactRecoveryActionOutcome(createIncompleteDurableSyncResult(), false, 'work-started'), true,
+    );
+    expect(result.assets).toEqual([ASSET.ual]);
+    expect(result.slices).toEqual([{ peerId: PEERS[0], ownerFetchesMissingAssets: true }]);
   });
 
   it('ends the round when admission refuses an exact request, even with no deferral in its diagnostics', async () => {

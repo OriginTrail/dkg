@@ -721,7 +721,7 @@ export {
   catchupPlaneReady,
   catchupRoundBrokeOffAnswer,
   catchupUnanimousEmptyPersistable,
-  catchupPeerVerdict, classifyCatchupPlane, type CatchupPeerPlane,
+  attemptedCatchupPlane, catchupPeerVerdict, classifyCatchupPlane, type CatchupPeerPlane,
   type CatchupPhaseProgress,
   type CatchupPlaneCompletionEvidence,
   type CatchupPlaneRoundDiagnostics,
