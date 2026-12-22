@@ -7,6 +7,8 @@ import {
   withRpcRequestTimeout, type RpcRequestClass,
 } from './rpc-request-transport.js';
 
+export class SealedEndpointMismatch extends Error {}
+
 export interface RpcEndpoint {
   readonly rpcUrl: string;
   providerForRequest(): Promise<JsonRpcProvider>;
@@ -34,18 +36,16 @@ export class ValidatedRpcEndpoint implements RpcEndpoint {
       // Sealed recovery must fence dynamic-network backups too. A cached
       // configuration check cannot attest to a particular job's network.
       if (this.expectedChainId !== undefined && this.expectedChainId !== expectedChainId) {
-        throw new Error('Sealed chainId conflicts with configured chainId');
+        throw new SealedEndpointMismatch('Sealed chainId conflicts with configured chainId');
       }
-      await withRpcRequestTimeout(CONFIGURED_CHAIN_ID_VALIDATION_TIMEOUT_MS, 'sealed chainId validation',
-        () => this.checkChainId(expectedChainId));
+      const live = await withRpcRequestTimeout(CONFIGURED_CHAIN_ID_VALIDATION_TIMEOUT_MS, 'sealed chainId validation',
+        async () => BigInt(await this.provider.send('eth_chainId', [])));
+      if (live !== expectedChainId) {
+        throw new SealedEndpointMismatch(`Sealed chainId ${expectedChainId} does not match RPC chainId ${live}`);
+      }
     }
     activeRpcRequestAbortSignal()?.throwIfAborted();
     return this.provider;
-  }
-
-  private async checkChainId(expected: bigint): Promise<void> {
-    const live = BigInt(await this.provider.send('eth_chainId', []));
-    if (live !== expected) throw new Error(`Configured chainId ${expected} does not match RPC chainId ${live}`);
   }
 
   private async validate(): Promise<void> {
@@ -57,7 +57,12 @@ export class ValidatedRpcEndpoint implements RpcEndpoint {
       (signal) => withOwnedRpcRequestContext({ requestClass, signal }, () => withRpcRequestTimeout(
         CONFIGURED_CHAIN_ID_VALIDATION_TIMEOUT_MS,
         'configured chainId validation',
-        () => this.checkChainId(this.expectedChainId!),
+        async () => {
+          const live = BigInt(await this.provider.send('eth_chainId', []));
+          if (live !== this.expectedChainId) {
+            throw new Error(`Configured chainId ${this.expectedChainId} does not match RPC chainId ${live}`);
+          }
+        },
       )),
       activeRpcRequestAbortSignal(),
       () => { this.validatedAt = this.now(); },

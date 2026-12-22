@@ -29,6 +29,31 @@ describe('validated RPC endpoints', () => {
     expect(activeRpcRequestContext().expectedChainId).toBeUndefined();
   });
 
+  it('bypasses a warm validation, serves the eligible backup and refuses an all-mismatch pass', async () => {
+    const primary = { send: vi.fn(async () => '0x7a69') };
+    const backup = { send: vi.fn(async () => '0x7a69') };
+    const endpoints = [primary, backup].map((provider, i) => new ValidatedRpcEndpoint(provider as never, URL + i, 31337n));
+    await endpoints[0].providerForRequest();
+    primary.send.mockResolvedValue('0x7a6a');
+    const receipt = vi.fn(async (provider: unknown) => provider === backup ? { status: 'confirmed' } : null);
+    const client = new RpcFailoverClient(() => endpoints, () => 'evm');
+    const read = () => withRpcRequestContext({ expectedChainId: 31337n }, () => client.read('receipt', receipt));
+    await expect(read()).resolves.toEqual({ status: 'confirmed' });
+    expect(primary.send).toHaveBeenCalledTimes(2);
+    expect(receipt).toHaveBeenCalledExactlyOnceWith(backup);
+    backup.send.mockResolvedValue('0x7a6a');
+    await expect(read()).rejects.toThrow();
+    expect(receipt).toHaveBeenCalledTimes(1);
+  });
+
+  it('inherits the seal across ordinary and owned contexts and rejects conflicting children', () => {
+    withRpcRequestContext({ expectedChainId: 31337n }, () => {
+      expect(withRpcRequestContext({}, activeRpcRequestContext).expectedChainId).toBe(31337n);
+      expect(withOwnedRpcRequestContext({ requestClass: 'foreground' }, activeRpcRequestContext).expectedChainId).toBe(31337n);
+      expect(() => withRpcRequestContext({ expectedChainId: 31338n }, activeRpcRequestContext)).toThrow('Conflicting RPC');
+    });
+  });
+
   it('shares one validation per endpoint within the TTL and rechecks at its boundary', async () => {
     let now = 0;
     const send = vi.fn(async () => '0x7a69');

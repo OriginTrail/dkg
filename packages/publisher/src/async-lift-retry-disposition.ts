@@ -352,7 +352,7 @@ export function needsPendingTransactionOverride(job: PersistedLiftJob): boolean 
  * The role is fixed at construction. Admission delegates to the runtime that owns recovery.
  */
 export type HeldJobSettlementCapability = (
-  job: PersistedFailedJob,
+  job: Pick<PersistedLiftJob, 'request'>,
   walletId: string,
   operationKind: 'create' | 'update' | undefined,
 ) => RecoveryAssessment;

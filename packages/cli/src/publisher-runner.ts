@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { ethers } from 'ethers';
 import { DKGAgentWallet } from '@origintrail-official/dkg-agent';
 import {
-  RpcRequestGovernor,
+  RpcRequestGovernor, withRpcRequestContext,
   buildKnowledgeAssetUal,
   mergeRpcUsageWindows,
   type CanonicalFinalizationReceipt,
@@ -72,12 +72,11 @@ import { PublisherStartupAdmission } from './publisher-startup-admission.js';
 import {
   asLiftJobBigInt,
   asLiftJobHex,
-  recoveryWallets, RecoveryChains,
+  recoveryWallets, RecoveryChains, type RecoveryWalletSource,
   createChainProofResolver,
   hasChainPublishLookup, walletRecoveryProbe,
   mapOnChainPublishResultToLiftRecovery,
   verifyCanonicalUpdateFacts,
-  type PublisherChainAdapters,
 } from './publisher-chain-proof.js';
 import { createPublisherWalletBalanceReader } from './publisher-wallet-balances.js';
 
@@ -580,7 +579,15 @@ export function scopeKnowledgeAssetVmPublishHandler(
       ? (input) => handler.preflight!({ ...input, publisher: claimedPublisher(publishers, input.walletId) })
       : undefined,
     finalizeRecovered: handler.finalizeRecovered
-      ? (input) => handler.finalizeRecovered!({ ...input, publisher: recoveredPublisher(input.walletId) })
+      ? async input => {
+          const binding = recoveryBinding(input.job);
+          const expectedChainId = binding.kind === 'sealed' ? BigInt(binding.sealChainId) : undefined;
+          if (expectedChainId !== undefined && expectedChainId <= 0n) throw new Error('Invalid recovery chain');
+          const publisher = recoveredPublisher(input.walletId);
+          // Repair has crossed the mutation boundary. Retain its chain, without
+          // attaching the read-only pass deadline to writes already in progress.
+          return withRpcRequestContext({ expectedChainId }, () => handler.finalizeRecovered!({ ...input, publisher }));
+        }
       : undefined,
   };
 }
@@ -619,12 +626,13 @@ async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): P
     const observations = new RecoveryChains();
     await observations.prime(wallets, args.startupSignal);
     startup.assertActive();
-    const assessHeldJob = walletRecoveryProbe(chainAdapters, observations);
+    const recovery = recoveryWallets(chainAdapters, observations);
+    const assessHeldJob = walletRecoveryProbe(recovery);
     const scopedKnowledgeAssetVmPublishHandler =
       scopeKnowledgeAssetVmPublishHandler(publishers, args.knowledgeAssetVmPublishHandler);
     // Recovered verdicts carry canonical evidence so the finalizer never repeats verification.
     const asyncPublisher = new TripleStoreAsyncLiftPublisher(args.store, {
-      chainProofResolver: hasChainRecovery ? createChainProofResolver(chainAdapters, observations) : undefined,
+      chainProofResolver: hasChainRecovery ? createChainProofResolver(recovery) : undefined,
       // Detach only with independent chain proof; library processNext() remains blocking by default.
       detachReceiptReconciliation: hasChainRecovery,
       // r20 (🔴 3815617109) — `hasChainRecovery` is `.some(...)`, so on a node mixing a capable
@@ -633,7 +641,7 @@ async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): P
       // than inherit the node-wide answer.
       recoveryProbe: assessHeldJob,
       knowledgeAssetVmPublishRecoveryResolver: hasChainRecovery
-        ? createKnowledgeAssetVmPublishRecoveryResolver(chainAdapters, observations)
+        ? createKnowledgeAssetVmPublishRecoveryResolver(recovery)
         : undefined,
       maxRetries: args.maxRetries,
       // GH#2270 — spread rather than four copied fields, so a knob added to
@@ -881,18 +889,15 @@ function createV10ACKProviderForPublisher(
 
 
 export function createKnowledgeAssetVmPublishRecoveryResolver(
-  adapters: PublisherChainAdapters | WalletResources<WalletChain>, observations = new RecoveryChains(),
+  adapters: RecoveryWalletSource, observations?: RecoveryChains,
 ): AsyncKnowledgeAssetVmPublishRecoveryResolver {
   const select = recoveryWallets(adapters, observations);
   return async (job, recorded, verdictRecovery, options) => {
-    const { chain, address, verify } = select(recorded.walletId);
+    const { chain, read } = select(recorded.walletId);
     if (!chain) return null;
     const binding = recoveryBinding(job);
-    const proof = await verify(recorded.sealChainId, options?.signal, binding.kind === 'sealed' ? binding.sealChainId : undefined);
-    if (!proof.matched) return null;
-    return proof.run(async () => {
+    return read(recorded, options?.signal, binding.kind === 'sealed' ? binding.sealChainId : undefined, () => null, async lookup => {
       if (verdictRecovery?.canonicalCreate && verdictRecovery.canonicalCreate.chainId !== chain.chainId) return null;
-      const lookup = { ...recorded, walletId: address };
       // GH#2270 PR-3 r4 — an UPDATE transaction has no publish receipt to resolve canonically; its
       // proof is the update-verification machinery, against the exact root the queued seal
       // intended. PR #2300 r2 — when the dispatcher's verdict already CARRIES the canonical

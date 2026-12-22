@@ -96,6 +96,14 @@ export interface RpcRequestContextInput {
 
 const rpcRequestContext = new AsyncLocalStorage<RpcRequestContext>();
 
+function inheritChainId(input: RpcRequestContextInput, parent: RpcRequestContext) {
+  const expectedChainId = input.expectedChainId ?? parent.expectedChainId;
+  if (parent.expectedChainId !== undefined && expectedChainId !== parent.expectedChainId) {
+    throw new Error('Conflicting RPC chain bindings');
+  }
+  return expectedChainId;
+}
+
 export function activeRpcRequestContext(): RpcRequestContext {
   return rpcRequestContext.getStore() ?? { requestClass: 'foreground' };
 }
@@ -106,10 +114,7 @@ export function activeRpcRequestContext(): RpcRequestContext {
  */
 export function withRpcRequestContext<T>(input: RpcRequestContextInput, fn: () => T): T {
   const parent = activeRpcRequestContext();
-  const expectedChainId = input.expectedChainId ?? parent.expectedChainId;
-  if (parent.expectedChainId !== undefined && expectedChainId !== parent.expectedChainId) {
-    throw new Error('Conflicting RPC chain bindings');
-  }
+  const expectedChainId = inheritChainId(input, parent);
   const admissionPriority = input.admissionPriority ?? parent.admissionPriority;
   const inheritedSignal = parent.signal;
   const signal = inheritedSignal === undefined
@@ -147,10 +152,7 @@ function runOwnedRpcRequestContext<T>(
   fn: () => T,
 ): T {
   const parent = activeRpcRequestContext();
-  const expectedChainId = input.expectedChainId ?? parent.expectedChainId;
-  if (parent.expectedChainId !== undefined && expectedChainId !== parent.expectedChainId) {
-    throw new Error('Conflicting RPC chain bindings');
-  }
+  const expectedChainId = inheritChainId(input, parent);
   const admissionPriority = input.admissionPriority ?? parent.admissionPriority;
   const observer = input.onProgress ?? undefined;
   return withRpcActivityObserver(observer, () => rpcRequestContext.run({

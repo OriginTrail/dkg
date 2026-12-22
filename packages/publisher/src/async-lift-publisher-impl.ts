@@ -1156,15 +1156,12 @@ export class TripleStoreAsyncLiftPublisher
         ...record, txHash: record.txHash as LiftJobHex, merkleRoot: request.sealMerkleRoot, publicByteSize,
       }),
       execute: async onBeforeBroadcast => {
-        let signalBroadcastAccepted!: (record: PreBroadcastRecord) => void;
-        const broadcastAccepted = new Promise<PreBroadcastRecord>((resolve) => {
+        let signalBroadcastAccepted!: (detach: boolean) => void;
+        const broadcastAccepted = new Promise<boolean>((resolve) => {
           signalBroadcastAccepted = resolve;
         });
         const inheritedBroadcastAccepted = prepared.publishOptions.onBroadcastAccepted;
         const inheritedPublishConfirmed = prepared.publishOptions.onPublishConfirmed;
-        // The claimed job does not know which operation the executor will sign.
-        // Gate both detachment and receipt hints on the durable broadcast marker.
-        let canDetachReceiptReconciliation = false;
         const executionInput = {
           walletId,
           request,
@@ -1181,11 +1178,13 @@ export class TripleStoreAsyncLiftPublisher
             // wallet lock deliberately remains owned by this tx-bearing job:
             // only chain proof may release it for another nonce.
             onBroadcastAccepted: async (record: PreBroadcastRecord) => {
-              canDetachReceiptReconciliation = (await this.recordRpcAccepted(session, record))?.detach ?? false;
+              const accepted = await this.recordRpcAccepted(session, record);
+              const detach = !!accepted && this.detachReceiptReconciliation && !!this.chainProofResolver
+                && this.heldJobSettlement(accepted.job, accepted.broadcast.walletId, queuedLiftOperationKind(accepted.job)).available;
               try {
                 await inheritedBroadcastAccepted?.(record);
               } finally {
-                signalBroadcastAccepted(record);
+                signalBroadcastAccepted(detach);
               }
             },
             // GH#2359 item 2 — the executor's receipt-confirmed scheduling hint: recorded and
@@ -1194,9 +1193,9 @@ export class TripleStoreAsyncLiftPublisher
             // evidence.
             onPublishConfirmed: (confirmation: { txHash: string }) => {
               this.chainObservations.receipt(claimed.jobId, confirmation.txHash, this.now());
-              if (canDetachReceiptReconciliation && handler.finalizeRecovered !== undefined) {
-                this.recordExecutorProofHint(claimed.jobId, confirmation);
-              }
+              if (handler.finalizeRecovered) void broadcastAccepted.then(detach => {
+                if (detach) this.recordExecutorProofHint(claimed.jobId, confirmation);
+              });
               // Scheduling-only: an inherited listener failure — synchronous or an async
               // rejection — must not touch the execution (r1 3877430465, r2 3877540214).
               bestEffortNotify(inheritedPublishConfirmed, confirmation);
@@ -1206,9 +1205,9 @@ export class TripleStoreAsyncLiftPublisher
         const execution = handler.execute({ ...executionInput, onPostConfirmationStep: this.chainObservations.tailObserver(claimed.jobId) });
         const outcome = await Promise.race([
           execution.then((result) => ({ kind: 'settled' as const, result })),
-          broadcastAccepted.then(() => ({ kind: 'accepted' as const })),
+          broadcastAccepted.then(detach => ({ kind: 'accepted' as const, detach })),
         ]);
-        if (outcome.kind === 'accepted' && canDetachReceiptReconciliation) {
+        if (outcome.kind === 'accepted' && outcome.detach) {
           // The executor keeps ownership through its local tail. A certified successful result
           // can finish this exact claim; every other outcome remains owned by chain recovery.
           // Tracking includes terminal persistence so recovery cannot run a competing repair.
@@ -1282,7 +1281,7 @@ export class TripleStoreAsyncLiftPublisher
   private async recordRpcAccepted(
     session: WorkerLiftJobClaimSession,
     record: PreBroadcastRecord,
-  ): Promise<{ detach: boolean } | undefined> {
+  ): Promise<{ job: LiftJobBroadcast; broadcast: NonNullable<LiftJobBroadcast['broadcast']> } | undefined> {
     const claim = session.claim;
     return session.checkpoint(async (checkpoint) => {
       const jobId = claim.jobId;
@@ -1318,7 +1317,7 @@ export class TripleStoreAsyncLiftPublisher
           + `${current.broadcast.nonce} for job ${jobId}`,
         );
       }
-      if (current.timestamps.rpcAcceptedAt !== undefined) return this.receiptMode(current);
+      if (current.timestamps.rpcAcceptedAt !== undefined) return { job: current, broadcast: current.broadcast };
       const acceptedAt = this.now();
       const next = {
         ...current,
@@ -1330,14 +1329,8 @@ export class TripleStoreAsyncLiftPublisher
       } as LiftJobBroadcast;
       this.assertJobMatchesStatus(next);
       await scope.commit(next, 'rpc-accepted');
-      return this.receiptMode(next);
+      return { job: next, broadcast: current.broadcast };
     });
-  }
-
-  private receiptMode(job: LiftJobBroadcast) {
-    const binding = finishChainProofLookup(job, job.broadcast!);
-    return { detach: this.detachReceiptReconciliation && !!this.chainProofResolver && !!this.knowledgeAssetVmPublishRecoveryResolver
-      && (this.chainProofCapableForWallet?.(binding.walletId, binding.operationKind, recoveryBinding(job)).available ?? true) };
   }
 
   /** Complete only the original claim and transaction, including after proof releases its wallet. */

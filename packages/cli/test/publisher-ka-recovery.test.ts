@@ -8,7 +8,7 @@ import {
 } from '@origintrail-official/dkg-publisher';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { createKnowledgeAssetVmPublishHandler } from '../src/daemon/lifecycle.js';
-import type { ChainAdapter } from '@origintrail-official/dkg-chain';
+import { activeRpcRequestContext, type ChainAdapter } from '@origintrail-official/dkg-chain';
 import { createChainProofResolver, type PublisherChainAdapters } from '../src/publisher-chain-proof.js';
 import {
   createKnowledgeAssetVmPublishRecoveryResolver,
@@ -42,7 +42,7 @@ describe('named KA publisher recovery wiring', () => {
       blockTimestamp: 1_700_000_077,
       publisherAddress: walletId,
     }));
-    const resolveCanonicalFinalizationReceipt = vi.fn(async () => ({
+    const resolveCanonicalFinalizationReceipt = vi.fn(async (_hash: string) => ({
       status: 'confirmed' as const,
       receipt: {
         txHash,
@@ -94,6 +94,11 @@ describe('named KA publisher recovery wiring', () => {
     const verdictRecovery = generic.status === 'recovered' ? generic.recovery : undefined;
     expect(verdictRecovery?.canonicalCreate).toBeUndefined();
     expect(await resolver(job, { ...lookup, sealChainId: '31338' }, verdictRecovery)).toBeNull();
+    if (job.request?.jobType !== 'knowledge-asset-vm-publish') throw new Error('missing named request');
+    const otherJob = { ...job, request: { ...job.request, knowledgeAssetVmPublish: {
+      ...job.request.knowledgeAssetVmPublish, sealChainId: '31338' as const,
+    } } };
+    expect(await resolver(otherJob, lookup, verdictRecovery)).toBeNull();
     expect(resolveCanonicalFinalizationReceipt).not.toHaveBeenCalled();
     const resolved = await resolver(job, lookup, verdictRecovery);
 
@@ -563,13 +568,17 @@ describe('named KA publisher recovery wiring', () => {
     const walletB = `0x${'be'.repeat(20)}`;
     const publisherA = { wallet: 'A' } as unknown as DKGPublisher;
     const publisherB = { wallet: 'B' } as unknown as DKGPublisher;
-    const finalizeRecovered = vi.fn(async () => undefined);
+    const reads: Array<bigint | undefined> = [];
+    const finalizeRecovered = vi.fn(async () => {
+      reads.push(activeRpcRequestContext().expectedChainId);
+      await Promise.resolve();
+      reads.push(activeRpcRequestContext().expectedChainId);
+    });
     const scoped = scopeKnowledgeAssetVmPublishHandler(
       new Map([[walletA, publisherA], [walletB.replaceAll('b', 'B'), publisherB]]),
-      {
-        execute: async () => { throw new Error('not used'); },
-        finalizeRecovered,
-      },
+      createKnowledgeAssetVmPublishHandler({
+        finalizeRecoveredQueuedKnowledgeAssetVmPublish: finalizeRecovered,
+      } as unknown as DKGAgent),
     );
     const txHash = `0x${'ef'.repeat(32)}` as `0x${string}`;
     const authorAddress = '0x3333333333333333333333333333333333333333';
@@ -639,6 +648,8 @@ describe('named KA publisher recovery wiring', () => {
 
     expect(await runtimePublisher.recover()).toBe(1);
 
+    expect(reads).toEqual([31337n, 31337n]);
+    expect(activeRpcRequestContext().expectedChainId).toBeUndefined();
     expect(finalizeRecovered).toHaveBeenCalledWith(expect.objectContaining({
       walletId: walletB,
       publisher: publisherB,

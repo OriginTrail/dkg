@@ -121,11 +121,18 @@ export type PublisherChainAdapters = ReadonlyMap<string, ChainAdapter>;
 export class RecoveryChains {
   readonly #observed = new WeakMap<ChainAdapter, bigint>();
 
-  last(chain: ChainAdapter) { return this.#observed.get(chain); }
+  last(chain: ChainAdapter) {
+    // A dynamic EVM adapter may have endpoints on different chains. Only the
+    // configured identity can reject a seal before a live, endpoint-bound pass.
+    if ('configuredRecoveryChainId' in chain) {
+      return typeof chain.configuredRecoveryChainId === 'bigint' ? chain.configuredRecoveryChainId : undefined;
+    }
+    return this.#observed.get(chain);
+  }
 
-  async observe(chain: ChainAdapter, signal?: AbortSignal): Promise<bigint> {
+  async observe(chain: ChainAdapter, signal?: AbortSignal, expectedChainId?: bigint): Promise<bigint> {
     signal?.throwIfAborted();
-    const id = await withRpcRequestContext({ signal }, () => chain.getEvmChainId());
+    const id = await withRpcRequestContext({ expectedChainId, signal }, () => chain.getEvmChainId());
     signal?.throwIfAborted();
     this.#observed.set(chain, id);
     return id;
@@ -160,7 +167,12 @@ function parseSeal(id: string): bigint | undefined {
 
 // Claims keep exact IDs. Both recovery paths may normalize EVM signers only for sealed jobs.
 // A standalone interrupted publish can still finalize through a receipt-only adapter.
-export function recoveryWallets(adapters: PublisherChainAdapters | WalletResources<ChainAdapter>, observations = new RecoveryChains()) {
+export type RecoveryWalletSource = PublisherChainAdapters | WalletResources<ChainAdapter> | ReturnType<typeof bindWallets>;
+export function recoveryWallets(adapters: RecoveryWalletSource, observations?: RecoveryChains) {
+  return typeof adapters === 'function' ? adapters : bindWallets(adapters, observations);
+}
+
+function bindWallets(adapters: PublisherChainAdapters | WalletResources<ChainAdapter>, observations = new RecoveryChains()) {
   const select = walletResources(adapters).recover;
   return (wallet: string) => {
     const { value: chain, address, alias } = select(wallet);
@@ -171,26 +183,27 @@ export function recoveryWallets(adapters: PublisherChainAdapters | WalletResourc
       return expected !== undefined && (actual === undefined || actual === expected);
     };
     return {
-      chain, address,
+      chain,
       configuredFor: (seal?: string) => accepts(seal, observations.last(chain)),
-      async verify(recorded: string | undefined, signal?: AbortSignal, queued?: string) {
-        const mismatch = { matched: false } as const;
-        if (signal?.aborted) return mismatch;
-        if (queued !== undefined && recorded !== undefined && parseSeal(queued) !== parseSeal(recorded)) return mismatch;
+      async read<T>(lookup: AsyncLiftChainProofLookup, signal: AbortSignal | undefined, queued: string | undefined,
+        blocked: (outage: boolean) => T, consume: (lookup: AsyncLiftChainProofLookup) => Promise<T>): Promise<T> {
+        if (signal?.aborted) return blocked(false);
+        const recorded = lookup.sealChainId;
+        if (queued !== undefined && recorded !== undefined && parseSeal(queued) !== parseSeal(recorded)) return blocked(false);
         const seal = queued ?? recorded;
         const expectedChainId = seal === undefined ? undefined : parseSeal(seal);
-        if (!accepts(seal, undefined)) return mismatch;
+        if (!accepts(seal, undefined)) return blocked(false);
         if (expectedChainId !== undefined) {
-          try { if (await observations.observe(chain, signal) !== expectedChainId) return mismatch; }
-          catch (error) { return { matched: false, outage: isTypedRpcTransportFailure(error) } as const; }
+          try { if (await observations.observe(chain, signal, expectedChainId) !== expectedChainId) return blocked(false); }
+          catch (error) { return blocked(isTypedRpcTransportFailure(error)); }
         }
-        return { matched: true, run: <T>(read: () => T) => withRpcRequestContext({ expectedChainId, signal }, read) } as const;
+        return withRpcRequestContext({ expectedChainId, signal }, () => consume({ ...lookup, walletId: address }));
       },
     } as const;
   };
 }
 
-export function walletRecoveryProbe(adapters: PublisherChainAdapters | WalletResources<ChainAdapter>, observations = new RecoveryChains()): import('@origintrail-official/dkg-publisher').RecoveryProbe {
+export function walletRecoveryProbe(adapters: RecoveryWalletSource, observations?: RecoveryChains): import('@origintrail-official/dkg-publisher').RecoveryProbe {
   const select = recoveryWallets(adapters, observations);
   return (wallet, kind, binding = { kind: 'capability' }) => {
     const { chain, reason, configuredFor } = select(wallet);
@@ -222,7 +235,7 @@ export function walletRecoveryProbe(adapters: PublisherChainAdapters | WalletRes
  * EARNED here, from nonce consumption at finality, or it is downgraded.
  */
 export function createChainProofResolver(
-  adapters: PublisherChainAdapters | WalletResources<ChainAdapter>, observations = new RecoveryChains(),
+  adapters: RecoveryWalletSource, observations?: RecoveryChains,
 ): (
   lookup: AsyncLiftChainProofLookup,
   options?: { readonly signal?: AbortSignal },
@@ -234,14 +247,11 @@ export function createChainProofResolver(
   // dropped here and the abandoned RPC kept running while `recover()` moved on. Every adapter
   // read below now carries it, so a cancelled pass actually cancels its work.
   return async (recorded, options) => {
-    const { chain, reason, address, verify } = select(recorded.walletId);
+    const { chain, reason, read } = select(recorded.walletId);
     if (!chain) return { status: 'inconclusive', lookupUnavailable: reason };
     if (!hasChainPublishLookup(chain)) return { status: 'inconclusive', lookupUnavailable: 'publish-lookup-unsupported' };
-    const proof = await verify(recorded.sealChainId, options?.signal);
-    if (!proof.matched) return 'outage' in proof && proof.outage
-      ? { status: 'inconclusive', reason: 'rpc-unavailable' } : { status: 'inconclusive' };
-    return proof.run(async (): Promise<AsyncLiftChainProofResolution> => {
-      const lookup = { ...recorded, walletId: address };
+    return read<AsyncLiftChainProofResolution>(recorded, options?.signal, undefined,
+      outage => outage ? { status: 'inconclusive', reason: 'rpc-unavailable' } : { status: 'inconclusive' }, async lookup => {
       const resolution = await resolvePublishTransactionState(lookup, chain, options);
       // GH#2270 PR-3 r4 — a queued UPDATE's mined transaction carries `KnowledgeAssetUpdated`, not a
       // publish event, so the publish parser reports it `unrecognized` and the job could never

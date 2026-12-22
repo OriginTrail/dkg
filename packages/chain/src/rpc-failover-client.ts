@@ -94,7 +94,7 @@ import {
   STICKY_PREFERRED_TTL_MS,
 } from './evm-adapter-constants.js';
 
-import type { RpcEndpoint } from './validated-rpc-endpoint.js';
+import { SealedEndpointMismatch, type RpcEndpoint } from './validated-rpc-endpoint.js';
 export { type RpcEndpoint } from './validated-rpc-endpoint.js';
 
 /** Optional absolute deadline and low-cardinality label for one receipt pass. */
@@ -838,7 +838,7 @@ export class RpcFailoverClient {
         );
       };
     }, {
-      isRetryable: error => options.isRetryable(error),
+      isRetryable: error => error instanceof SealedEndpointMismatch || options.isRetryable(error),
       onAttempt: (_attempt, index) => options.onAttempt?.(index + 1),
       isEmptyResult: (value) => {
         const empty = options.isEmptyResult?.(value) ?? false;

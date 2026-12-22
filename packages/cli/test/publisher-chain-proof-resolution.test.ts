@@ -71,7 +71,7 @@ function triStateAdapter(resolution: PublishTransactionResolution, extra: Record
  * carry it, and the two that do say so.
  */
 const SIGNED_NONCE = 41;
-const lookup: AsyncLiftChainProofLookup = { txHash: TX_HASH, walletId: WALLET, sealChainId: '31337' };
+const lookup: AsyncLiftChainProofLookup = { txHash: TX_HASH, walletId: WALLET, sealChainId: '31337', operationKind: 'create' };
 const lookupWithNonce: AsyncLiftChainProofLookup = { ...lookup, nonce: SIGNED_NONCE };
 
 /**
@@ -114,6 +114,28 @@ describe('GH#2270 runner chain-proof resolution', () => {
       expect(probe(WALLET, 'create', binding).available).toBe(false);
       expect(other(WALLET, 'create', binding).available).toBe(true);
       expect(probe(WALLET, 'create', { kind: 'capability' }).available).toBe(true);
+    });
+
+    it('uses a fresh sealed endpoint despite a different dynamic network at startup', async () => {
+      let eligible = true;
+      const source = triStateAdapter({ status: 'confirmed', publish: onChainPublish() as never }, {
+        ...proofSnapshot(null), resolveCanonicalFinalizationReceipt: async () => null,
+        isReceiptBlockFinalAndCanonical: async () => true, configuredRecoveryChainId: undefined,
+        getEvmChainId: async () => activeRpcRequestContext().expectedChainId === 31337n && eligible ? 31337n : 31338n,
+      });
+      const chain = source as unknown as ChainAdapter;
+      const observations = new RecoveryChains();
+      await observations.prime([{ chain }]);
+      const wallets = new Map([[WALLET, chain]]);
+      const probe = walletRecoveryProbe(wallets, observations);
+      expect(probe(WALLET, 'create', { kind: 'sealed', sealChainId: '31337' }).available).toBe(true);
+      const resolve = createChainProofResolver(wallets, observations);
+      expect(await resolve(lookup)).toMatchObject({ status: 'recovered', recovery: { inclusion: { txHash: TX_HASH } } });
+      eligible = false;
+      expect(await resolve(lookup)).toEqual({ status: 'inconclusive' });
+      expect(source.resolvePublishTransaction).toHaveBeenCalledOnce();
+      Object.assign(source, { configuredRecoveryChainId: 31338n });
+      expect(probe(WALLET, 'create', { kind: 'sealed', sealChainId: '31337' }).available).toBe(false);
     });
 
     it('cancels a stalled optional observation on daemon shutdown', async () => {

@@ -3963,12 +3963,14 @@ export class EVMChainAdapterBase {
     return this.finalityConfirmations;
   }
 
+  get configuredRecoveryChainId(): bigint | undefined { return this.configuredStaticChainId; }
+
   async getEvmChainId(): Promise<bigint> {
-    // PR3 / RC11: TTL-cached so an `eth_chainId` rate-limit on the
-    // public RPC (the dzudza failure mode) cannot kill steady-state
-    // publish traffic. Chain id is structurally immutable for a given
-    // provider — once we've read it successfully we know it can't
-    // change without a daemon restart.
+    // Each sealed endpoint must prove its current identity before the callback.
+    const expected = activeRpcRequestContext().expectedChainId;
+    if (expected !== undefined) {
+      return this.rpcFailover.read(createRpcReadDescriptor('validate configured chainId'), async () => expected);
+    }
     const now = Date.now();
     if (EVMChainAdapterBase.preflightCacheFresh(this.cachedChainId, now)) {
       return this.cachedChainId!.value;

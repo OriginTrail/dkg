@@ -96,6 +96,18 @@ describe('multi-RPC read failover (real loopback providers)', () => {
 
   // ── CONTROL (GREEN today): the harness + real-provider adapter works ──
 
+  it('validates a sealed request on the backup despite a cached dynamic primary identity', async () => {
+    const primary = trackServer(await startLoopbackRpc({ results: { eth_chainId: '0x7a6a' } }));
+    const backup = trackServer(await startLoopbackRpc());
+    const a = track(new EVMChainAdapter(minimalConfig({ rpcUrl: primary.url, rpcUrls: [backup.url], staticNetwork: false })));
+    await expect(a.getEvmChainId()).resolves.toBe(31338n);
+    const before = backup.hits('eth_chainId');
+    await expect(withRpcRequestContext({ expectedChainId: 31337n }, () => a.getEvmChainId())).resolves.toBe(31337n);
+    expect(backup.hits('eth_chainId')).toBeGreaterThan(before);
+    await expect(withRpcRequestContext({ expectedChainId: 1n }, () => a.getEvmChainId())).rejects.toThrow();
+    await expect(a.getEvmChainId()).resolves.toBe(31338n);
+  });
+
   it('control: a healthy 2-RPC adapter resolves chainId over real loopback providers', async () => {
     const primary = trackServer(await startLoopbackRpc());
     const backup = trackServer(await startLoopbackRpc());
