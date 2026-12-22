@@ -287,10 +287,10 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     // Explicit IRIs retain static route authority; only opted-in variables gain
     // classified same-CG content selected for this caller and sub-graph.
     const routedScope = 'kind' in datasetGraphs ? initialGraphScope : prepareCallerGraphAssignments(this.sparqlEngine, requireGraphScopeRewrite(constrainGraphVariablesToAllowedSet(initialGraphScope,
-      datasetGraphs, { boundByDataset: boundByGraphDataset(this.sparqlEngine, initialGraphScope, datasetGraphs) })));
+      datasetGraphs, { boundByDataset: boundByGraphDataset(this.sparqlEngine, initialGraphScope, datasetGraphs), allowDefaultGraphPatterns: plan.datasetStrategy === 'merged-default' })));
     const resolve = (target: { root: string; family: 'data' | 'shared-memory' }) => resolveLegacyRouteScope(
       routedScope, { ...target, discover: prefix => this.discoverGraphsByPrefix(prefix, reads),
-        fallbackPolicy: plan.fallbackPolicy, engine: this.sparqlEngine, authorizedDataset: datasetGraphs, mergeAgentRegistry: options?.mergeAgentRegistry,
+        fallbackPolicy: plan.fallbackPolicy, engine: this.sparqlEngine, authorizedDataset: datasetGraphs, datasetStrategy: plan.datasetStrategy,
         selectHeld: this.sparqlEngine === 'oxigraph' && requiresHeldGraphDataset(initialGraphScope)
           ? candidates => heldGraphSelection(candidates, catalogReads, options?.signal) : undefined });
     const route = plan.policy.execution;

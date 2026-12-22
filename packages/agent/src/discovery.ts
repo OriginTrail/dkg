@@ -325,7 +325,7 @@ export class DiscoveryClient implements AgentPeerDiscovery {
     const nowMs = options.nowMs ?? Date.now();
     const staleAfterMs = options.staleAfterMs ?? AGENT_PROFILE_STALE_THRESHOLD_MS;
     const addressMatch = agentAddressMatch(agentAddress);
-    return currentPeerRegistry(this.engine, { ...options, addressMatch, nowMs, staleAfterMs });
+    return currentPeerRegistry(this.engine, { addressMatch, nowMs, staleAfterMs, limit: options.limit, signal: options.signal, isLive: options.isLive });
   }
 
   async findSkillOfferings(options: SkillSearchOptions = {}): Promise<DiscoveredOffering[]> {

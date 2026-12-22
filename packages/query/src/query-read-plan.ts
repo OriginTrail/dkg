@@ -1,3 +1,4 @@
+import { SYSTEM_CONTEXT_GRAPHS, contextGraphDataUri } from '@origintrail-official/dkg-core';
 import type { QueryReadAdmissionCapability } from '@origintrail-official/dkg-storage';
 import { hasDefaultGraphRead } from './sparql-default-graph-pattern.js';
 import type { QueryOptions } from './query-engine.js';
@@ -8,6 +9,7 @@ export type QueryReadPlan = { kind: 'unscoped' } | {
   kind: 'view'; options: QueryOptions & { contextGraphId: string; view: NonNullable<QueryOptions['view']> };
 } | {
   kind: 'scoped'; policy: ReturnType<typeof createScopedContentGraphRoutePolicy>;
+  datasetStrategy: 'merged-default' | 'per-graph';
   fallbackPolicy: 'compatibility' | 'preserve-scope'; excludedGraphPrefixes: readonly string[];
   discovery: {
     catalog: { kind: 'none' | 'shared' }
@@ -32,7 +34,11 @@ export function resolveQueryReadPlan(scope: PreparedGraphScope, options: QueryOp
   const expandGraphVariables = options.includeContextGraphPartitions === true
     && scope.graphVariables.length > 0 && !policy.isSwmOnlyRoute;
   const contentPrefixes = needsDiscovery ? scopedRouteContentPrefixes(policy) : [];
-  return { kind: 'scoped', policy,
+  const mergeRegistry = options.mergeAgentRegistry === true
+    && (!scope.hasGraphClause || (scope.graphTargets.every(target => target.kind === 'variable') && hasDefaultGraphRead(scope)))
+    && policy.execution.kind !== 'combined' && policy.execution.target.family === 'data'
+    && policy.execution.target.root === contextGraphDataUri(SYSTEM_CONTEXT_GRAPHS.AGENTS);
+  return { kind: 'scoped', policy, datasetStrategy: mergeRegistry ? 'merged-default' : 'per-graph',
     fallbackPolicy: options.requireCompleteGraphScope ? 'preserve-scope' : 'compatibility',
     excludedGraphPrefixes: [...(options.excludeGraphPrefixes ?? [])],
     discovery: { contentPrefixes, privatePartitions: !!options.includePrivate && needsDiscovery,

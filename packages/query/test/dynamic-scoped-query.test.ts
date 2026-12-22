@@ -25,12 +25,20 @@ describe('fresh dynamic scoped query admission', () => {
         { graph: root + '/_verifiable_memory/a/2', subject, predicate: TYPE, object: 'urn:agent-type' },
         { graph: root + '/_shared_memory/a/1', subject, predicate: NAME, object: '"unpublished"' },
         { graph: ROOT, subject, predicate: NAME, object: '"other"' },
+        { graph: ROOT + '/_verifiable_memory/a/1', subject, predicate: TYPE, object: 'urn:agent-type' },
       ]);
-      const result = await new DKGQueryEngine(store).query(
-        `SELECT DISTINCT ?name WHERE { ?s <${NAME}> ?name ; <${TYPE}> <urn:agent-type> }`,
-        { contextGraphId: id, mergeAgentRegistry: true },
-      );
+      const engine = new DKGQueryEngine(store);
+      const query = `SELECT DISTINCT ?name WHERE { ?s <${NAME}> ?name ; <${TYPE}> <urn:agent-type> }`;
+      expect((await engine.query(query, { contextGraphId: id })).bindings).toEqual([]);
+      expect((await engine.query(query, { contextGraphId: ID, mergeAgentRegistry: true })).bindings).toEqual([]);
+      const result = await engine.query(query, { contextGraphId: id, mergeAgentRegistry: true });
       expect(result.bindings.map(row => row.name)).toEqual(['"owner"']);
+      const mixed = `SELECT DISTINCT ?name WHERE {
+        GRAPH ?copy { ?s <${TYPE}> <urn:agent-type> }
+        ?s <${NAME}> ?name
+      }`;
+      expect((await engine.query(mixed, { contextGraphId: id, mergeAgentRegistry: true })).bindings)
+        .toEqual([{ name: '"owner"' }]);
     } finally { await store.close(); }
   });
 

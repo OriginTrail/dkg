@@ -145,6 +145,12 @@ export function planGraphDataset(
   };
 }
 
+export function assertGraphDatasetAllowed(graphs: readonly string[]): void {
+  if (graphs.some(isReadGraphPartitionGraph)) {
+    throw new ScopedQueryViolationError('the query would read a graph in a read-graph partition');
+  }
+}
+
 /** The query's source with its dataset set to these graphs, or null if it has no place for one. */
 export function withDatasetClauses(
   scope: PreparedSparqlQuery,
@@ -189,11 +195,7 @@ export function applyGraphDataset<Reason extends string>(
   engine: SparqlEngineFamily | null,
   rewrite: (access: GraphAccessMode) => SparqlRewriteResult<PreparedSparqlQuery, Reason>,
 ): GraphDatasetRewriteResult<Reason | 'missing-where'> {
-  // The last check before a caller's scoped read reaches the store: whatever built
-  // these graphs, none of them is in a read-graph partition.
-  if (graphs.some(isReadGraphPartitionGraph)) {
-    throw new ScopedQueryViolationError('the query would read a graph in a read-graph partition');
-  }
+  assertGraphDatasetAllowed(graphs);
   const plan = planGraphDataset(scope, engine);
   const result = plan.preservePattern ? sparqlRewriteReady(scope) : rewrite(plan.graphAccess);
   if (result.kind !== 'ready') return result;
