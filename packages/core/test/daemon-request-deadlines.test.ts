@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
-  fetchDaemonReadWithRetry,
+  daemonRequestBudget, fetchDaemonReadWithRetry,
   DAEMON_LIST_READ_ROUTES,
   DAEMON_LIST_READ_TIMEOUT_MS,
   DAEMON_LONG_TIMEOUT_ENV,
@@ -206,16 +206,20 @@ describe('retrying authority reads inside one daemon deadline', () => {
   ] as const)('keeps the original answer for %s %s at %i ms', async (method, path, ms, seconds) => {
     const response = busy(seconds);
     const send = vi.fn(async () => response);
-    expect(await fetchDaemonReadWithRetry(method === 'GET' || path === '/api/query', () => ms, new AbortController().signal, send)).toBe(response);
+    const codes = method === 'GET' || path === '/api/query' ? [DAEMON_READ_AUTHORITY_UNAVAILABLE_CODE] : [];
+    const result = await fetchDaemonReadWithRetry(codes, daemonRequestBudget(ms), send);
+    expect(result.response).toBe(response);
     expect(send).toHaveBeenCalledOnce();
-    expect(await response.json()).toMatchObject({ retryable: true });
+    expect(result.inspected ? result.inspected.body : await response.json()).toMatchObject({ retryable: true });
   });
 
   it('waits for Retry-After and checks the original budget again before sending', async () => {
     const response = busy('2');
     const send = vi.fn().mockResolvedValueOnce(response).mockResolvedValueOnce(Response.json({ ok: true }));
     const start = performance.now();
-    const result = await fetchDaemonReadWithRetry(true, () => 30_000, new AbortController().signal, send);
+    const budget = daemonRequestBudget(30_000);
+    const { response: result } = await fetchDaemonReadWithRetry([DAEMON_READ_AUTHORITY_UNAVAILABLE_CODE], budget, send);
+    expect(send.mock.calls).toEqual([[budget.signal], [budget.signal]]);
     expect(performance.now() - start).toBeGreaterThanOrEqual(1_980);
     expect(send).toHaveBeenCalledTimes(2);
     expect(result.status).toBe(200);
@@ -225,13 +229,28 @@ describe('retrying authority reads inside one daemon deadline', () => {
     const response = busy('1');
     const remaining = vi.fn().mockReturnValueOnce(4_000).mockReturnValue(800);
     const send = vi.fn().mockResolvedValue(response);
-    expect(await fetchDaemonReadWithRetry(true, remaining, new AbortController().signal, send)).toBe(response);
+    const result = await fetchDaemonReadWithRetry([DAEMON_READ_AUTHORITY_UNAVAILABLE_CODE],
+      { ...daemonRequestBudget(4_000), remainingMs: remaining }, send);
+    expect(result.response).toBe(response);
     expect(send).toHaveBeenCalledOnce();
   });
 
   it('leaves unrelated and malformed errors readable', async () => {
     const response = new Response('busy', { status: 503 });
-    const result = await fetchDaemonReadWithRetry(true, () => 30_000, new AbortController().signal, async () => response);
-    expect(await result.text()).toBe('busy');
+    const result = await fetchDaemonReadWithRetry([DAEMON_READ_AUTHORITY_UNAVAILABLE_CODE],
+      daemonRequestBudget(30_000), async () => response);
+    expect(result.inspected).toEqual({ text: 'busy', body: undefined });
+    expect(response.bodyUsed).toBe(true);
+  });
+
+  it('cancels a retry wait on the original caller signal', async () => {
+    const caller = new AbortController();
+    const send = vi.fn(async () => busy('2'));
+    const result = fetchDaemonReadWithRetry([DAEMON_READ_AUTHORITY_UNAVAILABLE_CODE],
+      daemonRequestBudget(30_000, caller.signal), send);
+    await new Promise(resolve => setImmediate(resolve));
+    caller.abort(new Error('caller left'));
+    await expect(result).rejects.toThrow('caller left');
+    expect(send).toHaveBeenCalledOnce();
   });
 });

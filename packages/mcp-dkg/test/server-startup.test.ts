@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { DkgClient } from '../src/client.js';
+import { DkgToolServer } from '../src/tool-cancellation.js';
 import { main } from '../src/index.js';
 import { loadConfig } from '../src/config.js';
 import { makeConfig } from './harness.js';
@@ -154,3 +155,63 @@ it.each(['stack', 'message', 'string'] as const)(
     );
   },
 );
+
+it.each(['backoff', 'read', 'publish'] as const)('honors cancellation after callback replacement during %s', async mode => {
+  const [transport, endpoint] = InMemoryTransport.createLinkedPair();
+  const server = new DkgToolServer({ name: 'update', version: '1' });
+  const client = new Client({ name: 'caller', version: '1' });
+  let observe!: (signal: AbortSignal) => void;
+  const entered = new Promise<AbortSignal>(resolve => { observe = resolve; });
+  let release!: (value: Response) => void;
+  const pending = new Promise<Response>(resolve => { release = resolve; });
+  const fetcher = vi.fn(async (_url: unknown, init?: RequestInit) => {
+    const signal = init!.signal!;
+    observe(signal);
+    if (mode === 'backoff') return Response.json(
+      { code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true }, { status: 503 });
+    return new Promise<Response>((resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      void pending.then(resolve);
+    });
+  });
+  const daemon = new DkgClient({ config: makeConfig(), fetcher });
+  const tool = server.registerTool('probe', {}, async () => ({ content: [] }));
+  const finished = vi.fn();
+  tool.update({ description: 'check cancellation' });
+  tool.update({ callback: async () => {
+    try {
+      if (mode === 'publish') await daemon.knowledgeAssetPublish({ contextGraphId: 'cg', name: 'asset' });
+      else await daemon.listProjects();
+      return { content: [] };
+    } finally { finished(); }
+  } });
+  try {
+    await server.connect(endpoint);
+    await client.connect(transport);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const timers = vi.spyOn(globalThis, 'setTimeout');
+    const controller = new AbortController();
+    const call = client.callTool({ name: 'probe', arguments: {} }, undefined, { signal: controller.signal });
+    const signal = await entered;
+    if (mode === 'backoff') {
+      for (let turn = 0; turn < 20 && !timers.mock.calls.some(([, ms]) => ms === 1000); turn++)
+        await new Promise(resolve => setImmediate(resolve));
+      expect(timers.mock.calls.some(([, ms]) => ms === 1000)).toBe(true);
+    }
+    controller.abort();
+    await expect(call).rejects.toBeDefined();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(signal.aborted).toBe(mode !== 'publish');
+    expect(finished).toHaveBeenCalledTimes(mode === 'publish' ? 0 : 1);
+    release(Response.json({}));
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(fetcher).toHaveBeenCalledOnce();
+    expect(finished).toHaveBeenCalledOnce();
+  } finally {
+    release(Response.json({}));
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+    await client.close();
+    await server.close();
+  }
+});

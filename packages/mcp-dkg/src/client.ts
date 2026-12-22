@@ -28,7 +28,8 @@ import type {
   QueryCatalogWriteQuad,
 } from '@origintrail-official/dkg-core/query-catalog';
 import {
-  fetchDaemonReadWithRetry, resolveDaemonRequestDeadlines,
+  fetchDaemonReadWithRetry, resolveDaemonRequestDeadlines, DAEMON_RETRYABLE_AUTHORITY_CODES,
+  daemonRequestBudget, type DaemonRequestBudget, decodeDaemonBody,
   type DaemonRequestDeadlines,
 } from '@origintrail-official/dkg-core/daemon-request-deadlines';
 
@@ -470,16 +471,14 @@ export class DkgClient {
     if (this.token) headers['Authorization'] = `Bearer ${this.token}`;
     if (body !== undefined) headers['Content-Type'] = 'application/json';
 
-    return this.withDeadline(method, route, opts.longMutation === true, async (deadline, remaining) => {
+    const read = method === 'GET' || opts.readOnly === true;
+    return this.withDeadline(method, route, opts.longMutation === true, async budget => {
       const payload = body !== undefined ? JSON.stringify(body) : undefined;
-      const read = method === 'GET' || opts.readOnly === true, signal = read ? readRequestSignal(deadline) : deadline;
-      const res = await fetchDaemonReadWithRetry(read, remaining, signal,
-        () => this.fetcher(`${this.api}${route}`, { method, headers, body: payload, signal }));
-      const text = await res.text();
-      let parsed: unknown = undefined;
-      if (text) {
-        try { parsed = JSON.parse(text); } catch { parsed = { raw: text }; }
-      }
+      const { response: res, inspected } = await fetchDaemonReadWithRetry(read ? DAEMON_RETRYABLE_AUTHORITY_CODES : [], budget,
+        signal => this.fetcher(`${this.api}${route}`, { method, headers, body: payload, signal }));
+      const text = inspected ? inspected.text : await res.text();
+      const data = inspected ? inspected.body : decodeDaemonBody(text);
+      const parsed = data === undefined && text ? { raw: text } : data;
       if (!res.ok) {
         const detail = typeof parsed === 'object' && parsed && 'error' in parsed
           ? (parsed as { error: unknown }).error
@@ -491,7 +490,7 @@ export class DkgClient {
         );
       }
       return parsed as T;
-    });
+    }, read ? readRequestSignal() : undefined);
   }
 
   /**
@@ -504,15 +503,14 @@ export class DkgClient {
     method: HttpMethod,
     route: string,
     longMutation: boolean,
-    run: (signal: AbortSignal, remaining: () => number) => Promise<T>,
+    run: (budget: DaemonRequestBudget) => Promise<T>, caller?: AbortSignal,
   ): Promise<T> {
     const timeoutMs = this.deadlines.timeoutMsFor({ method, path: route });
-    const until = performance.now() + timeoutMs;
-    const signal = AbortSignal.timeout(timeoutMs);
+    const budget = daemonRequestBudget(timeoutMs, caller);
     try {
-      return await run(signal, () => until - performance.now());
+      return await run(budget);
     } catch (err) {
-      if (longMutation && !(err instanceof DkgHttpError) && (signal.aborted || isDispatcherTimeout(err))) {
+      if (longMutation && !(err instanceof DkgHttpError) && (budget.signal.aborted || isDispatcherTimeout(err))) {
         throw new DkgOutcomeUnknownError(method, route, timeoutMs);
       }
       throw err;
@@ -1045,7 +1043,7 @@ export class DkgClient {
     const headers: Record<string, string> = { Accept: 'application/json' };
     if (this.token) headers.Authorization = `Bearer ${this.token}`;
     const route = `/api/knowledge-assets/${encodeURIComponent(args.assertionName)}/wm/import-file`;
-    return this.withDeadline('POST', route, true, async (signal) => {
+    return this.withDeadline('POST', route, true, async ({ signal }) => {
       const res = await this.fetcher(`${this.api}${route}`, {
         method: 'POST',
         headers,

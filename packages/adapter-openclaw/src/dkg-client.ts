@@ -6,7 +6,7 @@
  * and Node UI.
  */
 
-import { fetchDaemonReadWithRetry } from '@origintrail-official/dkg-core/daemon-request-deadlines';
+import { daemonRequestBudget, type DaemonRequestBudget, DAEMON_RETRYABLE_AUTHORITY_CODES, fetchDaemonReadWithRetry, decodeDaemonBody } from '@origintrail-official/dkg-core/daemon-request-deadlines';
 import { loadAuthTokenSync } from '@origintrail-official/dkg-core';
 import {
   serializeAgentListOptions,
@@ -44,11 +44,7 @@ export class DkgDaemonHttpError extends Error {
  * fixed -- do NOT change it without auditing the `responded ` substring checks.
  */
 function daemonHttpError(message: string, status: number, text: string): DkgDaemonHttpError {
-  let body: unknown;
-  if (text) {
-    try { body = JSON.parse(text); } catch { body = undefined; }
-  }
-  return new DkgDaemonHttpError(message, status, body);
+  return new DkgDaemonHttpError(message, status, decodeDaemonBody(text));
 }
 
 /** Deadline for reads and quick mutations, which answer from local daemon state. */
@@ -542,7 +538,7 @@ export class DkgDaemonClient {
       subGraphName: opts?.subGraphName,
       verifiedGraph: opts?.verifiedGraph,
       minTrust: opts?.minTrust,
-    }, 'default', opts?.retryAuthority !== false);
+    }, 'default', opts?.retryAuthority === false ? [] : DAEMON_RETRYABLE_AUTHORITY_CODES);
   }
 
   // ---------------------------------------------------------------------------
@@ -767,7 +763,7 @@ export class DkgDaemonClient {
     if (opts?.subGraphName) form.append('subGraphName', opts.subGraphName);
 
     const path = `/api/knowledge-assets/${encodeURIComponent(name)}/wm/import-file`;
-    return this.withDeadline(path, 'longMutation', async (signal) => {
+    return this.withDeadline(path, 'longMutation', async ({ signal }) => {
       const res = await fetch(`${this.baseUrl}${path}`, {
         method: 'POST',
         headers: { Accept: 'application/json', ...this.authHeaders() },
@@ -1167,13 +1163,13 @@ export class DkgDaemonClient {
   private async post<T>(
     path: string,
     body: unknown,
-    timeoutClass: RequestTimeoutClass = 'default', retryAuthority = false,
+    timeoutClass: RequestTimeoutClass = 'default', repeatOn: readonly string[] = [],
   ): Promise<T> {
     return this.requestJson<T>(path, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Accept': 'application/json', ...this.authHeaders() },
       body: JSON.stringify(body),
-    }, timeoutClass, retryAuthority);
+    }, timeoutClass, repeatOn);
   }
 
   private async put<T>(path: string, body: unknown): Promise<T> {
@@ -1187,14 +1183,15 @@ export class DkgDaemonClient {
   private async requestJson<T>(
     path: string,
     init: RequestInit,
-    timeoutClass: RequestTimeoutClass = 'default', retryAuthority = false,
+    timeoutClass: RequestTimeoutClass = 'default', repeatOn: readonly string[] = init.method === 'GET' ? DAEMON_RETRYABLE_AUTHORITY_CODES : [],
   ): Promise<T> {
-    return this.withDeadline(path, timeoutClass, async (signal, remaining) => {
-      const res = await fetchDaemonReadWithRetry(init.method === 'GET' || retryAuthority, remaining, signal,
-        () => fetch(`${this.baseUrl}${path}`, { ...init, signal }));
+    return this.withDeadline(path, timeoutClass, async budget => {
+      const { response: res, inspected } = await fetchDaemonReadWithRetry(repeatOn, budget,
+        signal => fetch(`${this.baseUrl}${path}`, { ...init, signal }));
       if (!res.ok) {
-        const text = await res.text().catch(() => '');
-        throw daemonHttpError(`DKG daemon ${path} responded ${res.status}: ${text}`, res.status, text);
+        const text = inspected ? inspected.text : await res.text().catch(() => '');
+        throw new DkgDaemonHttpError(`DKG daemon ${path} responded ${res.status}: ${text}`, res.status,
+          inspected ? inspected.body : decodeDaemonBody(text));
       }
       return (await res.json()) as T;
     });
@@ -1208,17 +1205,17 @@ export class DkgDaemonClient {
   private async withDeadline<T>(
     path: string,
     timeoutClass: RequestTimeoutClass,
-    run: (signal: AbortSignal, remaining: () => number) => Promise<T>,
+    run: (budget: DaemonRequestBudget) => Promise<T>,
   ): Promise<T> {
     const timeoutMs = timeoutClass === 'longMutation' ? this.longMutationTimeoutMs : this.timeoutMs;
-    const until = performance.now() + timeoutMs, signal = AbortSignal.timeout(timeoutMs);
+    const budget = daemonRequestBudget(timeoutMs);
     try {
-      return await run(signal, () => until - performance.now());
+      return await run(budget);
     } catch (err) {
       if (
         timeoutClass === 'longMutation'
         && !(err instanceof DkgDaemonHttpError)
-        && (signal.aborted || isDispatcherTimeout(err))
+        && (budget.signal.aborted || isDispatcherTimeout(err))
       ) {
         throw new DkgDaemonOutcomeUnknownError(path, timeoutMs);
       }

@@ -295,7 +295,7 @@ export class DkgMemorySearchManager implements MemorySearchManager {
       layer: `${scope.prefix}-${suffix}` as const, source: scope.source, contextGraphId: scope.contextGraphId,
       subGraphName: scope.subGraphName, view, trustWeight, sparql: permissiveSparql,
     })));
-
+    const replayOptions = mode === 'prompt' ? { retryAuthority: false } : {};
     const settled = await Promise.all(
       plans.map(plan =>
         this.deps.client
@@ -303,7 +303,7 @@ export class DkgMemorySearchManager implements MemorySearchManager {
             contextGraphId: plan.contextGraphId,
             ...(plan.subGraphName !== undefined ? { subGraphName: plan.subGraphName } : {}),
             view: plan.view, agentAddress,
-            ...(mode === 'prompt' ? { retryAuthority: false } : {}),
+            ...replayOptions,
           })
           .then(r => ({ plan, bindings: extractBindings(r), succeeded: true }))
           .catch(err => {

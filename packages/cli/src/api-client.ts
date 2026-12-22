@@ -49,7 +49,7 @@ import type {
 import type { QueryCatalogReadResponse } from '@origintrail-official/dkg-core/query-catalog';
 import { REPEATS_ON_ANY_AUTHORITY_ANSWER, type RequestDeadline } from './api-client-authority-retry.js';
 import {
-  fetchDaemonReadWithRetry, resolveDaemonRequestDeadlines,
+  daemonRequestBudget, type DaemonRequestBudget, fetchDaemonReadWithRetry, resolveDaemonRequestDeadlines,
   type DaemonRequestDeadlines,
 } from '@origintrail-official/dkg-core/daemon-request-deadlines';
 import type { PublicQueryResult, ViewQuerySemantics } from '@origintrail-official/dkg-core';
@@ -1099,8 +1099,8 @@ export class ApiClient {
     body: unknown;
     nextPageUrl: string | null;
   }> {
-    return this.withDeadline('GET', path, {}, async (signal, remainingMs) => {
-      const res = await this.fetchOk(path, { headers: this.authHeaders() }, REPEATS_ON_ANY_AUTHORITY_ANSWER, signal, remainingMs);
+    return this.withDeadline('GET', path, {}, async budget => {
+      const res = await this.fetchOk(path, { headers: this.authHeaders() }, REPEATS_ON_ANY_AUTHORITY_ANSWER, budget);
       const body = (await res.json()) as unknown;
       const linkHeader = res.headers.get('Link') ?? res.headers.get('link');
       const nextPageUrl = parseNextLink(linkHeader);
@@ -1829,8 +1829,8 @@ export class ApiClient {
   private async send<T>(path: string, init: RequestInit, deadline: RequestDeadline = {}): Promise<T> {
     const method = init.method ?? 'GET';
     const repeatOn = deadline.repeatOn ?? (method === 'GET' ? REPEATS_ON_ANY_AUTHORITY_ANSWER : []);
-    return this.withDeadline(method, path, deadline, async (signal, remainingMs) => {
-      const res = await this.fetchOk(path, { ...init, ...(deadline.dispatcher ? { dispatcher: deadline.dispatcher } : {}) }, repeatOn, signal, remainingMs);
+    return this.withDeadline(method, path, deadline, async budget => {
+      const res = await this.fetchOk(path, { ...init, ...(deadline.dispatcher ? { dispatcher: deadline.dispatcher } : {}) }, repeatOn, budget);
       return (await res.json()) as T;
     });
   }
@@ -1840,13 +1840,13 @@ export class ApiClient {
     path: string,
     init: RequestInit,
     repeatOn: readonly string[],
-    signal: AbortSignal,
-    remainingMs: () => number,
+    budget: DaemonRequestBudget,
   ): Promise<Response> {
-    const res = await fetchDaemonReadWithRetry(repeatOn.length > 0, remainingMs, signal,
-      () => fetch(`${this.baseUrl}${path}`, { ...init, signal }), repeatOn);
+    const { response: res, inspected } = await fetchDaemonReadWithRetry(repeatOn, budget,
+      signal => fetch(`${this.baseUrl}${path}`, { ...init, signal }));
     if (res.ok) return res;
-    const data = await res.json().catch(() => ({ error: res.statusText }));
+    const body = inspected ? inspected.body : await res.json().catch(() => undefined);
+    const data = body === undefined ? { error: res.statusText } : body;
     throw ApiClient.httpError(res.status, ApiClient.errorMessageFromBody(data, res.statusText), data);
   }
 
@@ -1861,15 +1861,14 @@ export class ApiClient {
     method: string,
     path: string,
     deadline: RequestDeadline,
-    run: (signal: AbortSignal, remainingMs: () => number) => Promise<T>,
+    run: (budget: DaemonRequestBudget) => Promise<T>,
   ): Promise<T> {
     const timeoutMs = deadline.timeoutMs ?? this.deadlines.timeoutMsFor({ method, path });
-    const signal = AbortSignal.timeout(timeoutMs);
-    const expiresAt = Date.now() + timeoutMs;
+    const budget = daemonRequestBudget(timeoutMs);
     try {
-      return await run(signal, () => expiresAt - Date.now());
+      return await run(budget);
     } catch (err) {
-      if (deadline.outcomeUnknownHint !== undefined && isUnansweredRequest(err, signal)) {
+      if (deadline.outcomeUnknownHint !== undefined && isUnansweredRequest(err, budget.signal)) {
         throw new DaemonOutcomeUnknownError(method, path, timeoutMs, deadline.outcomeUnknownHint);
       }
       throw err;
