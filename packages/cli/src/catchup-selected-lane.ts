@@ -3,7 +3,6 @@
 // The selected SWM lane of a catch-up job: whether it may run for a graph, and
 // the bounded wait of a job whose graph is about to get its RFC-64 authority.
 
-import type { CatchupLegacySharedMemoryFallback, CatchupPlaneNotAttempted } from './catchup-runner.js';
 import type { DKGAgent, SyncAdmissionSource } from '@origintrail-official/dkg-agent';
 import { tryDispatchLegacyCatchup, selectedCatchupState, type SharedMemoryCatchupAuthority, type SelectedSharedMemorySyncResult } from '@origintrail-official/dkg-agent';
 
@@ -119,53 +118,61 @@ interface SelectedCatchupDispatch {
   admission: { priority?: number; source: SyncAdmissionSource };
   activation: SelectedLaneActivationWait;
   coverage: SelectedLaneCoverage;
-  refused: (cause: string) => CatchupPlaneNotAttempted;
 }
 
-type SharedMemoryReply = SelectedSharedMemorySyncResult | CatchupLegacySharedMemoryFallback | CatchupPlaneNotAttempted;
+type Transfer =
+  | { kind: 'selected'; result: SelectedSharedMemorySyncResult }
+  | { kind: 'legacy'; result: Awaited<ReturnType<DKGAgent['syncSharedMemoryFromPeerDetailed']>> }
+  | { kind: 'lease-refused' };
+type Attempt = Transfer | { kind: 'preempted' } | { kind: 'inactive' };
 
 export async function dispatchSelectedCatchup(
-  { agent, peerId, graph, admission, activation, coverage, refused }: SelectedCatchupDispatch,
-): Promise<SharedMemoryReply> {
-  const inactive = (): CatchupPlaneNotAttempted => ({
-    ...refused('has no active RFC-64 public policy'), selectedLaneFoundInactive: true,
-  });
-  const legacy = () => tryDispatchLegacyCatchup(agent, graph, async () => {
-    const shared = await agent.syncSharedMemoryFromPeerDetailed(peerId, [graph], admission);
-    return { kind: 'legacy-shared-memory-fallback' as const, shared };
-  }, () => activation.closed);
-  let phase: 'initial' | 'preempted' | 'awakened' | 'revoked' = 'initial';
-  while (!activation.closed) {
-    // No await between the final authority read and starting either transfer.
-    if (phase !== 'revoked' && selectedCatchupState(agent, graph) === 'selected') {
-      try {
-        const result = await agent.syncSelectedSharedMemoryFromPeerDetailed(peerId, [graph], {
-          ...admission, selectedSwmPriority: true,
-          requestedScope: { kind: 'selected-public', targets: [{ contextGraphId: graph, lane: 'selected-public' }] },
-          coveredElsewhere: id => coverage.covered(id),
-        });
-        coverage.note(graph, result);
-        return result;
-      } catch (error) {
-        if (!isRfc64SwmRecoveryLeaseRefusal(error)) throw error;
-        phase = 'revoked';
-        continue;
-      }
-    }
+  { agent, peerId, graph, admission, activation, coverage }: SelectedCatchupDispatch,
+): Promise<Transfer | { kind: 'inactive' }> {
+  const inactive = { kind: 'inactive' } as const;
+  const legacy = () => tryDispatchLegacyCatchup(agent, graph,
+    () => agent.syncSharedMemoryFromPeerDetailed(peerId, [graph], admission), () => activation.closed);
 
-    const attempt = await legacy();
-    if (attempt.kind === 'dispatched') return attempt.value;
-    if (activation.closed) break;
-    if (phase === 'revoked') return refused('refused by its RFC-64 recovery lease');
-    if (phase === 'awakened') break;
-    if (phase === 'initial' && attempt.kind === 'preempted') {
-      phase = 'preempted';
-      continue;
+  // Called in the same turn as the final selected-authority check.
+  const selected = async (): Promise<Transfer | typeof inactive> => {
+    if (activation.closed) return inactive;
+    try {
+      const result = await agent.syncSelectedSharedMemoryFromPeerDetailed(peerId, [graph], {
+        ...admission, selectedSwmPriority: true,
+        requestedScope: { kind: 'selected-public', targets: [{ contextGraphId: graph, lane: 'selected-public' }] },
+        coveredElsewhere: id => coverage.covered(id),
+      });
+      coverage.note(graph, result);
+      return { kind: 'selected', result };
+    } catch (error) {
+      if (!isRfc64SwmRecoveryLeaseRefusal(error)) throw error;
+      if (activation.closed) return inactive;
+      const fallback = await legacy();
+      if (fallback.kind === 'dispatched') return { kind: 'legacy', result: fallback.value };
+      return activation.closed ? inactive : { kind: 'lease-refused' };
     }
-    if (!await activation.waitForActivation(agent, graph)) break;
-    phase = 'awakened';
-  }
-  return inactive();
+  };
+
+  const attempt = async (): Promise<Attempt> => {
+    if (activation.closed) return inactive;
+    if (selectedCatchupState(agent, graph) === 'selected') return selected();
+    const check = await legacy();
+    if (check.kind === 'dispatched') return { kind: 'legacy', result: check.value };
+    if (activation.closed) return inactive;
+    // A grant or denial may have raced fresh activation, even after the poll.
+    if (selectedCatchupState(agent, graph) === 'selected') return selected();
+    return check.kind === 'preempted' ? { kind: 'preempted' } : inactive;
+  };
+
+  // At most one immediate retry and one wait in the job's activation window.
+  const first = await attempt();
+  const retried = first.kind === 'preempted';
+  const outcome = retried ? await attempt() : first;
+  if (outcome.kind !== 'inactive' && outcome.kind !== 'preempted') return outcome;
+  if (activation.closed || !await activation.waitForActivation(agent, graph)) return inactive;
+  if (retried) return !activation.closed && selectedCatchupState(agent, graph) === 'selected' ? selected() : inactive;
+  const awakened = await attempt();
+  return awakened.kind === 'preempted' ? inactive : awakened;
 }
 
 /** What one selected call of a job says about the graph it asked for. */

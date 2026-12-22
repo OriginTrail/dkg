@@ -573,23 +573,24 @@ describe('WorkerCatchupRunner agent bridge', () => {
     );
   });
 
-  it('rechecks a permitted legacy lane once after a brief selected preemption', async () => {
+  it.each([1, 2])('limits the legacy retry after %i brief selected preemptions', async flashes => {
     const permission = vi.fn(async () => true);
-    let flash = true;
+    let observed = 0;
     const { agent, calls } = bridgeAgent({
       canUseLegacySharedMemorySyncForContextGraphV1: permission,
       resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => {
-        if (flash && permission.mock.calls.length) {
-          flash = false;
+        if (observed < flashes && permission.mock.calls.length > observed) {
+          observed++;
           return { lane: 'selected-public', active: true };
         }
         return { lane: null, active: false };
       },
     });
     const reply = await invokeThroughBridge(agent, 'syncSharedMemory', ['peer', 'cg', undefined, undefined, true]);
-    expect(reply.result).toMatchObject({ kind: 'legacy-shared-memory-fallback' });
+    expect(reply.result).toMatchObject(flashes === 1 ? { kind: 'legacy-shared-memory-fallback' }
+      : { kind: 'catchup-plane-not-attempted', selectedLaneFoundInactive: true });
     expect(permission).toHaveBeenCalledTimes(2);
-    expect(calls.shared).toHaveLength(1);
+    expect(calls.shared).toHaveLength(flashes === 1 ? 1 : 0);
     expect(calls.selectedShared).toHaveLength(0);
   });
 
@@ -606,7 +607,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
     expect(calls.selectedShared).toEqual([]);
   });
 
-  it.each(['stable', 'withdrawn', 'renewed', 'legacy'])('checks current authority after the activation poll (%s)', async mode => {
+  it.each(['stable', 'withdrawn', 'renewed', 'legacy', 'grant', 'denial'])('checks current authority after the activation poll (%s)', async mode => {
     vi.useFakeTimers();
     let active = false, observed = false;
     const selected = vi.fn(async () => {
@@ -615,7 +616,13 @@ describe('WorkerCatchupRunner agent bridge', () => {
     });
     try {
       const { agent, calls } = bridgeAgent({
-        canUseLegacySharedMemorySyncForContextGraphV1: async () => mode === 'legacy' && observed && !active,
+        canUseLegacySharedMemorySyncForContextGraphV1: async () => {
+          if (observed && (mode === 'grant' || mode === 'denial')) {
+            active = true;
+            return mode === 'grant';
+          }
+          return mode === 'legacy' && observed && !active;
+        },
         resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => {
           if (active && !observed) {
             observed = true;

@@ -19,6 +19,7 @@ export default defineConfig({
     coverage: coverageForPackage("agent"),
     include: [
       "test/catchup-proof.test.ts",
+      "test/shared-memory-catchup-admission.test.ts",
       "test/encryption-key-enrollment.test.ts",
       "test/preserved-default-agent-cold-start.test.ts",
       "test/agent-keystore-writes.test.ts",
