@@ -238,17 +238,22 @@ export class ContextGraphBindingState {
     localCgId: string,
     subscription: ContextGraphBindingSubscription,
     newOnChainId: string,
-    prior: ContextGraphBindingSubscription = subscription,
+    replacedSubscription?: ContextGraphBindingSubscription,
   ): AuthoritativeBindingTransition {
     const current: AuthoritativeContextGraphBinding = {
       bindingKind: 'authoritative', onChainId: requireCanonicalAuthoritativeContextGraphId(newOnChainId),
     };
+    // In-place event confirmation preserves the same graph's live cursor.
+    // A replacement row takes over from the prior subscription and must
+    // discard provisional reverse-lookup state, even for the same slot.
+    const prior = replacedSubscription ?? subscription;
     const previous = this.currentBindingFor(localCgId, prior);
     const previousId = prior.onChainId ?? previous?.onChainId;
     const onChainIdChanged = previousId !== undefined && previousId !== current.onChainId;
     const transition: AuthoritativeBindingTransition = {
       current, previous, changed: !bindingsEqual(previous, current), onChainIdChanged,
-      progress: onChainIdChanged ? 'restart' : previous?.bindingKind === 'reverse-name-hash' ? 'clear-cursor' : 'retain',
+      progress: onChainIdChanged ? 'restart'
+        : replacedSubscription && previous?.bindingKind === 'reverse-name-hash' ? 'clear-cursor' : 'retain',
     };
     this.reverseCandidates.delete(localCgId);
     if (transition.changed) {
