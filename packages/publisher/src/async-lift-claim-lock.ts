@@ -1,3 +1,4 @@
+import { assertNodeTimerDelayMs } from '@origintrail-official/dkg-core';
 import type { AsyncLiftAdmissionContext } from './async-lift-publisher-types.js';
 
 export type AdmissionWait = NonNullable<AsyncLiftAdmissionContext['claimWait']>;
@@ -17,6 +18,7 @@ interface ClaimWaiter {
   readonly granted: Promise<void>;
   readonly grant: () => void;
   bypassed: boolean;
+  withdrawIfExpired?: () => boolean;
 }
 
 export interface ClaimLockQueue {
@@ -40,42 +42,46 @@ export async function withClaimDomainLock<T>(
   // Read and validate caller options before changing the queue.
   const limit = kind === 'admission' && claimWait
     ? { timeoutMs: claimWait.timeoutMs, refusal: claimWait.refusal } : undefined;
-  if (limit && (!Number.isSafeInteger(limit.timeoutMs) || limit.timeoutMs < 1 || limit.timeoutMs > 2_147_483_647)) {
-    throw new RangeError('Invalid admission lock wait');
-  }
+  if (limit) assertNodeTimerDelayMs(limit.timeoutMs, 'admission lock wait');
   let grant!: () => void;
   let refuse!: (error: Error) => void;
   const granted = new Promise<void>((resolve, reject) => { grant = resolve; refuse = reject; });
   const waiter: ClaimWaiter = { kind, granted, grant, bypassed: false };
   let queue = queues.get(key);
+  let timer: ReturnType<typeof setTimeout> | undefined;
   const first = queue === undefined;
   if (queue === undefined) {
     queue = { owner: waiter, waiting: [] };
     queues.set(key, queue);
   } else {
+    if (limit) {
+      const waiting = queue.waiting;
+      const deadline = performance.now() + limit.timeoutMs;
+      const withdraw = () => {
+        const index = waiting.indexOf(waiter);
+        if (index < 0) return false;
+        waiting.splice(index, 1);
+        observe(observation, 'withdrawn');
+        refuse(limit.refusal);
+        return true;
+      };
+      waiter.withdrawIfExpired = () => performance.now() >= deadline && withdraw();
+      const expire = () => {
+        const remaining = deadline - performance.now();
+        if (remaining > 0) timer = setTimeout(expire, Math.ceil(remaining));
+        else withdraw();
+      };
+      timer = setTimeout(expire, limit.timeoutMs);
+    }
     queue.waiting.push(waiter);
   }
   // Ownership is reserved before a queued observer can synchronously reenter.
   observe(observation, 'queued');
   if (first) waiter.grant();
-  if (!first && limit) {
-    const { timeoutMs, refusal } = limit;
-    const timer = setTimeout(() => {
-      // A grant removes the waiter synchronously before waking it. Only a
-      // successful removal proves this caller can never start its work.
-      const index = queue.waiting.indexOf(waiter);
-      if (index < 0) return;
-      queue.waiting.splice(index, 1);
-      observe(observation, 'withdrawn');
-      refuse(refusal);
-    }, timeoutMs);
-    try {
-      await waiter.granted;
-    } finally {
-      clearTimeout(timer);
-    }
-  } else {
+  try {
     await waiter.granted;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
   observe(observation, 'acquired');
   try {
@@ -94,6 +100,9 @@ export async function withClaimDomainLock<T>(
 }
 
 function selectNext(waiting: ClaimWaiter[]): ClaimWaiter | undefined {
+  // The owner may release in a microtask before an overdue timer runs.
+  // Skip expired heads before deciding whether a claim may bypass one.
+  while (waiting[0]?.withdrawIfExpired?.()) { /* removed synchronously */ }
   const head = waiting[0];
   if (head?.kind === 'admission' && !head.bypassed) {
     for (let index = 1; index < waiting.length; index += 1) {

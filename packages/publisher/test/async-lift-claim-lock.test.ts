@@ -367,6 +367,30 @@ describe('bounded admission wait', () => {
     expect(events[1]?.operationId).toBe(events[0]?.operationId);
   });
 
+  it('skips overdue waiters at handoff before delayed timers can run', async () => {
+    const queues = new Map<string, ClaimLockQueue>();
+    const release = deferred();
+    const owner = withClaimDomainLock(queues, 'graph', 'admin', () => release.promise);
+    const refusal = new Error('withdrawn');
+    const work = vi.fn(async () => {});
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(100);
+    try {
+      const enqueue = (timeoutMs: number) =>
+        withClaimDomainLock(queues, 'graph', 'admission', work, undefined, { timeoutMs, refusal });
+      const expired = [enqueue(10), enqueue(35)].map(p => expect(p).rejects.toBe(refusal));
+      const live = enqueue(40);
+      clock.mockReturnValue(135);
+      release.resolve();
+      await Promise.all([owner, live, ...expired]);
+      expect(work).toHaveBeenCalledTimes(1);
+      expect(queues.size).toBe(0);
+    } finally {
+      clock.mockRestore();
+      release.resolve();
+      await owner;
+    }
+  });
+
   it('withdraws only the waiting admission and keeps the other waiters ordered', async () => {
     const queues = new Map<string, ClaimLockQueue>();
     const release = deferred();
