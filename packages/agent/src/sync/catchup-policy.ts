@@ -159,8 +159,8 @@ export interface CatchupPlanePolicyOptions<
   includeSharedMemory: boolean;
   /** Durable-first by default; selected graph-complete SWM may lead explicitly. */
   planeOrder?: 'durable-first' | 'shared-first';
-  syncDurable: (context: CatchupPlaneContext) => Promise<TDurable>;
-  syncSharedMemory: (context: CatchupPlaneContext) => Promise<TShared>;
+  syncDurable: (context: CatchupPlaneContext, prior?: TDurable) => Promise<TDurable>;
+  syncSharedMemory: (context: CatchupPlaneContext, prior?: TShared) => Promise<TShared>;
 }
 
 export interface CatchupPlanePolicyResult<
@@ -249,7 +249,7 @@ export function nextCatchupBackpressureDelayMs(input: {
  */
 export async function runCatchupPlaneWithPolicy<T extends CatchupPlaneResult>(
   mode: CatchupMode,
-  run: (context: CatchupPlaneContext) => Promise<T>,
+  run: (context: CatchupPlaneContext, prior?: NoInfer<T>) => Promise<T>,
   options: CatchupPlanePolicyClock & CatchupPlaneSourceOverride = {},
 ): Promise<T> {
   // `retryDelaysMs` configured the fixed [100, 250, 500] ladder that #2006 replaced
@@ -351,7 +351,9 @@ export async function runCatchupPlaneWithPolicy<T extends CatchupPlaneResult>(
     // interrupted. The deliberate collateral is that capacity clearing exactly
     // at or just after the deadline no longer gets one extra try.
     if (now() >= retryUntil) return result;
-    result = await run(context);
+    // Only this loop owns prior attempt state. A plane can retain evidence
+    // for diagnostics while its final reply alone controls scheduling.
+    result = await run(context, result);
   }
 }
 

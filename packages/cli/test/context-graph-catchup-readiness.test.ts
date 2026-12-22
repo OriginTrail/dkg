@@ -1274,6 +1274,47 @@ describe('catch-up terminal status through the bridge and worker', () => {
     expect(result.peersResponded).toBe(0);
   });
 
+  it('diagnoses the disabled switch for a default two-plane request without blaming peers', async () => {
+    const { agent } = nodeAgent({
+      isPrivate: false, current: true, peers: ['peer'], legacySyncAllowed: true,
+      selectedLane: { lane: 'selected-public', active: true },
+      durable: async () => skippedDurableSync('durable-disabled'),
+      selectedSharedMemory: async () => ({ kind: 'selected-shared-memory', scopeComplete: false,
+        shared: { ...emptySharedMemorySyncResult(), notAttempted: 'durable-disabled' } }),
+    });
+    const result = await runCatchupThroughBridge(agent, { contextGraphId: CG, includeSharedMemory: true });
+    expect(result).toMatchObject({ planesNotAttempted: { durable: 'disabled', sharedMemory: 'disabled' },
+      peersResponded: 0, peersSucceeded: 0, deferredBackpressure: 0 });
+    expect(classify(result).error).toContain('DKG_DURABLE_SYNC_ENABLED');
+    expect(result.cleanPlaneCompletions?.sharedMemory.verifiedDataPeers).toBe(0);
+  });
+
+  it('keeps counters but no success or penalty after a local eligibility interruption', async () => {
+    const { agent } = nodeAgent({
+      isPrivate: false, peers: ['peer'], legacySyncAllowed: true, selectedLane: { lane: null, active: false },
+      durable: async () => ({ ...createIncompleteDurableSyncResult(), eligibilityFailed: true,
+        bytesReceived: 80, checkpointAdvances: 1, insertedDataTriples: 7 }),
+    });
+    const result = await runCatchupThroughBridge(agent, { contextGraphId: CG, includeSharedMemory: false });
+    expect(result).toMatchObject({ dataSynced: 7, peersResponded: 1, peersSucceeded: 0,
+      diagnostics: { durable: { failedPeers: 0, checkpointAdvances: 1 } } });
+    expect(result.cleanPlaneCompletions?.durable.verifiedDataPeers).toBe(0);
+  });
+
+  it('goes straight to SWM when a queued graph now belongs to the catalog', async () => {
+    const { agent, calls } = nodeAgent({
+      current: true, isPrivate: false, peers: ['peer'], legacySyncAllowed: false, catalogTransportActive: true,
+      selectedLane: { lane: 'selected-public', active: true },
+      durable: async () => skippedDurableSync('catalog-authoritative'),
+      selectedSharedMemory: async () => ({ kind: 'selected-shared-memory', scopeComplete: true,
+        shared: { ...emptySharedMemorySyncResult(), insertedTriples: 4, fetchedDataTriples: 4,
+          insertedDataTriples: 4, bytesReceived: 400, completedPhases: 2 } }),
+    });
+    const result = await runCatchupThroughBridge(agent, { contextGraphId: CG, includeSharedMemory: true });
+    expect(calls).toMatchObject({ durable: 1, selectedSharedMemory: 1 });
+    expect(result).toMatchObject({ sharedMemorySynced: 4, deferredBackpressure: 0, planesNotAttempted: { durable: 'catalog-owned' } });
+  });
+
   it.each(['graph', 'peer'])('keeps committed %s counters but stops deferring the job after a refusal', async owner => {
     const durable = vi.fn()
       .mockResolvedValueOnce({ ...createIncompleteDurableSyncResult(), deferredBackpressure: 1,
@@ -1301,13 +1342,14 @@ describe('catch-up terminal status through the bridge and worker', () => {
     const durable = vi.fn()
       .mockResolvedValueOnce({ ...createIncompleteDurableSyncResult(), deferredBackpressure: 1,
         bytesReceived: 80, checkpointAdvances: 1, insertedDataTriples: 3 })
+      .mockResolvedValueOnce({ ...createIncompleteDurableSyncResult(), deferredBackpressure: 1 })
       .mockResolvedValue(skippedDurableSync('catalog-authoritative'));
     const { agent } = nodeAgent({
       isPrivate: false, peers: ['peer'], legacySyncAllowed: true, selectedLane: { lane: null, active: false }, durable,
     });
     if (owner === 'peer') Object.assign(agent, { syncDurableRecoveryContextGraph: undefined, syncFromPeerDetailed: durable });
     const result = await runCatchupThroughBridge(agent, { contextGraphId: CG, includeSharedMemory: false });
-    expect(durable).toHaveBeenCalledTimes(2);
+    expect(durable).toHaveBeenCalledTimes(3);
     expect(result).toMatchObject({ peersResponded: 1, peersSucceeded: 0, dataSynced: 3,
       diagnostics: { durable: { bytesReceived: 80, checkpointAdvances: 1, insertedDataTriples: 3 } } });
     expect(result.planesNotAttempted).toBeUndefined();

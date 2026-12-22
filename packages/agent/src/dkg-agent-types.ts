@@ -1187,6 +1187,8 @@ export interface DurableSyncCounters extends DurableSyncDiagnostics {
 }
 
 export interface DurableSyncResult extends DurableSyncCounters {
+  /** Local eligibility lookup failed after progress. No peer fault. */
+  eligibilityFailed?: true;
   complete: boolean;
   /** A local refusal has zero counters and carries no evidence of a peer response. */
   notAttempted?: true | 'durable-disabled' | 'catalog-authoritative';

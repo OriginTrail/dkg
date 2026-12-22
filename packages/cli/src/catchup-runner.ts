@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
   authoritativeSyncPeerId, SharedMemoryRequestScope,
-  normalizeDurableSyncResult,
+  normalizeDurableSyncResult, skippedDurableSync,
   normalizeSyncAdmissionSource,
   type DKGAgent,
   type SwmCatchupDiagnostics,
@@ -21,7 +21,7 @@ const MIN_DURABLE_CATCHUP_PHASE_BUDGET_MS = 1_000;
 const DURABLE_CATCHUP_SETTLEMENT_GRACE_MS = 30_000;
 
 import type { CatchupPlaneCompletionEvidence } from './catchup-proof.js';
-import { catalogOwnsDurablePlane, durableWorkerReply, legacyDurableSyncAllowed, type CatchupPlanesNotAttempted } from './catchup-durable-lane.js';
+import { catalogOwnsDurablePlane, legacyDurableSyncAllowed, type CatchupPlanesNotAttempted } from './catchup-durable-lane.js';
 import { catchupPeersQuietForGrace, catchupPeersThatDeliveredRows } from './catchup-straggler-settle.js';
 import {
   SelectedLaneActivationWait,
@@ -128,18 +128,9 @@ export interface CatchupRunRequest {
 }
 
 /**
- * Why the host bridge did not run a requested catch-up plane.
- *
- * - `catalog-authoritative`: legacy durable sync drops a catalog-authoritative
- *   graph before sending any request (`syncFromPeerDetailed`).
- * - `selected-lane-refused`: no accepted RFC-64 public policy was active for the
- *   graph, also after the job's wait for one, or the recovery lease revoked it.
+ * Durable RPCs carry DurableSyncResult directly. This tag is SWM-only.
  */
-export type CatchupPlaneNotAttemptedReason =
-  | 'catalog-authoritative'
-  | 'selected-lane-refused'
-  | 'durable-disabled'
-  | 'durable-skipped';
+export type CatchupPlaneNotAttemptedReason = 'selected-lane-refused';
 
 /**
  * A plane the host declined to run. Neither reason is an answer from the peer,
@@ -829,7 +820,7 @@ class WorkerCatchupRunner implements CatchupRunner {
             ),
           },
         );
-        return durableWorkerReply(result);
+        return result;
       }
       case 'syncDurableRecovery': {
         const [peerId, contextGraphId] = args as [string, string];
@@ -841,7 +832,7 @@ class WorkerCatchupRunner implements CatchupRunner {
           candidatePeerIds: [peerId],
           candidatesAreSyncCapable: true,
         });
-        return durableWorkerReply(recovery.result);
+        return recovery.result;
       }
       case 'syncSharedMemory': {
         const [peerId, contextGraphId, priority, source, selected] = args as [
@@ -952,12 +943,12 @@ class WorkerCatchupRunner implements CatchupRunner {
   }
 
   /** The agent would drop this graph from legacy durable sync without a request. */
-  private durableNotAttempted(contextGraphId: string): CatchupPlaneNotAttempted {
+  private durableNotAttempted(contextGraphId: string): DurableSyncResult {
     (this.agent as any).log?.debug?.(
       createOperationContext('sync'),
       `Catch-up for "${contextGraphId}": catalog-authoritative graph, legacy durable sync not attempted`,
     );
-    return catchupPlaneNotAttempted('catalog-authoritative');
+    return skippedDurableSync('catalog-authoritative');
   }
 
   /** The selected SWM lane cannot run for this graph on this call. */

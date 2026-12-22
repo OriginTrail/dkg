@@ -1,3 +1,4 @@
+import { skippedDurableSync } from '@origintrail-official/dkg-agent';
 // The daemon's subscribe job awaits `catchupRunner.run(...)` in a
 // fire-and-forget async IIFE with no timeout of its own. `close()` terminates
 // the Worker, and a terminated worker emits 'exit' — never 'error' — so before
@@ -891,7 +892,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
       },
     });
 
-    const notAttempted = { kind: 'catchup-plane-not-attempted', reason: 'catalog-authoritative' };
+    const notAttempted = skippedDurableSync('catalog-authoritative');
     expect((await invokeThroughBridge(agent, 'syncDurable', ['peer-a', 'cg-catalog'])).result)
       .toEqual(notAttempted);
     expect((await invokeThroughBridge(agent, 'syncDurableRecovery', ['peer-a', 'cg-catalog'])).result)
@@ -927,7 +928,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
     expect(recovered.result).toEqual({ insertedTriples: 2 });
 
     const outsider = await invokeThroughBridge(agent, 'syncDurable', ['peer-curator', 'cg-outsider']);
-    expect(outsider.result).toEqual({ kind: 'catchup-plane-not-attempted', reason: 'catalog-authoritative' });
+    expect(outsider.result).toEqual(skippedDurableSync('catalog-authoritative'));
     expect(calls.durable).toHaveLength(1);
     expect(privateMember).toHaveBeenCalledWith('cg-outsider');
   });
@@ -945,7 +946,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
 
     const refused = await invokeThroughBridge(agent, 'syncDurable', ['peer', 'cg-refused']);
     const refusedRecovery = await invokeThroughBridge(agent, 'syncDurableRecovery', ['peer', 'cg-refused']);
-    expect(refused.result).toEqual({ kind: 'catchup-plane-not-attempted', reason: 'catalog-authoritative' });
+    expect(refused.result).toEqual(skippedDurableSync('catalog-authoritative'));
     expect(refusedRecovery.result).toEqual(refused.result);
     expect(calls.durable).toEqual([]);
     expect(recovery).not.toHaveBeenCalled();

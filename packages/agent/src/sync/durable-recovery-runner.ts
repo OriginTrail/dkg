@@ -144,6 +144,17 @@ type MutablePeerExecution = {
   progressTotals: ProgressTotals;
 };
 
+type Stop = { stop: DurableRecoveryExecutionOutcome; refusal?: DurableSyncResult['notAttempted']; eligibilityFailed?: true };
+async function graphStop(contextGraphId: string, deps: DurableRecoveryRunnerDependencies): Promise<Stop | undefined> {
+  try {
+    const refusal = await deps.graphRoundRefusal?.();
+    if (refusal || !deps.isRunning()) return { stop: 'no-progress', refusal: refusal ?? true };
+  } catch (error) {
+    deps.logWarn(`Durable recovery eligibility for "${contextGraphId}" failed: ${error instanceof Error ? error.message : String(error)}`);
+    return { stop: 'no-progress', refusal: true, eligibilityFailed: true };
+  }
+}
+
 /**
  * The answer for a graph that waits for a sync slot: no slice ran. A caller that
  * reads results per peer finds the deferral on the first peer it offered.
@@ -192,9 +203,17 @@ export class DurableRecoveryRunner {
       admissible: () => dependencies.admissionAvailable?.() ?? true,
     };
     if (this.turns.isDeferred(contextGraphId)) {
-      // The graph waits for a sync slot and the runner retries it: answer at once, without a round.
-      this.turns.setRetry(contextGraphId, retry);
-      return Promise.resolve(deferredExecution(input.options));
+      // Waiting for capacity is not a lease on the graph. Leave the
+      // queued owner intact if today's caller no longer needs the lane.
+      return graphStop(contextGraphId, dependencies).then(stop => {
+        if (stop) return {
+          outcome: stop.stop, result: skippedDurableSync(stop.refusal ?? true),
+          ...(stop.eligibilityFailed ? { eligibilityFailed: true as const } : {}),
+          peerResults: [], slices: 0, safeOffset: 0,
+        };
+        if (this.turns.isDeferred(contextGraphId)) this.turns.setRetry(contextGraphId, retry);
+        return deferredExecution(input.options);
+      });
     }
     return this.coordinator.join({
       contextGraphId,
@@ -517,26 +536,16 @@ export class DurableRecoveryRunner {
 
     // Discovery may await connections and admission. Check before those effects,
     // then revalidate immediately before dispatch. Exact actions keep their own policy.
-    type Stop = { stop: DurableRecoveryExecutionOutcome; refusal?: DurableSyncResult['notAttempted']; eligibilityFailed?: true };
-    const graphStop = async (): Promise<Stop | undefined> => {
-      try {
-        const refusal = await deps.graphRoundRefusal?.();
-        if (refusal || !deps.isRunning()) return { stop: 'no-progress', refusal: refusal ?? true };
-      } catch (error) {
-        deps.logWarn(`Durable recovery eligibility for "${contextGraphId}" failed: ${error instanceof Error ? error.message : String(error)}`);
-        return { stop: 'no-progress', refusal: true, eligibilityFailed: true };
-      }
-    };
     const selectAction = async (): Promise<DurableRecoveryAction | Stop> => {
       const exact = fetchPolicy.nextExact();
       if (exact) return exact;
-      const beforeDiscovery = await graphStop();
+      const beforeDiscovery = await graphStop(contextGraphId, deps);
       if (beforeDiscovery) return beforeDiscovery;
       const ranked = await discoverRankedCandidates();
       const candidate = ranked.find(({ peerId }) => !attemptedWithoutProgress.has(peerId));
       if (!candidate) return { stop: ranked.length && ranked.every(({ peerId }) => incompatiblePeers.has(peerId))
         ? 'incompatible' : 'no-progress' };
-      return await graphStop() ?? { kind: 'graph-round', peerId: candidate.peerId };
+      return await graphStop(contextGraphId, deps) ?? { kind: 'graph-round', peerId: candidate.peerId };
     };
 
     for (;;) {
@@ -544,7 +553,13 @@ export class DurableRecoveryRunner {
       const action = await selectAction();
       if ('stop' in action) {
         const execution = finish(action.stop, action.refusal);
-        return action.eligibilityFailed ? { ...execution, eligibilityFailed: true } : execution;
+        if (!action.eligibilityFailed || !execution.slices) {
+          return action.eligibilityFailed ? { ...execution, eligibilityFailed: true } : execution;
+        }
+        // This local interruption blocks completion but never charges the peer.
+        const interrupted = (result: DurableSyncResult) => ({ ...result, eligibilityFailed: true as const });
+        return { ...execution, eligibilityFailed: true, result: interrupted(execution.result),
+          peerResults: execution.peerResults.map(peer => ({ ...peer, result: interrupted(peer.result) })) };
       }
       if (!deps.isRunning()) return finish('no-progress', true);
       this.turns.sliceStarting(contextGraphId);

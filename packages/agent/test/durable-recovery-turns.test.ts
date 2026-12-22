@@ -370,7 +370,7 @@ type Step = 'progress' | 'meta' | 'missing' | 'done';
  * taken comes back deferred, as the admission defers it; a slice that takes it
  * holds it until the test releases the slice.
  */
-function oneSlotNode(steps: Record<string, Step[]>, options: { selected?: readonly string[]; stop?: AbortSignal } = {}) {
+function oneSlotNode(steps: Record<string, Step[]>, options: { selected?: readonly string[]; stop?: AbortSignal; catalog?: () => boolean } = {}) {
   const outOfScope = new Set<string>();
   const { clock, advance } = manualClock();
   const store = new MemorySyncCheckpointStore();
@@ -388,6 +388,7 @@ function oneSlotNode(steps: Record<string, Step[]>, options: { selected?: readon
 
   const dependencies = (graph: string): DurableRecoveryRunnerDependencies => ({
     checkpointStore: store,
+    graphRoundRefusal: async () => options.catalog?.() ? 'catalog-authoritative' as const : undefined,
     isRunning: () => true,
     resolvePreferredPeerId: async () => undefined,
     connectRequestedPeer: async () => {},
@@ -510,6 +511,19 @@ describe('durable recovery under local backpressure', () => {
     expect(removed.every(graph => !node.turns.isDeferred(graph))).toBe(true);
     expect(node.attempts.filter(attempt => attempt.graph.startsWith('removed-'))).toHaveLength(removed.length);
     expect(node.warnings).toEqual([]);
+  });
+
+  it('returns catalog ownership to a foreground joiner while the slot stays occupied', async () => {
+    let catalog = false;
+    const node = oneSlotNode({ g: ['done'] }, { catalog: () => catalog });
+    node.takeSlot();
+    expect((await node.run('g')).outcome).toBe('deferred');
+    catalog = true;
+    expect(await node.run('g', [PEERS[0]])).toMatchObject({
+      outcome: 'no-progress', result: { notAttempted: 'catalog-authoritative', deferredBackpressure: 0 },
+      peerResults: [], slices: 0,
+    });
+    expect(node.attempts).toHaveLength(1);
   });
 
   it('ends a round whose slice finds no free slot, charges no peer, and retries after its back-off', async () => {
@@ -687,7 +701,8 @@ describe('durable recovery under local backpressure', () => {
     } else {
       expect(execution).toMatchObject({ outcome: 'no-progress', eligibilityFailed: true, slices: 1,
         result: { insertedTriples: 7, checkpointAdvances: 1, complete: false },
-        peerResults: [{ result: { insertedTriples: 7 } }] });
+        peerResults: [{ result: { eligibilityFailed: true, insertedTriples: 7, failedPeers: 0 } }] });
+      expect(execution.result.eligibilityFailed).toBe(true);
       expect(execution.result.notAttempted).toBeUndefined();
       expect(logWarn).toHaveBeenCalledWith(expect.stringContaining('registry unavailable'));
       expect(remove).toHaveBeenCalledWith('meta:g');

@@ -592,11 +592,11 @@ export function attemptedCatchupPlane(
 }
 
 export function classifyCatchupPlane(
-  payload: (CatchupPhaseProgress & { notAttempted?: true | 'durable-disabled' | 'catalog-authoritative' }) | null | undefined,
+  payload: (CatchupPhaseProgress & { eligibilityFailed?: true; notAttempted?: true | 'durable-disabled' | 'catalog-authoritative' }) | null | undefined,
   complete?: boolean,
 ): CatchupPeerPlane | undefined {
   if (!payload || payload.notAttempted) return undefined;
-  return attemptedCatchupPlane(payload, classifyDurableProgress(payload, { complete }), false);
+  return attemptedCatchupPlane(payload, classifyDurableProgress(payload, { complete: payload.eligibilityFailed ? false : complete }), payload.eligibilityFailed === true);
 }
 
 /** Shared by initial, continuation and worker-backed catch-up rounds. */

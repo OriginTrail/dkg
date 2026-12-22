@@ -455,11 +455,14 @@ function selectCatchupTerminalStatus(input: {
     };
   }
 
-  if (input.registration !== 'unregistered' && result.planesNotAttempted?.durable === 'disabled' && (!readiness || readiness.planeReadiness.missingRequestedDurable)
-    && !input.includeSharedMemory) {
+  const durableDisabled = input.registration !== 'unregistered' && result.planesNotAttempted?.durable === 'disabled'
+    && (!readiness || readiness.planeReadiness.missingRequestedDurable);
+  const sharedDisabled = input.includeSharedMemory && result.planesNotAttempted?.sharedMemory === 'disabled'
+    && (!readiness || readiness.planeReadiness.missingRequestedSharedMemory);
+  if (sharedDisabled || durableDisabled) {
     return {
       jobStatus: 'failed',
-      error: 'Durable sync is disabled on this node. Enable DKG_DURABLE_SYNC_ENABLED and retry.',
+      error: 'Durable sync is disabled on this node for a requested data plane. Enable DKG_DURABLE_SYNC_ENABLED and retry.',
     };
   }
   if (readiness) {

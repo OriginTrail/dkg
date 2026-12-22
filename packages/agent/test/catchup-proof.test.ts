@@ -655,5 +655,6 @@ describe('catch-up peer verdict across both planes', () => {
     expect(catchupPeerVerdict(undefined, selected(false))).toEqual(partial);
     expect(catchupPeerVerdict(undefined, selected(true))).toEqual(success);
     expect(catchupPeerVerdict(undefined, classifyCatchupPlane(clean))).toEqual(success);
+    expect(catchupPeerVerdict(classifyCatchupPlane({ ...clean, eligibilityFailed: true }, false))).toEqual(partial);
   });
 });

@@ -6054,7 +6054,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       : { kind: 'ordinary-shared-memory', shared };
     if (!durableSyncEnabled(this.config)) {
       this.log.warn(ctx, `Skipping shared-memory sync from ${remotePeerId.slice(-8)} (DKG_DURABLE_SYNC_ENABLED=0)`);
-      return execution(emptySharedMemorySyncResult());
+      return execution({ ...emptySharedMemorySyncResult(), notAttempted: 'durable-disabled' });
     }
     const recoveryExecutor = this.createSwmTargetExecutorSessionV1();
     const recoverPrivateContextGraph = async (

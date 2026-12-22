@@ -74,6 +74,7 @@ it('keeps numeric snapshot counters on clean public detailed-sync and no-peer ca
       detailed: detailed.snapshotPlaneIncomplete,
       catchup: catchup.diagnostics?.sharedMemory.snapshotPlaneIncomplete,
     }).toEqual({ detailed: 0, catchup: 0 });
+    expect(detailed.notAttempted).toBe('durable-disabled');
     expect(detailed.localYield).toBeUndefined();
     expect(catchup.diagnostics?.sharedMemory.localYield).toBeUndefined();
   } finally {
