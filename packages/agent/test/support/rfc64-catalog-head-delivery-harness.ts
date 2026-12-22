@@ -83,11 +83,10 @@ function policyDenied(message: string): Rfc64PublicCatalogTransportErrorV1 {
  * `undecidable` the decision cannot be made, as when an identity lookup fails.
  * Tests may pause either policy read while observing the transport promise.
  */
-type Phase = 'before-send' | 'after-ack';
 export function harness(
   overrides: Partial<Rfc64CatalogHeadDeliveryOptionsV1> & {
     readonly ackDelayMs?: number;
-    readonly policyCheck?: (peer: string, phase: Phase) => Promise<void> | undefined;
+    readonly policyCheck?: (peer: string) => Promise<void> | undefined;
   } = {},
 ) {
   const { ackDelayMs = 0, policyCheck, send: customSend, ...options } = overrides;
@@ -153,19 +152,14 @@ export function harness(
     }
   };
   const transmit: Rfc64CatalogHeadDeliveryOptionsV1['send'] = async (peerId, announcement, sendOptions) => {
-    let phase: Phase = 'before-send';
     transportCalls.push(peerId);
     const reply = await withCurrentRfc64CatalogPolicyV1(
       async () => {
-        const check = policyCheck?.(peerId, phase);
+        const check = policyCheck?.(peerId);
         if (check) await check;
         if (!authorizes(peerId)) throw policyDenied('catalog operation is not access-policy authorized');
       },
-      async () => {
-        const result = await exchange(peerId, announcement, sendOptions);
-        phase = 'after-ack';
-        return result;
-      },
+      () => exchange(peerId, announcement, sendOptions),
     );
     if (reply === 'denied') throw policyDenied('remote peer denied the catalog-head announcement');
   };

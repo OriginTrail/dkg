@@ -660,7 +660,9 @@ describe('RFC-64 catalog head delivery: one budget, bounded waves', () => {
   it.each(['before-send', 'after-ack'] as const)('observes the original transport settling after a hung %s check', async stage => {
     vi.useFakeTimers();
     const gate = Promise.withResolvers<void>();
-    const policyCheck = vi.fn((_peer: string, phase: string) => phase === stage ? gate.promise : undefined);
+    const policyCheck = vi.fn<(_peer: string) => Promise<void> | undefined>();
+    if (stage === 'after-ack') policyCheck.mockReturnValueOnce(undefined);
+    policyCheck.mockReturnValueOnce(gate.promise);
     const { delivery, send, outcomes, sends } = harness({ policyCheck });
     delivery.deliver({ announcement: head('1'), peers: ['a'] });
     await settle();
@@ -669,7 +671,7 @@ describe('RFC-64 catalog head delivery: one budget, bounded waves', () => {
     void original.then(settled, settled);
     const sent = stage === 'after-ack' ? ['a'] : [];
     try {
-      expect(policyCheck).toHaveBeenCalledWith('a', stage);
+      expect(policyCheck.mock.calls).toEqual(stage === 'before-send' ? [['a']] : [['a'], ['a']]);
       await vi.advanceTimersByTimeAsync(BUDGET_MS + RFC64_CATALOG_HEAD_FANOUT_ABORT_GRACE_MS_V1);
       await delivery.whenIdle();
       expect(outcomes).toMatchObject([{ announcedPeers: [], failedPeers: [{
@@ -690,8 +692,11 @@ describe('RFC-64 catalog head delivery: one budget, bounded waves', () => {
 
   it.each(['reject', 'fulfill'])('reuses exactly one abandoned slot after a late %s', async outcome => {
     vi.useFakeTimers();
-    const { delivery, outcomes, send } = harness({ maxAbandonedSends: 2 });
-    const cleanup = new Set<() => void>();
+    const gates = new Map<string, PromiseWithResolvers<void>>();
+    const { delivery, outcomes, send } = harness({
+      maxAbandonedSends: 2,
+      send: peer => gates.get(peer)?.promise ?? Promise.resolve(),
+    });
     // Each fan-out uses an independent author scope on one delivery instance.
     let scope = 0;
     function submit(peers: string[]) {
@@ -701,16 +706,14 @@ describe('RFC-64 catalog head delivery: one budget, bounded waves', () => {
     }
     async function timeout(...peers: string[]) {
       const before = send.mock.calls.length;
-      const pending = peers.map(() => {
+      const pending = peers.map(peer => {
         const gate = Promise.withResolvers<void>();
-        cleanup.add(gate.resolve);
-        send.mockReturnValueOnce(gate.promise);
+        gates.set(peer, gate);
         return gate;
       });
       const announcement = submit(peers);
       await settle();
       expect(send.mock.calls.slice(before).map(([peer]) => peer)).toEqual(peers);
-      pending.forEach((gate, i) => expect(send.mock.results[before + i]!.value).toBe(gate.promise));
       await vi.advanceTimersByTimeAsync(BUDGET_MS + RFC64_CATALOG_HEAD_FANOUT_ABORT_GRACE_MS_V1);
       await delivery.whenIdle();
       expect(delivery.pendingScopes).toBe(0);
@@ -755,7 +758,7 @@ describe('RFC-64 catalog head delivery: one budget, bounded waves', () => {
       expect(send.mock.calls.map(([peer]) => peer)).toEqual(['a', 'b', 'c', 'd', 'e', 'member']);
       expect(outcomes.at(-1)).toMatchObject({ announcement, announcedPeers: ['member'], failedPeers: [] });
     } finally {
-      for (const release of cleanup) release();
+      for (const gate of gates.values()) gate.resolve();
       await settle();
     }
   });

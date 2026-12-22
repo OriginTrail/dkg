@@ -174,27 +174,34 @@ function replayRequest(): Rfc64PublicCatalogHeadReplayRequestV1 {
   });
 }
 
-function requesterTransportForReplay(
-  send: ProtocolRouter['send'],
-  replayOverloadRetry: Rfc64PublicCatalogReplayOverloadRetryV1,
-  authorizeCatalogOperation: NonNullable<
-    Rfc64PublicCatalogTransportOptionsV1['authorizeCatalogOperation']
-  > = OPEN_POLICY,
+type OutboundPolicy = NonNullable<Rfc64PublicCatalogTransportOptionsV1['authorizeCatalogOperation']>;
+
+function scriptedRouter(send: ProtocolRouter['send']): ProtocolRouter {
+  return { register: () => {}, unregister: () => {}, send } as unknown as ProtocolRouter;
+}
+
+function outboundTransport(
+  router: ProtocolRouter, authorizeCatalogOperation: OutboundPolicy,
+  replayOverloadRetry?: Rfc64PublicCatalogReplayOverloadRetryV1,
 ): Rfc64PublicCatalogTransportV1 {
-  const transport = new Rfc64PublicCatalogTransportV1({
-    register: () => {},
-    unregister: () => {},
-    send,
-  } as unknown as ProtocolRouter, {
+  const transport = new Rfc64PublicCatalogTransportV1(router, {
     controlObjects: { getVerifiedObject: async () => null },
     authorizeCatalogOperation,
     verifyIssuerSignature: verifyControlEnvelopeIssuerSignatureV1,
     onCatalogHeadAvailable: async () => {},
-    replayOverloadRetry,
+    ...(replayOverloadRetry ? { replayOverloadRetry } : {}),
   });
   transports.push(transport);
   transport.start();
   return transport;
+}
+
+function requesterTransportForReplay(
+  send: ProtocolRouter['send'],
+  replayOverloadRetry: Rfc64PublicCatalogReplayOverloadRetryV1,
+  authorizeCatalogOperation: OutboundPolicy = OPEN_POLICY,
+): Rfc64PublicCatalogTransportV1 {
+  return outboundTransport(scriptedRouter(send), authorizeCatalogOperation, replayOverloadRetry);
 }
 
 describe('RFC-64 author catalog transport v1', () => {
@@ -202,9 +209,11 @@ describe('RFC-64 author catalog transport v1', () => {
     const announcement = await stageOpenCatalogHead(await openPersistence('author'));
     const checking = Promise.withResolvers<void>();
     const decision = Promise.withResolvers<null>();
-    const acknowledge = vi.fn(async () => Uint8Array.of(1));
+    const sent = Promise.withResolvers<void>();
+    const response = Promise.withResolvers<Uint8Array>();
+    const acknowledge = vi.fn(() => { sent.resolve(); return response.promise; });
     const operations: string[] = [];
-    const transport = requesterTransportForReplay(acknowledge, { maxAttempts: 1 }, async input => {
+    const transport = outboundTransport(scriptedRouter(acknowledge), async input => {
       operations.push(input.operation);
       if (operations.length === 1) return OPEN_POLICY();
       checking.resolve();
@@ -214,12 +223,21 @@ describe('RFC-64 author catalog transport v1', () => {
     const settled = vi.fn();
     void pending.then(settled, settled);
     try {
+      await Promise.race([sent.promise, checking.promise, pending]);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(acknowledge).toHaveBeenCalledOnce();
+      expect(operations).toEqual(['announce-outbound']);
+      expect(settled).not.toHaveBeenCalled();
+      response.resolve(Uint8Array.of(1));
       await Promise.race([checking.promise, pending]);
       await new Promise<void>(resolve => setImmediate(resolve));
       expect(acknowledge).toHaveBeenCalledOnce();
       expect(operations).toEqual(['announce-outbound', 'announce-outbound']);
       expect(settled).not.toHaveBeenCalled();
-    } finally { decision.resolve(null); }
+    } finally {
+      response.resolve(Uint8Array.of(1));
+      decision.resolve(null);
+    }
     await expect(pending).rejects.toMatchObject({ code: 'catalog-transport-policy-denied' });
     expect(acknowledge).toHaveBeenCalledOnce();
   });
@@ -230,18 +248,12 @@ describe('RFC-64 author catalog transport v1', () => {
     const admitted = vi.fn(async () => false);
     const checking = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
-    const transport = new Rfc64PublicCatalogTransportV1(new ProtocolRouter(node, { isPeerAccepted: admitted }), {
-      controlObjects: { getVerifiedObject: async () => null },
-      authorizeCatalogOperation: async () => {
-        checking.resolve();
-        await release.promise;
-        return OPEN_POLICY();
-      },
-      verifyIssuerSignature: verifyControlEnvelopeIssuerSignatureV1,
-      onCatalogHeadAvailable: async () => {},
+    const router = new ProtocolRouter(node, { isPeerAccepted: admitted });
+    const transport = outboundTransport(router, async () => {
+      checking.resolve();
+      await release.promise;
+      return OPEN_POLICY();
     });
-    transports.push(transport);
-    transport.start();
     const controller = new AbortController();
     const send = transport.announceCatalogHead(node.peerId, announcement, { signal: controller.signal });
     const settled = vi.fn();
