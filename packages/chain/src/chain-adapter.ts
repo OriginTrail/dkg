@@ -1367,9 +1367,7 @@ export interface SignedTransactionEnvelope {
   readonly nonce?: number;
 }
 
-export interface ChainReadOptions {
-  /** Registers physical RPCs that may outlive a cancelled waiter. */
-  trackPhysical?: (operation: Promise<unknown>) => void;
+export interface ChainReadOptions extends Pick<import('./rpc-read-descriptor.js').ReadOpts, 'trackPhysical'> {
   signal?: AbortSignal;
 }
 
