@@ -166,6 +166,8 @@ type GraphScopedMaterializationEnvelope = Pick<
 
 /** Immutable queued assertion envelope supplied only after receipt/seal validation. */
 type TrustedGraphScopedAssertionEvidence = VerifiedGraphScopedFinalizationEvidence & {
+  /** Receipt history position, independent of the queued assertion label. */
+  receiptPosition?: string;
   /** Original operation rows, when recovered locally after the queued receipt was verified. */
   operationSnapshot?: { shareOperationId: string; quads: Quad[] };
 };
@@ -1633,7 +1635,7 @@ export class FinalizationHandler {
       confirmation: {
         kind: 'transaction',
         txHash: trustedAssertionEvidence.transactionHash,
-        verifiedAssertionVersion: trustedAssertionEvidence.assertionVersion,
+        verifiedAssertionVersion: trustedAssertionEvidence.receiptPosition,
         publisherAddress: evidencePublisherAddress,
         blockNumber: evidenceBlockNumber,
         materializedVersion,
@@ -1913,7 +1915,7 @@ export class FinalizationHandler {
       confirmation: {
         kind: 'transaction',
         txHash: evidence.transactionHash,
-        verifiedAssertionVersion: evidence.assertionVersion,
+        verifiedAssertionVersion: evidence.receiptPosition,
         publisherAddress: evidence.publisherAddress,
         blockNumber: evidence.blockNumber,
         materializedVersion: { blockNumber: evidence.blockNumber, txIndex: evidence.txIndex },
@@ -2353,11 +2355,7 @@ export class FinalizationHandler {
       return !!current && compareMaterializedVersion(input.materializedVersion, current) <= 0;
     })) return;
     await withMaterializationLock(metaGraph, input.scope.ual, async () => {
-      const current = await readMaterializedVersion(
-        this.store,
-        metaGraph,
-        input.scope.ual,
-      );
+      const current = await readMaterializedVersion(this.store, metaGraph, input.scope.ual);
       if (
         !current
         || compareMaterializedVersion(input.materializedVersion, current) > 0

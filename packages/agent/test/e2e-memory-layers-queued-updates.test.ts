@@ -422,6 +422,9 @@ describe('queued named KA UPDATE retry [GH#2482]', () => {
             execute,
           },
         });
+        await expect(agent.preflightQueuedKnowledgeAssetVmPublishExecution(intent)).rejects.toMatchObject({
+          code: 'PUBLISH_INTENT_STALE', message: 'Queued assertion version changed.',
+        });
         const lateJob = await late.enqueueKnowledgeAssetVmPublish(intent);
         expect(await late.processNext('wallet-2')).toMatchObject({
           jobId: lateJob, status: 'failed', failure: { code: 'publish_intent_stale' },

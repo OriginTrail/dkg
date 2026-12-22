@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
-import { SWM_CURRENT_ASSERTION_PRED, TripleStoreAsyncLiftPublisher } from '@origintrail-official/dkg-publisher';
+import { ethers } from 'ethers';
+import { generateGraphKnowledgeAssetMetadata, readGraphKnowledgeAssetMetadataEnvelope, SWM_CURRENT_ASSERTION_PRED, TripleStoreAsyncLiftPublisher } from '@origintrail-official/dkg-publisher';
 import {
   assertionLifecycleUri,
   contextGraphMetaUri,
@@ -13,7 +14,7 @@ import { makeSwmSyncHarness } from './_helpers/swm-sync-harness.js';
 import { createAgent, CG_ID, ENTITY_BASE, registerGraph, writeDraft, shareReady } from './_helpers/memory-layers.js';
 
 describe('rootless graph-scoped KA lifecycle', () => {
-  it.each([undefined, 'urn:test:other-metadata', 'urn:test:empty-destination'])('async VM publish no-ops when the queued seal is already current in VM (%s)', async targetMetaGraphUri => {
+  it.each([undefined, 'urn:test:other-metadata', 'urn:test:empty-destination', 'urn:test:alternate-tentative'])('async VM publish no-ops when the queued seal is already current in VM (%s)', async targetMetaGraphUri => {
     const agent = await createAgent('QueuedAsyncVmAlreadyPublishedBot');
     await registerGraph(agent, 'Queued Async VM Already Published E2E');
 
@@ -37,6 +38,18 @@ describe('rootless graph-scoped KA lifecycle', () => {
     });
     const jobId = await asyncPublisher.enqueueKnowledgeAssetVmPublish(intent);
 
+    if (targetMetaGraphUri === 'urn:test:alternate-tentative') {
+      const ual = intent.kaUal!;
+      const scope = createGraphKnowledgeAssetScope(ual, intent.assertionVersion!);
+      await agent.store.insert(generateGraphKnowledgeAssetMetadata({
+        contextGraphId: CG_ID, ual, assertionVersion: scope.assertionVersion,
+        assertionGraph: knowledgeAssetLayerGraphUri(CG_ID, MemoryLayer.VerifiableMemory, scope),
+        merkleRoot: ethers.getBytes(intent.sealMerkleRoot), publicTripleCount: 1,
+        publisherPeerId: agent.peerId, timestamp: new Date(), authorAddress: intent.seal.authorAddress,
+      }, { status: 'tentative' }).map(row => ({ ...row, graph: targetMetaGraphUri })));
+      expect(await readGraphKnowledgeAssetMetadataEnvelope(agent.store,
+        { contextGraphId: CG_ID, ual, targetMetaGraphUri })).toMatchObject({ state: 'tentative' });
+    }
     const syncPublish = targetMetaGraphUri === 'urn:test:other-metadata' ? await agent.publishQueuedKnowledgeAssetVmPublish(intent, {
       quads: [{ subject: root, predicate: 'http://schema.org/name', object: '"Already Published"', graph: '' }],
       publisherPeerId: 'custom-metadata', targetMetaGraphUri,

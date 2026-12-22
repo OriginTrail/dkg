@@ -6,7 +6,7 @@ import { resolveVmPredecessor, planKnowledgeAssetVmPublication, type KnowledgeAs
 import { assertConfirmedCatalogSealAdmissionV1 } from './internal/confirmed-catalog-obligation.js';
 import { contextGraphMetaUri, contextGraphAssertionUri, parseAssertionSealQuads, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope, ASYNC_PUBLISH_FOREIGN_AUTHOR_CODE, type ContextGraphIdV1 } from '@origintrail-official/dkg-core';
 import { controlStoreOptions, GraphManager } from '@origintrail-official/dkg-storage';
-import { DKGPublisher, readConfirmedGraphKnowledgeAssetMetadataEnvelope, resolveKnowledgeAssetWorkspaceHead, workspaceHeadIncludesShareOperationId, type LiftRequestAuthorSeal, type KnowledgeAssetVmPublishRequest, type AsyncKnowledgeAssetVmPublishPreflightResult } from '@origintrail-official/dkg-publisher';
+import { DKGPublisher, readGraphKnowledgeAssetMetadataEnvelope, resolveKnowledgeAssetWorkspaceHead, workspaceHeadIncludesShareOperationId, type LiftRequestAuthorSeal, type KnowledgeAssetVmPublishRequest, type AsyncKnowledgeAssetVmPublishPreflightResult } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { resolveDurableGraphScopedAuthorSealCandidateV1 } from './durable-author-seal-resolver-v1.js';
 import { packKnowledgeAssetIdFromIdentity } from './ka-identity.js';
@@ -327,12 +327,17 @@ export class VmPublishIntentMethods extends DKGAgentBase {
 
     if (liveVmBare === queuedSealBare) {
       // A policy-only update can reuse its predecessor's content root.
-      let current = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(this.store, {
+      let current = await readGraphKnowledgeAssetMetadataEnvelope(this.store, {
         contextGraphId: request.contextGraphId, ual: queuedScope.ual,
         targetMetaGraphUri: request.vmCurrentAssertion ? undefined : opts?.targetMetaGraphUri,
       });
-      if (current.state === 'absent' && !request.vmCurrentAssertion && opts?.targetMetaGraphUri) {
-        current = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(this.store, {
+      // Only an absent or matching tentative destination can yield to a
+      // synchronous create in canonical VM. Conflicting metadata stays stale.
+      const tentative = current.state === 'tentative' && current.envelope.subGraphName === request.subGraphName
+        && current.envelope.assertionVersion === queuedScope.assertionVersion
+        && bareRoot(ethers.hexlify(current.envelope.merkleRoot)) === queuedSealBare;
+      if ((current.state === 'absent' || tentative) && !request.vmCurrentAssertion && opts?.targetMetaGraphUri) {
+        current = await readGraphKnowledgeAssetMetadataEnvelope(this.store, {
           contextGraphId: request.contextGraphId, ual: queuedScope.ual,
         });
       }

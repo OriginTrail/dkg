@@ -34,6 +34,7 @@ export interface RecoveredNamedKaPublish {
     readonly publisherAddress: string;
     readonly blockHash: string;
     readonly txIndex: number;
+    readonly receiptPosition?: string;
   };
   readonly materialization: {
     readonly merkleRoot: string;
@@ -428,6 +429,7 @@ export async function normalizeRecoveredNamedKaPublish(input: {
       publisherAddress: transactionPublisher,
       blockHash,
       txIndex: proof.txIndex,
+      ...(recoveredPosition === undefined ? {} : { receiptPosition: recoveredPosition.toString() }),
     },
     materialization: {
       merkleRoot: versionView?.latestRoot ?? latestMerkleRoot,

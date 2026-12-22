@@ -248,8 +248,8 @@ describe('rootless graph-scoped KA lifecycle', () => {
     expect(vmRows.bindings.map((row) => row['name'])).toContain('"Queued Async VM"');
   }, 60_000);
 
-  it.each(['catalog journal refusal', 'same-content policy update'])('recovers a real confirmed queued transaction after %s without another submission', async scenario => {
-    const update = scenario === 'same-content policy update';
+  it.each(['catalog journal refusal', 'same-content policy update', 'lost VM content'])('recovers a real confirmed queued transaction after %s without another submission', async scenario => {
+    const update = scenario !== 'catalog journal refusal';
     const dataDir = await mkdtemp(join(tmpdir(), 'dkg-confirmed-catalog-obligation-'));
     const publicSnapshotStore = new FileWorkspacePublicSnapshotStore(join(dataDir, 'snapshots'), undefined,
       { gc: { enabled: false } });
@@ -314,6 +314,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
       });
       // Authority readiness is independent of recording the chain-confirmed obligation.
       vi.spyOn(host, 'resolveRfc64CatalogAuthoringLaneV1').mockImplementation(() => null);
+      let mismatch = scenario === 'same-content policy update';
       const walletId = new ethers.Wallet(HARDHAT_KEYS.CORE_OP).address;
       const adapters = new Map([[walletId, host.chain]]);
       const execute = vi.fn(({ request, publishOptions }) =>
@@ -342,7 +343,9 @@ describe('rootless graph-scoped KA lifecycle', () => {
         knowledgeAssetVmPublishHandler: {
           preflight: ({ request }) => agent.preflightQueuedKnowledgeAssetVmPublishExecution(request),
           execute,
-          finalizeRecovered: (input) => agent.finalizeRecoveredQueuedKnowledgeAssetVmPublish(input),
+          finalizeRecovered: (input) => agent.finalizeRecoveredQueuedKnowledgeAssetVmPublish(mismatch
+            ? { ...input, request: { ...input.request, assertionVersion: '3', shareOperationId: 'missing-v3-snapshot' } }
+            : input),
         },
       });
       const jobId = await publisher.enqueueKnowledgeAssetVmPublish(request);
@@ -364,7 +367,30 @@ describe('rootless graph-scoped KA lifecycle', () => {
         expect(await metadata()).toMatchObject({ state: 'confirmed', envelope: { assertionVersion: '1' } });
         expect(await policy()).toMatchObject({ bindings: [{ policy: '"ownerOnly"' }] });
         expect(canonical.receipt.assertionVersion).toBe(2n);
+        const initial = await metadata();
+        if (initial.state !== 'confirmed') throw new Error('Expected v1');
+        const graph = initial.envelope.assertionGraph;
+        const content = () => agent.store.query(`ASK { GRAPH <${graph}> {
+          <urn:confirmed:catalog> <http://schema.org/name> "Confirmed" } }`);
+        if (mismatch) {
+          // A v3 request cannot use the independently verified v2 receipt.
+          const handler = agent.getOrCreateFinalizationHandler();
+          const checked = vi.spyOn(handler, 'handleChainReconciledKC');
+          expect(await publisher.recover()).toBe(0);
+          expect(checked).toHaveBeenCalledWith(expect.objectContaining({
+            trustedAssertionEvidence: expect.objectContaining({ assertionVersion: '3', receiptPosition: '2' }),
+          }), expect.anything());
+          checked.mockRestore();
+          expect((await publisher.getStatus(jobId))?.status).not.toBe('finalized');
+          expect(await metadata()).toMatchObject({ state: 'confirmed', envelope: { assertionVersion: '1' } });
+          expect(await policy()).toMatchObject({ bindings: [{ policy: '"ownerOnly"' }] });
+          mismatch = false;
+        } else {
+          await agent.store.deleteByPattern({ graph });
+          expect(await content()).toMatchObject({ value: false });
+        }
         expect(await publisher.recover()).toBe(1);
+        expect(await content()).toMatchObject({ value: true });
         expect((await publisher.getStatus(jobId))?.status).toBe('finalized');
         expect(await metadata()).toMatchObject({ state: 'confirmed', envelope: { assertionVersion: '2' } });
         expect(await policy()).toMatchObject({ bindings: [{ policy: '"public"' }] });
