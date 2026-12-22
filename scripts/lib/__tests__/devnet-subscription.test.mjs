@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { legacyMissing } from '../qa/devnet-subscription-legacy.mjs';
 import { decodeCaptureFrame } from '../qa/capture-frame.mjs';
 import { subscriptionFlow, curlRequest } from '../qa/devnet-subscription.mjs';
 import { execFile } from 'node:child_process';
@@ -71,7 +72,7 @@ for (const [status, body, expected, build, lookupFailure] of [
     });
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     t.after(() => server.close());
-    const flow = subscriptionFlow({ graph: 'cg', request: curlRequest(`http://127.0.0.1:${server.address().port}`, 'test') });
+    const flow = subscriptionFlow({ graph: 'cg', now: () => 11, request: curlRequest(`http://127.0.0.1:${server.address().port}`, 'test') });
     if (lookupFailure) {
       await assert.rejects(flow.expectRefusal(), /Unexpected subscription response/);
       assert.equal(lookups, 1);
@@ -83,10 +84,10 @@ for (const [status, body, expected, build, lookupFailure] of [
       return;
     }
     if (!expected) return assert.rejects(flow.subscribe());
-    const result = await flow.subscribe();
+    const result = await flow.subscribe({ spacing: 1 });
     assert.equal(result.kind, expected === 'retry' ? 'pending' : expected.split(':')[0]);
     assert.equal(result.job, expected.split(':')[1]);
-    if (status === 503) assert.equal(result.retrySeconds, 3);
+    if (status === 503) assert.equal(result.retryAt, 14);
   });
 }
 
@@ -169,6 +170,16 @@ test('one exhausted authority retry preserves the transient exit code', async ()
   await assert.rejects(flow.admit(1), { exitCode: 2, message: /after 1 attempts/ });
 });
 
+test('uncoded absence accepts only historical graph and pinned messages in the original shape', () => {
+  const pinned = { error: 'Catch-up job "old" not found' };
+  const graph = { error: 'No catch-up job found' };
+  assert.equal(legacyMissing(pinned, 'old'), true);
+  assert.equal(legacyMissing(graph), true);
+  assert.equal(legacyMissing(pinned, 'new'), false);
+  assert.equal(legacyMissing({ ...graph, code: 'OTHER' }), false);
+  assert.equal(legacyMissing({ error: 'Unknown catch-up job' }), false);
+});
+
 const approved = 'devnet_approved_catchup "$2" cg 4 0';
 const refusal = 'devnet_expect_refusal "$2" cg 12 0';
 const rejectFlow = 'devnet_expect_refusal "$2" cg 150 1.5';
@@ -197,7 +208,7 @@ for (const [name, command, sequence, expected, exit = 0] of [
   ['pending authority preserves replacement slots', 'devnet_approved_catchup "$2" cg 5 0',
     [subscribed('a'), missing, 503, missing, 503, missing, 503, missing, subscribed('b'), job('b', 'done')],
     ['subscribe', 'a', 'subscribe', 'a', 'subscribe', 'a', 'subscribe', 'a', 'subscribe', 'b']],
-  ['three replacement jobs maximum', approved,
+  ['three replacement jobs maximum', 'devnet_approved_catchup "$2" cg 5 0',
     [subscribed('a'), missing, subscribed('b'), job('b', 'failed'), subscribed('c'),
       job('c', 'failed'), subscribed('d'), job('d', 'failed')],
     ['subscribe', 'a', 'subscribe', 'b', 'subscribe', 'c', 'subscribe', 'd'], 1],

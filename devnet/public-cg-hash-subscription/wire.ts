@@ -148,7 +148,7 @@ export const ENDPOINT = {
  * given: 404 with this `error` (packages/cli/src/daemon/routes/query.ts). The route
  * answers a refusal, an id the caller may not follow, the same way.
  */
-export const NO_CATCHUP_JOB_ERROR = graphJobMissing.error;
+export const NO_CATCHUP_JOB_ERROR = 'No catch-up job found';
 
 /**
  * Whether a reply of GET /api/sync/catchup-status is the route's own "no job names
@@ -163,8 +163,10 @@ export const NO_CATCHUP_JOB_ERROR = graphJobMissing.error;
  */
 export function isNoCatchupJobReply(status: number, body: unknown): boolean {
   if (status !== 404 || body === null || typeof body !== 'object' || Array.isArray(body)) return false;
-  if ('code' in body && body.code !== graphJobMissing.code) return false;
-  return Object.entries(body).some(([key, value]) => key === 'error' && value === NO_CATCHUP_JOB_ERROR);
+  const coded = 'code' in body;
+  if (coded && body.code !== graphJobMissing.code) return false;
+  const expected = coded ? graphJobMissing.error : NO_CATCHUP_JOB_ERROR;
+  return Object.entries(body).some(([key, value]) => key === 'error' && value === expected);
 }
 
 // The identity-note states: a copy, tied to its declaration at the type level (see the header).

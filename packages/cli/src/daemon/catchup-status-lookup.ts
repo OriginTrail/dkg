@@ -12,32 +12,33 @@ export async function lookupCatchupStatus(
     return job && await mayReadCatchupJobById(agent, job, caller) ? { kind: 'found', job } : { kind: 'absent' };
   }
   if (!graph) return { kind: 'absent' };
+  const target = resolveGraphTarget(agent, tracker, graph);
+  if (!target) return { kind: 'absent' };
+  const { id, resolved, followsAlias } = target;
+  const live = tracker.jobs.get(id);
+  if (live && !followsAlias) return { kind: 'found', job: live };
+
+  // A dangling index, like a resolved alias, must not disclose membership.
+  if (!caller.isNodeAdmin && await admitContextGraphFollow(agent, resolved, caller) !== 'allowed') {
+    return { kind: 'absent' };
+  }
+  // Admission can outlive the job. Use the same decision to classify eviction.
+  const job = tracker.jobs.get(id);
+  return job ? { kind: 'found', job } : { kind: 'evicted' };
+}
+
+function resolveGraphTarget(agent: DKGAgent, tracker: CatchupTracker, graph: string) {
   const direct = tracker.latestByContextGraph.get(graph);
   if (direct !== undefined) {
     const job = tracker.jobs.get(direct);
     const resolved = job?.resolvedContextGraphId ?? agent.resolveContextGraphIdAlias?.(graph) ?? graph;
-    return classify(agent, tracker, direct, resolved, !job || resolved !== graph, caller);
+    return { id: direct, resolved, followsAlias: resolved !== graph };
   }
   const row = agent.lookupContextGraphOnChainIdReference?.(graph);
-  if (row?.kind !== 'held') return { kind: 'absent' };
+  if (row?.kind !== 'held') return;
   const id = tracker.latestByContextGraph.get(row.contextGraphId) ?? tracker.latestByContextGraph.get(row.nameHash);
-  if (id === undefined) return { kind: 'absent' };
-  return classify(agent, tracker, id, row.contextGraphId,
-    row.contextGraphId !== row.nameHash || !tracker.jobs.has(id), caller);
-}
-
-// Check the resolved row once, even when the index outlived the job. A
-// missing entry must never disclose graph membership to a refused caller.
-async function classify(
-  agent: DKGAgent, tracker: CatchupTracker, id: string, resolved: string, requireAdmission: boolean,
-  caller: ContextGraphFollowCaller,
-): Promise<Lookup> {
-  if (requireAdmission && !caller.isNodeAdmin && await admitContextGraphFollow(agent, resolved, caller) !== 'allowed') {
-    return { kind: 'absent' };
-  }
-  const job = tracker.jobs.get(id);
-  if (job) return { kind: 'found', job };
-  return requireAdmission || caller.isNodeAdmin ? { kind: 'evicted' } : { kind: 'absent' };
+  if (id === undefined) return;
+  return { id, resolved: row.contextGraphId, followsAlias: row.contextGraphId !== row.nameHash };
 }
 
 /**

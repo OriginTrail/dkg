@@ -78,7 +78,8 @@ export function subscriptionFlow({ graph, request, now = () => performance.now()
     };
   }
 
-  async function subscribe(send = request) {
+  async function subscribe({ send = request, spacing = 5, spaceFromStart = false } = {}) {
+    const started = now();
     const reply = await send({ path: '/api/context-graph/subscribe', timeout: subscribeTimeout,
       readRetryAfter: true, body: { contextGraphId: graph } });
     if (reply.exit) throw new Error('Subscription transport failed');
@@ -92,7 +93,10 @@ export function subscriptionFlow({ graph, request, now = () => performance.now()
       return { kind: 'denied' };
     }
     if (reply.status === 503 && data.code === 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE' && !('subscribed' in data)) {
-      return { kind: 'pending', retrySeconds: (retryAfterMs(reply.retryAfter) ?? 0) / 1000 };
+      const received = now();
+      const after = (retryAfterMs(reply.retryAfter) ?? 0) / 1000;
+      const retryAt = Math.max(received + after, (spaceFromStart ? started : received) + spacing);
+      return { kind: 'pending', retryAt };
     }
     if (reply.status === 403 && await legacyDenial(data, async () => {
       const build = await send({ path: '/api/status', timeout: statusTimeout });
@@ -171,6 +175,10 @@ export function subscriptionFlow({ graph, request, now = () => performance.now()
     }
   }
 
+  function delayUntilRetry(result) {
+    return Math.max(0, result.retryAt - now());
+  }
+
   async function waitForAuthority(delay) {
     if (delay * 1000 > 2_147_483_647) throw exhausted('Retry-After exceeds timer range');
     await sleep(delay);
@@ -181,7 +189,7 @@ export function subscriptionFlow({ graph, request, now = () => performance.now()
       const result = await subscribe();
       if (result.kind === 'subscribed') return result.job;
       if (result.kind !== 'pending') throw new Error('Expected subscribed, observed ' + result.kind);
-      if (attempt < attempts) await waitForAuthority(Math.max(5, result.retrySeconds));
+      if (attempt < attempts) await waitForAuthority(delayUntilRetry(result));
     }
     throw exhausted('Subscription retries exhausted after ' + attempts + ' attempts (authority unavailable)');
   }
@@ -190,14 +198,13 @@ export function subscriptionFlow({ graph, request, now = () => performance.now()
     const { subscription, catchup } = refusalBudget(timeoutSeconds);
     let reason;
     for (let attempt = 1; attempt <= 30; attempt++) {
-      const started = now();
-      const result = await subscribe(subscription.send);
+      const result = await subscribe({ send: subscription.send, spaceFromStart: true });
       if (result.kind === 'denied') return;
       let delay = 5;
       if (result.kind === 'pending') {
         // Keep probes five seconds apart and respect Retry-After from receipt of the answer.
-        delay = Math.max(result.retrySeconds, started + 5 - now());
-        subscription.requireTimeAfter(result.retrySeconds);
+        delay = delayUntilRetry(result);
+        subscription.requireTimeAfter(delay);
         reason = 'authority unavailable';
       } else {
         if (!result.job) throw new Error('Expected denial or catch-up job');
@@ -221,12 +228,12 @@ export function subscriptionFlow({ graph, request, now = () => performance.now()
       if (['missing', 'partial', 'interrupted'].includes(result.kind)) {
         if (attempt === polls) break;
         if (replacements >= 3) throw new Error('Approved catch-up kept failing after ' + last);
-        const next = await subscribe();
+        const next = await subscribe({ spacing: intervalSeconds });
         if (next.kind === 'subscribed' && (next.job || target.kind === 'graph')) {
           target = targetFor(next.job);
           replacements++;
         } else if (next.kind === 'pending') {
-          delay = Math.max(delay, next.retrySeconds);
+          delay = delayUntilRetry(next);
         } else throw new Error('Expected a replacement job');
       } else if (!['transient', 'active'].includes(result.kind)) {
         throw new Error('Unexpected approved catch-up status ' + result.status);

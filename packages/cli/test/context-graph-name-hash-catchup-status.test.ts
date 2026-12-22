@@ -177,6 +177,29 @@ async function nodeWithNameHashJob(options: { resolveDuringCatchup: boolean }) {
 }
 
 describe('catch-up status looked up by a resolved name hash', () => {
+  it('classifies eviction during the one admission read for a resolved job', async () => {
+    const node = await nodeWithNameHashJob({ resolveDuringCatchup: true });
+    const read = node.agent.resolveContextGraphSubscriptionBootstrapAuthority.bind(node.agent);
+    let release!: () => void;
+    let entered!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const admission = vi.spyOn(node.agent, 'resolveContextGraphSubscriptionBootstrapAuthority')
+      .mockImplementationOnce(async (...args) => {
+        const decision = await read(...args);
+        entered();
+        await pending;
+        return decision;
+      });
+    const response = node.member.catchupStatus(NAME_HASH);
+    await started;
+    node.catchupTracker.jobs.delete(node.jobId);
+    release();
+    const result = await response;
+    expect(result.status).toBe(404);
+    expect(JSON.parse(result.text).code).toBe('CATCHUP_GRAPH_JOB_EVICTED');
+    expect(admission).toHaveBeenCalledTimes(1);
+  });
   it('distinguishes a dangling graph index from absence only for an admitted caller', async () => {
     const node = await nodeWithNameHashJob({ resolveDuringCatchup: true });
     expect(node.catchupTracker.latestByContextGraph.get(CLEARTEXT)).toBe(node.jobId);
