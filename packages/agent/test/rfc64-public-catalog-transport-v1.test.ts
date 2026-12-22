@@ -34,8 +34,8 @@ import {
   type Rfc64PublicCatalogHeadAnnouncementV1,
   type Rfc64PublicCatalogHeadReplayRequestV1,
   type Rfc64PublicCatalogReplayOverloadRetryV1,
-  type Rfc64PublicCatalogTransportOptionsV1,
 } from '../src/rfc64/public-catalog-transport-v1.js';
+import { outboundTransport, scriptedRouter, type OutboundPolicy } from './support/rfc64-outbound-catalog-transport.js';
 import { createRfc64CatalogAccessPolicyRegistryFixture } from './support/rfc64-catalog-access-policy-fixture.js';
 import { Rfc64CatalogReplaySnapshotChangedErrorV1 } from '../src/rfc64/catalog-replay-provider-contract-v1.js';
 
@@ -174,36 +174,12 @@ function replayRequest(): Rfc64PublicCatalogHeadReplayRequestV1 {
   });
 }
 
-type OutboundPolicy = NonNullable<Rfc64PublicCatalogTransportOptionsV1['authorizeCatalogOperation']>;
-
-type CatalogRouter = ConstructorParameters<typeof Rfc64PublicCatalogTransportV1>[0];
-
-function scriptedRouter(send: CatalogRouter['send']): CatalogRouter {
-  return { register: () => {}, unregister: () => {}, send };
-}
-
-function outboundTransport(
-  router: CatalogRouter, authorizeCatalogOperation: OutboundPolicy,
-  replayOverloadRetry?: Rfc64PublicCatalogReplayOverloadRetryV1,
-): Rfc64PublicCatalogTransportV1 {
-  const transport = new Rfc64PublicCatalogTransportV1(router, {
-    controlObjects: { getVerifiedObject: async () => null },
-    authorizeCatalogOperation,
-    verifyIssuerSignature: verifyControlEnvelopeIssuerSignatureV1,
-    onCatalogHeadAvailable: async () => {},
-    ...(replayOverloadRetry ? { replayOverloadRetry } : {}),
-  });
-  transports.push(transport);
-  transport.start();
-  return transport;
-}
-
 function requesterTransportForReplay(
   send: ProtocolRouter['send'],
   replayOverloadRetry: Rfc64PublicCatalogReplayOverloadRetryV1,
   authorizeCatalogOperation: OutboundPolicy = OPEN_POLICY,
 ): Rfc64PublicCatalogTransportV1 {
-  return outboundTransport(scriptedRouter(send), authorizeCatalogOperation, replayOverloadRetry);
+  return outboundTransport(transports, scriptedRouter(send), authorizeCatalogOperation, replayOverloadRetry);
 }
 
 describe('RFC-64 author catalog transport v1', () => {
@@ -213,8 +189,9 @@ describe('RFC-64 author catalog transport v1', () => {
     const decision = Promise.withResolvers<null>();
     const acknowledge = vi.fn(() => response.promise);
     const authorize = vi.fn<OutboundPolicy>().mockImplementationOnce(OPEN_POLICY).mockImplementation(() => decision.promise);
-    const transport = outboundTransport(scriptedRouter(acknowledge), authorize);
-    const expected = {
+    const transport = outboundTransport(transports, scriptedRouter(acknowledge), authorize);
+    // The registry authorizer receives the projected access request, unlike the legacy hook.
+    const expected: Parameters<OutboundPolicy>[0] = {
       operation: 'announce-outbound', remotePeerId: 'member', networkId: announcement.networkId,
       contextGraphId: announcement.contextGraphId, policyDigest: announcement.policyDigest,
     };
@@ -244,7 +221,7 @@ describe('RFC-64 author catalog transport v1', () => {
     const checking = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     const router = new ProtocolRouter(node, { isPeerAccepted: admitted });
-    const transport = outboundTransport(router, async () => {
+    const transport = outboundTransport(transports, router, async () => {
       checking.resolve();
       await release.promise;
       return OPEN_POLICY();

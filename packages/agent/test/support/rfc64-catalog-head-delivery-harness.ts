@@ -17,13 +17,6 @@ import {
   type Rfc64PublicCatalogHeadAnnouncementV1,
 } from '../../src/rfc64/public-catalog-transport-v1.js';
 
-export function sendGate() {
-  let resolve!: () => void;
-  let reject!: (reason: Error) => void;
-  const promise = new Promise<void>((yes, no) => { resolve = yes; reject = no; });
-  return { promise, resolve, reject };
-}
-
 export const BUDGET_MS = 10_000;
 export const AUTHOR = `0x${'a1'.repeat(20)}`;
 export const POLICY_DIGEST = `0x${'2e'.repeat(32)}`;

@@ -7,6 +7,7 @@
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
 
+import { outboundTransport, scriptedRouter, type OutboundPolicy } from './support/rfc64-outbound-catalog-transport.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { noteRfc64CatalogPolicyUndecidedV1 } from '../src/rfc64/catalog-policy-decision-probe-v1.js';
@@ -27,7 +28,9 @@ import {
   settle,
 } from './support/rfc64-catalog-head-delivery-harness.js';
 
+const transports: ReturnType<typeof outboundTransport>[] = [];
 afterEach(() => {
+  for (const transport of transports.splice(0)) transport.stop();
   vi.useRealTimers();
 });
 
@@ -660,31 +663,40 @@ describe('RFC-64 catalog head delivery: one budget, bounded waves', () => {
   it.each(['before-send', 'after-ack'] as const)('observes the original transport settling after a hung %s check', async stage => {
     vi.useFakeTimers();
     const gate = Promise.withResolvers<void>();
-    const policyCheck = vi.fn<(_peer: string) => Promise<void> | undefined>();
-    if (stage === 'after-ack') policyCheck.mockReturnValueOnce(undefined);
-    policyCheck.mockReturnValueOnce(gate.promise);
-    const { delivery, send, outcomes, sends } = harness({ policyCheck });
-    delivery.deliver({ announcement: head('1'), peers: ['a'] });
+    const announcement = head('1');
+    const wire: string[] = [];
+    const router = scriptedRouter(async (peer, _protocol, _message, options) => {
+      if (typeof options !== 'number') options?.signal?.throwIfAborted();
+      wire.push(peer);
+      return Uint8Array.of(1);
+    });
+    const policyCheck = vi.fn<OutboundPolicy>(async () => {
+      if (policyCheck.mock.calls.length === (stage === 'before-send' ? 1 : 2)) await gate.promise;
+      return { accessPolicy: 0, policyDigest: announcement.policyDigest };
+    });
+    const transport = outboundTransport(transports, router, policyCheck);
+    const { delivery, send, outcomes } = harness({ send: transport.announceCatalogHead.bind(transport) });
+    delivery.deliver({ announcement, peers: ['a'] });
     await settle();
     const original = send.mock.results[0]!.value as Promise<void>;
     const settled = vi.fn();
     void original.then(settled, settled);
     const sent = stage === 'after-ack' ? ['a'] : [];
     try {
-      expect(policyCheck.mock.calls).toEqual(stage === 'before-send' ? [['a']] : [['a'], ['a']]);
+      expect(policyCheck.mock.calls.map(([input]) => [input.remotePeerId])).toEqual(stage === 'before-send' ? [['a']] : [['a'], ['a']]);
       await vi.advanceTimersByTimeAsync(BUDGET_MS + RFC64_CATALOG_HEAD_FANOUT_ABORT_GRACE_MS_V1);
       await delivery.whenIdle();
       expect(outcomes).toMatchObject([{ announcedPeers: [], failedPeers: [{
         peerId: 'a', error: `RFC-64 catalog head fan-out exceeded its ${BUDGET_MS} ms budget`,
       }] }]);
       expect(settled).not.toHaveBeenCalled();
-      expect(sends.map(send => send.peerId)).toEqual(sent);
+      expect(wire).toEqual(sent);
     } finally { gate.resolve(); }
     if (stage === 'before-send') await expect(original).rejects.toBeDefined();
     else await expect(original).resolves.toBeUndefined();
     await settle();
     expect(settled).toHaveBeenCalledOnce();
-    expect(sends.map(send => send.peerId)).toEqual(sent);
+    expect(wire).toEqual(sent);
     expect(outcomes).toMatchObject([{ announcedPeers: [], failedPeers: [{
       peerId: 'a', error: `RFC-64 catalog head fan-out exceeded its ${BUDGET_MS} ms budget`,
     }] }]);
@@ -700,60 +712,48 @@ describe('RFC-64 catalog head delivery: one budget, bounded waves', () => {
       maxAbandonedSends: 2,
       send: peer => peer === 'member' ? Promise.resolve() : gates[peer as keyof typeof gates].promise,
     });
-    // Each fan-out uses an independent author scope on one delivery instance.
     let scope = 0;
-    function submit(peers: string[]) {
+    async function round(...peers: (keyof typeof gates | 'member')[]) {
+      const before = send.mock.calls.length;
       const announcement = head('1', author(++scope));
       delivery.deliver({ announcement, peers });
-      return announcement;
-    }
-    async function timeout(...peers: (keyof typeof gates)[]) {
-      const before = send.mock.calls.length;
-      const announcement = submit(peers);
       await settle();
-      expect(send.mock.calls.slice(before).map(([peer]) => peer)).toEqual(peers);
       await vi.advanceTimersByTimeAsync(BUDGET_MS + RFC64_CATALOG_HEAD_FANOUT_ABORT_GRACE_MS_V1);
       await delivery.whenIdle();
       expect(delivery.pendingScopes).toBe(0);
-      expect(outcomes.at(-1)).toMatchObject({
-        announcement, announcedPeers: [], failedPeers: peers.map(peerId => ({
-          peerId, error: `RFC-64 catalog head fan-out exceeded its ${BUDGET_MS} ms budget`,
-        })),
-      });
+      const last = outcomes.at(-1)!;
+      expect(last.announcement).toEqual(announcement);
+      return {
+        calls: send.mock.calls.slice(before).map(([peer]) => peer),
+        announced: last.announcedPeers,
+        failed: last.failedPeers.map(({ peerId, error }) => [peerId, error]),
+      };
     }
-    async function saturated() {
-      const before = send.mock.calls.length;
-      const announcement = submit(['member']);
-      await delivery.whenIdle();
-      expect(send).toHaveBeenCalledTimes(before);
-      expect(outcomes.at(-1)).toMatchObject({
-        announcement, announcedPeers: [], failedPeers: [{
-          peerId: 'member',
-          error: 'RFC-64 catalog head sends of earlier fan-outs have not ended: no new send is started',
-        }],
-      });
-    }
+    const timeout = `RFC-64 catalog head fan-out exceeded its ${BUDGET_MS} ms budget`;
+    const saturated = {
+      calls: [], announced: [],
+      failed: [['member', 'RFC-64 catalog head sends of earlier fan-outs have not ended: no new send is started']],
+    };
     try {
-      await timeout('a', 'b');
-      await saturated();
+      expect(await round('a', 'b')).toEqual({
+        calls: ['a', 'b'], announced: [], failed: [['a', timeout], ['b', timeout]],
+      });
+      expect(await round('member')).toEqual(saturated);
       if (outcome === 'reject') gates.a.reject(new Error('late failure'));
       else gates.a.resolve();
       await settle();
-      await timeout('c');
-      await saturated();
+      expect(await round('c')).toEqual({ calls: ['c'], announced: [], failed: [['c', timeout]] });
+      expect(await round('member')).toEqual(saturated);
       gates.b.resolve();
       gates.c.resolve();
       await settle();
-      await timeout('d');
-      await timeout('e');
-      await saturated();
+      expect(await round('d')).toEqual({ calls: ['d'], announced: [], failed: [['d', timeout]] });
+      expect(await round('e')).toEqual({ calls: ['e'], announced: [], failed: [['e', timeout]] });
+      expect(await round('member')).toEqual(saturated);
       gates.d.resolve();
       gates.e.resolve();
       await settle();
-      const announcement = submit(['member']);
-      await delivery.whenIdle();
-      expect(send.mock.calls.map(([peer]) => peer)).toEqual(['a', 'b', 'c', 'd', 'e', 'member']);
-      expect(outcomes.at(-1)).toMatchObject({ announcement, announcedPeers: ['member'], failedPeers: [] });
+      expect(await round('member')).toEqual({ calls: ['member'], announced: ['member'], failed: [] });
     } finally {
       for (const gate of Object.values(gates)) gate.resolve();
       await settle();
