@@ -1,3 +1,4 @@
+/// <reference lib="es2024.promise" />
 /**
  * GH#3081 — delivery of catalog head announcements outside the serialized catalog mutation:
  * the hand-off returns at once, peers the local policy refuses receive nothing and are not
@@ -24,7 +25,6 @@ import {
   head,
   peers,
   settle,
-  sendGate,
 } from './support/rfc64-catalog-head-delivery-harness.js';
 
 afterEach(() => {
@@ -658,11 +658,11 @@ describe('RFC-64 catalog head delivery: one budget, bounded waves', () => {
 
   it.each(['before-send', 'after-ack'] as const)('observes the original transport settling after a hung %s check', async stage => {
     vi.useFakeTimers();
-    const { delivery, holdPolicyCheck, originals, outcomes, sends } = harness();
+    const { delivery, holdPolicyCheck, outcomes, sends } = harness();
     const check = holdPolicyCheck('a', stage);
     delivery.deliver({ announcement: head('1'), peers: ['a'] });
     await settle();
-    const original = originals.get('a')!;
+    const original = check.original;
     const settled = vi.fn();
     void original.then(settled, settled);
     const sent = stage === 'after-ack' ? ['a'] : [];
@@ -678,16 +678,17 @@ describe('RFC-64 catalog head delivery: one budget, bounded waves', () => {
     } finally { check.release(); }
     if (stage === 'before-send') await expect(original).rejects.toBeDefined();
     else await expect(original).resolves.toBeUndefined();
+    await settle();
     expect(settled).toHaveBeenCalledOnce();
     expect(sends.map(send => send.peerId)).toEqual(sent);
+    expect(outcomes).toMatchObject([{ announcedPeers: [], failedPeers: [{
+      peerId: 'a', error: `RFC-64 catalog head fan-out exceeded its ${BUDGET_MS} ms budget`,
+    }] }]);
   });
 
   it.each(['reject', 'fulfill'])('reuses exactly one abandoned slot after a late %s', async outcome => {
     vi.useFakeTimers();
-    const first = sendGate();
-    const second = sendGate();
-    const replacement = sendGate();
-    const gates = new Map([['a', first], ['b', second], ['c', replacement]]);
+    const gates = new Map(['a', 'b', 'c', 'd', 'e'].map(peer => [peer, Promise.withResolvers<void>()] as const));
     const calls: string[] = [];
     const { delivery, outcomes } = harness({
       maxAbandonedSends: 2,
@@ -696,53 +697,64 @@ describe('RFC-64 catalog head delivery: one budget, bounded waves', () => {
         return gates.get(peer)?.promise ?? Promise.resolve();
       },
     });
-    let version = 0;
-    async function submit(peers: string[], started: string[]) {
-      const before = calls.length;
-      const announcement = head(String(++version));
+    // Each fan-out uses an independent author scope on one delivery instance.
+    let scope = 0;
+    function submit(peers: string[]) {
+      const announcement = head('1', author(++scope));
       delivery.deliver({ announcement, peers });
+      return announcement;
+    }
+    async function timeout(...peers: string[]) {
+      const before = calls.length;
+      const announcement = submit(peers);
       await settle();
+      expect(calls.slice(before)).toEqual(peers);
       await vi.advanceTimersByTimeAsync(BUDGET_MS + RFC64_CATALOG_HEAD_FANOUT_ABORT_GRACE_MS_V1);
       await delivery.whenIdle();
-      expect(calls.slice(before)).toEqual(started);
       expect(delivery.pendingScopes).toBe(0);
-      const result = outcomes.at(-1)!;
-      expect(result.announcement.catalogVersion).toBe(announcement.catalogVersion);
-      return result;
+      expect(outcomes.at(-1)).toMatchObject({
+        announcement, announcedPeers: [], failedPeers: peers.map(peerId => ({
+          peerId, error: `RFC-64 catalog head fan-out exceeded its ${BUDGET_MS} ms budget`,
+        })),
+      });
     }
     async function saturated() {
-      expect(await submit(['member'], [])).toMatchObject({
-        announcedPeers: [], failedPeers: [{
+      const before = calls.length;
+      const announcement = submit(['member']);
+      await delivery.whenIdle();
+      expect(calls).toHaveLength(before);
+      expect(outcomes.at(-1)).toMatchObject({
+        announcement, announcedPeers: [], failedPeers: [{
           peerId: 'member',
           error: 'RFC-64 catalog head sends of earlier fan-outs have not ended: no new send is started',
         }],
       });
     }
     try {
-      expect((await submit(['a', 'b'], ['a', 'b'])).failedPeers).toHaveLength(2);
+      await timeout('a', 'b');
       await saturated();
-      if (outcome === 'reject') first.reject(new Error('late failure'));
-      else first.resolve();
+      if (outcome === 'reject') gates.get('a')!.reject(new Error('late failure'));
+      else gates.get('a')!.resolve();
       await settle();
-      expect((await submit(['c'], ['c'])).failedPeers).toHaveLength(1);
+      await timeout('c');
       await saturated();
+      gates.get('b')!.resolve();
+      gates.get('c')!.resolve();
+      await settle();
+      await timeout('d');
+      await timeout('e');
+      await saturated();
+      gates.get('d')!.resolve();
+      gates.get('e')!.resolve();
+      await settle();
+      const announcement = submit(['member']);
+      await delivery.whenIdle();
+      expect(calls.at(-1)).toBe('member');
+      expect(outcomes.at(-1)).toMatchObject({ announcement, announcedPeers: ['member'], failedPeers: [] });
     } finally {
       for (const gate of gates.values()) gate.resolve();
       await settle();
     }
-    const finalA = sendGate(), finalB = sendGate();
-    gates.set('d', finalA);
-    gates.set('e', finalB);
-    try {
-      expect((await submit(['d'], ['d'])).failedPeers).toHaveLength(1);
-      expect((await submit(['e'], ['e'])).failedPeers).toHaveLength(1);
-      await saturated();
-    } finally {
-      finalA.resolve();
-      finalB.resolve();
-      await settle();
-    }
-    expect(await submit(['member'], ['member'])).toMatchObject({ announcedPeers: ['member'], failedPeers: [] });
   });
 
   it('takes the times stated for 4, 11 and 64 peers that acknowledge, are refused, stall, or a third each', async () => {

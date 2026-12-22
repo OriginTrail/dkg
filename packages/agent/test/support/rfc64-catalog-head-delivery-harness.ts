@@ -95,14 +95,18 @@ export function harness(
   const refused = new Set<string>();
   const undecidable = new Set<string>();
   type Phase = 'before-send' | 'after-ack';
-  const policyChecks = new Map<string, { phase: Phase; gate: ReturnType<typeof sendGate>; entered: boolean }>();
-  const originals = new Map<string, Promise<void>>();
+  type PolicyHold = { phase: Phase; gate: ReturnType<typeof sendGate>; entered: boolean; original?: Promise<void> };
+  const policyChecks = new Map<string, PolicyHold>();
   function holdPolicyCheck(peer: string, phase: Phase = 'before-send') {
     if (policyChecks.has(peer)) throw new Error('Policy check already held for ' + peer);
-    const held = { phase, gate: sendGate(), entered: false };
+    const held: PolicyHold = { phase, gate: sendGate(), entered: false };
     policyChecks.set(peer, held);
     return {
       get entered() { return held.entered; },
+      get original() {
+        if (!held.original) throw new Error('No send has reached the hold for ' + peer);
+        return held.original;
+      },
       release() {
         if (policyChecks.get(peer) === held) policyChecks.delete(peer);
         held.gate.resolve();
@@ -186,7 +190,8 @@ export function harness(
   const delivery = new Rfc64CatalogHeadDeliveryV1({
     send: (peer, announcement, options) => {
       const original = transmit(peer, announcement, options);
-      originals.set(peer, original);
+      const held = policyChecks.get(peer);
+      if (held) held.original ??= original;
       return original;
     },
     isPeerAuthorized,
@@ -205,7 +210,6 @@ export function harness(
     refused,
     undecidable,
     holdPolicyCheck,
-    originals,
     decisions,
     mostInFlightByAuthor,
   };
