@@ -1,4 +1,3 @@
-import { skippedDurableSync } from '../src/sync/durable-progress.js';
 import { describe, expect, it, vi } from 'vitest';
 import {
   DURABLE_RECOVERY_PARKED_IDLE_MS,
@@ -656,16 +655,19 @@ describe('durable recovery under local backpressure', () => {
     const slices: DurableRecoverySlice[] = [];
     if (prior) slices.push({ result: { ...createIncompleteDurableSyncResult(), bytesReceived: 29 },
       decision: { strategy: 'full', continuation: 'full-graph' }, admission: 'work-started' });
-    slices.push({ result: skippedDurableSync(true), decision: { strategy: 'not-started' }, admission: 'not-started' });
+    const graphRoundRefusal = vi.fn(async () => slices.length ? undefined : true as const);
     const execution = await runner.run({ contextGraphId: 'g', dependencies: {
       checkpointStore: new MemorySyncCheckpointStore(), isRunning: () => true, resolvePreferredPeerId: async () => undefined,
       connectRequestedPeer: async () => {}, primeConnections: async () => {}, liveConnectionPeerIds: () => PEERS,
       admitPeer: async () => true, isPrivateContextGraph: async () => false, orderPeerIds: (peerIds) => [...peerIds],
       isSyncCapable: async () => true,
+      graphRoundRefusal,
       executeSlice: async (peerId) => { peers.push(peerId); return slices.shift()!; },
       logDebug: () => {}, logInfo: () => {}, logWarn: () => {},
     } });
 
+    expect(graphRoundRefusal).toHaveBeenCalledTimes(prior ? 2 : 1);
+    expect(peers).toHaveLength(prior ? 1 : 0);
     expect(execution.slices).toBe(prior ? 1 : 0);
     expect(execution.peerResults).toHaveLength(prior ? 1 : 0);
     expect(execution.result.notAttempted).toBe(prior ? undefined : true);

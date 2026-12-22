@@ -1,4 +1,3 @@
-import { classifySharedMemoryFreshness } from './shared-memory-freshness.js';
 import { catchupPhaseResponded, classifyDurableProgress, type DurableProgressClassification, type DurableProgressSummary } from './durable-progress.js';
 import { sharedMemoryRoundFoundNothingMissing, type SwmSnapshotCoverage } from './shared-memory-diagnostics.js';
 
@@ -586,15 +585,11 @@ interface CatchupPeerPlane {
 
 export function classifyCatchupPlane(
   payload: (CatchupPhaseProgress & { notAttempted?: true | 'durable-disabled' }) | null | undefined,
-  policy?: boolean | { selected: boolean; terminalBoundaryRequired: boolean; scopeComplete?: boolean },
+  complete?: boolean,
 ): CatchupPeerPlane | undefined {
   if (!payload || payload.notAttempted) return undefined;
-  const selected = typeof policy === 'object' && policy.selected ? policy : undefined;
-  const terminalBoundaryRequired = selected?.terminalBoundaryRequired ?? false;
-  const progress = selected
-    ? classifySharedMemoryFreshness(payload, { complete: !terminalBoundaryRequired || selected.scopeComplete === true })
-    : classifyDurableProgress(payload, { complete: typeof policy === 'boolean' ? policy : undefined });
-  return { progress, terminalBoundaryRequired, responded: catchupPhaseResponded(payload, progress) };
+  const progress = classifyDurableProgress(payload, { complete });
+  return { progress, terminalBoundaryRequired: false, responded: catchupPhaseResponded(payload, progress) };
 }
 
 /** Shared by initial, continuation and worker-backed catch-up rounds. */

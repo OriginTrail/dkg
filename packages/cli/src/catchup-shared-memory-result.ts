@@ -1,4 +1,4 @@
-import { classifyCatchupPlane,
+import { catchupPhaseResponded, classifyDurableProgress, classifySharedMemoryFreshness,
   type DurableProgressClassification, type SharedMemorySyncResult, type SelectedSharedMemorySyncResult,
 } from '@origintrail-official/dkg-agent';
 import type { CatchupLegacySharedMemoryFallback, CatchupPlaneNotAttempted } from './catchup-runner.js';
@@ -35,7 +35,7 @@ function selectedSharedMemoryResult(
  */
 export interface CatchupSharedMemoryPlane {
   readonly payload: SharedMemorySyncResult;
-  readonly verdict: NonNullable<ReturnType<typeof classifyCatchupPlane>>;
+  readonly responded: boolean;
   readonly progress: DurableProgressClassification;
   readonly terminalBoundaryRequired: boolean;
   readonly selectedScopeProven: boolean;
@@ -53,31 +53,30 @@ export interface CatchupSharedMemoryPolicy {
 }
 
 export function normalizeCatchupSharedMemoryResult(
-  result: CatchupSharedMemoryRpcResult,
+  result: Exclude<CatchupSharedMemoryRpcResult, CatchupPlaneNotAttempted>,
   policy: CatchupSharedMemoryPolicy,
 ): CatchupSharedMemoryPlane {
   const selected = selectedSharedMemoryResult(result);
   const legacyFallback = 'kind' in result && result.kind === 'legacy-shared-memory-fallback'
     ? result
     : undefined;
-  const payload = selected?.shared ?? legacyFallback?.shared ?? result as SharedMemorySyncResult;
+  const payload = 'kind' in result ? result.shared : result;
   // Only an operator-pinned graph-complete provider may terminate the whole
   // selected SWM scope. Every explicitly subscribed PUBLIC CG still uses the
   // selected scheduler/continuation lane by default, but an ordinary peer's
   // terminal verdict describes only that peer's local manifest and must not
   // replace multi-peer union convergence. A complete-provider request that
   // receives an older/raw host response remains fail-closed.
-  const verdict = classifyCatchupPlane(payload, {
-    selected: policy.selectedSchedulingRequested && !legacyFallback,
-    terminalBoundaryRequired: policy.terminalBoundaryRequired && !legacyFallback,
-    scopeComplete: selected?.scopeComplete,
-  })!;
+  const terminalBoundaryRequired = policy.terminalBoundaryRequired && !legacyFallback;
+  const progress = policy.selectedSchedulingRequested && !legacyFallback
+    ? classifySharedMemoryFreshness(payload, { complete: !terminalBoundaryRequired || selected?.scopeComplete === true })
+    : classifyDurableProgress(payload);
   return {
     payload,
-    verdict,
-    progress: verdict.progress,
-    terminalBoundaryRequired: verdict.terminalBoundaryRequired,
-    selectedScopeProven: verdict.terminalBoundaryRequired && selected?.scopeComplete === true && verdict.progress.completedWithoutFailure,
+    progress,
+    responded: catchupPhaseResponded(payload, progress),
+    terminalBoundaryRequired,
+    selectedScopeProven: terminalBoundaryRequired && selected?.scopeComplete === true && progress.completedWithoutFailure,
     legacyFallback: legacyFallback !== undefined,
     deferredBackpressure: payload.deferredBackpressure,
   };

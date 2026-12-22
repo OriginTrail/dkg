@@ -21,7 +21,7 @@ const MIN_DURABLE_CATCHUP_PHASE_BUDGET_MS = 1_000;
 const DURABLE_CATCHUP_SETTLEMENT_GRACE_MS = 30_000;
 
 import type { CatchupPlaneCompletionEvidence } from './catchup-proof.js';
-import { catalogOwnsDurablePlane, durablePlane, legacyDurableSyncAllowed, type CatchupPlanesNotAttempted } from './catchup-durable-lane.js';
+import { catalogOwnsDurablePlane, legacyDurableSyncAllowed, type CatchupPlanesNotAttempted } from './catchup-durable-lane.js';
 import { catchupPeersQuietForGrace, catchupPeersThatDeliveredRows } from './catchup-straggler-settle.js';
 import {
   SelectedLaneActivationWait,
@@ -829,7 +829,7 @@ class WorkerCatchupRunner implements CatchupRunner {
             ),
           },
         );
-        return durablePlane(result);
+        return result;
       }
       case 'syncDurableRecovery': {
         const [peerId, contextGraphId] = args as [string, string];
@@ -840,7 +840,7 @@ class WorkerCatchupRunner implements CatchupRunner {
           candidatePeerIds: [peerId],
           candidatesAreSyncCapable: true,
         });
-        return durablePlane(recovery.result);
+        return recovery.result;
       }
       case 'syncSharedMemory': {
         const [peerId, contextGraphId, priority, source, selected] = args as [

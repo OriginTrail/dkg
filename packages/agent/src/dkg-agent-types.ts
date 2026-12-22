@@ -1181,11 +1181,13 @@ export interface CatchupSyncDiagnostics {
   sharedMemory: SwmCatchupDiagnostics;
 }
 
-type DurableCounters = DurableSyncDiagnostics & { insertedTriples: number; deniedPhases: number };
-/** A local refusal carries zero counters for numeric callers and no peer evidence. */
-export type DurableSyncResult =
-  | (DurableCounters & { complete: boolean; notAttempted?: never })
-  | ({ [K in keyof DurableCounters]: 0 } & { complete: false; notAttempted: true | 'durable-disabled' });
+export interface DurableSyncResult extends DurableSyncDiagnostics {
+  insertedTriples: number;
+  deniedPhases: number;
+  complete: boolean;
+  /** A local refusal has zero counters and carries no evidence of a peer response. */
+  notAttempted?: true | 'durable-disabled';
+}
 
 // ── DKGAgent configuration ──────────────────────────────────────────
 

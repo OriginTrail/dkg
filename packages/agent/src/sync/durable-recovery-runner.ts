@@ -7,7 +7,7 @@ import type { DurableSyncResult } from '../dkg-agent-types.js';
 import {
   createDurableSyncAccumulator,
   createFailedPeerDurableSyncResult,
-  createIncompleteDurableSyncResult,
+  createIncompleteDurableSyncResult, skippedDurableSync,
   recordDurableSyncDiagnostics,
 } from './durable-progress.js';
 import {
@@ -80,6 +80,7 @@ export interface DurableRecoveryRunnerDependencies {
     privateOnly: boolean,
   ): string[];
   isSyncCapable(peerId: string): Promise<boolean>;
+  graphRoundRefusal?(): Promise<DurableSyncResult['notAttempted']>;
   executeSlice(
     peerId: string,
     recovery: GraphOwnedRecoveryInput,
@@ -262,6 +263,7 @@ export class DurableRecoveryRunner {
 
     const finish = (
       outcome: DurableRecoveryExecutionOutcome,
+      refusal?: DurableSyncResult['notAttempted'],
     ): DurableRecoveryExecution => {
       owner.settle();
       for (const continuation of metaContinuations.values()) {
@@ -288,7 +290,8 @@ export class DurableRecoveryRunner {
       if (outcome === 'deferred') diagnostics = deferred(diagnostics);
       return {
         outcome,
-        result: { ...diagnostics, complete: outcome === 'terminal' },
+        // An ineligible continuation cannot erase evidence from slices that ran.
+        result: refusal && !slices ? skippedDurableSync(refusal) : { ...diagnostics, complete: outcome === 'terminal' },
         peerResults: peers.map(({ peerId, diagnostics }) => ({ peerId,
           result: { ...(outcome === 'deferred' && peerId === lastPeerId ? deferred(diagnostics) : diagnostics),
             complete: outcome === 'terminal' && peerId === lastPeerId } })),
@@ -403,9 +406,7 @@ export class DurableRecoveryRunner {
       return { diagnostics: exact.diagnostics, next: 'continue', accounting: selectionComplete ? 'success' : 'failure' };
     };
 
-    const executeGraphAction = async (action: Extract<DurableRecoveryAction, { kind: 'graph-round' }>): Promise<
-      ActionOutcome | { next: 'skipped'; result: DurableSyncResult }
-    > => {
+    const executeGraphAction = async (action: Extract<DurableRecoveryAction, { kind: 'graph-round' }>): Promise<ActionOutcome> => {
       const checkpointKey = getSyncCheckpointKey(
         action.peerId,
         contextGraphId,
@@ -435,7 +436,6 @@ export class DurableRecoveryRunner {
         round = { result: failedSlice(action.peerId, error), decision: { strategy: 'not-started' }, admission: 'not-started' };
       }
       const result = round.result;
-      if (result.notAttempted) return { next: 'skipped', result };
       if (round.admission === 'local-admission-deferred') return deferredAction(recoveryActionDiagnostics(result));
       const after = deps.checkpointStore.get(checkpointKey);
       resume.recordSlice({ peerId: action.peerId, checkpointKey, after,
@@ -529,13 +529,12 @@ export class DurableRecoveryRunner {
         action = { kind: 'graph-round', peerId: candidate.peerId };
       }
 
+      if (action.kind === 'graph-round' && deps.graphRoundRefusal) {
+        const refusal = await deps.graphRoundRefusal();
+        if (refusal || !deps.isRunning()) return finish('no-progress', refusal);
+      }
       this.turns.sliceStarting(contextGraphId);
       const outcome = await (action.kind === 'exact-batch' ? executeExactAction(action) : executeGraphAction(action));
-      if (outcome.next === 'skipped') {
-        const prior = finish('no-progress');
-        // A late refusal never erases evidence from slices that actually ran.
-        return slices === 0 ? { ...prior, result: outcome.result } : prior;
-      }
       slices += 1;
       lastPeerId = action.peerId;
       if (outcome.next === 'deferred') {

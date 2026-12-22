@@ -456,7 +456,7 @@ export function normalizeDurableSyncResult(
   };
 }
 
-export function skippedDurableSync(reason: NonNullable<DurableSyncResult['notAttempted']>) {
+export function skippedDurableSync<R extends NonNullable<DurableSyncResult['notAttempted']>>(reason: R) {
   const counters = createDurableSyncDiagnosticsBase() as { [K in keyof InitializedDurableSyncDiagnostics]: 0 };
   return { ...counters, complete: false as const, notAttempted: reason };
 }

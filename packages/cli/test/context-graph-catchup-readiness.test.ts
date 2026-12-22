@@ -1183,6 +1183,7 @@ describe('catch-up terminal status through the bridge and worker', () => {
 
   function nodeAgent(node: {
     isPrivate: boolean;
+    pinnedCurator?: string;
     legacySyncAllowed: boolean;
     /** The graph's RFC-64 catalog governs its transport; off unless a test says so. */
     catalogTransportActive?: boolean;
@@ -1199,9 +1200,10 @@ describe('catch-up terminal status through the bridge and worker', () => {
     const calls = { durable: 0, selectedSharedMemory: 0, ordinarySharedMemory: 0 };
     const agent = {
       isPrivateContextGraph: async () => node.isPrivate,
-      // No local `_meta` means no curator to prefer.
-      resolveSyncPeerWithProvenance: async () => ({ peerId: undefined, provenance: 'bootstrap-hint' }),
-      resolveRfc64CompleteSwmProviderPeerIdsV1: () => [],
+      resolveSyncPeerWithProvenance: async () => node.pinnedCurator
+        ? { peerId: node.pinnedCurator, provenance: 'metadata' }
+        : { peerId: undefined, provenance: 'bootstrap-hint' },
+      resolveRfc64CompleteSwmProviderPeerIdsV1: () => node.pinnedCurator ? [node.pinnedCurator] : [],
       resolveRfc64SwmRecoveryRuntimeAuthorityV1: (contextGraphId: string) => ({
         kind: 'rfc64-swm-recovery-runtime-authority-v1',
         contextGraphId,
@@ -1272,6 +1274,36 @@ describe('catch-up terminal status through the bridge and worker', () => {
       expect(result.durableSyncDisabled).toBeUndefined();
       expect(result.planesNotAttempted).toBeUndefined();
     }
+  });
+
+  it('requires a pinned private provider to finish its ordinary shared-memory round', async () => {
+    const { agent, calls } = nodeAgent({
+      isPrivate: true, pinnedCurator: 'curator', peers: ['curator'],
+      legacySyncAllowed: true, selectedLane: { lane: 'ordinary-private', active: true },
+      durable: async () => skippedDurableSync('durable-disabled'),
+      ordinarySharedMemory: async () => emptySharedMemorySyncResult(),
+    });
+    const result = await runCatchupThroughBridge(agent, { contextGraphId: CG, includeSharedMemory: true });
+    expect(calls.ordinarySharedMemory).toBe(1);
+    expect(result).toMatchObject({ durableSyncDisabled: true, peersResponded: 1, peersSucceeded: 0 });
+  });
+
+  it('credits verified shared memory independently while durable recovery is disabled', async () => {
+    const { agent } = nodeAgent({
+      isPrivate: false, peers: ['provider'], legacySyncAllowed: true,
+      selectedLane: { lane: 'selected-public', active: true },
+      durable: async () => skippedDurableSync('durable-disabled'),
+      selectedSharedMemory: async () => ({
+        kind: 'selected-shared-memory', scopeComplete: true,
+        shared: {
+          ...emptySharedMemorySyncResult(), insertedTriples: 4, fetchedDataTriples: 4, insertedDataTriples: 4,
+          bytesReceived: 400, completedPhases: 2,
+        },
+      }),
+    });
+    const result = await runCatchupThroughBridge(agent, { contextGraphId: CG, includeSharedMemory: true });
+    expect(result).toMatchObject({ durableSyncDisabled: true, peersResponded: 1, peersSucceeded: 1, sharedMemorySynced: 4 });
+    expect(classify(result, true).readinessPatch).toMatchObject({ durableVerified: false, sharedMemoryVerified: true });
   });
 
   it.each(['graph', 'peer'])('counts no answer or completion with disabled %s recovery', async owner => {

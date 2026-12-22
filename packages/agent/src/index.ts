@@ -644,7 +644,7 @@ export {
   type SyncPeerResolution,
 } from './dkg-agent-cg-resolve.js';
 export {
-  classifyDurableProgress,
+  classifyDurableProgress, catchupPhaseResponded,
   createFailedPeerDurableSyncResult, skippedDurableSync,
   isDurableSyncComplete,
   normalizeDurableSyncResult,

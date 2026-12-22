@@ -651,9 +651,7 @@ describe('catch-up peer verdict across both planes', () => {
       expect(catchupPeerVerdict(classifyCatchupPlane(clean), classifyCatchupPlane(failed))).toEqual({ ...partial, denied: Boolean(failed.deniedPhases) });
     }
     expect(catchupPeerVerdict(undefined, classifyCatchupPlane({ metaOnlyResponses: 1 }))).toEqual(partial);
-    const selected = (scopeComplete: boolean) => classifyCatchupPlane(clean, {
-      selected: true, terminalBoundaryRequired: true, scopeComplete,
-    });
+    const selected = (complete: boolean) => ({ ...classifyCatchupPlane(clean, complete)!, terminalBoundaryRequired: true });
     expect(catchupPeerVerdict(undefined, selected(false))).toEqual(partial);
     expect(catchupPeerVerdict(undefined, selected(true))).toEqual(success);
     expect(catchupPeerVerdict(undefined, classifyCatchupPlane(clean))).toEqual(success);

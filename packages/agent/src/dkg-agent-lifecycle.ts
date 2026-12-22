@@ -6592,11 +6592,11 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         isSyncCapable: (peerId) => this.waitForSyncProtocol({
           toString: () => peerId,
         }),
+        graphRoundRefusal: async () => {
+          if (!durableSyncEnabled(this.config)) return 'durable-disabled';
+          return await this.canUseLegacyDurableSyncForContextGraphV1(contextGraphId) ? undefined : true;
+        },
         executeSlice: async (peerId, recovery) => {
-          const enabled = durableSyncEnabled(this.config);
-          if (!enabled || !await this.canUseLegacyDurableSyncForContextGraphV1(contextGraphId)) {
-            return { result: skippedDurableSync(enabled ? true : 'durable-disabled'), decision: { strategy: 'not-started' }, admission: 'not-started' };
-          }
           return this.runGraphOwnedDurableRecoveryRound({ ctx, remotePeerId: peerId, contextGraphId,
             recovery,
             options: { stopOnBackoffWorthyFailure: true, totalTimeoutMs: DURABLE_RECOVERY_HARD_TIMEOUT_MS,

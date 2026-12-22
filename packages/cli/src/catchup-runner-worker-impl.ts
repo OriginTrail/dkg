@@ -40,7 +40,7 @@ import {
   type CatchupPlaneNotAttempted,
   type CatchupRunRequest,
 } from './catchup-runner.js';
-import { CatchupDurableRequests } from './catchup-durable-lane.js';
+import { CatchupDurableRequests, type CatchupDurableResult } from './catchup-durable-lane.js';
 
 let nextInvokeId = 0;
 const pendingInvokes = new Map<number, {
@@ -72,14 +72,6 @@ parentPort!.on('message', async (message: any) => {
     else pending.resolve(message.result);
   }
 });
-
-/**
- * One peer's durable plane. The wire shape is the agent's own
- * `DurableSyncResult`, structured-cloned back across the Worker RPC;
- * `verifiedPrivateOnlyResponses` is normalized to a number on arrival so the
- * accumulation below never has to re-guard it.
- */
-type CatchupDurableResult = DurableSyncResult & { verifiedPrivateOnlyResponses: number };
 
 /**
  * A plane the host declined to run, as the plane policy sees it: the policy
@@ -606,7 +598,7 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
       }
     }
 
-    const verdict = catchupPeerVerdict(durablePlane, sharedResult?.verdict);
+    const verdict = catchupPeerVerdict(durablePlane, sharedResult ?? undefined);
     if (verdict.denied) deniedPeers.add(peerId);
     if (verdict.responded) peersResponded.add(peerId);
     if (verdict.succeeded) peersSucceeded.add(peerId);
