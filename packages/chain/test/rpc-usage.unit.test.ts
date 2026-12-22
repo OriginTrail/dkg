@@ -541,15 +541,23 @@ describe('RPC usage accounting — raw request counts EQUAL the server-received 
     const source = readFileSync(fileURLToPath(
       new URL('../src/evm-adapter-storage-reads.ts', import.meta.url),
     ), 'utf8');
-    const start = source.indexOf('async readKnowledgeAssetVersionSnapshot(');
-    const end = source.indexOf('async getMerkleLeafCount(', start);
+    const start = source.indexOf('async snapshotBlock(');
+    const read = source.indexOf('async readKnowledgeAssetVersionSnapshot(');
+    const verify = source.indexOf('async knowledgeAssetVersionSnapshotIsCurrent(');
+    const end = source.indexOf('async getMerkleLeafCount(', verify);
     expect(start).toBeGreaterThanOrEqual(0);
-    expect(end).toBeGreaterThan(start);
+    expect(read).toBeGreaterThan(start);
+    expect(verify).toBeGreaterThan(read);
+    expect(end).toBeGreaterThan(verify);
+    for (const caller of [source.slice(read, verify), source.slice(verify, end)]) {
+      expect(caller).toContain('this.snapshotBlock(');
+      expect(caller).not.toContain('.getBlock(');
+    }
 
-    const consumers = [...source.slice(start, end).matchAll(
+    const consumers = [...source.slice(start, read).matchAll(
       /withRpcUsageConsumer\(\s*['"]([^'"]+)['"]/g,
     )].map((match) => match[1]!);
-    expect(consumers).toEqual(['getBlock', 'getBlock', 'getBlock', 'getBlock']);
+    expect(consumers).toEqual(['getBlock', 'getBlock']);
     for (const consumer of consumers) {
       expect(boundedRpcUsageSnapshotConsumerLabel(consumer)).toBe(consumer);
       expect(consumer).not.toBe('other');
