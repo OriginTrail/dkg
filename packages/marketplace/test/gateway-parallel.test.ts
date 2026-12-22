@@ -269,6 +269,22 @@ describe('the money of calls at once', () => {
     expect([sent.length, await fixture.ledgerLines('nonce')]).toMatchObject([2, [{ nonce: '0' }, { nonce: '1' }]]);
   });
 
+  it('is given back by a call whose client goes away while it is let in, whose nonce is then used by none', async () => {
+    await fixture.setUp();
+    const { ledger } = fixture.keys;
+    const client = new AbortController();
+    const takeNonce = ledger.takeNonce.bind(ledger);
+    vi.spyOn(ledger, 'takeNonce').mockImplementationOnce(async (...args) => {
+      client.abort();
+      return takeNonce(...args);
+    });
+    holdCalls();
+    expect(await fixture.gateway.chatCompletion(fixture.caller, CHAT, { signal: client.signal })).toMatchObject({ status: 499, body: { error: { code: 'client_gone' } } });
+    expect([sent, fixture.keys.reservedOf(fixture.caller.key.keyId), await held()]).toEqual([[], 0n, 0n]);
+    expect(statuses(await letAllGo([fixture.call()]))).toEqual([200]);
+    expect(sent).toEqual([expect.stringMatching(/:1$/)]);
+  });
+
   it("counts a call running at its most for the ceiling, and not at all for the budget's automatic top-ups", async () => {
     await fixture.setUp();
     holdCalls();
@@ -360,6 +376,22 @@ describe('a seller that changes, or that says less', () => {
     expect(body(await second).error.code).toBe('no_seller');
     expect(sent).toHaveLength(1);
     expect(fixture.keys.reservedOf(fixture.caller.key.keyId)).toBe(MOST);
+  });
+
+  it('is sent no call that waited for the budget meanwhile, though there is room for it by then', async () => {
+    // 95% of 1,432 is 1,360: a lost call and one more at their most, and one settled.
+    await fixture.setUp(1_432n);
+    holdCalls();
+    const calls = [fixture.call(), fixture.call()];
+    await onWire(2);
+    calls.push(fixture.call());
+    await settle();
+    wire[0]!.lose();
+    expect((await calls[0]!).status).toBe(503);
+    wire[0]!.go();
+    expect((await calls[1]!).status).toBe(200);
+    expect(body(await calls[2]!).error.code).toBe('no_seller');
+    expect([sent.length, fixture.keys.reservedOf(fixture.caller.key.keyId), await held()]).toEqual([2, MOST, MOST + COST]);
   });
 
   it('is sent a call that waited at the price it asks by then', async () => {
