@@ -46,8 +46,7 @@ function chainAnswer(target: string, callData: string): string {
   return contractInterface.encodeFunctionResult(fragment, values[fragment.name]!);
 }
 
-export function makeAdapter(beforeAggregate?: () => Promise<void>) {
-  const adapter = new EVMChainAdapter({
+export const countingAdapterConfig = () => ({
     rpcUrl: 'http://127.0.0.1:59998',
     privateKey: DEPLOYER_PK,
     hubAddress: '0x0000000000000000000000000000000000000001',
@@ -55,6 +54,12 @@ export function makeAdapter(beforeAggregate?: () => Promise<void>) {
     staticNetwork: false,
     allowNoAdminSigner: true,
   } as EVMAdapterConfig);
+
+export function makeAdapter(beforeAggregate?: () => Promise<void>) {
+  return instrumentAdapter(new EVMChainAdapter(countingAdapterConfig()), beforeAggregate);
+}
+
+export function instrumentAdapter<T>(adapter: T, beforeAggregate?: () => Promise<void>, beforeDirect?: () => Promise<void>) {
   /** The label of every physical request, in order. */
   const requests: string[] = [];
   /** The read policy each contract read was issued with, by label. */
@@ -95,6 +100,7 @@ export function makeAdapter(beforeAggregate?: () => Promise<void>) {
         },
       });
     }
+    await beforeDirect?.();
     // A single view: what the contract method call returns for the same answer.
     return fn(new Proxy({}, {
       get: (_target, method: string) => async (...args: unknown[]) => {

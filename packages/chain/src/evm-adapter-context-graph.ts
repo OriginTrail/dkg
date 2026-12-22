@@ -1006,7 +1006,7 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
     const cgId: bigint = await this.readContractView(
       { contract: cgs, ...BATCHABLE_CONTRACT_VIEWS.kaToContextGraph },
       [kaId],
-      { signal: options.signal, trackPhysical: options.trackPhysical },
+      { signal: options.signal },
     );
     return BigInt(cgId);
   }

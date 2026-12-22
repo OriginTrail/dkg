@@ -329,7 +329,7 @@ import {
   type ContextGraphAssetFetchResult,
   type ExactAssetFetchEvidence,
 } from './sync/exact-asset-fetch.js';
-import { physicalOwner, trackPhysical } from './physical-work.js';
+import { trackPhysical } from './physical-work.js';
 import { VmRefreshCapacityError, type VmRefreshWork } from './vm-refresh-work.js';
 import {
   type VmRefreshAttempt, type VmRefreshDue,
@@ -575,10 +575,7 @@ function readVmRefreshChainStep<T>(
   signal: AbortSignal | undefined,
   read: (stepSignal: AbortSignal) => Promise<T>,
 ): Promise<T> {
-  return runner.run(asset, `VM refresh ${step}`, signal, stepSignal => withOwnedRpcRequestContext(
-    { requestClass: 'background', signal: stepSignal },
-    () => read(stepSignal),
-  ));
+  return runner.run(asset, `VM refresh ${step}`, signal, read);
 }
 
 const DEFAULT_HOST_MODE_RECONCILE_BATCH_SIZE = 32;
@@ -3819,7 +3816,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     }
     let chainRoot = ethers.hexlify(
       await readVmRefreshChainStep(this.vmRefreshReads, target.ual, 'latest root', signal,
-        step => this.chain.getLatestMerkleRoot!(target.kaId, { signal: step, trackPhysical: physicalOwner() })),
+        step => this.chain.getLatestMerkleRoot!(target.kaId, { signal: step })),
     ).toLowerCase();
     if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
     let chainVersion: bigint | undefined;
@@ -4112,9 +4109,9 @@ export class SwmHostModeMethods extends DKGAgentBase {
       signal,
       isCurrent,
       getKAContextGraphId: (kaId, readSignal) =>
-        trackPhysical(getKAContextGraphId(kaId, { signal: readSignal, trackPhysical: physicalOwner() })),
+        getKAContextGraphId(kaId, { signal: readSignal }),
       readKnowledgeAssetVersionSnapshot: (kaId, readSignal, onUnavailable) =>
-        trackPhysical(readKnowledgeAssetVersionSnapshot(kaId, { signal: readSignal, onUnavailable, trackPhysical: physicalOwner() })),
+        readKnowledgeAssetVersionSnapshot(kaId, { signal: readSignal, onUnavailable }),
       verifyLocalContextGraph: (onChainCgId) =>
         this.requireLocalCgMatchesOnChainSlot(
           localCgId,
@@ -4232,7 +4229,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     });
 
     this.workLifetime.track(physicalRun);
-    return physicalRun;
+    return raceVmReconcileAbort(trackPhysical(physicalRun), signal);
   }
 
   ensureVmReconcileScheduling(

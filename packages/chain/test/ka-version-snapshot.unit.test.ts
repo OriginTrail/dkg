@@ -499,9 +499,9 @@ describe('EVMChainAdapter.readKnowledgeAssetVersionSnapshot [GH#2270 PR#2300]', 
     const controller = new AbortController();
     let retired = false;
     let physical: Promise<unknown> | undefined;
-    const pending = adapter.readKnowledgeAssetVersionSnapshot(KA_ID, {
-      signal: controller.signal, trackPhysical: work => { physical = work.finally(() => { retired = true; }); },
-    });
+    const pending = withRpcRequestContext({
+      trackPhysical: work => { physical = work.finally(() => { retired = true; }); },
+    }, () => adapter.readKnowledgeAssetVersionSnapshot(KA_ID, { signal: controller.signal }));
     await entered.promise;
     controller.abort();
     await new Promise(resolve => setImmediate(resolve));

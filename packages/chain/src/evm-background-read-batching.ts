@@ -51,7 +51,7 @@ import {
   activeRpcRequestContext,
   bindActiveRpcRequestScope,
   waitForActiveRpcRequest,
-  withDetachedRpcRequestContext,
+  withDetachedRpcRequestContext, withRpcRequestContext,
 } from './rpc-request-transport.js';
 
 import { MULTICALL3_ADDRESS, MULTICALL3_RUNTIME_CODE_HASH, createMulticall3, staticAggregate3, decodeContractResult } from './evm-multicall-wire.js';
@@ -218,7 +218,7 @@ export class BackgroundContractReadBatching {
     this.#deps = deps;
     this.#now = deps.now ?? Date.now;
     this.#batcher = new ContractReadBatcher({
-      aggregate: (calls) => this.#aggregate(calls),
+      aggregate: (calls, track) => this.#aggregate(calls, track),
       isLocalRefusal: isRpcRequestGovernorQueueFullError,
       now: this.#now,
       observe: recordReadBatch,
@@ -262,7 +262,7 @@ export class BackgroundContractReadBatching {
       // A fallback runs under its caller's own request policy and attribution.
       direct: bindActiveRpcRequestScope(read.direct),
       signals: [request.signal, read.opts?.signal],
-      trackPhysical: read.opts?.trackPhysical,
+      trackPhysical: request.trackPhysical,
       onBatched: () => {
         notifyRpcActivity(observer, request.signal);
       },
@@ -355,17 +355,18 @@ export class BackgroundContractReadBatching {
 
   async #aggregate(
     calls: readonly BatchedContractCall[],
+    trackPhysical?: (operation: Promise<unknown>) => void,
   ): Promise<readonly BatchedContractCallResult[]> {
     // The request belongs to the adapter. No caller's cancellation, priority
     // or attribution may follow it: its callers wait on their own signals.
     // So nothing but its own policy bounds how long it stays out, and it has
     // somewhere to fall back to (the reads themselves) even on a node with one
     // endpoint, where a plain point read is left uncapped.
-    return withDetachedRpcRequestContext('background', () => this.#deps.readContract(
+    return withDetachedRpcRequestContext('background', () => withRpcRequestContext({ trackPhysical }, () => this.#deps.readContract(
       this.#descriptor,
       this.#multicall3,
       (multicall3) => staticAggregate3(multicall3, calls),
       MULTICALL3_AGGREGATE_READ_OPTS,
-    ));
+    )));
   }
 }

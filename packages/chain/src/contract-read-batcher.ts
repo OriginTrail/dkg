@@ -72,6 +72,7 @@ export interface ContractReadBatcherOptions {
   /** One physical request carrying `calls`, answered in the same order. */
   readonly aggregate: (
     calls: readonly BatchedContractCall[],
+    trackPhysical?: (operation: Promise<unknown>) => void,
   ) => Promise<readonly BatchedContractCallResult[]>;
   /** True when the node's own request admission refused the request. */
   readonly isLocalRefusal?: (error: unknown) => boolean;
@@ -275,8 +276,11 @@ export class ContractReadBatcher {
     }
     let results: readonly BatchedContractCallResult[];
     try {
-      const operation = this.#options.aggregate(batch.calls);
-      for (const { pending } of batch.entries) pending.read.trackPhysical?.(operation);
+      const owners = new Set(batch.entries.flatMap(({ pending }) =>
+        pending.read.trackPhysical ? [pending.read.trackPhysical] : []));
+      const track = (operation: Promise<unknown>) => { for (const owner of owners) owner(operation); };
+      const operation = this.#options.aggregate(batch.calls, owners.size ? track : undefined);
+      track(operation);
       results = await operation;
       if (results.length !== batch.calls.length) {
         throw new Error(

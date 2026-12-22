@@ -59,7 +59,7 @@ export class StorageReadMethods extends EVMChainAdapterBase {
     const rootHex: string = await this.readContractView(
       { contract: kas, ...BATCHABLE_CONTRACT_VIEWS.getLatestMerkleRoot },
       [kaId],
-      { signal: options.signal, trackPhysical: options.trackPhysical },
+      { signal: options.signal },
     );
     return ethers.getBytes(rootHex);
   }
@@ -193,7 +193,6 @@ export class StorageReadMethods extends EVMChainAdapterBase {
       };
     });
     const view = await readFirstProviderWithTransientRetry(this.providers, readOne, {
-      trackPhysical: options.trackPhysical,
       retryDelayMs: VERSION_SNAPSHOT_TRANSIENT_RETRY_DELAY_MS,
       isRetryable: isContractViewRetryable,
       signal: options.signal,

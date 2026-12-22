@@ -1,3 +1,4 @@
+/// <reference lib="es2024.promise" />
 /**
  * #2858 — a confirmed VM copy follows its Knowledge Asset through on-chain
  * updates.
@@ -23,6 +24,7 @@
  * through the finalization handler, re-inspection); only the peer transport is
  * replaced, by a responder that materializes the version the chain names.
  */
+import { countingReads } from './support/counting-vm-reads.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1455,9 +1457,9 @@ describe('VM refresh worker (#2858)', () => {
   });
 
   it('refreshes a newer same-root update that arrives while the older transfer is running', async () => {
-    let entered = () => undefined;
+    let entered: () => void = () => undefined;
     const firstTransferStarted = new Promise<void>((resolve) => { entered = resolve; });
-    let release = () => undefined;
+    let release: () => void = () => undefined;
     const firstTransferMayFinish = new Promise<void>((resolve) => { release = resolve; });
     let transfers = 0;
     const { internals, kas, updateOnChain, view, fetches } = await bootMember({
@@ -1494,9 +1496,9 @@ describe('VM refresh worker (#2858)', () => {
   });
 
   it('keeps a canonical lower-log update while an old-fork transfer finishes', async () => {
-    let entered = () => undefined;
+    let entered: () => void = () => undefined;
     const firstTransferStarted = new Promise<void>((resolve) => { entered = resolve; });
-    let release = () => undefined;
+    let release: () => void = () => undefined;
     const firstTransferMayFinish = new Promise<void>((resolve) => { release = resolve; });
     let transfers = 0;
     const { internals, kas, updateOnChain, view, fetches } = await bootMember({
@@ -1782,31 +1784,87 @@ describe('VM refresh worker (#2858)', () => {
     expect(internals.vmRefreshQueue.size).toBe(0);
   });
 
-  it('shares chain capacity between a stalled version snapshot and a stalled root', async () => {
+  it('shares both read slots across different roots and snapshots until retirement', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     overrideRefreshBound('VM_REFRESH_CHAIN_READ_TIMEOUT_MS', 100);
-    const { internals, kas, chain, view, updateOnChain } = await bootMember();
+    const { internals, kas, chain, view, updateOnChain } = await bootMember({ kaNumbers: [7n, 8n, 9n] });
+    const snapshot = Promise.withResolvers<never>();
+    const root = Promise.withResolvers<Uint8Array>();
+    const proof = vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot').mockImplementationOnce(() => snapshot.promise);
+    const publish = async (index: number, version = 2n) => {
+      const ka = kas[index]!;
+      const next = updateOnChain(ka.kaNumber, { label: 'B' + version, assertionVersion: version });
+      await internals.handleKAUpdatedNudge(ka.kaId, next, ctx);
+      await internals.startVmRefreshWorker(CG, CG, () => true);
+    };
+    try {
+      view.laggingRoot = true;
+      await publish(0);
+      expect(proof).toHaveBeenCalledOnce();
+      view.laggingRoot = false;
+      const latest = vi.spyOn(chain, 'getLatestMerkleRoot').mockImplementationOnce(() => root.promise);
+      await publish(1);
+      expect(latest).toHaveBeenCalledOnce();
+      const settle = vi.spyOn(internals.vmRefreshQueue, 'settle');
+      await publish(2);
+      expect(latest).toHaveBeenCalledOnce();
+      expect(settle).toHaveBeenCalledWith(expect.objectContaining({ ual: kas[2]!.ual }),
+        expect.objectContaining({ outcome: 'retry', retryReason: 'capacity' }));
+      snapshot.reject(new Error('retired'));
+      await new Promise(resolve => setImmediate(resolve));
+      await publish(2, 3n);
+      expect(latest.mock.calls.map(([id]) => id)).toContain(kas[2]!.kaId);
+    } finally {
+      snapshot.reject(new Error('retired'));
+      root.resolve(new Uint8Array(32));
+    }
+  });
+
+  it('rejects a direct exact fetch on abort and drains the physical proof at shutdown', async () => {
+    const { internals, kas, chain } = await bootMember();
+    const proof = Promise.withResolvers<never>(), started = Promise.withResolvers<void>();
+    vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot').mockImplementationOnce(() => {
+      started.resolve(); return proof.promise;
+    });
+    const controller = new AbortController();
+    const result = agent!.runExactAssetFetchForContextGraph(CG, [kas[0]!.ual], {
+      signal: controller.signal, isCurrent: () => true,
+    });
+    try {
+      await started.promise;
+      controller.abort();
+      await expect(result).rejects.toMatchObject({ name: 'VmReconcileQueueClosedError' });
+      let drained = false;
+      const done = internals.workLifetime.drain().then(() => { drained = true; });
+      await new Promise(resolve => setImmediate(resolve));
+      expect(drained).toBe(false);
+      proof.reject(new Error('retired'));
+      await done;
+    } finally { proof.reject(new Error('retired')); }
+  });
+
+  it('retains an aborted Multicall3 request from the real refresh worker', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    overrideRefreshBound('VM_REFRESH_CHAIN_READ_TIMEOUT_MS', 250);
+    const gate = Promise.withResolvers<void>();
+    const { read, requests } = await countingReads(() => gate.promise);
+    const { internals, kas, chain, updateOnChain } = await bootMember();
     const root = updateOnChain(7n, { label: 'B', assertionVersion: 2n });
     await internals.handleKAUpdatedNudge(kas[0]!.kaId, root, ctx);
-    let release!: () => void;
-    const stalled = new Promise<never>((_, reject) => { release = () => reject(new Error('retired')); });
-    const snapshot = vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot').mockImplementationOnce(() => stalled);
-    view.laggingRoot = true;
-    await internals.startVmRefreshWorker(CG, CG, () => true);
-    expect(snapshot).toHaveBeenCalledOnce();
-    view.laggingRoot = false;
-    const latest = vi.spyOn(chain, 'getLatestMerkleRoot').mockImplementationOnce(() => stalled);
-    for (let i = 0; i < 2; i++) {
+    const latest = vi.spyOn(chain, 'getLatestMerkleRoot').mockImplementationOnce((id: bigint, options?: { signal?: AbortSignal }) => read(id, options?.signal));
+    try {
+      await internals.startVmRefreshWorker(CG, CG, () => true);
+      expect(requests).toHaveLength(1);
       vi.setSystemTime(internals.vmRefreshQueue.snapshot()[0]!.nextAttemptAt);
       await internals.startVmRefreshWorker(CG, CG, () => true);
-    }
-    expect(latest).not.toHaveBeenCalled();
-    expect(internals.vmRefreshQueue.snapshot()[0]!.failures).toBe(1);
-    latest.mockRestore();
-    release();
-    await new Promise<void>(resolve => setImmediate(resolve));
+      expect(internals.vmRefreshQueue.pressure().graphs[0]?.nextRetry?.reason).toBe('capacity');
+      expect(latest).toHaveBeenCalledOnce();
+      expect(requests).toHaveLength(1);
+    } finally { gate.resolve(); }
+    await new Promise(resolve => setImmediate(resolve));
     vi.setSystemTime(internals.vmRefreshQueue.snapshot()[0]!.nextAttemptAt);
     await internals.startVmRefreshWorker(CG, CG, () => true);
+    expect(latest).toHaveBeenCalledTimes(2);
     expect(internals.vmRefreshQueue.size).toBe(0);
   });
 

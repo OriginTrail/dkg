@@ -6,7 +6,7 @@ import { resolveCapMs } from './rpc-read-timeout-policy.js';
 import { runRpcProviderPass } from './rpc-provider-pass.js';
 import { withRpcResponseStallScope } from './rpc-read-lifecycle.js';
 import {
-  activeRpcRequestAbortSignal,
+  activeRpcRequestAbortSignal, activeRpcRequestContext,
   isRpcRequestTimeout,
   withRpcRequestContext,
 } from './rpc-request-transport.js';
@@ -28,7 +28,6 @@ export async function readFirstProviderWithTransientRetry<TProvider, TResult>(
     signal?: AbortSignal;
     /** Retain caller-owned admission/drain until the provider pass physically settles. */
     awaitPhysicalSettlement?: boolean;
-    trackPhysical?: (operation: Promise<unknown>) => void;
   },
 ): Promise<TResult | null> {
   return withRpcRequestContext({ signal: opts.signal }, async () => {
@@ -61,7 +60,7 @@ export async function readFirstProviderWithTransientRetry<TProvider, TResult>(
     };
     const result = opts.awaitPhysicalSettlement ? await read() : await resolveWithinAbort(() => {
       const operation = read();
-      opts.trackPhysical?.(operation);
+      activeRpcRequestContext().trackPhysical?.(operation);
       return operation;
     }, signal);
     return signal?.aborted ? null : result;

@@ -1367,7 +1367,7 @@ export interface SignedTransactionEnvelope {
   readonly nonce?: number;
 }
 
-export interface ChainReadOptions extends Pick<import('./rpc-read-descriptor.js').ReadOpts, 'trackPhysical'> {
+export interface ChainReadOptions {
   signal?: AbortSignal;
 }
 

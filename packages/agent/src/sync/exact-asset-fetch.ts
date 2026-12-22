@@ -3,6 +3,7 @@
 import type { KnowledgeAssetVersionSnapshotUnavailable } from '@origintrail-official/dkg-chain';
 import { parseDeterministicKnowledgeAssetUal } from '@origintrail-official/dkg-core';
 
+import { trackPhysical } from '../physical-work.js';
 import { packKnowledgeAssetIdFromIdentity } from '../ka-identity.js';
 import { versionViewCause } from '../named-ka-recovery-diagnostics.js';
 import { MAX_EXACT_SYNC_ASSETS } from './exact-assets.js';
@@ -243,12 +244,12 @@ async function resolveEvidence(
   // Why the adapter had no snapshot, when it says, goes on the conflict below.
   const versionRead: { unavailable?: KnowledgeAssetVersionSnapshotUnavailable } = {};
   const [rawOnChainCgId, snapshot] = await Promise.all([
-    deps.getKAContextGraphId(kaId, deps.signal),
-    deps.readKnowledgeAssetVersionSnapshot(
+    trackPhysical(deps.getKAContextGraphId(kaId, deps.signal)),
+    trackPhysical(deps.readKnowledgeAssetVersionSnapshot(
       kaId,
       deps.signal,
       (report) => { versionRead.unavailable = report; },
-    ),
+    )),
   ]);
   requireCurrent(deps);
   const onChainCgId = rawOnChainCgId.toString();
