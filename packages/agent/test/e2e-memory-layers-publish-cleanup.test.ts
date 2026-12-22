@@ -4,7 +4,7 @@ import { computeFlatKCRootV10, swmKaWriteLockKey, withKeyedLocks } from '@origin
 import { AUTHOR_SCHEME_VERSION_V1, buildUpdateAuthorAttestationTypedData, createGraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
 import { describe, it, expect, vi } from 'vitest';
 import { applyPublishedNamedKaVmLifecycle, type PublishedNamedKaVmLifecycleInput } from '../src/named-ka-vm-lifecycle.js';
-import { recoverQueuedPredecessors } from '../src/internal/staged-update-retirement.js';
+import { recoverQueuedPredecessors, rememberQueuedPredecessor } from '../src/internal/staged-update-retirement.js';
 import { recipientCleanupFor } from '../src/internal/recipient-cleanup.js';
 import { buildKnowledgeAssetUal } from '@origintrail-official/dkg-chain';
 import { ethers } from 'ethers';
@@ -112,7 +112,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
     await expectSharedNames(agent, retainedRoot, 1);
   }, 60_000);
 
-  it.each(['initial', 'update', 'policy-only', 'restore', 'replay', 'partial', 'signature', 'staged', 'restart', 'archive-failure', 'rejected', 'early-rejection', 'settled', 'settled-missing', 'draft-recovery', 'draft-recovery-ordered', 'lagging', 'lagging-draft', 'duplicate'])('publishes the next named update after direct confirmation overtakes %s', async mode => {
+  it.each(['initial', 'update', 'policy-only', 'restore', 'replay', 'partial', 'signature', 'staged', 'restart', 'restart-torn', 'archive-failure', 'rejected', 'early-rejection', 'settled', 'settled-missing', 'draft-recovery', 'draft-recovery-ordered', 'lagging', 'lagging-draft', 'duplicate'])('publishes the next named update after direct confirmation overtakes %s', async mode => {
     const agent = await createAgent('DirectOvertake');
     await registerGraph(agent, 'Overtaken creation');
     const name = 'direct-after-initial';
@@ -155,11 +155,12 @@ describe('rootless graph-scoped KA lifecycle', () => {
     let interrupted = false;
     const remove = agent.store.delete.bind(agent.store);
     const replay = mode === 'replay' || mode === 'partial' || mode === 'signature';
-    const interrupt = replay ? vi.spyOn(agent.store, 'delete').mockImplementation(async rows => {
+    const tornRestart = mode === 'restart-torn';
+    const interrupt = replay || tornRestart ? vi.spyOn(agent.store, 'delete').mockImplementation(async rows => {
       if (!interrupted && rows.some(row => row.subject === subject && row.predicate.endsWith('assertionVersion'))) {
         interrupted = true;
         if (mode === 'partial') await remove(rows.filter(row => row.predicate.endsWith('assertionVersion')));
-        if (mode === 'signature') {
+        if (mode === 'signature' || tornRestart) {
           // Delete exactly one field. The archived copy still has the entire signed record.
           const fragment = rows.filter(row => row.predicate.endsWith('authorAttestationR'));
           expect(fragment).toHaveLength(1);
@@ -183,7 +184,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
       warn: message => { throw new Error(message); },
     });
     const marker = () => agent.store.query('ASK { GRAPH <urn:dkg:publisher:pending-retirement> { ?s ?p ?o } }');
-    const deferred = mode === 'staged' || mode === 'restart' || mode === 'archive-failure';
+    const deferred = mode === 'staged' || mode.startsWith('restart') || mode === 'archive-failure';
     const archive = agent.store.insert.bind(agent.store);
     let failedArchive = false;
     const rejectArchive = mode === 'archive-failure' || mode === 'restart' ? vi.spyOn(agent.store, 'insert').mockImplementation(async (rows, ...args) => {
@@ -419,10 +420,16 @@ describe('rootless graph-scoped KA lifecycle', () => {
       expect(await hasSeal(contextGraphMetaUri(CG_ID), subject)).toMatchObject({ value: false });
       expect(await hasSeal(contextGraphPrivateUri(CG_ID), subject + '/_recovery_seal')).toMatchObject({ value: true });
     } else expect(processed?.status).toBe('finalized');
-    if (mode === 'restart') {
+    if (mode.startsWith('restart')) {
       // Recreate the store with only persisted quads. No publisher, queue or
       // agent identity from the failed process is available to startup repair.
-      expect(failedArchive).toBe(true);
+      if (tornRestart) {
+        expect(interrupted).toBe(true);
+        expect(await hasSeal(contextGraphMetaUri(CG_ID), subject)).toMatchObject({ value: true });
+        expect(await hasSeal(contextGraphPrivateUri(CG_ID), subject + '/_recovery_seal')).toMatchObject({ value: true });
+        expect(await agent.store.query(`ASK { GRAPH <${contextGraphMetaUri(CG_ID)}> {
+          <${subject}> <http://dkg.io/ontology/authorAttestationR> ?r } }`)).toMatchObject({ value: false });
+      } else expect(failedArchive).toBe(true);
       expect(await marker()).toMatchObject({ value: true });
       const store = new OxigraphStore();
       for (const graph of await agent.store.listGraphs()) {
@@ -430,8 +437,27 @@ describe('rootless graph-scoped KA lifecycle', () => {
         if (data.type !== 'quads') throw new Error('Expected graph contents');
         await store.insert(data.quads.map(q => ({ ...q, graph })));
       }
+      const pendingRecords = async () => {
+        const result = await store.query('SELECT ?s ?o WHERE { GRAPH <urn:dkg:publisher:pending-retirement> { ?s ?p ?o } }');
+        if (result.type !== 'bindings') throw new Error('Expected retirement records');
+        return result.bindings;
+      };
+      const original = await pendingRecords();
+      expect(original).toHaveLength(1);
+      if (tornRestart) {
+        // Same asset, different obligation. Confirmed v2 can retire v1 but
+        // must leave the second record intact until v3 is confirmed.
+        await rememberQueuedPredecessor(store, {
+          target: { contextGraphId: CG_ID, name, agentAddress: owner, shareOperationId: 'pending-v2',
+            graphScope: createGraphKnowledgeAssetScope(intent.kaUal!, 2) },
+          publishedUal: intent.kaUal!, root: liveRoot, prior: initialRoot,
+        });
+      }
+      const remaining = (await pendingRecords()).filter(row => row.o !== original[0].o);
+      expect(remaining).toHaveLength(tornRestart ? 1 : 0);
+      if (tornRestart) expect(remaining[0].s).toBe(original[0].s);
       const restarted = await createAgent('RestartedPublisher', { store });
-      expect(await store.query('ASK { GRAPH <urn:dkg:publisher:pending-retirement> { ?s ?p ?o } }')).toMatchObject({ value: false });
+      expect(await pendingRecords()).toEqual(remaining);
       expect(await store.query(`ASK { GRAPH <${contextGraphMetaUri(CG_ID)}> {
         <${subject}> <http://dkg.io/ontology/assertionMerkleRoot> ?v } }`)).toMatchObject({ value: false });
       expect((await restarted.assertion.history(CG_ID, name, { agentAddress: owner })).vmCurrentAssertion).toBe(liveRoot);

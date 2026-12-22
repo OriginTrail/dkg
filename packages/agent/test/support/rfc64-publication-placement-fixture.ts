@@ -695,7 +695,7 @@ export interface PublicationPathV1 {
 export function createPublicationPathV1(
   fixture: PlacementAgentV1,
   config: Partial<AsyncLiftPublisherConfig> = {},
-  realReconciliation = false,
+  seededVersionBlock?: number,
 ): PublicationPathV1 {
   const { agent, clock } = fixture;
   let ids = 0;
@@ -712,7 +712,7 @@ export function createPublicationPathV1(
   const handler = agent.getOrCreateFinalizationHandler();
   const reconcile = handler.handleChainReconciledKC.bind(handler);
   vi.spyOn(handler, 'handleChainReconciledKC').mockImplementation(async (input, ctx) => {
-    if (realReconciliation) {
+    if (seededVersionBlock !== undefined) {
       const checked = await reconcile(input, ctx);
       fixture.record(`vm-materialization:${checked}`);
       return checked;
@@ -765,7 +765,7 @@ export function createPublicationPathV1(
         // The last thing the agent's queued executor does once the publisher reports `confirmed`,
         // with the seal it rebuilds from the queued request.
         const seal = assertionSealFromQueuedKnowledgeAssetVmPublishRequest(request);
-        if (realReconciliation) {
+        if (seededVersionBlock !== undefined) {
           // The executor materialized VM before catalog placement started.
           const ual = request.kaUal!;
           const scope = createGraphKnowledgeAssetScope(ual, request.assertionVersion!);
@@ -781,7 +781,7 @@ export function createPublicationPathV1(
               batchId: BigInt(request.seal.reservedKaId!), txHash: asset.txHash, blockNumber: 77,
               blockTimestamp: 1, chainId: 'mock', publisherAddress: AUTHOR,
             } } }),
-            materializedVersionQuad(contextGraphMetaUri(CONTEXT_GRAPH_ID), ual, { blockNumber: 77, txIndex: 4 }),
+            materializedVersionQuad(contextGraphMetaUri(CONTEXT_GRAPH_ID), ual, { blockNumber: seededVersionBlock, txIndex: 4 }),
           ]);
           vi.spyOn(handler as any, 'verifyChainCgBinding').mockResolvedValue(true);
         }

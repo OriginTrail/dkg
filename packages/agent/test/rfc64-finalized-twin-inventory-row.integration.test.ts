@@ -17,6 +17,7 @@ import {
   buildAssertionSealQuads,
   buildAuthorAttestationTypedData,
   computeAuthorCatalogScopeDigestV1,
+  computeCanonicalGraphScopedAuthorSealDigestV1,
   computeSwmAuthorInventoryScopeDigestV1,
   contextGraphAssertionUri,
   contextGraphMetaUri,
@@ -419,6 +420,11 @@ describe('a member asset that a curator publishes (GH#3134)', () => {
       object: '"Before replacement"', graph: '',
     }], '1');
     expect(previous.assertionMerkleRoot).not.toBe(newer.seal.assertionMerkleRoot);
+    const sameContent = { ...newer.seal, assertionFinalizedAt: '2026-07-19T12:34:55.789Z' };
+    assertCanonicalGraphScopedAuthorSealV1(sameContent);
+    expect(sameContent.assertionMerkleRoot).toBe(newer.seal.assertionMerkleRoot);
+    expect(computeCanonicalGraphScopedAuthorSealDigestV1(sameContent))
+      .not.toBe(computeCanonicalGraphScopedAuthorSealDigestV1(newer.seal));
     const retire = async (seal: CanonicalGraphScopedAuthorSealV1) => {
       await member.retireLegacySwmAfterVerifiedVmTwin({
         contextGraphId: CONTEXT_GRAPH_ID, kaUal: newer.kaUal, assertionVersion: '1',
@@ -427,6 +433,8 @@ describe('a member asset that a curator publishes (GH#3134)', () => {
       await member.awaitInFlightRfc64SwmInventoryObserversV1();
     };
     await retire(previous);
+    expect(inventoryRows(member)).toEqual([newer.kaUal]);
+    await retire(sameContent);
     expect(inventoryRows(member)).toEqual([newer.kaUal]);
     expect(memberCatalog(member)).toMatchObject({ inventoryRowCount: '1' });
     await retire(newer.seal);

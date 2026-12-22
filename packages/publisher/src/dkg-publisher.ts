@@ -6264,7 +6264,7 @@ export class DKGPublisher implements Publisher {
   /** Recheck after each wait. Remote staging owns the KA lock, local promotion the lifecycle lock. */
   private withPublishedShareState(
     target: QueuedPublicationTarget, run: (preserve: boolean, corrupt?: Error, alias?: string, headVersion?: string) => Promise<void>,
-    recovery?: SupersededRecovery,
+    recovery?: SupersededRecovery, claimOnly = !!recovery,
   ): Promise<void> {
     const { contextGraphId, subGraphName, graphScope: { ual, assertionVersion } } = target;
     return withQueuedShareLocks(this.writeLocks, target, async () => {
@@ -6278,7 +6278,7 @@ export class DKGPublisher implements Publisher {
       // write fails, the head can still describe the previous graph. Keep recovery
       // data unless both sources name this publication (or equivalent aliases).
       const evidence = await preflight(recovery, () => readAssertionPromoteEvidence(
-        this.store, contextGraphId, target.name, target.agentAddress, subGraphName, recovery ? 'claim-only' : 'complete',
+        this.store, contextGraphId, target.name, target.agentAddress, subGraphName, claimOnly ? 'claim-only' : 'complete',
       ));
       const claim = evidence.readOperation(target.shareOperationId);
       const claimedId = claim.kind === 'complete' ? claim.intent.operationId
@@ -6340,7 +6340,7 @@ export class DKGPublisher implements Publisher {
       await write(false, newerRoot, undefined, 'retire');
       await this.clearSwmShareCompleteUnlocked(contextGraphId, name, agentAddress, subGraphName);
       await this.store.delete(saved.map(q => ({ ...q, subject, graph: contextGraphMetaUri(contextGraphId) })));
-    }, recovery), recovery).then(() => { if (outcome) retirementOnly?.acknowledge(outcome); });
+    }, recovery), recovery, !!recovery || !!retirementOnly).then(() => { if (outcome) retirementOnly?.acknowledge(outcome); });
   }
 
   private async clearSwmShareCompleteUnlocked(

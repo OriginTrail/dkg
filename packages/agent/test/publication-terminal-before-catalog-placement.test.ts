@@ -16,7 +16,7 @@ import { confirmedPublicationCatalogConfigV1 } from './support/confirmed-publica
  */
 import { describe, expect, it, vi } from 'vitest';
 import { assertionLifecycleUri, contextGraphMetaUri, canonicalGraphScopedAuthorSealFromAssertionSealV1 } from '@origintrail-official/dkg-core';
-import { withMaterializationLock } from '@origintrail-official/dkg-publisher';
+import { readMaterializedVersion, withMaterializationLock } from '@origintrail-official/dkg-publisher';
 import type { ChainAdapter } from '@origintrail-official/dkg-chain';
 import { applyPublishedNamedKaVmLifecycle } from '../src/named-ka-vm-lifecycle.js';
 import { ConfirmedCatalogObligationErrorV1 } from '../src/confirmed-catalog-obligation-error.js';
@@ -125,7 +125,7 @@ describe('a confirmed publication and its catalog placement', () => {
     const fixture = await startPlacementAgentV1({ name: 'terminal-before-placement' });
     const { agent, clock } = fixture;
     const asset = await seedPlacementAssetV1(agent, 'held', 91n);
-    const path = createPublicationPathV1(fixture, {}, true);
+    const path = createPublicationPathV1(fixture, {}, 77);
     const parked = fixture.holdPlacements();
     const seeded = fixture.counts();
     try {
@@ -217,6 +217,38 @@ describe('a confirmed publication and its catalog placement', () => {
     } finally {
       parked.release();
       await path.publisher.drainDetachedExecutions();
+    }
+  }, 120_000);
+
+  it('advances an older ordering stamp only after catalog signing releases the writer lock', async () => {
+    const fixture = await startPlacementAgentV1({ name: 'stale-version-before-placement' });
+    const { agent, clock } = fixture;
+    const asset = await seedPlacementAssetV1(agent, 'older-stamp', 91n);
+    const path = createPublicationPathV1(fixture, {}, 76);
+    const parked = fixture.holdPlacements();
+    const version = () => readMaterializedVersion(agent.store, contextGraphMetaUri(CONTEXT_GRAPH_ID), asset.seal.kaUal!);
+    const advance = vi.spyOn(agent.getOrCreateFinalizationHandler() as any, 'advanceExactGraphScopedVersion');
+    let recovery: ReturnType<typeof path.publisher.recover> | undefined;
+    try {
+      const jobId = await path.enqueue(asset);
+      expect((await path.broadcast('wallet-1'))?.status).toBe('broadcast');
+      await parked.entered();
+      clock.now = 1_000;
+      await fulfilledWithinV1(path.publisher.drainDetachedExecutions(), 'the executor tail');
+      recovery = path.publisher.recover();
+      await vi.waitFor(() => expect(advance).toHaveBeenCalled());
+      expect(await version()).toEqual({ blockNumber: 76, txIndex: 4 });
+      expect((await path.job(jobId))?.status).not.toBe('finalized');
+      parked.release();
+      expect(await fulfilledWithinV1(recovery, 'recovery after signing')).toBe(1);
+      expect(await version()).toEqual({ blockNumber: 77, txIndex: 4 });
+      expect((await path.job(jobId))?.status).toBe('finalized');
+    } finally {
+      parked.release();
+      advance.mockRestore();
+      await recovery;
+      await path.publisher.drainDetachedExecutions();
+      await agent.whenRfc64SwmCatalogProjectionSupervisorIdleV1();
     }
   }, 120_000);
 
