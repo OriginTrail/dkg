@@ -338,6 +338,17 @@ export function durableSyncAccumulatorFromResult(
   return new DurableSyncAccumulator(result);
 }
 
+/**
+ * Counter evidence from locally deferred attempts has no terminal boundary.
+ * Only the admission loop's final reply determines whether to wait again.
+ */
+export function deferredDurableProgress(previous: DurableSyncResult | null, attempt: DurableSyncResult) {
+  const fold = createDurableSyncAccumulator();
+  if (previous) fold.recordDiagnostics(previous);
+  fold.recordDiagnostics(attempt);
+  return { ...fold.diagnosticsSnapshot(), complete: false as const };
+}
+
 function mergeDurableSyncDiagnostics(
   a: InitializedDurableSyncDiagnostics,
   b: InitializedDurableSyncDiagnostics,

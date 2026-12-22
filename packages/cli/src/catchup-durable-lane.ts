@@ -4,7 +4,7 @@
 // legacy durable lane, or the graph's RFC-64 catalog receiver. The host bridge
 // asks the agent; the worker keeps the answers of one run.
 
-import type { DurableSyncResult } from '@origintrail-official/dkg-agent';
+import { catchupPhaseResponded, type DurableSyncResult } from '@origintrail-official/dkg-agent';
 
 /**
  * A requested plane that no peer was asked for, because this node does not
@@ -62,6 +62,12 @@ export type CatchupDurableResult = Omit<DurableSyncResult, 'notAttempted'>;
  * ran it), the host reported a disabled or catalog-authoritative lane,
  * and the host confirms ownership once the walk is over.
  */
+function admissionOnly(answer: CatchupDurableResult): boolean {
+  return !!answer.deferredBackpressure && !catchupPhaseResponded(answer)
+    && !answer.checkpointAdvances && !answer.failedPeers && !answer.fetchedDataTriples
+    && !answer.fetchedMetaTriples && !answer.insertedTriples && !answer.timedOutPhases;
+}
+
 export class CatchupDurableRequests {
   #refusedAsCatalogAuthoritative = 0;
   #disabled = false;
@@ -82,7 +88,7 @@ export class CatchupDurableRequests {
     this.#open.add(peerId);
     try {
       const answer = this.record(await send());
-      if (answer) this.#ran.add(peerId);
+      if (answer && !admissionOnly(answer)) this.#ran.add(peerId);
       return answer;
     } finally {
       this.#open.delete(peerId);
@@ -107,7 +113,7 @@ export class CatchupDurableRequests {
       if (reply.notAttempted === 'catalog-authoritative') this.#refusedAsCatalogAuthoritative += 1;
       return null;
     }
-    this.#attempted += 1;
+    if (!admissionOnly(reply)) this.#attempted += 1;
     return { ...reply, verifiedPrivateOnlyResponses: reply.verifiedPrivateOnlyResponses ?? 0 };
   }
 

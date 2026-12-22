@@ -1,4 +1,4 @@
-import { normalizeCatchupSharedMemoryResult, type CatchupSharedMemoryRpcResult, type CatchupSharedMemoryPlane, type CatchupSharedMemoryPolicy } from './catchup-shared-memory-result.js';
+import { decodeSharedMemoryReply, normalizeCatchupSharedMemoryResult, type CatchupSharedMemoryRpcResult, type CatchupSharedMemoryPlane, type CatchupSharedMemoryPolicy } from './catchup-shared-memory-result.js';
 import { parentPort } from 'node:worker_threads';
 import {
   CATCHUP_MAX_CONCURRENT_PEER_SYNCS,
@@ -6,7 +6,7 @@ import {
   SwmCatchupRounds,
   catchupPassNowMs,
   catchupWaveSizes,
-  createFailedPeerDurableSyncResult,
+  createFailedPeerDurableSyncResult, deferredDurableProgress,
   emptySharedMemorySyncResult,
   mapWithConcurrency,
   resolveSwmCatchupPassConfig,
@@ -34,7 +34,6 @@ import {
   resolveCatchupStragglerGraceMs, runWaveSettlingOnProof,
 } from './catchup-straggler-settle.js';
 import {
-  isCatchupPlaneNotAttempted,
   type CatchupJobResult,
   type CatchupRunRequest,
 } from './catchup-runner.js';
@@ -71,26 +70,19 @@ parentPort!.on('message', async (message: any) => {
   }
 });
 
-interface Attempt<T> {
-  final: T | null;
-  retained: T | null;
-  deferredBackpressure?: number;
-}
-
+// Each plane owns its evidence for one peer. Scheduling sees only the
+// current answer's backpressure, even after a retry was refused locally.
 function planeAttempts<T extends { deferredBackpressure?: number }>(
   request: (context: CatchupPlaneContext) => Promise<T | null>,
-  retain: (answer: T) => T | null,
+  retain: (answer: T, prior: T | null) => T | null,
 ) {
-  return async (context: CatchupPlaneContext, prior?: Attempt<T>): Promise<Attempt<T>> => {
+  let retained: T | null = null;
+  return async (context: CatchupPlaneContext) => {
     const final = await request(context);
-    const retained = final && final.deferredBackpressure
-      ? retain(final) ?? prior?.retained ?? null : prior?.retained ?? null;
-    return { final, retained, deferredBackpressure: final?.deferredBackpressure };
+    if (final?.deferredBackpressure) retained = retain(final, retained) ?? retained;
+    return { evidence: final?.deferredBackpressure ? retained ?? final : final ?? retained,
+      deferredBackpressure: final?.deferredBackpressure };
   };
-}
-
-function evidence<T>(attempt?: Attempt<T> | null): T | null {
-  return attempt?.final ?? attempt?.retained ?? null;
 }
 
 /**
@@ -402,7 +394,8 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
         request.graphOwnedDurableRecovery ? 'syncDurableRecovery' : 'syncDurable',
         peerId, request.contextGraphId, priority, source,
       ).catch(() => createFailedPeerDurableSyncResult())),
-      answer => classifyCatchupPlane(answer, false)?.responded ? { ...answer, complete: false } : null,
+      (answer, prior) => classifyCatchupPlane(answer, false)?.responded
+        ? deferredDurableProgress(prior, answer) : null,
     );
     const syncSharedMemory = planeAttempts<CatchupSharedMemoryPlane>(({ priority, source }) => {
       // A foreground subscribe job is already scoped to one explicit CG. For
@@ -425,17 +418,14 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
         policy.selectedSchedulingRequested,
       )
         .then((result) => {
-          if (isCatchupPlaneNotAttempted(result)) {
-            if (result.selectedLaneFoundInactive === true) selectedLaneFoundInactive = true;
-            return null;
-          }
-          const payload = 'kind' in result ? result.shared : result;
-          if (payload.notAttempted === 'durable-disabled') {
-            sharedDisabled = true;
+          const reply = decodeSharedMemoryReply(result, policy);
+          if (reply.kind === 'refused') {
+            if (reply.inactive) selectedLaneFoundInactive = true;
+            if (reply.disabled) sharedDisabled = true;
             return null;
           }
           sharedRan = true;
-          return normalizeCatchupSharedMemoryResult(result, policy);
+          return reply.plane;
         })
         .catch(() => {
           sharedRan = true;
@@ -491,7 +481,7 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
         fromDurableAuthority,
         fromSharedMemoryAuthority,
         durable: null,
-        shared: evidence(shared),
+        shared: shared?.evidence ?? null,
         waiting: shared?.deferredBackpressure,
       };
     }
@@ -512,8 +502,8 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
       peerId,
       fromDurableAuthority,
       fromSharedMemoryAuthority,
-      durable: evidence(round.durable),
-      shared: evidence(round.shared),
+      durable: round.durable?.evidence ?? null,
+      shared: round.shared?.evidence ?? null,
       waiting: (round.durable?.deferredBackpressure ?? 0) + (round.shared?.deferredBackpressure ?? 0),
     };
   };

@@ -3,7 +3,7 @@ import {
   classifySharedMemoryFreshness, classifyDurableProgress,
   type SharedMemorySyncResult, type SelectedSharedMemorySyncResult,
 } from '@origintrail-official/dkg-agent';
-import type { CatchupLegacySharedMemoryFallback, CatchupPlaneNotAttempted } from './catchup-runner.js';
+import { isCatchupPlaneNotAttempted, type CatchupLegacySharedMemoryFallback, type CatchupPlaneNotAttempted } from './catchup-runner.js';
 
 /**
  * One peer's shared-memory plane, as returned across the Worker RPC.
@@ -78,3 +78,14 @@ export function normalizeCatchupSharedMemoryResult(
   };
 }
 
+
+export function decodeSharedMemoryReply(result: CatchupSharedMemoryRpcResult, policy: CatchupSharedMemoryPolicy) {
+  if (isCatchupPlaneNotAttempted(result)) {
+    return { kind: 'refused', inactive: result.selectedLaneFoundInactive === true, disabled: false } as const;
+  }
+  const payload = 'kind' in result ? result.shared : result;
+  if (payload.notAttempted) {
+    return { kind: 'refused', inactive: false, disabled: payload.notAttempted === 'durable-disabled' } as const;
+  }
+  return { kind: 'answer', plane: normalizeCatchupSharedMemoryResult(result, policy) } as const;
+}

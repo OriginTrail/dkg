@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
   authoritativeSyncPeerId, SharedMemoryRequestScope,
-  normalizeDurableSyncResult, skippedDurableSync,
+  normalizeDurableSyncResult,
   normalizeSyncAdmissionSource,
   type DKGAgent,
   type SwmCatchupDiagnostics,
@@ -21,7 +21,7 @@ const MIN_DURABLE_CATCHUP_PHASE_BUDGET_MS = 1_000;
 const DURABLE_CATCHUP_SETTLEMENT_GRACE_MS = 30_000;
 
 import type { CatchupPlaneCompletionEvidence } from './catchup-proof.js';
-import { catalogOwnsDurablePlane, legacyDurableSyncAllowed, type CatchupPlanesNotAttempted } from './catchup-durable-lane.js';
+import { catalogOwnsDurablePlane, type CatchupPlanesNotAttempted } from './catchup-durable-lane.js';
 import { catchupPeersQuietForGrace, catchupPeersThatDeliveredRows } from './catchup-straggler-settle.js';
 import {
   SelectedLaneActivationWait,
@@ -799,10 +799,6 @@ class WorkerCatchupRunner implements CatchupRunner {
         const [peerId, contextGraphId, priority, source] = args as [
           string, string, number | undefined, unknown,
         ];
-        // Older agents lack a typed refusal. Current agents check at dispatch.
-        if (!agent.durableSyncRefusalV1 && !(await legacyDurableSyncAllowed(agent, contextGraphId))) {
-          return this.durableNotAttempted(contextGraphId);
-        }
         const result = await agent.syncFromPeerDetailed(
           peerId,
           [contextGraphId],
@@ -824,10 +820,6 @@ class WorkerCatchupRunner implements CatchupRunner {
       }
       case 'syncDurableRecovery': {
         const [peerId, contextGraphId] = args as [string, string];
-        // Older agents lack a typed refusal. Current agents check at dispatch.
-        if (!agent.durableSyncRefusalV1 && !(await legacyDurableSyncAllowed(agent, contextGraphId))) {
-          return this.durableNotAttempted(contextGraphId);
-        }
         const recovery = await this.agent.syncDurableRecoveryContextGraph(contextGraphId, {
           candidatePeerIds: [peerId],
           candidatesAreSyncCapable: true,
@@ -940,15 +932,6 @@ class WorkerCatchupRunner implements CatchupRunner {
       default:
         throw new Error(`Unknown catch-up worker invoke method: ${method}`);
     }
-  }
-
-  /** The agent would drop this graph from legacy durable sync without a request. */
-  private durableNotAttempted(contextGraphId: string): DurableSyncResult {
-    (this.agent as any).log?.debug?.(
-      createOperationContext('sync'),
-      `Catch-up for "${contextGraphId}": catalog-authoritative graph, legacy durable sync not attempted`,
-    );
-    return skippedDurableSync('catalog-authoritative');
   }
 
   /** The selected SWM lane cannot run for this graph on this call. */

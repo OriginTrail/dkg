@@ -370,7 +370,7 @@ type Step = 'progress' | 'meta' | 'missing' | 'done';
  * taken comes back deferred, as the admission defers it; a slice that takes it
  * holds it until the test releases the slice.
  */
-function oneSlotNode(steps: Record<string, Step[]>, options: { selected?: readonly string[]; stop?: AbortSignal; catalog?: () => boolean } = {}) {
+function oneSlotNode(steps: Record<string, Step[]>, options: { selected?: readonly string[]; stop?: AbortSignal; catalog?: () => boolean | Promise<boolean> } = {}) {
   const outOfScope = new Set<string>();
   const { clock, advance } = manualClock();
   const store = new MemorySyncCheckpointStore();
@@ -388,7 +388,7 @@ function oneSlotNode(steps: Record<string, Step[]>, options: { selected?: readon
 
   const dependencies = (graph: string): DurableRecoveryRunnerDependencies => ({
     checkpointStore: store,
-    graphRoundRefusal: async () => options.catalog?.() ? 'catalog-authoritative' as const : undefined,
+    graphRoundRefusal: async () => await options.catalog?.() ? 'catalog-authoritative' as const : undefined,
     isRunning: () => true,
     resolvePreferredPeerId: async () => undefined,
     connectRequestedPeer: async () => {},
@@ -517,13 +517,37 @@ describe('durable recovery under local backpressure', () => {
     let catalog = false;
     const node = oneSlotNode({ g: ['done'] }, { catalog: () => catalog });
     node.takeSlot();
-    expect((await node.run('g')).outcome).toBe('deferred');
+    expect((await node.run('g', [PEERS[0]])).outcome).toBe('deferred');
     catalog = true;
-    expect(await node.run('g', [PEERS[0]])).toMatchObject({
+    expect(await node.run('g', [PEERS[1]])).toMatchObject({
       outcome: 'no-progress', result: { notAttempted: 'catalog-authoritative', deferredBackpressure: 0 },
       peerResults: [], slices: 0,
     });
     expect(node.attempts).toHaveLength(1);
+    catalog = false;
+    node.freeSlot();
+    node.advance(1_000);
+    await node.release('g');
+    await settle(() => node.ran.length === 1);
+    expect(node.attempts.map(a => a.peerId)).toEqual([PEERS[0], PEERS[0]]);
+  });
+
+  it('joins recovery when the queued owner starts during a foreground eligibility read', async () => {
+    const gate = Promise.withResolvers<boolean>();
+    const eligible = vi.fn<() => boolean | Promise<boolean>>(() => false);
+    const node = oneSlotNode({ g: ['done'] }, { catalog: eligible });
+    node.takeSlot();
+    expect((await node.run('g', [PEERS[0]])).outcome).toBe('deferred');
+    eligible.mockReturnValueOnce(gate.promise);
+    const foreground = node.run('g', [PEERS[1]]);
+    node.freeSlot();
+    node.advance(1_000);
+    await settle(() => node.pending.length === 1);
+    gate.resolve(false);
+    await macrotask();
+    await node.release('g');
+    expect(await foreground).toMatchObject({ outcome: 'terminal', slices: 1, peerId: PEERS[0], result: { complete: true } });
+    expect(node.attempts).toHaveLength(2);
   });
 
   it('ends a round whose slice finds no free slot, charges no peer, and retries after its back-off', async () => {

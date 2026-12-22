@@ -186,7 +186,7 @@ describe('WorkerCatchupRunner lifecycle', () => {
  * They are not evidence that an authority is ever produced. See #2018.
  */
 describe('WorkerCatchupRunner agent bridge', () => {
-  function bridgeAgent(overrides: Record<string, unknown> = {}) {
+  function bridgeAgent(overrides: Record<string, unknown> = {}, canDispatch?: (id: string) => boolean | Promise<boolean>) {
     const calls: Record<string, unknown[][]> = { durable: [], shared: [], selectedShared: [] };
     let resolutionCalls = 0;
     const agent = {
@@ -215,6 +215,17 @@ describe('WorkerCatchupRunner agent bridge', () => {
       },
       ...overrides,
     };
+    // Simulate the bundled agent's check at the dispatch boundary.
+    if (canDispatch) {
+      const peer = agent.syncFromPeerDetailed;
+      const graph = overrides.syncDurableRecoveryContextGraph as (id: string, options: unknown) => Promise<unknown>;
+      Object.assign(agent, {
+        syncFromPeerDetailed: async (id: string, graphs: string[], ...args: unknown[]) =>
+          await canDispatch(graphs[0]!) ? peer(id, graphs, ...args) : skippedDurableSync('catalog-authoritative'),
+        syncDurableRecoveryContextGraph: async (id: string, options: unknown) =>
+          await canDispatch(id) ? graph(id, options) : { result: skippedDurableSync('catalog-authoritative') },
+      });
+    }
     return {
       agent: agent as unknown as DKGAgent,
       calls,
@@ -890,7 +901,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
         recoveryCalls.push(args);
         return { result: { insertedTriples: 3 } };
       },
-    });
+    }, id => legacySyncAllowed.get(id) === true);
 
     const notAttempted = skippedDurableSync('catalog-authoritative');
     expect((await invokeThroughBridge(agent, 'syncDurable', ['peer-a', 'cg-catalog'])).result)
@@ -917,7 +928,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
         recoveryCalls.push(args);
         return { result: { insertedTriples: 2 } };
       },
-    });
+    }, privateMember);
 
     await invokeThroughBridge(agent, 'syncDurable', ['peer-curator', 'cg-private-member']);
     const recovered = await invokeThroughBridge(
@@ -942,7 +953,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
       // current authenticated decision must win for both worker operations.
       resolveRfc64CatalogReceiverAuthorityV1: () => ({ legacySyncAllowed: true }),
       syncDurableRecoveryContextGraph: recovery,
-    });
+    }, admission);
 
     const refused = await invokeThroughBridge(agent, 'syncDurable', ['peer', 'cg-refused']);
     const refusedRecovery = await invokeThroughBridge(agent, 'syncDurableRecovery', ['peer', 'cg-refused']);
