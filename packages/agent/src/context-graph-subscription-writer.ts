@@ -28,6 +28,7 @@ interface SubscriptionWrite {
   contextGraphId: string;
   previous: ContextGraphSub | undefined;
   next: ContextGraphSubInput;
+  replacement?: import('./context-graph-binding-state.js').AuthoritativeBindingTransition;
   hostingBlockedBy?: (id: string) => boolean;
   wireOnlySubscription: { localId: string; subscription: ContextGraphSub } | null;
   localWireId: string;
@@ -51,6 +52,10 @@ export function projectContextGraphSubscriptionWrite(input: SubscriptionWrite) {
   const adoption = wireAdoption(input);
   const adoptsWireOnlySubscription = adoption.adopts;
   const normalizedNext = normalizeContextGraphSubscriptionTransition(previous, adoption.next);
+  if (input.replacement) {
+    normalizedNext.onChainId = input.replacement.current.onChainId;
+    if (input.replacement.progress === 'restart') normalizedNext.lastReconciledOrdinal = 0;
+  }
   const previousWireId = previous?.onChainHash
     ? normalizeWireId(previous.onChainHash)
     : localWireId;

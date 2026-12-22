@@ -7770,7 +7770,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
   protected commitContextGraphSubscription(this: DKGAgent, contextGraphId: string, write: SubscriptionCommit): SubscriptionWriteResult | undefined {
     const previous = this.subscribedContextGraphs.get(contextGraphId);
     const options = write.action === 'ordinary' ? write.options : { preserveAdmittedWireBinding: true };
-    const plan = projectContextGraphSubscriptionWrite({ contextGraphId, previous, wireOnlySubscription: this.resolveWireOnlyContextGraphSubscription(contextGraphId),
+    const replacement = write.action === 'host'
+      ? this.contextGraphBindingState.planReplacement(contextGraphId, previous, write.hosted.onChainId) : undefined;
+    const plan = projectContextGraphSubscriptionWrite({ contextGraphId, previous, replacement: replacement?.transition, wireOnlySubscription: this.resolveWireOnlyContextGraphSubscription(contextGraphId),
       next: write.action === 'ordinary' ? write.next : write.hosted,
       hostingBlockedBy: write.action === 'ordinary' ? undefined : id => this.contextGraphSubscriptionActivations.isInstalling(id),
       localWireId: this.contextGraphNameCommitment(contextGraphId),
@@ -7791,8 +7793,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     if (plan.continuesLine) continueContextGraphSubscriptionLine(previous!, canonicalNext);
     const ordinary = write.action === 'ordinary'
       ? this.contextGraphBindingState.applySubscriptionTransition(contextGraphId, previous, canonicalNext, nextWireId) : undefined;
-    if (write.action === 'host') this.applyAuthoritativeBindingEffects(contextGraphId, canonicalNext,
-      this.contextGraphBindingState.bindAuthoritative(contextGraphId, canonicalNext, write.hosted.onChainId, previous ?? {}));
+    if (replacement) this.applyAuthoritativeBindingEffects(contextGraphId, canonicalNext, replacement.commit());
     if (previousWireId !== nextWireId && this.wireIdToLocalCgId.get(previousWireId) === contextGraphId)
       this.wireIdToLocalCgId.delete(previousWireId);
     this.subscribedContextGraphs.set(contextGraphId, canonicalNext);

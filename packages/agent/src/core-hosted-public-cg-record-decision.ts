@@ -112,7 +112,6 @@ interface HostingFacts {
   numeric: boolean;
   proof: NamespaceProof | undefined;
   needsLookup(existing: ContextGraphSub | undefined): boolean;
-  phase: 'initial' | 'verified' | 'policy';
   generation: number;
   nameConflict(): boolean;
   commitment(): string;
@@ -120,7 +119,12 @@ interface HostingFacts {
 }
 
 type CheckRetirement = { action: 'check-retirement'; row: ContextGraphSub; id: string; generation: number };
-type HostingDecision = HostingStop | CheckRetirement | WriteHost | { action: 'verify' };
+interface EligibleHost {
+  existing: ContextGraphSub | undefined;
+  id: string;
+  facts: HostingFacts;
+  predecessor?: CheckRetirement;
+}
 export type HostedTarget = ContextGraphSub & { coreHosted: true; onChainId: string };
 type WriteHost = { action: 'host'; hosted: HostedTarget };
 type HostingStop = 'already-recorded' | 'namespace-conflict' | 'binding-pending' | 'dormant' | 'activating';
@@ -128,26 +132,31 @@ type HostingStop = 'already-recorded' | 'namespace-conflict' | 'binding-pending'
 /** Read the same eligibility conditions on each side of an asynchronous boundary. */
 export function inspectCoreHosting(
   existing: ContextGraphSub | undefined, id: string, facts: HostingFacts,
-  retirement?: { host: CheckRetirement; live: boolean },
-): HostingDecision {
+): HostingStop | EligibleHost | { needsProof: true } {
   if (facts.installing) return 'activating';
   if (isCoreHostedPublicCgRecorded(existing, id)) return 'already-recorded';
   if (facts.nameConflict()) return 'namespace-conflict';
   if (facts.dormant && !isAdmittedContextGraphSubscription(existing)) return 'dormant';
   if (!facts.numeric && !facts.proof && facts.needsLookup(existing)) {
-    // A new conflict discovered across a policy/retirement await belongs
-    // to a new attempt. Only the initial snapshot may start verification.
-    return facts.phase === 'initial' ? { action: 'verify' } : 'binding-pending';
+    return { needsProof: true };
   }
   if (existing?.subscribed) {
     if (existing.onChainId === undefined && !facts.proof && !facts.numeric) return 'binding-pending';
     if (existing.onChainId !== undefined && existing.onChainId !== id) return 'namespace-conflict';
   }
-  if (retirement) return finishCoreHostingRetirement(existing, id, facts, retirement.host, retirement.live);
   if (existing?.onChainId !== undefined && existing.onChainId !== id) {
     if (facts.proof?.source === 'local') return 'binding-pending';
-    return { action: 'check-retirement', row: existing, id: existing.onChainId, generation: facts.generation };
+    return { existing, id, facts, predecessor: {
+      action: 'check-retirement', row: existing, id: existing.onChainId, generation: facts.generation,
+    } };
   }
+  return { existing, id, facts };
+}
+
+export function prepareCoreHostingWrite({ existing, id, facts, predecessor }: EligibleHost,
+  retirement?: { host: CheckRetirement; live: boolean }): HostingStop | WriteHost {
+  if (retirement) return finishCoreHostingRetirement(existing, id, facts, retirement.host, retirement.live);
+  if (predecessor) return 'binding-pending';
   if (!existing) return { action: 'host', hosted: {
     syncMode: 'always-on', subscribed: false, synced: false, coreHosted: true, onChainId: id,
   } };

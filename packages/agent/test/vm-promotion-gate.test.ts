@@ -728,6 +728,22 @@ describe('core VM-promotion guarantees', () => {
       expect(saved.some(record => record.id === namespace)).toBe(false);
     });
 
+    it('cancels a stalled local namespace lookup without losing the caller-verified fallback', async () => {
+      const agent = await boot({ authorityReadTimeoutMs: 50 }) as Internals & Record<string, any>;
+      agent.chain.getContextGraphAccessPolicy = async () => 0;
+      agent.chain.getContextGraphNameHash = async () => null;
+      const aborted = vi.fn();
+      agent.getContextGraphOnChainId = (_name: string, { signal }: { signal: AbortSignal }) =>
+        new Promise((_resolve, reject) => signal.addEventListener('abort', () => {
+          aborted();
+          reject(signal.reason);
+        }, { once: true }));
+      await expect((agent as any).recordCoreHostedPublicCg('7', 'demo', {
+        namespaceVerified: true, nudge: false,
+      })).resolves.toBe('recorded');
+      expect(aborted).toHaveBeenCalledOnce();
+    });
+
     it.each(['retired', 'live', 'contradiction', 'timeout'])('checks a verified positional rebind against a %s predecessor', async scenario => {
       const agent = await boot({ authorityReadTimeoutMs: 50 }) as Internals & Record<string, any>;
       agent.chain.getContextGraphAccessPolicy = async () => 0;

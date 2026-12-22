@@ -7,7 +7,7 @@ interface HostingContext {
   chain: ChainAdapter;
   subscription(): ContextGraphSub | undefined;
   nameCommitment(): string;
-  readLocal(): Promise<string | null>;
+  readLocal(signal?: AbortSignal): Promise<string | null>;
 }
 
 /** Shared by ACK admission, ledger replay and caller-verified hosting.
@@ -51,7 +51,8 @@ export class HostingNamespaceResolver {
     }
     let local: string | null = row?.onChainId ?? null;
     if (local === null) {
-      local = await context.readLocal().catch(() => null);
+      local = await context.readLocal(signal).catch(() => null);
+      signal?.throwIfAborted();
     }
     if (local === cgId) return { source: 'local' };
     if (local !== null) {

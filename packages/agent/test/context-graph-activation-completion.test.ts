@@ -90,6 +90,25 @@ it.each(['prepare', 'subscribe'] as const)('persists repaired intent and retains
   expect(events).toHaveLength(1);
 });
 
+it.each(['synced', 'metaSynced'] as const)('commits a %s rewrite during preparation and returns the updated row', async field => {
+  const { a, id, row, events } = await fixture();
+  const waiting = a.contextGraphSubscriptionActivations.wait(id, new AbortController().signal);
+  let updated: unknown;
+  await a.activatePersistedContextGraphSubscriptionRecord(row, {
+    prepare: async (installed: unknown) => {
+      a.markContextGraphSubscriptionState(id, { [field]: true });
+      updated = a.subscribedContextGraphs.get(id);
+      expect(updated).not.toBe(installed);
+      expect(events).toHaveLength(0);
+    },
+  });
+  expect(events).toHaveLength(1);
+  expect(a.subscribedContextGraphs.get(id)).toBe(updated);
+  const completion = await waiting;
+  expect(completion).toMatchObject({ kind: 'committed', subscription: { [field]: true } });
+  expect(completion.subscription).toBe(updated);
+});
+
 it.each(['synced', 'metaSynced'] as const)('rolls back an owned provisional row after a %s rewrite and lets the original waiter retry', async field => {
   const { a, id, row, events } = await fixture();
   const waiting = a.contextGraphSubscriptionActivations.wait(id, new AbortController().signal);

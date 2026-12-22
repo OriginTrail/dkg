@@ -234,34 +234,43 @@ export class ContextGraphBindingState {
     };
   }
 
-  bindAuthoritative(
-    localCgId: string,
-    subscription: ContextGraphBindingSubscription,
-    newOnChainId: string,
-    replacedSubscription?: ContextGraphBindingSubscription,
-  ): AuthoritativeBindingTransition {
+  bindAuthoritative(localCgId: string, subscription: ContextGraphBindingSubscription,
+    newOnChainId: string): AuthoritativeBindingTransition {
+    const transition = this.authoritativeTransition(localCgId, subscription, newOnChainId, 'confirmation');
+    if (subscription.onChainId !== transition.current.onChainId) subscription.onChainId = transition.current.onChainId;
+    this.commitAuthority(localCgId, transition);
+    return transition;
+  }
+
+  planReplacement(localCgId: string, prior: ContextGraphBindingSubscription | undefined, id: string) {
+    const transition = this.authoritativeTransition(localCgId, prior, id, 'replacement');
+    return { transition, commit: () => { this.commitAuthority(localCgId, transition); return transition; } };
+  }
+
+  private authoritativeTransition(localCgId: string, prior: ContextGraphBindingSubscription | undefined,
+    newOnChainId: string, operation: 'confirmation' | 'replacement'): AuthoritativeBindingTransition {
     const current: AuthoritativeContextGraphBinding = {
       bindingKind: 'authoritative', onChainId: requireCanonicalAuthoritativeContextGraphId(newOnChainId),
     };
     // In-place event confirmation preserves the same graph's live cursor.
     // A replacement row takes over from the prior subscription and must
     // discard provisional reverse-lookup state, even for the same slot.
-    const prior = replacedSubscription ?? subscription;
     const previous = this.currentBindingFor(localCgId, prior);
-    const previousId = prior.onChainId ?? previous?.onChainId;
+    const previousId = prior?.onChainId ?? previous?.onChainId;
     const onChainIdChanged = previousId !== undefined && previousId !== current.onChainId;
-    const transition: AuthoritativeBindingTransition = {
+    return {
       current, previous, changed: !bindingsEqual(previous, current), onChainIdChanged,
       progress: onChainIdChanged ? 'restart'
-        : replacedSubscription && previous?.bindingKind === 'reverse-name-hash' ? 'clear-cursor' : 'retain',
+        : operation === 'replacement' && previous?.bindingKind === 'reverse-name-hash' ? 'clear-cursor' : 'retain',
     };
+  }
+
+  private commitAuthority(localCgId: string, transition: AuthoritativeBindingTransition): void {
     this.reverseCandidates.delete(localCgId);
     if (transition.changed) {
       this.forgetChainAttestedResolutionsForLocalId(localCgId);
       this.bump(localCgId);
     }
-    if (subscription.onChainId !== current.onChainId) subscription.onChainId = current.onChainId;
-    return transition;
   }
 
   bindReverseCandidate(

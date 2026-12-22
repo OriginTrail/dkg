@@ -156,7 +156,7 @@ import {
 } from '@origintrail-official/dkg-query';
 import { DKGAgentWallet, type AgentWallet } from './agent-wallet.js';
 import {
-  hostingRequest, inspectCoreHosting, type NamespaceProof, type CoreHostingRequest, isCoreHostedPublicCgRecorded,
+  hostingRequest, inspectCoreHosting, prepareCoreHostingWrite, type NamespaceProof, type CoreHostingRequest, isCoreHostedPublicCgRecorded,
   type CoreHostedPublicCgRecordOutcome,
 } from './core-hosted-public-cg-record-decision.js';
 
@@ -2682,7 +2682,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     return this.hostingNamespace.resolve(cgId, namespace, {
       chain: this.chain, subscription: () => this.subscribedContextGraphs.get(namespace),
       nameCommitment: () => this.contextGraphNameCommitment(namespace),
-      readLocal: () => this.getContextGraphOnChainId(namespace, { source: 'agent.storageAckGate.namespaceBinding' }),
+      readLocal: signal => this.getContextGraphOnChainId(namespace, { source: 'agent.storageAckGate.namespaceBinding', signal }),
     }, signal);
   }
 
@@ -2899,14 +2899,13 @@ export class SwmHostModeMethods extends DKGAgentBase {
     const alreadyRecorded = () => durable
       ? this.persistCoreHostedPublicCgStrict(localCgId, numericStr, recordingGeneration)
       : Promise.resolve('already-recorded' as const);
-    const known: NamespaceProof | undefined = evidence.source === 'local' || evidence.source === 'chain'
-      || evidence.source === 'caller' ? evidence as NamespaceProof : undefined;
-    const inspect = (phase: 'initial' | 'verified' | 'policy', proof: NamespaceProof | undefined,
-      retirement?: Parameters<typeof inspectCoreHosting>[3]) => {
+    let proof: NamespaceProof | undefined = evidence.source === 'local' || evidence.source === 'chain'
+      || evidence.source === 'caller' ? evidence : undefined;
+    const inspect = () => {
       return inspectCoreHosting(this.subscribedContextGraphs.get(localCgId), numericStr, {
         installing: this.contextGraphSubscriptionActivations.isInstalling(localCgId),
         dormant: this.contextGraphSubscriptionDormancyById.has(localCgId),
-        numeric: localCgId === numericStr, proof, phase,
+        numeric: localCgId === numericStr, proof,
         needsLookup: row => evidence.source === 'verify' || (evidence.source === 'ledger'
           && row?.onChainHash !== undefined && row.onChainId !== undefined && row.onChainId !== numericStr
           && this.contextGraphWireId(row.onChainHash) !== this.contextGraphNameCommitment(localCgId)),
@@ -2919,11 +2918,10 @@ export class SwmHostModeMethods extends DKGAgentBase {
           const committed = mapped === null ? undefined : this.subscribedContextGraphs.get(mapped)?.onChainHash;
           return committed !== undefined && this.contextGraphWireId(committed) !== this.contextGraphNameCommitment(localCgId);
         },
-      }, retirement);
+      });
     };
-    let proof = known;
-    let decision = inspect('initial', proof);
-    if (typeof decision !== 'string' && decision.action === 'verify') {
+    let decision = inspect();
+    if (typeof decision !== 'string' && 'needsProof' in decision) {
       const binding = await runBoundedOperation(signal => this.resolveHostingNamespace(numericStr, localCgId, signal), {
         timeoutMs: chainAuthorityReadBudgetsOf(this).requestTimeoutMs, label: 'host namespace commitment',
       }).catch(error => {
@@ -2937,7 +2935,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       // ACKs have a separate mandatory namespace gate before this recorder.
       else if (evidence.source === 'verify' && binding.kind !== 'conflict') proof = { source: 'caller' };
       else return 'binding-pending';
-      decision = inspect('verified', proof);
+      decision = inspect();
     }
     if (typeof decision === 'string') return decision === 'already-recorded' ? alreadyRecorded() : decision;
 
@@ -2951,15 +2949,21 @@ export class SwmHostModeMethods extends DKGAgentBase {
 
     // Re-checked after the await: a concurrent first ACK may have recorded it,
     // or rehydration may have activated the namespace's persisted row.
-    decision = inspect('policy', proof);
-    if (typeof decision !== 'string' && decision.action === 'check-retirement') {
-      const live = await this.isCoreHostedGraphStillLive(decision.id);
-      if (this.coreHostRecordingGeneration !== recordingGeneration) return 'closed';
-      decision = inspect('policy', proof, { host: decision, live });
-    }
+    decision = inspect();
     if (typeof decision === 'string') return decision === 'already-recorded' ? alreadyRecorded() : decision;
-    if (decision.action !== 'host') return 'binding-pending';
-    const committed = this.commitContextGraphSubscription(localCgId, decision);
+    if ('needsProof' in decision) return 'binding-pending';
+    const host = decision.predecessor;
+    let retirement;
+    if (host) {
+      retirement = { host, live: await this.isCoreHostedGraphStillLive(host.id) };
+      if (this.coreHostRecordingGeneration !== recordingGeneration) return 'closed';
+      decision = inspect();
+      if (typeof decision === 'string') return decision === 'already-recorded' ? alreadyRecorded() : decision;
+      if ('needsProof' in decision) return 'binding-pending';
+    }
+    const write = prepareCoreHostingWrite(decision, retirement);
+    if (typeof write === 'string') return write;
+    const committed = this.commitContextGraphSubscription(localCgId, write);
     if (!committed) return 'activating';
     this.log.info(
       createOperationContext('system'),
