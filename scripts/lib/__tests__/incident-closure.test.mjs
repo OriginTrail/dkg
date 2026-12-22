@@ -40,33 +40,51 @@ for (const [name, damage] of [
 test('optional-only routes cannot close incidents', () => {
   assert.throws(() => validateIncidentClosure(root, records, inventory.map(row => ({ ...row, execution: [{ lane: 'tornado-agent', cadence: 'optional' }] })), options), /required lane/);
 });
-test('changed production bytes invalidate a formerly passing mutation proof', t => {
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'incident-closure-')); t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
-  const row = records[0]; const receipt = JSON.parse(fs.readFileSync(path.join(root, row.proof.file), 'utf8'));
-  for (const file of [row.proof.file, receipt.production.file, receipt.test.file, receipt.red.file, receipt.green.file]) {
-    fs.mkdirSync(path.dirname(path.join(scratch, file)), { recursive: true }); fs.copyFileSync(path.join(root, file), path.join(scratch, file));
-  }
-  fs.appendFileSync(path.join(scratch, receipt.production.file), '\n// changed\n');
-  assert.throws(() => validateIncidentClosure(scratch, [row], inventory, options), /stale incident evidence/);
-});
-
-
-test('the GH-3502 receipt covers the previous owner and its seeded follower', t => {
-  const row = records.find(record => record.id === 'GH-3502');
-  const receipt = JSON.parse(fs.readFileSync(path.join(root, row.proof.file), 'utf8'));
+function copyReplayEvidence(t) {
+  const row = structuredClone(records.find(record => record.id === 'GH-3502'));
+  const read = file => JSON.parse(fs.readFileSync(path.join(root, file), 'utf8'));
+  const receipt = read(row.proof.file);
+  const red = read(receipt.red.file);
+  const green = read(receipt.green.file);
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'incident-restart-'));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
-  for (const file of [row.proof.file, receipt.production.file, receipt.test.file]) {
+  for (const { file } of [row.proof, receipt.production, receipt.test, ...receipt.fixtures,
+    receipt.red, receipt.green, red.retainedReport, green.retainedReport]) {
     fs.mkdirSync(path.dirname(path.join(scratch, file)), { recursive: true });
     fs.copyFileSync(path.join(root, file), path.join(scratch, file));
   }
-  const file = path.join(scratch, receipt.test.file);
-  const source = fs.readFileSync(file, 'utf8');
-  const changed = source.replace('sharedMemoryFollowersOf(previous).note(CONTEXT_GRAPH_ID, requester.peerId);', '');
-  assert.notEqual(source, changed);
-  fs.writeFileSync(file, changed);
-  assert.throws(() => validateIncidentClosure(scratch, [row], inventory, options),
-    error => error.message.includes('stale incident evidence: ' + receipt.test.file));
+  const validate = () => validateIncidentClosure(scratch, [row], inventory, options);
+  validate();
+  return { scratch, row, receipt, red, green, validate };
+}
+
+test('changing only a GH-3502 input or retained report invalidates the proof', t => {
+  const { scratch, receipt, red, green, validate } = copyReplayEvidence(t);
+  assert.deepEqual(receipt.fixtures.map(entry => path.basename(entry.file)).sort(),
+    ['rfc64-live-replay-pair.ts', 'rfc64-rollout-agent-harness.ts']);
+  for (const { file } of [receipt.production, receipt.test, ...receipt.fixtures, red.retainedReport, green.retainedReport]) {
+    const target = path.join(scratch, file);
+    const original = fs.readFileSync(target);
+    fs.appendFileSync(target, '\n');
+    assert.throws(validate, err => err.message.includes('stale incident evidence: ' + file));
+    fs.writeFileSync(target, original);
+  }
+});
+
+test('a rehashed report must still agree with the selected assertion', t => {
+  const { scratch, receipt, row, green, validate } = copyReplayEvidence(t);
+  const update = (descriptor, value) => {
+    const bytes = JSON.stringify(value);
+    fs.writeFileSync(path.join(scratch, descriptor.file), bytes);
+    descriptor.sha256 = sha256(bytes);
+  };
+  const retained = JSON.parse(fs.readFileSync(path.join(scratch, green.retainedReport.file), 'utf8'));
+  const selected = retained.testResults.flatMap(suite => suite.assertionResults).find(a => a.fullName === receipt.test.fullName);
+  selected.status = 'failed';
+  update(green.retainedReport, retained);
+  update(receipt.green, green);
+  update(row.proof, receipt);
+  assert.throws(validate, /retained report differs from selected assertion/);
 });
 
 test('undiscovered and ambiguous detector names cannot close an incident', () => {

@@ -75,11 +75,20 @@ it('bounds the wait when neither replay nor send settles', async () => {
 
 const otherGraph = `${contextGraphId}-unrequested`;
 
+it('configures the retry clock independently of the accepted policies', () => {
+  expect(rfc64RolloutActivation('catalog').bootstrap?.retryIntervalMs).toBe(1_000);
+  expect(rfc64RolloutActivation('catalog', false, {
+    policies: [rfc64RolloutPolicyEnvelope()],
+  }).bootstrap?.retryIntervalMs).toBe(1_000);
+  expect(publicGraphs().bootstrap?.retryIntervalMs).toBe(30_000);
+});
+
 function publicGraphs() {
   assertContextGraphIdV1(otherGraph);
-  return rfc64RolloutActivation('catalog', false, [
-    rfc64RolloutPolicyEnvelope(), rfc64RolloutPolicyEnvelope(undefined, otherGraph),
-  ]);
+  return rfc64RolloutActivation('catalog', false, {
+    policies: [rfc64RolloutPolicyEnvelope(), rfc64RolloutPolicyEnvelope(undefined, otherGraph)],
+    retryIntervalMs: 30_000,
+  });
 }
 
 async function reportPair(requesterActivation: ReturnType<typeof rfc64RolloutActivation>) {
@@ -126,9 +135,9 @@ it('keeps the requester out of direct reports after a remote policy denial and s
   const owner = '0x0000000000000000000000000000000000000001';
   assertCanonicalEvmAddress(owner);
   const policyEnvelope = rfc64RolloutPolicyEnvelope(owner);
-  const { responder, requester, report } = await reportPair({
-    ...rfc64RolloutActivation('catalog'), bootstrap: { acceptedPublicPolicies: [{ policyEnvelope, targets: [] }] },
-  });
+  const { responder, requester, report } = await reportPair(rfc64RolloutActivation('catalog', false, {
+    policies: [policyEnvelope], retryIntervalMs: 30_000,
+  }));
   const queue = vi.spyOn(responder, 'tryQueueRfc64CatalogHeadReplayV1');
   const digest = (agent: DKGAgent) => catalog(agent).acceptedPolicySnapshot(networkId, contextGraphId)?.policyDigest;
   expect(digest(requester)).toBeDefined();

@@ -64,10 +64,20 @@ export function validateIncidentClosure(root, records, inventory, { discover = d
     assert.ok(proof.mutation.old && proof.mutation.old !== proof.mutation.new
       && production.split(proof.mutation.old).length === 2, 'mutation no longer identifies one production guard');
     assert.ok(record.detectors.some(row => row.file === proof.test.file && proof.test.fullName === withDerivedNames(row).fullName), 'proof tests another detector');
+    for (const fixture of proof.fixtures ?? []) bound(root, fixture);
     for (const side of ['red','green']) {
       const report = JSON.parse(bound(root, proof[side]));
       assert.equal(report.assertions.length, 1, 'proof must execute exactly the selected test');
       const observed = report.assertions[0];
+      if (report.retainedReport !== undefined) {
+        const retained = JSON.parse(bound(root, report.retainedReport));
+        const executed = retained.testResults.flatMap(suite => suite.assertionResults
+          .filter(assertion => assertion.status !== 'pending' && assertion.status !== 'skipped')
+          .map(assertion => ({ file: suite.name, assertion })));
+        assert.deepEqual(executed, [{ file: '<checkout>/' + proof.test.file, assertion: observed }],
+          'retained report differs from selected assertion');
+        assert.equal(retained.success, side === 'green', 'retained report exit mismatch');
+      }
       assert.equal(observed.fullName, proof.test.fullName, 'proof assertion mismatch');
       assert.equal(observed.status, side === 'red' ? 'failed' : 'passed', 'wrong proof outcome');
       if (side === 'red') {

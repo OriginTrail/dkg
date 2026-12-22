@@ -57,7 +57,10 @@ export function rfc64RolloutPolicyEnvelope(ownerAddress: EvmAddressV1 = RFC64_RO
 export function rfc64RolloutActivation(
   mode: 'legacy' | 'shadow' | 'catalog',
   killSwitch = false,
-  policies?: readonly ReturnType<typeof rfc64RolloutPolicyEnvelope>[],
+  { policies, retryIntervalMs = 1_000 }: {
+    policies?: readonly ReturnType<typeof rfc64RolloutPolicyEnvelope>[];
+    retryIntervalMs?: number;
+  } = {},
 ): Rfc64PublicCatalogActivationInputV1 {
   const envelopes = policies ?? [rfc64RolloutPolicyEnvelope()];
   return {
@@ -68,7 +71,7 @@ export function rfc64RolloutActivation(
     },
     bootstrap: {
       acceptedPublicPolicies: envelopes.map(policyEnvelope => ({ policyEnvelope, targets: [] })),
-      ...(policies === undefined ? { retryIntervalMs: 1_000 } : {}),
+      retryIntervalMs,
     },
   };
 }
