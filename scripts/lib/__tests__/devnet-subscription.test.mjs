@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { execFile, spawnSync } from 'node:child_process';
+import { subscriptionFlow, curlRequest } from '../qa/devnet-subscription.mjs';
+import { execFile } from 'node:child_process';
 import { createServer } from 'node:http';
 import { promisify } from 'node:util';
 import test from 'node:test';
@@ -54,146 +55,110 @@ for (const [status, body, expected, build] of [
     });
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     t.after(() => server.close());
-    const result = await promisify(execFile)('bash', ['-c', `
-      set -uo pipefail
-      source "$1"
-      TOKEN=test
-      devnet_subscription_outcome "$2" cg
-    `, 'test', helper, `http://127.0.0.1:${server.address().port}`], {
-      env: { PATH: process.env.PATH, NO_PROXY: '*' },
-    }).catch(error => error);
-    assert.equal(!!result.code, !expected, result.stderr);
-    assert.equal(result.stdout.trim(), expected ?? '');
+    const flow = subscriptionFlow({ graph: 'cg', request: curlRequest(`http://127.0.0.1:${server.address().port}`, 'test') });
+    if (!expected) return assert.rejects(flow.subscribe());
+    const result = await flow.subscribe();
+    assert.equal(result.kind, expected === 'retry' ? 'pending' : expected.split(':')[0]);
+    assert.equal(result.job, expected.split(':')[1]);
   });
 }
 
-for (const exit of [0, 28]) {
-  test(`valid 403 body with curl exit ${exit}`, () => {
-    const result = spawnSync('bash', ['-c', `
-      source "$1"
-      TOKEN=test
-      curl() {
-        while [ "$1" != -o ]; do shift; done
-        printf '%s' "$BODY" > "$2"
-        printf '403'
-        return "$EXIT"
-      }
-      devnet_subscription_outcome node cg
-    `, 'test', helper], { encoding: 'utf8', env: { PATH: process.env.PATH, EXIT: String(exit), BODY: JSON.stringify(denied) } });
-    assert.equal(result.status === 0, exit === 0);
-    assert.equal(result.stdout.trim(), exit ? '' : 'denied');
-    if (exit) assert.match(result.stderr, /transport failed/);
-  });
-}
-
-for (const [initial, expected, status, data, shared, calls, failure, graph = 'cg', job = 'job-a', jobStatus] of [
-  ['denied', 'denied', '', 0, 0, 'probe'],
-  ['denied', 'subscribed', '', 0, 0, 'probe', /Expected subscribed .* observed denied/],
-  ['retry', 'subscribed', '', 0, 0, 'probe sleep probe'],
-  ['subscribed', 'denied', 'denied', 0, 0, 'probe catchup'],
-  ['subscribed', 'denied', 'unreachable', 0, 0, 'probe catchup', /Catch-up partial/, 'cg', 'job-a', 'partial'],
-  ['subscribed', 'denied', 'denied', 0, 0, 'probe catchup', /did not match the requested graph and job/, 'other', 'job-a'],
-  ['subscribed', 'denied', 'denied', 0, 0, 'probe catchup', /did not match the requested graph and job/, 'cg', 'job-b'],
-  ['subscribed', 'denied', 'denied', 1, 0, 'probe catchup', /denied .*dataSynced=1/],
-  ['subscribed', 'denied', 'done', 0, 0, 'probe catchup', /Catch-up done/],
-  ['subscribed', 'denied', 'deferred', 0, 0, 'probe catchup sleep probe'],
-  ['subscribed', 'denied', 'deferred', 1, 0, 'probe catchup', /deferred .*dataSynced=1/],
-  ['subscribed', 'subscribed', '', 0, 0, 'probe'],
-  ['subscribed', 'denied', 'denied', 0, 1, 'probe catchup', /sharedMemorySynced=1/],
-  ['subscribed', 'denied', 'deferred', 0, 1, 'probe catchup', /sharedMemorySynced=1/],
-  ['subscribed', 'denied', 'unreachable', 0, 0, 'probe catchup sleep probe'],
-  ['subscribed', 'denied', 'unreachable', 1, 0, 'probe catchup', /dataSynced=1/],
-  ['subscribed', 'denied', 'unreachable', 0, undefined, 'probe catchup', /sharedMemorySynced=None/],
-  ['missing', 'denied', '', 0, 0, 'probe', /Expected denial or catch-up job/],
-  ['always', 'denied', '', 0, 0, 'probe sleep '.repeat(29) + 'probe', /exhausted .*authority unavailable/],
-  ['error', 'denied', '', 0, 0, 'probe', /invalid response/],
-]) {
-  test(`waiting for ${expected} after ${initial} ${status} for ${graph}/${job} with ${data} regular and ${shared} shared rows`, () => {
-    const result = spawnSync('bash', ['-c', `
-      set -euo pipefail
-      source "$1"
-      TOKEN=test
-      probe="$2"
-      devnet_subscription_outcome() {
-        echo probe >&2
-        case "$probe" in
-          error) echo "invalid response" >&2; return 1 ;;
-          always) echo retry ;;
-          missing) echo subscribed ;;
-          subscribed) echo subscribed:job-a ;;
-          *) echo "$probe" ;;
-        esac
-      }
-      curl() {
-        [[ " $* " == *" --data-urlencode contextGraphId=cg "* ]] || return 3
-        [[ " $* " == *" --data-urlencode jobId=job-a "* ]] || return 4
-        [[ " $* " =~ " --max-time "[1-9][0-9]*" " ]] || return 5
-        echo catchup >&2
-        while [ "$1" != -o ]; do shift; done
-        printf '%s' "$BODY" > "$2"
-        printf '200'
-      }
-      sleep() { echo sleep >&2; if [ "$probe" != always ]; then probe="$WANTED"; fi; }
-      WANTED="$3"
-      if [ "$3" = subscribed ]; then devnet_expect_subscription node cg
-      else devnet_expect_refusal node cg 15 1; fi
-    `, 'test', helper, initial, expected], { encoding: 'utf8',
-      env: { PATH: process.env.PATH, BODY: JSON.stringify({ status, jobStatus, contextGraphId: graph, jobId: job,
-        result: { dataSynced: data, sharedMemorySynced: shared } }) } });
-    assert.equal(result.status, initial === 'always' ? 2 : failure ? 1 : 0, result.stderr);
-    if (failure) assert.match(result.stderr, failure);
-    assert.equal(result.stderr.split('\n').filter(x => /^(probe|catchup|sleep)$/.test(x)).join(' '), calls);
-  });
-}
-
-test('an expired deadline never starts a catch-up request', () => {
-  const result = spawnSync('bash', ['-c', `
-    source "$1"
-    TOKEN=test
-    curl() { echo unexpected >&2; return 1; }
-    devnet_check_catchup_denied node cg job-a 0 1
-  `, 'test', helper], { encoding: 'utf8' });
-  assert.equal(result.status, 1);
-  assert.match(result.stderr, /Timed out/);
-  assert.doesNotMatch(result.stderr, /unexpected/);
-});
-
-test('refusal requests receive only the time left on the deadline', () => {
-  const result = spawnSync('bash', ['-c', `
-    source "$1"
-    TOKEN=test
-    clock=0
-    devnet_poll_clock() { echo "$clock"; }
-    sleep() { clock=$((clock + $1)); }
-    devnet_capture() { echo "limit $DKG_OBSERVATION_MAXTIME" >&2; printf '0\\n503\\n{}'; }
-    devnet_check_catchup_denied node cg job-a 5 2
-  `, 'test', helper], { encoding: 'utf8', timeout: 5000 });
-  assert.equal(result.status, 1);
-  assert.deepEqual(result.stderr.match(/limit \d+/g), ['limit 5', 'limit 3', 'limit 1']);
-  assert.match(result.stderr, /Timed out/);
-});
-
-test('one exhausted authority retry preserves the transient exit code', () => {
-  const result = spawnSync('bash', ['-c', `
-    source "$1"
-    devnet_subscription_outcome() { echo retry; }
-    devnet_expect_subscription node cg 1
-  `, 'test', helper], { encoding: 'utf8' });
-  assert.equal(result.status, 2);
-  assert.match(result.stderr, /after 1 attempts/);
-});
-
-const job = (jobId, status) => ({ contextGraphId: 'cg', jobId, status,
-  result: { dataSynced: 0, sharedMemorySynced: 0 } });
+const job = (jobId, status, changes = {}) => ({ contextGraphId: 'cg', jobId, status,
+  result: { dataSynced: 0, sharedMemorySynced: 0 }, ...changes });
 const subscribed = jobId => ({ subscribed: 'cg', catchup: { jobId } });
+const response = (status, body, exit = 0) => ({ status, text: JSON.stringify(body), exit });
+const refuse = response(403, denied);
+const busy = response(503, pending);
+const admission = response(200, subscribed('job-a'));
+const poll = (status, changes) => response(200, job('job-a', status, changes));
+const transferred = (status, dataSynced, sharedMemorySynced) => poll(status, { result: { dataSynced, sharedMemorySynced } });
+const probe = 'probe';
+const read = 'probe catchup';
+const retry = 'probe catchup sleep probe';
+const scenarios = [
+  { name: 'direct denial', replies: [refuse], trace: probe, exit: 0 },
+  { name: 'wrong admission', approved: true, replies: [refuse], trace: probe, exit: 1, error: /observed denied/ },
+  { name: 'authority catches up', approved: true, replies: [busy, admission], trace: 'probe sleep probe', exit: 0 },
+  { name: 'denied job', replies: [admission, poll('denied')], trace: read, exit: 0 },
+  { name: 'precise partial overrides unreachable', replies: [admission, poll('unreachable', { jobStatus: 'partial' })],
+    trace: read, exit: 1, error: /Catch-up partial/ },
+  { name: 'wrong graph', replies: [admission, poll('denied', { contextGraphId: 'other' })], trace: read, exit: 1, error: /did not match/ },
+  { name: 'wrong job', replies: [admission, poll('denied', { jobId: 'job-b' })], trace: read, exit: 1, error: /did not match/ },
+  { name: 'done is not a refusal', replies: [admission, poll('done')], trace: read, exit: 1, error: /Catch-up done/ },
+  { name: 'admitted', approved: true, replies: [admission], trace: probe, exit: 0 },
+  ...['denied', 'deferred', 'unreachable'].flatMap(status => [
+    { name: status + ' transferred data', replies: [admission, transferred(status, 1, 0)], trace: read, exit: 1, error: /dataSynced=1/ },
+    { name: status + ' transferred shared rows', replies: [admission, transferred(status, 0, 1)], trace: read, exit: 1, error: /sharedMemorySynced=1/ },
+  ]),
+  ...['deferred', 'unreachable'].map(status => ({
+    name: status + ' followed by denial', replies: [admission, poll(status), refuse], trace: retry, exit: 0,
+  })),
+  { name: 'absent transfer count', replies: [admission, transferred('unreachable', 0, undefined)],
+    trace: read, exit: 1, error: /sharedMemorySynced=undefined/ },
+  { name: 'missing job', replies: [response(200, { subscribed: 'cg' })], trace: probe, exit: 1, error: /Expected denial/ },
+  { name: 'authority retries exhausted', replies: Array(30).fill(busy), trace: 'probe sleep '.repeat(29) + probe,
+    exit: 2, error: /exhausted .*authority unavailable/ },
+  { name: 'invalid response', replies: [response(200, [])], trace: probe, exit: 1, error: /Invalid daemon response/ },
+  { name: 'valid 403 with failed curl', replies: [response(403, denied, 28)], trace: probe, exit: 1, error: /transport failed/ },
+];
+for (const scenario of scenarios) {
+  test(scenario.name, async () => {
+    const calls = [];
+    const replies = [...scenario.replies];
+    const flow = subscriptionFlow({ graph: 'cg', sleep: async () => calls.push('sleep'), request: async ({ path }) => {
+      const catchup = path.startsWith('/api/sync/');
+      if (catchup) assert.equal(path, '/api/sync/catchup-status?contextGraphId=cg&jobId=job-a');
+      calls.push(catchup ? 'catchup' : 'probe');
+      return replies.shift();
+    } });
+    let exit = 0;
+    try {
+      if (scenario.approved) await flow.admit();
+      else await flow.expectRefusal(15, 1);
+    } catch (error) {
+      exit = error.exitCode ?? 1;
+      assert.match(error.message, scenario.error);
+    }
+    assert.equal(exit, scenario.exit);
+    assert.equal(calls.join(' '), scenario.trace);
+    assert.equal(replies.length, 0);
+  });
+}
+
+for (const [timeout, interval, limits] of [[0, 1, []], [5, 2, [5, 3, 1]], [2, 1.5, [2, 0.5]]]) {
+  test('poll and sleep respect ' + timeout + ' seconds with interval ' + interval, async () => {
+    let clock = 0;
+    const observed = [];
+    const flow = subscriptionFlow({ graph: 'cg', now: () => clock, sleep: async seconds => { clock += seconds; },
+      request: async options => { observed.push(options.timeout); return busy; } });
+    await assert.rejects(flow.checkDenied('job-a', timeout, interval), /Timed out/);
+    assert.deepEqual(observed, limits);
+    assert.equal(clock, timeout);
+  });
+}
+
+test('one exhausted authority retry preserves the transient exit code', async () => {
+  const flow = subscriptionFlow({ graph: 'cg', request: async () => busy });
+  await assert.rejects(flow.admit(1), { exitCode: 2, message: /after 1 attempts/ });
+});
+
 const approved = 'devnet_approved_catchup "$2" cg 4 0';
-const refusal = 'devnet_check_catchup_denied "$2" cg a 5 0';
+const refusal = 'devnet_expect_refusal "$2" cg 5 0';
+const rejectFlow = 'devnet_expect_refusal "$2" cg 90 1.5';
+const missing = { http: 404, body: { error: 'Catch-up job "a" not found' } };
 
 for (const [name, command, sequence, expected, exit = 0] of [
-  ['approved job lost on restart', approved, [subscribed('a'), 404, subscribed('b'), job('b', 'done')],
+  ['reject flow waits 1.5 seconds for explicit denial', rejectFlow,
+    [subscribed('a'), job('a', 'queued'), job('a', 'running'), job('a', 'denied')], ['subscribe', 'a', 'a', 'a']],
+  ['reject flow rejects transferred data', rejectFlow,
+    [subscribed('a'), job('a', 'running'), job('a', 'denied', { result: { dataSynced: 1, sharedMemorySynced: 0 } })],
+    ['subscribe', 'a', 'a'], 1],
+  ['unrelated 404 does not replace a job', approved,
+    [subscribed('a'), { http: 404, body: { error: 'route not found' } }], ['subscribe', 'a'], 1],
+  ['approved job lost on restart', approved, [subscribed('a'), missing, subscribed('b'), job('b', 'done')],
     ['subscribe', 'a', 'subscribe', 'b']],
-  ['lost refusal job', refusal, [404], ['a'], 1],
-  ['permanent refusal poll error', refusal, [403], ['a'], 1],
+  ['lost refusal job', refusal, [subscribed('a'), missing], ['subscribe', 'a'], 1],
+  ['permanent refusal poll error', refusal, [subscribed('a'), 403], ['subscribe', 'a'], 1],
   ['permanent approved poll error', approved, [subscribed('a'), 403], ['subscribe', 'a'], 1],
   ['approved replacement', approved, [subscribed('a'), job('a', 'deferred'), subscribed('b'), job('b', 'done')],
     ['subscribe', 'a', 'subscribe', 'b']],
@@ -209,7 +174,7 @@ for (const [name, command, sequence, expected, exit = 0] of [
   ['approved status timeout', approved, [subscribed('a'), 503, 503, 503, 503], ['subscribe', 'a', 'a', 'a', 'a'], 1],
   ...[503, 'reset'].flatMap(failure => [
     [`approved status after ${failure}`, approved, [subscribed('a'), failure, job('a', 'done')], ['subscribe', 'a', 'a']],
-    [`refusal status after ${failure}`, refusal, [failure, job('a', 'denied')], ['a', 'a']],
+    [`refusal status after ${failure}`, refusal, [subscribed('a'), failure, job('a', 'denied')], ['subscribe', 'a', 'a']],
   ]),
 ]) {
   test(name, async t => {
@@ -223,9 +188,8 @@ for (const [name, command, sequence, expected, exit = 0] of [
       const reply = sequence[calls.length];
       calls.push(post ? 'subscribe' : url.searchParams.get('jobId'));
       if (reply === 'reset') return request.socket.destroy();
-      response.writeHead(typeof reply === 'number' ? reply : 200);
-      if (reply === 404) return response.end(JSON.stringify({ error: 'Catch-up job "a" not found' }));
-      response.end(JSON.stringify(reply === 503 ? pending : reply));
+      response.writeHead(typeof reply === 'number' ? reply : reply?.http ?? 200);
+      response.end(JSON.stringify(reply === 503 ? pending : reply?.body ?? reply));
     });
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     t.after(() => server.close());
