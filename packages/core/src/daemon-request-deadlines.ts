@@ -158,6 +158,7 @@ export function daemonAuthorityRetryWaitMs(
 
 export interface DaemonRequestBudget {
   readonly signal: AbortSignal;
+  readonly caller?: AbortSignal;
   remainingMs(): number;
 }
 
@@ -165,38 +166,35 @@ export function daemonRequestBudget(timeoutMs: number, caller?: AbortSignal): Da
   const end = performance.now() + timeoutMs;
   const deadline = AbortSignal.timeout(timeoutMs);
   const signal = caller ? AbortSignal.any([caller, deadline]) : deadline;
-  return { signal, remainingMs: () => end - performance.now() };
+  return { signal, caller, remainingMs: () => end - performance.now() };
 }
 
 export function decodeDaemonBody(text: string): unknown {
   try { return JSON.parse(text); } catch { return undefined; }
 }
 
-interface DaemonAnswer {
-  response: Response;
-  /** Present only if retry eligibility required consuming the response body. */
-  inspected?: { text: string; body: unknown };
-}
-
-/** An empty code list forbids replay. Each attempt spends the original budget. */
+/** Error bodies are consumed once. A received status survives a broken body stream. */
 export async function fetchDaemonReadWithRetry(
-  repeatOn: readonly string[], { signal, remainingMs }: DaemonRequestBudget,
+  repeatOn: readonly string[], { signal, caller, remainingMs }: DaemonRequestBudget,
   send: (signal: AbortSignal) => Promise<Response>,
-): Promise<DaemonAnswer> {
+  failure: (response: Response, body: unknown, text: string) => Error,
+): Promise<Response> {
   for (let retry = 0; ; retry++) {
     signal.throwIfAborted();
     const response = await send(signal);
-    if (!repeatOn.length || response.status !== 503) return { response };
-    const text = await response.text();
-    const inspected = { text, body: decodeDaemonBody(text) };
-    const wait = daemonAuthorityRetryWaitMs(response, inspected.body, retry, repeatOn, remainingMs());
-    if (wait === null) return { response, inspected };
+    if (response.ok) return response;
+    const text = await response.text().catch(() => '');
+    caller?.throwIfAborted();
+    const body = decodeDaemonBody(text);
+    const wait = repeatOn.length && !signal.aborted
+      ? daemonAuthorityRetryWaitMs(response, body, retry, repeatOn, remainingMs()) : null;
+    if (wait === null) throw failure(response, body, text);
     signal.throwIfAborted();
     await new Promise<void>((resolve, reject) => {
       const cancel = () => { clearTimeout(timer); reject(signal.reason); };
       const timer = setTimeout(() => { signal.removeEventListener('abort', cancel); resolve(); }, wait);
       signal.addEventListener('abort', cancel, { once: true });
     });
-    if (remainingMs() <= RETRY_RESERVE_MS) return { response, inspected };
+    if (remainingMs() <= RETRY_RESERVE_MS) throw failure(response, body, text);
   }
 }

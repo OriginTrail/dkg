@@ -1842,12 +1842,12 @@ export class ApiClient {
     repeatOn: readonly string[],
     budget: DaemonRequestBudget,
   ): Promise<Response> {
-    const { response: res, inspected } = await fetchDaemonReadWithRetry(repeatOn, budget,
-      signal => fetch(`${this.baseUrl}${path}`, { ...init, signal }));
-    if (res.ok) return res;
-    const body = inspected ? inspected.body : await res.json().catch(() => undefined);
-    const data = body === undefined ? { error: res.statusText } : body;
-    throw ApiClient.httpError(res.status, ApiClient.errorMessageFromBody(data, res.statusText), data);
+    return fetchDaemonReadWithRetry(repeatOn, budget,
+      signal => fetch(`${this.baseUrl}${path}`, { ...init, signal }),
+      (res, body) => {
+        const data = body === undefined ? { error: res.statusText } : body;
+        return ApiClient.httpError(res.status, ApiClient.errorMessageFromBody(data, res.statusText), data);
+      });
   }
 
   /**

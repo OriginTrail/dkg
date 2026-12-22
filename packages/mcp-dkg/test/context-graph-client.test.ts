@@ -74,3 +74,15 @@ it.each(['CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', 'CONTEXT_GRAPH_AUTHORITY_UN
   await expect(client.knowledgeAssetPublish({ contextGraphId: 'cg', name: 'asset' })).rejects.toMatchObject({ status: 503, body });
   expect(calls).toBe(1);
 });
+
+it('retries a catalog read on a temporary authority refusal', async () => {
+  let calls = 0;
+  const client = new DkgClient({
+    config: makeConfig(),
+    fetcher: async () => ++calls === 1
+      ? Response.json({ code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true }, { status: 503 })
+      : Response.json({ items: [] }),
+  });
+  await expect(client.readQueryCatalog('cg')).resolves.toEqual({ items: [] });
+  expect(calls).toBe(2);
+});

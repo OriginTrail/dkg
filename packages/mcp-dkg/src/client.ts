@@ -11,7 +11,6 @@ import type { KnowledgeAssetShareResult } from './knowledge-asset-share.js';
  */
 import type { DkgConfig } from './config.js';
 import { missingTokenHttpHint } from './auth-diagnostics.js';
-import { readRequestSignal } from './tool-cancellation.js';
 import { DkgHttpError } from './http-error.js';
 export { DkgHttpError } from './http-error.js';
 import {
@@ -123,6 +122,7 @@ export interface SubGraphRow {
 }
 
 export interface DkgClientOptions {
+  readRequestSignal?: () => AbortSignal | undefined;
   config: DkgConfig;
   /** Optional fetch implementation (mostly here for tests). */
   fetcher?: typeof fetch;
@@ -454,7 +454,10 @@ export class DkgClient {
   private readonly fetcher: typeof fetch;
   private readonly deadlines: DaemonRequestDeadlines;
 
+  private readonly readRequestSignal?: DkgClientOptions['readRequestSignal'];
+
   constructor(opts: DkgClientOptions) {
+    this.readRequestSignal = opts.readRequestSignal;
     this.api = opts.config.api.replace(/\/$/, '');
     this.token = opts.config.token;
     this.fetcher = opts.fetcher ?? globalThis.fetch;
@@ -474,23 +477,18 @@ export class DkgClient {
     const read = method === 'GET' || opts.readOnly === true;
     return this.withDeadline(method, route, opts.longMutation === true, async budget => {
       const payload = body !== undefined ? JSON.stringify(body) : undefined;
-      const { response: res, inspected } = await fetchDaemonReadWithRetry(read ? DAEMON_RETRYABLE_AUTHORITY_CODES : [], budget,
-        signal => this.fetcher(`${this.api}${route}`, { method, headers, body: payload, signal }));
-      const text = inspected ? inspected.text : await res.text();
-      const data = inspected ? inspected.body : decodeDaemonBody(text);
-      const parsed = data === undefined && text ? { raw: text } : data;
-      if (!res.ok) {
-        const detail = typeof parsed === 'object' && parsed && 'error' in parsed
-          ? (parsed as { error: unknown }).error
-          : parsed;
-        throw new DkgHttpError(
-          res.status,
-          parsed,
-          `${method} ${route} → ${res.status}: ${typeof detail === 'string' ? detail : JSON.stringify(detail)}${missingTokenHttpHint(res.status, this.token)}`,
-        );
-      }
-      return parsed as T;
-    }, read ? readRequestSignal() : undefined);
+      const res = await fetchDaemonReadWithRetry(read ? DAEMON_RETRYABLE_AUTHORITY_CODES : [], budget,
+        signal => this.fetcher(`${this.api}${route}`, { method, headers, body: payload, signal }),
+        (response, data, text) => {
+          const parsed = data === undefined && text ? { raw: text } : data;
+          const detail = typeof parsed === 'object' && parsed && 'error' in parsed ? parsed.error : parsed;
+          return new DkgHttpError(response.status, parsed,
+            `${method} ${route} → ${response.status}: ${typeof detail === 'string' ? detail : JSON.stringify(detail)}${missingTokenHttpHint(response.status, this.token)}`);
+        });
+      const text = await res.text();
+      const data = decodeDaemonBody(text);
+      return (data === undefined && text ? { raw: text } : data) as T;
+    }, read ? this.readRequestSignal?.() : undefined);
   }
 
   /**
@@ -574,6 +572,7 @@ export class DkgClient {
       'POST',
       '/api/profile/query-catalog/read',
       { contextGraphId: normalizeContextGraphId(contextGraphId) },
+      { readOnly: true },
     );
   }
 

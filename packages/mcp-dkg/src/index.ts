@@ -51,8 +51,8 @@ export async function main(argv: string[] = process.argv): Promise<void> {
   const config = loadConfig();
   process.stderr.write(`[dkg-mcp ${VERSION}] ${describeConfig(config)}\n`);
 
-  const client = new DkgClient({ config });
   const server = new DkgToolServer({ name: 'dkg', version: VERSION });
+  const client = new DkgClient({ config, readRequestSignal: server.readRequestSignal });
 
   registerReadTools(server, client, config);
   registerAssertionTools(server, client, config);

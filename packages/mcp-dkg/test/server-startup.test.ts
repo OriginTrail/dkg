@@ -70,7 +70,7 @@ it('boots the real MCP server, advertises its tool families, and serves a daemon
   }
 });
 
-it('cancels a registered read during backoff before the retry timer can fire', async () => {
+it.each(['list', 'catalog'])('cancels a registered %s read during backoff', async kind => {
   const [transport, server] = InMemoryTransport.createLinkedPair();
   bridge.server = server;
   const client = new Client({ name: 'cancel', version: '1' });
@@ -80,8 +80,12 @@ it('cancels a registered read during backoff before the retry timer can fire', a
   vi.stubGlobal('fetch', fetcher);
   const list = DkgClient.prototype.listProjects;
   let finished = false;
+  const catalog = DkgClient.prototype.readQueryCatalog;
   vi.spyOn(DkgClient.prototype, 'listProjects').mockImplementation(async function (this: DkgClient) {
     try { return await list.call(this); } finally { finished = true; }
+  });
+  vi.spyOn(DkgClient.prototype, 'readQueryCatalog').mockImplementation(async function (this: DkgClient, id: string) {
+    try { return await catalog.call(this, id); } finally { finished = true; }
   });
   try {
     await main(['node', 'umbrella-cli']);
@@ -89,7 +93,9 @@ it('cancels a registered read during backoff before the retry timer can fire', a
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const timers = vi.spyOn(globalThis, 'setTimeout');
     const controller = new AbortController();
-    const call = client.callTool({ name: 'dkg_list_context_graphs', arguments: {} }, undefined, { signal: controller.signal });
+    const call = client.callTool(kind === 'catalog'
+      ? { name: 'dkg_query_catalog_list', arguments: { projectId: 'sample' } }
+      : { name: 'dkg_list_context_graphs', arguments: {} }, undefined, { signal: controller.signal });
     for (let turn = 0; turn < 20 && !timers.mock.calls.some(([, delay]) => delay === 1000); turn++) {
       await new Promise(resolve => setImmediate(resolve));
     }
@@ -174,7 +180,7 @@ it.each(['backoff', 'read', 'publish'] as const)('honors cancellation after call
       void pending.then(resolve);
     });
   });
-  const daemon = new DkgClient({ config: makeConfig(), fetcher });
+  const daemon = new DkgClient({ config: makeConfig(), fetcher, readRequestSignal: server.readRequestSignal });
   const tool = server.registerTool('probe', {}, async () => ({ content: [] }));
   const finished = vi.fn();
   tool.update({ description: 'check cancellation' });

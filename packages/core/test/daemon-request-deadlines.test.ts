@@ -195,6 +195,8 @@ describe('the retryable authority answer', () => {
 });
 
 describe('retrying authority reads inside one daemon deadline', () => {
+  const failure = (response: Response, body: unknown, text: string) =>
+    Object.assign(new Error('HTTP failure'), { response, body, text });
   const busy = (seconds: string) => Response.json({
     code: DAEMON_READ_AUTHORITY_UNAVAILABLE_CODE, retryable: true,
   }, { status: 503, headers: { 'retry-after': seconds } });
@@ -207,10 +209,9 @@ describe('retrying authority reads inside one daemon deadline', () => {
     const response = busy(seconds);
     const send = vi.fn(async () => response);
     const codes = method === 'GET' || path === '/api/query' ? [DAEMON_READ_AUTHORITY_UNAVAILABLE_CODE] : [];
-    const result = await fetchDaemonReadWithRetry(codes, daemonRequestBudget(ms), send);
-    expect(result.response).toBe(response);
+    await expect(fetchDaemonReadWithRetry(codes, daemonRequestBudget(ms), send, failure))
+      .rejects.toMatchObject({ response, body: { retryable: true } });
     expect(send).toHaveBeenCalledOnce();
-    expect(result.inspected ? result.inspected.body : await response.json()).toMatchObject({ retryable: true });
   });
 
   it('waits for Retry-After and checks the original budget again before sending', async () => {
@@ -218,7 +219,7 @@ describe('retrying authority reads inside one daemon deadline', () => {
     const send = vi.fn().mockResolvedValueOnce(response).mockResolvedValueOnce(Response.json({ ok: true }));
     const start = performance.now();
     const budget = daemonRequestBudget(30_000);
-    const { response: result } = await fetchDaemonReadWithRetry([DAEMON_READ_AUTHORITY_UNAVAILABLE_CODE], budget, send);
+    const result = await fetchDaemonReadWithRetry([DAEMON_READ_AUTHORITY_UNAVAILABLE_CODE], budget, send, failure);
     expect(send.mock.calls).toEqual([[budget.signal], [budget.signal]]);
     expect(performance.now() - start).toBeGreaterThanOrEqual(1_980);
     expect(send).toHaveBeenCalledTimes(2);
@@ -229,17 +230,17 @@ describe('retrying authority reads inside one daemon deadline', () => {
     const response = busy('1');
     const remaining = vi.fn().mockReturnValueOnce(4_000).mockReturnValue(800);
     const send = vi.fn().mockResolvedValue(response);
-    const result = await fetchDaemonReadWithRetry([DAEMON_READ_AUTHORITY_UNAVAILABLE_CODE],
-      { ...daemonRequestBudget(4_000), remainingMs: remaining }, send);
-    expect(result.response).toBe(response);
+    await expect(fetchDaemonReadWithRetry([DAEMON_READ_AUTHORITY_UNAVAILABLE_CODE],
+      { ...daemonRequestBudget(4_000), remainingMs: remaining }, send, failure)).rejects.toMatchObject({ response });
     expect(send).toHaveBeenCalledOnce();
   });
 
-  it('leaves unrelated and malformed errors readable', async () => {
-    const response = new Response('busy', { status: 503 });
-    const result = await fetchDaemonReadWithRetry([DAEMON_READ_AUTHORITY_UNAVAILABLE_CODE],
-      daemonRequestBudget(30_000), async () => response);
-    expect(result.inspected).toEqual({ text: 'busy', body: undefined });
+  it.each([503, 409])('reads a terminal HTTP %d error once', async status => {
+    const response = new Response('busy', { status });
+    const read = vi.spyOn(response, 'text');
+    await expect(fetchDaemonReadWithRetry([DAEMON_READ_AUTHORITY_UNAVAILABLE_CODE],
+      daemonRequestBudget(30_000), async () => response, failure)).rejects.toMatchObject({ text: 'busy', body: undefined });
+    expect(read).toHaveBeenCalledOnce();
     expect(response.bodyUsed).toBe(true);
   });
 
@@ -247,7 +248,7 @@ describe('retrying authority reads inside one daemon deadline', () => {
     const caller = new AbortController();
     const send = vi.fn(async () => busy('2'));
     const result = fetchDaemonReadWithRetry([DAEMON_READ_AUTHORITY_UNAVAILABLE_CODE],
-      daemonRequestBudget(30_000, caller.signal), send);
+      daemonRequestBudget(30_000, caller.signal), send, failure);
     await new Promise(resolve => setImmediate(resolve));
     caller.abort(new Error('caller left'));
     await expect(result).rejects.toThrow('caller left');

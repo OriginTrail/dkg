@@ -13,7 +13,7 @@ import {
   serializeRawAgentListArgs,
   type AgentListOptions,
 } from './agent-list.js';
-import type { DkgQueryOptions } from './query-options.js';
+import type { DkgQueryOptions, QueryRequestOptions } from './query-options.js';
 
 export type { AgentListOptions } from './agent-list.js';
 
@@ -524,7 +524,7 @@ export class DkgDaemonClient {
    * to a single per-agent assertion), `subGraphName`, `verifiedGraph`,
    * `graphSuffix`, `includeSharedMemory`, `semantics`.
    */
-  async query(sparql: string, opts?: DkgQueryOptions): Promise<any> {
+  async query(sparql: string, opts?: DkgQueryOptions, request: QueryRequestOptions = {}): Promise<any> {
     const contextGraphId = optionalContextGraphId(opts?.contextGraphId);
     return this.post('/api/query', {
       sparql,
@@ -538,7 +538,7 @@ export class DkgDaemonClient {
       subGraphName: opts?.subGraphName,
       verifiedGraph: opts?.verifiedGraph,
       minTrust: opts?.minTrust,
-    }, 'default', opts?.retryAuthority === false ? [] : DAEMON_RETRYABLE_AUTHORITY_CODES);
+    }, 'default', request.retryAuthority === false ? [] : DAEMON_RETRYABLE_AUTHORITY_CODES);
   }
 
   // ---------------------------------------------------------------------------
@@ -553,7 +553,8 @@ export class DkgDaemonClient {
    * `prof:sparqlQuery` text through `query()`.
    */
   async readQueryCatalog(contextGraphId: string): Promise<Record<string, unknown>> {
-    return this.post('/api/profile/query-catalog/read', { contextGraphId: normalizeContextGraphId(contextGraphId) });
+    return this.post('/api/profile/query-catalog/read', { contextGraphId: normalizeContextGraphId(contextGraphId) },
+      'default', DAEMON_RETRYABLE_AUTHORITY_CODES);
   }
 
   /** Write profile query/catalog subjects for a context graph. */
@@ -1186,13 +1187,11 @@ export class DkgDaemonClient {
     timeoutClass: RequestTimeoutClass = 'default', repeatOn: readonly string[] = init.method === 'GET' ? DAEMON_RETRYABLE_AUTHORITY_CODES : [],
   ): Promise<T> {
     return this.withDeadline(path, timeoutClass, async budget => {
-      const { response: res, inspected } = await fetchDaemonReadWithRetry(repeatOn, budget,
-        signal => fetch(`${this.baseUrl}${path}`, { ...init, signal }));
-      if (!res.ok) {
-        const text = inspected ? inspected.text : await res.text().catch(() => '');
-        throw new DkgDaemonHttpError(`DKG daemon ${path} responded ${res.status}: ${text}`, res.status,
-          inspected ? inspected.body : decodeDaemonBody(text));
-      }
+      const res = await fetchDaemonReadWithRetry(repeatOn, budget,
+        signal => fetch(`${this.baseUrl}${path}`, { ...init, signal }),
+        (response, body, text) => new DkgDaemonHttpError(
+          `DKG daemon ${path} responded ${response.status}: ${text}`, response.status, body,
+        ));
       return (await res.json()) as T;
     });
   }

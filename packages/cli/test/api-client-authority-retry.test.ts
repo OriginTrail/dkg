@@ -152,6 +152,22 @@ describe('ApiClient: the retryable authority 503', () => {
     }
   });
 
+  it('preserves a synchronous publish refusal when its body times out', async () => {
+    vi.useRealTimers();
+    const short = new ApiClient(9200, 'token', { longTimeoutMs: 150, readTimeoutMs: 100 });
+    const fetcher = vi.fn(async (_url: string | URL | Request, init?: RequestInit) =>
+      new Response(new ReadableStream({
+        start(controller) {
+          init?.signal?.addEventListener('abort', () => controller.error(init.signal?.reason));
+        },
+      }), { status: 503, statusText: 'Unavailable' }));
+    globalThis.fetch = fetcher as typeof fetch;
+    await expect(short.knowledgeAssetPublish('graph', 'asset')).rejects.toMatchObject({
+      httpStatus: 503, message: 'Unavailable',
+    });
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+
   it('keeps the outcome-unknown report of a publish whose repeat goes unanswered', async () => {
     const short = new ApiClient(9200, 'token', { longTimeoutMs: 2_500, readTimeoutMs: 100 });
     let asked = 0;

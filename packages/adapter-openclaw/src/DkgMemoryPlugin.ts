@@ -30,6 +30,7 @@
  */
 
 import { sparqlString, validateSubGraphName } from '@origintrail-official/dkg-core';
+import type { QueryRequestOptions } from './query-options.js';
 import { concreteContextGraphId, type DkgDaemonClient } from './dkg-client.js';
 import type {
   DkgOpenClawConfig,
@@ -161,7 +162,7 @@ export class DkgMemorySearchManager implements MemorySearchManager {
     options?: MemorySearchOptions,
   ): Promise<MemorySearchResult[]> {
     const cap = options?.maxResults ?? 5;
-    return this.runSearch(query, { ...options, maxResults: cap }, 'prompt');
+    return this.runSearch(query, { ...options, maxResults: cap }, { retryAuthority: false });
   }
 
   async search(query: string, options?: MemorySearchOptions): Promise<MemorySearchResult[]> {
@@ -170,7 +171,7 @@ export class DkgMemorySearchManager implements MemorySearchManager {
 
   private async runSearch(
     query: string,
-    options?: MemorySearchOptions, mode: 'prompt' | 'interactive' = 'interactive',
+    options?: MemorySearchOptions, request?: QueryRequestOptions,
   ): Promise<MemorySearchResult[]> {
     // B37: The clamped value is interpolated directly into the SPARQL
     // `LIMIT` clause below, so it must be an integer. A fractional
@@ -295,7 +296,6 @@ export class DkgMemorySearchManager implements MemorySearchManager {
       layer: `${scope.prefix}-${suffix}` as const, source: scope.source, contextGraphId: scope.contextGraphId,
       subGraphName: scope.subGraphName, view, trustWeight, sparql: permissiveSparql,
     })));
-    const replayOptions = mode === 'prompt' ? { retryAuthority: false } : {};
     const settled = await Promise.all(
       plans.map(plan =>
         this.deps.client
@@ -303,8 +303,7 @@ export class DkgMemorySearchManager implements MemorySearchManager {
             contextGraphId: plan.contextGraphId,
             ...(plan.subGraphName !== undefined ? { subGraphName: plan.subGraphName } : {}),
             view: plan.view, agentAddress,
-            ...replayOptions,
-          })
+          }, request)
           .then(r => ({ plan, bindings: extractBindings(r), succeeded: true }))
           .catch(err => {
             this.deps.logger?.warn?.(

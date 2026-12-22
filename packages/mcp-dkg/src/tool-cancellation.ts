@@ -2,28 +2,16 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 
-const requests = new AsyncLocalStorage<AbortSignal>();
-
-// The SDK passes request metadata last, including for tools with no arguments.
-function inRequest<T extends (...args: any[]) => unknown>(handler: T): T {
-  return new Proxy(handler, {
-    apply(callback, receiver, args) {
-      return requests.run(args.at(-1).signal, () => Reflect.apply(callback, receiver, args));
-    },
-  });
-}
-
+// Scope the SDK's typed request dispatch, which surrounds schema validation
+// and both initial and replacement callbacks, including tools without inputs.
 export class DkgToolServer extends McpServer {
-  override registerTool: McpServer['registerTool'] = (name, config, handler) => {
-    const tool = super.registerTool(name, config, inRequest(handler));
-    const update = tool.update.bind(tool);
-    tool.update = changes => update(changes.callback
-      ? { ...changes, callback: inRequest(changes.callback) }
-      : changes);
-    return tool;
-  };
-}
+  private readonly requests = new AsyncLocalStorage<AbortSignal>();
+  readonly readRequestSignal = () => this.requests.getStore();
 
-export function readRequestSignal(): AbortSignal | undefined {
-  return requests.getStore();
+  constructor(...args: ConstructorParameters<typeof McpServer>) {
+    super(...args);
+    const register = this.server.setRequestHandler.bind(this.server);
+    this.server.setRequestHandler = (schema, handler) => register(schema, (request, extra) =>
+      this.requests.run(extra.signal, () => handler(request, extra)));
+  }
 }

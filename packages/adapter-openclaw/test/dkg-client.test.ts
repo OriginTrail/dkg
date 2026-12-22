@@ -40,6 +40,16 @@ describe('DkgDaemonClient', () => {
     expect(fetchCalls).toHaveLength(1);
   });
 
+  it('retries a catalog read within its original deadline', async () => {
+    fetchResponses.push(
+      Response.json({ code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true }, { status: 503 }),
+      Response.json({ items: [] }),
+    );
+    await expect(client.readQueryCatalog('cg')).resolves.toEqual({ items: [] });
+    expect(fetchCalls).toHaveLength(2);
+    expect(fetchCalls[1]![1]!.signal).toBe(fetchCalls[0]![1]!.signal);
+  });
+
   it('retries the graph list on a temporary authority refusal within one deadline', async () => {
     fetchResponses.push(
       Response.json({ code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true }, { status: 503 }),
