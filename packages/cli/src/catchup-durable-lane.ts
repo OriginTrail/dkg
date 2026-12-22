@@ -4,7 +4,7 @@
 // legacy durable lane, or the graph's RFC-64 catalog receiver. The host bridge
 // asks the agent; the worker keeps the answers of one run.
 
-import type { DurableSyncResult } from '@origintrail-official/dkg-agent';
+import type { DurableSyncCounters, DurableSyncResult } from '@origintrail-official/dkg-agent';
 import type { CatchupPlaneNotAttempted } from './catchup-runner.js';
 
 /**
@@ -54,12 +54,19 @@ export async function catalogOwnsDurablePlane(agent: any, contextGraphId: string
 }
 
 /** One durable answer across the Worker RPC: a peer's result, or the host's refusal. */
-type DurableReply = DurableSyncResult | CatchupPlaneNotAttempted;
-export type CatchupDurableResult = DurableSyncResult & { notAttempted?: never; verifiedPrivateOnlyResponses: number };
-type DurableAnswer = CatchupDurableResult | CatchupPlaneNotAttempted;
+export type CatchupDurableResult = DurableSyncCounters & { complete: boolean };
+export type DurableReply = CatchupDurableResult | CatchupPlaneNotAttempted;
+
+/** Convert the public zero-counter sentinel to the host's tagged RPC refusal before cloning. */
+export function durableWorkerReply(result: DurableSyncResult): DurableReply {
+  const { notAttempted, ...answer } = result;
+  if (!notAttempted) return answer;
+  return { kind: 'catchup-plane-not-attempted',
+    reason: notAttempted === 'durable-disabled' ? 'durable-disabled' : 'durable-skipped' };
+}
 
 /** The host's refusal of a durable request (`isCatchupPlaneNotAttempted`). */
-function isRefusal(answer: DurableAnswer): answer is CatchupPlaneNotAttempted {
+function isRefusal(answer: DurableReply): answer is CatchupPlaneNotAttempted {
   return 'kind' in answer && answer.kind === 'catchup-plane-not-attempted';
 }
 
@@ -84,7 +91,7 @@ export class CatchupDurableRequests {
    * Ask one peer and {@link record} its answer, noting what the walk needs
    * before it leaves a peer still answering (`catchup-straggler-settle.ts`).
    */
-  async ask(peerId: string, send: () => Promise<DurableReply>): Promise<DurableAnswer> {
+  async ask(peerId: string, send: () => Promise<DurableReply>): Promise<DurableReply> {
     this.#open.add(peerId);
     try {
       const answer = this.record(await send());
@@ -106,19 +113,14 @@ export class CatchupDurableRequests {
    * from the host, which proves nothing about the shape), so it is set to a
    * number here and accumulation never has to guard it.
    */
-  record(reply: DurableReply): DurableAnswer {
-    if ('kind' in reply || reply.notAttempted) {
-      const answer: CatchupPlaneNotAttempted = 'kind' in reply ? reply : {
-        kind: 'catchup-plane-not-attempted',
-        reason: reply.notAttempted === 'durable-disabled' ? 'durable-disabled' : 'durable-skipped',
-      };
-      if (answer.reason === 'durable-disabled') this.#disabled = true;
-      if (answer.reason === 'catalog-authoritative') this.#refusedAsCatalogAuthoritative += 1;
-      return answer;
+  record(reply: DurableReply): DurableReply {
+    if (isRefusal(reply)) {
+      if (reply.reason === 'durable-disabled') this.#disabled = true;
+      if (reply.reason === 'catalog-authoritative') this.#refusedAsCatalogAuthoritative += 1;
+      return reply;
     }
     this.#attempted += 1;
-    const { notAttempted: _marker, ...answer } = reply;
-    return { ...answer, verifiedPrivateOnlyResponses: answer.verifiedPrivateOnlyResponses ?? 0 };
+    return { ...reply, verifiedPrivateOnlyResponses: reply.verifiedPrivateOnlyResponses ?? 0 };
   }
 
   /**

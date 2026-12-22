@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-import type { DurableSyncResult } from '../dkg-agent-types.js';
+import type { DurableSyncCounters, DurableSyncResult } from '../dkg-agent-types.js';
 import type { DurableSyncAdmissionOutcome } from './requester/admission-boundary.js';
-export type DurableRecoveryDiagnostics = Omit<DurableSyncResult, 'complete' | 'notAttempted'>;
+export type DurableRecoveryDiagnostics = DurableSyncCounters;
 export interface ExactRecoveryActionOutcome {
   readonly diagnostics: DurableRecoveryDiagnostics;
   readonly selection: 'complete' | 'incomplete';

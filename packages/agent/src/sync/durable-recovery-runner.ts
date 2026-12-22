@@ -39,6 +39,8 @@ export type DurableRecoveryExecutionOutcome = DurableRecoveryContinuationOutcome
 
 export interface DurableRecoveryExecution {
   readonly outcome: DurableRecoveryExecutionOutcome;
+  /** A failed policy lookup stopped the owner. No peer is responsible for that failure. */
+  readonly eligibilityFailed?: true;
   readonly result: DurableSyncResult;
   readonly peerResults: readonly DurableRecoveryPeerExecution[];
   readonly slices: number;
@@ -513,25 +515,39 @@ export class DurableRecoveryRunner {
       }
     };
 
+    // Discovery may await connections and admission. Check before those effects,
+    // then revalidate immediately before dispatch. Exact actions keep their own policy.
+    const graphStop = async (): Promise<DurableRecoveryExecution | undefined> => {
+      let refusal: DurableSyncResult['notAttempted'];
+      try {
+        refusal = await deps.graphRoundRefusal?.();
+      } catch (error) {
+        deps.logWarn(`Durable recovery eligibility for "${contextGraphId}" failed: ${error instanceof Error ? error.message : String(error)}`);
+        return { ...finish('no-progress', true), eligibilityFailed: true };
+      }
+      if (refusal) return finish('no-progress', refusal);
+    };
+
     for (;;) {
-      if (!deps.isRunning()) return finish('no-progress');
+      if (!deps.isRunning()) return finish('no-progress', true);
 
       // Exact batches are actions of this same owner loop; their order is retained
       // across admission releases without a nested execution/bookkeeping loop.
       let action: DurableRecoveryAction | undefined = fetchPolicy.nextExact();
       if (!action) {
+        const beforeDiscovery = await graphStop();
+        if (beforeDiscovery) return beforeDiscovery;
+        if (!deps.isRunning()) return finish('no-progress', true);
         const rankedCandidates = await discoverRankedCandidates();
         const candidate = rankedCandidates.find(({ peerId }) => !attemptedWithoutProgress.has(peerId));
         if (!candidate) {
           return finish(rankedCandidates.length > 0
             && rankedCandidates.every(({ peerId }) => incompatiblePeers.has(peerId)) ? 'incompatible' : 'no-progress');
         }
+        const beforeDispatch = await graphStop();
+        if (beforeDispatch) return beforeDispatch;
+        if (!deps.isRunning()) return finish('no-progress', true);
         action = { kind: 'graph-round', peerId: candidate.peerId };
-      }
-
-      if (action.kind === 'graph-round' && deps.graphRoundRefusal) {
-        const refusal = await deps.graphRoundRefusal();
-        if (refusal || !deps.isRunning()) return finish('no-progress', refusal);
       }
       this.turns.sliceStarting(contextGraphId);
       const outcome = await (action.kind === 'exact-batch' ? executeExactAction(action) : executeGraphAction(action));

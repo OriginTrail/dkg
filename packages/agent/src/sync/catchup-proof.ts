@@ -577,7 +577,7 @@ export function catchupPlaneReady(
     || catchupPlaneProvenByUnanimousEmpty(completion, diagnostics, options);
 }
 
-interface CatchupPeerPlane {
+export interface CatchupPeerPlane {
   readonly responded: boolean;
   readonly progress: DurableProgressClassification;
   readonly terminalBoundaryRequired: boolean;
@@ -588,8 +588,15 @@ export function classifyCatchupPlane(
   complete?: boolean,
 ): CatchupPeerPlane | undefined {
   if (!payload || payload.notAttempted) return undefined;
-  const progress = classifyDurableProgress(payload, { complete });
-  return { progress, terminalBoundaryRequired: false, responded: catchupPhaseResponded(payload, progress) };
+  return catchupPeerPlane(payload, classifyDurableProgress(payload, { complete }), false);
+}
+
+export function catchupPeerPlane(
+  payload: CatchupPhaseProgress,
+  progress: DurableProgressClassification,
+  terminalBoundaryRequired: boolean,
+): CatchupPeerPlane {
+  return { progress, terminalBoundaryRequired, responded: catchupPhaseResponded(payload, progress) };
 }
 
 /** Shared by initial, continuation and worker-backed catch-up rounds. */

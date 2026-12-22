@@ -1,5 +1,6 @@
-import { catchupPhaseResponded, classifyDurableProgress, classifySharedMemoryFreshness,
-  type DurableProgressClassification, type SharedMemorySyncResult, type SelectedSharedMemorySyncResult,
+import { catchupPeerPlane, type CatchupPeerPlane } from './catchup-proof.js';
+import { classifyDurableProgress, classifySharedMemoryFreshness,
+  type SharedMemorySyncResult, type SelectedSharedMemorySyncResult,
 } from '@origintrail-official/dkg-agent';
 import type { CatchupLegacySharedMemoryFallback, CatchupPlaneNotAttempted } from './catchup-runner.js';
 
@@ -33,11 +34,8 @@ function selectedSharedMemoryResult(
  * same payload plus an explicit completion policy, so flattening `.shared`
  * cannot silently discard an RFC-64 terminal verdict.
  */
-export interface CatchupSharedMemoryPlane {
+export interface CatchupSharedMemoryPlane extends CatchupPeerPlane {
   readonly payload: SharedMemorySyncResult;
-  readonly responded: boolean;
-  readonly progress: DurableProgressClassification;
-  readonly terminalBoundaryRequired: boolean;
   readonly selectedScopeProven: boolean;
   /** A selected provider whose active lane was revoked is only an ordinary peer. */
   readonly legacyFallback: boolean;
@@ -73,9 +71,7 @@ export function normalizeCatchupSharedMemoryResult(
     : classifyDurableProgress(payload);
   return {
     payload,
-    progress,
-    responded: catchupPhaseResponded(payload, progress),
-    terminalBoundaryRequired,
+    ...catchupPeerPlane(payload, progress, terminalBoundaryRequired),
     selectedScopeProven: terminalBoundaryRequired && selected?.scopeComplete === true && progress.completedWithoutFailure,
     legacyFallback: legacyFallback !== undefined,
     deferredBackpressure: payload.deferredBackpressure,

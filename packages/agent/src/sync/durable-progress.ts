@@ -1,4 +1,4 @@
-import type { DurableSyncResult } from '../dkg-agent-types.js';
+import type { DurableSyncCounters, DurableSyncResult } from '../dkg-agent-types.js';
 
 /**
  * The common progress counters emitted by durable and shared-memory sync.
@@ -224,7 +224,7 @@ const DURABLE_SYNC_COUNTER_REDUCERS = {
   backoffWorthyFailures: 'sum',
   deferredBackpressure: 'sum',
 } as const satisfies Readonly<Record<
-  Exclude<keyof DurableSyncResult, 'complete' | 'notAttempted'>,
+  keyof DurableSyncCounters,
   DurableSyncCounterReducer
 >>;
 
@@ -416,12 +416,8 @@ export function finalizeDurableSyncCompletion(
   return accumulator.finalize();
 }
 
-export type InitializedDurableSyncResult = DurableSyncResult & Required<Pick<
-  DurableSyncResult,
-  'backoffWorthyFailures' | 'deferredBackpressure' | 'verifiedHeldAssets'
->>;
-
-export type InitializedDurableSyncDiagnostics = Omit<InitializedDurableSyncResult, 'complete' | 'notAttempted'>;
+export type InitializedDurableSyncDiagnostics = Required<DurableSyncCounters>;
+export type InitializedDurableSyncResult = DurableSyncResult & InitializedDurableSyncDiagnostics;
 
 function createDurableSyncDiagnosticsBase(): InitializedDurableSyncDiagnostics {
   return Object.fromEntries(

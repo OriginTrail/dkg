@@ -13,7 +13,6 @@ import {
   runCatchupPlaneWithPolicy,
   runCatchupPlanesWithPolicy,
   type CatchupPlaneContext,
-  type DurableSyncResult,
   type SharedMemorySyncResult,
   type SwmCatchupRound,
   type SwmSnapshotCoverage,
@@ -40,7 +39,7 @@ import {
   type CatchupPlaneNotAttempted,
   type CatchupRunRequest,
 } from './catchup-runner.js';
-import { CatchupDurableRequests, type CatchupDurableResult } from './catchup-durable-lane.js';
+import { CatchupDurableRequests, type CatchupDurableResult, type DurableReply } from './catchup-durable-lane.js';
 
 let nextInvokeId = 0;
 const pendingInvokes = new Map<number, {
@@ -387,7 +386,7 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
     const syncDurable = (
       { priority, source }: CatchupPlaneContext,
     ): Promise<CatchupDurableResult | NotAttemptedPlane> =>
-      durableRequests.ask(peerId, () => ask<DurableSyncResult | CatchupPlaneNotAttempted>(
+      durableRequests.ask(peerId, () => ask<DurableReply>(
         request.graphOwnedDurableRecovery ? 'syncDurableRecovery' : 'syncDurable',
         peerId,
         request.contextGraphId,

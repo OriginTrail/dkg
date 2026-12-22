@@ -81,3 +81,29 @@ it('keeps numeric snapshot counters on clean public detailed-sync and no-peer ca
     vi.unstubAllEnvs();
   }
 });
+
+it('skips graph-owned recovery before candidate setup when the catalog refuses legacy sync', async () => {
+  vi.stubEnv('DKG_DURABLE_SYNC_ENABLED', '1');
+  const agent = await DKGAgent.create({
+    name: 'CatalogRecoveryGate', listenHost: '127.0.0.1',
+    chainAdapter: new MockChainAdapter(), rfc64CatalogActivation: { enabled: false },
+  });
+  try {
+    await agent.start();
+    const catalog = vi.spyOn(agent, 'canUseLegacyDurableSyncForContextGraphV1').mockResolvedValue(false);
+    const admit = vi.spyOn(agent, 'ensurePeerAdmittedForRecovery').mockResolvedValue(true);
+    const round = vi.spyOn(agent, 'runGraphOwnedDurableRecoveryRound');
+    const candidate = '12D3KooWPvHB21rJUKQuPb7sZDCyveJmtsL3PryNN3y99n6hqRNh';
+    const recovery = await agent.syncDurableRecoveryContextGraph('catalog-cg', {
+      candidatePeerIds: [candidate], candidatesAreSyncCapable: true, restrictToCandidatePeerIds: true,
+    });
+    expect(catalog).toHaveBeenCalledWith('catalog-cg');
+    expect(recovery).toMatchObject({ outcome: 'no-progress', slices: 0, peerResults: [],
+      result: { notAttempted: true, insertedTriples: 0, complete: false } });
+    expect(admit).not.toHaveBeenCalled();
+    expect(round).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllEnvs();
+    await agent.stop();
+  }
+});

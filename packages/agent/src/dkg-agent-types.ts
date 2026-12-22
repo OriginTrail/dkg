@@ -1181,9 +1181,12 @@ export interface CatchupSyncDiagnostics {
   sharedMemory: SwmCatchupDiagnostics;
 }
 
-export interface DurableSyncResult extends DurableSyncDiagnostics {
+export interface DurableSyncCounters extends DurableSyncDiagnostics {
   insertedTriples: number;
   deniedPhases: number;
+}
+
+export interface DurableSyncResult extends DurableSyncCounters {
   complete: boolean;
   /** A local refusal has zero counters and carries no evidence of a peer response. */
   notAttempted?: true | 'durable-disabled';

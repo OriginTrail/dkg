@@ -649,24 +649,69 @@ describe('durable recovery under local backpressure', () => {
     expect(node.ran).toEqual(['a', 'a', 'b', 'a']);
   });
 
+  it.each(['changed', 'error', 'unavailable'] as const)('settles on eligibility change or lookup failure (%s)', async mode => {
+    const runner = new DurableRecoveryRunner({ turns: new DurableRecoveryTurns(manualClock().clock) });
+    const checkpointStore = new MemorySyncCheckpointStore();
+    const remove = vi.spyOn(checkpointStore, 'delete');
+    const logWarn = vi.fn();
+    let discovered = false;
+    let ran = false;
+    const execution = await runner.run({ contextGraphId: 'g', dependencies: {
+      checkpointStore, isRunning: () => true, resolvePreferredPeerId: async () => undefined,
+      connectRequestedPeer: async () => {}, primeConnections: async () => {}, liveConnectionPeerIds: () => PEERS,
+      admitPeer: async () => true, isPrivateContextGraph: async () => false, orderPeerIds: ids => [...ids],
+      isSyncCapable: async () => { discovered = true; return true; },
+      graphRoundRefusal: async () => {
+        if (mode === 'changed' && discovered) return true as const;
+        if (ran || mode === 'unavailable') throw new Error('registry unavailable');
+      },
+      executeSlice: async (_peer, recovery) => {
+        ran = true;
+        recovery.meta.state = { checkpointKey: 'meta:g', quads: [], bytesReceived: 3, nextOffset: 1, rawNextOffset: 1 };
+        return { result: { ...createIncompleteDurableSyncResult(), insertedTriples: 7, checkpointAdvances: 1 },
+          decision: { strategy: 'full', continuation: 'full-graph' }, admission: 'work-started' };
+      },
+      logDebug: () => {}, logInfo: () => {}, logWarn,
+    } });
+    if (mode === 'unavailable') {
+      expect(execution).toMatchObject({ eligibilityFailed: true, slices: 0, peerResults: [], result: { notAttempted: true } });
+      expect(discovered).toBe(false);
+      expect(logWarn).toHaveBeenCalledWith(expect.stringContaining('registry unavailable'));
+    } else if (mode === 'changed') {
+      expect(execution.eligibilityFailed).toBeUndefined();
+      expect(execution).toMatchObject({ slices: 0, peerResults: [], result: { notAttempted: true } });
+      expect(ran).toBe(false);
+      expect(logWarn).not.toHaveBeenCalled();
+    } else {
+      expect(execution).toMatchObject({ outcome: 'no-progress', eligibilityFailed: true, slices: 1,
+        result: { insertedTriples: 7, checkpointAdvances: 1, complete: false },
+        peerResults: [{ result: { insertedTriples: 7 } }] });
+      expect(execution.result.notAttempted).toBeUndefined();
+      expect(logWarn).toHaveBeenCalledWith(expect.stringContaining('registry unavailable'));
+      expect(remove).toHaveBeenCalledWith('meta:g');
+    }
+  });
+
   it.each([false, true])('distinguishes a skipped graph from prior real slices (prior=%s)', async prior => {
     const runner = new DurableRecoveryRunner({ turns: new DurableRecoveryTurns(manualClock().clock) });
     const peers: string[] = [];
     const slices: DurableRecoverySlice[] = [];
     if (prior) slices.push({ result: { ...createIncompleteDurableSyncResult(), bytesReceived: 29 },
       decision: { strategy: 'full', continuation: 'full-graph' }, admission: 'work-started' });
+    const discover = vi.fn(async () => undefined);
     const graphRoundRefusal = vi.fn(async () => slices.length ? undefined : true as const);
     const execution = await runner.run({ contextGraphId: 'g', dependencies: {
-      checkpointStore: new MemorySyncCheckpointStore(), isRunning: () => true, resolvePreferredPeerId: async () => undefined,
+      checkpointStore: new MemorySyncCheckpointStore(), isRunning: () => true,
       connectRequestedPeer: async () => {}, primeConnections: async () => {}, liveConnectionPeerIds: () => PEERS,
       admitPeer: async () => true, isPrivateContextGraph: async () => false, orderPeerIds: (peerIds) => [...peerIds],
       isSyncCapable: async () => true,
-      graphRoundRefusal,
+      graphRoundRefusal, resolvePreferredPeerId: discover,
       executeSlice: async (peerId) => { peers.push(peerId); return slices.shift()!; },
       logDebug: () => {}, logInfo: () => {}, logWarn: () => {},
     } });
 
-    expect(graphRoundRefusal).toHaveBeenCalledTimes(prior ? 2 : 1);
+    expect(graphRoundRefusal).toHaveBeenCalledTimes(prior ? 3 : 1);
+    expect(discover).toHaveBeenCalledTimes(prior ? 1 : 0);
     expect(peers).toHaveLength(prior ? 1 : 0);
     expect(execution.slices).toBe(prior ? 1 : 0);
     expect(execution.peerResults).toHaveLength(prior ? 1 : 0);
