@@ -333,6 +333,7 @@ import {
   type VmRefreshAttempt, type VmRefreshDue,
   type VmRefreshQueue, type VmRefreshTarget,
 } from './vm-refresh.js';
+import { VmRefreshCapacityError } from './vm-refresh-work.js';
 import { readVmRefreshVersionView } from './vm-refresh-version-view.js';
 import { isBoundedOperationTimeoutError, runBoundedOperation } from './bounded-operation.js';
 
@@ -3792,7 +3793,12 @@ export class SwmHostModeMethods extends DKGAgentBase {
     if (typeof this.chain.getLatestMerkleRoot !== 'function') {
       return { outcome: 'not-applicable', detail: 'the chain adapter reads no latest root' };
     }
-    let chainRoot = ethers.hexlify(
+    if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
+    // After a capacity deferral, use the free slot for a new pinned view.
+    // Only the same queued event and the same local root can resume here.
+    const resume = target.resumeVersionForRoot === local.merkleRoot
+      && typeof this.chain.readKnowledgeAssetVersionSnapshot === 'function';
+    let chainRoot = resume ? local.merkleRoot : ethers.hexlify(
       await this.vmRefreshReads.read(target.ual, 'latest root', signal,
         step => this.chain.getLatestMerkleRoot!(target.kaId, { signal: step })),
     ).toLowerCase();
@@ -3803,12 +3809,13 @@ export class SwmHostModeMethods extends DKGAgentBase {
       // (a lagging endpoint, a confirmation depth above one), or an update
       // that repeated the copy's root. Settle only on a coherent view at or
       // after the update's block, by version as well as root.
-      const confirmed = await this.confirmVmRefreshCurrentAtEventBlock(
-        target,
-        local,
-        isTargetCurrent,
-        signal,
-      );
+      let confirmed;
+      try {
+        confirmed = await this.confirmVmRefreshCurrentAtEventBlock(target, local, isTargetCurrent, signal);
+      } catch (error) {
+        if (!(error instanceof VmRefreshCapacityError)) throw error;
+        return { outcome: 'retry', retryReason: 'capacity', detail: error.message, resumeVersionForRoot: local.merkleRoot };
+      }
       if (confirmed.kind === 'settled') return confirmed.attempt;
       // The pinned view names a newer version: fetch it.
       chainRoot = confirmed.chainRoot;

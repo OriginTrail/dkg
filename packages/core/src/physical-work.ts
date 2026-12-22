@@ -49,9 +49,11 @@ export class PhysicalWork {
     return scope.operation(scope.run(run));
   }
   run<T>(run: () => T): T { return withPhysicalWork(this.track, run); }
-  operation<T>(result: Promise<T>): TrackedOperation<T> {
-    const drain = () => this.drain();
-    return { result, retirement: result.then(drain, drain) };
+  operation<T>(result: Promise<T>, onRetired?: () => void): TrackedOperation<T> {
+    // Release synchronously in the result reaction when work is already
+    // drained so a dependent read can immediately use the last free slot.
+    const retire = () => this.pending.size === 0 ? onRetired?.() : this.drain().then(onRetired);
+    return { result, retirement: result.then(retire, retire) };
   }
   async drain(): Promise<void> {
     while (this.pending.size) await Promise.allSettled(this.pending);

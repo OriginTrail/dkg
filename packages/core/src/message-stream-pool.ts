@@ -82,6 +82,7 @@ import {
 import type { DKGNode } from './node.js';
 import { startRequestAbortLifecycle } from './request-abort-lifecycle.js';
 import { PhysicalWork, resolveOwnedWithinAbort, trackPhysical, type TrackedOperation } from './physical-work.js';
+import { PooledPeerDiscovery } from './pooled-peer-discovery.js';
 import { waitWithinAbort } from './abort-boundary.js';
 
 /** Protocol id for the pooled, framed transport. */
@@ -374,6 +375,7 @@ export class MessageStreamPool {
    * race to open a stream. First send-without-state grabs the lock,
    * others await it.
    */
+  private readonly discovery = new PooledPeerDiscovery();
   private readonly openLocks = new Map<string, TrackedOperation<PerPeerState>>();
   /**
    * Every pending request — both queued and in-flight, across all
@@ -711,26 +713,30 @@ export class MessageStreamPool {
     this.openingLifetime.signal.throwIfAborted();
     let opening = this.openLocks.get(peerIdStr);
     if (!opening) {
-      opening = PhysicalWork.start(() => this.openBeforeDeadline(peerIdStr));
+      const discovery = new PhysicalWork();
+      const dial = PhysicalWork.start(() => this.openBeforeDeadline(peerIdStr, discovery));
+      discovery.track(dial.retirement);
+      opening = discovery.operation(dial.result);
       this.openLocks.set(peerIdStr, opening);
       const release = () => {
         if (this.openLocks.get(peerIdStr) === opening) this.openLocks.delete(peerIdStr);
       };
-      // Keep timed-out dials coalesced until even an uncooperative transport settles.
-      // A published stream is reusable only through the live stream table.
-      // Failed opens stay coalesced until the unfinished dial retires.
-      void opening.result.then(release, () => opening!.retirement.then(release));
+      // Retain the lock for late stream cleanup, never for a detached directory lookup.
+      void dial.result.then(release, () => dial.retirement.then(release));
     }
     trackPhysical(opening.retirement);
     return opening.result;
   }
 
-  private async openBeforeDeadline(peerIdStr: string): Promise<PerPeerState> {
+  private async openBeforeDeadline(peerIdStr: string, discovery: PhysicalWork): Promise<PerPeerState> {
     const lifetime = startRequestAbortLifecycle(this.openTimeoutMs, [this.openingLifetime.signal, this.openingSignal, this.node.stopSignal],
       () => new PooledStreamResetError('pooled negotiation timed out'));
     const { signal } = lifetime;
     try {
-      const state = await resolveOwnedWithinAbort(() => this.negotiate(peerIdStr, signal), signal);
+      const dial = () => this.negotiate(peerIdStr, signal);
+      const state = await resolveOwnedWithinAbort(() => this.primePeer
+        ? this.discovery.open(peerIdStr, signal, this.openTimeoutMs, discovery, this.primePeer, dial)
+        : dial(), signal);
       if (!state) throw signal.reason;
       return state;
     } finally {
@@ -739,19 +745,6 @@ export class MessageStreamPool {
   }
 
   private async negotiate(peerIdStr: string, signal: AbortSignal): Promise<PerPeerState> {
-    // Match the RFC 07 one-shot path. Prime a cold peerStore before
-    // dialProtocol so the first pooled message can reach a quiet peer.
-    if (this.primePeer) {
-      // Leave at least half the opening budget for cached routes. A late
-      // resolver stays charged to the shared open even after we start dialing.
-      const prime = startRequestAbortLifecycle(Math.floor(this.openTimeoutMs / 2), [signal]);
-      try {
-        const linked = AbortSignal.any([signal, prime.deadline]);
-        await resolveOwnedWithinAbort(() => this.primePeer!(peerIdStr, { signal: linked }), linked);
-      } catch {
-        // Cached routes may still work.
-      } finally { prime.dispose(); }
-    }
     signal.throwIfAborted();
     const peerId = await this.resolvePeerId(peerIdStr);
     signal.throwIfAborted();

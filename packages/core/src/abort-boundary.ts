@@ -19,16 +19,26 @@ export async function resolveWithinAbort<T>(
 }
 
 /** Stop waiting without taking ownership of work already tracked by the caller. */
-export async function waitWithinAbort<T>(work: () => Promise<T>, signal: AbortSignal): Promise<T | null> {
-  if (signal.aborted) return null;
-  let onAbort!: () => void;
-  const aborted = new Promise<null>((resolve) => {
-    onAbort = () => resolve(null);
-    signal.addEventListener('abort', onAbort, { once: true });
+export function waitWithinAbort<T>(work: () => Promise<T>, signal: AbortSignal): Promise<T | null> {
+  return waitForOperation(work, signal, () => null);
+}
+
+/** Start lazily. The caller decides whether cancellation resolves or throws. */
+export function waitForOperation<T, Cancelled>(
+  start: () => Promise<T>, signal: AbortSignal, cancelled: () => Cancelled,
+): Promise<T | Cancelled> {
+  return new Promise<T | Cancelled>((resolve, reject) => {
+    const abort = () => {
+      try { resolve(cancelled()); } catch (error) { reject(error); }
+    };
+    if (signal.aborted) return abort();
+    signal.addEventListener('abort', abort, { once: true });
+    const detach = () => signal.removeEventListener('abort', abort);
+    try {
+      void start().then(
+        value => { detach(); resolve(value); },
+        error => { detach(); reject(error); },
+      );
+    } catch (error) { detach(); reject(error); }
   });
-  try {
-    return await Promise.race([work(), aborted]);
-  } finally {
-    signal.removeEventListener('abort', onAbort);
-  }
 }

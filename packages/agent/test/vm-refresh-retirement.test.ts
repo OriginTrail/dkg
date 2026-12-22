@@ -490,6 +490,41 @@ describe('VM refresh physical retirement', () => {
     await internals.workLifetime.drain();
   });
 
+  it('resumes the pinned check once a fallback aggregate frees the only available slot', async () => {
+    const { stall, bootMember, overrideRefreshBound } = refreshFixture();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    overrideRefreshBound('VM_REFRESH_CHAIN_READ_TIMEOUT_MS', 300);
+    const pending = stall<Uint8Array>();
+    const aggregate = stall<void>();
+    const { read } = await countingReads(() => withRpcRequestTimeout(100, 'late aggregate', () => aggregate.promise));
+    const { internals, kas, chain, updateOnChain, snapshotReads } = await bootMember({ kaNumbers: [7n, 8n] });
+    const first = kas[0]!;
+    const second = kas[1]!;
+    const old = await chain.getLatestMerkleRoot(second.kaId);
+    const latest = vi.spyOn(chain, 'getLatestMerkleRoot').mockImplementationOnce(() => pending.promise)
+      .mockImplementationOnce(async (id, options?: { signal?: AbortSignal }) => {
+        await read(id, options?.signal);
+        return old;
+      });
+    try {
+      for (const ka of [first, second]) {
+        await internals.handleKAUpdatedNudge(ka.kaId, updateOnChain(ka.kaNumber, { label: 'B', assertionVersion: 2n }), ctx);
+        await internals.startVmRefreshWorker(CG, CG, () => true);
+      }
+      expect(snapshotReads.calls).toHaveLength(0);
+      expect(internals.vmRefreshQueue.size).toBe(2);
+      aggregate.resolve();
+      await new Promise(resolve => setImmediate(resolve));
+      vi.setSystemTime(internals.vmRefreshQueue.snapshot().find(row => row.ual === second.ual)!.nextAttemptAt);
+      await internals.startVmRefreshWorker(CG, CG, () => true);
+      expect(snapshotReads.calls[0]?.[0]).toBe(second.kaId);
+      expect(latest.mock.calls.filter(([id]) => id === second.kaId)).toHaveLength(1);
+      expect(await localVersion(internals.store, second.ual)).toBe('2');
+      expect(internals.vmRefreshQueue.snapshot().map(row => row.ual)).toEqual([first.ual]);
+    } finally { aggregate.resolve(); pending.resolve(new Uint8Array(32)); }
+    await internals.workLifetime.drain();
+  });
+
   it('checks the same root version after direct fallback while its aggregate still drains', async () => {
     const { stall, bootMember } = refreshFixture();
     const gate = stall<void>();

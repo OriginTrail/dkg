@@ -226,6 +226,48 @@ describe('MessageStreamPool', () => {
     } finally { release(); await pool.close(); vi.useRealTimers(); }
   });
 
+  it.each(['late address', 'stalled discovery'])('recovers after a cached route fails with %s', async mode => {
+    vi.useFakeTimers();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let reachable = false;
+    const node = makeFakeNode({ onDial: async () => reachable ? new FakeStream() : null });
+    const prime = vi.fn(async (_peer: string, options: { signal?: AbortSignal }) => {
+      await gate;
+      options.signal!.throwIfAborted();
+      reachable = true;
+    });
+    const pool = new MessageStreamPool(node, { peerIdFromString: stubPeerIdFromString,
+      openTimeoutMs: 100, primePeer: prime, idleTimeoutMs: 0, keepaliveIntervalMs: 0 });
+    const owner = new Set<Promise<unknown>>();
+    try {
+      const send = () => pool.send(PEER_A, Uint8Array.of(1));
+      const first = withPhysicalWork(op => owner.add(op), send);
+      const failure = mode === 'stalled discovery' ? expect(first).rejects.toThrow(/timed out/) : undefined;
+      await vi.advanceTimersByTimeAsync(60);
+      expect(node.state.dials.get(PEER_A)).toBe(1);
+      let result = first;
+      if (failure) {
+        await vi.advanceTimersByTimeAsync(40);
+        await failure;
+        await flush();
+        reachable = true;
+        result = send();
+      } else release();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(node.state.dials.get(PEER_A)).toBe(2);
+      node.state.streams.get(PEER_A)!.feed(encodeFrame(FrameType.RESPONSE, Uint8Array.of(3)));
+      await expect(result).resolves.toEqual(Uint8Array.of(3));
+      expect(prime).toHaveBeenCalledOnce();
+      const retired = vi.fn();
+      const done = Promise.allSettled(owner).then(retired);
+      await flush();
+      if (failure) expect(retired).not.toHaveBeenCalled();
+      release();
+      await done;
+    } finally { release(); await pool.close(); vi.useRealTimers(); }
+  });
+
   it('times out callers but holds a shared slot through late dial cleanup', async () => {
     vi.useFakeTimers();
     let finish!: (stream: FakeStream) => void;

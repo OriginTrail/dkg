@@ -42,14 +42,8 @@ export class VmRefreshWork {
       const result = scope.run(async () => withOwnedRpcRequestContext({
         requestClass: 'background', signal: owned,
       }, async () => start(owned)));
-      const release = () => { this.active.delete(asset); };
-      const retire = () => scope.runs.size === 0 ? release() : scope.drain().then(release);
-      // Install before returning the result. A clean read must release its
-      // slot before a same-pass version lookup can request the last slot.
-      const retirement = result.then(retire, error => {
-        siblings.abort(error);
-        return retire();
-      });
+      void result.catch(error => siblings.abort(error));
+      const { retirement } = scope.operation(result, () => { this.active.delete(asset); });
       this.lifetime?.track(retirement);
       return result;
     }, { label, timeoutMs: this.timeoutMs, signal: AbortSignal.any(parents) });

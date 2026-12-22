@@ -400,8 +400,8 @@ describe('OxigraphWorkerStore resilience', { timeout: 60_000 }, () => {
   });
 });
 
-it.each(['reply', 'exit'])('retires an abandoned worker query only at %s', async event => {
-  const store = new OxigraphWorkerStore();
+it.each(['reply', 'exit', 'deadline'])('tracks an abandoned worker query through %s', async event => {
+  const store = makeStore({ operationTimeoutMs: event === 'deadline' ? 20 : 60_000 });
   const worker = Reflect.get(store, 'worker') as import('node:worker_threads').Worker;
   const send = worker.postMessage.bind(worker);
   let release!: () => void;
@@ -414,11 +414,15 @@ it.each(['reply', 'exit'])('retires an abandoned worker query only at %s', async
     expect(post).toHaveBeenCalledOnce();
     const retired = vi.fn();
     void running.retirement.then(retired);
-    abort.abort();
-    await expect(running.result).rejects.toThrow();
+    if (event === 'deadline') {
+      await expect(running.result).rejects.toMatchObject({ code: 'OXIGRAPH_WORKER_OP_TIMEOUT', method: 'query', timeoutMs: 20 });
+    } else {
+      abort.abort();
+      await expect(running.result).rejects.toThrow();
+    }
     await new Promise(resolve => setImmediate(resolve));
     expect(retired).not.toHaveBeenCalled();
-    if (event === 'reply') release();
+    if (event !== 'exit') release();
     else await worker.terminate();
     await running.retirement;
     expect(retired).toHaveBeenCalledOnce();

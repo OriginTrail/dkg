@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import {
-  InMemoryMessageIdempotencyStore,
+  InMemoryMessageIdempotencyStore, PhysicalWork,
   InMemoryProtocolOutboxStore,
   decodeReliableEnvelope,
   encodeReliableEnvelope,
@@ -294,6 +294,30 @@ describe('Messenger.sendRequestOwned', () => {
     expect(outboxStore.size()).toBe(0);
     expect((messenger as any).firstAttemptAt.size).toBe(0);
     expect(resolvePeer.calls).toHaveLength(1);
+  });
+
+  it('aborts a request while keeping peer recovery charged until its resolver settles', async () => {
+    const router = makeRouter(async () => { throw new Error('no valid addresses for peer'); });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const resolvePeer = recorder(async (_peer: string, _opts: { signal: AbortSignal }) => gate);
+    const { messenger, outboxStore } = makeSubstrate({ router, resolvePeer });
+    const abort = new AbortController();
+    const op = PhysicalWork.start(() => messenger.sendRequestOwned(PEER_A, PROTO, Uint8Array.of(1),
+      { messageId: FIXED_MSG_ID, signal: abort.signal }));
+    const retired = vi.fn();
+    void op.retirement.then(retired);
+    try {
+      await vi.waitFor(() => expect(resolvePeer.calls).toHaveLength(1));
+      const reason = new Error('end the request');
+      abort.abort(reason);
+      await expect(op.result).rejects.toBe(reason);
+      await new Promise(resolve => setImmediate(resolve));
+      expect(retired).not.toHaveBeenCalled();
+      expect(outboxStore.size()).toBe(0);
+    } finally { release(); }
+    await op.retirement;
+    expect(retired).toHaveBeenCalledOnce();
   });
 
   it('does not return an address failure until slow DHT recovery can affect the next retry', async () => {
