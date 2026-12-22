@@ -24,7 +24,7 @@
     "updated": 0,
     "didUpdate": false
   },
-  "startTime": 1797926998673,
+  "startTime": 1797929885472,
   "success": true,
   "testResults": [
     {
@@ -146,14 +146,14 @@
           "fullName": "an agent answering a peer's replay request it cannot serve now GH-3502: a change before the first replay after an empty owner restart triggers the real notice receiver",
           "status": "passed",
           "title": "GH-3502: a change before the first replay after an empty owner restart triggers the real notice receiver",
-          "duration": 1380.531583,
+          "duration": 1308.6534999999994,
           "failureMessages": [],
           "meta": {},
           "tags": []
         }
       ],
-      "startTime": 1797927009097,
-      "endTime": 1797927010477.5315,
+      "startTime": 1797929893261,
+      "endTime": 1797929894569.6536,
       "status": "passed",
       "message": "",
       "name": "<checkout>/packages/agent/test/rfc64-catalog-head-replay-peers.test.ts"
