@@ -110,6 +110,43 @@ async function runGate(repo) {
   }
 }
 
+async function withRegistry({ root, env, controller, openLog, start }, exercise) {
+  const { signal } = controller;
+  signal.throwIfAborted();
+  const log = openLog(join(root, 'verdaccio.log'));
+  const errors = new Set();
+  let versions;
+  try {
+    log.on('error', error => controller.abort(error));
+    const binary = await prepareBinary(root, env, signal);
+    const { owner, url } = await start({ root, port: Number(env.VERDACCIO_PORT || 4873), binary,
+      env, uplink: env.EDGE_REGISTRY_UPLINK || undefined, signal, log });
+    try {
+      const stages = new AbortController();
+      owner.closed.then(
+        () => stages.abort(new Error('Verdaccio quit during the edge update')),
+        error => stages.abort(error),
+      );
+      const stageSignal = AbortSignal.any([signal, stages.signal]);
+      versions = await exercise(url, stageSignal);
+      stageSignal.throwIfAborted();
+    } catch (error) { errors.add(error); }
+    finally {
+      try { await owner.stop(); }
+      catch (error) {
+        errors.add(error instanceof ShutdownError ? error : new ShutdownError(error.message, { cause: error }));
+      }
+    }
+  } catch (error) { errors.add(error); }
+  finally {
+    try { log.end(); await finished(log); }
+    catch (error) { errors.add(error); }
+  }
+  if (errors.size > 1) throw new AggregateError(errors, 'Registry exercise and cleanup failed');
+  if (errors.size) throw [...errors][0];
+  return versions;
+}
+
 export async function runStages(repo, controller, {
   env = process.env, openLog = createWriteStream, start = startRegistry, exercise = exerciseEdgeUpdate,
   remove = rmSync, now = () => performance.now(),
@@ -124,36 +161,14 @@ export async function runStages(repo, controller, {
   mkdirSync(parent, { recursive: true });
   const root = mkdtempSync(join(parent, 'dkg-edge-update-'));
   const timer = setTimeout(timeout, Math.max(1, deadline - now()));
-  let log, registry, versions;
+  let versions;
   try {
-    signal.throwIfAborted();
-    log = openLog(join(root, 'verdaccio.log'));
-    log.on('error', error => controller.abort(error));
-    const binary = await prepareBinary(root, env, signal);
-    registry = await start({ root, port: Number(env.VERDACCIO_PORT || 4873), binary,
-      env, uplink: env.EDGE_REGISTRY_UPLINK || undefined, signal, log });
-    const stages = new AbortController();
-    registry.owner.closed.then(
-      () => stages.abort(new Error('Verdaccio quit during the edge update')),
-      error => stages.abort(error),
-    );
-    const stageSignal = AbortSignal.any([signal, stages.signal]);
-    const { url } = registry;
-    versions = await exercise({ repo, root, url, ...edgeClient(root, env, url), signal: stageSignal });
-    stageSignal.throwIfAborted();
+    versions = await withRegistry({ root, env, controller, openLog, start },
+      (url, signal) => exercise({ repo, root, url, ...edgeClient(root, env, url), signal }));
   } catch (error) {
-    errors.add(error);
+    if (error instanceof AggregateError) for (const cause of error.errors) errors.add(cause);
+    else errors.add(error);
   } finally {
-    try { await registry?.owner.stop(); }
-    catch (error) {
-      errors.add(error instanceof ShutdownError ? error : new ShutdownError(error.message, { cause: error }));
-    }
-    try {
-      if (log) {
-        log.end();
-        await finished(log);
-      }
-    } catch (error) { errors.add(error); }
     const retain = env.EDGE_UPDATE_KEEP_SCRATCH === '1' || [...errors].some(error => error instanceof ShutdownError);
     try {
       if (retain) console.log('Kept edge scratch at ' + root);

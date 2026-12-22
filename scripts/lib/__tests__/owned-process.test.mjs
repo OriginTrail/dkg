@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { running } from './fixture-process-state.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -149,7 +150,7 @@ test('leader exit reaps a descendant holding output open', { skip: process.platf
   assert.equal((await owner.closed).code, 0);
 });
 
-test('failed teardown cannot keep an outer runner alive on an owned pipe', { skip: process.platform === 'win32' }, t => {
+for (const ipc of [false, true]) test('failed teardown releases pipes' + (ipc ? ' and IPC' : ''), { skip: process.platform === 'win32' }, t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'owned-timeout-'));
   const pidFile = path.join(root, 'pid');
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -158,13 +159,16 @@ test('failed teardown cannot keep an outer runner alive on an owned pipe', { ski
     import { spawn } from 'node:child_process';
     import { writeFileSync } from 'node:fs';
     import { ownProcess, ShutdownError } from ${JSON.stringify(module)};
-    const worker = spawn(process.execPath, ['-e', 'setTimeout(()=>{}, 15000)'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const worker = spawn(process.execPath, ['-e', 'setTimeout(()=>{}, 15000)'], {
+      stdio: ${JSON.stringify(['ignore', 'pipe', 'pipe', ...(ipc ? ['ipc'] : [])])},
+    });
+    if (${ipc}) worker.on('message', () => {});
     writeFileSync(${JSON.stringify(pidFile)}, String(worker.pid));
     const owner = ownProcess(worker, { graceMs: 10, killTimeoutMs: 30, kill() {} });
     try { await owner.stop(); }
     catch (err) { if (!(err instanceof ShutdownError)) throw err; process.exitCode = 42; }
   `;
-  const result = spawnSync(process.execPath, ['--input-type=module', '-e', runner], { timeout: 4000 });
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', runner], { timeout: 4000, killSignal: 'SIGKILL' });
   try {
     assert.ifError(result.error);
     assert.equal(result.status, 42, String(result.stderr));
@@ -196,13 +200,12 @@ test('a detached package launcher reaps a worker with output redirected to a log
     await owner.waitForExit(3000);
     const pid = Number(fs.readFileSync(log, 'utf8').trim());
     assert.ok(Number.isSafeInteger(pid) && pid > 1);
-    await owner.stop();
     try {
+      await owner.stop();
       for (let i = 0; i < 100; i++) {
-        try { process.kill(pid, 0); }
-        catch (error) { if (error.code === 'ESRCH') return; throw error; }
+        if (!running(pid)) return;
         await new Promise(resolve => setTimeout(resolve, 20));
       }
       assert.fail('package worker still running after owner.stop()');
-    } finally { terminateFixture(pid); }
+    } finally { if (running(pid)) terminateFixture(pid); }
   });

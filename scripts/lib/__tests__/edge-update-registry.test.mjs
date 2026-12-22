@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { execFile, spawnSync } from 'node:child_process';
+import { running } from './fixture-process-state.mjs';
+import { execFile } from 'node:child_process';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { readdirSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -149,15 +150,6 @@ if (process.env.RETIRING) process.on('SIGTERM', () => {
 if (process.env.QUIT) setInterval(() => { if (existsSync(process.env.QUIT)) process.exit(9); }, 20);
 `, { mode: 0o755 });
   return binary;
-}
-
-function running(pid) {
-  // kill(pid, 0) succeeds for exited grandchildren waiting to be reaped by PID 1.
-  const ps = spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' });
-  if (ps.error) throw ps.error;
-  if (ps.status === 1 && !ps.stdout.trim() && !ps.stderr.trim()) return false;
-  assert.equal(ps.status, 0, ps.stderr);
-  return !ps.stdout.trim().startsWith('Z');
 }
 
 async function assertGone(pid) {

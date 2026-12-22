@@ -26,6 +26,9 @@ export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killT
     // handles, preserving the error and the caller's scratch files for diagnosis.
     // A normal close still waits for both output streams to drain.
     child.unref();
+    // A registry child also owns an IPC channel independent of its pipes.
+    child.channel?.unref();
+    if (child.connected) child.disconnect();
     for (const stream of [child.stdin, child.stdout, child.stderr]) stream?.destroy();
     fail(error);
     return error;
