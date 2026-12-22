@@ -53,7 +53,7 @@ type LaneReconciliation =
 const BLOCKED: LaneReconciliation = Object.freeze({ kind: 'blocked', resetCommitted: false });
 export type PrivatePlacementAttemptV1 = (
   repair: Readonly<Rfc64FinalizedPrivatePlacementRepairV1>, placement: CatalogPlacementAttemptV1,
-) => import('./confirmed-placement-repair.js').PlacementAdmission;
+) => Promise<void> | undefined;
 
 interface Dependencies {
   listFinalizedPrivateRepairsAsync(signal: AbortSignal): Promise<readonly Rfc64FinalizedPrivatePlacementRepairV1[]>;
@@ -76,8 +76,59 @@ export interface Rfc64FinalizedPrivatePlacementRepairRequestV1 {
   readonly whenAttempted: Promise<void>;
 }
 
-/** Owns private repair evidence, scheduling, persistence ordering and waiter lifetime. */
+function refused(observer?: CatalogPlacementWaiterObserverV1): Rfc64FinalizedPrivatePlacementRepairRequestV1 {
+  try { observer?.released(); } catch { /* Observation cannot prevent waiter settlement. */ }
+  return Object.freeze({ accepted: false, whenAttempted: Promise.resolve() });
+}
+
+/** Admission and pending lane resets outlive any one run or public projection. */
 export class FinalizedPrivatePlacementOwnerV1 {
+  readonly #pendingResets = new Set<string>();
+  #open = true;
+  #run?: PrivatePlacementRun;
+  constructor(
+    private readonly dependencies: Dependencies,
+    private readonly options: Pick<Options, 'timing' | 'fullCatalogs'>,
+    private readonly interval: () => number,
+  ) {}
+
+  #ensure(ctx: OperationContext, interval?: number): PrivatePlacementRun {
+    return this.#run ??= new PrivatePlacementRun(this.dependencies,
+      { ...this.options, retryIntervalMs: interval ?? this.interval(), ctx }, this.#pendingResets);
+  }
+
+  get running(): boolean { return this.#run?.running ?? false; }
+  get retryIntervalMs(): number | undefined { return this.#run?.retryIntervalMs; }
+  start(): void { this.#open = true; }
+  refresh(ctx: OperationContext, interval: number): void {
+    if (this.#open) this.#ensure(ctx, interval).requestPass();
+  }
+  request(ctx: OperationContext, repair: Rfc64FinalizedPrivatePlacementRepairV1, observer?: CatalogPlacementWaiterObserverV1) {
+    this.options.timing().owed(finalizedPrivateRepairKeyV1(repair));
+    return this.#open ? this.#ensure(ctx).request(repair, observer) : refused(observer);
+  }
+  retryFailed(ctx: OperationContext): number {
+    if (!this.#open) throw new Error('Catalog repair owner is closed');
+    return this.#ensure(ctx).retryFailed();
+  }
+  observeLaneAvailability(id: string): void { this.#run?.observeLaneAvailability(id); }
+  status(): Readonly<FinalizedPrivatePlacementQueueStatusV1> {
+    return this.#run?.status() ?? this.options.timing().queueStatus({ count: 0, oldestRequestedAt: undefined }, false);
+  }
+  whenIdle(): Promise<void> { return this.#run?.whenIdle() ?? Promise.resolve(); }
+  closeAdmission(): void {
+    this.#open = false;
+    this.#run?.closeAdmission();
+  }
+  async close(): Promise<void> {
+    this.closeAdmission();
+    try { await this.#run?.close(); }
+    finally { this.#run = undefined; }
+  }
+}
+
+class PrivatePlacementRun {
+  get retryIntervalMs(): number { return this.#options.retryIntervalMs; }
   readonly #dependencies: Dependencies;
   readonly #options: Options;
   readonly #retries = new Map<string, RetryEntry>();
@@ -91,7 +142,7 @@ export class FinalizedPrivatePlacementOwnerV1 {
   // the next successful listing, even if a queue read temporarily fails.
   readonly #restartWakes = new Map<string, number>();
 
-  constructor(dependencies: Dependencies, options: Options, pendingResets = new Set<string>()) {
+  constructor(dependencies: Dependencies, options: Options, pendingResets: Set<string>) {
     this.#dependencies = dependencies;
     this.#options = options;
     this.#pendingResets = pendingResets;
@@ -138,12 +189,7 @@ export class FinalizedPrivatePlacementOwnerV1 {
   request(repair: Rfc64FinalizedPrivatePlacementRepairV1, observer?: CatalogPlacementWaiterObserverV1): Rfc64FinalizedPrivatePlacementRepairRequestV1 {
     const key = finalizedPrivateRepairKeyV1(repair);
     this.#arrivedDuringListing?.set(key, repair.contextGraphId);
-    this.#options.timing().owed(key);
-    const rejected = (): Rfc64FinalizedPrivatePlacementRepairRequestV1 => {
-      try { observer?.released(); } catch { /* Observation cannot prevent waiter settlement. */ }
-      return Object.freeze({ accepted: false, whenAttempted: Promise.resolve() });
-    };
-    if (this.closed) return rejected();
+    if (this.closed) return refused(observer);
     let laneAccepts = false;
     let decision: FinalizedPlacementAdmissionDecisionV1;
     try {
@@ -158,11 +204,11 @@ export class FinalizedPrivatePlacementOwnerV1 {
     if (!laneAccepts) {
       try { this.observeLaneAvailability(repair.contextGraphId); }
       catch (error) { this.#warn('catalog_private_repair_lane_reset_failed', error); }
-      return rejected();
+      return refused(observer);
     }
     const waiter = this.#waiters.add(key, this.#options.timing().now(), observer);
     // Keep durable queue listing and repair work off the caller's stack.
-    if (!this.requestPass()) { waiter.withdraw(); return rejected(); }
+    if (!this.requestPass()) { waiter.withdraw(); return refused(observer); }
     return Object.freeze({ accepted: true, whenAttempted: waiter.whenAttempted });
   }
 
@@ -198,7 +244,7 @@ export class FinalizedPrivatePlacementOwnerV1 {
     this.closeAdmission();
     this.#disposed = true;
     await this.#drain;
-    // The supervisor owns these edges across runs. The public service may
+    // The placement owner retains these edges across runs. The public service may
     // already be detached, so unavailable authority leaves the reset owed.
     try {
       // A detached service has no usable revision. Carry the edge into
@@ -414,6 +460,12 @@ export class FinalizedPrivatePlacementOwnerV1 {
           this.#restartWakes.set(id, Math.min(this.#restartWakes.get(id) ?? Infinity, due));
         }
         timing.cooldownSkipped(); this.#waiters.cooldownSkipped(key); continue;
+      }
+      // A due restart wake may race policy loading. Leave the durable
+      // deadline due for the authority refresh, without spinning a timer.
+      if (entry.retry.restartWakeAtMs !== null && lane.decision.status === 'unavailable') {
+        this.#waiters.release(key);
+        continue;
       }
       const attemptGeneration = entry.retry.generation;
       const placement = timing.admit(key);

@@ -1081,7 +1081,7 @@ export class DKGAgent extends DKGAgentBase {
           this.rfc64PersistenceV1.finalizedPrivatePlacementRepairs.writeFailures(entries);
         },
         repairFinalizedPrivatePlacement: (repair, placement) =>
-          this.repairObservedRfc64FinalizedPrivateCatalogPlacementV1(repair, placement),
+          this.repairObservedRfc64FinalizedPrivateCatalogPlacementV1(repair, placement)?.then(() => {}),
         reconcile: (params) => this.reconcileRfc64PublicCatalogFromSwmInventoryV1(params),
         readAppliedCatalogHead: (scope, author) => this.rfc64PersistenceV1?.inventory.readAppliedCatalogHeadV1(scope, author),
         warn: (ctx, message) => this.log.warn(ctx, message),

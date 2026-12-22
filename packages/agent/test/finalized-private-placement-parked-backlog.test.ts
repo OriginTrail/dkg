@@ -160,6 +160,34 @@ describe('a supervisor pass over a parked backlog', () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it('keeps a restored repair due across an authority gap until the first actual attempt', async () => {
+    vi.useFakeTimers();
+    try {
+      const n = node(backlogV1(1));
+      n.full.clear();
+      const key = n.state.markers[0]!.kaUal;
+      const saved = { kind: 'unknown' as const, consecutiveFailures: 1, sameKindFailures: 1,
+        firstFailedAtMs: Date.now(), lastFailedAtMs: Date.now(), nextAttemptAtMs: Date.now() + 5_000, parked: false };
+      n.failures.set(key, saved);
+      await n.pass();
+      n.state.unavailable = new Error('policy loading');
+      await vi.advanceTimersByTimeAsync(6_000);
+      await n.owner.whenIdle();
+      expect(n.state.listings).toBe(2);
+      expect(n.calls.place).not.toHaveBeenCalled();
+      expect(n.failures.get(key)).toEqual(saved);
+      n.state.unavailable = undefined;
+      n.calls.place.mockRejectedValueOnce(new Error('temporary placement failure'));
+      n.owner.refresh(ctx);
+      await n.owner.whenIdle();
+      expect(n.calls.place).toHaveBeenCalledOnce();
+      expect(n.failures.get(key)?.consecutiveFailures).toBe(2);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(n.state.listings).toBe(3);
+      await n.owner.close();
+    } finally { vi.useRealTimers(); }
+  });
+
   it('leaves a fresh failure on the configured zero polling interval', async () => {
     vi.useFakeTimers();
     try {
@@ -168,8 +196,12 @@ describe('a supervisor pass over a parked backlog', () => {
       n.calls.place.mockRejectedValueOnce(new Error('temporary placement failure'));
       await n.pass();
       expect(n.state.markers).toHaveLength(1);
+      n.owner.refresh(ctx);
+      await n.owner.whenIdle();
+      expect(n.state.listings).toBe(2);
+      expect(n.calls.place).toHaveBeenCalledOnce();
       await vi.advanceTimersByTimeAsync(15_000);
-      expect(n.state.listings).toBe(1);
+      expect(n.state.listings).toBe(2);
       expect(n.calls.place).toHaveBeenCalledOnce();
       await n.owner.close();
     } finally { vi.useRealTimers(); }
@@ -425,10 +457,9 @@ describe('a pass that hands the event loop back between markers', () => {
         for (const entry of entries) failures.set(entry.repair.kaUal, entry.state);
       },
       warn: () => {},
-    }, { retryIntervalMs: 0, timing: () => timing, fullCatalogs: new FullCatalogParkingV1({ warn: () => {} }),
-      ctx: createOperationContext('system') });
+    }, { timing: () => timing, fullCatalogs: new FullCatalogParkingV1({ warn: () => {} }) }, () => 0);
     owners.push(owner);
-    owner.requestPass();
+    owner.refresh(createOperationContext('system'), 0);
     await owner.whenIdle();
     // The first slice kept its one read; the read after the turn saw era 2 and reset all 100 at once.
     expect(reads).toBeGreaterThanOrEqual(2);
