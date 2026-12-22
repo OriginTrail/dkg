@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { applyAuthoritativeFields } from './context-graph-binding-state.js';
 import type { PersistedNameBinding } from './context-graph-persisted-name-aliases.js';
 import type { ContextGraphSub, ContextGraphSubInput } from './dkg-agent-types.js';
 import type { ContextGraphSubscriptionRollbackSlotRelease } from './context-graph-subscription-authority-recovery.js';
@@ -52,10 +53,7 @@ export function projectContextGraphSubscriptionWrite(input: SubscriptionWrite) {
   const adoption = wireAdoption(input);
   const adoptsWireOnlySubscription = adoption.adopts;
   const normalizedNext = normalizeContextGraphSubscriptionTransition(previous, adoption.next);
-  if (input.replacement) {
-    normalizedNext.onChainId = input.replacement.current.onChainId;
-    if (input.replacement.progress === 'restart') normalizedNext.lastReconciledOrdinal = 0;
-  }
+  if (input.replacement) applyAuthoritativeFields(normalizedNext, input.replacement);
   const previousWireId = previous?.onChainHash
     ? normalizeWireId(previous.onChainHash)
     : localWireId;

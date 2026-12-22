@@ -804,6 +804,7 @@ describe('core VM-promotion guarantees', () => {
       const current = a.subscribedContextGraphs.get(namespace);
       expect(state.currentBindingFor(namespace, current)).toMatchObject({ bindingKind: 'authoritative', onChainId: '7' });
       expect(current).toMatchObject({ subscribed: member, coreHosted: true, onChainId: '7' });
+      if (member) expect(state.currentBindingFor(namespace, row)).toBeUndefined();
       expect(a.reconcileCursors.has(namespace)).toBe(false);
       expect(saved.at(-1)).toMatchObject({ id: namespace, onChainId: '7', coreHosted: true,
         ...(!member && { lastReconciledOrdinal: 0 }) });

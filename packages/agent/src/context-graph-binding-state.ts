@@ -50,12 +50,20 @@ export type ContextGraphBindingTransition = {
 
 export type AuthoritativeBindingTransition = ContextGraphBindingTransition & {
   readonly progress: 'retain' | 'clear-cursor' | 'restart';
+  readonly hadWatermark: boolean;
 };
 
 /** The durable portion of a subscription that owns an authoritative binding. */
 export type ContextGraphBindingSubscription = {
   onChainId?: string;
+  lastReconciledOrdinal?: number;
 };
+
+/** Apply the durable fields once, in place for confirmation or on the replacement draft. */
+export function applyAuthoritativeFields(row: ContextGraphBindingSubscription, plan: AuthoritativeBindingTransition): void {
+  if (row.onChainId !== plan.current.onChainId) row.onChainId = plan.current.onChainId;
+  if (plan.progress === 'restart') row.lastReconciledOrdinal = 0;
+}
 
 export type ContextGraphBindingSubscriptionState = ContextGraphBindingSubscription & {
   subscribed?: boolean;
@@ -237,7 +245,7 @@ export class ContextGraphBindingState {
   bindAuthoritative(localCgId: string, subscription: ContextGraphBindingSubscription,
     newOnChainId: string): AuthoritativeBindingTransition {
     const transition = this.authoritativeTransition(localCgId, subscription, newOnChainId, 'confirmation');
-    if (subscription.onChainId !== transition.current.onChainId) subscription.onChainId = transition.current.onChainId;
+    applyAuthoritativeFields(subscription, transition);
     this.commitAuthority(localCgId, transition);
     return transition;
   }
@@ -260,6 +268,7 @@ export class ContextGraphBindingState {
     const onChainIdChanged = previousId !== undefined && previousId !== current.onChainId;
     return {
       current, previous, changed: !bindingsEqual(previous, current), onChainIdChanged,
+      hadWatermark: (prior?.lastReconciledOrdinal ?? 0) > 0,
       progress: onChainIdChanged ? 'restart'
         : operation === 'replacement' && previous?.bindingKind === 'reverse-name-hash' ? 'clear-cursor' : 'retain',
     };

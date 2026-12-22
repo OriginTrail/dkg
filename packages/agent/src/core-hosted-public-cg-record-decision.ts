@@ -85,18 +85,18 @@ export function isCoreHostedPublicCgRecorded(
 }
 
 export type NamespaceProof = { source: 'local' | 'caller' } | { source: 'chain'; commitment: string };
-export type NamespaceEvidence = NamespaceProof | { source: 'numeric' | 'legacy' | 'ledger' | 'verify' };
+export type NamespaceInput = NamespaceProof | { source: 'numeric' | 'legacy' | 'ledger' | 'verify' };
 
 export interface CoreHostingRequest {
   contextGraphId: string;
   localCgId: string;
-  evidence: NamespaceEvidence;
+  evidence: NamespaceInput;
   durable: boolean;
   nudge: boolean;
 }
 
 export function hostingRequest(contextGraphId: string, swmGraphId?: string,
-  options: { durable?: boolean; nudge?: boolean } = {}, evidence: NamespaceEvidence = { source: 'legacy' },
+  options: { durable?: boolean; nudge?: boolean } = {}, evidence: NamespaceInput = { source: 'legacy' },
 ): CoreHostingRequest {
   const localCgId = resolveCoreHostedPublicCgLocalId({ onChainId: contextGraphId, swmGraphId });
   return { contextGraphId, localCgId, evidence, durable: options.durable === true, nudge: options.nudge !== false };
@@ -110,8 +110,6 @@ interface HostingFacts {
   installing: boolean;
   dormant: boolean;
   numeric: boolean;
-  proof: NamespaceProof | undefined;
-  needsLookup(existing: ContextGraphSub | undefined): boolean;
   generation: number;
   nameConflict(): boolean;
   commitment(): string;
@@ -119,54 +117,72 @@ interface HostingFacts {
 }
 
 type CheckRetirement = { action: 'check-retirement'; row: ContextGraphSub; id: string; generation: number };
-interface EligibleHost {
-  existing: ContextGraphSub | undefined;
-  id: string;
-  facts: HostingFacts;
-  predecessor?: CheckRetirement;
-}
 export type HostedTarget = ContextGraphSub & { coreHosted: true; onChainId: string };
 type WriteHost = { action: 'host'; hosted: HostedTarget };
 type HostingStop = 'already-recorded' | 'namespace-conflict' | 'binding-pending' | 'dormant' | 'activating';
 
-/** Read the same eligibility conditions on each side of an asynchronous boundary. */
-export function inspectCoreHosting(
-  existing: ContextGraphSub | undefined, id: string, facts: HostingFacts,
-): HostingStop | EligibleHost | { needsProof: true } {
-  if (facts.installing) return 'activating';
-  if (isCoreHostedPublicCgRecorded(existing, id)) return 'already-recorded';
-  if (facts.nameConflict()) return 'namespace-conflict';
-  if (facts.dormant && !isAdmittedContextGraphSubscription(existing)) return 'dormant';
-  if (!facts.numeric && !facts.proof && facts.needsLookup(existing)) {
-    return { needsProof: true };
-  }
-  if (existing?.subscribed) {
-    if (existing.onChainId === undefined && !facts.proof && !facts.numeric) return 'binding-pending';
-    if (existing.onChainId !== undefined && existing.onChainId !== id) return 'namespace-conflict';
-  }
-  if (existing?.onChainId !== undefined && existing.onChainId !== id) {
-    if (facts.proof?.source === 'local') return 'binding-pending';
-    return { existing, id, facts, predecessor: {
-      action: 'check-retirement', row: existing, id: existing.onChainId, generation: facts.generation,
-    } };
-  }
-  return { existing, id, facts };
-}
+type HostingStep = HostingStop | 'policy-unknown' | 'curated' | WriteHost | CheckRetirement
+  | { action: 'read-namespace' } | { action: 'read-policy' };
+type Observation =
+  | { kind: 'namespace'; result: NamespaceProof | { kind: 'conflict' | 'different-slot' | 'unavailable' } }
+  | { kind: 'policy'; access: 0 | 1 | null }
+  | { kind: 'retirement'; host: CheckRetirement; live: boolean };
 
-export function prepareCoreHostingWrite({ existing, id, facts, predecessor }: EligibleHost,
-  retirement?: { host: CheckRetirement; live: boolean }): HostingStop | WriteHost {
-  if (retirement) return finishCoreHostingRetirement(existing, id, facts, retirement.host, retirement.live);
-  if (predecessor) return 'binding-pending';
-  if (!existing) return { action: 'host', hosted: {
-    syncMode: 'always-on', subscribed: false, synced: false, coreHosted: true, onChainId: id,
-  } };
-  return { action: 'host', hosted: { ...existing, onChainId: id, coreHosted: true } };
+/** One attempt owns read order and namespace evidence. The recorder supplies
+ * fresh subscription facts after each await, including the final liveness read. */
+export class CoreHostingAttempt {
+  private proof?: NamespaceProof;
+  private readonly lookup?: 'verify' | 'ledger';
+  private publicPolicy = false;
+  constructor(private readonly id: string, input: NamespaceInput) {
+    if (input.source === 'chain' || input.source === 'local' || input.source === 'caller') this.proof = input;
+    else if (input.source === 'verify' || input.source === 'ledger') this.lookup = input.source;
+  }
+
+  advance(existing: ContextGraphSub | undefined, facts: HostingFacts, observation?: Observation): HostingStep {
+    const id = this.id;
+    if (observation?.kind === 'namespace') {
+      const { result } = observation;
+      if ('source' in result) this.proof = result;
+      // Only the public caller-verified path tolerates an unavailable lookup.
+      else if (this.lookup === 'verify' && result.kind !== 'conflict') this.proof = { source: 'caller' };
+      else return 'binding-pending';
+    }
+    if (observation?.kind === 'policy') {
+      if (observation.access !== 0) return observation.access === 1 ? 'curated' : 'policy-unknown';
+      this.publicPolicy = true;
+    }
+    if (facts.installing) return 'activating';
+    if (isCoreHostedPublicCgRecorded(existing, id)) return 'already-recorded';
+    if (facts.nameConflict()) return 'namespace-conflict';
+    if (facts.dormant && !isAdmittedContextGraphSubscription(existing)) return 'dormant';
+    if (!facts.numeric && !this.proof && (this.lookup === 'verify' || (this.lookup === 'ledger'
+      && existing?.onChainHash !== undefined && existing.onChainId !== undefined && existing.onChainId !== id
+      && facts.wireId(existing.onChainHash) !== facts.commitment()))) {
+      return this.publicPolicy ? 'binding-pending' : { action: 'read-namespace' };
+    }
+    if (existing?.subscribed) {
+      if (existing.onChainId === undefined && !this.proof && !facts.numeric) return 'binding-pending';
+      if (existing.onChainId !== undefined && existing.onChainId !== id) return 'namespace-conflict';
+    }
+    const predecessor = existing?.onChainId !== undefined && existing.onChainId !== id;
+    if (predecessor && this.proof?.source === 'local') return 'binding-pending';
+    if (!this.publicPolicy) return { action: 'read-policy' };
+    if (observation?.kind === 'retirement') {
+      return finishCoreHostingRetirement(existing, id, { ...facts, proof: this.proof }, observation.host, observation.live);
+    }
+    if (existing?.onChainId !== undefined && predecessor) return {
+      action: 'check-retirement', row: existing, id: existing.onChainId, generation: facts.generation,
+    };
+    const row = existing ?? { syncMode: 'always-on' as const, subscribed: false, synced: false };
+    return { action: 'host', hosted: { ...row, onChainId: id, coreHosted: true } };
+  }
 }
 
 /** A retirement verdict belongs only to the predecessor that triggered the read.
  * Merge from the latest eligible row so concurrent metadata updates survive. */
 function finishCoreHostingRetirement(
-  existing: ContextGraphSub | undefined, id: string, facts: HostingFacts, host: CheckRetirement, live: boolean,
+  existing: ContextGraphSub | undefined, id: string, facts: HostingFacts & { proof?: NamespaceProof }, host: CheckRetirement, live: boolean,
 ): HostingStop | WriteHost {
   if (!existing || host.generation !== facts.generation || existing.onChainId !== host.id
     || !isContextGraphSubscriptionStoredAgain(host.row, existing)) return 'binding-pending';

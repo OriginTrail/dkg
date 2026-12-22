@@ -29,7 +29,7 @@ import { withOwnedRpcRequestContext, withRpcRequestContext } from '@origintrail-
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
 import {
-  type CoreHostedPublicCgRecordOutcome, type CoreHostingRequest, type NamespaceEvidence, ackFlightKey, hostingRequest,
+  type CoreHostedPublicCgRecordOutcome, type CoreHostingRequest, type NamespaceInput, ackFlightKey, hostingRequest,
 } from './core-hosted-public-cg-record-decision.js';
 import { DEFAULT_SWM_TTL_MS } from './dkg-agent-constants.js';
 import { noteCoreHostedStorageAck } from './core-hosted-definition.js';
@@ -1267,7 +1267,7 @@ export class VmPromotionMethods extends DKGAgentBase {
   protected async resolveStorageAckRecording(this: DKGAgent, request: StorageAckVmPromotionRequest):
     Promise<Extract<StorageAckVmPromotionVerdict, { ok: false }> | CoreHostingRequest> {
     const { swmGraphId: namespace, contextGraphId: cgId } = request;
-    const record = (evidence: NamespaceEvidence) => hostingRequest(cgId, namespace, { durable: true }, evidence);
+    const record = (evidence: NamespaceInput) => hostingRequest(cgId, namespace, { durable: true }, evidence);
     if (!isCanonicalOnChainContextGraphId(cgId)) return record({ source: 'legacy' });
     if (!namespace || namespace === cgId) return record({ source: 'numeric' });
     if (/^[0-9]+$/.test(namespace)) return {

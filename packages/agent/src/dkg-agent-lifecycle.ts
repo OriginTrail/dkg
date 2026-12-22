@@ -8863,7 +8863,10 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       for (const [id, identity] of identities) {
         const current = this.subscribedContextGraphs.get(id);
         if (current?.subscribed || current?.coreHosted) continue;
-        const deferWireAdoption = !!identity.onChainHash && id !== identity.onChainHash && identities.get(identity.onChainHash)?.onChainHash === identity.onChainHash;
+        const wire = identity.onChainHash;
+        const live = wire && this.subscribedContextGraphs.get(wire);
+        const claimant = live && (live.subscribed || live.coreHosted) ? live : wire && identities.get(wire);
+        const deferWireAdoption = !!wire && id !== wire && !!claimant && claimant.onChainHash === wire;
         this.setContextGraphSubscription(id, identity, { persist: false, preserveAdmittedWireBinding: true, deferWireAdoption });
       }
       if (!this.config.contextGraphSubscriptionRehydrationEnabled) {
