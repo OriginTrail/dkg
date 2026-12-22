@@ -29,8 +29,8 @@ All notable changes to the DKG V10 node are documented here. The format is based
   back only as the copy takes rows, so a copy that stays slower than
   the read over many windows still runs out of it, after about five
   minutes with a window taken every two minutes. Blazegraph then closes
-  the read, and the copy reads the graph again as before, leaving out
-  what it already copied.
+  the read. The copy still copies the whole windows it had read, then
+  reads the graph again as before, leaving out what it already copied.
 
 ## [10.2.2] - 2026-12-18
 

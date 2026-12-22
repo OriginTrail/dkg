@@ -185,6 +185,8 @@ describe('read-graph member stream keep-alive', () => {
     fail();
     await settle();
     expect(vi.getTimerCount()).toBe(0);
+    // Its whole window, with the row after it, comes first; then the break.
+    expect(await ended.take()).toEqual({ triples: [triple(0), triple(1), triple(2)], next: triple(3), from: 0 });
     await expect(ended.take()).rejects.toMatchObject({ message: 'A streamed read broke off', cause: broken });
 
     // A read that ends with a batch the keep-alive took: its last window follows.
@@ -197,18 +199,33 @@ describe('read-graph member stream keep-alive', () => {
     expect(await last.take()).toEqual({ triples: triples(2_500, 3_500), next: undefined, from: 2_500 });
   });
 
-  it('hands the copy a read that broke off in a keep-alive read as before, and the copy reads the graph again', async () => {
+  it('hands out the windows a read took whole before it broke off, then the break, and the copy reads the graph again', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    // The read breaks off at row 6,000, in the second batch the keep-alive takes; a full window waits then.
+    // The read breaks off at row 6,000, in the second batch the keep-alive takes: a whole window and the row after it wait.
     const { stream, seen } = fakeRead(20_000, { breakAt: 6_000 });
     const windows = new StreamWindows(stream, 2_500, KEEP);
     await windows.take();
     await waits(2);
     expect(seen).toMatchObject({ rows: 6_000, ended: true });
     expect(vi.getTimerCount()).toBe(0);
+    expect(shape(await windows.take())).toEqual({ from: 2_500, size: 2_500, first: triple(2_500), next: triple(5_000) });
+    // Less than a window and the row after it waits: the break comes now.
     await expect(windows.take()).rejects.toMatchObject({ message: 'A streamed read broke off', cause: expect.objectContaining({ message: 'terminated' }) });
 
-    // The copy: windows of six triples, the first read breaking off while the copy waits after its first window.
+    // A copy whose job stopped, or that cancelled its read, gets the break at once, though a whole window waits.
+    for (const stop of ['abort', 'cancel'] as const) {
+      const broken = fakeRead(20_000, { breakAt: 6_000 });
+      const stopped = new StreamWindows(broken.stream, 2_500, KEEP);
+      await stopped.take();
+      await waits(2);
+      expect(broken.seen).toMatchObject({ rows: 6_000, ended: true });
+      const job = new AbortController();
+      if (stop === 'abort') job.abort();
+      else await stopped.cancel();
+      await expect(stopped.take(job.signal)).rejects.toMatchObject({ message: 'A streamed read broke off' });
+    }
+
+    // The copy: windows of six triples, the first read breaking off at row 15 while the copy waits after its first window.
     const graph = 'urn:graph:big';
     const readGraph = readGraphIri({ scope: readScope('keepalive'), layer: MemoryLayer.VerifiableMemory });
     const reads: Array<ReturnType<typeof fakeRead>> = [];
@@ -218,34 +235,44 @@ describe('read-graph member stream keep-alive', () => {
         return reads.at(-1)!.stream;
       },
     };
-    const queries: string[] = [];
-    const sent: string[] = [];
-    // Every count names one triple, which the read graph holds.
+    // A store that holds the graph's one triple of each subject, and in the read graph the triples of each copy sent.
+    const subjectsIn = (sparql: string) => [...new Set([...sparql.matchAll(/<urn:s(\d+)>/g)].map(([, i]) => Number(i)))].sort((a, b) => a - b);
+    const held = new Set<number>();
+    const sent: number[][] = [];
     const store = {
       async query(sparql: string): Promise<QueryResult> {
-        queries.push(sparql);
-        return { type: 'bindings', bindings: [{ n: '"1"' }] };
+        const named = subjectsIn(sparql);
+        const n = sparql.includes(`GRAPH <${readGraph}>`) ? named.filter((i) => held.has(i)).length : named.length;
+        return { type: 'bindings', bindings: [{ n: `"${n}"` }] };
       },
     } as unknown as TripleStore;
-    const trace = new ReadGraphBuildTrace();
+    const send = async (update: string) => {
+      const copied = subjectsIn(update);
+      sent.push(copied);
+      for (const i of copied) held.add(i);
+    };
     const context: MemberWindowCopyContext = {
-      store, options: {}, readGraph, fence: { state: 'building', generation: 1 }, budget: 6, send: async (update) => { sent.push(update); }, trace,
+      store, options: {}, readGraph, fence: { state: 'building', generation: 1 }, budget: 6, send, trace: new ReadGraphBuildTrace(),
     };
     const copy = new MemberStreamCopy(context, graph, streaming);
+    const rows = (from: number, to: number) => Array.from({ length: to - from }, (_, i) => from + i);
     expect(await copy.advance()).toBe(false);
-    expect(sent).toHaveLength(1);
+    expect(sent).toEqual([rows(0, 6)]);
     // While the copy waits for its next hold, the keep-alive reads on, and the read breaks off.
     await waits(2);
     expect(reads[0]!.seen).toMatchObject({ rows: 15, ended: true });
-    // The next hold reads the graph again from its start, and leaves out what the read graph holds already.
-    const before = queries.length;
+    // The next hold copies the window the read took whole, with the row after it, from the same read.
     expect(await copy.advance()).toBe(false);
+    expect(reads).toHaveLength(1);
+    expect(sent).toEqual([rows(0, 6), rows(6, 12)]);
+    // Then the break: the read opens again from the graph's start, leaves out what the read graph holds, and copies the rest.
+    let end = false;
+    for (let hold = 0; hold < 6 && !end; hold += 1) end = await copy.advance();
+    expect(end).toBe(true);
     expect(reads).toHaveLength(2);
-    expect(queries.slice(before).some((sparql) => sparql.includes(`GRAPH <${readGraph}>`))).toBe(true);
-    expect(sent).toHaveLength(1);
-    for (let hold = 0; hold < 4 && !(await copy.advance()); hold += 1);
     expect(reads[1]!.seen).toMatchObject({ rows: 20, ended: true });
-    expect(reads).toHaveLength(2);
+    expect(sent).toEqual([rows(0, 6), rows(6, 12), rows(12, 18), rows(18, 20)]);
+    expect([...held].sort((a, b) => a - b)).toEqual(rows(0, 20));
     expect(vi.getTimerCount()).toBe(0);
   });
 
@@ -348,7 +375,8 @@ describe('read-graph member stream keep-alive', () => {
     }
     // Each take makes room for only 50,000 more rows: 50 s of reading. The last read before the third take is at 290 s,
     // with a window and 180,000 rows held; a store that closes a connection after 30 idle seconds closes it at 320 s,
-    // before that take at 360 s. The copy then reads the graph again (the reopen test above).
+    // before that take at 360 s. The copy then copies the four whole windows it holds, and reads the graph again (the
+    // reopen test above).
     let last = 0;
     for (let second = 2; second < 360; second += 1) if (read[second - 1] !== read[second - 2]) last = second;
     expect(last).toBe(290);
@@ -455,21 +483,21 @@ describe('read-graph member stream keep-alive over HTTP', () => {
     }
   }
 
-  it('reads an answer to its end through a wait longer than the store lets a connection idle', async () => {
+  it('keeps a read through a wait longer than the store lets a connection idle, which loses it without the keep-alive', async (ctx) => {
+    // Without the keep-alive first: the store must close the read on this host, or the run with it would prove nothing.
+    const without = await copyWith({ intervalMs: 50, rows: 0 });
+    if (without.answer.completed && !without.answer.closedIdle && without.failure === undefined) {
+      ctx.skip('the socket buffers on this host held the whole answer, so the store never waited and the idle close cannot be shown here');
+    }
+    expect(without.answer).toEqual({ completed: false, closedIdle: true });
+    expect(without.failure).toMatchObject({ message: 'A streamed read broke off' });
+    expect(without.taken.reduce((rows, window) => rows + window.triples.length, 0)).toBeLessThan(ROWS);
+
+    // The same answer and the same wait with the keep-alive: the read reaches the answer's end.
     const { taken, failure, answer } = await copyWith({ intervalMs: 50, rows: 100_000 });
     expect(failure).toBeUndefined();
     expect(answer).toEqual({ completed: true, closedIdle: false });
     expect(taken.map(({ from }) => from)).toEqual(Array.from({ length: ROWS / 2_000 }, (_, i) => i * 2_000));
     expect(taken.flatMap(({ triples: rows }) => rows.map(([s]) => s))).toEqual(Array.from({ length: ROWS }, (_, i) => `urn:s${i}`));
-  }, 30_000);
-
-  it('loses the read through the same wait without the keep-alive', async (ctx) => {
-    const { taken, failure, answer } = await copyWith({ intervalMs: 50, rows: 0 });
-    if (answer.completed && !answer.closedIdle && failure === undefined) {
-      ctx.skip('the socket buffers on this host held the whole answer, so the store never waited and the idle close cannot be shown here');
-    }
-    expect(answer).toEqual({ completed: false, closedIdle: true });
-    expect(failure).toMatchObject({ message: 'A streamed read broke off' });
-    expect(taken.reduce((rows, window) => rows + window.triples.length, 0)).toBeLessThan(ROWS);
-  }, 30_000);
+  }, 60_000);
 });

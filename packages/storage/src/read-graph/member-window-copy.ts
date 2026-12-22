@@ -314,7 +314,8 @@ export class MemberWindowCopy extends WindowKeysCopy {
  * {@link STREAM_AHEAD_BYTES} of heap ({@link StreamWindows}). A copy that
  * waits longer than those reads last, at most about three minutes and less
  * for wide rows or once earlier waits have filled that room, can still lose
- * its read. The copy then reads the graph again, and leaves out
+ * its read. The copy then copies the windows the read took whole before it
+ * broke off, reads the graph again, and leaves out
  * each part of a window whose triples the read graph holds already, until it
  * reaches triples it has not copied. After {@link STREAM_BREAKS} breaks with
  * no copy sent between, the job fails.
@@ -349,7 +350,7 @@ export class MemberStreamCopy extends WindowKeysCopy {
       try {
         // A window whose copy failed came from this read, which stays open until the window is copied.
         if (this.failed === undefined) this.context.trace.at('member window', { graph: this.graph, action: 'read' });
-        window = this.failed ?? await this.windows.take();
+        window = this.failed ?? await this.windows.take(options.signal);
       } catch (error) {
         if (!(error instanceof StreamBrokeOff) || options.signal?.aborted) throw error;
         this.windows = undefined;
@@ -488,8 +489,12 @@ export class StreamWindows {
     });
   }
 
-  /** The next window, and the triple after it: none after the last window. */
-  async take(): Promise<StreamWindow> {
+  /**
+   * The next window, and the triple after it: none after the last window. A read that broke off still hands out the
+   * windows it read whole, each with the triple after it, and fails once fewer rows wait; it fails at once where the copy
+   * cancelled it, or `signal`, the copy's job's, aborted.
+   */
+  async take(signal?: AbortSignal): Promise<StreamWindow> {
     while (this.waiting.length <= this.size && !this.ended) {
       await new Promise<void>((resolve) => {
         this.wakeTaker = resolve;
@@ -497,7 +502,9 @@ export class StreamWindows {
       });
       this.wakeTaker = undefined;
     }
-    if (this.failure !== undefined) throw new StreamBrokeOff(this.failure.error);
+    if (this.failure !== undefined && (this.waiting.length <= this.size || this.cancelled || signal?.aborted === true)) {
+      throw new StreamBrokeOff(this.failure.error);
+    }
     const triples = this.waiting.splice(0, this.size);
     for (const triple of triples) this.waitingBytes -= tripleHeapBytes(triple);
     const from = this.handed;
