@@ -77,10 +77,12 @@ jobs:
       # or network error can't pass as a rejection.
       - name: Check that a server.json without a name is rejected
         run: |
-          set -uo pipefail
+          set -euo pipefail
           jq 'del(.name)' server.json > "$RUNNER_TEMP/broken-server.json"
-          output=$(./mcp-publisher validate "$RUNNER_TEMP/broken-server.json" 2>&1)
-          status=$?
+          # The validate call is expected to fail: capture its exit code
+          # instead of letting `set -e` end the step.
+          status=0
+          output=$(./mcp-publisher validate "$RUNNER_TEMP/broken-server.json" 2>&1) || status=$?
           echo "$output"
           if [ "$status" -eq 0 ]; then
             echo "mcp-publisher accepted a server.json without a name" >&2
