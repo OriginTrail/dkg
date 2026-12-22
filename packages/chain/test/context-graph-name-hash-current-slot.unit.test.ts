@@ -12,7 +12,7 @@ import {
   DEFAULT_RPC_REQUEST_GOVERNOR_POLICY,
   RpcRequestGovernor,
 } from '../src/rpc-request-governor.js';
-import { withRpcRequestContext } from '../src/rpc-request-transport.js';
+import { activeRpcRequestAbortSignal, withRpcRequestContext } from '../src/rpc-request-transport.js';
 import {
   callsForMethod,
   deferred,
@@ -60,8 +60,8 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
     expect(slotCalls.map((call) => BigInt(call[3][0])).sort()).toEqual([
       1n, 2n, 3n, 3n, 4n, 5n,
     ]);
-    expect(slotReader.mock.calls.filter((call) => call[1] instanceof AbortSignal)).toHaveLength(5);
-    expect(slotReader.mock.calls.filter((call) => call[1] === undefined)).toHaveLength(1);
+    expect(slotReader.mock.calls.filter((call) => call[2] === slotReader.mock.calls[0]![2])).toHaveLength(5);
+    expect(slotReader.mock.calls.filter((call) => call[2] !== slotReader.mock.calls[0]![2])).toHaveLength(1);
     expect(resolveContractDeployBlock).not.toHaveBeenCalled();
     expect(queryEventLogsPage).not.toHaveBeenCalled();
   });
@@ -90,11 +90,11 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
     await expect(adapter.resolveContextGraphIdByNameHash(NAME_HASH)).resolves.toBe(2n);
 
     const rangeReads = slotReader.mock.calls.filter(
-      (call) => call[1] instanceof AbortSignal,
+      (call) => call[2] === enumerationSnapshot,
     );
     expect(rangeReads).toHaveLength(2);
     expect(rangeReads.every((call) => call[2] === enumerationSnapshot)).toBe(true);
-    const exactRead = slotReader.mock.calls.find((call) => call[1] === undefined);
+    const exactRead = slotReader.mock.calls.find((call) => call[2] === verificationSnapshot);
     expect(exactRead?.[2]).toBe(verificationSnapshot);
   });
 
@@ -184,17 +184,63 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
     expect(isRpcRequestGovernorQueueFullError(await result.catch(error => error))).toBe(mode === 'local');
   });
 
+  it.each(['all local', 'revert', 'answered'])('requires unanimous registry high-water refusal (%s)', async mode => {
+    const first = {}, second = {};
+    const local = Object.assign(new Error('not sent'), { code: 'RPC_REQUEST_GOVERNOR_QUEUE_FULL' });
+    const revert = Object.assign(new Error('execution reverted'), { code: 'CALL_EXCEPTION' });
+    const { adapter, getNameHash } = providerQuorumFixture({
+      providers: [first, second],
+      readHighWater: provider => {
+        if (provider === first || mode === 'all local') throw local;
+        if (mode === 'revert') throw revert;
+        return 1n;
+      },
+    });
+    const lookup = adapter.resolveContextGraphIdByNameHash(NAME_HASH);
+    if (mode === 'all local') await expect(lookup).rejects.toBe(local);
+    else {
+      await expect(lookup).rejects.toThrow('mixed registry high-water');
+      if (mode === 'revert') await expect(lookup).rejects.toMatchObject({ cause: revert });
+    }
+    expect(getNameHash).not.toHaveBeenCalled();
+  });
+
+  it.each(['range', 'verification'])('returns the original covering-provider refusal during %s', async phase => {
+    let boundary = 0;
+    const local = Object.assign(new Error('not sent'), { code: 'RPC_REQUEST_GOVERNOR_QUEUE_FULL' });
+    const { adapter, getNameHash } = providerQuorumFixture({
+      providers: [{}],
+      readHighWater: () => { boundary++; return 1n; },
+      readNameHash: () => {
+        if (phase === 'verification' && boundary === 1) return NAME_HASH;
+        throw local;
+      },
+    });
+    await expect(adapter.resolveContextGraphIdByNameHash(NAME_HASH)).rejects.toBe(local);
+    expect(getNameHash).toHaveBeenCalledTimes(phase === 'range' ? 1 : 2);
+  });
+
   it.each(['range', 'verification'])('prefers a provider failure to a sibling refusal during %s', async phase => {
     const { adapter, fence } = fixture([NAME_HASH, OTHER_HASH]);
-    const read = fence.readCurrentNameHash.bind(fence);
+    const range = providerHighWaterSnapshot([[{}, 2n]]);
+    const verification = providerHighWaterSnapshot([[{}, 2n]]);
+    vi.spyOn(fence, 'loadProviderHighWaters').mockResolvedValueOnce(range).mockResolvedValueOnce(verification);
     const failure = new Error('provider returned invalid data');
-    vi.spyOn(fence, 'readCurrentNameHash').mockImplementation(async (id, signal, snapshot) => {
-      if (phase === 'verification' && signal) return read(id, signal, snapshot);
+    const pending = deferred<string>(), started = deferred<AbortSignal>();
+    vi.spyOn(fence, 'readCurrentNameHash').mockImplementation(async (id, _signal, snapshot) => {
+      if (snapshot !== (phase === 'range' ? range : verification)) return id === 1n ? NAME_HASH : OTHER_HASH;
       if (id === 1n) throw Object.assign(new Error('not sent'), { code: 'RPC_REQUEST_GOVERNOR_QUEUE_FULL' });
-      await Promise.resolve();
-      throw failure;
+      const effective = activeRpcRequestAbortSignal()!;
+      started.resolve(effective);
+      effective.addEventListener('abort', () => pending.reject(effective.reason), { once: true });
+      return pending.promise;
     });
-    await expect(adapter.resolveContextGraphIdsByNameHashes([NAME_HASH, OTHER_HASH])).rejects.toBe(failure);
+    const lookup = adapter.resolveContextGraphIdsByNameHashes([NAME_HASH, OTHER_HASH]);
+    const rejected = expect(lookup).rejects.toBe(failure);
+    const signal = await started.promise;
+    await new Promise(resolve => setImmediate(resolve));
+    try { expect(signal.aborted).toBe(false); } finally { pending.reject(failure); }
+    await rejected;
   });
 
   it('fails closed when same-high-water RPCs disagree on a current slot', async () => {
@@ -681,7 +727,7 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
       new Error('all RPC endpoints failed getNameHash(2)'),
       { code: 'RPC_TIMEOUT' },
     );
-    const slotReader = vi.spyOn(fence, 'readCurrentNameHash');
+    const observedSignals: AbortSignal[] = [];
     readContractWithOptions.mockImplementation(async (
       _contract: unknown,
       _label: string,
@@ -691,6 +737,7 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
     ) => {
       if (method === 'getLatestContextGraphId') return 4n;
       if (BigInt(args[0] as bigint) === 2n) throw failure;
+      observedSignals.push(activeRpcRequestAbortSignal()!);
       await new Promise<void>((resolve) => setTimeout(resolve, 100));
       return BigInt(args[0] as bigint) === 3n ? NAME_HASH : ethers.ZeroHash;
     });
@@ -699,9 +746,6 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
       /insufficient covering RPC quorum.*0 of 1 backends responded, need 1/i,
     );
     expect(fence.currentSlotRevision).toBe(0);
-    const observedSignals = slotReader.mock.calls
-      .map((call) => call[1])
-      .filter((signal): signal is AbortSignal => signal instanceof AbortSignal);
     expect(observedSignals).not.toHaveLength(0);
     expect(observedSignals.every((signal) => signal.aborted)).toBe(true);
   });

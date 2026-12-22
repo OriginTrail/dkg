@@ -922,9 +922,9 @@ describe('GH #1098 — VM reconcile sweep self-primes onChainId for a pre-subscr
       _onChainCgId: bigint,
       _ordinal: number,
       _headBlock: number | undefined,
-      options: { revalidateTarget?: () => Promise<boolean> },
+      options: { revalidateTarget?: (ordinal: number) => Promise<boolean> },
     ) => {
-      expect(await options.revalidateTarget?.()).toBe(true);
+      expect(await options.revalidateTarget?.(_ordinal)).toBe(true);
       return { status: 'reconciled' as const, blockNumber: 1 };
     });
     (internals as any).reconcileChainOrdinal = reconcileOrdinal;
@@ -1278,7 +1278,7 @@ describe('GH #1098 — VM reconcile sweep self-primes onChainId for a pre-subscr
       selected,
       target,
       (internals as any).workLifetime.generation,
-    )).resolves.toBe(false);
+    )).resolves.toBe('stale');
     expect(resolveOnChainId).toHaveBeenCalledTimes(2);
     expect(internals.subscribedContextGraphs.size).toBe(0);
   });
@@ -1309,7 +1309,7 @@ describe('GH #1098 — VM reconcile sweep self-primes onChainId for a pre-subscr
       selected,
       target,
       (internals as any).workLifetime.generation,
-    )).resolves.toBe(false);
+    )).resolves.toBe('stale');
 
     expect(target).toMatchObject({ kind: 'rfc64-selected', onChainId: '298' });
     expect(index.resolveFinalizedContextGraphAuthoritySnapshotsByNameHashes)

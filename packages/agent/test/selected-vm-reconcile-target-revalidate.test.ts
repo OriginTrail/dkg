@@ -23,7 +23,7 @@
  * index reader is stubbed.
  */
 import { describe, expect, it, vi } from 'vitest';
-import { VmReconcileRefusedSliceReads } from '../src/internal/vm-reconcile-local-rpc-refusal.js';
+import { bindingAllowsOrdinal, type VmBindingCheck, VmReconcileRefusedSliceReads } from '../src/internal/vm-reconcile-local-rpc-refusal.js';
 import { ChainRpcTransportError, type ContextGraphAuthoritySnapshot } from '@origintrail-official/dkg-chain';
 import {
   ContextGraphOnChainIdUnresolvedError,
@@ -53,8 +53,7 @@ interface VmReconcileTargetHost {
     target: unknown,
     lifecycleGeneration: number,
     signal?: AbortSignal,
-    onReadFailure?: (error: unknown) => void,
-  ): Promise<boolean>;
+  ): Promise<VmBindingCheck>;
 }
 
 function host(fixture: Fixture): VmReconcileTargetHost {
@@ -248,14 +247,12 @@ describe('revalidateVmReconcileTarget subscription binding proof', () => {
     const fixture = selectedFixture();
     const target = reverseBoundTarget(fixture);
     const controller = new AbortController();
-    const report = vi.fn();
     installFinalizedIndex(fixture, async () => {
       if (end === 'abort') controller.abort();
       else fixture.agent.contextGraphBindingState.invalidate(LOCAL_ID);
       throw new ChainRpcTransportError('RPC_REQUEST_GOVERNOR_QUEUE_FULL', 'local refusal');
     });
-    expect(await host(fixture).revalidateVmReconcileTarget(LOCAL_ID, target, 0, controller.signal, report)).toBe(false);
-    expect(report).not.toHaveBeenCalled();
+    expect(await host(fixture).revalidateVmReconcileTarget(LOCAL_ID, target, 0, controller.signal)).toBe('stale');
   });
 
   it.each(['RPC_REQUEST_GOVERNOR_QUEUE_FULL', 'RPC_TIMEOUT'] as const)(
@@ -265,8 +262,9 @@ describe('revalidateVmReconcileTarget subscription binding proof', () => {
       const reads = new VmReconcileRefusedSliceReads();
       const failure = new ChainRpcTransportError(code, 'authority request failed');
       installFinalizedIndex(fixture, async () => { throw failure; });
-      await expect(host(fixture).revalidateVmReconcileTarget(LOCAL_ID, target, 0, undefined, e => reads.ordinalFailed(e, 0)))
-        .resolves.toBe(false);
+      const check = await host(fixture).revalidateVmReconcileTarget(LOCAL_ID, target, 0);
+      expect(check).toEqual({ readFailure: failure });
+      expect(bindingAllowsOrdinal(check, 0, reads)).toBe(false);
       const local = code === 'RPC_REQUEST_GOVERNOR_QUEUE_FULL';
       expect(reads.met).toBe(local);
       expect(reads.askAgainFor({ visited: 5, outstanding: 3 })).toBeUndefined();
@@ -282,9 +280,8 @@ describe('revalidateVmReconcileTarget subscription binding proof', () => {
     fixture.resolveContextGraphIdByNameHash.mockResolvedValueOnce(ON_CHAIN_ID).mockRejectedValueOnce(failure);
     const target = await host(fixture).resolveSelectedVmReconcileTarget(LOCAL_ID, () => true);
     const reads = new VmReconcileRefusedSliceReads();
-    expect(await host(fixture).revalidateVmReconcileTarget(
-      LOCAL_ID, target, 0, undefined, error => reads.ordinalFailed(error, 3),
-    )).toBe(false);
+    const check = await host(fixture).revalidateVmReconcileTarget(LOCAL_ID, target, 0);
+    expect(bindingAllowsOrdinal(check, 3, reads)).toBe(false);
     expect(fixture.resolveContextGraphIdByNameHash).toHaveBeenCalledTimes(2);
     expect(reads.askAgainFor({ visited: 1, outstanding: 1 })).toBe(local ? failure : undefined);
   });
@@ -298,8 +295,8 @@ describe('revalidateVmReconcileTarget subscription binding proof', () => {
     });
     Object.assign(fixture.agent, { resolveCurrentNameHashContextGraphBinding: read });
     const reads = new VmReconcileRefusedSliceReads();
-    const check = () => host(fixture).revalidateVmReconcileTarget(
-      LOCAL_ID, target, 0, undefined, error => reads.ordinalFailed(error, 0),
+    const check = async () => bindingAllowsOrdinal(
+      await host(fixture).revalidateVmReconcileTarget(LOCAL_ID, target, 0), 0, reads,
     );
     await expect(check()).resolves.toBe(false);
     expect(reads.askAgainFor({ visited: 1, outstanding: 1 })).toBe(refused);
@@ -329,7 +326,7 @@ describe('revalidateVmReconcileTarget subscription binding proof', () => {
     });
 
     await expect(host(fixture).revalidateVmReconcileTarget(LOCAL_ID, target, 0))
-      .resolves.toBe(true);
+      .resolves.toBe('current');
 
     expect(resolveSnapshots).not.toHaveBeenCalled();
     expect(whenIdle).not.toHaveBeenCalled();
@@ -345,7 +342,7 @@ describe('revalidateVmReconcileTarget subscription binding proof', () => {
     );
 
     await expect(host(fixture).revalidateVmReconcileTarget(LOCAL_ID, target, 0))
-      .resolves.toBe(true);
+      .resolves.toBe('current');
 
     // Unlike the authoritative case, this binding DOES cost a finalized read.
     expect(resolveSnapshots).toHaveBeenCalledTimes(1);
@@ -367,7 +364,7 @@ describe('revalidateVmReconcileTarget subscription binding proof', () => {
     );
 
     await expect(host(fixture).revalidateVmReconcileTarget(LOCAL_ID, target, 0))
-      .resolves.toBe(false);
+      .resolves.toBe('stale');
 
     expect(resolveSnapshots).toHaveBeenCalledTimes(1);
   });
@@ -378,7 +375,7 @@ describe('revalidateVmReconcileTarget subscription binding proof', () => {
     const { resolveSnapshots } = installFinalizedIndex(fixture, async () => new Map());
 
     await expect(host(fixture).revalidateVmReconcileTarget(LOCAL_ID, target, 0))
-      .resolves.toBe(false);
+      .resolves.toBe('stale');
 
     expect(resolveSnapshots).toHaveBeenCalledTimes(1);
   });
@@ -398,7 +395,7 @@ describe('revalidateVmReconcileTarget subscription binding proof', () => {
     );
 
     await expect(host(fixture).revalidateVmReconcileTarget(LOCAL_ID, target, 0))
-      .resolves.toBe(false);
+      .resolves.toBe('stale');
 
     expect(resolveSnapshots).toHaveBeenCalledTimes(1);
     expect(whenIdle).toHaveBeenCalledTimes(1);
@@ -418,7 +415,7 @@ describe('revalidateVmReconcileTarget subscription binding proof', () => {
     );
 
     await expect(host(fixture).revalidateVmReconcileTarget(LOCAL_ID, target, 0))
-      .resolves.toBe(false);
+      .resolves.toBe('stale');
 
     expect(resolveSnapshots).toHaveBeenCalledTimes(1);
     expect(whenIdle).toHaveBeenCalledTimes(1);

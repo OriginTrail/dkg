@@ -194,3 +194,14 @@ export function askVmReconcileAgainAfterLocalRpcRefusal(input: {
   );
   return true;
 }
+
+export type VmBindingCheck = 'current' | 'stale' | { readonly readFailure: unknown };
+
+export function bindingAllowsOrdinal(
+  check: VmBindingCheck,
+  ordinal: number,
+  refusedReads?: VmReconcileRefusedSliceReads,
+): boolean {
+  if (typeof check === 'object') refusedReads?.ordinalFailed(check.readFailure, ordinal);
+  return check === 'current';
+}

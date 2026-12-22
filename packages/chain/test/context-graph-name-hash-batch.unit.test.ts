@@ -147,10 +147,12 @@ describe('bounded Context Graph name-hash batch resolution', () => {
 
     it.each(['duplicate', 'reorg'] as const)('rejects a %s during positive verification without committing slots', async (change) => {
       const scenario = fixture([NAME_HASH]);
+      let range: unknown;
       const read = scenario.fence.readCurrentNameHash.bind(scenario.fence);
       vi.spyOn(scenario.fence, 'readCurrentNameHash').mockImplementation(async (...args) => {
         const result = await read(...args);
-        if (args[1] === undefined) {
+        range ??= args[2];
+        if (args[2] !== range) {
           if (change === 'duplicate') {
             scenario.hashes.set(2n, NAME_HASH);
             scenario.setLatestId(2n);
@@ -210,10 +212,12 @@ describe('bounded Context Graph name-hash batch resolution', () => {
 
   it('rechecks the current head after all positive batch bindings are verified', async () => {
     const scenario = fixture([NAME_HASH, OTHER_HASH]);
+    let range: unknown;
     const original = scenario.fence.readCurrentNameHash.bind(scenario.fence);
     vi.spyOn(scenario.fence, 'readCurrentNameHash').mockImplementation(async (...args) => {
       const result = await original(...args);
-      if (args[1] === undefined) scenario.setAnchorHash(`0x${'55'.repeat(32)}`);
+      range ??= args[2];
+      if (args[2] !== range) scenario.setAnchorHash(`0x${'55'.repeat(32)}`);
       return result;
     });
     await expect(scenario.adapter.resolveContextGraphIdsByNameHashes([NAME_HASH, OTHER_HASH]))
@@ -224,9 +228,11 @@ describe('bounded Context Graph name-hash batch resolution', () => {
     const names = Array.from({ length: 12 }, (_, n) => hash(n + 1));
     const scenario = fixture(names);
     let active = 0;
+    let range: unknown;
     let maximum = 0;
-    vi.spyOn(scenario.fence, 'readCurrentNameHash').mockImplementation(async (id, signal) => {
-      if (signal === undefined) {
+    vi.spyOn(scenario.fence, 'readCurrentNameHash').mockImplementation(async (id, _signal, snapshot) => {
+      range ??= snapshot;
+      if (snapshot !== range) {
         active += 1;
         maximum = Math.max(maximum, active);
         await new Promise((resolve) => setTimeout(resolve, 1));

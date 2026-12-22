@@ -397,7 +397,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
 
   // A local refusal stops admission. Allow already-started siblings to
   // report stronger evidence before deciding whether a local retry is safe.
-  private async runSlotReads(count: number, limit: number, read: (index: number, signal: AbortSignal) => Promise<void>) {
+  private async runSlotReads(count: number, limit: number, read: (index: number) => Promise<void>) {
     const stop = new AbortController();
     let next = 0;
     let refusal: unknown;
@@ -405,7 +405,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
       while (!refusal && next < count) {
         activeRpcRequestAbortSignal()?.throwIfAborted();
         try {
-          await read(next++, stop.signal);
+          await read(next++);
         } catch (error) {
           if (!isRpcRequestGovernorQueueFullError(error)) throw error;
           refusal = error;
@@ -431,9 +431,9 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
   ): Promise<readonly ContextGraphNameHashSlot[]> {
     const slots: ContextGraphNameHashSlot[] = [];
     await this.runSlotReads(Number(lastId - firstId + 1n), CONTEXT_GRAPH_NAME_HASH_ENUMERATION_CONCURRENCY,
-      async (index, signal) => {
+      async index => {
         const id = firstId + BigInt(index);
-        slots.push({ id, nameHash: await this.readCurrentNameHash(id, signal, highWaterSnapshot) });
+        slots.push({ id, nameHash: await this.readCurrentNameHash(id, undefined, highWaterSnapshot) });
       });
     return slots;
   }
@@ -501,6 +501,14 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     const failures = reads.filter(
       (result): result is PromiseRejectedResult => result.status === 'rejected',
     );
+    const local = failures.filter(failure => isRpcRequestGovernorQueueFullError(failure.reason));
+    if (local.length) {
+      if (local.length === reads.length) throw local[0]!.reason;
+      const other = failures.find(failure => !isRpcRequestGovernorQueueFullError(failure.reason));
+      // A partial boundary cannot prove this entire lookup stayed local.
+      throw new Error('resolveContextGraphIdByNameHash: mixed registry high-water outcomes',
+        { cause: other?.reason });
+    }
     const retryLater = failures.find(
       (failure) => classifyRpcRetryDisposition(failure.reason) === 'retry-later',
     );
@@ -917,16 +925,12 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
         provider,
       ).getNameHash(contextGraphId) as Promise<string>,
     );
-    const raw: string = await withRpcRequestTimeout(
+    const read = () => withRpcRequestTimeout(
       CONTEXT_GRAPH_NAME_HASH_GOVERNED_READ_TIMEOUT_MS,
       `resolveContextGraphIdByNameHash current-slot getNameHash(${contextGraphId.toString()})`,
-      () => {
-        const physicalRead = signal
-          ? withRpcRequestContext({ signal }, startRead)
-          : startRead();
-        return waitForContextGraphSlotRead(physicalRead, signal);
-      },
+      startRead,
     );
+    const raw = await (signal ? withRpcRequestContext({ signal }, read) : read());
     return !raw || raw === ethers.ZeroHash ? null : raw.toLowerCase();
   }
 }
@@ -988,21 +992,4 @@ function appendContextGraphNameHashSlots(
     ids.push(slot.id);
     idsByHash.set(normalized, ids);
   }
-}
-
-function waitForContextGraphSlotRead<T>(
-  work: Promise<T>,
-  signal: AbortSignal | undefined,
-): Promise<T> {
-  if (!signal) return work;
-  signal.throwIfAborted();
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(
-      signal.reason instanceof Error
-        ? signal.reason
-        : Object.assign(new Error('Context Graph slot read aborted'), { name: 'AbortError' }),
-    );
-    signal.addEventListener('abort', onAbort, { once: true });
-    work.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
-  });
 }

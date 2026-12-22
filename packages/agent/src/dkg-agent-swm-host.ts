@@ -289,7 +289,7 @@ import {
   VmReconcileReadAuthorityUnansweredError,
 } from './internal/vm-reconcile-read-authority.js';
 import {
-  askVmReconcileAgainAfterLocalRpcRefusal,
+  askVmReconcileAgainAfterLocalRpcRefusal, bindingAllowsOrdinal, type VmBindingCheck,
   VmReconcileLocalRpcRefusalError,
   VmReconcileRefusedSliceReads,
 } from './internal/vm-reconcile-local-rpc-refusal.js';
@@ -646,7 +646,7 @@ type VmReconcileOrdinalOptions = {
   /** Re-check a captured local/on-chain binding around slow fetch work. */
   isTargetCurrent?: () => boolean;
   /** Re-prove operation-local selected bindings immediately before materialization. */
-  revalidateTarget?: () => Promise<boolean>;
+  revalidateTarget?: (ordinal: number) => Promise<boolean>;
   /**
    * Take the coherent version snapshot that lets a re-run of this ordinal at
    * the same finalized block skip its chain reads. A forward catch-up walk
@@ -4963,36 +4963,34 @@ export class SwmHostModeMethods extends DKGAgentBase {
     target: VmReconcileTarget,
     lifecycleGeneration: number,
     signal?: AbortSignal,
-    onReadFailure?: (error: unknown) => void,
-  ): Promise<boolean> {
+  ): Promise<VmBindingCheck> {
     const current = () => this.isVmReconcileTargetCurrent(localCgId, target, lifecycleGeneration);
-    if (!current()) return false;
-    if (target.kind === 'subscription' && target.bindingKind === 'authoritative') return true;
+    if (!current()) return 'stale';
+    if (target.kind === 'subscription' && target.bindingKind === 'authoritative') return 'current';
     try {
       const finalized = await this.resolveFinalizedVmReconcileBinding(localCgId, current, signal);
       if (finalized.kind !== 'legacy-current') {
         return finalized.kind === 'resolved'
           && finalized.onChainId === target.onChainId
           && finalized.nameHash === target.nameHash
-          && current();
+          && current() ? 'current' : 'stale';
       }
       if (target.kind === 'subscription') {
         const resolved = await this.resolveCurrentNameHashContextGraphBinding(localCgId, { signal });
         return resolved?.provenance === 'reverse-name-hash'
           && resolved.onChainId === target.onChainId
           && resolved.nameHash === target.nameHash
-          && current();
+          && current() ? 'current' : 'stale';
       }
       const resolveByNameHash = this.chain.resolveContextGraphIdByNameHash;
-      if (typeof resolveByNameHash !== 'function') return false;
+      if (typeof resolveByNameHash !== 'function') return 'stale';
       const resolved = await raceVmReconcileAbort(
         resolveByNameHash.call(this.chain, target.nameHash, { signal }),
         signal,
       );
-      return resolved?.toString() === target.onChainId && current();
+      return resolved?.toString() === target.onChainId && current() ? 'current' : 'stale';
     } catch (error) {
-      if (!signal?.aborted && current()) onReadFailure?.(error);
-      return false;
+      return signal?.aborted || !current() ? 'stale' : { readFailure: error };
     }
   }
 
@@ -5012,8 +5010,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
       lifecycleGeneration,
       capturedCursor,
     );
-    const revalidateTarget = (ordinal: number) => this.revalidateVmReconcileTarget(
-      localCgId, target, lifecycleGeneration, signal, error => refusedReads?.ordinalFailed(error, ordinal),
+    const revalidateTarget = async (ordinal: number) => bindingAllowsOrdinal(
+      await this.revalidateVmReconcileTarget(localCgId, target, lifecycleGeneration, signal), ordinal, refusedReads,
     );
     return {
       getKCCount: async (cg) => {
@@ -5042,7 +5040,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       reconcileOrdinal: (lcg, ocg, ordinal, headBlock, context) =>
         this.reconcileChainOrdinal(lcg, ocg, ordinal, headBlock, {
           isTargetCurrent,
-          revalidateTarget: () => revalidateTarget(ordinal),
+          revalidateTarget,
           onUnresolvable: error => refusedReads?.ordinalFailed(error, ordinal),
           rememberFinalizedEvidence: context === undefined
             || context.headOrdinal - ordinal <= DKGAgentBase.VM_RECONCILE_BATCH_SIZE,
@@ -6264,7 +6262,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         headBlock,
         {
           isTargetCurrent: isRecoveryCurrent,
-          revalidateTarget: revalidateTarget && (() => revalidateTarget(attempt.entry.target.ordinal)),
+          revalidateTarget,
         },
       ),
     );
@@ -7112,7 +7110,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       if (options.isTargetCurrent && !options.isTargetCurrent()) return false;
       if (!options.revalidateTarget) return true;
       try {
-        return await options.revalidateTarget();
+        return await options.revalidateTarget(ordinal);
       } catch {
         return false;
       }
