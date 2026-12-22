@@ -1,0 +1,367 @@
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { MemoryLayer, readGraphIri, readScope } from '@origintrail-official/dkg-core';
+import { openBlazegraphSelectStream } from '../src/adapters/blazegraph-select-stream.js';
+import type { ReadGraphStreamingAdapter, SelectRowStream } from '../src/read-graph/adapter-contract.js';
+import { ReadGraphBuildTrace } from '../src/read-graph/build-trace.js';
+import { MemberStreamCopy, StreamWindows, type MemberWindowCopyContext, type StreamKeepAlive } from '../src/read-graph/member-window-copy.js';
+import type { MemberTriple } from '../src/read-graph/member-windows.js';
+import type { QueryResult, TripleStore } from '../src/triple-store.js';
+
+type StreamWindow = Awaited<ReturnType<StreamWindows['take']>>;
+
+const row = (i: number) => ({ s: `urn:s${i}`, p: 'urn:p', o: `"${i}"` });
+const triple = (i: number): MemberTriple => [`urn:s${i}`, 'urn:p', `"${i}"`];
+const triples = (from: number, to: number) => Array.from({ length: to - from }, (_, i) => triple(from + i));
+/** A batch every 5 s, as by default, with a cap the tests reach; and no keep-alive. */
+const KEEP: StreamKeepAlive = { intervalMs: 5_000, rows: 5_000 };
+const OFF: StreamKeepAlive = { intervalMs: 5_000, rows: 0 };
+
+/** Let every promise chain that waits on no timer run to where it waits. */
+const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+/** Let `count` keep-alive waits of 5 s pass, each with what it starts. */
+async function waits(count: number): Promise<void> {
+  for (let wait = 0; wait < count; wait += 1) {
+    await vi.advanceTimersByTimeAsync(5_000);
+    await settle();
+  }
+}
+
+/**
+ * A streamed read of `total` rows in the store's order, handed over in batches of the size asked, or of `batch`, as the
+ * consumer takes them. With `breakAt` it breaks off there, as a store that closed the connection.
+ */
+function fakeRead(total: number, { batch, breakAt }: { batch?: number; breakAt?: number } = {}) {
+  const seen = { rows: 0, batches: 0, cancelled: false, ended: false };
+  const stream: SelectRowStream = {
+    async read(size, consume) {
+      try {
+        const step = batch ?? size;
+        for (let at = 0; at < total && !seen.cancelled; at += step) {
+          if (breakAt !== undefined && at >= breakAt) throw new TypeError('terminated', { cause: new Error('other side closed') });
+          const rows = Array.from({ length: Math.min(step, total - at) }, (_, i) => row(at + i));
+          seen.rows += rows.length;
+          seen.batches += 1;
+          await consume(rows);
+        }
+        return seen.rows;
+      } finally {
+        seen.ended = true;
+      }
+    },
+    async cancel() {
+      seen.cancelled = true;
+    },
+  };
+  return { stream, seen };
+}
+
+/** Each window taken: where it starts, its size, its first triple and the one after it. */
+const shape = ({ triples: taken, next, from }: StreamWindow) => ({ from, size: taken.length, first: taken[0], next });
+
+describe('read-graph member stream keep-alive', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('reads one more batch every interval while the copy works on a window', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const { stream, seen } = fakeRead(20_000);
+    const windows = new StreamWindows(stream, 2_500, KEEP);
+    expect(shape(await windows.take())).toEqual({ from: 0, size: 2_500, first: triple(0), next: triple(2_500) });
+    await settle();
+    // The read stops once more than a window waits; the copy takes minutes over its window.
+    expect(seen.rows).toBe(3_000);
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(4_999);
+    await settle();
+    expect(seen.rows).toBe(3_000);
+    // The first wait reads on to more than a window, as the copy's next take would; then one batch a wait.
+    await vi.advanceTimersByTimeAsync(1);
+    await settle();
+    expect(seen.rows).toBe(6_000);
+    for (const rows of [7_000, 8_000, 9_000]) {
+      await waits(1);
+      expect(seen.rows).toBe(rows);
+    }
+    // The rows read meanwhile come in the read's order, as the copy takes them.
+    const later: StreamWindow[] = [];
+    for (let window = await windows.take(); ; window = await windows.take()) {
+      later.push(window);
+      if (window.next === undefined) break;
+    }
+    expect(later.map(({ from }) => from)).toEqual([2_500, 5_000, 7_500, 10_000, 12_500, 15_000, 17_500]);
+    expect(later.flatMap(({ triples: taken }) => taken)).toEqual(triples(2_500, 20_000));
+  });
+
+  it('stops at its cap of rows beyond a window, and reads on once the copy takes rows', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const { stream, seen } = fakeRead(20_000);
+    const windows = new StreamWindows(stream, 2_500, KEEP);
+    await windows.take();
+    await waits(5);
+    // 7,500 rows wait: a window and the cap of 5,000 beyond it. No wait is set, and none reads more.
+    expect(seen.rows).toBe(10_000);
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await settle();
+    expect(seen.rows).toBe(10_000);
+    // The copy takes the next window from the rows that wait: the read is below its cap, and goes on.
+    expect(shape(await windows.take())).toEqual({ from: 2_500, size: 2_500, first: triple(2_500), next: triple(5_000) });
+    expect(vi.getTimerCount()).toBe(1);
+    await waits(1);
+    expect(seen.rows).toBe(11_000);
+  });
+
+  it('reads as it did before for a copy that takes each window within the interval', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const run = async (keepAlive: StreamKeepAlive) => {
+      const { stream, seen } = fakeRead(12_345);
+      const windows = new StreamWindows(stream, 2_500, keepAlive);
+      const taken: StreamWindow[] = [];
+      const read: number[] = [];
+      for (;;) {
+        const window = await windows.take();
+        await settle();
+        taken.push(window);
+        read.push(seen.rows);
+        if (window.next === undefined) break;
+        await vi.advanceTimersByTimeAsync(4_999);
+        await settle();
+      }
+      return { taken, read };
+    };
+    const kept = await run(KEEP);
+    expect(kept.taken.map(shape)).toEqual([
+      { from: 0, size: 2_500, first: triple(0), next: triple(2_500) },
+      { from: 2_500, size: 2_500, first: triple(2_500), next: triple(5_000) },
+      { from: 5_000, size: 2_500, first: triple(5_000), next: triple(7_500) },
+      { from: 7_500, size: 2_500, first: triple(7_500), next: triple(10_000) },
+      { from: 10_000, size: 2_345, first: triple(10_000), next: undefined },
+    ]);
+    expect(kept.taken.flatMap(({ triples: taken }) => taken)).toEqual(triples(0, 12_345));
+    // Each take reads until more than a window waits, and no more.
+    expect(kept.read).toEqual([3_000, 6_000, 8_000, 11_000, 12_345]);
+    expect(await run(OFF)).toEqual(kept);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('clears its wait when the copy cancels the read, and when the read ends', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const { stream, seen } = fakeRead(20_000);
+    const windows = new StreamWindows(stream, 2_500, KEEP);
+    await windows.take();
+    await settle();
+    expect(vi.getTimerCount()).toBe(1);
+    await windows.cancel();
+    expect(vi.getTimerCount()).toBe(0);
+    await settle();
+    expect(seen).toMatchObject({ rows: 3_000, cancelled: true, ended: true });
+    await vi.advanceTimersByTimeAsync(60_000);
+    await settle();
+    expect(seen.rows).toBe(3_000);
+    expect(vi.getTimerCount()).toBe(0);
+
+    // A read that ends while it is held back: one that does not wait for its last batch to be taken.
+    let fail!: () => void;
+    const failing = new Promise<void>((resolve) => { fail = resolve; });
+    const broken = new TypeError('terminated');
+    const ending: SelectRowStream = {
+      async read(_, consume) {
+        await consume([row(0), row(1)]);
+        void consume([row(2), row(3)]);
+        await failing;
+        throw broken;
+      },
+      async cancel() {},
+    };
+    const ended = new StreamWindows(ending, 3, KEEP);
+    await settle();
+    expect(vi.getTimerCount()).toBe(1);
+    fail();
+    await settle();
+    expect(vi.getTimerCount()).toBe(0);
+    await expect(ended.take()).rejects.toMatchObject({ message: 'A streamed read broke off', cause: broken });
+
+    // A read that ends with a batch the keep-alive took: its last window follows.
+    const short = fakeRead(3_500);
+    const last = new StreamWindows(short.stream, 2_500, KEEP);
+    expect(shape(await last.take())).toEqual({ from: 0, size: 2_500, first: triple(0), next: triple(2_500) });
+    await waits(1);
+    expect(short.seen).toMatchObject({ rows: 3_500, ended: true });
+    expect(vi.getTimerCount()).toBe(0);
+    expect(await last.take()).toEqual({ triples: triples(2_500, 3_500), next: undefined, from: 2_500 });
+  });
+
+  it('hands the copy a read that broke off in a keep-alive read as before, and the copy reads the graph again', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    // The read breaks off at row 6,000, in the second batch the keep-alive takes; a full window waits then.
+    const { stream, seen } = fakeRead(20_000, { breakAt: 6_000 });
+    const windows = new StreamWindows(stream, 2_500, KEEP);
+    await windows.take();
+    await waits(2);
+    expect(seen).toMatchObject({ rows: 6_000, ended: true });
+    expect(vi.getTimerCount()).toBe(0);
+    await expect(windows.take()).rejects.toMatchObject({ message: 'A streamed read broke off', cause: expect.objectContaining({ message: 'terminated' }) });
+
+    // The copy: windows of six triples, the first read breaking off while the copy waits after its first window.
+    const graph = 'urn:graph:big';
+    const readGraph = readGraphIri({ scope: readScope('keepalive'), layer: MemoryLayer.VerifiableMemory });
+    const reads: Array<ReturnType<typeof fakeRead>> = [];
+    const streaming: ReadGraphStreamingAdapter = {
+      async streamSelect() {
+        reads.push(fakeRead(20, { batch: 5, breakAt: reads.length === 0 ? 15 : undefined }));
+        return reads.at(-1)!.stream;
+      },
+    };
+    const queries: string[] = [];
+    const sent: string[] = [];
+    // Every count names one triple, which the read graph holds.
+    const store = {
+      async query(sparql: string): Promise<QueryResult> {
+        queries.push(sparql);
+        return { type: 'bindings', bindings: [{ n: '"1"' }] };
+      },
+    } as unknown as TripleStore;
+    const trace = new ReadGraphBuildTrace();
+    const context: MemberWindowCopyContext = {
+      store, options: {}, readGraph, fence: { state: 'building', generation: 1 }, budget: 6, send: async (update) => { sent.push(update); }, trace,
+    };
+    const copy = new MemberStreamCopy(context, graph, streaming);
+    expect(await copy.advance()).toBe(false);
+    expect(sent).toHaveLength(1);
+    // While the copy waits for its next hold, the keep-alive reads on, and the read breaks off.
+    await waits(2);
+    expect(reads[0]!.seen).toMatchObject({ rows: 15, ended: true });
+    // The next hold reads the graph again from its start, and leaves out what the read graph holds already.
+    const before = queries.length;
+    expect(await copy.advance()).toBe(false);
+    expect(reads).toHaveLength(2);
+    expect(queries.slice(before).some((sparql) => sparql.includes(`GRAPH <${readGraph}>`))).toBe(true);
+    expect(sent).toHaveLength(1);
+    for (let hold = 0; hold < 4 && !(await copy.advance()); hold += 1);
+    expect(reads[1]!.seen).toMatchObject({ rows: 20, ended: true });
+    expect(reads).toHaveLength(2);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('keeps a read alive with its defaults: a batch every 5 s, up to 60,000 rows beyond a window', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const { stream, seen } = fakeRead(200_000);
+    const windows = new StreamWindows(stream, 50_000);
+    await windows.take();
+    await settle();
+    expect(seen.rows).toBe(51_000);
+    const read: number[] = [];
+    for (let wait = 0; wait < 62; wait += 1) {
+      await waits(1);
+      read.push(seen.rows);
+    }
+    // The first wait reads the next window; then a batch every wait, for five minutes, until 60,000 rows lie beyond it.
+    expect(read[0]).toBe(101_000);
+    expect(read.slice(1, 60).every((rows, wait) => rows === read[wait]! + 1_000)).toBe(true);
+    expect(read.slice(59)).toEqual([160_000, 160_000, 160_000]);
+    expect(vi.getTimerCount()).toBe(0);
+    await windows.cancel();
+  });
+});
+
+/** A Blazegraph-like answer: SPARQL JSON, about 300 bytes a row, written in parts of 16 KB. */
+function* sparqlJson(rows: number): Generator<string> {
+  const filler = 'x'.repeat(150);
+  let part = '{\n  "head" : {\n    "vars" : [ "s", "p", "o" ]\n  },\n  "results" : {\n    "bindings" : [ ';
+  for (let i = 0; i < rows; i += 1) {
+    part += `${i > 0 ? ', ' : ''}{\n      "s" : { "type" : "uri", "value" : "urn:s${i}" },\n`
+      + '      "p" : { "type" : "uri", "value" : "http://schema.org/description" },\n'
+      + `      "o" : { "type" : "literal", "value" : "${filler}" }\n    }`;
+    if (part.length >= 16_384) {
+      yield part;
+      part = '';
+    }
+  }
+  yield `${part} ]\n  }\n}\n`;
+}
+
+/**
+ * A store that answers a SELECT with `rows` rows, written only as fast as the connection takes them, and closes the
+ * connection once a write has waited `idleMs`, as Jetty's idle timeout does in a stock Blazegraph.
+ */
+async function idleClosingStore(rows: number, idleMs: number) {
+  const answer = { completed: false, closedIdle: false };
+  const server: Server = createServer((request, response) => {
+    request.resume();
+    if (request.url?.includes('cancelQuery')) {
+      response.end();
+      return;
+    }
+    response.writeHead(200, { 'Content-Type': 'application/sparql-results+json' });
+    const closed = new Promise<void>((resolve) => response.on('close', resolve));
+    void (async () => {
+      for (const part of sparqlJson(rows)) {
+        const written = new Promise<void>((resolve) => response.write(part, () => resolve()));
+        const idle = setTimeout(() => {
+          answer.closedIdle = true;
+          response.socket?.destroy();
+        }, idleMs);
+        await Promise.race([written, closed]);
+        clearTimeout(idle);
+        if (response.destroyed) return;
+      }
+      response.end(() => { answer.completed = true; });
+    })();
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  return {
+    url: `http://127.0.0.1:${port}/bigdata/namespace/kb/sparql`,
+    answer,
+    close: () => new Promise<void>((resolve) => {
+      server.closeAllConnections();
+      server.close(() => resolve());
+    }),
+  };
+}
+
+describe('read-graph member stream keep-alive over HTTP', () => {
+  const ROWS = 30_000;
+  const IDLE_MS = 1_000;
+  /** The copy waits this long after its first window, as for a slow store and the lock: over twice the idle limit. */
+  const WAIT_MS = 2_500;
+  const admit = <T>(send: (admitted: AbortSignal) => Promise<T>) => send(new AbortController().signal);
+
+  /** Take the first window, wait, then take the rest: the windows taken, and the failure that ended them, if one did. */
+  async function copyWith(keepAlive: StreamKeepAlive) {
+    const store = await idleClosingStore(ROWS, IDLE_MS);
+    try {
+      const windows = new StreamWindows(await openBlazegraphSelectStream({ url: store.url, sparql: 'SELECT ?s ?p ?o WHERE { ?s ?p ?o }', admit }), 2_000, keepAlive);
+      const taken = [await windows.take()];
+      await new Promise((resolve) => setTimeout(resolve, WAIT_MS));
+      let failure: unknown;
+      try {
+        while (taken.at(-1)!.next !== undefined) taken.push(await windows.take());
+      } catch (error) {
+        failure = error;
+      }
+      await windows.cancel();
+      return { taken, failure, answer: { ...store.answer } };
+    } finally {
+      await store.close();
+    }
+  }
+
+  it('reads an answer to its end through a wait longer than the store lets a connection idle', async () => {
+    const { taken, failure, answer } = await copyWith({ intervalMs: 100, rows: 100_000 });
+    expect(failure).toBeUndefined();
+    expect(answer).toEqual({ completed: true, closedIdle: false });
+    expect(taken.map(({ from }) => from)).toEqual(Array.from({ length: ROWS / 2_000 }, (_, i) => i * 2_000));
+    expect(taken.flatMap(({ triples: rows }) => rows.map(([s]) => s))).toEqual(Array.from({ length: ROWS }, (_, i) => `urn:s${i}`));
+  }, 30_000);
+
+  it('loses the read through the same wait without the keep-alive', async () => {
+    const { taken, failure, answer } = await copyWith({ intervalMs: 100, rows: 0 });
+    expect(answer).toEqual({ completed: false, closedIdle: true });
+    expect(failure).toMatchObject({ message: 'A streamed read broke off' });
+    expect(taken.reduce((rows, window) => rows + window.triples.length, 0)).toBeLessThan(ROWS);
+  }, 30_000);
+});

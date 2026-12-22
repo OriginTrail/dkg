@@ -18,6 +18,13 @@ All notable changes to the DKG V10 node are documented here. The format is based
   is longer. HTTP timeouts still apply. Writes can continue during
   the count. A node that goes back to an earlier version while a count
   is due starts that build over.
+- On Blazegraph, a read-graph build no longer loses its read of a large
+  member graph while slow writes make its copy wait. The read takes
+  another 1,000 rows every 5 seconds while the copy waits, so
+  Blazegraph no longer closes it after 30 idle seconds. It reads at
+  most 60,000 rows ahead, enough for about five minutes of waiting.
+  Each lost read started the graph's copy over, so under steady writes
+  a graph of a few million triples could fail to copy.
 
 ## [10.2.2] - 2026-12-18
 

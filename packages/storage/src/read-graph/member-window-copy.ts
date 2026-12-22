@@ -58,6 +58,16 @@ const KEYS_PER_COPY = 5_000;
 const STREAM_BATCH = 1_000;
 /** Times a streamed read may break off in a row, with no copy sent between, before the job fails. */
 const STREAM_BREAKS = 3;
+/**
+ * While the copy works on a window or waits for its lock, how often its streamed read takes one more batch: well
+ * within the 30 s a stock Blazegraph lets an answer wait unread before it closes the connection.
+ */
+const STREAM_KEEP_ALIVE_MS = 5_000;
+/**
+ * The most rows a streamed read takes ahead of the copy beyond a window: five minutes of those batches, some tens of
+ * MB. Past it the read waits for the copy.
+ */
+const STREAM_KEEP_ALIVE_ROWS = 60_000;
 
 /** What a copy in windows works with: the job's store and read graph, and how it sends a copy. */
 export interface MemberWindowCopyContext {
@@ -284,12 +294,17 @@ export class MemberWindowCopy extends WindowKeysCopy {
  * so the read graph holds the whole graph in every state after the last
  * window's copy.
  *
- * The store sends the rows only as fast as the copy takes them, and closes a
- * read that waits too long between two windows: Blazegraph after 30 s. The
- * copy then reads the graph again, and leaves out each part of a window whose
- * triples the read graph holds already, until it reaches triples it has not
- * copied. After {@link STREAM_BREAKS} breaks with no copy sent between, the job
- * fails.
+ * The store sends the rows only as fast as the read takes them, and closes a
+ * read whose answer waits unread too long: Blazegraph after 30 s. So while the
+ * copy works on a window, or waits for the lock between two, the read goes on
+ * taking a batch of rows every {@link STREAM_KEEP_ALIVE_MS}, which reads the
+ * answer on so the store sends again, until it holds
+ * {@link STREAM_KEEP_ALIVE_ROWS} rows beyond a window ({@link StreamWindows}).
+ * A copy that waits longer than those reads last, about five minutes, can
+ * still lose its read. The copy then reads the graph again, and leaves out
+ * each part of a window whose triples the read graph holds already, until it
+ * reaches triples it has not copied. After {@link STREAM_BREAKS} breaks with
+ * no copy sent between, the job fails.
  */
 export class MemberStreamCopy extends WindowKeysCopy {
   private windows: StreamWindows | undefined;
@@ -396,25 +411,52 @@ class StreamBrokeOff extends Error {
 }
 
 /**
- * The rows of one streamed read, handed out a window at a time. The read takes
- * rows only while no more than a window of them wait, so the store sends them
- * no faster than the copy takes them and the copy holds about one window.
+ * How a streamed read held back for the copy goes on reading: one more batch every `intervalMs`, while it holds fewer
+ * than `rows` rows beyond a window. `rows: 0` turns it off.
  */
-class StreamWindows {
+export interface StreamKeepAlive {
+  readonly intervalMs: number;
+  readonly rows: number;
+}
+
+/**
+ * The rows of one streamed read, handed out a window at a time. The read takes
+ * rows while no more than a window of them wait, so the store sends them no
+ * faster than the copy takes them and the copy holds about one window. Once
+ * more wait, the read is held back until the copy takes the next window, but
+ * not only: the copy can take minutes over a window, and a store closes a read
+ * whose answer waits unread too long. So every `keepAlive.intervalMs` the read
+ * takes one more batch, until it holds `keepAlive.rows` rows beyond a window,
+ * and again once the copy has taken rows. The answer's body is read only as
+ * its rows are taken, with little of it parsed or buffered ahead of them
+ * (`../sparql-json-select-stream.ts`), so the batches the read takes pull the
+ * answer on through the connection, and the store can send again.
+ *
+ * @internal Exported for tests; not part of the package's supported API.
+ */
+export class StreamWindows {
   private readonly waiting: MemberTriple[] = [];
   /** The triples handed out in windows so far. */
   private handed = 0;
   private ended = false;
+  private cancelled = false;
   private failure: { readonly error: unknown } | undefined;
   private wakeTaker: (() => void) | undefined;
   private wakeReader: (() => void) | undefined;
+  /** The wait after which a read held back takes one more batch. */
+  private keepingAlive: ReturnType<typeof setTimeout> | undefined;
 
-  constructor(private readonly stream: SelectRowStream, private readonly size: number) {
+  constructor(
+    private readonly stream: SelectRowStream,
+    private readonly size: number,
+    private readonly keepAlive: StreamKeepAlive = { intervalMs: STREAM_KEEP_ALIVE_MS, rows: STREAM_KEEP_ALIVE_ROWS },
+  ) {
     void stream.read(STREAM_BATCH, (rows) => this.receive(rows)).then(
       () => undefined,
       (error: unknown) => { this.failure = { error }; },
     ).finally(() => {
       this.ended = true;
+      this.stopKeepAlive();
       this.wakeTaker?.();
     });
   }
@@ -424,8 +466,7 @@ class StreamWindows {
     while (this.waiting.length <= this.size && !this.ended) {
       await new Promise<void>((resolve) => {
         this.wakeTaker = resolve;
-        this.wakeReader?.();
-        this.wakeReader = undefined;
+        this.resumeReader();
       });
       this.wakeTaker = undefined;
     }
@@ -433,12 +474,14 @@ class StreamWindows {
     const triples = this.waiting.splice(0, this.size);
     const from = this.handed;
     this.handed += triples.length;
+    // A read held back at the cap goes on once the copy has taken rows.
+    this.keepReading();
     return { triples, next: this.waiting[0], from };
   }
 
   async cancel(): Promise<void> {
-    this.wakeReader?.();
-    this.wakeReader = undefined;
+    this.cancelled = true;
+    this.resumeReader();
     await this.stream.cancel();
   }
 
@@ -446,7 +489,35 @@ class StreamWindows {
     for (const row of rows) this.waiting.push(tripleOf(row));
     this.wakeTaker?.();
     if (this.waiting.length <= this.size) return Promise.resolve();
-    return new Promise((resolve) => { this.wakeReader = resolve; });
+    return new Promise((resolve) => {
+      this.wakeReader = resolve;
+      this.keepReading();
+    });
+  }
+
+  /** Where the read is held back, below the cap, and no wait is set: let it take one more batch after the interval. */
+  private keepReading(): void {
+    if (this.wakeReader === undefined || this.keepingAlive !== undefined || this.ended || this.cancelled) return;
+    if (Math.max(0, this.waiting.length - this.size) >= this.keepAlive.rows) return;
+    this.keepingAlive = setTimeout(() => {
+      this.keepingAlive = undefined;
+      this.resumeReader();
+    }, this.keepAlive.intervalMs);
+    // A read whose job stops ends without it: it never keeps the process alive.
+    this.keepingAlive.unref();
+  }
+
+  /** Let a read held back go on, and stop its keep-alive wait. */
+  private resumeReader(): void {
+    this.stopKeepAlive();
+    const wake = this.wakeReader;
+    this.wakeReader = undefined;
+    wake?.();
+  }
+
+  private stopKeepAlive(): void {
+    clearTimeout(this.keepingAlive);
+    this.keepingAlive = undefined;
   }
 }
 
