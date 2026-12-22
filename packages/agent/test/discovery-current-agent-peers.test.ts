@@ -316,10 +316,36 @@ describe('the peers to try for a wallet', () => {
     expect(peers).toEqual(['z-live', 'a-4093']);
   }, 30_000);
 
+  it('chooses the window lexically but displays the newest observation across aliases', async () => {
+    const others = Array.from({ length: 4 * MAX_AGENT_PEER_PAGE_SIZE }, (_, i) =>
+      peerProfile(`a-${String(i).padStart(4, '0')}`, ago(HOUR))).flat();
+    const legacy = peerProfile('legacy', 'Fri, 30 Oct 2026 10:00:00 GMT');
+    const { discovery, store } = await fixture([...others, ...legacy]);
+    const options = { limit: 2, staleAfterMs: HOUR / 2, nowMs: NOW, isLive: (peer: string) => peer === 'legacy' || peer === 'a-4095' };
+    expect(await discovery.findCurrentAgentPeerIds(WALLET, options)).toEqual(['legacy']);
+    // The new alias is still lexically below every ISO competitor. Its
+    // parsed age must outrank a live 90-minute peer after window selection.
+    await store.insert([
+      ...peerProfile('legacy', ago(75 * 60_000)).map(q => ({ ...q, subject: 'urn:alias:recent' })),
+      ...peerProfile('legacy-older', 'Fri, 30 Oct 2026 10:30:00 GMT'),
+    ]);
+    expect(await discovery.findCurrentAgentPeerIds(WALLET, { ...options, isLive: peer => peer.startsWith('legacy') }))
+      .toEqual(['legacy', 'legacy-older']);
+  }, 30_000);
+
+  it('rejects one oversized date group before decoding incomplete evidence', async () => {
+    const root = peerProfile('oversized', ago(0));
+    const { discovery } = await fixture([...root, ...Array.from({ length: 1025 }, (_, i) => ({
+      subject: root[0]!.subject, graph: AGENT_REGISTRY_GRAPH, predicate: AGENT_DATED_PEER_PREDICATE,
+      object: `"oversized ${ago(i + HOUR)}"`,
+    }))]);
+    await expect(discovery.findCurrentAgentPeerIds(WALLET, { limit: 1, nowMs: NOW })).rejects.toThrow(/evidence.*budget/);
+  });
+
   it('keeps a current peer when equivalent stale aliases would exceed the raw row budget', async () => {
     const profile = peerProfile('stale', ago(0)).filter(q =>
       ['type', 'peerId', 'agentAddress', 'lastSeen'].includes(q.predicate.split('#').at(-1)!));
-    const aliases = Array.from({ length: 16_384 }, (_, i) => {
+    const aliases = Array.from({ length: 32_768 }, (_, i) => {
       const subject = `urn:alias:${i}`;
       return [...profile.map(q => ({ ...q, subject })), {
         subject, graph: AGENT_REGISTRY_GRAPH, predicate: AGENT_DATED_PEER_PREDICATE,
