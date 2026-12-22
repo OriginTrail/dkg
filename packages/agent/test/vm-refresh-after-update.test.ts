@@ -1170,9 +1170,9 @@ describe('VM refresh worker (#2858)', () => {
     await internals.handleKAUpdatedNudge(kas[0]!.kaId, rootB, ctx);
     await internals.runVmRefreshesForCg(CG, CG, () => true);
     expect(fetches.calls).toHaveLength(1);
-    const runtime = agent!.ensureVmReconcileScheduling();
-    const execute = vi.spyOn(agent!, 'executeVmReconcileForCg');
-    const timer = internals as RefreshInternals & { scheduleVmReconcileSweep(): void };
+    const timer = internals as RefreshInternals & Pick<DKGAgent, 'ensureVmReconcileScheduling' | 'executeVmReconcileForCg'> & { scheduleVmReconcileSweep(): void };
+    const runtime = timer.ensureVmReconcileScheduling();
+    const execute = vi.spyOn(timer, 'executeVmReconcileForCg');
     const tick = async () => {
       timer.scheduleVmReconcileSweep();
       await runtime.waitForIdle();
