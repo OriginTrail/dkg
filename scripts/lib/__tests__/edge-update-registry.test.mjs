@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { startRegistry, configureRegistry, prepareBinary, workspaceBinary } from '../edge-update-registry.mjs';
 import test from 'node:test';
@@ -20,22 +21,33 @@ function scratch(t) {
   return root;
 }
 
-test('the manual gate reports early startup failures', async t => {
-  const root = scratch(t);
+const shell = resolve(dirname(helper), '../devnet-test-edge-update.sh');
+async function freePort() {
   const probe = createServer();
   const port = await listen(probe);
   await new Promise(resolve => probe.close(resolve));
-  await assert.rejects(run(process.execPath, [helper, 'serve', root, '/no/such/verdaccio', join(root, 'ready')],
-    { env: { PATH: process.env.PATH, VERDACCIO_PORT: String(port) }, timeout: 5000 }), /no\/such\/verdaccio/);
+  return port;
+}
+
+test('the manual gate reports early startup failures', async t => {
+  const env = { PATH: process.env.PATH, EDGE_UPDATE_SCRATCH: scratch(t), EDGE_VERDACCIO_BIN: '/no/such/verdaccio' };
+  await assert.rejects(run('bash', [shell], { env, timeout: 5000 }), error => {
+    assert.equal(error.killed, false);
+    assert.ok(Number.isInteger(error.code) && error.code !== 0);
+    assert.match(error.stderr, /ENOENT.*no\/such\/verdaccio/);
+    return true;
+  });
 });
 
 test('the manual override finishes installation before launch and an explicit binary wins', async t => {
   const root = scratch(t);
   const env = { PATH: root + ':' + process.env.PATH, HOME: root };
-  const prepare = async overrides => (await run(process.execPath, [helper, 'prepare', root], { env: { ...env, ...overrides } })).stdout;
-  assert.equal(await prepare({}), workspaceBinary);
+  writeFileSync(join(root, '.npmrc'), 'bin-links=false\n');
+  const prepare = overrides => prepareBinary(root, { ...env, ...overrides });
+  assert.equal(prepare({}), workspaceBinary);
   writeFileSync(join(root, 'npm'), `#!/bin/sh
 set -eu
+grep -qx 'bin-links=true' "$npm_config_userconfig"
 while [ "$1" != "--prefix" ]; do shift; done
 prefix="$2"
 shift 2
@@ -44,10 +56,10 @@ mkdir -p "$prefix/node_modules/.bin"
 printf '#!/bin/sh\\necho prepared\\n' > "$prefix/node_modules/.bin/verdaccio"
 chmod +x "$prefix/node_modules/.bin/verdaccio"
 `, { mode: 0o755 });
-  const binary = await prepare({ VERDACCIO_VERSION: '6.11.5' });
+  const binary = prepare({ VERDACCIO_VERSION: '6.11.5' });
   assert.equal(binary, join(root, 'registry-override/node_modules/.bin/verdaccio'));
   assert.equal((await run(binary)).stdout.trim(), 'prepared');
-  assert.equal(prepareBinary(root, { EDGE_VERDACCIO_BIN: '/manual', VERDACCIO_VERSION: 'unused' }), '/manual');
+  assert.equal(prepare({ EDGE_VERDACCIO_BIN: binary, VERDACCIO_VERSION: 'unused' }), binary);
 });
 
 test('the local scope has no uplink and unrelated publishing requires login', t => {
@@ -82,9 +94,88 @@ async function registry(t, uplink, firstPort) {
   });
   const env = { PATH: process.env.PATH, HOME: root, NO_PROXY: '*', npm_config_update_notifier: 'false',
     npm_config_userconfig: join(root, '.npmrc'), npm_config_cache: join(root, 'cache'), npm_config_fetch_retries: '0' };
-  fixture = await startRegistry({ root, env, uplink, firstPort });
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const port = (attempt === 0 && firstPort) || await freePort();
+    try {
+      fixture = await startRegistry({ root, env, uplink, port });
+      break;
+    } catch (error) {
+      if (attempt === 4 || !/EADDRINUSE|address already in use/i.test(error.message)) throw error;
+    }
+  }
   assert.notEqual(Number(new URL(fixture.url).port), firstPort);
   return fixture;
+}
+
+test('a different registry answering ping cannot satisfy child readiness', { timeout: 15_000 }, async t => {
+  const port = await freePort();
+  const other = createServer((req, res) => res.end('{}'));
+  await listen(other, port);
+  t.after(() => other.close());
+  const root = scratch(t);
+  const env = { PATH: process.env.PATH, HOME: root };
+  await assert.rejects(startRegistry({ root, env, port, signal: AbortSignal.timeout(6000) }), /EADDRINUSE|address already in use/i);
+  await registry(t, undefined, port);
+});
+
+// Exercise the actual entry point without modifying the checkout's CLI manifest.
+// Stop at the first publish and inspect the environment inherited by npm.
+for (const interrupt of [false, true]) {
+  test(`shell registry handoff and cleanup (interrupt during pack: ${interrupt})`, { timeout: 25_000 }, async t => {
+    const repo = scratch(t);
+    const scripts = join(repo, 'scripts');
+    const pkg = join(repo, 'packages/cli');
+    mkdirSync(join(scripts, 'lib'), { recursive: true });
+    mkdirSync(join(pkg, 'dist'), { recursive: true });
+    for (const file of ['devnet-test-edge-update.sh', 'lib/edge-update-stages.sh', 'lib/edge-update-registry.mjs']) {
+      copyFileSync(resolve(dirname(shell), file), join(scripts, file));
+    }
+    symlinkSync(resolve(dirname(shell), 'testing'), join(scripts, 'testing'), 'dir');
+    symlinkSync(resolve(dirname(shell), '../node_modules'), join(repo, 'node_modules'), 'dir');
+    const manifest = JSON.stringify({ name: '@origintrail-official/dkg', version: '1.0.0' });
+    writeFileSync(join(pkg, 'package.json'), manifest);
+    writeFileSync(join(pkg, 'dist/cli.js'), '');
+    const marker = join(repo, 'pack-started');
+    const receipt = join(repo, 'npm-observed');
+    writeFileSync(join(repo, 'pnpm'), `#!/bin/sh
+set -eu
+version=$(node -p 'require("./package.json").version')
+if [ "$INTERRUPT" = true ] && [ "$version" != 1.0.0 ]; then
+  touch "$MARKER"
+  exec sleep 30
+fi
+mkdir -p package
+cp package.json package/
+tar -czf "$3/origintrail-official-dkg-$version.tgz" package
+`, { mode: 0o755 });
+    writeFileSync(join(repo, 'npm'), `#!/bin/sh
+set -eu
+[ "$1" = publish ] && [ "$3" = "$NPM_CONFIG_REGISTRY" ] || exit 10
+grep -Fx "registry=$NPM_CONFIG_REGISTRY" "$NPM_CONFIG_USERCONFIG"
+curl -fsS "$NPM_CONFIG_REGISTRY-/ping"
+printf %s "$NPM_CONFIG_REGISTRY" > "$RECEIPT"
+exit 42
+`, { mode: 0o755 });
+    const port = await freePort();
+    const url = 'http://127.0.0.1:' + port + '/';
+    const env = { PATH: repo + ':' + process.env.PATH, HOME: repo, VERDACCIO_PORT: String(port), NO_PROXY: '*',
+      EDGE_UPDATE_SCRATCH: join(repo, 'work'), MARKER: marker, RECEIPT: receipt, INTERRUPT: String(interrupt) };
+    const task = run('bash', [join(scripts, 'devnet-test-edge-update.sh')], { env, timeout: 18_000 });
+    const result = task.catch(error => error);
+    if (interrupt) {
+      for (let i = 0; i < 200 && task.child.exitCode === null; i++) {
+        try { readFileSync(marker); break; } catch { await delay(50); }
+      }
+      task.child.kill('SIGTERM');
+    }
+    const failure = await result;
+    assert.ok(Number.isInteger(failure.code) && failure.code !== 0, failure.stderr || failure.stdout);
+    if (interrupt) readFileSync(marker);
+    else assert.equal(readFileSync(receipt, 'utf8'), url);
+    assert.equal(readFileSync(join(pkg, 'package.json'), 'utf8'), manifest);
+    await assert.rejects(fetch(url + '-/ping', { signal: AbortSignal.timeout(1000) }),
+      error => error.cause?.code === 'ECONNREFUSED');
+  });
 }
 
 test('anonymous cold install runs a scoped CLI with an upstream dependency', { timeout: 90_000 }, async t => {
