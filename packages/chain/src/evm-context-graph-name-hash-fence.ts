@@ -382,32 +382,45 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     highWaterSnapshot?: ContextGraphNameHashProviderHighWaters,
   ): Promise<void> {
     const entries = [...bindings].filter((entry): entry is [string, bigint] => entry[1] !== null);
-    const stop = new AbortController();
-    let next = 0;
-    await withRpcRequestContext({ signal: stop.signal }, async () => {
-      const worker = async () => {
-        for (;;) {
-          activeRpcRequestAbortSignal()?.throwIfAborted();
-          const entry = entries[next++];
-          if (entry === undefined) return;
-          const [nameHash, id] = entry;
-          const currentHash = await this.readCurrentNameHash(id, undefined, highWaterSnapshot);
-          activeRpcRequestAbortSignal()?.throwIfAborted();
-          if (currentHash !== nameHash) {
-            throw new Error(
-              `resolveContextGraphIdByNameHash: indexed slot ${id.toString()} ` +
-              `currently commits ${currentHash ?? ethers.ZeroHash}, expected ${nameHash}`,
-            );
-          }
-        }
-      };
-      try {
-        await Promise.all(Array.from({ length: Math.min(entries.length, 4) }, worker));
-      } catch (error) {
-        stop.abort(error);
-        throw error;
+    await this.runSlotReads(entries.length, 4, async index => {
+      const [nameHash, id] = entries[index]!;
+      const currentHash = await this.readCurrentNameHash(id, undefined, highWaterSnapshot);
+      activeRpcRequestAbortSignal()?.throwIfAborted();
+      if (currentHash !== nameHash) {
+        throw new Error(
+          `resolveContextGraphIdByNameHash: indexed slot ${id.toString()} ` +
+          `currently commits ${currentHash ?? ethers.ZeroHash}, expected ${nameHash}`,
+        );
       }
     });
+  }
+
+  // A local refusal stops admission. Allow already-started siblings to
+  // report stronger evidence before deciding whether a local retry is safe.
+  private async runSlotReads(count: number, limit: number, read: (index: number, signal: AbortSignal) => Promise<void>) {
+    const stop = new AbortController();
+    let next = 0;
+    let refusal: unknown;
+    const worker = async () => {
+      while (!refusal && next < count) {
+        activeRpcRequestAbortSignal()?.throwIfAborted();
+        try {
+          await read(next++, stop.signal);
+        } catch (error) {
+          if (!isRpcRequestGovernorQueueFullError(error)) throw error;
+          refusal = error;
+        }
+      }
+    };
+    try {
+      await withRpcRequestContext({ signal: stop.signal }, () =>
+        Promise.all(Array.from({ length: Math.min(count, limit) }, worker)));
+    } catch (error) {
+      stop.abort(error);
+      throw error;
+    }
+    activeRpcRequestAbortSignal()?.throwIfAborted();
+    if (refusal) throw refusal;
   }
 
   /** Fixed-concurrency staged range loader for the bounded current lane. */
@@ -416,41 +429,12 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     lastId: bigint,
     highWaterSnapshot: ContextGraphNameHashProviderHighWaters,
   ): Promise<readonly ContextGraphNameHashSlot[]> {
-    const scanController = new AbortController();
     const slots: ContextGraphNameHashSlot[] = [];
-    let nextId = firstId;
-    let failed = false;
-    let firstFailure: unknown;
-    const worker = async (): Promise<void> => {
-      while (!failed) {
-        activeRpcRequestAbortSignal()?.throwIfAborted();
-        const contextGraphId = nextId;
-        if (contextGraphId > lastId) return;
-        nextId += 1n;
-        try {
-          const currentHash = await this.readCurrentNameHash(
-            contextGraphId,
-            scanController.signal,
-            highWaterSnapshot,
-          );
-          slots.push({ id: contextGraphId, nameHash: currentHash });
-        } catch (cause) {
-          if (!failed) {
-            failed = true;
-            firstFailure = cause;
-            scanController.abort(cause);
-          }
-          return;
-        }
-      }
-    };
-
-    const workerCount = Math.min(
-      CONTEXT_GRAPH_NAME_HASH_ENUMERATION_CONCURRENCY,
-      Number(lastId - firstId + 1n),
-    );
-    await Promise.all(Array.from({ length: workerCount }, () => worker()));
-    if (failed) throw firstFailure;
+    await this.runSlotReads(Number(lastId - firstId + 1n), CONTEXT_GRAPH_NAME_HASH_ENUMERATION_CONCURRENCY,
+      async (index, signal) => {
+        const id = firstId + BigInt(index);
+        slots.push({ id, nameHash: await this.readCurrentNameHash(id, signal, highWaterSnapshot) });
+      });
     return slots;
   }
 
@@ -598,8 +582,9 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
       (result): result is PromiseRejectedResult => result.status === 'rejected',
     );
     // Preserve the typed local refusal only when no backend supplied a different outcome.
-    if (!unavailableProviderCount && reads.length > 0 && failures.length === reads.length
-      && failures.every(failure => isRpcRequestGovernorQueueFullError(failure.reason))) throw failures[0]!.reason;
+    const capturedCoveringProviderCount = coveringProviders.length + unavailableProviderCount;
+    if (failures[0] && failures.length === capturedCoveringProviderCount
+      && failures.every(failure => isRpcRequestGovernorQueueFullError(failure.reason))) throw failures[0].reason;
     const nonRetryableFailures = failures.filter(failure => !isContractViewRetryable(failure.reason));
     if (nonRetryableFailures.length > 0) {
       throw new Error(
@@ -610,8 +595,6 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
       );
     }
     const fulfilledCount = reads.length - failures.length;
-    const capturedCoveringProviderCount =
-      coveringProviders.length + unavailableProviderCount;
     const requiredQuorum = Math.floor(capturedCoveringProviderCount / 2) + 1;
     if (fulfilledCount < requiredQuorum) {
       throw new Error(

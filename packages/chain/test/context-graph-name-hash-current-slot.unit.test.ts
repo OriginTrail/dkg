@@ -1,3 +1,4 @@
+import { isRpcRequestGovernorQueueFullError } from '../src/rpc-request-governor.js';
 import { ValidatedRpcEndpoint } from '../src/validated-rpc-endpoint.js';
 import { ethers } from 'ethers';
 import { describe, expect, it, vi } from 'vitest';
@@ -165,20 +166,35 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
     expect(adapter.rebindContract).toHaveBeenCalledTimes(1);
   });
 
-  it.each(['local', 'mixed', 'endpoint'] as const)('preserves only unanimous local refusals (%s)', async mode => {
+  it.each(['local', 'mixed', 'answered', 'unknown', 'endpoint'] as const)('preserves only unanimous local refusals (%s)', async mode => {
     const first = {}, second = {};
     const local = Object.assign(new Error('not sent'), { code: 'RPC_REQUEST_GOVERNOR_QUEUE_FULL' });
-    const providers = mode === 'mixed' ? [first, second] : [first];
+    const providers = ['mixed', 'answered'].includes(mode) ? [first, second] : [first];
     const { fence } = providerQuorumFixture({
       providers,
       readNameHash: async provider => {
+        if (provider === second && mode === 'answered') return NAME_HASH;
         if (provider === second || mode === 'endpoint') throw new Error('endpoint failed');
         throw local;
       },
     });
-    const result = fence.readCurrentNameHash(1n, undefined, providerHighWaterSnapshot(providers.map(p => [p, 1n])));
-    if (mode === 'local') await expect(result).rejects.toBe(local);
-    else await expect(result).rejects.toThrow(/current slot 1/);
+    const snapshot = providerHighWaterSnapshot(providers.map(p => [p, 1n]), mode === 'unknown' ? 1 : 0);
+    const result = fence.readCurrentNameHash(1n, undefined, snapshot);
+    await expect(result).rejects.toBeInstanceOf(Error);
+    expect(isRpcRequestGovernorQueueFullError(await result.catch(error => error))).toBe(mode === 'local');
+  });
+
+  it.each(['range', 'verification'])('prefers a provider failure to a sibling refusal during %s', async phase => {
+    const { adapter, fence } = fixture([NAME_HASH, OTHER_HASH]);
+    const read = fence.readCurrentNameHash.bind(fence);
+    const failure = new Error('provider returned invalid data');
+    vi.spyOn(fence, 'readCurrentNameHash').mockImplementation(async (id, signal, snapshot) => {
+      if (phase === 'verification' && signal) return read(id, signal, snapshot);
+      if (id === 1n) throw Object.assign(new Error('not sent'), { code: 'RPC_REQUEST_GOVERNOR_QUEUE_FULL' });
+      await Promise.resolve();
+      throw failure;
+    });
+    await expect(adapter.resolveContextGraphIdsByNameHashes([NAME_HASH, OTHER_HASH])).rejects.toBe(failure);
   });
 
   it('fails closed when same-high-water RPCs disagree on a current slot', async () => {

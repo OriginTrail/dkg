@@ -533,19 +533,17 @@ describe('VM reconcile that goes on without a read the node did not send', () =>
     } finally { await host.close(); }
   });
 
-  it.each(['scan', 'after fetch', 'mixed'])('rechecks a locally refused binding during %s', async mode => {
-    const afterFetch = mode === 'after fetch';
-    const size = afterFetch ? 3 : mode === 'scan' ? 1 : 2;
-    let remaining = afterFetch ? 0 : 1;
+  async function bindingHost(size: number, postFetch: boolean, mixed = false) {
+    let remaining = postFetch ? 0 : 1;
     let fetches = 0;
     const host = await subscribedHost({
       count: scripted<[bigint], bigint>(() => BigInt(size)), assets: size,
       ordinal: async (_id, ordinal) => {
-        if (mode === 'mixed' && ordinal !== 0n) throw reverted();
+        if (mixed && ordinal !== 0n) throw reverted();
         return ordinal;
       },
       // A successful probe unlocks a batch of two. Refuse both rechecks.
-      afterFetch: () => { if (++fetches === 2) remaining = 2; },
+      afterFetch: () => { if (postFetch && ++fetches === 2) remaining = 2; },
     });
     const { h, seams, runtime, logged, visited: visits } = host;
     const binding = (h.agent as unknown as { contextGraphBindingState: ContextGraphBindingState }).contextGraphBindingState;
@@ -564,26 +562,59 @@ describe('VM reconcile that goes on without a read the node did not send', () =>
       },
       getOrCreateFinalizationHandler: () => ({
         classifyChainReconcileLocalCandidate: async () => ({
-          kind: afterFetch && !fetches ? 'none' : 'confirmed-vm',
+          kind: postFetch && !fetches ? 'none' : 'confirmed-vm',
         }),
       }),
     });
+    const execute = vi.spyOn(host.h.agent, 'executeVmReconcileForCg');
+    return { host, runtime, visits, logged, remaining: () => remaining, execute };
+  }
+
+  it.each([false, true])('retries a binding refused during the scan only for local failures (mixed %s)', async mixed => {
+    const size = mixed ? 2 : 1;
+    const { host, runtime, logged, visits, remaining, execute } = await bindingHost(size, false, mixed);
     useFakeClock();
     try {
-      const first = await runtime.dispatch(localCgId, 'live');
-      expect(first).toMatchObject({ status: afterFetch ? 'progress' : 'pending', unresolvedOrdinals: afterFetch ? 2 : size });
-      expect(remaining).toBe(0);
-      expect(h.fetched.map(batch => batch.uals.length)).toEqual(afterFetch ? [1, 2] : []);
+      expect(await runtime.dispatch(localCgId, 'live')).toMatchObject({ status: 'pending', unresolvedOrdinals: size });
+      expect(remaining()).toBe(0);
+      expect(host.h.fetched).toEqual([]);
       await vi.advanceTimersByTimeAsync(RETRY_MS - 1);
       expect(host.count).toHaveBeenCalledTimes(1);
       await vi.advanceTimersByTimeAsync(1);
       await runtime.waitForIdle();
-      expect(host.count).toHaveBeenCalledTimes(mode === 'mixed' ? 1 : 2);
-      expect(logged.info()).toHaveLength(mode === 'mixed' ? 0 : 1);
-      expect(h.fetched.map(batch => batch.uals.length)).toEqual(afterFetch ? [1, 2] : []);
-      if (afterFetch) expect([...visits].sort()).toEqual([0, 0, 1, 1, 1, 2, 2, 2]);
-      else expect(visits.filter(i => i === 0)).toHaveLength(mode === 'mixed' ? 1 : 2);
+      expect(host.count).toHaveBeenCalledTimes(mixed ? 1 : 2);
+      expect(logged.info()).toHaveLength(mixed ? 0 : 1);
+      expect(visits.filter(i => i === 0)).toHaveLength(mixed ? 1 : 2);
+      expect(host.h.fetched).toEqual([]);
+      if (!mixed) expect(await execute.mock.results[1]!.value).toMatchObject({
+        status: 'progress', reconciledOrdinals: 1, unresolvedOrdinals: 0,
+      });
     } finally {
+      execute.mockRestore();
+      await host.close();
+    }
+  });
+
+  it('settles both post-fetch binding refusals on the automatic pass without refetching', async () => {
+    const { host, runtime, logged, visits, remaining, execute } = await bindingHost(3, true);
+    useFakeClock();
+    try {
+      expect(await runtime.dispatch(localCgId, 'live')).toMatchObject({ status: 'progress', unresolvedOrdinals: 2 });
+      expect(remaining()).toBe(0);
+      expect(host.h.fetched.map(batch => batch.uals.length)).toEqual([1, 2]);
+      await vi.advanceTimersByTimeAsync(RETRY_MS - 1);
+      expect(host.count).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      await runtime.waitForIdle();
+      expect(host.count).toHaveBeenCalledTimes(2);
+      expect(logged.info()).toHaveLength(1);
+      expect(host.h.fetched.map(batch => batch.uals.length)).toEqual([1, 2]);
+      expect([...visits].sort()).toEqual([0, 0, 1, 1, 1, 2, 2, 2]);
+      expect(await execute.mock.results[1]!.value).toMatchObject({
+        status: 'progress', reconciledOrdinals: 2, unresolvedOrdinals: 0,
+      });
+    } finally {
+      execute.mockRestore();
       await host.close();
     }
   });
