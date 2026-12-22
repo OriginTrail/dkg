@@ -1180,7 +1180,8 @@ export class TripleStoreAsyncLiftPublisher
             // only chain proof may release it for another nonce.
             onBroadcastAccepted: async (record: PreBroadcastRecord) => {
               const kind = await this.recordRpcAccepted(session, record);
-              canDetachReceiptReconciliation = this.detachReceiptReconciliation
+              canDetachReceiptReconciliation = kind !== undefined
+                && this.detachReceiptReconciliation
                 && this.chainProofResolver !== undefined
                 && this.knowledgeAssetVmPublishRecoveryResolver !== undefined
                 && (this.chainProofCapableForWallet?.(walletId, kind).available ?? true);
@@ -1284,16 +1285,14 @@ export class TripleStoreAsyncLiftPublisher
   private async recordRpcAccepted(
     session: WorkerLiftJobClaimSession,
     record: PreBroadcastRecord,
-  ): Promise<'create' | 'update'> {
+  ): Promise<'create' | 'update' | undefined> {
     const claim = session.claim;
     return session.checkpoint(async (checkpoint) => {
       const jobId = claim.jobId;
       if (checkpoint.kind === 'advanced') {
         // Independent reconciliation may have already advanced the exact transaction. This
         // branch is intentionally read-only; stale callbacks never regain mutation authority.
-        if (
-          checkpoint.current.broadcast?.txHash === record.txHash
-        ) return queuedLiftOperationKind(checkpoint.current);
+        if (checkpoint.current.broadcast?.txHash === record.txHash) return;
         throw new Error(
           `RPC-accepted tx ${record.txHash} does not match advanced LiftJob ${jobId} transaction `
           + `${checkpoint.current.broadcast?.txHash ?? '(none)'}`,
