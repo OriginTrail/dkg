@@ -386,9 +386,8 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
     async function heldJob(capable: boolean | ReturnType<typeof createAdmissionRecoveryCapabilityProbe>) {
       const store = new OxigraphStore();
       stores.push(store);
-      const control = createPublisherControlFromStore(store, {
-        ...(typeof capable === 'boolean' ? { chainProofCapableForWallet: () => capable } : { recoveryProbe: capable }),
-      });
+      const control = createPublisherControlFromStore(store, typeof capable === 'boolean'
+        ? { chainProofCapableForWallet: () => capable } : { recoveryProbe: capable });
       const jobId = await claimedAndValidated(control, 'rpc');
       await control.update(jobId, 'broadcast', {
         broadcast: { txHash: TX_HASH, walletId: 'wallet-rpc', operationKind: 'create', nonce: 7 },
