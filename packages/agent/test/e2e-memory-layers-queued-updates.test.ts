@@ -334,7 +334,8 @@ describe('queued named KA UPDATE retry [GH#2482]', () => {
             expect(before.vmCurrentAssertion).toBe(intent.vmCurrentAssertion!.replace(/^0x/, ''));
             early = await agent.resolveFinalizedAssertionVmPublishIntent(cg, name);
             expect(early.vmCurrentAssertion?.replace(/^0x/, '')).toBe(intent.sealMerkleRoot.slice(2));
-            await agent.preflightQueuedKnowledgeAssetVmPublishExecution(early);
+            await expect(agent.preflightQueuedKnowledgeAssetVmPublishExecution(early))
+              .resolves.toMatchObject({ action: 'execute' });
           }
           if (phase === 'restored') {
             const replacement = await agent.assertion.history(cg, name);
