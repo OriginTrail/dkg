@@ -319,7 +319,9 @@ it('keeps private admission fenced through lazy public initialization and overla
 it.each([false, true])('flushes parked siblings across an aborted listing (store rejects: %s)', async rejects => {
   const rows = [repair('first'), repair('second')];
   const held = deferred();
-  const f = fixture(rows, held.promise);
+  const other = repair('unrelated', 'other-graph' as ContextGraphIdV1);
+  const f = fixture([...rows, other], held.promise);
+  f.records.set(other.assertionCoordinate, parked);
   const cancelled = vi.fn();
   if (rejects) f.list.mockImplementationOnce(signal => new Promise((_, reject) => {
     signal.addEventListener('abort', () => {
@@ -344,7 +346,9 @@ it.each([false, true])('flushes parked siblings across an aborted listing (store
   expect(f.attempt).not.toHaveBeenCalled();
   for (const row of rows) expect(f.records.get(row.assertionCoordinate)).toMatchObject({ parked: false });
   await f.pass();
-  expect(f.attempt).toHaveBeenCalledTimes(2);
+  expect(f.write.mock.calls[0]![0].map(entry => entry.repair)).toEqual(rows);
+  expect(f.attempt.mock.calls.map(([row]) => row)).toEqual(rows);
+  expect(f.records.get(other.assertionCoordinate)).toEqual(parked);
 });
 
 it.each(['detached', 'failed write'] as const)('retries an interrupted reset after full catalog restart (%s)', async mode => {

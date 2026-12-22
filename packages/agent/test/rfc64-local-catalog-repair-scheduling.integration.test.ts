@@ -1,6 +1,8 @@
+import { InventoryAdmissionClosedV1, rfc64SwmInventoryShadowRuntimeV1 } from '../src/rfc64/swm-inventory-shadow-runtime-v1.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  createOperationContext,
   type ContextGraphIdV1,
   type Digest32V1,
   type TimestampMsV1,
@@ -342,7 +344,7 @@ describe('RFC-64 local SWM catalog projection repair', () => {
     expect(observed.mostHeld).toBe(1);
   }, 60_000);
 
-  it('settles a finalized-private repair without waiting for an unrelated projection', async () => {
+  async function placementFixture() {
     const agent = await startRepairAgentV1({
       name: 'repair-scoped-completion',
       autoPublish: {
@@ -367,16 +369,6 @@ describe('RFC-64 local SWM catalog projection repair', () => {
           subGraphName: null, era: '1',
         },
       } } as never));
-    let markOrdinaryEntered!: () => void;
-    let releaseOrdinary!: () => void;
-    const ordinaryEntered = new Promise<void>((resolve) => { markOrdinaryEntered = resolve; });
-    const ordinaryGate = new Promise<void>((resolve) => { releaseOrdinary = resolve; });
-    vi.spyOn(agent, 'reconcileRfc64PublicCatalogFromSwmInventoryV1')
-      .mockImplementation(async () => {
-        markOrdinaryEntered();
-        await ordinaryGate;
-        return null;
-      });
     const repair = Object.freeze({
       version: 1 as const,
       contextGraphId: privateContextGraphId,
@@ -397,6 +389,53 @@ describe('RFC-64 local SWM catalog projection repair', () => {
       sealDigest: `0x${'aa'.repeat(32)}` as Digest32V1,
     });
     await (agent as any).rfc64PersistenceV1.finalizedPrivatePlacementRepairs.put(repair);
+    return { agent, repair, ordinaryContextGraphId };
+  }
+
+  it.each([true, false])('preserves ownership across queue refusal and admitted failure (closed=%s)', async closed => {
+    const { agent, repair } = await placementFixture();
+    const store = (agent as any).rfc64PersistenceV1.finalizedPrivatePlacementRepairs;
+    const history = { kind: 'unknown', consecutiveFailures: 1, sameKindFailures: 1,
+      firstFailedAtMs: 1_000, lastFailedAtMs: 2_000, nextAttemptAtMs: 3_000, parked: false };
+    store.writeFailures([{ repair, state: history }]);
+    const publish = vi.spyOn(agent as any, 'publishRfc64FinalizedPrivateCatalogPlacementV1')
+      .mockResolvedValue({ action: 'private-placement', status: 'applied' });
+    const queue = rfc64SwmInventoryShadowRuntimeV1(agent);
+    if (closed) await queue.closeAndDrain();
+    else publish.mockRejectedValueOnce(new InventoryAdmissionClosedV1());
+    const request = agent.requestRfc64FinalizedPrivateCatalogPlacementRepairV1({ repair });
+    expect(request.accepted).toBe(true);
+    await request.whenAttempted;
+    await agent.whenRfc64SwmCatalogProjectionSupervisorIdleV1();
+    expect(store.list()).toContainEqual(repair);
+    if (!closed) {
+      expect(publish).toHaveBeenCalledOnce();
+      expect(store.readFailure(repair)?.consecutiveFailures).toBe(2);
+      return;
+    }
+    await expect(agent.repairRfc64FinalizedPrivateCatalogPlacementV1(repair)).rejects.toThrow(InventoryAdmissionClosedV1);
+    expect(publish).not.toHaveBeenCalled();
+    expect(store.readFailure(repair)).toEqual(history);
+    await agent.closeRfc64SwmCatalogProjectionSupervisorV1();
+    queue.reopen();
+    agent.startRfc64SwmCatalogProjectionSupervisorV1(createOperationContext('system'));
+    await agent.whenRfc64SwmCatalogProjectionSupervisorIdleV1();
+    expect(publish).toHaveBeenCalledOnce();
+    expect(store.list()).not.toContainEqual(repair);
+  });
+
+  it('settles a finalized-private repair without waiting for an unrelated projection', async () => {
+    const { agent, repair, ordinaryContextGraphId } = await placementFixture();
+    let markOrdinaryEntered!: () => void;
+    let releaseOrdinary!: () => void;
+    const ordinaryEntered = new Promise<void>((resolve) => { markOrdinaryEntered = resolve; });
+    const ordinaryGate = new Promise<void>((resolve) => { releaseOrdinary = resolve; });
+    vi.spyOn(agent, 'reconcileRfc64PublicCatalogFromSwmInventoryV1')
+      .mockImplementation(async () => {
+        markOrdinaryEntered();
+        await ordinaryGate;
+        return null;
+      });
     // The supervisor runs the observed repair body with its admitted attempt's recorder.
     const repairAttempt = vi.spyOn(agent as any, 'repairObservedRfc64FinalizedPrivateCatalogPlacementV1')
       .mockResolvedValue('repaired');

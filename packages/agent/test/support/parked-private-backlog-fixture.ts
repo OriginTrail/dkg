@@ -1,4 +1,3 @@
-import { observePlacementAdmissionV1 } from '../../src/rfc64/swm-inventory-shadow-runtime-v1.js';
 /**
  * GH#3134 — a backlog of finalized-private placement markers parked on a full author catalog, for
  * the supervisor's pass-cost tests. Markers are the frozen snapshots the repair store lists, in the
@@ -107,6 +106,7 @@ export function parkedBacklogNodeV1(markers: Marker[], options: { full?: readonl
     ? catalogScopeDigestV1(repair.contextGraphId, repair.inventoryScope.era)
     : catalogScopeDigestV1(repair.contextGraphId, state.era));
   const calls = {
+    reconcile: vi.fn(async (): Promise<null> => null),
     authority: vi.fn((contextGraphId: string): FinalizedPlacementAuthorityV1 => {
       if (state.unavailable !== undefined) return { status: 'unavailable', error: state.unavailable };
       if (!state.active) return { status: 'inactive' };
@@ -133,13 +133,13 @@ export function parkedBacklogNodeV1(markers: Marker[], options: { full?: readonl
     listLocalAuthorAddresses: () => [],
     acceptsPublicRootLane: () => true,
     readFinalizedPlacementAuthority: calls.authority,
-    readRepairObservation: () => ({ kind: 'inactive' }),
+    readRepairObservation: () => ({ kind: 'unavailable' }),
     listFinalizedPrivateRepairs: () => state.markers,
     listFinalizedPrivateRepairsAsync: async () => { state.listings += 1; return state.markers; },
     readPrivateFailure: calls.failureReads,
     writePrivateFailures: calls.failureWrites,
-    repairFinalizedPrivatePlacement: row => observePlacementAdmissionV1(() => calls.place(row)),
-    reconcile: async () => null,
+    repairFinalizedPrivatePlacement: calls.place,
+    reconcile: calls.reconcile,
     readAppliedCatalogHead: calls.head as never,
     warn: () => {},
   });

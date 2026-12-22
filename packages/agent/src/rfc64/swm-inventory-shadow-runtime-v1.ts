@@ -96,14 +96,6 @@ export class InventoryAdmissionClosedV1 extends Error {
   }
 }
 
-export async function observePlacementAdmissionV1(work: () => Promise<unknown>): Promise<void | 'refused'> {
-  try { await work(); }
-  catch (error) {
-    if (error instanceof InventoryAdmissionClosedV1) return 'refused';
-    throw error;
-  }
-}
-
 /** Feature-owned process-local state for detached SWM inventory shadow work. */
 export class Rfc64SwmInventoryShadowRuntimeV1 {
   readonly #stats = {
@@ -170,11 +162,13 @@ export class Rfc64SwmInventoryShadowRuntimeV1 {
     return true;
   }
 
+  /** Only a closed queue returns undefined. Once admitted, every failure belongs to the work. */
+  tryRunExclusive<T>(assetKey: string, observer: () => Promise<T>): Promise<T> | undefined {
+    return this.#closed ? undefined : this.enqueue(assetKey, observer, true);
+  }
+
   runExclusive<T>(assetKey: string, observer: () => Promise<T>): Promise<T> {
-    if (this.#closed) {
-      return Promise.reject(new InventoryAdmissionClosedV1());
-    }
-    return this.enqueue(assetKey, observer, true);
+    return this.tryRunExclusive(assetKey, observer) ?? Promise.reject(new InventoryAdmissionClosedV1());
   }
 
   /**

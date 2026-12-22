@@ -15,7 +15,6 @@ import { durableAssertionShareMethods } from './internal/promote/durable-asserti
 import { normalizeAgentPreparedCacheConfig } from './prepared-cache-config.js';
 import { PublicSnapshotMethods, PublicCheckpointMethods } from './dkg-agent-public-snapshot.js';
 import { CatalogRepairConditionErrorV1 } from './rfc64/catalog-repair-diagnostics-v1.js';
-import { observePlacementAdmissionV1 } from './rfc64/swm-inventory-shadow-runtime-v1.js';
 import { readShareInventorySizeV1, type ShareInventorySizeFilterV1 } from './rfc64/swm-inventory-size-v1.js';
 import type { StorageAckLedgerTimestampWriter } from './internal/storage-ack-ledger-timestamp-writer.js';
 
@@ -1081,8 +1080,8 @@ export class DKGAgent extends DKGAgentBase {
           if (this.rfc64PersistenceV1 === undefined) throw new CatalogRepairConditionErrorV1('persistence_unavailable', 'Private placement failure persistence is unavailable');
           this.rfc64PersistenceV1.finalizedPrivatePlacementRepairs.writeFailures(entries);
         },
-        repairFinalizedPrivatePlacement: (repair, placement) => observePlacementAdmissionV1(() =>
-          this.repairObservedRfc64FinalizedPrivateCatalogPlacementV1(repair, placement)),
+        repairFinalizedPrivatePlacement: (repair, placement) =>
+          this.repairObservedRfc64FinalizedPrivateCatalogPlacementV1(repair, placement),
         reconcile: (params) => this.reconcileRfc64PublicCatalogFromSwmInventoryV1(params),
         readAppliedCatalogHead: (scope, author) => this.rfc64PersistenceV1?.inventory.readAppliedCatalogHeadV1(scope, author),
         warn: (ctx, message) => this.log.warn(ctx, message),

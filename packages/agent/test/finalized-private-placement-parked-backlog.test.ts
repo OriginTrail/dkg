@@ -4,13 +4,11 @@
  * between two awaits, and hands the event loop back every few milliseconds of work. It keeps
  * every durable obligation, lane reset and capacity rule it had.
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createOperationContext, type ContextGraphIdV1 } from '@origintrail-official/dkg-core';
 
 import { Rfc64CatalogRuntimeV1 } from '../src/rfc64/catalog-runtime-v1.js';
 import { CatalogRepairConditionErrorV1 } from '../src/rfc64/catalog-repair-diagnostics-v1.js';
-import { DKGAgent } from '../src/dkg-agent.js';
-import { rfc64SwmInventoryShadowRuntimeV1 } from '../src/rfc64/swm-inventory-shadow-runtime-v1.js';
 import { CatalogPlacementTimingV1 } from '../src/internal/catalog-placement-timing.js';
 import { FinalizedPrivatePlacementOwnerV1 } from '../src/internal/finalized-private-placement-owner.js';
 import { FullCatalogParkingV1 } from '../src/internal/full-catalog-parking.js';
@@ -138,26 +136,39 @@ describe('a supervisor pass over a parked backlog', () => {
     expect(n.calls.place).toHaveBeenCalledOnce();
   });
 
-  it('retains queued markers through observer shutdown and admits them again after restart', async () => {
-    const n = node(backlogV1(2));
-    n.full.clear();
-    const agent: DKGAgent = Object.assign(Object.create(DKGAgent.prototype), {
-      rfc64PersistenceV1: { finalizedPrivatePlacementRepairs: {} },
+  it('wakes a cooling public repair during the inventory drain', async () => {
+    vi.useFakeTimers();
+    const n = node([]);
+    let release!: () => void;
+    const draining = new Promise<void>(resolve => { release = resolve; });
+    const noop = async () => {};
+    const runtime = new Rfc64CatalogRuntimeV1({
+      workloads: [n.owner],
+      publicCatalog: { start() {}, close: noop, whenIdle: noop, closeReceiverAdmission: noop },
+      inventoryObservers: { open() {}, close: () => draining },
+      mutationPersistence: { open() {}, close: noop },
     });
-    n.calls.place.mockImplementationOnce(async repair => {
-      n.owner.closeAdmission();
-      await rfc64SwmInventoryShadowRuntimeV1(agent).closeAndDrain();
-      await agent.repairRfc64FinalizedPrivateCatalogPlacementV1(repair);
-    });
-    await n.pass();
-    expect(n.calls.place).toHaveBeenCalledOnce();
-    expect(n.calls.failureWrites).not.toHaveBeenCalled();
-    expect(n.state.markers).toHaveLength(2);
-    expect(n.owner.status()?.finalizedPrivatePlacement?.pending).toBe(2);
-    expect((await n.request(n.state.markers[1]!)).accepted).toBe(false);
-    await n.owner.close();
-    await n.pass();
-    expect(n.state.markers).toHaveLength(0);
+    const request = () => n.owner.request({ contextGraphId: BACKLOG_GRAPH, authorAddress: BACKLOG_AUTHOR, ctx });
+    try {
+      runtime.start(ctx);
+      n.calls.reconcile.mockRejectedValueOnce(new Error('transient'));
+      expect(request()).toBe(true);
+      await n.owner.whenIdle();
+      const stop = runtime.close();
+      expect(request()).toBe(true);
+      await n.owner.whenIdle();
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(n.calls.reconcile).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(1);
+      await n.owner.whenIdle();
+      expect(n.calls.reconcile).toHaveBeenCalledTimes(2);
+      release();
+      await stop;
+    } finally {
+      release();
+      await runtime.close();
+      vi.useRealTimers();
+    }
   });
 
   it.each([3_500, 10_000])('parks a mixed V1/V2 backlog of %i markers on one refused attempt, then passes over it without work', async (size) => {

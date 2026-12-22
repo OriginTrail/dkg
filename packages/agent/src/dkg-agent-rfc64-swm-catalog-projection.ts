@@ -1,3 +1,4 @@
+import { InventoryAdmissionClosedV1 } from './rfc64/swm-inventory-shadow-runtime-v1.js';
 import type { CatalogLaneV1, CatalogAuthoringLaneDecisionV1 } from './internal/catalog-lane-types.js';
 import { catalogAuthoringApplicability } from './internal/catalog-authoring-applicability.js';
 import { SwmCatalogAuthorityNotReady } from './internal/swm-inventory-write.js';
@@ -221,7 +222,9 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
     this: DKGAgent,
     repair: Readonly<Rfc64FinalizedPrivatePlacementRepairV1>,
   ): Promise<'repaired' | 'already-complete'> {
-    return this.repairObservedRfc64FinalizedPrivateCatalogPlacementV1(repair, INERT_CATALOG_PLACEMENT_ATTEMPT_V1);
+    const result = await this.repairObservedRfc64FinalizedPrivateCatalogPlacementV1(repair, INERT_CATALOG_PLACEMENT_ATTEMPT_V1);
+    if (result === 'refused') throw new InventoryAdmissionClosedV1();
+    return result;
   }
 
   /**

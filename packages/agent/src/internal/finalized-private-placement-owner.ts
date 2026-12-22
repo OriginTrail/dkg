@@ -53,7 +53,7 @@ type LaneReconciliation =
 const BLOCKED: LaneReconciliation = Object.freeze({ kind: 'blocked', resetCommitted: false });
 export type PrivatePlacementAttemptV1 = (
   repair: Readonly<Rfc64FinalizedPrivatePlacementRepairV1>, placement: CatalogPlacementAttemptV1,
-) => Promise<void | 'refused'>;
+) => Promise<void | 'repaired' | 'already-complete' | 'refused'>;
 
 interface Dependencies {
   listFinalizedPrivateRepairsAsync(signal: AbortSignal): Promise<readonly Rfc64FinalizedPrivatePlacementRepairV1[]>;
@@ -205,12 +205,9 @@ export class FinalizedPrivatePlacementOwnerV1 {
         if (laneRevisionV1(this.#readAuthority(id)) !== undefined) ready.add(id);
       }
       if (ready.size) {
-        const resets: ResetPlan[] = [];
-        for (const repair of this.#dependencies.listFinalizedPrivateRepairs()) {
-          if (ready.has(repair.contextGraphId)) resets.push(this.#prepareReset(repair, finalizedPrivateRepairKeyV1(repair)));
-        }
-        this.#commitResets(resets);
-        for (const id of ready) this.#pendingResets.delete(id);
+        this.#applyPendingResets(ready, this.#dependencies.listFinalizedPrivateRepairs()
+          .filter(repair => ready.has(repair.contextGraphId))
+          .map(repair => ({ repair, key: finalizedPrivateRepairKeyV1(repair) })));
       }
     } catch (cause) {
       throw new DeferredCatalogResetV1('Private lane reset deferred until catalog restart', { cause });
@@ -268,11 +265,16 @@ export class FinalizedPrivatePlacementOwnerV1 {
       lane.revision = revision;
       return false;
     }
-    this.#commitResets([...lane.entries].map(entry => this.#prepareReset(entry.repair, entry.key)));
+    this.#applyPendingResets([lane.id], lane.entries);
     // Publish the graph transition only after the complete durable batch commits.
     lane.revision = revision;
-    this.#pendingResets.delete(lane.id);
     return true;
+  }
+
+  #applyPendingResets(ids: Iterable<string>, siblings: Iterable<{ repair: Rfc64FinalizedPrivatePlacementRepairV1; key: string }>): void {
+    const resets = Array.from(siblings, ({ repair, key }) => this.#prepareReset(repair, key));
+    this.#commitResets(resets);
+    for (const id of ids) this.#pendingResets.delete(id);
   }
 
   /** Unread evidence is not absence; a reset must resolve it before consuming its edge. */

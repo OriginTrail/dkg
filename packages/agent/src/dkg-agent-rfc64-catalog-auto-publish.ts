@@ -678,7 +678,7 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
     this: DKGAgent,
     repair: Readonly<Rfc64FinalizedPrivatePlacementRepairV1>,
     placement: CatalogPlacementAttemptV1,
-  ): Promise<'repaired' | 'already-complete'> {
+  ): Promise<'repaired' | 'already-complete' | 'refused'> {
     const persistence = this.rfc64PersistenceV1;
     if (persistence === undefined) throw new Error('RFC-64 persistence is unavailable');
     return repairConfirmedPlacement(this, repair, persistence.finalizedPrivatePlacementRepairs,

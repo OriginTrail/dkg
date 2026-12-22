@@ -6,12 +6,12 @@ import { rfc64SwmInventoryAssetKeyV1, rfc64SwmInventoryShadowRuntimeV1 } from '.
 export async function repairConfirmedPlacement(
   owner: object, repair: Readonly<Rfc64FinalizedPrivatePlacementRepairV1>,
   store: Rfc64FinalizedPrivatePlacementRepairStoreV1, publish: () => Promise<ConfirmedCatalogObligationCompletionV1>,
-): Promise<'repaired' | 'already-complete'> {
+): Promise<'repaired' | 'already-complete' | 'refused'> {
   const key = rfc64SwmInventoryAssetKeyV1({ contextGraphId: repair.contextGraphId,
     authorAddress: repair.authorAddress, assertionCoordinate: repair.assertionCoordinate });
-  return rfc64SwmInventoryShadowRuntimeV1(owner).runExclusive(key, async () => {
+  return rfc64SwmInventoryShadowRuntimeV1(owner).tryRunExclusive(key, async (): Promise<'repaired' | 'already-complete'> => {
     const applied = await publish();
     await store.delete(repair);
     return applied.action === 'private-placement' && applied.status === 'applied' ? 'repaired' : 'already-complete';
-  });
+  }) ?? 'refused';
 }
