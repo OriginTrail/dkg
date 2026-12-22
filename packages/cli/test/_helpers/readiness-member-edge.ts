@@ -2,8 +2,7 @@
 // answers the subscribe route, the production readiness inspection and the
 // agent side of the catch-up bridge, over eight sync-capable peers, and the
 // rounds those peers can answer.
-import { DKGAgent, emptySharedMemorySyncResult } from '@origintrail-official/dkg-agent';
-import { createIncompleteDurableSyncResult } from '@origintrail-official/dkg-agent/dist/sync/durable-progress.js';
+import { DKGAgent, emptySharedMemorySyncResult, skippedDurableSync } from '@origintrail-official/dkg-agent';
 import { recordSharedMemoryPhaseFailure } from '@origintrail-official/dkg-agent/dist/sync/shared-memory-diagnostics.js';
 import { TypedEventBus } from '@origintrail-official/dkg-core';
 import type { CatchupJobResult } from '../../src/catchup-runner.js';
@@ -217,7 +216,7 @@ export function memberEdge() {
     listAdmittedConnectedPeers: async () => PEERS.map((peerId) => ({ toString: () => peerId })),
     selectCatchupPeers: (peers: Array<{ toString(): string }>) => peers,
     waitForSyncProtocol: async () => true,
-    syncDurableRecoveryContextGraph: async () => ({ result: createIncompleteDurableSyncResult() }),
+    syncDurableRecoveryContextGraph: async () => ({ result: skippedDurableSync('catalog-authoritative') }),
     syncSelectedSharedMemoryFromPeerDetailed: async (peerId: string) => node.answer(peerId),
     syncSharedMemoryFromPeerDetailed: async () => {
       throw new Error('a catalog-authoritative graph has no ordinary shared-memory lane');
