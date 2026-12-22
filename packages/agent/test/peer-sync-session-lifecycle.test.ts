@@ -3,7 +3,7 @@ import { PROTOCOL_SYNC } from '@origintrail-official/dkg-core';
 import { DKGAgent } from '../src/index.js';
 import { PeerCapabilityRegistry } from '../src/p2p/peer-capability.js';
 import {
-  InMemoryPeerSyncLease,
+  InMemoryPeerSyncLease, SyncOnConnectPostSyncError,
   runSyncOnConnect,
   runSelectedSharedMemoryRetry,
   type SyncOnConnectInput,
@@ -276,7 +276,7 @@ describe('peer sync session lifecycle', () => {
     } finally { await f.close(); }
   });
 
-  it.each(['1', '4'])('preserves retry ownership across rollover when the next graph is %s', async nextGraph => {
+  it.each(['1', '4', 'second-failure', 'late'])('preserves retry ownership across rollover when the next graph is %s', async nextGraph => {
     const f = await createPeerEventFixture();
     try {
       vi.spyOn(f.agent.networkAdmissionCoordinator, 'isAcceptedPeer').mockReturnValue(true);
@@ -291,6 +291,7 @@ describe('peer sync session lifecycle', () => {
       const admissions: boolean[] = [];
       let observedBackoff = false;
       vi.spyOn(f.agent, 'trySelectedSwmRetryFromPeer').mockImplementation(async (_id, account, _source, exact) => {
+        if (nextGraph === 'late') admissions.push(queue('5'));
         observedBackoff = !!f.state.session.snapshot(f.peerId).backoff;
         order.push(exact?.targets[0]?.contextGraphId ?? 'unexpected');
         account?.({ reconcilerDisposition: 'clear', fresh: false, progress: false });
@@ -300,18 +301,49 @@ describe('peer sync session lifecycle', () => {
         order.push([...(ids ?? [])].join(','));
         if (order.length <= 3) admissions.push(queue(order.length === 3 ? nextGraph : String(order.length + 1)));
         if (order.length === 3) admissions.push(f.agent.queueSyncFromPeerOnConnect(f.peerId, errors, 0, { rfc64RecoveryPlan: plan }));
-        account?.({ reconcilerDisposition: order.length === 1 ? 'retry' : 'clear', fresh: false, progress: false });
+        account?.({ reconcilerDisposition: order.length === 1 || (order.length === 5 && nextGraph === 'second-failure') ? 'retry' : 'clear', fresh: false, progress: false });
         return 'synced';
       });
       expect(queue('1')).toBe(true);
       await vi.waitFor(() => expect(f.agent.getSyncOnConnectPeerScheduler().size).toBe(0));
-      expect(admissions).toEqual([true, true, true, true]);
+      expect(admissions).toEqual(Array(nextGraph === 'late' ? 5 : 4).fill(true));
       expect(errors).not.toHaveBeenCalled();
       expect(observedBackoff).toBe(true);
-      expect(order).toEqual(['1', '2', '3', 'exact', nextGraph]);
+      expect(order).toEqual(['1', '2', '3', 'exact', nextGraph === 'late' ? 'late,5' : nextGraph]);
       const retry = f.state.session.snapshot(f.peerId).backoff;
       if (nextGraph === '1') expect(retry).toBeUndefined();
-      else expect(retry).toMatchObject({ failures: 1 });
+      else expect(retry).toMatchObject({ failures: nextGraph === 'second-failure' ? 2 : 1 });
+    } finally { await f.close(); }
+  });
+
+  it.each([false, true])('publishes whole-peer progress only after all turns succeed (failure=%s)', async fail => {
+    const f = await createPeerEventFixture();
+    try {
+      vi.spyOn(f.agent.networkAdmissionCoordinator, 'isAcceptedPeer').mockReturnValue(true);
+      vi.spyOn(f.agent, 'getSyncReconcilerProbe').mockResolvedValue(PROBE);
+      const errors = vi.fn();
+      const snapshots: unknown[] = [];
+      const sync = vi.spyOn(f.agent, 'trySyncFromPeer').mockImplementation(async (_id, account, _source, ids) => {
+        const turn = sync.mock.calls.length;
+        snapshots.push(f.state.session.snapshot(f.peerId));
+        if (turn < 4) f.agent.queueSyncFromPeerOnConnect(f.peerId, errors, 0,
+          { authorityCatchup: { contextGraphIds: new Set([String(turn)]) } });
+        else if (fail) throw new SyncOnConnectPostSyncError(f.peerId, new Error('local'), { backoffEligible: false });
+        account?.(ids ? { reconcilerDisposition: 'clear', fresh: false, progress: false }
+          : { reconcilerDisposition: 'clear', fresh: true, progress: true });
+        return 'synced';
+      });
+      expect(f.agent.queueSyncFromPeerOnConnect(f.peerId, errors, 0)).toBe(true);
+      await vi.waitFor(() => expect(f.agent.getSyncOnConnectPeerScheduler().size).toBe(0));
+      expect(snapshots).toHaveLength(4);
+      for (const snapshot of snapshots) expect(snapshot).toMatchObject({
+        lastSuccessfulSync: undefined, lastSyncProgress: undefined,
+      });
+      expect(errors).toHaveBeenCalledTimes(fail ? 1 : 0);
+      const expected = fail ? undefined : expect.any(Number);
+      expect(f.state.session.snapshot(f.peerId)).toMatchObject({
+        lastSuccessfulSync: expected, lastSyncProgress: expected,
+      });
     } finally { await f.close(); }
   });
 

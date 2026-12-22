@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import type { SyncOnConnectAttemptResult } from
+import { PeerQueueRetries, type SyncOnConnectAttemptResult } from
   '../src/sync/on-connect/attempt-accounting.js';
 import type { SyncOnConnectGraphScope } from
   '../src/sync/on-connect/graph-scope.js';
@@ -53,6 +53,33 @@ function nonBackoffOrdinaryFailure(): SyncOnConnectPostSyncError {
 }
 
 describe('sync-on-connect peer-job phase accounting', () => {
+  it.each(['selected-public:A', 'selected-public:B', 'ordinary-private:A'])(
+    'respects lane and graph across selected turns for %s', async target => {
+      const history = new PeerQueueRetries();
+      const commitAccounting = vi.fn();
+      const make = () => new ReconciledSyncOnConnectPeerJobRunner({
+        acquireProbe: async () => PROBE, selectedRetryStillRequired: () => false, commitAccounting,
+        resetBackoffBeforeRetry: vi.fn(), logBackpressure: vi.fn(),
+        runSelected: async (_, report) => {
+          report(new Set(['ordinary-private:A']));
+          return completed({ reconcilerDisposition: 'retry', progress: false, fresh: false });
+        },
+        runAutomaticSelected: async report => {
+          report(new Set([target]));
+          return completed({ reconcilerDisposition: 'clear', progress: true, fresh: true });
+        },
+        runOrdinary: async () => completed({ reconcilerDisposition: 'clear', progress: false, fresh: false }),
+      }, { signal: ACTIVE_SYNC_LIFETIME });
+      const first = make();
+      await first.runSelected();
+      first.finish(history, true);
+      const second = make();
+      await second.runAutomaticSelectedThenOrdinary(new Set(['C']));
+      second.finish(history);
+      expect(commitAccounting.mock.calls.map(([result]) => result.reconcilerDisposition))
+        .toEqual(['retry', target === 'ordinary-private:A' ? 'clear' : 'defer']);
+    });
+
   it('cancels an active selected phase without launching ordinary probes or committing late accounting', async () => {
     const lifecycle = new AbortController();
     let resolveSelected!: (result: SyncOnConnectAttemptResult) => void;

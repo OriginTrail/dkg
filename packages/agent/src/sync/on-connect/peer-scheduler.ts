@@ -39,13 +39,13 @@ interface PendingWork<SelectedPlan> {
   ordinary: OrdinaryLane | null;
 }
 
-interface PeerJob<SelectedPlan> {
+interface PeerQueue<SelectedPlan> {
   readonly pending: PendingWork<SelectedPlan>;
   continuation: boolean;
   readonly retries: PeerQueueRetries;
   /** Graphs this job's ordinary passes have claimed so far. */
   startedOrdinaryScope: SyncOnConnectGraphScope;
-  runner: SyncOnConnectPeerJobRunner<SelectedPlan> | null;
+  active: { runner: SyncOnConnectPeerJobRunner<SelectedPlan>; remaining: number } | null;
   timer: ReturnType<typeof setTimeout> | null;
 }
 
@@ -60,7 +60,7 @@ export interface SyncOnConnectPeerJobRunner<SelectedPlan> {
   /** Discard deferred accounting when the owning peer job is cancelled. */
   readonly cancel: () => void;
   /** Commit the job's combined reconciler accounting exactly once. */
-  readonly finish: (retries?: PeerQueueRetries) => void;
+  readonly finish: (retries?: PeerQueueRetries, continuing?: boolean) => void;
 }
 
 export interface SyncOnConnectPeerSchedulerCallbacks<SelectedPlan> {
@@ -83,7 +83,7 @@ export interface SyncOnConnectPeerSchedulerCallbacks<SelectedPlan> {
  * job's started passes do not cover runs after them.
  */
 export class SyncOnConnectPeerScheduler<SelectedPlan> {
-  private readonly jobs = new Map<string, PeerJob<SelectedPlan>>();
+  private readonly jobs = new Map<string, PeerQueue<SelectedPlan>>();
   private closed = false;
 
   constructor(
@@ -98,6 +98,10 @@ export class SyncOnConnectPeerScheduler<SelectedPlan> {
     return this.jobs.has(remotePeer);
   }
 
+  isContinuation(peer: string): boolean {
+    return this.jobs.get(peer)?.continuation === true;
+  }
+
   /** Cancel pending timers and fence final accounting from already running jobs. */
   close(): void {
     this.closed = true;
@@ -107,7 +111,7 @@ export class SyncOnConnectPeerScheduler<SelectedPlan> {
   clear(remotePeer: string): void {
     const job = this.jobs.get(remotePeer);
     if (job?.timer !== null && job?.timer !== undefined) clearTimeout(job.timer);
-    job?.runner?.cancel();
+    job?.active?.runner.cancel();
     this.jobs.delete(remotePeer);
   }
 
@@ -121,15 +125,7 @@ export class SyncOnConnectPeerScheduler<SelectedPlan> {
   }
 
   enqueueAuthority(remotePeer: string, onError: SyncOnConnectErrorHandler, delayMs: number, scope: SyncOnConnectGraphScope) {
-    return this.admitAuthority(remotePeer, onError, delayMs, scope).changed;
-  }
-
-  admitAuthority(remotePeer: string, onError: SyncOnConnectErrorHandler, delayMs: number, scope: SyncOnConnectGraphScope) {
-    const changed = this.queueOrdinary(remotePeer, onError, delayMs, scope, 'authority');
-    const queue = this.jobs.get(remotePeer);
-    // A pending pass that already covers this acceptance still needs the
-    // admission override. Continuations already run under prior admission.
-    return { changed, overrideBackoff: !!queue && !queue.continuation };
+    return this.queueOrdinary(remotePeer, onError, delayMs, scope, 'authority');
   }
 
   private queueOrdinary(remotePeer: string, handleSyncError: SyncOnConnectErrorHandler, delayMs: number,
@@ -194,18 +190,18 @@ export class SyncOnConnectPeerScheduler<SelectedPlan> {
     lane: PendingLane<SelectedPlan>,
     delayMs: number,
   ): void {
-    const job: PeerJob<SelectedPlan> = {
+    const job: PeerQueue<SelectedPlan> = {
       pending: {
         selected: lane.kind === 'selected' ? lane : null,
         ordinary: lane.kind === 'ordinary' ? lane : null,
       },
-      runner: null, timer: null, continuation: false, startedOrdinaryScope: new Set(), retries: new PeerQueueRetries(),
+      active: null, timer: null, continuation: false, startedOrdinaryScope: new Set(), retries: new PeerQueueRetries(),
     };
     this.jobs.set(remotePeer, job);
     this.arm(remotePeer, job, delayMs);
   }
 
-  private arm(remotePeer: string, job: PeerJob<SelectedPlan>, delayMs: number): void {
+  private arm(remotePeer: string, job: PeerQueue<SelectedPlan>, delayMs: number): void {
     job.timer = setTimeout(() => {
       job.timer = null;
       // Lane and finalizer failures are routed inside drain. Keep an observable
@@ -216,14 +212,16 @@ export class SyncOnConnectPeerScheduler<SelectedPlan> {
     }, delayMs);
   }
 
-  private async drain(remotePeer: string, job: PeerJob<SelectedPlan>): Promise<void> {
-    let rollover = false;
-    let runner: SyncOnConnectPeerJobRunner<SelectedPlan> | null = null;
+  private async drain(remotePeer: string, job: PeerQueue<SelectedPlan>): Promise<void> {
+    let turn: PeerQueue<SelectedPlan>['active'] = null;
     try {
       let lane = this.claimNext(job);
       if (lane === null) return;
       try {
-        runner = job.runner = this.callbacks.createJob(remotePeer, job.continuation);
+        turn = job.active = {
+          runner: this.callbacks.createJob(remotePeer, job.continuation),
+          remaining: MAX_PASSES_PER_JOB,
+        };
       } catch (error: unknown) {
         // Construction owns the whole accepted peer job, not just the lane
         // claimed first. Snapshot and fail every accepted lane before
@@ -252,7 +250,7 @@ export class SyncOnConnectPeerScheduler<SelectedPlan> {
         }
         return;
       }
-      let passes = 0;
+      const { runner } = turn;
       while (this.jobs.get(remotePeer) === job) {
         try {
           if (lane.kind === 'selected') {
@@ -276,23 +274,26 @@ export class SyncOnConnectPeerScheduler<SelectedPlan> {
           }
         }
         if (this.jobs.get(remotePeer) !== job) return;
-        // The queue keeps both pending slots and connection coverage across turns.
-        if (++passes === MAX_PASSES_PER_JOB && (job.pending.ordinary || job.pending.selected)) {
-          rollover = job.continuation = true;
-          return;
-        }
+        if (--turn.remaining === 0) return;
         lane = this.claimNext(job);
         if (lane === null) return;
       }
     } finally {
-      // Terminal jobs detach before finish. A rollover keeps the queue
-      // installed so reentrant admissions merge and clear() can cancel it.
-      job.runner = null;
-      if (!rollover && this.jobs.get(remotePeer) === job) this.jobs.delete(remotePeer);
-      try { runner?.finish(job.retries); }
-      catch (error) { await this.reportInternalError(remotePeer, error, 'runner-finalizer'); }
-      if (rollover && this.jobs.get(remotePeer) === job) this.arm(remotePeer, job, 0);
+      if (turn) await this.finishTurn(remotePeer, job, turn.runner);
     }
+  }
+
+  private async finishTurn(
+    remotePeer: string, queue: PeerQueue<SelectedPlan>, runner: SyncOnConnectPeerJobRunner<SelectedPlan>,
+  ): Promise<void> {
+    queue.active = null;
+    const more = this.jobs.get(remotePeer) === queue && !!(queue.pending.ordinary || queue.pending.selected);
+    // Reentrant admissions must see the next queue state before the commit.
+    if (more) queue.continuation = true;
+    else if (this.jobs.get(remotePeer) === queue) this.jobs.delete(remotePeer);
+    try { runner.finish(queue.retries, more); }
+    catch (error) { await this.reportInternalError(remotePeer, error, 'runner-finalizer'); }
+    if (more && this.jobs.get(remotePeer) === queue) this.arm(remotePeer, queue, 0);
   }
 
   private async reportInternalError(
@@ -308,7 +309,7 @@ export class SyncOnConnectPeerScheduler<SelectedPlan> {
     }
   }
 
-  private claimNext(job: PeerJob<SelectedPlan>): PendingLane<SelectedPlan> | null {
+  private claimNext(job: PeerQueue<SelectedPlan>): PendingLane<SelectedPlan> | null {
     if (job.pending.selected !== null) {
       const selected = job.pending.selected;
       job.pending.selected = null;

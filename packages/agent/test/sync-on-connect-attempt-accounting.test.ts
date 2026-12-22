@@ -16,13 +16,16 @@ describe('sync-on-connect structured attempt accounting', () => {
     const entry = (lane: 'selected' | 'ordinary', reconcilerDisposition: 'clear' | 'retry',
       scope: Set<string> | null = null) => ({ lane, scope, probe: {},
         outcome: { reconcilerDisposition, fresh: false, progress: false } });
-    retries.account([entry('ordinary', 'retry'), entry('selected', 'retry')]);
-    expect(retries.account([entry('ordinary', 'clear', new Set(['some']))])).toBe(true);
-    expect(retries.account([entry('ordinary', 'clear')])).toBe(true);
-    expect(retries.account([entry('selected', 'clear')])).toBe(false);
-    retries.account([entry('ordinary', 'retry', new Set(['a', 'b']))]);
-    expect(retries.account([entry('ordinary', 'clear', new Set(['a']))])).toBe(true);
-    expect(retries.account([entry('ordinary', 'clear', new Set(['b']))])).toBe(false);
+    const account = (entries: ReturnType<typeof entry>[]) =>
+      retries.settle(entries, { continuing: false, localFailure: false, coverage: 'whole', selectedPending: false })
+        ?.outcome.reconcilerDisposition === 'defer';
+    account([entry('ordinary', 'retry'), entry('selected', 'retry')]);
+    expect(account([entry('ordinary', 'clear', new Set(['some']))])).toBe(true);
+    expect(account([entry('ordinary', 'clear')])).toBe(true);
+    expect(account([entry('selected', 'clear')])).toBe(false);
+    account([entry('ordinary', 'retry', new Set(['a', 'b']))]);
+    expect(account([entry('ordinary', 'clear', new Set(['a']))])).toBe(true);
+    expect(account([entry('ordinary', 'clear', new Set(['b']))])).toBe(false);
   });
 
   it('turns callback-free success into one explicit retry result', async () => {

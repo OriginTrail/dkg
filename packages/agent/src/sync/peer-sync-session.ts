@@ -118,17 +118,16 @@ export class PeerSyncSession extends PeerEventLifetime implements PeerSyncLease 
         && now - lastQueued < CATCHUP_ON_CONNECT_COOLDOWN_MS) return false;
       if (backoff && now < backoff.nextRetryAt) return false;
     }
-    if (work.kind === 'authority') {
-      const result = scheduler.admitAuthority(remotePeer, handleSyncError, delayMs, work.contextGraphIds);
-      if (result.overrideBackoff) this.clearBackoff(remotePeer);
-      if (!result.changed) return false;
-    } else {
-      const enqueued = work.kind === 'connect'
+    const changed = work.kind === 'authority'
+      ? scheduler.enqueueAuthority(remotePeer, handleSyncError, delayMs, work.contextGraphIds)
+      : work.kind === 'connect'
         ? scheduler.enqueueOrdinary(remotePeer, handleSyncError, delayMs)
         : scheduler.enqueueSelected(remotePeer, handleSyncError, delayMs, work.kind === 'exact' ? work.plan : undefined);
-      if (!enqueued) return false;
-      if (authority) this.clearBackoff(remotePeer);
-    }
+    // Covering delayed connections still need admission. A continuation already
+    // has it and may have committed backoff for another graph.
+    if (authority && (changed || work.kind === 'authority') && scheduler.has(remotePeer)
+      && !scheduler.isContinuation(remotePeer)) this.clearBackoff(remotePeer);
+    if (!changed) return false;
     if (active) {
       if (work.kind === 'exact') this.recordExactQueued(remotePeer, now);
     } else if (work.kind !== 'authority' || work.contextGraphIds === null) {

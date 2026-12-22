@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { graphScopedSyncOnConnectPeerOutcome } from './graph-scope.js';
 import { SyncBackpressureBusyError } from '../backpressure.js';
 import {
   SyncOnConnectBackpressureError,
@@ -167,24 +168,52 @@ export function combineSyncOnConnectPeerAccounting<Probe>(
 /** Only successful work covering a previous runner's retry can clear it.
  * A queued peer owns this history until its last runner finishes. */
 export class PeerQueueRetries {
-  private selected = false;
-  private ordinary: Set<string> | null = new Set();
+  private readonly failed: Record<'selected' | 'ordinary', Set<string> | null> = {
+    selected: new Set(), ordinary: new Set(),
+  };
+  private fresh = false;
+  private progress = false;
+  private incomplete = false;
+  private coverage: 'none' | 'graphs' | 'whole' = 'none';
 
-  account(entries: readonly SyncOnConnectPeerAccountingEntry<unknown>[]): boolean {
-    for (const entry of entries) {
-      if (entry.outcome.reconcilerDisposition !== 'clear') continue;
-      if (entry.lane === 'selected') this.selected = false;
-      else if (entry.scope == null) this.ordinary = new Set();
-      else for (const graph of entry.scope) this.ordinary?.delete(graph);
+  settle<Probe>(
+    entries: readonly SyncOnConnectPeerAccountingEntry<Probe>[],
+    turn: { continuing: boolean; localFailure: boolean; selectedPending: boolean;
+      coverage: 'none' | 'graphs' | 'whole' },
+  ): CombinedSyncOnConnectPeerAccounting<Probe> | null {
+    this.incomplete ||= turn.localFailure;
+    if (this.coverage !== 'whole' && turn.coverage !== 'none') this.coverage = turn.coverage;
+    const combined = combineSyncOnConnectPeerAccounting(entries, this.incomplete);
+    if (!combined) return null;
+    // Retire covered previous retries before recording this turn's failures.
+    // Local failures do not confer a reset, even if another lane succeeded.
+    if (!this.incomplete) {
+      for (const { lane, scope, outcome } of entries) {
+        if (outcome.reconcilerDisposition !== 'clear') continue;
+        if (scope == null) this.failed[lane] = new Set();
+        else for (const target of scope) this.failed[lane]?.delete(target);
+      }
     }
-    const retained = this.selected || this.ordinary === null || this.ordinary.size > 0;
-    // Preserve within-run retry precedence even when another pass cleared.
-    for (const entry of entries) {
-      if (entry.outcome.reconcilerDisposition !== 'retry') continue;
-      if (entry.lane === 'selected') this.selected = true;
-      else if (entry.scope == null) this.ordinary = null;
-      else for (const graph of entry.scope) this.ordinary?.add(graph);
+    const retained = this.failed.selected?.size !== 0 || this.failed.ordinary?.size !== 0;
+    for (const { lane, scope, outcome } of entries) {
+      if (outcome.reconcilerDisposition !== 'retry') continue;
+      if (scope == null) this.failed[lane] = null;
+      else for (const target of scope) this.failed[lane]?.add(target);
     }
-    return retained;
+    const disposition = combined.outcome.reconcilerDisposition;
+    this.fresh ||= combined.outcome.fresh;
+    this.progress ||= combined.outcome.progress;
+    if (turn.continuing && disposition !== 'retry') return null;
+    const reconcilerDisposition = (retained || turn.selectedPending) && disposition === 'clear'
+      ? 'defer' : disposition;
+    const outcome: SyncOnConnectPeerOutcome = reconcilerDisposition === 'clear'
+      ? { reconcilerDisposition, fresh: this.fresh, progress: this.progress }
+      : { reconcilerDisposition, fresh: false, progress: this.progress };
+    return {
+      probe: combined.probe,
+      resetBackoffBeforeRetry: !retained && combined.resetBackoffBeforeRetry,
+      outcome: turn.continuing || this.incomplete || this.coverage === 'graphs'
+        ? graphScopedSyncOnConnectPeerOutcome(outcome) : outcome,
+    };
   }
 }
