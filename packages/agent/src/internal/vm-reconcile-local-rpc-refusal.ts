@@ -73,6 +73,7 @@ export class VmReconcileLocalRpcRefusalError extends Error {
  */
 export class VmReconcileRefusedSliceReads {
   #headBlock: unknown;
+  #sawLocalRefusal = false;
   readonly #ordinals = new Map<number, unknown>();
 
   /** The head-block read failed with `error`. */
@@ -81,8 +82,11 @@ export class VmReconcileRefusedSliceReads {
   }
 
   /** The reads that resolve one ordinal failed with `error`. */
-  ordinalFailed(error: unknown, ordinal: number): void {
+  ordinalFailed(error: unknown, ordinal: number, retryEligible = true): void {
     if (!isLocalRpcRefusal(error)) return;
+    this.#sawLocalRefusal = true;
+    // A confirmed miss or interrupted fetch still needs ordinary peer recovery.
+    if (!retryEligible) return;
     // A binding may be checked more than once, including after an exact fetch.
     // Only the affected ordinal is blocked, even though the binding is graph-wide.
     if (!this.#ordinals.has(ordinal)) this.#ordinals.set(ordinal, error);
@@ -90,7 +94,7 @@ export class VmReconcileRefusedSliceReads {
 
   /** Whether the slice met a refused read at all, asked again for or not. */
   get met(): boolean {
-    return this.#headBlock !== undefined || this.#ordinals.size > 0;
+    return this.#headBlock !== undefined || this.#sawLocalRefusal;
   }
 
   /**
@@ -196,12 +200,3 @@ export function askVmReconcileAgainAfterLocalRpcRefusal(input: {
 }
 
 export type VmBindingCheck = 'current' | 'stale' | { readonly readFailure: unknown };
-
-export function bindingAllowsOrdinal(
-  check: VmBindingCheck,
-  ordinal: number,
-  refusedReads?: VmReconcileRefusedSliceReads,
-): boolean {
-  if (typeof check === 'object') refusedReads?.ordinalFailed(check.readFailure, ordinal);
-  return check === 'current';
-}

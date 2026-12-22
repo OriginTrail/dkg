@@ -12,7 +12,8 @@ import {
   DEFAULT_RPC_REQUEST_GOVERNOR_POLICY,
   RpcRequestGovernor,
 } from '../src/rpc-request-governor.js';
-import { activeRpcRequestAbortSignal, withRpcRequestContext } from '../src/rpc-request-transport.js';
+import { startLoopbackRpc } from './loopback-rpc-harness.js';
+import { createRpcRequestProvider, activeRpcRequestAbortSignal, withRpcRequestContext } from '../src/rpc-request-transport.js';
 import {
   callsForMethod,
   deferred,
@@ -205,19 +206,56 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
     expect(getNameHash).not.toHaveBeenCalled();
   });
 
-  it.each(['range', 'verification'])('returns the original covering-provider refusal during %s', async phase => {
-    let boundary = 0;
-    const local = Object.assign(new Error('not sent'), { code: 'RPC_REQUEST_GOVERNOR_QUEUE_FULL' });
-    const { adapter, getNameHash } = providerQuorumFixture({
-      providers: [{}],
-      readHighWater: () => { boundary++; return 1n; },
-      readNameHash: () => {
-        if (phase === 'verification' && boundary === 1) return NAME_HASH;
-        throw local;
+  it('cancels a queued slot read at its governed deadline without contacting the endpoint', async () => {
+    const rpc = await startLoopbackRpc();
+    const governor = new RpcRequestGovernor({
+      maxRequestsPerSecond: 0.1, foregroundReservePercent: 0, burstRequests: 1, maxQueueSize: 8, startupJitterMs: 0,
+    });
+    const provider = createRpcRequestProvider(rpc.url, { maxRetries: 0, admission: governor });
+    const { adapter } = providerQuorumFixture({
+      providers: [provider],
+      readHighWater: async () => { await governor.acquire('foreground'); return 1n; },
+      readNameHash: async () => {
+        await provider._send({ id: 1, jsonrpc: '2.0', method: 'eth_call', params: [{}, 'latest'] });
+        return NAME_HASH;
       },
     });
-    await expect(adapter.resolveContextGraphIdByNameHash(NAME_HASH)).rejects.toBe(local);
-    expect(getNameHash).toHaveBeenCalledTimes(phase === 'range' ? 1 : 2);
+    // Advance the RPC deadline without refilling the admission bucket's real clock.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const lookup = adapter.resolveContextGraphIdByNameHash(NAME_HASH);
+      const refused = expect(lookup).rejects.toMatchObject({ code: 'RPC_REQUEST_GOVERNOR_QUEUE_FULL' });
+      await vi.advanceTimersByTimeAsync(20);
+      expect(governor.snapshot().foregroundQueued).toBe(1);
+      await vi.advanceTimersByTimeAsync(CONTEXT_GRAPH_NAME_HASH_GOVERNED_READ_TIMEOUT_MS);
+      await refused;
+      expect(governor.snapshot()).toMatchObject({ foregroundQueued: 0, cancelled: 1 });
+      expect(rpc.totalHits()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+      provider.destroy();
+      await rpc.close();
+    }
+  });
+
+  it.each(['range', 'verification'])('returns the original covering-provider refusal during %s', async phase => {
+    let boundary = 0;
+    const names = Array.from({ length: 7 }, (_, i) => ethers.id('slot-' + i));
+    const local = Object.assign(new Error('not sent'), { code: 'RPC_REQUEST_GOVERNOR_QUEUE_FULL' });
+    const started: bigint[] = [];
+    const { adapter } = providerQuorumFixture({
+      providers: [{}],
+      readHighWater: () => { boundary++; return BigInt(names.length); },
+      readNameHash: async (_provider, id) => {
+        if (phase === 'verification' && boundary === 1) return names[Number(id) - 1]!;
+        started.push(id);
+        if (started.length === 1) throw local;
+        await new Promise(resolve => setImmediate(resolve));
+        return names[Number(id) - 1]!;
+      },
+    });
+    await expect(adapter.resolveContextGraphIdsByNameHashes(names)).rejects.toBe(local);
+    expect(started).toHaveLength(CONTEXT_GRAPH_NAME_HASH_ENUMERATION_CONCURRENCY);
   });
 
   it.each(['range', 'verification'])('prefers a provider failure to a sibling refusal during %s', async phase => {
@@ -719,6 +757,30 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
     await expect(resolution).resolves.toBeNull();
     expect(maxActive).toBe(CONTEXT_GRAPH_NAME_HASH_ENUMERATION_CONCURRENCY);
     expect(callsForMethod(readContractWithOptions, 'getNameHash')).toHaveLength(13);
+  });
+
+  it.each(['refusal', 'hard'])('bounds cancellation and drains started %s siblings before the next range', async mode => {
+    const { adapter, fence } = fixture([NAME_HASH, OTHER_HASH]);
+    const failure = mode === 'hard' ? new Error('invalid') :
+      Object.assign(new Error('local'), { code: 'RPC_REQUEST_GOVERNOR_QUEUE_FULL' });
+    const aborted = deferred<void>(), release = deferred<void>();
+    const read = vi.spyOn(fence, 'readCurrentNameHash')
+      .mockRejectedValueOnce(failure)
+      .mockImplementationOnce(async () => {
+        const signal = activeRpcRequestAbortSignal()!;
+        signal.addEventListener('abort', () => aborted.resolve(), { once: true });
+        await release.promise;
+        return OTHER_HASH;
+      });
+    const first = expect(adapter.resolveContextGraphIdByNameHash(NAME_HASH)).rejects.toBe(failure);
+    await aborted.promise;
+    const next = adapter.resolveContextGraphIdByNameHash(OTHER_HASH);
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      expect(read).toHaveBeenCalledTimes(2);
+    } finally { release.resolve(); }
+    await first;
+    await expect(next).resolves.toBe(2n);
   });
 
   it('does not commit a partial index when slot quorum fails and aborts sibling reads', async () => {

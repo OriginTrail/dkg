@@ -85,6 +85,7 @@ async function subscribedHost(reads: {
   ordinal?: (contextGraphId: bigint, index: bigint) => Promise<bigint>;
   assets?: number;
   afterFetch?: () => void;
+  disposition?: 'found' | 'clean-absent' | 'incomplete';
   settled?: ReadonlySet<number>;
 }) {
   const h = await createVmRecoveryHostHarness({
@@ -94,7 +95,7 @@ async function subscribedHost(reads: {
       kaId: String(ordinal), merkleRoot: `root-${ordinal}`,
       ual: `did:dkg:mock:31337/0x0000000000000000000000000000000000000001/${ordinal}`,
     }),
-    onFetch: () => { reads.afterFetch?.(); return 'found'; },
+    onFetch: () => { reads.afterFetch?.(); return reads.disposition ?? 'found'; },
   });
   const seams = h.agent as unknown as HostSeams;
   seams.subscribedContextGraphs.set(localCgId, {
@@ -528,12 +529,13 @@ describe('VM reconcile that goes on without a read the node did not send', () =>
           candidatePeerIds: [CORE], installedRecord: undefined })),
         unavailablePeerIds: [], headBlock: 100, isRecoveryCurrent: () => true, ctx: createOperationContext('system'),
       });
-      expect(revalidateTarget).toHaveBeenCalledWith(0);
+      expect(revalidateTarget).toHaveBeenCalledWith(0, 'found');
       expect(result).toMatchObject({ kind: 'completed', outcomes: [[0, { status: 'skip' }]] });
     } finally { await host.close(); }
   });
 
-  async function bindingHost(size: number, postFetch: boolean, mixed = false) {
+  async function bindingHost(size: number, postFetch: boolean, mixed = false,
+    disposition: 'found' | 'clean-absent' | 'incomplete' = 'found') {
     let remaining = postFetch ? 0 : 1;
     let fetches = 0;
     const host = await subscribedHost({
@@ -543,7 +545,8 @@ describe('VM reconcile that goes on without a read the node did not send', () =>
         return ordinal;
       },
       // A successful probe unlocks a batch of two. Refuse both rechecks.
-      afterFetch: () => { if (postFetch && ++fetches === 2) remaining = 2; },
+      disposition,
+      afterFetch: () => { if (postFetch && ++fetches === (size === 1 ? 1 : 2)) remaining = Math.min(size, 2); },
     });
     const { h, seams, runtime, logged, visited: visits } = host;
     const binding = (h.agent as unknown as { contextGraphBindingState: ContextGraphBindingState }).contextGraphBindingState;
@@ -562,7 +565,7 @@ describe('VM reconcile that goes on without a read the node did not send', () =>
       },
       getOrCreateFinalizationHandler: () => ({
         classifyChainReconcileLocalCandidate: async () => ({
-          kind: postFetch && !fetches ? 'none' : 'confirmed-vm',
+          kind: postFetch && (!fetches || disposition !== 'found') ? 'none' : 'confirmed-vm',
         }),
       }),
     });
@@ -589,6 +592,22 @@ describe('VM reconcile that goes on without a read the node did not send', () =>
       if (!mixed) expect(await execute.mock.results[1]!.value).toMatchObject({
         status: 'progress', reconciledOrdinals: 1, unresolvedOrdinals: 0,
       });
+    } finally {
+      execute.mockRestore();
+      await host.close();
+    }
+  });
+
+  it.each(['clean-absent', 'incomplete', 'found'] as const)('combines a post-fetch refusal with the %s verdict', async disposition => {
+    const { host, runtime, remaining, execute } = await bindingHost(1, true, false, disposition);
+    useFakeClock();
+    try {
+      await runtime.dispatch(localCgId, 'live');
+      expect(remaining()).toBe(0);
+      await vi.advanceTimersByTimeAsync(RETRY_MS);
+      await runtime.waitForIdle();
+      expect(host.count).toHaveBeenCalledTimes(disposition === 'found' ? 2 : 1);
+      expect(host.h.fetched).toHaveLength(1);
     } finally {
       execute.mockRestore();
       await host.close();

@@ -1278,7 +1278,7 @@ describe('GH #1098 — VM reconcile sweep self-primes onChainId for a pre-subscr
       selected,
       target,
       (internals as any).workLifetime.generation,
-    )).resolves.toBe('stale');
+    )).resolves.toBe(false);
     expect(resolveOnChainId).toHaveBeenCalledTimes(2);
     expect(internals.subscribedContextGraphs.size).toBe(0);
   });
@@ -1309,7 +1309,7 @@ describe('GH #1098 — VM reconcile sweep self-primes onChainId for a pre-subscr
       selected,
       target,
       (internals as any).workLifetime.generation,
-    )).resolves.toBe('stale');
+    )).resolves.toBe(false);
 
     expect(target).toMatchObject({ kind: 'rfc64-selected', onChainId: '298' });
     expect(index.resolveFinalizedContextGraphAuthoritySnapshotsByNameHashes)

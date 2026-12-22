@@ -289,7 +289,7 @@ import {
   VmReconcileReadAuthorityUnansweredError,
 } from './internal/vm-reconcile-read-authority.js';
 import {
-  askVmReconcileAgainAfterLocalRpcRefusal, bindingAllowsOrdinal, type VmBindingCheck,
+  askVmReconcileAgainAfterLocalRpcRefusal, type VmBindingCheck,
   VmReconcileLocalRpcRefusalError,
   VmReconcileRefusedSliceReads,
 } from './internal/vm-reconcile-local-rpc-refusal.js';
@@ -646,7 +646,7 @@ type VmReconcileOrdinalOptions = {
   /** Re-check a captured local/on-chain binding around slow fetch work. */
   isTargetCurrent?: () => boolean;
   /** Re-prove operation-local selected bindings immediately before materialization. */
-  revalidateTarget?: (ordinal: number) => Promise<boolean>;
+  revalidateTarget?: (ordinal: number, recovery?: VmRecoveryUalDisposition) => Promise<boolean>;
   /**
    * Take the coherent version snapshot that lets a re-run of this ordinal at
    * the same finalized block skip its chain reads. A forward catch-up walk
@@ -4958,6 +4958,12 @@ export class SwmHostModeMethods extends DKGAgentBase {
   }
 
   async revalidateVmReconcileTarget(
+    this: DKGAgent, localCgId: string, target: VmReconcileTarget, lifecycleGeneration: number, signal?: AbortSignal,
+  ): Promise<boolean> {
+    return await this.checkVmReconcileBinding(localCgId, target, lifecycleGeneration, signal) === 'current';
+  }
+
+  async checkVmReconcileBinding(
     this: DKGAgent,
     localCgId: string,
     target: VmReconcileTarget,
@@ -5010,9 +5016,13 @@ export class SwmHostModeMethods extends DKGAgentBase {
       lifecycleGeneration,
       capturedCursor,
     );
-    const revalidateTarget = async (ordinal: number) => bindingAllowsOrdinal(
-      await this.revalidateVmReconcileTarget(localCgId, target, lifecycleGeneration, signal), ordinal, refusedReads,
-    );
+    const revalidateTarget = async (ordinal: number, recovery?: VmRecoveryUalDisposition) => {
+      const check = await this.checkVmReconcileBinding(localCgId, target, lifecycleGeneration, signal);
+      if (typeof check === 'object') {
+        refusedReads?.ordinalFailed(check.readFailure, ordinal, recovery === undefined || recovery === 'found');
+      }
+      return check === 'current';
+    };
     return {
       getKCCount: async (cg) => {
         const head = Number(await this.chain.getContextGraphKCCount!(cg));
@@ -6055,7 +6065,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     headBlock: number | undefined;
     signal?: AbortSignal;
     isRecoveryCurrent: () => boolean;
-    revalidateTarget?: (ordinal: number) => Promise<boolean>;
+    revalidateTarget?: (ordinal: number, recovery?: VmRecoveryUalDisposition) => Promise<boolean>;
     ctx: OperationContext;
     exactRecoveryTransportMode?: ExactRecoveryTransportMode;
     /** Bound legacy peers only while a public stream-capable alternative exists. */
@@ -6262,7 +6272,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         headBlock,
         {
           isTargetCurrent: isRecoveryCurrent,
-          revalidateTarget,
+          revalidateTarget: revalidateTarget && (ordinal => revalidateTarget(ordinal, disposition)),
         },
       ),
     );
@@ -6336,7 +6346,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     headBlock: number | undefined,
     isTargetCurrent: () => boolean,
     signal?: AbortSignal,
-    revalidateTarget?: (ordinal: number) => Promise<boolean>,
+    revalidateTarget?: (ordinal: number, recovery?: VmRecoveryUalDisposition) => Promise<boolean>,
   ): Promise<PendingOrdinalRecoveryResult> {
     const rotationGeneration = this.workLifetime.generation;
     const isRecoveryCurrent = () => !this.vmReconcileRotationClosed
