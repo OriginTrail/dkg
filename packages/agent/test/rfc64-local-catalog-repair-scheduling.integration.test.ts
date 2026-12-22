@@ -561,7 +561,7 @@ describe('RFC-64 local SWM catalog projection repair', () => {
       });
     // The supervisor runs the observed repair body with its admitted attempt's recorder.
     const repairAttempt = vi.spyOn(agent as any, 'repairObservedRfc64FinalizedPrivateCatalogPlacementV1')
-      .mockResolvedValue('repaired');
+      .mockReturnValue({ kind: 'admitted', completion: Promise.resolve('repaired') });
 
     expect(agent.requestRfc64SwmCatalogProjectionV1({
       contextGraphId: ordinaryContextGraphId,
