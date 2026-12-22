@@ -3,12 +3,11 @@ import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
   authoritativeSyncPeerId, SharedMemoryRequestScope,
-  catchupPhaseResponded, classifyDurableProgress,
+  catchupPhaseResponded, catchupPeerVerdict,
   normalizeDurableSyncResult,
   normalizeSyncAdmissionSource,
   type DKGAgent,
   type SwmCatchupDiagnostics,
-  type DurableProgressClassification,
   type DurableSyncDiagnostics,
   type DurableSyncResult,
   type SharedMemorySyncResult,
@@ -561,44 +560,7 @@ export function classifyDurableCatchupRequest(
   };
 }
 
-export function catchupPeerVerdict(
-  durable: CatchupPhaseProgress | null | undefined,
-  shared: CatchupPhaseProgress | null | undefined,
-  peerDenied: boolean,
-  durableComplete?: boolean,
-  sharedCompletion?: {
-    progress: DurableProgressClassification;
-    /** This lane requires an explicit terminal boundary, not just clean I/O. */
-    terminalBoundaryRequired: boolean;
-  },
-) {
-  const durableProgress = classifyDurableProgress(durable, { complete: durableComplete });
-  const sharedProgress = shared
-    ? sharedCompletion?.progress ?? classifyDurableProgress(shared)
-    : null;
-  const responded = catchupPhaseResponded(durable, durableProgress) || catchupPhaseResponded(shared, sharedProgress);
-  const failed = { responded, succeeded: false };
-  if (
-    !responded
-    || peerDenied
-    || durableProgress.denied
-    || Boolean(sharedProgress?.denied)
-  ) return failed;
-  if (durableProgress.deferredByBackpressure || sharedProgress?.deferredByBackpressure) return failed;
-  const peerTransportFailed = durableProgress.transportFailed || Boolean(sharedProgress?.transportFailed);
-  if (peerTransportFailed) return failed;
-  const peerPhaseFailed = durableProgress.phaseFailed || Boolean(sharedProgress?.phaseFailed);
-  if (peerPhaseFailed) return failed;
-  if (durableProgress.integrityRejected || sharedProgress?.integrityRejected) return failed;
-  if (sharedCompletion?.terminalBoundaryRequired
-    && !sharedCompletion.progress.completedWithoutFailure) return failed;
-  const peerMadeProgress = durableProgress.madeReadinessProgress
-    || Boolean(sharedProgress?.madeReadinessProgress);
-  const peerMetadataOnly = !peerMadeProgress
-    && (durableProgress.hasMetadataEvidence || Boolean(sharedProgress?.hasMetadataEvidence));
-  const peerTimedOut = durableProgress.timedOut || Boolean(sharedProgress?.timedOut);
-  return { responded, succeeded: !peerTimedOut && (peerMadeProgress || !peerMetadataOnly) };
-}
+export { catchupPeerVerdict };
 
 export function catchupPeerSucceeded(...args: Parameters<typeof catchupPeerVerdict>): boolean {
   return catchupPeerVerdict(...args).succeeded;
@@ -892,7 +854,7 @@ class WorkerCatchupRunner implements CatchupRunner {
           candidatePeerIds: [peerId],
           candidatesAreSyncCapable: true,
         });
-        return recovery.result;
+        return recovery.result.notAttempted ? catchupPlaneNotAttempted('durable-skipped') : recovery.result;
       }
       case 'syncSharedMemory': {
         const [peerId, contextGraphId, priority, source, selected] = args as [

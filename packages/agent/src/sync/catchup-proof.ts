@@ -1,4 +1,4 @@
-import { classifyDurableProgress, type DurableProgressSummary } from './durable-progress.js';
+import { catchupPhaseResponded, classifyDurableProgress, type DurableProgressClassification, type DurableProgressSummary } from './durable-progress.js';
 import { sharedMemoryRoundFoundNothingMissing, type SwmSnapshotCoverage } from './shared-memory-diagnostics.js';
 
 /** Progress fields shared by durable and shared-memory catch-up proof producers. */
@@ -575,4 +575,45 @@ export function catchupPlaneReady(
     || catchupPlaneProvenByHeldContent(completion)
     || catchupPlaneProvenByAuthorityHostedEmpty(completion, diagnostics, options)
     || catchupPlaneProvenByUnanimousEmpty(completion, diagnostics, options);
+}
+
+/** Shared by initial, continuation and worker-backed catch-up rounds. */
+export function catchupPeerVerdict(
+  durable: (CatchupPhaseProgress & { notAttempted?: true }) | null | undefined,
+  shared: CatchupPhaseProgress | null | undefined,
+  peerDenied: boolean,
+  durableComplete?: boolean,
+  sharedCompletion?: {
+    progress: DurableProgressClassification;
+    /** This lane requires an explicit terminal boundary, not just clean I/O. */
+    terminalBoundaryRequired: boolean;
+  },
+) {
+  const attempted = durable?.notAttempted ? undefined : durable;
+  const durableProgress = classifyDurableProgress(attempted, { complete: attempted ? durableComplete : undefined });
+  const sharedProgress = shared
+    ? sharedCompletion?.progress ?? classifyDurableProgress(shared)
+    : null;
+  const responded = catchupPhaseResponded(attempted, durableProgress) || catchupPhaseResponded(shared, sharedProgress);
+  const failed = { responded, succeeded: false };
+  if (
+    !responded
+    || peerDenied
+    || durableProgress.denied
+    || Boolean(sharedProgress?.denied)
+  ) return failed;
+  if (durableProgress.deferredByBackpressure || sharedProgress?.deferredByBackpressure) return failed;
+  const peerTransportFailed = durableProgress.transportFailed || Boolean(sharedProgress?.transportFailed);
+  if (peerTransportFailed) return failed;
+  const peerPhaseFailed = durableProgress.phaseFailed || Boolean(sharedProgress?.phaseFailed);
+  if (peerPhaseFailed) return failed;
+  if (durableProgress.integrityRejected || sharedProgress?.integrityRejected) return failed;
+  if (sharedCompletion?.terminalBoundaryRequired
+    && !sharedCompletion.progress.completedWithoutFailure) return failed;
+  const peerMadeProgress = durableProgress.madeReadinessProgress
+    || Boolean(sharedProgress?.madeReadinessProgress);
+  const peerMetadataOnly = !peerMadeProgress
+    && (durableProgress.hasMetadataEvidence || Boolean(sharedProgress?.hasMetadataEvidence));
+  const peerTimedOut = durableProgress.timedOut || Boolean(sharedProgress?.timedOut);
+  return { responded, succeeded: !peerTimedOut && (peerMadeProgress || !peerMetadataOnly) };
 }

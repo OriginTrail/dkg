@@ -1042,6 +1042,9 @@ describe('T16 — terminal readiness strings are byte-identical', () => {
     const outcome = classify(result, { includeSharedMemory: false });
     expect(outcome.jobStatus).toBe('unreachable');
     expect(outcome.error).toContain('catalog recovery');
+    const shared = classify(result, { includeSharedMemory: true });
+    expect(shared.jobStatus).toBe('unreachable');
+    expect(shared.error).toContain('Retry when a peer that hosts the graph is online');
     expect(outcome.readinessPatch).toBeUndefined();
   });
 
@@ -1228,6 +1231,19 @@ describe('catch-up terminal status through the bridge and worker', () => {
       readinessBeforeCatchup: before,
     })
   );
+
+  it('counts no answer or completion for graph-owned durable recovery with sync disabled', async () => {
+    const { agent, calls } = nodeAgent({
+      isPrivate: false, legacySyncAllowed: true, selectedLane: { lane: null, active: false },
+      durable: async () => ({ ...createIncompleteDurableSyncResult(), notAttempted: true }),
+    });
+    const result = await runCatchupThroughBridge(agent, { contextGraphId: CG, includeSharedMemory: false });
+    expect(calls.durable).toBe(1); // One graph owner serves the whole peer walk.
+    expect(result).toMatchObject({ peersTried: 1, peersResponded: 0, peersSucceeded: 0 });
+    expect(result.planesNotAttempted).toBeUndefined();
+    expect(result.cleanPlaneCompletions?.durable).toMatchObject({ verifiedDataPeers: 0, emptyPeers: 0 });
+    expect(result.diagnostics?.durable.completedPhases).toBe(0);
+  });
 
   it('ends an outsider unreachable with the join-request hint, not failed', async () => {
     const { agent, calls } = nodeAgent({

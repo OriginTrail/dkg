@@ -55,6 +55,12 @@ it('keeps numeric snapshot counters on clean public detailed-sync and no-peer ca
     await agent.start();
     const durable = await agent.syncFromPeerDetailed('unused-peer', ['empty-cg']);
     expect(durable).toMatchObject({ notAttempted: true, insertedTriples: 0, complete: false });
+    const recovery = await agent.syncDurableRecoveryContextGraph('empty-cg', {
+      candidatePeerIds: ['unused-peer'], candidatesAreSyncCapable: true,
+    });
+    expect(recovery).toMatchObject({
+      outcome: 'no-progress', result: { notAttempted: true, complete: false }, slices: 0, peerResults: [],
+    });
     const detailed = await agent.syncSharedMemoryFromPeerDetailed('unused-peer', ['empty-cg']);
     const catchup = await agent.syncContextGraphFromConnectedPeers('empty-cg', { includeSharedMemory: true });
     expect({

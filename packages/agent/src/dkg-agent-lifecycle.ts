@@ -1,3 +1,4 @@
+import { catchupPeerVerdict } from './sync/catchup-proof.js';
 import { SwmCatchupRounds } from './sync/swm-catchup-rounds.js';
 import { runSyncSendAttempt } from './sync/send-attempt.js';
 import { backgroundWorkRetirementOf } from './background-work-retirement.js';
@@ -297,7 +298,7 @@ import {
   applySelectedSwmFreshnessResolution,
 } from './sync/shared-memory-freshness.js';
 import {
-  catchupPhaseResponded, classifyDurableProgress,
+  classifyDurableProgress,
   createDurableSyncAccumulator,
   createFailedPeerDurableSyncResult,
   createIncompleteDurableSyncResult,
@@ -6555,6 +6556,12 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       candidatesAreSyncCapable?: boolean;
     } = {},
   ): Promise<DurableRecoveryExecution> {
+    if (!durableSyncEnabled(this.config)) {
+      return {
+        outcome: 'no-progress', result: { ...createIncompleteDurableSyncResult(), notAttempted: true },
+        peerResults: [], slices: 0, safeOffset: 0,
+      };
+    }
     const ctx = createOperationContext('sync');
     return durableRecoveryRunnerFor(this).run({
       contextGraphId,
@@ -6999,23 +7006,6 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       });
       const sharedProgress = r.shared ? classifyDurableProgress(r.shared) : null;
       if (r.shared) sharedRounds.fold(remotePeerId, r.shared);
-      const durableFailed = durableProgress.transportFailed;
-      const sharedFailed = Boolean(sharedProgress?.transportFailed);
-      const durablePhaseFailed = durableProgress.phaseFailed;
-      const sharedPhaseFailed = Boolean(sharedProgress?.phaseFailed);
-      const durableDeferred = durableProgress.deferredByBackpressure;
-      const sharedDeferred = Boolean(sharedProgress?.deferredByBackpressure);
-      const peerDeferred = durableDeferred || sharedDeferred;
-      const peerDeniedRound = durableProgress.denied || Boolean(sharedProgress?.denied);
-      const peerMadeProgress = durableProgress.madeReadinessProgress
-        || Boolean(sharedProgress?.madeReadinessProgress);
-      const peerMetadataOnly = !peerMadeProgress
-        && (durableProgress.hasMetadataEvidence || Boolean(sharedProgress?.hasMetadataEvidence));
-      const peerTimedOut = durableProgress.timedOut || Boolean(sharedProgress?.timedOut);
-      // A deferred plane only counts as a response when the peer actually
-      // delivered something before local admission pressure stopped the batch.
-      const durableResponded = catchupPhaseResponded(attempted, durableProgress);
-      const sharedResponded = catchupPhaseResponded(r.shared, sharedProgress);
       // Readiness is a per-plane, per-peer proof. Keep aggregate failures in
       // diagnostics, but do not let a stale/denied peer erase the completed
       // snapshot delivered by another peer. Requiring the inserts and clean
@@ -7030,23 +7020,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           durableProgress.hasVerifiedPrivateOnlyResponse ? 1 : 0;
         cleanDurableHeldAssets += durable.verifiedHeldAssets ?? 0;
       }
-      const responded = durableResponded || sharedResponded;
-      if (responded) peersResponded.add(remotePeerId);
-      if (
-        responded && !durableFailed &&
-        !sharedFailed &&
-        !durablePhaseFailed &&
-        !sharedPhaseFailed &&
-        !peerDeniedRound &&
-        // Mirrors `catchupPeerSucceeded` in the CLI runner exactly, so the
-        // inline and worker-backed catch-up paths classify a peer identically.
-        !peerDeferred &&
-        !peerTimedOut &&
-        !durableProgress.integrityRejected &&
-        (peerMadeProgress || !peerMetadataOnly)
-      ) {
-        peersSucceeded.add(remotePeerId);
-      }
+      const verdict = catchupPeerVerdict(attempted, r.shared, false, attempted?.complete);
+      if (verdict.responded) peersResponded.add(remotePeerId);
+      if (verdict.succeeded) peersSucceeded.add(remotePeerId);
       dataSynced += durable.insertedDataTriples;
       diagnostics.durable.fetchedMetaTriples += durable.fetchedMetaTriples;
       diagnostics.durable.fetchedDataTriples += durable.fetchedDataTriples;
@@ -7084,19 +7060,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       sharedRounds.fold(remotePeerId, shared);
       deferredBackpressure += shared.deferredBackpressure ?? 0;
 
-      const responded = catchupPhaseResponded(shared, progress);
-      if (responded) peersResponded.add(remotePeerId);
-      if (
-        !progress.transportFailed
-        && !progress.phaseFailed
-        && !progress.denied
-        && !progress.deferredByBackpressure
-        && !progress.timedOut
-        && !progress.integrityRejected
-        && (progress.madeReadinessProgress || !progress.hasMetadataEvidence)
-      ) {
-        peersSucceeded.add(remotePeerId);
-      }
+      const verdict = catchupPeerVerdict(undefined, shared, false);
+      if (verdict.responded) peersResponded.add(remotePeerId);
+      if (verdict.succeeded) peersSucceeded.add(remotePeerId);
       if (progress.denied) accessDeniedPeers.add(remotePeerId);
 
     };

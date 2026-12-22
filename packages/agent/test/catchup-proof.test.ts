@@ -1,8 +1,10 @@
+import { classifyDurableProgress } from '../src/sync/durable-progress.js';
 import { describe, expect, it } from 'vitest';
 import {
   addCatchupPlaneEvidence,
   type CatchupPlaneCompletionEvidence,
   catchupPeerPlaneEvidence,
+  catchupPeerVerdict,
   catchupPlaneProvenByAuthorityHostedEmpty,
   catchupPlaneProvenByData,
   catchupPlaneProvenByUnanimousEmpty,
@@ -621,5 +623,37 @@ describe('a shared-memory peer that began to answer, delivered no row, and broke
     expect(catchupPlaneReady(standsAside, { ...round, timedOutPhases: 0 }, { isPrivate: false })).toBe(false);
     expect(catchupPlaneReady({ ...standsAside, incompleteResponders: 1 }, round, { isPrivate: false })).toBe(false);
     expect(catchupPlaneReady(standsAside, round, { isPrivate: true })).toBe(false);
+  });
+});
+
+describe('catch-up peer verdict across both planes', () => {
+  const clean = { completedPhases: 1, emptyResponses: 1 };
+  const skipped = { notAttempted: true as const };
+  const noAnswer = { responded: false, succeeded: false };
+  const success = { responded: true, succeeded: true };
+  const partial = { responded: true, succeeded: false };
+
+  it('counts clean empty planes and ignores skipped durable work', () => {
+    expect(catchupPeerVerdict(skipped, null, false)).toEqual(noAnswer);
+    expect(catchupPeerVerdict(skipped, clean, false)).toEqual(success);
+    expect(catchupPeerVerdict(clean, null, false, true)).toEqual(success);
+    expect(catchupPeerVerdict(clean, null, true, true)).toEqual(partial);
+  });
+
+  it('separates a local deferral from progress followed by a deferral', () => {
+    const held = { deferredBackpressure: 1 };
+    expect(catchupPeerVerdict(held, null, false)).toEqual(noAnswer);
+    expect(catchupPeerVerdict(null, { ...held, bytesReceived: 12 }, false)).toEqual(partial);
+  });
+
+  it('requires clean results from both planes and respects selected terminal proof', () => {
+    for (const failed of [{ failedPeers: 1 }, { deniedPhases: 1 }, { failedPhases: 1 },
+      { rejectedKcs: 1 }, { timedOutPhases: 1 }]) {
+      expect(catchupPeerVerdict(clean, failed, false)).toEqual(partial);
+    }
+    expect(catchupPeerVerdict(null, { metaOnlyResponses: 1 }, false)).toEqual(partial);
+    expect(catchupPeerVerdict(null, clean, false, undefined, {
+      progress: classifyDurableProgress(clean, { complete: false }), terminalBoundaryRequired: true,
+    })).toEqual(partial);
   });
 });
