@@ -295,6 +295,46 @@ it.each([false, true])('preserves a lane transition during initial listing (acti
 });
 
 
+it('keeps private admission fenced through lazy public initialization and overlapping closes', async () => {
+  const row = repair('late');
+  const f = fixture([row]);
+  f.owner.closeAdmission();
+  expect(f.owner.request({ contextGraphId: graph, authorAddress: author, ctx })).toBe(true);
+  const observer = { cooldownSkipped: vi.fn(), released: vi.fn() };
+  const request = f.owner.requestFinalizedPrivate({ repair: row, ctx, observer });
+  expect(request.accepted).toBe(false);
+  await request.whenAttempted;
+  expect(observer.released).toHaveBeenCalledOnce();
+  const close = f.owner.close();
+  expect(f.owner.close()).toBe(close);
+  f.owner.start(ctx);
+  await close;
+  expect(f.list).not.toHaveBeenCalled();
+  await f.pass();
+  expect(f.attempt).toHaveBeenCalledOnce();
+});
+
+it('flushes parked siblings when an observed transition crosses an aborted listing', async () => {
+  const rows = [repair('first'), repair('second')];
+  const held = deferred();
+  const f = fixture(rows, held.promise);
+  for (const row of rows) f.records.set(row.assertionCoordinate, parked);
+  f.owner.start(ctx);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.list).toHaveBeenCalledOnce();
+  f.owner.closeAdmission();
+  f.setActive(false); f.owner.observeLaneAvailability(graph);
+  f.setActive(true); f.owner.observeLaneAvailability(graph);
+  const close = f.owner.close();
+  held.resolve();
+  await close;
+  expect(f.write).toHaveBeenCalledOnce();
+  expect(f.attempt).not.toHaveBeenCalled();
+  for (const row of rows) expect(f.records.get(row.assertionCoordinate)).toMatchObject({ parked: false });
+  await f.pass();
+  expect(f.attempt).toHaveBeenCalledTimes(2);
+});
+
 it('retains the observed transition across a failed listing and failed durable reset', async () => {
   const row = repair('unread-at-start'); const held = deferred();
   const f = fixture([row]); f.records.set(row.assertionCoordinate, parked);

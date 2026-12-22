@@ -104,11 +104,15 @@ describe('a supervisor pass over a parked backlog', () => {
       n.state.active = true;
       n.owner.observeLaneAvailability(BACKLOG_GRAPH);
       n.owner.refresh(ctx);
+      await n.owner.whenIdle();
       expect(n.calls.place).not.toHaveBeenCalled();
+      expect(n.state.markers).toHaveLength(1);
     } finally {
       release();
       await stopping;
     }
+    expect(n.calls.place).not.toHaveBeenCalled();
+    expect(n.state.markers).toHaveLength(1);
     runtime.start(ctx);
     await runtime.whenIdle();
     expect(n.calls.place).toHaveBeenCalledOnce();

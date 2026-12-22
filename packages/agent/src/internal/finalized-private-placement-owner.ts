@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createOperationContext, type ContextGraphIdV1, type OperationContext } from '@origintrail-official/dkg-core';
 import { withDefaultStoreWorkPriority } from '@origintrail-official/dkg-storage';
+import { InventoryAdmissionClosedV1 } from '../rfc64/swm-inventory-shadow-runtime-v1.js';
 import { CoalescingRecurringTask } from '../coalescing-recurring-task.js';
 import { CatalogRepairConditionErrorV1, CatalogRepairLaneInactiveErrorV1, catalogRepairDiagnosticV1 } from '../rfc64/catalog-repair-diagnostics-v1.js';
 import type { Rfc64FinalizedPrivatePlacementRepairV1, Rfc64PrivatePlacementFailureWriteV1 } from '../rfc64/finalized-private-placement-repair-store-v1.js';
@@ -79,13 +80,14 @@ export class FinalizedPrivatePlacementOwnerV1 {
   readonly #retries = new Map<string, RetryEntry>();
   readonly #lanes = new Map<string, GraphLane>();
   readonly #waiters = new FinalizedPrivatePlacementWaitersV1();
-  readonly #runner: NextTurnRecurringTaskV1;
+  readonly #runner?: NextTurnRecurringTaskV1;
   #arrivedDuringListing: Map<string, ContextGraphIdV1> | undefined;
   #waiterTimer: ReturnType<typeof setTimeout> | undefined;
 
-  constructor(dependencies: Dependencies, options: Options) {
+  constructor(dependencies: Dependencies, options: Options, admissionOpen = true) {
     this.#dependencies = dependencies;
     this.#options = options;
+    if (!admissionOpen) return; // Public work may initialize during observer drain.
     this.#runner = new NextTurnRecurringTaskV1(new CoalescingRecurringTask({
       retryIntervalMs: options.retryIntervalMs,
       runPass: async signal => {
@@ -105,10 +107,10 @@ export class FinalizedPrivatePlacementOwnerV1 {
     }));
   }
 
-  get running(): boolean { return this.#runner.running; }
-  get closed(): boolean { return this.#runner.closed; }
-  requestPass(): boolean { return this.#runner.requestNextTurn(); }
-  whenIdle(): Promise<void> { return this.#runner.whenIdle(); }
+  get running(): boolean { return this.#runner?.running ?? false; }
+  get closed(): boolean { return this.#runner?.closed ?? true; }
+  requestPass(): boolean { return this.#runner?.requestNextTurn() ?? false; }
+  whenIdle(): Promise<void> { return this.#runner?.whenIdle() ?? Promise.resolve(); }
 
   #drain?: Promise<void>;
   #disposed = false;
@@ -144,7 +146,7 @@ export class FinalizedPrivatePlacementOwnerV1 {
     }
     finally {
       // A refused durable marker still needs a bounded liveness pass.
-      if (!laneAccepts && this.#options.retryIntervalMs > 0) this.#runner.schedule(this.#options.retryIntervalMs);
+      if (!laneAccepts && this.#options.retryIntervalMs > 0) this.#runner?.schedule(this.#options.retryIntervalMs);
     }
     if (!laneAccepts) {
       try { this.observeLaneAvailability(repair.contextGraphId); }
@@ -153,7 +155,7 @@ export class FinalizedPrivatePlacementOwnerV1 {
     }
     const waiter = this.#waiters.add(key, this.#options.timing().now(), observer);
     // Keep durable queue listing and repair work off the caller's stack.
-    if (!this.#runner.requestNextTurn()) { waiter.withdraw(); return rejected(); }
+    if (!this.requestPass()) { waiter.withdraw(); return rejected(); }
     return Object.freeze({ accepted: true, whenAttempted: waiter.whenAttempted });
   }
 
@@ -172,12 +174,12 @@ export class FinalizedPrivatePlacementOwnerV1 {
     }
     if (!resets.length) return 0;
     this.#commitResets(resets);
-    this.#runner.requestNextTurn();
+    this.requestPass();
     return resets.length;
   }
 
   closeAdmission(): void {
-    if (this.#drain) return;
+    if (!this.#runner || this.#drain) return;
     clearTimeout(this.#waiterTimer);
     this.#waiterTimer = undefined;
     this.#drain = this.#runner.close().finally(() => this.#waiters.releaseAll());
@@ -189,6 +191,16 @@ export class FinalizedPrivatePlacementOwnerV1 {
     this.closeAdmission();
     this.#disposed = true;
     await this.#drain;
+    // Aborting a listing loses its snapshot. Flush observed lane edges against
+    // all still-owed siblings before retiring this run, without admitting work.
+    const pending = new Set([...this.#lanes.values()]
+      .filter(lane => lane.resetPending && this.#readAuthority(lane.id).status !== 'unavailable')
+      .map(lane => lane.id));
+    if (pending.size) {
+      this.#commitResets(this.#dependencies.listFinalizedPrivateRepairs()
+        .filter(repair => pending.has(repair.contextGraphId))
+        .map(repair => this.#prepareReset(repair, finalizedPrivateRepairKeyV1(repair))));
+    }
     this.#retries.clear();
     this.#lanes.clear();
   }
@@ -386,11 +398,11 @@ export class FinalizedPrivatePlacementOwnerV1 {
         placement.end('failed');
         // The attempt may have awaited: its outcome is judged on the lane as it reads now.
         pass.graphs.clear();
-        const { kind } = catalogRepairDiagnosticV1(error);
-        if (!signal.aborted || kind !== 'cancelled') {
+        if (!(error instanceof InventoryAdmissionClosedV1)) {
+          const { kind } = catalogRepairDiagnosticV1(error);
           const afterAttempt = this.#reconcileLane(entry, repair, pass, key);
           if (afterAttempt.kind === 'blocked') continue;
-          if (afterAttempt.resetCommitted) this.#runner.request();
+          if (afterAttempt.resetCommitted) this.#runner?.request();
           if (attemptGeneration !== entry.retry.generation) continue;
           const historyRead = this.#restoreFailureHistory(entry);
           const capacityOwned = this.#options.fullCatalogs.placementRefused(key, repair, error, afterAttempt.decision.capacityScope);
@@ -419,7 +431,7 @@ export class FinalizedPrivatePlacementOwnerV1 {
     if (!Number.isFinite(earliest)) return;
     this.#waiterTimer = setTimeout(() => {
       this.#waiterTimer = undefined;
-      if (!this.closed) this.#runner.request();
+      if (!this.closed) this.#runner?.request();
     }, Math.min(2_147_483_647, Math.max(minimumDelayMs, earliest - Date.now())));
     this.#waiterTimer.unref?.();
   }

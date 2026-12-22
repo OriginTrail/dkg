@@ -57,6 +57,10 @@ describe('Rfc64CatalogRuntimeV1', () => {
   it.each([false, true])('fences admissions before observers close and keeps draining on error (%s)', async fail => {
     const calls: string[] = [];
     const options = runtimeOptions(calls);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const close = options.workloads[1]!.close;
+    options.workloads[1]!.close = async () => { await close(); await gate; };
     options.workloads[1]!.closeAdmission = () => {
       calls.push('projection.fence');
       if (fail) throw new Error('fence failed');
@@ -66,6 +70,11 @@ describe('Rfc64CatalogRuntimeV1', () => {
     calls.length = 0;
     const drain = runtime.close();
     expect(calls).toEqual(['projection.fence', 'inventoryObservers.close']);
+    try {
+      await vi.waitFor(() => expect(calls).toContain('projection.close'));
+      expect(calls).toEqual(expect.arrayContaining(['publicCatalog.closeReceiverAdmission', 'publicCatalog.close', 'bootstrap.close']));
+      expect(options.mutationPersistence.close).not.toHaveBeenCalled();
+    } finally { release(); }
     if (fail) await expect(drain).rejects.toThrow('fence failed');
     else await drain;
     expect(calls.at(-1)).toBe('mutationPersistence.close');

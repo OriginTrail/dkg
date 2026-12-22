@@ -192,6 +192,7 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
 
   start(ctx: OperationContext): void {
     if (this.#phase === 'closing' || this.#phase === 'draining-observers') return;
+    this.#closing = undefined;
     this.#phase = 'open';
     this.refresh(ctx);
   }
@@ -293,7 +294,7 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
     /** GH#3081 — told about this waiter's cooldown skips and the attempt that releases it. */
     readonly observer?: CatalogPlacementWaiterObserverV1;
   }>): Rfc64FinalizedPrivatePlacementRepairRequestV1 {
-    if (this.#phase !== 'open') {
+    if (this.#state === undefined && this.#phase !== 'open') {
       this.#timing().owed(finalizedPrivateRepairKeyV1(params.repair));
       try { params.observer?.released(); } catch { /* A refusal releases observation without an attempt. */ }
       return Object.freeze({ accepted: false, whenAttempted: Promise.resolve() });
@@ -347,7 +348,13 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
     this.#state?.privatePlacement.closeAdmission();
   }
 
-  async close(): Promise<void> {
+  #closing?: Promise<void>;
+
+  close(): Promise<void> {
+    return this.#closing ??= this.#retire();
+  }
+
+  async #retire(): Promise<void> {
     this.closeAdmission();
     this.#phase = 'closing';
     const state = this.#state;
@@ -408,7 +415,7 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
     });
     const privatePlacement = new FinalizedPrivatePlacementOwnerV1(this.#dependencies, {
       retryIntervalMs: finalizedPrivateRetryIntervalMs, timing: this.#timing, fullCatalogs: this.#fullCatalogs, ctx,
-    });
+    }, this.#phase === 'open');
     state = {
       retryIntervalMs,
       repairs,
