@@ -1,8 +1,8 @@
 import { controlStoreOptions, type TripleStore } from '@origintrail-official/dkg-storage';
-import { promoteRecordTerms } from './promote-records.js';
+import { promoteRecordTerms, workerRecord } from './promote-records.js';
 import type { PromoteJob, PromoteRecordInspection } from './async-promote-queue-types.js';
 import { ACTIVE_PROMOTE_STATES, PROMOTE_PAYLOAD, PROMOTE_STATE, comparePromoteJobs,
-  expectBindings, literal, parseJobPayload, jobSubject } from './async-promote-queue-utils.js';
+  expectBindings, literal, jobSubject } from './async-promote-queue-utils.js';
 
 export async function readWorkerSnapshot(store: TripleStore, graphUri: string, scope: 'active' | 'running') {
   const states = scope === 'active' ? [...ACTIVE_PROMOTE_STATES] : ['running'];
@@ -22,22 +22,32 @@ export async function readWorkerSnapshot(store: TripleStore, graphUri: string, s
   const holders: PromoteJob[] = [];
   const recoverable: PromoteJob[] = [];
   for (const [subject, record] of subjects) {
-    const indexedRunning = record.states.has('running') || record.states.has(literal('running'));
-    const parsed = [...record.payloads].map(parseJobPayload).filter((job): job is PromoteJob => !!job);
-    const disputedRunning = indexedRunning || parsed.some(job => job.state === 'running');
-    if (disputedRunning) holders.push(...parsed);
-    const job = parsed[0];
-    if (job && record.states.size === 1 && record.payloads.size === 1 && subject === jobSubject(job.jobId)
-      && (record.states.has(job.state) || record.states.has(literal(job.state)))) {
-      jobs.push(job);
-      if (job.state === 'running') recoverable.push(job);
-    } else if (disputedRunning) {
-      const reason = record.states.size > 1 ? 'conflicting-states'
-        : record.payloads.size > 1 ? 'conflicting-payloads'
-        : !job ? 'unreadable-payload'
-        : subject !== jobSubject(job.jobId) ? 'subject-mismatch' : 'state-mismatch';
-      inspection.push({ subject, reason });
-    }
+    const assessed = workerRecord(subject, record);
+    holders.push(...assessed.holders);
+    if (assessed.inspection) inspection.push(assessed.inspection);
+    if (!assessed.job) continue;
+    jobs.push(assessed.job);
+    if (assessed.job.state === 'running') recoverable.push(assessed.job);
   }
   return { inspection, jobs: jobs.sort(comparePromoteJobs), holders, recoverable: recoverable.sort(comparePromoteJobs) };
+}
+
+/** Recheck all state and payload bindings in bounded decision order under the mutation lock. */
+export async function readConsistentFailures(store: TripleStore, graph: string, ids: string[]) {
+  const subjects = ids.map(jobSubject);
+  const result = await store.query(
+    `SELECT ?job ?payload ?state WHERE { GRAPH <${graph}> {
+      VALUES ?job { ${subjects.map(id => `<${id}>`).join(' ')} }
+      ?job <${PROMOTE_STATE}> ?state ; <${PROMOTE_PAYLOAD}> ?payload .
+    } }`,
+    controlStoreOptions('share', 'publisher.asyncPromote.recoverPostCommit.payloads'),
+  );
+  const records = promoteRecordTerms(expectBindings(result), 'worker');
+  const jobs: PromoteJob[] = [];
+  for (const subject of subjects) {
+    const record = records.get(subject);
+    const job = record && workerRecord(subject, record).job;
+    if (job?.state === 'failed') jobs.push(job);
+  }
+  return jobs;
 }

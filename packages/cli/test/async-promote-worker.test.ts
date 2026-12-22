@@ -30,6 +30,7 @@ import {
   type AsyncPromoteQueue,
   type PromoteRequest,
 } from '@origintrail-official/dkg-publisher';
+import { DEFAULT_PROMOTE_CONTROL_GRAPH_URI, PROMOTE_STATE, jobSubject, expectBindings } from '../../publisher/src/async-promote-queue-utils.js';
 import { classifyExactSwmGraphReplaceFailure } from '../../publisher/test/_helpers/promote-replay-safety.js';
 import {
   expectShareTaggingTable,
@@ -1767,9 +1768,6 @@ describe('createPromoteWorkerSupervisor', () => {
     await recoverableQueue.recordCommitMarker(staleJobId, claimed!.lease!.claimToken, 'promoteStarted');
     nowFn += 60_000; // lease expired
 
-    const recover = recoverableQueue.recoverOnStartup.bind(recoverableQueue);
-    recoverableQueue.recoverOnStartup = async () => ({ ...await recover(),
-      inspection: [{ subject: 'urn:disputed', reason: 'conflicting-states' }] });
     const sup = createPromoteWorkerSupervisor({
       agent: { promoteQueue: recoverableQueue, assertion: { prepareQueuedShare: async (job: any) => ({ job }), promote: async () => ({ promotedCount: 1 }) } } as any,
       workerConcurrency: 1,
@@ -1783,7 +1781,6 @@ describe('createPromoteWorkerSupervisor', () => {
     expect((await recoverableQueue.getStats()).failed).toBe(1);
     expect((await recoverableQueue.getStats()).running).toBe(0);
     expect(logs.some((m) => m.includes('abandoned=1'))).toBe(true);
-    expect(logs.some(m => m.includes('urn:disputed') && m.includes('conflicting-states'))).toBe(true);
     await sup.stop();
   });
 
@@ -1862,6 +1859,33 @@ describe('createPromoteWorkerSupervisor', () => {
         await new Promise((resolve) => setTimeout(resolve, 10));
       }
     }
+
+    it('reports an untouched disputed record at startup and skips it during periodic recovery', async () => {
+      const disputed = await seedPostCommitFailure('disputed');
+      const subject = jobSubject(disputed);
+      const graph = DEFAULT_PROMOTE_CONTROL_GRAPH_URI;
+      await store.insert([{ subject, graph, predicate: PROMOTE_STATE, object: '"running"' }]);
+      const states = async () => expectBindings(await store.query(`SELECT ?state WHERE { GRAPH <${graph}> {
+        <${subject}> <${PROMOTE_STATE}> ?state } } ORDER BY ?state`));
+      const before = await states();
+      expect(before).toHaveLength(2);
+      const sup = createPromoteWorkerSupervisor({
+        agent: makeAgentStub(async () => ({ promotedCount: 0 })),
+        workerConcurrency: 1, pollIntervalMs: 1_000_000, postCommitRecoveryIntervalMs: 20,
+        heartbeatIntervalMs: 0, log: m => logs.push(m), workerIdPrefix: 'test',
+      });
+      try {
+        await sup.start();
+        expect(logs.some(m => m.includes(subject) && m.includes('conflicting-states'))).toBe(true);
+        expect(logs.some(m => m.includes('reclaimed='))).toBe(false);
+        expect(recoveryEvents()).toHaveLength(0);
+        expect(await states()).toEqual(before);
+        const other = await seedPostCommitFailure('consistent', new TripleStoreAsyncPromoteQueue(store, { backoff: () => 50 }));
+        await waitFor(() => recoveryEvents().some(event => event.jobId === other), 'consistent row replay');
+        expect(recoveryEvents()).toEqual([expect.objectContaining({ jobId: other, action: 'requeued' })]);
+        expect(await states()).toEqual(before);
+      } finally { await sup.stop(); }
+    });
 
     it('requeues a terminal post-commit failure at startup and replays it to success', async () => {
       const jobId = await seedPostCommitFailure('post-commit');

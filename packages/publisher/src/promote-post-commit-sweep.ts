@@ -1,7 +1,8 @@
 import type { PromoteJob, PromoteListFilter, PromotePostCommitRecoveryEvent } from './async-promote-queue-types.js';
 import { comparePromoteJobs, postCommitRecoveryExhaustedReason, type PromoteReadyOrder } from './async-promote-queue-utils.js';
 import { isAutomaticallyRecoverablePostCommitFailure } from './async-promote-recovery-policy.js';
-import { readPromoteJobPage, readPromoteJobPayloads, type PromoteListingHost } from './promote-job-page.js';
+import { readConsistentFailures } from './promote-worker-snapshot.js';
+import { readPromoteJobPage, type PromoteListingHost } from './promote-job-page.js';
 import type { PromoteJobCursor } from './promote-list-cursor.js';
 import { PROMOTE_POST_COMMIT_FAILURE_CODE, PROMOTE_POST_COMMIT_FAILURE_MESSAGE } from './promote-replay-safety.js';
 
@@ -36,7 +37,7 @@ import { PROMOTE_POST_COMMIT_FAILURE_CODE, PROMOTE_POST_COMMIT_FAILURE_MESSAGE }
 export const POST_COMMIT_SWEEP_PAGE_SIZE = 50;
 /** The two spellings of the producer's marker in a payload (JSON text): the code, and the message of rows written before the code existed. */
 export const POST_COMMIT_MARKERS = [PROMOTE_POST_COMMIT_FAILURE_CODE, JSON.stringify(PROMOTE_POST_COMMIT_FAILURE_MESSAGE).slice(1, -1)] as const;
-const SWEEP_SOURCES = { keys: 'publisher.asyncPromote.recoverPostCommit', payloads: 'publisher.asyncPromote.recoverPostCommit.payloads' } as const;
+const SWEEP_SOURCES = { keys: 'publisher.asyncPromote.recoverPostCommit' } as const;
 const FAILED: Pick<PromoteListFilter, 'state'> = { state: ['failed'] };
 
 export interface PostCommitSweepOps {
@@ -70,7 +71,8 @@ export async function sweepPostCommitFailures(host: PromoteListingHost, ops: Pos
     const turn = candidates.slice(at, at + pageSize);
     await host.locked('sweepDecisions', async () => {
       const now = host.now();
-      for (const job of await readPromoteJobPayloads(host, FAILED, turn, SWEEP_SOURCES.payloads)) {
+      for (const job of await readConsistentFailures(host.store, host.graphUri, turn.map(row => row.jobId))) {
+        host.observe(job);
         if (!isAutomaticallyRecoverablePostCommitFailure(job)) continue;
         const attemptCount = Math.max(1, job.attempt.count);
         const maxAttempts = job.attempt.maxRetries;

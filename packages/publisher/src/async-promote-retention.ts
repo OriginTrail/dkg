@@ -1,4 +1,4 @@
-import { promoteRecordTerms } from './promote-records.js';
+import { promoteRecordTerms, recordMatches } from './promote-records.js';
 /**
  * Retention of terminal async-promote (share) jobs: the core (OT-RFC-73 P10a, D-6, AC7).
  *
@@ -376,12 +376,11 @@ class ShareRetentionImpl implements ShareRetention {
         const records = promoteRecordTerms(rows, 'retention');
         const doomed: Array<{ row: SliceRow; entry: ShareRetentionJob }> = [];
         for (const c of slice) {
-          const payload = records.get(c.iri)?.payloads;
-          if (!payload?.size) { this.keep(b, c, keepPromoteRetention('vanished')); continue; }
-          const parsed = payload.size === 1 ? classifyJobPayload([...payload][0]!) : undefined;
+          const record = records.get(c.iri);
+          if (!record?.payloads.size) { this.keep(b, c, keepPromoteRetention('vanished')); continue; }
+          const parsed = record.payloads.size === 1 ? classifyJobPayload([...record.payloads][0]!) : undefined;
           if (parsed?.kind !== 'job' || parsed.job.jobId !== c.jobId || !Number.isFinite(parsed.job.updatedAt)) { this.keep(b, c, keepPromoteRetention('unreadable')); continue; }
-          const stored = records.get(c.iri)?.states;
-          if (stored === undefined || stored.size !== 1 || termString([...stored][0]) !== parsed.job.state) { this.keep(b, c, keepPromoteRetention('index_mismatch')); continue; }
+          if (!recordMatches(record, c.iri, parsed.job, (term, state) => termString(term) === state)) { this.keep(b, c, keepPromoteRetention('index_mismatch')); continue; }
           let decision;
           try { decision = decidePromoteRetention(parsed.job, now, this.cfg.policy, id => admissions.hasPendingJob(id)); }
           catch { this.keep(b, c, keepPromoteRetention('unreadable')); continue; }

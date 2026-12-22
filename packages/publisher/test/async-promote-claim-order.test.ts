@@ -312,6 +312,55 @@ describe('claimNext store sequence', () => {
     ]);
   });
 
+  it('keeps independent stores warm for the same control graph', async () => {
+    const stores = [await seeded([]), await seeded([])];
+    for (const { queue } of stores) await queue.claimNext('worker');
+    for (const { queue, recorder } of stores) {
+      const before = recorder.calls.length;
+      await recorder.mark('claim', () => queue.claimNext('worker'));
+      expect(recorder.calls.slice(before).map(call => call.source)).toEqual(['publisher.asyncPromote.claimNext.candidates']);
+    }
+  });
+
+  it('checks expiry inside the idle window with no intervening store write', async () => {
+    const { queue, inner, setNow } = await seeded([{ id: 'short', state: 'running', leaseExpiresAt: NOW + 50 }]);
+    queue.workScheduling.attachScheduler({ onWorkAvailable() {} });
+    expect(await queue.claimNext('watcher')).toBeNull();
+    const read = inner.query.bind(inner);
+    let checked = 0;
+    inner.query = async (query, options) => {
+      if (options?.source === 'publisher.asyncPromote.claimNext.candidates') {
+        const rows = expectBindings(await read(`SELECT ?payload WHERE { GRAPH <${DEFAULT_PROMOTE_CONTROL_GRAPH_URI}> {
+          ?job <${PROMOTE_PAYLOAD}> ?payload } }`));
+        const job = parseJobPayload(rows[0]?.payload);
+        expect(job?.state).toBe('queued');
+        expect(job?.lease).toBeUndefined();
+        checked++;
+      }
+      return read(query, options);
+    };
+    setNow(NOW + 49);
+    expect(await queue.claimNext('watcher')).toBeNull();
+    setNow(NOW + 50);
+    expect((await queue.claimNext('watcher'))?.jobId).toBe('short');
+    expect(checked).toBe(1);
+  });
+
+  it('refreshes the active snapshot when a newly visible lease is recovered', async () => {
+    const { queue, inner } = await seeded([]);
+    const read = inner.query.bind(inner);
+    let scans = 0;
+    inner.query = async (query, options) => {
+      if (options?.source === 'publisher.asyncPromote.claimNext.candidates' && ++scans === 1) {
+        await inner.insert(serializeJobRecord(row({ id: 'late', state: 'running', leaseExpiresAt: NOW }),
+          DEFAULT_PROMOTE_CONTROL_GRAPH_URI).jobQuads);
+      }
+      return read(query, options);
+    };
+    expect((await queue.claimNext('watcher'))?.jobId).toBe('late');
+    expect(scans).toBe(2);
+  });
+
   it('uses one active query on a warm poll with no lease due', async () => {
     const { queue, recorder } = await seeded([{ id: 'live', state: 'running' }]);
     await queue.claimNext('worker');
