@@ -202,6 +202,7 @@ describe('the peers to try for a wallet', () => {
     const { discovery } = await fixture(buildAgentProfile({
       peerId: 'peer-a', name: 'a', skills: [], agentAddress: mixed, lastSeen: ago(HOUR),
     }).quads);
+    expect((await discovery.findAgentPeerPageByAddress(mixed.toLowerCase(), { limit: 8 })).peerIds).toEqual(['peer-a']);
     await expect(discovery.findCurrentAgentPeerIds(mixed.toLowerCase(), { limit: 8, nowMs: NOW })).resolves.toEqual(['peer-a']);
     await expect(discovery.findCurrentAgentPeerIds(mixed, { limit: 8, nowMs: NOW })).resolves.toEqual(['peer-a']);
   });
@@ -211,6 +212,8 @@ describe('the peers to try for a wallet', () => {
     await store.insert(peerProfile('peer-a', ago(HOUR)).map((quad) => (
       quad.predicate === `${DKG}agentAddress` ? { ...quad, object: '"agent-handle"' } : quad
     )));
+    expect((await discovery.findAgentPeerPageByAddress('agent-handle', { limit: 8 })).peerIds).toEqual(['peer-a']);
+    expect((await discovery.findAgentPeerPageByAddress('Agent-handle', { limit: 8 })).peerIds).toEqual([]);
     await expect(discovery.findCurrentAgentPeerIds('agent-handle', { limit: 8, nowMs: NOW })).resolves.toEqual(['peer-a']);
   });
 
@@ -310,6 +313,28 @@ describe('the peers to try for a wallet', () => {
     expect((await read.mock.results[1]!.value).bindings[0]).toMatchObject({ overflow: '"over"', dates: '""', legacy: '""' });
   });
 
+  it('ignores peers and dates from another wallet but admits an unaddressed copy', async () => {
+    const vm = (n: number) => knowledgeAssetLayerGraphUri(AGENT_REGISTRY_CONTEXT_GRAPH, MemoryLayer.VerifiableMemory,
+      createGraphKnowledgeAssetScope(`did:dkg:base:8453/${WALLET}/${n}`, 1));
+    const root = peerProfile('peer-a', ago(6 * HOUR));
+    const subject = root[0]!.subject;
+    const other = WALLET.slice(0, -2) + 'cd';
+    const graph = vm(41);
+    const { discovery, store } = await fixture([...root,
+      ...peerProfile('peer-a', ago(60_000)).map(q => q.predicate === `${DKG}agentAddress`
+        ? { ...q, graph, object: `"${other}"` } : { ...q, graph }),
+      { subject, graph, predicate: `${DKG}peerId`, object: '"peer-b"' },
+    ]);
+    const options = { limit: 3, nowMs: NOW, staleAfterMs: HOUR };
+    expect(await discovery.findCurrentAgentPeerIds(WALLET, options)).toEqual([]);
+    expect(await discovery.findCurrentAgentPeerIds(other, options)).toEqual(['peer-a', 'peer-b']);
+    await store.insert([{ subject, graph, predicate: AGENT_DATED_PEER_PREDICATE, object: `"peer-a ${ago(1)}"` }]);
+    expect(await discovery.findCurrentAgentPeerIds(WALLET, options)).toEqual([]);
+    await store.insert(peerProfile('peer-a', ago(60_000))
+      .filter(q => q.predicate !== `${DKG}agentAddress`).map(q => ({ ...q, graph: vm(42) })));
+    expect(await discovery.findCurrentAgentPeerIds(WALLET, options)).toEqual(['peer-a']);
+  });
+
   it('applies a subject date across registry and VM copies', async () => {
     const graph = knowledgeAssetLayerGraphUri(AGENT_REGISTRY_CONTEXT_GRAPH, MemoryLayer.VerifiableMemory,
       createGraphKnowledgeAssetScope(`did:dkg:base:8453/${WALLET}/41`, 1));
@@ -367,18 +392,21 @@ describe('the peers to try for a wallet', () => {
     ]);
     const peers = await discovery.findCurrentAgentPeerIds(WALLET, { limit: 8, nowMs: NOW, staleAfterMs: HOUR,
       isLive: peer => peer === 'a-4093' || peer === 'a-4094' });
-    expect(peers).toEqual(['z-live', 'a-4093']);
+    expect(peers).toEqual(['z-live', 'a-4093', 'a-4094']);
   }, 30_000);
 
-  it('chooses the window lexically but displays the newest observation across aliases', async () => {
+  it('checks liveness beyond a full stale page before ordering and limiting', async () => {
     const others = Array.from({ length: 4 * MAX_AGENT_PEER_PAGE_SIZE }, (_, i) =>
       peerProfile(`a-${String(i).padStart(4, '0')}`, ago(HOUR))).flat();
     const legacy = peerProfile('legacy', 'Fri, 30 Oct 2026 10:00:00 GMT');
     const { discovery, store } = await fixture([...others, ...legacy]);
     const options = { limit: 2, staleAfterMs: HOUR / 2, nowMs: NOW, isLive: (peer: string) => peer === 'legacy' || peer === 'a-4095' };
-    expect(await discovery.findCurrentAgentPeerIds(WALLET, options)).toEqual(['legacy']);
+    expect(await discovery.findCurrentAgentPeerIds(WALLET, options)).toEqual(['a-4095', 'legacy']);
+    expect(await discovery.findCurrentAgentPeerIds(WALLET, { ...options, limit: 1, isLive: peer => peer === 'legacy' }))
+      .toEqual(['legacy']);
+    expect(await discovery.findCurrentAgentPeerIds(WALLET, { ...options, limit: 1 })).toEqual(['a-4095']);
     // The new alias is still lexically below every ISO competitor. Its
-    // parsed age must outrank a live 90-minute peer after window selection.
+    // parsed age must outrank a live 90-minute peer after filtering.
     await store.insert([
       ...peerProfile('legacy', ago(75 * 60_000)).map(q => ({ ...q, subject: 'urn:alias:recent' })),
       ...peerProfile('legacy-older', 'Fri, 30 Oct 2026 10:30:00 GMT'),
@@ -401,6 +429,11 @@ describe('the peers to try for a wallet', () => {
     const failure = await result;
     const { bindings } = await read.mock.results[0]!.value;
     expect(bindings).toHaveLength(1);
+    if (kind.startsWith('partial')) {
+      expect(failure).toEqual(['oversized']);
+      expect(bindings[0].legacy).toContain(encodeURIComponent(ago(0)));
+      return;
+    }
     expect(bindings[0].overflow).toContain('over');
     expect(bindings[0].dates.replaceAll('"', '')).toBe('');
     expect(bindings[0].legacy.replaceAll('"', '')).toBe('');
@@ -484,7 +517,7 @@ describe('the peers to try for a wallet', () => {
   it.each([[60_000, 3 * HOUR], [3 * HOUR, 60_000]])('takes the newest date with ages %i and %i', async (a, b) => {
     const engine = {
       query: async () => ({ bindings: [a, b].map(age => ({
-        peerId: '"peer-a"', dates: encodeURIComponent(`peer-a ${ago(age)}`),
+        peerId: '"peer-a"', legacy: encodeURIComponent(ago(3 * HOUR)), dates: encodeURIComponent(`peer-a ${ago(age)}`),
       })) }),
     };
     const stubbed = new DiscoveryClient(engine as unknown as DKGQueryEngine);

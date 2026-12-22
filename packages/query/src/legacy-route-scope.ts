@@ -1,15 +1,10 @@
 import { graphCandidates, graphCandidateIris, mergeGraphCandidates, type GraphCandidate } from './graph-candidates.js';
 import type { SparqlEngineFamily } from '@origintrail-official/dkg-storage';
 import { reportGraphScopeRewrite } from './query-scope-meters.js';
-import { mergeDefaultGraphDataset, rewriteGraphRoute, rewriteGraphSet, type GraphRouteSelection, type PreparedGraphScope } from './sparql-graph-scope.js';
-
-export function registryCandidates(candidates: readonly GraphCandidate[], root: string): GraphCandidate[] {
-  return candidates.filter(({ graph }) => graph === root || graph.startsWith(`${root}/_verifiable_memory/`));
-}
+import { rewriteGraphRoute, rewriteGraphSet, type GraphRouteSelection, type PreparedGraphScope } from './sparql-graph-scope.js';
 
 interface LegacyRouteScopeOptions {
   root: string;
-  datasetStrategy?: 'merged-default' | 'per-graph';
   family: 'data' | 'shared-memory';
   discover: (prefix: string) => Promise<string[]>;
   authorizedDataset: GraphRouteSelection;
@@ -24,12 +19,9 @@ interface LegacyRouteScopeOptions {
  * instead of replacing it with an unfiltered prefix scan here.
  */
 export async function resolveLegacyRouteScope(scope: PreparedGraphScope, {
-  root, family, discover, authorizedDataset, datasetStrategy, selectHeld, fallbackPolicy = 'compatibility', engine = null,
+  root, family, discover, authorizedDataset, selectHeld, fallbackPolicy = 'compatibility', engine = null,
 }: LegacyRouteScopeOptions): Promise<PreparedGraphScope> {
-  if (datasetStrategy === 'merged-default' && !('kind' in authorizedDataset) && authorizedDataset.length) {
-    return reportGraphScopeRewrite(mergeDefaultGraphDataset(scope, authorizedDataset, scope.hasGraphClause, engine));
-  }
-  if (scope.hasGraphClause || datasetStrategy === 'merged-default') {
+  if (scope.hasGraphClause) {
     const rewritten = rewriteGraphSet(scope, authorizedDataset, 'union-only', engine);
     return reportGraphScopeRewrite(rewritten);
   }

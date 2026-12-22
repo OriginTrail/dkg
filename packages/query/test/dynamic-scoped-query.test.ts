@@ -13,6 +13,18 @@ const OPTIONS = { contextGraphId: ID, includeContextGraphPartitions: true };
 const QUERY = `SELECT ?g ?name WHERE { GRAPH ?g { ?s <${NAME}> ?name } }`;
 
 describe('fresh dynamic scoped query admission', () => {
+  it('keeps a confirmed empty registry empty even with another named graph present', async () => {
+    const store = new OxigraphStore();
+    try {
+      await store.insert([{ graph: ROOT, subject: 'urn:item', predicate: NAME, object: '"other"' }]);
+      const engine = new DKGQueryEngine(store);
+      const options = { contextGraphId: SYSTEM_CONTEXT_GRAPHS.AGENTS, mergeAgentRegistry: true };
+      const mixed = `SELECT ?g WHERE { GRAPH ?g {} OPTIONAL { ?s <${NAME}> ?name } }`;
+      expect((await engine.query(mixed, options)).bindings).toEqual([]);
+      expect((await engine.query(`SELECT ?name WHERE { ?s <${NAME}> ?name }`, options)).bindings).toEqual([]);
+    } finally { await store.close(); }
+  });
+
   it('joins registry evidence across authorized VM partitions and excludes unrelated graphs', async () => {
     const store = new OxigraphStore();
     const id = SYSTEM_CONTEXT_GRAPHS.AGENTS;
@@ -21,6 +33,8 @@ describe('fresh dynamic scoped query admission', () => {
     try {
       await store.insert([
         { graph: root, subject, predicate: NAME, object: '"owner"' },
+        { graph: root + '/_meta', subject, predicate: NAME, object: '"metadata"' },
+        { graph: root + '/_meta', subject, predicate: TYPE, object: 'urn:agent-type' },
         { graph: root + '/_verifiable_memory/a/1', subject, predicate: TYPE, object: 'urn:agent-type' },
         { graph: root + '/_verifiable_memory/a/2', subject, predicate: TYPE, object: 'urn:agent-type' },
         { graph: root + '/_shared_memory/a/1', subject, predicate: NAME, object: '"unpublished"' },
@@ -40,6 +54,13 @@ describe('fresh dynamic scoped query admission', () => {
       const copies = await engine.query(mixed, { contextGraphId: id, mergeAgentRegistry: true });
       expect(copies.bindings.slice().sort((a, b) => a.copy!.localeCompare(b.copy!)))
         .toEqual([1, 2].map(i => ({ copy: root + '/_verifiable_memory/a/' + i, name: '"owner"' })));
+      const nested = `SELECT ?copy ?name WHERE {
+        { SELECT ?s ?copy WHERE { GRAPH ?copy { ?s <${TYPE}> <urn:agent-type> } } }
+        ?s <${NAME}> ?name
+      }`;
+      const rows = await engine.query(nested, { contextGraphId: id, mergeAgentRegistry: true });
+      expect(rows.bindings).toEqual(expect.arrayContaining(copies.bindings));
+      expect(rows.bindings).toHaveLength(2);
       const constrained = `SELECT ?copy ?name WHERE {
         GRAPH ?copy { { SELECT (<${root}/_verifiable_memory/a/1> AS ?copy) WHERE {} }
           ?s <${TYPE}> <urn:agent-type> }

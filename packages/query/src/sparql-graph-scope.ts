@@ -13,7 +13,7 @@ import {
   type SparqlRewriteResult,
 } from './sparql-rewrite-result.js';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
-import { assertGraphDatasetAllowed, applyGraphDataset, applyEmptyGraphDataset, withDatasetClauses, graphDatasetRewriteReady, type GraphDatasetRewriteResult } from './sparql-graph-dataset.js';
+import { applyGraphDataset, applyEmptyGraphDataset, type GraphDatasetRewriteResult } from './sparql-graph-dataset.js';
 import { graphSubselectLimit } from './sparql-subselect-limit.js';
 import { buildDeduplicatedGraphPattern } from './sparql-dedup-graph-pattern.js';
 import { hasTopLevelDefaultGraphPattern } from './sparql-default-graph-pattern.js';
@@ -129,12 +129,7 @@ export function mergeDefaultGraphDataset(
   if ((scope.hasGraphClause && !includeNamed) || scope.hasDatasetClause || graphUris.length === 0) {
     return sparqlRewriteUnsupported('strategy-rejected');
   }
-  if (includeNamed) return applyGraphDataset(scope, graphUris, engine, () => sparqlRewriteReady(scope), true);
-  assertGraphDatasetAllowed(graphUris);
-  const source = withDatasetClauses(scope, graphUris, 'FROM');
-  return source === null
-    ? sparqlRewriteUnsupported('missing-where')
-    : graphDatasetRewriteReady(transitionGraphScope(scope, source), graphUris);
+  return applyGraphDataset<GraphScopeUnsupportedReason>(scope, graphUris, engine, 'merged-default');
 }
 export function wrapWithGraph(
   scope: PreparedGraphScope,

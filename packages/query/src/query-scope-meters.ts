@@ -43,7 +43,7 @@ export function classifyQueryScope(
   plan: QueryReadPlan,
   options: QueryOptions | undefined,
 ): QueryScopeClass {
-  const route = plan.kind === 'scoped' ? 'legacy' : plan.kind;
+  const route = plan.kind === 'scoped' || plan.kind === 'registry' ? 'legacy' : plan.kind;
   const view = plan.kind === 'view' ? VIEW_LABELS.get(plan.options.view) ?? 'other' : 'none';
   const explicitOnly = scope.graphTargets.length > 0 && scope.graphTargets.every(target => target.kind === 'iri');
   const minTrust = options?.minTrust ?? options?._minTrust;

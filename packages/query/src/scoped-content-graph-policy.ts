@@ -39,6 +39,18 @@ export function scopedRouteContentPrefixes(route: ReturnType<typeof staticScoped
   return targets.filter(target => target.family !== 'data' || !route.isSwmOnlyRoute)
     .map(({ root, family }) => ({ root, prefix: `${root}/${family === 'data' ? '_verifiable_memory/' : ''}`, family }));
 }
+export function agentRegistryDataset(policy: RoutePolicy) {
+  const [{ root, prefix }] = scopedRouteContentPrefixes(policy);
+  return {
+    kind: 'registry' as const, root, prefix,
+    select: (inventory: readonly string[]) => mergeGraphCandidates(
+      graphCandidates([root], 'static'),
+      graphCandidates(inventory.filter(graph => graph.startsWith(prefix)
+        && !isExcludedContentGraph(graph, policy.rootGraph)), 'inventory'),
+    ),
+  };
+}
+
 /** Ordinary routing needs graph identities only, using the same direct eligibility rule. */
 export function selectScopedRouteGraphs(policy: RoutePolicy, partitions: readonly ContentPartition[]): string[] {
   return mergeRouteGraphs(policy, partitions.filter(partition => isEligibleScopedPartition(policy, partition)).map(partition => partition.graph));

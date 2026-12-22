@@ -12,7 +12,8 @@ import { type ContentPartition } from './content-partition-policy.js';
 import { classifyScopedContentGraph, isKnownChildContextGraphPartition, queryOptionNamingReadGraphPartition } from './scoped-content-partition.js';
 import { stripSparqlLiteralValue } from './query-binding.js';
 import { readScopedContentGraphCatalog, readRegisteredViewSubGraphs, readChildContextGraphAuthority } from './scoped-content-graph-catalog.js';
-import { registryCandidates, resolveLegacyRouteScope } from './legacy-route-scope.js';
+import { resolveRegistryScope } from './agent-registry-scope.js';
+import { resolveLegacyRouteScope } from './legacy-route-scope.js';
 import { resolveQueryReadPlan, type QueryReadPlan } from './query-read-plan.js';
 import { classifyMeteredQuery, meterQueryScope, reportRoutedGraphs, reportGraphScopeRewrite, startRoutedRead } from './query-scope-meters.js';
 import { storeOptions } from './query-store-options.js';
@@ -217,6 +218,12 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     }
     if (plan.kind !== 'view') assertNoMergedSemanticsWithoutView(options);
     switch (plan.kind) {
+      case 'registry': {
+        const lane = this.requireReadDatasets(reads);
+        const scope = await resolveRegistryScope(initialGraphScope, plan, this.sparqlEngine,
+          await this.discoverGraphsByPrefix(plan.prefix, lane), lane.catalog, options?.signal);
+        return this.execWithExclusions(scope, lane, options?.excludeGraphPrefixes);
+      }
       case 'scoped': return this.queryScoped(initialGraphScope, options, plan, this.requireReadDatasets(reads));
       case 'view': return this.queryView(initialGraphScope, plan.options, this.requireReadDatasets(reads), reads.catalog);
       case 'unscoped': {
@@ -280,19 +287,17 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
         async listing => [...graphCandidateIris(await this.discoverLegacyRouteGraphs(plan, listing)), ...privateAllowList]);
     }
     assertExplicitGraphIrisAllowed(initialGraphScope, explicitAllowedGraphs);
-    const candidates = plan.datasetStrategy === 'merged-default' && plan.policy.execution.kind !== 'combined'
-      ? registryCandidates(allowedCandidates, plan.policy.execution.target.root)
-      : mergeGraphCandidates(allowedCandidates, graphCandidates(privateAllowList, 'metadata'), graphCandidates(variableContentGraphs, 'inventory'));
+    const candidates = mergeGraphCandidates(allowedCandidates, graphCandidates(privateAllowList, 'metadata'), graphCandidates(variableContentGraphs, 'inventory'));
     const variableAllowedGraphs = graphCandidateIris(candidates);
-    const datasetGraphs = this.sparqlEngine === 'oxigraph' && (initialGraphScope.hasGraphClause || plan.datasetStrategy === 'merged-default') && requiresHeldGraphDataset(initialGraphScope)
+    const datasetGraphs = this.sparqlEngine === 'oxigraph' && initialGraphScope.hasGraphClause && requiresHeldGraphDataset(initialGraphScope)
       ? await heldGraphSelection(candidates, catalogReads, options?.signal) : variableAllowedGraphs;
     // Explicit IRIs retain static route authority; only opted-in variables gain
     // classified same-CG content selected for this caller and sub-graph.
     const routedScope = 'kind' in datasetGraphs ? initialGraphScope : prepareCallerGraphAssignments(this.sparqlEngine, requireGraphScopeRewrite(constrainGraphVariablesToAllowedSet(initialGraphScope,
-      datasetGraphs, { boundByDataset: boundByGraphDataset(this.sparqlEngine, initialGraphScope, datasetGraphs), allowDefaultGraphPatterns: plan.datasetStrategy === 'merged-default' })));
+      datasetGraphs, { boundByDataset: boundByGraphDataset(this.sparqlEngine, initialGraphScope, datasetGraphs) })));
     const resolve = (target: { root: string; family: 'data' | 'shared-memory' }) => resolveLegacyRouteScope(
       routedScope, { ...target, discover: prefix => this.discoverGraphsByPrefix(prefix, reads),
-        fallbackPolicy: plan.fallbackPolicy, engine: this.sparqlEngine, authorizedDataset: datasetGraphs, datasetStrategy: plan.datasetStrategy,
+        fallbackPolicy: plan.fallbackPolicy, engine: this.sparqlEngine, authorizedDataset: datasetGraphs,
         selectHeld: this.sparqlEngine === 'oxigraph' && requiresHeldGraphDataset(initialGraphScope)
           ? candidates => heldGraphSelection(candidates, catalogReads, options?.signal) : undefined });
     const route = plan.policy.execution;

@@ -3,13 +3,12 @@ import type { QueryReadAdmissionCapability } from '@origintrail-official/dkg-sto
 import { hasDefaultGraphRead } from './sparql-default-graph-pattern.js';
 import type { QueryOptions } from './query-engine.js';
 import { type PreparedGraphScope } from './sparql-graph-scope.js';
-import { createScopedContentGraphRoutePolicy, scopedRouteContentPrefixes } from './scoped-content-graph-policy.js';
+import { agentRegistryDataset, createScopedContentGraphRoutePolicy, scopedRouteContentPrefixes } from './scoped-content-graph-policy.js';
 
-export type QueryReadPlan = { kind: 'unscoped' } | {
+export type QueryReadPlan = ReturnType<typeof agentRegistryDataset> | { kind: 'unscoped' } | {
   kind: 'view'; options: QueryOptions & { contextGraphId: string; view: NonNullable<QueryOptions['view']> };
 } | {
   kind: 'scoped'; policy: ReturnType<typeof createScopedContentGraphRoutePolicy>;
-  datasetStrategy: 'merged-default' | 'per-graph';
   fallbackPolicy: 'compatibility' | 'preserve-scope'; excludedGraphPrefixes: readonly string[];
   discovery: {
     catalog: { kind: 'none' | 'shared' }
@@ -36,12 +35,13 @@ export function resolveQueryReadPlan(scope: PreparedGraphScope, options: QueryOp
     && (!scope.hasGraphClause || (scope.graphTargets.every(target => target.kind === 'variable') && hasDefaultGraphRead(scope)))
     && policy.execution.kind !== 'combined' && policy.execution.target.family === 'data'
     && policy.execution.target.root === contextGraphDataUri(SYSTEM_CONTEXT_GRAPHS.AGENTS);
-  const expandGraphVariables = !mergeRegistry && options.includeContextGraphPartitions === true
+  if (mergeRegistry) return agentRegistryDataset(policy);
+  const expandGraphVariables = options.includeContextGraphPartitions === true
     && scope.graphVariables.length > 0 && !policy.isSwmOnlyRoute;
-  return { kind: 'scoped', policy, datasetStrategy: mergeRegistry ? 'merged-default' : 'per-graph',
+  return { kind: 'scoped', policy,
     fallbackPolicy: options.requireCompleteGraphScope ? 'preserve-scope' : 'compatibility',
     excludedGraphPrefixes: [...(options.excludeGraphPrefixes ?? [])],
-    discovery: { contentPrefixes, privatePartitions: !mergeRegistry && !!options.includePrivate && needsDiscovery,
+    discovery: { contentPrefixes, privatePartitions: !!options.includePrivate && needsDiscovery,
       // Complete dynamic routes use the catalog inventory for prefix reads;
       // private discovery adds metadata queries within the same owned admission.
       catalog: !expandGraphVariables ? { kind: 'none' }

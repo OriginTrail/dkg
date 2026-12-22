@@ -8,7 +8,7 @@ import {
 } from '@origintrail-official/dkg-core';
 import { rdfLiteralBody } from '@origintrail-official/dkg-rdf-utils';
 import { AGENT_REGISTRY_CONTEXT_GRAPH } from './profile.js';
-import { currentPeerRegistry } from './current-peer-registry.js';
+import { currentPeerRegistry, walletPeerSelector } from './current-peer-registry.js';
 import { AGENT_PROFILE_STALE_THRESHOLD_MS } from './dkg-agent-constants.js';
 import {
   MAX_AGENT_PEER_PAGE_SIZE,
@@ -278,16 +278,12 @@ export class DiscoveryClient implements AgentPeerDiscovery {
   ): Promise<AgentPeerPage> {
     options = Object.freeze({ ...options });
     validateAgentPeerPageRequest(options);
-    const addressMatch = agentAddressMatch(agentAddress);
     const afterFilter = options.afterPeerId
       ? `FILTER(STR(?storedPeerId) > "${escapeSparqlLiteral(options.afterPeerId)}")`
       : '';
     const result = await this.engine.query(`
       SELECT DISTINCT (STR(?storedPeerId) AS ?peerId) WHERE {
-        ?agent a <${DKG}Agent> ;
-               <${DKG}peerId> ?storedPeerId .
-        ${addressMatch}
-        FILTER(STRLEN(STR(?storedPeerId)) > 0)
+        ${walletPeerSelector(agentAddress)}
         ${afterFilter}
       }
       ORDER BY ASC(STR(?peerId))
@@ -324,8 +320,7 @@ export class DiscoveryClient implements AgentPeerDiscovery {
   ): Promise<string[]> {
     const nowMs = options.nowMs ?? Date.now();
     const staleAfterMs = options.staleAfterMs ?? AGENT_PROFILE_STALE_THRESHOLD_MS;
-    const addressMatch = agentAddressMatch(agentAddress);
-    return currentPeerRegistry(this.engine, { addressMatch, nowMs, staleAfterMs, limit: options.limit, signal: options.signal, isLive: options.isLive });
+    return currentPeerRegistry(this.engine, { agentAddress, nowMs, staleAfterMs, limit: options.limit, signal: options.signal, isLive: options.isLive });
   }
 
   async findSkillOfferings(options: SkillSearchOptions = {}): Promise<DiscoveredOffering[]> {
@@ -469,13 +464,6 @@ export class DiscoveryClient implements AgentPeerDiscovery {
       lastSeen: row['lastSeen'] ? stripQuotes(row['lastSeen']) : undefined,
     };
   }
-}
-
-function agentAddressMatch(agentAddress: string): string {
-  return /^0x[0-9a-fA-F]{40}$/.test(agentAddress)
-    ? `?agent <${DKG}agentAddress> ?storedAgentAddress .
-        FILTER(LCASE(STR(?storedAgentAddress)) = "${escapeSparqlLiteral(agentAddress.toLowerCase())}")`
-    : `?agent <${DKG}agentAddress> "${escapeSparqlLiteral(agentAddress)}" .`;
 }
 
 function stripQuotes(s: string): string {

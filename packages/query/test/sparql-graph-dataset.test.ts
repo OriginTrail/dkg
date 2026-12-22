@@ -106,6 +106,14 @@ describe('hasNestedSelect', () => {
 });
 
 describe('planGraphDataset', () => {
+  it('keeps merged patterns and declares the named side only for mixed reads', () => {
+    for (const engine of ['oxigraph', null] as const) {
+      expect(planGraphDataset(scope('SELECT * WHERE { ?s ?p ?o }'), engine, true))
+        .toMatchObject({ preservePattern: true, datasetClauses: ['FROM'] });
+      expect(planGraphDataset(scope('SELECT * WHERE { ?s ?p ?o GRAPH ?g { ?s ?p ?o } }'), engine, true))
+        .toMatchObject({ preservePattern: true, datasetClauses: ['FROM', 'FROM NAMED'] });
+    }
+  });
   const both = ['FROM', 'FROM NAMED'] as const;
   const expected = (graphAccess: 'values' | 'dataset' | 'named', datasetClauses: readonly string[],
     transforms: Partial<{ preservePattern: boolean; bindCallerGraphs: boolean; wrapDescriptionPattern: boolean }> = {}) => ({
