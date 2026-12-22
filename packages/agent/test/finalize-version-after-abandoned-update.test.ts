@@ -424,16 +424,21 @@ describe('GH#2958 enqueue refuses a seal that is not confirmed + 1 (typed, befor
     expect((await enqueueIntent(ka.agent)).assertionVersion).toBe('3');
   });
 
-  it('never judges a mint, whatever record exists', async () => {
+  it('admits a fresh mint but defers it when the same UAL has metadata and no named pointer', async () => {
     const store = new OxigraphStore();
     const agent = await makeAgent(store);
     await agent.assertion.create(CG, NAME);
     await draft(agent, 'first');
     const seal = await finalize(agent);
-    // A record complete enough to answer (confirmed v5), with no VM pointer: a mint is not judged.
-    await seedConfirmedRecord(store, seal, { version: 5 });
     await share(agent);
     expect((await enqueueIntent(agent)).assertionVersion).toBe('1');
+
+    // These v5 rows identify the existing asset but lack a full confirmation
+    // envelope. A missing named pointer cannot authorize a second mint.
+    await seedConfirmedRecord(store, seal, { version: 5 });
+    await expect(enqueueIntent(agent)).rejects.toMatchObject({
+      code: 'KA_VM_CONFIRMATION_PENDING', retryable: true,
+    });
   });
 
   it('recovery: re-open from the shared copy, finalize again (now confirmed + 1), share, enqueue', async () => {

@@ -204,8 +204,9 @@ describe('rootless graph-scoped KA lifecycle', () => {
         // Stop at entry to the create path. No second transaction is sent.
         const create = vi.spyOn(agent, 'publishFromSharedMemory').mockRejectedValueOnce(new Error('entered create path'));
         try {
-          await expect(agent.publishFromFinalizedAssertion(CG_ID, name)).rejects
-            .toMatchObject({ code: 'KA_VM_CONFIRMATION_PENDING', retryable: true });
+          const pendingConfirmation = { code: 'KA_VM_CONFIRMATION_PENDING', retryable: true };
+          await expect(agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, name)).rejects.toMatchObject(pendingConfirmation);
+          await expect(agent.publishFromFinalizedAssertion(CG_ID, name)).rejects.toMatchObject(pendingConfirmation);
           expect(create).not.toHaveBeenCalled();
         } finally {
           create.mockRestore();
