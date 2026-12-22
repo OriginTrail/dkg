@@ -69,11 +69,11 @@ export async function agentWith(options: {
     getSubscribers: () => [...options.subscribers],
   };
   host.isPeerDialable = async () => true;
-  const sent: string[] = [];
+  const { share, capture } = shareDriver(agent, graph);
   host.messenger = {
     sendReliable: async (peerId: string, protocolId: string) => {
       expect(protocolId).toBe(SHARE_PROTOCOL);
-      sent.push(peerId);
+      capture(peerId, protocolId);
       return (options.answer ?? (() => DELIVERED))(peerId);
     },
   };
@@ -97,15 +97,17 @@ export async function agentWith(options: {
       configurable: true,
     });
   }
-  return { agent, host, share: shareDriver(agent, graph, sent) };
+  return { agent, host, share };
 }
 
-export function shareDriver(agent: DKGAgent, graph: string, sent: string[]) {
+export function shareDriver(agent: DKGAgent, graph: string) {
+  const sent: string[] = [];
+  const capture = (peer: string, protocol: string) => { if (protocol === SHARE_PROTOCOL) sent.push(peer); };
   let shares = 0;
-  const share = async (subGraphName: string | null | undefined): Promise<string[]> => {
+  const share = async (subGraphName: string | null | undefined, wire?: Uint8Array): Promise<string[]> => {
     sent.length = 0;
     shares += 1;
-    const bytes = new Uint8Array([1, 2, 3, shares]);
+    const bytes = wire ?? new Uint8Array([1, 2, 3, shares]);
     const payload = createResolveCurrentWorkspaceGossipPayload(bytes,
       subGraphName === undefined ? { kind: 'unknown' } : { kind: 'known', subGraphName });
     await agent.publishWorkspaceGossip(
@@ -118,5 +120,5 @@ export function shareDriver(agent: DKGAgent, graph: string, sent: string[]) {
     await agent.awaitInFlightSubstrateFanOuts();
     return [...sent].sort();
   };
-  return share;
+  return { share, capture };
 }

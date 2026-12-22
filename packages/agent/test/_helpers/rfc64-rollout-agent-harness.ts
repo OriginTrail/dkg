@@ -1,12 +1,15 @@
+import type { Rfc64PersistenceV1 } from '../../src/rfc64/persistence-v1.js';
+import type { Rfc64PublicCatalogServiceV1 } from '../../src/rfc64/public-catalog-service-v1.js';
+import { loadRfc64OperationalPromisedHeadsV1 } from '../../src/rfc64/catalog-operational-reads-v1.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
+  assertCanonicalDecimalU64,
   assertUnsignedContextGraphPolicyEnvelopeV1,
   computeNetworkId,
   computeAuthorCatalogScopeDigestV1,
-  type AuthorCatalogScopeV1,
   type TimestampMsV1,
   type CatalogSealDeploymentProfileV1,
   type ContextGraphIdV1,
@@ -177,23 +180,21 @@ export async function applyOpenReplayGenesis(provider: DKGAgent) {
     catalogIssuerDelegationEffectiveAt: '1773899999000' as TimestampMsV1,
     catalogIssuerDelegationExpiresAt: '1893456000000' as TimestampMsV1,
   });
-  const scope = Object.freeze({
-    networkId: RFC64_ROLLOUT_NETWORK_ID,
-    contextGraphId: RFC64_ROLLOUT_CONTEXT_GRAPH_ID,
-    governanceChainId: null,
-    governanceContractAddress: null,
-    ownershipTransitionDigest: null,
-    subGraphName: null,
-    authorAddress: RFC64_ROLLOUT_AUTHOR,
-    era: '0',
-    bucketCount: '1',
-  }) as AuthorCatalogScopeV1;
+  const { rfc64PersistenceV1: persistence, rfc64PublicCatalogServiceV1: service } = provider as unknown as {
+    rfc64PersistenceV1?: Rfc64PersistenceV1; rfc64PublicCatalogServiceV1?: Rfc64PublicCatalogServiceV1;
+  };
+  if (!persistence || !service) throw new Error('test provider has no RFC-64 persistence or catalog service');
+  const [verified] = (await loadRfc64OperationalPromisedHeadsV1(persistence, [publication.announcement])).values();
+  if (!verified || verified.totalRows !== '0') throw new Error('expected a verified, empty genesis');
+  const { scope, totalRows } = verified;
+  assertCanonicalDecimalU64(totalRows, 'genesis.totalRows');
+  if (service.acceptedPolicyDigestForCatalogScope(scope) !== publication.announcement.policyDigest) {
+    throw new Error('genesis does not match the accepted policy');
+  }
   const catalogScopeDigest = computeAuthorCatalogScopeDigestV1(scope);
-  const persistence = (provider as any).rfc64PersistenceV1;
-  if (persistence === undefined) throw new Error('test provider has no RFC-64 persistence');
   const applied = persistence.inventory.compareAndSwapAppliedCatalogHeadV1({
     catalogScopeDigest,
-    authorAddress: RFC64_ROLLOUT_AUTHOR,
+    authorAddress: scope.authorAddress,
     expectedCurrentCatalogHeadDigest: null,
     currentCatalogHeadDigest: publication.headObjectDigest,
     appliedInventoryDigest: computeRfc64AppliedInventoryDigestV1({
@@ -201,7 +202,7 @@ export async function applyOpenReplayGenesis(provider: DKGAgent) {
       rows: [],
     }),
     catalogVersion: publication.announcement.catalogVersion,
-    inventoryRowCount: '0',
+    inventoryRowCount: totalRows,
   }).snapshot;
   return Object.freeze({ provider, persistence, publication, scope, applied });
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-import { assertCanonicalDigest, assertContextGraphIdV1 } from '@origintrail-official/dkg-core';
+import { encodeRootlessWorkspaceRequest, rootlessSharedMemoryGraphFromWire } from '../../publisher/test/_helpers/rootless-workspace.js';
+import { contextGraphDataUri, assertCanonicalDigest, assertContextGraphIdV1 } from '@origintrail-official/dkg-core';
 import { multiaddr } from '@multiformats/multiaddr';
 import type { Rfc64PublicCatalogServiceV1 } from '../src/rfc64/public-catalog-service-v1.js';
 import type { DKGAgent } from '../src/index.js';
@@ -13,7 +14,7 @@ import {
   type Rfc64PublicCatalogHeadReplayRequestV1,
 } from '../src/rfc64/public-catalog-transport-v1.js';
 import { sharedMemoryFollowersOf } from '../src/swm/shared-memory-followers.js';
-import { agentWith, shareDriver, GRAPH, PEER_B, SHARE_PROTOCOL, DELIVERED } from './_helpers/swm-share-fanout-agent.js';
+import { agentWith, shareDriver, GRAPH, PEER_B } from './_helpers/swm-share-fanout-agent.js';
 
 const policy = `0x${'ab'.repeat(32)}`;
 assertCanonicalDigest(policy);
@@ -75,14 +76,35 @@ it('keeps a requesting peer eligible for subgraph shares while replay stalls and
     });
     const queue = vi.spyOn(responder, 'tryQueueRfc64CatalogHeadReplayV1');
     vi.spyOn(responder.gossip, 'getSubscribers').mockReturnValue([]);
-    vi.spyOn(responder, 'isPeerDialable').mockResolvedValue(true);
-    const sent: string[] = [];
-    vi.spyOn(responder.messenger, 'sendReliable').mockImplementation(async (peer, protocol) => {
-      if (protocol === SHARE_PROTOCOL) sent.push(peer);
-      return DELIVERED;
+    vi.spyOn(responder.gossip, 'publish').mockResolvedValue([]);
+    const { share, capture } = shareDriver(responder, contextGraphId);
+    const send = responder.messenger.sendReliable.bind(responder.messenger);
+    vi.spyOn(responder.messenger, 'sendReliable').mockImplementation((...args) => {
+      capture(args[0], args[1]);
+      return send(...args);
     });
-    const share = shareDriver(responder, contextGraphId, sent);
-    expect(await share('reports')).not.toContain(requester.peerId);
+    const wire = responder.contextGraphNameCommitment(contextGraphId);
+    async function report(id: number, expected: boolean) {
+      const subject = `urn:test:catalog-follower:report:${id}`;
+      const bytes = encodeRootlessWorkspaceRequest({
+        contextGraphId: wire, subGraphName: 'reports', publisherPeerId: responder.peerId,
+        shareOperationId: `report-${id}`, timestampMs: Date.now(),
+        nquads: new TextEncoder().encode(
+          `<${subject}> <http://schema.org/name> "Report ${id}" <${contextGraphDataUri(wire)}> .`),
+      });
+      const recipients = await share('reports', bytes);
+      expect(recipients.includes(requester.peerId)).toBe(expected);
+      const graph = rootlessSharedMemoryGraphFromWire(bytes);
+      const applied = async () => {
+        const result = await requester.store.query(`SELECT ?title WHERE { GRAPH <${graph}> {
+          <${subject}> <http://schema.org/name> ?title } }`);
+        if (result.type !== 'bindings') throw new Error('expected rows from requester');
+        expect(result.bindings.map(row => row.title)).toEqual(expected ? [`"Report ${id}"`] : []);
+      };
+      if (expected) await vi.waitFor(applied, { timeout: 3000 });
+      else await applied();
+    }
+    await report(1, false);
     const failedReplay = expect(catalog(requester).requestCatalogHeadReplay({
       remotePeerId: responder.peerId, networkId, contextGraphId,
     })).rejects.toThrow('remote peer could not complete the catalog-head replay request');
@@ -90,11 +112,11 @@ it('keeps a requesting peer eligible for subgraph shares while replay stalls and
     expect(queue).toHaveBeenCalledWith(requester.peerId, expect.objectContaining({ policyDigest: accepted.policyDigest }));
     const admission = queue.mock.results.at(-1)?.value;
     if (admission?.status !== 'admitted') throw new Error('expected admitted replay');
-    expect(await share('reports')).toContain(requester.peerId);
+    await report(2, true);
     release();
     await expect(admission.completion).resolves.toMatchObject({ announced: 0, failed: 1 });
     await failedReplay;
-    expect(await share('reports')).toContain(requester.peerId);
+    await report(3, true);
   } finally {
     release();
     vi.restoreAllMocks();
