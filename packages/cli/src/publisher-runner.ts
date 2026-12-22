@@ -72,9 +72,9 @@ import { PublisherStartupAdmission } from './publisher-startup-admission.js';
 import {
   asLiftJobBigInt,
   asLiftJobHex,
-  chainAdaptersForWallets,
+  walletDirectory, walletResources, type WalletResources,
   createChainProofResolver,
-  hasChainPublishLookup, walletRecoveryProbe, signerIndex,
+  hasChainPublishLookup, walletRecoveryProbe,
   mapOnChainPublishResultToLiftRecovery,
   verifyCanonicalUpdateFacts,
   type PublisherChainAdapters,
@@ -561,7 +561,7 @@ export async function createPublisherRuntimeFromAgent(args: {
   });
 }
 
-function claimedPublisher(publishers: ReadonlyMap<string, DKGPublisher>, walletId: string) {
+function claimedPublisher(publishers: WalletResources<DKGPublisher>, walletId: string) {
   // The live claim lock uses the configured spelling. Only recovery may follow an alias.
   const publisher = publishers.get(walletId);
   if (!publisher) throw new Error(`No publisher configured for wallet ${walletId}`);
@@ -570,13 +570,13 @@ function claimedPublisher(publishers: ReadonlyMap<string, DKGPublisher>, walletI
 
 /** Bind live calls to their claim and completed transactions to their recorded signer. */
 export function scopeKnowledgeAssetVmPublishHandler(
-  publishers: Map<string, DKGPublisher>,
+  configured: ReadonlyMap<string, DKGPublisher> | WalletResources<DKGPublisher>,
   handler: AsyncLiftPublisherConfig['knowledgeAssetVmPublishHandler'],
-  recovery: (id: string) => { value?: DKGPublisher } = signerIndex(publishers),
 ): AsyncLiftPublisherConfig['knowledgeAssetVmPublishHandler'] {
   if (!handler) return undefined;
+  const publishers = walletResources(configured);
   function recoveredPublisher(id: string) {
-    const publisher = recovery(id).value;
+    const publisher = publishers.recover(id).value;
     if (!publisher) throw new Error(`No publisher configured for wallet ${id}`);
     return publisher;
   }
@@ -620,26 +620,17 @@ async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): P
     });
     const { wallets, dispose } = resources;
 
-    const publishers = new Map<string, DKGPublisher>(wallets.map((wallet) => [wallet.address, wallet.publisher]));
-    // Recovery factories use the adapters owned by these wallet runtimes.
-    const chainAdapters = chainAdaptersForWallets(wallets);
-    // One signer index for recovery. Claims and balance reads retain exact keys.
-    const signer = signerIndex(new Map(wallets.map(wallet => [wallet.address, wallet])));
-    const select = (id: string) => {
-      const { value, address, key } = signer(id);
-      return { value: value?.chain, address, key };
-    };
-    const hasChainRecovery = [...chainAdapters.values()].some(hasChainPublishLookup);
-    // Runtime and daemon admission share one recovery-capability closure.
-    const assessHeldJob = walletRecoveryProbe(chainAdapters, select);
-
-    const scopedKnowledgeAssetVmPublishHandler = scopeKnowledgeAssetVmPublishHandler(
-      publishers,
-      args.knowledgeAssetVmPublishHandler, id => ({ value: signer(id).value?.publisher }),
-    );
+    const configured = new Map(wallets.map(wallet => [wallet.address, wallet]));
+    const directory = walletDirectory(configured);
+    const publishers = directory(wallet => wallet.publisher);
+    const chainAdapters = directory(wallet => wallet.chain);
+    const hasChainRecovery = [...configured.values()].some(wallet => hasChainPublishLookup(wallet.chain));
+    const assessHeldJob = walletRecoveryProbe(chainAdapters);
+    const scopedKnowledgeAssetVmPublishHandler =
+      scopeKnowledgeAssetVmPublishHandler(publishers, args.knowledgeAssetVmPublishHandler);
     // Recovered verdicts carry canonical evidence so the finalizer never repeats verification.
     const asyncPublisher = new TripleStoreAsyncLiftPublisher(args.store, {
-      chainProofResolver: hasChainRecovery ? createChainProofResolver(chainAdapters, select) : undefined,
+      chainProofResolver: hasChainRecovery ? createChainProofResolver(chainAdapters) : undefined,
       // Detach only with independent chain proof; library processNext() remains blocking by default.
       detachReceiptReconciliation: hasChainRecovery,
       // r20 (🔴 3815617109) — `hasChainRecovery` is `.some(...)`, so on a node mixing a capable
@@ -648,7 +639,7 @@ async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): P
       // than inherit the node-wide answer.
       recoveryProbe: assessHeldJob,
       knowledgeAssetVmPublishRecoveryResolver: hasChainRecovery
-        ? createKnowledgeAssetVmPublishRecoveryResolver(chainAdapters, select)
+        ? createKnowledgeAssetVmPublishRecoveryResolver(chainAdapters)
         : undefined,
       maxRetries: args.maxRetries,
       // GH#2270 — spread rather than four copied fields, so a knob added to
@@ -695,7 +686,7 @@ async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): P
       },
     });
 
-    const validWalletIds = [...publishers.keys()];
+    const validWalletIds = [...configured.keys()];
 
     const runner = new AsyncLiftRunner({
       publisher: asyncPublisher,
@@ -898,8 +889,9 @@ function createV10ACKProviderForPublisher(
 
 
 export function createKnowledgeAssetVmPublishRecoveryResolver(
-  adapters: PublisherChainAdapters, select = signerIndex(adapters),
+  adapters: PublisherChainAdapters | WalletResources<WalletChain>,
 ): AsyncKnowledgeAssetVmPublishRecoveryResolver {
+  const select = walletResources(adapters).recover;
   return async (job, recorded, verdictRecovery, options) => {
     const { value: chain, address } = select(recorded.walletId);
     const lookup = { ...recorded, walletId: address };

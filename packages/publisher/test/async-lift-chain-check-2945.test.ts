@@ -42,8 +42,8 @@ describe('GH#2945 a held job reports what its latest chain re-check found', () =
     ['unrecognized', { status: 'unrecognized' }, 'unrecognized'],
     ['a bare inconclusive', { status: 'inconclusive' }, 'inconclusive'],
     ['an inconclusive that says the chain RPC could not answer', { status: 'inconclusive', reason: 'rpc-unavailable' }, 'rpc-unavailable'],
-    ['a missing adapter', { status: 'inconclusive', reason: 'wallet-adapter-missing' }, 'wallet-adapter-missing'],
-    ['a missing lookup', { status: 'inconclusive', reason: 'publish-lookup-unsupported' }, 'publish-lookup-unsupported'],
+    ['a missing adapter', { status: 'inconclusive', lookupUnavailable: 'wallet-adapter-missing' }, 'inconclusive'],
+    ['a missing lookup', { status: 'inconclusive', lookupUnavailable: 'publish-lookup-unsupported' }, 'inconclusive'],
     ['an inconclusive that says the absence is unproven', { status: 'inconclusive', reason: 'absence-unproven' }, 'absence-unproven'],
     ['an inconclusive with a reason this contract does not define', { status: 'inconclusive', reason: 'whatever-a-resolver-invents' }, 'inconclusive'],
     ['a status this contract does not define', { status: 'banana' }, 'inconclusive'],
@@ -53,7 +53,8 @@ describe('GH#2945 a held job reports what its latest chain re-check found', () =
     await publisher.recover();
 
     const check = publisher.lastChainProofCheck(job);
-    expect(check).toEqual({ outcome, at: expect.any(Number) });
+    expect(check).toEqual({ outcome, at: expect.any(Number),
+      ...('lookupUnavailable' in verdict ? { lookupUnavailable: verdict.lookupUnavailable } : {}) });
     expect(check!.at).toBeGreaterThan(0);
     // The job itself is untouched: still the same held failure.
     expect(expectFailed(await publisher.getStatus(job.jobId)).failure.code).toBe(job.failure.code);

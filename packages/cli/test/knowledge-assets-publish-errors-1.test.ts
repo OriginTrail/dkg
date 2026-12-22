@@ -206,7 +206,8 @@ describe('knowledge asset publish-errors', () => {
         expect(res.body.error).toContain('POST /api/publisher/clear-job {"jobId":"job-7","allowPendingTransaction":true} as the enqueuing agent or node operator');
       } else {
         expect(res.body.error).toContain(lookupUnavailable === 'generic' ? 'Restore chain recovery' : 'Configure transaction lookup');
-        expect(res.body.error).not.toMatch(/clear-job|no automatic exit/);
+        if (lookupUnavailable === 'generic') expect(res.body.error).not.toMatch(/clear-job|no automatic exit/);
+        else expect(res.body.error).toContain('independently check the transaction before using POST /api/publisher/clear-job {"jobId":"job-7","allowPendingTransaction":true}');
       }
       return;
     }

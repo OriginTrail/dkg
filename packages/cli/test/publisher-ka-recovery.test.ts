@@ -322,6 +322,7 @@ describe('named KA publisher recovery wiring', () => {
     const txHash = `0x${'ee'.repeat(32)}` as `0x${string}`;
     const blockHash = `0x${'bd'.repeat(32)}` as `0x${string}`;
     const walletId = `0x${'ab'.repeat(20)}`;
+    const recorded = walletId.replace('ab', 'aB');
     const author = '0x3333333333333333333333333333333333333333';
     const kaNumber = 7n;
     const kaId = (BigInt(author) << 96n) | kaNumber;
@@ -355,11 +356,11 @@ describe('named KA publisher recovery wiring', () => {
           seal: { authorAddress: author },
         },
       },
-      broadcast: { txHash, walletId },
+      broadcast: { txHash, walletId: recorded },
     } as unknown as LiftJobBroadcast;
     const lookup = {
       txHash,
-      walletId,
+      walletId: recorded,
       publishIdentityKaId: kaId.toString(),
       operationKind: 'update' as const,
       intendedUpdateRoot: intendedRoot,
@@ -379,6 +380,9 @@ describe('named KA publisher recovery wiring', () => {
       publishProof: { merkleRoot: intendedRoot, authorAddress: author, txIndex: 3, operationKind: 'update' },
     });
     expect(verifyKAUpdate.mock.calls[0].slice(0, 3)).toEqual([txHash, kaId, walletId]);
+
+    expect(lookup.walletId).toBe(recorded);
+    expect(job.broadcast.walletId).toBe(recorded);
 
     // A verified update for the WRONG root is someone else's update: null, and the job stays
     // held. (PR #2300 r1 — each negative sub-case asks about a DISTINCT transaction: the shared

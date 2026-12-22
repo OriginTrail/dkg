@@ -564,9 +564,10 @@ export type LiftJobRetryBlockerCode =
   | 'retry_not_scheduled'
   | 'retry_budget_spent';
 
-export interface LiftJobRetryBlocker {
-  readonly code: LiftJobRetryBlockerCode;
-  readonly lookupUnavailable?: Extract<RecoveryAssessment, { available: false }>['lookupUnavailable'];
+export type LiftJobRetryBlocker = (
+  | { readonly code: 'recovery_not_configured'; readonly lookupUnavailable?: typeof LOOKUP_UNAVAILABLE[number] }
+  | { readonly code: Exclude<LiftJobRetryBlockerCode, 'recovery_not_configured'>; readonly lookupUnavailable?: never }
+) & {
   readonly summary: string;
   /** Held job with an incomplete record: EVERY gap, in the order the headline code was chosen. */
   readonly missing?: readonly HeldRecoveryGap[];
@@ -679,7 +680,7 @@ export function describeHeldBlocker(
   if (!canSettleHeldJob) return undefined;
   const assessment = canSettleHeldJob(job);
   if (assessment.available) return blockerOf('chain_recheck_pending');
-  const blocker = blockerOf('recovery_not_configured');
+  const blocker = { code: 'recovery_not_configured' as const, summary: LIFT_JOB_RETRY_BLOCKER_SUMMARY.recovery_not_configured };
   const reason = LOOKUP_UNAVAILABLE.find(value => value === assessment.lookupUnavailable);
   return reason ? { ...blocker, lookupUnavailable: reason } : blocker;
 }

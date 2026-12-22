@@ -55,7 +55,7 @@ export interface ChainProofScheduleTurn {
    * as observability only — it never influences the cadence, the attempt count or ownership. It is
    * REQUIRED, so a call site cannot forget it and silently erase the observation.
    */
-  defer(cadence: ChainProofRetryCadence, outcome: AsyncLiftChainCheckOutcome): void;
+  defer(cadence: ChainProofRetryCadence, outcome: AsyncLiftChainCheckOutcome, lookupUnavailable?: AsyncLiftLastChainCheck['lookupUnavailable']): void;
   settled(): void;
 }
 
@@ -124,8 +124,8 @@ export class ChainProofRetrySchedule {
         for (const { jobId, identity } of candidates) {
           if (!this.admitObservation(jobId, identity, atMs, token)) continue;
           turns.set(jobId, {
-            defer: (cadence: ChainProofRetryCadence, outcome: AsyncLiftChainCheckOutcome) =>
-              this.deferTurn(jobId, identity, cadence, token, outcome),
+            defer: (cadence: ChainProofRetryCadence, outcome: AsyncLiftChainCheckOutcome, lookupUnavailable?: AsyncLiftLastChainCheck['lookupUnavailable']) =>
+              this.deferTurn(jobId, identity, cadence, token, outcome, lookupUnavailable),
             settled: () => this.settleTurn(jobId, identity),
           });
         }
@@ -176,6 +176,7 @@ export class ChainProofRetrySchedule {
     cadence: ChainProofRetryCadence,
     token: number,
     outcome: AsyncLiftChainCheckOutcome,
+    lookupUnavailable?: AsyncLiftLastChainCheck['lookupUnavailable'],
   ): void {
     const entry = this.entries.get(jobId);
     // A missing entry here means the slot was SETTLED after this turn was admitted (admission
@@ -195,7 +196,7 @@ export class ChainProofRetrySchedule {
       observedToken: Math.max(token, entry.observedToken),
       dueAt: nowMs + backoffMs + Math.floor(this.deps.rand() * backoffMs * CHAIN_PROOF_BACKOFF_JITTER),
       attempts,
-      lastCheck: { outcome, at: nowMs },
+      lastCheck: { outcome, at: nowMs, ...(lookupUnavailable ? { lookupUnavailable } : {}) },
     });
   }
 

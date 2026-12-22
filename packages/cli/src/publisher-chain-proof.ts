@@ -118,7 +118,7 @@ export type PublisherChainAdapters = ReadonlyMap<string, ChainAdapter>;
 
 // Keep the journal key for exact selection. Only EVM identities are folded.
 // An ambiguous fallback takes the first configured spelling in insertion order.
-export function signerIndex<T>(entries: ReadonlyMap<string, T>) {
+function signerIndex<T>(entries: ReadonlyMap<string, T>) {
   const fallback = new Map<string, string>();
   for (const key of entries.keys()) {
     if (/^0x[0-9a-f]{40}$/i.test(key) && !fallback.has(key.toLowerCase())) fallback.set(key.toLowerCase(), key);
@@ -130,25 +130,46 @@ export function signerIndex<T>(entries: ReadonlyMap<string, T>) {
   };
 }
 
-function walletLookup(select: ReturnType<typeof signerIndex<ChainAdapter>>, walletId: string) {
+export interface WalletResources<T> {
+  get(walletId: string): T | undefined;
+  values(): Iterable<T>;
+  recover(walletId: string): { address: string; value: T | undefined };
+}
+
+/** Index the configured records once. Project both exact and recovery reads
+ * from the same record, including when case variants are configured. */
+export function walletDirectory<T>(records: ReadonlyMap<string, T>) {
+  const signer = signerIndex(records);
+  return <R>(project: (record: T) => R): WalletResources<R> => ({
+    *values() { for (const record of records.values()) yield project(record); },
+    get: id => {
+      const record = records.get(id);
+      return record === undefined ? undefined : project(record);
+    },
+    recover: id => {
+      const { value, address } = signer(id);
+      return { address, value: value === undefined ? undefined : project(value) };
+    },
+  });
+}
+
+export function walletResources<T>(input: ReadonlyMap<string, T> | WalletResources<T>): WalletResources<T> {
+  return 'recover' in input ? input : walletDirectory(input)(value => value);
+}
+
+function walletLookup(select: WalletResources<ChainAdapter>['recover'], walletId: string) {
   const { value: chain, address } = select(walletId);
   if (!chain) return { reason: 'wallet-adapter-missing' } as const;
   if (!hasChainPublishLookup(chain)) return { reason: 'publish-lookup-unsupported' } as const;
   return { chain, address } as const;
 }
 
-export function walletRecoveryProbe(adapters: PublisherChainAdapters, select = signerIndex(adapters)): import('@origintrail-official/dkg-publisher').RecoveryProbe {
+export function walletRecoveryProbe(adapters: PublisherChainAdapters | WalletResources<ChainAdapter>): import('@origintrail-official/dkg-publisher').RecoveryProbe {
+  const select = walletResources(adapters).recover;
   return (wallet, kind) => {
     const { reason, chain } = walletLookup(select, wallet);
     return chain ? { available: hasChainRecoveryCapabilityFor(chain, kind) } : { available: false, lookupUnavailable: reason };
   };
-}
-
-/** The wallet→adapter map for the recovery factories, from the wallets the runtime configured. */
-export function chainAdaptersForWallets(
-  wallets: readonly { readonly address: string; readonly chain: ChainAdapter }[],
-): PublisherChainAdapters {
-  return new Map(wallets.map((wallet) => [wallet.address, wallet.chain]));
 }
 
 /**
@@ -172,11 +193,12 @@ export function chainAdaptersForWallets(
  * EARNED here, from nonce consumption at finality, or it is downgraded.
  */
 export function createChainProofResolver(
-  adapters: PublisherChainAdapters, select = signerIndex(adapters),
+  adapters: PublisherChainAdapters | WalletResources<ChainAdapter>,
 ): (
   lookup: AsyncLiftChainProofLookup,
   options?: { readonly signal?: AbortSignal },
 ) => Promise<AsyncLiftChainProofResolution> {
+  const select = walletResources(adapters).recover;
   // r21 (🔴 3816664753) — the dispatch DEADLINE has to reach the adapter, not stop at this
   // boundary. r19 gave the publisher an abort signal and proved it against a hand-written
   // resolver; this factory took no options at all, so in the composed system the signal was
@@ -184,7 +206,7 @@ export function createChainProofResolver(
   // read below now carries it, so a cancelled pass actually cancels its work.
   return async (recorded, options) => {
     const { chain, reason, address } = walletLookup(select, recorded.walletId);
-    if (!chain) return { status: 'inconclusive', reason };
+    if (!chain) return { status: 'inconclusive', lookupUnavailable: reason };
     const lookup = { ...recorded, walletId: address };
     const resolution = await resolvePublishTransactionState(lookup, chain, options);
     // GH#2270 PR-3 r4 — a queued UPDATE's mined transaction carries `KnowledgeAssetUpdated`, not a

@@ -105,9 +105,9 @@ describe('GH#2270 runner chain-proof resolution', () => {
       const resolve = createChainProofResolver(new Map([[address, chain], ['Wallet-A', chain]]));
       expect(await resolve({ ...lookup, walletId: address.toLowerCase() })).toEqual({ status: 'pending-mempool' });
       expect(source.resolvePublishTransaction).toHaveBeenCalledWith(TX_HASH, undefined);
-      expect(await resolve({ ...lookup, walletId: 'wallet-a' })).toEqual({ status: 'inconclusive', reason: 'wallet-adapter-missing' });
+      expect(await resolve({ ...lookup, walletId: 'wallet-a' })).toEqual({ status: 'inconclusive', lookupUnavailable: 'wallet-adapter-missing' });
       const exact = createChainProofResolver(new Map([[address, chain], [address.toLowerCase(), {} as ChainAdapter]]));
-      expect(await exact({ ...lookup, walletId: address.toLowerCase() })).toMatchObject({ reason: 'publish-lookup-unsupported' });
+      expect(await exact({ ...lookup, walletId: address.toLowerCase() })).toMatchObject({ lookupUnavailable: 'publish-lookup-unsupported' });
     });
 
     // Each of these produced the SAME `null` before. They pass through untouched: none of them is
@@ -616,9 +616,9 @@ describe('GH#2270 runner chain-proof resolution', () => {
       const noLookup = createChainProofResolver(publishersWith({ chainId: 'evm:31337' }));
       const noAdapter = createChainProofResolver(publishersWith(undefined));
 
-      expect(await unknownWallet(lookup)).toEqual({ status: 'inconclusive', reason: 'wallet-adapter-missing' });
-      expect(await noLookup(lookup)).toEqual({ status: 'inconclusive', reason: 'publish-lookup-unsupported' });
-      expect(await noAdapter(lookup)).toEqual({ status: 'inconclusive', reason: 'wallet-adapter-missing' });
+      expect(await unknownWallet(lookup)).toEqual({ status: 'inconclusive', lookupUnavailable: 'wallet-adapter-missing' });
+      expect(await noLookup(lookup)).toEqual({ status: 'inconclusive', lookupUnavailable: 'publish-lookup-unsupported' });
+      expect(await noAdapter(lookup)).toEqual({ status: 'inconclusive', lookupUnavailable: 'wallet-adapter-missing' });
     });
 
     it('reports inconclusive when a CONFIRMED publish cannot be mapped to evidence', async () => {
@@ -927,7 +927,7 @@ describe('GH#2270 runner chain-proof resolution', () => {
       expect(after?.status).not.toBe('accepted');
       expect(after?.jobId).toBe(jobId);
       expect(publisher.lastChainProofCheck(after as never)).toEqual({
-        outcome: 'publish-lookup-unsupported', at: expect.any(Number),
+        outcome: 'inconclusive', lookupUnavailable: 'publish-lookup-unsupported', at: expect.any(Number),
       });
     });
 

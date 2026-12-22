@@ -210,14 +210,15 @@ export function respondCatalogPublicationAdmissionError(res: RequestContext['res
 function pendingProofGuidance(err: LiftJobPendingChainProofError): string {
   const clear = `POST /api/publisher/clear-job ${JSON.stringify({ jobId: err.existingJobId, allowPendingTransaction: true })}`
     + ' as the enqueuing agent or node operator. Without the flag the clear refuses this job.';
-  switch (err.blocker?.lookupUnavailable) {
+  if (err.blocker?.code === 'recovery_not_configured') switch (err.blocker.lookupUnavailable) {
     case 'wallet-adapter-missing':
       return 'Restore the publisher adapter for the recorded signer. If restoration is impossible, '
         + 'independently check the transaction before using ' + clear;
     case 'publish-lookup-unsupported':
-      return 'Configure transaction lookup on the recorded signer’s publisher adapter.';
+      return 'Configure transaction lookup (resolvePublishTransaction) on the recorded signer’s publisher adapter. '
+        + 'If unavailable, independently check the transaction before using ' + clear;
+    default: return 'Restore chain recovery for this publisher.';
   }
-  if (err.blocker?.code === 'recovery_not_configured') return 'Restore chain recovery for this publisher.';
   if (err.retryable) {
     return 'Chain recovery re-checks this job every tick. It finalizes mined jobs and requeues provably absent '
       + 'transactions when safe. If a dropped transaction stays held, check it yourself before using ' + clear;

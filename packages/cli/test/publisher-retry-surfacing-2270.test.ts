@@ -1,3 +1,4 @@
+import { KA_VM_EXECUTOR_TX_HASH, kaVmPublishRequest as namedRequest, stageKnowledgeAssetShareSnapshot } from '../../../scripts/testing/ka-vm-publish.js';
 import type { ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
 import { generateEd25519Keypair } from '@origintrail-official/dkg-core';
@@ -9,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as walletResources from '../src/publisher-wallet-resources.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { OxigraphStore } from '@origintrail-official/dkg-storage';
+import { GraphManager, OxigraphStore } from '@origintrail-official/dkg-storage';
 import { QuorumUnmetError, type LiftJob, type PersistedLiftJob } from '@origintrail-official/dkg-publisher';
 import { createChainProofResolver, type PublisherChainAdapters, walletRecoveryProbe } from '../src/publisher-chain-proof.js';
 import { createPublisherRuntimeFromAgent, createRuntimeRecoveryCapability, createAdmissionRecoveryCapabilityProbe, createPublisherControlFromStore, type AsyncPublisherAvailability } from '../src/publisher-runner.js';
@@ -415,6 +416,77 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
       publisher: lastChainProofCheck === undefined ? {} : { lastChainProofCheck },
     });
 
+    it('waits for an incapable wallet receipt even with another recovery-capable signer', async () => {
+      const dataDir = await mkdtemp(join(tmpdir(), 'dkg-receipts-'));
+      const capable = new Wallet('0x' + '11'.repeat(32));
+      const legacy = new Wallet('0x' + '22'.repeat(32));
+      const acquire = walletResources.acquirePublisherWalletResources;
+      const spy = vi.spyOn(walletResources, 'acquirePublisherWalletResources').mockImplementationOnce(async args => {
+        const resources = await acquire(args);
+        const adapter = resources.wallets.find(w => w.address === capable.address)!.chain;
+        Object.assign(adapter, {
+          resolvePublishTransaction: async () => ({ status: 'pending-mempool' }),
+          readFinalizedChainProofSnapshot: async () => null,
+          resolveCanonicalFinalizationReceipt: async () => null,
+          isReceiptBlockFinalAndCanonical: async () => true,
+        });
+        return resources;
+      });
+      const store = new OxigraphStore();
+      stores.push(store);
+      let release!: () => void, accepted!: () => void;
+      const receipt = new Promise<void>(resolve => { release = resolve; });
+      const broadcast = new Promise<void>(resolve => { accepted = resolve; });
+      let runtime: Awaited<ReturnType<typeof createPublisherRuntimeFromAgent>> | undefined;
+      try {
+        for (const wallet of [capable, legacy]) await addPublisherWallet(dataDir, wallet.privateKey);
+        runtime = await createPublisherRuntimeFromAgent({
+          dataDir, store, chainBase: undefined, keypair: await generateEd25519Keypair(),
+          knowledgeAssetVmPublishHandler: {
+            execute: async input => {
+              await input.publishOptions.onBeforeBroadcast?.({ txHash: KA_VM_EXECUTOR_TX_HASH });
+              await input.publishOptions.onBroadcastAccepted?.({ txHash: KA_VM_EXECUTOR_TX_HASH });
+              accepted();
+              await receipt;
+              return {
+                kaId: 11n,
+                ual: 'did:dkg:mock:31337/0xdef/11',
+                merkleRoot: new Uint8Array([0xde, 0xf0]),
+                kaManifest: [],
+                status: 'confirmed',
+                onChainResult: {
+                  batchId: 11n,
+                  startKAId: 11n,
+                  endKAId: 11n,
+                  txHash: KA_VM_EXECUTOR_TX_HASH,
+                  blockNumber: 77,
+                  blockTimestamp: 1_700_000_077,
+                  publisherAddress: '0x2222222222222222222222222222222222222222',
+                },
+              };
+            },
+          },
+        });
+        expect(runtime.canSettleHeldJob(capable.address, 'create')).toBe(true);
+        expect(runtime.canSettleHeldJob(legacy.address, 'create')).toBe(false);
+        await stageKnowledgeAssetShareSnapshot({ store, graphManager: new GraphManager(store) });
+        const jobId = await runtime.publisher.enqueueKnowledgeAssetVmPublish(namedRequest());
+        let done = false;
+        const processing = runtime.publisher.processNext(legacy.address).finally(() => { done = true; });
+        await Promise.race([broadcast, processing]);
+        await new Promise(resolve => setImmediate(resolve));
+        expect(done).toBe(false);
+        expect((await runtime.publisher.getStatus(jobId))?.status).toBe('broadcast');
+        release();
+        expect((await processing)?.status).toBe('finalized');
+      } finally {
+        release();
+        spy.mockRestore();
+        await runtime?.stop();
+        await rm(dataDir, { recursive: true, force: true });
+      }
+    });
+
     it.each([true, false])('checks live runtime admission for a mixed-case signer (capable=%s)', async capable => {
       const dataDir = await mkdtemp(join(tmpdir(), 'dkg-lookup-'));
       const wallet = new Wallet('0x' + '11'.repeat(32));
@@ -549,7 +621,7 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
         });
         expect(await createChainProofResolver(adapters)({
           walletId: 'wallet-rpc', txHash: TX_HASH, operationKind: 'create',
-        })).toEqual({ status: 'inconclusive', reason });
+        })).toEqual({ status: 'inconclusive', lookupUnavailable: reason });
         for (const path of [`/api/publisher/job?id=${jobId}`, `/api/publisher/jobs/${jobId}`]) {
           const { body } = await request(control, 'GET', path, '', { available: true }, runtime);
           expect(body.retryState).toMatchObject({

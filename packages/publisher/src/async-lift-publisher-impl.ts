@@ -89,7 +89,7 @@ import {
   type LiftJobTransitionScope,
 } from './async-lift-claim-session.js';
 import {
-  CHAIN_PROOF_REASONS,
+  CHAIN_PROOF_REASONS, LOOKUP_UNAVAILABLE,
   AsyncLiftJobConflictError,
   LiftJobPendingChainProofError,
   StaleLiftJobClaimError,
@@ -2565,6 +2565,8 @@ export class TripleStoreAsyncLiftPublisher
       turn.defer(
         resolution.status === 'pending-awaiting-confirmation' ? 'awaiting-confirmations' : 'default',
         chainCheckOutcomeOf(resolution),
+        resolution.status === 'inconclusive'
+          ? LOOKUP_UNAVAILABLE.find(reason => reason === resolution.lookupUnavailable) : undefined,
       );
       return 0;
     });

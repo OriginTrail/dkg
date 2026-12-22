@@ -641,10 +641,9 @@ export type AsyncLiftChainProofResolution =
    */
   | { status: 'not-found' }
   /** Publisher-only: nothing was established. Never absence, never proof. */
-  | { status: 'inconclusive'; reason?: AsyncLiftChainProofInconclusiveReason };
+  | { status: 'inconclusive'; reason?: AsyncLiftChainProofInconclusiveReason; lookupUnavailable?: typeof LOOKUP_UNAVAILABLE[number] };
 /**
- *  - `wallet-adapter-missing`: no adapter is configured for the recorded wallet.
- *  - `publish-lookup-unsupported`: the adapter lacks the tri-state lookup.
+ *  - Adapter availability is separate from chain outcomes, in `lookupUnavailable`.
  *  - `rpc-unavailable`: the chain RPC could not answer (every endpoint failed, a bounded request timed out,
  *    or the local request governor was full).
  *  - `absence-unproven`: the chain has no record of the transaction, but the proof that would let this node
@@ -654,7 +653,7 @@ export type AsyncLiftChainProofResolution =
 export const LOOKUP_UNAVAILABLE = ['wallet-adapter-missing', 'publish-lookup-unsupported'] as const;
 export type RecoveryAssessment = { available: true } | { available: false; lookupUnavailable?: typeof LOOKUP_UNAVAILABLE[number] };
 export type RecoveryProbe = (walletId: string, kind: 'create' | 'update' | undefined) => RecoveryAssessment;
-export const CHAIN_PROOF_REASONS = ['rpc-unavailable', 'absence-unproven', ...LOOKUP_UNAVAILABLE] as const;
+export const CHAIN_PROOF_REASONS = ['rpc-unavailable', 'absence-unproven'] as const;
 export type AsyncLiftChainProofInconclusiveReason = typeof CHAIN_PROOF_REASONS[number];
 
 /**
@@ -672,6 +671,7 @@ export type AsyncLiftChainCheckOutcome =
 /** The latest NON-SETTLING re-check of one held job incarnation, in this process's memory only. */
 export interface AsyncLiftLastChainCheck {
   readonly outcome: AsyncLiftChainCheckOutcome;
+  readonly lookupUnavailable?: typeof LOOKUP_UNAVAILABLE[number];
   /**
    * When this node recorded it - when the re-check finished, after its answer was applied or declined
    * (the publisher's clock, epoch ms): the age of the observation. Not a liveness claim: a paused
