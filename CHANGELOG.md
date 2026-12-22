@@ -4,6 +4,19 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
+### Added
+
+- A buyer node now runs several marketplace calls for one service at the
+  same time: up to four, or as many as `marketplace.parallelCalls` says,
+  from 1 to 16. Before, they ran one after the other, however many clients
+  the node served. A seller runs up to `marketplace.seller.parallelCalls`
+  calls of one subscription at once for each service, also four by default,
+  and says so in its quotes. A seller on an earlier release still gets one
+  call at a time. Each call sets aside the most it may cost before it is
+  sent, so calls at once never pass a service's budget or an access key's.
+  One that does not fit only because of the calls running waits for them
+  instead of being refused, and one access key never takes the last place.
+
 ### Fixed
 
 - A read-graph build or removal sizes each batch by the time its own work

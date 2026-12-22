@@ -37,3 +37,18 @@ from the remaining output allowance. At least half remains for a new answer.
 If an item cannot fit, or after a restart, eviction or change of seller,
 the buyer can continue with the visible conversation alone. Only reported
 usage is charged.
+
+## Calls at once
+
+A seller runs up to four calls of one buyer's subscription at once for each
+service. Its quotes say how many, and further calls wait their turn. To change
+the number, set `marketplace.seller.parallelCalls`, from 1 to 16.
+
+- A service with a `capacity` keeps one place for other buyers: with a
+  `capacity` of 4, one subscription gets at most three.
+- A service on llama.cpp with no `capacity` runs one call at a time for each
+  subscription. Set `capacity` to the server's number of slots to run more.
+
+`marketplace.parallelCalls` is the buyer's side: how many of the node's own
+calls run at once for each service. See [Paying for Marketplace
+Services](../../docs/use-dkg/marketplace-buying.md#several-calls-at-once).
