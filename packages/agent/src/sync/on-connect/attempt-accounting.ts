@@ -94,6 +94,7 @@ export interface CombinedSyncOnConnectPeerAccounting<Probe> {
 }
 
 export interface SyncOnConnectPeerAccountingEntry<Probe> {
+  readonly scope?: import('./graph-scope.js').SyncOnConnectGraphScope;
   readonly lane: 'selected' | 'ordinary';
   readonly outcome: SyncOnConnectPeerOutcome;
   readonly probe: Probe;
@@ -161,4 +162,29 @@ export function combineSyncOnConnectPeerAccounting<Probe>(
     probe: ownerProbe,
     resetBackoffBeforeRetry,
   };
+}
+
+/** Only successful work covering a previous runner's retry can clear it.
+ * A queued peer owns this history until its last runner finishes. */
+export class PeerQueueRetries {
+  private selected = false;
+  private ordinary: Set<string> | null = new Set();
+
+  account(entries: readonly SyncOnConnectPeerAccountingEntry<unknown>[]): boolean {
+    for (const entry of entries) {
+      if (entry.outcome.reconcilerDisposition !== 'clear') continue;
+      if (entry.lane === 'selected') this.selected = false;
+      else if (entry.scope == null) this.ordinary = new Set();
+      else for (const graph of entry.scope) this.ordinary?.delete(graph);
+    }
+    const retained = this.selected || this.ordinary === null || this.ordinary.size > 0;
+    // Preserve within-run retry precedence even when another pass cleared.
+    for (const entry of entries) {
+      if (entry.outcome.reconcilerDisposition !== 'retry') continue;
+      if (entry.lane === 'selected') this.selected = true;
+      else if (entry.scope == null) this.ordinary = null;
+      else for (const graph of entry.scope) this.ordinary?.add(graph);
+    }
+    return retained;
+  }
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import type { SyncReconcilerAttemptOutcome } from './attempt-accounting.js';
+import { PeerQueueRetries, type SyncReconcilerAttemptOutcome } from './attempt-accounting.js';
 import {
   syncOnConnectGraphScopeCovers,
   widenSyncOnConnectGraphScope,
@@ -41,7 +41,8 @@ interface PendingWork<SelectedPlan> {
 
 interface PeerJob<SelectedPlan> {
   readonly pending: PendingWork<SelectedPlan>;
-  readonly continuation: boolean;
+  continuation: boolean;
+  readonly retries: PeerQueueRetries;
   /** Graphs this job's ordinary passes have claimed so far. */
   startedOrdinaryScope: SyncOnConnectGraphScope;
   runner: SyncOnConnectPeerJobRunner<SelectedPlan> | null;
@@ -59,7 +60,7 @@ export interface SyncOnConnectPeerJobRunner<SelectedPlan> {
   /** Discard deferred accounting when the owning peer job is cancelled. */
   readonly cancel: () => void;
   /** Commit the job's combined reconciler accounting exactly once. */
-  readonly finish: () => void;
+  readonly finish: (retries?: PeerQueueRetries) => void;
 }
 
 export interface SyncOnConnectPeerSchedulerCallbacks<SelectedPlan> {
@@ -120,7 +121,15 @@ export class SyncOnConnectPeerScheduler<SelectedPlan> {
   }
 
   enqueueAuthority(remotePeer: string, onError: SyncOnConnectErrorHandler, delayMs: number, scope: SyncOnConnectGraphScope) {
-    return this.queueOrdinary(remotePeer, onError, delayMs, scope, 'authority');
+    return this.admitAuthority(remotePeer, onError, delayMs, scope).changed;
+  }
+
+  admitAuthority(remotePeer: string, onError: SyncOnConnectErrorHandler, delayMs: number, scope: SyncOnConnectGraphScope) {
+    const changed = this.queueOrdinary(remotePeer, onError, delayMs, scope, 'authority');
+    const queue = this.jobs.get(remotePeer);
+    // A pending pass that already covers this acceptance still needs the
+    // admission override. Continuations already run under prior admission.
+    return { changed, overrideBackoff: !!queue && !queue.continuation };
   }
 
   private queueOrdinary(remotePeer: string, handleSyncError: SyncOnConnectErrorHandler, delayMs: number,
@@ -185,15 +194,18 @@ export class SyncOnConnectPeerScheduler<SelectedPlan> {
     lane: PendingLane<SelectedPlan>,
     delayMs: number,
   ): void {
-    this.arm(remotePeer, {
-      selected: lane.kind === 'selected' ? lane : null,
-      ordinary: lane.kind === 'ordinary' ? lane : null,
-    }, delayMs, false);
+    const job: PeerJob<SelectedPlan> = {
+      pending: {
+        selected: lane.kind === 'selected' ? lane : null,
+        ordinary: lane.kind === 'ordinary' ? lane : null,
+      },
+      runner: null, timer: null, continuation: false, startedOrdinaryScope: new Set(), retries: new PeerQueueRetries(),
+    };
+    this.jobs.set(remotePeer, job);
+    this.arm(remotePeer, job, delayMs);
   }
 
-  private arm(remotePeer: string, pending: PendingWork<SelectedPlan>, delayMs: number, continuation: boolean): void {
-    const job: PeerJob<SelectedPlan> = { pending, continuation, runner: null, timer: null, startedOrdinaryScope: new Set() };
-    this.jobs.set(remotePeer, job);
+  private arm(remotePeer: string, job: PeerJob<SelectedPlan>, delayMs: number): void {
     job.timer = setTimeout(() => {
       job.timer = null;
       // Lane and finalizer failures are routed inside drain. Keep an observable
@@ -205,6 +217,7 @@ export class SyncOnConnectPeerScheduler<SelectedPlan> {
   }
 
   private async drain(remotePeer: string, job: PeerJob<SelectedPlan>): Promise<void> {
+    let rollover = false;
     let runner: SyncOnConnectPeerJobRunner<SelectedPlan> | null = null;
     try {
       let lane = this.claimNext(job);
@@ -263,28 +276,22 @@ export class SyncOnConnectPeerScheduler<SelectedPlan> {
           }
         }
         if (this.jobs.get(remotePeer) !== job) return;
-        // Transfer both pending slots before finish() can enqueue reentrantly.
-        // The next turn runs only after this runner commits retry accounting.
+        // The queue keeps both pending slots and connection coverage across turns.
         if (++passes === MAX_PASSES_PER_JOB && (job.pending.ordinary || job.pending.selected)) {
-          this.arm(remotePeer, job.pending, 0, true);
+          rollover = job.continuation = true;
           return;
         }
         lane = this.claimNext(job);
         if (lane === null) return;
       }
     } finally {
-      // No lane remains claimable by this drain. Detach before finalization so
-      // a reentrant enqueue creates a replacement job instead of adding work
-      // to this terminal job. finish() is intentionally synchronous: its only
-      // production implementation commits in-memory reconciler accounting.
-      if (this.jobs.get(remotePeer) === job) this.jobs.delete(remotePeer);
-      if (runner !== null) {
-        try {
-          runner.finish();
-        } catch (error: unknown) {
-          await this.reportInternalError(remotePeer, error, 'runner-finalizer');
-        }
-      }
+      // Terminal jobs detach before finish. A rollover keeps the queue
+      // installed so reentrant admissions merge and clear() can cancel it.
+      job.runner = null;
+      if (!rollover && this.jobs.get(remotePeer) === job) this.jobs.delete(remotePeer);
+      try { runner?.finish(job.retries); }
+      catch (error) { await this.reportInternalError(remotePeer, error, 'runner-finalizer'); }
+      if (rollover && this.jobs.get(remotePeer) === job) this.arm(remotePeer, job, 0);
     }
   }
 

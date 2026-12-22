@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { SyncBackpressureBusyError } from '../src/sync/backpressure.js';
 import {
-  captureSyncOnConnectAttempt,
+  PeerQueueRetries, captureSyncOnConnectAttempt,
   executeSyncOnConnectAttempt,
 } from '../src/sync/on-connect/attempt-accounting.js';
 import {
@@ -11,6 +11,20 @@ import {
 } from '../src/sync/on-connect/sync-on-connect.js';
 
 describe('sync-on-connect structured attempt accounting', () => {
+  it('keeps whole-peer and selected retries until their own successful passes', () => {
+    const retries = new PeerQueueRetries();
+    const entry = (lane: 'selected' | 'ordinary', reconcilerDisposition: 'clear' | 'retry',
+      scope: Set<string> | null = null) => ({ lane, scope, probe: {},
+        outcome: { reconcilerDisposition, fresh: false, progress: false } });
+    retries.account([entry('ordinary', 'retry'), entry('selected', 'retry')]);
+    expect(retries.account([entry('ordinary', 'clear', new Set(['some']))])).toBe(true);
+    expect(retries.account([entry('ordinary', 'clear')])).toBe(true);
+    expect(retries.account([entry('selected', 'clear')])).toBe(false);
+    retries.account([entry('ordinary', 'retry', new Set(['a', 'b']))]);
+    expect(retries.account([entry('ordinary', 'clear', new Set(['a']))])).toBe(true);
+    expect(retries.account([entry('ordinary', 'clear', new Set(['b']))])).toBe(false);
+  });
+
   it('turns callback-free success into one explicit retry result', async () => {
     await expect(captureSyncOnConnectAttempt(async () => 'synced')).resolves.toEqual({
       outcome: 'synced',

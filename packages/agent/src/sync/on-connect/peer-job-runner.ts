@@ -5,7 +5,7 @@ import {
   executeSyncOnConnectAttempt,
   type SyncOnConnectAttemptResult,
   type SyncOnConnectPeerAccountingEntry,
-  type SyncReconcilerAttemptOutcome,
+  type SyncReconcilerAttemptOutcome, type PeerQueueRetries,
 } from './attempt-accounting.js';
 import {
   graphScopedSyncOnConnectPeerOutcome,
@@ -102,7 +102,7 @@ implements SyncOnConnectPeerJobRunner<SelectedPlan> {
     try {
       ordinaryOutcome = await this.attemptPhase(
         'ordinary',
-        () => this.dependencies.runOrdinary(contextGraphIds),
+        () => this.dependencies.runOrdinary(contextGraphIds), contextGraphIds,
       );
     } catch (ordinaryError: unknown) {
       if (selectedPhaseFailed) {
@@ -126,15 +126,16 @@ implements SyncOnConnectPeerJobRunner<SelectedPlan> {
     this.accountingEntries.length = 0;
   }
 
-  finish(): void {
+  finish(retries?: PeerQueueRetries): void {
     this.options.signal.removeEventListener('abort', this.cancelForLifetime);
     if (this.terminalState !== 'active') return;
     this.terminalState = 'finished';
+    const retainedRetry = retries?.account(this.accountingEntries);
     const combined = combineSyncOnConnectPeerAccounting(this.accountingEntries, this.ordinaryFailedWithoutAccounting);
     this.accountingEntries.length = 0;
     if (combined === null) return;
-    const peerOutcome: SyncOnConnectPeerOutcome = this.selectedPhaseExecuted
-      && this.dependencies.selectedRetryStillRequired()
+    const peerOutcome: SyncOnConnectPeerOutcome = (retainedRetry
+      || (this.selectedPhaseExecuted && this.dependencies.selectedRetryStillRequired()))
       && combined.outcome.reconcilerDisposition === 'clear'
       ? {
           reconcilerDisposition: 'defer',
@@ -148,7 +149,7 @@ implements SyncOnConnectPeerJobRunner<SelectedPlan> {
     const outcome = this.ordinaryCoverage === 'graphs'
       ? graphScopedSyncOnConnectPeerOutcome(peerOutcome)
       : peerOutcome;
-    if (combined.resetBackoffBeforeRetry) {
+    if (!retainedRetry && combined.resetBackoffBeforeRetry) {
       this.dependencies.resetBackoffBeforeRetry();
     }
     this.dependencies.commitAccounting(outcome, combined.probe);
@@ -176,7 +177,7 @@ implements SyncOnConnectPeerJobRunner<SelectedPlan> {
 
   private async attemptPhase(
     lane: SyncOnConnectPeerAccountingEntry<Probe>['lane'],
-    attempt: SyncAttempt,
+    attempt: SyncAttempt, scope?: SyncOnConnectGraphScope,
   ): Promise<SyncReconcilerAttemptOutcome> {
     if (this.terminalState !== 'active') return 'not-started';
     const probe = await this.acquirePhaseProbe();
@@ -196,7 +197,7 @@ implements SyncOnConnectPeerJobRunner<SelectedPlan> {
                 }
               }
             }
-            this.accountingEntries.push({ lane, outcome, probe });
+            this.accountingEntries.push({ lane, outcome, probe, scope });
           }
         },
         onBackpressure: (detail) => {

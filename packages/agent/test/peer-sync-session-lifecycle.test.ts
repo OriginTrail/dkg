@@ -260,7 +260,23 @@ describe('peer sync session lifecycle', () => {
     } finally { await f.close(); }
   });
 
-  it('carries accepted work through a three-pass retry commit without losing either slot', async () => {
+  it('applies new authority to a covering delayed connection during backoff', async () => {
+    const f = await createPeerEventFixture();
+    try {
+      vi.spyOn(f.agent.networkAdmissionCoordinator, 'isAcceptedPeer').mockReturnValue(true);
+      vi.spyOn(f.agent, 'getSyncReconcilerProbe').mockResolvedValue(PROBE);
+      const sync = vi.spyOn(f.agent, 'trySyncFromPeer').mockResolvedValue('synced');
+      expect(f.agent.queueSyncFromPeerOnConnect(f.peerId, vi.fn(), 20)).toBe(true);
+      f.state.session.recordBackoff(f.peerId, { failures: 2, nextRetryAt: Date.now() + 60_000, ...PROBE });
+      expect(f.agent.queueSyncFromPeerOnConnect(f.peerId, vi.fn(), 20,
+        { authorityCatchup: { contextGraphIds: new Set(['cg-a']) } })).toBe(false);
+      expect(f.state.session.snapshot(f.peerId).backoff).toBeUndefined();
+      await vi.waitFor(() => expect(sync).toHaveBeenCalledOnce());
+      expect(sync.mock.calls[0]?.[3]).toBeNull();
+    } finally { await f.close(); }
+  });
+
+  it.each(['1', '4'])('preserves retry ownership across rollover when the next graph is %s', async nextGraph => {
     const f = await createPeerEventFixture();
     try {
       vi.spyOn(f.agent.networkAdmissionCoordinator, 'isAcceptedPeer').mockReturnValue(true);
@@ -282,7 +298,7 @@ describe('peer sync session lifecycle', () => {
       });
       vi.spyOn(f.agent, 'trySyncFromPeer').mockImplementation(async (_id, account, _source, ids) => {
         order.push([...(ids ?? [])].join(','));
-        if (order.length <= 3) admissions.push(queue(String(order.length + 1)));
+        if (order.length <= 3) admissions.push(queue(order.length === 3 ? nextGraph : String(order.length + 1)));
         if (order.length === 3) admissions.push(f.agent.queueSyncFromPeerOnConnect(f.peerId, errors, 0, { rfc64RecoveryPlan: plan }));
         account?.({ reconcilerDisposition: order.length === 1 ? 'retry' : 'clear', fresh: false, progress: false });
         return 'synced';
@@ -292,7 +308,10 @@ describe('peer sync session lifecycle', () => {
       expect(admissions).toEqual([true, true, true, true]);
       expect(errors).not.toHaveBeenCalled();
       expect(observedBackoff).toBe(true);
-      expect(order).toEqual(['1', '2', '3', 'exact', '4']);
+      expect(order).toEqual(['1', '2', '3', 'exact', nextGraph]);
+      const retry = f.state.session.snapshot(f.peerId).backoff;
+      if (nextGraph === '1') expect(retry).toBeUndefined();
+      else expect(retry).toMatchObject({ failures: 1 });
     } finally { await f.close(); }
   });
 
@@ -308,7 +327,10 @@ describe('peer sync session lifecycle', () => {
       expect(f.agent.queueSyncFromPeerOnConnect(f.peerId, vi.fn(), 60_000, exact)).toBe(false);
       expect(f.agent.queueSyncFromPeerOnConnect(f.peerId, vi.fn(), 60_000, combined)).toBe(true);
       expect(f.state.session.snapshot(f.peerId).backoff).toBeUndefined();
+      const later = { failures: 4, nextRetryAt: Date.now() + 90_000, ...PROBE };
+      f.state.session.recordBackoff(f.peerId, later);
       expect(f.agent.queueSyncFromPeerOnConnect(f.peerId, vi.fn(), 60_000, combined)).toBe(false);
+      expect(f.state.session.snapshot(f.peerId).backoff).toEqual(later);
     } finally { await f.close(); }
   });
 

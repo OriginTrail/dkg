@@ -503,6 +503,42 @@ describe('sync-on-connect per-peer scheduler', () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it('counts selected and ordinary passes together and retains connection coverage while rolling over', async () => {
+    vi.useFakeTimers();
+    const order: string[] = [];
+    let generation = 0;
+    const scheduler: SyncOnConnectPeerScheduler<string> = new SyncOnConnectPeerScheduler<string>({
+      createJob() {
+        const turn = ++generation;
+        return {
+          async runAutomaticSelectedThenOrdinary(scope) {
+            order.push(`${turn}:${scope ? [...scope].join(',') : 'whole'}`);
+            if (turn === 1) {
+              scheduler.enqueueSelected(PEER, vi.fn(), 0, 'two');
+              scheduler.enqueueAuthority(PEER, vi.fn(), 0, new Set(['d']));
+            }
+            return 'synced';
+          },
+          async runSelected(plan) { order.push(`${turn}:${plan}`); return 'synced'; },
+          finish: () => { order.push('finish-' + turn); },
+          cancel: vi.fn(),
+        };
+      },
+      onInternalError: vi.fn(),
+    });
+    try {
+      scheduler.enqueueSelected(PEER, vi.fn(), 0, 'one');
+      scheduler.enqueueOrdinary(PEER, vi.fn(), 0);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(order).toEqual(['1:one', '1:whole', '1:two', 'finish-1']);
+      expect(scheduler.enqueueOrdinary(PEER, vi.fn(), 0)).toBe(false);
+      expect(scheduler.enqueueAuthority(PEER, vi.fn(), 0, new Set(['e']))).toBe(true);
+      await vi.runAllTimersAsync();
+      expect(order.slice(4)).toEqual(['2:d,e', 'finish-2']);
+      expect(scheduler.size).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('follows a running whole-peer plan with graphs accepted during that pass', async () => {
     vi.useFakeTimers();
     const first = deferred();
