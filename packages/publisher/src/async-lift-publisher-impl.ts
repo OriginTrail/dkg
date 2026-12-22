@@ -1,3 +1,4 @@
+import { receiptHandoff } from './receipt-handoff.js';
 import { executePublishWithWriteAhead, executeKnowledgeAssetVmPublishWithWriteAhead } from './async-lift-write-ahead.js';
 import { prepareLiftJobFailure, type LiftJobFailureDecision } from './lift-job-failure-decision.js';
 import { atLiftValidationStage } from './lift-validation-error.js';
@@ -298,7 +299,7 @@ function finishChainProofLookup(
   const operationKind = queuedLiftOperationKind(job);
   const queued = isKnowledgeAssetVmPublishJobRequest(job.request) ? job.request.knowledgeAssetVmPublish : undefined;
   const binding = recoveryBinding(job);
-  const bound = binding.kind === 'sealed' ? { ...base, sealChainId: binding.sealChainId } : base;
+  const bound = binding.kind === 'sealed' ? { ...base, sealChainId: binding.sealChainId, sealKav10Address: queued?.sealKav10Address } : base;
   if (operationKind === 'create') return { ...bound, operationKind };
   return { ...bound, operationKind, ...(queued?.sealMerkleRoot ? { intendedUpdateRoot: queued.sealMerkleRoot } : {}) };
 }
@@ -1156,10 +1157,8 @@ export class TripleStoreAsyncLiftPublisher
         ...record, txHash: record.txHash as LiftJobHex, merkleRoot: request.sealMerkleRoot, publicByteSize,
       }),
       execute: async onBeforeBroadcast => {
-        let permitDetachment!: () => void;
-        const eligible = new Promise<void>(resolve => { permitDetachment = resolve; });
-        let detached = false;
-        let earlyConfirmation: { txHash: string } | undefined;
+        const handoff = receiptHandoff(handler.finalizeRecovered
+          ? confirmation => this.recordExecutorProofHint(claimed.jobId, confirmation) : undefined);
         const inheritedBroadcastAccepted = prepared.publishOptions.onBroadcastAccepted;
         const inheritedPublishConfirmed = prepared.publishOptions.onPublishConfirmed;
         const executionInput = {
@@ -1184,7 +1183,7 @@ export class TripleStoreAsyncLiftPublisher
               try {
                 await inheritedBroadcastAccepted?.(record);
               } finally {
-                if (detach) permitDetachment();
+                if (detach) handoff.accepted();
               }
             },
             // GH#2359 item 2 — the executor's receipt-confirmed scheduling hint: recorded and
@@ -1193,10 +1192,7 @@ export class TripleStoreAsyncLiftPublisher
             // evidence.
             onPublishConfirmed: (confirmation: { txHash: string }) => {
               this.chainObservations.receipt(claimed.jobId, confirmation.txHash, this.now());
-              if (handler.finalizeRecovered) {
-                if (detached) this.recordExecutorProofHint(claimed.jobId, confirmation);
-                else earlyConfirmation = confirmation;
-              }
+              handoff.confirmed(confirmation);
               // Scheduling-only: an inherited listener failure — synchronous or an async
               // rejection — must not touch the execution (r1 3877430465, r2 3877540214).
               bestEffortNotify(inheritedPublishConfirmed, confirmation);
@@ -1204,20 +1200,12 @@ export class TripleStoreAsyncLiftPublisher
           },
         };
         const execution = handler.execute({ ...executionInput, onPostConfirmationStep: this.chainObservations.tailObserver(claimed.jobId) });
-        const outcome = await Promise.race([
-          execution.then((result) => ({ kind: 'settled' as const, result })),
-          eligible.then(() => ({ kind: 'detach' as const })),
-        ]);
+        const outcome = await handoff.finish(execution, () =>
+          this.trackDetachedExecution(claim, execution, { publicByteSize }));
         if (outcome.kind === 'detach') {
-          // The executor keeps ownership through its local tail. A certified successful result
-          // can finish this exact claim; every other outcome remains owned by chain recovery.
-          // Tracking includes terminal persistence so recovery cannot run a competing repair.
-          this.trackDetachedExecution(claim, execution, { publicByteSize });
-          detached = true;
-          if (earlyConfirmation) this.recordExecutorProofHint(claimed.jobId, earlyConfirmation);
           return { kind: 'detached' as const, job: await this.getRequiredJob(claimed.jobId) };
         }
-        const publishResult = outcome.result;
+        const publishResult = outcome.value;
         this.executorProofHints.delete(claimed.jobId);
         return { kind: 'published' as const, publishResult };
       },

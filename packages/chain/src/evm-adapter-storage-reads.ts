@@ -29,7 +29,8 @@ import {
 import { isContractViewRetryable } from './rpc-failover-client.js';
 import { readFirstProviderWithTransientRetry } from './rpc-provider-fallback.js';
 import { readRpcTuple } from './rpc-read-lifecycle.js';
-import { activeRpcRequestAbortSignal } from './rpc-request-transport.js';
+import { SealedEndpointMismatch } from './validated-rpc-endpoint.js';
+import { activeRpcRequestAbortSignal, activeRpcRequestContext } from './rpc-request-transport.js';
 import { withRpcUsageConsumer } from './rpc-usage.js';
 
 /** One in-place retry per endpoint for transient transport blips before fallback. */
@@ -96,7 +97,8 @@ export class StorageReadMethods extends EVMChainAdapterBase {
     options: KnowledgeAssetVersionSnapshotReadOptions = {},
   ): Promise<KnowledgeAssetVersionSnapshot | null> {
     if (options.signal?.aborted || activeRpcRequestAbortSignal()?.aborted) return null;
-    await this.init();
+    const sealed = activeRpcRequestContext().expectedChainId !== undefined;
+    if (!sealed) await this.init();
     if (options.signal?.aborted || activeRpcRequestAbortSignal()?.aborted) return null;
     // Observation only (see ka-version-snapshot-report.ts): `unavailable` and `noView` return
     // the same `null` and `established` the same view; the trace keeps which endpoint failed.
@@ -106,13 +108,12 @@ export class StorageReadMethods extends EVMChainAdapterBase {
       cancelled: () => options.signal?.aborted === true || callerSignal?.aborted === true,
     });
     const kas = this.contracts.knowledgeAssetStorage;
-    if (!kas) return trace.unavailable('no-storage-contract');
     const knowledgeAssetStorageAddress = this.knowledgeAssetStorageBindingAddress(kas);
     const knowledgeAssetStorageGeneration = this.knowledgeAssetStorageBindingGeneration;
-    if (knowledgeAssetStorageAddress === undefined) return trace.unavailable('no-storage-contract');
+    if (!sealed && knowledgeAssetStorageAddress === undefined) return trace.unavailable('no-storage-contract');
     const readOne = trace.observe(async (provider: JsonRpcProvider, signal: AbortSignal, step) => {
       signal.throwIfAborted();
-      if (!this.knowledgeAssetStorageBindingIsCurrent(
+      if (!sealed && !this.knowledgeAssetStorageBindingIsCurrent(
         kas, knowledgeAssetStorageAddress, knowledgeAssetStorageGeneration,
       )) return null;
       step('chain-id');
@@ -124,9 +125,13 @@ export class StorageReadMethods extends EVMChainAdapterBase {
       // `staticNetwork: false` mode — so relying on it alone made this check a no-op in the mode
       // most deployments use. The identity is therefore compared explicitly, against the chain id
       // this adapter was configured with, on every endpoint.
-      await this.validatedRpcEndpoint(provider).providerForRequest();
+      try { await this.validatedRpcEndpoint(provider).providerForRequest(); }
+      catch (error) {
+        if (error instanceof SealedEndpointMismatch) return null;
+        throw error;
+      }
       signal.throwIfAborted();
-      const expectedChainId = numericChainIdOf(this.chainId);
+      const expectedChainId = sealed ? undefined : numericChainIdOf(this.chainId);
       if (expectedChainId !== undefined) {
         const network = await provider.getNetwork();
         if (BigInt(network.chainId) !== expectedChainId) return null;
@@ -164,7 +169,9 @@ export class StorageReadMethods extends EVMChainAdapterBase {
         || typeof block.hash !== 'string'
         || !ethers.isHexString(block.hash, 32)) return null;
       step('pinned-read');
-      const bound = this.rebindContract(kas as Contract, provider);
+      const bound = sealed ? await this.sealedStorageAt(provider, blockNumber) : this.rebindContract(kas as Contract, provider);
+      const storageAddress = sealed ? this.knowledgeAssetStorageBindingAddress(bound) : knowledgeAssetStorageAddress;
+      if (!storageAddress) return null;
       const at = { blockTag: blockNumber };
       const [latestRoot, context, latestAuthor, latestPublisher] = await readRpcTuple([
         () => bound.getLatestMerkleRoot(kaId, at) as Promise<string>,
@@ -175,7 +182,7 @@ export class StorageReadMethods extends EVMChainAdapterBase {
       signal.throwIfAborted();
       if (!latestRoot || !latestAuthor || !latestPublisher) return null;
       step('storage-binding');
-      if (!this.knowledgeAssetStorageBindingIsCurrent(
+      if (!sealed && !this.knowledgeAssetStorageBindingIsCurrent(
         kas,
         knowledgeAssetStorageAddress,
         knowledgeAssetStorageGeneration,
@@ -188,7 +195,7 @@ export class StorageReadMethods extends EVMChainAdapterBase {
         latestPublisher,
         blockNumber,
         blockHash: block.hash.toLowerCase(),
-        knowledgeAssetStorageAddress,
+        knowledgeAssetStorageAddress: storageAddress,
         knowledgeAssetStorageGeneration,
       };
     });
@@ -198,7 +205,7 @@ export class StorageReadMethods extends EVMChainAdapterBase {
       signal: options.signal,
     });
     if (!view || options.signal?.aborted || activeRpcRequestAbortSignal()?.aborted) return trace.noView();
-    return this.knowledgeAssetStorageBindingIsCurrent(
+    return sealed || this.knowledgeAssetStorageBindingIsCurrent(
       kas,
       knowledgeAssetStorageAddress,
       knowledgeAssetStorageGeneration,
@@ -225,26 +232,30 @@ export class StorageReadMethods extends EVMChainAdapterBase {
       || !Number.isSafeInteger(snapshotStorageGeneration)
       || snapshotStorageGeneration! < 0) return false;
 
-    await this.init();
+    const sealed = activeRpcRequestContext().expectedChainId !== undefined;
+    if (!sealed) await this.init();
     options.signal?.throwIfAborted();
     activeRpcRequestAbortSignal()?.throwIfAborted();
     const kas = this.contracts.knowledgeAssetStorage;
-    if (!kas) return false;
     const address = this.knowledgeAssetStorageBindingAddress(kas);
     const generation = this.knowledgeAssetStorageBindingGeneration;
     const expectedAddress = ethers.getAddress(
       snapshotStorageAddress,
     ).toLowerCase();
-    if (address !== expectedAddress
+    if (!sealed && (address !== expectedAddress
       || generation !== snapshotStorageGeneration
-      || !this.knowledgeAssetStorageBindingIsCurrent(kas, address, generation)) return false;
+      || !this.knowledgeAssetStorageBindingIsCurrent(kas, address, generation))) return false;
 
     const readOne = async (provider: JsonRpcProvider, signal: AbortSignal) => {
       signal.throwIfAborted();
-      if (!this.knowledgeAssetStorageBindingIsCurrent(kas, address, generation)) return null;
-      await this.validatedRpcEndpoint(provider).providerForRequest();
+      if (!sealed && !this.knowledgeAssetStorageBindingIsCurrent(kas, address, generation)) return null;
+      try { await this.validatedRpcEndpoint(provider).providerForRequest(); }
+      catch (error) {
+        if (error instanceof SealedEndpointMismatch) return null;
+        throw error;
+      }
       signal.throwIfAborted();
-      const expectedChainId = numericChainIdOf(this.chainId);
+      const expectedChainId = sealed ? undefined : numericChainIdOf(this.chainId);
       if (expectedChainId !== undefined) {
         const network = await provider.getNetwork();
         if (BigInt(network.chainId) !== expectedChainId) return null;
@@ -272,7 +283,8 @@ export class StorageReadMethods extends EVMChainAdapterBase {
         || block.number !== blockNumber
         || typeof block.hash !== 'string'
         || !ethers.isHexString(block.hash, 32)) return null;
-      return { blockNumber, blockHash: block.hash.toLowerCase() };
+      const binding = sealed ? this.knowledgeAssetStorageBindingAddress(await this.sealedStorageAt(provider, blockNumber)) : address;
+      return { blockNumber, blockHash: block.hash.toLowerCase(), binding };
     };
     const view = await readFirstProviderWithTransientRetry(this.providers, readOne, {
       retryDelayMs: VERSION_SNAPSHOT_TRANSIENT_RETRY_DELAY_MS,
@@ -286,8 +298,9 @@ export class StorageReadMethods extends EVMChainAdapterBase {
     // to search the fallbacks for an endpoint matching an older snapshot.
     return view.blockNumber === snapshot.blockNumber
       && view.blockHash === snapshotBlockHash.toLowerCase()
-      && this.knowledgeAssetStorageBindingIsCurrent(kas, address, generation)
-      && generation === snapshotStorageGeneration;
+      && view.binding === expectedAddress
+      && (sealed || (this.knowledgeAssetStorageBindingIsCurrent(kas, address, generation)
+        && generation === snapshotStorageGeneration));
   }
 
   async getMerkleLeafCount(kaId: bigint): Promise<number> {

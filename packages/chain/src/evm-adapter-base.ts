@@ -782,11 +782,11 @@ export class EVMChainAdapterBase {
   }
 
   protected knowledgeAssetStorageBindingIsCurrent(
-    contract: Contract,
-    address: string,
+    contract: Contract | undefined,
+    address: string | undefined,
     generation: number,
   ): boolean {
-    return this.contracts.knowledgeAssetStorage === contract
+    return !!contract && !!address && this.contracts.knowledgeAssetStorage === contract
       && this.knowledgeAssetStorageBindingGeneration === generation
       && this.knowledgeAssetStorageBindingAddress(contract) === address;
   }

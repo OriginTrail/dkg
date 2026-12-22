@@ -1656,7 +1656,7 @@ export interface ChainAdapter extends MarketplaceCapability {
    * unpinned reads.
    */
   readFinalizedChainProofSnapshot?(
-    params: { address: string; kaId: bigint },
+    params: { address: string; kaId: bigint; lifecycleAddress?: string },
     options?: ChainReadOptions,
   ): Promise<FinalizedChainProofSnapshot | null>;
 

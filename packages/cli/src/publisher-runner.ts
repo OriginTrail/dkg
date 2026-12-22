@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { ethers } from 'ethers';
 import { DKGAgentWallet } from '@origintrail-official/dkg-agent';
 import {
-  RpcRequestGovernor, withRpcRequestContext,
+  RpcRequestGovernor,
   buildKnowledgeAssetUal,
   mergeRpcUsageWindows,
   type CanonicalFinalizationReceipt,
@@ -19,7 +19,7 @@ import {
   type Ed25519Keypair,
 } from '@origintrail-official/dkg-core';
 import {
-  recoveryBinding, ACKCollector,
+  ACKCollector,
   AsyncLiftRunner,
   type AsyncLiftRunnerConfig,
   DKGPublisher,
@@ -72,7 +72,7 @@ import { PublisherStartupAdmission } from './publisher-startup-admission.js';
 import {
   asLiftJobBigInt,
   asLiftJobHex,
-  recoveryWallets, recoverySource, readRecoveryTarget, RecoveryChains, type RecoveryWalletSource,
+  recoveryWallets, recoverySource, readRecoveryTarget, runRecoveryRepair, RecoveryChains, type RecoveryWalletSource,
   createChainProofResolver,
   hasChainPublishLookup, walletRecoveryProbe,
   mapOnChainPublishResultToLiftRecovery,
@@ -82,7 +82,7 @@ import { createPublisherWalletBalanceReader } from './publisher-wallet-balances.
 
 export type { ACKTransportFactory } from '@origintrail-official/dkg-publisher';
 
-import { bindRecovery, configuredWallets, walletResources, type WalletResources } from './publisher-wallet-index.js';
+import { configuredWallets, walletResources, type WalletResources } from './publisher-wallet-index.js';
 import { acquirePublisherWalletResources, type PublisherWalletResources } from './publisher-wallet-resources.js';
 export { createPublisherWalletChain } from './publisher-wallet-resources.js';
 
@@ -574,15 +574,7 @@ export function scopeKnowledgeAssetVmPublishHandler(
       ? (input) => handler.preflight!({ ...input, publisher: claimedPublisher(publishers, input.walletId) })
       : undefined,
     finalizeRecovered: handler.finalizeRecovered
-      ? async input => {
-          const binding = recoveryBinding(input.job);
-          const target = bindRecovery(publishers.recover(input.walletId), binding.kind === 'sealed' ? binding.sealChainId : undefined);
-          if (!target) throw new Error(`No publisher configured for wallet and chain ${input.walletId}`);
-          const { value: publisher, expectedChainId } = target;
-          // Repair has crossed the mutation boundary. Retain its chain, without
-          // attaching the read-only pass deadline to writes already in progress.
-          return withRpcRequestContext({ expectedChainId }, () => handler.finalizeRecovered!({ ...input, publisher }));
-        }
+      ? async input => runRecoveryRepair(publishers, input, publisher => handler.finalizeRecovered!({ ...input, publisher }))
       : undefined,
   };
 }
@@ -888,12 +880,10 @@ export function createKnowledgeAssetVmPublishRecoveryResolver(
 ): AsyncKnowledgeAssetVmPublishRecoveryResolver {
   const source = recoverySource(adapters, observations);
   return async (job, recorded, verdictRecovery, options) => {
-    const binding = recoveryBinding(job);
-    const target = await readRecoveryTarget(source.signers.recover(recorded.walletId), source.observations,
-      recorded, options?.signal, binding.kind === 'sealed' ? binding.sealChainId : undefined);
+    const target = await readRecoveryTarget(source, recorded, options?.signal, job);
     if (target.status !== 'ready') return null;
-    const { chain, context, lookup } = target;
-    return withRpcRequestContext(context, async () => {
+    const { chain, lookup } = target;
+    return target.run(async () => {
       if (verdictRecovery?.canonicalCreate && verdictRecovery.canonicalCreate.chainId !== chain.chainId) return null;
       // GH#2270 PR-3 r4 — an UPDATE transaction has no publish receipt to resolve canonically; its
       // proof is the update-verification machinery, against the exact root the queued seal

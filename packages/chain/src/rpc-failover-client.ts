@@ -798,7 +798,6 @@ export class RpcFailoverClient {
     // so the cap/exhaustion contract stays canonical while only the try-order changes.
     const canonical = this.getEndpoints();
     const { signal, expectedChainId } = activeRpcRequestContext();
-    let eligibleFailure: unknown;
     const attempts = this.stickiness.readAttempts(canonical, expectedChainId !== undefined ? 'transparentRead' : options.intent, {
       label, memory: this.readRefusals,
     });
@@ -834,9 +833,12 @@ export class RpcFailoverClient {
         );
       };
     }, {
-      isRetryable: error => {
+      isExcluded: error => {
         signal?.throwIfAborted();
-        return error instanceof SealedEndpointMismatch || options.isRetryable(error);
+        return error instanceof SealedEndpointMismatch;
+      },
+      isRetryable: error => {
+        return options.isRetryable(error);
       },
       onAttempt: (_attempt, index) => options.onAttempt?.(index + 1),
       isEmptyResult: (value) => {
@@ -850,8 +852,6 @@ export class RpcFailoverClient {
         options.onServed(attempt.endpoint, value);
       },
       onFailure: (attempt, error, index) => {
-        if (error instanceof SealedEndpointMismatch) return;
-        eligibleFailure = error;
         if (!isThrottleRpcError(error)) {
           allEndpointsThrottled = false;
         } else {
@@ -868,7 +868,7 @@ export class RpcFailoverClient {
     if (result.status === 'served') return result.value;
     const sawEmpty = result.empty !== null;
     // An excluded endpoint contributes no answer. Never accept an all-mismatch pass.
-    const lastRetryable = sawEmpty ? eligibleFailure : result.lastError;
+    const lastRetryable = result.lastError;
     // A receipt poll permits one empty response even with an eligible transport failure.
     if (lastRetryable && !(sawEmpty && options.emptyResultPolicy === 'any-empty')) {
       // Single provider → carry the typed code but keep the original message

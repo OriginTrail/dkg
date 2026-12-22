@@ -39,6 +39,7 @@
 import { describe, it, expect, afterEach, beforeEach } from 'vitest';
 import { Contract, Interface, JsonRpcProvider } from 'ethers';
 import { EVMChainAdapter, type EVMAdapterConfig } from '../src/evm-adapter.js';
+import { loadAbi } from '../src/evm-adapter-abi.js';
 import { withRpcRequestContext } from '../src/rpc-request-transport.js';
 import { RpcFailoverClient } from '../src/rpc-failover-client.js';
 import { createRpcTimeoutError } from '../src/chain-rpc-transport-error.js';
@@ -147,7 +148,7 @@ describe('multi-RPC read failover (real loopback providers)', () => {
       if (method !== 'eth_call') return;
       const { to } = params[0] as { to: string };
       calls.push([to, params[1]]);
-      return word(to === HUB ? KAS : to === KAS ? AUTHOR : '0x0');
+      return word(to === HUB || to === AUTHOR ? KAS : to === KAS ? AUTHOR : '0x0');
     } }));
     const a = track(new EVMChainAdapter(minimalConfig({ rpcUrl: primary.url, rpcUrls: [backup.url], staticNetwork: false })));
     const state = a as unknown as { initialized: boolean; providers: JsonRpcProvider[]; contracts: Record<string, Contract> };
@@ -157,19 +158,40 @@ describe('multi-RPC read failover (real loopback providers)', () => {
     await expect(a.recoveryIdentity.validate(31337n)).resolves.toBe(31337n);
     await withRpcRequestContext({ expectedChainId: 31337n }, async () => {
       expect(await a.resolvePublishTransaction(TX_HASH)).toEqual({ status: 'not-found' });
-      expect(await a.readFinalizedChainProofSnapshot({ address: AUTHOR, kaId: 1n }))
+      expect(await a.readFinalizedChainProofSnapshot({ address: AUTHOR, kaId: 1n, lifecycleAddress: AUTHOR }))
         .toMatchObject({ accountNonce: 9, kaMinted: true });
     });
-    expect(calls).toEqual([[HUB, '0x10'], [KAS, '0x10']]);
+    expect(calls).toEqual([[AUTHOR, '0x10'], [HUB, '0x10'], [KAS, '0x10']]);
     expect(state.contracts.knowledgeAssetStorage.target).toBe(stale);
     expect(primary.hits('eth_getTransactionReceipt')).toBe(0);
     expect(primary.hits('eth_call')).toBe(0);
     expect((await a.getWalletBalances(AUTHOR)).eth).toBe(17n);
     expect(backup.hits('eth_getBalance')).toBe(0);
-    expect(backup.hits('eth_call')).toBe(2);
+    expect(backup.hits('eth_call')).toBe(3);
   });
 
-  it.each([true, false])('decodes receipts only at the sealed deployment (matches %s)', async matches => {
+  it('holds a sealed create when only the replacement storage reports absence', async () => {
+    const calls: string[] = [];
+    const rpc = trackServer(await startLoopbackRpc({ results: {
+      eth_getBlockByNumber: block, eth_getTransactionCount: '0x9',
+    }, respond: ({ method, params }) => {
+      if (method !== 'eth_call') return;
+      const { to } = params[0] as { to: string };
+      calls.push(to);
+      if (to === AUTHOR) return '0x' + '0'.repeat(63) + '2';
+      if (to === HUB) return '0x' + '0'.repeat(63) + '3';
+      throw new Error('must not ask replacement for owner');
+    } }));
+    const a = track(new EVMChainAdapter(minimalConfig({ rpcUrl: rpc.url })));
+    await withRpcRequestContext({ expectedChainId: 31337n }, async () => {
+      expect(await a.readFinalizedChainProofSnapshot({ address: AUTHOR, kaId: 1n, lifecycleAddress: AUTHOR })).toBeNull();
+      expect(await a.readFinalizedChainProofSnapshot({ address: AUTHOR, kaId: 1n })).toBeNull();
+    });
+    expect(calls).toEqual([AUTHOR, HUB]);
+  });
+
+  it.each([[true, false], [false, false], [true, true], [false, true]])(
+    'decodes receipts only at the sealed deployment (matches %s, rotates %s)', async (matches, rotates) => {
     const stale = '0x0000000000000000000000000000000000000003';
     const abi = new Interface(KAS_ABI);
     const created = abi.encodeEventLog(abi.getEvent('KnowledgeAssetCreated')!,
@@ -179,21 +201,74 @@ describe('multi-RPC read failover (real loopback providers)', () => {
       logIndex: '0x0', transactionHash: TX_HASH, transactionIndex: '0x0', removed: false,
     }] };
     const primary = trackServer(await startLoopbackRpc({ results: { eth_chainId: '0x7a6a', eth_call: '0x' + '0'.repeat(63) + '3' } }));
+    const hub = new Interface(loadAbi('Hub'));
+    const rotation = hub.encodeEventLog(hub.getEvent('AssetStorageChanged')!, ['DKGKnowledgeAssets', stale]);
+    const tags: unknown[] = [];
     const backup = trackServer(await startLoopbackRpc({ results: {
-      eth_getTransactionReceipt: receipt, eth_getBlockByNumber: block, eth_call: '0x' + '0'.repeat(63) + '2',
+      eth_getTransactionReceipt: receipt, eth_getBlockByNumber: block,
+      eth_getLogs: rotates ? [{ ...receipt.logs[0], ...rotation, transactionIndex: '0x5', logIndex: '0x5', address: HUB }] : [],
+    }, respond: ({ method, params }) => {
+      if (method !== 'eth_call') return;
+      tags.push(params[1]);
+      return '0x' + '0'.repeat(63) + (params[1] === (rotates ? '0xf' : '0x10') ? '2' : '3');
     } }));
     const a = track(new EVMChainAdapter(minimalConfig({ rpcUrl: primary.url, rpcUrls: [backup.url], staticNetwork: false })));
     const state = a as unknown as { contracts: Record<string, Contract> };
     state.contracts.knowledgeAssetStorage = new Contract(stale, KAS_ABI);
     await withRpcRequestContext({ expectedChainId: 31337n }, async () => {
-      expect(await a.getDKGKnowledgeAssetsAddress(16)).toBe(KAS);
+      expect(await a.getDKGKnowledgeAssetsAddress(16)).toBe(rotates ? stale : KAS);
       const result = await a.resolvePublishTransaction(TX_HASH);
       expect(result.status).toBe(matches ? 'confirmed' : 'unrecognized');
       if (result.status === 'confirmed') expect(result.publish.knowledgeAssetsContract).toBe(KAS);
       const canonical = await a.resolveCanonicalFinalizationReceipt(TX_HASH);
       expect(canonical.status).toBe(matches ? 'confirmed' : 'rejected');
     });
+    expect(tags.slice(1)).toContain(rotates ? '0xf' : '0x10');
+    expect(tags).not.toContain('latest');
     expect(await a.getDKGKnowledgeAssetsAddress()).toBe(stale);
+    expect(primary.hits('eth_call')).toBe(0);
+  });
+
+  it('uses the historical sealed storage for update history and the pinned version snapshot', async () => {
+    const abi = new Interface(loadAbi('DKGKnowledgeAssets'));
+    const root = '0x' + '12'.repeat(32);
+    const updated = abi.encodeEventLog(abi.getEvent('KnowledgeAssetUpdated')!, [1n, AUTHOR, 'update', root, 10n, 100n]);
+    const receipt = { ...reverted, status: '0x1', logs: [{
+      ...updated, address: KAS, blockHash: BLOCK_HASH, blockNumber: '0x10',
+      logIndex: '0x0', transactionHash: TX_HASH, transactionIndex: '0x0', removed: false,
+    }] };
+    const primary = trackServer(await startLoopbackRpc({ results: { eth_chainId: '0x7a6a' } }));
+    const reads: unknown[] = [];
+    const backup = trackServer(await startLoopbackRpc({ results: {
+      eth_getTransactionReceipt: receipt, eth_getBlockByNumber: block, eth_getLogs: [],
+    }, respond: ({ method, params }) => {
+      if (method !== 'eth_call') return;
+      const tx = params[0] as { to: string; data: string };
+      if (tx.to === HUB) return '0x' + '0'.repeat(63) + (params[1] === '0x10' ? '2' : '3');
+      if (tx.to !== KAS) return '0x';
+      const fn = abi.parseTransaction(tx)!.name;
+      if (fn === 'getMerkleRoots') {
+        reads.push(params[1]);
+        const history = [[AUTHOR, TX_HASH, 0n], [AUTHOR, root, 1n]];
+        return abi.encodeFunctionResult(fn, [params[1] === '0xf' ? history.slice(0, 1) : history]);
+      }
+      return abi.encodeFunctionResult(fn, fn === 'getKnowledgeAssetUpdateContext'
+        ? [2n, 1n, 10n, 2n, 100n, false, 1n] : [fn === 'getLatestMerkleRoot' ? root : AUTHOR]);
+    } }));
+    const a = track(new EVMChainAdapter(minimalConfig({ rpcUrl: primary.url, rpcUrls: [backup.url], staticNetwork: false })));
+    const state = a as unknown as { contracts: Record<string, Contract> };
+    const original = new Contract('0x0000000000000000000000000000000000000003', KAS_ABI);
+    state.contracts.knowledgeAssetStorage = original;
+    await withRpcRequestContext({ expectedChainId: 31337n }, async () => {
+      expect(await a.verifyKAUpdate(TX_HASH, 1n, AUTHOR)).toMatchObject({ verified: true, merkleRootCount: 2n });
+      expect(await a.resolveCanonicalFinalizationReceipt(TX_HASH, { includeKnowledgeAssetUpdates: true }))
+        .toMatchObject({ status: 'confirmed' });
+      expect(reads).toEqual(['0x10', '0xf', '0x10', '0xf']);
+      const view = await a.readKnowledgeAssetVersionSnapshot(1n);
+      expect(view).toMatchObject({ rootCount: 2n, knowledgeAssetStorageAddress: KAS, latestRoot: root });
+      expect(await a.knowledgeAssetVersionSnapshotIsCurrent(1n, view!)).toBe(true);
+    });
+    expect(state.contracts.knowledgeAssetStorage).toBe(original);
     expect(primary.hits('eth_call')).toBe(0);
   });
 

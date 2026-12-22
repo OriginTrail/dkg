@@ -692,6 +692,7 @@ export interface AsyncLiftLastChainCheck {
  * something it is not.
  */
 interface AsyncLiftChainProofLookupBase {
+  readonly sealKav10Address?: string; // Lifecycle contract named by the queued seal.
   readonly sealChainId?: string; // Numeric EVM chain of the queued KA seal, absent on raw lifts.
   /** The transaction to ask about, from either evidence carrier. */
   readonly txHash: LiftJobHex;
