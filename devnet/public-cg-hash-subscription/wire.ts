@@ -154,14 +154,15 @@ export const NO_CATCHUP_JOB_ERROR = 'No catch-up job found';
  * this id" answer. Only that is an absence: the status AND the body are matched,
  * because a bare 404 is also what an unmatched route answers (`{ error: 'Not found' }`,
  * packages/cli/src/daemon/handle-request.ts, e.g. a daemon without the endpoint) and what
- * the same route answers for a job id it does not hold (`Catch-up job "<id>" not found`,
- * which a lookup by graph id reaches only when a job was evicted behind an alias).
+ * the same route answers for an evicted job (CATCHUP_GRAPH_JOB_EVICTED) or a
+ * missing job id (CATCHUP_JOB_NOT_FOUND).
  * Neither says that no job names the id, so neither may satisfy an absence assertion.
  * If the route rewords its message, the lookup fails loudly (the failure names the status
  * and the body) instead of passing silently.
  */
 export function isNoCatchupJobReply(status: number, body: unknown): boolean {
   if (status !== 404 || body === null || typeof body !== 'object' || Array.isArray(body)) return false;
+  if ('code' in body && body.code !== 'CATCHUP_GRAPH_JOB_NOT_FOUND') return false;
   return Object.entries(body).some(([key, value]) => key === 'error' && value === NO_CATCHUP_JOB_ERROR);
 }
 

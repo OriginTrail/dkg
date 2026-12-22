@@ -863,9 +863,15 @@ export async function handleQueryRoutes(ctx: RequestContext): Promise<void> {
         : undefined);
     const job = jobId ? catchupTracker.jobs.get(jobId) : undefined;
     if (!job || (jobIdParam !== null && !await mayReadCatchupJobById(agent, job, caller))) {
-      return jsonResponse(res, 404, jobIdParam === null
-        ? { code: "CATCHUP_GRAPH_JOB_NOT_FOUND", error: "No catch-up job found" }
-        : { code: "CATCHUP_JOB_NOT_FOUND", error: `Catch-up job "${jobIdParam}" not found` });
+      if (jobIdParam === null && jobId !== undefined && contextGraphId &&
+          (caller.isNodeAdmin || await admitContextGraphFollow(agent,
+            agent.resolveContextGraphIdAlias?.(contextGraphId) ?? contextGraphId, caller) === 'allowed')) {
+        return jsonResponse(res, 404, { code: "CATCHUP_GRAPH_JOB_EVICTED", error: "Indexed catch-up job unavailable" });
+      }
+      if (jobIdParam === null) {
+        return jsonResponse(res, 404, { code: "CATCHUP_GRAPH_JOB_NOT_FOUND", error: "No catch-up job found" });
+      }
+      return jsonResponse(res, 404, { code: "CATCHUP_JOB_NOT_FOUND", error: `Catch-up job "${jobIdParam}" not found` });
     }
 
     return jsonResponse(res, 200, toCatchupStatusResponse(

@@ -291,10 +291,13 @@ describe('parseNodePeerInfo and parseConnectedPeerIds', () => {
 describe('isNoCatchupJobReply', () => {
   it('is the route\'s own 404 "No catch-up job found", and nothing else', () => {
     expect(isNoCatchupJobReply(404, { error: NO_CATCHUP_JOB_ERROR })).toBe(true);
+    expect(isNoCatchupJobReply(404, { code: 'CATCHUP_GRAPH_JOB_NOT_FOUND', error: NO_CATCHUP_JOB_ERROR })).toBe(true);
     expect(isNoCatchupJobReply(404, { error: 'No catch-up job found', extra: 1 })).toBe(true);
   });
 
   it.each([
+    ['a dangling graph index', 404, { code: 'CATCHUP_GRAPH_JOB_EVICTED', error: 'Indexed catch-up job unavailable' }],
+    ['a contradictory eviction code', 404, { code: 'CATCHUP_GRAPH_JOB_EVICTED', error: NO_CATCHUP_JOB_ERROR }],
     ['another status with the same message', 400, { error: NO_CATCHUP_JOB_ERROR }],
     ['a 200 with the same message', 200, { error: NO_CATCHUP_JOB_ERROR }],
     ['the unmatched-route 404', 404, { error: 'Not found' }],
@@ -314,7 +317,7 @@ describe('isNoCatchupJobReply', () => {
     // The daemon's 404 body is built inline and exported nowhere, so the suite's copy of the
     // message is tied to the route's source: a reworded route fails here, without a devnet.
     const route = readFileSync(resolve(import.meta.dirname, '../../packages/cli/src/daemon/routes/query.ts'), 'utf8');
-    expect(route).toMatch(new RegExp(`jsonResponse\\(res,\\s*404,\\s*\\{\\s*error:\\s*["']${NO_CATCHUP_JOB_ERROR}["']\\s*\\}\\)`));
+    expect(route).toMatch(new RegExp(`jsonResponse\\(res,\\s*404,\\s*\\{\\s*code:\\s*["']CATCHUP_GRAPH_JOB_NOT_FOUND["'],\\s*error:\\s*["']${NO_CATCHUP_JOB_ERROR}["']\\s*\\}\\)`));
   });
 });
 

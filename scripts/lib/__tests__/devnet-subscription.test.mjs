@@ -113,7 +113,7 @@ const scenarios = [
   { name: 'wrong job', replies: [admission, poll('denied', { jobId: 'job-b' })], trace: read, exit: 1, error: /did not match/ },
   { name: 'done is not a refusal', replies: [admission, poll('done')], trace: read, exit: 1, error: /Catch-up done/ },
   { name: 'admitted', approved: true, replies: [admission], trace: probe, exit: 0 },
-  ...['denied', 'deferred', 'unreachable', 'failed'].flatMap(status => [
+  ...['running', 'denied', 'deferred', 'unreachable', 'failed'].flatMap(status => [
     { name: status + ' transferred data', replies: [admission, transferred(status, 1, 0)], trace: read, exit: 1, error: /dataSynced=1/ },
     { name: status + ' transferred shared rows', replies: [admission, transferred(status, 0, 1)], trace: read, exit: 1, error: /sharedMemorySynced=1/ },
   ]),
@@ -192,8 +192,8 @@ for (const [name, command, sequence, expected, exit = 0] of [
   ['approved job lost on restart', approved, [subscribed('a'), missing, subscribed('b'), job('b', 'done')],
     ['subscribe', 'a', 'subscribe', 'b']],
   ['lost refusal job', refusal, [subscribed('a'), missing], ['subscribe', 'a'], 1],
-  ['permanent refusal poll error', refusal, [subscribed('a'), 403], ['subscribe', 'a'], 1],
-  ['permanent approved poll error', approved, [subscribed('a'), 403], ['subscribe', 'a'], 1],
+  ['permanent refusal poll error', refusal, [subscribed('a'), { http: 403, body: denied }], ['subscribe', 'a'], 1],
+  ['permanent approved poll error', approved, [subscribed('a'), { http: 403, body: denied }], ['subscribe', 'a'], 1],
   ['pending authority preserves replacement slots', 'devnet_approved_catchup "$2" cg 5 0',
     [subscribed('a'), missing, 503, missing, 503, missing, 503, missing, subscribed('b'), job('b', 'done')],
     ['subscribe', 'a', 'subscribe', 'a', 'subscribe', 'a', 'subscribe', 'a', 'subscribe', 'b']],
@@ -211,6 +211,8 @@ for (const [name, command, sequence, expected, exit = 0] of [
     subscribed('b'), job('b', 'done')], ['subscribe', 'a', 'subscribe', 'b']],
   ['jobless catch-up may not be visible yet', approved, [{ subscribed: 'cg' },
     { http: 404, body: { error: 'No catch-up job found' } }, job('a', 'done')], ['subscribe', null, null]],
+  ['dangling index waits for a visible graph job', approved, [{ subscribed: 'cg' },
+    { http: 404, body: { code: 'CATCHUP_GRAPH_JOB_EVICTED' } }, job('a', 'done')], ['subscribe', null, null]],
   ['coded graph absence waits for visibility', approved, [{ subscribed: 'cg' },
     { http: 404, body: { code: 'CATCHUP_GRAPH_JOB_NOT_FOUND', detail: 'waiting' } }, job('a', 'done')], ['subscribe', null, null]],
   ['coded graph absence never replaces a pinned job', approved, [subscribed('a'),
@@ -259,6 +261,7 @@ for (const [name, command, sequence, expected, exit = 0] of [
       .then(output => ({ code: 0, ...output }), error => error);
     assert.equal(result.code, exit, result.stderr);
     assert.deepEqual(calls, expected);
+    if (name.startsWith('permanent ')) assert.match(result.stderr, /Catch-up poll failed \(HTTP 403\)/);
     if (name === 'approved transfer counts') {
       assert.deepEqual(JSON.parse(result.stdout).result, { dataSynced: 17, sharedMemorySynced: 31 });
     }
@@ -405,3 +408,19 @@ for (const [timeoutSeconds, expected] of [[12, [0, 7]], [7, [0]], [5, [0]]]) {
     assert.ok(clock <= timeoutSeconds);
   });
 }
+
+test('a replacement honors Retry-After and retains its pinned job while authority settles', async () => {
+  let clock = 0;
+  const posts = [];
+  const replies = [response(200, subscribed('a')), response(200, job('a', 'failed')),
+    { ...busy, retryAfter: '3' }, response(200, job('a', 'failed')),
+    response(200, subscribed('b')), response(200, job('b', 'done'))];
+  const flow = subscriptionFlow({ graph: 'cg', now: () => clock, sleep: async delay => { clock += delay; },
+    request: async ({ body }) => {
+      if (body) posts.push(clock);
+      return replies.shift();
+    },
+  });
+  assert.equal((await flow.approvedCatchup({ polls: 3, intervalSeconds: 1 })).jobId, 'b');
+  assert.deepEqual(posts, [0, 0, 3]);
+});
