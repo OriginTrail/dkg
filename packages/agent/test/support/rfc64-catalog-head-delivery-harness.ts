@@ -94,14 +94,19 @@ export function harness(
   const behaviour = new Map<string, PeerBehaviour>();
   const refused = new Set<string>();
   const undecidable = new Set<string>();
-  const policyChecks = new Map<string, Promise<void>>();
-  function holdPolicyCheck(peer: string) {
+  type Phase = 'before-send' | 'after-ack';
+  const policyChecks = new Map<string, { phase: Phase; gate: ReturnType<typeof sendGate>; entered: boolean }>();
+  const originals = new Map<string, Promise<void>>();
+  function holdPolicyCheck(peer: string, phase: Phase = 'before-send') {
     if (policyChecks.has(peer)) throw new Error('Policy check already held for ' + peer);
-    const gate = sendGate();
-    policyChecks.set(peer, gate.promise);
-    return () => {
-      if (policyChecks.get(peer) === gate.promise) policyChecks.delete(peer);
-      gate.resolve();
+    const held = { phase, gate: sendGate(), entered: false };
+    policyChecks.set(peer, held);
+    return {
+      get entered() { return held.entered; },
+      release() {
+        if (policyChecks.get(peer) === held) policyChecks.delete(peer);
+        held.gate.resolve();
+      },
     };
   }
   /** Every peer the policy was asked about without a send, in order. */
@@ -158,20 +163,32 @@ export function harness(
       inFlightByAuthor.set(key, (inFlightByAuthor.get(key) ?? 1) - 1);
     }
   };
-  const send: Rfc64CatalogHeadDeliveryOptionsV1['send'] = async (peerId, announcement, sendOptions) => {
+  const transmit: Rfc64CatalogHeadDeliveryOptionsV1['send'] = async (peerId, announcement, sendOptions) => {
+    let phase: Phase = 'before-send';
     transportCalls.push(peerId);
     const reply = await withCurrentRfc64CatalogPolicyV1(
       async () => {
         const check = policyChecks.get(peerId);
-        if (check) await check;
+        if (check?.phase === phase) {
+          check.entered = true;
+          await check.gate.promise;
+        }
         if (!authorizes(peerId)) throw policyDenied('catalog operation is not access-policy authorized');
       },
-      () => exchange(peerId, announcement, sendOptions),
+      async () => {
+        const result = await exchange(peerId, announcement, sendOptions);
+        phase = 'after-ack';
+        return result;
+      },
     );
     if (reply === 'denied') throw policyDenied('remote peer denied the catalog-head announcement');
   };
   const delivery = new Rfc64CatalogHeadDeliveryV1({
-    send,
+    send: (peer, announcement, options) => {
+      const original = transmit(peer, announcement, options);
+      originals.set(peer, original);
+      return original;
+    },
     isPeerAuthorized,
     assertDeliverable: () => undefined,
     fanoutBudgetMs: BUDGET_MS,
@@ -188,6 +205,7 @@ export function harness(
     refused,
     undecidable,
     holdPolicyCheck,
+    originals,
     decisions,
     mostInFlightByAuthor,
   };

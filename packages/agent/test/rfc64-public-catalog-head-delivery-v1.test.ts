@@ -8,7 +8,6 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { withCurrentRfc64CatalogPolicyV1 } from '../src/rfc64/catalog-transport-authorization-v1.js';
 import { noteRfc64CatalogPolicyUndecidedV1 } from '../src/rfc64/catalog-policy-decision-probe-v1.js';
 import { RFC64_CATALOG_HEAD_DELIVERY_MAX_ACTIVE_FANOUTS_V1 } from '../src/rfc64/public-catalog-head-delivery-v1.js';
 import {
@@ -659,34 +658,28 @@ describe('RFC-64 catalog head delivery: one budget, bounded waves', () => {
 
   it.each(['before-send', 'after-ack'] as const)('observes the original transport settling after a hung %s check', async stage => {
     vi.useFakeTimers();
-    const gate = sendGate();
-    const wire = vi.fn();
-    let original: Promise<void> | undefined;
-    let acknowledged = false;
-    const { delivery } = harness({
-      send: (peer, _, { signal }) => {
-        original = withCurrentRfc64CatalogPolicyV1(
-          async () => { if (acknowledged === (stage === 'after-ack')) await gate.promise; },
-          async () => {
-            signal!.throwIfAborted();
-            wire(peer);
-            acknowledged = true;
-          },
-        );
-        return original;
-      },
-    });
+    const { delivery, holdPolicyCheck, originals, outcomes, sends } = harness();
+    const check = holdPolicyCheck('a', stage);
     delivery.deliver({ announcement: head('1'), peers: ['a'] });
     await settle();
-    await vi.advanceTimersByTimeAsync(BUDGET_MS + RFC64_CATALOG_HEAD_FANOUT_ABORT_GRACE_MS_V1);
-    await delivery.whenIdle();
-    expect(original).toBeDefined();
-    const sent = stage === 'after-ack' ? [['a']] : [];
-    expect(wire.mock.calls).toEqual(sent);
-    gate.resolve();
+    const original = originals.get('a')!;
+    const settled = vi.fn();
+    void original.then(settled, settled);
+    const sent = stage === 'after-ack' ? ['a'] : [];
+    try {
+      expect(check.entered).toBe(true);
+      await vi.advanceTimersByTimeAsync(BUDGET_MS + RFC64_CATALOG_HEAD_FANOUT_ABORT_GRACE_MS_V1);
+      await delivery.whenIdle();
+      expect(outcomes).toMatchObject([{ announcedPeers: [], failedPeers: [{
+        peerId: 'a', error: `RFC-64 catalog head fan-out exceeded its ${BUDGET_MS} ms budget`,
+      }] }]);
+      expect(settled).not.toHaveBeenCalled();
+      expect(sends.map(send => send.peerId)).toEqual(sent);
+    } finally { check.release(); }
     if (stage === 'before-send') await expect(original).rejects.toBeDefined();
     else await expect(original).resolves.toBeUndefined();
-    expect(wire.mock.calls).toEqual(sent);
+    expect(settled).toHaveBeenCalledOnce();
+    expect(sends.map(send => send.peerId)).toEqual(sent);
   });
 
   it.each(['reject', 'fulfill'])('reuses exactly one abandoned slot after a late %s', async outcome => {
@@ -735,6 +728,18 @@ describe('RFC-64 catalog head delivery: one budget, bounded waves', () => {
       await saturated();
     } finally {
       for (const gate of gates.values()) gate.resolve();
+      await settle();
+    }
+    const finalA = sendGate(), finalB = sendGate();
+    gates.set('d', finalA);
+    gates.set('e', finalB);
+    try {
+      expect((await submit(['d'], ['d'])).failedPeers).toHaveLength(1);
+      expect((await submit(['e'], ['e'])).failedPeers).toHaveLength(1);
+      await saturated();
+    } finally {
+      finalA.resolve();
+      finalB.resolve();
       await settle();
     }
     expect(await submit(['member'], ['member'])).toMatchObject({ announcedPeers: ['member'], failedPeers: [] });
