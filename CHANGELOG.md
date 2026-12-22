@@ -4,41 +4,43 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
+## [10.2.3] - 2026-12-22
+
+10.2.3 keeps read graphs on Blazegraph in service while the store is
+busy. A node no longer rebuilds correct read graphs when it cannot read a
+context graph's list of sub-graphs and child context graphs: it pauses
+them and puts them back within seconds. Builds go on when a request
+expires in the store's queue, keep what they copied through store
+failures, and no longer copy a large member graph again because the count
+that ends its copy timed out. Full checks retry an interrupted probe on
+its own. The node UI serves its scripts and styles without slowing down
+on an unusual `Accept-Encoding` header, `dkg index` handles a
+repository without a pnpm workspace, and the standalone MCP server
+starts when `npx` or a global install launches it.
+
+### Added
+
+- `server.json`, `glama.json` and a manual workflow,
+  `publish-mcp-registry.yml`, that list the DKG MCP server
+  (`@origintrail-official/dkg-mcp`) in the MCP Registry and in MCP
+  server directories that read it. The workflow publishes a released
+  version once it is on npm. (#4344)
+
+### Changed
+
+- `dkg index` now indexes a repository without `pnpm-workspace.yaml` as
+  one package, named by its root `package.json`. It reads that source tree
+  once per language and skips dependency and generated folders. Root and
+  document IDs now sit under a namespace for the checkout:
+  `--repository-id <id>` sets one that stays the same across checkouts,
+  and `--legacy-root-ids` keeps the IDs earlier versions published.
+  `dkg context-graph create` and `add-agent` accept both `--agent` and
+  `--allowed-agent`, and a share that cannot reach a member of a curated
+  graph now suggests checking that the allowlist names DKG agent addresses,
+  not wallet addresses. (#4282)
+
 ### Fixed
 
-- A read-graph build can now retry its check for remaining triples when
-  the store queue times out before sending the query. A brief queue delay
-  previously sent the whole build into backoff.
-- A read-graph build now sends a copy or drop batch again when the batch
-  waited too long in the node's store queue and was never sent. Before, one
-  such wait ended the build, and the next one read a large member graph
-  again from its start. Its other steps are taken again the same way, and
-  writes to its member graphs go on between two tries.
-- A read-graph build no longer loses what it copied when the store fails
-  as the build publishes the read graph, or as a later build takes over its
-  progress. Before, two such failures in a row made the next build empty
-  the read graph and start over.
-- Serving the node UI's scripts and styles no longer slows down on an
-  `Accept-Encoding` header with a long run of spaces inside an item: the
-  node now reads each item's weight from the text after its first
-  semicolon. It picks the same encoding as before. (#4301)
-- A read-graph build or removal sizes each batch by the time its own work
-  takes, no longer counting its wait for the read graph while writes to
-  the read graph's member graphs go first. On a node with steady writes,
-  that wait alone kept its batches small. (#4296)
-- Full read-graph checks retry an interrupted member probe separately
-  and recheck any earlier probes invalidated by a write before comparing
-  totals. When a write invalidates the final count, the checker stops
-  issuing queries for that attempt and starts the count over within
-  the existing retry budget.
-- On Blazegraph, a read-graph build no longer copies a large member graph
-  again because the count that ends its copy timed out. The build records
-  that the count is due before it counts, and a later build starts with
-  the count; it copies the graph again only if the count falls short. The
-  count gets 280 seconds or the configured store timeout, whichever
-  is longer. HTTP timeouts still apply. Writes can continue during
-  the count. A node that goes back to an earlier version while a count
-  is due starts that build over.
 - A busy store no longer makes the node rebuild read graphs that are
   correct. After a write that may change which sub-graphs and child context
   graphs a context graph has, as a publish may, the node reads that list
@@ -52,7 +54,44 @@ All notable changes to the DKG V10 node are documented here. The format is based
   write that the store did not answer, until it can no longer change the
   list: before, they could be served without a sub-graph that the store
   registered late. The daemon log says which read graphs paused, came back
-  or were marked dirty, and why, on lines that start with `[read-graph]`.
+  or were marked dirty, and why, on lines that start with `[read-graph]`. (#4308)
+- On Blazegraph, a read-graph build no longer copies a large member graph
+  again because the count that ends its copy timed out. The build records
+  that the count is due before it counts, and a later build starts with
+  the count; it copies the graph again only if the count falls short. The
+  count gets 280 seconds or the configured store timeout, whichever
+  is longer. HTTP timeouts still apply. Writes can continue during
+  the count. A node that goes back to an earlier version while a count
+  is due starts that build over. (#4307)
+- A read-graph build now sends a copy or drop batch again when the batch
+  waited too long in the node's store queue and was never sent. Before, one
+  such wait ended the build, and the next one read a large member graph
+  again from its start. Its other steps are taken again the same way, and
+  writes to its member graphs go on between two tries. (#4309)
+- A read-graph build can now retry its check for remaining triples when
+  the store queue times out before sending the query. A brief queue delay
+  previously sent the whole build into backoff. (#4309)
+- A read-graph build no longer loses what it copied when the store fails
+  as the build publishes the read graph, or as a later build takes over its
+  progress. Before, two such failures in a row made the next build empty
+  the read graph and start over. (#4309)
+- Full read-graph checks retry an interrupted member probe separately
+  and recheck any earlier probes invalidated by a write before comparing
+  totals. When a write invalidates the final count, the checker stops
+  issuing queries for that attempt and starts the count over within
+  the existing retry budget. (#4312)
+- A read-graph build or removal sizes each batch by the time its own work
+  takes, no longer counting its wait for the read graph while writes to
+  the read graph's member graphs go first. On a node with steady writes,
+  that wait alone kept its batches small. (#4296)
+- Serving the node UI's scripts and styles no longer slows down on an
+  `Accept-Encoding` header with a long run of spaces inside an item: the
+  node now reads each item's weight from the text after its first
+  semicolon. It picks the same encoding as before. (#4301)
+- The standalone `dkg-mcp` server now starts when npm launches it
+  through its bin link, as `npx` and global installs do on Linux and
+  macOS. Before, it exited at once without starting. `dkg mcp serve`
+  was not affected. (#4344)
 
 ## [10.2.2] - 2026-12-18
 
