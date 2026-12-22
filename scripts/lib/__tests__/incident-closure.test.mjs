@@ -55,8 +55,32 @@ function copyReplayEvidence(t) {
   }
   const validate = () => validateIncidentClosure(scratch, [row], inventory, options);
   validate();
-  return { scratch, row, receipt, red, green, validate };
+  function update(descriptor, value) {
+    const bytes = JSON.stringify(value);
+    fs.writeFileSync(path.join(scratch, descriptor.file), bytes);
+    descriptor.sha256 = sha256(bytes);
+  }
+  return { scratch, row, receipt, red, green, validate, update };
 }
+
+test('GH-3502 requires both helpers even after rehashing', t => {
+  const { row, receipt, validate, update } = copyReplayEvidence(t);
+  const fixtures = receipt.fixtures;
+  for (const omitted of fixtures) {
+    receipt.fixtures = fixtures.filter(fixture => fixture !== omitted);
+    update(row.proof, receipt);
+    assert.throws(validate, err => err.message.includes('missing replay fixture: ' + omitted.file));
+  }
+});
+
+for (const side of ['red', 'green']) test(`GH-3502 requires its retained ${side} report`, t => {
+  const evidence = copyReplayEvidence(t);
+  const { row, receipt, validate, update } = evidence;
+  delete evidence[side].retainedReport;
+  update(receipt[side], evidence[side]);
+  update(row.proof, receipt);
+  assert.throws(validate, /requires a retained report/);
+});
 
 test('changing only a GH-3502 input or retained report invalidates the proof', t => {
   const { scratch, receipt, red, green, validate } = copyReplayEvidence(t);
@@ -71,20 +95,25 @@ test('changing only a GH-3502 input or retained report invalidates the proof', t
   }
 });
 
-test('a rehashed report must still agree with the selected assertion', t => {
-  const { scratch, receipt, row, green, validate } = copyReplayEvidence(t);
-  const update = (descriptor, value) => {
-    const bytes = JSON.stringify(value);
-    fs.writeFileSync(path.join(scratch, descriptor.file), bytes);
-    descriptor.sha256 = sha256(bytes);
-  };
+for (const [field, bad, error] of [
+  ['file', 'wrong.ts', /wrong proof file/],
+  ['fullName', 'wrong assertion', /proof assertion mismatch/],
+  ['status', 'failed', /wrong proof outcome/],
+  ['success', false, /retained report exit mismatch/],
+  ['extra', true, /exactly the selected test/],
+]) test(`a rehashed retained report with incorrect ${field} fails`, t => {
+  const { scratch, receipt, row, green, validate, update } = copyReplayEvidence(t);
   const retained = JSON.parse(fs.readFileSync(path.join(scratch, green.retainedReport.file), 'utf8'));
-  const selected = retained.testResults.flatMap(suite => suite.assertionResults).find(a => a.fullName === receipt.test.fullName);
-  selected.status = 'failed';
+  const suite = retained.testResults.find(s => s.assertionResults.some(a => a.fullName === receipt.test.fullName));
+  const selected = suite.assertionResults.find(a => a.fullName === receipt.test.fullName);
+  if (field === 'file') suite.name = bad;
+  else if (field === 'success') retained.success = bad;
+  else if (field === 'extra') suite.assertionResults.push(selected);
+  else selected[field] = bad;
   update(green.retainedReport, retained);
   update(receipt.green, green);
   update(row.proof, receipt);
-  assert.throws(validate, /retained report differs from selected assertion/);
+  assert.throws(validate, error);
 });
 
 test('undiscovered and ambiguous detector names cannot close an incident', () => {
@@ -115,22 +144,9 @@ test('incident discovery requires the exact derived suite and title', () => {
 });
 
 test('proof assertion identities cannot extend or truncate the registered title', t => {
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'incident-name-proof-'));
-  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
-  const row = structuredClone(records[0]);
-  const proof = JSON.parse(fs.readFileSync(path.join(root, row.proof.file), 'utf8'));
-  for (const file of [proof.production.file, proof.test.file, proof.red.file, proof.green.file]) {
-    fs.mkdirSync(path.dirname(path.join(scratch, file)), { recursive: true });
-    fs.copyFileSync(path.join(root, file), path.join(scratch, file));
-  }
-  const write = (file, data) => { const bytes = JSON.stringify(data); fs.writeFileSync(path.join(scratch, file), bytes); return sha256(bytes); };
-  proof.test.fullName += ' different assertion';
-  for (const side of ['red', 'green']) {
-    const report = JSON.parse(fs.readFileSync(path.join(scratch, proof[side].file), 'utf8'));
-    report.assertions[0].fullName = proof.test.fullName;
-    proof[side].sha256 = write(proof[side].file, report);
-  }
-  row.proof.sha256 = write(row.proof.file, proof);
+  const { scratch, row, receipt, update } = copyReplayEvidence(t);
+  receipt.test.fullName += ' different assertion';
+  update(row.proof, receipt);
   assert.throws(() => validateIncidentClosure(scratch, [row], inventory, options), /proof tests another detector/);
 });
 

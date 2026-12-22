@@ -11,23 +11,25 @@ export async function liveReplayPair({
   responderActivation?: ReturnType<typeof rfc64RolloutActivation>;
   requesterActivation?: ReturnType<typeof rfc64RolloutActivation>;
 } = {}) {
-  const { startAgent } = replayHarness();
+  const { startAgent, beforeStop } = replayHarness();
   const requester = await startAgent({ name: 'replay-requester', activation: requesterActivation });
   const responder = await startAgent({ name: 'replay-responder', activation: responderActivation });
-  return admittedReplayPair(responder, requester);
+  return { ...admittedReplayPair(responder, requester), beforeStop };
 }
 
 export function replayHarness() {
   const { startAgent, stopAgent, cleanup } = createRfc64RolloutAgentHarness();
   const nodes: DKGAgent['node']['libp2p'][] = [];
+  const releases = new Set<() => void>();
   onTestFinished(async () => {
+    for (const release of releases) release();
     try {
       await cleanup();
       for (const node of nodes) expect(node.status).toBe('stopped');
     } finally { vi.restoreAllMocks(); }
   });
   return {
-    stopAgent,
+    stopAgent, beforeStop: (release: () => void) => { releases.add(release); },
     async startAgent(options: Parameters<typeof startAgent>[0]) {
       const agent = await startAgent(options);
       nodes.push(agent.node.libp2p);

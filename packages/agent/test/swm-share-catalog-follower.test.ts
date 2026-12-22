@@ -92,7 +92,7 @@ function publicGraphs() {
 }
 
 async function reportPair(requesterActivation: ReturnType<typeof rfc64RolloutActivation>) {
-  const { responder, requester, connect } = await liveReplayPair({ requesterActivation, responderActivation: publicGraphs() });
+  const { responder, requester, connect, beforeStop } = await liveReplayPair({ requesterActivation, responderActivation: publicGraphs() });
   for (const agent of [responder, requester]) {
     vi.spyOn(agent, 'prepareRfc64CatalogConnectionReplayV1').mockReturnValue(null);
   }
@@ -128,7 +128,7 @@ async function reportPair(requesterActivation: ReturnType<typeof rfc64RolloutAct
     };
     return { recipients, applied };
   }
-  return { responder, requester, report };
+  return { responder, requester, report, beforeStop };
 }
 
 it('keeps the requester out of direct reports after a remote policy denial and stops both agents', async () => {
@@ -157,43 +157,51 @@ it('keeps the requester out of direct reports after a remote policy denial and s
   expect(await denied.applied()).toEqual([]);
 }, 30_000);
 
-it('delivers reports while admitted catalog replay stalls and after its send fails', async () => {
-  const { responder, requester, report } = await reportPair(publicGraphs());
+async function stallReplay({ responder, requester, beforeStop }: Awaited<ReturnType<typeof reportPair>>) {
   const service = catalog(responder);
   const accepted = service.acceptedPolicySnapshot(networkId, contextGraphId);
   if (!accepted) throw new Error('missing open policy');
   const entered = Promise.withResolvers<void>();
-  let release!: () => void;
-  const stalled = new Promise<void>(resolve => { release = resolve; });
+  const stalled = Promise.withResolvers<void>();
+  beforeStop(stalled.resolve);
   const send = responder.router.send.bind(responder.router);
   vi.spyOn(responder.router, 'send').mockImplementation(async (...args) => {
     if (args[0] !== requester.peerId || args[1] !== RFC64_PUBLIC_CATALOG_HEAD_ANNOUNCEMENT_PROTOCOL_V1) {
       return send(...args);
     }
     entered.resolve();
-    await stalled;
+    await stalled.promise;
     throw new Error('peer unavailable');
   });
-  const queued = vi.spyOn(responder, 'tryQueueRfc64CatalogHeadReplayV1');
+  const queue = responder.tryQueueRfc64CatalogHeadReplayV1.bind(responder);
+  const selected = Promise.withResolvers<ReturnType<typeof queue>>();
+  vi.spyOn(responder, 'tryQueueRfc64CatalogHeadReplayV1').mockImplementation((peer, scope) => {
+    const result = queue(peer, scope);
+    if (peer === requester.peerId && scope.networkId === networkId && scope.contextGraphId === contextGraphId
+      && scope.policyDigest === accepted.policyDigest) selected.resolve(result);
+    return result;
+  });
+  const replay = catalog(requester).requestCatalogHeadReplay({
+    remotePeerId: responder.peerId, networkId, contextGraphId,
+  });
+  const requesterSettled = vi.fn();
+  void replay.then(requesterSettled, requesterSettled);
+  await waitForReplaySend(Promise.all([entered.promise, selected.promise]).then(() => {}), replay);
+  const admission = await selected.promise;
+  if (admission.status !== 'admitted') throw new Error('expected admitted replay');
+  return { replay, requesterSettled, completion: admission.completion, release: stalled.resolve };
+}
+
+it('delivers reports while admitted catalog replay stalls and after its send fails', async () => {
+  const pair = await reportPair(publicGraphs());
+  const { requester, report } = pair;
   const before = await report(contextGraphId, 1);
   expect(before.recipients).toEqual([]);
   expect(await before.applied()).toEqual([]);
+  const { replay, requesterSettled, completion, release } = await stallReplay(pair);
   try {
-    const replay = catalog(requester).requestCatalogHeadReplay({
-      remotePeerId: responder.peerId, networkId, contextGraphId,
-    });
-    const requesterSettled = vi.fn();
-    void replay.then(requesterSettled, requesterSettled);
-    await waitForReplaySend(entered.promise, replay);
-    const index = queued.mock.calls.findIndex(([peer, scope]) =>
-      peer === requester.peerId && scope.networkId === networkId && scope.contextGraphId === contextGraphId
-        && scope.policyDigest === accepted.policyDigest);
-    expect(index).toBeGreaterThanOrEqual(0);
-    const result = queued.mock.results[index];
-    const admission = result?.type === 'return' ? result.value : undefined;
-    if (admission?.status !== 'admitted') throw new Error('expected admitted replay');
     const completionSettled = vi.fn();
-    void admission.completion.then(completionSettled, completionSettled);
+    void completion.then(completionSettled, completionSettled);
     const during = await report(contextGraphId, 2);
     expect(during.recipients).toEqual([requester.peerId]);
     await vi.waitFor(async () => expect(await during.applied()).toEqual(['"Report 2"']), { timeout: 3000 });
@@ -203,7 +211,7 @@ it('delivers reports while admitted catalog replay stalls and after its send fai
     expect(requesterSettled).not.toHaveBeenCalled();
     expect(completionSettled).not.toHaveBeenCalled();
     release();
-    await expect(admission.completion).resolves.toMatchObject({ announced: 0, failed: 1 });
+    await expect(completion).resolves.toMatchObject({ announced: 0, failed: 1 });
     await expect(replay).rejects.toThrow('remote peer could not complete the catalog-head replay request');
     const after = await report(contextGraphId, 3);
     expect(after.recipients).toEqual([requester.peerId]);
