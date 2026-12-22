@@ -57,6 +57,8 @@ test('the manual override finishes installation before launch and an explicit bi
   writeFileSync(join(root, 'npm'), `#!/bin/sh
 set -eu
 grep -qx 'bin-links=true' "$NPM_CONFIG_USERCONFIG"
+if env | grep -qi '^npm_config_global='; then exit 1; fi
+case " $* " in *" --global=false "*) ;; *) exit 1 ;; esac
 while [ "$1" != "--prefix" ]; do shift; done
 prefix="$2"
 shift 2
@@ -65,7 +67,7 @@ mkdir -p "$prefix/node_modules/.bin"
 printf '#!/bin/sh\\necho prepared\\n' > "$prefix/node_modules/.bin/verdaccio"
 chmod +x "$prefix/node_modules/.bin/verdaccio"
 `, { mode: 0o755 });
-  const binary = await prepare({ VERDACCIO_VERSION: '6.11.5' });
+  const binary = await prepare({ VERDACCIO_VERSION: '6.11.5', npm_config_global: 'true', NPM_CONFIG_GLOBAL: 'true' });
   assert.equal(binary, join(root, 'registry-override/node_modules/.bin/verdaccio'));
   assert.equal((await run(binary)).stdout.trim(), 'prepared');
   assert.equal(await prepare({ EDGE_VERDACCIO_BIN: binary, VERDACCIO_VERSION: 'unused' }), binary);
@@ -330,7 +332,7 @@ function observePublishes({ repo, env, manifest, url }) {
   writeFileSync(join(repo, 'npm'), `#!/bin/sh
 set -eu
 if [ "$1" = publish ]; then
-  node "$HOME/observe.cjs" "$3" "$4" "$6"
+  node "$HOME/observe.cjs" "$@"
   exec "$REAL_NPM" "$@"
 fi
 [ "$1" = install ]
@@ -341,12 +343,19 @@ exit 42
 const { appendFileSync, existsSync, readFileSync } = require('node:fs');
 const { execFileSync } = require('node:child_process');
 const { REAL_NPM, REAL_TAR, OBSERVED, CHECKOUT, DKG_HOME } = process.env;
-const [registry, file, tag] = process.argv.slice(2);
+function archive(args) {
+  const matches = args.filter(arg => arg.endsWith('.tgz') && existsSync(arg));
+  require('node:assert/strict').equal(matches.length, 1);
+  return matches[0];
+}
+const args = process.argv.slice(3);
+const file = archive(args);
+require('node:assert/strict').equal(archive([file, ...args.filter(arg => arg !== file)]), file);
 const read = (tool, args) => execFileSync(tool, args, { encoding: 'utf8' }).trim();
 const config = key => read(REAL_NPM, ['config', 'get', key]);
 const packed = JSON.parse(read(REAL_TAR, ['-xOf', file, 'package/package.json']));
 appendFileSync(OBSERVED, JSON.stringify({
-  tag, registry, scoped: config('@origintrail-official:registry'), fallback: config('registry'),
+  version: packed.version, scoped: config('@origintrail-official:registry'), fallback: config('registry'),
   prefix: config('prefix'), userconfig: config('userconfig'), cache: config('cache'),
   home: DKG_HOME, exists: existsSync(DKG_HOME), checkout: readFileSync(CHECKOUT, 'utf8'),
   dependency: packed.dependencies.fixture,
@@ -358,12 +367,12 @@ appendFileSync(OBSERVED, JSON.stringify({
     reset() { for (const file of [receipt, observed]) rmSync(file, { force: true }); },
     verify() {
       const records = readFileSync(observed, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-      assert.deepEqual(records.map(item => item.tag), ['latest', 'edge-update-test']);
+      assert.deepEqual(records.map(item => item.version), ['1.0.0', '1.0.0-edge-update-test.1']);
       for (const record of records) {
         const root = dirname(record.cache);
         assert.equal(dirname(root), env.EDGE_UPDATE_SCRATCH);
         assert.deepEqual(record, {
-          tag: record.tag, registry: url, scoped: url, fallback: url, prefix: join(root, 'npm-global'),
+          version: record.version, scoped: url, fallback: url, prefix: join(root, 'npm-global'),
           userconfig: join(root, '.npmrc'), cache: join(root, 'cache'), home: join(root, 'dkg-home'),
           exists: true, checkout: manifest, dependency: '1.2.3', cli: true,
         });
@@ -499,8 +508,12 @@ else {
   });
   const cancelled = task.then(() => assert.fail('interrupted gate succeeded'), error => error);
   const pid = await interruptWorker(t, task, marker, async () => {
+    const sent = performance.now();
     assert.ok(task.child.kill('SIGTERM'));
     const failure = await cancelled;
+    assert.ok(performance.now() - sent < 10_000, 'SIGTERM must cancel the gate promptly');
+    assert.match(failure.stderr, /AbortError|operation was aborted/i);
+    assert.doesNotMatch(failure.stderr, /gate timed out/i);
     assert.doesNotMatch(failure.stdout, /PASS|\[edge-result\]/);
     assert.equal(running(Number(readFileSync(marker, 'utf8'))), false);
   }, 1200);

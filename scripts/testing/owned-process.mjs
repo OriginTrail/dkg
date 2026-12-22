@@ -2,14 +2,22 @@ import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 
 /** Attach immediately after spawn. Services supply readiness; this utility owns lifetime. */
-export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killTimeoutMs = 2000, kill: terminate, reapOnExit = false } = {}) {
+export function ownProcess(child, options = {}) {
+  // A custom target can outlive the child, e.g. a worker holding a pipe.
+  const target = options.kill
+    ? { signal: options.kill, afterExit: 'signal-on-stop' }
+    : { signal: signal => child.kill(signal), afterExit: 'drain' };
+  return ownTarget(child, target, options);
+}
+
+function ownTarget(child, target, { label = 'Owned child', graceMs = 1200, killTimeoutMs = 2000 }) {
   let stdout = '';
   let stderr = '';
   let spawnError;
   let result;
   let stopping;
   let shutdownError;
-  const kill = terminate ?? (signal => child.kill(signal));
+  const kill = target.signal;
   const capture = (previous, chunk) => (previous + chunk.toString()).slice(-2 * 1024 * 1024);
   const onStdout = (chunk) => { stdout = capture(stdout, chunk); };
   const onStderr = (chunk) => { stderr = capture(stderr, chunk); };
@@ -43,7 +51,7 @@ export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killT
     child.off('error', onError);
     finish(result);
   });
-  if (reapOnExit) child.once('exit', () => {
+  if (target.afterExit === 'reap-group') child.once('exit', () => {
     if (shutdownError) return;
     try { kill('SIGKILL'); }
     catch (cause) { shutdownFailure(cause); }
@@ -94,7 +102,7 @@ export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killT
         // exit precedes close when a descendant inherits a pipe. A caller's
         // group terminator still owns it unless the exit hook already ran.
         const exited = child.exitCode != null || child.signalCode != null;
-        if (result || (exited && (!terminate || reapOnExit))) {
+        if (result || (exited && target.afterExit !== 'signal-on-stop')) {
           await deadline(closed, killTimeoutMs);
           return;
         }
@@ -148,7 +156,7 @@ export function ownProcessGroup(child, options = {}) {
     try { process.kill(-child.pid, signal); }
     catch (error) { if (error.code !== 'ESRCH') throw error; }
   };
-  return ownProcess(child, { kill, ...options, reapOnExit: true });
+  return ownTarget(child, { signal: options.kill ?? kill, afterExit: 'reap-group' }, options);
 }
 
 export class ShutdownError extends Error {}

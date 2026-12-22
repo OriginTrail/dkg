@@ -13,7 +13,7 @@ export const workspaceBinary = fileURLToPath(new URL('../../node_modules/.bin/ve
 function clientEnv(env, root, rc, url) {
   const client = { ...env };
   for (const key of Object.keys(client)) {
-    if (/^npm_config_(registry|userconfig|prefix|cache|globalconfig)$/i.test(key)) delete client[key];
+    if (/^npm_config_(registry|userconfig|prefix|cache|globalconfig|global|location)$/i.test(key)) delete client[key];
   }
   return { ...client, NPM_CONFIG_USERCONFIG: rc, NPM_CONFIG_REGISTRY: url,
     NPM_CONFIG_PREFIX: join(root, 'npm-global'), NPM_CONFIG_CACHE: join(root, 'cache') };
@@ -27,7 +27,7 @@ export async function prepareBinary(root, env, signal) {
     const rc = resolve(root, 'override.npmrc');
     writeFileSync(rc, 'bin-links=true\n');
     signal?.throwIfAborted();
-    const installer = spawnProcessGroup('npm', ['install', '--registry=https://registry.npmjs.org/', '--prefix', prefix,
+    const installer = spawnProcessGroup('npm', ['install', '--global=false', '--registry=https://registry.npmjs.org/', '--prefix', prefix,
       '--ignore-scripts', '--no-fund', '--no-audit', 'verdaccio@' + env.VERDACCIO_VERSION],
     { cwd: prefix, env: clientEnv(env, root, rc, 'https://registry.npmjs.org/'), stdio: ['ignore', 2, 2] },
     { label: 'Verdaccio install' });
@@ -110,40 +110,15 @@ async function runGate(repo) {
   }
 }
 
-async function withRegistry({ root, env, controller, openLog, start }, exercise) {
-  const { signal } = controller;
-  signal.throwIfAborted();
-  const log = openLog(join(root, 'verdaccio.log'));
-  const errors = new Set();
-  let versions;
-  try {
-    log.on('error', error => controller.abort(error));
-    const binary = await prepareBinary(root, env, signal);
-    const { owner, url } = await start({ root, port: Number(env.VERDACCIO_PORT || 4873), binary,
-      env, uplink: env.EDGE_REGISTRY_UPLINK || undefined, signal, log });
-    try {
-      const stages = new AbortController();
-      owner.closed.then(
-        () => stages.abort(new Error('Verdaccio quit during the edge update')),
-        error => stages.abort(error),
-      );
-      const stageSignal = AbortSignal.any([signal, stages.signal]);
-      versions = await exercise(url, stageSignal);
-      stageSignal.throwIfAborted();
-    } catch (error) { errors.add(error); }
-    finally {
-      try { await owner.stop(); }
-      catch (error) {
-        errors.add(error instanceof ShutdownError ? error : new ShutdownError(error.message, { cause: error }));
-      }
-    }
-  } catch (error) { errors.add(error); }
-  finally {
-    try { log.end(); await finished(log); }
-    catch (error) { errors.add(error); }
-  }
-  if (errors.size > 1) throw new AggregateError(errors, 'Registry exercise and cleanup failed');
-  if (errors.size) throw [...errors][0];
+async function exerciseWithRegistry(owner, signal, exercise, options) {
+  const stopped = new AbortController();
+  owner.closed.then(
+    () => stopped.abort(new Error('Verdaccio quit during the edge update')),
+    error => stopped.abort(error),
+  );
+  const lifetime = AbortSignal.any([signal, stopped.signal]);
+  const versions = await exercise({ ...options, signal: lifetime });
+  lifetime.throwIfAborted();
   return versions;
 }
 
@@ -161,14 +136,32 @@ export async function runStages(repo, controller, {
   mkdirSync(parent, { recursive: true });
   const root = mkdtempSync(join(parent, 'dkg-edge-update-'));
   const timer = setTimeout(timeout, Math.max(1, deadline - now()));
-  let versions;
-  try {
-    versions = await withRegistry({ root, env, controller, openLog, start },
-      (url, signal) => exercise({ repo, root, url, ...edgeClient(root, env, url), signal }));
-  } catch (error) {
-    if (error instanceof AggregateError) for (const cause of error.errors) errors.add(cause);
+  let versions, owner, log;
+  const record = error => {
+    if (error instanceof AggregateError && error.errors.length) error.errors.forEach(record);
     else errors.add(error);
-  } finally {
+  };
+  try {
+    signal.throwIfAborted();
+    log = openLog(join(root, 'verdaccio.log'));
+    log.on('error', error => controller.abort(error));
+    const binary = await prepareBinary(root, env, signal);
+    const registry = await start({ root, port: Number(env.VERDACCIO_PORT || 4873), binary,
+      env, uplink: env.EDGE_REGISTRY_UPLINK || undefined, signal, log });
+    owner = registry.owner;
+    const url = registry.url;
+    versions = await exerciseWithRegistry(owner, signal, exercise, { repo, root, url, ...edgeClient(root, env, url) });
+  } catch (error) { record(error); }
+  finally {
+    // Stop the log producer before draining its output and removing its files.
+    try { await owner?.stop(); }
+    catch (error) {
+      record(error instanceof ShutdownError ? error : new ShutdownError(error?.message, { cause: error }));
+    }
+    if (log) {
+      try { log.end(); await finished(log); }
+      catch (error) { record(error); }
+    }
     const retain = env.EDGE_UPDATE_KEEP_SCRATCH === '1' || [...errors].some(error => error instanceof ShutdownError);
     try {
       if (retain) console.log('Kept edge scratch at ' + root);
