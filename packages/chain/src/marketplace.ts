@@ -481,8 +481,8 @@ type AdapterMethod<K extends keyof ChainAdapter> = NonNullable<ChainAdapter[K]>;
  * returns it, so the compiler checks that the adapter implements all of it.
  */
 export interface MarketplaceChainAdapter extends MarketplaceChain {
-  /** Each call opens a fresh block. A retry asks only for released receipt evidence. */
-  settlementSnapshot?(evidence?: ReceiptEvidence): Promise<SettlementView>;
+  /** Open a fresh view by hash, or check the canonical block around each numbered call. */
+  settlementSnapshot?(reference?: SettlementReference): Promise<SettlementView>;
   /** Live reads must use storage bound to the same settlement as budgetLeft. */
   settlementBalances?(): Promise<Pick<MarketplaceChain, 'budgetLeft' | 'budgetUsed'>>;
   getPublishingConvictionAccountInfo: AdapterMethod<'getPublishingConvictionAccountInfo'>;
@@ -686,24 +686,11 @@ export function receiptBatchFaultOf(
   return { groupIndex: args[0]!, itemIndex: name === 'ReceiptFault' ? args[1]! : null, fault };
 }
 
-export type SettlementView = Pick<MarketplaceChain, 'budgetLeft' | 'nonceWord'> & Partial<Pick<MarketplaceChain, 'budgetUsed'>> & {
-  /** Revalidate the balance block if the receipt evidence cannot be read. */
-  verifyCanonical?(): Promise<void>;
+export type SettlementReference = 'hash' | 'number';
+
+/** Every read belongs to one anchored block. Confirm the anchor before using the result. */
+export type SettlementView = Pick<MarketplaceChain, 'budgetLeft' | 'nonceWord' | 'budgetUsed'> & {
+  verifyCanonical(): Promise<void>;
 };
 
 export class SettlementChanged extends Error {}
-
-export type ReceiptEvidence = 'all' | 'released';
-
-/** Retry the entire computation on a fresh view with a stricter evidence policy. */
-export async function withSettlementSnapshot<T>(
-  chain: MarketplaceChainAdapter, read: (view: SettlementView, evidence: ReceiptEvidence) => Promise<T>,
-): Promise<T | undefined> {
-  if (!chain.settlementSnapshot) return;
-  let invalidated: SettlementChanged | undefined;
-  for (const evidence of ['all', 'released'] as const) {
-    try { return await read(await chain.settlementSnapshot(evidence), evidence); }
-    catch (error) { if (error instanceof SettlementChanged) invalidated = error; }
-  }
-  if (invalidated) throw invalidated;
-}

@@ -111,11 +111,13 @@ export class CallBook {
   }
 
   snapshot(epoch: number, budgets: string[]) {
-    const views = budgets.map(key => this.account(key));
-    const charges = views.flatMap(view => [...view.calls.values()]
-      .filter(call => call.epoch === epoch)
-      .map(call => ({ call, value: exposureOf(call), released: !this.unlanded.has(call.callId) })));
-    return { views, charges, current: () => budgets.every((key, i) => views[i] === this.account(key)) };
+    const captured = budgets.map(key => this.account(key));
+    const views = captured.map(({ total, calls }) => ({
+      total,
+      charges: [...calls.values()].filter(call => call.epoch === epoch)
+        .map(call => ({ call, value: exposureOf(call), released: !this.unlanded.has(call.callId) })),
+    }));
+    return { views, current: () => budgets.every((key, i) => captured[i] === this.account(key)) };
   }
 
   /** A new account identity invalidates readers even if the price did not change. */

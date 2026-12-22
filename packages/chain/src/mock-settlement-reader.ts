@@ -23,10 +23,40 @@ export class MockSettlement {
     this.revision++;
   }
 
-  used(budgetKey: string) { return this.spent.get(budgetKey) ?? 0n; }
-  hasNonce(nonceKey: string, nonce: bigint) { return this.nonces.get(nonceKey)?.has(nonce) === true; }
+  private fundingQueue = Promise.resolve();
 
-  land(nonces: Map<string, Set<bigint>>, used: Map<string, bigint>) {
+  /** Keep account debits and the replacement budget array in one transaction. */
+  serializeFunding<T>(apply: () => Promise<T>): Promise<T> {
+    const result = this.fundingQueue.then(apply);
+    this.fundingQueue = result.then(() => {}, () => {});
+    return result;
+  }
+
+  private used(budgetKey: string) { return this.spent.get(budgetKey) ?? 0n; }
+  stageBatch(seller: bigint) {
+    const nonces = new Map<string, Set<bigint>>();
+    const spent = new Map<string, bigint>();
+    return {
+      claim: (id: string, nonce: bigint) => {
+        const key = this.key(id, seller);
+        const staged = nonces.get(key) ?? new Set<bigint>();
+        if (this.nonces.get(key)?.has(nonce) || staged.has(nonce)) return false;
+        nonces.set(key, staged.add(nonce));
+        return true;
+      },
+      count: (id: string, index: number, value: bigint) => {
+        const key = this.key(id, index);
+        const used = spent.get(key) ?? this.used(key);
+        const left = this.funding.get(this.key(id))![index]!.value - used;
+        const counted = value < left ? value : left;
+        spent.set(key, used + counted);
+        return counted;
+      },
+      commit: () => this.land(nonces, spent),
+    };
+  }
+
+  private land(nonces: Map<string, Set<bigint>>, used: Map<string, bigint>) {
     for (const [key, batch] of nonces) {
       const stored = this.nonces.get(key) ?? new Set<bigint>();
       for (const nonce of batch) stored.add(nonce);
@@ -45,7 +75,7 @@ export class MockSettlement {
     return mockNonceWord(this.nonces.get(this.key(id, seller)), word);
   }
 
-  snapshot(): Required<SettlementView> {
+  snapshot(): SettlementView {
     const revision = this.revision;
     const check = () => {
       if (revision !== this.revision) throw new SettlementChanged('Settlement snapshot changed');

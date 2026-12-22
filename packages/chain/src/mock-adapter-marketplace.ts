@@ -264,7 +264,8 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
     return this.fund(request, request.accountId, this.senderOf(opts));
   }
   async topUpFromAccount(subscriptionId: string, additions: ServiceBudget[], planDigest: string, opts?: MarketplaceWriteOptions): Promise<SubscriptionTopUp> {
-    return this.topUp(subscriptionId, additions, planDigest, true, this.senderOf(opts));
+    const buyer = this.senderOf(opts);
+    return this.marketplace.settlement.serializeFunding(() => this.topUp(subscriptionId, additions, planDigest, true, buyer));
   }
   async previewCost(accountId: bigint, value: bigint): Promise<{ cost: bigint; discountBps: number }> {
     const discountBps = (await this.getPublishingConvictionAccountInfo(accountId))?.discountBps ?? 0;
@@ -289,7 +290,8 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
     return this.fund(request, 0n, this.senderOf(opts));
   }
   async topUpFromWallet(subscriptionId: string, additions: ServiceBudget[], planDigest: string, opts?: MarketplaceWriteOptions): Promise<SubscriptionTopUp> {
-    return this.topUp(subscriptionId, additions, planDigest, false, this.senderOf(opts));
+    const buyer = this.senderOf(opts);
+    return this.marketplace.settlement.serializeFunding(() => this.topUp(subscriptionId, additions, planDigest, false, buyer));
   }
   async approveServiceSubscriptionsWallet(amount: bigint, opts?: MarketplaceWriteOptions): Promise<TxResult> {
     this.marketplace.allowances.set(key(this.senderOf(opts)), amount);
@@ -378,8 +380,7 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
     }
     const domain = requestDomain(await this.getEvmChainId(), ADDRESSES.queryInferenceStorage);
     // Checked in full before anything is written: a fault refuses the whole batch.
-    const nonces = new Map<string, Set<bigint>>();
-    const used = new Map<string, bigint>();
+    const staged = this.marketplace.settlement.stageBatch(seller);
     const landed: ReceiptsLanded[] = [];
     const digests: string[] = [];
     groups.forEach((group, g) => {
@@ -391,9 +392,6 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
       if (s.epoch !== epoch) revert('GroupFault', g, FAULT.OutsideEpoch);
       const budget = this.marketplace.settlement.budgets(id)[group.budgetIndex]!;
       const grantEnd = s.accountId === 0n ? Infinity : this.grantEndOf(s.accountId, s.buyer, s.grantNonce);
-      const nonceKey = key(id, seller);
-      const batchNonces = nonces.get(nonceKey) ?? new Set<bigint>();
-      nonces.set(nonceKey, batchNonces);
       const groupDigests: string[] = [];
       let value = 0n;
       group.items.forEach((it, j) => {
@@ -403,8 +401,7 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
         });
         if (recoverSigner(requestDigest, ethers.concat([it.sigR, it.sigVS])) !== s.sessionKey) revert('ReceiptFault', g, j, FAULT.BadSignature);
         if (it.issuedAt >= grantEnd) revert('ReceiptFault', g, j, FAULT.InactiveGrant);
-        if (this.marketplace.settlement.hasNonce(nonceKey, it.nonce) || batchNonces.has(it.nonce)) revert('ReceiptFault', g, j, FAULT.DuplicateNonce);
-        batchNonces.add(it.nonce);
+        if (!staged.claim(id, it.nonce)) revert('ReceiptFault', g, j, FAULT.DuplicateNonce);
         if (it.issuedAt < s.startsAt || it.completedAt < it.issuedAt || it.completedAt > it.expiry || it.completedAt > now) {
           revert('ReceiptFault', g, j, FAULT.OutsideTime);
         }
@@ -418,12 +415,8 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
           requestDigest, resultCommitment: it.resultCommitment, units: it.units, valueWei: it.valueWei, completedAt: it.completedAt,
         }));
       });
-      const budgetKey = key(id, group.budgetIndex);
-      const usedSoFar = used.get(budgetKey) ?? this.marketplace.settlement.used(budgetKey);
-      const left = budget.value - usedSoFar;
-      const counted = value < left ? value : left;
+      const counted = staged.count(id, group.budgetIndex, value);
       if (counted < group.minCounted) revert('GroupFault', g, FAULT.BelowMinCounted);
-      used.set(budgetKey, usedSoFar + counted);
       digests.push(...groupDigests);
       landed.push({
         subscriptionId: group.subscriptionId, budgetIndex: group.budgetIndex, seller, itemCount: group.items.length,
@@ -437,7 +430,7 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
     this.marketplace.signed.set(signedTx, { groups, hash, nonce });
     await opts.onBroadcast?.({ txHash: hash, nonce, wallet, signedTx });
     this.marketplace.sent.set(wallet, nonce + 1);
-    this.marketplace.settlement.land(nonces, used);
+    staged.commit();
     for (const group of landed) this.countServed(seller, epoch, group.subscriptionId, group.counted);
     const batch: ReceiptBatch = {
       ...tx,

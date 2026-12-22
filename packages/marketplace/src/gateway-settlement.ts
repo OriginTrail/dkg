@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { SettlementChanged, withSettlementSnapshot, type SettlementView, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
+import { SettlementChanged, type SettlementView, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
 import type { BuyerLedger } from './buyer-ledger.js';
 import type { HeldReceipt } from './gateway-book.js';
 
@@ -31,6 +31,26 @@ type Budget = { index: number; value: bigint };
 type LedgerSnapshot = ReturnType<BuyerLedger['budgetSnapshot']>;
 type Balance = { left: bigint; credit: bigint; funded: bigint };
 
+// On a fresh, numbered retry, only previously released receipts can offset holds.
+async function withSettlementSnapshot<T>(
+  chain: MarketplaceChainAdapter, read: (view: SettlementView, evidence: 'all' | 'released') => Promise<T>,
+): Promise<T | undefined> {
+  if (!chain.settlementSnapshot) return;
+  let invalidated: SettlementChanged | undefined;
+  for (const reference of ['hash', 'number'] as const) {
+    try {
+      const view = await chain.settlementSnapshot(reference);
+      const result = await read(view, reference === 'hash' ? 'all' : 'released');
+      try { await view.verifyCanonical(); }
+      catch { throw new SettlementChanged('Could not confirm settlement block'); }
+      return result;
+    } catch (error) {
+      if (error instanceof SettlementChanged) invalidated = error;
+    }
+  }
+  if (invalidated) throw invalidated;
+}
+
 async function readBalances(
   chain: MarketplaceChainAdapter, snapshot: LedgerSnapshot, id: string, budgets: readonly Budget[],
 ): Promise<Balance[]> {
@@ -39,10 +59,9 @@ async function readBalances(
   const read = async (reader: SettlementView, evidence: 'all' | 'released'): Promise<Balance[]> => {
     const left = await balances(reader);
     const used = await Promise.all(budgets.map((b, i) =>
-      snapshot.views[i]!.total || left[i]! > b.value ? reader.budgetUsed?.(id, b.index) : undefined));
-    const overlap = new Set(budgets.filter((_, i) => used[i] !== 0n).map(b => b.index));
-    const eligible = snapshot.charges.filter(({ call, released }) =>
-      overlap.has(call.budgetIndex) && (evidence === 'all' || released));
+      snapshot.views[i]!.total || left[i]! > b.value ? reader.budgetUsed(id, b.index) : undefined));
+    const eligible = snapshot.views.flatMap(({ charges }, i) => used[i] === 0n
+      ? [] : charges.filter(({ released }) => evidence === 'all' || released));
     const credit = new Map<number, bigint>();
     try {
       const landed = await usedCalls(reader, eligible.map(charge => charge.call));
@@ -52,8 +71,6 @@ async function readBalances(
     } catch (error) {
       // Discard invalidated balances. An ordinary receipt outage keeps all charges.
       if (error instanceof SettlementChanged) throw error;
-      try { await reader.verifyCanonical?.(); }
-      catch { throw new SettlementChanged('Could not confirm settlement block'); }
     }
     return budgets.map((b, i) => {
       const spent = used[i];
@@ -61,7 +78,7 @@ async function readBalances(
       return { left: left[i]! < funded ? left[i]! : funded, funded, credit: credit.get(b.index) ?? 0n };
     });
   };
-  const live = snapshot.charges.length ? undefined : await balances(chain);
+  const live = snapshot.views.some(view => view.charges.length) ? undefined : await balances(chain);
   if (live?.every((left, i) => left <= budgets[i]!.value)) {
     return live.map((left, i) => ({ left, credit: 0n, funded: budgets[i]!.value }));
   }

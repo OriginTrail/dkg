@@ -29,12 +29,12 @@ it('snapshots a single budget without walking the epoch and invalidates on equal
   const scan = vi.spyOn(book, 'callsOf');
   const first = book.snapshot(1, ['sub:2']);
   expect(scan).not.toHaveBeenCalled();
-  expect(first.charges).toEqual([{ call: rows[2], released: false, value: 90n }]);
+  expect(first.views[0]!.charges).toEqual([{ call: rows[2], released: false, value: 90n }]);
   book.record({ ...rows[2]! });
   expect(first.current()).toBe(false);
   expect(book.callsOf(1)).toEqual(rows);
   book.landed(rows[2]!);
-  expect(book.snapshot(1, ['sub:2']).charges[0]?.released).toBe(true);
+  expect(book.snapshot(1, ['sub:2']).views[0]!.charges[0]?.released).toBe(true);
   book.drop(1, 'sub');
-  expect(book.snapshot(1, ['sub:2']).charges).toEqual([]);
+  expect(book.snapshot(1, ['sub:2']).views[0]!.charges).toEqual([]);
 });

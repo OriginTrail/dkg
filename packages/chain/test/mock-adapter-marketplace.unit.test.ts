@@ -9,7 +9,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { MockChainAdapter } from '../src/mock-adapter.js';
 import {
-  SettlementChanged, withSettlementSnapshot,
+  SettlementChanged,
   SERVICE_CLASS_INFERENCE,
   SERVICE_CLASS_QUERY,
   hashBuyerGrant,
@@ -63,29 +63,13 @@ describe('settlement snapshot selection', () => {
     const { subscriptionId } = await chain.fundFromWallet({
       epoch, sessionKey: SESSION.address, planDigest: PLAN, budgets: [budget(SERVICE_A, 100n * TRAC)],
     });
-    const modes: string[] = [];
-    const balance = await withSettlementSnapshot(chain, async (view, evidence) => {
-      modes.push(evidence);
-      const left = await view.budgetLeft(subscriptionId, 0);
-      if (evidence === 'all') await chain.topUpFromWallet(subscriptionId, [budget(SERVICE_A, 20n * TRAC)], PLAN);
-      await view.verifyCanonical!();
-      return [left, await view.budgetUsed!(subscriptionId, 0)];
-    });
-    expect(modes).toEqual(['all', 'released']);
-    expect(balance).toEqual([120n * TRAC, 0n]);
-  });
-
-  it('restarts an unsupported primary read on a new view', async () => {
-    vi.spyOn(chain, 'settlementSnapshot').mockRejectedValueOnce(new Error('hash reads unsupported'));
-    const read = vi.fn(async (_view: unknown, attempt: string) => attempt);
-    expect(await withSettlementSnapshot(chain, read)).toBe('released');
-    expect(read).toHaveBeenCalledOnce();
-  });
-
-  it('rejects invalidation of both views instead of returning unpinned evidence', async () => {
-    const read = vi.fn(async () => { throw new SettlementChanged('invalidated'); });
-    await expect(withSettlementSnapshot(chain, read)).rejects.toThrow(SettlementChanged);
-    expect(read).toHaveBeenCalledTimes(2);
+    const view = await chain.settlementSnapshot();
+    expect(await view.budgetLeft(subscriptionId, 0)).toBe(100n * TRAC);
+    await chain.topUpFromWallet(subscriptionId, [budget(SERVICE_A, 20n * TRAC)], PLAN);
+    await expect(view.verifyCanonical()).rejects.toThrow(SettlementChanged);
+    const fresh = await chain.settlementSnapshot();
+    expect(await fresh.budgetLeft(subscriptionId, 0)).toBe(120n * TRAC);
+    expect(await fresh.budgetUsed(subscriptionId, 0)).toBe(0n);
   });
 });
 
@@ -162,6 +146,11 @@ describe('mock marketplace: Conviction Account subscriptions', () => {
     expect(await chain.topUpFromAccount(funded.subscriptionId, [budget(SERVICE_A, 100n * TRAC)], PLAN)).toMatchObject({ cost: 80n * TRAC });
 
     await chain.setBuyerLimits(accountId, SIGNER.address, { maxCostPerEpoch: 2_000n * TRAC, expiresAt: terms.expiresAt });
+    await Promise.all([100n, 200n].map(value =>
+      chain.topUpFromAccount(funded.subscriptionId, [budget(SERVICE_A, value * TRAC)], PLAN)));
+    expect((await chain.getBudgets(funded.subscriptionId))[0]!.value).toBe(900n * TRAC);
+    expect(await chain.getSubscription(funded.subscriptionId)).toMatchObject({ value: 900n * TRAC, cost: 720n * TRAC });
+    expect((await chain.currentWindowAllowance(accountId)).baseRemaining).toBe((50_000n * TRAC) / 12n - 720n * TRAC);
     expect((await chain.getGrant(accountId, SIGNER.address))!.maxCostPerEpoch).toBe(2_000n * TRAC);
     await chain.advanceGrantNonce(accountId);
     expect(await chain.grantNonce(accountId)).toBe(2n);
