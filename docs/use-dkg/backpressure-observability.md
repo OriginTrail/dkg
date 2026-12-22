@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: operator+developer
 doc_type: how-to
+description: "Find out why a DKG node is slow: read its store, sync and job queue metrics, see where work is waiting, and decide what to change."
 ---
 
 # Monitor Store and Queue Pressure

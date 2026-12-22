@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Create a Publishing Conviction Account, commit TRAC for discounted publishing, add publishing wallets and see which wallet pays each time."
 ---
 
 # Publishing Conviction

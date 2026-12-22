@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: agent+human
 doc_type: playbook
+description: "Steps for an AI agent to import a Google Open Knowledge Format bundle into the DKG, verify that it's complete and export it again."
 ---
 
 # Work with an OKF bundle

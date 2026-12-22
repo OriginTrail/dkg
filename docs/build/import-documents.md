@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Import a document into a DKG node, check what was extracted, and have your agent answer from it with a source before you share anything."
 ---
 
 # Turn a document into agent knowledge
