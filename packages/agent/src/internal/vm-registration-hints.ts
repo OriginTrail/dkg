@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { rememberBounded } from '../bounded-map.js';
 
-export interface Registration { readonly block?: number; readonly revision: number; readonly minimumCount?: number }
+export interface Registration { readonly block?: number; readonly revision: number; readonly inventory?: Readonly<{ count: number; block: number }> }
 export interface InventoryRead { observed?: Registration }
 interface Entry { registration: Registration; owner?: string; offered: boolean }
 
@@ -21,7 +21,7 @@ export class VmRegistrationHints {
     const latest = Math.max(prior?.registration.block ?? -1, block ?? -1);
     const registration = Object.freeze({
       block: latest < 0 ? undefined : latest, revision: ++this.revision,
-      minimumCount: prior?.registration.minimumCount,
+      inventory: prior?.registration.inventory,
     });
     const entry = { registration, owner: owner ?? prior?.owner, offered: false };
     if (entry.owner) {
@@ -87,12 +87,15 @@ export class VmRegistrationHints {
 
   lookup(id: bigint): Registration | undefined { return this.entry(id)?.registration; }
 
-  recordCount(id: bigint, observed: Registration | undefined, count: number): void {
+  recordCount(id: bigint, observed: Registration | undefined, count: number, block: number | undefined): void {
     const entry = this.entry(id);
-    if (!observed || !entry || !Number.isSafeInteger(count) || count < 0) return;
-    // A newer event still owes a pass, but cannot discard a known inventory floor.
+    if (!observed || !entry || block === undefined || !Number.isSafeInteger(count) || count < 0) return;
     const current = entry.registration;
-    entry.registration = Object.freeze({ ...current, minimumCount: Math.max(current.minimumCount ?? 0, count) });
+    // Keep the earliest block for the same count. Advancing it at every
+    // poll could keep a disputed observation perpetually unconfirmed.
+    if (current.inventory?.count === count) return;
+    if (current.revision !== observed.revision && current.inventory && current.inventory.count > count) return;
+    entry.registration = Object.freeze({ ...current, inventory: Object.freeze({ count, block }) });
   }
 
   acknowledge(id: bigint, observed: Registration | undefined): void {

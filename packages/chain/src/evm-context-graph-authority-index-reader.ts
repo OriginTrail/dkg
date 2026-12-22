@@ -1000,13 +1000,12 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
     const nameHashes = snapshotAuthorityNameHashTargetsV1(rawNameHashes);
     options.signal?.throwIfAborted();
     if (nameHashes.length === 0) return new Map();
-    let block: number | undefined;
     const result = await readFinalizedProjection(operationLabel, options, projection => {
-      block = projection.finalized.number;
-      return projectAuthoritySnapshotsByNameHashesV1(nameHashes, projection);
+      const { complete, value } = projectAuthoritySnapshotsByNameHashesV1(nameHashes, projection);
+      return { complete, value: { snapshots: value, block: projection.finalized.number } };
     }, finalizedNameAbsenceAdmission(operationLabel, options));
-    if (block !== undefined) options.onFinalizedNameLookup?.(block);
-    return result;
+    options.onFinalizedNameLookup?.(result.block);
+    return result.snapshots;
   };
 
   return Object.freeze({

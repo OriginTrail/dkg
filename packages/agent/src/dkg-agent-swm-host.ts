@@ -5048,13 +5048,13 @@ export class SwmHostModeMethods extends DKGAgentBase {
     return {
       getKCCount: async (cg) => {
         const observed = this.vmRegistrationHints?.lookup(cg);
-        const head = await readVmInventoryCount(cg, this.chain, observed);
+        const { count: head, block } = await readVmInventoryCount(cg, this.chain, observed, DKGAgentBase.VM_RECONCILE_CONFIRMATION_DEPTH);
         if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
         if (!Number.isSafeInteger(head) || head < 0) {
           throw new Error(`Invalid on-chain KC count for context graph "${localCgId}": ${head}`);
         }
         if (execution) execution.registration.observed = observed;
-        this.vmRegistrationHints?.recordCount(cg, observed, head);
+        this.vmRegistrationHints?.recordCount(cg, observed, head, block);
         return head;
       },
       getHeadBlock: async () => {

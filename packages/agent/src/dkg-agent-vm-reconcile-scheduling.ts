@@ -12,9 +12,24 @@ const VM_RECONCILE_SYSTEM_CONTEXT_GRAPH_IDS = new Set<string>(
 );
 
 export class VmReconcileSchedulingMethods extends DKGAgentBase {
-  isLiveOnlyVmTarget(this: DKGAgent, id: string): boolean {
-    return isProcessLocalSubscription(this.subscribedContextGraphs.get(id))
+  protected classifyVmReconcileTarget(this: DKGAgent, id: string, catalog: boolean) {
+    const sub = this.subscribedContextGraphs.get(id);
+    if (!sub?.subscribed && !sub?.coreHosted && !catalog) return;
+    if (VM_RECONCILE_SYSTEM_CONTEXT_GRAPH_IDS.has(id) || this.contextGraphRegistrationsInFlight?.has(id)) return;
+    const binding = sub && this.contextGraphBindingState.currentBindingFor(id, sub);
+    // Unbound local creations and accepted off-chain authorities have no VM inventory.
+    if (!binding && this.localContextGraphProvenance.hasLocalCreate(id)) return;
+    if (binding?.bindingKind !== 'authoritative' && this.hasAcceptedRfc64UnregisteredAuthorityV1(id)) return;
+    const bound = catalog || !!binding;
+    if (!bound && !sub?.subscribed) return;
+    const liveOnly = !catalog && isProcessLocalSubscription(sub)
       && !Object.hasOwn(this.config.rfc64CatalogExecutionPlan.selectedAuthority, id);
+    return { bound, liveOnly, binding };
+  }
+
+  isLiveOnlyVmTarget(this: DKGAgent, id: string): boolean {
+    // Catalog-only selections never represent a process-local subscription.
+    return this.classifyVmReconcileTarget(id, false)?.liveOnly === true;
   }
 
   protected selectVmReconcileTargets(this: DKGAgent) {
@@ -29,18 +44,11 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
     const ids = new Set([...this.subscribedContextGraphs.keys()].filter(id => !catalog.has(id)));
     for (const id of catalog) ids.add(id);
     for (const localCgId of ids) {
-      const sub = this.subscribedContextGraphs.get(localCgId);
-      if (!sub?.subscribed && !sub?.coreHosted && !catalog.has(localCgId)) continue;
-      if (VM_RECONCILE_SYSTEM_CONTEXT_GRAPH_IDS.has(localCgId)
-        || this.contextGraphRegistrationsInFlight?.has(localCgId)) continue;
-      const binding = sub && this.contextGraphBindingState.currentBindingFor(localCgId, sub);
-      // Unbound local creations and accepted off-chain authorities have no VM inventory.
-      if (!binding && this.localContextGraphProvenance.hasLocalCreate(localCgId)) continue;
-      if (binding?.bindingKind !== 'authoritative' && this.hasAcceptedRfc64UnregisteredAuthorityV1(localCgId)) continue;
-      const isBound = catalog.has(localCgId) || !!binding;
-      if (!isBound && !sub?.subscribed) continue;
+      const target = this.classifyVmReconcileTarget(localCgId, catalog.has(localCgId));
+      if (!target) continue;
+      const { bound: isBound, binding, liveOnly: isLiveOnly } = target;
       (isBound ? bound : unbound).push(localCgId);
-      if (catalog.has(localCgId) || !this.isLiveOnlyVmTarget(localCgId)) {
+      if (!isLiveOnly) {
         (isBound ? periodicBound : periodicUnbound).push(localCgId);
       } else {
         liveOnly.push(localCgId);
@@ -57,8 +65,7 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
    * This query performs no admission, chain reads, or lifecycle transition.
    */
   isVmReconcileTargetSelected(this: DKGAgent, contextGraphId: string): boolean {
-    const { bound, unbound } = this.selectVmReconcileTargets();
-    return bound.includes(contextGraphId) || unbound.includes(contextGraphId);
+    return this.classifyVmReconcileTarget(contextGraphId, this.isRfc64SelectedVmReconcileTargetAllowed(contextGraphId)) !== undefined;
   }
 
   protected prepareVmReconcileSweep(this: DKGAgent) {

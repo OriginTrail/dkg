@@ -1,5 +1,5 @@
 import type { VmRegistrationHints } from './internal/vm-registration-hints.js';
-import { VmDispatchSources } from './internal/vm-reconcile-dispatch-work.js';
+import { VmDispatchSources, VmLiveRetry } from './internal/vm-reconcile-dispatch-work.js';
 import type { VmReconcileAdmission, VmReconcileDispatchState, VmReconcileDispatchWork } from './internal/vm-reconcile-dispatch-work.js';
 /** Agent-owned admission and scheduling for chain-driven VM reconciliation. */
 import { DeferredVmSweeps, type SweepSlice } from './internal/vm-reconcile-deferred-sweeps.js';
@@ -116,41 +116,33 @@ export class VmReconcileDispatcher<T> {
 
   remember(key: string, discovery?: { block?: number }): void {
     if (this.closed || !this.options.retainLive?.(key)) return;
-    const state = this.stateFor(key);
-    // Speculation cannot downgrade a real event or pending retry.
-    if (!discovery || state.discovery || (!state.liveOwed && state.hold === 'ready' && !this.isInFlight(key))) {
-      state.discovery = discovery;
-    }
-    state.liveOwed = true;
+    this.stateFor(key).retry.observe(discovery);
   }
 
   ready(keys: readonly string[], due: ReadonlySet<string>): string[] {
     const selected = new Set(keys);
-    for (const [key, state] of this.states) {
-      if (!state.liveOwed || selected.has(key)) continue;
-      state.liveOwed = false;
-      if (!this.isInFlight(key) && state.hold === 'ready') this.states.delete(key);
+    for (const [key, { retry }] of this.states) {
+      if (!retry.pending || selected.has(key) || this.isInFlight(key)) continue;
+      retry.forget();
+      if (!retry.needed) this.states.delete(key);
     }
-    return keys.filter(key => {
-      const state = this.states.get(key);
-      return !this.isInFlight(key) && (due.has(key) || state?.liveOwed || state?.hold === 'live-blocked');
-    });
+    return keys.filter(key => !this.isInFlight(key) && (due.has(key) || this.states.get(key)?.retry.needed));
   }
 
   /** Only an admitted, idle timer retry can reopen a failed live pass. */
   protected tryDispatchLive(key: string, origin: 'event' | 'timer' | 'deferred' = 'event'): Promise<T> | undefined {
     const existing = this.states.get(key);
-    if (existing && origin === 'event') existing.discovery = undefined;
-    if (origin === 'event' ? this.states.get(key)?.hold === 'live-blocked' : this.isInFlight(key)) return undefined;
+    if (existing && origin === 'event') this.remember(key);
+    if (origin === 'event' ? existing?.retry.blocked : this.isInFlight(key)) return undefined;
     // A deferred waiter owns the failed pass's hold even if admission is full.
     if (origin === 'deferred') this.releaseLiveHold(key);
     const outcome = this.admit(key, 'live');
     if (!('completion' in outcome)) {
-      if (outcome.kind === 'full') this.remember(key, existing?.discovery);
+      if (outcome.kind === 'full' && !existing?.retry.pending) this.remember(key);
       return undefined;
     }
     // Allow self-continuations. Keep the generation so a fresh failure reinstates the hold.
-    if (origin === 'timer') this.stateFor(key).hold = 'ready';
+    if (origin === 'timer') this.stateFor(key).retry.resume();
     void outcome.completion.catch(() => undefined);
     return outcome.completion;
   }
@@ -161,9 +153,8 @@ export class VmReconcileDispatcher<T> {
     if (!state) return;
     // Record the evidence even while a pass is active. Otherwise that older
     // pass could fail after the rebind and restore the hold over a fresh nudge.
-    state.releaseGeneration += 1;
-    state.hold = 'ready';
-    if (!state.active && !state.pending && !state.trailing && !state.liveOwed) this.states.delete(key);
+    state.retry.rebind();
+    if (!state.active && !state.pending && !state.trailing && !state.retry.needed) this.states.delete(key);
   }
 
   /** Enqueue the reliability path; every periodic sweep gets one failure retry. */
@@ -318,7 +309,7 @@ export class VmReconcileDispatcher<T> {
   private stateFor(key: string): VmReconcileDispatchState<T> {
     let state = this.states.get(key);
     if (!state) {
-      state = { hold: 'ready', releaseGeneration: 0 };
+      state = { retry: new VmLiveRetry() };
       this.states.set(key, state);
     }
     return state;
@@ -364,7 +355,7 @@ export class VmReconcileDispatcher<T> {
 
     const work = this.createQueuedWork(key, source, 'pending');
     if (!work) {
-      if (state.hold === 'ready' && !state.liveOwed) this.states.delete(key);
+      if (!state.retry.needed) this.states.delete(key);
       return { kind: 'full' };
     }
     state.pending = work;
@@ -455,38 +446,20 @@ export class VmReconcileDispatcher<T> {
       const state = this.stateFor(work.key);
       state.active = work;
       this.pauses.started(work.key);
-      if (work.sources.periodic) state.hold = 'ready';
-      const releaseGeneration = state.releaseGeneration;
-      const live = work.sources.live || state.liveOwed;
-      const discovery = state.discovery;
-      state.liveOwed = false;
+      const claim = state.retry.claim(work.sources);
       this.active += 1;
       let failure: unknown;
       void Promise.resolve()
         .then(() => this.run(work.key, work.sources.priority))
         .then(
           (result) => {
-            // Any successful full pass, including an operator-forced recovery,
-            // proves the failed-live hold can be released.
-            state.hold = 'ready';
-            if (state.discovery === discovery) state.discovery = undefined;
-            if (live && this.options.pendingLive?.(result)) this.remember(work.key);
+            claim.complete(claim.live && !!this.options.pendingLive?.(result) && !!this.options.retainLive?.(work.key));
             work.resolve(result);
           },
           (error) => {
             failure = error;
-            // A hold regulates when to retry. Binding evidence can release the
-            // hold before this pass fails without satisfying its obligation.
-            const ruledOut = discovery && state.discovery === discovery && error instanceof ContextGraphNameAbsentError
-              && (discovery.block === undefined || (error.throughBlock !== undefined && error.throughBlock >= discovery.block));
-            if (ruledOut) {
-              state.discovery = undefined;
-              state.hold = 'ready';
-            } else if (live) this.remember(work.key, state.discovery);
+            claim.fail(error, claim.live && !!this.options.retainLive?.(work.key));
             if (work.sources.automatic) {
-              if (!ruledOut && state.releaseGeneration === releaseGeneration) {
-                state.hold = 'live-blocked';
-              }
               try {
                 this.onFailure(work.key, error);
               } catch {
@@ -504,7 +477,7 @@ export class VmReconcileDispatcher<T> {
           state.trailing = undefined;
           if (
             trailing
-            && state.hold === 'live-blocked'
+            && state.retry.blocked
             && trailing.sources.priority === 'live'
             && !trailing.sources.periodic
           ) {
@@ -517,7 +490,7 @@ export class VmReconcileDispatcher<T> {
             state.pending = trailing;
             this.pending.push(trailing);
             this.sortPending();
-          } else if (!trailing && state.hold === 'ready' && !state.liveOwed) {
+          } else if (!trailing && !state.retry.needed) {
             this.states.delete(work.key);
           }
           this.drain();

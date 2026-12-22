@@ -13,7 +13,7 @@ import type {
 import type { ContextGraphReconcileResult } from '../src/vm-reconcile-service.js';
 
 interface TimerInternals {
-  subscribedContextGraphs: Map<string, { subscribed: boolean; onChainId?: string; syncMode?: string; coreHosted?: boolean }>;
+  subscribedContextGraphs: Map<string, { subscribed: boolean; onChainId?: string; syncMode?: string; coreHosted?: boolean; lastReconciledOrdinal?: number }>;
   vmReconcileStartupTimer: ReturnType<typeof setTimeout> | null;
   vmReconcileTimer: ReturnType<typeof setInterval> | null;
   vmReconcileScheduling?: VmReconcileSchedulingRuntime<ContextGraphReconcileResult>;
@@ -128,14 +128,18 @@ it('reconciles a registration seen before binding, then advances its watermark a
     expect(await execute.mock.results[0]!.value).toMatchObject({
       unresolvedOrdinals: 0, headOrdinal: 1, watermarkAfter: 0,
     });
+    head = 101;
+    pinned.mockResolvedValueOnce(0n);
+    await tick();
+    expect(state.subscribedContextGraphs.get('ui')?.lastReconciledOrdinal).toBe(0);
     head = 105;
     await tick();
-    expect(await execute.mock.results[1]!.value).toMatchObject({ watermarkBefore: 0, watermarkAfter: 1 });
-    expect(pinned.mock.calls).toEqual([[42n, 100], [42n, 105]]);
+    expect(await execute.mock.results[2]!.value).toMatchObject({ watermarkBefore: 0, watermarkAfter: 1 });
+    expect(pinned.mock.calls).toEqual([[42n, 100], [42n, 101], [42n, 105]]);
     expect(latest).not.toHaveBeenCalled();
     await tick();
     expect(ordinal).toHaveBeenCalledOnce();
-    expect(execute.mock.calls.map(([, source]) => source)).toEqual(['live', 'live']);
+    expect(execute.mock.calls.map(([, source]) => source)).toEqual(['live', 'live', 'live']);
   } finally { await runtime.close(); await agent.stop(); }
 });
 
@@ -347,6 +351,82 @@ it('offers the ninth unresolved graph while registrations arrive between ticks',
   } finally { await runtime.close(); await agent.stop(); }
 });
 
+it('reconciles the surviving ordinal after a later registration disappears from the old tip', async () => {
+  const chain = new MockChainAdapter();
+  let head = 101;
+  const pinned = vi.fn(async () => head === 101 ? 2n : 1n);
+  Object.assign(chain, { getBlockNumber: async () => head, getContextGraphKCCountAtBlock: pinned });
+  const agent = await DKGAgent.create({ name: 'SurvivingEvent', chainAdapter: chain, rfc64CatalogActivation: { enabled: false } });
+  const state = agent as unknown as TimerInternals;
+  state.subscribedContextGraphs.clear();
+  state.subscribedContextGraphs.set('ui', { subscribed: true, onChainId: '42', syncMode: 'on-demand', lastReconciledOrdinal: 0 });
+  vi.spyOn(agent, 'canReadContextGraph').mockResolvedValue(true);
+  const ordinal = vi.spyOn(agent, 'reconcileChainOrdinal').mockRejectedValue(new Error('tip unavailable'));
+  const runtime = agent.ensureVmReconcileScheduling();
+  try {
+    await agent.handleKARegisteredNudge('42', 1n, createOperationContext('system'), undefined, 100);
+    await runtime.waitForIdle();
+    expect(state.subscribedContextGraphs.get('ui')?.lastReconciledOrdinal).toBe(0);
+    head = 106;
+    ordinal.mockClear().mockResolvedValue({ status: 'reconciled', blockNumber: 100 });
+    state.scheduleVmReconcileSweep();
+    await runtime.waitForIdle();
+    expect(pinned.mock.calls).toEqual([[42n, 101], [42n, 106], [42n, 101]]);
+    expect(ordinal).toHaveBeenCalledOnce();
+    expect(state.subscribedContextGraphs.get('ui')?.lastReconciledOrdinal).toBe(1);
+  } finally { await runtime.close(); await agent.stop(); }
+});
+
+it('only retires an empty finalized batch when the reader covered the observed event', async () => {
+  const chain = new MockChainAdapter();
+  let through = 99;
+  const read = vi.fn(async (_hashes: readonly string[], options?: { onFinalizedNameLookup?: (block: number) => void }) => {
+    options?.onFinalizedNameLookup?.(through);
+    return new Map();
+  });
+  Object.assign(chain, { contextGraphAuthorityIndexRevisionReader: {
+    whenIdle: async () => {}, resolveFinalizedContextGraphAuthoritySnapshotsByNameHashes: read,
+  } });
+  const agent = await DKGAgent.create({ name: 'FinalizedDiscovery', chainAdapter: chain, rfc64CatalogActivation: { enabled: false } });
+  const state = agent as unknown as TimerInternals;
+  state.subscribedContextGraphs.clear();
+  state.subscribedContextGraphs.set('ui', { subscribed: true, syncMode: 'on-demand' });
+  vi.spyOn(agent, 'canReadContextGraph').mockResolvedValue(true);
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const runtime = agent.ensureVmReconcileScheduling();
+  const tick = async () => {
+    vi.setSystemTime(Date.now() + 86_400_000);
+    state.scheduleVmReconcileSweep();
+    await runtime.waitForIdle();
+  };
+  try {
+    await agent.handleKARegisteredNudge('42', 1n, createOperationContext('system'), undefined, 100);
+    await tick();
+    expect(read).toHaveBeenCalledOnce();
+    through = 100;
+    await tick();
+    expect(read).toHaveBeenCalledTimes(2);
+    await tick();
+    expect(read).toHaveBeenCalledTimes(2);
+  } finally { vi.useRealTimers(); await runtime.close(); await agent.stop(); }
+});
+
+it('accepts a surviving registration after the old tip loses a later one to a reorg', async () => {
+  const hints = new VmRegistrationHints(1);
+  hints.observe('42', 100, 'ui');
+  const pinned = vi.fn().mockResolvedValueOnce(2n).mockResolvedValueOnce(1n).mockResolvedValueOnce(2n)
+    .mockResolvedValueOnce(1n).mockResolvedValueOnce(1n);
+  let tip = 101;
+  const chain = { getContextGraphKCCountAtBlock: pinned, getBlockNumber: async () => tip };
+  const read = () => readVmInventoryCount(42n, chain, hints.lookup(42n), 5);
+  const first = await read();
+  hints.recordCount(42n, hints.lookup(42n), first.count, first.block);
+  tip = 106;
+  await expect(read()).rejects.toThrow('fell behind');
+  await expect(read()).resolves.toEqual({ count: 1, block: 106 });
+  expect(pinned.mock.calls.map(([, block]) => block)).toEqual([101, 106, 101, 106, 101]);
+});
+
 it('keeps newer registration evidence across an older pinned read and a failed provider', async () => {
   const hints = new VmRegistrationHints(1);
   const pending = Promise.withResolvers<bigint>();
@@ -356,7 +436,7 @@ it('keeps newer registration evidence across an older pinned read and a failed p
   expect(hints.match('42')).toBe(true);
   expect(hints.match('42')).toBe(false);
   const observed = hints.lookup(42n);
-  const count = () => readVmInventoryCount(42n, chain, hints.lookup(42n));
+  const count = async () => (await readVmInventoryCount(42n, chain, hints.lookup(42n), 5)).count;
   const first = count();
   hints.observe('42', 105);
   hints.observe('42', 102);
@@ -365,7 +445,7 @@ it('keeps newer registration evidence across an older pinned read and a failed p
   hints.acknowledge(42n, observed);
   await expect(count()).rejects.toThrow('tip behind');
   expect(await count()).toBe(2);
-  hints.recordCount(42n, hints.lookup(42n), 2);
+  hints.recordCount(42n, hints.lookup(42n), 2, 105);
   expect(pinned.mock.calls).toEqual([[42n, 103], [42n, 105], [42n, 105]]);
   pinned.mockResolvedValueOnce(1n);
   await expect(count()).rejects.toThrow('fell behind an unfinished registration');

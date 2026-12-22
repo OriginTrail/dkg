@@ -1068,24 +1068,23 @@ describe('VmReconcileDispatcher scheduling', () => {
     } finally { gate.resolve(); await runtime.close(); vi.useRealTimers(); }
   });
 
-  it('prioritizes live work on a mixed timer tick while a full sweep waits for capacity', async () => {
+  it('prioritizes live work on a mixed timer tick and accepts a separate explicit sweep', async () => {
     const gate = Promise.withResolvers<void>();
     const seen: string[] = [];
     const runtime = new VmReconcileSchedulingRuntime(async (key, source) => {
       seen.push(key + '/' + source);
       if (key === 'ui') await gate.promise;
-    }, () => {}, { concurrency: 1, maxPending: 1, periodicBoundBatchSize: 1 });
+    }, () => {}, { concurrency: 1, maxPending: 2, periodicBoundBatchSize: 1 });
     const targets = { periodicBound: ['bound'], periodicUnbound: [], discovery: ['idle'], liveOnly: ['ui', 'idle'],
       liveBindings: new Map<string, string>(), isLifecycleCurrent: () => true };
     runtime.timerTick(targets, new Set(['ui']), () => false);
-    const complete = runtime.completeSweep(['explicit'], [], () => true);
     await Promise.resolve();
     expect(seen).toEqual(['ui/live']);
     gate.resolve();
-    await complete;
     await runtime.waitForIdle();
-    expect(seen).toContain('explicit/periodic');
-    expect(seen.some(id => id.startsWith('idle/'))).toBe(false);
+    expect(seen).toEqual(['ui/live', 'bound/periodic']);
+    await runtime.completeSweep(['explicit'], [], () => true);
+    expect(seen).toEqual(['ui/live', 'bound/periodic', 'explicit/periodic']);
     await runtime.close();
   });
 
@@ -1138,6 +1137,33 @@ describe('VmReconcileDispatcher scheduling', () => {
       await tick();
       expect(attempts).toEqual([0, 50, 10_000]);
     } finally { await runtime.close(); }
+  });
+
+  it('does not consume an event arriving while finalized discovery is in progress', async () => {
+    const gate = Promise.withResolvers<void>();
+    const registrations = new VmRegistrationHints(1);
+    let attempts = 0;
+    const runtime = new VmReconcileSchedulingRuntime(async key => {
+      if (++attempts === 1) {
+        await gate.promise;
+        throw new ContextGraphNameAbsentError(key, 101);
+      }
+    }, () => {});
+    try {
+      registrations.observe('42', 100);
+      runtime.timerTick({ periodicBound: [], periodicUnbound: [], liveOnly: ['x'], liveBindings: new Map(),
+        discovery: ['x'], registrations, isLifecycleCurrent: () => true }, new Set(), () => false);
+      await Promise.resolve();
+      expect(attempts).toBe(1);
+      runtime.triggerLive('x');
+      runtime.triggerLive('x');
+      gate.resolve();
+      await runtime.waitForIdle();
+      expect(attempts).toBe(2);
+      runtime.revisitLiveOnly(['x'], new Set(), () => false);
+      await runtime.waitForIdle();
+      expect(attempts).toBe(2);
+    } finally { gate.resolve(); await runtime.close(); }
   });
 
   it('backs off absent names until their deadline or a fresh binding', async () => {
