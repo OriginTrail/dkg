@@ -74,7 +74,7 @@ function policyDenied(message: string): Rfc64PublicCatalogTransportErrorV1 {
  *
  * The policy is the two sets: a peer in `refused` gets a plain no, and for a peer in
  * `undecidable` the decision cannot be made, as when an identity lookup fails. For a peer in
- * `policyChecks` the transport's pre-send check waits for release.
+ * `holdPolicyCheck` the transport's specified check waits for release.
  */
 export function harness(
   overrides: Partial<Rfc64CatalogHeadDeliveryOptionsV1> & { readonly ackDelayMs?: number } = {},
@@ -87,7 +87,18 @@ export function harness(
   const behaviour = new Map<string, PeerBehaviour>();
   const refused = new Set<string>();
   const undecidable = new Set<string>();
-  const policyChecks = new Map<string, Promise<void>>();
+  type PolicyStage = 'before-send' | 'after-ack';
+  const policyChecks = new Map<string, { stage: PolicyStage; wait: Promise<void> }>();
+  function holdPolicyCheck(peer: string, stage: PolicyStage = 'before-send') {
+    if (policyChecks.has(peer)) throw new Error('Policy check already held for ' + peer);
+    let resume!: () => void;
+    const gate = { stage, wait: new Promise<void>(resolve => { resume = resolve; }) };
+    policyChecks.set(peer, gate);
+    return () => {
+      if (policyChecks.get(peer) === gate) policyChecks.delete(peer);
+      resume();
+    };
+  }
   /** Every peer the policy was asked about without a send, in order. */
   const decisions: string[] = [];
   const inFlightByAuthor = new Map<string, number>();
@@ -144,13 +155,18 @@ export function harness(
   };
   const send: Rfc64CatalogHeadDeliveryOptionsV1['send'] = async (peerId, announcement, sendOptions) => {
     transportCalls.push(peerId);
+    let stage: PolicyStage = 'before-send';
     const reply = await withCurrentRfc64CatalogPolicyV1(
       async () => {
         const check = policyChecks.get(peerId);
-        if (check) await check;
+        if (check?.stage === stage) await check.wait;
         if (!authorizes(peerId)) throw policyDenied('catalog operation is not access-policy authorized');
       },
-      () => exchange(peerId, announcement, sendOptions),
+      async () => {
+        const reply = await exchange(peerId, announcement, sendOptions);
+        stage = 'after-ack';
+        return reply;
+      },
     );
     if (reply === 'denied') throw policyDenied('remote peer denied the catalog-head announcement');
   };
@@ -171,7 +187,7 @@ export function harness(
     behaviour,
     refused,
     undecidable,
-    policyChecks,
+    holdPolicyCheck,
     decisions,
     mostInFlightByAuthor,
   };

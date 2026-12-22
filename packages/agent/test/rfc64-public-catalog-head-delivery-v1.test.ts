@@ -625,8 +625,8 @@ describe('RFC-64 catalog head delivery: one budget, bounded waves', () => {
 
   it('ends a fan-out a moment after its budget although the policy check of a send never answers', async () => {
     vi.useFakeTimers();
-    const { delivery, sends, outcomes, policyChecks } = harness();
-    policyChecks.set('hung-check', new Promise<void>(() => {}));
+    const { delivery, sends, outcomes, holdPolicyCheck } = harness();
+    holdPolicyCheck('hung-check');
 
     delivery.deliver({ announcement: head('1'), peers: ['member', 'hung-check'] });
     await settle();
@@ -655,69 +655,62 @@ describe('RFC-64 catalog head delivery: one budget, bounded waves', () => {
     expect(delivery.pendingScopes).toBe(0);
   });
 
-  it('starts no send while too many sends of earlier fan-outs have not ended', async () => {
+  it('reuses abandoned capacity after both a late rejection and a late acknowledgement', async () => {
     vi.useFakeTimers();
-    const { delivery, sends, outcomes, policyChecks, transportCalls } = harness({ maxAbandonedSends: 2 });
+    const { delivery, sends, outcomes, holdPolicyCheck, transportCalls } = harness({ maxAbandonedSends: 2 });
     let version = 0;
-    const nextHead = () => head(String(++version));
-    const expire = async (peers: string[]) => {
-      delivery.deliver({ announcement: nextHead(), peers });
-      await vi.advanceTimersByTimeAsync(BUDGET_MS + RFC64_CATALOG_HEAD_FANOUT_ABORT_GRACE_MS_V1);
+    async function submit(peers: string[], expires = false) {
+      const before = transportCalls.length;
+      const sent = sends.length;
+      const announcement = head(String(++version));
+      delivery.deliver({ announcement, peers });
       await settle();
-    };
-    const expectSaturated = async () => {
-      const announcement = nextHead();
-      const start = transportCalls.length;
-      delivery.deliver({ announcement, peers: ['member'] });
+      if (expires) await vi.advanceTimersByTimeAsync(BUDGET_MS + RFC64_CATALOG_HEAD_FANOUT_ABORT_GRACE_MS_V1);
       await delivery.whenIdle();
-      expect(transportCalls.slice(start)).toEqual([]);
-      expect(outcomes.find(row => row.announcement.catalogVersion === announcement.catalogVersion)).toMatchObject({
+      expect(delivery.pendingScopes).toBe(0);
+      const outcome = outcomes.at(-1)!;
+      expect(outcome.announcement.catalogVersion).toBe(announcement.catalogVersion);
+      return { started: transportCalls.slice(before), sent: sends.slice(sent).map(row => row.peerId), outcome };
+    }
+
+    async function saturated() {
+      const attempt = await submit(['member']);
+      expect(attempt.started).toEqual([]);
+      expect(attempt.outcome).toMatchObject({
         announcedPeers: [], failedPeers: [{
           peerId: 'member',
           error: 'RFC-64 catalog head sends of earlier fan-outs have not ended: no new send is started',
         }],
       });
-    };
-    async function exerciseSlotRecovery() {
-      const start = transportCalls.length;
-      const holdPolicyCheck = (peer: string) => {
-        const gate = Promise.withResolvers<void>();
-        policyChecks.set(peer, gate.promise);
-        return gate.resolve;
-      };
-      const releaseFirst = holdPolicyCheck('a');
-      const releaseSecond = holdPolicyCheck('b');
-      const releaseReplacement = holdPolicyCheck('c');
+    }
+
+    for (const stage of ['before-send', 'after-ack'] as const) {
+      const first = holdPolicyCheck('a', stage);
+      const second = holdPolicyCheck('b');
+      const replacement = holdPolicyCheck('c');
       try {
-        await expire(['a', 'b']);
-        await expectSaturated();
-        releaseFirst();
+        const pair = await submit(['a', 'b'], true);
+        expect(pair.started).toEqual(['a', 'b']);
+        expect(pair.sent).toEqual(stage === 'after-ack' ? ['a'] : []);
+        expect(pair.outcome.failedPeers).toHaveLength(2);
+        await saturated();
+        first();
         await settle();
-        await expire(['c']);
-        expect(transportCalls.slice(start)).toEqual(['a', 'b', 'c']);
-        await expectSaturated();
+        const reused = await submit(['c'], true);
+        expect(reused.started).toEqual(['c']);
+        expect(reused.sent).toEqual([]);
+        await saturated();
       } finally {
-        releaseFirst();
-        releaseSecond();
-        releaseReplacement();
+        first();
+        second();
+        replacement();
         await settle();
       }
-      expect(sends).toEqual([]);
+      const final = await submit(['member']);
+      expect(final.sent).toEqual(['member']);
+      expect(final.outcome).toMatchObject({ announcedPeers: ['member'], failedPeers: [] });
     }
-    await exerciseSlotRecovery();
-    await exerciseSlotRecovery();
-    const start = transportCalls.length;
-    const announcement = nextHead();
-    delivery.deliver({ announcement, peers: ['member'] });
-    await delivery.whenIdle();
-    expect(transportCalls.slice(start)).toEqual(['member']);
-    expect(sends.map(({ peerId, version }) => [peerId, version])).toEqual([['member', announcement.catalogVersion]]);
-    expect(outcomes.find(row => row.announcement.catalogVersion === announcement.catalogVersion)).toMatchObject({
-      announcedPeers: ['member'], failedPeers: [],
-    });
-    expect(delivery.pendingScopes).toBe(0);
   });
-
   it('takes the times stated for 4, 11 and 64 peers that acknowledge, are refused, stall, or a third each', async () => {
     vi.useFakeTimers();
     // An acknowledging peer answers after 25 ms; a stalled peer never answers.
