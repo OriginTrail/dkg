@@ -1,5 +1,5 @@
 name: Receive the MCP Registry listing
-description: Download the listing that the validate job checked, by artifact ID, and confirm it is the same file and is rendered for the release. Leaves it at $RUNNER_TEMP/listing/server.json. Needs the repository checked out and Node.
+description: Download the listing that the validate job checked, by artifact ID, and confirm it is byte for byte that file and is rendered for the release. Leaves it at $RUNNER_TEMP/listing/server.json. Needs the repository checked out and Node.
 
 inputs:
   artifact-id:
@@ -21,13 +21,11 @@ runs:
         artifact-ids: ${{ inputs.artifact-id }}
         path: ${{ runner.temp }}/listing
 
+    # receive-check.mjs is tested in packages/mcp-dkg/test/mcp-registry.test.ts,
+    # including a same-version file with different bytes.
     - name: Check it is the validated listing
       shell: bash
       env:
         EXPECTED_SHA256: ${{ inputs.sha256 }}
         RELEASE_VERSION: ${{ inputs.version }}
-      run: |
-        set -euo pipefail
-        listing="$RUNNER_TEMP/listing/server.json"
-        echo "$EXPECTED_SHA256  $listing" | sha256sum --check --strict
-        node packages/mcp-dkg/scripts/mcp-registry/verify.mjs "$RELEASE_VERSION" "$listing"
+      run: node packages/mcp-dkg/scripts/mcp-registry/receive-check.mjs "$EXPECTED_SHA256" "$RELEASE_VERSION" "$RUNNER_TEMP/listing/server.json"

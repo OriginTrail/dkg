@@ -1,5 +1,8 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -33,15 +36,15 @@ describe('listing render', () => {
   it('writes the release into the listing and every package version', () => {
     const { listing, npmSpec } = renderServerJson(serverJson, '99.1.2');
     expect(listing.version).toBe('99.1.2');
-    expect(listing.packages?.length).toBeGreaterThan(0);
-    for (const p of listing.packages ?? []) expect(p.version).toBe('99.1.2');
+    expect(listing.packages.length).toBeGreaterThan(0);
+    for (const p of listing.packages) expect(p.version).toBe('99.1.2');
     expect(npmSpec).toBe(`${packageJson.name}@99.1.2`);
   });
 
   it('rewrites every package entry, not only the npm one', () => {
     const withTwo = { ...serverJson, packages: [...(serverJson.packages ?? []), { registryType: 'oci', identifier: 'example/image', version: '1.0.0' }] };
     const { listing } = renderServerJson(withTwo, '99.1.2');
-    expect(listing.packages?.map((p) => p.version)).toEqual(['99.1.2', '99.1.2']);
+    expect(listing.packages.map((p) => p.version)).toEqual(['99.1.2', '99.1.2']);
   });
 
   it.each(['latest', 'next', '^10.2.3', '10.2', 'v10.2.3'])('rejects %s as a version', (v) => {
@@ -66,7 +69,7 @@ describe('publish preflight', () => {
   it('accepts a listing rendered for the release and leaves it untouched', () => {
     const { listing } = renderServerJson(serverJson, '99.1.2');
     const before = JSON.stringify(listing);
-    expect(assertRenderedFor(listing, '99.1.2')).toBe(`${packageJson.name}@99.1.2`);
+    expect(assertRenderedFor(listing, '99.1.2')).toMatchObject({ identifier: packageJson.name, version: '99.1.2' });
     expect(JSON.stringify(listing)).toBe(before);
   });
 
@@ -77,7 +80,7 @@ describe('publish preflight', () => {
 
   it('rejects a listing where one package version differs', () => {
     const { listing } = renderServerJson(serverJson, '99.1.2');
-    const stale = { ...listing, packages: (listing.packages ?? []).map((p) => ({ ...p, version: '99.1.1' })) };
+    const stale = { ...listing, packages: listing.packages.map((p) => ({ ...p, version: '99.1.1' })) };
     expect(() => assertRenderedFor(stale, '99.1.2')).toThrow(/not rendered/);
   });
 
@@ -85,6 +88,88 @@ describe('publish preflight', () => {
     expect(() => assertPromoted({ latest: '10.2.4', canary: '10.2.4' }, 'pkg', '10.2.4')).not.toThrow();
     expect(() => assertPromoted({ latest: '10.2.3', canary: '10.2.4' }, 'pkg', '10.2.4')).toThrow(/not promoted.*latest.*10\.2\.3/);
     expect(() => assertPromoted({ canary: '10.2.4' }, 'pkg', '10.2.4')).toThrow(/unset/);
+  });
+});
+
+const script = (name: string) => fileURLToPath(new URL(`../scripts/mcp-registry/${name}`, import.meta.url));
+const scratch = mkdtempSync(join(tmpdir(), 'dkg-mcp-registry-'));
+afterAll(() => rmSync(scratch, { recursive: true, force: true }));
+const writeListing = (name: string, listing: object) => {
+  const file = join(scratch, name);
+  writeFileSync(file, `${JSON.stringify(listing, null, 2)}\n`);
+  return file;
+};
+const sha256 = (file: string) => createHash('sha256').update(readFileSync(file)).digest('hex');
+// Runs a script without blocking the event loop, so an in-process stub
+// server can answer it.
+const runScript = (args: string[], env: Record<string, string> = {}) =>
+  new Promise<{ status: number | null; stdout: string; stderr: string }>((done) => {
+    const child = spawn(process.execPath, args, { env: { ...process.env, ...env } });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => (stdout += chunk));
+    child.stderr.on('data', (chunk) => (stderr += chunk));
+    child.on('close', (status) => done({ status, stdout, stderr }));
+  });
+
+describe('receive-check.mjs', () => {
+  const { listing } = renderServerJson(serverJson, '99.1.2');
+  const validated = writeListing('validated.json', listing);
+  const digest = sha256(validated);
+
+  it('accepts the validated file for its release', async () => {
+    const run = await runScript([script('receive-check.mjs'), digest, '99.1.2', validated]);
+    expect(run.stderr).toBe('');
+    expect(run.status).toBe(0);
+  });
+
+  it('rejects a same-version file with different bytes', async () => {
+    const changed = writeListing('changed.json', { ...listing, title: 'Changed title' });
+    const run = await runScript([script('receive-check.mjs'), digest, '99.1.2', changed]);
+    expect(run.status).not.toBe(0);
+    expect(run.stderr).toMatch(/not the validated listing/);
+  });
+
+  it('rejects the validated file for another release', async () => {
+    const run = await runScript([script('receive-check.mjs'), digest, '99.1.3', validated]);
+    expect(run.status).not.toBe(0);
+    expect(run.stderr).toMatch(/not rendered for 99\.1\.3/);
+  });
+});
+
+describe('promoted.mjs', () => {
+  // A stub npm registry that records the requested path and serves the
+  // dist-tags given for the test.
+  const requested: string[] = [];
+  let tags: Record<string, string> = {};
+  const registry = createServer((req, res) => {
+    requested.push(req.url ?? '');
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify(tags));
+  });
+  const listingFile = writeListing('promoted.json', renderServerJson(serverJson, '10.2.4').listing);
+  const promoted = async (distTags: Record<string, string>) => {
+    tags = distTags;
+    requested.length = 0;
+    if (!registry.listening) await new Promise<void>((ready) => registry.listen(0, '127.0.0.1', ready));
+    const { port } = registry.address() as AddressInfo;
+    return runScript([script('promoted.mjs'), listingFile], { npm_config_registry: `http://127.0.0.1:${port}/` });
+  };
+  afterAll(() => registry.close());
+  const expectedPath = `/-/package/${packageJson.name.replace('/', '%2F')}/dist-tags`;
+
+  it('passes when "latest" is the listed version', async () => {
+    const run = await promoted({ latest: '10.2.4', canary: '10.2.4' });
+    expect(run.stderr).toBe('');
+    expect(run.status).toBe(0);
+    expect(requested).toEqual([expectedPath]);
+  });
+
+  it('fails when the listed version is only on canary', async () => {
+    const run = await promoted({ latest: '10.2.3', canary: '10.2.4' });
+    expect(run.status).not.toBe(0);
+    expect(run.stderr).toMatch(/10\.2\.4 is not promoted: npm dist-tag "latest" is 10\.2\.3/);
+    expect(requested).toEqual([expectedPath]);
   });
 });
 

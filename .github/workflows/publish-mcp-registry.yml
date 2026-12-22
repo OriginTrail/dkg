@@ -1,8 +1,9 @@
 # Lists @origintrail-official/dkg-mcp in the official MCP Registry
 # (https://registry.modelcontextprotocol.io) as io.github.OriginTrail/dkg.
 #
-# On pull requests that touch the listing it only validates and rehearses
-# the hand-off between jobs. Nothing is signed in or published.
+# On pull requests that touch the listing it validates, rehearses the
+# hand-off between jobs and probes the pinned publisher. Nothing is signed in
+# or published.
 #
 # To publish, run it by hand from main after a release is on npm and
 # promoted to the "latest" dist-tag: Actions, "Publish to MCP Registry", Run
@@ -14,16 +15,19 @@
 # - validate: renders the listing once from the checked-out server.json and
 #   the version (render.mjs writes it into every version field), validates
 #   it, and uploads it as an artifact with its SHA-256.
-# - handoff (pull requests): downloads that artifact by ID exactly as smoke
-#   and publish do, and checks it arrived unchanged.
-# - smoke (release runs): receives the artifact, requires the version to be
-#   on npm "latest", waits for it on npm, and starts the npm package the
-#   listing names with `npx`, as MCP clients do, requiring a clean MCP
-#   initialize and ping. It runs npm code, so it has no OIDC permission.
-# - publish (release runs, after smoke): receives the same artifact and
-#   publishes it. It installs nothing and runs no npm code. It is the only
-#   job that can request the OIDC token, which it uses to sign in, so it
-#   needs no token or secret.
+# - publisher-probe (pull requests): checks that the pinned mcp-publisher
+#   still rejects a listing without a name, with the registry's diagnostic.
+# - smoke: receives the artifact by ID and checks it is the validated file.
+#   On a pull request that is all (a rehearsal of the hand-off). On a release
+#   run it then requires the version on npm "latest", waits for it on npm
+#   and starts the npm package the listing names with `npx`, as MCP clients
+#   do, requiring a clean MCP initialize and ping. It runs npm code, so it
+#   has no OIDC permission.
+# - publish (release runs, after smoke): receives the same artifact, checks
+#   npm "latest" again (a rerun may come later) and publishes it. It
+#   installs nothing and runs no npm code. It is the only job that can
+#   request the OIDC token, which it uses to sign in, so it needs no token
+#   or secret.
 name: Publish to MCP Registry
 on:
   pull_request:
@@ -33,6 +37,7 @@ on:
       - 'packages/mcp-dkg/scripts/mcp-registry/**'
       - '.github/actions/setup-mcp-publisher/**'
       - '.github/actions/receive-mcp-listing/**'
+      - '.github/actions/smoke-mcp-listing/**'
       - '.github/workflows/publish-mcp-registry.yml'
   workflow_dispatch:
     inputs:
@@ -73,27 +78,6 @@ jobs:
       - name: Validate server.json
         run: ./mcp-publisher validate server.json
 
-      # Requires a registry diagnostic located at the name field, so a file or
-      # network error can't pass as a rejection. mcp-publisher sends a missing
-      # name as an empty string, which the registry rejects at "body.name".
-      - name: Check that a server.json without a name is rejected
-        run: |
-          set -euo pipefail
-          jq 'del(.name)' server.json > "$RUNNER_TEMP/broken-server.json"
-          # The validate call is expected to fail: capture its exit code
-          # instead of letting `set -e` end the step.
-          status=0
-          output=$(./mcp-publisher validate "$RUNNER_TEMP/broken-server.json" 2>&1) || status=$?
-          echo "$output"
-          if [ "$status" -eq 0 ]; then
-            echo "mcp-publisher accepted a server.json without a name" >&2
-            exit 1
-          fi
-          if ! grep -qF '"location":"body.name"' <<<"$output"; then
-            echo "mcp-publisher failed, but not with a registry diagnostic for the name field" >&2
-            exit 1
-          fi
-
       - name: Render and validate the listing
         id: render
         run: |
@@ -113,8 +97,7 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
-  handoff:
-    needs: validate
+  publisher-probe:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -125,19 +108,34 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+      - uses: ./.github/actions/setup-mcp-publisher
         with:
-          node-version: 22
+          version: ${{ env.MCP_PUBLISHER_VERSION }}
 
-      - uses: ./.github/actions/receive-mcp-listing
-        with:
-          artifact-id: ${{ needs.validate.outputs.listing-artifact-id }}
-          sha256: ${{ needs.validate.outputs.listing-sha256 }}
-          version: ${{ env.RELEASE_VERSION }}
+      # Requires a registry diagnostic at the name field, parsed from the
+      # registry's JSON response, so a file or network error can't pass as a
+      # rejection. mcp-publisher sends a missing name as an empty string.
+      - name: Check that a server.json without a name is rejected
+        run: |
+          set -euo pipefail
+          jq 'del(.name)' server.json > "$RUNNER_TEMP/broken-server.json"
+          # The validate call is expected to fail: capture its exit code
+          # instead of letting `set -e` end the step.
+          status=0
+          output=$(./mcp-publisher validate "$RUNNER_TEMP/broken-server.json" 2>&1) || status=$?
+          echo "$output"
+          if [ "$status" -eq 0 ]; then
+            echo "mcp-publisher accepted a server.json without a name" >&2
+            exit 1
+          fi
+          if ! sed -n 's/^.*server returned status 422: //p' <<<"$output" | jq -e 'any(.errors[]; .location == "body.name")' > /dev/null; then
+            echo "mcp-publisher failed, but not with a registry diagnostic for the name field" >&2
+            exit 1
+          fi
 
   smoke:
     needs: validate
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -157,27 +155,14 @@ jobs:
           sha256: ${{ needs.validate.outputs.listing-sha256 }}
           version: ${{ env.RELEASE_VERSION }}
 
-      # A canary-only version must not be listed before promotion.
-      - name: Check the release is on npm "latest"
-        run: node packages/mcp-dkg/scripts/mcp-registry/promoted.mjs "$RUNNER_TEMP/listing/server.json"
-
+      # Pull requests stop here. The release phase follows.
       - uses: ./.github/actions/setup-mcp-publisher
+        if: github.event_name == 'workflow_dispatch'
         with:
           version: ${{ env.MCP_PUBLISHER_VERSION }}
 
-      # Exact versions only (no dist-tags or ranges).
-      - name: Wait for the release on npm
-        run: ./mcp-publisher wait-for-npm --timeout 5m "$RUNNER_TEMP/listing/server.json"
-
-      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
-
-      # The check uses the MCP SDK that dkg-mcp depends on, from the
-      # workspace lockfile.
-      - name: Install the dkg-mcp dependencies
-        run: pnpm install --frozen-lockfile --ignore-scripts --filter @origintrail-official/dkg-mcp
-
-      - name: Check that npx starts the listed package
-        run: node packages/mcp-dkg/scripts/mcp-registry/smoke.mjs "$RUNNER_TEMP/listing/server.json"
+      - uses: ./.github/actions/smoke-mcp-listing
+        if: github.event_name == 'workflow_dispatch'
 
   publish:
     needs: [validate, smoke]
@@ -192,7 +177,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # Node runs only the dependency-free verify.mjs. Nothing is installed.
+      # Node runs only the dependency-free scripts. Nothing is installed.
       - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
         with:
           node-version: 22
@@ -202,6 +187,11 @@ jobs:
           artifact-id: ${{ needs.validate.outputs.listing-artifact-id }}
           sha256: ${{ needs.validate.outputs.listing-sha256 }}
           version: ${{ env.RELEASE_VERSION }}
+
+      # Checked again here because this job can be rerun on its own later,
+      # after "latest" may have moved.
+      - name: Check the release is still on npm "latest"
+        run: node packages/mcp-dkg/scripts/mcp-registry/promoted.mjs "$RUNNER_TEMP/listing/server.json"
 
       - uses: ./.github/actions/setup-mcp-publisher
         with:

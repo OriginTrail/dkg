@@ -5,19 +5,32 @@
 // deadline to each request and rejects a request if the server exits.
 // Anything on stdout that isn't a valid JSON-RPC message (the SDK reports it
 // as a transport error) fails the check too. stderr is passed through, so
-// ordinary server logging is fine.
+// ordinary server logging is fine. Types are checked JSDoc.
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
+/**
+ * @typedef {object} InitializeCheckOptions
+ * @property {string} command Executable to start, for example `npx` or `process.execPath`.
+ * @property {string[]} [args]
+ * @property {Record<string, string>} [env] Added to the current environment.
+ * @property {number} [timeoutMs] Deadline for each MCP request (initialize, then ping). Default 120000.
+ */
+
+/**
+ * @param {InitializeCheckOptions} options
+ * @returns {Promise<NonNullable<ReturnType<Client['getServerVersion']>>>}
+ */
 export async function checkInitialize({ command, args = [], env = {}, timeoutMs = 120_000 }) {
   const label = [command, ...args].join(' ');
   const transport = new StdioClientTransport({
     command,
     args,
-    env: { ...process.env, ...env },
+    env: /** @type {Record<string, string>} */ ({ ...process.env, ...env }),
     stderr: 'inherit',
   });
   const client = new Client({ name: 'dkg-mcp-registry-check', version: '1.0.0' });
+  /** @type {Error[]} */
   const transportErrors = [];
   client.onerror = (err) => transportErrors.push(err);
   try {
