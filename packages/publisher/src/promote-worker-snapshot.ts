@@ -7,14 +7,12 @@ import { ACTIVE_PROMOTE_STATES, PROMOTE_PAYLOAD, PROMOTE_STATE, comparePromoteJo
   expectBindings, literal, jobSubject, knownPromoteJob } from './async-promote-queue-utils.js';
 
 export function workerRecord(subject: string, record: Parameters<typeof assessPromoteRecord>[1]) {
-  const { workerMatches: matches, payloads } = assessPromoteRecord(subject, record);
+  const { conflict, workerMatches: matches, payloads } = assessPromoteRecord(subject, record);
   const readable = payloads.map(knownPromoteJob).filter((job): job is PromoteJob => job !== null);
   const job = readable[0];
   if (matches && job) return { job, readable };
-  const reason: PromoteRecordInspection['reason'] = record.states.size > 1 ? 'conflicting-states'
-    : record.payloads.size > 1 ? 'conflicting-payloads'
-    : !job ? 'unreadable-payload'
-    : subject !== jobSubject(job.jobId) ? 'subject-mismatch' : 'state-mismatch';
+  const reason: PromoteRecordInspection['reason'] = conflict ?? (!job ? 'unreadable-payload'
+    : subject !== jobSubject(job.jobId) ? 'subject-mismatch' : 'state-mismatch');
   return { inspection: { subject, reason }, readable };
 }
 
@@ -49,7 +47,8 @@ export async function readWorkerSnapshot(store: TripleStore, graphUri: string, s
 }
 
 export interface RecoveryWork {
-  collect?(records: readonly PromoteRecordInspection[], coverage: 'active' | 'running'): void;
+  collect?(records: readonly PromoteRecordInspection[]): void;
+  complete?(scope: 'active' | 'running'): void;
   observe(job: PromoteJob): void;
   recover(job: PromoteJob, now: number): Promise<'reclaimed' | 'abandoned' | 'pending'>;
 }
@@ -57,7 +56,8 @@ export interface RecoveryWork {
 export function leaseReconciliation(store: TripleStore, graph: string, leases: PromoteLeaseSchedule, now: number, work: RecoveryWork) {
   const read = async (scope: 'active' | 'running') => {
     const snapshot = await readWorkerSnapshot(store, graph, scope);
-    work.collect?.(snapshot.inspection, scope);
+    work.collect?.(snapshot.inspection);
+    work.complete?.(scope);
     for (const job of snapshot.jobs) work.observe(job);
     return snapshot;
   };

@@ -27,7 +27,7 @@ import {
   DEFAULT_PROMOTE_CONTROL_GRAPH_URI, PROMOTE_ENQUEUED_AT, PROMOTE_STATE, PROMOTE_PAYLOAD, expectBindings, comparePromoteJobs, integer, jobSubject, serializeJobRecord, uniquenessLookupKeys,
 } from '../src/async-promote-queue-utils.js';
 import { isAutomaticallyRecoverablePostCommitFailure, promoteFailureTransition } from '../src/async-promote-recovery-policy.js';
-import { POST_COMMIT_MARKERS } from '../src/promote-post-commit-sweep.js';
+import { POST_COMMIT_MARKERS } from '../src/promote-replay-reader.js';
 import { PROMOTE_POST_COMMIT_FAILURE_MESSAGE } from '../src/promote-replay-safety.js';
 import {
   LANES, POST_COMMIT_ERRORS, SPELLINGS, STATES, expectedSweep, failedPopulation, population, respell, selectorPopulation, tiedContenders, walkPages,
@@ -962,14 +962,26 @@ describe('the post-commit sweep reads only its candidates and decides them as be
           .jobQuads.find(quad => quad.predicate === PROMOTE_PAYLOAD)!);
       await seedShareRows(raw, [failed('disputed', 1), failed('valid', 2)]);
       if (phase === 'discovery') await raw.insert(alternatives);
+      const states = Array.from({ length: 7 }, (_, n) => ({
+        graph, subject, predicate: PROMOTE_STATE, object: JSON.stringify('unexpected-' + n),
+      }));
+      if (phase === 'discovery') await raw.insert(states);
       const sizes: number[] = [];
+      const intermediate: number[] = [];
       let changed = false;
       const tapped = tapStore(raw, {
         before: async call => {
-          if (changed || call.source !== 'publisher.asyncPromote.recoverPostCommit.payloads') return;
-          changed = true;
-          if (phase === 'discovery') await raw.delete(alternatives);
-          else await raw.insert(alternatives);
+          if (!call.source?.startsWith('publisher.asyncPromote.recoverPostCommit') || !call.text) return;
+          if (!changed && call.source.endsWith('.payloads')) {
+            changed = true;
+            if (phase === 'discovery') await raw.delete([...alternatives, ...states]);
+            else await raw.insert([...alternatives, ...states]);
+          }
+          // Run the production WHERE before grouping. A join instead of the
+          // independent predicate branches would multiply states by payloads.
+          const where = call.text.slice(call.text.indexOf('WHERE'), call.text.lastIndexOf('GROUP BY'));
+          const rows = expectBindings(await raw.query(`SELECT ?job ?s ?p ${where}`));
+          intermediate.push(rows.filter(row => row.job === subject).length);
         },
         after: (call, result) => {
           if (call.source?.startsWith('publisher.asyncPromote.recoverPostCommit') && result.type === 'bindings') {
@@ -984,7 +996,8 @@ describe('the post-commit sweep reads only its candidates and decides them as be
       const events = await queue.recoverPostCommitFailures(record => { seen.push(record); });
       expect(changed).toBe(true);
       expect(sizes).toEqual([2, phase === 'discovery' ? 1 : 2]);
-      expect(seen).toEqual([{ subject, reason: 'conflicting-payloads' }]);
+      expect(intermediate).toEqual(phase === 'discovery' ? [81 + 8, 0] : [2, 81 + 8]);
+      expect(seen).toEqual([{ subject, reason: 'conflicting-states' }]);
       expect(events.map(event => event.jobId)).toEqual(['valid']);
       if (phase === 'decision') await raw.delete(alternatives);
       expect(await storedAs(raw, 'disputed')).toMatchObject({ state: 'failed' });

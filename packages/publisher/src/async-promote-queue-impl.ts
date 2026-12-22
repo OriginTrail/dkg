@@ -331,14 +331,14 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
     if (!workerId || typeof workerId !== 'string') {
       throw new Error('workerId is required');
     }
-    return this.inspections.run('claim', collect => this.withMutationLock('claimNext', async () => {
+    return this.inspections.run('claim', scan => this.withMutationLock('claimNext', async () => {
       await this.ensureGraph();
       if (this.paused) return null;
 
       const now = this.now();
       const { idle, checkRunning } = this.leases.plan(now, !!this.workScheduler);
       const leases = leaseReconciliation(this.store, this.graphUri, this.leases, now, {
-        ...this.recovery, collect: (records, scope) => collect(records, scope === 'active' ? 'complete' : 'partial'),
+        ...this.recovery, collect: scan.collect, complete: scope => { if (scope === 'active') scan.complete(); },
       });
       const recovered = checkRunning && (await leases.recoverRunning()).changed;
       if (idle && !recovered) return null;
@@ -449,9 +449,9 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
 
   // Startup and expired leases
   async recoverOnStartup(onInspection?: PromoteInspectionObserver): Promise<PromoteRecoverySummary> {
-    return this.inspections.run('startup', collect => this.withMutationLock('recoverOnStartup', async () => {
+    return this.inspections.run('startup', scan => this.withMutationLock('recoverOnStartup', async () => {
       await this.ensureGraph();
-      const leases = leaseReconciliation(this.store, this.graphUri, this.leases, this.now(), { ...this.recovery, collect: records => collect(records, 'complete') });
+      const leases = leaseReconciliation(this.store, this.graphUri, this.leases, this.now(), { ...this.recovery, collect: scan.collect, complete: scan.complete });
       return (await leases.recoverRunning()).summary;
     }), onInspection);
   }
@@ -526,8 +526,8 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
 
   /** Requeue terminal post-commit failures for the publisher's idempotent replay (promote-post-commit-sweep.ts). */
   async recoverPostCommitFailures(onInspection?: PromoteInspectionObserver): Promise<PromotePostCommitRecoveryEvent[]> {
-    return this.inspections.run('replay', collect => sweepPostCommitFailures(this.listing, {
-      collect: (records, coverage) => collect(records, coverage), backoff: this.backoff, write: job => this.writeJob(job),
+    return this.inspections.run('replay', scan => sweepPostCommitFailures(this.listing, {
+      ...scan, backoff: this.backoff, write: job => this.writeJob(job),
       ownedElsewhere: async job => (await this.findActiveConflict(this.conflictLookupForStoredJob(job), job.jobId)) !== null,
     }), onInspection);
   }

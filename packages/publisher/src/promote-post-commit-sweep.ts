@@ -1,10 +1,10 @@
-import type { PromoteRecordInspection, PromoteJob, PromotePostCommitRecoveryEvent } from './async-promote-queue-types.js';
-import { PROMOTE_STATE, PROMOTE_PAYLOAD, PROMOTE_ENQUEUED_AT, literal, comparePromoteJobs, postCommitRecoveryExhaustedReason, type PromoteReadyOrder } from './async-promote-queue-utils.js';
+import type { PromoteJob, PromotePostCommitRecoveryEvent } from './async-promote-queue-types.js';
+import { comparePromoteJobs, postCommitRecoveryExhaustedReason, type PromoteReadyOrder } from './async-promote-queue-utils.js';
 import { isAutomaticallyRecoverablePostCommitFailure } from './async-promote-recovery-policy.js';
-import { readReplayPage, readConsistentFailures } from './promote-replay-reader.js';
+import { readReplayDiscovery, readConsistentFailures } from './promote-replay-reader.js';
 import { type PromoteListingHost } from './promote-job-page.js';
 import type { PromoteJobCursor } from './promote-list-cursor.js';
-import { PROMOTE_POST_COMMIT_FAILURE_CODE, PROMOTE_POST_COMMIT_FAILURE_MESSAGE } from './promote-replay-safety.js';
+import type { InspectionScan } from './promote-record-inspection.js';
 
 /**
  * The post-commit recovery sweep (OT-RFC-73 P8a). A post-commit failure is recorded only after the exact SWM replace was
@@ -35,19 +35,7 @@ import { PROMOTE_POST_COMMIT_FAILURE_CODE, PROMOTE_POST_COMMIT_FAILURE_MESSAGE }
  */
 
 export const POST_COMMIT_SWEEP_PAGE_SIZE = 50;
-/** The two spellings of the producer's marker in a payload (JSON text): the code, and the message of rows written before the code existed. */
-export const POST_COMMIT_MARKERS = [PROMOTE_POST_COMMIT_FAILURE_CODE, JSON.stringify(PROMOTE_POST_COMMIT_FAILURE_MESSAGE).slice(1, -1)] as const;
-async function discoveryPage(host: PromoteListingHost, pageSize: number, cursor?: PromoteJobCursor) {
-  const read = { cursor, pageSize };
-  return readReplayPage(host, [
-    `?job <${PROMOTE_STATE}> ?state ; <${PROMOTE_ENQUEUED_AT}> ?enq ; <${PROMOTE_PAYLOAD}> ?payload .`,
-    `VALUES ?state { "failed" }`,
-    `FILTER (${POST_COMMIT_MARKERS.map(text => `CONTAINS(STR(?payload), ${literal(text)})`).join(' || ')})`,
-  ], read);
-}
-
-export interface PostCommitSweepOps {
-  collect(records: readonly PromoteRecordInspection[], coverage: 'partial' | 'complete'): void;
+export interface PostCommitSweepOps extends InspectionScan {
   readonly backoff: (attemptCount: number) => number;
   /** Whether another active job owns the failed job's assertion (the in-hold conflict lookup). */
   ownedElsewhere(job: PromoteJob): Promise<boolean>;
@@ -60,8 +48,8 @@ export async function sweepPostCommitFailures(host: PromoteListingHost, ops: Pos
   let cursor: PromoteJobCursor | undefined;
   do {
     cursor = await host.locked('sweepCandidates', async () => {
-      const page = await discoveryPage(host, pageSize, cursor);
-      ops.collect(page.inspection, page.next ? 'partial' : 'complete');
+      const page = await readReplayDiscovery(host, pageSize, cursor);
+      ops.collect(page.inspection);
       for (const job of page.jobs) {
         // Settle every consistent admission before ranking competing failures.
         host.observe(job);
@@ -71,6 +59,7 @@ export async function sweepPostCommitFailures(host: PromoteListingHost, ops: Pos
       return page.next;
     });
   } while (cursor);
+  ops.complete();
   const candidates = [...found.values()].sort(comparePromoteJobs);
   // Decide: `pageSize` candidates per hold, in that order, each on the row as the hold reads it (a candidate that left the failed state since is not touched).
   const events: PromotePostCommitRecoveryEvent[] = [];
@@ -79,7 +68,7 @@ export async function sweepPostCommitFailures(host: PromoteListingHost, ops: Pos
     await host.locked('sweepDecisions', async () => {
       const now = host.now();
       const { jobs, inspection } = await readConsistentFailures(host.store, host.graphUri, turn.map(row => row.jobId));
-      ops.collect(inspection, 'partial');
+      ops.collect(inspection);
       for (const job of jobs) {
         host.observe(job);
         if (!isAutomaticallyRecoverablePostCommitFailure(job)) continue;

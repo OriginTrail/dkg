@@ -2,26 +2,30 @@
 import type { PromoteRecordInspection, PromoteInspectionObserver } from './async-promote-queue-types.js';
 
 const sources = { startup: 'recoverOnStartup', claim: 'claimNext', replay: 'recoverPostCommitFailures' } as const;
-type Collect = (records: readonly PromoteRecordInspection[], coverage: 'partial' | 'complete') => void;
+export interface InspectionScan {
+  collect(records: readonly PromoteRecordInspection[]): void;
+  complete(): void;
+}
+type Alert = { reason: string };
 type Lane = 'claim' | 'replay' | 'startup';
 
 /** Keep evidence even when a later mutation rejects. Only delivery invokes user code. */
 export class PromoteRecordInspections {
-  private readonly history = new WeakMap<PromoteInspectionObserver, Partial<Record<Lane, Map<string, string>>>>();
+  private readonly history = new WeakMap<PromoteInspectionObserver, Partial<Record<Lane, Map<string, Alert>>>>();
 
-  async run<T>(lane: Lane, operation: (collect: Collect) => Promise<T>, observer?: PromoteInspectionObserver): Promise<T> {
+  async run<T>(lane: Lane, operation: (scan: InspectionScan) => Promise<T>, observer?: PromoteInspectionObserver): Promise<T> {
     const records = new Map<string, PromoteRecordInspection>();
-    let coverage: 'partial' | 'complete' | undefined;
+    let complete = false;
     let succeeded = false;
     try {
-      const value = await operation((batch, scope) => {
-        if (coverage !== 'complete') coverage = scope;
-        for (const record of batch) records.set(record.subject, record);
+      const value = await operation({
+        collect(batch) { for (const record of batch) records.set(record.subject, record); },
+        complete() { complete = true; },
       });
       succeeded = true;
       return value;
     } finally {
-      if (coverage) this.deliver(lane, records, succeeded && coverage === 'complete', observer);
+      this.deliver(lane, records, succeeded && complete, observer);
     }
   }
 
@@ -29,14 +33,19 @@ export class PromoteRecordInspections {
     if (!observer) return;
     const reports = this.history.get(observer) ?? {};
     this.history.set(observer, reports);
-    const previous = lane === 'startup' ? undefined : reports[lane];
-    // A failed pass cannot establish that previously seen disputes are gone.
-    const next = reports[lane] = complete ? new Map<string, string>() : new Map(previous);
+    const alerts = reports[lane] ??= new Map<string, Alert>();
+    if (complete || lane === 'startup') {
+      for (const id of alerts.keys()) if (lane === 'startup' || !records.has(id)) alerts.delete(id);
+    }
     for (const [id, record] of records) {
-      next.set(id, record.reason);
-      if (previous?.get(id) === record.reason) continue;
-      try { void Promise.resolve(observer(record, sources[lane])).catch(() => {}); }
-      catch { /* Diagnostic failure cannot replace the queue operation's result. */ }
+      if (alerts.get(id)?.reason === record.reason) continue;
+      // Reserve pending delivery without awaiting user code. A late failure may
+      // release only this attempt, never a replacement for a newer dispute.
+      const delivery = { reason: record.reason };
+      alerts.set(id, delivery);
+      const failed = () => { if (alerts.get(id) === delivery) alerts.delete(id); };
+      try { void Promise.resolve(observer(record, sources[lane])).catch(failed); }
+      catch { failed(); }
     }
   }
 }

@@ -304,6 +304,7 @@ describe('claimNext store sequence', () => {
     queue.workScheduling.attachScheduler({ onWorkAvailable() {} });
     const observe = (record: unknown) => {
       seen.push(record);
+      if (seen.length > 1) return;
       if (mode === 'throw') throw new Error('broken observer');
       return Promise.reject(new Error('rejected observer'));
     };
@@ -312,7 +313,10 @@ describe('claimNext store sequence', () => {
     expect(await queue.claimNext('worker', observe)).toBeNull();
     setNow(NOW + 1_001);
     expect(await queue.claimNext('worker', observe)).toBeNull();
-    expect(seen).toEqual([{ subject: jobSubject('conflict'), reason: 'conflicting-payloads' }]);
+    setNow(NOW + 2_002);
+    expect(await queue.claimNext('worker', observe)).toBeNull();
+    const alert = { subject: jobSubject('conflict'), reason: 'conflicting-payloads' };
+    expect(seen).toEqual([alert, alert]);
     expect(await retained(inner, 'conflict')).toEqual(before);
     for (const id of ['a', 'b']) expect((await queue.getStatus(id))?.state).toBe('queued');
   });
