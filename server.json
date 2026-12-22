@@ -17,9 +17,9 @@
       "version": "10.2.2",
       "transport": { "type": "stdio" },
       "environmentVariables": [
-        { "name": "DKG_HOME", "description": "DKG node home, as dkg mcp setup creates it: the API port comes from config.json there and the token from auth.token beside it. A hand-written config.yaml home sets its token with node.tokenFile or DKG_TOKEN. When unset, the server uses .dkg/config.yaml in the working directory or a parent, otherwise the local node home (~/.dkg)", "isRequired": false },
+        { "name": "DKG_HOME", "description": "DKG node home, as dkg mcp setup creates it: the API port comes from config.json there and the token from auth.token beside it. A hand-written config.yaml home sets its token with node.token or node.tokenFile, or falls back to DKG_TOKEN. When unset, the server uses .dkg/config.yaml in the working directory or a parent, otherwise the local node home (~/.dkg)", "isRequired": false },
         { "name": "DKG_API", "description": "DKG node API URL. Defaults to http://localhost:9200", "isRequired": false },
-        { "name": "DKG_TOKEN", "description": "Bearer token for the node API. Overrides the token found through DKG_HOME or config.yaml", "isRequired": false, "isSecret": true }
+        { "name": "DKG_TOKEN", "description": "Bearer token for the node API. Overrides auth.token in a config.json home. With config.yaml, used only when the file sets no node.token or readable node.tokenFile", "isRequired": false, "isSecret": true }
       ]
     }
   ]

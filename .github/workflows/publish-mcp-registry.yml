@@ -7,19 +7,21 @@
 # To publish, run it by hand from main after a release is on npm: Actions,
 # "Publish to MCP Registry", Run workflow, and enter the released
 # @origintrail-official/dkg-mcp version (for example 10.2.3). See
-# RELEASE_PROCESS.md, section 6e. Each job builds the listing from the
-# checked-out server.json and that version with
-# packages/mcp-dkg/scripts/mcp-registry/render.mjs, which writes the version
-# into every version field and checks the result. The scripts' tests run in
-# the dkg-mcp package tests (packages/mcp-dkg/test/mcp-registry.test.ts).
+# RELEASE_PROCESS.md, section 6e. The scripts' tests run in the dkg-mcp
+# package tests (packages/mcp-dkg/test/mcp-registry.test.ts).
 #
-# - validate: mcp-publisher validate on server.json and on the rendered
-#   listing. On a manual run it then waits for the release on npm and starts
-#   the npm package that the rendered listing names with `npx`, as MCP
-#   clients do, requiring a clean MCP initialize handshake. That runs npm
-#   code, so this job has no OIDC permission.
-# - publish: installs nothing from npm. It is the only job that can request
-#   the OIDC token, which it uses to sign in, so it needs no token or secret.
+# - validate: renders the listing once from the checked-out server.json and
+#   the version with packages/mcp-dkg/scripts/mcp-registry/render.mjs, which
+#   writes the version into every version field, and runs mcp-publisher
+#   validate on it. On a manual run it uploads that file as an artifact
+#   before any npm step, then waits for the release on npm and starts the npm
+#   package the listing names with `npx`, as MCP clients do, requiring a
+#   clean MCP initialize and ping. That runs npm code, so this job has no
+#   OIDC permission.
+# - publish: downloads that exact artifact by ID and publishes it. It
+#   installs nothing and runs no npm code. It is the only job that can
+#   request the OIDC token, which it uses to sign in, so it needs no token or
+#   secret.
 name: Publish to MCP Registry
 on:
   pull_request:
@@ -51,8 +53,11 @@ jobs:
     permissions:
       contents: read
     env:
-      # The npm checks run only on a manual run from main.
+      # The npm checks and the hand-off to publish run only on a manual run
+      # from main.
       RELEASE_RUN: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
+    outputs:
+      listing-artifact-id: ${{ steps.listing.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -86,6 +91,18 @@ jobs:
           node packages/mcp-dkg/scripts/mcp-registry/render.mjs "$RENDER_VERSION" server.json "$RUNNER_TEMP/server.json"
           ./mcp-publisher validate "$RUNNER_TEMP/server.json"
 
+      # Uploaded before any npm code runs, so the npm steps below can't
+      # change what publish receives.
+      - name: Hand the validated listing to publish
+        id: listing
+        if: env.RELEASE_RUN == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: mcp-registry-listing
+          path: ${{ runner.temp }}/server.json
+          retention-days: 1
+          if-no-files-found: error
+
       # Exact versions only (no dist-tags or ranges).
       - name: Wait for the release on npm
         if: env.RELEASE_RUN == 'true'
@@ -117,22 +134,24 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+      - name: Get the listing that validate checked
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          node-version: 22
-
-      # render.mjs imports only Node built-ins.
-      - name: Render the listing for this release
-        env:
-          RELEASE_VERSION: ${{ inputs.version }}
-        run: node packages/mcp-dkg/scripts/mcp-registry/render.mjs "$RELEASE_VERSION" server.json "$RUNNER_TEMP/server.json"
+          artifact-ids: ${{ needs.validate.outputs.listing-artifact-id }}
+          path: ${{ runner.temp }}/listing
 
       - uses: ./.github/actions/setup-mcp-publisher
         with:
           version: ${{ env.MCP_PUBLISHER_VERSION }}
 
-      - name: Validate the listing
-        run: ./mcp-publisher validate "$RUNNER_TEMP/server.json"
+      - name: Check the listing
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          listing="$RUNNER_TEMP/listing/server.json"
+          jq -e --arg v "$RELEASE_VERSION" '.version == $v and all(.packages[]; .version == $v)' "$listing" > /dev/null
+          ./mcp-publisher validate "$listing"
 
       - name: Sign in to the MCP Registry
         run: ./mcp-publisher login github-oidc
@@ -141,4 +160,4 @@ jobs:
       # already active (for example if the first run lost the response). A
       # listing for this version with different content still fails.
       - name: Publish
-        run: ./mcp-publisher publish --skip-existing "$RUNNER_TEMP/server.json"
+        run: ./mcp-publisher publish --skip-existing "$RUNNER_TEMP/listing/server.json"
