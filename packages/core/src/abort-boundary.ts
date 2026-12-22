@@ -17,6 +17,11 @@ export async function resolveWithinAbort<T>(
   signal?: AbortSignal,
 ): Promise<T | null> {
   if (!signal) return await work(undefined);
+  return waitWithinAbort(() => trackPhysical(work(signal)), signal);
+}
+
+/** Stop waiting without taking ownership of work already tracked by the caller. */
+export async function waitWithinAbort<T>(work: () => Promise<T>, signal: AbortSignal): Promise<T | null> {
   if (signal.aborted) return null;
   let onAbort!: () => void;
   const aborted = new Promise<null>((resolve) => {
@@ -24,7 +29,7 @@ export async function resolveWithinAbort<T>(
     signal.addEventListener('abort', onAbort, { once: true });
   });
   try {
-    return await Promise.race([trackPhysical(work(signal)), aborted]);
+    return await Promise.race([work(), aborted]);
   } finally {
     signal.removeEventListener('abort', onAbort);
   }

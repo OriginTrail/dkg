@@ -1,3 +1,5 @@
+import { DKGAgentBase } from '../src/dkg-agent-base.js';
+import { VmReconcileShutdownTimeoutError } from '../src/vm-reconcile-service.js';
 /// <reference lib="es2024.promise" />
 // SPDX-License-Identifier: Apache-2.0
 import { createHash } from 'node:crypto';
@@ -381,7 +383,10 @@ describe('VM refresh physical retirement', () => {
     const controller = new AbortController();
     const prepare = attempts.run('asset', 'directory preparation', controller.signal, signal =>
       agent.peerResolver.resolve(peer, { skipDht: true, signal }));
-    const stopped = vi.fn();
+    const closeStore = vi.spyOn(Reflect.get(agent, 'store'), 'close');
+    const stopNode = vi.spyOn(Reflect.get(agent, 'node'), 'stop');
+    const originalTimeout = DKGAgentBase.VM_RECONCILE_SHUTDOWN_TIMEOUT_MS;
+    Object.defineProperty(DKGAgentBase, 'VM_RECONCILE_SHUTDOWN_TIMEOUT_MS', { configurable: true, value: 30 });
     try {
       await entered.promise;
       expect(directorySignal?.aborted).toBe(false);
@@ -390,14 +395,18 @@ describe('VM refresh physical retirement', () => {
       expect(directorySignal?.aborted).toBe(true);
       await new Promise(resolve => setImmediate(resolve));
       await expect(attempts.run('asset', 'next refresh', undefined, async () => 1)).rejects.toThrow(/capacity/);
-      const closing = agent.stop().then(stopped);
-      await vi.waitFor(() => expect(Reflect.get(agent, 'workLifetime').signal.aborted).toBe(true));
-      await new Promise(resolve => setImmediate(resolve));
-      expect(stopped).not.toHaveBeenCalled();
+      await expect(agent.stop()).rejects.toBeInstanceOf(VmReconcileShutdownTimeoutError);
+      expect(closeStore).not.toHaveBeenCalled();
+      expect(stopNode).not.toHaveBeenCalled();
       gate.reject(new Error('directory finished'));
-      await closing;
-      expect(stopped).toHaveBeenCalledOnce();
-    } finally { gate.reject(new Error('cleanup')); query.mockRestore(); }
+      Object.defineProperty(DKGAgentBase, 'VM_RECONCILE_SHUTDOWN_TIMEOUT_MS', { configurable: true, value: originalTimeout });
+      await agent.stop();
+      expect(closeStore).toHaveBeenCalledOnce();
+      expect(stopNode).toHaveBeenCalledOnce();
+    } finally {
+      Object.defineProperty(DKGAgentBase, 'VM_RECONCILE_SHUTDOWN_TIMEOUT_MS', { configurable: true, value: originalTimeout });
+      gate.reject(new Error('cleanup')); query.mockRestore();
+    }
   }, 10_000);
 
   it('cancels a pending fallback negotiation before the agent drains pooled sends', async () => {
@@ -420,7 +429,9 @@ describe('VM refresh physical retirement', () => {
           return pending.promise;
         },
       }],
-    } }, { peerIdFromString: id => id, idleTimeoutMs: 0, keepaliveIntervalMs: 0 });
+    } }, { openingSignal: lifetime.signal, peerIdFromString: id => id, idleTimeoutMs: 0, keepaliveIntervalMs: 0 });
+    const openingSignal = Reflect.get(Reflect.get(agent, 'router'), 'openingSignal');
+    expect(openingSignal).toBe(lifetime.signal);
     Reflect.get(Reflect.get(agent, 'router'), 'pooledByLogical').set('test', { pool });
     const send = lifetime.start(() => pool.send('peer', Uint8Array.of(1)));
     const failed = expect(send).rejects.toThrow();
@@ -430,6 +441,10 @@ describe('VM refresh physical retirement', () => {
     expect(signal.aborted).toBe(true);
     await failed;
     expect(lifetime.physicalRuns.size).toBe(0);
+    await agent.start();
+    const restarted = Reflect.get(Reflect.get(agent, 'router'), 'openingSignal');
+    expect(restarted).not.toBe(openingSignal);
+    expect(restarted.aborted).toBe(false);
   });
 
   it('checks the same root version after direct fallback while its aggregate still drains', async () => {

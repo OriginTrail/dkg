@@ -2672,7 +2672,6 @@ export class DKGAgent extends DKGAgentBase {
     const membershipPersistDrain = this.contextGraphMembershipPersistence?.closeAndDrain()
       ?? Promise.resolve();
     // Release shared negotiations and self-prime reads before the physical drain.
-    this.router?.stopPooledOpens?.();
     this.vmReconcileRuntimeReady = false;
     this.workLifetime?.close();
     this.closeVmReconcileRotationState();

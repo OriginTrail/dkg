@@ -82,7 +82,7 @@ import {
 import type { DKGNode } from './node.js';
 import { startRequestAbortLifecycle } from './request-abort-lifecycle.js';
 import { PhysicalWork, trackPhysical, type TrackedOperation } from './physical-work.js';
-import { resolveWithinAbort } from './abort-boundary.js';
+import { resolveWithinAbort, waitWithinAbort } from './abort-boundary.js';
 
 /** Protocol id for the pooled, framed transport. */
 export const POOLED_MESSAGE_PROTOCOL = '/dkg/10.0.2/message';
@@ -196,6 +196,7 @@ export type PooledStreamHandler = (
 ) => Promise<Uint8Array>;
 
 export interface MessageStreamPoolOptions {
+  readonly openingSignal?: AbortSignal;
   /** Wire protocol id. Default {@link POOLED_MESSAGE_PROTOCOL}. */
   protocolId?: string;
   /** Per-request timeout. Default {@link DEFAULT_REQUEST_TIMEOUT_MS}. */
@@ -344,6 +345,7 @@ export class MessageStreamPool {
   private readonly protocolId: string;
   private readonly requestTimeoutMs: number;
   private readonly openTimeoutMs: number;
+  private readonly openingSignal?: AbortSignal;
   private readonly keepaliveIntervalMs: number;
   private readonly idleTimeoutMs: number;
   private readonly maxFrameBytes: number;
@@ -385,6 +387,7 @@ export class MessageStreamPool {
     this.node = node;
     this.protocolId = options.protocolId ?? POOLED_MESSAGE_PROTOCOL;
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    this.openingSignal = options.openingSignal;
     this.openTimeoutMs = options.openTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.keepaliveIntervalMs = options.keepaliveIntervalMs ?? DEFAULT_KEEPALIVE_MS;
     this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
@@ -473,22 +476,10 @@ export class MessageStreamPool {
     // One caller may stop waiting while the shared dial continues for others.
     let state: PerPeerState;
     try {
-      const openPromise = this.getOrOpenPeer(peerIdStr);
-      if (req.signal) {
-        let onAbort: (() => void) | undefined;
-        const abortPromise = new Promise<never>((_, rej) => {
-          if (req.signal!.aborted) {
-            rej(new Error('request aborted'));
-            return;
-          }
-          onAbort = () => rej(new Error('request aborted'));
-          req.signal!.addEventListener('abort', onAbort, { once: true });
-        });
-        try { state = await Promise.race([openPromise, abortPromise]); }
-        finally { if (onAbort) req.signal.removeEventListener('abort', onAbort); }
-      } else {
-        state = await openPromise;
-      }
+      const open = () => this.getOrOpenPeer(peerIdStr);
+      const opened = req.signal ? await waitWithinAbort(open, req.signal) : await open();
+      if (!opened) throw new Error('request aborted');
+      state = opened;
     } catch (err) {
       // Caller-abort surfaces here as 'request aborted'; pass through
       // verbatim. Dial / prime failures surface as the underlying
@@ -716,6 +707,7 @@ export class MessageStreamPool {
     this.node.stopSignal?.throwIfAborted();
     const existing = this.peers.get(peerIdStr);
     if (existing && !existing.closed) return existing;
+    this.openingSignal?.throwIfAborted();
     this.openingLifetime.signal.throwIfAborted();
     let opening = this.openLocks.get(peerIdStr);
     if (!opening) {
@@ -732,7 +724,7 @@ export class MessageStreamPool {
   }
 
   private async openBeforeDeadline(peerIdStr: string): Promise<PerPeerState> {
-    const lifetime = startRequestAbortLifecycle(this.openTimeoutMs, [this.openingLifetime.signal, this.node.stopSignal],
+    const lifetime = startRequestAbortLifecycle(this.openTimeoutMs, [this.openingLifetime.signal, this.openingSignal, this.node.stopSignal],
       () => new PooledStreamResetError('pooled negotiation timed out'));
     const { signal } = lifetime;
     try {

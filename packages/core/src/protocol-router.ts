@@ -142,6 +142,8 @@ export interface AdmissionCheckOptions {
 }
 
 export interface ProtocolRouterOptions {
+  /** Session cancellation fences negotiations while established streams drain. */
+  readonly openingSignal?: AbortSignal;
   maxReadBytes?: number;
   /** Shared outbound transport, normally the same instance used by PeerResolver. */
   network?: Network;
@@ -272,7 +274,7 @@ type AdmittedPeerStreamOperation = (options: OutboundStreamOpenOptions) => Promi
  */
 export type ProtocolRouterPoolingOptions = Omit<
   Partial<MessageStreamPoolOptions>,
-  'rejectInboundStream'
+  'rejectInboundStream' | 'openingSignal'
 >;
 
 
@@ -285,6 +287,7 @@ export class QuietRetryableHandlerError extends Error {
 
 export class ProtocolRouter {
   private readonly node: DKGNode;
+  private readonly openingSignal?: AbortSignal;
   private readonly network: Network;
   private readonly peerResolver?: PeerResolver;
   private readonly isPeerAccepted?: ProtocolRouterOptions['isPeerAccepted'];
@@ -333,6 +336,7 @@ export class ProtocolRouter {
 
   constructor(node: DKGNode, options?: ProtocolRouterOptions) {
     this.node = node;
+    this.openingSignal = options?.openingSignal;
     this.relayOnlyPeers = new RelayOnlyPeerMemory({ publicDirectAddressesOnly: options?.publicDirectAddressesOnly });
     this.network = options?.network ?? new LibP2PNetwork(node);
     this.peerResolver = options?.peerResolver;
@@ -462,7 +466,7 @@ export class ProtocolRouter {
         : ConstructorParameters<typeof MessageStreamPool>[0],
       {
         ...options,
-        protocolId: wireProtocolId,
+        protocolId: wireProtocolId, openingSignal: this.openingSignal,
         maxFrameBytes: options.maxFrameBytes ?? this.maxReadBytes,
         primePeer,
         // Router-owned; `ProtocolRouterPoolingOptions` omits this field so a

@@ -1,3 +1,4 @@
+import { PhysicalWork } from '@origintrail-official/dkg-core';
 import { captureObservedRpcRequest, type ObservedRpcRequest } from './helpers/observed-rpc-request.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { EVMChainAdapter } from '../src/evm-adapter.js';
@@ -291,6 +292,24 @@ describe('adapter initialization is shared by the callers that need it', () => {
     const ofTheRun = resolved.filter(({ context }) => context.signal !== undefined);
     expect(ofTheRun.length).toBeGreaterThan(10);
     expect(onProgress).toHaveBeenCalledTimes(resolved.length);
+  });
+
+  it('releases a cancelled starter while shared Hub initialization remains with the joiner', async () => {
+    const { adapter, holdNext } = fixture();
+    const held = holdNext('Profile');
+    const leaving = new AbortController();
+    const starter = PhysicalWork.start(() => withRpcRequestContext({ signal: leaving.signal }, () => adapter.init()));
+    const joined = vi.fn();
+    const other = adapter.init().then(joined);
+    try {
+      await held.reached;
+      leaving.abort(new Error('starter cancelled'));
+      await expect(starter.result).rejects.toThrow('starter cancelled');
+      await starter.retirement;
+      expect(joined).not.toHaveBeenCalled();
+    } finally { held.release(); }
+    await other;
+    expect(joined).toHaveBeenCalledOnce();
   });
 
   it('reports nothing to a caller that was cancelled, even before its wait has ended', async () => {
