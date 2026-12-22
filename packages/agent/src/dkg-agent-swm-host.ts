@@ -4263,8 +4263,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       scheduling = new VmReconcileSchedulingRuntime(
         (localCgId, source) => this.executeVmReconcileForCg(localCgId, source),
         (localCgId, err) => {
-          // Retired name-hash id: not a failure, nothing retries it
-          // (see supersedingContextGraphIdFor).
+          // Retired name-hash ids have no further retries.
           const supersedingId = this.supersedingContextGraphIdFor?.(localCgId);
           if (supersedingId) {
             this.log.debug(
@@ -4273,8 +4272,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
             );
             return;
           }
-          // Reported where the graph was parked (executeVmReconcileForCg): it
-          // is asked again shortly and does not wait for the sweep.
+          // Parked graphs already have a short retry scheduled.
           if (
             err instanceof VmReconcileReadAuthorityUnansweredError
             || err instanceof VmReconcileLocalRpcRefusalError
@@ -4286,6 +4284,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
           );
         },
         {
+          pendingLive: result => result.unresolvedOrdinals > 0,
+          retainLive: id => this.subscribedContextGraphs.get(id)?.syncMode === 'on-demand',
           concurrency: DKGAgentBase.VM_RECONCILE_CONCURRENCY,
           pauses: vmReconcilePausesFor(this),
           maxPending: DKGAgentBase.VM_RECONCILE_QUEUE_MAX_PENDING,

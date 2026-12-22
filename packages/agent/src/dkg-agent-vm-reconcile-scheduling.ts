@@ -12,7 +12,7 @@ const VM_RECONCILE_SYSTEM_CONTEXT_GRAPH_IDS = new Set<string>(
 );
 
 export class VmReconcileSchedulingMethods extends DKGAgentBase {
-  protected selectVmReconcileTargets(this: DKGAgent, purpose: 'live' | 'sweep' = 'live') {
+  protected selectVmReconcileTargets(this: DKGAgent) {
     const bound = new Set<string>();
     const liveOnly: string[] = [];
     const unbound: string[] = [];
@@ -30,11 +30,10 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
       // Unbound local creations and accepted off-chain authorities have no VM inventory.
       if (!binding && this.localContextGraphProvenance.hasLocalCreate(localCgId)) continue;
       if (binding?.bindingKind !== 'authoritative' && this.hasAcceptedRfc64UnregisteredAuthorityV1(localCgId)) continue;
-      if (catalog.has(localCgId)) bound.add(localCgId);
-      else if (purpose === 'sweep' && sub && isProcessLocalSubscription(sub)
-        && !Object.hasOwn(this.config.rfc64CatalogExecutionPlan.selectedAuthority, localCgId)) liveOnly.push(localCgId);
-      else if (binding) bound.add(localCgId);
+      if (catalog.has(localCgId) || binding) bound.add(localCgId);
       else if (sub?.subscribed) unbound.push(localCgId);
+      if (!catalog.has(localCgId) && isProcessLocalSubscription(sub)
+        && !Object.hasOwn(this.config.rfc64CatalogExecutionPlan.selectedAuthority, localCgId)) liveOnly.push(localCgId);
     }
     return {
       liveOnly, bound: [...bound],
@@ -50,7 +49,7 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
     return bound.includes(contextGraphId) || unbound.includes(contextGraphId);
   }
 
-  protected prepareVmReconcileSweep(this: DKGAgent, purpose: 'sweep' | 'live') {
+  protected prepareVmReconcileSweep(this: DKGAgent) {
     if (this.started && !this.vmReconcileRuntimeReady) return;
     const lifecycleGeneration = this.workLifetime.generation;
     const lifecycleSignal = this.workLifetime?.signal;
@@ -59,24 +58,24 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
       && this.workLifetime.generation === lifecycleGeneration;
     const scheduling = this.vmReconcileScheduling;
     if (!isLifecycleCurrent() || !this.vmReconcileEnabled() || !scheduling) return;
-    const { liveOnly, bound, unbound } = this.selectVmReconcileTargets(purpose);
-    if (liveOnly.length > 0) {
-      const due = new Set(this.vmRefreshQueue.dueContextGraphIds());
-      scheduling.revisitLiveOnly(liveOnly, due, id => this.vmRefreshWorkers.has(id));
-    }
-    return { scheduling, isLifecycleCurrent, lifecycleSignal, bound, unbound };
+    return { scheduling, isLifecycleCurrent, lifecycleSignal, ...this.selectVmReconcileTargets() };
   }
 
   /** Timer-only admission turn; physical workers never serialize later ticks. */
   protected scheduleVmReconcileSweep(this: DKGAgent): void {
-    const sweep = this.prepareVmReconcileSweep('sweep');
+    const sweep = this.prepareVmReconcileSweep();
     if (!sweep) return;
-    sweep.scheduling.scheduleSweep(sweep.bound, sweep.unbound, sweep.isLifecycleCurrent);
+    const idle = new Set(sweep.liveOnly);
+    sweep.scheduling.revisitLiveOnly(sweep.liveOnly, new Set(this.vmRefreshQueue.dueContextGraphIds()),
+      id => this.vmRefreshWorkers.has(id));
+    sweep.scheduling.scheduleSweep(
+      sweep.bound.filter(id => !idle.has(id)), sweep.unbound.filter(id => !idle.has(id)), sweep.isLifecycleCurrent,
+    );
   }
 
   /** Complete one finite selected rotation and its bounded discovery allowance. */
   async runVmReconcileSweep(this: DKGAgent): Promise<void> {
-    const sweep = this.prepareVmReconcileSweep('live');
+    const sweep = this.prepareVmReconcileSweep();
     if (!sweep) return;
     await sweep.scheduling.completeSweep(
       sweep.bound,

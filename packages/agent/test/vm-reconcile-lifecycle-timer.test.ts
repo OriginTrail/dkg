@@ -62,6 +62,7 @@ it.each([false, true])('runs lifecycle startup and later interval admissions wit
     expect(Reflect.get(agent, 'config').syncContextGraphs).toContain('ui');
     const opened = internals.subscribedContextGraphs.get('ui')!;
     expect(opened.syncMode).toBe('on-demand');
+    internals.subscribedContextGraphs.set('unbound', { subscribed: true, syncMode: 'on-demand' });
     opened.onChainId = '2';
     expect(agent.isVmReconcileTargetSelected('ui')).toBe(true);
     expect(execute).not.toHaveBeenCalled();
@@ -166,6 +167,11 @@ it('admits live repairs after a failure, grace and retry delay without sweeping 
     state.subscribedContextGraphs.set('ui', row);
     await tick();
     expect(execute.mock.calls.filter(([, source]) => source === 'periodic')).toHaveLength(3);
+    state.subscribedContextGraphs.set('unbound', { subscribed: true, syncMode: 'on-demand' });
+    await tick();
+    expect(execute.mock.calls.flatMap(([id]) => id)).not.toContain('unbound');
+    await agent.runVmReconcileSweep();
+    expect(execute).toHaveBeenCalledWith('unbound', 'periodic');
   } finally {
     await runtime.close();
     await agent.stop();

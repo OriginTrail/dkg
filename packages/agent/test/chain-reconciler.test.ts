@@ -985,6 +985,73 @@ describe('reconcileContextGraph — sweep', () => {
 });
 
 describe('VmReconcileDispatcher scheduling', () => {
+  it('retains a failed retry at capacity and admits its own next slice on recovery', async () => {
+    const gate = Promise.withResolvers<void>();
+    let attempts = 0;
+    const scheduler: VmReconcileDispatcher<void> = new VmReconcileDispatcher(async key => {
+      if (key !== 'failed') return gate.promise;
+      if (++attempts === 1) throw new Error('offline');
+      if (attempts === 2) scheduler.triggerLive(key);
+    }, () => undefined, { concurrency: 1, maxPending: 1 });
+    scheduler.triggerLive('failed');
+    await scheduler.waitForIdle();
+    scheduler.triggerLive('active');
+    scheduler.triggerLive('pending');
+    expect(scheduler.retryLive('failed', false)).toBe(false);
+    gate.resolve();
+    await scheduler.waitForIdle();
+    expect(scheduler.retryLive('failed', false)).toBe(true);
+    expect(scheduler.retryLive('failed', true)).toBe(false);
+    await scheduler.waitForIdle();
+    expect(attempts).toBe(3);
+  });
+
+  it('rotates past repeated failures to serve a dropped registration', async () => {
+    const seen: string[] = [];
+    const runtime = new VmReconcileSchedulingRuntime(async key => {
+      seen.push(key);
+      if (key !== 'last') throw new Error('unavailable');
+    }, () => undefined, { concurrency: 1, maxPending: 1 });
+    const keys = ['first', 'second', 'last', 'removed'];
+    for (const key of keys) runtime.triggerLive(key);
+    await runtime.waitForIdle();
+    expect(seen).toEqual(['first', 'second']);
+    for (let tick = 0; tick < 4; tick++) {
+      runtime.revisitLiveOnly(tick ? keys : keys.slice(0, 3), new Set(), () => false);
+      await runtime.waitForIdle();
+    }
+    expect(seen.filter(key => key === 'last')).toHaveLength(1);
+    expect(seen).not.toContain('removed');
+    await runtime.close();
+  });
+
+  it('retries pending ordinals after a head-block timeout and returns to idle', async () => {
+    const state = createCursorState(0);
+    let reads = 0;
+    const { deps } = makeDeps({
+      getKCCount: async () => 1,
+      getHeadBlock: async () => {
+        if (++reads === 1) throw new Error('timeout');
+        return 100;
+      },
+      reconcileOrdinal: async () => ({ status: 'reconciled', blockNumber: 10 }),
+    });
+    const runtime = new VmReconcileSchedulingRuntime(
+      key => reconcileContextGraph(deps, state, key, 1n), () => undefined,
+      { pendingLive: result => result.pending > 0 },
+    );
+    runtime.triggerLive('cg');
+    await runtime.waitForIdle();
+    expect(state.watermark).toBe(0);
+    for (let tick = 0; tick < 2; tick++) {
+      runtime.revisitLiveOnly(['cg'], new Set(), () => false);
+      await runtime.waitForIdle();
+    }
+    expect(reads).toBe(2);
+    expect(state.watermark).toBe(1);
+    await runtime.close();
+  });
+
   it('places a self-scheduled next slice behind context graphs already waiting', async () => {
     const observed: string[] = [];
     let scheduler!: VmReconcileDispatcher<void>;

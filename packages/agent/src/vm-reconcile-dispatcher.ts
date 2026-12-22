@@ -70,7 +70,9 @@ export interface VmReconcileDispatcherOptions {
   maxForegroundBurst?: number;
 }
 
-export interface VmReconcileSchedulingOptions extends VmReconcileDispatcherOptions {
+export interface VmReconcileSchedulingOptions<T = unknown> extends VmReconcileDispatcherOptions {
+  pendingLive?: (result: T) => boolean;
+  retainLive?: (key: string) => boolean;
   discoveryBatchSize?: number;
   periodicBoundBatchSize?: number;
   /** How long the sweep's unbound lane leaves a graph the chain does not hold. */
@@ -144,28 +146,23 @@ export class VmReconcileDispatcher<T> {
 
   /** Enqueue a low-latency chain-event nudge; suppressed until a sweep after failure. */
   triggerLive(key: string): void {
-    if (this.states.get(key)?.hold === 'live-blocked') return;
-    void this.dispatch(key, 'live').catch(() => undefined);
+    this.tryDispatchLive(key);
   }
 
-  /**
-   * A live nudge with its completion handle. Undefined in the two cases
-   * `triggerLive` drops without a trace: the nudge is held after a failed
-   * pass, or the bounded queue has no room for it.
-   */
-  protected tryDispatchLive(key: string): Promise<T> | undefined {
-    if (this.states.get(key)?.hold === 'live-blocked') return undefined;
+  /** Only an admitted, idle timer retry can reopen a failed live pass. */
+  protected tryDispatchLive(key: string, retry = false): Promise<T> | undefined {
+    if (retry ? this.isInFlight(key) : this.states.get(key)?.hold === 'live-blocked') return undefined;
     const outcome = this.admit(key, 'live');
     if (!('completion' in outcome)) return undefined;
+    // Allow self-continuations. Keep the generation so a fresh failure reinstates the hold.
+    if (retry) this.stateFor(key).hold = 'ready';
     void outcome.completion.catch(() => undefined);
     return outcome.completion;
   }
 
-  /** Preserve a failed nudge until a tick can actually admit its retry. */
-  retryLive(key: string, refreshDue: boolean): void {
-    if (this.isInFlight(key) || (!refreshDue && this.states.get(key)?.hold !== 'live-blocked')) return;
-    const admission = this.admit(key, 'live');
-    if ('completion' in admission) void admission.completion.catch(() => undefined);
+  retryLive(key: string, due: boolean): boolean {
+    if (!due && this.states.get(key)?.hold !== 'live-blocked') return false;
+    return this.tryDispatchLive(key, true) !== undefined;
   }
 
   /** A newly established binding is fresh evidence, so its first live nudge must not inherit an old discovery miss. */
@@ -574,22 +571,26 @@ export class VmReconcileSchedulingRuntime<T> {
   private readonly sweepAdmission: VmReconcileSweepAdmission<T>;
   private readonly localAdmissionWait: VmReconcileLocalAdmissionWait;
   private readonly localRpcRefusals: VmReconcileLocalRpcRefusalWindow;
+  private readonly owed = new Set<string>();
+  private lastRetry?: string;
   private readonly deferredSweeps = new DeferredVmSweeps();
   private readonly absentTargets: VmReconcileAbsentTargetBackoff;
 
   constructor(
     run: (key: string, source: VmReconcileSource) => Promise<T>,
     onFailure: (key: string, error: unknown) => void,
-    options: VmReconcileSchedulingOptions = {},
+    private readonly options: VmReconcileSchedulingOptions<T> = {},
   ) {
     let sweepAdmission!: VmReconcileSweepAdmission<T>;
     this.dispatcher = new VmReconcileRuntimeDispatcher(
       async (key, source) => {
         if (source !== 'periodic') this.deferredSweeps.clear(key);
+        this.owed.delete(key);
         const pass = this.localAdmissionWait.passStarted(key);
         let succeeded = false;
         try {
           const result = await run(key, source);
+          if (source === 'live' && options.pendingLive?.(result)) this.deferLive(key);
           succeeded = true;
           this.absentTargets.clear(key);
           return result;
@@ -632,11 +633,23 @@ export class VmReconcileSchedulingRuntime<T> {
     this.sweepAdmission = sweepAdmission;
   }
 
-  triggerLive(key: string): void { this.dispatcher.triggerLive(key); }
+  private deferLive(key: string): void {
+    if (this.options.retainLive?.(key) !== false) this.owed.add(key);
+  }
+
+  triggerLive(key: string): void {
+    if (!this.dispatcher.nudgeLive(key)) this.deferLive(key);
+  }
 
   revisitLiveOnly(keys: readonly string[], due: ReadonlySet<string>, refreshing: (key: string) => boolean): void {
-    for (const key of keys) {
-      if (!refreshing(key)) this.dispatcher.retryLive(key, due.has(key));
+    const selected = new Set(keys);
+    for (const key of this.owed) if (!selected.has(key)) this.owed.delete(key);
+    const start = this.lastRetry === undefined ? 0 : keys.indexOf(this.lastRetry) + 1;
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[(start + i) % keys.length]!;
+      if (!refreshing(key) && this.dispatcher.retryLive(key, due.has(key) || this.owed.has(key))) {
+        this.lastRetry = key;
+      }
     }
   }
   /**
