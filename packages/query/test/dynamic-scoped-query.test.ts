@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { OxigraphStore, ChangelogStore, GraphSetIndexStore, StoreResponseTooLargeError, type TripleStore } from '@origintrail-official/dkg-storage';
+import { SYSTEM_CONTEXT_GRAPHS } from '@origintrail-official/dkg-core';
 import { DKGQueryEngine } from '../src/dkg-query-engine.js';
 import { QUERY_CATALOG_MAX_RESPONSE_BYTES } from '../src/query-store-read-context.js';
 import { readScopedContentGraphCatalog } from '../src/scoped-content-graph-catalog.js';
@@ -12,6 +13,27 @@ const OPTIONS = { contextGraphId: ID, includeContextGraphPartitions: true };
 const QUERY = `SELECT ?g ?name WHERE { GRAPH ?g { ?s <${NAME}> ?name } }`;
 
 describe('fresh dynamic scoped query admission', () => {
+  it('joins registry evidence across authorized VM partitions and excludes unrelated graphs', async () => {
+    const store = new OxigraphStore();
+    const id = SYSTEM_CONTEXT_GRAPHS.AGENTS;
+    const root = `did:dkg:context-graph:${id}`;
+    const subject = 'urn:agent';
+    try {
+      await store.insert([
+        { graph: root, subject, predicate: NAME, object: '"owner"' },
+        { graph: root + '/_verifiable_memory/a/1', subject, predicate: TYPE, object: 'urn:agent-type' },
+        { graph: root + '/_verifiable_memory/a/2', subject, predicate: TYPE, object: 'urn:agent-type' },
+        { graph: root + '/_shared_memory/a/1', subject, predicate: NAME, object: '"unpublished"' },
+        { graph: ROOT, subject, predicate: NAME, object: '"other"' },
+      ]);
+      const result = await new DKGQueryEngine(store).query(
+        `SELECT DISTINCT ?name WHERE { ?s <${NAME}> ?name ; <${TYPE}> <urn:agent-type> }`,
+        { contextGraphId: id, mergeAgentRegistry: true },
+      );
+      expect(result.bindings.map(row => row.name)).toEqual(['"owner"']);
+    } finally { await store.close(); }
+  });
+
   it.each([[true, false], [false, false], [true, true], [false, true]])('groups only a complete fresh catalog (visibility=%s, decorated=%s)', async (visible, decorated) => {
     const adapter = new OxigraphStore();
     let owned = false;
