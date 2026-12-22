@@ -198,6 +198,32 @@ function requesterTransportForReplay(
 }
 
 describe('RFC-64 author catalog transport v1', () => {
+  it('awaits a second outbound policy decision after a valid announcement acknowledgement', async () => {
+    const announcement = await stageOpenCatalogHead(await openPersistence('author'));
+    const checking = Promise.withResolvers<void>();
+    const decision = Promise.withResolvers<null>();
+    const acknowledge = vi.fn(async () => Uint8Array.of(1));
+    const operations: string[] = [];
+    const transport = requesterTransportForReplay(acknowledge, { maxAttempts: 1 }, async input => {
+      operations.push(input.operation);
+      if (operations.length === 1) return OPEN_POLICY();
+      checking.resolve();
+      return decision.promise;
+    });
+    const pending = transport.announceCatalogHead('member', announcement);
+    const settled = vi.fn();
+    void pending.then(settled, settled);
+    try {
+      await Promise.race([checking.promise, pending]);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(acknowledge).toHaveBeenCalledOnce();
+      expect(operations).toEqual(['announce-outbound', 'announce-outbound']);
+      expect(settled).not.toHaveBeenCalled();
+    } finally { decision.resolve(null); }
+    await expect(pending).rejects.toMatchObject({ code: 'catalog-transport-policy-denied' });
+    expect(acknowledge).toHaveBeenCalledOnce();
+  });
+
   it('stops a canceled announcement before outbound admission when a policy check settles late', async () => {
     const node = await startNode();
     const announcement = await stageOpenCatalogHead(await openPersistence('author'));

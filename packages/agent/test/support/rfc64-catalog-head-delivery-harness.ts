@@ -90,7 +90,7 @@ export function harness(
     readonly policyCheck?: (peer: string, phase: Phase) => Promise<void> | undefined;
   } = {},
 ) {
-  const { ackDelayMs = 0, policyCheck, ...options } = overrides;
+  const { ackDelayMs = 0, policyCheck, send: customSend, ...options } = overrides;
   const sends: RecordedSend[] = [];
   /** Every peer the transport was asked to send to, including those its own check then refused. */
   const transportCalls: string[] = [];
@@ -169,7 +169,7 @@ export function harness(
     );
     if (reply === 'denied') throw policyDenied('remote peer denied the catalog-head announcement');
   };
-  const send = vi.fn(transmit);
+  const send = vi.fn(customSend ?? transmit);
   const delivery = new Rfc64CatalogHeadDeliveryV1({
     send,
     isPeerAuthorized,
