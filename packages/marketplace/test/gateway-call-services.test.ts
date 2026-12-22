@@ -80,7 +80,7 @@ const sellerOf = () => new Seller({
 });
 
 /** A buyer node funding the call service (of `callClass`), a model, and a call service nobody offers; a seller of the first two. */
-async function setUp(options: { callClass?: number; services?: string[] | null; turns?: { calls: number; waitingPerKey: number } } = {}): Promise<void> {
+async function setUp(options: { callClass?: number; services?: string[] | null; turns?: { calls: number } } = {}): Promise<void> {
   await mock.ensureProfile();
   const buyer = new Buyer({ chain, store: new BuyerStore(join(dir, 'buyer')), config: { enabled: true, buyerWallet: NODE.address, prefundLeadSeconds: 7_200, tickSeconds: 300 } });
   const { epoch } = await chain.getEpochTimes();
@@ -237,7 +237,7 @@ describe('a call through the gateway', () => {
   });
 
   it('takes its place in the gateway before it reads the chain or the offers, so a call past what it takes reads nothing', async () => {
-    await setUp({ turns: { calls: 1, waitingPerKey: 4 } });
+    await setUp({ turns: { calls: 1 } });
     const times = chain.getEpochTimes.bind(chain);
     let release!: () => void;
     const held = new Promise<void>((resolve) => { release = resolve; });

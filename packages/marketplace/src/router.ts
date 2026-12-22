@@ -71,7 +71,7 @@ type Known = 'yes' | 'no' | 'unknown';
  * of its tools matters, for why there is no route.
  */
 type Outcome =
-  | { serves: 'yes'; tools: 'yes' | 'no'; pricePerUnit: bigint }
+  | { serves: 'yes'; tools: 'yes' | 'no'; pricePerUnit: bigint; parallelCalls?: number }
   | { serves: 'no' | 'unknown'; tools: Known };
 
 /** A seller the pick did not read: nothing is known of it. */
@@ -83,6 +83,8 @@ export interface Route {
   seller: bigint;
   peerId: string;
   pricePerUnit: bigint;
+  /** How many calls of one subscription the seller runs at once for the service; absent when its quote does not say. */
+  parallelCalls?: number;
 }
 
 /** What a call needs of its seller beyond the service: that it take tool calls. A call to a call service says so (`call`). */
@@ -185,12 +187,27 @@ export class Router {
       outcomes.push(outcome);
       if (outcome.serves === 'yes' && (!needs.tools || outcome.tools === 'yes')) {
         if (this.sticky.get(serviceId)?.seller !== offer.seller) this.sticky.set(serviceId, { seller: offer.seller, pins: pinned });
-        return { route: { seller: offer.seller, peerId: offer.peerId, pricePerUnit: outcome.pricePerUnit } };
+        const { pricePerUnit, parallelCalls } = outcome;
+        return { route: { seller: offer.seller, peerId: offer.peerId, pricePerUnit, ...(parallelCalls === undefined ? {} : { parallelCalls }) } };
       }
       // One that serves but takes no tools uses up no place: a call with tools reads on for one that does.
       if (outcome.serves !== 'yes') places += 1;
     }
     return { route: null, reason: needs.tools && toolsUnsupported(outcomes) ? 'tools_unsupported' : 'no_seller' };
+  }
+
+  /**
+   * Whether a route picked a while ago still stands: its seller was not left out since, and the quote kept from it, the
+   * one the route came from or a newer one, says the same of the service. None is kept from a seller that was put back,
+   * or whose price no longer held.
+   */
+  stands(route: Route, serviceId: string, epoch: number, needs: RouteNeeds = {}): boolean {
+    const now = this.clock();
+    const seller = route.seller.toString();
+    if (this.failedIn.get(seller) === epoch || (this.unreachableUntil.get(seller) ?? 0) > now) return false;
+    const quoted = outcomeOf(this.keptQuote(route.seller, serviceId, epoch, now) ?? null, serviceId, epoch, route.pricePerUnit);
+    return quoted.serves === 'yes' && quoted.pricePerUnit === route.pricePerUnit && quoted.parallelCalls === route.parallelCalls
+      && (!needs.tools || quoted.tools === 'yes');
   }
 
   /**
@@ -335,7 +352,7 @@ function outcomeOf(quote: QuoteResponse | null, serviceId: string, epoch: number
   const quoted = quote.offers.find((q) => q.serviceId === serviceId);
   const tools: Known = quoted?.tools === true ? 'yes' : 'no';
   if (!quoted?.available || BigInt(quoted.pricePerUnit) > maxPricePerUnit) return { serves: 'no', tools };
-  return { serves: 'yes', tools, pricePerUnit: BigInt(quoted.pricePerUnit) };
+  return { serves: 'yes', tools, pricePerUnit: BigInt(quoted.pricePerUnit), ...(quoted.parallelCalls === undefined ? {} : { parallelCalls: quoted.parallelCalls }) };
 }
 
 /** Whether no seller takes tools, for certain: one serves without them, and every seller is known to take none. */

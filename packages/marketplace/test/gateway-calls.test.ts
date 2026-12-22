@@ -11,6 +11,8 @@
  *     made final, through a restart, and a refusal not to retry demotes the
  *     seller;
  *   - a key's budget holds across its calls on two services at once.
+ * Where calls wait their turn here, a budget runs one at a time
+ * (`parallelCalls: 1`); gateway-parallel.test.ts has several at once.
  */
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -77,6 +79,9 @@ let gate: Promise<void> | undefined;
 const backend: Connector = { kind: 'openai', complete: async () => ({ content: 'synthetic answer', promptTokens: 7, completionTokens: 5 }) };
 const body = (a: GatewayAnswer) => a.body as any;
 const call = (chat: unknown = CHAT, signal?: AbortSignal, g: Gateway = gateway) => g.chatCompletion(caller, chat, { signal });
+/** A caller with an access key of its own. */
+const anotherCaller = async () =>
+  ({ key: (await keys.make({ label: 'another-agent', budget: 10n ** 30n, services: null, rps: 1_000, expiresAt: null }, 0)).key });
 /** The ledger's records of one kind, oldest first. */
 const ledgerLines = async (type: string) => (await readFile(join(dir, 'buyer', BUYER_LEDGER_FILE), 'utf8').catch(() => '')).trim().split('\n').filter(Boolean)
   .map((l) => JSON.parse(l)).filter((e) => e.type === type);
@@ -169,32 +174,34 @@ afterEach(async () => {
 
 describe('calls waiting for their turn', () => {
   it("refuse a call at once when its budget's queue is full, and run the rest in turn", async () => {
-    await setUp({ turns: { waitingPerKey: 2, calls: 16 } });
+    await setUp({ turns: { parallelCalls: 1, waitingPerBudget: 2 } });
+    const other = await anotherCaller();
     const open = holdSends();
     const running = call();
     await vi.waitFor(() => expect(sends).toBe(1));
-    const waiting = [call(), call()];
+    const waiting = [call(), gateway.chatCompletion(other, CHAT)];
     await vi.waitFor(() => expect(waitingOf(gateway)).toBe(2));
-    const refused = await call();
+    const refused = await gateway.chatCompletion(await anotherCaller(), CHAT);
     expect(refused).toMatchObject({ status: 429, headers: { 'Retry-After': '5' }, body: { error: { code: 'budget_busy' }, serviceId: SERVICE } });
     open();
     expect((await Promise.all([running, ...waiting])).map((a) => a.status)).toEqual([200, 200, 200]);
     expect(sends).toBe(3);
-    expect((await keys.list())[0]!.spent).toBe(String(3n * COST));
+    expect((await keys.list()).map((k) => k.spent)).toEqual([String(2n * COST), String(COST), '0']);
   });
 
   it('refuse a call with 503 once the gateway has as many calls as it takes, over every budget', async () => {
-    await setUp({ models: [MODEL, OTHER_MODEL], turns: { waitingPerKey: 4, calls: 2 } });
+    await setUp({ models: [MODEL, OTHER_MODEL], turns: { calls: 2 } });
+    const other = await anotherCaller();
     const open = holdSends();
-    const running = [call(), call({ ...CHAT, model: OTHER_MODEL })];
+    const running = [call(), gateway.chatCompletion(other, { ...CHAT, model: OTHER_MODEL })];
     await vi.waitFor(() => expect(sends).toBe(2));
-    expect(await call()).toMatchObject({ status: 503, headers: { 'Retry-After': '5' }, body: { error: { code: 'gateway_busy' } } });
+    expect(await gateway.chatCompletion(await anotherCaller(), CHAT)).toMatchObject({ status: 503, headers: { 'Retry-After': '5' }, body: { error: { code: 'gateway_busy' } } });
     open();
     expect((await Promise.all(running)).map((a) => a.status)).toEqual([200, 200]);
   });
 
   it('never sign, send or charge a call whose client went away while it waited', async () => {
-    await setUp();
+    await setUp({ turns: { parallelCalls: 1 } });
     const open = holdSends();
     const running = call();
     await vi.waitFor(() => expect(sends).toBe(1));
@@ -259,7 +266,7 @@ describe('the end of the epoch', () => {
 
   it('sends no call whose turn came too near the stop time, however long it waited for it', async () => {
     let ms = 0;
-    await setUp({ clock: () => ms });
+    await setUp({ clock: () => ms, turns: { parallelCalls: 1 } });
     const times = await chain.getEpochTimes();
     const open = holdSends();
     const running = call();
@@ -363,14 +370,21 @@ describe("a key's budget", () => {
   it('holds across its calls on two services at once', async () => {
     // The key's 1,000 wei: one call may cost 620, so two at once may not.
     await setUp({ models: [MODEL, OTHER_MODEL], keyBudget: 1_000n });
-    const answers = await Promise.all([call(), call({ ...CHAT, model: OTHER_MODEL })]);
-    expect(answers.map((a) => a.status).sort()).toEqual([200, 402]);
-    expect(body(answers.find((a) => a.status === 402)!).error.code).toBe('key_budget');
-    expect(sends).toBe(1);
-    expect(keys.reservedOf(caller.key.keyId)).toBe(0n);
-    // Settled at 120, the next call fits: 120 spent and 620 more is within 1,000.
-    expect((await call({ ...CHAT, model: OTHER_MODEL })).status).toBe(200);
+    const open = holdSends();
+    const both = [call(), call({ ...CHAT, model: OTHER_MODEL })];
+    await vi.waitFor(() => expect(sends).toBe(1));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    // The second waits: only what the first holds, not what it will cost, leaves too little for it.
+    expect([sends, keys.reservedOf(caller.key.keyId)]).toEqual([1, MOST]);
+    open();
+    // Settled at 120, the second fits: 120 spent and 620 more is within 1,000.
+    expect((await Promise.all(both)).map((a) => a.status)).toEqual([200, 200]);
     expect((await keys.list())[0]!.spent).toBe(String(2n * COST));
+    expect(keys.reservedOf(caller.key.keyId)).toBe(0n);
+    // Four calls at 120 leave 520: less than one may cost, with none running that could give some back.
+    for (let i = 0; i < 2; i++) expect((await call()).status).toBe(200);
+    expect(await call()).toMatchObject({ status: 402, body: { error: { code: 'key_budget' } } });
+    expect(sends).toBe(4);
   });
 });
 
@@ -391,7 +405,7 @@ describe('calls that hold their bound (re-review)', () => {
   });
 
   it('takes a seller out of routing for the epoch once it refused or left unanswered so many calls, and lists them', async () => {
-    await setUp();
+    await setUp({ turns: { parallelCalls: 1 } });
     const { epoch } = await chain.getEpochTimes();
     const subscriptionId = subscriptionIdOf(NODE.address, epoch);
     // Refused for good: it is demoted, but alone it is still tried.
@@ -409,7 +423,7 @@ describe('calls that hold their bound (re-review)', () => {
   });
 
   it('takes a place in the gateway before reading the chain, so a slow chain holds no more calls than it takes', async () => {
-    await setUp({ turns: { waitingPerKey: 4, calls: 1 } });
+    await setUp({ turns: { calls: 1 } });
     const read = chain.getSubscription.bind(chain);
     let release!: () => void;
     const stalled = new Promise<void>((resolve) => { release = resolve; });
@@ -477,7 +491,7 @@ describe("a receipt's time", () => {
 
 describe('an answer that is not one', () => {
   it("of null counts as no answer, toward its seller's bound of unsettled calls", async () => {
-    await setUp();
+    await setUp({ turns: { parallelCalls: 1 } });
     const { epoch } = await chain.getEpochTimes();
     tamper = () => null as unknown as ServeResponse;
     // The seller stays reachable, so only the bound takes it out of routing.

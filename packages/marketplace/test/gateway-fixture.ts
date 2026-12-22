@@ -20,6 +20,9 @@ import {
   type Connector,
   type GatewayAnswer,
   type GatewayDeps,
+  type QuoteResponse,
+  type SellerDeps,
+  type ServeRequest,
   type ServeResponse,
   type ServiceOffer,
 } from '../src/index.js';
@@ -49,16 +52,25 @@ export async function createGatewayFixture() {
   let keys: AccessKeys;
   let offers: ServiceOffer[];
   function useOffer(offer: ServiceOffer): void { offers = [offer]; }
-  const behavior: { tamper?: (answer: ServeResponse) => ServeResponse; reachable: boolean } = { reachable: true };
+  const behavior: {
+    tamper?: (answer: ServeResponse) => ServeResponse;
+    /** The seller's quote as the router gets it, for one that says something else. */
+    quoted?: (quote: QuoteResponse) => unknown;
+    /** What stands between a call sent and the seller, which `serve` has answer it. */
+    carry?: (message: ServeRequest, serve: () => Promise<ServeResponse>) => Promise<ServeResponse>;
+    reachable: boolean;
+  } = { reachable: true };
   let caller: { key: AccessKey };
   const call = (chat: unknown = CHAT, g: Gateway = gateway) => g.chatCompletion(caller, chat);
+  const callerWith = async (budget: bigint, label = 'another-agent') =>
+    ({ key: (await keys.make({ label, budget, services: null, rps: 1_000, expiresAt: null }, 0)).key });
 
   const backend: Connector = { kind: 'openai', complete: async () => ({ content: 'synthetic answer', promptTokens: 7, completionTokens: 5 }) };
   /** The ledger's records of one kind, oldest first. */
   const ledgerLines = async (type: string) => (await readFile(join(dir, 'buyer', BUYER_LEDGER_FILE), 'utf8')).trim().split('\n').map((l) => JSON.parse(l))
     .filter((e) => e.type === type);
 
-  async function setUp(value = 10n ** 6n, models: string[] = [MODEL]): Promise<void> {
+  async function setUp(value = 10n ** 6n, models: string[] = [MODEL], over: { turns?: GatewayDeps['turns']; seller?: Partial<SellerDeps> } = {}): Promise<void> {
     // One mock chain for both ends: the node's wallet buys, and its identity sells.
     await mock.ensureProfile();
     const buyer = new Buyer({ chain, store: new BuyerStore(join(dir, 'buyer')), config: { enabled: true, buyerWallet: NODE.address, prefundLeadSeconds: 7_200, tickSeconds: 300 } });
@@ -67,6 +79,7 @@ export async function createGatewayFixture() {
     seller = new Seller({
       chain, dir: join(dir, 'seller'), signer: NODE.address, peerId: 'seller-peer', stopServingSeconds: 180, tickSeconds: 300,
       services: models.map((m) => ({ model: m, serviceId: serviceIdOf(m), pricePerUnit: PRICE, capacity: null, provenance: 'upstream-claimed' as const, connector: backend })),
+      ...over.seller,
     });
     await seller.load();
     await seller.tick();
@@ -75,23 +88,19 @@ export async function createGatewayFixture() {
       seller: seller.gate.identityId, serviceId: serviceIdOf(m), serviceClass: 1, unit: 'token', model: m, provenance: 'upstream-claimed',
       capacity: null, peerId: 'seller-peer', pricePerUnit: PRICE, priceEpoch: epoch, validUntilEpoch: epoch + 12, withdrawn: false, signedAt: 1,
     })));
-    router = new Router({
-      chain,
-      offers: async () => offers,
-      quote: async (_peer, services) => {
-        if (!behavior.reachable) throw new Error('unreachable');
-        return seller.quote({ services });
-      },
-    });
+    router = newRouter();
     keys = new AccessKeys(join(dir, 'buyer'));
     gatewayDeps = {
       chain, buyerWallet: NODE.address, store: buyer.store, router, keys,
       send: async (_peer, payload) => {
         if (!behavior.reachable) throw new Error('unreachable');
-        const answer = await seller.serve(decodeMessage(payload));
+        const message = decodeMessage(payload) as ServeRequest;
+        const serve = () => seller.serve(message) as Promise<ServeResponse>;
+        const answer = await (behavior.carry ? behavior.carry(message, serve) : serve());
         return encodeMessage(behavior.tamper ? behavior.tamper(answer) : answer);
       },
       modelOf: async (serviceId) => offers.find((o) => o.serviceId === serviceId)?.model,
+      ...(over.turns ? { turns: over.turns } : {}),
     };
     gateway = new Gateway(gatewayDeps);
     await gateway.load();
@@ -106,13 +115,30 @@ export async function createGatewayFixture() {
       return { ...t, now: t.now + seconds };
     });
   }
+  const newRouter = () => new Router({
+    chain,
+    offers: async () => offers,
+    quote: async (_peer, services) => {
+      if (!behavior.reachable) throw new Error('unreachable');
+      const quote = await seller.quote({ services }) as QuoteResponse;
+      return behavior.quoted ? behavior.quoted(quote) : quote;
+    },
+  });
+  /** The gateway and its keys read back from disk, and a router that knows no seller yet: a restart. The calls running are the old one's. */
+  async function restart(): Promise<void> {
+    keys = new AccessKeys(join(dir, 'buyer'));
+    router = newRouter();
+    gatewayDeps = { ...gatewayDeps, keys, router };
+    gateway = new Gateway(gatewayDeps);
+    await gateway.load();
+  }
   async function landAll(): Promise<void> {
     seller.lander.landNow();
     expect(await seller.lander.tick()).toMatchObject({ sent: [expect.anything()] });
   }
 
   return {
-    dir, mock, chain, behavior, call, ledgerLines, setUp, laterBy, landAll, useOffer, close,
+    dir, mock, chain, behavior, call, callerWith, ledgerLines, setUp, laterBy, landAll, restart, useOffer, close,
     get seller() { return seller; },
     get router() { return router; },
     get gateway() { return gateway; },

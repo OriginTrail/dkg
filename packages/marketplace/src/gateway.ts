@@ -11,18 +11,20 @@
  *      its turn comes; from then to the next epoch's start, the answer is 503
  *      with `Retry-After`;
  *   3. this epoch's subscription, and the call's service budget in it;
- *   4. its budget's turn (gateway-turns.ts): calls on one budget run one at a
- *      time, a few wait, and the gateway takes a bounded number at once, from
- *      before the reads of steps 2 and 3; a call with no room is refused at
- *      once (429, or 503 for the gateway);
- *   5. a seller, from the router; a call with tools (`usesTools`) only one
- *      whose quote says it takes them, and 400 `tools_unsupported` before
- *      anything is signed when no seller that serves now does;
- *   6. the soft ceiling: what the budget used on chain, what this node's calls
- *      on it may still cost, and this call's most value stay under 95% of the
- *      budget;
- *   7. the key's own budget: the call reserves its most value of it, beside
+ *   4. a place on its budget (gateway-turns.ts): a few calls on one budget run
+ *      at once (`marketplace.parallelCalls`), a few more wait, and the gateway
+ *      takes a bounded number in all, from before the reads of steps 2 and 3;
+ *      a call with no room is refused at once (429, or 503 for the gateway);
+ *   5. a seller, from the router, and a place there; a call with tools
+ *      (`usesTools`) only at one whose quote says it takes them, and 400
+ *      `tools_unsupported` before anything is signed when no seller that
+ *      serves now does;
+ *   6. the key's own budget: the call reserves its most value of it, beside
  *      the key's other calls in flight;
+ *   7. the soft ceiling: what the budget used on chain, what this node's calls
+ *      on it may still cost, those running now at their most value, and this
+ *      call's most value stay under 95% of the budget. Calls on one budget go
+ *      through this step and the next one at a time (gateway-admission.ts);
  *   8. the request, signed by the subscription's session key: a nonce from a
  *      counter per subscription and seller, written before it is signed;
  *      `issuedAt` half a minute before the chain's time, for a seller whose
@@ -50,9 +52,10 @@
  * check counts at its request's most value, against the budget until the chain
  * shows its nonce used, and against its key until the epoch is made final,
  * when the key is charged that value if the request landed. A seller that
- * refuses or leaves unanswered `MAX_UNSETTLED_PER_SELLER` calls in an epoch is
- * out of routing for the rest of it, so its calls hold no more. The activity
- * lists these calls too, at their most value, with why.
+ * refuses or leaves unanswered `MAX_UNSETTLED_PER_SELLER` calls in an epoch,
+ * for each that may run on a budget at once, is out of routing for the rest of
+ * it, so its calls hold no more. The activity lists these calls too, at their
+ * most value, with why.
  *
  * Its job, every tick: the calls whose nonces the chain shows used have
  * landed, and leave the value the ceiling counts. A call of an ended epoch
@@ -64,43 +67,41 @@
 import { ethers } from 'ethers';
 import {
   SERVICE_CLASS_INFERENCE,
-  hashServiceRequest,
   hashQueryInferenceReceipt,
-  signServiceRequest,
   subscriptionIdOf,
-  type EpochTimes,
   type LandedGroup,
   type MarketplaceChainAdapter,
   type MarketplaceDomain,
   type QueryInferenceReceipt,
-  type ServiceBudget,
   type ServiceRequest,
-  type Subscription,
 } from '@origintrail-official/dkg-chain';
+import type { BuyerCalls } from './auto-top-up.js';
+import { Admission, MIN_REQUEST_SECONDS, type AdmittedCall, type BudgetCall } from './gateway-admission.js';
+import { epochEnding, fail, gone, type GatewayAnswer, type PaidAnswer } from './gateway-answers.js';
 import { migrateReceipts } from './gateway-receipt-domains.js';
 import { NO_FX, type Fx } from './config.js';
 import type { BuyerLedger } from './buyer-ledger.js';
 import { availableAtSettlement, usedCalls } from './gateway-settlement.js';
-import { callOutcome, exposureOf, isKept, SOFT_CEILING_PERCENT, type HeldReceipt, type OpenReceipt, type CallOutcome, type UnresolvedReceipt } from './gateway-book.js';
-import { CallerGone, Turns, TurnsFull, type TurnLimits } from './gateway-turns.js';
+import { callOutcome, exposureOf, isKept, type HeldReceipt, type CallOutcome, type UnresolvedReceipt } from './gateway-book.js';
+import { Turns, TurnsFull, type TurnLimits } from './gateway-turns.js';
 import type { AccessKey, AccessKeys } from './keys.js';
 import { serviceIdOf } from './offers.js';
+import { CallerGone } from './places.js';
 import { chatShape, type GatewayChatAnswer } from './gateway-chat.js';
+export { ISSUED_BEFORE_SECONDS, MIN_REQUEST_SECONDS } from './gateway-admission.js';
+export type { GatewayAnswer, PaidAnswer } from './gateway-answers.js';
 export { unitsBound, type GatewayChatAnswer } from './gateway-chat.js';
 import { reconcileSubscription, type ReconciledRow } from './reconcile.js';
-import { CALL_RETRY_MS, type Route, type RouteNeeds, type Router } from './router.js';
+import { CALL_RETRY_MS, type RouteNeeds, type Router } from './router.js';
 import { receiptSignerOf, DEFAULT_STOP_SERVING_SECONDS } from './seller.js';
 import type { BuyerStore } from './store.js';
 import { amount } from './views.js';
 import {
-  PEER_LIMITS,
   WireError,
   decodeMessage,
-  encodeMessage,
   inferenceBodyFromWire,
   receiptFromWire,
   receiptToWire,
-  requestToWire,
   type InferenceBody,
   type ReceiptWire,
   type ServeAnswerReceived,
@@ -108,31 +109,14 @@ import {
   type ServeUsage,
 } from './wire.js';
 
-/** How long a request may wait for its seller. */
-const REQUEST_LIFETIME_SECONDS = 600;
-/**
- * The least time a request is sent with before it expires: as long as the gateway waits for its answer, and half a
- * minute for the chain's clock as each side reads it. A receipt completed after its request's expiry never lands,
- * so a call that cannot have this long before the sellers' stop time waits for the next epoch.
- */
-export const MIN_REQUEST_SECONDS = Math.ceil(PEER_LIMITS.serveTimeoutMs / 1_000) + 30;
 /** How long a caller refused for want of room is asked to wait. */
 const BUSY_RETRY_AFTER_SECONDS = 5;
-/** How far a request's `issuedAt` is before the chain's time as read: a seller whose head is behind takes it. */
-export const ISSUED_BEFORE_SECONDS = 30;
-/** The calls one seller may refuse or leave unanswered in an epoch before it is out of routing for the rest of it. */
+/**
+ * The calls one seller may refuse or leave unanswered in an epoch before it is out of routing for the rest of it, times
+ * the calls that may run on a budget at once: one outage may end as many of them together.
+ */
 export const MAX_UNSETTLED_PER_SELLER = 8;
 const DEFAULT_MAX_TOKENS = 512;
-
-export interface GatewayAnswer {
-  status: number;
-  body: unknown;
-  headers?: Record<string, string>;
-}
-
-type Refusal = GatewayAnswer & { kind: 'refusal' };
-export type PaidAnswer<Output> = Refusal
-  | { kind: 'completion'; status: 200; body: Output; headers?: Record<string, string> };
 
 /** Who calls, once checked: a live access key. A node or agent token is not one. */
 export interface GatewayCaller {
@@ -158,8 +142,8 @@ export interface GatewayDeps {
   modelOf?(serviceId: string, epoch: number): Promise<string | undefined>;
   /** The sellers' stop time before an epoch's end. Default 180. */
   stopServingSeconds?: number;
-  /** How many calls wait on a budget, and how many the gateway takes at once; the defaults otherwise. */
-  turns?: TurnLimits;
+  /** How many calls run at once on a budget, how many wait, and how many the gateway takes; the defaults for the others. */
+  turns?: Partial<TurnLimits>;
   /** Milliseconds, for how long a call waited for its turn; `Date.now` by default. */
   clock?: () => number;
   /** The reference rate the catalog shows USD by; none by default. */
@@ -202,7 +186,7 @@ export interface ServedForCaller {
   receipt: QueryInferenceReceipt;
   usage?: ServeUsage;
   seller: bigint;
-  /** What the budget has left, less what this node's calls on it may still cost. */
+  /** What the budget had left when the call was let in, less what this node's calls before it could cost, and what it cost. */
   budgetLeft: bigint;
 }
 
@@ -234,32 +218,6 @@ export interface PreparedCall<Output = unknown> {
   prepare(epoch: number): Promise<CallShape<unknown, Output> | GatewayAnswer>;
 }
 
-/** A call in its budget's turn: what the checks before it found. */
-interface BudgetCall<Output> {
-  caller: GatewayCaller;
-  shape: CallShape<unknown, Output>;
-  serviceId: string;
-  times: EpochTimes;
-  /** When `times` was read, by `clock`. */
-  readAt: number;
-  stopAt: number;
-  subscriptionId: string;
-  subscription: Subscription;
-  budget: ServiceBudget;
-  budgetIndex: number;
-  budgetKey: string;
-  signal: AbortSignal | undefined;
-}
-
-const fail = (status: number, code: string, message: string, more: Record<string, unknown> = {}, headers?: Record<string, string>): Refusal =>
-  ({ kind: 'refusal', status, body: { error: { code, message, type: 'marketplace' }, ...more }, ...(headers ? { headers } : {}) });
-/** The answer to a call too near the epoch's end, at the chain's time `now`. */
-const epochEnding = (endsAt: number, now: number): Refusal =>
-  fail(503, 'epoch_ending', 'the epoch is ending; calls resume when the next one starts', { nextEpochAt: endsAt },
-    { 'Retry-After': String(Math.max(1, endsAt - now)) });
-/** The answer to a call whose client went away before it was sent: nobody reads it. */
-const gone = (): Refusal => fail(499, 'client_gone', 'the client went away before its call was sent');
-
 export class Gateway {
   /**
    * The keys' ledger: the nonce counters, the calls sent and not made final with what each may still cost, and the
@@ -267,6 +225,7 @@ export class Gateway {
    */
   private readonly ledger: BuyerLedger;
   private readonly turns: Turns;
+  private readonly admission: Admission;
   private readonly clock: () => number;
   /** subscription id => the groups landed for it, read up to `toBlock`. */
   private readonly scans = new Map<string, { toBlock: number; groups: LandedGroup[] }>();
@@ -284,6 +243,10 @@ export class Gateway {
     this.ledger = deps.keys.ledger;
     this.turns = new Turns(deps.turns);
     this.clock = deps.clock ?? Date.now;
+    this.admission = new Admission({
+      chain: deps.chain, ledger: this.ledger, keys: deps.keys, router: deps.router, turns: this.turns, clock: this.clock,
+      sessionKeyOf: (subscriptionId, onChain) => this.sessionKeyOf(subscriptionId, onChain), domainOf: () => this.domainOf(),
+    });
     this.looked = new Promise((resolve) => { this.seenLanded = resolve; });
   }
 
@@ -306,6 +269,15 @@ export class Gateway {
 
   get fx(): Fx {
     return this.deps.fx ?? NO_FX;
+  }
+
+  /**
+   * The node's calls that ended, for its automatic top-ups: one running now would count at the most it may cost, and
+   * many at once would have a budget topped up that they hardly use.
+   */
+  get endedCalls(): BuyerCalls {
+    const ended = (calls: HeldReceipt[]) => calls.filter((r) => !this.admission.isRunning(r.callId));
+    return { callsOf: (epoch) => ended(this.ledger.callsOf(epoch)), unlandedOf: (epoch) => ended(this.ledger.unlandedOf(epoch)) };
   }
 
   /** What this node's calls on a budget not seen landed may still cost. */
@@ -484,7 +456,7 @@ export class Gateway {
     }
     try {
       // A place in the gateway before the chain is read: a slow chain holds no more calls than the gateway takes.
-      return await this.turns.admit(() => this.callOnChain(caller, shape, options.signal));
+      return await this.turns.inGateway(caller.key, () => this.callOnChain(caller, shape, options.signal));
     } catch (err) {
       if (err instanceof CallerGone) return gone();
       if (!(err instanceof TurnsFull)) throw err;
@@ -495,7 +467,7 @@ export class Gateway {
     }
   }
 
-  /** A call with its place in the gateway: the epoch, its subscription and budget, then its budget's turn. */
+  /** A call with its place in the gateway: the epoch, its subscription and budget, then let in beside the others. */
   private async callOnChain<Output>(caller: GatewayCaller, call: CallShape<unknown, Output> | PreparedCall<Output>, signal: AbortSignal | undefined): Promise<PaidAnswer<Output>> {
     const serviceId = call.serviceId;
     const chain = this.deps.chain;
@@ -518,95 +490,14 @@ export class Gateway {
         ? 'this service is sold per call: call it at /api/marketplace/v1/calls/run'
         : 'this service is a model: call it at /api/marketplace/v1/chat/completions', { serviceId });
     }
-    const budgetKey = `${subscriptionId}:${budgetIndex}`;
-    const turn: BudgetCall<Output> = {
-      caller, shape, serviceId, times, readAt, stopAt, subscriptionId, subscription,
-      budget: budgets[budgetIndex]!, budgetIndex, budgetKey, signal,
+    const paid: BudgetCall<Output> = {
+      keyId: caller.key.keyId, shape, serviceId, times, readAt, stopAt, subscriptionId, subscription, budget: budgets[budgetIndex]!, budgetIndex, signal,
     };
-    return this.turns.turn(budgetKey, () => this.callInTurn(turn), signal);
+    return this.admission.run(paid, (admitted) => this.sendAndKeep(paid, admitted));
   }
 
-  /** A call in its budget's turn, from the seller and the ceiling to the request, signed and sent. */
-  private async callInTurn<Output>(c: BudgetCall<Output>): Promise<PaidAnswer<Output>> {
-    // Its client left while it waited: nothing is done for it.
-    if (c.signal?.aborted) return gone();
-    const picked = await this.deps.router.pickFor(c.serviceId, c.times.epoch, c.budget.maxPricePerUnit, c.shape.needs);
-    if (!picked.route) {
-      return picked.reason === 'tools_unsupported'
-        ? fail(400, 'tools_unsupported', 'no seller of this service takes tool calls now', { serviceId: c.serviceId })
-        : fail(503, 'no_seller', 'no seller serves this service now', { serviceId: c.serviceId });
-    }
-    const route = picked.route;
-    const maxUnits = c.shape.maxUnits;
-    const maxValueWei = maxUnits * route.pricePerUnit;
-    const { available, funded } = (await availableAtSettlement(this.chain, this.ledger, c.times.epoch, c.subscriptionId, [
-      { index: c.budgetIndex, value: c.budget.value },
-    ]))[0]!;
-    const committed = funded - available;
-    const ceiling = (funded * SOFT_CEILING_PERCENT) / 100n;
-    if (committed + maxValueWei > ceiling) {
-      const left = ceiling > committed ? ceiling - committed : 0n;
-      return fail(402, 'soft_ceiling', 'the budget is at its soft ceiling', {
-        serviceId: c.serviceId, ...amount('left', left), fork: { topUp: true, nextEpochAt: c.times.endsAt },
-      });
-    }
-    const keyId = c.caller.key.keyId;
-    if (!(await this.deps.keys.reserve(keyId, maxValueWei, c.times.epoch))) {
-      return fail(402, 'key_budget', "the call could cost more than the access key's budget has left");
-    }
-    // The reservation goes unless the call is sent: a sent call settles it, or keeps it while its cost is not known.
-    let sent = false;
-    try {
-      const sessionKey = await this.sessionKeyOf(c.subscriptionId, c.subscription.sessionKey);
-      if (!sessionKey) return fail(500, 'session_key_missing', "this node does not hold the subscription's session key");
-      const domain = await this.domainOf();
-      if (c.signal?.aborted) return gone();
-      // The chain's time now, by how long the call has waited since it was read: a turn that came too near the stop
-      // time is not sent. `issuedAt` is before the time read, which the chain and the seller have passed.
-      const now = c.times.now + Math.floor((this.clock() - c.readAt) / 1_000);
-      if (now > c.stopAt - MIN_REQUEST_SECONDS) return epochEnding(c.times.endsAt, now);
-      const request: ServiceRequest = {
-        subscriptionId: c.subscriptionId, serviceId: c.serviceId, seller: route.seller,
-        nonce: await this.ledger.takeNonce(c.times.epoch, c.subscriptionId, route.seller),
-        pricePerUnit: route.pricePerUnit, maxUnits, maxValueWei,
-        issuedAt: Math.max(c.times.now - ISSUED_BEFORE_SECONDS, c.subscription.startsAt),
-        expiry: Math.min(now + REQUEST_LIFETIME_SECONDS, c.stopAt),
-      };
-      const callId = hashServiceRequest(domain, request);
-      const signature = signServiceRequest(sessionKey.privateKey, domain, request);
-      const message = encodeMessage({ request: requestToWire(request), signature, body: c.shape.body });
-      // A message over the seller's cap would be refused before it is read: that is the caller's, not the seller's.
-      if (message.length + PEER_LIMITS.envelopeBytes > PEER_LIMITS.serveRequestBytes) {
-        return fail(413, 'request_too_large', 'the call is larger than a seller takes');
-      }
-      // The last moment its client's leaving stops the call.
-      if (c.signal?.aborted) return gone();
-      const kept: OpenReceipt = {
-        callId, epoch: c.times.epoch, subscriptionId: c.subscriptionId, budgetIndex: c.budgetIndex, seller: route.seller.toString(), keyId,
-        request: requestToWire(request), signature, state: 'open',
-      };
-      // On disk before it goes, with the key's reservation: a node that stops while it waits still counts it.
-      await this.ledger.recordSent({ ...kept, problem: 'sent' });
-      sent = true;
-      return await this.sendAndKeep(c, route, domain, request, message, kept, available);
-    } finally {
-      if (!sent) this.deps.keys.release(keyId, maxValueWei);
-    }
-  }
-
-  /**
-   * Send a signed call and keep what comes back: its receipt, checked, or the call at its most value. `available` is the
-   * balance after earlier holds at admission.
-   */
-  private async sendAndKeep<Output>(
-    c: BudgetCall<Output>,
-    route: Route,
-    domain: MarketplaceDomain,
-    request: ServiceRequest,
-    message: Uint8Array,
-    kept: OpenReceipt,
-    available: bigint,
-  ): Promise<PaidAnswer<Output>> {
+  /** Send a call let in and keep what comes back: its receipt, checked, or the call at its most value. */
+  private async sendAndKeep<Output>(c: BudgetCall<Output>, { route, domain, request, message, kept, available }: AdmittedCall): Promise<PaidAnswer<Output>> {
     const router = this.deps.router;
     const started = Date.now();
     let answer: ShapedResponse<unknown>;
@@ -691,14 +582,14 @@ export class Gateway {
     }
   }
 
-  /** A call its seller refused or never answered, kept; past `MAX_UNSETTLED_PER_SELLER` in its epoch, the seller is out for the rest of it. */
+  /** A call its seller refused or never answered, kept; past so many in its epoch, the seller is out for the rest of it. */
   private async keepUnsettled(r: UnresolvedReceipt): Promise<void> {
     this.unsettled(r);
     await this.ledger.recordUnresolved(r);
   }
 
   private unsettled(r: HeldReceipt): void {
-    if (this.ledger.unsettledBy(r) >= MAX_UNSETTLED_PER_SELLER) this.deps.router.failed(BigInt(r.seller), r.epoch);
+    if (this.ledger.unsettledBy(r) >= MAX_UNSETTLED_PER_SELLER * this.turns.limits.parallelCalls) this.deps.router.failed(BigInt(r.seller), r.epoch);
   }
 
   private async rowsOf(epoch: number): Promise<ReconciledRow[]> {

@@ -80,21 +80,35 @@ async function readBalances(
   });
 }
 
+/** What a budget has left beside this node's calls on it, as of one read. */
+export interface BudgetAtSettlement {
+  index: number;
+  funded: bigint;
+  available: bigint;
+  covered: bigint;
+}
+
+/** How often balances are read, at most, for a read during which no call was added or settled. */
+const READS = 3;
+
+/**
+ * What each budget has left beside this node's calls on it. Read again when a call was added or settled meanwhile,
+ * unless the read is `enough` as it is, or was the last of `READS`: it then stands, as of the calls it began with, each
+ * settled since at the most it could cost.
+ */
 export async function availableAtSettlement(
   chain: MarketplaceChainAdapter, ledger: BuyerLedger, epoch: number, id: string,
-  budgets: readonly Budget[],
-): Promise<{ index: number; funded: bigint; available: bigint; covered: bigint }[]> {
+  budgets: readonly Budget[], enough: (read: BudgetAtSettlement[]) => boolean = () => false,
+): Promise<BudgetAtSettlement[]> {
   const keys = budgets.map(b => `${id.toLowerCase()}:${b.index}`);
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let reads = 1; ; reads++) {
     const snapshot = ledger.budgetSnapshot(epoch, keys);
     const items = budgets.map((budget, position) => ({ ...budget, view: snapshot.views[position]! }));
-    const result = await readBalances(chain, id, items);
-    if (!snapshot.current()) continue;
-    return result.map(({ index, value: bound, view, left, credit, funded }) => {
+    const read = (await readBalances(chain, id, items)).map(({ index, value: bound, view, left, credit, funded }) => {
       const pending = view.total - credit;
       const covered = (left < bound ? left : bound) - pending;
       return { index, covered, funded, available: left - pending };
     });
+    if (snapshot.current() || reads === READS || enough(read)) return read;
   }
-  throw new Error('Buyer reservations changed during the budget read');
 }

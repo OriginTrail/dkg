@@ -64,7 +64,7 @@ function request(body: unknown) {
 const turnsOf = () => (gateway as unknown as { turns: { size: number } }).turns.size;
 const waitingOf = () => (gateway as unknown as { turns: { waiting: number } }).turns.waiting;
 
-async function setUp(turns?: { waitingPerKey: number; calls: number }): Promise<void> {
+async function setUp(turns?: { parallelCalls: number; waitingPerBudget?: number }): Promise<void> {
   const mock = new MockChainAdapter('mock:31337', NODE.address);
   mock.setMockACKSigner(NODE);
   chain = marketplaceChainOf(mock)!;
@@ -152,7 +152,7 @@ describe('replaying a paid answer over SSE', () => {
 
 describe('the chat route while its budget is busy', () => {
   it('never sends a call whose client closed while it waited, and writes it no answer', async () => {
-    await setUp();
+    await setUp({ parallelCalls: 1 });
     let open!: () => void;
     gate = new Promise<void>((resolve) => { open = resolve; });
     const running = request(CHAT);
@@ -172,7 +172,7 @@ describe('the chat route while its budget is busy', () => {
   });
 
   it.each([true, false])('keeps Retry-After and a JSON 429 when busy, stream=%s', async stream => {
-    await setUp({ waitingPerKey: 0, calls: 16 });
+    await setUp({ parallelCalls: 1, waitingPerBudget: 0 });
     let open!: () => void;
     gate = new Promise<void>((resolve) => { open = resolve; });
     const running = request(CHAT);

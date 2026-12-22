@@ -71,31 +71,30 @@ export class Places {
     return this.sum((n) => n.queue.length);
   }
 
-  /** Run `fn` with a place under `name`, telling it whether the call waited for the place. */
-  async run<R>(name: string, ask: PlaceAsk, fn: (waited: boolean) => Promise<R>): Promise<R> {
-    const waited = await this.take(name, ask);
+  /** Run `fn` with a place under `name`. */
+  async run<R>(name: string, ask: PlaceAsk, fn: () => Promise<R>): Promise<R> {
+    await this.take(name, ask);
     try {
-      return await fn(waited);
+      return await fn();
     } finally {
       this.leave(name, ask);
     }
   }
 
-  /** Take a place now, or wait for one: whether it waited. */
-  private async take(name: string, ask: PlaceAsk): Promise<boolean> {
+  /** Take a place now, or wait for one. */
+  private async take(name: string, ask: PlaceAsk): Promise<void> {
     if (ask.signal?.aborted) throw new CallerGone();
     const named = this.names.get(name) ?? { running: 0, byAsker: new Map(), queue: [] };
     this.names.set(name, named);
     // A place is free only while no call that waits may take it, so one that may now takes it from nobody.
     if (mayRun(named, ask)) {
       begin(named, ask);
-      return false;
+      return;
     }
     const most = ask.waiting ?? Infinity;
     const own = named.queue.filter((w) => w.ask.asker === ask.asker).length;
     if (named.queue.length >= most || (ask.asker !== undefined && own >= shareOf(most))) throw this.full();
     await this.placeOf(named, ask);
-    return true;
   }
 
   /** Wait in the queue until a place comes free for the call, or leave it when its signal aborts first. */

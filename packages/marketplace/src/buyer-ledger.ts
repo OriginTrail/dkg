@@ -187,22 +187,25 @@ export class BuyerLedger {
     return copyOf(this.keys.get(keyId)!.key);
   }
 
-  /**
-   * Reserve `value` of the key's budget for a call about to be sent: false,
-   * reserving nothing, when what its calls cost, what is reserved and `value`
-   * would pass its budget. With `epoch`, what its calls cost is what those of
-   * that epoch did (`spentIn`), and what is reserved is what is reserved for
-   * that epoch (`reservedIn`): a budget that renews each epoch.
-   */
+  /** Whether `value` of the key's budget could be reserved, and was (`reserveOrLack`). */
   async reserve(keyId: string, value: bigint, epoch?: number): Promise<boolean> {
+    return (await this.reserveOrLack(keyId, value, epoch)) === 0n;
+  }
+
+  /**
+   * Reserve `value` of the key's budget for a call about to be sent, and answer 0; or reserve nothing, and answer what
+   * the budget lacks for it beside what the key's calls cost and what is reserved: with `epoch`, by its calls of that
+   * epoch (`spentIn`) and for that epoch (`reservedIn`), for a budget that renews each epoch.
+   */
+  async reserveOrLack(keyId: string, value: bigint, epoch?: number): Promise<bigint> {
     await this.load();
     const held = this.keys.get(keyId);
-    if (!held) return false;
-    const spent = epoch === undefined ? BigInt(held.key.spent) : this.spentIn(keyId, epoch);
-    const reserved = epoch === undefined ? this.reservedOf(keyId) : this.reservedIn(keyId, epoch);
-    if (spent + reserved + value > BigInt(held.key.budget)) return false;
+    if (!held) return value;
+    const taken = epoch === undefined ? BigInt(held.key.spent) + this.reservedOf(keyId) : this.spentIn(keyId, epoch) + this.reservedIn(keyId, epoch);
+    const lacks = taken + value - BigInt(held.key.budget);
+    if (lacks > 0n) return lacks;
     this.hold(keyId, value);
-    return true;
+    return 0n;
   }
 
   /**

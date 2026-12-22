@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: Apache-2.0
+/**
+ * Places: so many calls at once under a name, and the rest in line; one asker
+ * never holds the last of several places, nor the last of several waiting; a
+ * freed place goes to the asker with the fewest running; a call whose client
+ * goes away leaves the line; and a call that fails gives its place back.
+ */
+import { describe, expect, it } from 'vitest';
+import { CallerGone, Places, shareOf, type PlaceAsk } from '../src/places.js';
+
+class Full extends Error {}
+
+/** Calls on `places` that run until they are ended, each by its label, in `started` in the order they began. */
+function harness(places = new Places(() => new Full())) {
+  const started: string[] = [];
+  const ends = new Map<string, (failure?: Error) => void>();
+  const run = (label: string, ask: PlaceAsk, name = 'budget') => places.run(name, ask, () => new Promise<string>((resolve, reject) => {
+    started.push(label);
+    ends.set(label, (failure) => (failure ? reject(failure) : resolve(label)));
+  }));
+  /** Time for the calls with a place to begin. */
+  const begun = () => new Promise((resolve) => setImmediate(resolve));
+  /** End a call, and let those it makes room for begin. */
+  const end = async (label: string, failure?: Error) => {
+    ends.get(label)!(failure);
+    await begun();
+  };
+  return { places, started, run, begun, end };
+}
+
+describe('places', () => {
+  it('run as many calls at once as there are, and the rest in the order they came', async () => {
+    const { places, started, run, begun, end } = harness();
+    const calls = ['a', 'b', 'c', 'd'].map((label) => run(label, { places: 2 }));
+    await begun();
+    expect([started, places.running, places.waiting]).toEqual([['a', 'b'], 2, 2]);
+    await end('b');
+    expect([started, places.running, places.waiting]).toEqual([['a', 'b', 'c'], 2, 1]);
+    await end('a');
+    expect(started).toEqual(['a', 'b', 'c', 'd']);
+    await end('c');
+    await end('d');
+    expect(await Promise.all(calls)).toEqual(['a', 'b', 'c', 'd']);
+    expect([places.running, places.waiting]).toEqual([0, 0]);
+  });
+
+  it('are counted by name, and a name nobody uses is forgotten', async () => {
+    const { places, started, run, begun, end } = harness();
+    const calls = [run('here', { places: 1 }), run('there', { places: 1 }, 'other budget'), run('next', { places: 1 })];
+    await begun();
+    expect([started, places.running, places.waiting]).toEqual([['here', 'there'], 2, 1]);
+    for (const label of ['here', 'there', 'next']) await end(label);
+    await Promise.all(calls);
+    expect((places as unknown as { names: Map<string, unknown> }).names.size).toBe(0);
+  });
+
+  it('refuse a call at once when as many wait as may', async () => {
+    const { started, run, begun, end } = harness();
+    const ask = { places: 1, waiting: 1 };
+    const calls = [run('a', ask), run('b', ask)];
+    await begun();
+    await expect(run('c', ask)).rejects.toBeInstanceOf(Full);
+    await expect(run('none waits', { places: 1, waiting: 0 })).rejects.toBeInstanceOf(Full);
+    await end('a');
+    await end('b');
+    await Promise.all(calls);
+    expect(started).toEqual(['a', 'b']);
+  });
+
+  it('keep the last of several from one asker, running and waiting alike', async () => {
+    const { places, started, run, begun, end } = harness();
+    const ask = (asker: string) => ({ places: 3, waiting: 3, asker });
+    const mine = [1, 2, 3, 4].map((n) => run(`mine ${n}`, ask('mine')));
+    await begun();
+    // Two of three run, two of three wait, and a fifth finds no room, though the third place of each is free.
+    expect([started, places.waiting]).toEqual([['mine 1', 'mine 2'], 2]);
+    await expect(run('mine 5', ask('mine'))).rejects.toBeInstanceOf(Full);
+    // Another asker's call runs at once, and its next one still has room to wait.
+    const theirs = [run('theirs 1', ask('theirs')), run('theirs 2', ask('theirs'))];
+    await begun();
+    expect([started.at(-1), places.waiting]).toEqual(['theirs 1', 3]);
+    await expect(run('a third asker', ask('third'))).rejects.toBeInstanceOf(Full);
+    for (const label of ['mine 1', 'mine 2', 'theirs 1', 'theirs 2', 'mine 3', 'mine 4']) await end(label);
+    await Promise.all([...mine, ...theirs]);
+    expect(places.running).toBe(0);
+  });
+
+  it('let one asker have the only one', async () => {
+    expect([shareOf(1), shareOf(2), shareOf(4), shareOf(16)]).toEqual([1, 1, 3, 15]);
+    const { started, run, begun, end } = harness();
+    const calls = [run('a', { places: 1, waiting: 1, asker: 'mine' }), run('b', { places: 1, waiting: 1, asker: 'mine' })];
+    await begun();
+    await end('a');
+    await end('b');
+    await Promise.all(calls);
+    expect(started).toEqual(['a', 'b']);
+  });
+
+  it('go to the asker with the fewest running when one comes free, first come among equals', async () => {
+    const { started, run, begun, end } = harness();
+    const ask = (asker: string) => ({ places: 4, asker });
+    const calls = [
+      run('mine 1', ask('mine')), run('mine 2', ask('mine')), run('mine 3', ask('mine')), run('theirs 1', ask('theirs')),
+      run('mine 4', ask('mine')), run('theirs 2', ask('theirs')), run('third 1', ask('third')),
+    ];
+    await begun();
+    expect(started).toEqual(['mine 1', 'mine 2', 'mine 3', 'theirs 1']);
+    // Of those waiting, the third asker has none running, though it came last.
+    await end('mine 1');
+    expect(started.at(-1)).toBe('third 1');
+    await end('mine 2');
+    // One each now but for theirs, which came later than mine's fourth.
+    expect(started.at(-1)).toBe('mine 4');
+    await end('mine 3');
+    expect(started.at(-1)).toBe('theirs 2');
+    for (const label of ['theirs 1', 'third 1', 'mine 4', 'theirs 2']) await end(label);
+    await Promise.all(calls);
+  });
+
+  it('are left in line by a call whose client goes away, and never taken by one whose client had gone', async () => {
+    const { places, started, run, begun, end } = harness();
+    const client = new AbortController();
+    const first = run('a', { places: 1 });
+    await begun();
+    const leaving = run('b', { places: 1, signal: client.signal });
+    const last = run('c', { places: 1 });
+    client.abort();
+    await expect(leaving).rejects.toBeInstanceOf(CallerGone);
+    expect(places.waiting).toBe(1);
+    await expect(run('gone', { places: 9, signal: AbortSignal.abort() })).rejects.toBeInstanceOf(CallerGone);
+    await end('a');
+    await end('c');
+    await Promise.all([first, last]);
+    expect([started, places.running]).toEqual([['a', 'c'], 0]);
+  });
+
+  it('are kept by a call whose client goes away once it runs, and given back by one that fails', async () => {
+    const { started, run, begun, end } = harness();
+    const client = new AbortController();
+    const first = run('a', { places: 1 });
+    await begun();
+    const second = run('b', { places: 1, signal: client.signal });
+    const third = run('c', { places: 1 });
+    await end('a');
+    client.abort();
+    await first;
+    expect(started).toEqual(['a', 'b']);
+    const failed = expect(second).rejects.toThrow('the seller went away');
+    await end('b', new Error('the seller went away'));
+    await failed;
+    await end('c');
+    expect(await third).toBe('c');
+  });
+});

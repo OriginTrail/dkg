@@ -3,10 +3,11 @@
  * The router's demotion of a seller that refuses a call for good: behind
  * every other seller for ten minutes, still tried when no other can serve.
  * A seller left out for a while, as long as it is told and never less.
+ * Whether a route a call waited with still stands by the time its turn comes.
  * And a call with tools among sellers that take them and sellers that do not:
  * which it goes to, in what order, and when it is told none takes them.
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { requestDomain, type MarketplaceContracts } from '@origintrail-official/dkg-chain';
 import { CALL_RETRY_MS, QUOTES_PER_PICK, Router, UNREACHABLE_MS, hashServiceOffer, serviceIdOf, type ServiceOffer } from '../src/index.js';
@@ -83,6 +84,92 @@ describe('a seller that refuses for good', () => {
     expect(await router.pick(SERVICE, 1, 100n)).toBeNull();
     clock += UNREACHABLE_MS;
     expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 1n });
+  });
+});
+
+describe('a route picked a while ago', () => {
+  const domain = requestDomain(31337, ethers.Wallet.createRandom().address);
+  const wallet = ethers.Wallet.createRandom();
+  const unsigned = {
+    seller: 1n, serviceId: SERVICE, serviceClass: 1, unit: 'token' as const, model: MODEL, provenance: 'upstream-claimed' as const, capacity: null,
+    peerId: 'peer-1', pricePerUnit: 10n, priceEpoch: 1, validUntilEpoch: 12, withdrawn: false, signedAt: 1,
+  };
+  const offer: ServiceOffer = { ...unsigned, signature: wallet.signingKey.sign(hashServiceOffer(domain, unsigned)).serialized };
+  /** A router with one seller, whose quotes say what `quoted` does and come once `gate` opens. */
+  const setUp = (quoted: Record<string, unknown> = {}) => {
+    const state: { clock: number; quoted: Record<string, unknown>; asked: number; gate?: Promise<void> } = { clock: 0, quoted, asked: 0 };
+    const router = new Router({
+      chain: {
+        isShardingTableMember: async () => true,
+        getMarketplaceContracts: async () => ({ requestDomain: domain }) as MarketplaceContracts,
+        getIdentityIdForAddress: async (address) => (address === wallet.address ? 1n : 0n),
+      },
+      offers: async () => [offer],
+      quote: async (_peer, services) => {
+        state.asked++;
+        await state.gate;
+        return { seller: '1', epoch: 1, offers: services.map((s) => ({ serviceId: s, pricePerUnit: '10', available: true, capacity: null, ...state.quoted })) };
+      },
+      clock: () => state.clock,
+    });
+    return { state, router, pick: async (needs = {}) => (await router.pick(SERVICE, 1, 100n, needs))! };
+  };
+
+  it('says how many calls its seller runs at once, when the quote does', async () => {
+    expect(await setUp({ parallelCalls: 3 }).pick()).toEqual({ seller: 1n, peerId: 'peer-1', pricePerUnit: 10n, parallelCalls: 3 });
+    expect(await setUp().pick()).toEqual({ seller: 1n, peerId: 'peer-1', pricePerUnit: 10n });
+  });
+
+  it('stands while the quote it came from is kept, for its service and epoch alone', async () => {
+    const { state, router, pick } = setUp({ parallelCalls: 3 });
+    const route = await pick();
+    expect(router.stands(route, SERVICE, 1)).toBe(true);
+    expect(router.stands(route, SERVICE, 2)).toBe(false);
+    expect(router.stands(route, serviceIdOf('urn:test:model:another'), 1)).toBe(false);
+    state.clock += 5 * 60_000;
+    expect(router.stands(route, SERVICE, 1)).toBe(false);
+  });
+
+  it.each([
+    ['did not answer', (r: Router) => r.unreachable(1n)],
+    ['refused for good', (r: Router) => r.demote(1n)],
+    ['sent a receipt that failed a check', (r: Router) => r.failed(1n, 1)],
+    ['refused the price', (r: Router) => r.requote(1n)],
+  ])('no longer stands once its seller %s', async (_what, happens) => {
+    const { router, pick } = setUp();
+    const route = await pick();
+    happens(router);
+    expect(router.stands(route, SERVICE, 1)).toBe(false);
+  });
+
+  it('does not stand by a quote that came in after its seller was left out', async () => {
+    const { state, router, pick } = setUp();
+    let open!: () => void;
+    state.gate = new Promise((resolve) => { open = resolve; });
+    const picking = pick();
+    await vi.waitFor(() => expect(state.asked).toBe(1));
+    router.failed(1n, 1);
+    open();
+    expect(router.stands(await picking, SERVICE, 1)).toBe(false);
+  });
+
+  it('stands under a newer quote only when that says the same: the price, how many calls at once, and its tools for a call with them', async () => {
+    const same = { parallelCalls: 3, tools: true };
+    const { state, router, pick } = setUp(same);
+    const route = await pick({ tools: true });
+    const stands = async (quoted: Record<string, unknown>, needs = {}) => {
+      state.quoted = quoted;
+      router.requote(1n);
+      await pick();
+      return router.stands(route, SERVICE, 1, needs);
+    };
+    expect(await stands(same, { tools: true })).toBe(true);
+    expect(await stands({ ...same, pricePerUnit: '9' })).toBe(false);
+    expect(await stands({ ...same, pricePerUnit: '11' })).toBe(false);
+    expect(await stands({ ...same, parallelCalls: 1 })).toBe(false);
+    expect(await stands({ tools: true })).toBe(false);
+    expect(await stands({ parallelCalls: 3 })).toBe(true);
+    expect(await stands({ parallelCalls: 3 }, { tools: true })).toBe(false);
   });
 });
 
