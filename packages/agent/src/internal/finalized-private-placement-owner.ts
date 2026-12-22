@@ -13,6 +13,7 @@ import type { CatalogPlacementTimingV1, CatalogPlacementAttemptV1, CatalogPlacem
 import type { FullCatalogParkingV1 } from './full-catalog-parking.js';
 import { FinalizedPrivatePlacementWaitersV1 } from './finalized-private-placement-waiters.js';
 import { createMainThreadTimeSlice } from '../main-thread-time-slice.js';
+import { SwmCatalogAuthorityNotReady } from './swm-inventory-write.js';
 import { NextTurnRecurringTaskV1 } from './next-turn-recurring-task.js';
 
 interface RetryEntry {
@@ -33,6 +34,8 @@ interface GraphLane {
   readonly id: ContextGraphIdV1;
   readonly entries: Set<RetryEntry>;
   revision?: string;
+  /** Earliest restored deadline in the last successful listing, independent of live waiters. */
+  restartWakeAtMs?: number;
 }
 /** GH#3134 — one graph's authority as a pass read it since its last await. */
 interface GraphRead {
@@ -53,7 +56,7 @@ type LaneReconciliation =
 const BLOCKED: LaneReconciliation = Object.freeze({ kind: 'blocked', resetCommitted: false });
 export type PrivatePlacementAttemptV1 = (
   repair: Readonly<Rfc64FinalizedPrivatePlacementRepairV1>, placement: CatalogPlacementAttemptV1,
-) => Promise<void> | undefined;
+) => Promise<unknown> | undefined;
 
 interface Dependencies {
   listFinalizedPrivateRepairsAsync(signal: AbortSignal): Promise<readonly Rfc64FinalizedPrivatePlacementRepairV1[]>;
@@ -138,9 +141,6 @@ class PrivatePlacementRun {
   readonly #runner: NextTurnRecurringTaskV1;
   #arrivedDuringListing: Map<string, ContextGraphIdV1> | undefined;
   #waiterTimer: ReturnType<typeof setTimeout> | undefined;
-  // A restart has no live waiters. Keep the earliest restored deadline until
-  // the next successful listing, even if a queue read temporarily fails.
-  readonly #restartWakes = new Map<string, number>();
 
   constructor(dependencies: Dependencies, options: Options, pendingResets: Set<string>) {
     this.#dependencies = dependencies;
@@ -271,6 +271,7 @@ class PrivatePlacementRun {
     for (const { repair, key } of queued) this.#entry(repair, key);
     for (const key of this.#retries.keys()) if (!currentKeys.has(key)) this.#forget(key, true);
     for (const [graph, lane] of this.#lanes) {
+      lane.restartWakeAtMs = undefined;
       if (lane.entries.size === 0 && !arrivingGraphs.has(graph)) this.#lanes.delete(graph);
     }
     for (const graph of this.#pendingResets) if (!this.#lanes.has(graph)) this.#pendingResets.delete(graph);
@@ -315,7 +316,7 @@ class PrivatePlacementRun {
       return false;
     }
     // An obsolete deadline must not wake a lane whose reset is pending.
-    this.#restartWakes.delete(lane.id);
+    lane.restartWakeAtMs = undefined;
     this.#applyPendingResets([lane.id], lane.entries);
     // Publish the graph transition only after the complete durable batch commits.
     lane.revision = revision;
@@ -357,7 +358,6 @@ class PrivatePlacementRun {
   }
 
   #releaseLaneWaiters(lane: GraphLane, inFlightKey?: string): void {
-    this.#restartWakes.delete(lane.id);
     // Waiters are few; a lane can hold thousands of parked siblings (GH#3134).
     for (const key of this.#waiters.keys()) {
       const entry = this.#retries.get(key);
@@ -393,6 +393,7 @@ class PrivatePlacementRun {
     if (read.blocked) return BLOCKED;
     const lane = this.#lanes.get(contextGraphId)!;
     if (read.authority.status === 'unavailable' && this.#pendingResets.has(lane.id)) {
+      lane.restartWakeAtMs = undefined;
       this.#releaseLaneWaiters(lane, inFlightKey);
       // Until the next await nothing reads differently or adds a waiter.
       read.blocked = true;
@@ -429,7 +430,6 @@ class PrivatePlacementRun {
     }
     if (signal.aborted) return;
     this.#arrivedDuringListing = undefined;
-    this.#restartWakes.clear();
     timing.passStarted(currentKeys);
     for (const key of arrivedDuringListing.keys()) timing.owed(key);
     // Establish every queued sibling before the first awaited placement. A lane
@@ -452,20 +452,15 @@ class PrivatePlacementRun {
       if (lane.kind === 'blocked') continue;
       // Capacity still owns admission and wakeups, even after a durable scheduling reset.
       if (this.#options.fullCatalogs.park(key, repair, lane.decision.capacityScope)) { this.#waiters.release(key); continue; }
-      if (entry.retry.parked) { this.#waiters.release(key); continue; }
-      if (!entry.retry.eligible(Date.now())) {
-        const due = entry.retry.restartWakeAtMs;
-        if (due !== null) {
-          const id = repair.contextGraphId;
-          this.#restartWakes.set(id, Math.min(this.#restartWakes.get(id) ?? Infinity, due));
+      const scheduling = entry.retry.schedule(Date.now(), lane.decision.status === 'unavailable'
+        && lane.decision.error instanceof SwmCatalogAuthorityNotReady);
+      if (scheduling === 'defer') { this.#waiters.release(key); continue; }
+      if (scheduling !== 'attempt') {
+        if (typeof scheduling === 'number') {
+          const graph = this.#lanes.get(repair.contextGraphId)!;
+          graph.restartWakeAtMs = Math.min(graph.restartWakeAtMs ?? Infinity, scheduling);
         }
         timing.cooldownSkipped(); this.#waiters.cooldownSkipped(key); continue;
-      }
-      // A due restart wake may race policy loading. Leave the durable
-      // deadline due for the authority refresh, without spinning a timer.
-      if (entry.retry.restartWakeAtMs !== null && lane.decision.status === 'unavailable') {
-        this.#waiters.release(key);
-        continue;
       }
       const attemptGeneration = entry.retry.generation;
       const placement = timing.admit(key);
@@ -515,7 +510,7 @@ class PrivatePlacementRun {
     clearTimeout(this.#waiterTimer); this.#waiterTimer = undefined;
     if (this.closed) return;
     let earliest = Infinity;
-    for (const due of this.#restartWakes.values()) earliest = Math.min(earliest, due);
+    for (const lane of this.#lanes.values()) earliest = Math.min(earliest, lane.restartWakeAtMs ?? Infinity);
     for (const key of this.#waiters.keys()) earliest = Math.min(earliest, this.#retries.get(key)?.retry.nextAttemptAtMs ?? Date.now());
     if (!Number.isFinite(earliest)) return;
     this.#waiterTimer = setTimeout(() => {

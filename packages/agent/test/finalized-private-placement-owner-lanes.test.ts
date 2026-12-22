@@ -1,4 +1,3 @@
-import { completedPlacement } from './support/completed-placement.js';
 import { Rfc64CatalogRuntimeV1 } from '../src/rfc64/catalog-runtime-v1.js';
 import { pinnedPrivatePlacementAuthorityV1 } from './support/finalized-placement-decision-fixture.js';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -46,7 +45,7 @@ function fixture(rows: readonly Rfc64FinalizedPrivatePlacementRepairV1[], listin
     readRepairObservation: () => ({ kind: 'inactive' }), listFinalizedPrivateRepairs: syncList,
     listFinalizedPrivateRepairsAsync: list,
     readPrivateFailure: row => records.get(row.assertionCoordinate) ?? null, writePrivateFailures: write,
-    repairFinalizedPrivatePlacement: completedPlacement(attempt), reconcile: async () => null, warn: vi.fn(),
+    repairFinalizedPrivatePlacement: attempt, reconcile: async () => null, warn: vi.fn(),
   });
   owners.push(owner);
   return { owner, records, attempt, write, list, syncList,

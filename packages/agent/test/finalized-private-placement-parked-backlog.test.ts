@@ -7,6 +7,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createOperationContext, type ContextGraphIdV1 } from '@origintrail-official/dkg-core';
 
+import { SwmCatalogAuthorityNotReady } from '../src/internal/swm-inventory-write.js';
 import { Rfc64CatalogRuntimeV1 } from '../src/rfc64/catalog-runtime-v1.js';
 import { CatalogRepairConditionErrorV1 } from '../src/rfc64/catalog-repair-diagnostics-v1.js';
 import { CatalogPlacementTimingV1 } from '../src/internal/catalog-placement-timing.js';
@@ -170,7 +171,7 @@ describe('a supervisor pass over a parked backlog', () => {
         firstFailedAtMs: Date.now(), lastFailedAtMs: Date.now(), nextAttemptAtMs: Date.now() + 5_000, parked: false };
       n.failures.set(key, saved);
       await n.pass();
-      n.state.unavailable = new Error('policy loading');
+      n.state.unavailable = new SwmCatalogAuthorityNotReady('policy-not-accepted');
       await vi.advanceTimersByTimeAsync(6_000);
       await n.owner.whenIdle();
       expect(n.state.listings).toBe(2);
@@ -184,6 +185,26 @@ describe('a supervisor pass over a parked backlog', () => {
       expect(n.failures.get(key)?.consecutiveFailures).toBe(2);
       await vi.advanceTimersByTimeAsync(20_000);
       expect(n.state.listings).toBe(3);
+      await n.owner.close();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('parks a restored marker when accepted policy confirms its third conflict', async () => {
+    vi.useFakeTimers();
+    try {
+      const n = node(backlogV1(1));
+      n.full.clear();
+      n.state.era = '2';
+      const key = n.state.markers[0]!.kaUal;
+      n.failures.set(key, { kind: 'policy_conflict', consecutiveFailures: 2, sameKindFailures: 2,
+        firstFailedAtMs: Date.now(), lastFailedAtMs: Date.now(), nextAttemptAtMs: Date.now() + 5_000, parked: false });
+      await n.pass();
+      expect(n.calls.failureWrites).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(5_000);
+      await n.owner.whenIdle();
+      expect(n.failures.get(key)).toMatchObject({ kind: 'policy_conflict', sameKindFailures: 3,
+        consecutiveFailures: 3, parked: true, nextAttemptAtMs: null });
+      expect(n.calls.place).not.toHaveBeenCalled();
       await n.owner.close();
     } finally { vi.useRealTimers(); }
   });

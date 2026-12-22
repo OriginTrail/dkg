@@ -4,7 +4,6 @@
  * proportions 3,406 V1 to 128 V2. V2 seals are well formed but unsigned:
  * nothing on the supervisor's path checks an author signature.
  */
-import { completedPlacement } from './completed-placement.js';
 import { vi } from 'vitest';
 import {
   MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1,
@@ -140,7 +139,7 @@ export function parkedBacklogNodeV1(markers: Marker[], options: { full?: readonl
     listFinalizedPrivateRepairsAsync: async () => { state.listings += 1; return calls.list(); },
     readPrivateFailure: calls.failureReads,
     writePrivateFailures: calls.failureWrites,
-    repairFinalizedPrivatePlacement: completedPlacement(calls.place),
+    repairFinalizedPrivatePlacement: calls.place,
     reconcile: calls.reconcile,
     readAppliedCatalogHead: calls.head as never,
     warn: () => {},

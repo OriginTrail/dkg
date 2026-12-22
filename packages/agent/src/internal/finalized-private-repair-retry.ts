@@ -7,8 +7,14 @@ export class FinalizedPrivateRepairRetryV1 {
   #failure: PrivatePlacementFailureStateV1 | null = null;
   #restoredDeadline: number | null = null;
 
-  /** A fresh failure hands scheduling back to the configured retry loop. */
-  get restartWakeAtMs(): number | null { return this.parked ? null : this.#restoredDeadline; }
+  /** Only a restored cooldown needs a one-shot wake without a live waiter.
+   * A loading authority leaves an expired restore due for the next refresh. */
+  schedule(nowMs: number, loading: boolean): 'attempt' | 'defer' | 'cooldown' | number {
+    if (this.parked) return 'defer';
+    if (!this.eligible(nowMs)) return this.#restoredDeadline ?? 'cooldown';
+    return loading && this.#restoredDeadline !== null ? 'defer' : 'attempt';
+  }
+
   get generation(): number { return this.#generation; }
   get consecutiveFailures(): number { return this.#failure?.consecutiveFailures ?? 0; }
   get nextAttemptAtMs(): number | null {

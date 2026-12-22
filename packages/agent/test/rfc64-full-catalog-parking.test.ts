@@ -1,4 +1,3 @@
-import { completedPlacement } from './support/completed-placement.js';
 import { pinnedPrivatePlacementAuthorityV1, pinnedPrivatePlacementDecisionV1 } from './support/finalized-placement-decision-fixture.js';
 /**
  * GH#3134 — what the catalog supervisor does about an author catalog at its row cap, through the
@@ -154,7 +153,7 @@ function supervisor(model: ReturnType<typeof node>, options: { readHead?: boolea
     writePrivateFailures: () => {},
     listFinalizedPrivateRepairs: () => model.state.markers,
     listFinalizedPrivateRepairsAsync: async () => model.state.markers,
-    repairFinalizedPrivatePlacement: completedPlacement(model.place),
+    repairFinalizedPrivatePlacement: model.place,
     reconcile,
     ...(options.readHead === false ? {} : { readAppliedCatalogHead: model.readAppliedCatalogHead as never }),
     warn,
