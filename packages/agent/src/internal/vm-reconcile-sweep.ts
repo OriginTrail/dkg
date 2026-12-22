@@ -64,6 +64,7 @@ export interface VmReconcileSweepPlannerOptions {
 
 /** Own real admissions and their completion handles throughout a discovery turn. */
 export class VmReconcileSweepPlanner {
+  private readonly live = new VmReconcileSweepSelector();
   private readonly bound = new VmReconcileSweepSelector();
   private readonly unbound = new VmReconcileSweepSelector();
   private readonly discoveryBatchSize: number;
@@ -80,8 +81,13 @@ export class VmReconcileSweepPlanner {
 
   reset(): void {
     if (this.turn) this.finish(this.turn);
+    this.live.reset();
     this.bound.reset();
     this.unbound.reset();
+  }
+
+  admitLive(ready: readonly string[], tryAdmit: (key: string) => boolean): void {
+    this.live.admit(ready, this.periodicBoundBatchSize, tryAdmit);
   }
 
   /** Timer admission is synchronous; retain a capacity-limited discovery turn. */

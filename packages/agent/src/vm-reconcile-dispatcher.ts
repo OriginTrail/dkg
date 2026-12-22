@@ -1,3 +1,4 @@
+import type { VmReconcileAdmission, VmReconcileDispatchState, VmReconcileDispatchWork } from './internal/vm-reconcile-dispatch-work.js';
 /** Agent-owned admission and scheduling for chain-driven VM reconciliation. */
 import { DeferredVmSweeps, type SweepSlice } from './internal/vm-reconcile-deferred-sweeps.js';
 import { VmReconcilePauses } from './internal/vm-reconcile-pauses.js';
@@ -36,32 +37,6 @@ import {
  * completion boundary must use waitForIdle() explicitly. Agent/API result
  * models and route-facing errors live in `vm-reconcile-service.ts`.
  */
-type VmReconcileHold = 'ready' | 'live-blocked';
-
-interface VmReconcileDispatchWork<T> {
-  key: string;
-  source: VmReconcileSource;
-  automatic: boolean;
-  periodicRequested: boolean;
-  sequence: number;
-  promise: Promise<T>;
-  resolve: (value: T) => void;
-  reject: (error: unknown) => void;
-}
-
-interface VmReconcileDispatchState<T> {
-  hold: VmReconcileHold;
-  /** Increments whenever a binding change supplies fresh live-retry evidence. */
-  releaseGeneration: number;
-  active?: VmReconcileDispatchWork<T>;
-  pending?: VmReconcileDispatchWork<T>;
-  trailing?: VmReconcileDispatchWork<T>;
-}
-
-type VmReconcileAdmission<T> =
-  | { kind: 'admitted' | 'coalesced'; completion: Promise<T> }
-  | { kind: 'full' | 'closed' };
-
 export interface VmReconcileDispatcherOptions {
   /** Internal foreground owner; queued work is retained within the existing bounds. */
   pauses?: VmReconcilePauses;
@@ -102,7 +77,7 @@ export class VmReconcileDispatcher<T> {
   private foregroundBurst = 0;
   private periodicCapacityClaims = 0;
   protected closed = false;
-  private readonly states = new Map<string, VmReconcileDispatchState<T>>();
+  protected readonly states = new Map<string, VmReconcileDispatchState<T>>();
   private readonly pending: Array<VmReconcileDispatchWork<T>> = [];
   private readonly idleWaiters = new Set<() => void>();
   private readonly periodicStateWaiters = new Set<() => void>();
@@ -160,11 +135,6 @@ export class VmReconcileDispatcher<T> {
     return outcome.completion;
   }
 
-  retryLive(key: string, due: boolean): boolean {
-    if (!due && this.states.get(key)?.hold !== 'live-blocked') return false;
-    return this.tryDispatchLive(key, true) !== undefined;
-  }
-
   /** A newly established binding is fresh evidence, so its first live nudge must not inherit an old discovery miss. */
   releaseLiveHold(key: string): void {
     const state = this.states.get(key);
@@ -173,7 +143,7 @@ export class VmReconcileDispatcher<T> {
     // pass could fail after the rebind and restore the hold over a fresh nudge.
     state.releaseGeneration += 1;
     state.hold = 'ready';
-    if (!state.active && !state.pending && !state.trailing) this.states.delete(key);
+    if (!state.active && !state.pending && !state.trailing && !state.liveOwed) this.states.delete(key);
   }
 
   /** Enqueue the reliability path; every periodic sweep gets one failure retry. */
@@ -325,7 +295,7 @@ export class VmReconcileDispatcher<T> {
     return new Promise<void>((resolve) => this.idleWaiters.add(resolve));
   }
 
-  private stateFor(key: string): VmReconcileDispatchState<T> {
+  protected stateFor(key: string): VmReconcileDispatchState<T> {
     let state = this.states.get(key);
     if (!state) {
       state = { hold: 'ready', releaseGeneration: 0 };
@@ -374,7 +344,7 @@ export class VmReconcileDispatcher<T> {
 
     const work = this.createQueuedWork(key, source, 'pending');
     if (!work) {
-      if (state.hold === 'ready') this.states.delete(key);
+      if (state.hold === 'ready' && !state.liveOwed) this.states.delete(key);
       return { kind: 'full' };
     }
     state.pending = work;
@@ -409,6 +379,7 @@ export class VmReconcileDispatcher<T> {
       source,
       automatic: source !== 'manual',
       periodicRequested: source === 'periodic',
+      liveRequested: source === 'live',
       sequence: this.sequence++,
       promise,
       resolve: resolveWork,
@@ -426,6 +397,7 @@ export class VmReconcileDispatcher<T> {
 
   private mergeWork(work: VmReconcileDispatchWork<T>, source: VmReconcileSource): void {
     work.automatic ||= source !== 'manual';
+    work.liveRequested ||= source === 'live';
     work.periodicRequested ||= source === 'periodic';
     if (vmReconcileSourceRank(source) > vmReconcileSourceRank(work.source)) {
       work.source = source;
@@ -520,7 +492,7 @@ export class VmReconcileDispatcher<T> {
             state.pending = trailing;
             this.pending.push(trailing);
             this.sortPending();
-          } else if (!trailing && state.hold === 'ready') {
+          } else if (!trailing && state.hold === 'ready' && !state.liveOwed) {
             this.states.delete(work.key);
           }
           this.drain();
@@ -537,10 +509,18 @@ class VmReconcileRuntimeDispatcher<T> extends VmReconcileDispatcher<T> {
   constructor(
     run: (key: string, source: VmReconcileSource) => Promise<T>,
     onFailure: (key: string, error: unknown) => void,
-    options: VmReconcileDispatcherOptions,
+    private readonly policy: VmReconcileSchedulingOptions<T>,
     installSweepAdmission: (admission: VmReconcileSweepAdmission<T>) => void,
   ) {
-    super(run, onFailure, options);
+    super(async (key, source) => {
+      const state = this.stateFor(key);
+      // Priority upgrades change who awaits this pass, not which work it owes.
+      const live = state.active?.liveRequested || state.liveOwed;
+      state.liveOwed = false;
+      const result = await run(key, source);
+      if (live && policy.pendingLive?.(result)) this.remember(key);
+      return result;
+    }, onFailure, policy);
     installSweepAdmission(Object.freeze({
       tryAdmit: (key: string) => this.tryDispatchPeriodic(key),
       tryAdmitBoundTimer: (key: string) => this.tryDispatchPeriodicBoundTimer(key),
@@ -549,6 +529,25 @@ class VmReconcileRuntimeDispatcher<T> extends VmReconcileDispatcher<T> {
       retainCapacity: (signal: AbortSignal) => this.retainPeriodicCapacity(signal),
     }));
   }
+
+  remember(key: string): void {
+    if (!this.closed && this.policy.retainLive?.(key) !== false) this.stateFor(key).liveOwed = true;
+  }
+
+  ready(keys: readonly string[], due: ReadonlySet<string>): string[] {
+    const selected = new Set(keys);
+    for (const [key, state] of this.states) {
+      if (!state.liveOwed || selected.has(key)) continue;
+      state.liveOwed = false;
+      if (!this.isInFlight(key) && state.hold === 'ready') this.states.delete(key);
+    }
+    return keys.filter(key => {
+      const state = this.states.get(key);
+      return !this.isInFlight(key) && (due.has(key) || state?.liveOwed || state?.hold === 'live-blocked');
+    });
+  }
+
+  retryLive(key: string): boolean { return this.tryDispatchLive(key, true) !== undefined; }
 
   /** The runtime's nudge for a graph that waited for sync admission. */
   nudgeLive(key: string): Promise<T> | undefined {
@@ -571,26 +570,22 @@ export class VmReconcileSchedulingRuntime<T> {
   private readonly sweepAdmission: VmReconcileSweepAdmission<T>;
   private readonly localAdmissionWait: VmReconcileLocalAdmissionWait;
   private readonly localRpcRefusals: VmReconcileLocalRpcRefusalWindow;
-  private readonly owed = new Set<string>();
-  private lastRetry?: string;
   private readonly deferredSweeps = new DeferredVmSweeps();
   private readonly absentTargets: VmReconcileAbsentTargetBackoff;
 
   constructor(
     run: (key: string, source: VmReconcileSource) => Promise<T>,
     onFailure: (key: string, error: unknown) => void,
-    private readonly options: VmReconcileSchedulingOptions<T> = {},
+    options: VmReconcileSchedulingOptions<T> = {},
   ) {
     let sweepAdmission!: VmReconcileSweepAdmission<T>;
     this.dispatcher = new VmReconcileRuntimeDispatcher(
       async (key, source) => {
         if (source !== 'periodic') this.deferredSweeps.clear(key);
-        this.owed.delete(key);
         const pass = this.localAdmissionWait.passStarted(key);
         let succeeded = false;
         try {
           const result = await run(key, source);
-          if (source === 'live' && options.pendingLive?.(result)) this.deferLive(key);
           succeeded = true;
           this.absentTargets.clear(key);
           return result;
@@ -633,24 +628,13 @@ export class VmReconcileSchedulingRuntime<T> {
     this.sweepAdmission = sweepAdmission;
   }
 
-  private deferLive(key: string): void {
-    if (this.options.retainLive?.(key) !== false) this.owed.add(key);
-  }
-
   triggerLive(key: string): void {
-    if (!this.dispatcher.nudgeLive(key)) this.deferLive(key);
+    if (!this.dispatcher.nudgeLive(key)) this.dispatcher.remember(key);
   }
 
   revisitLiveOnly(keys: readonly string[], due: ReadonlySet<string>, refreshing: (key: string) => boolean): void {
-    const selected = new Set(keys);
-    for (const key of this.owed) if (!selected.has(key)) this.owed.delete(key);
-    const start = this.lastRetry === undefined ? 0 : keys.indexOf(this.lastRetry) + 1;
-    for (let i = 0; i < keys.length; i++) {
-      const key = keys[(start + i) % keys.length]!;
-      if (!refreshing(key) && this.dispatcher.retryLive(key, due.has(key) || this.owed.has(key))) {
-        this.lastRetry = key;
-      }
-    }
+    const ready = this.absentTargets.due(this.dispatcher.ready(keys, due)).filter(key => !refreshing(key));
+    this.planner.admitLive(ready, key => this.dispatcher.retryLive(key));
   }
   /**
    * Local sync pressure earns a bounded retry, rather than peer backoff: the

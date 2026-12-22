@@ -4284,8 +4284,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
           );
         },
         {
-          pendingLive: result => result.unresolvedOrdinals > 0,
-          retainLive: id => this.subscribedContextGraphs.get(id)?.syncMode === 'on-demand',
+          pendingLive: result => result.unresolvedOrdinals > 0 || result.headOrdinal > result.watermarkAfter,
+          retainLive: id => this.isLiveOnlyVmTarget(id),
           concurrency: DKGAgentBase.VM_RECONCILE_CONCURRENCY,
           pauses: vmReconcilePausesFor(this),
           maxPending: DKGAgentBase.VM_RECONCILE_QUEUE_MAX_PENDING,

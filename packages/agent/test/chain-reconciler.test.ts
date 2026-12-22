@@ -10,6 +10,7 @@ import {
   type OrdinalOutcome,
 } from '../src/chain-reconciler.js';
 import {
+  ContextGraphNameAbsentError,
   VmReconcileQueueClosedError,
   VmReconcileQueueFullError,
 } from '../src/vm-reconcile-service.js';
@@ -988,7 +989,7 @@ describe('VmReconcileDispatcher scheduling', () => {
   it('retains a failed retry at capacity and admits its own next slice on recovery', async () => {
     const gate = Promise.withResolvers<void>();
     let attempts = 0;
-    const scheduler: VmReconcileDispatcher<void> = new VmReconcileDispatcher(async key => {
+    const scheduler: VmReconcileSchedulingRuntime<void> = new VmReconcileSchedulingRuntime(async key => {
       if (key !== 'failed') return gate.promise;
       if (++attempts === 1) throw new Error('offline');
       if (attempts === 2) scheduler.triggerLive(key);
@@ -997,13 +998,59 @@ describe('VmReconcileDispatcher scheduling', () => {
     await scheduler.waitForIdle();
     scheduler.triggerLive('active');
     scheduler.triggerLive('pending');
-    expect(scheduler.retryLive('failed', false)).toBe(false);
+    const tick = () => scheduler.revisitLiveOnly(['failed'], new Set(), () => false);
+    tick();
+    expect(attempts).toBe(1);
     gate.resolve();
     await scheduler.waitForIdle();
-    expect(scheduler.retryLive('failed', false)).toBe(true);
-    expect(scheduler.retryLive('failed', true)).toBe(false);
+    tick();
+    tick();
     await scheduler.waitForIdle();
     expect(attempts).toBe(3);
+  });
+
+  it('retains the live obligation when a queued pass is upgraded to manual', async () => {
+    const gate = Promise.withResolvers<void>();
+    const sources: string[] = [];
+    const runtime = new VmReconcileSchedulingRuntime(async (id, source) => {
+      if (id === 'other') { await gate.promise; return 0; }
+      sources.push(source);
+      return sources.length === 1 ? 1 : 0;
+    }, () => {}, { pendingLive: remaining => remaining > 0 });
+    runtime.triggerLive('other');
+    runtime.triggerLive('graph');
+    const pass = runtime.triggerManual('graph');
+    gate.resolve();
+    await expect(pass).resolves.toBe(1);
+    await runtime.waitForIdle();
+    expect(sources).toEqual(['manual']);
+    for (let i = 0; i < 2; i++) {
+      runtime.revisitLiveOnly(['graph'], new Set(), () => false);
+      await runtime.waitForIdle();
+    }
+    expect(sources).toEqual(['manual', 'live']);
+    await runtime.close();
+  });
+
+  it('backs off absent names until their deadline or a fresh binding', async () => {
+    let now = 0;
+    const attempts: number[] = [];
+    const runtime = new VmReconcileSchedulingRuntime(async key => {
+      attempts.push(now);
+      if (attempts.length <= 2) throw new ContextGraphNameAbsentError(key);
+    }, () => {}, { absentTargetBackoff: { baseMs: 50, now: () => now } });
+    runtime.triggerLive('graph');
+    await runtime.waitForIdle();
+    for (now of [10, 49, 50, 100, 149]) {
+      runtime.revisitLiveOnly(['graph'], new Set(), () => false);
+      await runtime.waitForIdle();
+    }
+    expect(attempts).toEqual([0, 50]);
+    runtime.releaseLiveHold('graph');
+    runtime.triggerLive('graph');
+    await runtime.waitForIdle();
+    expect(attempts).toEqual([0, 50, 149]);
+    await runtime.close();
   });
 
   it('rotates past repeated failures to serve a dropped registration', async () => {

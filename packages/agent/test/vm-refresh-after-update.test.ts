@@ -1161,6 +1161,33 @@ describe('VM refresh worker (#2858)', () => {
     expect(internals.vmRefreshQueue.size).toBe(0);
   });
 
+  it('retries an on-demand Edge refresh through the real timer and reconcile worker', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const { internals, kas, updateOnChain, fetches, transport } = await bootMember();
+    Object.assign(internals.subscribedContextGraphs.get(CG)!, { syncMode: 'on-demand' });
+    const rootB = updateOnChain(7n, { label: 'B', assertionVersion: 2n });
+    transport.peerHasCurrent = false;
+    await internals.handleKAUpdatedNudge(kas[0]!.kaId, rootB, ctx);
+    await internals.runVmRefreshesForCg(CG, CG, () => true);
+    expect(fetches.calls).toHaveLength(1);
+    const runtime = agent!.ensureVmReconcileScheduling();
+    const timer = internals as RefreshInternals & { scheduleVmReconcileSweep(): void };
+    const tick = async () => {
+      timer.scheduleVmReconcileSweep();
+      await runtime.waitForIdle();
+      await internals.vmRefreshWorkers.get(CG);
+    };
+    transport.peerHasCurrent = true;
+    await tick();
+    expect(fetches.calls).toHaveLength(1);
+    vi.setSystemTime(Date.now() + 60_000);
+    await tick();
+    expect(fetches.calls).toHaveLength(2);
+    expect(await localRootHex(internals.store, kas[0]!.ual)).toBe(ethers.hexlify(rootB));
+    expect(internals.vmRefreshQueue.size).toBe(0);
+    await runtime.close();
+  });
+
   it('asks the next window of peers on each retry until it reaches a holder', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-09-27T12:00:00.000Z'));

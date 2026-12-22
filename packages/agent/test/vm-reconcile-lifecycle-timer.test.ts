@@ -96,6 +96,34 @@ it.each([false, true])('runs lifecycle startup and later interval admissions wit
   }
 });
 
+it.each([0, 1])('keeps an on-demand graph moving until confirmation (unresolved=%i)', async unresolved => {
+  const agent = await DKGAgent.create({
+    name: 'Confirmation', chainAdapter: new MockChainAdapter(), syncReconcilerEnabled: true,
+    rfc64CatalogActivation: { enabled: false },
+  });
+  const state = agent as unknown as TimerInternals;
+  state.subscribedContextGraphs.clear();
+  state.subscribedContextGraphs.set('ui', { subscribed: true, onChainId: '2', syncMode: 'on-demand' });
+  const runtime = agent.ensureVmReconcileScheduling();
+  let passes = 0;
+  const execute = vi.spyOn(agent, 'executeVmReconcileForCg').mockImplementation(async (contextGraphId, source) => ({
+    contextGraphId, onChainId: '2', source, status: 'current', attempted: true,
+    headOrdinal: 1, watermarkBefore: 0, watermarkAfter: ++passes === 1 ? 0 : 1,
+    reconciledOrdinals: 0, unresolvedOrdinals: passes === 1 ? unresolved : 0,
+  }));
+  try {
+    runtime.triggerLive('ui');
+    await runtime.waitForIdle();
+    expect(passes).toBe(1);
+    for (let i = 0; i < 2; i++) {
+      state.scheduleVmReconcileSweep();
+      await runtime.waitForIdle();
+      expect(passes).toBe(2);
+    }
+    expect(execute.mock.calls.map(([, source]) => source)).toEqual(['live', 'live']);
+  } finally { await runtime.close(); await agent.stop(); }
+});
+
 it('admits live repairs after a failure, grace and retry delay without sweeping an idle UI graph', async () => {
   const agent = await DKGAgent.create({
     name: 'LiveOnly', chainAdapter: new MockChainAdapter(), syncReconcilerEnabled: true,

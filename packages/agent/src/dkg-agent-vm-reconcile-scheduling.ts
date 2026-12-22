@@ -12,6 +12,11 @@ const VM_RECONCILE_SYSTEM_CONTEXT_GRAPH_IDS = new Set<string>(
 );
 
 export class VmReconcileSchedulingMethods extends DKGAgentBase {
+  isLiveOnlyVmTarget(this: DKGAgent, id: string): boolean {
+    return isProcessLocalSubscription(this.subscribedContextGraphs.get(id))
+      && !Object.hasOwn(this.config.rfc64CatalogExecutionPlan.selectedAuthority, id);
+  }
+
   protected selectVmReconcileTargets(this: DKGAgent) {
     const bound = new Set<string>();
     const liveOnly: string[] = [];
@@ -32,8 +37,7 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
       if (binding?.bindingKind !== 'authoritative' && this.hasAcceptedRfc64UnregisteredAuthorityV1(localCgId)) continue;
       if (catalog.has(localCgId) || binding) bound.add(localCgId);
       else if (sub?.subscribed) unbound.push(localCgId);
-      if (!catalog.has(localCgId) && isProcessLocalSubscription(sub)
-        && !Object.hasOwn(this.config.rfc64CatalogExecutionPlan.selectedAuthority, localCgId)) liveOnly.push(localCgId);
+      if (!catalog.has(localCgId) && this.isLiveOnlyVmTarget(localCgId)) liveOnly.push(localCgId);
     }
     return {
       liveOnly, bound: [...bound],
