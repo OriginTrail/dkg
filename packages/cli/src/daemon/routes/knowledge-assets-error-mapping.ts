@@ -207,6 +207,24 @@ export function respondCatalogPublicationAdmissionError(res: RequestContext['res
   return true;
 }
 
+function pendingProofGuidance(err: LiftJobPendingChainProofError): string {
+  const clear = `POST /api/publisher/clear-job ${JSON.stringify({ jobId: err.existingJobId, allowPendingTransaction: true })}`
+    + ' as the enqueuing agent or node operator. Without the flag the clear refuses this job.';
+  switch (err.blocker?.lookupUnavailable) {
+    case 'wallet-adapter-missing':
+      return 'Restore the publisher adapter for the recorded signer. If restoration is impossible, '
+        + 'independently check the transaction before using ' + clear;
+    case 'publish-lookup-unsupported':
+      return 'Configure transaction lookup on the recorded signer’s publisher adapter.';
+  }
+  if (err.blocker?.code === 'recovery_not_configured') return 'Restore chain recovery for this publisher.';
+  if (err.retryable) {
+    return 'Chain recovery re-checks this job every tick. It finalizes mined jobs and requeues provably absent '
+      + 'transactions when safe. If a dropped transaction stays held, check it yourself before using ' + clear;
+  }
+  return "This job's record gives chain recovery no automatic exit. Check the transaction yourself before using " + clear;
+}
+
 /** Only pre-enqueue failures can attest that this request created no job. */
 export function respondAsyncVmPublishError(
   res: RequestContext['res'], err: any, phase: 'pre-enqueue' | 'enqueue',
@@ -242,26 +260,9 @@ export function respondAsyncVmPublishError(
   // keeps coming. A held job may need restored runtime wiring or a record-specific remedy.
   // The typed blocker distinguishes these even if the dispatcher never ran.
   if (err instanceof LiftJobPendingChainProofError) {
-    const lookup = err.blocker?.lookupUnavailable;
-    const restore = lookup === 'wallet-adapter-missing'
-      ? 'Restore the publisher adapter for the recorded signer. If restoration is impossible, '
-        + 'independently check the transaction before using POST /api/publisher/clear-job '
-        + `{"jobId":"${err.existingJobId}","allowPendingTransaction":true} as the enqueuing agent or node operator.`
-      : lookup === 'publish-lookup-unsupported'
-        ? 'Configure transaction lookup on the recorded signer’s publisher adapter.'
-        : err.blocker?.code === 'recovery_not_configured' ? 'Restore chain recovery for this publisher.' : undefined;
     return jsonResponse(res, 503, {
       code: err.code,
-      error: restore ? `${err.message}. ${restore}` : `${err.message}. ${err.retryable
-        ? 'Chain recovery re-checks this job every tick and releases it once the chain can '
-          + 'account for the transaction: if it mined, recovery finalizes this job; if it is '
-          + 'provably absent and this job may safely re-run, recovery puts it back on the '
-          + 'queue. A dropped transaction on a job recovery may not re-run blind stays held '
-          + 'until you check it yourself and clear the job with '
-        : 'This job\'s record gives chain recovery no automatic exit (no provable absence '
-          + 'and no formable recognition), so retrying will not release it. Check the '
-          + 'transaction yourself, then clear the job with '
-      }POST /api/publisher/clear-job {"jobId":"${err.existingJobId}","allowPendingTransaction":true}, as the agent that ENQUEUED that job (an agent's override covers only its own admission lane) or with the node-operator token. Without the flag the clear refuses this job.`,
+      error: `${err.message}. ${pendingProofGuidance(err)}`,
       retryable: err.retryable,
       existingJobId: err.existingJobId,
       // GH#2942 - WHY this job is held (what its record lacks, or whether this node can act on

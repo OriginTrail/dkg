@@ -11,7 +11,7 @@ import * as walletResources from '../src/publisher-wallet-resources.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { QuorumUnmetError, type LiftJob, type PersistedLiftJob } from '@origintrail-official/dkg-publisher';
-import { createChainProofResolver, type PublisherChainAdapters } from '../src/publisher-chain-proof.js';
+import { createChainProofResolver, type PublisherChainAdapters, walletRecoveryProbe } from '../src/publisher-chain-proof.js';
 import { createPublisherRuntimeFromAgent, createRuntimeRecoveryCapability, createAdmissionRecoveryCapabilityProbe, createPublisherControlFromStore, type AsyncPublisherAvailability } from '../src/publisher-runner.js';
 import { handlePublisherRoutes } from '../src/daemon/routes/publisher.js';
 import type { RequestContext } from '../src/daemon/routes/context.js';
@@ -383,9 +383,9 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
   describe('the latest chain re-check, from the running publisher (GH#2945)', () => {
     const OBSERVATION = { outcome: 'rpc-unavailable', at: 1_234_567 } as const;
 
-    async function heldJob(capable: boolean | ReturnType<typeof createAdmissionRecoveryCapabilityProbe>) {
-      const store = new OxigraphStore();
-      stores.push(store);
+    async function heldJob(capable: boolean | ReturnType<typeof createAdmissionRecoveryCapabilityProbe>, shared?: OxigraphStore) {
+      const store = shared ?? new OxigraphStore();
+      if (!shared) stores.push(store);
       const control = createPublisherControlFromStore(store, typeof capable === 'boolean'
         ? { chainProofCapableForWallet: () => capable } : { recoveryProbe: capable });
       const jobId = await claimedAndValidated(control, 'rpc');
@@ -419,13 +419,27 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
       const wallet = new Wallet('0x' + '11'.repeat(32));
       const acquire = walletResources.acquirePublisherWalletResources;
       const spy = vi.spyOn(walletResources, 'acquirePublisherWalletResources');
+      const finalizeRecovered = vi.fn(async () => undefined);
+      let configuredPublisher: unknown;
+      const requestBody = kaVmPublishRequest('rpc');
+      const kaId = BigInt(requestBody.seal.reservedKaId);
+      const publish = {
+        batchId: kaId, kaId, startKAId: kaId, endKAId: kaId, txHash: TX_HASH, blockNumber: 77, txIndex: 4,
+        blockTimestamp: 1_700_000_077, publisherAddress: wallet.address.toLowerCase(),
+        knowledgeAssetsContract: requestBody.sealKav10Address, authorAddress: requestBody.seal.authorAddress,
+        merkleRoot: Buffer.from(requestBody.sealMerkleRoot.slice(2), 'hex'),
+      };
+      const lookup = vi.fn(async () => ({ status: 'confirmed', publish }));
       if (capable) spy.mockImplementationOnce(async args => {
         const resources = await acquire(args);
-        Object.assign(resources.wallets[0]!.chain, {
-          resolvePublishTransaction: async () => ({ status: 'pending-mempool' }),
-          readFinalizedChainProofSnapshot: async () => null,
-          resolveCanonicalFinalizationReceipt: async () => null,
-          isReceiptBlockFinalAndCanonical: async () => false,
+        const record = resources.wallets[0]!;
+        configuredPublisher = record.publisher;
+        Object.assign(record.chain, {
+          resolvePublishTransaction: lookup, readFinalizedChainProofSnapshot: async () => null,
+          resolveCanonicalFinalizationReceipt: async () => ({
+            status: 'confirmed', receipt: { ...publish, blockHash: `0x${'bc'.repeat(32)}` },
+          }),
+          isReceiptBlockFinalAndCanonical: async () => true,
         });
         return resources;
       });
@@ -436,8 +450,13 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
         await addPublisherWallet(dataDir, wallet.privateKey);
         runtime = await createPublisherRuntimeFromAgent({
           dataDir, store, chainBase: undefined, keypair: await generateEd25519Keypair(),
+          knowledgeAssetVmPublishHandler: {
+            execute: async () => { throw new Error('unexpected re-execution'); }, finalizeRecovered,
+          },
         });
-        const { control, jobId, store: journal } = await heldJob(createAdmissionRecoveryCapabilityProbe(() => ({ runtime })));
+        const canSettle: boolean = runtime.canSettleHeldJob('wallet-rpc', 'create');
+        expect(canSettle).toBe(false);
+        const { control, jobId, store: journal } = await heldJob(createAdmissionRecoveryCapabilityProbe(() => ({ runtime })), store);
         const job = await control.getStatus(jobId);
         if (job?.status !== 'failed') throw new Error('missing held job');
         const path = `/api/publisher/job?id=${jobId}`;
@@ -457,6 +476,14 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
         await expect(control.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest('rpc'))).rejects.toMatchObject({
           retryable: capable, blocker,
         });
+        expect(runtime.canSettleHeldJob(signer, 'create')).toBe(capable);
+        if (capable) {
+          await runtime.publisher.recover();
+          expect(lookup).toHaveBeenCalledOnce();
+          expect(configuredPublisher).toBeDefined();
+          expect(finalizeRecovered).toHaveBeenCalledWith(expect.objectContaining({ walletId: signer, publisher: configuredPublisher }));
+          expect((await control.getStatus(jobId))?.status).toBe('finalized');
+        }
       } finally {
         spy.mockRestore();
         await runtime?.stop();
@@ -483,6 +510,7 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
         const runtime = {
           publisher: {},
           canSettleHeldJob: createRuntimeRecoveryCapability(adapters),
+          assessHeldJob: walletRecoveryProbe(adapters),
         };
         const { control, jobId } = await heldJob(createAdmissionRecoveryCapabilityProbe(() => ({ runtime })));
         await expect(control.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest('rpc'))).rejects.toMatchObject({

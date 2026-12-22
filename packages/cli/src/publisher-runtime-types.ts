@@ -23,7 +23,9 @@ export interface PublisherRuntime {
    * recovery even on a node where recovery was configured and running. Admission now asks the
    * live runtime through this probe instead of inferring from its own wiring.
    */
-  readonly canSettleHeldJob: import('@origintrail-official/dkg-publisher').RecoveryProbe;
+  readonly canSettleHeldJob: (walletId: string, operationKind: 'create' | 'update' | undefined) => boolean;
+  /** Details for admission and operator guidance. Older runtime implementations may omit it. */
+  readonly assessHeldJob?: import('@origintrail-official/dkg-publisher').RecoveryProbe;
 }
 
 export interface PublisherRuntimeWallet {

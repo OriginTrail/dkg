@@ -183,12 +183,6 @@ describe('KA async VM publish broadcast progress', () => {
     expect((await publisher.getStatus(jobId))?.status).toBe('broadcast');
   });
 
-  it('preserves boolean wrappers for existing wallet predicates', () => {
-    type Predicate = NonNullable<AsyncLiftPublisherConfig['chainProofCapableForWallet']>;
-    const wrap = (predicate: Predicate): Predicate => (wallet, kind): boolean => predicate(wallet, kind);
-    expect(wrap(() => false)('offline', 'update')).toBe(false);
-  });
-
   it.each([false, true, 'wallet-adapter-missing', 'publish-lookup-unsupported'] as const)(
     'detaches receipts only with capable recovery (%s)', async capability => {
     let releaseExecution!: () => void;
@@ -203,8 +197,10 @@ describe('KA async VM publish broadcast progress', () => {
       detachReceiptReconciliation: true,
       chainProofResolver: async () => ({ status: 'pending-mempool' }),
       knowledgeAssetVmPublishRecoveryResolver: async () => null,
+      // For the typed unavailable rows a legacy predicate gives the opposite answer.
+      chainProofCapableForWallet: () => capability !== false,
       ...(capability === false
-        ? { chainProofCapableForWallet: () => false }
+        ? {}
         : { recoveryProbe: () => capability === true
           ? { available: true } : { available: false, lookupUnavailable: capability } }),
       knowledgeAssetVmPublishHandler: {

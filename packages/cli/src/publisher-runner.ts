@@ -461,16 +461,17 @@ export function createPublisherInspectorFromStore(
 type RecoveryProbe = import('@origintrail-official/dkg-publisher').RecoveryProbe;
 type WalletChain = import('@origintrail-official/dkg-chain').ChainAdapter;
 
-export function createRuntimeRecoveryCapability(chainAdapters: PublisherChainAdapters): RecoveryProbe {
-  return walletRecoveryProbe(chainAdapters);
+export function createRuntimeRecoveryCapability(chainAdapters: PublisherChainAdapters): PublisherRuntime['canSettleHeldJob'] {
+  const assess = walletRecoveryProbe(chainAdapters);
+  return (wallet, kind) => assess(wallet, kind).available;
 }
 
 export function createAdmissionRecoveryCapabilityProbe(
-  readState: () => { availability?: AsyncPublisherAvailability; runtime?: { canSettleHeldJob: RecoveryProbe } | null },
+  readState: () => { availability?: AsyncPublisherAvailability; runtime?: Pick<PublisherRuntime, 'canSettleHeldJob' | 'assessHeldJob'> | null },
 ): RecoveryProbe {
   return (wallet, kind) => {
     const { availability, runtime } = readState();
-    if (runtime) return runtime.canSettleHeldJob(wallet, kind);
+    if (runtime) return runtime.assessHeldJob?.(wallet, kind) ?? { available: runtime.canSettleHeldJob(wallet, kind) };
     return availability?.available === false && availability.reason === 'no_publisher_wallets'
       ? { available: false, lookupUnavailable: 'wallet-adapter-missing' } : { available: false };
   };
@@ -571,16 +572,21 @@ function claimedPublisher(publishers: ReadonlyMap<string, DKGPublisher>, walletI
 export function scopeKnowledgeAssetVmPublishHandler(
   publishers: Map<string, DKGPublisher>,
   handler: AsyncLiftPublisherConfig['knowledgeAssetVmPublishHandler'],
-  recovery: (id: string) => { key: string } = signerIndex(publishers),
+  recovery: (id: string) => { value?: DKGPublisher } = signerIndex(publishers),
 ): AsyncLiftPublisherConfig['knowledgeAssetVmPublishHandler'] {
   if (!handler) return undefined;
+  function recoveredPublisher(id: string) {
+    const publisher = recovery(id).value;
+    if (!publisher) throw new Error(`No publisher configured for wallet ${id}`);
+    return publisher;
+  }
   return {
     execute: (input) => handler.execute({ ...input, publisher: claimedPublisher(publishers, input.walletId) }),
     preflight: handler.preflight
       ? (input) => handler.preflight!({ ...input, publisher: claimedPublisher(publishers, input.walletId) })
       : undefined,
     finalizeRecovered: handler.finalizeRecovered
-      ? (input) => handler.finalizeRecovered!({ ...input, publisher: claimedPublisher(publishers, recovery(input.walletId).key) })
+      ? (input) => handler.finalizeRecovered!({ ...input, publisher: recoveredPublisher(input.walletId) })
       : undefined,
   };
 }
@@ -617,14 +623,19 @@ async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): P
     const publishers = new Map<string, DKGPublisher>(wallets.map((wallet) => [wallet.address, wallet.publisher]));
     // Recovery factories use the adapters owned by these wallet runtimes.
     const chainAdapters = chainAdaptersForWallets(wallets);
-    const select = signerIndex(chainAdapters);
+    // One signer index for recovery. Claims and balance reads retain exact keys.
+    const signer = signerIndex(new Map(wallets.map(wallet => [wallet.address, wallet])));
+    const select = (id: string) => {
+      const { value, address, key } = signer(id);
+      return { value: value?.chain, address, key };
+    };
     const hasChainRecovery = [...chainAdapters.values()].some(hasChainPublishLookup);
     // Runtime and daemon admission share one recovery-capability closure.
-    const canSettleHeldJob = walletRecoveryProbe(chainAdapters, select);
+    const assessHeldJob = walletRecoveryProbe(chainAdapters, select);
 
     const scopedKnowledgeAssetVmPublishHandler = scopeKnowledgeAssetVmPublishHandler(
       publishers,
-      args.knowledgeAssetVmPublishHandler, select,
+      args.knowledgeAssetVmPublishHandler, id => ({ value: signer(id).value?.publisher }),
     );
     // Recovered verdicts carry canonical evidence so the finalizer never repeats verification.
     const asyncPublisher = new TripleStoreAsyncLiftPublisher(args.store, {
@@ -635,7 +646,7 @@ async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): P
       // adapter with a legacy one the resolvers are installed for the whole node. The honesty
       // contract is per JOB, so admission must ask about the wallet that actually signs it rather
       // than inherit the node-wide answer.
-      recoveryProbe: canSettleHeldJob,
+      recoveryProbe: assessHeldJob,
       knowledgeAssetVmPublishRecoveryResolver: hasChainRecovery
         ? createKnowledgeAssetVmPublishRecoveryResolver(chainAdapters, select)
         : undefined,
@@ -708,7 +719,8 @@ async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): P
         ...wallets.map((w) => w.chain.drainRpcUsage?.()),
       ),
       // Admission and diagnostic reads use the same live adapter map.
-      canSettleHeldJob,
+      assessHeldJob,
+      canSettleHeldJob: (wallet, kind) => assessHeldJob(wallet, kind).available,
       stop: () => stopping ??= (async () => {
         // Stop every owner even if an earlier cleanup fails. Normal shutdown
         // reports failures; startup rollback below preserves its original error.

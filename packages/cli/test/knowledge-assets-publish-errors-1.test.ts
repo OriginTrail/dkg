@@ -202,7 +202,8 @@ describe('knowledge asset publish-errors', () => {
     if (blocker) {
       expect(res.body).toMatchObject({ retryable: false, blocker, existingJobId: 'job-7' });
       if (lookupUnavailable === 'wallet-adapter-missing') {
-        expect(res.body.error).toMatch(/Restore the publisher adapter.*independently check.*clear-job.*job-7.*allowPendingTransaction/);
+        expect(res.body.error).toMatch(/Restore the publisher adapter.*independently check the transaction before using POST/);
+        expect(res.body.error).toContain('POST /api/publisher/clear-job {"jobId":"job-7","allowPendingTransaction":true} as the enqueuing agent or node operator');
       } else {
         expect(res.body.error).toContain(lookupUnavailable === 'generic' ? 'Restore chain recovery' : 'Configure transaction lookup');
         expect(res.body.error).not.toMatch(/clear-job|no automatic exit/);
