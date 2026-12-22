@@ -109,6 +109,41 @@ it.each(['synced', 'metaSynced'] as const)('rolls back an owned provisional row 
   expect(events).toHaveLength(1);
 });
 
+it('defers a verified rebind while the target wire-only subscription installs', async () => {
+  const { a, row } = await fixture();
+  const local = '0x' + '12'.repeat(32);
+  const wire = a.contextGraphNameCommitment(local);
+  const predecessor = { ...row, id: wire, onChainHash: wire };
+  a.contextGraphSubscriptionActivations.reset([predecessor]);
+  a.contextGraphSubscriptionDormancyById.set(wire, 'activationCap');
+  a.contextGraphSubscriptionRehydrationPendingIds.add(wire);
+  a.contextGraphSubscriptionRehydrationAccountedIds.add(wire);
+  vi.spyOn(a, 'vmReconcileEnabled').mockReturnValue(true);
+  vi.spyOn(a, 'readCoreHostedPublicCgAccessPolicy').mockResolvedValue(0);
+  vi.spyOn(a, 'isCoreHostedGraphStillLive').mockResolvedValue(false);
+  vi.spyOn(a.chain, 'getContextGraphNameHash').mockResolvedValue(wire);
+  a.setContextGraphSubscription(local, {
+    coreHosted: true, subscribed: false, synced: true, onChainId: '5', onChainHash: local, syncMode: 'always-on',
+  }, { persist: false });
+  const gate = Promise.withResolvers<void>();
+  // A retained hash-keyed row already owns the wire index before installation.
+  a.setContextGraphSubscription(wire, {
+    coreHosted: true, subscribed: false, synced: true, onChainId: '7', onChainHash: wire, syncMode: 'always-on',
+  }, { persist: false });
+  const activation = a.activatePersistedContextGraphSubscriptionRecord(predecessor, { prepare: () => gate.promise });
+  const provisional = a.subscribedContextGraphs.get(wire);
+  try {
+    expect(a.contextGraphSubscriptionActivations.isInstalling(wire)).toBe(true);
+    expect(a.resolveWireOnlyContextGraphSubscription(local)?.localId).toBe(wire);
+    await expect(a.ensureStorageAckVmPromotion({ contextGraphId: '7', swmGraphId: local, operation: 'publish' }))
+      .resolves.toMatchObject({ ok: false, code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_UNAVAILABLE });
+    expect(a.subscribedContextGraphs.get(local).onChainId).toBe('5');
+    expect(a.subscribedContextGraphs.get(wire)).toBe(provisional);
+  } finally { gate.resolve(); }
+  expect(await activation).toBe(a.subscribedContextGraphs.get(wire));
+  expect(a.wireIdToLocalCgId.get(wire)).toBe(wire);
+});
+
 it('defers StorageACK hosting until the persisted activation releases its row', async () => {
   const { a, row, id, events } = await fixture();
   vi.spyOn(a, 'vmReconcileEnabled').mockReturnValue(true);
@@ -134,7 +169,7 @@ it.each(['in-flight', 'hosted', 'rollback', 'fresh'])('defers an ACK during inst
   const inFlight = mode === 'in-flight';
   const { a, row, id } = await fixture();
   vi.spyOn(a, 'vmReconcileEnabled').mockReturnValue(true);
-  vi.spyOn(a, 'checkStorageAckNamespaceBinding').mockResolvedValue(undefined);
+  vi.spyOn(a, 'checkStorageAckNamespaceBinding').mockResolvedValue({ source: 'local' });
   const save = vi.spyOn(a, 'persistCoreHostedPublicCgStrict').mockResolvedValue('already-recorded');
   const entered = Promise.withResolvers<void>(), policy = Promise.withResolvers<number>();
   vi.spyOn(a, 'readCoreHostedPublicCgAccessPolicy').mockImplementation(() => {

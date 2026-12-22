@@ -84,18 +84,17 @@ export function isCoreHostedPublicCgRecorded(
   return existing?.coreHosted === true && existing.onChainId === onChainId;
 }
 
-export type CoreHostingRetirement = Readonly<{
-  id: string; row: ContextGraphSub; generation: number;
-}>;
-type Inspection = 'already-recorded' | 'namespace-conflict' | 'binding-pending' | 'dormant' | 'activating'
-  | { kind: 'retirement'; binding: CoreHostingRetirement }
-  | { kind: 'ready'; row: ContextGraphSub | undefined };
+export type AckNamespaceEvidence =
+  | { source: 'numeric' | 'local' }
+  | { source: 'chain'; commitment: string };
 
-/** Synchronous inspection only. Persistence is owned by the recorder. */
+type Inspection = 'already-recorded' | 'namespace-conflict' | 'binding-pending' | 'dormant' | 'activating'
+  | { row: ContextGraphSub | undefined };
+
+/** Same eligibility check before and after every asynchronous read. */
 export function inspectCoreHosting(
   existing: ContextGraphSub | undefined, id: string,
-  facts: { installing: boolean; dormant: boolean; verified: boolean; nameConflict(): boolean; generation: number },
-  retirement?: CoreHostingRetirement,
+  facts: { installing: boolean; dormant: boolean; verified: boolean; nameConflict(): boolean },
 ): Inspection {
   if (facts.installing) return 'activating';
   if (isCoreHostedPublicCgRecorded(existing, id)) return 'already-recorded';
@@ -105,11 +104,10 @@ export function inspectCoreHosting(
     if (existing.onChainId === undefined && !facts.verified) return 'binding-pending';
     if (existing.onChainId !== undefined && existing.onChainId !== id) return 'namespace-conflict';
   }
-  if (retirement) {
-    if (existing?.onChainId !== retirement.id || retirement.generation !== facts.generation
-      || !isContextGraphSubscriptionStoredAgain(retirement.row, existing)) return 'binding-pending';
-  } else if (existing?.onChainId !== undefined && existing.onChainId !== id) {
-    return { kind: 'retirement', binding: { row: existing, id: existing.onChainId, generation: facts.generation } };
-  }
-  return { kind: 'ready', row: existing };
+  return { row: existing };
+}
+
+/** A retirement read is valid only while the old binding still owns this row. */
+export function sameRetiringHost(before: ContextGraphSub, after: ContextGraphSub | undefined): after is ContextGraphSub {
+  return after !== undefined && after.onChainId === before.onChainId && isContextGraphSubscriptionStoredAgain(before, after);
 }

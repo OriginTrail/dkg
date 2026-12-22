@@ -156,7 +156,7 @@ import {
 } from '@origintrail-official/dkg-query';
 import { DKGAgentWallet, type AgentWallet } from './agent-wallet.js';
 import {
-  inspectCoreHosting, type CoreHostingRetirement, isCoreHostedPublicCgRecorded,
+  inspectCoreHosting, sameRetiringHost, type AckNamespaceEvidence, isCoreHostedPublicCgRecorded,
   resolveCoreHostedPublicCgLocalId,
   type CoreHostedPublicCgRecordOutcome,
 } from './core-hosted-public-cg-record-decision.js';
@@ -2863,13 +2863,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     options: {
       durable?: boolean;
       nudge?: boolean;
-      /**
-       * The caller verified on chain that this namespace names `cgId` (the
-       * StorageACK gate checks the committed name hash). A member row of the
-       * namespace that has no on-chain binding yet (a freshly registered
-       * graph) is then bound from the ACK instead of waiting for a binding.
-       */
-      namespaceVerified?: boolean;
+      namespace?: AckNamespaceEvidence;
     } = {},
   ): Promise<CoreHostedPublicCgRecordOutcome> {
     if (this.coreHostRecordingsClosed) return 'closed';
@@ -2888,19 +2882,21 @@ export class SwmHostModeMethods extends DKGAgentBase {
     const alreadyRecorded = () => options.durable === true
       ? this.persistCoreHostedPublicCgStrict(localCgId, numericStr, recordingGeneration)
       : Promise.resolve('already-recorded' as const);
-    const inspect = (retirement?: CoreHostingRetirement) =>
-      inspectCoreHosting(this.subscribedContextGraphs.get(localCgId), numericStr, {
-        generation: this.contextGraphBindingState.capture(localCgId),
-        installing: this.contextGraphSubscriptionActivations.isInstalling(localCgId),
+    const inspect = () => {
+      const predecessor = this.resolveWireOnlyContextGraphSubscription(localCgId);
+      const installing = (id: string) => this.contextGraphSubscriptionActivations.isInstalling(id);
+      return inspectCoreHosting(this.subscribedContextGraphs.get(localCgId), numericStr, {
+        installing: installing(localCgId) || (predecessor !== null && installing(predecessor.localId)),
         dormant: this.contextGraphSubscriptionDormancyById.has(localCgId),
-        verified: options.namespaceVerified === true || localCgId === numericStr,
+        verified: options.namespace !== undefined || localCgId === numericStr,
         nameConflict: () => {
           if (localCgId === numericStr) return false;
           const mapped = this.resolveLocalCgIdByOnChainId(numeric);
           const committed = mapped === null ? undefined : this.subscribedContextGraphs.get(mapped)?.onChainHash;
           return committed !== undefined && this.contextGraphWireId(committed) !== this.contextGraphNameCommitment(localCgId);
         },
-      }, retirement);
+      });
+    };
     const before = inspect();
     if (typeof before === 'string') return before === 'already-recorded' ? alreadyRecorded() : before;
 
@@ -2914,29 +2910,37 @@ export class SwmHostModeMethods extends DKGAgentBase {
 
     // Re-checked after the await: a concurrent first ACK may have recorded it,
     // or rehydration may have activated the namespace's persisted row.
-    let decision = inspect();
+    const decision = inspect();
     if (typeof decision === 'string') return decision === 'already-recorded' ? alreadyRecorded() : decision;
-    if (decision.kind === 'retirement') {
-      const { binding } = decision;
-      const previousLive = await this.isCoreHostedGraphStillLive(binding.id);
+    let existing = decision.row;
+    let retirement: { wire?: string } | undefined;
+    if (existing?.onChainId !== undefined && existing.onChainId !== numericStr) {
+      // A local ACK admission does not prove that a different row can be rebound.
+      if (options.namespace?.source === 'local') return 'binding-pending';
+      const generation = this.contextGraphBindingState.capture(localCgId);
+      const previousLive = await this.isCoreHostedGraphStillLive(existing.onChainId);
       if (this.coreHostRecordingGeneration !== recordingGeneration) return 'closed';
-      decision = inspect(binding);
-      if (typeof decision === 'string') return decision === 'already-recorded' ? alreadyRecorded() : decision;
+      const current = inspect();
+      if (typeof current === 'string') return current === 'already-recorded' ? alreadyRecorded() : current;
+      if (generation !== this.contextGraphBindingState.capture(localCgId)
+        || !sameRetiringHost(existing, current.row)) return 'binding-pending';
       if (previousLive) return 'namespace-conflict';
-      if (decision.kind !== 'ready') return 'binding-pending';
+      existing = current.row;
+      if (localCgId === numericStr) retirement = {};
+      else {
+        const target = this.contextGraphNameCommitment(localCgId);
+        const verified = options.namespace?.source === 'chain' ? options.namespace.commitment : undefined;
+        if (verified !== undefined && verified !== target) return 'binding-pending';
+        if (!verified && existing.onChainHash && this.contextGraphWireId(existing.onChainHash) !== target) return 'binding-pending';
+        retirement = { wire: verified ?? existing.onChainHash };
+      }
     }
-    const existing = decision.row;
     const hosted: ContextGraphSub = existing ? { ...existing, coreHosted: true } : {
       syncMode: 'always-on', subscribed: false, synced: false, coreHosted: true, onChainId: numericStr,
     };
-    // The retired row's display metadata can follow the namespace, its wire ID cannot.
-    if (existing?.onChainId !== undefined && existing.onChainId !== numericStr) {
-      if (localCgId === numericStr) delete hosted.onChainHash;
-      else {
-        const target = this.contextGraphNameCommitment(localCgId);
-        if (options.namespaceVerified) hosted.onChainHash = target;
-        else if (hosted.onChainHash && this.contextGraphWireId(hosted.onChainHash) !== target) return 'binding-pending';
-      }
+    if (retirement) {
+      if (retirement.wire) hosted.onChainHash = retirement.wire;
+      else delete hosted.onChainHash;
     }
     if (existing) this.bindSubscriptionOnChainId(localCgId, hosted, numericStr);
     this.setContextGraphSubscription(localCgId, hosted);

@@ -282,6 +282,53 @@ describe('duplicate Context Graph name hash observations', () => {
     },
   );
 
+  it('does not promote a local ACK binding into on-chain evidence across an awaited policy read', async () => {
+    const f = await fixture(true);
+    const initial = f.internals.setContextGraphSubscription(LOCAL_ID, {
+      ...f.subscription, subscribed: true, coreHosted: false, onChainId: FOREIGN_ID,
+    }, { persist: false });
+    const policy = Promise.withResolvers<0>();
+    const gate = vi.spyOn(f.internals as BindingInternals & { readCoreHostedPublicCgAccessPolicy(id: string): Promise<0> },
+      'readCoreHostedPublicCgAccessPolicy').mockReturnValue(policy.promise);
+    const pending = f.internals.ensureStorageAckVmPromotion({ contextGraphId: FOREIGN_ID, swmGraphId: LOCAL_ID, operation: 'publish' });
+    try {
+      await vi.waitFor(() => expect(gate).toHaveBeenCalled());
+      expect(f.internals.subscribedContextGraphs.get(LOCAL_ID)).toBe(initial);
+      f.internals.setContextGraphSubscription(LOCAL_ID, { ...f.subscription, onChainHash: undefined }, { persist: false });
+    } finally { policy.resolve(0); }
+    await expect(pending).resolves.toMatchObject({ ok: false });
+    expect(f.internals.subscribedContextGraphs.get(LOCAL_ID)?.onChainId).toBe(OWNED_ID);
+    expect(f.save).not.toHaveBeenCalled();
+    const nameRead = vi.spyOn(f.chain, 'getContextGraphNameHash').mockResolvedValue(null);
+    await expect(f.internals.ensureStorageAckVmPromotion({ contextGraphId: FOREIGN_ID, swmGraphId: LOCAL_ID, operation: 'publish' }))
+      .resolves.toMatchObject({ ok: false });
+    expect(nameRead).toHaveBeenCalled();
+  });
+
+  it.each([false, true])('handles stale wire IDs during unverified retirement (numeric=%s)', async numeric => {
+    const f = await fixture(true);
+    const local = numeric ? FOREIGN_ID : LOCAL_ID;
+    const stale = '0x' + '97'.repeat(32);
+    const old = f.internals.setContextGraphSubscription(local, { ...f.subscription, onChainHash: stale }, { persist: false });
+    vi.spyOn(f.chain, 'isContextGraphActiveOnChain').mockImplementation(async id => id !== BigInt(OWNED_ID));
+    vi.spyOn(f.chain, 'getContextGraphAccessPolicy').mockResolvedValue(0);
+    const result = await f.internals.recordCoreHostedPublicCg(FOREIGN_ID, local, { nudge: false });
+    await f.internals.enqueueContextGraphSubscriptionPersistWrite(local, async () => undefined);
+    expect(result).toBe(numeric ? 'recorded' : 'binding-pending');
+    if (numeric) {
+      expect(f.internals.subscribedContextGraphs.get(local)?.onChainHash).toBeUndefined();
+      expect(f.save.mock.calls.at(-1)?.[0]).toMatchObject({ id: local, onChainId: FOREIGN_ID });
+      expect(f.save.mock.calls.at(-1)?.[0].onChainHash).toBeUndefined();
+      expect(f.internals.wireIdToLocalCgId.has(stale)).toBe(false);
+      expect(f.internals.wireIdToLocalCgId.get(ethers.keccak256(ethers.toUtf8Bytes(local)))).toBe(local);
+    } else {
+      expect(f.internals.subscribedContextGraphs.get(local)).toBe(old);
+      expect(f.internals.reconcileCursors.get(local)).toBe(f.cursor);
+      expect(f.internals.wireIdToLocalCgId.get(stale)).toBe(local);
+      expect(f.save).not.toHaveBeenCalled();
+    }
+  });
+
   it('uses the verified target commitment when the retired host repairs its hash during the ACK', async () => {
     const f = await fixture(true);
     const local = NAME_HASH;

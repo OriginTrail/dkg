@@ -1297,8 +1297,8 @@ export class DKGAgentBase {
     candidate: import('./vm-promotion-audit.js').StorageAckLedgerCandidate;
     onChainId: string;
   }>();
-  /** `<namespace>\0<onChainId>` pairs whose ACK namespace binding this process verified. */
-  protected readonly storageAckNamespaceBindings = new Set<string>();
+  /** `<namespace>\0<onChainId>` pairs with an on-chain name commitment. Local admission is never cached. */
+  protected readonly storageAckNamespaceBindings = new Map<string, string>();
   /** When the gate first declined a namespace for a dormant subscription row. */
   protected readonly storageAckDormantSince = new Map<string, number>();
   /** Core ACK promotion audit (core-hosted backfill + promotion watchdog). */

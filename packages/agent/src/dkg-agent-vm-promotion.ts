@@ -31,7 +31,7 @@ import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
 import {
   resolveCoreHostedPublicCgLocalId,
-  type CoreHostedPublicCgRecordOutcome,
+  type CoreHostedPublicCgRecordOutcome, type AckNamespaceEvidence,
 } from './core-hosted-public-cg-record-decision.js';
 import { DEFAULT_SWM_TTL_MS } from './dkg-agent-constants.js';
 import { noteCoreHostedStorageAck } from './core-hosted-definition.js';
@@ -158,7 +158,7 @@ export class VmPromotionMethods extends DKGAgentBase {
       return unavailable('VM reconciliation is not running on this core yet');
     }
     const binding = await this.checkStorageAckNamespaceBinding(request);
-    if (binding !== undefined) return binding;
+    if ('ok' in binding) return binding;
     let outcome: CoreHostedPublicCgRecordOutcome;
     try {
       const flightKey = `${request.contextGraphId}\0${request.swmGraphId ?? ''}`;
@@ -169,8 +169,7 @@ export class VmPromotionMethods extends DKGAgentBase {
           this.recordCoreHostedPublicCg(
             request.contextGraphId,
             request.swmGraphId,
-            // The namespace binding was just verified on chain above.
-            { durable: true, namespaceVerified: true },
+            { durable: true, namespace: binding },
           ),
         ).finally(() => {
           if (this.storageAckVmPromotionFlights.get(flightKey) === started) {
@@ -1273,11 +1272,11 @@ export class VmPromotionMethods extends DKGAgentBase {
   async checkStorageAckNamespaceBinding(
     this: DKGAgent,
     request: StorageAckVmPromotionRequest,
-  ): Promise<StorageAckVmPromotionVerdict | undefined> {
+  ): Promise<StorageAckVmPromotionVerdict | AckNamespaceEvidence> {
     const namespace = request.swmGraphId;
     const cgId = request.contextGraphId;
-    if (namespace === undefined || namespace === '' || namespace === cgId) return undefined;
-    if (!isCanonicalOnChainContextGraphId(cgId)) return undefined;
+    if (namespace === undefined || namespace === '' || namespace === cgId) return { source: 'numeric' };
+    if (!isCanonicalOnChainContextGraphId(cgId)) return { source: 'numeric' };
     const disabled = (message: string): StorageAckVmPromotionVerdict => ({
       ok: false,
       code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_DISABLED,
@@ -1287,11 +1286,11 @@ export class VmPromotionMethods extends DKGAgentBase {
       return disabled(`SWM graph id "${namespace}" names a different context graph than ${cgId}`);
     }
     const bindingKey = `${namespace}\0${cgId}`;
-    if (this.storageAckNamespaceBindings.has(bindingKey)) return undefined;
+    const cached = this.storageAckNamespaceBindings.get(bindingKey);
+    if (cached) return { source: 'chain', commitment: cached };
     const row = this.subscribedContextGraphs.get(namespace);
     if (row?.onChainId === cgId && (row.coreHosted === true || row.subscribed === true)) {
-      this.storageAckNamespaceBindings.add(bindingKey);
-      return undefined;
+      return { source: 'local' };
     }
     let committed: string | null = null;
     const readNameHash = this.chain.getContextGraphNameHash;
@@ -1311,8 +1310,9 @@ export class VmPromotionMethods extends DKGAgentBase {
     }
     if (typeof committed === 'string') {
       if (committed.toLowerCase() === ethers.keccak256(ethers.toUtf8Bytes(namespace)).toLowerCase()) {
-        this.storageAckNamespaceBindings.add(bindingKey);
-        return undefined;
+        const commitment = committed.toLowerCase();
+        this.storageAckNamespaceBindings.set(bindingKey, commitment);
+        return { source: 'chain', commitment };
       }
       return disabled(`SWM graph id "${namespace}" is not the on-chain name of context graph ${cgId}`);
     }
@@ -1323,8 +1323,7 @@ export class VmPromotionMethods extends DKGAgentBase {
       }).catch(() => null);
     }
     if (local === cgId) {
-      this.storageAckNamespaceBindings.add(bindingKey);
-      return undefined;
+      return { source: 'local' };
     }
     if (local !== null) {
       return disabled(`SWM graph id "${namespace}" is bound to context graph ${local} on this core, not ${cgId}`);
