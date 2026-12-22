@@ -8,7 +8,7 @@ export function promoteRecordTerms(rows: readonly Record<string, string>[], scop
   const subjects = new Map<string, RecordTerms>();
   for (const row of rows) {
     const id = row['job'], state = row['state'], payload = row['payload'];
-    if (id === undefined || (scope === 'worker' && (!id || !state || !payload))) continue;
+    if (id === undefined || (scope === 'worker' && (!id || !state))) continue;
     const record = subjects.get(id) ?? { states: new Set<string>(), payloads: new Set<string>() };
     if (state !== undefined) record.states.add(state);
     if (payload !== undefined) record.payloads.add(payload);

@@ -14,6 +14,7 @@
  *
  * Characterization of the unchanged behavior is in async-promote-listing-characterization.test.ts.
  */
+import { probeInspections } from './_helpers/promote-inspection-probe.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Logger } from '@origintrail-official/dkg-core';
 import { OxigraphStore, type TripleStore } from '@origintrail-official/dkg-storage';
@@ -952,7 +953,7 @@ describe('the post-commit sweep reads only its candidates and decides them as be
       expect(await storedAs(store, 'Y')).toMatchObject({ state: 'failed_retrying' });
     });
 
-    it('skips a second payload inserted between discovery and replay without rewriting either binding', async () => {
+    it.each([true, false])('reports a replay dispute outside the lock and preserves both bindings (write fails=%s)', async fails => {
       const raw = openStore();
       const graph = DEFAULT_PROMOTE_CONTROL_GRAPH_URI;
       const subject = jobSubject('disputed');
@@ -968,7 +969,16 @@ describe('the post-commit sweep reads only its candidates and decides them as be
       await seedShareRows(tapped.store, [failed('disputed', 1, { name: 'original' }), failed('valid', 2)]);
       const { queue, setNow } = queueOver(tapped.store);
       setNow(NOW + 5_000);
-      expect((await queue.recoverPostCommitFailures()).map(event => event.jobId)).toEqual(['valid']);
+      const failure = new Error('sibling replay write failed');
+      const probe = probeInspections(queue, fails ? failure : undefined);
+      const replay = queue.recoverPostCommitFailures(async record => {
+        probe.observe(record);
+        throw new Error('observer rejected');
+      });
+      if (fails) await expect(replay).rejects.toBe(failure);
+      else expect((await replay).map(event => event.jobId)).toEqual(['valid']);
+      expect(probe.entered).toBe(true);
+      expect(probe.seen).toEqual([{ held: false, record: { subject, reason: 'conflicting-payloads' } }]);
       expect(before.filter(row => row.p === PROMOTE_PAYLOAD)).toHaveLength(2);
       expect(await bindings()).toEqual(before);
     });

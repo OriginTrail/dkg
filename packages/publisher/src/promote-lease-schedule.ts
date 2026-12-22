@@ -1,10 +1,11 @@
 import { asGraphWriteRevisionSource, type TripleStore } from '@origintrail-official/dkg-storage';
-import type { PromoteJob, PromoteRecoverySummary } from './async-promote-queue-types.js';
+import type { PromoteJob, PromoteRecoverySummary, PromoteRecordInspection } from './async-promote-queue-types.js';
 
 import { readWorkerSnapshot } from './promote-worker-snapshot.js';
 import { countLeaseRecovery } from './async-promote-recovery-policy.js';
 
 export interface RecoveryWork {
+  collect?(records: readonly PromoteRecordInspection[]): void;
   observe(job: PromoteJob): void;
   recover(job: PromoteJob, now: number): Promise<'reclaimed' | 'abandoned' | 'pending'>;
 }
@@ -70,6 +71,7 @@ export class PromoteLeaseSchedule {
 
   async #read(scope: 'active' | 'running', work: RecoveryWork) {
     const snapshot = await readWorkerSnapshot(this.store, this.graph, scope);
+    work.collect?.(snapshot.inspection);
     for (const job of snapshot.jobs) work.observe(job);
     return snapshot;
   }

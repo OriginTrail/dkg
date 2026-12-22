@@ -7,6 +7,7 @@
  * (`attempt.nextRetryAt` when set, else `enqueuedAt`) and then by `jobId.localeCompare`; a job whose claim lane a running job
  * still holds, one written by a newer format, and any job while the queue is paused are skipped.
  */
+import { probeInspections } from './_helpers/promote-inspection-probe.js';
 import { describe, expect, it } from 'vitest';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { TripleStoreAsyncPromoteQueue } from '../src/async-promote-queue-impl.js';
@@ -215,6 +216,36 @@ describe('claimNext store sequence', () => {
     expect(fresh).toMatchObject({ jobId: 'short', lease: { workerId: 'watcher', acquiredAt: NOW + 51 } });
     expect(broadReads).toBe(1);
     expect(fresh?.lease?.claimToken).not.toBe(claimed?.lease?.claimToken);
+  });
+
+  it('keeps an indexed running subject with no payload intact while reclaiming a valid sibling', async () => {
+    const { queue, inner } = await seeded([{ id: 'valid', state: 'running', leaseExpiresAt: NOW - 1 }]);
+    const subject = jobSubject('no-payload');
+    const graph = DEFAULT_PROMOTE_CONTROL_GRAPH_URI;
+    await inner.insert([{ subject, graph, predicate: PROMOTE_STATE, object: '"running"' }]);
+    const triples = async () => expectBindings(await inner.query(`SELECT ?p ?o WHERE { GRAPH <${graph}> {
+      <${subject}> ?p ?o } }`));
+    const before = await triples();
+    expect(before).toHaveLength(1);
+    expect(await queue.recoverOnStartup()).toMatchObject({ reclaimed: 1,
+      inspection: [{ subject, reason: 'unreadable-payload' }] });
+    expect(await triples()).toEqual(before);
+    expect((await queue.claimNext('worker'))?.jobId).toBe('valid');
+  });
+
+  it('delivers claim disputes outside the lock even when a sibling claim fails', async () => {
+    const { queue, inner } = await seeded([{ id: 'valid', state: 'queued' }]);
+    const subject = jobSubject('broken');
+    await inner.insert([{ graph: DEFAULT_PROMOTE_CONTROL_GRAPH_URI, subject, predicate: PROMOTE_STATE, object: '"queued"' }]);
+    const failure = new Error('sibling claim write failed');
+    const probe = probeInspections(queue, failure);
+    queue.workScheduling.attachScheduler({ onWorkAvailable() {}, onInspectionRequired(record) {
+      probe.observe(record);
+      throw new Error('observer failed');
+    } });
+    await expect(queue.claimNext('test')).rejects.toBe(failure);
+    expect(probe.entered).toBe(true);
+    expect(probe.seen).toEqual([{ held: false, record: { subject, reason: 'unreadable-payload' } }]);
   });
 
   it.each(['throw', 'reject'] as const)('isolates a scheduler diagnostic that can %s and reserves both disputed lanes', async mode => {

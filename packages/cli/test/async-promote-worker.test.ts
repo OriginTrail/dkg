@@ -1899,7 +1899,8 @@ describe('createPromoteWorkerSupervisor', () => {
       });
       try {
         await sup.start();
-        expect(logs.some(m => m.includes(subject) && m.includes('conflicting-states'))).toBe(true);
+        expect(logs.some(m => m.includes('recoverOnStartup: manual inspection required')
+          && m.includes(subject) && m.includes('conflicting-states'))).toBe(true);
         expect(logs.some(m => m.includes('reclaimed='))).toBe(false);
         expect(recoveryEvents()).toHaveLength(0);
         expect(await states()).toEqual(before);

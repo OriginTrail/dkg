@@ -13,7 +13,7 @@ import {
 } from '@origintrail-official/dkg-storage';
 import {
   PromoteJobLeaseError, PromoteAdmissionUncertainError, jobFailureText,
-  type AsyncPromoteQueue,
+  type AsyncPromoteQueue, type PromoteRecoverySummary,
   type PromoteAttemptError,
   type PromoteJob,
   type PromoteRequest, type PromoteExecutionAuthority,
@@ -501,6 +501,8 @@ export function createPromoteWorkerSupervisor(config: PromoteWorkerConfig): Prom
   const postCommitRecoveryIntervalMs = Math.max(0, config.postCommitRecoveryIntervalMs ?? 30_000);
   const now = config.now ?? (() => Date.now());
   const log = normalizePromoteWorkerLogger(config.log);
+  const inspect = (source: 'recoverOnStartup' | 'claimNext' | 'recoverPostCommitFailures') =>
+    (record: NonNullable<PromoteRecoverySummary['inspection']>[number]) => log(`${source}: manual inspection required ${JSON.stringify(record)}`);
   const workerIdPrefix = config.workerIdPrefix ?? `daemon-${process.pid}`;
   const slots: WorkerSlot[] = Array.from({ length: concurrency }, (_, i) => ({
     workerId: `${workerIdPrefix}-slot-${i}`,
@@ -554,8 +556,7 @@ export function createPromoteWorkerSupervisor(config: PromoteWorkerConfig): Prom
     const run = (async () => {
       if (shuttingDown) return;
       try {
-        const events = await config.agent.promoteQueue.recoverPostCommitFailures(
-          record => log(`recoverPostCommitFailures: manual inspection required ${JSON.stringify(record)}`));
+        const events = await config.agent.promoteQueue.recoverPostCommitFailures(inspect('recoverPostCommitFailures'));
         for (const event of events) {
           if (event.action === 'requeued') counters.postCommitRequeued += 1;
           else counters.postCommitExhausted += 1;
@@ -777,8 +778,7 @@ export function createPromoteWorkerSupervisor(config: PromoteWorkerConfig): Prom
         if (summary.reclaimed > 0 || summary.abandoned > 0) {
           log(`recoverOnStartup: reclaimed=${summary.reclaimed} abandoned=${summary.abandoned}`);
         }
-        for (const record of summary.inspection ?? [])
-          log(`recoverOnStartup: manual inspection required ${JSON.stringify(record)}`);
+        summary.inspection?.forEach(inspect('recoverOnStartup'));
         await runPostCommitRecoverySweep('startup');
         if (shuttingDown) {
           started = false;
@@ -787,7 +787,7 @@ export function createPromoteWorkerSupervisor(config: PromoteWorkerConfig): Prom
         if (supportsWorkWake) {
           detachWorkScheduler = config.agent.promoteQueue.workScheduling!.attachScheduler({
             onWorkAvailable: requestWake,
-            onInspectionRequired: record => log(`claimNext: manual inspection required ${JSON.stringify(record)}`),
+            onInspectionRequired: inspect('claimNext'),
           });
         }
         pollTimer = setInterval(requestWake, pollIntervalMs);

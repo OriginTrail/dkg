@@ -22,7 +22,8 @@ export async function readWorkerSnapshot(store: TripleStore, graphUri: string, s
   const result = await store.query(
     `SELECT ?job ?state ?payload WHERE { GRAPH <${graphUri}> {
       VALUES ?indexed { ${states.map(state => literal(state)).join(' ')} }
-      ?job <${PROMOTE_STATE}> ?indexed ; <${PROMOTE_STATE}> ?state ; <${PROMOTE_PAYLOAD}> ?payload .
+      ?job <${PROMOTE_STATE}> ?indexed ; <${PROMOTE_STATE}> ?state .
+      OPTIONAL { ?job <${PROMOTE_PAYLOAD}> ?payload }
     } }`,
     controlStoreOptions('share', source),
   );
@@ -51,7 +52,8 @@ export async function readConsistentFailures(store: TripleStore, graph: string, 
   const result = await store.query(
     `SELECT ?job ?payload ?state WHERE { GRAPH <${graph}> {
       VALUES ?job { ${subjects.map(id => `<${id}>`).join(' ')} }
-      ?job <${PROMOTE_STATE}> ?state ; <${PROMOTE_PAYLOAD}> ?payload .
+      ?job <${PROMOTE_STATE}> ?state .
+      OPTIONAL { ?job <${PROMOTE_PAYLOAD}> ?payload }
     } }`,
     controlStoreOptions('share', 'publisher.asyncPromote.recoverPostCommit.payloads'),
   );

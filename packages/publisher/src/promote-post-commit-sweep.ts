@@ -41,7 +41,7 @@ const SWEEP_SOURCES = { keys: 'publisher.asyncPromote.recoverPostCommit' } as co
 const FAILED: Pick<PromoteListFilter, 'state'> = { state: ['failed'] };
 
 export interface PostCommitSweepOps {
-  readonly inspection?: PromoteRecordInspection[];
+  collect(records: readonly PromoteRecordInspection[]): void;
   readonly backoff: (attemptCount: number) => number;
   /** Whether another active job owns the failed job's assertion (the in-hold conflict lookup). */
   ownedElsewhere(job: PromoteJob): Promise<boolean>;
@@ -73,7 +73,7 @@ export async function sweepPostCommitFailures(host: PromoteListingHost, ops: Pos
     await host.locked('sweepDecisions', async () => {
       const now = host.now();
       const { jobs, inspection } = await readConsistentFailures(host.store, host.graphUri, turn.map(row => row.jobId));
-      ops.inspection?.push(...inspection);
+      ops.collect(inspection);
       for (const job of jobs) {
         host.observe(job);
         if (!isAutomaticallyRecoverablePostCommitFailure(job)) continue;
