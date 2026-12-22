@@ -8,11 +8,10 @@ import {
 } from '@origintrail-official/dkg-core';
 import { rdfLiteralBody } from '@origintrail-official/dkg-rdf-utils';
 import { AGENT_REGISTRY_CONTEXT_GRAPH } from './profile.js';
-import { AGENT_DATED_PEER_PREDICATE, parseAgentDatedPeer } from './agent-profile-updates.js';
+import { AGENT_DATED_PEER_PREDICATE, ProfilePeerDates } from './agent-profile-updates.js';
 import { AGENT_PROFILE_STALE_THRESHOLD_MS } from './dkg-agent-constants.js';
 import {
   MAX_AGENT_PEER_PAGE_SIZE,
-  usableLastSeenMs,
   validateAgentPeerPage,
   validateAgentPeerPageRequest,
   type AgentPeerDiscovery,
@@ -327,38 +326,9 @@ export class DiscoveryClient implements AgentPeerDiscovery {
     const staleAfterMs = options.staleAfterMs ?? AGENT_PROFILE_STALE_THRESHOLD_MS;
     const addressMatch = agentAddressMatch(agentAddress);
     const queryOptions = { contextGraphId: AGENT_REGISTRY_CONTEXT_GRAPH, signal: options.signal };
-    // Exclude peers beyond the distinct candidate window. In Oxigraph, joining
-    // every alias to the first 4096 candidates is quadratic even for a wallet
-    // that fits entirely in the window. Its overflow set is normally empty.
-    // Read dates independently so multiple timestamps never form a product.
-    const profile = `?agent a <${DKG}Agent> ; <${DKG}peerId> ?storedPeerId .
-      ${addressMatch}`;
     options.signal?.throwIfAborted();
-    const { bindings } = await this.engine.query(`
-      SELECT DISTINCT ?peerId ?agent ?date ?lastSeen WHERE {
-        {
-          SELECT (STR(?storedPeerId) AS ?peerId) ?agent ?date ?lastSeen WHERE {
-            ${profile}
-            OPTIONAL {
-              { ?agent <${DKG}lastSeen> ?lastSeen }
-              UNION { ?agent <${AGENT_DATED_PEER_PREDICATE}> ?date }
-              FILTER(!BOUND(?date) || STRSTARTS(STR(?date), CONCAT(STR(?storedPeerId), " ")))
-            }
-          }
-        }
-        MINUS {
-          SELECT ?peerId WHERE {
-            ${profile}
-            FILTER(STRLEN(STR(?storedPeerId)) > 0)
-            OPTIONAL { ?agent <${DKG}lastSeen> ?time }
-          }
-          GROUP BY (STR(?storedPeerId) AS ?peerId)
-          ORDER BY DESC(MAX(STR(?time))) ?peerId
-          # sparql-scan-allow: R3 -- single fixed cutoff for one wallet in one registry read, no pagination
-          OFFSET ${4 * MAX_AGENT_PEER_PAGE_SIZE}
-        }
-      }
-    `, queryOptions);
+    const { bindings } = await this.engine.query(currentPeerQuery(addressMatch), queryOptions);
+    if (bindings.length > MAX_PEER_EVIDENCE_ROWS) throw new Error('Agent peer evidence exceeds the registry read budget');
     options.signal?.throwIfAborted();
     return [...newestPeerObservations(bindings, nowMs)]
       .filter(([peerId, lastSeenMs]) => lastSeenMs === UNDATED || nowMs - lastSeenMs <= staleAfterMs || options.isLive?.(peerId) === true)
@@ -513,32 +483,61 @@ export class DiscoveryClient implements AgentPeerDiscovery {
 /** Sorts after every dated peer: a profile without a usable `dkg:lastSeen`. */
 const UNDATED = Number.NEGATIVE_INFINITY;
 
-// All graph copies of one subject share one fallback. Different subjects
-// advertising the same peer retain their own, independent fallback dates.
-function newestPeerObservations(rows: QueryResult['bindings'], nowMs: number): Map<string, number> {
-  type Evidence = { dated: number; legacy: number };
-  const peers = new Map<string, Map<string, Evidence>>();
+const CURRENT_PEER_WINDOW = 4 * MAX_AGENT_PEER_PAGE_SIZE;
+// Fail the whole read on overflow. Partial evidence can make an expired peer look current.
+const MAX_PEER_EVIDENCE_ROWS = 8 * CURRENT_PEER_WINDOW;
+
+function currentPeerQuery(addressMatch: string): string {
+  const profile = `?agent a <${DKG}Agent> ; <${DKG}peerId> ?storedPeerId .
+    ${addressMatch}
+    FILTER(STRLEN(STR(?storedPeerId)) > 0)`;
+  // The scoped query engine evaluates graph patterns per named graph.
+  // A nested cutoff would discard evidence in only some copies of a profile.
+  return `SELECT DISTINCT (STR(?storedPeerId) AS ?peerId) ?agent ?date ?lastSeen WHERE {
+    ${profile}
+    OPTIONAL {
+      { ?agent <${DKG}lastSeen> ?lastSeen }
+      UNION { ?agent <${AGENT_DATED_PEER_PREDICATE}> ?date }
+      FILTER(!BOUND(?date) || STRSTARTS(STR(?date), CONCAT(STR(?storedPeerId), " ")))
+    }
+  } LIMIT ${MAX_PEER_EVIDENCE_ROWS + 1}`;
+}
+
+// Exclude overflow by peer ID only after ranking across the full scoped dataset.
+// Keep the raw lexical ordering independent of validation and staleness.
+function candidatePeers(rows: QueryResult['bindings']): Set<string> {
+  const ranks = new Map<string, string>();
   for (const row of rows) {
-    const peerId = stripQuotes(row['peerId'] ?? '');
-    if (!peerId) continue;
-    const subject = row['agent'] ?? '';
-    const subjects = peers.get(peerId) ?? new Map<string, Evidence>();
-    const evidence = subjects.get(subject) ?? { dated: UNDATED, legacy: UNDATED };
-    if (row['date']) {
-      const parsed = parseAgentDatedPeer(stripQuotes(row['date']), nowMs);
-      if (parsed?.peerId === peerId) evidence.dated = Math.max(evidence.dated, parsed.seen.ms);
-    }
-    if (row['lastSeen']) {
-      evidence.legacy = Math.max(evidence.legacy, usableLastSeenMs(stripQuotes(row['lastSeen']), nowMs) ?? UNDATED);
-    }
-    subjects.set(subject, evidence);
-    peers.set(peerId, subjects);
+    const peer = stripQuotes(row['peerId'] ?? '');
+    if (!peer) continue;
+    const raw = stripQuotes(row['lastSeen'] ?? '');
+    if (!ranks.has(peer) || ranks.get(peer)! < raw) ranks.set(peer, raw);
+  }
+  const ranked = [...ranks.keys()];
+  if (ranked.length > CURRENT_PEER_WINDOW) {
+    ranked.sort((a, b) => ranks.get(a) === ranks.get(b) ? (a < b ? -1 : 1)
+      : ranks.get(a)! > ranks.get(b)! ? -1 : 1);
+  }
+  return new Set(ranked.slice(0, CURRENT_PEER_WINDOW));
+}
+
+function newestPeerObservations(rows: QueryResult['bindings'], nowMs: number): Map<string, number> {
+  const candidates = candidatePeers(rows);
+  const profiles = new Map<string, { peers: Set<string>; dates: ProfilePeerDates }>();
+  for (const row of rows) {
+    const peer = stripQuotes(row['peerId'] ?? '');
+    if (!candidates.has(peer)) continue;
+    const subject = row['agent'] ?? peer;
+    const profile = profiles.get(subject) ?? { peers: new Set<string>(), dates: new ProfilePeerDates(nowMs) };
+    profile.peers.add(peer);
+    profile.dates.observe(row['date'], row['lastSeen']);
+    profiles.set(subject, profile);
   }
   const newest = new Map<string, number>();
-  for (const [peerId, subjects] of peers) {
-    let best = UNDATED;
-    for (const { dated, legacy } of subjects.values()) best = Math.max(best, dated === UNDATED ? legacy : dated);
-    newest.set(peerId, best);
+  for (const { peers, dates } of profiles.values()) {
+    for (const peer of peers) {
+      newest.set(peer, Math.max(newest.get(peer) ?? UNDATED, dates.forPeer(peer)?.ms ?? UNDATED));
+    }
   }
   return newest;
 }

@@ -294,11 +294,33 @@ describe('the peers to try for a wallet', () => {
     expect(await discovery.findCurrentAgentPeerIds(WALLET, { limit: 1, nowMs: NOW, staleAfterMs: 3 * HOUR })).toEqual(['peer-a']);
   });
 
-  it('orders distinct peers by freshness before limiting the candidate window', async () => {
-    const old = Array.from({ length: 4 * MAX_AGENT_PEER_PAGE_SIZE }, (_, i) => peerProfile(`a-${i}`, ago(3 * HOUR))).flat();
-    const { discovery } = await fixture([...old, ...peerProfile('z-live', ago(60_000))]);
-    expect(await discovery.findCurrentAgentPeerIds(WALLET, { limit: 1, nowMs: NOW, staleAfterMs: HOUR })).toEqual(['z-live']);
+  it('ranks distinct peers once across registry and VM, retaining dates outside a per-graph cutoff', async () => {
+    const size = 4 * MAX_AGENT_PEER_PAGE_SIZE;
+    const old = Array.from({ length: size }, (_, i) => peerProfile(`a-${String(i).padStart(4, '0')}`, ago(3 * HOUR))).flat();
+    const graph = knowledgeAssetLayerGraphUri(AGENT_REGISTRY_CONTEXT_GRAPH, MemoryLayer.VerifiableMemory,
+      createGraphKnowledgeAssetScope(`did:dkg:base:8453/${WALLET}/41`, 1));
+    const root = peerProfile('z-copy', ago(5 * HOUR));
+    const fast = peerProfile('z-live', ago(30_000));
+    const { discovery } = await fixture([...old, ...fast,
+      ...fast.map(q => ({ ...q, subject: 'urn:alias:fast' })),
+      ...root, { subject: root[0]!.subject, graph: AGENT_REGISTRY_GRAPH,
+        predicate: AGENT_DATED_PEER_PREDICATE, object: `"z-copy ${ago(5 * HOUR)}"` },
+      ...peerProfile('z-copy', ago(60_000)).map(q => ({ ...q, graph })),
+    ]);
+    const peers = await discovery.findCurrentAgentPeerIds(WALLET, { limit: 8, nowMs: NOW, staleAfterMs: HOUR,
+      isLive: peer => peer === 'a-4093' || peer === 'a-4094' });
+    expect(peers).toEqual(['z-live', 'a-4093']);
   }, 30_000);
+
+  it('rejects a truncated alias history instead of ranking incomplete dates', async () => {
+    const query = vi.fn(async (sparql: string) => {
+      expect(sparql).toMatch(/LIMIT 32769\s*$/);
+      return { bindings: Array.from({ length: 32769 }, (_, i) => ({ peerId: '"peer-a"', agent: `urn:alias:${i}` })) };
+    });
+    const discovery = new DiscoveryClient({ query } as unknown as DKGQueryEngine);
+    await expect(discovery.findCurrentAgentPeerIds(WALLET, { limit: 1 })).rejects.toThrow(/evidence.*budget/);
+    expect(query).toHaveBeenCalledOnce();
+  });
 
   it.each([[60_000, 3 * HOUR], [3 * HOUR, 60_000]])('takes the newest date with ages %i and %i', async (a, b) => {
     const engine = {

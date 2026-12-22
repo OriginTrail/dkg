@@ -107,17 +107,6 @@ function literalBody(term: string): string {
   return rdfLiteralBody(term, { plainQuoted: true }) ?? term;
 }
 
-function newestLastSeen(quads: readonly Quad[], nowMs: number): Seen | undefined {
-  let newest: Seen | undefined;
-  for (const quad of quads) {
-    if (quad.predicate !== LAST_SEEN) continue;
-    const iso = literalBody(quad.object);
-    const ms = usableLastSeenMs(iso, nowMs);
-    if (ms !== undefined && (newest === undefined || ms > newest.ms)) newest = { iso, ms };
-  }
-  return newest;
-}
-
 /** The peer and date of a `dkg:datedPeer` literal; undefined when it holds no usable date. */
 export function parseAgentDatedPeer(term: string, nowMs: number): { readonly peerId: string; readonly seen: Seen } | undefined {
   const body = literalBody(term);
@@ -128,13 +117,34 @@ export function parseAgentDatedPeer(term: string, nowMs: number): { readonly pee
   return ms === undefined ? undefined : { peerId: body.slice(0, space), seen: { iso, ms } };
 }
 
-function peerDates(quads: readonly Quad[], nowMs: number): Map<string, Seen> {
-  const dates = new Map<string, Seen>();
+/** One profile subject, merged across graph copies before combining peer aliases. */
+export class ProfilePeerDates {
+  readonly named = new Map<string, Seen>();
+  newest?: Seen;
+  constructor(private readonly nowMs: number) {}
+
+  observe(date?: string, lastSeen?: string): void {
+    if (date) {
+      const parsed = parseAgentDatedPeer(date, this.nowMs);
+      if (parsed && parsed.seen.ms > (this.named.get(parsed.peerId)?.ms ?? -Infinity)) {
+        this.named.set(parsed.peerId, parsed.seen);
+      }
+    }
+    if (lastSeen) {
+      const iso = literalBody(lastSeen);
+      const ms = usableLastSeenMs(iso, this.nowMs);
+      if (ms !== undefined && ms > (this.newest?.ms ?? -Infinity)) this.newest = { iso, ms };
+    }
+  }
+
+  forPeer(peerId: string): Seen | undefined { return this.named.get(peerId) ?? this.newest; }
+}
+
+function profileDates(quads: readonly Quad[], nowMs: number): ProfilePeerDates {
+  const dates = new ProfilePeerDates(nowMs);
   for (const quad of quads) {
-    if (quad.predicate !== AGENT_DATED_PEER_PREDICATE) continue;
-    const parsed = parseAgentDatedPeer(quad.object, nowMs);
-    const known = parsed === undefined ? undefined : dates.get(parsed.peerId);
-    if (parsed !== undefined && (known === undefined || parsed.seen.ms > known.ms)) dates.set(parsed.peerId, parsed.seen);
+    if (quad.predicate === AGENT_DATED_PEER_PREDICATE) dates.observe(quad.object);
+    if (quad.predicate === LAST_SEEN) dates.observe(undefined, quad.object);
   }
   return dates;
 }
@@ -176,20 +186,21 @@ export function planAgentProfileWrites(
   const updateOf = (predicate: string): Quad[] => update.filter((quad) => quad.predicate === predicate);
   const heldPeers = peerTerms(held);
   const updatePeers = peerTerms(update);
-  const heldNewest = newestLastSeen(held, nowMs);
-  const updateNewest = newestLastSeen(update, nowMs);
+  const stored = profileDates(held, nowMs), incoming = profileDates(update, nowMs);
+  const heldNewest = stored.newest, updateNewest = incoming.newest;
 
   // The dates held. A peer the subject holds no date for is dated by its lastSeen.
-  const storedDates = peerDates(held, nowMs);
+  const storedDates = stored.named;
   const heldDates = new Map(storedDates);
   for (const peerId of heldPeers.keys()) {
-    if (!heldDates.has(peerId) && heldNewest !== undefined) heldDates.set(peerId, heldNewest);
+    const seen = stored.forPeer(peerId);
+    if (seen) heldDates.set(peerId, seen);
   }
   const dates = new Map(heldDates);
   // The dates the update brings, for the peers it names: those of a node that
   // dates its peers, or else its lastSeen for the peer of a profile of one, and
   // for the peers the subject lacks of a profile of several.
-  const updateDates = peerDates(update, nowMs);
+  const updateDates = incoming.named;
   const brought = new Map([...updateDates].filter(([peerId]) => updatePeers.has(peerId)));
   const undated = updateDates.size === 0 && updateNewest !== undefined;
   const profilePeer = undated && updatePeers.size === 1 ? [...updatePeers.keys()][0] : undefined;
