@@ -2,7 +2,7 @@ import { Worker } from 'node:worker_threads';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
-  admitSharedMemoryCatchup, selectedCatchupState, authoritativeSyncPeerId, SharedMemoryRequestScope,
+  admitSharedMemoryCatchup, mayRequestSelectedCatchup, selectedCatchupState, authoritativeSyncPeerId, SharedMemoryRequestScope,
   classifyDurableProgress,
   normalizeDurableSyncResult,
   normalizeSyncAdmissionSource,
@@ -905,14 +905,13 @@ class WorkerCatchupRunner implements CatchupRunner {
             typeof source === 'string' ? source : undefined,
           ),
         };
-        const runLegacyFallback = async (): Promise<CatchupLegacySharedMemoryFallback> => ({
-          kind: 'legacy-shared-memory-fallback',
-          shared: await agent.syncSharedMemoryFromPeerDetailed(
-            peerId,
-            [contextGraphId],
-            admission,
-          ),
-        });
+        // Check and dispatch synchronously. Authority can change at every await.
+        const dispatchLegacy = (lane: Awaited<ReturnType<typeof admitSharedMemoryCatchup>>):
+          Promise<CatchupLegacySharedMemoryFallback> | undefined => {
+          if (lane !== 'legacy' || mayRequestSelectedCatchup(selectedCatchupState(this.agent, contextGraphId))) return;
+          return agent.syncSharedMemoryFromPeerDetailed(peerId, [contextGraphId], admission)
+            .then((shared: SharedMemorySyncResult) => ({ kind: 'legacy-shared-memory-fallback' as const, shared }));
+        };
         // One bridge operation owns producer selection. The Worker supplies a
         // closed boolean, and only literal `true` may enter the selected lane;
         // malformed structured-clone values retain ordinary behavior.
@@ -923,10 +922,10 @@ class WorkerCatchupRunner implements CatchupRunner {
           // The walk can be over before that commit, so the calls of a job
           // whose graph has an accepted public policy wait for it, together
           // and bounded (`SelectedLaneActivationWait`).
-          // Old hosts without a resolver still have to acquire the selected lease.
-          const lane = await admitSharedMemoryCatchup(this.agent, contextGraphId) ?? 'selected';
-          if (lane === 'legacy' && selectedCatchupState(this.agent, contextGraphId) !== 'selected') return runLegacyFallback();
-          if (lane !== 'selected') {
+          const lane = await admitSharedMemoryCatchup(this.agent, contextGraphId);
+          const legacy = dispatchLegacy(lane);
+          if (legacy) return legacy;
+          if (!mayRequestSelectedCatchup(lane)) {
             if (!await this.selectedLaneWait.untilActive(agent, contextGraphId)) {
               return { ...this.selectedLaneNotAttempted(contextGraphId, 'has no active RFC-64 public policy'),
                 selectedLaneFoundInactive: true };
@@ -955,10 +954,8 @@ class WorkerCatchupRunner implements CatchupRunner {
             // selected lane permits legacy fallback. Any other error keeps
             // its failure semantics.
             if (!isRfc64SwmRecoveryLeaseRefusal(error)) throw error;
-            if (await admitSharedMemoryCatchup(this.agent, contextGraphId) === 'legacy'
-              && selectedCatchupState(this.agent, contextGraphId) !== 'selected') {
-              return runLegacyFallback();
-            }
+            const fallback = dispatchLegacy(await admitSharedMemoryCatchup(this.agent, contextGraphId));
+            if (fallback) return fallback;
             return this.selectedLaneNotAttempted(
               contextGraphId,
               'refused by its RFC-64 recovery lease',

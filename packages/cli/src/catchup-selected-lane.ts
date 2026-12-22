@@ -4,7 +4,7 @@
 // the bounded wait of a job whose graph is about to get its RFC-64 authority.
 
 import { createOperationContext } from '@origintrail-official/dkg-core';
-import { selectedCatchupState, type SharedMemoryCatchupAuthority, type SelectedSharedMemorySyncResult } from '@origintrail-official/dkg-agent';
+import { mayRequestSelectedCatchup, selectedCatchupState, type SharedMemoryCatchupAuthority, type SelectedSharedMemorySyncResult } from '@origintrail-official/dkg-agent';
 
 /**
  * How long the shared-memory calls of one catch-up job wait, together, for the
@@ -59,8 +59,8 @@ export class SelectedLaneActivationWait {
    * window has passed or the graph has no accepted public policy (any more).
    */
   untilActive(agent: WaitingAgent, contextGraphId: string): Promise<boolean> {
-    const state = selectedCatchupState(agent, contextGraphId) ?? 'selected';
-    if (state !== 'pending') return Promise.resolve(state === 'selected');
+    const state = selectedCatchupState(agent, contextGraphId);
+    if (state !== 'pending') return Promise.resolve(mayRequestSelectedCatchup(state));
     let wait = this.#waits.get(contextGraphId);
     if (wait === undefined) {
       wait = this.#poll(agent, contextGraphId)
@@ -80,8 +80,8 @@ export class SelectedLaneActivationWait {
     const startedAt = Date.now();
     let waited = false;
     for (;;) {
-      const state = selectedCatchupState(agent, contextGraphId) ?? 'selected';
-      const active = state === 'selected';
+      const state = selectedCatchupState(agent, contextGraphId);
+      const active = mayRequestSelectedCatchup(state);
       const remainingMs = (this.#deadlines.get(contextGraphId) ?? 0) - Date.now();
       if (
         state !== 'pending'

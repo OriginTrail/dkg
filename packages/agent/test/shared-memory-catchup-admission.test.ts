@@ -19,9 +19,24 @@ it.each([
 
 it('distinguishes a missing resolver from an inactive graph', async () => {
   const legacy = vi.fn(async () => true);
-  expect(await admitSharedMemoryCatchup({ canUseLegacySharedMemorySyncForContextGraphV1: legacy }, 'cg')).toBeUndefined();
+  expect(await admitSharedMemoryCatchup({ canUseLegacySharedMemorySyncForContextGraphV1: legacy }, 'cg')).toBe('lease-only');
   expect(legacy).not.toHaveBeenCalled();
   expect(await admitSharedMemoryCatchup({
     resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => undefined,
   }, 'cg')).toBe('inactive');
+});
+
+it('uses the active selected lane if activation occurs during the membership proof', async () => {
+  let active = false;
+  let release!: (allowed: boolean) => void;
+  const proof = new Promise<boolean>(resolve => { release = resolve; });
+  const permission = vi.fn(() => proof);
+  const result = admitSharedMemoryCatchup({
+    resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => ({ lane: 'selected-public', active }),
+    canUseLegacySharedMemorySyncForContextGraphV1: permission,
+  }, 'cg');
+  expect(permission).toHaveBeenCalledWith('cg');
+  active = true;
+  release(true);
+  await expect(result).resolves.toBe('selected');
 });
