@@ -46,7 +46,7 @@
  */
 import { selectBindings, type SparqlBindingCell } from '../_bootstrap/select-response.js';
 import type { ApiClient } from '../../packages/cli/src/api-client.js';
-import { graphJobMissing } from '../../packages/cli/scripts/catchup-status-wire.mjs';
+import { graphJobMissing, graphJobMissingCode } from '../../packages/cli/scripts/catchup-status-wire.mjs';
 import {
   CATCHUP_JOB_STATES,
   type CatchupContextGraphIdentity,
@@ -164,7 +164,7 @@ export const NO_CATCHUP_JOB_ERROR = 'No catch-up job found';
 export function isNoCatchupJobReply(status: number, body: unknown): boolean {
   if (status !== 404 || body === null || typeof body !== 'object' || Array.isArray(body)) return false;
   const coded = 'code' in body;
-  if (coded && body.code !== graphJobMissing.code) return false;
+  if (coded && body.code !== graphJobMissingCode) return false;
   const expected = coded ? graphJobMissing.error : NO_CATCHUP_JOB_ERROR;
   return Object.entries(body).some(([key, value]) => key === 'error' && value === expected);
 }

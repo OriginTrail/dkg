@@ -226,6 +226,23 @@ describe('catch-up status looked up by a resolved name hash', () => {
     expect(JSON.parse(pinned.text).code).toBe('CATCHUP_JOB_NOT_FOUND');
   }, 60_000);
 
+  it('does not replace an explicit job selector with the graph’s latest job', async () => {
+    const node = await nodeWithNameHashJob({ resolveDuringCatchup: true });
+    const original = node.catchupTracker.jobs.get(node.jobId)!;
+    const latest = { ...original, jobId: 'newer-job' };
+    node.catchupTracker.jobs.set(latest.jobId, latest);
+    node.catchupTracker.latestByContextGraph.set(CLEARTEXT, latest.jobId);
+    expect(JSON.parse((await node.member.catchupStatus(CLEARTEXT)).text).jobId).toBe(latest.jobId);
+    const pinned = (jobId: string) => node.member.getCatchupStatus(
+      new URLSearchParams({ jobId, contextGraphId: CLEARTEXT }).toString(),
+    );
+    const shown = await pinned(original.jobId);
+    expect(shown.status).toBe(200);
+    expect(JSON.parse(shown.text).jobId).toBe(original.jobId);
+    expect((await pinned('')).status).toBe(400);
+    expect((await pinned('  ')).status).toBe(400);
+  }, 60_000);
+
   it('keeps a missing pinned job a coded 404 even when the requested graph has a job', async () => {
     const node = await nodeWithNameHashJob({ resolveDuringCatchup: true });
     expect((await node.operator.catchupStatus(NAME_HASH)).status).toBe(200);

@@ -29,12 +29,13 @@ export async function legacyDenial(data, status, releases = legacyReleases) {
   if (Object.keys(data).length !== 1 || typeof data.error !== 'string'
     || (data.error !== noAgent && !notInvited.test(data.error))) return false;
   const build = await status();
-  // /api/status falls back to the checkout SHA for an unstamped daemon.
+  // A devnet built from a release tag has a monorepo stamp. An unstamped
+  // checkout can expose a SHA too, but has no compiler build time.
   return !!build && releases.has(build.version) && build.commit === releases.get(build.version)
     && build.commitShort === build.commit.slice(0, 8)
     && typeof build.buildTime === 'string' && Number.isFinite(Date.parse(build.buildTime))
     && typeof build.distTag === 'string' && !!build.distTag.trim()
-    && !['monorepo', 'unknown'].includes(build.distTag);
+    && build.distTag !== 'unknown';
 }
 
 export function legacyMissing(data, job) {

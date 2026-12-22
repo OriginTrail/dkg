@@ -784,7 +784,10 @@ export async function handleQueryRoutes(ctx: RequestContext): Promise<void> {
   if (req.method === "GET" && path === "/api/sync/catchup-status") {
     const contextGraphId = url.searchParams.get("contextGraphId");
     const jobIdParam = url.searchParams.get("jobId");
-    const selector: CatchupSelector | undefined = jobIdParam
+    if (jobIdParam !== null && !jobIdParam.trim()) {
+      return jsonResponse(res, 400, { error: 'Empty "jobId" query param' });
+    }
+    const selector: CatchupSelector | undefined = jobIdParam !== null
       ? { kind: 'pinned', jobId: jobIdParam }
       : contextGraphId ? { kind: 'graph', contextGraphId } : undefined;
     if (!selector) {

@@ -8,7 +8,7 @@ import { execFile } from 'node:child_process';
 import { setTimeout as wait } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 
-import { graphJobMissing, graphJobEvicted, pinnedJobMissing } from '../../../packages/cli/scripts/catchup-status-wire.mjs';
+import { graphJobMissingCode, graphJobEvictedCode, pinnedJobMissingCode } from '../../../packages/cli/scripts/catchup-status-wire.mjs';
 import { legacyDenial, legacyMissing, verifiedLegacyBuilds } from './devnet-subscription-legacy.mjs';
 const exhausted = message => Object.assign(new Error(message), { exitCode: 2 });
 
@@ -131,11 +131,11 @@ export function subscriptionFlow({ graph, request, legacyBuilds, now = () => per
     }
     if (reply.exit) throw new Error('Catch-up transport failed');
     const data = decode(reply);
-    if (target.kind === 'graph' && reply.status === 404 && (data.code === graphJobMissing.code
-      || data.code === graphJobEvicted.code || legacyMissing(data))) {
+    if (target.kind === 'graph' && reply.status === 404 && (data.code === graphJobMissingCode
+      || data.code === graphJobEvictedCode || legacyMissing(data))) {
       return { kind: 'transient', observation: 'graph catch-up not yet visible' };
     }
-    if (target.kind === 'pinned' && reply.status === 404 && (data.code === pinnedJobMissing(job).code
+    if (target.kind === 'pinned' && reply.status === 404 && (data.code === pinnedJobMissingCode
       || legacyMissing(data, job))) {
       return { kind: 'missing', observation: 'job ' + job + ' missing' };
     }
