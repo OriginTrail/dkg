@@ -45,11 +45,16 @@ export {
  *   - `skip`       — not actionable right now (e.g. couldn't resolve chain data);
  *     leave for the next sweep.
  */
-export type OrdinalOutcome =
+export type OrdinalOutcome = {
+  /** Preserved for the owning pass. A failed post-fetch check may still
+   * need a network transfer, even if another asset was committed. */
+  readFailure?: { reason: unknown; fetched?: boolean };
+} & (
   | { status: 'reconciled'; blockNumber: number }
   | { status: 'already'; blockNumber: number }
   | { status: 'pending'; recovery?: OrdinalRecoveryTarget }
-  | { status: 'skip' };
+  | { status: 'skip' }
+);
 
 export interface OrdinalRecoveryTarget {
   ordinal: number;

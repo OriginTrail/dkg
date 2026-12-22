@@ -11,7 +11,8 @@ import type { RpcEndpoint } from './validated-rpc-endpoint.js';
 import { Contract, ethers, type JsonRpcProvider } from 'ethers';
 
 import { CG_REGISTRY_MAX_SCAN_PAGES } from './evm-adapter-constants.js';
-import { activeRpcRequestAbortSignal, withRpcRequestContext, withRpcRequestTimeout } from './rpc-request-transport.js';
+import { runRpcReadBatch } from './rpc-read-batch.js';
+import { activeRpcRequestAbortSignal, withRpcRequestTimeout } from './rpc-request-transport.js';
 import { isContractViewRetryable } from './rpc-failover-client.js';
 import { classifyRpcRetryDisposition } from './evm-adapter-rpc.js';
 
@@ -382,9 +383,9 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     highWaterSnapshot?: ContextGraphNameHashProviderHighWaters,
   ): Promise<void> {
     const entries = [...bindings].filter((entry): entry is [string, bigint] => entry[1] !== null);
-    await this.runSlotReads(entries.length, 4, async index => {
+    await runRpcReadBatch(entries.length, 4, async index => {
       const [nameHash, id] = entries[index]!;
-      const currentHash = await this.readCurrentNameHash(id, undefined, highWaterSnapshot);
+      const currentHash = await this.readCurrentNameHash(id, highWaterSnapshot);
       activeRpcRequestAbortSignal()?.throwIfAborted();
       if (currentHash !== nameHash) {
         throw new Error(
@@ -395,53 +396,16 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     });
   }
 
-  // Stop handing out slots on first refusal. Give started siblings a short
-  // opportunity to report a stronger failure, then cancel stalled requests.
-  // Never release the serialized lane while workers can still mutate a range.
-  private async runSlotReads<T>(count: number, limit: number, read: (index: number) => Promise<T>) {
-    const stop = new AbortController();
-    const results: T[] = [];
-    let next = 0;
-    let refusal: unknown;
-    let grace: ReturnType<typeof setTimeout> | undefined;
-    const worker = async () => {
-      while (!refusal && !stop.signal.aborted && next < count) {
-        activeRpcRequestAbortSignal()?.throwIfAborted();
-        const index = next++;
-        try {
-          results[index] = await read(index);
-        } catch (error) {
-          if (!isRpcRequestGovernorQueueFullError(error)) stop.abort(error);
-          else if (!refusal) {
-            refusal = error;
-            // A sibling still outstanding at the deadline may already be on the wire.
-            // Its unknown outcome cannot certify a local-only admission failure.
-            grace = setTimeout(() => stop.abort(new Error('slot read cancelled with unresolved sibling RPC')), 100);
-          }
-          return;
-        }
-      }
-    };
-    try {
-      await withRpcRequestContext({ signal: stop.signal }, () =>
-        Promise.allSettled(Array.from({ length: Math.min(count, limit) }, worker)));
-    } finally { clearTimeout(grace); }
-    activeRpcRequestAbortSignal()?.throwIfAborted();
-    stop.signal.throwIfAborted();
-    if (refusal) throw refusal;
-    return results;
-  }
-
   /** Fixed-concurrency staged range loader for the bounded current lane. */
   private async loadSlots(
     firstId: bigint,
     lastId: bigint,
     highWaterSnapshot: ContextGraphNameHashProviderHighWaters,
   ): Promise<readonly ContextGraphNameHashSlot[]> {
-    return this.runSlotReads(Number(lastId - firstId + 1n), CONTEXT_GRAPH_NAME_HASH_ENUMERATION_CONCURRENCY,
+    return runRpcReadBatch(Number(lastId - firstId + 1n), CONTEXT_GRAPH_NAME_HASH_ENUMERATION_CONCURRENCY,
       async index => {
         const id = firstId + BigInt(index);
-        return { id, nameHash: await this.readCurrentNameHash(id, undefined, highWaterSnapshot) };
+        return { id, nameHash: await this.readCurrentNameHash(id, highWaterSnapshot) };
       });
   }
 
@@ -510,8 +474,14 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     );
     const refused = failures.filter(failure => isRpcRequestGovernorQueueFullError(failure.reason));
     if (refused.length && refused.length === reads.length) throw refused[0]!.reason;
-    if (refused.length) throw new Error('resolveContextGraphIdByNameHash: mixed registry high-water outcomes',
-      { cause: failures.find(failure => !isRpcRequestGovernorQueueFullError(failure.reason))?.reason });
+    if (refused.length) {
+      // A deterministic failure wins. Otherwise retain the actual provider
+      // error so endpoint retry and local admission remain distinct.
+      const remote = failures.filter(failure => !isRpcRequestGovernorQueueFullError(failure.reason));
+      const hard = remote.find(failure => !isContractViewRetryable(failure.reason));
+      if (!hard && remote.length) throw remote[0]!.reason;
+      throw new Error('resolveContextGraphIdByNameHash: mixed registry high-water outcomes', { cause: hard?.reason });
+    }
     const retryLater = failures.find(
       (failure) => classifyRpcRetryDisposition(failure.reason) === 'retry-later',
     );
@@ -570,15 +540,6 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
    * backend is not conflicting chain evidence; a deterministic failure is.
    */
   async readCurrentNameHash(
-    contextGraphId: bigint,
-    signal?: AbortSignal,
-    capturedHighWaterSnapshot?: ContextGraphNameHashProviderHighWaters,
-  ): Promise<string | null> {
-    const read = () => this.readCurrentSlot(contextGraphId, capturedHighWaterSnapshot);
-    return signal ? withRpcRequestContext({ signal }, read) : read();
-  }
-
-  private async readCurrentSlot(
     contextGraphId: bigint, capturedHighWaterSnapshot?: ContextGraphNameHashProviderHighWaters,
   ): Promise<string | null> {
     const signal = activeRpcRequestAbortSignal();

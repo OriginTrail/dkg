@@ -535,7 +535,7 @@ describe('VM reconcile that goes on without a read the node did not send', () =>
   });
 
   async function bindingHost(size: number, postFetch: boolean, mixed = false,
-    disposition: 'found' | 'clean-absent' | 'incomplete' = 'found', committed = false) {
+    disposition: 'found' | 'clean-absent' | 'incomplete' = 'found', committed: boolean | 'partial' = false) {
     let remaining = postFetch ? 0 : 1;
     let fetches = 0;
     const host = await subscribedHost({
@@ -549,11 +549,19 @@ describe('VM reconcile that goes on without a read the node did not send', () =>
       afterFetch: () => { if (postFetch && ++fetches === (size === 1 ? 1 : 2)) remaining = Math.min(size, 2); },
     });
     const { h, seams, runtime, logged, visited: visits } = host;
+    const local = new Set<string>();
     if (committed) {
       const fetch = h.internals.syncExactKnowledgeAssetsFromPeerDetailed;
       h.internals.syncExactKnowledgeAssetsFromPeerDetailed = async (...args) => {
         const result = await fetch(...args);
-        return { ...result, interruption: 'transport-failed', committedExactAssetUals: h.fetched.at(-1)!.uals };
+        const requested = h.fetched.at(-1)!.uals;
+        if (committed === 'partial' && requested.length === 1) {
+          local.add(requested[0]!);
+          return result;
+        }
+        const saved = committed === 'partial' ? requested.slice(0, 1) : requested;
+        for (const ual of saved) local.add(ual);
+        return { ...result, disposition: 'incomplete', interruption: 'transport-failed', committedExactAssetUals: saved };
       };
     }
     const binding = (h.agent as unknown as { contextGraphBindingState: ContextGraphBindingState }).contextGraphBindingState;
@@ -571,8 +579,9 @@ describe('VM reconcile that goes on without a read the node did not send', () =>
         return { provenance: 'reverse-name-hash', onChainId: h.contextGraphId.toString(), nameHash };
       },
       getOrCreateFinalizationHandler: () => ({
-        classifyChainReconcileLocalCandidate: async () => ({
-          kind: postFetch && (!fetches || (disposition !== 'found' && !committed)) ? 'none' : 'confirmed-vm',
+        classifyChainReconcileLocalCandidate: async ({ ual }: { ual: string }) => ({
+          kind: committed === 'partial' ? (local.has(ual) ? 'confirmed-vm' : 'none')
+            : postFetch && (!fetches || (disposition !== 'found' && !committed)) ? 'none' : 'confirmed-vm',
         }),
       }),
     });
@@ -627,6 +636,25 @@ describe('VM reconcile that goes on without a read the node did not send', () =>
       execute.mockRestore();
       await host.close();
     }
+  });
+
+  it('keeps a partially committed stream on peer cadence and refetches only the missing UAL', async () => {
+    const { host, runtime, remaining, execute } = await bindingHost(3, true, false, 'found', 'partial');
+    useFakeClock();
+    try {
+      await runtime.dispatch(localCgId, 'live');
+      expect(host.h.fetched.map(batch => batch.uals.length)).toEqual([1, 2]);
+      const [saved, missing] = host.h.fetched[1]!.uals;
+      expect(remaining()).toBe(0);
+      await vi.advanceTimersByTimeAsync(RETRY_MS);
+      await runtime.waitForIdle();
+      expect(host.count).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(61_000);
+      runtime.scheduleSweep([localCgId], [], () => true);
+      await runtime.waitForIdle();
+      expect(host.h.fetched.slice(2).map(batch => batch.uals)).toEqual([[missing]]);
+      expect(host.h.fetched.at(-1)!.uals).not.toContain(saved);
+    } finally { execute.mockRestore(); await host.close(); }
   });
 
   it('retries just the binding after an asset was committed before a failed stream close', async () => {

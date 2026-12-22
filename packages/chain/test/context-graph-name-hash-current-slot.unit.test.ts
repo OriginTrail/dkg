@@ -1,3 +1,4 @@
+import { classifyRpcRetryDisposition } from '../src/evm-adapter-rpc.js';
 import { isRpcRequestGovernorQueueFullError } from '../src/rpc-request-governor.js';
 import { ValidatedRpcEndpoint } from '../src/validated-rpc-endpoint.js';
 import { ethers } from 'ethers';
@@ -61,8 +62,8 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
     expect(slotCalls.map((call) => BigInt(call[3][0])).sort()).toEqual([
       1n, 2n, 3n, 3n, 4n, 5n,
     ]);
-    expect(slotReader.mock.calls.filter((call) => call[2] === slotReader.mock.calls[0]![2])).toHaveLength(5);
-    expect(slotReader.mock.calls.filter((call) => call[2] !== slotReader.mock.calls[0]![2])).toHaveLength(1);
+    expect(slotReader.mock.calls.filter((call) => call[1] === slotReader.mock.calls[0]![1])).toHaveLength(5);
+    expect(slotReader.mock.calls.filter((call) => call[1] !== slotReader.mock.calls[0]![1])).toHaveLength(1);
     expect(resolveContractDeployBlock).not.toHaveBeenCalled();
     expect(queryEventLogsPage).not.toHaveBeenCalled();
   });
@@ -91,12 +92,12 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
     await expect(adapter.resolveContextGraphIdByNameHash(NAME_HASH)).resolves.toBe(2n);
 
     const rangeReads = slotReader.mock.calls.filter(
-      (call) => call[2] === enumerationSnapshot,
+      (call) => call[1] === enumerationSnapshot,
     );
     expect(rangeReads).toHaveLength(2);
-    expect(rangeReads.every((call) => call[2] === enumerationSnapshot)).toBe(true);
-    const exactRead = slotReader.mock.calls.find((call) => call[2] === verificationSnapshot);
-    expect(exactRead?.[2]).toBe(verificationSnapshot);
+    expect(rangeReads.every((call) => call[1] === enumerationSnapshot)).toBe(true);
+    const exactRead = slotReader.mock.calls.find((call) => call[1] === verificationSnapshot);
+    expect(exactRead?.[1]).toBe(verificationSnapshot);
   });
 
   it('normalizes an uppercase bytes32 input before current-slot comparison', async () => {
@@ -161,7 +162,6 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
 
     await expect(fence.readCurrentNameHash(
       1n,
-      undefined,
       providerHighWaterSnapshot([[primary, 0n], [backup, 1n]]),
     )).resolves.toBe(NAME_HASH);
     expect(adapter.rebindContract).toHaveBeenCalledTimes(1);
@@ -180,12 +180,12 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
       },
     });
     const snapshot = providerHighWaterSnapshot(providers.map(p => [p, 1n]), mode === 'unknown' ? 1 : 0);
-    const result = fence.readCurrentNameHash(1n, undefined, snapshot);
+    const result = fence.readCurrentNameHash(1n, snapshot);
     await expect(result).rejects.toBeInstanceOf(Error);
     expect(isRpcRequestGovernorQueueFullError(await result.catch(error => error))).toBe(mode === 'local');
   });
 
-  it.each(['all local', 'revert', 'answered'])('requires unanimous registry high-water refusal (%s)', async mode => {
+  it.each(['all local', 'revert', 'answered', 'timeout'])('requires unanimous registry high-water refusal (%s)', async mode => {
     const first = {}, second = {};
     const local = Object.assign(new Error('not sent'), { code: 'RPC_REQUEST_GOVERNOR_QUEUE_FULL' });
     const revert = Object.assign(new Error('execution reverted'), { code: 'CALL_EXCEPTION' });
@@ -194,14 +194,18 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
       readHighWater: provider => {
         if (provider === first || mode === 'all local') throw local;
         if (mode === 'revert') throw revert;
+        if (mode === 'timeout') throw Object.assign(new Error('transport timed out'), { code: 'RPC_TIMEOUT' });
         return 1n;
       },
     });
     const lookup = adapter.resolveContextGraphIdByNameHash(NAME_HASH);
     if (mode === 'all local') await expect(lookup).rejects.toBe(local);
     else {
-      await expect(lookup).rejects.toThrow('mixed registry high-water');
-      if (mode === 'revert') await expect(lookup).rejects.toMatchObject({ cause: revert });
+      await expect(lookup).rejects.toBeInstanceOf(Error);
+      const error = await lookup.catch(error => error);
+      expect(isRpcRequestGovernorQueueFullError(error)).toBe(false);
+      expect(classifyRpcRetryDisposition(error)).toBe(mode === 'timeout' ? 'failover' : 'fail');
+      if (mode === 'revert') expect(error).toMatchObject({ cause: revert });
     }
     expect(getNameHash).not.toHaveBeenCalled();
   });
@@ -287,7 +291,7 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
     vi.spyOn(fence, 'loadProviderHighWaters').mockResolvedValueOnce(range).mockResolvedValueOnce(verification);
     const failure = new Error('provider returned invalid data');
     const pending = deferred<string>(), started = deferred<AbortSignal>();
-    vi.spyOn(fence, 'readCurrentNameHash').mockImplementation(async (id, _signal, snapshot) => {
+    vi.spyOn(fence, 'readCurrentNameHash').mockImplementation(async (id, snapshot) => {
       if (snapshot !== (phase === 'range' ? range : verification)) return id === 1n ? NAME_HASH : OTHER_HASH;
       if (id === 1n) throw Object.assign(new Error('not sent'), { code: 'RPC_REQUEST_GOVERNOR_QUEUE_FULL' });
       const effective = activeRpcRequestAbortSignal()!;
@@ -313,7 +317,6 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
 
     await expect(fence.readCurrentNameHash(
       1n,
-      undefined,
       providerHighWaterSnapshot([[primary, 1n], [backup, 1n]]),
     )).rejects.toThrow(
       /RPC backends disagree on current slot 1/i,
@@ -335,7 +338,6 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
 
     await expect(fence.readCurrentNameHash(
       2n,
-      undefined,
       providerHighWaterSnapshot([[failing, 2n], [responding, 2n]]),
     )).rejects.toThrow(
       /insufficient covering RPC quorum.*1 of 2 backends responded, need 2/i,
@@ -369,7 +371,6 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
 
     await expect(fence.readCurrentNameHash(
       2n,
-      undefined,
       providerHighWaterSnapshot([
         [unavailable, 2n],
         [respondingA, 2n],
@@ -394,7 +395,6 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
 
     await expect(fence.readCurrentNameHash(
       2n,
-      undefined,
       providerHighWaterSnapshot([
         [unavailableA, 2n],
         [unavailableB, 2n],
@@ -427,7 +427,6 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
 
     await expect(fence.readCurrentNameHash(
       2n,
-      undefined,
       providerHighWaterSnapshot([
         [invalid, 2n],
         [respondingA, 2n],
@@ -454,7 +453,6 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
 
     await expect(fence.readCurrentNameHash(
       2n,
-      undefined,
       providerHighWaterSnapshot([
         [unavailable, 2n],
         [forkA, 2n],
@@ -481,11 +479,8 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
     }));
     const { fence } = resolverInternals(adapter);
     const controller = new AbortController();
-    const read = fence.readCurrentNameHash(
-      1n,
-      controller.signal,
-      providerHighWaterSnapshot([[provider, 1n]]),
-    );
+    const read = withRpcRequestContext({ signal: controller.signal }, () =>
+      fence.readCurrentNameHash(1n, providerHighWaterSnapshot([[provider, 1n]])));
     await started.promise;
     controller.abort(new Error('sibling slot failed'));
 
@@ -555,7 +550,6 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
 
     await expect(fence.readCurrentNameHash(
       2n,
-      undefined,
       providerHighWaterSnapshot([[responding, 2n]], 2),
     )).rejects.toThrow(
       /insufficient covering RPC quorum.*1 of 3 backends responded, need 2/i,
@@ -647,7 +641,7 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
     highWaterRelease.resolve(undefined);
     const snapshot = await highWaters;
 
-    const slot = fence.readCurrentNameHash(1n, undefined, snapshot);
+    const slot = fence.readCurrentNameHash(1n, snapshot);
     await vi.waitFor(() => expect(activeSlots).toBe(2));
     slotRelease.resolve(undefined);
     await expect(slot).resolves.toBeNull();

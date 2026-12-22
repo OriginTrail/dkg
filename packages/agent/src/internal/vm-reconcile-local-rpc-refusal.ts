@@ -82,6 +82,11 @@ export class VmReconcileRefusedSliceReads {
   }
 
   /** The reads that resolve one ordinal failed with `error`. */
+  observeOrdinal(ordinal: number, result: import('../chain-reconciler.js').OrdinalOutcome): void {
+    const failure = result.readFailure;
+    if (failure) this.ordinalFailed(failure.reason, ordinal, failure.fetched !== false);
+  }
+
   ordinalFailed(error: unknown, ordinal: number, retryEligible = true): void {
     if (!isLocalRpcRefusal(error)) return;
     this.#sawLocalRefusal = true;

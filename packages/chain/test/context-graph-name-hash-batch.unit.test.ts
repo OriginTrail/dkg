@@ -151,8 +151,8 @@ describe('bounded Context Graph name-hash batch resolution', () => {
       const read = scenario.fence.readCurrentNameHash.bind(scenario.fence);
       vi.spyOn(scenario.fence, 'readCurrentNameHash').mockImplementation(async (...args) => {
         const result = await read(...args);
-        range ??= args[2];
-        if (args[2] !== range) {
+        range ??= args[1];
+        if (args[1] !== range) {
           if (change === 'duplicate') {
             scenario.hashes.set(2n, NAME_HASH);
             scenario.setLatestId(2n);
@@ -216,8 +216,8 @@ describe('bounded Context Graph name-hash batch resolution', () => {
     const original = scenario.fence.readCurrentNameHash.bind(scenario.fence);
     vi.spyOn(scenario.fence, 'readCurrentNameHash').mockImplementation(async (...args) => {
       const result = await original(...args);
-      range ??= args[2];
-      if (args[2] !== range) scenario.setAnchorHash(`0x${'55'.repeat(32)}`);
+      range ??= args[1];
+      if (args[1] !== range) scenario.setAnchorHash(`0x${'55'.repeat(32)}`);
       return result;
     });
     await expect(scenario.adapter.resolveContextGraphIdsByNameHashes([NAME_HASH, OTHER_HASH]))
@@ -230,7 +230,7 @@ describe('bounded Context Graph name-hash batch resolution', () => {
     let active = 0;
     let range: unknown;
     let maximum = 0;
-    vi.spyOn(scenario.fence, 'readCurrentNameHash').mockImplementation(async (id, _signal, snapshot) => {
+    vi.spyOn(scenario.fence, 'readCurrentNameHash').mockImplementation(async (id, snapshot) => {
       range ??= snapshot;
       if (snapshot !== range) {
         active += 1;
