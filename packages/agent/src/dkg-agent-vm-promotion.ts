@@ -677,15 +677,9 @@ export class VmPromotionMethods extends DKGAgentBase {
         backOff(namespace);
         continue;
       }
-      const old = this.subscribedContextGraphs.get(namespace);
-      // A ledger target alone cannot replace another graph's wire hash.
-      const stale = old?.onChainHash && old.onChainId !== undefined && old.onChainId !== onChainId
-        && this.contextGraphWireId(old.onChainHash) !== this.contextGraphNameCommitment(namespace);
-      const outcome = await this.awaitTrackedCoreHostRecording(
-        this.recordCoreHostedPublicCg(onChainId, namespace, {
-          durable: true, nudge: false, ...(stale ? { namespaceVerified: true } : {}),
-        }),
-      );
+      const outcome = await this.awaitTrackedCoreHostRecording(this.recordResolvedCoreHosting(
+        hostingRequest(onChainId, namespace, { durable: true, nudge: false }, { source: 'ledger' }),
+      ));
       switch (outcome) {
         case 'recorded':
           recorded += 1;

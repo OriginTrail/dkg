@@ -110,10 +110,10 @@ it.each(['synced', 'metaSynced'] as const)('rolls back an owned provisional row 
 });
 
 it.each(['before', 'during'])('defers a verified rebind when wire activation starts %s retirement', async phase => {
-  const { a, row } = await fixture();
+  const { a, row, topics } = await fixture();
   const local = '0x' + '12'.repeat(32);
   const wire = a.contextGraphNameCommitment(local);
-  const predecessor = { ...row, id: wire, onChainHash: wire };
+  const predecessor = { ...row, id: wire, onChainHash: wire, syncScoped: true };
   a.contextGraphSubscriptionActivations.reset([predecessor]);
   a.contextGraphSubscriptionDormancyById.set(wire, 'activationCap');
   a.contextGraphSubscriptionRehydrationPendingIds.add(wire);
@@ -126,7 +126,11 @@ it.each(['before', 'during'])('defers a verified rebind when wire activation sta
     .mockRejectedValue(new Error('chain temporarily unavailable'));
   a.setContextGraphSubscription(local, {
     coreHosted: true, subscribed: false, synced: true, onChainId: '5', onChainHash: local, syncMode: 'always-on',
+    lastReconciledOrdinal: 17,
   }, { persist: false });
+  const generation = a.contextGraphBindingState.capture(local);
+  const cursor = { watermark: 17, ahead: new Map([[19, 150]]), scanOrdinal: 20 };
+  a.reconcileCursors.set(local, cursor);
   const gate = Promise.withResolvers<void>();
   // A retained hash-keyed row already owns the wire index before installation.
   a.setContextGraphSubscription(wire, {
@@ -147,15 +151,27 @@ it.each(['before', 'during'])('defers a verified rebind when wire activation sta
     liveness.resolve(false);
     await expect(pending ?? ack())
       .resolves.toMatchObject({ ok: false, message: expect.stringContaining('being installed'), code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_UNAVAILABLE });
-    expect(a.subscribedContextGraphs.get(local).onChainId).toBe('5');
+    expect(a.subscribedContextGraphs.get(local)).toMatchObject({ onChainId: '5', lastReconciledOrdinal: 17 });
+    expect(a.contextGraphBindingState.capture(local)).toBe(generation);
+    expect(a.reconcileCursors.get(local)).toBe(cursor);
     expect(a.subscribedContextGraphs.get(wire)).toBe(provisional);
   } finally { gate.resolve(); }
   expect(await activation).toBe(a.subscribedContextGraphs.get(wire));
   expect(a.wireIdToLocalCgId.get(wire)).toBe(wire);
+  const member = a.subscribedContextGraphs.get(wire);
+  expect(member.subscribed).toBe(true);
+  const subscribedTopics = new Set(topics);
+  expect(subscribedTopics.size).toBeGreaterThan(0);
+  expect(a.config.syncContextGraphs).toContain(wire);
   await expect(ack()).resolves.toMatchObject({ ok: true });
   expect(lookup).toHaveBeenCalledOnce();
-  expect(a.wireIdToLocalCgId.get(wire)).toBe(local);
-  expect(a.subscribedContextGraphs.get(local).onChainId).toBe('7');
+  expect(a.subscribedContextGraphs.get(wire)).toBe(member);
+  expect(a.wireIdToLocalCgId.get(wire)).toBe(wire);
+  expect(a.config.syncContextGraphs).toContain(wire);
+  expect(topics).toEqual(subscribedTopics);
+  expect(a.subscribedContextGraphs.get(local)).toMatchObject({ onChainId: '7', coreHosted: true, lastReconciledOrdinal: 0 });
+  expect(a.contextGraphBindingState.capture(local)).not.toBe(generation);
+  expect(a.reconcileCursors.has(local)).toBe(false);
 });
 
 it('records a numeric ACK while a different graph installs under its name commitment', async () => {
@@ -280,7 +296,7 @@ it('backs off a ledger namespace that starts installing after backfill selection
     }
     return new Map([[id, '7']]);
   });
-  const record = vi.spyOn(a, 'recordCoreHostedPublicCg');
+  const record = vi.spyOn(a, 'recordResolvedCoreHosting');
   try {
     const pass = (now: number) => a.backfillCoreHostedStorageAckGraphs(now, () => true);
     await expect(pass(1000)).resolves.toMatchObject({ recorded: 0, unresolved: 1, pending: 1 });

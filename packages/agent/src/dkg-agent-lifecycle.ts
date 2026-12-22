@@ -7765,15 +7765,19 @@ export class LifecycleSyncMethods extends DKGAgentBase {
   }
 
   protected tryWriteContextGraphSubscription(this: DKGAgent, contextGraphId: string, next: ContextGraphSubInput,
-    options?: ContextGraphSubscriptionWriteOptions, admit?: (adopted?: string) => boolean): SubscriptionWriteResult | undefined {
+    options?: ContextGraphSubscriptionWriteOptions, hostId?: string): SubscriptionWriteResult | undefined {
     const previous = this.subscribedContextGraphs.get(contextGraphId);
     const wireOnlySubscription = this.resolveWireOnlyContextGraphSubscription(contextGraphId);
-    const plan = projectContextGraphSubscriptionWrite({ contextGraphId, previous, next, wireOnlySubscription,
+    const binding = hostId && previous ? this.contextGraphBindingState.projectAuthoritative(contextGraphId, previous, hostId) : undefined;
+    if (hostId) next = { ...next, onChainId: hostId, ...(binding?.transition.onChainIdChanged ? { lastReconciledOrdinal: 0 } : {}) };
+    const plan = projectContextGraphSubscriptionWrite({ contextGraphId, previous, next, wireOnlySubscription, hostRecording: !!hostId,
       localWireId: this.contextGraphNameCommitment(contextGraphId),
       normalizeWireId: hash => this.contextGraphWireId(hash),
       syncScoped: (this.config.syncContextGraphs ?? []).includes(contextGraphId), options });
     const { subscription: canonicalNext, adoptedWire, previousWireId, nextWireId, retainsInactiveBinding } = plan;
-    if (admit && !admit(adoptedWire?.id)) return undefined;
+    if (plan.hostPredecessor && this.contextGraphSubscriptionActivations.isInstalling(plan.hostPredecessor)) return undefined;
+    binding?.commit();
+    if (binding?.transition.changed) this.vmReconcileScheduling?.releaseLiveHold(contextGraphId);
     this.invalidateListContextGraphsCache();
     if (options?.retireNamePlaceholder === true) this.retireLiveContextGraphNamePlaceholderFor(contextGraphId);
     if (adoptedWire) {
@@ -7790,7 +7794,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     this.subscribedContextGraphs.set(contextGraphId, canonicalNext);
     const wireOwnerId = this.wireIdToLocalCgId.get(nextWireId);
     const wireOwner = wireOwnerId === undefined ? undefined : this.subscribedContextGraphs.get(wireOwnerId);
-    const preserveWireOwner = options?.deferWireAdoption === true || (
+    const preserveWireOwner = plan.preservesMember || options?.deferWireAdoption === true || (
       (options?.preserveAdmittedWireBinding === true || retainsInactiveBinding)
       && wireOwnerId !== contextGraphId && (wireOwner?.subscribed === true || wireOwner?.coreHosted === true)
       && (retainsInactiveBinding || wireOwner.onChainId !== canonicalNext.onChainId));
@@ -7807,7 +7811,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         previousSubscribed: previous?.subscribed === true, nextSubscribed: canonicalNext.subscribed === true });
     }
     if (plan.reconcilesResponsibility) this.scheduleRfc64CatalogResponsibilityReconciliationV1(contextGraphId);
-    if (bindingFacts.reverseCandidateCleared) this.forceClearVmReconcileStateForContextGraph(contextGraphId);
+    if (bindingFacts.reverseCandidateCleared || binding?.transition.onChainIdChanged) this.forceClearVmReconcileStateForContextGraph(contextGraphId);
     else if (!bindingFacts.admitted) this.clearVmReconcileStateForContextGraph(contextGraphId);
 
     const { persistence } = plan;

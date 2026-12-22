@@ -23,6 +23,7 @@ interface SubscriptionWrite {
   contextGraphId: string;
   previous: ContextGraphSub | undefined;
   next: ContextGraphSubInput;
+  hostRecording?: boolean;
   wireOnlySubscription: { localId: string; subscription: ContextGraphSub } | null;
   localWireId: string;
   /** Pure canonical hash normalization supplied by the existing identity owner. */
@@ -64,11 +65,16 @@ export function projectContextGraphSubscriptionWrite(input: SubscriptionWrite) {
     && contextGraphSubscriptionRowsEqual(previous, nextRow)
     ? previous
     : nextRow;
-  const adoptedWire = adoptsWireOnlySubscription
+  // Host-only recording cannot transfer a member's sync scope or gossip topics.
+  const preservesMember = input.hostRecording && !next.subscribed && adoptsWireOnlySubscription
+    && wireOnlySubscription?.subscription.subscribed === true;
+  const predecessor = adoptsWireOnlySubscription
     ? { ...wireOnlySubscription!.subscription, id: wireOnlySubscription!.localId } : undefined;
   const retainsInactiveBinding = retainsInactiveContextGraphBinding(previous, canonicalNext);
   return {
-    subscription: canonicalNext, adoptedWire, previousWireId, nextWireId, retainsInactiveBinding,
+    subscription: canonicalNext, adoptedWire: preservesMember ? undefined : predecessor,
+    hostPredecessor: input.hostRecording ? predecessor?.id : undefined, preservesMember,
+    previousWireId, nextWireId, retainsInactiveBinding,
     continuesLine: previous !== undefined && canonicalNext !== previous
       && previous.subscribed === canonicalNext.subscribed
       && (previous.coreHosted === true) === (canonicalNext.coreHosted === true),

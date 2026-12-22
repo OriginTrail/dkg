@@ -235,27 +235,30 @@ export class ContextGraphBindingState {
     subscription: ContextGraphBindingSubscription,
     newOnChainId: string,
   ): ContextGraphBindingTransition {
-    const canonicalOnChainId = requireCanonicalAuthoritativeContextGraphId(newOnChainId);
-    const previous = this.currentBindingFor(localCgId, subscription);
-    const previousOnChainId = subscription.onChainId ?? previous?.onChainId;
+    const plan = this.projectAuthoritative(localCgId, subscription, newOnChainId);
+    plan.commit();
+    subscription.onChainId = plan.transition.current.onChainId;
+    return plan.transition;
+  }
+
+  /** Project without touching the binding so the canonical writer can check wire custody first. */
+  projectAuthoritative(localCgId: string, subscription: ContextGraphBindingSubscription, newOnChainId: string) {
     const current: AuthoritativeContextGraphBinding = {
-      bindingKind: 'authoritative',
-      onChainId: canonicalOnChainId,
+      bindingKind: 'authoritative', onChainId: requireCanonicalAuthoritativeContextGraphId(newOnChainId),
     };
-    this.reverseCandidates.delete(localCgId);
-    const changed = !bindingsEqual(previous, current);
-    if (changed) {
-      this.forgetChainAttestedResolutionsForLocalId(localCgId);
-      this.bump(localCgId);
-    }
-    subscription.onChainId = canonicalOnChainId;
-    return {
-      previous,
-      current,
-      changed,
-      onChainIdChanged: previousOnChainId !== undefined
-        && previousOnChainId !== canonicalOnChainId,
+    const previous = this.currentBindingFor(localCgId, subscription);
+    const previousId = subscription.onChainId ?? previous?.onChainId;
+    const transition = {
+      current, previous, changed: !bindingsEqual(previous, current),
+      onChainIdChanged: previousId !== undefined && previousId !== current.onChainId,
     };
+    return { transition, commit: () => {
+      this.reverseCandidates.delete(localCgId);
+      if (transition.changed) {
+        this.forgetChainAttestedResolutionsForLocalId(localCgId);
+        this.bump(localCgId);
+      }
+    } };
   }
 
   bindReverseCandidate(

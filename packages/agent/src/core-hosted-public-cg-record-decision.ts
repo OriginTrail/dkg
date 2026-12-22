@@ -85,7 +85,7 @@ export function isCoreHostedPublicCgRecorded(
 }
 
 export type NamespaceEvidence =
-  | { source: 'numeric' | 'local' | 'legacy' }
+  | { source: 'numeric' | 'local' | 'legacy' | 'ledger' | 'verify' }
   | { source: 'chain'; commitment: string };
 
 export interface CoreHostingRequest {
@@ -119,41 +119,42 @@ interface HostingFacts {
 }
 
 type CheckRetirement = { action: 'check-retirement'; row: ContextGraphSub; id: string; generation: number };
-interface EligibleHosting { existing: ContextGraphSub | undefined; id: string; facts: HostingFacts }
-type WriteHost = { action: 'write'; hosted: ContextGraphSub; rebind: boolean };
+type HostingDecision = HostingStop | CheckRetirement | WriteHost | { action: 'verify' };
+type WriteHost = { action: 'write'; hosted: ContextGraphSub };
 type HostingStop = 'already-recorded' | 'namespace-conflict' | 'binding-pending' | 'dormant' | 'activating';
 
 /** Read the same eligibility conditions on each side of an asynchronous boundary. */
 export function inspectCoreHosting(
   existing: ContextGraphSub | undefined, id: string, facts: HostingFacts,
-): HostingStop | EligibleHosting {
+  retirement?: { host: CheckRetirement; live: boolean },
+): HostingDecision {
   if (facts.installing) return 'activating';
   if (isCoreHostedPublicCgRecorded(existing, id)) return 'already-recorded';
   if (facts.nameConflict()) return 'namespace-conflict';
   if (facts.dormant && !isAdmittedContextGraphSubscription(existing)) return 'dormant';
+  if (!facts.numeric && (facts.evidence.source === 'verify' || (facts.evidence.source === 'ledger'
+    && existing?.onChainHash && existing.onChainId !== undefined && existing.onChainId !== id
+    && facts.wireId(existing.onChainHash) !== facts.commitment()))) return { action: 'verify' };
   if (existing?.subscribed) {
     const verified = facts.evidence.source === 'local' || facts.evidence.source === 'chain';
     if (existing.onChainId === undefined && !verified && !facts.numeric) return 'binding-pending';
     if (existing.onChainId !== undefined && existing.onChainId !== id) return 'namespace-conflict';
   }
-  return { existing, id, facts };
-}
-
-export function planCoreHosting({ existing, id, facts }: EligibleHosting): HostingStop | CheckRetirement | WriteHost {
+  if (retirement) return finishCoreHostingRetirement(existing, facts, retirement.host, retirement.live);
   if (existing?.onChainId !== undefined && existing.onChainId !== id) {
     if (facts.evidence.source === 'local') return 'binding-pending';
     return { action: 'check-retirement', row: existing, id: existing.onChainId, generation: facts.generation };
   }
-  if (!existing) return { action: 'write', rebind: false, hosted: {
+  if (!existing) return { action: 'write', hosted: {
     syncMode: 'always-on', subscribed: false, synced: false, coreHosted: true, onChainId: id,
   } };
-  return { action: 'write', hosted: { ...existing, coreHosted: true }, rebind: true };
+  return { action: 'write', hosted: { ...existing, coreHosted: true } };
 }
 
 /** A retirement verdict belongs only to the predecessor that triggered the read.
  * Merge from the latest eligible row so concurrent metadata updates survive. */
-export function finishCoreHostingRetirement(
-  { existing, facts }: EligibleHosting, host: CheckRetirement, live: boolean,
+function finishCoreHostingRetirement(
+  existing: ContextGraphSub | undefined, facts: HostingFacts, host: CheckRetirement, live: boolean,
 ): HostingStop | WriteHost {
   if (!existing || host.generation !== facts.generation || existing.onChainId !== host.id
     || !isContextGraphSubscriptionStoredAgain(host.row, existing)) return 'binding-pending';
@@ -162,5 +163,5 @@ export function finishCoreHostingRetirement(
   if (facts.evidence.source === 'chain') hosted.onChainHash = facts.evidence.commitment;
   else if (facts.numeric) delete hosted.onChainHash;
   else if (hosted.onChainHash && facts.wireId(hosted.onChainHash) !== facts.commitment()) return 'binding-pending';
-  return { action: 'write', hosted, rebind: true };
+  return { action: 'write', hosted };
 }

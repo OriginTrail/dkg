@@ -681,7 +681,24 @@ describe('core VM-promotion guarantees', () => {
   });
 
   describe('ACK promotion audit', () => {
-    it('repairs a retired ledger namespace with a stale wire hash without a new ACK', async () => {
+    it('normalizes positional IDs and skips namespace RPC when disabled or closed', async () => {
+      const agent = await boot() as Internals & Record<string, any>;
+      const name = vi.fn(async () => null);
+      agent.chain.getContextGraphNameHash = name;
+      const record = (id: string, local: string) => (agent as any).recordCoreHostedPublicCg(id, local, {
+        namespaceVerified: true, durable: true, nudge: false,
+      });
+      agent.chain.getContextGraphAccessPolicy = async () => 0;
+      await expect(record('007', '7')).resolves.toBe('recorded');
+      expect(agent.subscribedContextGraphs.get('7')?.onChainId).toBe('7');
+      vi.spyOn(agent, 'vmReconcileEnabled').mockReturnValue(false);
+      await expect(record('008', 'named')).resolves.toBe('vm-reconcile-disabled');
+      agent.coreHostRecordingsClosed = true;
+      await expect(record('008', 'named')).resolves.toBe('closed');
+      expect(name).not.toHaveBeenCalled();
+    });
+
+    it.each(['5', '005'])('repairs a stale wire hash from retired ledger graph %s without a new ACK', async retired => {
       const agent = await boot() as Internals & Record<string, any>;
       const namespace = nameHash('literal named graph');
       const stale = nameHash('retired graph');
@@ -695,9 +712,14 @@ describe('core VM-promotion guarantees', () => {
       await seedCopy(agent.store, { namespace, n: 85, ageMs: 0, target: '7' });
       agent.setContextGraphSubscription(namespace, {
         syncMode: 'always-on', subscribed: false, synced: false, coreHosted: false,
-        onChainId: '5', onChainHash: stale, lastReconciledOrdinal: 17,
+        onChainId: retired, onChainHash: stale, lastReconciledOrdinal: 17,
       }, { persist: false });
-      await agent.runVmPromotionAudit();
+      agent.reconcileCursors.set(namespace, { watermark: 17, ahead: new Map(), scanOrdinal: 18 });
+      expect(await agent.runVmPromotionAudit()).toMatchObject({ backfilledGraphs: 1, unresolvedGraphs: 0 });
+      expect(agent.reconcileCursors.has(namespace)).toBe(false);
+      expect(saved.filter(record => record.id === namespace).at(-1)).toMatchObject({
+        onChainId: '7', onChainHash: current, coreHosted: true, lastReconciledOrdinal: 0,
+      });
       expect(name).toHaveBeenCalledWith(7n);
       expect(agent.subscribedContextGraphs.get(namespace)).toMatchObject({
         onChainId: '7', onChainHash: current, coreHosted: true, lastReconciledOrdinal: 0,
