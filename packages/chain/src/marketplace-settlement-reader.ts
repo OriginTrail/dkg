@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 import { Contract, toQuantity, type JsonRpcProvider } from 'ethers';
 import { loadAbi } from './evm-adapter-abi.js';
-import { SettlementChanged, type SettlementReference, type SettlementView } from './marketplace.js';
+import { isChainRpcTransportError } from './chain-rpc-transport-error.js';
+import { SettlementChanged, type SettlementReference, type SettlementView, type MarketplaceChainAdapter, type SettlementRead } from './marketplace.js';
 
 type Read = <T>(label: string, work: (provider: JsonRpcProvider) => Promise<T>, opts?: import('./rpc-failover-client.js').ReadOpts) => Promise<T>;
 
@@ -24,6 +25,9 @@ async function resolveLedger(hubAddress: string, send: Send) {
   const storage = new Contract(bound, loadAbi('QueryInferenceStorage'));
   return {
     checkBinding: async () => {
+      if (await call(hub, 'getContractAddress', ['QueryInferenceSettlement']) !== address) {
+        throw new SettlementChanged('Active settlement changed');
+      }
       if (await call(settlement, 'queryInferenceStorage', []) !== bound) {
         throw new SettlementChanged('Settlement storage changed');
       }
@@ -59,10 +63,16 @@ export async function settlementReader(hubAddress: string, read: Read, reference
   if (!tip?.hash) throw new Error('Settlement block unavailable');
   const hash = tip.hash;
   const height = toQuantity(tip.number);
-  const canonical = async (provider: JsonRpcProvider) =>
-    (await provider.send('eth_getBlockByNumber', [height, false]))?.hash === hash;
-  const skipMissing = { isEmptyResult: (value: unknown) => value == null };
   const changed = () => new SettlementChanged('Settlement block changed');
+  const canonical = async (provider: JsonRpcProvider) => {
+    const header = await provider.send('eth_getBlockByNumber', [height, false]);
+    if (!header?.hash) return false;
+    // A missing header may fail over. A conflicting header invalidates the
+    // anchor even if another provider still serves the previous fork.
+    if (header.hash !== hash) throw changed();
+    return true;
+  };
+  const skipMissing = { isEmptyResult: (value: unknown) => value == null };
   const ledger = await resolveLedger(hubAddress, async (label, tx) => {
     const result = await read<string | null>(label, async provider => {
       // A miss is local to this endpoint. Let the RPC client try every provider
@@ -94,4 +104,29 @@ export async function settlementReader(hubAddress: string, read: Read, reference
       if (!confirmed) throw changed();
     },
   };
+}
+
+/** Each attempt owns its reader and validates the anchor after the final read.
+ * Only unavailable snapshot support can downgrade to a live observation. */
+export async function readAtSettlement<T>(chain: MarketplaceChainAdapter,
+  observe: (read: SettlementRead) => Promise<T>): Promise<T> {
+  let failure: unknown;
+  if (chain.settlementSnapshot) {
+    for (const reference of ['hash', 'number'] as const) {
+      try {
+        const reader = await chain.settlementSnapshot(reference);
+        const result = await observe({ reader, evidence: reference === 'hash' ? 'anchored' : 'rechecked' });
+        try { await reader.verifyCanonical(); }
+        catch (error) {
+          if (isChainRpcTransportError(error) || error instanceof SettlementChanged) throw error;
+          throw new SettlementChanged('Could not confirm settlement block');
+        }
+        return result;
+      } catch (error) {
+        if (error instanceof SettlementChanged || isChainRpcTransportError(error)) failure = error;
+      }
+    }
+  }
+  if (failure) throw failure;
+  return observe({ reader: await chain.settlementBalances?.() ?? chain, evidence: 'live' });
 }

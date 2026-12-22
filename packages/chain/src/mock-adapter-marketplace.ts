@@ -206,7 +206,7 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
   }
   async addBuyer(terms: BuyerGrantTerms, ownerSignature: string, buyerSignature: string, opts?: MarketplaceWriteOptions): Promise<TxResult> {
     const sender = this.senderOf(opts);
-    const owner = await this.requireSpendingOn(terms.accountId);
+    const owner = this.requireSpendingOn(terms.accountId, await this.getPublishingConvictionAccountInfo(terms.accountId));
     if (terms.buyer === ethers.ZeroAddress) revert('InvalidBuyerTerms', 'buyer');
     const now = (await this.getEpochTimes()).now;
     this.requireValidLimits(terms, now);
@@ -265,14 +265,16 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
   }
   async topUpFromAccount(subscriptionId: string, additions: ServiceBudget[], planDigest: string, opts?: MarketplaceWriteOptions): Promise<SubscriptionTopUp> {
     const buyer = this.senderOf(opts);
-    return this.marketplace.settlement.serializeFunding(() => this.topUp(subscriptionId, additions, planDigest, true, buyer));
+    return this.topUp(subscriptionId, additions, planDigest, true, buyer);
   }
   async previewCost(accountId: bigint, value: bigint): Promise<{ cost: bigint; discountBps: number }> {
     const discountBps = (await this.getPublishingConvictionAccountInfo(accountId))?.discountBps ?? 0;
     return { cost: discounted(value, discountBps), discountBps };
   }
   async currentWindowAllowance(accountId: bigint): Promise<WindowAllowance> {
-    const info = await this.getPublishingConvictionAccountInfo(accountId);
+    return this.remainingAllowance(accountId, await this.getPublishingConvictionAccountInfo(accountId));
+  }
+  private remainingAllowance(accountId: bigint, info: V10PublishingConvictionAccountInfo | null): WindowAllowance {
     const spent = this.marketplace.spent.get(accountId) ?? { window: 0n, topUp: 0n };
     const base = info?.baseEpochAllowance ?? 0n;
     return {
@@ -291,7 +293,7 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
   }
   async topUpFromWallet(subscriptionId: string, additions: ServiceBudget[], planDigest: string, opts?: MarketplaceWriteOptions): Promise<SubscriptionTopUp> {
     const buyer = this.senderOf(opts);
-    return this.marketplace.settlement.serializeFunding(() => this.topUp(subscriptionId, additions, planDigest, false, buyer));
+    return this.topUp(subscriptionId, additions, planDigest, false, buyer);
   }
   async approveServiceSubscriptionsWallet(amount: bigint, opts?: MarketplaceWriteOptions): Promise<TxResult> {
     this.marketplace.allowances.set(key(this.senderOf(opts)), amount);
@@ -575,9 +577,9 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
   }
 
   /** Service spending is on, switched on by the account's current owner, which it returns. */
-  private async requireSpendingOn(accountId: bigint): Promise<string> {
+  private requireSpendingOn(accountId: bigint, info: V10PublishingConvictionAccountInfo | null): string {
     const spending = this.marketplace.spending.get(accountId);
-    const owner = spending ? (await this.getPublishingConvictionAccountInfo(accountId))?.owner : undefined;
+    const owner = info?.owner;
     if (!spending || !owner || ethers.getAddress(owner) !== spending.owner) revert('ServiceSpendingDisabled', accountId);
     return spending.owner;
   }
@@ -603,8 +605,8 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
   }
 
   /** Spend `cost` from the account's base allowance, then from its top-up buffer. */
-  private async spend(accountId: bigint, cost: bigint, epoch: number): Promise<{ fromWindow: bigint; fromTopUp: bigint }> {
-    const allowance = await this.currentWindowAllowance(accountId);
+  private spend(accountId: bigint, cost: bigint, epoch: number, info: V10PublishingConvictionAccountInfo | null) {
+    const allowance = this.remainingAllowance(accountId, info);
     const fromWindow = cost < allowance.baseRemaining ? cost : allowance.baseRemaining;
     const fromTopUp = cost - fromWindow;
     if (fromTopUp > allowance.topUpBuffer) revert('InsufficientAllowance', accountId, epoch, cost, allowance.baseRemaining + allowance.topUpBuffer);
@@ -629,13 +631,15 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
 
   private async fund(request: WalletFundingRequest, accountId: bigint, buyer: string): Promise<SubscriptionFunding> {
     const { epoch: current, now } = await this.getEpochTimes();
+    const info = accountId !== 0n ? await this.getPublishingConvictionAccountInfo(accountId) : null;
+    // Validate the current funding state and apply all debits without yielding.
     if (request.sessionKey === ethers.ZeroAddress) revert('ZeroSessionKey');
     if (request.epoch !== current && request.epoch !== current + 1) revert('InvalidFundingRequest', 'epoch');
     const startsAt = Math.max(now, this.epochStart(request.epoch));
     const endsAt = this.epochStart(request.epoch + 1);
     let grant: BuyerGrant | undefined;
     if (accountId !== 0n) {
-      grant = this.liveGrant(accountId, buyer, await this.requireSpendingOn(accountId), now);
+      grant = this.liveGrant(accountId, buyer, this.requireSpendingOn(accountId, info), now);
       if (grant.expiresAt <= startsAt) revert('GrantEndsBeforeSubscription', accountId, buyer, grant.expiresAt, startsAt);
     }
     if (request.budgets.length === 0 || request.budgets.length > MAX_BUDGETS) revert('InvalidFundingRequest', 'budgetCount');
@@ -652,9 +656,10 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
     let discountBps = 0;
     let spent = { fromWindow: 0n, fromTopUp: 0n };
     if (grant) {
-      ({ cost, discountBps } = await this.previewCost(accountId, value));
+      discountBps = info!.discountBps;
+      cost = discounted(value, discountBps);
       if (cost > grant.maxCostPerEpoch) revert('LimitExceeded', 'maxCostPerEpoch', grant.maxCostPerEpoch, cost);
-      spent = await this.spend(accountId, cost, current);
+      spent = this.spend(accountId, cost, current, info);
     } else {
       this.pull(buyer, value);
     }
@@ -676,14 +681,17 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
     buyer: string,
   ): Promise<SubscriptionTopUp> {
     const { epoch: current, now } = await this.getEpochTimes();
+    const account = this.marketplace.subscriptions.get(key(subscriptionId))?.accountId;
+    const info = fromAccount && account ? await this.getPublishingConvictionAccountInfo(account) : null;
+    // Re-read the subscription, grant and budgets after the last async input.
     const s = this.marketplace.subscriptions.get(key(subscriptionId));
-    if (!s) revert('SubscriptionNotFound', subscriptionId);
+    if (!s || s.accountId !== account) revert('SubscriptionNotFound', subscriptionId);
     if (s.buyer !== buyer) revert('NotSubscriptionBuyer', subscriptionId, buyer);
     if ((s.accountId !== 0n) !== fromAccount) revert('WrongFundingSource', subscriptionId, s.accountId);
     if (now >= s.endsAt) revert('SubscriptionEnded', subscriptionId, s.endsAt);
     let grant: BuyerGrant | undefined;
     if (fromAccount) {
-      grant = this.liveGrant(s.accountId, buyer, await this.requireSpendingOn(s.accountId), now);
+      grant = this.liveGrant(s.accountId, buyer, this.requireSpendingOn(s.accountId, info), now);
       if (grant.expiresAt <= s.startsAt) revert('GrantEndsBeforeSubscription', s.accountId, buyer, grant.expiresAt, s.startsAt);
       const fundedUnder = this.grantEndOf(s.accountId, buyer, s.grantNonce);
       if (now >= fundedUnder) revert('GrantExpired', s.accountId, buyer);
@@ -713,9 +721,9 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
     let cost = value;
     let spent = { fromWindow: 0n, fromTopUp: 0n };
     if (grant) {
-      cost = (await this.previewCost(s.accountId, value)).cost;
+      cost = discounted(value, info!.discountBps);
       if (s.cost + cost > grant.maxCostPerEpoch) revert('LimitExceeded', 'maxCostPerEpoch', grant.maxCostPerEpoch, s.cost + cost);
-      spent = await this.spend(s.accountId, cost, current);
+      spent = this.spend(s.accountId, cost, current, info);
     } else {
       this.pull(buyer, value);
     }

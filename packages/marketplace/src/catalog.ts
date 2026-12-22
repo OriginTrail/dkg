@@ -81,9 +81,8 @@ async function coveredNow(gateway: Gateway, epoch: number): Promise<Map<string, 
   if (!(await chain.subscriptionExists(subscriptionId))) return covered;
   const budgets = await chain.getBudgets(subscriptionId);
   const available = await gateway.availableBudgets(epoch, subscriptionId, budgets.map((b, index) => ({ index, value: b.value })));
-  for (const [budgetIndex, b] of budgets.entries()) {
-    const left = available[budgetIndex]!;
-    covered.set(b.serviceId.toLowerCase(), left > 0n ? left : 0n);
+  for (const { index, covered: left } of available) {
+    covered.set(budgets[index]!.serviceId.toLowerCase(), left > 0n ? left : 0n);
   }
   return covered;
 }

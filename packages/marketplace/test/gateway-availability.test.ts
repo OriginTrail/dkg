@@ -57,6 +57,32 @@ describe('settlement availability', () => {
     else expect((await fixture.call()).status).toBe(200);
   });
 
+  it('discards a generous balance invalidated by the nonce read before dispatching a paid request', async () => {
+    await fixture.setUp(1_000n);
+    expect((await fixture.call()).status).toBe(200);
+    const nonceWord = vi.fn().mockRejectedValue(new SettlementChanged('fork'));
+    const send = vi.spyOn(fixture.gatewayDeps, 'send');
+    vi.spyOn(fixture.chain, 'settlementSnapshot').mockResolvedValueOnce({
+      budgetLeft: async () => 2_000n, budgetUsed: async () => 120n, verifyCanonical: async () => {}, nonceWord,
+    }).mockResolvedValue({
+      budgetLeft: async () => 500n, budgetUsed: async () => 500n, verifyCanonical: async () => {}, nonceWord: async () => 0n,
+    });
+    expect(body(await fixture.call())).toMatchObject({ error: { code: 'soft_ceiling' } });
+    expect(nonceWord).toHaveBeenCalledOnce();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('keeps nonconsecutive budget indices attached to the returned coverage', async () => {
+    await fixture.setUp(1_000n);
+    const left = vi.spyOn(fixture.chain, 'budgetLeft').mockImplementation(async (_id, index) => BigInt(index * 10));
+    const { epoch } = await fixture.chain.getEpochTimes();
+    const result = await fixture.gateway.availableBudgets(epoch, 'subscription', [
+      { index: 9, value: 100n }, { index: 4, value: 50n },
+    ]);
+    expect(left).toHaveBeenCalledTimes(2);
+    expect(result).toMatchObject([{ index: 9, covered: 90n, funded: 100n }, { index: 4, covered: 40n, funded: 50n }]);
+  });
+
   it.each([new SettlementChanged('fork'), new Error('offline')])('restarts an unverifiable nonce read (%s)', async failure => {
     await fixture.setUp(1_000n);
     expect((await fixture.call()).status).toBe(200);

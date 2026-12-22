@@ -199,6 +199,25 @@ describe('the catalog routes', () => {
     expect(await api('GET', '/api/marketplace/catalog')).toMatchObject({ status: 503, body: { code: 'MarketplaceOff' } });
   });
 
+  it('reports retryable catalog unavailability when settlement header verification exhausts RPCs', async () => {
+    const { epoch } = await chain.getEpochTimes();
+    await chain.approveServiceSubscriptionsWallet(10n ** 24n);
+    await chain.fundFromWallet({
+      epoch, sessionKey: OTHER, planDigest: ethers.ZeroHash,
+      budgets: [{ serviceId: A, serviceClass: 1, value: 10n ** 6n, maxPricePerUnit: 100n }],
+    });
+    const failure = new ChainRpcTransportError('RPC_ENDPOINTS_EXHAUSTED', 'header unavailable');
+    vi.spyOn(chain, 'budgetLeft').mockResolvedValueOnce(2n * 10n ** 6n);
+    const snapshot = await chain.settlementSnapshot!();
+    const verifyCanonical = vi.fn().mockRejectedValue(failure);
+    const open = vi.spyOn(chain, 'settlementSnapshot').mockResolvedValueOnce({ ...snapshot, verifyCanonical })
+      .mockRejectedValue(failure);
+    expect(await api('GET', '/api/marketplace/catalog', undefined, agent))
+      .toMatchObject({ status: 503, body: { code: 'RPC_ENDPOINTS_EXHAUSTED', retryable: true } });
+    expect(verifyCanonical).toHaveBeenCalledOnce();
+    expect(open).toHaveBeenCalledTimes(2);
+  });
+
   it("show each budget's held value as the gateway counts it", async () => {
     const { epoch } = await chain.getEpochTimes();
     await chain.approveServiceSubscriptionsWallet(10n ** 24n);

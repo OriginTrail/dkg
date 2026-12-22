@@ -142,7 +142,11 @@ describe('mock marketplace: Conviction Account subscriptions', () => {
     expect(await chain.getServiceSubscriptionsVersion()).toBe('1.4.0');
     expect(await chain.getPublishingConvictionVersion()).toBe('10.4.0');
 
+    const before = await chain.getBudgets(funded.subscriptionId);
+    const allowance = await chain.currentWindowAllowance(accountId);
     expect(await revertName(chain.topUpFromAccount(funded.subscriptionId, [budget(SERVICE_A, 1_000n * TRAC)], PLAN))).toBe('LimitExceeded');
+    expect(await chain.getBudgets(funded.subscriptionId)).toEqual(before);
+    expect(await chain.currentWindowAllowance(accountId)).toEqual(allowance);
     expect(await chain.topUpFromAccount(funded.subscriptionId, [budget(SERVICE_A, 100n * TRAC)], PLAN)).toMatchObject({ cost: 80n * TRAC });
 
     await chain.setBuyerLimits(accountId, SIGNER.address, { maxCostPerEpoch: 2_000n * TRAC, expiresAt: terms.expiresAt });

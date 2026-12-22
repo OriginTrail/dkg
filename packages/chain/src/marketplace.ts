@@ -694,3 +694,7 @@ export type SettlementView = Pick<MarketplaceChain, 'budgetLeft' | 'nonceWord' |
 };
 
 export class SettlementChanged extends Error {}
+
+export type SettlementRead =
+  | { evidence: 'anchored' | 'rechecked'; reader: SettlementView }
+  | { evidence: 'live'; reader: Pick<MarketplaceChain, 'budgetLeft' | 'budgetUsed'> };

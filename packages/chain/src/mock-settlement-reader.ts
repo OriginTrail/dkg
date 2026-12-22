@@ -23,15 +23,6 @@ export class MockSettlement {
     this.revision++;
   }
 
-  private fundingQueue = Promise.resolve();
-
-  /** Keep account debits and the replacement budget array in one transaction. */
-  serializeFunding<T>(apply: () => Promise<T>): Promise<T> {
-    const result = this.fundingQueue.then(apply);
-    this.fundingQueue = result.then(() => {}, () => {});
-    return result;
-  }
-
   private used(budgetKey: string) { return this.spent.get(budgetKey) ?? 0n; }
   stageBatch(seller: bigint) {
     const nonces = new Map<string, Set<bigint>>();
