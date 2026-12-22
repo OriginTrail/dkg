@@ -62,11 +62,11 @@ export interface SyncOnConnectPeerJobRunner<SelectedPlan> {
   readonly finish: (continuing?: boolean) => void;
 }
 
-export type PeerSyncWork<SelectedPlan> =
-  | { kind: 'connect' }
-  | { kind: 'authority'; contextGraphIds: SyncOnConnectGraphScope }
+export type PeerSyncWork<SelectedPlan> = { reason: 'connect' | 'authority' } & (
+  | { kind: 'ordinary'; contextGraphIds: SyncOnConnectGraphScope }
   | { kind: 'selected' }
-  | { kind: 'exact'; plan: SelectedPlan };
+  | { kind: 'exact'; plan: SelectedPlan }
+);
 
 export interface PeerQueueRequest<SelectedPlan> {
   remotePeer: string;
@@ -131,9 +131,9 @@ export class SyncOnConnectPeerScheduler<SelectedPlan> {
   }
 
   place({ remotePeer, work, handleSyncError, delayMs }: PeerQueueRequest<SelectedPlan>): boolean {
-    return work.kind === 'authority' || work.kind === 'connect'
+    return work.kind === 'ordinary'
       ? this.queueOrdinary(remotePeer, handleSyncError, delayMs,
-        work.kind === 'authority' ? work.contextGraphIds : null, work.kind)
+        work.contextGraphIds, work.reason)
       : this.enqueueSelected(remotePeer, handleSyncError, delayMs, work.kind === 'exact' ? work.plan : undefined);
   }
 

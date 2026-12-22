@@ -1,3 +1,4 @@
+import { stubSelectedSwmRetry } from './_helpers/stub-selected-swm-retry.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -31,7 +32,7 @@ describe('DKGAgent peer lifecycle integration', () => {
       providerPeerId: '12D3KooWSmU3owJvB9sFw8uApDgKrv2VBMecsGGvgAc4Gq6hB57M',
       targets: [{ contextGraphId: 'selected-cg', lane: 'selected-public' as const }],
     };
-    const selected = vi.spyOn(agent, 'trySelectedSwmRetryFromPeer').mockResolvedValue('not-started');
+    const selected = stubSelectedSwmRetry(agent).mockResolvedValue('not-started');
     const ordinary = vi.spyOn(agent, 'trySyncFromPeer').mockResolvedValue('not-started');
     vi.spyOn(agent, 'getSyncReconcilerProbe').mockResolvedValue(PROBE);
     const errors = vi.fn();
@@ -49,7 +50,7 @@ describe('DKGAgent peer lifecycle integration', () => {
       expect(admitted).toBe(true);
       expect(internal.peerSyncSession).toBe(producerSession);
       await vi.waitFor(() => expect(selected).toHaveBeenCalledExactlyOnceWith(
-        plan.providerPeerId, expect.any(Function), 'on-connect', plan, expect.any(Function),
+        plan.providerPeerId, expect.any(Function), 'on-connect', plan,
       ));
       expect(ordinary).not.toHaveBeenCalled();
       expect(errors).not.toHaveBeenCalled();

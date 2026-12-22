@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { PROTOCOL_SYNC } from '@origintrail-official/dkg-core';
 import { PeerCapabilityRegistry } from '../src/p2p/peer-capability.js';
 import { emptyDetailedSync } from './_helpers/sync-on-connect-test-fixture.js';
-import { PeerQueueRetries, captureSyncOnConnectAttempt, type SyncOnConnectAttemptResult } from
+import { PeerQueueRetries, captureSyncOnConnectAttempt, type SyncOnConnectAttemptResult, type PreparedSelectedAttempt } from
   '../src/sync/on-connect/attempt-accounting.js';
 import type { SyncOnConnectGraphScope } from
   '../src/sync/on-connect/graph-scope.js';
@@ -24,7 +24,7 @@ function completed(accounting: SyncOnConnectPeerOutcome): SyncOnConnectAttemptRe
 function createRunner(input: Readonly<{
   retries?: PeerQueueRetries;
   acquireProbe?: () => Promise<typeof PROBE>;
-  runSelected?: () => Promise<SyncOnConnectAttemptResult>;
+  runSelected?: () => Promise<SyncOnConnectAttemptResult> | PreparedSelectedAttempt;
   runAutomaticSelected?: () => Promise<SyncOnConnectAttemptResult>;
   runOrdinary: (contextGraphIds: SyncOnConnectGraphScope) => Promise<SyncOnConnectAttemptResult>;
 }>) {
@@ -65,12 +65,12 @@ describe('sync-on-connect peer-job phase accounting', () => {
       const make = () => new ReconciledSyncOnConnectPeerJobRunner({
         acquireProbe: async () => PROBE, selectedRetryStillRequired: () => false, commitAccounting,
         resetBackoffBeforeRetry: vi.fn(), logBackpressure: vi.fn(),
-        runSelected: async () => ({
-          ...completed({ reconcilerDisposition: 'retry', progress: false, fresh: false }),
+        runSelected: () => ({
+          execute: async () => completed({ reconcilerDisposition: 'retry', progress: false, fresh: false }),
           targets: [{ lane: 'ordinary-private', contextGraphId: 'A' }],
         }),
-        runAutomaticSelected: async () => ({
-          ...completed({ reconcilerDisposition: 'clear', progress: true, fresh: true }),
+        runAutomaticSelected: () => ({
+          execute: async () => completed({ reconcilerDisposition: 'clear', progress: true, fresh: true }),
           targets: [{ lane, contextGraphId }],
         }),
         runOrdinary: async () => completed({ reconcilerDisposition: 'clear', progress: false, fresh: false }),
@@ -84,6 +84,48 @@ describe('sync-on-connect peer-job phase accounting', () => {
       expect(commitAccounting.mock.calls.map(([result]) => result.reconcilerDisposition))
         .toEqual(['retry', lane === 'ordinary-private' && contextGraphId === 'A' ? 'clear' : 'defer']);
     });
+
+  it('requires a full clear for a partial authority scope after a whole-peer success', async () => {
+    const retries = new PeerQueueRetries();
+    const make = (partial = false) => createRunner({ retries, runOrdinary: async () =>
+      completed({ reconcilerDisposition: 'clear', fresh: true, progress: true, ...(partial ? { partial: true as const } : {}) }) });
+    const first = make();
+    await first.runner.runAutomaticSelectedThenOrdinary();
+    first.runner.finish(true);
+    const prefix = make(true);
+    await prefix.runner.runAutomaticSelectedThenOrdinary(new Set(['A']));
+    prefix.runner.finish(true);
+    const other = make();
+    await other.runner.runAutomaticSelectedThenOrdinary(new Set(['B']));
+    other.runner.finish();
+    expect(other.commitAccounting).toHaveBeenCalledWith({
+      reconcilerDisposition: 'defer', fresh: false, progress: true,
+    }, PROBE);
+    const complete = make();
+    await complete.runner.runAutomaticSelectedThenOrdinary(new Set(['A']));
+    complete.runner.finish();
+    expect(complete.commitAccounting).toHaveBeenCalledWith({
+      reconcilerDisposition: 'clear', fresh: true, progress: true,
+    }, PROBE);
+  });
+
+  it('keeps the unvisited member of an exact multi-target retry pending', async () => {
+    const retries = new PeerQueueRetries();
+    const dispositions: string[] = [];
+    for (const targets of [['A', 'B'], ['A'], ['B']]) {
+      const { runner, commitAccounting } = createRunner({
+        retries, runSelected: () => ({
+          execute: async () => completed({ reconcilerDisposition: targets.length === 2 ? 'retry' : 'clear', fresh: false, progress: false }),
+          targets: targets.map(contextGraphId => ({ contextGraphId, lane: 'ordinary-private' as const })),
+        }),
+        runOrdinary: async () => { throw new Error('unexpected ordinary work'); },
+      });
+      await runner.runSelected();
+      runner.finish(targets.length === 2);
+      dispositions.push(commitAccounting.mock.calls[0]![0].reconcilerDisposition);
+    }
+    expect(dispositions).toEqual(['retry', 'defer', 'clear']);
+  });
 
   it('keeps a callback-free graph deferral after a whole-peer clear', async () => {
     const { runner, commitAccounting } = createRunner({ runOrdinary: async scope => scope
@@ -145,7 +187,7 @@ describe('sync-on-connect peer-job phase accounting', () => {
         signal: ACTIVE_SYNC_LIFETIME, remotePeer: 'peer', syncingPeers: new InMemoryPeerSyncLease(),
         getPeerProtocols: async () => [PROTOCOL_SYNC], peerCapabilities: new PeerCapabilityRegistry(),
         getSyncContextGraphs: () => graphs, getDurableSyncContextGraphs: () => graphs,
-        syncFromPeer: async () => emptyDetailedSync({ complete: round === 3, failedPhases: round === 1 ? 1 : round === 2 ? failures : 0,
+        syncFromPeer: async () => emptyDetailedSync({ complete: round >= 3, failedPhases: round === 1 ? 1 : round === 2 ? failures : 0,
           completedPhases: round > 1 ? 1 : 0, insertedTriples: round > 1 ? 1 : 0, insertedDataTriples: round > 1 ? 1 : 0 }),
         refreshMetaSyncedFlags: async () => {}, discoverContextGraphsFromStore: async () => 0,
         logInfo: () => {}, onSyncAccounting: (_, outcome) => account(outcome),
@@ -161,7 +203,13 @@ describe('sync-on-connect peer-job phase accounting', () => {
     const restored = make();
     await restored.runner.runAutomaticSelectedThenOrdinary(new Set(['A']));
     restored.runner.finish();
-    expect(restored.commitAccounting.mock.calls.at(-1)?.[0]?.reconcilerDisposition).toBe('clear');
+    expect(restored.commitAccounting.mock.calls.at(-1)?.[0]?.reconcilerDisposition).toBe(failures ? 'defer' : 'clear');
+    if (failures) {
+      const remaining = make();
+      await remaining.runner.runAutomaticSelectedThenOrdinary(new Set(['B']));
+      remaining.runner.finish();
+      expect(remaining.commitAccounting.mock.calls.at(-1)?.[0]?.reconcilerDisposition).toBe('clear');
+    }
   });
 
   it.each(['A', 'B'])('carries only an earned backoff reset over a clean turn for %s', async graph => {

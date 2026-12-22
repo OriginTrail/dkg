@@ -94,7 +94,7 @@ export class PeerSyncSession extends PeerEventLifetime implements PeerSyncLease 
 
   /** Queue admission and its timestamps belong to the same session as the scheduler. */
   enqueue(input: PeerQueueRequest<RecoveryPlan> & {
-    authorityChanged?: boolean; now: number; disconnectBoundary: number; stalenessThresholdMs: number;
+    now: number; disconnectBoundary: number; stalenessThresholdMs: number;
   }): boolean {
     if (!this.checkpoint()) return false;
     const { remotePeer, work, now, disconnectBoundary, stalenessThresholdMs } = input;
@@ -102,17 +102,17 @@ export class PeerSyncSession extends PeerEventLifetime implements PeerSyncLease 
     const scheduler = this.getScheduler();
     const stage = scheduler.stage(remotePeer);
     if (stage === 'closed' || (stage !== 'new' && work.kind === 'selected')) return false;
-    const authority = work.kind === 'authority' || input.authorityChanged === true;
+    const authority = work.reason === 'authority';
     if (work.kind === 'exact' && lastExactQueued > disconnectBoundary
       && now - lastExactQueued < CATCHUP_ON_CONNECT_COOLDOWN_MS) return false;
-    if (work.kind === 'connect' && lastSuccessfulSync != null && lastSuccessfulSync > disconnectBoundary
+    if (work.kind === 'ordinary' && !authority && lastSuccessfulSync != null && lastSuccessfulSync > disconnectBoundary
       && now - lastSuccessfulSync < stalenessThresholdMs) return false;
     const cooling = work.kind !== 'exact' && lastQueued > disconnectBoundary
       && now - lastQueued < CATCHUP_ON_CONNECT_COOLDOWN_MS;
     if (stage === 'new' && !authority && (cooling || (backoff && now < backoff.nextRetryAt))) return false;
 
     const resetBackoff = authority && stage !== 'continuation';
-    const recordQueue = stage === 'new' && (work.kind !== 'authority' || work.contextGraphIds === null);
+    const recordQueue = stage === 'new' && (work.kind !== 'ordinary' || work.contextGraphIds === null);
     const changed = scheduler.place(input);
     // Authority can unblock a delayed pass even if its pending scope already covers the request.
     if (resetBackoff) this.clearBackoff(remotePeer);

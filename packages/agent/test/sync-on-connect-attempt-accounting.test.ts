@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { SyncBackpressureBusyError } from '../src/sync/backpressure.js';
 import {
   PeerQueueRetries, captureSyncOnConnectAttempt,
-  executeSyncOnConnectAttempt,
+  executeSyncOnConnectAttempt, prepareSelectedAttempt,
 } from '../src/sync/on-connect/attempt-accounting.js';
 import {
   SyncOnConnectBackpressureError,
@@ -11,6 +11,26 @@ import {
 } from '../src/sync/on-connect/sync-on-connect.js';
 
 describe('sync-on-connect structured attempt accounting', () => {
+  it.each(['prepare', 'execute', 'success'])('records only the prepared target on %s', async stage => {
+    const targets = [{ lane: 'selected-public', contextGraphId: 'A' }] as const;
+    const recordAccounting = vi.fn();
+    const error = new Error('selected transfer failed');
+    const result = executeSyncOnConnectAttempt(() => prepareSelectedAttempt(account => {
+      if (stage === 'prepare') throw error;
+      return { targets, execute: async () => {
+        if (stage === 'execute') throw error;
+        account({ reconcilerDisposition: 'clear', fresh: true, progress: true });
+        return 'synced';
+      } };
+    }), { recordAccounting, onBackpressure: vi.fn() });
+    if (stage === 'success') await expect(result).resolves.toBe('synced');
+    else await expect(result).rejects.toBe(error);
+    expect(recordAccounting.mock.calls).toEqual([[
+      expect.objectContaining({ reconcilerDisposition: stage === 'success' ? 'clear' : 'retry' }),
+      ...(stage === 'prepare' ? [] : [targets]),
+    ]]);
+  });
+
   it('keeps whole-peer and selected retries until their own successful passes', () => {
     const retries = new PeerQueueRetries();
     const entry = (lane: 'selected' | 'ordinary', reconcilerDisposition: 'clear' | 'retry',

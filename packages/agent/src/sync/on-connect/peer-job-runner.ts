@@ -3,7 +3,7 @@
 import {
   PeerQueueRetries,
   executeSyncOnConnectAttempt,
-  type SyncOnConnectAttemptResult, type SelectedAdmission,
+  type SyncOnConnectAttemptResult, type PreparedSelectedAttempt,
   type SyncOnConnectPeerAccountingEntry,
   type SyncReconcilerAttemptOutcome,
 } from './attempt-accounting.js';
@@ -13,13 +13,11 @@ import {
 import type { SyncOnConnectPeerJobRunner } from './peer-scheduler.js';
 import type { SyncOnConnectPeerOutcome } from './sync-on-connect.js';
 
-type SyncAttempt = (admitted: SelectedAdmission) => Promise<SyncOnConnectAttemptResult>;
+type SyncAttempt = () => PreparedSelectedAttempt | Promise<SyncOnConnectAttemptResult>;
 
 export interface ReconciledSyncOnConnectPeerJobDependencies<SelectedPlan, Probe> {
   readonly acquireProbe: () => Promise<Probe | null>;
-  readonly runSelected: (
-    recoveryPlan: SelectedPlan | undefined, admitted: SelectedAdmission,
-  ) => Promise<SyncOnConnectAttemptResult>;
+  readonly runSelected: (recoveryPlan: SelectedPlan | undefined) => ReturnType<SyncAttempt>;
   readonly runAutomaticSelected?: SyncAttempt;
   readonly runOrdinary: (
     contextGraphIds: SyncOnConnectGraphScope,
@@ -71,7 +69,7 @@ implements SyncOnConnectPeerJobRunner<SelectedPlan> {
   async runSelected(recoveryPlan?: SelectedPlan): Promise<SyncReconcilerAttemptOutcome> {
     this.assertActive();
     this.automaticSelectedPhase = null;
-    return this.runSelectedPhase(admitted => this.dependencies.runSelected(recoveryPlan, admitted));
+    return this.runSelectedPhase(() => this.dependencies.runSelected(recoveryPlan));
   }
 
   async runAutomaticSelectedThenOrdinary(

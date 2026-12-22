@@ -1,3 +1,4 @@
+import { stubSelectedSwmRetry } from './_helpers/stub-selected-swm-retry.js';
 import { describe, expect, it, vi } from 'vitest';
 import { PROTOCOL_SYNC } from '@origintrail-official/dkg-core';
 import { PeerQueueRetries } from '../src/sync/on-connect/attempt-accounting.js';
@@ -292,7 +293,7 @@ describe('peer sync session lifecycle', () => {
         targets: [{ contextGraphId: 'exact', lane: 'selected-public' }] } as const;
       const admissions: boolean[] = [];
       let observedBackoff = false;
-      vi.spyOn(f.agent, 'trySelectedSwmRetryFromPeer').mockImplementation(async (_id, account, _source, exact) => {
+      stubSelectedSwmRetry(f.agent).mockImplementation(async (_id, account, _source, exact) => {
         if (nextGraph === 'late') admissions.push(queue('5'));
         observedBackoff = !!f.state.session.snapshot(f.peerId).backoff;
         order.push(exact?.targets[0]?.contextGraphId ?? 'unexpected');
@@ -401,6 +402,37 @@ describe('peer sync session lifecycle', () => {
     } finally { await f.close(); }
   });
 
+  it('keeps accepted authority work moving without restarting failed automatic work at rollover', async () => {
+    const f = await createPeerEventFixture();
+    try {
+      const agent = asSyncOnConnectTestAgent(f.agent);
+      agent.config.syncOnConnectEnabled = true;
+      agent.config.syncSharedMemoryOnConnect = true;
+      vi.spyOn(f.agent.networkAdmissionCoordinator, 'isAcceptedPeer').mockReturnValue(true);
+      vi.spyOn(f.agent, 'isPeerConnectedForSyncBackoff').mockReturnValue(true);
+      vi.spyOn(agent, 'selectedSwmBootstrapContextGraphIdsForPeer').mockReturnValue(['A']);
+      vi.spyOn(f.agent, 'getSyncReconcilerProbe').mockResolvedValue(PROBE);
+      const selected = stubSelectedSwmRetry(f.agent).mockImplementation(async (_, account) => {
+        account?.({ reconcilerDisposition: 'retry', fresh: false, progress: false });
+        return 'synced';
+      });
+      const queue = (id: string) => f.agent.queueSyncFromPeerOnConnect(f.peerId, vi.fn(), 0,
+        { authorityCatchup: { contextGraphIds: new Set([id]) } });
+      const seen: string[] = [];
+      vi.spyOn(f.agent, 'trySyncFromPeer').mockImplementation(async (_peer, account, _source, ids) => {
+        seen.push(...(ids ?? []));
+        if (seen.length < 5) queue(String(seen.length + 1));
+        account?.({ reconcilerDisposition: 'clear', fresh: true, progress: true });
+        return 'synced';
+      });
+      expect(queue('1')).toBe(true);
+      await vi.waitFor(() => expect(f.agent.getSyncOnConnectPeerScheduler().size).toBe(0));
+      expect(seen).toEqual(['1', '2', '3', '4', '5']);
+      expect(selected).toHaveBeenCalledOnce();
+      expect(f.state.session.snapshot(f.peerId).backoff).toMatchObject({ failures: 1 });
+    } finally { await f.close(); }
+  });
+
   it('does not publish selected progress when scoped ordinary work defers without accounting', async () => {
     const f = await createPeerEventFixture();
     try {
@@ -409,16 +441,21 @@ describe('peer sync session lifecycle', () => {
       agent.config.syncSharedMemoryOnConnect = true;
       vi.spyOn(agent, 'selectedSwmBootstrapContextGraphIdsForPeer').mockReturnValue(['A']);
       vi.spyOn(f.agent, 'getSyncReconcilerProbe').mockResolvedValue(PROBE);
-      const selected = vi.spyOn(f.agent, 'trySelectedSwmRetryFromPeer').mockImplementation(async (_, account) => {
+      const selected = stubSelectedSwmRetry(f.agent).mockImplementation(async (_, account) => {
         account?.({ reconcilerDisposition: 'clear', fresh: true, progress: true });
         return 'synced';
       });
       vi.spyOn(f.agent, 'trySyncFromPeer').mockResolvedValue('deferred-backpressure');
-      const runner = createSyncOnConnectPeerJobRunnerForTest(agent, f.peerId);
+      const backoff = { failures: 2, nextRetryAt: Date.now() + 60_000, ...PROBE };
+      f.state.session.recordBackoff(f.peerId, backoff);
+      const runner = createSyncOnConnectPeerJobRunnerForTest(agent, f.peerId, 'retained');
+      // This explicit phase remains admitted even while automatic retries cool down.
+      await runner.runSelected();
       await runner.runAutomaticSelectedThenOrdinary(new Set(['B']));
       runner.finish();
       expect(selected).toHaveBeenCalledOnce();
       expect(f.state.session.snapshot(f.peerId)).toMatchObject({
+        backoff,
         lastSuccessfulSync: undefined, lastSyncProgress: undefined,
       });
     } finally { await f.close(); }
