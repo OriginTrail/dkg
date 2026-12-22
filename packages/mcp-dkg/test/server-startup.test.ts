@@ -163,7 +163,7 @@ it.each(['stack', 'message', 'string'] as const)(
   },
 );
 
-it.each(['backoff', 'read', 'publish'] as const)('honors cancellation after callback replacement during %s', async mode => {
+it.each(['backoff', 'read', 'body', 'publish'] as const)('honors cancellation after callback replacement during %s', async mode => {
   const [transport, endpoint] = InMemoryTransport.createLinkedPair();
   const server = new DkgToolServer({ name: 'update', version: '1' });
   const client = new Client({ name: 'caller', version: '1' });
@@ -173,6 +173,13 @@ it.each(['backoff', 'read', 'publish'] as const)('honors cancellation after call
   const pending = new Promise<Response>(resolve => { release = resolve; });
   const fetcher = vi.fn(async (_url: unknown, init?: RequestInit) => {
     const signal = init!.signal!;
+    if (mode === 'body') return new Response(new ReadableStream({
+      pull(controller) {
+        observe(signal);
+        signal.addEventListener('abort', () => controller.error(signal.reason), { once: true });
+        return new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+      },
+    }, { highWaterMark: 0 }), { status: 200 });
     observe(signal);
     if (mode === 'backoff') return Response.json(
       { code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true }, { status: 503 });

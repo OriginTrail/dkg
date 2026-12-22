@@ -208,52 +208,56 @@ export function decodeDaemonBody(text: string): unknown {
 export async function fetchDaemonReadWithRetry(
   repeatOn: readonly string[], { signal, caller, remainingMs }: DaemonRequestBudget,
   send: (signal: AbortSignal) => Promise<Response>,
-  failure: (response: Response, body: unknown, text: string, bodyFailure?: unknown) => Error,
+  failure: (error: DaemonResponseFailure) => Error = error => error,
 ): Promise<Response> {
   for (let retry = 0; ; retry++) {
     signal.throwIfAborted();
     const response = await send(signal);
     if (response.ok) return response;
     let text: string;
-    try {
-      text = await response.text();
-    } catch (error) {
-      caller?.throwIfAborted();
-      throw failure(response, undefined, '', error);
+    try { text = await readDaemonText(response, caller); }
+    catch (error) {
+      if (error instanceof DaemonResponseFailure) throw failure(error);
+      throw error;
     }
-    caller?.throwIfAborted();
     const body = decodeDaemonBody(text);
+    const refusal = () => failure(new DaemonResponseFailure(response, 'http', text, body));
     const wait = repeatOn.length && !signal.aborted
       ? daemonAuthorityRetryWaitMs(response, body, retry, repeatOn, remainingMs()) : null;
-    if (wait === null) throw failure(response, body, text);
+    if (wait === null) throw refusal();
     signal.throwIfAborted();
     await new Promise<void>((resolve, reject) => {
       const cancel = () => { clearTimeout(timer); reject(signal.reason); };
       const timer = setTimeout(() => { signal.removeEventListener('abort', cancel); resolve(); }, wait);
       signal.addEventListener('abort', cancel, { once: true });
     });
-    if (remainingMs() <= RETRY_RESERVE_MS) throw failure(response, body, text);
+    if (remainingMs() <= RETRY_RESERVE_MS) throw refusal();
   }
 }
 
 /** Preserve the received status and whether the body was complete for the client's error policy. */
 export class DaemonResponseFailure extends Error {
-  constructor(readonly status: number, readonly phase: 'http' | 'body', readonly text: string,
+  constructor(readonly response: Response, readonly phase: 'http' | 'body', readonly text: string,
     readonly data: unknown, cause?: unknown) {
-    super(`Daemon HTTP ${status} (${phase})`, { cause });
+    super(`Daemon HTTP ${response.status} (${phase})`, { cause });
   }
+  get status(): number { return this.response.status; }
+}
+
+async function readDaemonText(response: Response, caller?: AbortSignal): Promise<string> {
+  let text: string;
+  try { text = await response.text(); }
+  catch (cause) {
+    caller?.throwIfAborted();
+    throw new DaemonResponseFailure(response, 'body', '', undefined, cause);
+  }
+  caller?.throwIfAborted();
+  return text;
 }
 
 export async function fetchDaemonTextWithRetry(
   repeatOn: readonly string[], budget: DaemonRequestBudget, send: (signal: AbortSignal) => Promise<Response>,
 ): Promise<string> {
-  const response = await fetchDaemonReadWithRetry(repeatOn, budget, send,
-    (res, data, text, ...failure) => new DaemonResponseFailure(res.status,
-      failure.length ? 'body' : 'http', text, data, failure[0]));
-  try {
-    return await response.text();
-  } catch (error) {
-    budget.caller?.throwIfAborted();
-    throw new DaemonResponseFailure(response.status, 'body', '', undefined, error);
-  }
+  const response = await fetchDaemonReadWithRetry(repeatOn, budget, send);
+  return readDaemonText(response, budget.caller);
 }

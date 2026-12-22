@@ -1844,7 +1844,7 @@ export class ApiClient {
   ): Promise<Response> {
     return fetchDaemonReadWithRetry(repeatOn, budget,
       signal => fetch(`${this.baseUrl}${path}`, { ...init, signal }),
-      (res, body) => {
+      ({ response: res, data: body }) => {
         const data = body === undefined ? { error: res.statusText } : body;
         return ApiClient.httpError(res.status, ApiClient.errorMessageFromBody(data, res.statusText), data);
       });

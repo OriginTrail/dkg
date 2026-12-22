@@ -195,8 +195,7 @@ describe('the retryable authority answer', () => {
 });
 
 describe('retrying authority reads inside one daemon deadline', () => {
-  const failure = (response: Response, body: unknown, text: string) =>
-    Object.assign(new Error('HTTP failure'), { response, body, text });
+  const failure = (error: Error) => error;
   const busy = (seconds: string) => Response.json({
     code: DAEMON_READ_AUTHORITY_UNAVAILABLE_CODE, retryable: true,
   }, { status: 503, headers: { 'retry-after': seconds } });
@@ -213,7 +212,7 @@ describe('retrying authority reads inside one daemon deadline', () => {
     const codes = daemonReadReplayCodes({ method, path });
     expect(codes.includes(DAEMON_READ_AUTHORITY_UNAVAILABLE_CODE)).toBe(read);
     await expect(fetchDaemonReadWithRetry(codes, daemonRequestBudget(ms), send, failure))
-      .rejects.toMatchObject({ response, body: { retryable: true } });
+      .rejects.toMatchObject({ response, data: { retryable: true } });
     expect(send).toHaveBeenCalledOnce();
   });
 
@@ -242,7 +241,7 @@ describe('retrying authority reads inside one daemon deadline', () => {
     const response = new Response('busy', { status });
     const read = vi.spyOn(response, 'text');
     await expect(fetchDaemonReadWithRetry([DAEMON_READ_AUTHORITY_UNAVAILABLE_CODE],
-      daemonRequestBudget(30_000), async () => response, failure)).rejects.toMatchObject({ text: 'busy', body: undefined });
+      daemonRequestBudget(30_000), async () => response, failure)).rejects.toMatchObject({ text: 'busy', data: undefined });
     expect(read).toHaveBeenCalledOnce();
     expect(response.bodyUsed).toBe(true);
   });

@@ -504,7 +504,9 @@ export class DkgClient {
       if (err instanceof DaemonResponseFailure) {
         const { status, text, data, cause } = err;
         if (err.phase === 'body') {
-          if (!longMutation) return status < 300 ? cause : new DkgHttpError(status, undefined, err.message);
+          if (!longMutation || (status >= 400 && status < 500 && status !== 408)) {
+            return status < 300 ? cause : new DkgHttpError(status, undefined, err.message);
+          }
           const reason = signal.aborted || isDispatcherTimeout(cause) ? 'response-body-timeout' : 'response-body-failure';
           return new DkgOutcomeUnknownError(method, route, timeoutMs, { status, reason, cause });
         }

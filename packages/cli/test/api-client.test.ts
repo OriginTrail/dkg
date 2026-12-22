@@ -40,7 +40,7 @@ function mockFetchError(status: number, body: unknown): typeof globalThis.fetch 
   return fetch;
 }
 
-function createTrackingFetch(response: { ok: boolean; status: number; statusText?: string; body: unknown; jsonThrows?: boolean }): { fetch: typeof globalThis.fetch; calls: FetchCall[] } {
+function createTrackingFetch(response: { ok: boolean; status: number; statusText?: string; body: unknown }): { fetch: typeof globalThis.fetch; calls: FetchCall[] } {
   const calls: FetchCall[] = [];
   const fn = async (url: string | URL | Request, init?: RequestInit) => {
     calls.push({ url: String(url), opts: init as RequestInit });
@@ -48,9 +48,7 @@ function createTrackingFetch(response: { ok: boolean; status: number; statusText
       ok: response.ok,
       status: response.status,
       statusText: response.statusText ?? (response.ok ? 'OK' : `HTTP ${response.status}`),
-      json: response.jsonThrows
-        ? () => Promise.reject(new Error('no json'))
-        : () => Promise.resolve(response.body),
+      json: () => Promise.resolve(response.body),
       text: () => Promise.resolve(JSON.stringify(response.body)),
       headers: new Headers(),
     } as unknown as Response;
@@ -1049,9 +1047,10 @@ describe('ApiClient', () => {
     });
 
     it('falls back to HTTP status text when body has no error', async () => {
-      const { fetch } = createTrackingFetch({ ok: false, status: 500, statusText: 'Internal Server Error', body: {}, jsonThrows: true });
-      globalThis.fetch = fetch;
-      await expect(client.status()).rejects.toThrow('Internal Server Error');
+      globalThis.fetch = async () => new Response('upstream refused', { status: 500, statusText: 'Internal Server Error' });
+      await expect(client.status()).rejects.toMatchObject({
+        httpStatus: 500, message: 'Internal Server Error', responseBody: { error: 'Internal Server Error' },
+      });
     });
 
     it('prefers extraction.error for multipart import failures and preserves the parsed body', async () => {

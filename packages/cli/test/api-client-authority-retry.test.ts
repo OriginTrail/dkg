@@ -20,7 +20,8 @@ describe('ApiClient: the retryable authority 503', () => {
     globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
       const answer = answers[Math.min(requests.length, answers.length - 1)]!;
       requests.push({ path: new URL(String(url)).pathname, at: Date.now() - started, body: init?.body, signal: init?.signal });
-      return new Response(JSON.stringify(answer.body), {
+      return new Response(typeof answer.body === 'string' ? answer.body : JSON.stringify(answer.body), {
+        statusText: 'Unavailable',
         status: answer.status,
         headers: answer.retryAfter === undefined ? {} : { 'Retry-After': answer.retryAfter },
       });
@@ -105,7 +106,10 @@ describe('ApiClient: the retryable authority 503', () => {
   ] as Array<[string, Scripted]>)('does not repeat %s', async (_label, answer) => {
     const requests = script([answer, served]);
 
-    await expect(client.query('SELECT * WHERE { ?s ?p ?o }', 'graph')).rejects.toMatchObject({ httpStatus: answer.status });
+    await expect(client.query('SELECT * WHERE { ?s ?p ?o }', 'graph')).rejects.toMatchObject({
+      httpStatus: answer.status,
+      ...(typeof answer.body === 'string' ? { message: 'Unavailable', responseBody: { error: 'Unavailable' } } : {}),
+    });
     expect(requests).toHaveLength(1);
   });
 

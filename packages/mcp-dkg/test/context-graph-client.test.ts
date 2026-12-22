@@ -118,7 +118,8 @@ it.each([
   [503, 'UND_ERR_BODY_TIMEOUT', 'response-body-timeout'],
   [503, 'UND_ERR_SOCKET', 'response-body-failure'],
   [200, 'UND_ERR_SOCKET', 'response-body-failure'],
-] as const)('preserves publish uncertainty after HTTP %s and %s before expiry', async (status, code, reason) => {
+  [409, 'UND_ERR_SOCKET', 'refused'],
+] as const)('classifies an interrupted publish after HTTP %s and %s before expiry', async (status, code, reason) => {
   const server = new FakeServer();
   const config = makeConfig();
   const failure = new TypeError('terminated', { cause: { code } });
@@ -135,13 +136,22 @@ it.each([
   registerAssertionTools(server.asMcpServer(), client, config);
   const result = await server.call('dkg_knowledge_asset_publish', { name: 'doc' });
   expect(result.content[0].text).toContain(`HTTP ${status}`);
-  expect(result.content[0].text).toContain('outcome unknown');
-  expect(result.content[0].text).toContain('dkg_knowledge_asset_history');
   expect(signals).toHaveLength(1);
   expect(signals[0]!.aborted).toBe(false);
-  await expect(client.knowledgeAssetPublish({ name: 'doc', contextGraphId: 'cg' })).rejects.toMatchObject({
-    name: 'DkgOutcomeUnknownError', reason, status, code: 'OUTCOME_UNKNOWN', cause: failure,
-  });
+  const call = client.knowledgeAssetPublish({ name: 'doc', contextGraphId: 'cg' });
+  if (reason === 'refused') {
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).not.toContain('outcome unknown');
+    await expect(call).rejects.toBeInstanceOf(DkgHttpError);
+    await expect(call).rejects.toMatchObject({ status });
+  } else {
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toContain('outcome unknown');
+    expect(result.content[0].text).toContain('dkg_knowledge_asset_history');
+    await expect(call).rejects.toMatchObject({
+      name: 'DkgOutcomeUnknownError', reason, status, code: 'OUTCOME_UNKNOWN', cause: failure,
+    });
+  }
   expect(signals).toHaveLength(2);
 });
 

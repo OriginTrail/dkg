@@ -1184,7 +1184,7 @@ export class DkgDaemonClient {
     return this.withDeadline(path, timeoutClass, async budget => {
       const res = await fetchDaemonReadWithRetry(repeatOn, budget,
         signal => fetch(`${this.baseUrl}${path}`, { ...init, signal }),
-        (response, body, text) => daemonHttpError(path, response.status, text, body));
+        ({ status, data, text }) => daemonHttpError(path, status, text, data));
       return (await res.json()) as T;
     });
   }

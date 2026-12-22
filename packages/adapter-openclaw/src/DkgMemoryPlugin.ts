@@ -30,7 +30,6 @@
  */
 
 import { sparqlString, validateSubGraphName } from '@origintrail-official/dkg-core';
-import type { QueryRequestOptions } from './query-options.js';
 import { concreteContextGraphId, type DkgDaemonClient } from './dkg-client.js';
 import type {
   DkgOpenClawConfig,
@@ -162,16 +161,17 @@ export class DkgMemorySearchManager implements MemorySearchManager {
     options?: MemorySearchOptions,
   ): Promise<MemorySearchResult[]> {
     const cap = options?.maxResults ?? 5;
-    return this.runSearch(query, { ...options, maxResults: cap }, { retryAuthority: false });
+    return this.runSearch(query, { ...options, maxResults: cap },
+      (sparql, opts) => this.deps.client.query(sparql, opts, { retryAuthority: false }));
   }
 
   async search(query: string, options?: MemorySearchOptions): Promise<MemorySearchResult[]> {
-    return this.runSearch(query, options);
+    return this.runSearch(query, options, (sparql, opts) => this.deps.client.query(sparql, opts));
   }
 
   private async runSearch(
     query: string,
-    options?: MemorySearchOptions, request?: QueryRequestOptions,
+    options: MemorySearchOptions | undefined, execute: DkgDaemonClient['query'],
   ): Promise<MemorySearchResult[]> {
     // B37: The clamped value is interpolated directly into the SPARQL
     // `LIMIT` clause below, so it must be an integer. A fractional
@@ -298,12 +298,11 @@ export class DkgMemorySearchManager implements MemorySearchManager {
     })));
     const settled = await Promise.all(
       plans.map(plan =>
-        this.deps.client
-          .query(plan.sparql, {
+        execute(plan.sparql, {
             contextGraphId: plan.contextGraphId,
             ...(plan.subGraphName !== undefined ? { subGraphName: plan.subGraphName } : {}),
             view: plan.view, agentAddress,
-          }, request)
+          })
           .then(r => ({ plan, bindings: extractBindings(r), succeeded: true }))
           .catch(err => {
             this.deps.logger?.warn?.(
