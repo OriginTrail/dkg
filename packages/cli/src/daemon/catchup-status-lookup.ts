@@ -5,15 +5,17 @@ import { admitContextGraphFollow, type ContextGraphFollowCaller } from './contex
 
 type Lookup = { kind: 'found'; job: CatchupJob } | { kind: 'evicted' } | { kind: 'absent' } | { kind: 'pinned-missing'; jobId: string };
 
+export type CatchupSelector = { kind: 'pinned'; jobId: string } | { kind: 'graph'; contextGraphId: string };
+
 export async function lookupCatchupStatus(
-  agent: DKGAgent, tracker: CatchupTracker, graph: string | null, pinned: string | null, caller: ContextGraphFollowCaller,
+  agent: DKGAgent, tracker: CatchupTracker, selector: CatchupSelector, caller: ContextGraphFollowCaller,
 ): Promise<Lookup> {
-  if (pinned !== null) {
+  if (selector.kind === 'pinned') {
+    const pinned = selector.jobId;
     const job = tracker.jobs.get(pinned);
     return job && await mayReadCatchupJobById(agent, job, caller) ? { kind: 'found', job } : { kind: 'pinned-missing', jobId: pinned };
   }
-  if (!graph) return { kind: 'absent' };
-  const target = resolveGraphTarget(agent, tracker, graph);
+  const target = resolveGraphTarget(agent, tracker, selector.contextGraphId);
   if (!target) return { kind: 'absent' };
   const { id, follow } = target;
   if (follow !== null && !caller.isNodeAdmin && await admitContextGraphFollow(agent, follow, caller) !== 'allowed') {

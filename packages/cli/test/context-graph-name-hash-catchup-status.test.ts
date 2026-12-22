@@ -206,7 +206,12 @@ describe('catch-up status looked up by a resolved name hash', () => {
     node.catchupTracker.jobs.delete(node.jobId);
     const evicted = await node.operator.catchupStatus(CLEARTEXT);
     expect(evicted.status).toBe(404);
-    expect(JSON.parse(evicted.text).code).toBe('CATCHUP_GRAPH_JOB_EVICTED');
+    expect(JSON.parse(evicted.text)).toEqual({
+      code: 'CATCHUP_GRAPH_JOB_EVICTED', error: 'Indexed catch-up job unavailable',
+    });
+    const both = await node.operator.getCatchupStatus('jobId=unknown&contextGraphId=' + encodeURIComponent(CLEARTEXT));
+    expect(both.status).toBe(404);
+    expect(JSON.parse(both.text)).toEqual({ code: 'CATCHUP_JOB_NOT_FOUND', error: 'Catch-up job "unknown" not found' });
     for (const id of [CLEARTEXT, NAME_HASH, '#' + node.onChainId]) {
       const visible = await node.member.catchupStatus(id);
       expect(visible.status).toBe(404);

@@ -334,7 +334,7 @@ import {
 } from '../local-agents.js';
 
 import { actorFromRequestContext, type RequestContext } from './context.js';
-import { lookupCatchupStatus } from '../catchup-status-lookup.js';
+import { lookupCatchupStatus, type CatchupSelector } from '../catchup-status-lookup.js';
 import { graphJobMissing, graphJobEvicted, pinnedJobMissing } from '../../../scripts/catchup-status-wire.mjs';
 import {
   API_QUERY_CALLER_DISCONNECTED,
@@ -784,7 +784,10 @@ export async function handleQueryRoutes(ctx: RequestContext): Promise<void> {
   if (req.method === "GET" && path === "/api/sync/catchup-status") {
     const contextGraphId = url.searchParams.get("contextGraphId");
     const jobIdParam = url.searchParams.get("jobId");
-    if (!contextGraphId && !jobIdParam) {
+    const selector: CatchupSelector | undefined = jobIdParam
+      ? { kind: 'pinned', jobId: jobIdParam }
+      : contextGraphId ? { kind: 'graph', contextGraphId } : undefined;
+    if (!selector) {
       return jsonResponse(res, 400, {
         error:
           'Missing "contextGraphId" or "jobId" query param',
@@ -795,7 +798,7 @@ export async function handleQueryRoutes(ctx: RequestContext): Promise<void> {
       isNodeAdmin: canAdministerNode(authentication),
       agentAddress: actorFromRequestContext(ctx).effectiveAgentAddress,
     };
-    const result = await lookupCatchupStatus(agent, catchupTracker, contextGraphId, jobIdParam, caller);
+    const result = await lookupCatchupStatus(agent, catchupTracker, selector, caller);
     if (result.kind !== 'found') {
       if (result.kind === 'pinned-missing') return jsonResponse(res, 404, pinnedJobMissing(result.jobId));
       return jsonResponse(res, 404, result.kind === 'evicted' ? graphJobEvicted : graphJobMissing);

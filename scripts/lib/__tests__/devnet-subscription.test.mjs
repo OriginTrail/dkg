@@ -289,6 +289,10 @@ for (const [name, command, sequence, expected, exit = 0] of [
   ['wrong graph fallback', approved, [{ subscribed: 'cg' }, { ...job('b', 'done'), contextGraphId: 'other' }], ['subscribe', null], 1],
   ['approved denied', approved, [subscribed('a'), job('a', 'denied')], ['subscribe', 'a'], 1],
   ['approved status timeout', approved, [subscribed('a'), 503, 503, 503, 503], ['subscribe', 'a', 'a', 'a', 'a'], 1],
+  ['truncated success retries the pinned job', approved,
+    [subscribed('a'), { truncated: true, body: job('a', 'done') }, job('a', 'done')], ['subscribe', 'a', 'a']],
+  ['truncated denial retries the pinned job', refusal,
+    [subscribed('a'), { truncated: true, body: job('a', 'denied') }, job('a', 'denied')], ['subscribe', 'a', 'a']],
   ...[503, 'reset'].flatMap(failure => [
     [`approved status after ${failure}`, approved, [subscribed('a'), failure, job('a', 'done')], ['subscribe', 'a', 'a']],
     [`refusal status after ${failure}`, refusal, [subscribed('a'), failure, job('a', 'denied')], ['subscribe', 'a', 'a']],
@@ -305,6 +309,10 @@ for (const [name, command, sequence, expected, exit = 0] of [
       const reply = sequence[calls.length];
       calls.push(post ? 'subscribe' : url.searchParams.get('jobId'));
       if (reply === 'reset') return request.socket.destroy();
+      if (reply?.truncated) {
+        response.setHeader('Content-Length', Buffer.byteLength(JSON.stringify(reply.body)) + 10);
+        response.setHeader('Connection', 'close');
+      }
       response.writeHead(typeof reply === 'number' ? reply : reply?.http ?? 200);
       response.end(JSON.stringify(reply === 503 ? pending : reply?.body ?? reply));
     });
@@ -504,3 +512,25 @@ test('a final missing job cannot schedule an unobserved replacement', async () =
   await assert.rejects(flow.approvedCatchup({ polls: 1 }), /Last observation was job a missing/);
   assert.equal(posts, 1);
 });
+
+for (const replacement of [false, true]) {
+  for (const retryAfter of ['15', '86400']) {
+    test('bounds approved Retry-After ' + retryAfter + ' (replacement=' + replacement + ')', async () => {
+      const replies = replacement ? [admission, poll('failed')] : [];
+      replies.push({ ...busy, retryAfter });
+      if (!replacement) replies.push(admission);
+      replies.push(poll('done'));
+      let clock = 0;
+      const waits = [];
+      const flow = subscriptionFlow({ graph: 'cg', now: () => clock, request: async () => replies.shift(),
+        sleep: async delay => { waits.push(delay); clock += delay; } });
+      if (retryAfter === '15') {
+        assert.equal((await flow.approvedCatchup()).status, 'done');
+        assert.deepEqual(waits, [15]);
+      } else {
+        await assert.rejects(flow.approvedCatchup(), { exitCode: 2, message: /Retry-After/ });
+        assert.deepEqual(waits, []);
+      }
+    });
+  }
+}

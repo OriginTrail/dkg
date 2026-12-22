@@ -1,42 +1,47 @@
 // SPDX-License-Identifier: Apache-2.0
-import { captureRetryAfter, decodeCaptureFrame } from './capture-frame.mjs';
-import { retryAfterMs } from './authority-retry.mjs';
+import { captureRetryAfter } from './capture-frame.mjs';
+import { AUTHORITY_RETRY_MAX_DELAY_MS, retryAfterMs } from './authority-retry.mjs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { setTimeout as wait } from 'node:timers/promises';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 
 import { graphJobMissing, graphJobEvicted, pinnedJobMissing } from '../../../packages/cli/scripts/catchup-status-wire.mjs';
 import { legacyDenial, legacyMissing, verifiedLegacyBuilds } from './devnet-subscription-legacy.mjs';
 const exhausted = message => Object.assign(new Error(message), { exitCode: 2 });
 
-const capture = fileURLToPath(new URL('../../devnet-observation-helpers.sh', import.meta.url));
-
 export function curlRequest(node, token) {
   return async ({ path, timeout, body, readRetryAfter = false }) => {
-    const args = ['-H', '@-', '--globoff'];
-    if (body) args.push('-H', 'Content-Type: application/json', '--data', JSON.stringify(body));
-    const env = { ...process.env, DKG_OBSERVATION_MAXTIME: String(timeout) };
-    delete env.TOKEN;
-    delete env.DEVNET_CAPTURE_HEADERS;
-    const dir = readRetryAfter ? await mkdtemp(join(tmpdir(), 'dkg-subscribe-')) : undefined;
+    const dir = await mkdtemp(join(tmpdir(), 'dkg-subscribe-'));
     try {
-      if (dir) env.DEVNET_CAPTURE_HEADERS = join(dir, 'response');
-      const frame = await new Promise((resolve, reject) => {
-        const child = execFile('bash', ['-ec', 'source "$1"; shift; devnet_capture "$@"',
-          'capture', capture, ...args, '--', node + path], { env }, (error, stdout) => error ? reject(error) : resolve(stdout));
+      const output = join(dir, 'body');
+      const headers = join(dir, 'headers');
+      const args = ['-sS', '--max-time', String(timeout), '--connect-timeout', '5',
+        '-H', '@-', '--globoff'];
+      if (readRetryAfter) args.push('-D', headers);
+      args.push('-o', output, '-w', '%{http_code}');
+      if (body) args.push('-H', 'Content-Type: application/json', '--data', JSON.stringify(body));
+      const env = { ...process.env };
+      delete env.TOKEN;
+      const { exit, status } = await new Promise((resolve, reject) => {
+        const child = execFile('curl', [...args, '--', node + path], { env }, (error, stdout) => {
+          if (error && !Number.isInteger(error.code)) return reject(error);
+          if (!/^[0-9]{3}$/.test(stdout)) return reject(new Error('Invalid curl HTTP status'));
+          resolve({ exit: error?.code ?? 0, status: Number(stdout) });
+        });
         child.stdin.on('error', error => { if (error.code !== 'EPIPE') reject(error); });
         child.stdin.end('Authorization: Bearer ' + token + '\n');
       });
-      const parsed = decodeCaptureFrame(frame);
-      if (parsed.exit === null || parsed.status === null) throw new Error('Invalid devnet capture frame');
-      if (!parsed.exit && dir) parsed.retryAfter = captureRetryAfter(await readFile(env.DEVNET_CAPTURE_HEADERS, 'utf8'));
-      return parsed;
-    } finally {
-      if (dir) await rm(dir, { recursive: true, force: true });
-    }
+      const text = await readFile(output, 'utf8').catch(error => {
+        if (exit && error.code === 'ENOENT') return '';
+        throw error;
+      });
+      const reply = { exit, status, text };
+      if (!exit && readRetryAfter) reply.retryAfter = captureRetryAfter(await readFile(headers, 'utf8'));
+      return reply;
+    } finally { await rm(dir, { recursive: true, force: true }); }
   };
 }
 
@@ -168,11 +173,16 @@ export function subscriptionFlow({ graph, request, legacyBuilds, now = () => per
     }
   }
 
-  async function waitForAuthority(localDeadline, retryAt, phase) {
-    const delay = Math.max(0, Math.max(localDeadline, retryAt ?? 0) - now());
-    // A pending response gives a lower bound. A polling pause alone may
-    // consume the last part of the shared refusal deadline.
-    if (retryAt !== undefined) phase?.requireTimeAfter(delay);
+  // A refusal probe is paced from request start. Approved probes and
+  // replacement polls use their normal interval after the response.
+  async function waitForAuthority(result, { started = now(), interval = 5, phase } = {}) {
+    const current = now();
+    const requested = result?.kind === 'pending' ? Math.max(0, result.retryAt - current) : 0;
+    if (!phase && requested * 1000 > AUTHORITY_RETRY_MAX_DELAY_MS) {
+      throw exhausted('Retry-After exceeds the approved authority wait budget');
+    }
+    const delay = Math.max(0, started + interval - current, requested);
+    if (result?.kind === 'pending') phase?.requireTimeAfter(delay);
     if (delay * 1000 > 2_147_483_647) throw exhausted('Retry-After exceeds timer range');
     if (delay > 0) await (phase ? phase.wait(delay) : sleep(delay));
   }
@@ -182,7 +192,7 @@ export function subscriptionFlow({ graph, request, legacyBuilds, now = () => per
       const result = await subscribe();
       if (result.kind === 'subscribed') return result.job;
       if (result.kind !== 'pending') throw new Error('Expected subscribed, observed ' + result.kind);
-      if (attempt < attempts) await waitForAuthority(now() + 5, result.retryAt);
+      if (attempt < attempts) await waitForAuthority(result);
     }
     throw exhausted('Subscription retries exhausted after ' + attempts + ' attempts (authority unavailable)');
   }
@@ -196,13 +206,13 @@ export function subscriptionFlow({ graph, request, legacyBuilds, now = () => per
       if (result.kind === 'denied') return;
       if (result.kind === 'pending') {
         // Keep probes five seconds apart and respect Retry-After from receipt of the answer.
-        if (attempt < 30) await waitForAuthority(started + 5, result.retryAt, subscription);
+        if (attempt < 30) await waitForAuthority(result, { started, phase: subscription });
         reason = 'authority unavailable';
       } else {
         if (!result.job) throw new Error('Expected denial or catch-up job');
         if (await pollDenied(result.job, catchup, intervalSeconds) === 'denied') return;
         reason = 'catch-up deferred, failed or unreachable';
-        if (attempt < 30) await waitForAuthority(now() + 5, undefined, subscription);
+        if (attempt < 30) await waitForAuthority(undefined, { phase: subscription });
       }
     }
     throw exhausted('Subscription retries exhausted after 30 attempts (' + reason + ')');
@@ -216,7 +226,7 @@ export function subscriptionFlow({ graph, request, legacyBuilds, now = () => per
       const result = await poll(target);
       last = result.observation;
       if (result.kind === 'job' && result.status === 'done') return { ...result.data, status: result.status };
-      let retryAt = 0;
+      let pending;
       if (result.kind === 'missing' || (result.kind === 'job'
         && ['failed', 'deferred', 'unreachable', 'partial'].includes(result.status))) {
         if (attempt === polls) break;
@@ -226,12 +236,12 @@ export function subscriptionFlow({ graph, request, legacyBuilds, now = () => per
           target = targetFor(next.job);
           replacements++;
         } else if (next.kind === 'pending') {
-          retryAt = next.retryAt;
+          pending = next;
         } else throw new Error('Expected a replacement job');
       } else if (result.kind === 'job' && !['queued', 'running'].includes(result.status)) {
         throw new Error('Unexpected approved catch-up status ' + result.status);
       }
-      if (attempt < polls) await waitForAuthority(now() + intervalSeconds, retryAt);
+      if (attempt < polls) await waitForAuthority(pending, { interval: intervalSeconds });
     }
     throw new Error('Approved catch-up did not finish within ' + polls + ' polls. Last observation was ' + last);
   }
