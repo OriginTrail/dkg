@@ -1288,7 +1288,7 @@ export class DKGAgentBase {
    * finality gate pays that write once per graph, not once per ACK.
    */
   protected readonly coreHostedDurableRecords = new Set<string>();
-  /** One in-flight finality-gate recording per graph, shared by concurrent ACKs. */
+  /** One in-flight finality-gate recording shared by ACKs with equivalent namespace evidence. */
   protected readonly storageAckVmPromotionFlights = new Map<string, Promise<unknown>>();
   /** Per-asset promotions requested by declined update ACKs, one per asset. */
   protected readonly storageAckPriorVersionFlights = new Map<string, Promise<unknown>>();

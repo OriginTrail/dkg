@@ -284,6 +284,7 @@ describe('duplicate Context Graph name hash observations', () => {
 
   it('does not promote a local ACK binding into on-chain evidence across an awaited policy read', async () => {
     const f = await fixture(true);
+    vi.spyOn(f.chain, 'isContextGraphActiveOnChain').mockImplementation(async id => id !== BigInt(OWNED_ID));
     const initial = f.internals.setContextGraphSubscription(LOCAL_ID, {
       ...f.subscription, subscribed: true, coreHosted: false, onChainId: FOREIGN_ID,
     }, { persist: false });
@@ -296,13 +297,38 @@ describe('duplicate Context Graph name hash observations', () => {
       expect(f.internals.subscribedContextGraphs.get(LOCAL_ID)).toBe(initial);
       f.internals.setContextGraphSubscription(LOCAL_ID, { ...f.subscription, onChainHash: undefined }, { persist: false });
     } finally { policy.resolve(0); }
-    await expect(pending).resolves.toMatchObject({ ok: false });
+    await expect(pending).resolves.toMatchObject({ ok: false, message: expect.stringContaining('no on-chain binding') });
     expect(f.internals.subscribedContextGraphs.get(LOCAL_ID)?.onChainId).toBe(OWNED_ID);
     expect(f.save).not.toHaveBeenCalled();
     const nameRead = vi.spyOn(f.chain, 'getContextGraphNameHash').mockResolvedValue(null);
     await expect(f.internals.ensureStorageAckVmPromotion({ contextGraphId: FOREIGN_ID, swmGraphId: LOCAL_ID, operation: 'publish' }))
       .resolves.toMatchObject({ ok: false });
     expect(nameRead).toHaveBeenCalled();
+  });
+
+  it('admits chain evidence independently of a pending local recording and shares equivalent ACKs', async () => {
+    const f = await fixture(true);
+    f.internals.setContextGraphSubscription(LOCAL_ID, {
+      ...f.subscription, subscribed: true, coreHosted: false, onChainId: FOREIGN_ID,
+    }, { persist: false });
+    const policy = Promise.withResolvers<0>();
+    const gate = vi.spyOn(f.internals as BindingInternals & { readCoreHostedPublicCgAccessPolicy(id: string): Promise<0> },
+      'readCoreHostedPublicCgAccessPolicy').mockReturnValue(policy.promise);
+    const ack = () => f.internals.ensureStorageAckVmPromotion({ contextGraphId: FOREIGN_ID, swmGraphId: LOCAL_ID, operation: 'publish' });
+    const local = ack();
+    try {
+      await vi.waitFor(() => expect(gate).toHaveBeenCalledOnce());
+      f.internals.setContextGraphSubscription(LOCAL_ID, { ...f.subscription, onChainHash: undefined }, { persist: false });
+      vi.spyOn(f.chain, 'getContextGraphNameHash').mockResolvedValue(NAME_HASH);
+      vi.spyOn(f.chain, 'isContextGraphActiveOnChain').mockImplementation(async id => id !== BigInt(OWNED_ID));
+      const verified = Promise.all([ack(), ack()]);
+      await vi.waitFor(() => expect(gate).toHaveBeenCalledTimes(2));
+      policy.resolve(0);
+      await expect(local).resolves.toMatchObject({ ok: false, message: expect.stringContaining('no on-chain binding') });
+      for (const result of await verified) expect(result.ok).toBe(true);
+      expect(gate).toHaveBeenCalledTimes(2);
+      expect(f.internals.subscribedContextGraphs.get(LOCAL_ID)?.onChainId).toBe(FOREIGN_ID);
+    } finally { policy.resolve(0); }
   });
 
   it.each([false, true])('handles stale wire IDs during unverified retirement (numeric=%s)', async numeric => {

@@ -109,7 +109,7 @@ it.each(['synced', 'metaSynced'] as const)('rolls back an owned provisional row 
   expect(events).toHaveLength(1);
 });
 
-it('defers a verified rebind while the target wire-only subscription installs', async () => {
+it.each(['before', 'during'])('defers a verified rebind when wire activation starts %s retirement', async phase => {
   const { a, row } = await fixture();
   const local = '0x' + '12'.repeat(32);
   const wire = a.contextGraphNameCommitment(local);
@@ -120,7 +120,8 @@ it('defers a verified rebind while the target wire-only subscription installs', 
   a.contextGraphSubscriptionRehydrationAccountedIds.add(wire);
   vi.spyOn(a, 'vmReconcileEnabled').mockReturnValue(true);
   vi.spyOn(a, 'readCoreHostedPublicCgAccessPolicy').mockResolvedValue(0);
-  vi.spyOn(a, 'isCoreHostedGraphStillLive').mockResolvedValue(false);
+  const liveness = Promise.withResolvers<boolean>();
+  const live = vi.spyOn(a, 'isCoreHostedGraphStillLive').mockReturnValue(liveness.promise);
   vi.spyOn(a.chain, 'getContextGraphNameHash').mockResolvedValue(wire);
   a.setContextGraphSubscription(local, {
     coreHosted: true, subscribed: false, synced: true, onChainId: '5', onChainHash: local, syncMode: 'always-on',
@@ -130,13 +131,17 @@ it('defers a verified rebind while the target wire-only subscription installs', 
   a.setContextGraphSubscription(wire, {
     coreHosted: true, subscribed: false, synced: true, onChainId: '7', onChainHash: wire, syncMode: 'always-on',
   }, { persist: false });
+  const ack = () => a.ensureStorageAckVmPromotion({ contextGraphId: '7', swmGraphId: local, operation: 'publish' });
+  const pending = phase === 'during' ? ack() : undefined;
+  if (pending) await vi.waitFor(() => expect(live).toHaveBeenCalledOnce());
   const activation = a.activatePersistedContextGraphSubscriptionRecord(predecessor, { prepare: () => gate.promise });
   const provisional = a.subscribedContextGraphs.get(wire);
   try {
     expect(a.contextGraphSubscriptionActivations.isInstalling(wire)).toBe(true);
     expect(a.resolveWireOnlyContextGraphSubscription(local)?.localId).toBe(wire);
-    await expect(a.ensureStorageAckVmPromotion({ contextGraphId: '7', swmGraphId: local, operation: 'publish' }))
-      .resolves.toMatchObject({ ok: false, code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_UNAVAILABLE });
+    liveness.resolve(false);
+    await expect(pending ?? ack())
+      .resolves.toMatchObject({ ok: false, message: expect.stringContaining('being installed'), code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_UNAVAILABLE });
     expect(a.subscribedContextGraphs.get(local).onChainId).toBe('5');
     expect(a.subscribedContextGraphs.get(wire)).toBe(provisional);
   } finally { gate.resolve(); }

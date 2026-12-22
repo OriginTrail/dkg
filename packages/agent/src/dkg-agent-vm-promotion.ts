@@ -161,7 +161,7 @@ export class VmPromotionMethods extends DKGAgentBase {
     if ('ok' in binding) return binding;
     let outcome: CoreHostedPublicCgRecordOutcome;
     try {
-      const flightKey = `${request.contextGraphId}\0${request.swmGraphId ?? ''}`;
+      const flightKey = JSON.stringify([request.contextGraphId, request.swmGraphId ?? '', binding.source, binding.source === 'chain' && binding.commitment]);
       let flight = this.storageAckVmPromotionFlights.get(flightKey) as
         Promise<CoreHostedPublicCgRecordOutcome> | undefined;
       if (flight === undefined) {

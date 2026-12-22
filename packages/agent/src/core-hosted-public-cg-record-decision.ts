@@ -88,26 +88,49 @@ export type AckNamespaceEvidence =
   | { source: 'numeric' | 'local' }
   | { source: 'chain'; commitment: string };
 
+type RetiringHost = { kind: 'retire'; row: ContextGraphSub; generation: number; id: string };
+export type RetirementRead = { host: RetiringHost; live: boolean };
 type Inspection = 'already-recorded' | 'namespace-conflict' | 'binding-pending' | 'dormant' | 'activating'
-  | { row: ContextGraphSub | undefined };
+  | RetiringHost | { kind: 'write'; hosted: ContextGraphSub; bind: boolean };
 
 /** Same eligibility check before and after every asynchronous read. */
 export function inspectCoreHosting(
   existing: ContextGraphSub | undefined, id: string,
-  facts: { installing: boolean; dormant: boolean; verified: boolean; nameConflict(): boolean },
+  facts: {
+    installing: boolean; dormant: boolean; numeric: boolean; evidence?: AckNamespaceEvidence;
+    generation: number; nameConflict(): boolean; commitment(): string; wireId(name: string): string;
+  },
+  retirement?: RetirementRead,
 ): Inspection {
   if (facts.installing) return 'activating';
   if (isCoreHostedPublicCgRecorded(existing, id)) return 'already-recorded';
   if (facts.nameConflict()) return 'namespace-conflict';
   if (facts.dormant && !isAdmittedContextGraphSubscription(existing)) return 'dormant';
   if (existing?.subscribed) {
-    if (existing.onChainId === undefined && !facts.verified) return 'binding-pending';
+    if (existing.onChainId === undefined && !facts.evidence && !facts.numeric) return 'binding-pending';
     if (existing.onChainId !== undefined && existing.onChainId !== id) return 'namespace-conflict';
   }
-  return { row: existing };
-}
-
-/** A retirement read is valid only while the old binding still owns this row. */
-export function sameRetiringHost(before: ContextGraphSub, after: ContextGraphSub | undefined): after is ContextGraphSub {
-  return after !== undefined && after.onChainId === before.onChainId && isContextGraphSubscriptionStoredAgain(before, after);
+  if (retirement) {
+    const { host, live } = retirement;
+    if (!existing || host.generation !== facts.generation || existing.onChainId !== host.id
+      || !isContextGraphSubscriptionStoredAgain(host.row, existing)) return 'binding-pending';
+    if (live) return 'namespace-conflict';
+  }
+  const hosted: ContextGraphSub = existing ? { ...existing, coreHosted: true } : {
+    syncMode: 'always-on', subscribed: false, synced: false, coreHosted: true, onChainId: id,
+  };
+  if (existing?.onChainId !== undefined && existing.onChainId !== id) {
+    // A local ACK admission cannot authorize rebinding a different row.
+    if (facts.evidence?.source === 'local') return 'binding-pending';
+    if (!retirement) return { kind: 'retire', row: existing, id: existing.onChainId, generation: facts.generation };
+    if (facts.numeric) delete hosted.onChainHash;
+    else {
+      const target = facts.commitment();
+      if (facts.evidence?.source === 'chain') {
+        if (facts.evidence.commitment !== target) return 'binding-pending';
+        hosted.onChainHash = target;
+      } else if (hosted.onChainHash && facts.wireId(hosted.onChainHash) !== target) return 'binding-pending';
+    }
+  }
+  return { kind: 'write', hosted, bind: existing !== undefined };
 }
