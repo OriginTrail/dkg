@@ -272,7 +272,7 @@ export class VmPublishIntentMethods extends DKGAgentBase {
   async preflightQueuedKnowledgeAssetVmPublishExecution(
     this: DKGAgent,
     inputRequest: KnowledgeAssetVmPublishRequest,
-    opts?: { publisherOverride?: DKGPublisher },
+    opts?: { publisherOverride?: DKGPublisher; targetMetaGraphUri?: string },
   ): Promise<AsyncKnowledgeAssetVmPublishPreflightResult> {
     const { graphScopedRequest: request } = admitQueuedCatalogPublicationV1(this, inputRequest);
     if (!request) throw new LegacyKnowledgeAssetReadOnlyError();
@@ -329,6 +329,7 @@ export class VmPublishIntentMethods extends DKGAgentBase {
       // A policy-only update can reuse its predecessor's content root.
       const current = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(this.store, {
         contextGraphId: request.contextGraphId, ual: queuedScope.ual,
+        targetMetaGraphUri: request.vmCurrentAssertion ? undefined : opts?.targetMetaGraphUri,
       });
       if (current.state !== 'confirmed' || current.envelope.subGraphName !== request.subGraphName
         || bareRoot(ethers.hexlify(current.envelope.merkleRoot)) !== queuedSealBare) {

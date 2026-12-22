@@ -13,7 +13,7 @@ import { makeSwmSyncHarness } from './_helpers/swm-sync-harness.js';
 import { createAgent, CG_ID, ENTITY_BASE, registerGraph, writeDraft, shareReady } from './_helpers/memory-layers.js';
 
 describe('rootless graph-scoped KA lifecycle', () => {
-  it('async VM publish no-ops when the queued seal is already current in VM', async () => {
+  it.each([undefined, 'urn:test:other-metadata'])('async VM publish no-ops when the queued seal is already current in VM (%s)', async targetMetaGraphUri => {
     const agent = await createAgent('QueuedAsyncVmAlreadyPublishedBot');
     await registerGraph(agent, 'Queued Async VM Already Published E2E');
 
@@ -28,15 +28,19 @@ describe('rootless graph-scoped KA lifecycle', () => {
     const executor = vi.fn(async () => {
       throw new Error('executor should not run for already-published queued intent');
     });
-    const preflight = vi.fn(async ({ request }) =>
-      agent.preflightQueuedKnowledgeAssetVmPublishExecution(request),
+    const preflight = vi.fn(async ({ request, targetMetaGraphUri: destination }) =>
+      agent.preflightQueuedKnowledgeAssetVmPublishExecution(request, { targetMetaGraphUri: destination }),
     );
     const asyncPublisher = new TripleStoreAsyncLiftPublisher((agent as any).store, {
+      resolvedSliceOverrides: { targetMetaGraphUri },
       knowledgeAssetVmPublishHandler: { preflight, execute: executor },
     });
     const jobId = await asyncPublisher.enqueueKnowledgeAssetVmPublish(intent);
 
-    const syncPublish = await agent.publishFromFinalizedAssertion(CG_ID, name);
+    const syncPublish = targetMetaGraphUri ? await agent.publishQueuedKnowledgeAssetVmPublish(intent, {
+      quads: [{ subject: root, predicate: 'http://schema.org/name', object: '"Already Published"', graph: '' }],
+      publisherPeerId: 'custom-metadata', targetMetaGraphUri,
+    }) : await agent.publishFromFinalizedAssertion(CG_ID, name);
     expect(syncPublish.status).toBe('confirmed');
 
     const processed = await asyncPublisher.processNext('wallet-1');

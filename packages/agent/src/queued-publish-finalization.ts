@@ -71,6 +71,7 @@ type FinalizationAgentMethod =
 type FinalizationAgentCapabilities = {
   readonly [Method in FinalizationAgentMethod]: OmitThisParameter<DKGAgent[Method]>;
 } & {
+  readonly store: DKGAgent['store'];
   readonly gossip: Pick<DKGAgent['gossip'], 'publish'>;
 };
 
@@ -183,16 +184,16 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
     }
     const priorAssertion = operationPlan.kind === 'update' ? operationPlan.vmCurrentAssertion : undefined;
     const stamp: Parameters<DKGPublisher['stampQueuedPublication']>[3] = async (preserveDraft, newerRoot, inheritedRoots, retirement) => {
+      if (retirement === 'defer') {
+        await rememberQueuedPredecessor(agent.store, {
+          target, root: request.sealMerkleRoot, prior: priorAssertion, publishedUal: result.ual,
+        });
+      }
       await agent._stampQueuedKnowledgeAssetVmPublishedLifecycle(request, result.ual, {
         ...(inheritedRoots ? { inheritedRoots } : {}),
         packedKaId: packedKaId ?? seal.reservedKaId ?? result.onChainResult?.kaId ?? result.kaId,
         priorAssertion, ...(newerRoot ? { merkleRoot: newerRoot, retireOvertakenShare: retirement === 'retire' } : {}), preserveDraft,
       });
-      if (retirement === 'defer') {
-        rememberQueuedPredecessor(agent, {
-          target, root: request.sealMerkleRoot, prior: priorAssertion, publishedUal: result.ual, packedKaId,
-        });
-      }
     };
     await required(() => publisher.stampQueuedPublication(target, request.sealMerkleRoot, priorAssertion, stamp),
       `Failed to stamp queued VM lifecycle marker for <${lifecycleUri}>`, 'lifecycleStamp');

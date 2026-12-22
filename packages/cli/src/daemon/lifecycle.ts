@@ -865,10 +865,10 @@ export function createKnowledgeAssetVmPublishHandler(agent: DKGAgent): Knowledge
   };
   return {
     execute,
-    preflight: ({ request, publisher }) =>
+    preflight: ({ request, publisher, targetMetaGraphUri }) =>
       agent.preflightQueuedKnowledgeAssetVmPublishExecution(
         request,
-        publisher ? { publisherOverride: publisher } : undefined,
+        targetMetaGraphUri ? { publisherOverride: publisher, targetMetaGraphUri } : publisher ? { publisherOverride: publisher } : undefined,
       ),
     finalizeRecovered: (input: AsyncKnowledgeAssetVmPublishRecoveryInput) =>
       agent.finalizeRecoveredQueuedKnowledgeAssetVmPublish(input),

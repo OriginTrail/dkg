@@ -18,7 +18,7 @@ import { createPromoteRetryableFailure, rejectUserAuthoredProtocolMetadata } fro
 import { isTransientInventorySignerFailure } from './internal/promote/share-inventory-signing-capability.js';
 import { resolvePromoteRecipientsWithinBound } from './internal/promote/assertion-promote-precommit.js';
 import { withRecoveryVmRead } from './internal/catalog-vm-read.js';
-import { takeQueuedPredecessor } from './internal/staged-update-retirement.js';
+import { recoverQueuedPredecessors } from './internal/staged-update-retirement.js';
 import { retireLegacySwmAfterConfirmedLocalPublish } from './queued-publish-finalization.js';
 
 /**
@@ -2280,23 +2280,10 @@ export class PublishMethods extends DKGAgentBase {
         publisherUpdateOptions,
       );
     if (result.status === 'confirmed' && direct) {
-      try {
-        const previous = takeQueuedPredecessor(this, contextGraphId, opts.subGraphName, updateScope);
-        if (previous) {
-          const { target, root, prior, packedKaId, publishedUal } = previous;
-          await this.publisher.stampQueuedPublication(target, root, prior, async (preserveDraft, newerRoot, inheritedRoots, retirement) => {
-            if (!newerRoot) throw new Error('Expected the confirmed direct update');
-            await this.publishedNamedKaVmLifecycleWriter({
-              contextGraphId, agentAddress: target.agentAddress, name: target.name, subGraphName: target.subGraphName,
-              publishedUal, packedKaId, priorAssertion: prior, merkleRoot: newerRoot,
-              preserveDraft, inheritedRoots, retireOvertakenShare: retirement === 'retire',
-            });
-          }, undefined, true);
-        }
-      } catch (error) {
-        // A local cleanup failure must never prompt a second broadcast.
-        this.log.warn(ctx, `Queued predecessor retirement after direct confirmation failed: ${String(error)}`);
-      }
+      await recoverQueuedPredecessors({
+        store: this.store, publisher: this.publisher, write: this.publishedNamedKaVmLifecycleWriter,
+        warn: message => this.log.warn(ctx, message),
+      }, { contextGraphId, subGraphName: opts.subGraphName, ual: updateScope.ual });
     }
     this.log.info(ctx, `Update complete — status=${result.status}`);
 

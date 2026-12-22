@@ -6306,10 +6306,12 @@ export class DKGPublisher implements Publisher {
     target: QueuedPublicationTarget, root: string, prior: string | undefined,
     write: (preserveDraft: boolean, newerRoot?: string, inherited?: { wm?: string; swm?: string }, retirement?: 'defer' | 'retire') => Promise<void>,
     recovery?: SupersededRecovery,
-    retirementOnly = false,
+    retirementOnly?: { onSuccessor: () => void },
   ): Promise<void> {
-    return this.withPublishedShareState(target, (newerShare, _, _alias, headVersion) => withCurrentConfirmation(this.store, target, root, async (newerRoot, newerVersion) => {
-      if (retirementOnly && (!newerRoot || newerVersion !== BigInt(target.graphScope.assertionVersion) + 1n)) return;
+    return this.withPublishedShareState(target, (newerShare, corrupt, _alias, headVersion) => withCurrentConfirmation(this.store, target, root, async (newerRoot, newerVersion) => {
+      if (retirementOnly && corrupt) throw corrupt;
+      // Retain the obligation until the workspace has caught up to a newer confirmation.
+      if (retirementOnly && (!newerVersion || !headVersion || BigInt(headVersion) < newerVersion)) return;
       const { contextGraphId, name, agentAddress, subGraphName } = target;
       const { bindings } = await preflight(recovery, () => readAssertionLifecycleRecord(this.store, contextGraphId, agentAddress, name, subGraphName));
       const decision = queuedStamp(target, { root, prior, newerRoot, newerVersion, newerShare, headVersion },
@@ -6317,7 +6319,8 @@ export class DKGPublisher implements Publisher {
           const values = bindings.filter(row => row.p === predicate);
           if (values.length > 1) throw new Error(`Ambiguous lifecycle pointer for ${name}: ${predicate}`);
           return stripSparqlLiteral(values[0]?.o);
-        }, !!recovery || retirementOnly);
+        }, !!recovery || !!retirementOnly);
+      retirementOnly?.onSuccessor();
       if (!decision) return;
       if (decision.stagedSuccessor) return write(true, undefined, decision.inherited, 'defer');
       if (decision.inherited) return write(true, newerRoot, decision.inherited);
@@ -6328,7 +6331,7 @@ export class DKGPublisher implements Publisher {
       const subject = contextGraphAssertionUri(contextGraphId, agentAddress, name, subGraphName);
       const archived = this.assertionRecoverySealSubject(contextGraphId, name, agentAddress, subGraphName);
       const active = await preflight(recovery, async () => retirementSeal(this.store, target, root, subject, archived,
-        await this.loadAssertionSeals(contextGraphId, name, agentAddress, subGraphName), !!recovery));
+        await this.loadAssertionSeals(contextGraphId, name, agentAddress, subGraphName), !!recovery || !!retirementOnly));
       if (!active) return recovery || retirementOnly ? undefined : write(true, newerRoot);
       // Stage the recoverable copy first. The exact active seal is the last
       // thing retired, so an interrupted stamp can safely replay every step.

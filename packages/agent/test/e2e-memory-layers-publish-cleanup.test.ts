@@ -1,8 +1,10 @@
-import { GraphManager, PrivateContentStore } from '@origintrail-official/dkg-storage';
+import { GraphManager, OxigraphStore, PrivateContentStore } from '@origintrail-official/dkg-storage';
 import { HARDHAT_KEYS } from '../../chain/test/evm-test-context.js';
 import { computeFlatKCRootV10, swmKaWriteLockKey, withKeyedLocks } from '@origintrail-official/dkg-publisher';
 import { AUTHOR_SCHEME_VERSION_V1, buildUpdateAuthorAttestationTypedData, createGraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
 import { describe, it, expect, vi } from 'vitest';
+import { applyPublishedNamedKaVmLifecycle, type PublishedNamedKaVmLifecycleInput } from '../src/named-ka-vm-lifecycle.js';
+import { recoverQueuedPredecessors } from '../src/internal/staged-update-retirement.js';
 import { recipientCleanupFor } from '../src/internal/recipient-cleanup.js';
 import { buildKnowledgeAssetUal } from '@origintrail-official/dkg-chain';
 import { ethers } from 'ethers';
@@ -110,7 +112,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
     await expectSharedNames(agent, retainedRoot, 1);
   }, 60_000);
 
-  it.each(['initial', 'update', 'restore', 'replay', 'partial', 'signature', 'staged', 'rejected', 'early-rejection', 'settled', 'settled-missing', 'draft-recovery', 'lagging', 'lagging-draft', 'duplicate'])('publishes the next named update after direct confirmation overtakes %s', async mode => {
+  it.each(['initial', 'update', 'restore', 'replay', 'partial', 'signature', 'staged', 'restart', 'archive-failure', 'rejected', 'early-rejection', 'settled', 'settled-missing', 'draft-recovery', 'draft-recovery-ordered', 'lagging', 'lagging-draft', 'duplicate'])('publishes the next named update after direct confirmation overtakes %s', async mode => {
     const agent = await createAgent('DirectOvertake');
     await registerGraph(agent, 'Overtaken creation');
     const name = 'direct-after-initial';
@@ -124,7 +126,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
       },
     });
     const lagging = mode === 'lagging' || mode === 'lagging-draft';
-    const isUpdate = mode === 'update' || mode === 'restore' || mode === 'draft-recovery';
+    const isUpdate = mode === 'update' || mode === 'restore' || mode.startsWith('draft-recovery');
     const initialRoot = intent.sealMerkleRoot.replace(/^0x/, '');
     if (isUpdate) {
       expect((await processIntent(queue, intent)).processed?.status).toBe('finalized');
@@ -164,7 +166,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
       }
       return remove(rows);
     }) : undefined;
-    const skipStamp = mode === 'draft-recovery' || mode === 'settled-missing';
+    const skipStamp = mode.startsWith('draft-recovery') || mode === 'settled-missing';
     const unstamped = skipStamp
       ? vi.spyOn(agent.publisher, 'stampQueuedPublication').mockResolvedValueOnce(undefined) : undefined;
     const pending = processIntent(queue, intent);
@@ -173,13 +175,32 @@ describe('rootless graph-scoped KA lifecycle', () => {
     const liveRoot = ethers.hexlify(expectedNewMerkleRoot).slice(2);
     const sendUpdate = agent.publisher.updateKnowledgeAssetFromStagedSharedWorkingMemoryV1.bind(agent.publisher);
     const rejected = mode === 'rejected' || mode === 'early-rejection';
-    const staged = mode === 'staged' || rejected
+    const recoverPending = () => recoverQueuedPredecessors({
+      store: agent.store, publisher: agent.publisher, write: (value) => applyPublishedNamedKaVmLifecycle(agent.store, value),
+      warn: message => { throw new Error(message); },
+    });
+    const marker = () => agent.store.query('ASK { GRAPH <urn:dkg:publisher:pending-retirement> { ?s ?p ?o } }');
+    const deferred = mode === 'staged' || mode === 'restart' || mode === 'archive-failure';
+    const archive = agent.store.insert.bind(agent.store);
+    let failedArchive = false;
+    const rejectArchive = mode === 'archive-failure' || mode === 'restart' ? vi.spyOn(agent.store, 'insert').mockImplementation(async (rows, ...args) => {
+      if (rows.some(row => row.subject === subject + '/_recovery_seal')) {
+        failedArchive = true;
+        throw new Error('failed archive write');
+      }
+      return archive(rows, ...args);
+    }) : undefined;
+    const staged = deferred || rejected
       ? vi.spyOn(agent.publisher, 'updateKnowledgeAssetFromStagedSharedWorkingMemoryV1')
         .mockImplementationOnce(async (...args) => {
           if (mode === 'early-rejection') throw new Error('direct update rejected before broadcast');
           // The graph is already staged. Let the older queue job finish before confirmation.
           release?.();
           expect((await pending).processed?.status).toBe('finalized');
+          if (mode === 'restart') {
+            await recoverPending();
+            expect(await marker()).toMatchObject({ value: true });
+          }
           if (mode === 'rejected') throw new Error('direct update rejected before broadcast');
           return sendUpdate(...args);
         })
@@ -281,6 +302,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
       if (updateAttempt) expect((await updateAttempt).status).toBe('confirmed');
       if (staged) expect(staged).toHaveBeenCalledOnce();
     } finally {
+      rejectArchive?.mockRestore();
       staged?.mockRestore();
       delay.mockRestore();
       release?.();
@@ -290,8 +312,24 @@ describe('rootless graph-scoped KA lifecycle', () => {
     const { processed } = await pending;
     if (mode === 'settled' || skipStamp || lagging) {
       if (skipStamp) {
+        const lifecycle = assertionLifecycleUri(CG_ID, owner, name);
+        if (isUpdate) {
+          for (const pointer of ['wmCurrentAssertion', 'swmCurrentAssertion']) {
+            await agent.store.deleteByPattern({ graph: contextGraphMetaUri(CG_ID), subject: lifecycle,
+              predicate: 'http://dkg.io/ontology/' + pointer });
+          }
+          if (mode === 'draft-recovery-ordered') {
+            (agent as any).publishedNamedKaVmLifecycleWriter = (input: PublishedNamedKaVmLifecycleInput) =>
+              applyPublishedNamedKaVmLifecycle(agent.store, input);
+          }
+        }
         await replayConfirmed(agent, intent, processed);
         const after = await agent.assertion.history(CG_ID, name);
+        if (isUpdate) {
+          expect(after.wmCurrentAssertion).toBe(initialRoot);
+          expect(after.swmCurrentAssertion).toBe(initialRoot);
+          await agent.assertion.write(CG_ID, name, [{ ...quad, object: '"still editable"' }]);
+        }
         expect(after.memoryLayer).toBe(MemoryLayer.WorkingMemory);
         expect(after.vmCurrentAssertion).toBe(liveRoot);
       }
@@ -342,8 +380,35 @@ describe('rootless graph-scoped KA lifecycle', () => {
       expect(await hasSeal(contextGraphMetaUri(CG_ID), subject)).toMatchObject({ value: false });
       expect(await hasSeal(contextGraphPrivateUri(CG_ID), subject + '/_recovery_seal')).toMatchObject({ value: true });
     } else expect(processed?.status).toBe('finalized');
+    if (mode === 'restart') {
+      // Recreate the store with only persisted quads. No publisher, queue or
+      // agent identity from the failed process is available to startup repair.
+      expect(failedArchive).toBe(true);
+      expect(await marker()).toMatchObject({ value: true });
+      const store = new OxigraphStore();
+      for (const graph of await agent.store.listGraphs()) {
+        const data = await agent.store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${graph}> { ?s ?p ?o } }`);
+        if (data.type !== 'quads') throw new Error('Expected graph contents');
+        await store.insert(data.quads.map(q => ({ ...q, graph })));
+      }
+      const restarted = await createAgent('RestartedPublisher', { store });
+      expect(await store.query('ASK { GRAPH <urn:dkg:publisher:pending-retirement> { ?s ?p ?o } }')).toMatchObject({ value: false });
+      expect(await store.query(`ASK { GRAPH <${contextGraphMetaUri(CG_ID)}> {
+        <${subject}> <http://dkg.io/ontology/assertionMerkleRoot> ?v } }`)).toMatchObject({ value: false });
+      expect((await restarted.assertion.history(CG_ID, name, { agentAddress: owner })).vmCurrentAssertion).toBe(liveRoot);
+      expect(await restarted.publisher.hasSwmShareComplete(CG_ID, name, owner)).toBe(false);
+      return;
+    }
+    if (mode === 'archive-failure') {
+      expect(failedArchive).toBe(true);
+      expect(await marker()).toMatchObject({ value: true });
+      expect(await hasSeal(contextGraphMetaUri(CG_ID), subject)).toMatchObject({ value: true });
+      await recoverPending();
+      await recoverPending();
+    }
     const history = await agent.assertion.history(CG_ID, name);
-    if (mode === 'staged') {
+    if (deferred) {
+      expect(await marker()).toMatchObject({ value: false });
       expect.soft(await hasSeal(contextGraphMetaUri(CG_ID), subject)).toMatchObject({ value: false });
       expect.soft(await agent.publisher.hasSwmShareComplete(CG_ID, name, owner)).toBe(false);
     }

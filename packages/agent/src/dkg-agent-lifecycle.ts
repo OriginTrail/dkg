@@ -1,3 +1,4 @@
+import { recoverQueuedPredecessors } from './internal/staged-update-retirement.js';
 import { SwmCatchupRounds } from './sync/swm-catchup-rounds.js';
 import { runSyncSendAttempt } from './sync/send-attempt.js';
 import { backgroundWorkRetirementOf } from './background-work-retirement.js';
@@ -1533,6 +1534,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         );
       }
       await this.prepareFinalizationRecoveryStore();
+      await recoverQueuedPredecessors({ store: this.store, publisher: this.publisher,
+        write: this.publishedNamedKaVmLifecycleWriter, warn: message => this.log.warn(ctx, message) });
       // One-shot resident-poison sweep (OT-RFC-56 §4.4) — BEFORE networking,
       // so the local store is clean before this node serves or syncs anything.
       // Marker-gated (runs once per data dir), never throws, no-op on stores
