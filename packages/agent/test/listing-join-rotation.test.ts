@@ -18,10 +18,10 @@ describe('listing join rotation', () => {
       },
       getOwnCgMetaFacts: async (id: string) => projectedMeta(id),
     };
-    const listing = new ListingJoinState(2, { ...owner, getApprovedAgent: id => approvals.get(id) });
+    const listing = new ListingJoinState(2, owner);
     try {
       for (let pass = 0; pass < 3; pass++) {
-        const read = listing.enrich(rows, CALLER_ADDRESS, 100);
+        const read = listing.enrich(id => approvals.get(id), rows, CALLER_ADDRESS, 100);
         await vi.advanceTimersByTimeAsync(100);
         const { annotated, complete } = await read;
         expect(complete).toBe(false);
@@ -39,7 +39,6 @@ describe('listing join rotation', () => {
     const rows = ['a', 'b', 'c'].map(id => ({ id, callerInvolved: false }));
     const starts: string[] = [];
     const listing = new ListingJoinState(2, {
-      getApprovedAgent: () => CALLER_ADDRESS,
       readRequesterJoinRequestState: async id => {
         starts.push(id);
         await new Promise(resolve => setTimeout(resolve, id === 'a' ? 300 : id === 'b' ? 150 : 120));
@@ -50,7 +49,7 @@ describe('listing join rotation', () => {
     try {
       for (const first of ['a', 'c']) {
         starts.length = 0;
-        const read = listing.enrich(rows, CALLER_ADDRESS, 200);
+        const read = listing.enrich(() => CALLER_ADDRESS, rows, CALLER_ADDRESS, 200);
         await vi.advanceTimersByTimeAsync(200);
         const result = await read;
         expect(starts[0]).toBe(first);
@@ -66,7 +65,6 @@ describe('listing join rotation', () => {
     vi.useFakeTimers();
     const starts: string[] = [];
     const listing = new ListingJoinState(1, {
-      getApprovedAgent: () => CALLER_ADDRESS,
       readRequesterJoinRequestState: async id => {
         starts.push(id);
         await new Promise(resolve => setTimeout(resolve, id === 'a' ? 80 : 190));
@@ -77,7 +75,7 @@ describe('listing join rotation', () => {
     const rows = ['a', 'b'].map(id => ({ id, callerInvolved: false }));
     try {
       for (let pass = 0; pass < 3; pass++) {
-        const pending = listing.enrich(rows, CALLER_ADDRESS, 200);
+        const pending = listing.enrich(() => CALLER_ADDRESS, rows, CALLER_ADDRESS, 200);
         await vi.advanceTimersByTimeAsync(200);
         const { annotated } = await pending;
         expect(annotated.map(row => row.id)).toEqual(['a', 'b']);
@@ -94,7 +92,6 @@ describe('listing join rotation', () => {
     const rows = ['a', 'b', 'c'].map(id => ({ id, callerInvolved: false }));
     const starts: string[] = [];
     const listing = new ListingJoinState(1, {
-      getApprovedAgent: () => CALLER_ADDRESS,
       readRequesterJoinRequestState: async id => {
         starts.push(id);
         await new Promise(resolve => setTimeout(resolve, id === 'a' ? 110 : id === 'b' ? 200 : 1));
@@ -105,7 +102,7 @@ describe('listing join rotation', () => {
     try {
       let approved = false;
       for (let i = 0; i < 6; i++) {
-        const pending = listing.enrich(rows, CALLER_ADDRESS, 100);
+        const pending = listing.enrich(() => CALLER_ADDRESS, rows, CALLER_ADDRESS, 100);
         await vi.advanceTimersByTimeAsync(100);
         const { annotated } = await pending;
         expect(annotated.map(row => row.id)).toEqual(['a', 'b', 'c']);
@@ -128,7 +125,7 @@ describe('listing join rotation', () => {
     const rows = ['slow', 'fast'].map(id => ({ id, callerInvolved: false }));
     const starts: string[] = [];
     const listing = new ListingJoinState(2, {
-      store, getApprovedAgent: () => CALLER_ADDRESS,
+      store,
       readRequesterJoinRequestState: async id => {
         starts.push(id);
         if (id === 'slow') await new Promise(resolve => setTimeout(resolve, 110));
@@ -136,7 +133,7 @@ describe('listing join rotation', () => {
       },
       getOwnCgMetaFacts: async id => projectedMeta(id),
     });
-    const run = () => listing.enrich(rows, CALLER_ADDRESS, 100, 'same');
+    const run = () => listing.enrich(() => CALLER_ADDRESS, rows, CALLER_ADDRESS, 100, 'same');
     try {
       const first = run();
       await vi.advanceTimersByTimeAsync(110);
@@ -159,10 +156,10 @@ describe('listing join rotation', () => {
       elapsed += 40;
       return { status: 'approved', requestGeneration: '1' };
     });
-    const listing = new ListingJoinState(1, { getApprovedAgent: () => CALLER_ADDRESS,
+    const listing = new ListingJoinState(1, {
       readRequesterJoinRequestState: requester, getOwnCgMetaFacts: metadata });
     try {
-      const { annotated, complete } = await listing.enrich(rows, CALLER_ADDRESS, 100);
+      const { annotated, complete } = await listing.enrich(() => CALLER_ADDRESS, rows, CALLER_ADDRESS, 100);
       expect(complete).toBe(false);
       expect(requester).toHaveBeenCalledTimes(3);
       expect(metadata).toHaveBeenCalledTimes(2);
@@ -175,7 +172,6 @@ describe('listing join rotation', () => {
     const times = new Map([['a', 150], ['b', 60], ['c', 55], ['d', 20]]);
     const rows = [...times.keys()].map(id => ({ id, callerInvolved: false }));
     const listing = new ListingJoinState(2, {
-      getApprovedAgent: () => CALLER_ADDRESS,
       readRequesterJoinRequestState: async id => {
         await new Promise(resolve => setTimeout(resolve, times.get(id)));
         return { status: 'approved', requestGeneration: '1' };
@@ -184,7 +180,7 @@ describe('listing join rotation', () => {
     });
     try {
       for (let pass = 0; pass < 4; pass++) {
-        const read = listing.enrich(rows, CALLER_ADDRESS, 100, 'filter');
+        const read = listing.enrich(() => CALLER_ADDRESS, rows, CALLER_ADDRESS, 100, 'filter');
         await vi.advanceTimersByTimeAsync(100);
         const { annotated } = await read;
         expect(annotated.map(row => row.id)).toEqual([...times.keys()]);
@@ -198,7 +194,6 @@ describe('listing join rotation', () => {
     vi.useFakeTimers();
     const starts: string[] = [];
     const listing = new ListingJoinState(2, {
-      getApprovedAgent: () => CALLER_ADDRESS,
       readRequesterJoinRequestState: async id => {
         starts.push(id);
         await new Promise(resolve => setTimeout(resolve, id === 'a' ? 180 : 80));
@@ -206,7 +201,7 @@ describe('listing join rotation', () => {
       },
       getOwnCgMetaFacts: async id => projectedMeta(id),
     });
-    const run = (ids: string[], ms: number) => listing.enrich(ids.map(id => ({ id, callerInvolved: false })),
+    const run = (ids: string[], ms: number) => listing.enrich(() => CALLER_ADDRESS, ids.map(id => ({ id, callerInvolved: false })),
       CALLER_ADDRESS, ms, 'same-filter');
     try {
       const first = run(['a'], 200);

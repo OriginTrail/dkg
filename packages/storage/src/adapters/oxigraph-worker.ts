@@ -164,7 +164,8 @@ type WorkerLifecycle =
 const TERMINAL: ReadonlySet<WorkerLifecycle> = new Set<WorkerLifecycle>(['closed', 'gave_up', 'in_memory_lost']);
 
 export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter {
-  readonly [retainedReads] = new RetainedReads();
+  private readonly readTracker = new RetainedReads();
+  readonly [retainedReads] = this.readTracker.run.bind(this.readTracker);
   readonly atomicSparqlModify = true as const;
   readonly readGraphCapabilities = OXIGRAPH_WORKER_READ_GRAPH_CAPABILITIES;
   readonly graphEnumerationVisibility = storeGraphEnumerationVisibility;
@@ -676,7 +677,7 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
       // A retained plan waits for the reply or worker exit. The query
       // itself still reports its first timeout or cancellation promptly.
       let release: (() => void) | undefined;
-      if (method === 'query') this[retainedReads].current()?.(new Promise<void>(done => { release = done; }));
+      if (method === 'query') this.readTracker.current()?.(new Promise<void>(done => { release = done; }));
       const retire = () => { this.pending.delete(id); cleanup(); release?.(); };
       const fail = (error: Error) => { retire(); reject(error); };
       const detach = (error: Error) => {

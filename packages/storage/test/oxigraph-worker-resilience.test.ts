@@ -58,6 +58,7 @@ function abortDuringListenerRegistration(message: string): AbortSignal {
   let aborted = false;
   let reason: Error | undefined;
   return {
+    throwIfAborted() { if (aborted) throw reason; },
     get aborted() {
       return aborted;
     },
@@ -317,7 +318,8 @@ describe('OxigraphWorkerStore resilience', { timeout: 60_000 }, () => {
       const worker: Worker = Reflect.get(store, 'worker');
       const post = vi.spyOn(worker, 'postMessage');
       const signal = abortDuringListenerRegistration('listener registration aborted');
-      await expect(withRetainedQueryReads(store, () => store.query(BUSY_QUERY, { signal }))).rejects.toThrow(/listener registration aborted/);
+      await expect(withRetainedQueryReads(store, () => store.query(BUSY_QUERY, { signal }), { signal })).rejects.toThrow(/listener registration aborted/);
+      expect(signal.aborted).toBe(true);
       expect(post).not.toHaveBeenCalled();
       expect(Reflect.get(store, 'pending').size).toBe(0);
       post.mockRestore();

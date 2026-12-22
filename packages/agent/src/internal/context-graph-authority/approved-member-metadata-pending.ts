@@ -28,7 +28,7 @@ import {
   DKG_ONTOLOGY,
   type OperationContext,
 } from '@origintrail-official/dkg-core';
-import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
+import type { Quad } from '@origintrail-official/dkg-storage';
 
 import { hasAuthoritativePrivateMetaDefinition } from '../../context-graph-private-meta-proof.js';
 import { hasAuthoritativePublicMetaDefinition } from '../../context-graph-public-meta-proof.js';
@@ -41,17 +41,8 @@ import { createContextGraphAuthorityError } from './context-graph-authority.js';
 export const APPROVED_METADATA_PENDING_JOIN_STATE = 'approved-metadata-pending' as const;
 
 /** What the pending state reads and changes of the agent. */
-export type JoinQueries = Pick<ApprovedMemberMetadataAgent, 'readRequesterJoinRequestState' | 'getOwnCgMetaFacts'> & { readonly store?: TripleStore };
-export type JoinReads = JoinQueries & { getApprovedAgent(id: string): string | undefined };
-
-export function approvalReads(queries: JoinQueries, getApprovedAgent: JoinReads['getApprovedAgent']): JoinReads {
-  return {
-    get store() { return queries.store; },
-    getApprovedAgent,
-    readRequesterJoinRequestState: (...args) => queries.readRequesterJoinRequestState(...args),
-    getOwnCgMetaFacts: (...args) => queries.getOwnCgMetaFacts(...args),
-  };
-}
+export type JoinQueries = Pick<ApprovedMemberMetadataAgent, 'readRequesterJoinRequestState' | 'getOwnCgMetaFacts'>;
+export type ApprovedAgent = (id: string) => string | undefined;
 
 interface ApprovedMemberMetadataAgent {
   readonly localApprovedAgentByCG: Map<string, string>;
@@ -116,7 +107,7 @@ export async function isApprovedMemberMetadataConfirmed(
  * state the member's delegation in it is in.
  */
 async function ownMetadataNamesMember(
-  agent: JoinReads,
+  agent: JoinQueries,
   contextGraphId: string,
   agentAddress: string,
   signal?: AbortSignal,
@@ -141,27 +132,27 @@ export async function readApprovedMemberMetadataPending(
   signal?: AbortSignal,
 ): Promise<ApprovedMemberMetadataPending | undefined> {
   const agent = agentObject as ApprovedMemberMetadataAgent;
-  const reads = approvalReads(agent, id => agent.localApprovedAgentByCG?.get(id));
-  const approved = approvalCandidate(reads, contextGraphId, agentAddress);
+  const wallet: ApprovedAgent = id => agent.localApprovedAgentByCG?.get(id);
+  const approved = approvalCandidate(wallet, contextGraphId, agentAddress);
   if (approved === undefined) return undefined;
-  return readCandidate(reads, contextGraphId, approved, signal);
+  return readCandidate(agent, wallet, contextGraphId, approved, signal);
 }
 
-export function approvalCandidate(owner: JoinReads, id: string, caller?: string): string | undefined {
-  const address = owner.getApprovedAgent(id)?.toLowerCase();
+export function approvalCandidate(wallet: ApprovedAgent, id: string, caller?: string): string | undefined {
+  const address = wallet(id)?.toLowerCase();
   return caller === undefined || caller.toLowerCase() === address ? address : undefined;
 }
 
 export async function readCandidate(
-  agent: JoinReads, contextGraphId: string, approved: string, signal?: AbortSignal, checkTime?: () => void,
+  agent: JoinQueries, wallet: ApprovedAgent, contextGraphId: string, approved: string, signal?: AbortSignal, checkTime?: () => void,
 ): Promise<ApprovedMemberMetadataPending | undefined> {
   checkTime?.();
-  if (approvalCandidate(agent, contextGraphId, approved) !== approved) throw new Error('Approval changed before join read');
+  if (approvalCandidate(wallet, contextGraphId, approved) !== approved) throw new Error('Approval changed before join read');
   const request = await agent.readRequesterJoinRequestState(contextGraphId, approved, signal);
   checkTime?.();
   if (request?.status !== 'approved') return undefined;
   const named = await ownMetadataNamesMember(agent, contextGraphId, approved, signal);
-  if (approvalCandidate(agent, contextGraphId, approved) !== approved) throw new Error('Approval changed during join read');
+  if (approvalCandidate(wallet, contextGraphId, approved) !== approved) throw new Error('Approval changed during join read');
   if (named) return undefined;
   return {
     agentAddress: approved,

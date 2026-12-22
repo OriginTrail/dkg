@@ -223,7 +223,8 @@ export interface SparqlHttpStoreOptions {
 }
 
 export class SparqlHttpStore implements TripleStore, BoundedQueryResponseCapability, ReadGraphCapableAdapter {
-  readonly [retainedReads] = new RetainedReads();
+  private readonly readTracker = new RetainedReads();
+  readonly [retainedReads] = this.readTracker.run.bind(this.readTracker);
   readonly queryResponseLimitMode = 'pre-materialization' as const;
   readonly writeRevisionCoverage = 'process-local' as const;
   readonly graphEnumerationVisibility = storeGraphEnumerationVisibility;
@@ -564,7 +565,7 @@ export class SparqlHttpStore implements TripleStore, BoundedQueryResponseCapabil
     // read and thrown away up to a small budget (a short answer shows the server
     // finished; a long one is streaming, so it is cancelled and its recovery
     // stays retained), see `relayAnswer`.
-    const retain = this[retainedReads].current();
+    const retain = this.readTracker.current();
     const detach = policy.kind === 'detach-on-caller-abort'
       // A retained listing also owns generic requests through the HTTP
       // answer or transport deadline. Only managed stores can be restarted.

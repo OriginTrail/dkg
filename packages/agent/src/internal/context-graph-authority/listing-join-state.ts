@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { StorePriorityScheduler, withRetainedQueryReads } from '@origintrail-official/dkg-storage';
+import { type TripleStore, StorePriorityScheduler, withRetainedQueryReads } from '@origintrail-official/dkg-storage';
 import { runBoundedOperation } from '../../bounded-operation.js';
-import { approvalCandidate, readCandidate, APPROVED_METADATA_PENDING_JOIN_STATE, approvalReads, type JoinQueries, type JoinReads } from './approved-member-metadata-pending.js';
+import { approvalCandidate, readCandidate, APPROVED_METADATA_PENDING_JOIN_STATE, type JoinQueries, type ApprovedAgent } from './approved-member-metadata-pending.js';
 
+type ListingOwner = JoinQueries & { readonly store?: TripleStore };
 type ListingRow = { readonly id: string; readonly callerInvolved?: boolean };
 type Enriched<Row> = Row & { joinState?: typeof APPROVED_METADATA_PENDING_JOIN_STATE };
 
@@ -21,21 +22,22 @@ class ListingRotation {
     this.progress.set(key, cursor);
     let firstWave = true;
     let admitted = 0;
-    const transition = (event: 'admit' | 'settle' | 'complete', item?: T) => {
-      if (this.progress.get(key) !== cursor) return;
-      if (event === 'complete') this.progress.delete(key);
-      else if (event === 'settle') firstWave = false;
-      else if (firstWave && item) {
+    const current = () => this.progress.get(key) === cursor;
+    return {
+      work,
+      admit(item: T) {
+        if (!current() || !firstWave) return;
         // Give a late first start one full turn, then yield to the next row.
         admitted++;
         if (queued && admitted === 1 && cursor.late !== item.row.id) cursor.late = item.row.id;
         else {
-          cursor.next = work[admitted % work.length]!.row.id;
+          cursor.next = work[(work.indexOf(item) + 1) % work.length]!.row.id;
           cursor.late = undefined;
         }
-      }
+      },
+      settle() { firstWave = false; },
+      complete: () => { if (current()) this.progress.delete(key); },
     };
-    return { work, transition };
   }
 }
 
@@ -53,7 +55,11 @@ class ListingAdmissions {
 }
 
 export class ListingJoinState {
-  constructor(limit: number, private readonly owner: JoinReads, private readonly admissions = new ListingAdmissions(limit)) {}
+  private readonly admissions: ListingAdmissions;
+
+  constructor(limit: number, private readonly owner: ListingOwner) {
+    this.admissions = new ListingAdmissions(limit);
+  }
 
   private async process<T>(items: readonly T[], signal: AbortSignal, expired: () => boolean, read: (item: T) => Promise<void>) {
     let next = 0;
@@ -69,32 +75,31 @@ export class ListingJoinState {
   }
 
   async enrich<Row extends ListingRow>(
-    rows: readonly Row[], caller: string, ms: number, scope = '',
+    wallet: ApprovedAgent, rows: readonly Row[], caller: string, ms: number, scope = '',
   ) {
     const { owner } = this;
     const annotated: Enriched<Row>[] = rows.slice();
     const candidates = rows.flatMap((row, index) => {
-      const approved = row.callerInvolved === false && approvalCandidate(owner, row.id, caller);
+      const approved = row.callerInvolved === false && approvalCandidate(wallet, row.id, caller);
       return approved ? [{ row, index, approved, pending: undefined as boolean | undefined }] : [];
     });
     if (!candidates.length) return { annotated, complete: true };
 
     // Rotate admission after an incomplete listing. Keep the output in input order.
     const key = caller.toLowerCase() + scope;
-    const { work, transition } = this.admissions.rotation.begin(key, candidates, this.admissions.slots.snapshot.normalInflight >= this.admissions.limit);
+    const attempt = this.admissions.rotation.begin(key, candidates, this.admissions.slots.snapshot.normalInflight >= this.admissions.limit);
     const deadline = performance.now() + ms;
     try {
       await runBoundedOperation(signal => {
         const expired = () => signal.aborted || performance.now() >= deadline;
         const checkTime = () => { if (expired()) throw new Error('Join lookup budget expired'); };
-        return this.process(work, signal, expired, async item => {
+        return this.process(attempt.work, signal, expired, async item => {
           try {
             const pending = await withRetainedQueryReads(owner.store, async () => {
               checkTime();
-              transition('admit', item);
-              try { return await readCandidate(owner, item.row.id, item.approved, signal, checkTime); }
-              finally { transition('settle'); }
-            }, { signal });
+              try { return await readCandidate(owner, wallet, item.row.id, item.approved, signal, checkTime); }
+              finally { attempt.settle(); }
+            }, { signal, onAdmit: () => attempt.admit(item) });
             if (!expired()) item.pending = !!pending;
           } catch { /* Preserve other completed rows. */ }
         });
@@ -102,23 +107,25 @@ export class ListingJoinState {
     } catch { /* Timed-out reads retain their physical slots until retired. */ }
 
     for (const item of candidates) {
-      if (approvalCandidate(owner, item.row.id, caller) !== item.approved) item.pending = undefined;
+      if (approvalCandidate(wallet, item.row.id, caller) !== item.approved) item.pending = undefined;
       if (item.pending) annotated[item.index] = { ...item.row, joinState: APPROVED_METADATA_PENDING_JOIN_STATE };
     }
     const complete = candidates.every(item => item.pending !== undefined);
-    if (complete) transition('complete');
+    if (complete) attempt.complete();
     return { annotated, complete };
   }
 }
 
 export function listingJoinStates(limit: number) {
-  const listings = new WeakMap<JoinQueries, ListingAdmissions>();
-  return (owner: JoinQueries, approved: JoinReads['getApprovedAgent']) => {
+  const listings = new WeakMap<ListingOwner, ListingJoinState>();
+  return (owner: ListingOwner, wallet: ApprovedAgent) => {
     let listing = listings.get(owner);
     if (!listing) {
-      listing = new ListingAdmissions(limit);
+      listing = new ListingJoinState(limit, owner);
       listings.set(owner, listing);
     }
-    return new ListingJoinState(limit, approvalReads(owner, approved), listing);
+    // Wallet access belongs to the calling listing, even while queued.
+    return <Row extends ListingRow>(rows: readonly Row[], caller: string, ms: number, scope?: string) =>
+      listing.enrich(wallet, rows, caller, ms, scope);
   };
 }

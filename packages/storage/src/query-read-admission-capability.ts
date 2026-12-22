@@ -13,8 +13,8 @@ export function asQueryReadAdmissionCapability(store: unknown): QueryReadAdmissi
 // A backend either admits the whole read with its scheduler or retains
 // only its own physical requests while the caller releases its slot.
 export const retainedReads = Symbol('retainedReads');
-type Backend = { readonly [retainedReads]: RetainedReads };
-type Scope = { open: boolean; draining: Set<Promise<unknown>> };
+type Backend = { [retainedReads]<T>(work: () => Promise<T>, onAdmit?: () => void): Promise<T> };
+type Scope = { onAdmit?: () => void; open: boolean; draining: Set<Promise<unknown>> };
 
 export class RetainedReads {
   private readonly scopes = new AsyncLocalStorage<Scope>();
@@ -23,6 +23,10 @@ export class RetainedReads {
   current(): ((request: Promise<unknown>) => void) | undefined {
     const plan = this.scopes.getStore();
     if (!plan?.open) return;
+    // Adapters reach this point only once their transport admits the read.
+    const admit = plan.onAdmit;
+    plan.onAdmit = undefined;
+    admit?.();
     return request => {
       if (!plan.open) return;
       plan.draining.add(request);
@@ -31,8 +35,8 @@ export class RetainedReads {
     };
   }
 
-  run<T>(work: () => Promise<T>): Promise<T> {
-    const plan = { open: true, draining: new Set<Promise<unknown>>() };
+  run<T>(work: () => Promise<T>, onAdmit?: () => void): Promise<T> {
+    const plan: Scope = { onAdmit, open: true, draining: new Set<Promise<unknown>>() };
     return this.scopes.run(plan, async () => {
       try { return await work(); }
       finally {
@@ -44,13 +48,16 @@ export class RetainedReads {
 }
 
 export async function withRetainedQueryReads<T>(
-  store: unknown, work: () => Promise<T>, options?: QueryOptions,
+  store: unknown, work: () => Promise<T>, options?: QueryOptions & { onAdmit?: () => void },
 ): Promise<T> {
   options?.signal?.throwIfAborted();
   const backend = findTripleStoreCapability(store, (x): x is Backend | QueryReadAdmissionCapability =>
     typeof x === 'object' && x !== null && (retainedReads in x ||
       typeof (x as Partial<QueryReadAdmissionCapability>).withQueryReadAdmission === 'function'));
-  if (!backend) return work();
-  return retainedReads in backend ? backend[retainedReads].run(work)
-    : backend.withQueryReadAdmission(work, options);
+  if (backend && retainedReads in backend) return backend[retainedReads](work, options?.onAdmit);
+  const admitted = () => {
+    options?.onAdmit?.();
+    return work();
+  };
+  return backend ? backend.withQueryReadAdmission(admitted, options) : admitted();
 }

@@ -111,7 +111,7 @@ async function scopedCallerRows<Row extends InternalContextGraphListRow>(
     if (involved !== true && privacy(row) !== 'public') return [];
     return [involved === undefined ? row : { ...row, callerInvolved: involved }];
   });
-  const result = await listing.enrich(visible, caller, DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_BUDGET_MS, scope);
+  const result = await listing(visible, caller, DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_BUDGET_MS, scope);
   return { ...result, membershipCacheable: checks.every(check => check.cacheable) };
 }
 async function mapContextGraphListRowsSettled<T, R>(
