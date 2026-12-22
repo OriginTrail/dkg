@@ -87,6 +87,9 @@ export class FinalizedPrivatePlacementOwnerV1 {
   readonly #runner: NextTurnRecurringTaskV1;
   #arrivedDuringListing: Map<string, ContextGraphIdV1> | undefined;
   #waiterTimer: ReturnType<typeof setTimeout> | undefined;
+  // A restart has no live waiters. Keep the earliest restored deadline until
+  // the next successful listing, even if a queue read temporarily fails.
+  readonly #restartWakes = new Map<string, number>();
 
   constructor(dependencies: Dependencies, options: Options, pendingResets = new Set<string>()) {
     this.#dependencies = dependencies;
@@ -265,6 +268,8 @@ export class FinalizedPrivatePlacementOwnerV1 {
       lane.revision = revision;
       return false;
     }
+    // An obsolete deadline must not wake a lane whose reset is pending.
+    this.#restartWakes.delete(lane.id);
     this.#applyPendingResets([lane.id], lane.entries);
     // Publish the graph transition only after the complete durable batch commits.
     lane.revision = revision;
@@ -306,6 +311,7 @@ export class FinalizedPrivatePlacementOwnerV1 {
   }
 
   #releaseLaneWaiters(lane: GraphLane, inFlightKey?: string): void {
+    this.#restartWakes.delete(lane.id);
     // Waiters are few; a lane can hold thousands of parked siblings (GH#3134).
     for (const key of this.#waiters.keys()) {
       const entry = this.#retries.get(key);
@@ -377,6 +383,7 @@ export class FinalizedPrivatePlacementOwnerV1 {
     }
     if (signal.aborted) return;
     this.#arrivedDuringListing = undefined;
+    this.#restartWakes.clear();
     timing.passStarted(currentKeys);
     for (const key of arrivedDuringListing.keys()) timing.owed(key);
     // Establish every queued sibling before the first awaited placement. A lane
@@ -401,6 +408,12 @@ export class FinalizedPrivatePlacementOwnerV1 {
       if (this.#options.fullCatalogs.park(key, repair, lane.decision.capacityScope)) { this.#waiters.release(key); continue; }
       if (entry.retry.parked) { this.#waiters.release(key); continue; }
       if (!entry.retry.eligible(Date.now())) {
+        // Resume a deferred first attempt once, even when periodic retries are
+        // disabled. Failures during this run retain the configured retry policy.
+        if (entry.attempts === 0) {
+          const id = repair.contextGraphId;
+          this.#restartWakes.set(id, Math.min(this.#restartWakes.get(id) ?? Infinity, entry.retry.nextAttemptAtMs ?? Infinity));
+        }
         timing.cooldownSkipped(); this.#waiters.cooldownSkipped(key); continue;
       }
       const attemptGeneration = entry.retry.generation;
@@ -451,6 +464,7 @@ export class FinalizedPrivatePlacementOwnerV1 {
     clearTimeout(this.#waiterTimer); this.#waiterTimer = undefined;
     if (this.closed) return;
     let earliest = Infinity;
+    for (const due of this.#restartWakes.values()) earliest = Math.min(earliest, due);
     for (const key of this.#waiters.keys()) earliest = Math.min(earliest, this.#retries.get(key)?.retry.nextAttemptAtMs ?? Date.now());
     if (!Number.isFinite(earliest)) return;
     this.#waiterTimer = setTimeout(() => {

@@ -31,6 +31,8 @@ import {
   startRepairAgentV1,
 } from './support/rfc64-local-catalog-repair-fixture.js';
 
+import { observeConfirmedV1, seedPlacementAssetV1, startPlacementAgentV1 } from './support/rfc64-publication-placement-fixture.js';
+
 afterEach(() => {
   vi.useRealTimers();
 });
@@ -430,6 +432,43 @@ describe('RFC-64 local SWM catalog projection repair', () => {
     expect(publish).toHaveBeenCalledOnce();
     expect(store.list()).not.toContainEqual(repair);
     expect(status()).toMatchObject({ pending: 0, waiters: 0 });
+  });
+
+  it('commits an admitted same-asset placement before catalog close returns', async () => {
+    const f = await startPlacementAgentV1({ name: 'queued-placement-close' });
+    const asset = await seedPlacementAssetV1(f.agent, 'queued-close', 89n);
+    const queue = rfc64SwmInventoryShadowRuntimeV1(f.agent);
+    const gate = Promise.withResolvers<void>();
+    let blocking: Promise<unknown> | undefined;
+    let key: string;
+    const admission = vi.spyOn(queue, 'tryRunExclusive');
+    const close = vi.spyOn(queue, 'closeAndDrain');
+    f.afterMarkerStored = () => {
+      key = rfc64SwmInventoryAssetKeyV1(f.markers()[0]!);
+      blocking = queue.runExclusive(key, () => gate.promise);
+      admission.mockClear();
+    };
+    try {
+      await observeConfirmedV1(f.agent, asset);
+      await vi.waitFor(() => expect(admission).toHaveBeenCalledWith(key, expect.any(Function)));
+      expect(admission.mock.results[0]!.value).toBeInstanceOf(Promise);
+      let drained = false;
+      const stopping = f.agent.closeRfc64CatalogRuntimeV1().then(() => {
+        drained = true;
+        expect(f.completions()).toEqual([{ status: 'applied', action: 'private-placement' }]);
+        expect(f.catalogRows()).toBe('1');
+        expect(f.markers()).toEqual([]);
+      });
+      await vi.waitFor(() => expect(close).toHaveBeenCalled());
+      expect(drained).toBe(false);
+      expect(f.completions()).toEqual([]);
+      expect(f.markers()).toHaveLength(1);
+      gate.resolve();
+      await stopping;
+    } finally {
+      gate.resolve();
+      await blocking;
+    }
   });
 
   it('drains a queued placement and persists its failure before catalog close returns', async () => {

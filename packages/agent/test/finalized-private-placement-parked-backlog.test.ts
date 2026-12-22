@@ -119,6 +119,34 @@ describe('a supervisor pass over a parked backlog', () => {
     await runtime.close();
   });
 
+  it('resumes a transient shutdown failure after its remaining cooldown without polling', async () => {
+    vi.useFakeTimers();
+    try {
+      const n = node(backlogV1(1));
+      n.full.clear();
+      const key = n.state.markers[0]!.kaUal;
+      n.calls.place.mockImplementationOnce(async () => {
+        n.owner.closeAdmission();
+        throw new Error('temporary transport failure');
+      });
+      await n.pass();
+      await n.owner.close();
+      const saved = n.failures.get(key);
+      expect(saved).toMatchObject({ consecutiveFailures: 1, parked: false, nextAttemptAtMs: Date.now() + 5_000 });
+      await vi.advanceTimersByTimeAsync(1_000);
+      await n.pass();
+      await vi.advanceTimersByTimeAsync(3_999);
+      expect(n.calls.place).toHaveBeenCalledOnce();
+      expect(n.failures.get(key)).toEqual(saved);
+      await vi.advanceTimersByTimeAsync(1);
+      await n.owner.whenIdle();
+      expect(n.calls.place).toHaveBeenCalledTimes(2);
+      expect(n.state.markers).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(n.calls.place).toHaveBeenCalledTimes(2);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('persists a deterministic failure crossing the shutdown fence and stays parked on restart', async () => {
     const n = node(backlogV1(1));
     n.full.clear();
