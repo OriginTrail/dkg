@@ -30,7 +30,7 @@ export async function tryDispatchLegacyCatchup<T>(
 ): Promise<{ kind: 'dispatched'; value: T } | { kind: 'skipped' | 'preempted' }> {
   if (selectedCatchupState(agent, id) === 'selected') return { kind: 'preempted' };
   if (typeof agent.canUseLegacySharedMemorySyncForContextGraphV1 !== 'function'
-    || !await agent.canUseLegacySharedMemorySyncForContextGraphV1(id)) return { kind: 'skipped' };
+    || await agent.canUseLegacySharedMemorySyncForContextGraphV1(id) !== true) return { kind: 'skipped' };
   if (selectedCatchupState(agent, id) === 'selected') return { kind: 'preempted' };
   return { kind: 'dispatched', value: await dispatch() };
 }

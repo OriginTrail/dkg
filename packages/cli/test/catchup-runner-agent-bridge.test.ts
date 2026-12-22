@@ -593,7 +593,20 @@ describe('WorkerCatchupRunner agent bridge', () => {
     expect(calls.selectedShared).toHaveLength(0);
   });
 
-  it.each(['stable', 'withdrawn', 'renewed'])('checks current authority after the activation poll (%s)', async mode => {
+  it('ends legacy admission on explicit denial without asking again', async () => {
+    const permission = vi.fn(async () => true).mockResolvedValueOnce(false);
+    const { agent, calls } = bridgeAgent({
+      canUseLegacySharedMemorySyncForContextGraphV1: permission,
+      resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => ({ lane: null, active: false }),
+    });
+    const reply = await invokeThroughBridge(agent, 'syncSharedMemory', ['peer', 'cg', undefined, undefined, true]);
+    expect(reply.result).toMatchObject({ kind: 'catchup-plane-not-attempted', selectedLaneFoundInactive: true });
+    expect(permission).toHaveBeenCalledOnce();
+    expect(calls.shared).toEqual([]);
+    expect(calls.selectedShared).toEqual([]);
+  });
+
+  it.each(['stable', 'withdrawn', 'renewed', 'legacy'])('checks current authority after the activation poll (%s)', async mode => {
     vi.useFakeTimers();
     let active = false, observed = false;
     const selected = vi.fn(async () => {
@@ -602,6 +615,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
     });
     try {
       const { agent, calls } = bridgeAgent({
+        canUseLegacySharedMemorySyncForContextGraphV1: async () => mode === 'legacy' && observed && !active,
         resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => {
           if (active && !observed) {
             observed = true;
@@ -625,6 +639,12 @@ describe('WorkerCatchupRunner agent bridge', () => {
       expect(observed).toBe(true);
       const answer = await result;
       expect(answer.error).toBeUndefined();
+      if (mode === 'legacy') {
+        expect(calls.shared).toHaveLength(1);
+        expect(selected).not.toHaveBeenCalled();
+        expect(answer.result).toMatchObject({ kind: 'legacy-shared-memory-fallback' });
+        return;
+      }
       expect(calls.shared).toHaveLength(0);
       expect(selected).toHaveBeenCalledTimes(mode === 'withdrawn' ? 0 : 1);
       expect(answer.result).toMatchObject(mode === 'withdrawn'

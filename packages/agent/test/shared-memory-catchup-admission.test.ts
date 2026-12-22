@@ -15,9 +15,21 @@ it.each([
   };
   const start = vi.fn(async () => 'legacy');
   const result = await tryDispatchLegacyCatchup(agent, 'cg', start);
-  expect(result.kind === 'dispatched' ? result.value : selectedCatchupState(agent, 'cg')).toBe(expected);
+  expect(result.kind).toBe(expected === 'legacy' ? 'dispatched' : expected === 'selected' ? 'preempted' : 'skipped');
+  if (result.kind === 'dispatched') expect(result.value).toBe('legacy');
+  else expect(selectedCatchupState(agent, 'cg')).toBe(expected);
   expect(start).toHaveBeenCalledTimes(expected === 'legacy' ? 1 : 0);
   expect(check).toHaveBeenCalledTimes(expected === 'selected' ? 0 : 1);
+});
+
+it('requires an explicit boolean grant from a compatibility host', async () => {
+  const start = vi.fn(async () => 'legacy');
+  const result = await tryDispatchLegacyCatchup({
+    resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => undefined,
+    canUseLegacySharedMemorySyncForContextGraphV1: async () => 'yes' as unknown as boolean,
+  }, 'cg', start);
+  expect(result).toEqual({ kind: 'skipped' });
+  expect(start).not.toHaveBeenCalled();
 });
 
 it('distinguishes a missing resolver from an inactive graph', async () => {

@@ -899,19 +899,11 @@ class WorkerCatchupRunner implements CatchupRunner {
           ),
         };
         if (selected !== true) return this.agent.syncSharedMemoryFromPeerDetailed(peerId, [contextGraphId], admission);
-        const outcome = await dispatchSelectedCatchup({
+        return dispatchSelectedCatchup({
           graph: contextGraphId, agent, peerId, admission,
           activation: this.selectedLaneWait, coverage: this.selectedLaneCoverage,
+          refused: cause => this.selectedLaneNotAttempted(contextGraphId, cause),
         });
-        switch (outcome.kind) {
-          case 'selected': return outcome.result;
-          case 'legacy': return { kind: 'legacy-shared-memory-fallback', shared: outcome.shared };
-          case 'inactive': return {
-            ...this.selectedLaneNotAttempted(contextGraphId, 'has no active RFC-64 public policy'),
-            selectedLaneFoundInactive: true,
-          };
-          case 'revoked': return this.selectedLaneNotAttempted(contextGraphId, 'refused by its RFC-64 recovery lease');
-        }
       }
       case 'logCatchupPass': {
         // The pass loop runs inside the Worker, which has no logger of its own,

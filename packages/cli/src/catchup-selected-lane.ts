@@ -4,7 +4,8 @@
 // the bounded wait of a job whose graph is about to get its RFC-64 authority.
 
 import { createOperationContext } from '@origintrail-official/dkg-core';
-import type { DKGAgent, SharedMemorySyncResult, SyncAdmissionSource } from '@origintrail-official/dkg-agent';
+import type { CatchupLegacySharedMemoryFallback, CatchupPlaneNotAttempted } from './catchup-runner.js';
+import type { DKGAgent, SyncAdmissionSource } from '@origintrail-official/dkg-agent';
 import { tryDispatchLegacyCatchup, selectedCatchupState, type SharedMemoryCatchupAuthority, type SelectedSharedMemorySyncResult } from '@origintrail-official/dkg-agent';
 
 /**
@@ -40,6 +41,7 @@ export class SelectedLaneActivationWait {
   readonly #waits = new Map<string, Promise<boolean>>();
 
   #closed = false;
+  get closed(): boolean { return this.#closed; }
 
   constructor(
     private readonly waitMs: number = SELECTED_LANE_ACTIVATION_WAIT_MS,
@@ -59,7 +61,9 @@ export class SelectedLaneActivationWait {
    * A ready lane can take its lease in this turn. Only a pending policy with
    * time left in this job needs an asynchronous wait.
    */
-  async startWhenActive<T>(agent: WaitingAgent, contextGraphId: string, start: () => Promise<T>): Promise<T | undefined> {
+  async startWhenActive<T>(agent: WaitingAgent, contextGraphId: string, start: () => Promise<T>,
+    withdrawn?: () => Promise<T | undefined>): Promise<T | undefined> {
+    if (this.#closed) return;
     const state = selectedCatchupState(agent, contextGraphId);
     if (state === 'selected') return start();
     if (state !== 'pending' || this.#closed || (this.#deadlines.get(contextGraphId) ?? 0) <= Date.now()) return;
@@ -71,7 +75,9 @@ export class SelectedLaneActivationWait {
     }
     // The shared poll wakes all waiters. A waiter must still acquire a
     // current lease on the same turn as its own execution.
-    if (await wait && !this.#closed && selectedCatchupState(agent, contextGraphId) === 'selected') return start();
+    if (!await wait || this.#closed) return;
+    if (selectedCatchupState(agent, contextGraphId) === 'selected') return start();
+    return withdrawn?.();
   }
 
   /** The runner is closing: waiting calls end now. */
@@ -128,19 +134,24 @@ interface SelectedCatchupDispatch {
   admission: { priority?: number; source: SyncAdmissionSource };
   activation: SelectedLaneActivationWait;
   coverage: SelectedLaneCoverage;
+  refused: (cause: string) => CatchupPlaneNotAttempted;
 }
 
-type LaneOutcome =
-  | { kind: 'legacy'; shared: SharedMemorySyncResult }
-  | { kind: 'selected'; result: SelectedSharedMemorySyncResult }
-  | { kind: 'inactive' | 'revoked' };
+type SharedMemoryReply = SelectedSharedMemorySyncResult | CatchupLegacySharedMemoryFallback | CatchupPlaneNotAttempted;
 
 export async function dispatchSelectedCatchup(
-  { agent, peerId, graph, admission, activation, coverage }: SelectedCatchupDispatch,
-): Promise<LaneOutcome> {
-  const legacy = () => tryDispatchLegacyCatchup(agent, graph, () =>
-    agent.syncSharedMemoryFromPeerDetailed(peerId, [graph], admission));
-  const selected = async (): Promise<LaneOutcome> => {
+  { agent, peerId, graph, admission, activation, coverage, refused }: SelectedCatchupDispatch,
+): Promise<SharedMemoryReply> {
+  const inactive = (): CatchupPlaneNotAttempted => ({
+    ...refused('has no active RFC-64 public policy'), selectedLaneFoundInactive: true,
+  });
+  if (activation.closed) return inactive();
+  const legacy = () => tryDispatchLegacyCatchup(agent, graph, async () => {
+    if (activation.closed) return;
+    const shared = await agent.syncSharedMemoryFromPeerDetailed(peerId, [graph], admission);
+    return { kind: 'legacy-shared-memory-fallback' as const, shared };
+  });
+  const selected = async (): Promise<SharedMemoryReply> => {
     try {
       const result = await agent.syncSelectedSharedMemoryFromPeerDetailed(peerId, [graph], {
         ...admission, selectedSwmPriority: true,
@@ -148,22 +159,29 @@ export async function dispatchSelectedCatchup(
         coveredElsewhere: id => coverage.covered(id),
       });
       coverage.note(graph, result);
-      return { kind: 'selected', result };
+      return result;
     } catch (error) {
       if (!isRfc64SwmRecoveryLeaseRefusal(error)) throw error;
       const attempt = await legacy();
-      return attempt.kind === 'dispatched' ? { kind: 'legacy', shared: attempt.value } : { kind: 'revoked' };
+      return attempt.kind === 'dispatched' && attempt.value
+        ? attempt.value : refused('refused by its RFC-64 recovery lease');
     }
   };
   if (selectedCatchupState(agent, graph) === 'selected') return selected();
   let attempt = await legacy();
+  if (activation.closed) return inactive();
   if (attempt.kind === 'preempted') {
     if (selectedCatchupState(agent, graph) === 'selected') return selected();
     // One fresh proof if activation was transient. No request ran yet.
     attempt = await legacy();
   }
-  if (attempt.kind === 'dispatched') return { kind: 'legacy', shared: attempt.value };
-  return await activation.startWhenActive(agent, graph, selected) ?? { kind: 'inactive' };
+  if (attempt.kind === 'dispatched') return attempt.value ?? inactive();
+  return await activation.startWhenActive(agent, graph, selected, async () => {
+    // The poll saw a newly active policy, but it was withdrawn before
+    // this waiter could start. One fresh permission check owns the turn.
+    const retry = await legacy();
+    return retry.kind === 'dispatched' ? retry.value : undefined;
+  }) ?? inactive();
 }
 
 /** What one selected call of a job says about the graph it asked for. */
