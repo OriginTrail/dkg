@@ -281,15 +281,27 @@ describe('ContractReadBatcher', () => {
       },
     });
     const controller = new AbortController();
-    const leaving = read('0x01', { signals: [undefined, controller.signal] });
-    const staying = read('0x02');
+    const leavingOwner = vi.fn();
+    const stayingOwner = vi.fn();
+    const leaving = read('0x01', { signals: [undefined, controller.signal], trackPhysical: leavingOwner });
+    const staying = read('0x02', { trackPhysical: stayingOwner });
 
     const left = batcher.read(leaving);
     const stayed = batcher.read(staying);
     await turn();
     controller.abort(new Error('caller gave up'));
     await expect(left).rejects.toThrow('caller gave up');
+    expect(leavingOwner).toHaveBeenCalledOnce();
+    expect(stayingOwner).toHaveBeenCalledOnce();
+    const shared = leavingOwner.mock.calls[0]![0] as Promise<unknown>;
+    expect(stayingOwner.mock.calls[0]![0]).toBe(shared);
+    const retired = vi.fn();
+    void shared.then(retired);
+    await turn();
+    expect(retired).not.toHaveBeenCalled();
     gate.resolve();
+    await shared;
+    expect(retired).toHaveBeenCalledOnce();
 
     await expect(stayed).resolves.toBe('batched:0x02');
     expect(requests).toEqual([['0x01', '0x02']]);

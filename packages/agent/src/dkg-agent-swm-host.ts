@@ -575,7 +575,7 @@ function readVmRefreshChainStep<T>(
   signal: AbortSignal | undefined,
   read: (stepSignal: AbortSignal) => Promise<T>,
 ): Promise<T> {
-  return runner.run(asset, `VM refresh ${step}`, signal, read);
+  return runner.run(`${step}:${asset}`, `VM refresh ${step}`, signal, read);
 }
 
 const DEFAULT_HOST_MODE_RECONCILE_BATCH_SIZE = 32;
@@ -4020,7 +4020,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     if (!canRead) throw new ContextGraphNotFoundError(localCgId);
     // Bound through the prototype, as narrow hosts that borrow this operator
     // method do not carry the shared tail.
-    const physical = SwmHostModeMethods.prototype.runExactAssetFetchForContextGraph.call(
+    return SwmHostModeMethods.prototype.runExactAssetFetchForContextGraph.call(
       this,
       localCgId,
       requestedUals,
@@ -4031,7 +4031,6 @@ export class SwmHostModeMethods extends DKGAgentBase {
         ...(subscription.onChainId ? { expectedOnChainId: subscription.onChainId } : {}),
       },
     );
-    return raceVmReconcileAbort(physical, signal);
   }
 
   /**

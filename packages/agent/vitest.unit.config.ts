@@ -479,6 +479,8 @@ export default defineConfig({
       "test/vm-reconcile-lifecycle-timer.test.ts",
       // #2858 — refresh of confirmed VM copies after an on-chain KA update.
       "test/vm-refresh-after-update.test.ts",
+      "test/vm-refresh-physical.test.ts",
+      "test/vm-refresh-retirement.test.ts",
       "test/vm-promotion-gate.test.ts",
       // A KA's latest root and publisher in one batched request; stub and real adapter, no hardhat.
       "test/ka-latest-root-and-publisher.test.ts",

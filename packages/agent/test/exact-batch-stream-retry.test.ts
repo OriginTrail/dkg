@@ -1,3 +1,5 @@
+import { AgentWorkLifetime } from '../src/agent-work-lifetime.js';
+import { VmRefreshWork, VmRefreshCapacityError } from '../src/vm-refresh-work.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@origintrail-official/dkg-core', async (importOriginal) => {
@@ -100,12 +102,12 @@ function scriptExchanges(f: ReturnType<typeof fixture>, scripts: ReadonlyArray<{
 }
 
 /** The peer cannot be reached: its reconnection never settles, whatever happens to the signal it was given. */
-function unreachablePeer(f: ReturnType<typeof fixture>) {
+function unreachablePeer(f: ReturnType<typeof fixture>, pending = new Promise<void>(() => {})) {
   let start!: (signal: AbortSignal) => void;
   const reconnecting = new Promise<AbortSignal>(resolve => { start = resolve; });
   f.host.ensurePeerConnected.mockImplementation((_peer: string, options: { signal: AbortSignal }) => {
     start(options.signal);
-    return new Promise<void>(() => {});
+    return pending;
   });
   return { reconnecting };
 }
@@ -255,6 +257,35 @@ describe('experimental exact batch same-peer stream retry', () => {
       expect(f.host.ensurePeerConnected).toHaveBeenCalledOnce();
       expect(exchangeExperimentalExactBatch).toHaveBeenCalledOnce();
       expect(requesterLogs(f, 'retry')).toEqual([]);
+    });
+
+    it('keeps a stalled reconnect charged after an interrupted stream returns incomplete', async () => {
+      const f = fixture(2);
+      scriptExchanges(f, [{ items: [], ending: 'read-rejects' }]);
+      let release!: () => void;
+      const pending = new Promise<void>(resolve => { release = resolve; });
+      const { reconnecting } = unreachablePeer(f, pending);
+      const lifetime = new AgentWorkLifetime();
+      const runner = new VmRefreshWork(1, 60_000, lifetime);
+      await withDriverClock(async () => {
+        const attempt = () => runner.run('asset', 'transfer', lifetime.signal,
+          () => f.run(f.selection, 'stream-required', {}));
+        try {
+          const outcome = attempt();
+          const signal = await reconnecting;
+          await vi.advanceTimersByTimeAsync(EXACT_BATCH_STREAM_RETRY.reconnectWindowMs);
+          expect(signal.aborted).toBe(true);
+          await expect(outcome).resolves.toMatchObject({ exactFetchDisposition: 'incomplete' });
+          await expect(attempt()).rejects.toBeInstanceOf(VmRefreshCapacityError);
+          lifetime.close();
+          const retired = vi.fn();
+          const drain = lifetime.drain().then(retired);
+          await new Promise(resolve => setImmediate(resolve));
+          expect(retired).not.toHaveBeenCalled();
+          release();
+          await drain;
+        } finally { release(); }
+      });
     });
 
     it('does not wait for the peer when no more fetch time is left than a second exchange needs', async () => {

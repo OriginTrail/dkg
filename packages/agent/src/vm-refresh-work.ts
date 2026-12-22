@@ -18,9 +18,13 @@ export class VmRefreshWork {
       if (this.active.size >= this.limit || this.active.has(asset)) throw new VmRefreshCapacityError(`${label} waiting for capacity`);
       this.active.add(asset);
       const owner = new PhysicalWork();
-      const result = owner.run(() => withOwnedRpcRequestContext({
-        requestClass: 'background', signal: step, trackPhysical: owner.track,
-      }, async () => start(step)));
+      // A failed sibling can end the bounded wait before shutdown. Link
+      // the operation directly to its lifetime until the last dependency retires.
+      const physicalSignal = AbortSignal.any([step, ...(signal ? [signal] : []),
+        ...(this.lifetime ? [this.lifetime.signal] : [])]);
+      const result = withOwnedRpcRequestContext({
+        requestClass: 'background', signal: physicalSignal, trackPhysical: owner.track,
+      }, async () => start(physicalSignal));
       const retire = async () => {
         await owner.drain();
         this.active.delete(asset);

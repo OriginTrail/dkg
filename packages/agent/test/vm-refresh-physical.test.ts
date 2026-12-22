@@ -41,3 +41,25 @@ it.each(['aggregate', 'direct'])('keeps a deadline-expired %s charged until its 
     await lifetime.drain();
   }
 });
+
+it('holds an uncapped direct fallback after its caller aborts', async () => {
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const { requests, read } = await countingReads(async () => { throw new Error('aggregate unavailable'); },
+    async () => { entered.resolve(); await release.promise; });
+  const lifetime = new AgentWorkLifetime();
+  const runner = new VmRefreshWork(1, 2000, lifetime);
+  const controller = new AbortController();
+  try {
+    const result = runner.run('asset', 'root', controller.signal, signal => read(7n, signal));
+    await entered.promise;
+    controller.abort();
+    await expect(result).rejects.toMatchObject({ name: 'AbortError' });
+    await new Promise(resolve => setImmediate(resolve));
+    const retry = () => runner.run('asset', 'root', undefined, signal => read(7n, signal));
+    await expect(retry()).rejects.toBeInstanceOf(VmRefreshCapacityError);
+    expect(requests).toHaveLength(2);
+    release.resolve();
+    await lifetime.drain();
+    await expect(retry()).resolves.toBeInstanceOf(Uint8Array);
+  } finally { release.resolve(); }
+});

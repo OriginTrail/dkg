@@ -1,0 +1,292 @@
+/// <reference lib="es2024.promise" />
+// SPDX-License-Identifier: Apache-2.0
+import { countingReads } from './support/counting-vm-reads.js';
+import { describe, expect, it, vi } from 'vitest';
+import { ethers } from 'ethers';
+import { activeRpcRequestAbortSignal, withRpcRequestTimeout } from '@origintrail-official/dkg-chain';
+
+import {
+  CG,
+  localRootHex,
+  agent,
+  overrideRefreshBound,
+  logLines,
+  bootMember,
+  ctx,
+} from './support/vm-refresh-member.js';
+
+describe('VM refresh physical retirement', () => {
+  it('keeps a proof sibling charged when the first parallel lookup fails', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    overrideRefreshBound('VM_REFRESH_ATTEMPT_TIMEOUT_MS', 200);
+    const { internals, kas, chain, updateOnChain } = await bootMember();
+    const root = updateOnChain(7n, { label: 'B', assertionVersion: 2n });
+    await internals.handleKAUpdatedNudge(kas[0]!.kaId, root, ctx);
+    const sibling = Promise.withResolvers<never>();
+    const snapshot = vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot').mockImplementationOnce(() => sibling.promise);
+    const warn = vi.spyOn(internals.log, 'warn');
+    vi.spyOn(chain, 'getKAContextGraphId').mockRejectedValueOnce(new Error('slot lookup failed'));
+    await internals.startVmRefreshWorker(CG, CG, () => true);
+    expect(internals.vmRefreshQueue.pressure().graphs[0]?.nextRetry).toMatchObject({ reason: 'failed', failures: 1 });
+    expect(logLines(warn).join(' ')).toContain('slot lookup failed');
+    vi.setSystemTime(internals.vmRefreshQueue.snapshot()[0]!.nextAttemptAt);
+    await internals.startVmRefreshWorker(CG, CG, () => true);
+    expect(snapshot).toHaveBeenCalledOnce();
+    expect(internals.vmRefreshQueue.pressure().graphs[0]?.nextRetry).toMatchObject({ reason: 'capacity', failures: 1 });
+    sibling.reject(new Error('retired'));
+    await new Promise(resolve => setImmediate(resolve));
+    vi.setSystemTime(internals.vmRefreshQueue.snapshot()[0]!.nextAttemptAt);
+    await internals.startVmRefreshWorker(CG, CG, () => true);
+    expect(internals.vmRefreshQueue.size).toBe(0);
+  });
+
+  it('retains a cancelled requester wire send without monopolizing another asset', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    overrideRefreshBound('VM_REFRESH_ATTEMPT_TIMEOUT_MS', 200);
+    const { internals, kas, updateOnChain, fetches } = await bootMember({ kaNumbers: [7n, 8n] });
+    const wire = Promise.withResolvers<Uint8Array>();
+    const send = vi.fn(() => wire.promise);
+    Reflect.deleteProperty(internals, 'syncExactKnowledgeAssetsFromPeerDetailed');
+    Object.assign(internals, { messenger: { sendToPeer: send }, buildSyncRequest: async () => new Uint8Array([1]) });
+    const root = updateOnChain(7n, { label: 'B', assertionVersion: 2n });
+    await internals.handleKAUpdatedNudge(kas[0]!.kaId, root, ctx);
+    await internals.startVmRefreshWorker(CG, CG, () => true);
+    expect(send).toHaveBeenCalledOnce();
+    vi.setSystemTime(internals.vmRefreshQueue.snapshot()[0]!.nextAttemptAt);
+    Object.assign(internals, { syncExactKnowledgeAssetsFromPeerDetailed: fetches });
+    const root2 = updateOnChain(8n, { label: 'C', assertionVersion: 2n });
+    await internals.handleKAUpdatedNudge(kas[1]!.kaId, root2, ctx);
+    await internals.startVmRefreshWorker(CG, CG, () => true);
+    expect(await localRootHex(internals.store, kas[1]!.ual)).toBe(ethers.hexlify(root2));
+    expect(internals.vmRefreshQueue.pressure().graphs[0]?.nextRetry).toMatchObject({ reason: 'capacity', failures: 1 });
+    expect(fetches.calls).toHaveLength(1);
+    wire.reject(new Error('wire retired'));
+    await new Promise(resolve => setImmediate(resolve));
+    vi.setSystemTime(internals.vmRefreshQueue.snapshot()[0]!.nextAttemptAt);
+    await internals.startVmRefreshWorker(CG, CG, () => true);
+    expect(internals.vmRefreshQueue.size).toBe(0);
+  });
+
+  it('retains capacity across graphs and returns just one slot when one read retires', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    overrideRefreshBound('VM_REFRESH_CHAIN_READ_TIMEOUT_MS', 100);
+    const { internals, chain } = await bootMember();
+    const gates = [Promise.withResolvers<never>(), Promise.withResolvers<never>(), Promise.withResolvers<never>()];
+    const read = vi.spyOn(chain, 'getLatestMerkleRoot').mockImplementation(id => gates[Number(id)]!.promise);
+    Object.assign(internals, {
+      readVmRefreshLocalState: async () => ({ kind: 'confirmed', merkleRoot: '0x02', staged: false }),
+      isVmReconcileTargetSelected: () => false,
+    });
+    for (const [i, id] of ['g1', 'g2', 'g3'].entries()) {
+      internals.vmRefreshQueue.offer({ localCgId: id, ual: `urn:asset:${id}`, eventKind: 'legacy-unpositioned', kaId: BigInt(i), merkleRoot: '0x01' });
+      await internals.startVmRefreshWorker(id, id, () => true);
+    }
+    expect(read).toHaveBeenCalledTimes(2);
+    const pending = internals.vmRefreshQueue.snapshot().find(x => x.localCgId === 'g3')!;
+    expect(pending.failures).toBe(0);
+    gates[0]!.reject(new Error('retired'));
+    await new Promise(resolve => setImmediate(resolve));
+    vi.setSystemTime(pending.nextAttemptAt);
+    await internals.startVmRefreshWorker('g3', 'g3', () => true);
+    expect(read).toHaveBeenCalledTimes(3);
+    for (const gate of gates.slice(1)) gate.reject(new Error('retired'));
+  });
+
+  it('retains timed-out transfers and retries the same peer window after capacity returns', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    overrideRefreshBound('VM_REFRESH_ATTEMPT_TIMEOUT_MS', 200);
+    let release!: () => void;
+    const stalled = new Promise<void>(resolve => { release = resolve; });
+    let holding = true;
+    const peers = ['A', 'B', 'C', 'D'].map(id => `12D3KooWRefreshPeer${id}`);
+    const { internals, kas, updateOnChain, fetches } = await bootMember({
+      peers,
+      beforeFetch: async () => {
+        if (!holding) return;
+        await stalled;
+        throw new Error('old transfer retired');
+      },
+    });
+    const ual = kas[0]!.ual;
+    const oldRoot = await localRootHex(internals.store, ual);
+    const root = updateOnChain(7n, { label: 'B', assertionVersion: 2n });
+    await internals.handleKAUpdatedNudge(kas[0]!.kaId, root, ctx);
+    for (const failures of [1, 1, 1]) {
+      await internals.startVmRefreshWorker(CG, CG, () => true);
+      const [pending] = internals.vmRefreshQueue.snapshot();
+      expect(pending!.failures).toBe(failures);
+      expect(pending!.nextAttemptAt).toBeGreaterThan(Date.now());
+      vi.setSystemTime(pending!.nextAttemptAt);
+    }
+    expect(fetches.calls.map(([peer]) => peer)).toEqual([peers[0]]);
+    expect(await localRootHex(internals.store, ual)).toBe(oldRoot);
+    holding = false;
+    release();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    await internals.startVmRefreshWorker(CG, CG, () => true);
+    expect(fetches.calls.map(([peer]) => peer)).toEqual([peers[0], peers[3]]);
+    expect(await localRootHex(internals.store, ual)).toBe(ethers.hexlify(root));
+    expect(internals.vmRefreshQueue.size).toBe(0);
+  });
+
+  it('shares both read slots across different roots and snapshots until retirement', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    overrideRefreshBound('VM_REFRESH_CHAIN_READ_TIMEOUT_MS', 100);
+    const { internals, kas, chain, view, updateOnChain } = await bootMember({ kaNumbers: [7n, 8n, 9n] });
+    const snapshot = Promise.withResolvers<never>();
+    const root = Promise.withResolvers<Uint8Array>();
+    const proof = vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot').mockImplementationOnce(() => snapshot.promise);
+    const publish = async (index: number, version = 2n) => {
+      const ka = kas[index]!;
+      const next = updateOnChain(ka.kaNumber, { label: 'B' + version, assertionVersion: version });
+      await internals.handleKAUpdatedNudge(ka.kaId, next, ctx);
+      await internals.startVmRefreshWorker(CG, CG, () => true);
+    };
+    try {
+      view.laggingRoot = true;
+      await publish(0);
+      expect(proof).toHaveBeenCalledOnce();
+      view.laggingRoot = false;
+      const latest = vi.spyOn(chain, 'getLatestMerkleRoot').mockImplementationOnce(() => root.promise);
+      await publish(1);
+      expect(latest).toHaveBeenCalledOnce();
+      const settle = vi.spyOn(internals.vmRefreshQueue, 'settle');
+      await publish(2);
+      expect(latest).toHaveBeenCalledOnce();
+      expect(settle).toHaveBeenCalledWith(expect.objectContaining({ ual: kas[2]!.ual }),
+        expect.objectContaining({ outcome: 'retry', retryReason: 'capacity' }));
+      snapshot.reject(new Error('retired'));
+      await new Promise(resolve => setImmediate(resolve));
+      await publish(2, 3n);
+      expect(latest.mock.calls.map(([id]) => id)).toContain(kas[2]!.kaId);
+    } finally {
+      snapshot.reject(new Error('retired'));
+      root.resolve(new Uint8Array(32));
+    }
+  });
+
+  it.each(['operator', 'shared'])('rejects an %s exact fetch on abort and drains the physical proof at shutdown', async path => {
+    const { internals, kas, chain } = await bootMember();
+    const proof = Promise.withResolvers<never>(), started = Promise.withResolvers<void>();
+    vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot').mockImplementationOnce(() => {
+      started.resolve(); return proof.promise;
+    });
+    const controller = new AbortController();
+    const result = path === 'operator'
+      ? agent!.fetchContextGraphAssets(CG, [kas[0]!.ual])
+      : agent!.runExactAssetFetchForContextGraph(CG, [kas[0]!.ual], {
+        signal: controller.signal, isCurrent: () => true,
+      });
+    try {
+      await started.promise;
+      if (path === 'operator') internals.workLifetime.close();
+      else controller.abort();
+      await expect(result).rejects.toMatchObject({ name: 'VmReconcileQueueClosedError' });
+      let drained = false;
+      const done = internals.workLifetime.drain().then(() => { drained = true; });
+      await new Promise(resolve => setImmediate(resolve));
+      expect(drained).toBe(false);
+      proof.reject(new Error('retired'));
+      await done;
+    } finally { proof.reject(new Error('retired')); }
+  });
+
+  it('retains an aborted Multicall3 request from the real refresh worker', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    overrideRefreshBound('VM_REFRESH_CHAIN_READ_TIMEOUT_MS', 250);
+    const gate = Promise.withResolvers<void>();
+    const { read, requests } = await countingReads(() => gate.promise);
+    const { internals, kas, chain, updateOnChain } = await bootMember();
+    const root = updateOnChain(7n, { label: 'B', assertionVersion: 2n });
+    await internals.handleKAUpdatedNudge(kas[0]!.kaId, root, ctx);
+    const latest = vi.spyOn(chain, 'getLatestMerkleRoot').mockImplementationOnce((id: bigint, options?: { signal?: AbortSignal }) => read(id, options?.signal));
+    try {
+      await internals.startVmRefreshWorker(CG, CG, () => true);
+      expect(requests).toHaveLength(1);
+      vi.setSystemTime(internals.vmRefreshQueue.snapshot()[0]!.nextAttemptAt);
+      await internals.startVmRefreshWorker(CG, CG, () => true);
+      expect(internals.vmRefreshQueue.pressure().graphs[0]?.nextRetry?.reason).toBe('capacity');
+      expect(latest).toHaveBeenCalledOnce();
+      expect(requests).toHaveLength(1);
+    } finally { gate.resolve(); }
+    await new Promise(resolve => setImmediate(resolve));
+    vi.setSystemTime(internals.vmRefreshQueue.snapshot()[0]!.nextAttemptAt);
+    await internals.startVmRefreshWorker(CG, CG, () => true);
+    expect(latest).toHaveBeenCalledTimes(2);
+    expect(internals.vmRefreshQueue.size).toBe(0);
+  });
+
+  it('keeps detached reads charged across retries until a physical slot drains', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    overrideRefreshBound('VM_REFRESH_CHAIN_READ_TIMEOUT_MS', 100);
+    const { internals, kas, chain, updateOnChain } = await bootMember();
+    const root = updateOnChain(7n, { label: 'B', assertionVersion: 2n });
+    await internals.handleKAUpdatedNudge(kas[0]!.kaId, root, ctx);
+    let release!: () => void;
+    const stalled = new Promise<typeof root>(resolve => { release = () => resolve(root); });
+    const read = vi.spyOn(chain, 'getLatestMerkleRoot').mockImplementationOnce(() => stalled);
+    for (let run = 1; run <= 3; run++) {
+      await internals.startVmRefreshWorker(CG, CG, () => true);
+      const [pending] = internals.vmRefreshQueue.snapshot();
+      expect(pending!.failures).toBe(1);
+      if (run === 3) expect(pending!.nextAttemptAt).toBe(Date.now() + 60_000);
+      vi.setSystemTime(pending!.nextAttemptAt);
+    }
+    expect(read).toHaveBeenCalledTimes(1);
+    const lifetime = internals.workLifetime;
+    lifetime.close();
+    let drained = false;
+    const closing = lifetime.drain().then(() => { drained = true; });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(drained).toBe(false);
+    release();
+    await closing;
+    lifetime.open();
+    await internals.startVmRefreshWorker(CG, CG, () => true, lifetime.signal);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(internals.vmRefreshQueue.size).toBe(0);
+  });
+
+  it('observes shutdown in a proof sibling after a prompt lookup failure', async () => {
+    const { internals, kas, chain, updateOnChain } = await bootMember();
+    const root = updateOnChain(7n, { label: 'B', assertionVersion: 2n });
+    await internals.handleKAUpdatedNudge(kas[0]!.kaId, root, ctx);
+    const sibling = Promise.withResolvers<never>();
+    const aborted = vi.fn(() => sibling.reject(new Error('shutdown')));
+    vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot').mockImplementationOnce(() => {
+      activeRpcRequestAbortSignal()!.addEventListener('abort', aborted, { once: true });
+      return sibling.promise;
+    });
+    vi.spyOn(chain, 'getKAContextGraphId').mockRejectedValueOnce(new Error('slot lookup failed'));
+    try {
+      await internals.startVmRefreshWorker(CG, CG, () => true);
+      expect(internals.vmRefreshQueue.pressure().graphs[0]?.nextRetry?.reason).toBe('failed');
+      expect(aborted).not.toHaveBeenCalled();
+      internals.workLifetime.close();
+      expect(aborted).toHaveBeenCalledOnce();
+      await internals.workLifetime.drain();
+    } finally { sibling.reject(new Error('retired')); }
+  });
+
+  it('checks the same root version after direct fallback while its aggregate still drains', async () => {
+    const gate = Promise.withResolvers<void>();
+    const { read, requests } = await countingReads(() =>
+      withRpcRequestTimeout(100, 'late aggregate', () => gate.promise));
+    const { internals, kas, chain, updateOnChain, snapshotReads } = await bootMember();
+    const local = await chain.getLatestMerkleRoot(kas[0]!.kaId);
+    const root = updateOnChain(7n, { label: 'B', assertionVersion: 2n });
+    await internals.handleKAUpdatedNudge(kas[0]!.kaId, root, ctx);
+    vi.spyOn(chain, 'getLatestMerkleRoot').mockImplementationOnce(async (id, options?: { signal?: AbortSignal }) => {
+      await read(id, options?.signal);
+      return local;
+    });
+    try {
+      await internals.startVmRefreshWorker(CG, CG, () => true);
+      expect(requests).toHaveLength(2);
+      expect(snapshotReads.calls[0]?.[0]).toBe(kas[0]!.kaId);
+      expect(internals.vmRefreshQueue.size).toBe(0);
+      expect(internals.workLifetime.physicalRuns.size).toBeGreaterThan(0);
+    } finally { gate.resolve(); }
+    await internals.workLifetime.drain();
+  });
+});

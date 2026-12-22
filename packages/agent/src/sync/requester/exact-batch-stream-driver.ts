@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { trackPhysical } from '../../physical-work.js';
 import {
   exchangeExperimentalExactBatch, ExperimentalExactBatchUnsupportedError,
   type ExactBatchTransportEvent, type ProtocolRouter,
@@ -172,7 +173,7 @@ async function reconnectForRetry(
     const remainingMs = windowEndsAt - Date.now();
     if (remainingMs < 1 || signal?.aborted || options.isCurrent?.() === false) return false;
     try {
-      if (await runBoundedOperation(attemptSignal => ports.reconnect(attemptSignal), {
+      if (await runBoundedOperation(attemptSignal => trackPhysical(ports.reconnect(attemptSignal)), {
         timeoutMs: remainingMs, label: 'Exact batch stream reconnect', signal,
       })) return true;
     } catch {
