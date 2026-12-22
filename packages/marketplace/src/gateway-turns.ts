@@ -38,7 +38,10 @@ export interface TurnLimits {
   parallelCalls: number;
   /** Calls on one budget that may wait beside those. */
   waitingPerBudget: number;
-  /** Calls the gateway takes at once, running or waiting, over every budget. */
+  /**
+   * Calls the gateway takes at once, running or waiting, over every budget. They may all go to one seller, and libp2p
+   * takes 32 requests of one protocol on a connection by default: as many as this is at the highest setting.
+   */
   calls: number;
 }
 
