@@ -1694,7 +1694,7 @@ describe('core VM-promotion guarantees', () => {
         .resolves.toMatchObject({ ok: false, code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_DISABLED });
       await expect(internals.ensureStorageAckVmPromotion({ contextGraphId: 'not-a-graph', operation: 'publish' }))
         .resolves.toMatchObject({ ok: false, code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_DISABLED });
-      internals.recordCoreHostedPublicCg =async () => { throw new Error('store down'); };
+      internals.recordResolvedCoreHosting = async () => { throw new Error('store down'); };
       await expect(internals.ensureStorageAckVmPromotion({ contextGraphId: '42', swmGraphId: 'public-cg', operation: 'publish' }))
         .resolves.toMatchObject({ ok: false, code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_UNAVAILABLE });
     });

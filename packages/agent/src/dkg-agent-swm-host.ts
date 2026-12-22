@@ -155,6 +155,7 @@ import {
   type QueryRequest, type QueryResponse, type QueryAccessConfig, type LookupType,
 } from '@origintrail-official/dkg-query';
 import { DKGAgentWallet, type AgentWallet } from './agent-wallet.js';
+import { adoptsInstallingWire } from './context-graph-subscription-writer.js';
 import {
   hostingRequest, inspectCoreHosting, type RetirementRead, type CoreHostingRequest, isCoreHostedPublicCgRecorded,
   type CoreHostedPublicCgRecordOutcome,
@@ -2857,12 +2858,27 @@ export class SwmHostModeMethods extends DKGAgentBase {
    */
   async recordCoreHostedPublicCg(
     this: DKGAgent,
-    input: string | CoreHostingRequest,
+    contextGraphId: string,
     swmGraphId?: string,
-    options: { durable?: boolean; nudge?: boolean } = {},
+    options: { durable?: boolean; nudge?: boolean; namespaceVerified?: boolean } = {},
   ): Promise<CoreHostedPublicCgRecordOutcome> {
-    const { contextGraphId: cgId, localCgId, evidence, durable, nudge } = typeof input === 'string'
-      ? hostingRequest(input, swmGraphId, options) : input;
+    const request = hostingRequest(contextGraphId, swmGraphId, options);
+    // A public boolean cannot confer a chain commitment. Resolve it through
+    // the same namespace authority as the ACK before allowing a named bind.
+    if (options.namespaceVerified && swmGraphId && swmGraphId !== contextGraphId) {
+      const generation = this.coreHostRecordingGeneration;
+      const binding = await this.resolveStorageAckRecording({ contextGraphId, swmGraphId, operation: 'publish' });
+      if (this.coreHostRecordingsClosed || generation !== this.coreHostRecordingGeneration) return 'closed';
+      if ('ok' in binding) return 'binding-pending';
+      request.evidence = binding.evidence;
+    }
+    return this.recordResolvedCoreHosting(request);
+  }
+
+  protected async recordResolvedCoreHosting(
+    this: DKGAgent,
+    { contextGraphId: cgId, localCgId, evidence, durable, nudge }: CoreHostingRequest,
+  ): Promise<CoreHostedPublicCgRecordOutcome> {
     if (this.coreHostRecordingsClosed) return 'closed';
     if (!this.vmReconcileEnabled()) return 'vm-reconcile-disabled';
     const recordingGeneration = this.coreHostRecordingGeneration;
@@ -2882,10 +2898,6 @@ export class SwmHostModeMethods extends DKGAgentBase {
       const installing = (id: string) => this.contextGraphSubscriptionActivations.isInstalling(id);
       return inspectCoreHosting(this.subscribedContextGraphs.get(localCgId), numericStr, {
         installing: installing(localCgId),
-        predecessorInstalling: () => {
-          const predecessor = this.resolveWireOnlyContextGraphSubscription(localCgId);
-          return predecessor !== null && installing(predecessor.localId);
-        },
         dormant: this.contextGraphSubscriptionDormancyById.has(localCgId),
         numeric: localCgId === numericStr, evidence,
         generation: this.contextGraphBindingState.capture(localCgId),
@@ -2922,6 +2934,13 @@ export class SwmHostModeMethods extends DKGAgentBase {
       if (decision.action !== 'write') return 'binding-pending';
     }
     const { hosted, rebind } = decision;
+    // Check the exact proposed binding before touching progress or wire custody.
+    if (adoptsInstallingWire({
+      next: { ...hosted, onChainId: numericStr },
+      wireOnlySubscription: this.resolveWireOnlyContextGraphSubscription(localCgId),
+      localWireId: this.contextGraphNameCommitment(localCgId),
+      normalizeWireId: hash => this.contextGraphWireId(hash),
+    }, key => this.contextGraphSubscriptionActivations.isInstalling(key))) return 'activating';
     if (rebind) this.bindSubscriptionOnChainId(localCgId, hosted, numericStr);
     this.setContextGraphSubscription(localCgId, hosted, { preserveAdmittedWireBinding: true });
     this.log.info(

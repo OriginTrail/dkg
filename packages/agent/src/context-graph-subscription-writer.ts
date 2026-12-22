@@ -19,9 +19,7 @@ export type SubscriptionWriteResult = Readonly<{
   adoptedWire: Readonly<Pick<ContextGraphSubscriptionRecord, 'id' | 'onChainId' | 'onChainHash' | 'coreHosted'>> | undefined;
 }>;
 
-/** Deterministic projection only: no collection writes, effects, retained plan or replay API.
- * The lifecycle consumes these facts synchronously in its complete write operation. */
-export function projectContextGraphSubscriptionWrite(input: {
+interface SubscriptionWrite {
   contextGraphId: string;
   previous: ContextGraphSub | undefined;
   next: ContextGraphSubInput;
@@ -31,13 +29,25 @@ export function projectContextGraphSubscriptionWrite(input: {
   normalizeWireId(hash: string): string;
   syncScoped: boolean;
   options?: ContextGraphSubscriptionWriteOptions;
-}) {
-  const { contextGraphId, previous, wireOnlySubscription, localWireId, normalizeWireId, options } = input;
-  const next = input.next;
-  const explicitNextWireId = next.onChainHash === undefined ? undefined : normalizeWireId(next.onChainHash);
-  const adoption = projectContextGraphWireAdoption(next,
-    options?.deferWireAdoption === true ? undefined : wireOnlySubscription?.subscription,
-    localWireId, explicitNextWireId);
+}
+
+function wireAdoption({ next, options, wireOnlySubscription, localWireId, normalizeWireId }:
+  Omit<SubscriptionWrite, 'contextGraphId' | 'previous' | 'syncScoped'>) {
+  const explicit = next.onChainHash === undefined ? undefined : normalizeWireId(next.onChainHash);
+  return projectContextGraphWireAdoption(next, options?.deferWireAdoption ? undefined : wireOnlySubscription?.subscription,
+    localWireId, explicit);
+}
+
+/** Only a write taking custody of the predecessor must wait for its installation. */
+export function adoptsInstallingWire(input: Parameters<typeof wireAdoption>[0], installing: (id: string) => boolean) {
+  return input.wireOnlySubscription !== null && installing(input.wireOnlySubscription.localId) && wireAdoption(input).adopts;
+}
+
+/** Deterministic projection only: no collection writes, effects, retained plan or replay API.
+ * The lifecycle consumes these facts synchronously in its complete write operation. */
+export function projectContextGraphSubscriptionWrite(input: SubscriptionWrite) {
+  const { contextGraphId, previous, wireOnlySubscription, localWireId, normalizeWireId, options, next } = input;
+  const adoption = wireAdoption(input);
   const adoptsWireOnlySubscription = adoption.adopts;
   const normalizedNext = normalizeContextGraphSubscriptionTransition(previous, adoption.next);
   const previousWireId = previous?.onChainHash

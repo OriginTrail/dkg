@@ -282,6 +282,48 @@ describe('duplicate Context Graph name hash observations', () => {
     },
   );
 
+  it('waits for a winning replacement to persist when another writer wins during retirement', async () => {
+    const f = await fixture(true);
+    const retirement = Promise.withResolvers<boolean>();
+    const write = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    vi.spyOn(f.chain, 'getContextGraphNameHash').mockResolvedValue(NAME_HASH);
+    vi.spyOn(f.chain, 'getContextGraphAccessPolicy').mockResolvedValue(0);
+    const live = vi.spyOn(f.chain, 'isContextGraphActiveOnChain')
+      .mockImplementation(async id => id === BigInt(OWNED_ID) ? retirement.promise : true);
+    let settled = false;
+    const ack = f.agent.ensureStorageAckVmPromotion({
+      contextGraphId: FOREIGN_ID, swmGraphId: LOCAL_ID, operation: 'publish',
+    }).finally(() => { settled = true; });
+    try {
+      await vi.waitFor(() => expect(live).toHaveBeenCalledWith(BigInt(OWNED_ID)));
+      const save = f.save.getMockImplementation()!;
+      f.save.mockImplementationOnce(async row => { entered.resolve(); await write.promise; await save(row); });
+      f.internals.setContextGraphSubscription(LOCAL_ID, { ...f.subscription, onChainId: FOREIGN_ID }, { persist: false });
+      retirement.resolve(false);
+      await entered.promise;
+      expect(f.save).toHaveBeenCalledWith(expect.objectContaining({ id: LOCAL_ID, onChainId: FOREIGN_ID }));
+      await new Promise(resolve => setImmediate(resolve));
+      expect(settled).toBe(false);
+    } finally { retirement.resolve(false); write.resolve(); }
+    await expect(ack).resolves.toEqual({ ok: true });
+  });
+
+  it('checks a verified positional namespace before binding an unbound member', async () => {
+    const f = await fixture(true);
+    f.internals.setContextGraphSubscription(LOCAL_ID, {
+      ...f.subscription, onChainId: undefined, subscribed: true, coreHosted: false,
+    }, { persist: false });
+    vi.spyOn(f.chain, 'getContextGraphAccessPolicy').mockResolvedValue(0);
+    vi.spyOn(f.chain, 'isContextGraphActiveOnChain').mockResolvedValue(true);
+    const read = vi.spyOn(f.chain, 'getContextGraphNameHash').mockResolvedValue(NAME_HASH);
+    await expect(f.agent.recordCoreHostedPublicCg(FOREIGN_ID, LOCAL_ID, {
+      durable: true, namespaceVerified: true, nudge: false,
+    })).resolves.toBe('recorded');
+    expect(read).toHaveBeenCalledWith(BigInt(FOREIGN_ID));
+    expect(f.save).toHaveBeenCalledWith(expect.objectContaining({ id: LOCAL_ID, subscribed: true, onChainId: FOREIGN_ID }));
+  });
+
   it('keeps both rows if the target acquires a conflicting name during retirement', async () => {
     const f = await fixture(true);
     const retirement = Promise.withResolvers<boolean>();

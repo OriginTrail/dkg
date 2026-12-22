@@ -122,7 +122,8 @@ it.each(['before', 'during'])('defers a verified rebind when wire activation sta
   vi.spyOn(a, 'readCoreHostedPublicCgAccessPolicy').mockResolvedValue(0);
   const liveness = Promise.withResolvers<boolean>();
   const live = vi.spyOn(a, 'isCoreHostedGraphStillLive').mockReturnValue(liveness.promise);
-  vi.spyOn(a.chain, 'getContextGraphNameHash').mockResolvedValue(wire);
+  const lookup = vi.spyOn(a.chain, 'getContextGraphNameHash').mockResolvedValueOnce(wire)
+    .mockRejectedValue(new Error('chain temporarily unavailable'));
   a.setContextGraphSubscription(local, {
     coreHosted: true, subscribed: false, synced: true, onChainId: '5', onChainHash: local, syncMode: 'always-on',
   }, { persist: false });
@@ -152,8 +153,38 @@ it.each(['before', 'during'])('defers a verified rebind when wire activation sta
   expect(await activation).toBe(a.subscribedContextGraphs.get(wire));
   expect(a.wireIdToLocalCgId.get(wire)).toBe(wire);
   await expect(ack()).resolves.toMatchObject({ ok: true });
+  expect(lookup).toHaveBeenCalledOnce();
   expect(a.wireIdToLocalCgId.get(wire)).toBe(local);
   expect(a.subscribedContextGraphs.get(local).onChainId).toBe('7');
+});
+
+it('records a numeric ACK while a different graph installs under its name commitment', async () => {
+  const { a, row } = await fixture();
+  const wire = a.contextGraphNameCommitment('7');
+  const predecessor = { ...row, id: wire, onChainHash: wire, onChainId: '5' };
+  a.contextGraphSubscriptionActivations.reset([predecessor]);
+  a.contextGraphSubscriptionDormancyById.set(wire, 'activationCap');
+  a.contextGraphSubscriptionRehydrationPendingIds.add(wire);
+  a.contextGraphSubscriptionRehydrationAccountedIds.add(wire);
+  vi.spyOn(a, 'vmReconcileEnabled').mockReturnValue(true);
+  vi.spyOn(a, 'readCoreHostedPublicCgAccessPolicy').mockResolvedValue(0);
+  a.setContextGraphSubscription(wire, {
+    coreHosted: true, subscribed: false, synced: true, onChainId: '5', onChainHash: wire, syncMode: 'always-on',
+  }, { persist: false });
+  const gate = Promise.withResolvers<void>();
+  const activation = a.activatePersistedContextGraphSubscriptionRecord(predecessor, { prepare: () => gate.promise });
+  try {
+    const provisional = a.subscribedContextGraphs.get(wire);
+    expect(a.contextGraphSubscriptionActivations.isInstalling(wire)).toBe(true);
+    expect(a.resolveWireOnlyContextGraphSubscription('7')?.localId).toBe(wire);
+    await expect(a.ensureStorageAckVmPromotion({ contextGraphId: '7', operation: 'publish' }))
+      .resolves.toEqual({ ok: true });
+    expect(a.subscribedContextGraphs.get('7')).toMatchObject({ coreHosted: true, onChainId: '7' });
+    expect(a.subscribedContextGraphs.get(wire)).toBe(provisional);
+    expect(a.wireIdToLocalCgId.get(wire)).toBe(wire);
+  } finally { gate.resolve(); await activation; }
+  expect(a.subscribedContextGraphs.get(wire)?.onChainId).toBe('5');
+  expect(a.wireIdToLocalCgId.get(wire)).toBe(wire);
 });
 
 it('keeps the public ACK binding check empty on success and explicit on refusal', async () => {

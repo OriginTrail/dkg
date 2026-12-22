@@ -163,7 +163,7 @@ export class VmPromotionMethods extends DKGAgentBase {
       let flight = this.storageAckVmPromotionFlights.get(flightKey);
       if (flight === undefined) {
         const started: Promise<CoreHostedPublicCgRecordOutcome> = this.awaitTrackedCoreHostRecording(
-          this.recordCoreHostedPublicCg(binding),
+          this.recordResolvedCoreHosting(binding),
         ).finally(() => {
           if (this.storageAckVmPromotionFlights.get(flightKey) === started) {
             this.storageAckVmPromotionFlights.delete(flightKey);

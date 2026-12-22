@@ -109,7 +109,6 @@ export function ackFlightKey({ contextGraphId, localCgId, evidence }: CoreHostin
 
 interface HostingFacts {
   installing: boolean;
-  predecessorInstalling(): boolean;
   dormant: boolean;
   numeric: boolean;
   evidence: NamespaceEvidence;
@@ -130,8 +129,6 @@ export function inspectCoreHosting(
 ): HostingStop | CheckRetirement | WriteHost {
   if (facts.installing) return 'activating';
   if (isCoreHostedPublicCgRecorded(existing, id)) return 'already-recorded';
-  // Only a write can adopt the wire predecessor.
-  if (facts.predecessorInstalling()) return 'activating';
   if (facts.nameConflict()) return 'namespace-conflict';
   if (facts.dormant && !isAdmittedContextGraphSubscription(existing)) return 'dormant';
   if (existing?.subscribed) {
