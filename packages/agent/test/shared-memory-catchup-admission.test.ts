@@ -89,3 +89,17 @@ it('treats non-callable host hooks as absent and reports void dispatch explicitl
     'cg', start)).toEqual({ kind: 'dispatched', value: undefined });
   expect(start).toHaveBeenCalledOnce();
 });
+
+it('reports a skipped request when the caller closed while permission was pending', async () => {
+  const grant = Promise.withResolvers<boolean>();
+  const dispatch = vi.fn(async () => 'response');
+  let closed = false;
+  const result = tryDispatchLegacyCatchup({
+    resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => ({ lane: null, active: false }),
+    canUseLegacySharedMemorySyncForContextGraphV1: () => grant.promise,
+  }, 'cg', dispatch, () => closed);
+  closed = true;
+  grant.resolve(true);
+  await expect(result).resolves.toEqual({ kind: 'skipped' });
+  expect(dispatch).not.toHaveBeenCalled();
+});

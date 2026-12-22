@@ -23,10 +23,10 @@ function waitingNode(initial: Authority = PENDING) {
   let authority = initial;
   const info = vi.fn();
   return {
-    agent: { resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => authority, log: { info } },
+    agent: { resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => authority },
     info,
     // A window of one second, looked at every 50 ms.
-    wait: new SelectedLaneActivationWait(1_000, 50),
+    wait: new SelectedLaneActivationWait(1_000, 50, info),
     becomes: (next: Authority) => { authority = next; },
   };
 }
@@ -49,7 +49,7 @@ describe('SelectedLaneActivationWait', () => {
   it('answers at once when no job has opened a window for the graph', async () => {
     const { agent, info, wait } = waitingNode();
 
-    expect(await wait.startWhenActive(agent, 'cg', async () => true).then(Boolean)).toBe(false);
+    expect(await wait.waitForActivation(agent, 'cg')).toBe(false);
     expect(info).not.toHaveBeenCalled();
   });
 
@@ -58,18 +58,18 @@ describe('SelectedLaneActivationWait', () => {
     const { agent, info, wait } = waitingNode();
 
     wait.begin('cg');
-    const walk = [0, 1, 2].map(() => outcome(wait.startWhenActive(agent, 'cg', async () => true).then(Boolean)));
+    const walk = [0, 1, 2].map(() => outcome(wait.waitForActivation(agent, 'cg')));
     await vi.advanceTimersByTimeAsync(999);
     expect(walk.map((call) => call.value)).toEqual([undefined, undefined, undefined]);
     await vi.advanceTimersByTimeAsync(2);
     expect(walk.map((call) => call.value)).toEqual([false, false, false]);
     expect(info).toHaveBeenCalledTimes(1);
-    expect(info.mock.calls[0]![1]).toBe(
+    expect(info.mock.calls[0]![0]).toBe(
       'Catch-up for "cg": the selected SWM lane is still not active after 1000 ms',
     );
 
     // Later peers of the same job, and its later passes, do not wait again.
-    expect(await wait.startWhenActive(agent, 'cg', async () => true).then(Boolean)).toBe(false);
+    expect(await wait.waitForActivation(agent, 'cg')).toBe(false);
     expect(info).toHaveBeenCalledTimes(1);
   });
 
@@ -77,20 +77,20 @@ describe('SelectedLaneActivationWait', () => {
     const { agent, info, wait, becomes } = waitingNode();
 
     wait.begin('cg');
-    const call = outcome(wait.startWhenActive(agent, 'cg', async () => true).then(Boolean));
+    const call = outcome(wait.waitForActivation(agent, 'cg'));
     await vi.advanceTimersByTimeAsync(120);
     expect(call.value).toBeUndefined();
     becomes(ACTIVE);
     await vi.advanceTimersByTimeAsync(50);
     expect(call.value).toBe(true);
     expect(info).toHaveBeenCalledTimes(1);
-    expect(info.mock.calls[0]![1]).toMatch(
+    expect(info.mock.calls[0]![0]).toMatch(
       /^Catch-up for "cg": the selected SWM lane became active after \d+ ms$/,
     );
 
     // An active lane never waits, inside a window or outside one.
-    expect(await wait.startWhenActive(agent, 'cg', async () => true).then(Boolean)).toBe(true);
-    expect(await wait.startWhenActive(agent, 'cg-other', async () => true).then(Boolean)).toBe(true);
+    expect(await wait.waitForActivation(agent, 'cg')).toBe(true);
+    expect(await wait.waitForActivation(agent, 'cg-other')).toBe(true);
     expect(info).toHaveBeenCalledTimes(1);
   });
 
@@ -98,7 +98,7 @@ describe('SelectedLaneActivationWait', () => {
     const { agent, wait, becomes } = waitingNode();
 
     wait.begin('cg');
-    const first = outcome(wait.startWhenActive(agent, 'cg', async () => true).then(Boolean));
+    const first = outcome(wait.waitForActivation(agent, 'cg'));
     await vi.advanceTimersByTimeAsync(1_001);
     expect(first.value).toBe(false);
 
@@ -106,8 +106,8 @@ describe('SelectedLaneActivationWait', () => {
     // graph while the first window is long over.
     wait.begin('cg');
     wait.begin('cg-other');
-    const second = outcome(wait.startWhenActive(agent, 'cg', async () => true).then(Boolean));
-    const other = outcome(wait.startWhenActive(agent, 'cg-other', async () => true).then(Boolean));
+    const second = outcome(wait.waitForActivation(agent, 'cg'));
+    const other = outcome(wait.waitForActivation(agent, 'cg-other'));
     await vi.advanceTimersByTimeAsync(500);
     expect([second.value, other.value]).toEqual([undefined, undefined]);
     becomes(ACTIVE);
@@ -119,12 +119,12 @@ describe('SelectedLaneActivationWait', () => {
     const { agent, info, wait, becomes } = waitingNode(NONE);
 
     wait.begin('cg-outsider');
-    expect(await wait.startWhenActive(agent, 'cg-outsider', async () => true).then(Boolean)).toBe(false);
+    expect(await wait.waitForActivation(agent, 'cg-outsider')).toBe(false);
     expect(info).not.toHaveBeenCalled();
 
     // A policy that goes away ends a wait that was under way.
     becomes(PENDING);
-    const call = outcome(wait.startWhenActive(agent, 'cg-outsider', async () => true).then(Boolean));
+    const call = outcome(wait.waitForActivation(agent, 'cg-outsider'));
     await vi.advanceTimersByTimeAsync(60);
     expect(call.value).toBeUndefined();
     becomes(NONE);
@@ -136,7 +136,7 @@ describe('SelectedLaneActivationWait', () => {
     const { agent, wait } = waitingNode();
 
     wait.begin('cg-closing');
-    const call = outcome(wait.startWhenActive(agent, 'cg-closing', async () => true).then(Boolean));
+    const call = outcome(wait.waitForActivation(agent, 'cg-closing'));
     await vi.advanceTimersByTimeAsync(60);
     expect(call.value).toBeUndefined();
     wait.close();

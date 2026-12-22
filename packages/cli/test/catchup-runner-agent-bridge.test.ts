@@ -772,6 +772,23 @@ describe('WorkerCatchupRunner agent bridge', () => {
     expect(calls.shared).toEqual([]);
   });
 
+  it('does not start either transfer when the runner closes during a legacy grant', async () => {
+    const entered = deferred<void>();
+    const grant = deferred<boolean>();
+    const { agent, calls } = bridgeAgent({
+      resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => ({ lane: null, active: false }),
+      canUseLegacySharedMemorySyncForContextGraphV1: () => { entered.resolve(); return grant.promise; },
+    });
+    const { worker, runner } = withWorker(() => createCatchupRunner(agent));
+    const reply = worker.invoke(1, 'syncSharedMemory', ['peer', 'cg', undefined, undefined, true]);
+    await entered.promise;
+    await runner.close();
+    grant.resolve(true);
+    await reply;
+    expect(calls.shared).toEqual([]);
+    expect(calls.selectedShared).toEqual([]);
+  });
+
   it('rejects stale fallback after lease refusal and renewed authority', async () => {
     let active = true;
     const entered = deferred<void>();

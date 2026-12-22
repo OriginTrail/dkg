@@ -654,7 +654,9 @@ class WorkerCatchupRunner implements CatchupRunner {
   private readonly pendingRuns = new Map<number, PendingRun>();
   /** Set once the worker dies; every later run fails fast instead of hanging. */
   private workerFailure: Error | undefined;
-  private readonly selectedLaneWait = new SelectedLaneActivationWait();
+  private readonly selectedLaneWait = new SelectedLaneActivationWait(undefined, undefined, message => {
+    (this.agent as any).log?.info?.(createOperationContext('sync'), message);
+  });
   private readonly selectedLaneCoverage = new SelectedLaneCoverage();
 
   constructor(private readonly agent: DKGAgent) {
@@ -900,7 +902,7 @@ class WorkerCatchupRunner implements CatchupRunner {
         };
         if (selected !== true) return this.agent.syncSharedMemoryFromPeerDetailed(peerId, [contextGraphId], admission);
         return dispatchSelectedCatchup({
-          graph: contextGraphId, agent, peerId, admission,
+          graph: contextGraphId, agent: this.agent, peerId, admission,
           activation: this.selectedLaneWait, coverage: this.selectedLaneCoverage,
           refused: cause => this.selectedLaneNotAttempted(contextGraphId, cause),
         });

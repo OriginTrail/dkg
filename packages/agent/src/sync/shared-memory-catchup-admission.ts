@@ -26,11 +26,12 @@ export function selectedCatchupState(
 /** Permission is provisional. Start the legacy request synchronously after
  * checking current authority, including on fallback from a refused lease. */
 export async function tryDispatchLegacyCatchup<T>(
-  agent: SharedMemoryCatchupAuthority, id: string, dispatch: () => Promise<T>,
+  agent: SharedMemoryCatchupAuthority, id: string, dispatch: () => Promise<T>, closed?: () => boolean,
 ): Promise<{ kind: 'dispatched'; value: T } | { kind: 'skipped' | 'preempted' }> {
   if (selectedCatchupState(agent, id) === 'selected') return { kind: 'preempted' };
   if (typeof agent.canUseLegacySharedMemorySyncForContextGraphV1 !== 'function'
     || await agent.canUseLegacySharedMemorySyncForContextGraphV1(id) !== true) return { kind: 'skipped' };
   if (selectedCatchupState(agent, id) === 'selected') return { kind: 'preempted' };
+  if (closed?.()) return { kind: 'skipped' };
   return { kind: 'dispatched', value: await dispatch() };
 }
