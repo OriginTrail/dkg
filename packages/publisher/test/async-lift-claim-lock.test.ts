@@ -367,6 +367,28 @@ describe('bounded admission wait', () => {
     expect(events[1]?.operationId).toBe(events[0]?.operationId);
   });
 
+  it('rejects an invalid wait before queueing without blocking the next admission', async () => {
+    const queues = new Map<string, ClaimLockQueue>();
+    const release = deferred();
+    const owner = withClaimDomainLock(queues, 'graph', 'claim', () => release.promise);
+    const invalid = vi.fn(async () => {});
+    const valid = vi.fn(async () => {});
+    try {
+      await expect(withClaimDomainLock(queues, 'graph', 'admission', invalid, undefined,
+        { timeoutMs: 2_147_483_648, refusal: new Error('withdrawn') })).rejects.toThrow('admission lock wait');
+      const follower = withClaimDomainLock(queues, 'graph', 'admission', valid);
+      expect(valid).not.toHaveBeenCalled();
+      release.resolve();
+      await follower;
+      expect(valid).toHaveBeenCalledOnce();
+      expect(invalid).not.toHaveBeenCalled();
+    } finally {
+      release.resolve();
+      await owner;
+    }
+    expect(queues.size).toBe(0);
+  });
+
   it('rearms an early timer until the monotonic deadline while the owner still holds the lock', async () => {
     const queues = new Map<string, ClaimLockQueue>();
     const release = deferred();

@@ -379,6 +379,8 @@ describe('async admission outcomes by route and phase', () => {
       const entered = signal();
       const release = signal();
       const enqueued = signal();
+      const granted = signal();
+      const finish = signal();
       const query = store.query.bind(store);
       let reads = 0;
       store.query = async (...args) => {
@@ -387,8 +389,9 @@ describe('async admission outcomes by route and phase', () => {
           if (++reads === 1) {
             entered.resolve();
             await release.promise;
-          } else {
-            await new Promise((resolve) => setTimeout(resolve, 80));
+          } else if (scenario === 'granted') {
+            granted.resolve();
+            await finish.promise;
           }
         }
         return result;
@@ -410,7 +413,7 @@ describe('async admission outcomes by route and phase', () => {
         const settled = vi.fn();
         const enqueue = vi.fn<TripleStoreAsyncLiftPublisher['enqueueKnowledgeAssetVmPublish']>((...args) => {
           // Control just the contended call. HTTP setup and the retry use real time.
-          if (withdrawn && !enqueuedOnce) {
+          if (!enqueuedOnce) {
             enqueuedOnce = true;
             vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
           }
@@ -436,9 +439,20 @@ describe('async admission outcomes by route and phase', () => {
           await vi.advanceTimersByTimeAsync(1);
           expect(settled).toHaveBeenCalledOnce();
           vi.useRealTimers();
+        } else if (embedded) {
+          await vi.advanceTimersByTimeAsync(10_001);
+          expect(settled).not.toHaveBeenCalled();
+          vi.useRealTimers();
+          release.resolve();
+        } else {
+          await vi.advanceTimersByTimeAsync(timeoutMs - 1);
+          release.resolve();
+          await granted.promise;
+          await vi.advanceTimersByTimeAsync(2);
+          expect(settled).not.toHaveBeenCalled();
+          vi.useRealTimers();
+          finish.resolve();
         }
-        if (embedded) await new Promise((resolve) => setTimeout(resolve, 80));
-        if (!withdrawn) release.resolve();
         const res = await pending;
         expect(enqueue.mock.calls[0]?.[1]?.claimWait?.timeoutMs).toBe(embedded ? undefined : timeoutMs);
         if (withdrawn) {
@@ -473,6 +487,7 @@ describe('async admission outcomes by route and phase', () => {
       } finally {
         if (vi.isFakeTimers()) vi.useRealTimers();
         release.resolve();
+        finish.resolve();
         await owner;
         vi.unstubAllEnvs();
         setStoreControlPathForTesting();
