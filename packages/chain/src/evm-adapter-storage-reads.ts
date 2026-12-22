@@ -11,6 +11,7 @@
 
 import { BATCHABLE_CONTRACT_VIEWS } from './evm-contract-view.js';
 import { numericChainIdOf } from './configured-chain-id.js';
+import { loadAbi } from './evm-adapter-abi.js';
 import { EVMChainAdapterBase } from './evm-adapter-base.js';
 import { Contract, ethers, type JsonRpcProvider } from 'ethers';
 import type {
@@ -40,15 +41,15 @@ export { numericChainIdOf } from './configured-chain-id.js';
 
 export class StorageReadMethods extends EVMChainAdapterBase {
   /** Select one binding lifetime for both snapshot acquisition and its currency check. */
-  private async snapshotStoragePolicy() {
-    if (activeRpcRequestContext().expectedChainId !== undefined) {
-      const at = (provider: JsonRpcProvider, height: number) => this.sealedStorageAt(provider, height);
+  private async snapshotStoragePolicy(receiptStorageAddress?: string) {
+    if (receiptStorageAddress !== undefined) {
+      // A lifecycle can still point at A while its Hub is already advertising B.
+      // The receipt proves which history to query, independently of the live cache.
+      const address = ethers.getAddress(receiptStorageAddress).toLowerCase();
       return {
-        available: true, generation: this.knowledgeAssetStorageBindingGeneration, expectedChainId: undefined,
-        current: () => true, at,
-        addressOf: (contract: Contract) => this.knowledgeAssetStorageBindingAddress(contract),
-        addressAt: async (provider: JsonRpcProvider, height: number) =>
-          this.knowledgeAssetStorageBindingAddress(await at(provider, height)),
+        kind: 'receipt' as const, address, generation: 0,
+        current: (expected = address) => address === expected && address !== ethers.ZeroAddress,
+        at: (provider: JsonRpcProvider) => new Contract(address, loadAbi('DKGKnowledgeAssets'), provider),
       };
     }
     await this.init();
@@ -56,12 +57,54 @@ export class StorageReadMethods extends EVMChainAdapterBase {
     const address = this.knowledgeAssetStorageBindingAddress(kas);
     const generation = this.knowledgeAssetStorageBindingGeneration;
     return {
-      available: address !== undefined, generation, expectedChainId: numericChainIdOf(this.chainId),
+      kind: 'live' as const, address, generation,
       current: (expected = address, revision = generation) => address === expected && revision === generation
         && this.knowledgeAssetStorageBindingIsCurrent(kas, address, generation),
       at: (provider: JsonRpcProvider) => this.rebindContract(kas as Contract, provider),
-      addressAt: () => address, addressOf: () => address,
     };
+  }
+
+  /** Preserve the first usable confirmed header, even if its hash is no longer current. */
+  private async snapshotBlock(provider: JsonRpcProvider, signal: AbortSignal,
+    step: (name: 'chain-id' | 'head-block' | 'pinned-block') => void = () => {}) {
+    step('chain-id');
+    try { await this.validatedRpcEndpoint(provider).providerForRequest(); }
+    catch (error) {
+      if (error instanceof SealedEndpointMismatch) return null;
+      throw error;
+    }
+    signal.throwIfAborted();
+    const expectedChainId = activeRpcRequestContext().expectedChainId === undefined ? numericChainIdOf(this.chainId) : undefined;
+    if (expectedChainId !== undefined) {
+      const network = await provider.getNetwork();
+      if (BigInt(network.chainId) !== expectedChainId) return null;
+    }
+    signal.throwIfAborted();
+    step('head-block');
+    const head = await withRpcUsageConsumer(
+      'getBlock',
+      () => provider.getBlock('latest'),
+    );
+    signal.throwIfAborted();
+    if (head === null || !Number.isSafeInteger(head.number) || head.number < 0) return null;
+    step('pinned-block');
+    const blockNumber = confirmedStateBlockAtHead(
+      head.number,
+      this.finalityConfirmations,
+    );
+    if (blockNumber === null) return null;
+    const block = blockNumber === head.number
+      ? head
+      : await withRpcUsageConsumer(
+          'getBlock',
+          () => provider.getBlock(blockNumber),
+        );
+    signal.throwIfAborted();
+    if (block === null
+      || block.number !== blockNumber
+      || typeof block.hash !== 'string'
+      || !ethers.isHexString(block.hash, 32)) return null;
+    return { blockNumber, blockHash: block.hash.toLowerCase() };
   }
 
   // =====================================================================
@@ -122,7 +165,7 @@ export class StorageReadMethods extends EVMChainAdapterBase {
     options: KnowledgeAssetVersionSnapshotReadOptions = {},
   ): Promise<KnowledgeAssetVersionSnapshot | null> {
     if (options.signal?.aborted || activeRpcRequestAbortSignal()?.aborted) return null;
-    const bindingPolicy = await this.snapshotStoragePolicy();
+    const bindingPolicy = await this.snapshotStoragePolicy(options.receiptStorageAddress);
     if (options.signal?.aborted || activeRpcRequestAbortSignal()?.aborted) return null;
     // Observation only (see ka-version-snapshot-report.ts): `unavailable` and `noView` return
     // the same `null` and `established` the same view; the trace keeps which endpoint failed.
@@ -131,65 +174,16 @@ export class StorageReadMethods extends EVMChainAdapterBase {
       onUnavailable: options.onUnavailable,
       cancelled: () => options.signal?.aborted === true || callerSignal?.aborted === true,
     });
-    if (!bindingPolicy.available) return trace.unavailable('no-storage-contract');
+    if (!bindingPolicy.address) return trace.unavailable('no-storage-contract');
     const readOne = trace.observe(async (provider: JsonRpcProvider, signal: AbortSignal, step) => {
       signal.throwIfAborted();
       if (!bindingPolicy.current()) return null;
-      step('chain-id');
-      // r15 (3814317260) / r17 (3814893080) — every endpoint must prove it is THIS chain before its
-      // view is eligible; a configured wrong-chain RPC must not supply a durable version decision.
-      //
-      // The endpoint's cached static validation is NOT sufficient here: it returns
-      // immediately when no static chain id is configured, which is exactly the supported
-      // `staticNetwork: false` mode — so relying on it alone made this check a no-op in the mode
-      // most deployments use. The identity is therefore compared explicitly, against the chain id
-      // this adapter was configured with, on every endpoint.
-      try { await this.validatedRpcEndpoint(provider).providerForRequest(); }
-      catch (error) {
-        if (error instanceof SealedEndpointMismatch) return null;
-        throw error;
-      }
-      signal.throwIfAborted();
-      const expectedChainId = bindingPolicy.expectedChainId;
-      if (expectedChainId !== undefined) {
-        const network = await provider.getNetwork();
-        if (BigInt(network.chainId) !== expectedChainId) return null;
-      }
-      signal.throwIfAborted();
-      step('head-block');
-      // Use the same operator-selected confirmation depth as the receipt proof. The receipt block
-      // itself is confirmation 1, so finalityConfirmations=1 pins this coherent version view to
-      // the current head. Larger values pin head-depth+1. Using the RPC-specific `finalized` tag
-      // here made one-block receipt finality ineffective because named-KA recovery still waited
-      // many minutes for the endpoint's consensus finality marker to advance.
-      // Share confirmation arithmetic with the finality resolver while keeping
-      // this endpoint's exact numbered block/hash as the snapshot anchor.
-      const head = await withRpcUsageConsumer(
-        'getBlock',
-        () => provider.getBlock('latest'),
-      );
-      signal.throwIfAborted();
-      if (head === null || !Number.isSafeInteger(head.number) || head.number < 0) return null;
-      step('pinned-block');
-      const blockNumber = confirmedStateBlockAtHead(
-        head.number,
-        this.finalityConfirmations,
-      );
-      if (blockNumber === null) return null;
-      const block = blockNumber === head.number
-        ? head
-        : await withRpcUsageConsumer(
-            'getBlock',
-            () => provider.getBlock(blockNumber),
-          );
-      signal.throwIfAborted();
-      if (block === null
-        || block.number !== blockNumber
-        || typeof block.hash !== 'string'
-        || !ethers.isHexString(block.hash, 32)) return null;
+      const pinned = await this.snapshotBlock(provider, signal, step);
+      if (!pinned) return null;
+      const { blockNumber, blockHash } = pinned;
       step('pinned-read');
-      const bound = await bindingPolicy.at(provider, blockNumber);
-      const storageAddress = bindingPolicy.addressOf(bound);
+      const bound = bindingPolicy.at(provider);
+      const storageAddress = bindingPolicy.address;
       if (!storageAddress) return null;
       const at = { blockTag: blockNumber };
       const [latestRoot, context, latestAuthor, latestPublisher] = await readRpcTuple([
@@ -209,7 +203,7 @@ export class StorageReadMethods extends EVMChainAdapterBase {
         latestAuthor,
         latestPublisher,
         blockNumber,
-        blockHash: block.hash.toLowerCase(),
+        blockHash,
         knowledgeAssetStorageAddress: storageAddress,
         knowledgeAssetStorageGeneration: bindingPolicy.generation,
       };
@@ -226,7 +220,7 @@ export class StorageReadMethods extends EVMChainAdapterBase {
   async knowledgeAssetVersionSnapshotIsCurrent(
     kaId: bigint,
     snapshot: KnowledgeAssetVersionSnapshot,
-    options: ChainReadOptions = {},
+    options: KnowledgeAssetVersionSnapshotReadOptions = {},
   ): Promise<boolean> {
     options.signal?.throwIfAborted();
     activeRpcRequestAbortSignal()?.throwIfAborted();
@@ -243,7 +237,7 @@ export class StorageReadMethods extends EVMChainAdapterBase {
       || !Number.isSafeInteger(snapshotStorageGeneration)
       || snapshotStorageGeneration! < 0) return false;
 
-    const bindingPolicy = await this.snapshotStoragePolicy();
+    const bindingPolicy = await this.snapshotStoragePolicy(options.receiptStorageAddress);
     options.signal?.throwIfAborted();
     activeRpcRequestAbortSignal()?.throwIfAborted();
     const expectedAddress = ethers.getAddress(snapshotStorageAddress).toLowerCase();
@@ -253,42 +247,7 @@ export class StorageReadMethods extends EVMChainAdapterBase {
     const readOne = async (provider: JsonRpcProvider, signal: AbortSignal) => {
       signal.throwIfAborted();
       if (!current()) return null;
-      try { await this.validatedRpcEndpoint(provider).providerForRequest(); }
-      catch (error) {
-        if (error instanceof SealedEndpointMismatch) return null;
-        throw error;
-      }
-      signal.throwIfAborted();
-      const expectedChainId = bindingPolicy.expectedChainId;
-      if (expectedChainId !== undefined) {
-        const network = await provider.getNetwork();
-        if (BigInt(network.chainId) !== expectedChainId) return null;
-      }
-      signal.throwIfAborted();
-      const head = await withRpcUsageConsumer(
-        'getBlock',
-        () => provider.getBlock('latest'),
-      );
-      signal.throwIfAborted();
-      if (head === null || !Number.isSafeInteger(head.number) || head.number < 0) return null;
-      const blockNumber = confirmedStateBlockAtHead(
-        head.number,
-        this.finalityConfirmations,
-      );
-      if (blockNumber === null) return null;
-      const block = blockNumber === head.number
-        ? head
-        : await withRpcUsageConsumer(
-            'getBlock',
-            () => provider.getBlock(blockNumber),
-          );
-      signal.throwIfAborted();
-      if (block === null
-        || block.number !== blockNumber
-        || typeof block.hash !== 'string'
-        || !ethers.isHexString(block.hash, 32)) return null;
-      const binding = await bindingPolicy.addressAt(provider, blockNumber);
-      return { blockNumber, blockHash: block.hash.toLowerCase(), binding };
+      return this.snapshotBlock(provider, signal);
     };
     const view = await readFirstProviderWithTransientRetry(this.providers, readOne, {
       retryDelayMs: VERSION_SNAPSHOT_TRANSIENT_RETRY_DELAY_MS,
@@ -302,7 +261,6 @@ export class StorageReadMethods extends EVMChainAdapterBase {
     // to search the fallbacks for an endpoint matching an older snapshot.
     return view.blockNumber === snapshot.blockNumber
       && view.blockHash === snapshotBlockHash.toLowerCase()
-      && view.binding === expectedAddress
       && current();
   }
 

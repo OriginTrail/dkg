@@ -72,7 +72,7 @@ import { PublisherStartupAdmission } from './publisher-startup-admission.js';
 import {
   asLiftJobBigInt,
   asLiftJobHex,
-  recoveryWallets, recoverySource, readRecoveryTarget, runRecoveryRepair, RecoveryChains, type RecoveryWalletSource,
+  recoveryWallets, recoverySource, receiptOptions, readRecoveryTarget, runRecoveryRepair, RecoveryChains, type RecoveryWalletSource,
   createChainProofResolver,
   hasChainPublishLookup, walletRecoveryProbe,
   mapOnChainPublishResultToLiftRecovery,
@@ -1070,6 +1070,7 @@ async function resolveCanonicalUpdateRecoveryEvidence(
   const facts = verdictRecovery?.canonicalUpdate
     ? {
         kaId,
+        knowledgeAssetsContract: verdictRecovery.canonicalUpdate.knowledgeAssetsContract,
         onChainRoot: verdictRecovery.canonicalUpdate.onChainRoot,
         blockNumber: verdictRecovery.inclusion.blockNumber,
         ...(verdictRecovery.canonicalUpdate.merkleRootCount !== undefined
@@ -1103,6 +1104,7 @@ async function resolveCanonicalUpdateRecoveryEvidence(
       publisherAddress,
     },
     publishProof: {
+      ...(facts.knowledgeAssetsContract ? { knowledgeAssetsContract: facts.knowledgeAssetsContract } : {}),
       merkleRoot: facts.onChainRoot,
       authorAddress,
       txIndex: facts.txIndex,
@@ -1125,7 +1127,7 @@ async function resolveCanonicalOnChainPublish(
 
   let resolution;
   try {
-    resolution = await chain.resolveCanonicalFinalizationReceipt(lookup.txHash, options);
+    resolution = await chain.resolveCanonicalFinalizationReceipt(lookup.txHash, receiptOptions(lookup, options));
   } catch {
     return null;
   }
@@ -1205,7 +1207,8 @@ function mapCanonicalFinalizationReceiptToKnowledgeAssetVmRecovery(
       endKAId: receipt.endKAId.toString() as `${bigint}`,
       publisherAddress,
     },
-    publishProof: { merkleRoot, authorAddress, txIndex: receipt.txIndex, operationKind: 'create' },
+    publishProof: { merkleRoot, authorAddress, txIndex: receipt.txIndex, operationKind: 'create',
+      ...(receipt.knowledgeAssetsContract ? { knowledgeAssetsContract: receipt.knowledgeAssetsContract } : {}) },
   };
 }
 

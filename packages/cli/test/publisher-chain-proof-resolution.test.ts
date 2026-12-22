@@ -221,6 +221,8 @@ describe('GH#2270 runner chain-proof resolution', () => {
       const ordered = createChainProofResolver(new Map([[address, chain], [address.toLowerCase(), second]]));
       expect(await ordered({ ...lookup, walletId: address.replace('a', 'A') })).toEqual({ status: 'pending-mempool' });
       source.resolvePublishTransaction.mockClear();
+      source.getEvmChainId = async () => { throw createRpcTimeoutError('chainId validation timeout'); };
+      expect(await resolve(alias)).toEqual({ status: 'inconclusive', reason: 'rpc-unavailable' });
       source.getEvmChainId = async () => { throw new Error('RPC unavailable'); };
       expect(await resolve(alias)).toEqual({ status: 'inconclusive' });
       expect(source.resolvePublishTransaction).not.toHaveBeenCalled();
@@ -744,11 +746,13 @@ describe('GH#2270 runner chain-proof resolution', () => {
 
     it('reports inconclusive for an unknown wallet and for an adapter with no publish lookup', async () => {
       const unknownWallet = createChainProofResolver(new Map());
-      const noLookup = createChainProofResolver(publishersWith({ chainId: 'evm:31337' }));
+      const getEvmChainId = vi.fn(async () => 31337n);
+      const noLookup = createChainProofResolver(publishersWith({ chainId: 'evm:31337', getEvmChainId }));
       const noAdapter = createChainProofResolver(publishersWith(undefined));
 
       expect(await unknownWallet(lookup)).toEqual({ status: 'inconclusive', lookupUnavailable: 'wallet-adapter-missing' });
-      expect(await noLookup(lookup)).toEqual({ status: 'inconclusive', lookupUnavailable: 'publish-lookup-unsupported' });
+      expect(await noLookup({ ...lookup, sealChainId: '31337' })).toEqual({ status: 'inconclusive', lookupUnavailable: 'publish-lookup-unsupported' });
+      expect(getEvmChainId).not.toHaveBeenCalled();
       expect(await noAdapter(lookup)).toEqual({ status: 'inconclusive', lookupUnavailable: 'wallet-adapter-missing' });
     });
 

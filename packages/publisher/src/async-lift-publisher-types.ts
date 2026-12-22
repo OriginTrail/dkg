@@ -440,9 +440,8 @@ export interface VmPublisherControl
  * earned it.
  */
 export interface CanonicalUpdateEvidence {
-  /** The chain-verified new root — already proven equal to the root the queued seal intended. */
+  readonly knowledgeAssetsContract?: string;
   readonly onChainRoot: LiftJobHex;
-  /** The receipt's canonical block hash, when the verification produced one. */
   readonly blockHash?: LiftJobHex;
   /** The receipt's transaction index, when the verification produced one. */
   readonly txIndex?: number;
@@ -495,6 +494,7 @@ export interface AsyncKnowledgeAssetVmPublishRecoveryEvidence
     readonly blockHash: LiftJobHex;
   };
   readonly publishProof: {
+    readonly knowledgeAssetsContract?: string;
     readonly merkleRoot: LiftJobHex;
     readonly authorAddress: LiftJobHex;
     readonly txIndex: number;

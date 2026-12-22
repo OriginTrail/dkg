@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { Contract, Interface, ZeroAddress, getAddress, type JsonRpcProvider, type TransactionReceipt } from 'ethers';
+import { Contract, Interface, isError, ZeroAddress, getAddress, type JsonRpcProvider, type TransactionReceipt } from 'ethers';
 import { hubRotationDecoder } from './chain-index/hub-rotation-log.js';
 import { loadAbi } from './evm-adapter-abi.js';
 
@@ -79,6 +79,21 @@ export async function storageAtReceipt(
   lifecycle: string | undefined,
 ): Promise<Contract | undefined> {
   if (!receipt.to || !lifecycle || getAddress(receipt.to) !== getAddress(lifecycle)) return;
-  const address = await stableStorage(provider, hubAddress, lifecycle, receipt.blockNumber, receipt.blockHash, receipt.index);
-  if (address) return new Contract(address, loadAbi('DKGKnowledgeAssets'), provider);
+  // A provider may know the receipt but lack its historical state or see a
+  // different fork. Require the block and its parent on this provider.
+  const canonical = async () => {
+    const [block, parent] = await Promise.all([
+      provider.getBlock(receipt.blockNumber), provider.getBlock(receipt.blockNumber - 1),
+    ]);
+    return block?.number === receipt.blockNumber && block.hash === receipt.blockHash
+      && parent?.number === receipt.blockNumber - 1 && parent.hash === block.parentHash;
+  };
+  if (receipt.blockNumber < 1 || !await canonical()) return;
+  const address = await stableStorage(provider, hubAddress, lifecycle, receipt.blockNumber, receipt.blockHash, receipt.index)
+    .catch(error => {
+      if (isError(error, 'BAD_DATA') && error.value === '0x') return undefined;
+      throw error;
+    });
+  if (!address || !await canonical()) return;
+  return new Contract(address, loadAbi('DKGKnowledgeAssets'), provider);
 }

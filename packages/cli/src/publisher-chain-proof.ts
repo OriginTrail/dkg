@@ -79,7 +79,10 @@ export function hasChainRecoveryCapabilityFor(
   chain: ChainAdapter,
   operationKind: 'create' | 'update' | undefined,
 ): boolean {
-  if (!hasChainPublishLookup(chain)) return false;
+  return hasChainPublishLookup(chain) && supportsRecovery(chain, operationKind);
+}
+
+function supportsRecovery(chain: LookupAdapter, operationKind: 'create' | 'update' | undefined) {
   if (operationKind === 'create') {
     // r23 (🔴 3817473895) — BOTH outcomes, not just the absence one. r22 checked only the
     // snapshot, so an adapter that could prove a create absent but could not settle a create that
@@ -183,6 +186,10 @@ interface RecoveryWallets {
 }
 export type RecoveryWalletSource = PublisherChainAdapters | RecoveryWallets;
 
+export function receiptOptions(lookup: AsyncLiftChainProofLookup, options?: { readonly signal?: AbortSignal }) {
+  return lookup.sealKav10Address ? { ...options, sealedLifecycleAddress: lookup.sealKav10Address } : options;
+}
+
 export function recoveryWallets(signers: WalletResources<ChainAdapter>, observations = new RecoveryChains()): RecoveryWallets {
   return { signers, observations };
 }
@@ -195,15 +202,22 @@ export function recoverySource(source: RecoveryWalletSource, observations?: Reco
 export async function readRecoveryTarget(source: RecoveryWallets,
   lookup: AsyncLiftChainProofLookup, signal?: AbortSignal, job?: RecoveryJob) {
   const binding = recoveryTarget(source.signers, lookup.walletId, queuedChain(job), lookup.sealChainId);
-  return validateRecoveryTarget(source, binding, lookup, signal);
+  return validateRecoveryTarget(source, binding.configured, binding.target, lookup, signal);
 }
 
-async function validateRecoveryTarget(source: RecoveryWallets,
-  { configured, target }: ReturnType<typeof recoveryTarget<ChainAdapter>>,
-  lookup: AsyncLiftChainProofLookup, signal?: AbortSignal) {
+function selectLookup(source: RecoveryWallets, wallet: string, seal?: string) {
+  const { configured, target } = recoveryTarget(source.signers, wallet, seal);
   if (!configured) return { status: 'unavailable', reason: 'wallet-adapter-missing' } as const;
+  if (!hasChainPublishLookup(configured)) return { status: 'unavailable', reason: 'publish-lookup-unsupported' } as const;
+  return { status: 'selected', chain: configured, target } as const;
+}
+
+async function validateRecoveryTarget<T extends ChainAdapter>(source: RecoveryWallets,
+  chain: T | undefined, target: ReturnType<typeof bindRecovery<ChainAdapter>>,
+  lookup: AsyncLiftChainProofLookup, signal?: AbortSignal) {
+  if (!chain) return { status: 'unavailable', reason: 'wallet-adapter-missing' } as const;
   if (!target || signal?.aborted) return { status: 'blocked' } as const;
-  const { value: chain, address, expectedChainId } = target;
+  const { address, expectedChainId } = target;
   if (expectedChainId !== undefined) {
     try {
       if (await source.observations.observe(chain, signal, expectedChainId) !== expectedChainId) return { status: 'blocked' } as const;
@@ -212,18 +226,17 @@ async function validateRecoveryTarget(source: RecoveryWallets,
     }
   }
   return { status: 'ready', chain, lookup: { ...lookup, walletId: address },
-    run: <R>(read: () => R) => withRpcRequestContext({ expectedChainId, signal, sealedLifecycleAddress: lookup.sealKav10Address }, read),
+    run: <R>(read: () => R) => withRpcRequestContext({ expectedChainId, signal }, read),
   } as const;
 }
 
 export function walletRecoveryProbe(adapters: RecoveryWalletSource, observations?: RecoveryChains): import('@origintrail-official/dkg-publisher').RecoveryProbe {
   const source = recoverySource(adapters, observations);
   return (wallet, kind, binding = { kind: 'capability' }) => {
-    const { configured: chain, target } = recoveryTarget(source.signers, wallet,
-      binding.kind === 'sealed' ? binding.sealChainId : undefined);
-    if (!chain) return { available: false, lookupUnavailable: 'wallet-adapter-missing' };
-    if (!hasChainPublishLookup(chain)) return { available: false, lookupUnavailable: 'publish-lookup-unsupported' };
-    const capable = hasChainRecoveryCapabilityFor(chain, kind);
+    const selected = selectLookup(source, wallet, binding.kind === 'sealed' ? binding.sealChainId : undefined);
+    if (selected.status === 'unavailable') return { available: false, lookupUnavailable: selected.reason };
+    const { chain, target } = selected;
+    const capable = supportsRecovery(chain, kind);
     if (binding.kind === 'capability') return { available: capable };
     const observed = source.observations.last(chain);
     return { available: capable && !!target && (target.expectedChainId === undefined || observed === undefined
@@ -264,16 +277,13 @@ export function createChainProofResolver(
   // dropped here and the abandoned RPC kept running while `recover()` moved on. Every adapter
   // read below now carries it, so a cancelled pass actually cancels its work.
   return async (recorded, options) => {
-    const binding = recoveryTarget(source.signers, recorded.walletId, undefined, recorded.sealChainId);
-    if (binding.configured && !hasChainPublishLookup(binding.configured)) {
-      return { status: 'inconclusive', lookupUnavailable: 'publish-lookup-unsupported' };
-    }
-    const target = await validateRecoveryTarget(source, binding, recorded, options?.signal);
+    const selected = selectLookup(source, recorded.walletId, recorded.sealChainId);
+    if (selected.status === 'unavailable') return { status: 'inconclusive', lookupUnavailable: selected.reason };
+    const target = await validateRecoveryTarget(source, selected.chain, selected.target, recorded, options?.signal);
     if (target.status === 'unavailable') return { status: 'inconclusive', lookupUnavailable: target.reason };
     if (target.status !== 'ready') return target.status === 'outage'
       ? { status: 'inconclusive', reason: 'rpc-unavailable' } : { status: 'inconclusive' };
     const { lookup, chain } = target;
-    if (!hasChainPublishLookup(chain)) return { status: 'inconclusive', lookupUnavailable: 'publish-lookup-unsupported' };
     return target.run(async (): Promise<AsyncLiftChainProofResolution> => {
       const resolution = await resolvePublishTransactionState(lookup, chain, options);
       // GH#2270 PR-3 r4 — a queued UPDATE's mined transaction carries `KnowledgeAssetUpdated`, not a
@@ -388,7 +398,7 @@ export async function verifyCanonicalUpdateFacts(
   }
   let verification;
   try {
-    verification = await chain.verifyKAUpdate(lookup.txHash, kaId, lookup.walletId, options);
+    verification = await chain.verifyKAUpdate(lookup.txHash, kaId, lookup.walletId, receiptOptions(lookup, options));
   } catch {
     return null;
   }
@@ -461,6 +471,7 @@ async function resolveCanonicalUpdateRecognition(
         publisherAddress,
       },
       canonicalUpdate: {
+        ...(facts.knowledgeAssetsContract ? { knowledgeAssetsContract: facts.knowledgeAssetsContract } : {}),
         onChainRoot: facts.onChainRoot,
         ...(facts.merkleRootCount !== undefined ? { merkleRootCount: facts.merkleRootCount } : {}),
         ...(blockHash ? { blockHash } : {}),
@@ -524,7 +535,7 @@ async function resolvePublishTransactionState(
   options?: { readonly signal?: AbortSignal },
 ) {
   try {
-    return await chain.resolvePublishTransaction(lookup.txHash, options);
+    return await chain.resolvePublishTransaction(lookup.txHash, receiptOptions(lookup, options));
   } catch (error) {
     // Transient RPC/provider errors establish nothing — report that rather than
     // crashing the daemon, so the recovery timeout mechanism handles it. When the chain package's own

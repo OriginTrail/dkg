@@ -1378,8 +1378,8 @@ export interface IdentityReadOptions extends ChainReadOptions {
   ownership?: 'shared' | 'independent';
 }
 
-/** Read options for resolving one publish transaction's receipt. */
 export interface PublishReceiptReadOptions extends ChainReadOptions {
+  sealedLifecycleAddress?: string;
   /**
    * The caller never reads `blockTimestamp`. The adapter then skips the extra
    * block-header lookup that only that field needs, which keeps the lookup at
@@ -1612,7 +1612,7 @@ export interface ChainAdapter extends MarketplaceCapability {
    */
   resolvePublishTransaction?(
     txHash: string,
-    options?: ChainReadOptions,
+    options?: PublishReceiptReadOptions,
   ): Promise<PublishTransactionResolution>;
 
   /**
@@ -1688,7 +1688,7 @@ export interface ChainAdapter extends MarketplaceCapability {
     txHash: string,
     batchId: bigint,
     publisherAddress: string,
-    options?: ChainReadOptions,
+    options?: PublishReceiptReadOptions,
   ): Promise<KAUpdateVerification>;
 
   /**
@@ -2404,7 +2404,7 @@ export interface ChainAdapter extends MarketplaceCapability {
   knowledgeAssetVersionSnapshotIsCurrent?(
     kaId: bigint,
     snapshot: KnowledgeAssetVersionSnapshot,
-    options?: ChainReadOptions,
+    options?: KnowledgeAssetVersionSnapshotReadOptions,
   ): Promise<boolean>;
 
   /**

@@ -869,6 +869,7 @@ export class RpcFailoverClient {
     const sawEmpty = result.empty !== null;
     // An excluded endpoint contributes no answer. Never accept an all-mismatch pass.
     const lastRetryable = result.lastError;
+    if (lastRetryable instanceof SealedEndpointMismatch) throw lastRetryable;
     // A receipt poll permits one empty response even with an eligible transport failure.
     if (lastRetryable && !(sawEmpty && options.emptyResultPolicy === 'any-empty')) {
       // Single provider → carry the typed code but keep the original message

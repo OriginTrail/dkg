@@ -1,5 +1,5 @@
-import { describe, expect, it, vi } from 'vitest';
-import type { DKGAgent } from '@origintrail-official/dkg-agent';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
+import { DKGAgent } from '@origintrail-official/dkg-agent';
 import { GRAPH_KA_CONTENT_SCOPE_VERSION } from '@origintrail-official/dkg-core';
 import {
   TripleStoreAsyncLiftPublisher,
@@ -8,7 +8,10 @@ import {
 } from '@origintrail-official/dkg-publisher';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { createKnowledgeAssetVmPublishHandler } from '../src/daemon/lifecycle.js';
-import { activeRpcRequestContext, type ChainAdapter } from '@origintrail-official/dkg-chain';
+import { Interface } from 'ethers';
+import { startLoopbackRpc } from '../../chain/test/loopback-rpc-harness.js';
+import { loadAbi } from '../../chain/src/evm-adapter-abi.js';
+import { EVMChainAdapter, activeRpcRequestContext, type ChainAdapter } from '@origintrail-official/dkg-chain';
 import { createChainProofResolver, type PublisherChainAdapters } from '../src/publisher-chain-proof.js';
 import {
   createKnowledgeAssetVmPublishRecoveryResolver,
@@ -120,7 +123,8 @@ describe('named KA publisher recovery wiring', () => {
         endKAId: kaId.toString(),
         publisherAddress: walletId,
       },
-      publishProof: { merkleRoot, authorAddress: walletId, txIndex: 4, operationKind: 'create' },
+      publishProof: { merkleRoot, authorAddress: walletId, txIndex: 4, operationKind: 'create',
+        knowledgeAssetsContract: '0xABCDEFabcdefABCDEFabcdefABCDEFabcdefABCD' },
     });
 
     expect(generic).toMatchObject({
@@ -563,22 +567,51 @@ describe('named KA publisher recovery wiring', () => {
     }
   });
 
-  it('selects the claimed wallet publisher for runtime recovery finalization', async () => {
+  it.each(['scope', 'backup', 'no eligible view'])(
+    'selects the claimed wallet publisher for runtime recovery finalization (%s)', async mode => {
     const walletA = '0x1111111111111111111111111111111111111111';
     const walletB = `0x${'be'.repeat(20)}`;
     const publisherA = { wallet: 'A' } as unknown as DKGPublisher;
     const publisherB = { wallet: 'B' } as unknown as DKGPublisher;
-    const reads: Array<bigint | undefined> = [];
-    const finalizeRecovered = vi.fn(async () => {
-      reads.push(activeRpcRequestContext().expectedChainId);
-      await Promise.resolve();
-      reads.push(activeRpcRequestContext().expectedChainId);
+    const storage = '0x5555555555555555555555555555555555555555';
+    const viewRead = vi.fn();
+    const deferred = vi.fn();
+    const localBinding = vi.fn(async () => undefined);
+    const primary = await startLoopbackRpc({ results: { eth_chainId: '0x7a6a' } });
+    onTestFinished(() => primary.close());
+    const abi = new Interface(loadAbi('DKGKnowledgeAssets'));
+    const backup = await startLoopbackRpc({ results: {
+      eth_chainId: mode === 'backup' ? '0x7a69' : '0x7a6a',
+      eth_getBlockByNumber: {
+        number: '0xa', hash: '0x' + '77'.repeat(32), parentHash: '0x' + 'bc'.repeat(32),
+        timestamp: '0x1', nonce: '0x0000000000000000', gasLimit: '0x5208',
+        gasUsed: '0x5208', difficulty: '0x1', extraData: '0x', miner: walletA, transactions: [],
+      },
+    }, respond: ({ method, params }) => {
+      if (method !== 'eth_call') return;
+      const tx = params[0] as { to: string; data: string };
+      if (tx.to !== storage || params[1] !== '0xa') return '0x';
+      const fn = abi.parseTransaction(tx)!.name;
+      return abi.encodeFunctionResult(fn, fn === 'getKnowledgeAssetUpdateContext'
+        ? [2n, 1n, 10n, 1n, 100n, false, 1n] : [fn === 'getLatestMerkleRoot' ? '0x' + '12'.repeat(32) : walletA]);
+    } });
+    onTestFinished(() => backup.close());
+    const chain = new EVMChainAdapter({
+      rpcUrl: primary.url, rpcUrls: [backup.url], chainId: 'evm:31337', staticNetwork: false,
+      hubAddress: walletA, allowNoAdminSigner: true, privateKey: '0x' + '01'.repeat(32),
     });
+    onTestFinished(() => chain.destroy());
+    // Stop at the local graph lookup after the production agent has validated the view.
+    const agent = Object.assign(Object.create(DKGAgent.prototype), {
+      chain, namedKaRecoveryPendingLog: { versionViewRead: viewRead, deferred },
+      getContextGraphOnChainId: localBinding,
+    }) as DKGAgent;
+    const finalizeRecovered = vi.fn(async () => { expect(activeRpcRequestContext().expectedChainId).toBe(31337n); });
     const scoped = scopeKnowledgeAssetVmPublishHandler(
       new Map([[walletA, publisherA], [walletB.replaceAll('b', 'B'), publisherB]]),
-      createKnowledgeAssetVmPublishHandler({
-        finalizeRecoveredQueuedKnowledgeAssetVmPublish: finalizeRecovered,
-      } as unknown as DKGAgent),
+      createKnowledgeAssetVmPublishHandler(mode === 'scope'
+        ? { finalizeRecoveredQueuedKnowledgeAssetVmPublish: finalizeRecovered } as unknown as DKGAgent
+        : agent),
     );
     const txHash = `0x${'ef'.repeat(32)}` as `0x${string}`;
     const authorAddress = '0x3333333333333333333333333333333333333333';
@@ -625,6 +658,7 @@ describe('named KA publisher recovery wiring', () => {
           publisherAddress: walletB,
         },
         publishProof: {
+          knowledgeAssetsContract: storage, operationKind: 'create',
           merkleRoot: request.sealMerkleRoot,
           authorAddress: request.seal.authorAddress,
           txIndex: 4,
@@ -646,10 +680,19 @@ describe('named KA publisher recovery wiring', () => {
       broadcast: { txHash, walletId: walletB, merkleRoot: request.sealMerkleRoot },
     });
 
-    expect(await runtimePublisher.recover()).toBe(1);
-
-    expect(reads).toEqual([31337n, 31337n]);
+    const recovered = await runtimePublisher.recover();
     expect(activeRpcRequestContext().expectedChainId).toBeUndefined();
+    if (mode !== 'scope') {
+      expect(primary.hits('eth_call')).toBe(0);
+      expect(backup.hits('eth_call')).toBe(mode === 'backup' ? 4 : 0);
+      expect(viewRead).toHaveBeenCalledTimes(mode === 'backup' ? 1 : 0);
+      expect(localBinding).toHaveBeenCalledTimes(mode === 'backup' ? 1 : 0);
+      expect(deferred).toHaveBeenCalledOnce();
+      const held = await runtimePublisher.getStatus(jobId);
+      expect(held?.status).toBe('broadcast');
+      return;
+    }
+    expect(recovered).toBe(1);
     expect(finalizeRecovered).toHaveBeenCalledWith(expect.objectContaining({
       walletId: walletB,
       publisher: publisherB,

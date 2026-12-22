@@ -15,7 +15,7 @@ import { EVMChainAdapterBase, decodeConvictionCostCovered, type EvmSigner } from
 import { numericChainIdOf } from './evm-adapter-storage-reads.js';
 import { ethers, Contract } from 'ethers';
 import { sealedCreateStorage, storageAtReceipt, storageAtSpentNonce } from './sealed-recovery-storage.js';
-import { activeRpcRequestContext } from './rpc-request-transport.js';
+
 import type {
   BatchMintParams,
   BatchMintResult,
@@ -44,7 +44,6 @@ import { isRetryableRpcError } from './evm-adapter-rpc.js';
 import { isChainRpcTransportError } from './chain-rpc-transport-error.js';
 import { resolveEvmFinalityAnchorBlockV1 } from './evm-finality-anchor.js';
 
-const sealedRead = () => activeRpcRequestContext().expectedChainId !== undefined;
 
 type PublisherCandidatePlan = PublisherPublishPlan & {
   signer: EvmSigner;
@@ -359,9 +358,9 @@ export class PublishMethods extends EVMChainAdapterBase {
     txHash: string,
     batchId: bigint,
     publisherAddress: string,
-    options: ChainReadOptions = {},
+    options: PublishReceiptReadOptions = {},
   ): Promise<KAUpdateVerification> {
-    const sealed = sealedRead();
+    const sealed = options.sealedLifecycleAddress !== undefined;
     if (!sealed) await this.init();
     if (!sealed && !this.contracts.knowledgeAssetsStorage && !this.contracts.knowledgeAssetStorage) return { verified: false };
     try {
@@ -495,7 +494,7 @@ export class PublishMethods extends EVMChainAdapterBase {
 
     return {
       verified: true,
-      ...(storage ? { knowledgeAssetsContract: String(storage.target) } : {}),
+      ...(facts.version === 10 ? { knowledgeAssetsContract: facts.knowledgeAssetsContract } : {}),
       onChainMerkleRoot,
       blockNumber: receipt.blockNumber,
       blockHash: receipt.blockHash,
@@ -538,7 +537,7 @@ export class PublishMethods extends EVMChainAdapterBase {
     txHash: string,
     options: PublishReceiptReadOptions = {},
   ): Promise<OnChainPublishResult | null> {
-    const sealed = sealedRead();
+    const sealed = options.sealedLifecycleAddress !== undefined;
     if (!sealed) await this.init();
 
     try {
@@ -579,9 +578,9 @@ export class PublishMethods extends EVMChainAdapterBase {
    */
   async resolvePublishTransaction(
     txHash: string,
-    options: ChainReadOptions = {},
+    options: PublishReceiptReadOptions = {},
   ): Promise<PublishTransactionResolution> {
-    const sealed = sealedRead();
+    const sealed = options.sealedLifecycleAddress !== undefined;
     if (!sealed) await this.init();
 
     const { receipt, publish } = await this.readPublishReceipt(txHash, options, sealed);
@@ -635,7 +634,7 @@ export class PublishMethods extends EVMChainAdapterBase {
     params: { address: string; kaId: bigint; lifecycleAddress?: string; signedNonce?: number },
     options: ChainReadOptions = {},
   ): Promise<FinalizedChainProofSnapshot | null> {
-    const sealed = sealedRead();
+    const sealed = params.lifecycleAddress !== undefined;
     if (!sealed) await this.init();
     try {
       // `readProviderRetryingNull`, not `readProvider`: an endpoint that cannot serve the
@@ -746,11 +745,11 @@ export class PublishMethods extends EVMChainAdapterBase {
     return { receipt, storage, publish: facts ? await this.enrichPublishReceipt(receipt, facts, options) : null };
   }
 
-  private async receiptStorage(receipt: ethers.TransactionReceipt, options: ChainReadOptions, sealed: boolean) {
+  private async receiptStorage(receipt: ethers.TransactionReceipt, options: PublishReceiptReadOptions, sealed: boolean) {
     if (!sealed) return this.contracts.knowledgeAssetStorage;
     return this.readProvider('Hub.getAssetStorageAddress(DKGKnowledgeAssets)',
-      provider => storageAtReceipt(provider, this.hubAddress, receipt, activeRpcRequestContext().sealedLifecycleAddress),
-      { signal: options.signal });
+      provider => storageAtReceipt(provider, this.hubAddress, receipt, options.sealedLifecycleAddress),
+      { signal: options.signal, isEmptyResult: value => value == null });
   }
 
   /**
@@ -800,7 +799,7 @@ export class PublishMethods extends EVMChainAdapterBase {
     txHash: string,
     options: CanonicalFinalizationReceiptReadOptions = {},
   ): Promise<CanonicalFinalizationReceiptResolution> {
-    const sealed = sealedRead();
+    const sealed = options.sealedLifecycleAddress !== undefined;
     if (!sealed) await this.init();
     const { receipt, storage, publish: parsedPublish } = await this.readPublishReceipt(
       txHash,
