@@ -453,7 +453,6 @@ import {
   SYNC_DENIED_RESPONSE,
   GOSSIP_DIAL_COOLDOWN_MS,
   GOSSIP_DIAL_TIMEOUT_MS,
-  CATCHUP_ON_CONNECT_COOLDOWN_MS,
   SYNC_RECONNECT_FLAP_GRACE_MS,
   MESSAGE_OUTBOX_TICK_MS,
   AGENT_PROFILE_HEARTBEAT_MS,
@@ -3888,54 +3887,12 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     const request: OrdinarySyncRequest = options.authorityCatchup === undefined
       ? { source: 'connect', contextGraphIds: null }
       : { source: 'authority', contextGraphIds: options.authorityCatchup.contextGraphIds };
-    const authorityScopeChanged = request.source === 'authority';
-    if (authorityScopeChanged) this.peerSyncSession.clearBackoff(remotePeer);
     const now = Date.now();
-    const disconnectBoundary = this.syncOnConnectDisconnectBoundary(remotePeer, now);
-    const exactRecoveryPlan = options.rfc64RecoveryPlan;
-    const admissionState = this.peerSyncSession.admissionState(remotePeer);
-    const { lastExactQueued } = admissionState;
-    if (
-      exactRecoveryPlan !== undefined
-      && lastExactQueued > disconnectBoundary
-      && now - lastExactQueued < CATCHUP_ON_CONNECT_COOLDOWN_MS
-    ) {
-      return false;
-    }
-    const { lastSuccessfulSync } = admissionState;
-    if (
-      !selectedSwmRetryRequired &&
-      !authorityScopeChanged &&
-      lastSuccessfulSync != null &&
-      lastSuccessfulSync > disconnectBoundary &&
-      now - lastSuccessfulSync < syncTiming.stalenessThresholdMs
-    ) {
-      return false;
-    }
-
-    const scheduler = this.getSyncOnConnectPeerScheduler();
-    const active = scheduler.has(remotePeer);
-    if (active) {
-      if (selectedSwmRetryRequired && exactRecoveryPlan === undefined) return false;
-    } else if (!authorityScopeChanged) {
-      const { lastQueued, backoff } = admissionState;
-      // Exact post-catalog recovery uses the dedicated cooldown above.
-      if (exactRecoveryPlan === undefined && lastQueued > disconnectBoundary
-        && now - lastQueued < CATCHUP_ON_CONNECT_COOLDOWN_MS) return false;
-      if (backoff && now < backoff.nextRetryAt) return false;
-    }
-
-    const enqueued = selectedSwmRetryRequired
-      ? scheduler.enqueueSelected(remotePeer, handleSyncError, delayMs, exactRecoveryPlan)
-      : scheduler.enqueueOrdinary(remotePeer, handleSyncError, delayMs, request);
-    if (!enqueued) return false;
-    if (active) {
-      if (exactRecoveryPlan !== undefined) this.peerSyncSession.recordExactQueued(remotePeer, now);
-    } else if (request.contextGraphIds === null || selectedSwmRetryRequired) {
-      // A scoped pass must not delay a subsequent whole-peer pass.
-      this.peerSyncSession.recordQueued(remotePeer, now, exactRecoveryPlan !== undefined);
-    }
-    return true;
+    return this.peerSyncSession.enqueue({
+      remotePeer, request, handleSyncError, delayMs, now, selectedSwmRetryRequired,
+      disconnectBoundary: this.syncOnConnectDisconnectBoundary(remotePeer, now),
+      exactRecoveryPlan: options.rfc64RecoveryPlan, stalenessThresholdMs: syncTiming.stalenessThresholdMs,
+    });
   }
 
   async attemptSyncFromPeerWithReconcilerAccounting(

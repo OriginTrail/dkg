@@ -19,6 +19,7 @@ function completed(accounting: SyncOnConnectPeerOutcome): SyncOnConnectAttemptRe
 }
 
 function createRunner(input: Readonly<{
+  acquireProbe?: () => Promise<typeof PROBE>;
   runSelected?: () => Promise<SyncOnConnectAttemptResult>;
   runAutomaticSelected?: () => Promise<SyncOnConnectAttemptResult>;
   runOrdinary: (contextGraphIds: SyncOnConnectGraphScope) => Promise<SyncOnConnectAttemptResult>;
@@ -26,7 +27,7 @@ function createRunner(input: Readonly<{
   const commitAccounting = vi.fn();
   const resetBackoffBeforeRetry = vi.fn();
   const runner = new ReconciledSyncOnConnectPeerJobRunner<undefined, typeof PROBE>({
-    acquireProbe: async () => PROBE,
+    acquireProbe: input.acquireProbe ?? (async () => PROBE),
     runSelected: input.runSelected ?? (async () => ({
       outcome: 'not-started',
       accounting: null,
@@ -170,23 +171,35 @@ describe('sync-on-connect peer-job phase accounting', () => {
     expect(commitAccounting).not.toHaveBeenCalled();
   });
 
-  it.each(['retry', 'clear'] as const)('preserves only an owed retry after scoped local failure (%s)', async disposition => {
+  it.each(['ordinary', 'selected', 'none'] as const)('commits the %s retry after scoped local failure', async owner => {
     const failure = nonBackoffOrdinaryFailure();
+    const selected = { ...PROBE };
+    const ordinary = { ...PROBE };
+    const acquireProbe = vi.fn(async () => PROBE).mockResolvedValueOnce(selected).mockResolvedValueOnce(ordinary);
     const { runner, commitAccounting, resetBackoffBeforeRetry } = createRunner({
+      acquireProbe,
+      runAutomaticSelected: async () => completed({
+        reconcilerDisposition: owner === 'none' ? 'clear' : 'retry', fresh: false, progress: true,
+      }),
       runOrdinary: async ids => {
         if (ids !== null) throw failure;
-        return completed({ reconcilerDisposition: disposition, fresh: false, progress: false });
+        return completed(owner === 'ordinary'
+          ? { reconcilerDisposition: 'retry', fresh: false, progress: true }
+          : { reconcilerDisposition: 'clear', fresh: true, progress: true });
       },
     });
     await runner.runAutomaticSelectedThenOrdinary();
     await expect(runner.runAutomaticSelectedThenOrdinary(new Set(['a']))).rejects.toBe(failure);
     runner.finish();
     expect(resetBackoffBeforeRetry).not.toHaveBeenCalled();
-    if (disposition === 'retry') {
-      expect(commitAccounting).toHaveBeenCalledExactlyOnceWith({
+    if (owner === 'none') expect(commitAccounting).not.toHaveBeenCalled();
+    else {
+      expect(commitAccounting).toHaveBeenCalledOnce();
+      expect(commitAccounting.mock.calls[0]![0]).toEqual({
         reconcilerDisposition: 'retry', fresh: false, progress: false,
-      }, PROBE);
-    } else expect(commitAccounting).not.toHaveBeenCalled();
+      });
+      expect(commitAccounting.mock.calls[0]![1]).toBe(owner === 'ordinary' ? ordinary : selected);
+    }
   });
 
   it('preserves selected retry when ordinary fails without accounting', async () => {

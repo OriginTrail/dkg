@@ -415,7 +415,7 @@ describe('sync-on-connect per-peer scheduler', () => {
     });
     const onError = () => undefined;
 
-    expect(scheduler.enqueueOrdinary(PEER, onError, 0, { source: 'connect', contextGraphIds: new Set(['cg-a']) })).toBe(true);
+    expect(scheduler.enqueueOrdinary(PEER, onError, 0, new Set(['cg-a']))).toBe(true);
     await vi.waitFor(() => expect(scopes).toHaveLength(1));
     // The running pass already covers this graph.
     expect(scheduler.enqueueOrdinary(PEER, onError, 0, { source: 'connect', contextGraphIds: new Set(['cg-a']) })).toBe(false);
@@ -466,7 +466,7 @@ describe('sync-on-connect per-peer scheduler', () => {
       expect(scheduler.enqueueOrdinary(PEER, onError, 0, { source: 'authority', contextGraphIds: ids })).toBe(true);
     });
     try {
-      scheduler.enqueueOrdinary(PEER, onError, 0);
+      scheduler.enqueueOrdinary(PEER, onError, 0, null);
       await vi.advanceTimersByTimeAsync(0);
       for (const id of ['a', 'b', 'c']) {
         batch.add(id);

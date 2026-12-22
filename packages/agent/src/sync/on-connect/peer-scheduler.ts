@@ -111,9 +111,11 @@ export class SyncOnConnectPeerScheduler<SelectedPlan> {
     remotePeer: string,
     handleSyncError: SyncOnConnectErrorHandler,
     delayMs: number,
-    request: OrdinarySyncRequest = { source: 'connect', contextGraphIds: null },
+    input: OrdinarySyncRequest | SyncOnConnectGraphScope = null,
   ): boolean {
     if (this.closed) return false;
+    const request: OrdinarySyncRequest = input !== null && 'source' in input
+      ? input : { source: 'connect', contextGraphIds: input };
     const { contextGraphIds } = request;
     const existing = this.jobs.get(remotePeer);
     if (existing === undefined) {

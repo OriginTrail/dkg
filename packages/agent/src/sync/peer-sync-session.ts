@@ -1,8 +1,10 @@
+import { CATCHUP_ON_CONNECT_COOLDOWN_MS } from '../dkg-agent-constants.js';
 import { PeerEventLifetime } from '../p2p/peer-event-lifetime.js';
 import type { SyncReconcilerBackoff } from '../dkg-agent-types.js';
 import type { Rfc64AuthorizedSwmRecoveryPlanV1 } from '../rfc64/swm-recovery-plan-v1.js';
 import {
   SyncOnConnectPeerScheduler,
+  type OrdinarySyncRequest, type SyncOnConnectErrorHandler,
   type SyncOnConnectPeerJobRunner,
   type SyncOnConnectSchedulerInternalStage,
 } from './on-connect/peer-scheduler.js';
@@ -84,6 +86,62 @@ export class PeerSyncSession extends PeerEventLifetime implements PeerSyncLease 
   consumeSkippedNoSync(peerId: string): boolean {
     if (!this.skippedNoSyncPeers.has(peerId)) return false;
     this.skippedNoSyncPeers.delete(peerId);
+    return true;
+  }
+
+  /** Queue admission and its timestamps belong to the same session as the scheduler. */
+  enqueue(input: {
+    remotePeer: string; request: OrdinarySyncRequest; handleSyncError: SyncOnConnectErrorHandler;
+    now: number; disconnectBoundary: number; delayMs: number; stalenessThresholdMs: number;
+    selectedSwmRetryRequired: boolean; exactRecoveryPlan: RecoveryPlan | undefined;
+  }): boolean {
+    if (!this.checkpoint()) return false;
+    const { remotePeer, request, handleSyncError, now, disconnectBoundary, delayMs,
+      stalenessThresholdMs, selectedSwmRetryRequired, exactRecoveryPlan } = input;
+    const authorityScopeChanged = request.source === 'authority';
+    if (authorityScopeChanged) this.clearBackoff(remotePeer);
+    const admissionState = this.admissionState(remotePeer);
+    const { lastExactQueued } = admissionState;
+    if (
+      exactRecoveryPlan !== undefined
+      && lastExactQueued > disconnectBoundary
+      && now - lastExactQueued < CATCHUP_ON_CONNECT_COOLDOWN_MS
+    ) {
+      return false;
+    }
+    const { lastSuccessfulSync } = admissionState;
+    if (
+      !selectedSwmRetryRequired &&
+      !authorityScopeChanged &&
+      lastSuccessfulSync != null &&
+      lastSuccessfulSync > disconnectBoundary &&
+      now - lastSuccessfulSync < stalenessThresholdMs
+    ) {
+      return false;
+    }
+
+    const scheduler = this.getScheduler();
+    const active = scheduler.has(remotePeer);
+    if (active) {
+      if (selectedSwmRetryRequired && exactRecoveryPlan === undefined) return false;
+    } else if (!authorityScopeChanged) {
+      const { lastQueued, backoff } = admissionState;
+      // Exact post-catalog recovery uses the dedicated cooldown above.
+      if (exactRecoveryPlan === undefined && lastQueued > disconnectBoundary
+        && now - lastQueued < CATCHUP_ON_CONNECT_COOLDOWN_MS) return false;
+      if (backoff && now < backoff.nextRetryAt) return false;
+    }
+
+    const enqueued = selectedSwmRetryRequired
+      ? scheduler.enqueueSelected(remotePeer, handleSyncError, delayMs, exactRecoveryPlan)
+      : scheduler.enqueueOrdinary(remotePeer, handleSyncError, delayMs, request);
+    if (!enqueued) return false;
+    if (active) {
+      if (exactRecoveryPlan !== undefined) this.recordExactQueued(remotePeer, now);
+    } else if (request.contextGraphIds === null || selectedSwmRetryRequired) {
+      // A scoped pass must not delay a subsequent whole-peer pass.
+      this.recordQueued(remotePeer, now, exactRecoveryPlan !== undefined);
+    }
     return true;
   }
 
