@@ -21,6 +21,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { subscriptionIdOf } from '@origintrail-official/dkg-chain';
 import { MAX_UNSETTLED_PER_SELLER, serviceIdOf, type GatewayAnswer, type QuoteResponse, type ServeResponse } from '../src/index.js';
 import { DEFAULT_LANDING } from '../src/landing.js';
+import type { Places } from '../src/places.js';
 import { CHAT, MODEL, NODE, SERVICE, body, createGatewayFixture } from './gateway-fixture.js';
 
 const OTHER_MODEL = 'urn:test:model:gateway-other';
@@ -28,6 +29,10 @@ const OTHER_CHAT = { ...CHAT, model: OTHER_MODEL };
 /** The most one of these calls may cost, and what each costs. */
 const MOST = 620n;
 const COST = 120n;
+
+// Each call is on disk before it is sent, and many of them take seconds on a slow one.
+vi.setConfig({ testTimeout: 30_000 });
+const until = (check: () => void) => vi.waitFor(check, { timeout: 10_000 });
 
 let fixture: Awaited<ReturnType<typeof createGatewayFixture>>;
 /** The calls on their way, in the order sent: each until it is let go to its seller, or lost. */
@@ -38,7 +43,10 @@ let most: number;
 
 /** Hold every call sent on the wire until the test lets it go. */
 function holdCalls(): void {
-  fixture.behavior.carry = ({ request }, serve) => new Promise<ServeResponse>((resolve, reject) => {
+  const own = fixture;
+  own.behavior.carry = ({ request }, serve) => new Promise<ServeResponse>((resolve, reject) => {
+    // Left over from a test that failed: not one of the calls of the test that runs now.
+    if (fixture !== own) return;
     sent.push(`${request.seller}:${request.nonce}`);
     const leave = () => { wire = wire.filter((c) => c !== call); };
     const call = {
@@ -51,8 +59,16 @@ function holdCalls(): void {
     most = Math.max(most, wire.length);
   });
 }
+/** Time for a call that should not be sent to be sent all the same. */
 const settle = () => new Promise((resolve) => setTimeout(resolve, 40));
-const onWire = (n: number) => vi.waitFor(() => expect(wire).toHaveLength(n));
+const onWire = (n: number) => until(() => expect(wire).toHaveLength(n));
+/** So many calls wait for a place on their budget, and so many for one at their seller. */
+const waiting = (onBudget: number, atSeller: number) => until(() => {
+  const { budgets, sellers } = (fixture.gateway as unknown as { turns: Record<'budgets' | 'sellers', Places> }).turns;
+  expect([budgets.waiting, sellers.waiting]).toEqual([onBudget, atSeller]);
+});
+/** The key has set aside the most that so many of its calls may cost. */
+const reserved = (calls: bigint) => until(() => expect(fixture.keys.reservedOf(fixture.caller.key.keyId)).toBe(calls * MOST));
 /** Let calls go as they come, until `calls` are answered. */
 async function letAllGo(calls: Promise<GatewayAnswer>[]): Promise<GatewayAnswer[]> {
   const timer = setInterval(() => { for (const call of wire) call.go(); }, 1);
@@ -85,13 +101,11 @@ describe('several calls on one budget', () => {
     const other = await fixture.callerWith(10n ** 30n);
     const mine = [fixture.call(), fixture.call(), fixture.call(), fixture.call()];
     // One key's calls never take the last of the four places, though it is free.
+    await waiting(1, 0);
     await onWire(3);
-    await settle();
-    expect(wire).toHaveLength(3);
     const theirs = [fixture.gateway.chatCompletion(other, CHAT), fixture.gateway.chatCompletion(other, CHAT)];
+    await waiting(2, 0);
     await onWire(4);
-    await settle();
-    expect(wire).toHaveLength(4);
     // The one of this key's that waits for a place has its money set aside already. The budget's is for calls sent.
     expect(fixture.keys.reservedOf(fixture.caller.key.keyId)).toBe(4n * MOST);
     expect(await held()).toBe(4n * MOST);
@@ -120,8 +134,8 @@ describe('several calls on one budget', () => {
     holdCalls();
     const callers = await Promise.all(['a', 'b', 'c', 'd'].map((label) => fixture.callerWith(10n ** 30n, label)));
     const calls = [CHAT, OTHER_CHAT].flatMap((chat) => callers.map((c) => fixture.gateway.chatCompletion(c, chat)));
+    await waiting(0, 4);
     await onWire(4);
-    await settle();
     expect(wire.map((c) => c.serviceId).sort()).toEqual([SERVICE, SERVICE, serviceIdOf(OTHER_MODEL), serviceIdOf(OTHER_MODEL)].sort());
     expect(statuses(await letAllGo(calls))).toEqual(Array(8).fill(200));
     expect([new Set(sent).size, most]).toEqual([8, 4]);
@@ -236,12 +250,14 @@ describe('the money of calls at once', () => {
     // Not even an empty budget has room for so many units: it does not wait.
     expect(await fixture.call({ ...CHAT, max_tokens: 500 })).toMatchObject({ status: 402, body: { error: { code: 'soft_ceiling' }, left: '120' } });
     const second = fixture.call();
+    await reserved(2n);
     await settle();
     expect(sent).toHaveLength(1);
     wire[0]!.go();
     expect((await first).status).toBe(200);
     await onWire(1);
     const third = fixture.call();
+    await reserved(2n);
     await settle();
     expect(sent).toHaveLength(2);
     wire[0]!.go();
@@ -283,7 +299,7 @@ describe('the money of calls at once', () => {
     await onWire(1);
     const client = new AbortController();
     const leaving = fixture.gateway.chatCompletion(fixture.caller, CHAT, { signal: client.signal });
-    await vi.waitFor(() => expect(fixture.keys.reservedOf(fixture.caller.key.keyId)).toBe(2n * MOST));
+    await reserved(2n);
     await settle();
     client.abort();
     expect(await leaving).toMatchObject({ status: 499, body: { error: { code: 'client_gone' } } });
@@ -396,9 +412,8 @@ describe('a seller that changes, or that says less', () => {
     holdCalls();
     const other = await fixture.callerWith(10n ** 30n);
     const calls = [fixture.caller, other].flatMap((c) => [CHAT, OTHER_CHAT, CHAT].map((chat) => fixture.gateway.chatCompletion(c, chat)));
+    await waiting(0, 5);
     await onWire(1);
-    await settle();
-    expect(wire).toHaveLength(1);
     expect(statuses(await letAllGo(calls))).toEqual(Array(6).fill(200));
     expect([most, new Set(sent).size]).toEqual([1, 6]);
   });
@@ -416,27 +431,28 @@ describe('a seller that changes, or that says less', () => {
     }
     // One call waits for a place on the budget with the quote of four, and another with the next one, of one.
     calls.push(fixture.gateway.chatCompletion(a!, CHAT));
-    await settle();
+    await waiting(1, 0);
     says = 1;
     fixture.router.requote(fixture.seller.gate.identityId);
     calls.push(fixture.gateway.chatCompletion(e!, CHAT));
-    await settle();
+    await waiting(2, 0);
     // The place `b` leaves goes to `e`, whose key has none running, and the one `c` leaves to the older quote's call.
     wire[1]!.go();
-    await settle();
+    await waiting(1, 1);
     wire[1]!.go();
-    await settle();
+    await waiting(0, 2);
     expect(wire).toHaveLength(2);
     expect(statuses(await letAllGo(calls))).toEqual(Array(6).fill(200));
   });
 
   it('is sent no call that waited for it once it stops answering', async () => {
-    await fixture.setUp();
+    // 95% of 779 is 740: no room beside the lost call either. The call is told what it lacks first, a seller.
+    await fixture.setUp(779n);
     fixture.behavior.quoted = older;
     holdCalls();
     const [first, second] = [fixture.call(), fixture.call()];
+    await waiting(0, 1);
     await onWire(1);
-    await settle();
     wire[0]!.lose();
     expect((await first).status).toBe(503);
     expect(body(await second).error.code).toBe('no_seller');
@@ -451,6 +467,7 @@ describe('a seller that changes, or that says less', () => {
     const calls = [fixture.call(), fixture.call()];
     await onWire(2);
     calls.push(fixture.call());
+    await reserved(3n);
     await settle();
     wire[0]!.lose();
     expect((await calls[0]!).status).toBe(503);
@@ -466,12 +483,12 @@ describe('a seller that changes, or that says less', () => {
     fixture.behavior.quoted = (quote) => older({ ...quote, offers: quote.offers.map((o) => ({ ...o, pricePerUnit: '9' })) });
     holdCalls();
     const calls = [fixture.call(), fixture.call()];
+    await waiting(0, 1);
     await onWire(1);
-    await settle();
     const refused = wire[0]!;
     fixture.behavior.quoted = undefined;
     refused.go();
-    await vi.waitFor(() => expect(wire[0]).toMatchObject({ pricePerUnit: '10' }));
+    await until(() => expect(wire[0]).toMatchObject({ pricePerUnit: '10' }));
     const answers = await letAllGo(calls);
     expect(refused.pricePerUnit).toBe('9');
     expect(answers[0]).toMatchObject({ status: 502, body: { sellerCode: 'WrongPrice' } });

@@ -420,7 +420,7 @@ describe('calls that hold their bound (re-review)', () => {
     // A restarted node, with a router of its own, leaves the seller out too.
     await restart(true);
     expect(await call()).toMatchObject({ status: 503, body: { error: { code: 'no_seller' } } });
-  });
+  }, 30_000);
 
   it('takes a place in the gateway before reading the chain, so a slow chain holds no more calls than it takes', async () => {
     await setUp({ turns: { calls: 1 } });
@@ -502,7 +502,7 @@ describe('an answer that is not one', () => {
     expect(await call()).toMatchObject({ status: 503, body: { error: { code: 'no_seller' } } });
     expect(gateway.heldValue(subscriptionIdOf(NODE.address, epoch), 0)).toBe(BigInt(MAX_UNSETTLED_PER_SELLER) * MOST);
     expect((await gateway.activity()).calls[0]).toMatchObject({ state: 'held', problem: 'unanswered', value: String(MOST) });
-  });
+  }, 30_000);
 
   it('with a receipt that does not read as one is refused, and stays refused at its most value through a restart', async () => {
     await setUp();
