@@ -694,6 +694,7 @@ export interface AsyncLiftLastChainCheck {
  * something it is not.
  */
 interface AsyncLiftChainProofLookupBase {
+  readonly sealChainId?: string; // Numeric EVM chain of the queued KA seal, absent on raw lifts.
   /** The transaction to ask about, from either evidence carrier. */
   readonly txHash: LiftJobHex;
   /** The wallet that signed it — the account whose nonce proves consumption. */

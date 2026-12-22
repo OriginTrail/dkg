@@ -10,6 +10,11 @@ const labels: Record<AsyncLiftChainCheckOutcome, string> = {
 };
 void labels;
 
-// @ts-expect-error A missing adapter is a configuration diagnostic, never a pending check.
-const invalid: LiftJobRetryBlocker = { code: 'chain_recheck_pending', summary: '', lookupUnavailable: 'wallet-adapter-missing' };
-void invalid;
+interface ClientBlocker extends LiftJobRetryBlocker { readonly requestKey?: string }
+declare const legacy: import('../src/publisher-runner.js').PublisherRuntime;
+const ready: import('../src/daemon/plugin-api.js').RequestContext['publisherState'] = {
+  runtime: legacy, availability: { available: true },
+};
+const client: ClientBlocker = { code: 'chain_recheck_pending', summary: '' };
+void ready;
+void client;

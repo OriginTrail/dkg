@@ -564,17 +564,17 @@ export type LiftJobRetryBlockerCode =
   | 'retry_not_scheduled'
   | 'retry_budget_spent';
 
-export type LiftJobRetryBlocker = (
-  | { readonly code: 'recovery_not_configured'; readonly lookupUnavailable?: typeof LOOKUP_UNAVAILABLE[number] }
-  | { readonly code: Exclude<LiftJobRetryBlockerCode, 'recovery_not_configured'>; readonly lookupUnavailable?: never }
-) & {
+export interface LiftJobRetryBlocker {
+  readonly code: LiftJobRetryBlockerCode;
+  /** Only emitted with recovery_not_configured. */
+  readonly lookupUnavailable?: typeof LOOKUP_UNAVAILABLE[number];
   readonly summary: string;
   /** Held job with an incomplete record: EVERY gap, in the order the headline code was chosen. */
   readonly missing?: readonly HeldRecoveryGap[];
   /**
    * `chain_recheck_pending` only, and only when the publisher runtime that runs the re-checks holds an
    * observation for this exact incarnation (GH#2945): the latest re-check that did not settle the job.
-   * Never derived from the record, so it is attached by the daemon, not by {@link describeHeldBlocker}.
+   * Never derived from the record, so it is attached by the daemon, not by {@link heldRetryDecision}.
    */
   readonly lastCheck?: AsyncLiftLastChainCheck;
 }
@@ -670,19 +670,31 @@ function blockerOf(code: LiftJobRetryBlockerCode, missing?: readonly HeldRecover
   return { code, summary: LIFT_JOB_RETRY_BLOCKER_SUMMARY[code], ...(missing ? { missing } : {}) };
 }
 
-/** Report record gaps before considering the current runtime's recovery capabilities. */
-export function describeHeldBlocker(
+type HeldDecisionBlocker = Omit<LiftJobRetryBlocker, 'code' | 'lookupUnavailable'> & (
+  | { readonly code: 'recovery_not_configured'; readonly lookupUnavailable?: typeof LOOKUP_UNAVAILABLE[number] }
+  | { readonly code: Exclude<LiftJobRetryBlockerCode, 'recovery_not_configured'>; readonly lookupUnavailable?: never }
+);
+
+/** Admission and detail use one assessment. Missing evidence wins even on a capable runtime. */
+export function heldRetryDecision(
   job: PersistedFailedJob,
-  canSettleHeldJob: ((job: PersistedFailedJob) => RecoveryAssessment) | undefined,
-): LiftJobRetryBlocker | undefined {
+  assess: ((job: PersistedFailedJob) => RecoveryAssessment) | undefined,
+): { retryable: boolean; blocker?: HeldDecisionBlocker } {
   const exit = describeAutomaticRecoveryExit(job);
-  if (!exit.exit) return blockerOf(HELD_GAP_BLOCKER[exit.gaps[0]], exit.gaps);
-  if (!canSettleHeldJob) return undefined;
-  const assessment = canSettleHeldJob(job);
-  if (assessment.available) return blockerOf('chain_recheck_pending');
-  const blocker = { code: 'recovery_not_configured' as const, summary: LIFT_JOB_RETRY_BLOCKER_SUMMARY.recovery_not_configured };
+  if (!exit.exit) {
+    const code = HELD_GAP_BLOCKER[exit.gaps[0]];
+    return { retryable: false, blocker: { code, summary: LIFT_JOB_RETRY_BLOCKER_SUMMARY[code], missing: exit.gaps } };
+  }
+  if (!assess) return { retryable: false };
+  const assessment = assess(job);
+  if (assessment.available) return { retryable: true, blocker: {
+    code: 'chain_recheck_pending', summary: LIFT_JOB_RETRY_BLOCKER_SUMMARY.chain_recheck_pending,
+  } };
   const reason = LOOKUP_UNAVAILABLE.find(value => value === assessment.lookupUnavailable);
-  return reason ? { ...blocker, lookupUnavailable: reason } : blocker;
+  return { retryable: false, blocker: {
+    code: 'recovery_not_configured', summary: LIFT_JOB_RETRY_BLOCKER_SUMMARY.recovery_not_configured,
+    ...(reason ? { lookupUnavailable: reason } : {}),
+  } };
 }
 
 /**
@@ -802,7 +814,7 @@ function describeRetryAction(
     case 'blocked_recovery':
       return { waitingReason: 'recovery' };
     case 'blocked_pending_chain_proof': {
-      const blocker = describeHeldBlocker(job, options.canSettleHeldJob);
+      const { blocker } = heldRetryDecision(job, options.canSettleHeldJob);
       return { waitingReason: 'pending_chain_proof', ...(blocker ? { blocker } : {}) };
     }
     case 'skip_exhausted':

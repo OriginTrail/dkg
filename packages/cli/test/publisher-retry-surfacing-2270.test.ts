@@ -13,7 +13,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { GraphManager, OxigraphStore } from '@origintrail-official/dkg-storage';
 import { QuorumUnmetError, type LiftJob, type PersistedLiftJob } from '@origintrail-official/dkg-publisher';
 import { createChainProofResolver, type PublisherChainAdapters, walletRecoveryProbe } from '../src/publisher-chain-proof.js';
-import { createPublisherRuntimeFromAgent, createRuntimeRecoveryCapability, createAdmissionRecoveryCapabilityProbe, createPublisherControlFromStore, type AsyncPublisherAvailability } from '../src/publisher-runner.js';
+import { createPublisherRuntimeFromAgent, createAdmissionRecoveryCapabilityProbe, createPublisherControlFromStore, type AsyncPublisherAvailability } from '../src/publisher-runner.js';
 import { handlePublisherRoutes } from '../src/daemon/routes/publisher.js';
 import type { RequestContext } from '../src/daemon/routes/context.js';
 import { requestAuthentication } from './_helpers/request-authentication.js';
@@ -286,7 +286,7 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
   it('carries the LIVE runtime capability through the production factory into the admission verdict', async () => {
     // 🟡 3824743596 — the probe helper, the daemon option and the publisher policy each had their
     // own test, but nothing traversed the bridge between them. The forwarding edge is invisible to
-    // all three: if `createPublisherControlFromStore` stopped passing `chainProofCapableForWallet`
+    // all three: if `createPublisherControlFromStore` stopped passing `recoveryProbe`
     // through, every one of them stays green while a live, capable node tells clients their held
     // job has no automatic exit — sending them to an operator action they do not need.
     //
@@ -298,11 +298,11 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
     const store = new OxigraphStore();
     stores.push(store);
     const control = createPublisherControlFromStore(store, {
-      chainProofCapableForWallet: (walletId) => {
+      recoveryProbe: (walletId) => {
         probedWallets.push(walletId);
         // Undefined would mean the control consulted the runtime before it existed.
         if (liveRuntimeCapable === undefined) throw new Error('probed before the runtime was bound');
-        return liveRuntimeCapable;
+        return liveRuntimeCapable ? { available: true } : { available: false };
       },
     });
 
@@ -389,7 +389,7 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
       const store = shared ?? new OxigraphStore();
       if (!shared) stores.push(store);
       const control = createPublisherControlFromStore(store, typeof capable === 'boolean'
-        ? { chainProofCapableForWallet: () => capable } : { recoveryProbe: capable });
+        ? { recoveryProbe: () => capable ? { available: true } : { available: false } } : { recoveryProbe: capable });
       const jobId = await claimedAndValidated(control, 'rpc');
       await control.update(jobId, 'broadcast', {
         broadcast: { txHash: TX_HASH, walletId: 'wallet-rpc', operationKind, nonce: 7 },
@@ -402,11 +402,11 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
       return { control, jobId, store };
     }
 
-    async function seedInheritedSigner(journal: OxigraphStore, jobId: string, job: PersistedLiftJob, signer: string) {
+    async function seedInheritedSigner(journal: OxigraphStore, jobId: string, job: PersistedLiftJob, signer: string, operationKind: 'create' | 'update' = 'create') {
       if (job.status !== 'failed' || !job.claim || !job.failure || !job.validation) throw new Error('Expected a failed claim');
       const recovered: LiftJob = { ...job, claim: job.claim, validation: job.validation, broadcast: undefined, inclusion: undefined, recovery: {
         action: 'reset_to_accepted', recoveredFromStatus: 'broadcast', txHashChecked: TX_HASH,
-        walletIdChecked: signer, operationKind: 'create', nonceChecked: 7,
+        walletIdChecked: signer, operationKind, nonceChecked: 7,
       }, failure: { ...job.failure, failedFromState: 'validated', code: 'workspace_unavailable' } };
       await journal.deleteByPattern({ subject: jobSubject(jobId), graph: DEFAULT_CONTROL_GRAPH_URI });
       await journal.insert(serializeJob(recovered, DEFAULT_CONTROL_GRAPH_URI, { payloadSchema: 'legacy-v0' }));
@@ -416,7 +416,7 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
       publisher: lastChainProofCheck === undefined ? {} : { lastChainProofCheck },
     });
 
-    it('waits for an incapable wallet receipt even with another recovery-capable signer', async () => {
+    it.each(['capable', 'legacy'] as const)('gates detachment for the %s wallet in a mixed runtime', async kind => {
       const dataDir = await mkdtemp(join(tmpdir(), 'dkg-receipts-'));
       const capable = new Wallet('0x' + '11'.repeat(32));
       const legacy = new Wallet('0x' + '22'.repeat(32));
@@ -444,11 +444,12 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
           dataDir, store, chainBase: undefined, keypair: await generateEd25519Keypair(),
           knowledgeAssetVmPublishHandler: {
             execute: async input => {
-              await input.publishOptions.onBeforeBroadcast?.({ txHash: KA_VM_EXECUTOR_TX_HASH });
-              await input.publishOptions.onBroadcastAccepted?.({ txHash: KA_VM_EXECUTOR_TX_HASH });
+              await input.publishOptions.onBeforeBroadcast?.({ txHash: KA_VM_EXECUTOR_TX_HASH, operationKind: 'create' });
+              await input.publishOptions.onBroadcastAccepted?.({ txHash: KA_VM_EXECUTOR_TX_HASH, operationKind: 'create' });
               accepted();
               await receipt;
               return {
+                localFinalizationComplete: true,
                 kaId: 11n,
                 ual: 'did:dkg:mock:31337/0xdef/11',
                 merkleRoot: new Uint8Array([0xde, 0xf0]),
@@ -472,13 +473,21 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
         await stageKnowledgeAssetShareSnapshot({ store, graphManager: new GraphManager(store) });
         const jobId = await runtime.publisher.enqueueKnowledgeAssetVmPublish(namedRequest());
         let done = false;
-        const processing = runtime.publisher.processNext(legacy.address).finally(() => { done = true; });
+        const selected = kind === 'capable' ? capable : legacy;
+        const processing = runtime.publisher.processNext(selected.address).finally(() => { done = true; });
         await Promise.race([broadcast, processing]);
         await new Promise(resolve => setImmediate(resolve));
-        expect(done).toBe(false);
         expect((await runtime.publisher.getStatus(jobId))?.status).toBe('broadcast');
-        release();
-        expect((await processing)?.status).toBe('finalized');
+        if (kind === 'capable') {
+          await vi.waitFor(() => expect(done).toBe(true));
+          expect((await processing)?.status).toBe('broadcast');
+          release();
+          await vi.waitFor(async () => expect((await runtime!.publisher.getStatus(jobId))?.status).toBe('finalized'));
+        } else {
+          expect(done).toBe(false);
+          release();
+          expect((await processing)?.status).toBe('finalized');
+        }
       } finally {
         release();
         spy.mockRestore();
@@ -508,7 +517,7 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
         const record = resources.wallets[0]!;
         configuredPublisher = record.publisher;
         Object.assign(record.chain, {
-          resolvePublishTransaction: lookup, readFinalizedChainProofSnapshot: async () => null,
+          getEvmChainId: async () => 31337n, resolvePublishTransaction: lookup, readFinalizedChainProofSnapshot: async () => null,
           resolveCanonicalFinalizationReceipt: async () => ({
             status: 'confirmed', receipt: { ...publish, blockHash: `0x${'bc'.repeat(32)}` },
           }),
@@ -587,22 +596,47 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
       }
     });
 
-    it('assesses a held update independently of create for the same signer', async () => {
-      const runtime = {
-        publisher: {},
-        assessHeldJob: vi.fn<import('@origintrail-official/dkg-publisher').RecoveryProbe>((signer, kind) =>
-          signer === 'wallet-rpc' && kind === 'create' ? { available: true }
-            : { available: false, lookupUnavailable: 'publish-lookup-unsupported' }),
-      };
-      const probe = createAdmissionRecoveryCapabilityProbe(() => ({ runtime }));
-      expect(probe('wallet-rpc', 'create')).toEqual({ available: true });
-      const { control, jobId } = await heldJob(probe, undefined, 'update');
-      const blocker = { code: 'recovery_not_configured', lookupUnavailable: 'publish-lookup-unsupported' };
-      await expect(control.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest('rpc')))
-        .rejects.toMatchObject({ retryable: false, blocker });
-      const { body } = await request(control, 'GET', `/api/publisher/job?id=${jobId}`, '', { available: true }, runtime);
-      expect(body.retryState.blocker).toMatchObject(blocker);
-      expect(runtime.assessHeldJob).toHaveBeenCalledWith('wallet-rpc', 'update');
+    it('holds an update when a real create-capable runtime lacks update verification', async () => {
+      const dataDir = await mkdtemp(join(tmpdir(), 'dkg-update-'));
+      const wallet = new Wallet('0x' + '11'.repeat(32));
+      const acquire = walletResources.acquirePublisherWalletResources;
+      const spy = vi.spyOn(walletResources, 'acquirePublisherWalletResources').mockImplementationOnce(async args => {
+        const resources = await acquire(args);
+        Object.assign(resources.wallets[0]!.chain, {
+          getEvmChainId: async () => 31337n,
+          resolvePublishTransaction: async () => ({ status: 'pending-mempool' }),
+          readFinalizedChainProofSnapshot: async () => null,
+          resolveCanonicalFinalizationReceipt: async () => null,
+          isReceiptBlockFinalAndCanonical: async () => true,
+        });
+        return resources;
+      });
+      const store = new OxigraphStore();
+      stores.push(store);
+      let runtime: Awaited<ReturnType<typeof createPublisherRuntimeFromAgent>> | undefined;
+      try {
+        await addPublisherWallet(dataDir, wallet.privateKey);
+        runtime = await createPublisherRuntimeFromAgent({
+          dataDir, store, chainBase: undefined, keypair: await generateEd25519Keypair(),
+          knowledgeAssetVmPublishHandler: { execute: async () => { throw new Error('unexpected publish'); } },
+        });
+        expect(runtime.canSettleHeldJob(wallet.address, 'create')).toBe(true);
+        expect(runtime.canSettleHeldJob(wallet.address, 'update')).toBe(false);
+        const probe = createAdmissionRecoveryCapabilityProbe(() => ({ runtime }));
+        const { control, jobId } = await heldJob(probe, store, 'update');
+        await seedInheritedSigner(store, jobId, (await control.getStatus(jobId))!, wallet.address, 'update');
+        const error = await control.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest('rpc')).catch(reason => reason);
+        expect(error.retryable).toBe(false);
+        const { body } = await request(control, 'GET', `/api/publisher/job?id=${jobId}`, '', { available: true }, runtime);
+        for (const blocker of [error.blocker, body.retryState.blocker]) {
+          expect(blocker.code).toBe('recovery_not_configured');
+          expect(blocker).not.toHaveProperty('lookupUnavailable');
+        }
+      } finally {
+        spy.mockRestore();
+        await runtime?.stop();
+        await rm(dataDir, { recursive: true, force: true });
+      }
     });
 
     it.each(['wallet-adapter-missing', 'publish-lookup-unsupported'] as const)(
@@ -612,7 +646,6 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
         ]);
         const runtime = {
           publisher: {},
-          canSettleHeldJob: createRuntimeRecoveryCapability(adapters),
           assessHeldJob: walletRecoveryProbe(adapters),
         };
         const { control, jobId } = await heldJob(createAdmissionRecoveryCapabilityProbe(() => ({ runtime })));

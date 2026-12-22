@@ -98,13 +98,12 @@ import {
   FAILED_JOB_RETRY_ACTION_COUNT,
   classifyRetryAction,
   deriveLiftJobRetryProjection,
-  describeHeldBlocker,
+  heldRetryDecision,
   isAutomaticallyRetryableLiftJob,
   isClearableTerminalLiftJob,
   isTargetedClearableLiftJob,
   needsPendingTransactionOverride,
   decideChainProofDisposition,
-  hasAutomaticRecoveryExit,
   resolveHeldJobSettlementCapability,
   type HeldJobSettlementCapability,
   isHeldForChainProof,
@@ -204,6 +203,13 @@ export function chainCheckOutcomeOf(resolution: AsyncLiftChainProofResolution): 
   return CHAIN_PROOF_VERDICT_STATUS_SET.has(resolution.status) ? resolution.status : 'inconclusive';
 }
 
+function chainCheckObservation(resolution: AsyncLiftChainProofResolution): Omit<AsyncLiftLastChainCheck, 'at'> {
+  const outcome = chainCheckOutcomeOf(resolution);
+  const reason = resolution.status === 'inconclusive'
+    ? LOOKUP_UNAVAILABLE.find(value => value === resolution.lookupUnavailable) : undefined;
+  return reason ? { outcome, lookupUnavailable: reason } : { outcome };
+}
+
 type BusinessOperationResult<T> =
   | { readonly kind: 'succeeded'; readonly value: T }
   | { readonly kind: 'failed'; readonly error: unknown };
@@ -289,10 +295,10 @@ function finishChainProofLookup(
   },
 ): AsyncLiftChainProofLookup {
   const operationKind = queuedLiftOperationKind(job);
-  if (operationKind === 'create') return { ...base, operationKind };
-  const root = (job.request as { knowledgeAssetVmPublish?: { sealMerkleRoot?: LiftJobHex } })
-    .knowledgeAssetVmPublish?.sealMerkleRoot;
-  return { ...base, operationKind, ...(root ? { intendedUpdateRoot: root } : {}) };
+  const queued = isKnowledgeAssetVmPublishJobRequest(job.request) ? job.request.knowledgeAssetVmPublish : undefined;
+  const bound = queued ? { ...base, sealChainId: queued.sealChainId } : base;
+  if (operationKind === 'create') return { ...bound, operationKind };
+  return { ...bound, operationKind, ...(queued?.sealMerkleRoot ? { intendedUpdateRoot: queued.sealMerkleRoot } : {}) };
 }
 
 /**
@@ -1154,23 +1160,9 @@ export class TripleStoreAsyncLiftPublisher
         });
         const inheritedBroadcastAccepted = prepared.publishOptions.onBroadcastAccepted;
         const inheritedPublishConfirmed = prepared.publishOptions.onPublishConfirmed;
-        // Detachment eligibility is knowable BEFORE execution (wallet + queued operation kind),
-        // and the internal receipt hint only means anything to detached-receipt reconciliation:
-        // gating the recording here keeps non-detachable publishes from accreting dead hint
-        // entries that could evict a still-useful proof (r1 3877430478).
-        const canDetachReceiptReconciliation = this.detachReceiptReconciliation
-          && this.chainProofResolver !== undefined
-          && this.knowledgeAssetVmPublishRecoveryResolver !== undefined
-          && (this.chainProofCapableForWallet?.(
-            walletId,
-            queuedLiftOperationKind(claimed),
-          ).available ?? true);
-        // r9 (3877850638) — early release additionally requires a lifecycle finalizer: without
-        // finalizeRecovered the settle path answers 'unsupported' and expects the wallet lock it
-        // would otherwise synchronize, so a hint-driven release would strand an internally
-        // inconsistent held job. Detachment itself is NOT gated on this (existing behavior).
-        const canReleaseOnReceiptHint = canDetachReceiptReconciliation
-          && handler.finalizeRecovered !== undefined;
+        // The claimed job does not know which operation the executor will sign.
+        // Gate both detachment and receipt hints on the durable broadcast marker.
+        let canDetachReceiptReconciliation = false;
         const executionInput = {
           walletId,
           request,
@@ -1187,7 +1179,11 @@ export class TripleStoreAsyncLiftPublisher
             // wallet lock deliberately remains owned by this tx-bearing job:
             // only chain proof may release it for another nonce.
             onBroadcastAccepted: async (record: PreBroadcastRecord) => {
-              await this.recordRpcAccepted(session, record);
+              const kind = await this.recordRpcAccepted(session, record);
+              canDetachReceiptReconciliation = this.detachReceiptReconciliation
+                && this.chainProofResolver !== undefined
+                && this.knowledgeAssetVmPublishRecoveryResolver !== undefined
+                && (this.chainProofCapableForWallet?.(walletId, kind).available ?? true);
               try {
                 await inheritedBroadcastAccepted?.(record);
               } finally {
@@ -1200,7 +1196,7 @@ export class TripleStoreAsyncLiftPublisher
             // evidence.
             onPublishConfirmed: (confirmation: { txHash: string }) => {
               this.chainObservations.receipt(claimed.jobId, confirmation.txHash, this.now());
-              if (canReleaseOnReceiptHint) {
+              if (canDetachReceiptReconciliation && handler.finalizeRecovered !== undefined) {
                 this.recordExecutorProofHint(claimed.jobId, confirmation);
               }
               // Scheduling-only: an inherited listener failure — synchronous or an async
@@ -1288,16 +1284,16 @@ export class TripleStoreAsyncLiftPublisher
   private async recordRpcAccepted(
     session: WorkerLiftJobClaimSession,
     record: PreBroadcastRecord,
-  ): Promise<void> {
+  ): Promise<'create' | 'update'> {
     const claim = session.claim;
-    await session.checkpoint(async (checkpoint) => {
+    return session.checkpoint(async (checkpoint) => {
       const jobId = claim.jobId;
       if (checkpoint.kind === 'advanced') {
         // Independent reconciliation may have already advanced the exact transaction. This
         // branch is intentionally read-only; stale callbacks never regain mutation authority.
         if (
           checkpoint.current.broadcast?.txHash === record.txHash
-        ) return;
+        ) return queuedLiftOperationKind(checkpoint.current);
         throw new Error(
           `RPC-accepted tx ${record.txHash} does not match advanced LiftJob ${jobId} transaction `
           + `${checkpoint.current.broadcast?.txHash ?? '(none)'}`,
@@ -1326,7 +1322,7 @@ export class TripleStoreAsyncLiftPublisher
           + `${current.broadcast.nonce} for job ${jobId}`,
         );
       }
-      if (current.timestamps.rpcAcceptedAt !== undefined) return;
+      if (current.timestamps.rpcAcceptedAt !== undefined) return queuedLiftOperationKind(current);
       const acceptedAt = this.now();
       const next = {
         ...current,
@@ -1338,6 +1334,7 @@ export class TripleStoreAsyncLiftPublisher
       } as LiftJobBroadcast;
       this.assertJobMatchesStatus(next);
       await scope.commit(next, 'rpc-accepted');
+      return queuedLiftOperationKind(next);
     });
   }
 
@@ -2353,14 +2350,13 @@ export class TripleStoreAsyncLiftPublisher
   /**
    * PR #2300 r4 (3811993669) — can THIS publisher actually move that job, as configured?
    *
-   * {@link hasAutomaticRecoveryExit} answers from the record alone: is there a question the chain
+   * {@link heldRetryDecision} answers from the record alone: is there a question the chain
    * could settle. This adds the other half — whether the components that would ask and act are
    * wired up. Without a chain-proof resolver the dispatcher returns before it looks at anything,
    * and an UPDATE additionally needs the named recovery resolver to finalize what recognition
    * proves; a create's absence release needs only the reset this class already owns.
    */
   private settlementCapability(job: PersistedFailedJob) {
-    if (!hasAutomaticRecoveryExit(job)) return { available: false } as const;
     // r20 (🔴 3815617109) — per WALLET, not per node. A resolver's presence is node-wide, but the
     // ability to answer belongs to the adapter that signs for this job: on a node mixing a capable
     // adapter with a legacy one, a node-wide answer promised an automatic exit to jobs whose own
@@ -2465,7 +2461,7 @@ export class TripleStoreAsyncLiftPublisher
           // The exception path never re-read the record, so this deferral may be a superseded
           // echo — which the schedule's incarnation keying makes harmless BY CONSTRUCTION (r6
           // 3882185608): it can only address this incarnation's own entry, never the successor's.
-          turn.defer('default', 'error');
+          turn.defer('default', { outcome: 'error' });
           continue;
         }
       }
@@ -2516,7 +2512,7 @@ export class TripleStoreAsyncLiftPublisher
       // Deadline established nothing. Echo-safety is the schedule's key model (r6 3882185608):
       // this write can only address this incarnation's own entry. A resolver that returned `null` on its
       // own, with the pass still in time, is not a deadline: it established nothing, which is `inconclusive`.
-      turn.defer('default', deadline.signal.aborted ? 'deadline' : 'inconclusive');
+      turn.defer('default', { outcome: deadline.signal.aborted ? 'deadline' : 'inconclusive' });
       return 0;
     }
 
@@ -2564,9 +2560,7 @@ export class TripleStoreAsyncLiftPublisher
       // is observability only: it never reaches the cadence either.
       turn.defer(
         resolution.status === 'pending-awaiting-confirmation' ? 'awaiting-confirmations' : 'default',
-        chainCheckOutcomeOf(resolution),
-        resolution.status === 'inconclusive'
-          ? LOOKUP_UNAVAILABLE.find(reason => reason === resolution.lookupUnavailable) : undefined,
+        chainCheckObservation(resolution),
       );
       return 0;
     });
@@ -3304,13 +3298,13 @@ export class TripleStoreAsyncLiftPublisher
     scope: LiftJobRecoveryTransitionScope,
   ): Promise<LiftJobAccepted> {
     if (isHeldForChainProof(current)) {
-      const capability = this.settlementCapability(current);
+      const decision = heldRetryDecision(current, held => this.settlementCapability(held));
       throw new LiftJobPendingChainProofError(
         `LiftJob ${current.jobId} failed as ${current.failure.code} after a transaction may have been submitted; `
           + 'it cannot be republished until chain recovery proves the transaction absent',
         current.jobId,
-        capability.available,
-        describeHeldBlocker(current, () => capability),
+        decision.retryable,
+        decision.blocker,
       );
     }
     const reset = resetFailedLiftJobToAccepted(current, this.now());

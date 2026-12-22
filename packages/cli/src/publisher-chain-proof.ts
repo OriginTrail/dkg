@@ -21,6 +21,7 @@
  * publisher holds forever on `inconclusive`, so anything that leaks in here as `not-found` becomes
  * a resend of a transaction that may be in flight.
  */
+import { walletResources, type WalletResources } from './publisher-wallet-resources.js';
 import { ethers } from 'ethers';
 import { buildKnowledgeAssetUal, isChainRpcTransportError } from '@origintrail-official/dkg-chain';
 import type {
@@ -116,52 +117,24 @@ export function hasChainRecoveryCapabilityFor(
  */
 export type PublisherChainAdapters = ReadonlyMap<string, ChainAdapter>;
 
-// Keep the journal key for exact selection. Only EVM identities are folded.
-// An ambiguous fallback takes the first configured spelling in insertion order.
-function signerIndex<T>(entries: ReadonlyMap<string, T>) {
-  const fallback = new Map<string, string>();
-  for (const key of entries.keys()) {
-    if (/^0x[0-9a-f]{40}$/i.test(key) && !fallback.has(key.toLowerCase())) fallback.set(key.toLowerCase(), key);
-  }
-  return (walletId: string) => {
-    const address = /^0x[0-9a-f]{40}$/i.test(walletId) ? walletId.toLowerCase() : walletId;
-    const key = entries.has(walletId) ? walletId : fallback.get(address) ?? walletId;
-    return { address, key, value: entries.get(key) };
-  };
-}
-
-export interface WalletResources<T> {
-  get(walletId: string): T | undefined;
-  values(): Iterable<T>;
-  recover(walletId: string): { address: string; value: T | undefined };
-}
-
-/** Index the configured records once. Project both exact and recovery reads
- * from the same record, including when case variants are configured. */
-export function walletDirectory<T>(records: ReadonlyMap<string, T>) {
-  const signer = signerIndex(records);
-  return <R>(project: (record: T) => R): WalletResources<R> => ({
-    *values() { for (const record of records.values()) yield project(record); },
-    get: id => {
-      const record = records.get(id);
-      return record === undefined ? undefined : project(record);
-    },
-    recover: id => {
-      const { value, address } = signer(id);
-      return { address, value: value === undefined ? undefined : project(value) };
-    },
-  });
-}
-
-export function walletResources<T>(input: ReadonlyMap<string, T> | WalletResources<T>): WalletResources<T> {
-  return 'recover' in input ? input : walletDirectory(input)(value => value);
+// An EVM address alone cannot identify the chain on which the transaction was sent.
+// Raw legacy lifts have no seal, so preserve only their exact configured key.
+export async function matchesQueuedChain(
+  chain: ChainAdapter, alias: boolean, sealChainId: string | undefined, signal?: AbortSignal,
+): Promise<boolean> {
+  if (sealChainId === undefined) return !alias;
+  if (signal?.aborted) return false;
+  try {
+    const evmId = await chain.getEvmChainId();
+    return !signal?.aborted && evmId.toString(10) === sealChainId;
+  } catch { return false; }
 }
 
 function walletLookup(select: WalletResources<ChainAdapter>['recover'], walletId: string) {
-  const { value: chain, address } = select(walletId);
+  const { value: chain, address, alias } = select(walletId);
   if (!chain) return { reason: 'wallet-adapter-missing' } as const;
   if (!hasChainPublishLookup(chain)) return { reason: 'publish-lookup-unsupported' } as const;
-  return { chain, address } as const;
+  return { chain, address, alias } as const;
 }
 
 export function walletRecoveryProbe(adapters: PublisherChainAdapters | WalletResources<ChainAdapter>): import('@origintrail-official/dkg-publisher').RecoveryProbe {
@@ -205,8 +178,9 @@ export function createChainProofResolver(
   // dropped here and the abandoned RPC kept running while `recover()` moved on. Every adapter
   // read below now carries it, so a cancelled pass actually cancels its work.
   return async (recorded, options) => {
-    const { chain, reason, address } = walletLookup(select, recorded.walletId);
+    const { chain, reason, address, alias } = walletLookup(select, recorded.walletId);
     if (!chain) return { status: 'inconclusive', lookupUnavailable: reason };
+    if (!await matchesQueuedChain(chain, alias, recorded.sealChainId, options?.signal)) return { status: 'inconclusive' };
     const lookup = { ...recorded, walletId: address };
     const resolution = await resolvePublishTransactionState(lookup, chain, options);
     // GH#2270 PR-3 r4 — a queued UPDATE's mined transaction carries `KnowledgeAssetUpdated`, not a

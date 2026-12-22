@@ -72,7 +72,7 @@ import { PublisherStartupAdmission } from './publisher-startup-admission.js';
 import {
   asLiftJobBigInt,
   asLiftJobHex,
-  walletDirectory, walletResources, type WalletResources,
+  matchesQueuedChain,
   createChainProofResolver,
   hasChainPublishLookup, walletRecoveryProbe,
   mapOnChainPublishResultToLiftRecovery,
@@ -83,7 +83,7 @@ import { createPublisherWalletBalanceReader } from './publisher-wallet-balances.
 
 export type { ACKTransportFactory } from '@origintrail-official/dkg-publisher';
 
-import { acquirePublisherWalletResources, type PublisherWalletResources } from './publisher-wallet-resources.js';
+import { acquirePublisherWalletResources, configuredWallets, walletResources, type WalletResources, type PublisherWalletResources } from './publisher-wallet-resources.js';
 export { createPublisherWalletChain } from './publisher-wallet-resources.js';
 
 export type AsyncPublisherUnavailableReason =
@@ -284,9 +284,9 @@ export async function startPublisherRuntimeIfEnabled(args: {
   }
 }
 
-export type PublisherStartupOutcome =
+export type PublisherStartupOutcome<R extends PublisherRuntime = RunningPublisherRuntime> =
   | {
-      runtime: RunningPublisherRuntime;
+      runtime: R;
       availability: Extract<AsyncPublisherAvailability, { available: true }>;
     }
   | {
@@ -303,8 +303,8 @@ export type PublisherStartupOutcome =
       error: unknown;
     };
 
-export type PublisherState =
-  | PublisherStartupOutcome
+export type PublisherState<R extends PublisherRuntime = RunningPublisherRuntime> =
+  | PublisherStartupOutcome<R>
   | {
       runtime: null;
       availability: PublisherStartingAvailability;
@@ -461,11 +461,6 @@ export function createPublisherInspectorFromStore(
 type RecoveryProbe = import('@origintrail-official/dkg-publisher').RecoveryProbe;
 type WalletChain = import('@origintrail-official/dkg-chain').ChainAdapter;
 
-export function createRuntimeRecoveryCapability(chainAdapters: PublisherChainAdapters): PublisherRuntime['canSettleHeldJob'] {
-  const assess = walletRecoveryProbe(chainAdapters);
-  return (wallet, kind) => assess(wallet, kind).available;
-}
-
 export function createAdmissionRecoveryCapabilityProbe(
   readState: () => { availability?: AsyncPublisherAvailability; runtime?: Pick<RunningPublisherRuntime, 'assessHeldJob'> | null },
 ): RecoveryProbe {
@@ -495,7 +490,6 @@ export function createPublisherControlFromStore(
      * must ask the lane that would actually do the work rather than infer from its own wiring.
      * Late-bound on purpose: the runtime starts after this instance is built.
      */
-    chainProofCapableForWallet?: AsyncLiftPublisherConfig['chainProofCapableForWallet'];
     recoveryProbe?: RecoveryProbe;
   } = {},
 ): VmPublisherControl {
@@ -503,7 +497,6 @@ export function createPublisherControlFromStore(
   // and the boot index backfill — segregated capabilities the base
   // AsyncLiftPublisher runtime contract intentionally does NOT carry.
   return new TripleStoreAsyncLiftPublisher(store, {
-    chainProofCapableForWallet: options.chainProofCapableForWallet,
     recoveryProbe: options.recoveryProbe,
     publicSnapshotStore: options.publicSnapshotStore,
     maxRetries: options.maxRetries,
@@ -620,11 +613,8 @@ async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): P
     });
     const { wallets, dispose } = resources;
 
-    const configured = new Map(wallets.map(wallet => [wallet.address, wallet]));
-    const directory = walletDirectory(configured);
-    const publishers = directory(wallet => wallet.publisher);
-    const chainAdapters = directory(wallet => wallet.chain);
-    const hasChainRecovery = [...configured.values()].some(wallet => hasChainPublishLookup(wallet.chain));
+    const { publishers, chainAdapters, ids: validWalletIds } = configuredWallets(wallets);
+    const hasChainRecovery = validWalletIds.some(id => hasChainPublishLookup(chainAdapters.get(id)!));
     const assessHeldJob = walletRecoveryProbe(chainAdapters);
     const scopedKnowledgeAssetVmPublishHandler =
       scopeKnowledgeAssetVmPublishHandler(publishers, args.knowledgeAssetVmPublishHandler);
@@ -686,8 +676,6 @@ async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): P
       },
     });
 
-    const validWalletIds = [...configured.keys()];
-
     const runner = new AsyncLiftRunner({
       publisher: asyncPublisher,
       walletIds: validWalletIds,
@@ -705,7 +693,7 @@ async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): P
       publisher: asyncPublisher,
       walletIds: validWalletIds,
       wallets: wallets.map(({ address, identityId }) => ({ address, identityId })),
-      checkVmUpdateAuthor: createVmUpdateAuthorCheck(publishers),
+      checkVmUpdateAuthor: createVmUpdateAuthorCheck(wallets.map(wallet => wallet.publisher)),
       drainRpcUsage: () => mergeRpcUsageWindows(
         ...wallets.map((w) => w.chain.drainRpcUsage?.()),
       ),
@@ -893,7 +881,11 @@ export function createKnowledgeAssetVmPublishRecoveryResolver(
 ): AsyncKnowledgeAssetVmPublishRecoveryResolver {
   const select = walletResources(adapters).recover;
   return async (job, recorded, verdictRecovery, options) => {
-    const { value: chain, address } = select(recorded.walletId);
+    const { value: chain, address, alias } = select(recorded.walletId);
+    const seal = job.request?.jobType === 'knowledge-asset-vm-publish' ? job.request.knowledgeAssetVmPublish.sealChainId : undefined;
+    if (seal !== undefined && recorded.sealChainId !== undefined && seal !== recorded.sealChainId) return null;
+    if (!chain || !await matchesQueuedChain(chain, alias, seal ?? recorded.sealChainId, options?.signal)) return null;
+    if (verdictRecovery?.canonicalCreate && verdictRecovery.canonicalCreate.chainId !== chain.chainId) return null;
     const lookup = { ...recorded, walletId: address };
     // GH#2270 PR-3 r4 — an UPDATE transaction has no publish receipt to resolve canonically; its
     // proof is the update-verification machinery, against the exact root the queued seal

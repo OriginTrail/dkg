@@ -63,7 +63,7 @@ describe('named KA publisher recovery wiring', () => {
     // GH#2270 PR-3 r2 — the factories take a wallet→ADAPTER map, so tests supply one directly
     // instead of a publisher whose private `chain` field had to be asserted through.
     const publishers: PublisherChainAdapters = new Map([[walletId.replaceAll('b', 'B'), {
-      chainId: 'evm:31337',
+      chainId: 'evm:31337', getEvmChainId: async () => 31337n,
       resolvePublishByTxHash,
       // r17 — a receipt-only adapter is inconclusive in both directions, so a row whose subject is
       // UAL handling uses the tri-state lookup rather than testing through a shape that now holds.
@@ -85,7 +85,7 @@ describe('named KA publisher recovery wiring', () => {
       },
       broadcast: { txHash, walletId },
     } as LiftJobBroadcast;
-    const lookup = { txHash, walletId, operationKind: 'create' as const };
+    const lookup = { txHash, walletId, sealChainId: '31337', operationKind: 'create' as const };
     // Compatibility row: this adapter does not transport a canonicalReceipt on its generic
     // verdict. Passing that verdict recovery into the named resolver must keep the established
     // canonical-receipt + finality fallback unchanged.
@@ -93,6 +93,8 @@ describe('named KA publisher recovery wiring', () => {
     expect(generic.status).toBe('recovered');
     const verdictRecovery = generic.status === 'recovered' ? generic.recovery : undefined;
     expect(verdictRecovery?.canonicalCreate).toBeUndefined();
+    expect(await resolver(job, { ...lookup, sealChainId: '31338' }, verdictRecovery)).toBeNull();
+    expect(resolveCanonicalFinalizationReceipt).not.toHaveBeenCalled();
     const resolved = await resolver(job, lookup, verdictRecovery);
 
     // r24 (3820376690) — this read now carries the pass deadline as a second argument, so the
@@ -340,7 +342,7 @@ describe('named KA publisher recovery wiring', () => {
     // verdict recovery — the LIVE-lane path — so it verifies once itself, behind the finality
     // gate (PR #2300 r2).
     const publishers: PublisherChainAdapters = new Map([[walletId.replaceAll('b', 'B'), {
-      chainId: 'evm:31337',
+      chainId: 'evm:31337', getEvmChainId: async () => 31337n,
       verifyKAUpdate,
       isReceiptBlockFinalAndCanonical: vi.fn(async () => true),
     } as unknown as ChainAdapter]]);
@@ -360,7 +362,7 @@ describe('named KA publisher recovery wiring', () => {
     } as unknown as LiftJobBroadcast;
     const lookup = {
       txHash,
-      walletId: recorded,
+      walletId: recorded, sealChainId: '31337',
       publishIdentityKaId: kaId.toString(),
       operationKind: 'update' as const,
       intendedUpdateRoot: intendedRoot,

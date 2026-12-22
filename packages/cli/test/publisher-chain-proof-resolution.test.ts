@@ -53,12 +53,12 @@ function onChainPublish() {
 
 /** The wallet→adapter map the factories take, exposing exactly the members passed in. */
 function publishersWith(chain: Record<string, unknown> | undefined): PublisherChainAdapters {
-  return new Map(chain ? [[WALLET.replaceAll('a', 'A'), chain as unknown as ChainAdapter]] : []);
+  return new Map(chain ? [[WALLET.replaceAll('a', 'A'), Object.assign({ getEvmChainId: async () => 31337n }, chain) as unknown as ChainAdapter]] : []);
 }
 
 function triStateAdapter(resolution: PublishTransactionResolution, extra: Record<string, unknown> = {}) {
   return {
-    chainId: 'evm:31337',
+    chainId: 'evm:31337', getEvmChainId: async () => 31337n,
     resolvePublishTransaction: vi.fn(async () => resolution),
     ...extra,
   };
@@ -70,7 +70,7 @@ function triStateAdapter(resolution: PublishTransactionResolution, extra: Record
  * carry it, and the two that do say so.
  */
 const SIGNED_NONCE = 41;
-const lookup: AsyncLiftChainProofLookup = { txHash: TX_HASH, walletId: WALLET };
+const lookup: AsyncLiftChainProofLookup = { txHash: TX_HASH, walletId: WALLET, sealChainId: '31337' };
 const lookupWithNonce: AsyncLiftChainProofLookup = { ...lookup, nonce: SIGNED_NONCE };
 
 /**
@@ -105,6 +105,15 @@ describe('GH#2270 runner chain-proof resolution', () => {
       const resolve = createChainProofResolver(new Map([[address, chain], ['Wallet-A', chain]]));
       expect(await resolve({ ...lookup, walletId: address.toLowerCase() })).toEqual({ status: 'pending-mempool' });
       expect(source.resolvePublishTransaction).toHaveBeenCalledWith(TX_HASH, undefined);
+      const alias = { ...lookup, walletId: address.toLowerCase() };
+      expect(await resolve({ ...alias, sealChainId: undefined })).toEqual({ status: 'inconclusive' });
+      const second = triStateAdapter({ status: 'not-found' }) as unknown as ChainAdapter;
+      const ordered = createChainProofResolver(new Map([[address, chain], [address.toLowerCase(), second]]));
+      expect(await ordered({ ...lookup, walletId: address.replace('a', 'A') })).toEqual({ status: 'pending-mempool' });
+      source.resolvePublishTransaction.mockClear();
+      source.getEvmChainId = async () => { throw new Error('RPC unavailable'); };
+      expect(await resolve(alias)).toEqual({ status: 'inconclusive' });
+      expect(source.resolvePublishTransaction).not.toHaveBeenCalled();
       expect(await resolve({ ...lookup, walletId: 'wallet-a' })).toEqual({ status: 'inconclusive', lookupUnavailable: 'wallet-adapter-missing' });
       const exact = createChainProofResolver(new Map([[address, chain], [address.toLowerCase(), {} as ChainAdapter]]));
       expect(await exact({ ...lookup, walletId: address.toLowerCase() })).toMatchObject({ lookupUnavailable: 'publish-lookup-unsupported' });
@@ -907,6 +916,17 @@ describe('GH#2270 runner chain-proof resolution', () => {
       });
       return { publisher, jobId, status: () => publisher.getStatus(jobId) };
     }
+
+    it.each([31337n, 31338n])('binds a case-only CREATE alias to the queued seal on chain %s', async evmId => {
+      const adapter = triStateAdapter({ status: 'not-found' }, {
+        ...proofSnapshot({ accountNonce: SIGNED_NONCE + 1, kaMinted: false }),
+        getEvmChainId: async () => evmId,
+      });
+      const held = await heldJobOn(adapter, SIGNED_NONCE);
+      await held.publisher.recover();
+      expect(adapter.resolvePublishTransaction).toHaveBeenCalledTimes(evmId === 31337n ? 1 : 0);
+      expect((await held.status())?.status).toBe(evmId === 31337n ? 'accepted' : 'failed');
+    });
 
     it('keeps a held job held when a LEGACY adapter cannot see the mempool', async () => {
       // The cross-package falsifier. `resolvePublishByTxHash` answering null is the shape a
