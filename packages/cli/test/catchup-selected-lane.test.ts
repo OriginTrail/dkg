@@ -32,9 +32,9 @@ function waitingNode(initial: Authority = PENDING) {
 }
 
 /** What a call has resolved to so far, without awaiting it. */
-function outcome(pending: Promise<boolean>): { value?: boolean } {
+function outcome(pending: boolean | Promise<boolean>): { value?: boolean } {
   const seen: { value?: boolean } = {};
-  void pending.then((value) => { seen.value = value; });
+  void Promise.resolve(pending).then((value) => { seen.value = value; });
   return seen;
 }
 
@@ -49,7 +49,7 @@ describe('SelectedLaneActivationWait', () => {
   it('answers at once when no job has opened a window for the graph', async () => {
     const { agent, info, wait } = waitingNode();
 
-    await expect(wait.untilActive(agent, 'cg')).resolves.toBe(false);
+    expect(wait.untilActive(agent, 'cg')).toBe(false);
     expect(info).not.toHaveBeenCalled();
   });
 
@@ -69,7 +69,7 @@ describe('SelectedLaneActivationWait', () => {
     );
 
     // Later peers of the same job, and its later passes, do not wait again.
-    await expect(wait.untilActive(agent, 'cg')).resolves.toBe(false);
+    expect(wait.untilActive(agent, 'cg')).toBe(false);
     expect(info).toHaveBeenCalledTimes(1);
   });
 
@@ -89,8 +89,8 @@ describe('SelectedLaneActivationWait', () => {
     );
 
     // An active lane never waits, inside a window or outside one.
-    await expect(wait.untilActive(agent, 'cg')).resolves.toBe(true);
-    await expect(wait.untilActive(agent, 'cg-other')).resolves.toBe(true);
+    expect(wait.untilActive(agent, 'cg')).toBe(true);
+    expect(wait.untilActive(agent, 'cg-other')).toBe(true);
     expect(info).toHaveBeenCalledTimes(1);
   });
 
@@ -119,7 +119,7 @@ describe('SelectedLaneActivationWait', () => {
     const { agent, info, wait, becomes } = waitingNode(NONE);
 
     wait.begin('cg-outsider');
-    await expect(wait.untilActive(agent, 'cg-outsider')).resolves.toBe(false);
+    expect(wait.untilActive(agent, 'cg-outsider')).toBe(false);
     expect(info).not.toHaveBeenCalled();
 
     // A policy that goes away ends a wait that was under way.

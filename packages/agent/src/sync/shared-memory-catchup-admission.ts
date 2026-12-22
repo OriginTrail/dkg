@@ -20,7 +20,7 @@ export function selectedCatchupState(
   agent: SharedMemoryCatchupAuthority,
   id: string,
 ): SelectedState {
-  if (!agent.resolveRfc64SwmRecoveryRuntimeAuthorityV1) return 'lease-only';
+  if (typeof agent.resolveRfc64SwmRecoveryRuntimeAuthorityV1 !== 'function') return 'lease-only';
   const authority = agent.resolveRfc64SwmRecoveryRuntimeAuthorityV1(id);
   if (authority?.lane !== 'selected-public') return 'inactive';
   return authority.active === true ? 'selected' : 'pending';
@@ -28,15 +28,16 @@ export function selectedCatchupState(
 
 async function legacyPermission(agent: SharedMemoryCatchupAuthority, id: string): Promise<boolean> {
   if (mayRequestSelectedCatchup(selectedCatchupState(agent, id))) return false;
-  return await agent.canUseLegacySharedMemorySyncForContextGraphV1?.(id) === true;
+  return typeof agent.canUseLegacySharedMemorySyncForContextGraphV1 === 'function'
+    && await agent.canUseLegacySharedMemorySyncForContextGraphV1(id) === true;
 }
 
 /** Permission is provisional. Start the legacy request synchronously after
  * checking current authority, including on fallback from a refused lease. */
 export async function tryDispatchLegacyCatchup<T>(
   agent: SharedMemoryCatchupAuthority, id: string, dispatch: () => Promise<T>,
-): Promise<T | undefined> {
-  if (!await legacyPermission(agent, id)) return undefined;
-  if (mayRequestSelectedCatchup(selectedCatchupState(agent, id))) return undefined;
-  return dispatch();
+): Promise<{ kind: 'dispatched'; value: T } | { kind: 'skipped' }> {
+  if (!await legacyPermission(agent, id)) return { kind: 'skipped' };
+  if (mayRequestSelectedCatchup(selectedCatchupState(agent, id))) return { kind: 'skipped' };
+  return { kind: 'dispatched', value: await dispatch() };
 }

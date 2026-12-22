@@ -636,11 +636,22 @@ describe('WorkerCatchupRunner agent bridge', () => {
   });
 
   it.each([false, true])('honors a commit during legacy proof (legacy=%s)', async (allowed) => {
-    let active = false;
+    let active = false, current = false;
     const entered = deferred<void>();
     const proof = deferred<boolean>();
     const { agent, calls } = bridgeAgent({
-      resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => ({ lane: active ? 'selected-public' : null, active }),
+      resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => {
+        if (active) {
+          current = true;
+          queueMicrotask(() => { current = false; });
+        }
+        return { lane: active ? 'selected-public' : null, active };
+      },
+      syncSelectedSharedMemoryFromPeerDetailed: async (...args: unknown[]) => {
+        if (!current) throw new Error('missed the active authority turn');
+        calls.selectedShared.push(args);
+        return { kind: 'selected-shared-memory', shared: {}, scopeComplete: true };
+      },
       canUseLegacySharedMemorySyncForContextGraphV1: () => {
         entered.resolve();
         return proof.promise;

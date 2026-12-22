@@ -15,7 +15,7 @@ it.each([
   };
   const start = vi.fn(async () => 'legacy');
   const result = await tryDispatchLegacyCatchup(agent, 'cg', start);
-  expect(result ?? selectedCatchupState(agent, 'cg')).toBe(expected);
+  expect(result.kind === 'dispatched' ? result.value : selectedCatchupState(agent, 'cg')).toBe(expected);
   expect(start).toHaveBeenCalledTimes(expected === 'legacy' ? 1 : 0);
   expect(check).toHaveBeenCalledTimes(expected === 'selected' ? 0 : 1);
 });
@@ -24,7 +24,7 @@ it('distinguishes a missing resolver from an inactive graph', async () => {
   const legacy = vi.fn(async () => true);
   const agent = { canUseLegacySharedMemorySyncForContextGraphV1: legacy };
   expect(selectedCatchupState(agent, 'cg')).toBe('lease-only');
-  expect(await tryDispatchLegacyCatchup(agent, 'cg', async () => 'legacy')).toBeUndefined();
+  expect(await tryDispatchLegacyCatchup(agent, 'cg', async () => 'legacy')).toEqual({ kind: 'skipped' });
   expect(legacy).not.toHaveBeenCalled();
   expect(selectedCatchupState({
     resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => undefined,
@@ -44,7 +44,7 @@ it('uses the active selected lane if activation occurs during the membership pro
   expect(permission).toHaveBeenCalledWith('cg');
   active = true;
   release(true);
-  await expect(result).resolves.toBeUndefined();
+  await expect(result).resolves.toEqual({ kind: 'skipped' });
   expect(start).not.toHaveBeenCalled();
 });
 
@@ -64,4 +64,16 @@ it('starts legacy in the same turn as the final authority read', async () => {
   }, 'cg', async () => { events.push(active ? 'stale' : 'started'); });
   expect(events).toEqual(['final check', 'started']);
   expect(active).toBe(true);
+});
+
+it('treats non-callable host hooks as absent and reports void dispatch explicitly', async () => {
+  const start = vi.fn(async () => {});
+  expect(selectedCatchupState({ resolveRfc64SwmRecoveryRuntimeAuthorityV1: true as never }, 'cg')).toBe('lease-only');
+  const inactive = { resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => ({ lane: null, active: false }) };
+  expect(await tryDispatchLegacyCatchup({ ...inactive, canUseLegacySharedMemorySyncForContextGraphV1: 1 as never },
+    'cg', start)).toEqual({ kind: 'skipped' });
+  expect(start).not.toHaveBeenCalled();
+  expect(await tryDispatchLegacyCatchup({ ...inactive, canUseLegacySharedMemorySyncForContextGraphV1: async () => true },
+    'cg', start)).toEqual({ kind: 'dispatched', value: undefined });
+  expect(start).toHaveBeenCalledOnce();
 });

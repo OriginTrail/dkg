@@ -55,12 +55,13 @@ export class SelectedLaneActivationWait {
   }
 
   /**
-   * Resolves `true` as soon as the lane is active, and `false` once the job's
-   * window has passed or the graph has no accepted public policy (any more).
+   * A ready lane can take its lease in this turn. Only a pending policy with
+   * time left in this job needs an asynchronous wait.
    */
-  untilActive(agent: WaitingAgent, contextGraphId: string): Promise<boolean> {
+  untilActive(agent: WaitingAgent, contextGraphId: string): boolean | Promise<boolean> {
     const state = selectedCatchupState(agent, contextGraphId);
-    if (state !== 'pending') return Promise.resolve(mayRequestSelectedCatchup(state));
+    if (state !== 'pending') return mayRequestSelectedCatchup(state);
+    if (this.#closed || (this.#deadlines.get(contextGraphId) ?? 0) <= Date.now()) return false;
     let wait = this.#waits.get(contextGraphId);
     if (wait === undefined) {
       wait = this.#poll(agent, contextGraphId)
@@ -80,7 +81,7 @@ export class SelectedLaneActivationWait {
     const startedAt = Date.now();
     let waited = false;
     for (;;) {
-      const state = selectedCatchupState(agent, contextGraphId);
+      const state = waited ? selectedCatchupState(agent, contextGraphId) : 'pending';
       const active = mayRequestSelectedCatchup(state);
       const remainingMs = (this.#deadlines.get(contextGraphId) ?? 0) - Date.now();
       if (

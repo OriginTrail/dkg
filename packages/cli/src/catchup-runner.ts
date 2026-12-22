@@ -925,8 +925,9 @@ class WorkerCatchupRunner implements CatchupRunner {
           const selectedNow = () => mayRequestSelectedCatchup(selectedCatchupState(this.agent, contextGraphId));
           if (!selectedNow()) {
             const legacy = await dispatchLegacy();
-            if (legacy) return legacy;
-            if (!selectedNow() && !await this.selectedLaneWait.untilActive(agent, contextGraphId)) {
+            if (legacy.kind === 'dispatched') return legacy.value;
+            const activation = this.selectedLaneWait.untilActive(agent, contextGraphId);
+            if (!(typeof activation === 'boolean' ? activation : await activation)) {
               return { ...this.selectedLaneNotAttempted(contextGraphId, 'has no active RFC-64 public policy'),
                 selectedLaneFoundInactive: true };
             }
@@ -955,7 +956,7 @@ class WorkerCatchupRunner implements CatchupRunner {
             // its failure semantics.
             if (!isRfc64SwmRecoveryLeaseRefusal(error)) throw error;
             const fallback = await dispatchLegacy();
-            if (fallback) return fallback;
+            if (fallback.kind === 'dispatched') return fallback.value;
             return this.selectedLaneNotAttempted(
               contextGraphId,
               'refused by its RFC-64 recovery lease',
