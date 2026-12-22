@@ -2931,9 +2931,11 @@ export class SwmHostModeMethods extends DKGAgentBase {
         || !this.contextGraphBindingState.isGenerationCurrent(localCgId, generation)) return 'binding-pending';
       if (previousLive) return 'namespace-conflict';
     }
-    this.setContextGraphSubscription(localCgId, existing ?? {
-      syncMode: 'always-on', subscribed: false, synced: false,
-    }, { verifiedHostBinding: numericStr });
+    const hosted: ContextGraphSub = existing ? { ...existing, coreHosted: true } : {
+      syncMode: 'always-on', subscribed: false, synced: false, coreHosted: true, onChainId: numericStr,
+    };
+    if (existing) this.bindSubscriptionOnChainId(localCgId, hosted, numericStr);
+    this.setContextGraphSubscription(localCgId, hosted);
     this.log.info(
       createOperationContext('system'),
       `Phase D: marked public cg=${numericStr} as core-hosted under "${localCgId}" ` +

@@ -28,6 +28,7 @@ export type CoreHostedPublicCgRecordOutcome =
    * intent and reconcile watermark, so recording waits for activation.
    */
   | 'dormant'
+  | 'activating'
   /**
    * The namespace is a member subscription with no on-chain binding yet; the
    * subscription's own authoritative binding must settle first.
@@ -87,8 +88,8 @@ export function isCoreHostedPublicCgRecorded(
 export function classifyCoreHosting(
   existing: ContextGraphSub | undefined, id: string,
   facts: { installing: boolean; dormant: boolean; verified: boolean; nameConflict(): boolean },
-): 'already-recorded' | 'namespace-conflict' | 'binding-pending' | 'dormant' | undefined {
-  if (facts.installing) return 'dormant';
+): 'already-recorded' | 'namespace-conflict' | 'binding-pending' | 'dormant' | 'activating' | undefined {
+  if (facts.installing) return 'activating';
   if (isCoreHostedPublicCgRecorded(existing, id)) return 'already-recorded';
   if (facts.nameConflict()) return 'namespace-conflict';
   if (facts.dormant && !isAdmittedContextGraphSubscription(existing)) return 'dormant';

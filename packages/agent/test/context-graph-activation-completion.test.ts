@@ -3,7 +3,7 @@ import { DEFERRED_AUTHORITY_RECOVERY_RETRY_MS } from '../src/context-graph-subsc
 // SPDX-License-Identifier: Apache-2.0
 import { afterEach, expect, it, vi } from 'vitest';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
-import { DKGEvent } from '@origintrail-official/dkg-core';
+import { DKGEvent, STORAGE_ACK_DECLINE_CODES } from '@origintrail-official/dkg-core';
 import { DKGAgent } from '../src/dkg-agent.js';
 import type { PersistSubscriptionActivationRepair } from '../src/context-graph-subscription-authority-recovery.js';
 
@@ -118,7 +118,7 @@ it('defers StorageACK hosting until the persisted activation releases its row', 
   const waiting = a.contextGraphSubscriptionActivations.wait(id, new AbortController().signal);
   const provisional = a.subscribedContextGraphs.get(id);
   const ack = () => a.recordCoreHostedPublicCg('7', id, { nudge: false });
-  await expect(ack()).resolves.toBe('dormant');
+  await expect(ack()).resolves.toBe('activating');
   expect(a.subscribedContextGraphs.get(id)).toBe(provisional);
   gate.resolve();
   const committed = await activation;
@@ -128,6 +128,41 @@ it('defers StorageACK hosting until the persisted activation releases its row', 
   await expect(ack()).resolves.toBe('recorded');
   expect(a.subscribedContextGraphs.get(id)).toMatchObject({ subscribed: true, coreHosted: true, onChainId: '7' });
   expect(committed.coreHosted).not.toBe(true);
+});
+
+it.each([true, false])('defers an ACK across installation even after dormancy expiry (policy started first: %s)', async inFlight => {
+  const { a, row, id } = await fixture();
+  vi.spyOn(a, 'vmReconcileEnabled').mockReturnValue(true);
+  vi.spyOn(a, 'checkStorageAckNamespaceBinding').mockResolvedValue(undefined);
+  const save = vi.spyOn(a, 'persistCoreHostedPublicCgStrict').mockResolvedValue('already-recorded');
+  const entered = Promise.withResolvers<void>(), policy = Promise.withResolvers<number>();
+  vi.spyOn(a, 'readCoreHostedPublicCgAccessPolicy').mockImplementation(() => {
+    entered.resolve();
+    return policy.promise;
+  });
+  const ack = () => a.ensureStorageAckVmPromotion({ contextGraphId: '7', swmGraphId: id, operation: 'publish' });
+  a.storageAckDormantSince.set(id, 1);
+  if (inFlight) a.contextGraphSubscriptionDormancyById.delete(id);
+  const pending = inFlight ? ack() : undefined;
+  if (inFlight) await entered.promise;
+  a.contextGraphSubscriptionDormancyById.set(id, 'activationCap');
+  const gate = Promise.withResolvers<void>();
+  const activation = a.activatePersistedContextGraphSubscriptionRecord(row, { prepare: () => gate.promise });
+  const provisional = a.subscribedContextGraphs.get(id);
+  policy.resolve(0);
+  try {
+    await expect(pending ?? ack()).resolves.toMatchObject({
+      ok: false, code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_UNAVAILABLE,
+    });
+    expect(a.subscribedContextGraphs.get(id)).toBe(provisional);
+    expect(provisional.coreHosted).not.toBe(true);
+    expect(save).not.toHaveBeenCalled();
+  } finally {
+    gate.resolve();
+    await activation;
+  }
+  await expect(ack()).resolves.toEqual({ ok: true });
+  expect(save).toHaveBeenCalledOnce();
 });
 
 it('preserves an installing activation across an ordinary no-op persistence acknowledgement', async () => {

@@ -161,8 +161,6 @@ export class VmPromotionMethods extends DKGAgentBase {
     if (binding !== undefined) return binding;
     let outcome: CoreHostedPublicCgRecordOutcome;
     try {
-      // A burst of first ACKs for one graph shares a single liveness/policy
-      // read and store write instead of one per ACK.
       const flightKey = `${request.contextGraphId}\0${request.swmGraphId ?? ''}`;
       let flight = this.storageAckVmPromotionFlights.get(flightKey) as
         Promise<CoreHostedPublicCgRecordOutcome> | undefined;
@@ -196,6 +194,7 @@ export class VmPromotionMethods extends DKGAgentBase {
       onChainId: request.contextGraphId,
       swmGraphId: request.swmGraphId,
     });
+    if (outcome === 'activating') return unavailable('the graph subscription is being installed');
     if (outcome !== 'dormant') this.storageAckDormantSince.delete(localCgId);
     switch (outcome) {
       case 'recorded':
@@ -718,6 +717,7 @@ export class VmPromotionMethods extends DKGAgentBase {
           // binding settles, so retry; it counts as unresolved meanwhile.
         case 'policy-unknown':
         case 'persist-failed':
+        case 'activating':
         case 'dormant':
         case 'binding-pending':
           backOff(namespace);
