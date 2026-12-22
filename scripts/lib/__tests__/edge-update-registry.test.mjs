@@ -7,28 +7,47 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { setTimeout as delay } from 'node:timers/promises';
+import { ownProcess } from '../../testing/owned-process.mjs';
 import test from 'node:test';
 import { parse } from 'yaml';
 
 const helper = fileURLToPath(new URL('../edge-update-registry.sh', import.meta.url));
 const run = promisify(execFile);
 
-function render(t, port, uplink = '') {
+function render(port, uplink = '') {
   const root = mkdtempSync(join(tmpdir(), 'edge-registry-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const [bind, url, version, file, rc] = execFileSync('bash', ['-ec', `
+  const file = join(root, 'registry.yaml');
+  const rc = join(root, '.npmrc');
+  const bind = execFileSync('bash', ['-ec', `
     source "$1"
-    render_edge_registry "$2" "$3"
-    printf '%s\\n' "$EDGE_REGISTRY_BIND" "$EDGE_REGISTRY_URL" "$VERDACCIO_VERSION" "$VERDACCIO_CONFIG" "$NPMRC"
-  `, 'test', helper, root, uplink], {
-    env: { PATH: process.env.PATH, VERDACCIO_PORT: String(port) }, encoding: 'utf8',
-  }).trim().split('\n');
-  return { root, bind, url, version, file, rc, config: parse(readFileSync(file, 'utf8')) };
+    bind="$(edge_registry_bind "$3")"
+    render_edge_registry "$2" "$bind" "$4" "$5" "$6"
+    printf '%s' "$bind"
+  `, 'test', helper, root, String(port), file, rc, uplink], { encoding: 'utf8' });
+  return { root, bind, url: 'http://' + bind + '/', file, rc, config: parse(readFileSync(file, 'utf8')) };
 }
 
+function launch(binary, { root, bind, file, url }, env) {
+  const child = spawn('bash', ['-ec', 'source "$1"; launch_edge_registry "$2" "$3" "$4"',
+    'test', helper, binary, bind, file], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const owner = ownProcess(child, { label: 'Edge registry' });
+  return { owner, ready: () => owner.ready(async ({ signal }) => {
+    try {
+      await run('bash', ['-ec', 'source "$1"; edge_registry_ready "$2"', 'test', helper, url], { signal });
+      return true;
+    } catch { return undefined; }
+  }, { timeoutMs: 15_000 }) };
+}
+
+test('an early registry exit includes stderr', async t => {
+  const fixture = render(0);
+  t.after(() => rmSync(fixture.root, { recursive: true, force: true }));
+  await assert.rejects(launch('/no/such/verdaccio', fixture, { PATH: process.env.PATH }).ready(), /no\/such\/verdaccio/);
+});
+
 test('the local scope has no uplink and unrelated publishing requires login', t => {
-  const { config, rc, bind, url } = render(t, 54873);
+  const { root, config, rc, bind, url } = render(54873);
+  t.after(() => rmSync(root, { recursive: true, force: true }));
   assert.equal(bind, '127.0.0.1:54873');
   assert.equal(url, `http://${bind}/`);
   assert.equal(readFileSync(rc, 'utf8'), `registry=${url}
@@ -39,7 +58,7 @@ test('the local scope has no uplink and unrelated publishing requires login', t 
   assert.equal(config.packages['@origintrail-official/*'].proxy, undefined);
   const uplink = config.packages['**'].proxy;
   assert.equal(config.uplinks[uplink].url, 'https://registry.npmjs.org/');
-  assert.match(config.packages['**'].publish, /\$authenticated$/);
+  assert.equal(config.packages['**'].publish, '$authenticated');
 });
 
 async function listen(server) {
@@ -48,7 +67,7 @@ async function listen(server) {
   return server.address().port;
 }
 
-test('anonymous cold install fetches only the third-party tarball from the local upstream', { timeout: 120_000 }, async t => {
+test('anonymous cold install fetches only the third-party tarball from the local upstream', { timeout: 90_000, skip: !process.env.EDGE_VERDACCIO_BIN && 'Set EDGE_VERDACCIO_BIN to run the pinned integration fixture' }, async t => {
   const probe = createServer();
   const port = await listen(probe);
   await new Promise(resolve => probe.close(resolve));
@@ -69,24 +88,20 @@ test('anonymous cold install fetches only the third-party tarball from the local
   });
   const uplink = `http://127.0.0.1:${await listen(upstream)}/`;
   t.after(() => { upstream.closeAllConnections(); upstream.close(); });
-  const { root, bind, url, version, file, rc } = render(t, port, uplink);
+  const fixture = render(port, uplink);
+  const { root, url, rc } = fixture;
+  let registry;
+  t.after(async () => {
+    await registry?.owner.stop();
+    rmSync(root, { recursive: true, force: true });
+  });
   const env = { PATH: process.env.PATH, HOME: root, NO_PROXY: '*', npm_config_userconfig: rc,
     npm_config_cache: join(root, 'cache'), npm_config_fetch_retries: '0' };
   writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'edge-fixture', version: '1.0.0' }));
   await run('npm', ['pack', '--ignore-scripts'], { cwd: root, env });
   const tarball = readFileSync(join(root, 'edge-fixture-1.0.0.tgz'));
-  const { stdout } = await run('npx', ['-y', '--package', `verdaccio@${version}`, '-c', 'command -v verdaccio'], { timeout: 80_000 });
-  const child = spawn(stdout.trim(), ['--listen', bind, '--config', file], { cwd: root, env, stdio: 'ignore' });
-  const stopped = once(child, 'exit');
-  t.after(async () => { child.kill(); await stopped; });
-  let ready = false;
-  for (let i = 0; i < 100; i++) {
-    assert.equal(child.exitCode, null, 'Verdaccio stopped before becoming ready');
-    const ping = await fetch(url + '-/ping', { signal: AbortSignal.timeout(1000) }).catch(() => null);
-    if (ping?.ok) { ready = true; break; }
-    await delay(100);
-  }
-  assert.ok(ready, 'Registry did not become ready');
+  registry = launch(process.env.EDGE_VERDACCIO_BIN, fixture, env);
+  await registry.ready();
   const missing = await fetch(url + '@origintrail-official%2Fdkg');
   assert.equal(missing.status, 404);
   assert.deepEqual(calls, []);
@@ -96,4 +111,13 @@ test('anonymous cold install fetches only the third-party tarball from the local
   assert.ok(calls.includes('/edge-fixture'));
   assert.ok(calls.includes('/dependency.tgz'));
   assert.ok(calls.every(path => !path.includes('@origintrail-official')));
+  const publish = async name => {
+    writeFileSync(join(root, 'package.json'), JSON.stringify({ name, version: '1.0.0', files: [] }));
+    return run('npm', ['publish', '--registry', url, '--access', 'public', '--ignore-scripts'],
+      { cwd: root, env, timeout: 15_000 });
+  };
+  await publish('@origintrail-official/edge-probe');
+  assert.equal((await fetch(url + '@origintrail-official%2Fedge-probe')).status, 200);
+  await assert.rejects(publish('edge-unrelated-probe'), /E40[13]|40[13] (Unauthorized|Forbidden)/);
+  assert.equal((await fetch(url + 'edge-unrelated-probe')).status, 404);
 });

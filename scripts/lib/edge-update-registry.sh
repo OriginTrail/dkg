@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-# Source this before starting the registry or building the scratch npm environment.
-VERDACCIO_PORT="${VERDACCIO_PORT:-4873}"
-VERDACCIO_VERSION="${VERDACCIO_VERSION:-6.7.2}"
-EDGE_REGISTRY_BIND="127.0.0.1:$VERDACCIO_PORT"
-EDGE_REGISTRY_URL="http://$EDGE_REGISTRY_BIND/"
+# The gate and the CI fixture use the same pinned Verdaccio release.
+edge_registry_version() { printf '%s' '6.7.2'; }
+edge_registry_bind() { printf '127.0.0.1:%s' "${1:-4873}"; }
+
+# Run in a child so the parent can stop the registry directly.
+launch_edge_registry() { exec "$1" --listen "$2" --config "$3"; }
+edge_registry_ready() { curl -fsS --max-time 2 "${1}-/ping" >/dev/null 2>&1; }
 
 render_edge_registry() {
-  local SCRATCH_ROOT="$1" uplink="${2:-https://registry.npmjs.org/}"
-  local VERDACCIO_STORAGE="$SCRATCH_ROOT/verdaccio-storage"
-  VERDACCIO_CONFIG="$SCRATCH_ROOT/verdaccio-config.yaml"
-  NPMRC="$SCRATCH_ROOT/.npmrc"
+  local SCRATCH_ROOT="$1" EDGE_REGISTRY_BIND="$2" VERDACCIO_CONFIG="$3" NPMRC="$4"
+  local uplink="${5:-https://registry.npmjs.org/}" VERDACCIO_STORAGE="$1/verdaccio-storage"
+  local EDGE_REGISTRY_URL="http://$EDGE_REGISTRY_BIND/"
   mkdir -p "$VERDACCIO_STORAGE"
 cat > "$VERDACCIO_CONFIG" <<EOF
 storage: $VERDACCIO_STORAGE

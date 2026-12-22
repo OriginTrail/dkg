@@ -67,6 +67,9 @@ fail() { echo "[edge-update] FAIL: $*" >&2; exit 1; }
 # ---------------------------------------------------------------------------
 
 source "$REPO_ROOT/scripts/lib/edge-update-registry.sh"
+VERDACCIO_VERSION="${VERDACCIO_VERSION:-$(edge_registry_version)}"
+EDGE_REGISTRY_BIND="$(edge_registry_bind "${VERDACCIO_PORT:-4873}")"
+EDGE_REGISTRY_URL="http://$EDGE_REGISTRY_BIND/"
 # Allow the operator to pre-create a scratch root (useful for debugging
 # state between runs); otherwise mktemp.
 SCRATCH_ROOT="${EDGE_UPDATE_SCRATCH:-$(mktemp -d -t dkg-edge-update.XXXXXX)}"
@@ -124,7 +127,9 @@ trap cleanup EXIT
 # the publish ACL.
 # ---------------------------------------------------------------------------
 
-render_edge_registry "$SCRATCH_ROOT"
+VERDACCIO_CONFIG="$SCRATCH_ROOT/verdaccio-config.yaml"
+NPMRC="$SCRATCH_ROOT/.npmrc"
+render_edge_registry "$SCRATCH_ROOT" "$EDGE_REGISTRY_BIND" "$VERDACCIO_CONFIG" "$NPMRC" "${EDGE_REGISTRY_UPLINK:-}"
 
 # PUBLIC_REGISTRY is the upstream we fetch verdaccio's own package
 # from. Required because once `NPM_CONFIG_REGISTRY` flips to the
@@ -156,19 +161,16 @@ export DKG_HOME="$DKG_HOME_DIR"
 export PATH="$NPM_PREFIX/bin:$PATH"
 
 log "stage 1: launching verdaccio@$VERDACCIO_VERSION (npx fetch via $PUBLIC_REGISTRY)"
-# Inline `NPM_CONFIG_REGISTRY` override for the npx subprocess only:
-# npx fetches verdaccio's tarball from the public registry, NOT from
-# the local verdaccio that doesn't exist yet. The export below
-# (after verdaccio is reachable) then flips NPM_CONFIG_REGISTRY to
-# the scratch instance for all subsequent npm/dkg invocations.
-NPM_CONFIG_REGISTRY="$PUBLIC_REGISTRY" nohup npx -y "verdaccio@$VERDACCIO_VERSION" \
-  --listen "$EDGE_REGISTRY_BIND" --config "$VERDACCIO_CONFIG" \
-  >"$VERDACCIO_LOG" 2>&1 &
+registry_bin="${EDGE_VERDACCIO_BIN:-}"
+if [ -z "$registry_bin" ]; then
+  registry_bin="$(NPM_CONFIG_REGISTRY="$PUBLIC_REGISTRY" npx -y --package "verdaccio@$VERDACCIO_VERSION" -c 'command -v verdaccio')"
+fi
+launch_edge_registry "$registry_bin" "$EDGE_REGISTRY_BIND" "$VERDACCIO_CONFIG" >"$VERDACCIO_LOG" 2>&1 &
 VERDACCIO_PID=$!
 
 # Wait for verdaccio to be ready.
 for i in $(seq 1 60); do
-  if curl -fsS "${EDGE_REGISTRY_URL}-/ping" >/dev/null 2>&1; then
+  if edge_registry_ready "$EDGE_REGISTRY_URL"; then
     log "verdaccio up after ${i}s (pid=$VERDACCIO_PID)"
     break
   fi
@@ -177,7 +179,7 @@ for i in $(seq 1 60); do
   fi
   sleep 1
 done
-if ! curl -fsS "${EDGE_REGISTRY_URL}-/ping" >/dev/null 2>&1; then
+if ! edge_registry_ready "$EDGE_REGISTRY_URL"; then
   fail "verdaccio did not respond to /-/ping within 60s — see $VERDACCIO_LOG"
 fi
 

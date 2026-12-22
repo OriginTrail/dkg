@@ -434,6 +434,11 @@ jobs:
       # before the pin's commit date. A failed fetch fails this step.
       - name: Fetch the pinned CI controller and protected branch history
         run: node scripts/ci/fetch-trusted-controller.mjs
+      - name: Provision the Edge cold-install fixture
+        run: |
+          source scripts/lib/edge-update-registry.sh
+          npm install --prefix "$RUNNER_TEMP/edge-registry" --no-audit --no-fund --ignore-scripts "verdaccio@$(edge_registry_version)"
+          echo "EDGE_VERDACCIO_BIN=$RUNNER_TEMP/edge-registry/node_modules/.bin/verdaccio" >> "$GITHUB_ENV"
       - name: Test repository scripts
         run: pnpm run test:scripts
       - name: Test devnet evidence parsers and suite manifest
