@@ -1,12 +1,12 @@
 import type { Rfc64PersistenceV1 } from '../../src/rfc64/persistence-v1.js';
 import type { Rfc64PublicCatalogServiceV1 } from '../../src/rfc64/public-catalog-service-v1.js';
-import { loadRfc64OperationalPromisedHeadsV1 } from '../../src/rfc64/catalog-operational-reads-v1.js';
+import { verifyControlEnvelopeIssuerSignatureV1 } from '@origintrail-official/dkg-chain';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
-  assertCanonicalDecimalU64,
+  assertSignedAuthorCatalogHeadEnvelopeV1, deriveAuthorCatalogScopeFromHeadV1,
   assertUnsignedContextGraphPolicyEnvelopeV1,
   computeNetworkId,
   computeAuthorCatalogScopeDigestV1,
@@ -184,10 +184,23 @@ export async function applyOpenReplayGenesis(provider: DKGAgent) {
     rfc64PersistenceV1?: Rfc64PersistenceV1; rfc64PublicCatalogServiceV1?: Rfc64PublicCatalogServiceV1;
   };
   if (!persistence || !service) throw new Error('test provider has no RFC-64 persistence or catalog service');
-  const [verified] = (await loadRfc64OperationalPromisedHeadsV1(persistence, [publication.announcement])).values();
-  if (!verified || verified.totalRows !== '0') throw new Error('expected a verified, empty genesis');
-  const { scope, totalRows } = verified;
-  assertCanonicalDecimalU64(totalRows, 'genesis.totalRows');
+  const target = publication.announcement;
+  const stored = await persistence.controlObjects.getVerifiedObject({
+    objectDigest: publication.headObjectDigest, signatureVariantDigest: target.signatureVariantDigest,
+    verifyIssuerSignature: verifyControlEnvelopeIssuerSignatureV1,
+  });
+  if (!stored) throw new Error('published genesis missing from control object store');
+  assertSignedAuthorCatalogHeadEnvelopeV1(stored.envelope);
+  const head = stored.envelope.payload;
+  if (stored.envelope.objectDigest !== target.catalogHeadObjectDigest
+    || head.networkId !== target.networkId || head.contextGraphId !== target.contextGraphId
+    || head.subGraphName !== target.subGraphName || head.authorAddress !== target.authorAddress
+    || head.era !== target.catalogEra || head.version !== target.catalogVersion) {
+    throw new Error('published genesis does not match announcement');
+  }
+  const scope = deriveAuthorCatalogScopeFromHeadV1(head);
+  const { totalRows } = head;
+  if (totalRows !== '0') throw new Error('expected an empty genesis');
   if (service.acceptedPolicyDigestForCatalogScope(scope) !== publication.announcement.policyDigest) {
     throw new Error('genesis does not match the accepted policy');
   }

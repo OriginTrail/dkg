@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { encodeRootlessWorkspaceRequest, rootlessSharedMemoryGraphFromWire } from '../../publisher/test/_helpers/rootless-workspace.js';
-import { contextGraphDataUri, assertCanonicalDigest, assertContextGraphIdV1 } from '@origintrail-official/dkg-core';
+import { createResolveCurrentWorkspaceGossipPayload } from '@origintrail-official/dkg-publisher';
+import { createOperationContext, contextGraphDataUri, assertCanonicalDigest, assertContextGraphIdV1 } from '@origintrail-official/dkg-core';
 import { multiaddr } from '@multiformats/multiaddr';
 import type { Rfc64PublicCatalogServiceV1 } from '../src/rfc64/public-catalog-service-v1.js';
 import type { DKGAgent } from '../src/index.js';
@@ -14,7 +15,7 @@ import {
   type Rfc64PublicCatalogHeadReplayRequestV1,
 } from '../src/rfc64/public-catalog-transport-v1.js';
 import { sharedMemoryFollowersOf } from '../src/swm/shared-memory-followers.js';
-import { agentWith, shareDriver, GRAPH, PEER_B } from './_helpers/swm-share-fanout-agent.js';
+import { agentWith, SHARE_PROTOCOL, GRAPH, PEER_B } from './_helpers/swm-share-fanout-agent.js';
 
 const policy = `0x${'ab'.repeat(32)}`;
 assertCanonicalDigest(policy);
@@ -77,23 +78,27 @@ it('keeps a requesting peer eligible for subgraph shares while replay stalls and
     const queue = vi.spyOn(responder, 'tryQueueRfc64CatalogHeadReplayV1');
     vi.spyOn(responder.gossip, 'getSubscribers').mockReturnValue([]);
     vi.spyOn(responder.gossip, 'publish').mockResolvedValue([]);
-    const { share, capture } = shareDriver(responder, contextGraphId);
-    const send = responder.messenger.sendReliable.bind(responder.messenger);
-    vi.spyOn(responder.messenger, 'sendReliable').mockImplementation((...args) => {
-      capture(args[0], args[1]);
-      return send(...args);
-    });
+    const direct = vi.spyOn(responder.messenger, 'sendReliable');
+    await vi.waitFor(async () => {
+      expect(await responder.isPeerDialable(requester.peerId)).toBe(true);
+    }, { timeout: 4000 });
     const wire = responder.contextGraphNameCommitment(contextGraphId);
     async function report(id: number, expected: boolean) {
       const subject = `urn:test:catalog-follower:report:${id}`;
+      const subGraphName = 'reports';
+      const shareOperationId = `report-${id}`;
       const bytes = encodeRootlessWorkspaceRequest({
-        contextGraphId: wire, subGraphName: 'reports', publisherPeerId: responder.peerId,
-        shareOperationId: `report-${id}`, timestampMs: Date.now(),
+        contextGraphId: wire, subGraphName, publisherPeerId: responder.peerId,
+        shareOperationId, timestampMs: Date.now(),
         nquads: new TextEncoder().encode(
           `<${subject}> <http://schema.org/name> "Report ${id}" <${contextGraphDataUri(wire)}> .`),
       });
-      const recipients = await share('reports', bytes);
-      expect(recipients.includes(requester.peerId)).toBe(expected);
+      const payload = createResolveCurrentWorkspaceGossipPayload(bytes, { kind: 'known', subGraphName });
+      direct.mockClear();
+      await responder.publishWorkspaceGossip(contextGraphId, payload, createOperationContext('share'), null, shareOperationId);
+      await responder.awaitInFlightSubstrateFanOuts();
+      const recipients = direct.mock.calls.filter(([, protocol]) => protocol === SHARE_PROTOCOL).map(([peer]) => peer);
+      expect(recipients).toEqual(expected ? [requester.peerId] : []);
       const graph = rootlessSharedMemoryGraphFromWire(bytes);
       const applied = async () => {
         const result = await requester.store.query(`SELECT ?title WHERE { GRAPH <${graph}> {
