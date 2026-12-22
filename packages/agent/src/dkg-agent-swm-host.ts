@@ -3309,7 +3309,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
             );
             if (this.vmReconcileScheduling && isLifecycleCurrent()) {
               signal?.throwIfAborted();
-              void this.vmReconcileScheduling.triggerLive(lcg, { block: blockNumber });
+              if (blockNumber === undefined) void this.vmReconcileScheduling.triggerLive(lcg);
+              else void this.vmReconcileScheduling.triggerLive(lcg, { block: blockNumber });
             }
             return lcg;
           }
