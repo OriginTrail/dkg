@@ -681,7 +681,7 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
         if (timer) clearTimeout(timer);
         if (signal && onAbort) signal.removeEventListener('abort', onAbort);
       };
-      const drain = registerWorkerRead(signal);
+      const drain = method === 'query' ? registerWorkerRead() : undefined;
       const retire = () => {
         this.pending.delete(id);
         cleanup();

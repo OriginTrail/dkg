@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { withWorkerReadDrain } from '@origintrail-official/dkg-storage';
+import { mapWithConcurrency } from '../../map-with-concurrency.js';
 import { runBoundedOperation } from '../../bounded-operation.js';
 import { approvalCandidate, readCandidate, APPROVED_METADATA_PENDING_JOIN_STATE, type JoinReads } from './approved-member-metadata-pending.js';
 
@@ -30,7 +31,7 @@ class JoinReadSlots {
     }
     try {
       signal.throwIfAborted();
-      return await withWorkerReadDrain(signal, work);
+      return await withWorkerReadDrain(work);
     } finally {
       const next = this.waiting.values().next().value;
       if (next) {
@@ -44,27 +45,58 @@ class JoinReadSlots {
 type ListingRow = { readonly id: string; readonly callerInvolved?: boolean };
 type Enriched<Row> = Row & { joinState?: typeof APPROVED_METADATA_PENDING_JOIN_STATE };
 
-/** Share one deadline for queuing and both reads. Only complete answers can be cached. */
-export async function readCallerJoinState<Row extends ListingRow>(
-  owner: JoinReads & { callerJoinSlots?: JoinReadSlots }, approvals: ReadonlyMap<string, string>, row: Row, caller: string,
-  budget: { ms: number; concurrency: number },
-): Promise<{ row: Enriched<Row>; available: boolean }> {
-  if (row.callerInvolved !== false) return { row, available: true };
-  const candidate = () => approvalCandidate(approvals, row.id, caller);
-  const approved = candidate();
-  if (!approved) return { row, available: true };
-  if (budget.ms <= 0) return { row, available: false };
-  const gate = owner.callerJoinSlots ??= new JoinReadSlots(budget.concurrency);
-  try {
-    const pending = await runBoundedOperation(signal =>
-      gate.run(signal, async () => {
-        if (candidate() !== approved) throw new Error('Approval changed before join read');
-        return readCandidate(owner, row.id, approved, signal);
-      }),
-    { timeoutMs: budget.ms, label: 'Context graph join state' });
-    if (candidate() !== approved) return { row, available: false };
-    return { row: pending ? { ...row, joinState: APPROVED_METADATA_PENDING_JOIN_STATE } : row, available: true };
-  } catch {
-    return { row, available: false };
+export class ListingJoinState {
+  private readonly slots: JoinReadSlots;
+  private next = 0;
+
+  constructor(private readonly owner: JoinReads, private readonly limit: number) {
+    this.slots = new JoinReadSlots(limit);
   }
+
+  async enrich<Row extends ListingRow>(
+    approvals: ReadonlyMap<string, string>, rows: readonly Row[], caller: string, ms: number,
+  ) {
+    const annotated: Enriched<Row>[] = rows.slice();
+    const candidates = rows.flatMap((row, index) => {
+      const approved = row.callerInvolved === false && approvalCandidate(approvals, row.id, caller);
+      return approved ? [{ row, index, approved }] : [];
+    });
+    if (!candidates.length) return { annotated, complete: true };
+
+    // Rotate admission after an incomplete listing. Keep the output in input order.
+    const start = this.next % candidates.length;
+    const work = candidates.slice(start).concat(candidates.slice(0, start));
+    const done = new Map<number, boolean>();
+    let admitted = 0;
+    try {
+      await runBoundedOperation(signal => mapWithConcurrency(work, this.limit, async ({ row, index, approved }) => {
+        if (signal.aborted) return;
+        try {
+          const pending = await this.slots.run(signal, async () => {
+            if (approvalCandidate(approvals, row.id, caller) !== approved) throw new Error('Approval changed before join read');
+            admitted++;
+            return readCandidate(this.owner, row.id, approved, signal);
+          });
+          if (!signal.aborted) done.set(index, !!pending);
+        } catch { /* Preserve other completed rows. */ }
+      }), { timeoutMs: ms, label: 'Context graph join state' });
+    } catch { /* Timed-out reads retain their physical slots until retired. */ }
+
+    let complete = true;
+    for (const { row, index, approved } of candidates) {
+      if (!done.has(index) || approvalCandidate(approvals, row.id, caller) !== approved) complete = false;
+      else if (done.get(index)) annotated[index] = { ...row, joinState: APPROVED_METADATA_PENDING_JOIN_STATE };
+    }
+    if (!complete && admitted) this.next = (start + admitted) % candidates.length;
+    return { annotated, complete };
+  }
+}
+
+export function listingJoinStates(limit: number) {
+  const listings = new WeakMap<JoinReads, ListingJoinState>();
+  return (owner: JoinReads): ListingJoinState => {
+    let listing = listings.get(owner);
+    if (!listing) listings.set(owner, listing = new ListingJoinState(owner, limit));
+    return listing;
+  };
 }

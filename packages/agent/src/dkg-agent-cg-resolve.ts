@@ -15,7 +15,7 @@ import { contextGraphDataGraphUri, contextGraphMetaGraphUri, contextGraphDataUri
 import { GraphManager, type Quad } from '@origintrail-official/dkg-storage';
 import { assertContextGraphAuthorityIndexId, type ContextGraphAuthorityProjectionServedEvidence, type ContextGraphAuthoritySnapshot } from '@origintrail-official/dkg-chain';
 import { ethers } from 'ethers';
-import { readCallerJoinState } from './internal/context-graph-authority/listing-join-state.js';
+import { listingJoinStates } from './internal/context-graph-authority/listing-join-state.js';
 import { buildSyncRequestEnvelope, type SyncPhase } from './sync/auth/request-build.js';
 import { claimedAgentSyncRequestSigner } from './sync/auth/request-signing.js';
 import { normalizeExactSyncResponseEncoding } from './sync/wire-compression.js';
@@ -98,27 +98,21 @@ function mapContextGraphListRows<T, R>(
   );
 }
 
+const listingJoinStateOf = listingJoinStates(DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_CONCURRENCY);
 async function scopedCallerRows<Row extends InternalContextGraphListRow>(
   agent: DKGAgent, approvals: ReadonlyMap<string, string>, rows: readonly Row[], caller: string,
-  privacy: (row: Row) => ListContextGraphsPrivacy, membership: (id: string) => Promise<boolean | undefined>,
+  privacy: (row: Row) => ListContextGraphsPrivacy, membership: (id: string) => Promise<{ involved?: boolean; cacheable: boolean }>,
 ) {
-  const checks = await mapContextGraphListRowsSettled(rows, async row =>
-    agent.curatorDidMatchesChecksumAgent(row.curator, caller) || await membership(row.id));
+  const checks = await mapContextGraphListRows(rows, async row =>
+    agent.curatorDidMatchesChecksumAgent(row.curator, caller) ? { involved: true, cacheable: true } : membership(row.id));
   const visible = rows.flatMap((row, index) => {
-    const check = checks[index]!;
-    if (check.status === 'rejected') throw check.reason;
-    if (check.value !== true && privacy(row) !== 'public') return [];
-    return [check.value === undefined ? row : { ...row, callerInvolved: check.value }];
+    const { involved } = checks[index]!;
+    if (involved !== true && privacy(row) !== 'public') return [];
+    return [involved === undefined ? row : { ...row, callerInvolved: involved }];
   });
-  const until = performance.now() + DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_BUDGET_MS;
-  const results = await mapContextGraphListRows(visible, row =>
-    readCallerJoinState(agent, approvals, row, caller, {
-      ms: Math.ceil(until - performance.now()), concurrency: DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_CONCURRENCY,
-    }));
-  return {
-    annotated: results.map(result => result.row),
-    complete: results.every(result => result.available) && checks.every(check => check.status === 'fulfilled' && check.value !== undefined),
-  };
+  const listing = listingJoinStateOf(agent);
+  const result = await listing.enrich(approvals, visible, caller, DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_BUDGET_MS);
+  return { annotated: result.annotated, complete: result.complete && checks.every(check => check.cacheable) };
 }
 async function mapContextGraphListRowsSettled<T, R>(
   items: readonly T[],
@@ -198,7 +192,7 @@ async function applyContextGraphListPrivacy(
   }
 
   const { annotated } = await scopedCallerRows(agent, approvals, visibleRows, checksum,
-    row => contextGraphListRowPrivacy(row.accessPolicy), id => agent.callerIsAllowlistedAgentParticipant(id, checksum));
+    row => contextGraphListRowPrivacy(row.accessPolicy), async id => ({ involved: await agent.callerIsAllowlistedAgentParticipant(id, checksum), cacheable: false }));
   return annotated.map(({ policyKnown: _policyKnown, ...row }) => row);
 }
 
@@ -2558,8 +2552,7 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
           onChainLookup: () => { usedLiveChainAuth = true; }, signal,
         }), `allowlist lookup for ${id}`, authBudgetMs,
       );
-      if (usedLiveChainAuth) cacheable = false;
-      return read.ok ? read.value : undefined;
+      return { involved: read.ok ? read.value : undefined, cacheable: read.ok && !usedLiveChainAuth };
     });
     if (!complete) cacheable = false;
 

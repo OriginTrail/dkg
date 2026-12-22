@@ -1,26 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
+import { AsyncLocalStorage } from 'node:async_hooks';
 
-// Each listing admission owns a fresh deadline signal. Store decorators
-// forward it as usual. Unrelated reads in the same async context stay separate.
-const scopes = new WeakMap<AbortSignal, Promise<void>[]>();
+// Storage decorators may compose cancellation signals. The read scope follows
+// the operation through dispatch independently of its cancellation strategy.
+const scopes = new AsyncLocalStorage<{ open: boolean; pending: Promise<void>[] }>();
 
-export async function withWorkerReadDrain<T>(signal: AbortSignal, read: () => Promise<T>): Promise<T> {
-  if (scopes.has(signal)) return read();
-  const pending: Promise<void>[] = [];
-  scopes.set(signal, pending);
+export async function withWorkerReadDrain<T>(read: () => Promise<T>): Promise<T> {
+  const scope = { open: true, pending: [] as Promise<void>[] };
   try {
-    return await read();
+    return await scopes.run(scope, read);
   } finally {
-    scopes.delete(signal);
-    await Promise.all(pending);
+    scope.open = false;
+    await Promise.all(scope.pending);
   }
 }
 
-/** Called at dispatch, after any respawn wait. Only a reply, exit or failed post retires the operation. */
-export function registerWorkerRead(signal?: AbortSignal): (() => void) | undefined {
-  const pending = signal && scopes.get(signal);
-  if (!pending) return;
+/** Called at dispatch, after any respawn wait. Retired by reply, exit or failed post. */
+export function registerWorkerRead(): (() => void) | undefined {
+  const scope = scopes.getStore();
+  if (!scope?.open) return;
   let retire!: () => void;
-  pending.push(new Promise<void>(done => { retire = done; }));
+  scope.pending.push(new Promise<void>(done => { retire = done; }));
   return retire;
 }

@@ -16,7 +16,7 @@ import {
   refuseUnlistedWorkspaceSigner,
   watchCuratorSnapshotForApprovedMember,
 } from '../src/internal/context-graph-authority/approved-member-metadata-pending.js';
-import { readCallerJoinState } from '../src/internal/context-graph-authority/listing-join-state.js';
+import { listingJoinStates } from '../src/internal/context-graph-authority/listing-join-state.js';
 import {
   isContextGraphAuthorityUnavailableMarker,
   isRetryableContextGraphAuthorityUnavailableReason,
@@ -91,6 +91,16 @@ async function publicAcceptance(member: string): Promise<ApprovedMemberAcceptanc
   );
 }
 
+const listingJoinStateOf = listingJoinStates(1);
+async function readCallerJoinState(
+  owner: Parameters<typeof listingJoinStateOf>[0], approvals: Map<string, string>,
+  row: { id: string; callerInvolved: boolean }, caller: string, budget: { ms: number },
+) {
+  const listing = listingJoinStateOf(owner);
+  const result = await listing.enrich(approvals, [row], caller, budget.ms);
+  return { row: result.annotated[0]!, available: result.complete };
+}
+
 describe('a join approval whose member list is pending (#3421)', () => {
   let agent: DKGAgent | undefined;
 
@@ -153,7 +163,10 @@ describe('a join approval whose member list is pending (#3421)', () => {
     it('reaches the write path: the signer resolution rejects with the retryable wait', async () => {
       const { member } = await approvedMember();
       // A public graph whose local allowlist does not name the member yet.
-      vi.spyOn(member, 'resolveContextGraphAgentGateAuthority')
+      const gate = member as unknown as {
+        resolveContextGraphAgentGateAuthority: typeof member['resolveContextGraphAgentGateAuthority'];
+      };
+      vi.spyOn(gate, 'resolveContextGraphAgentGateAuthority')
         .mockResolvedValue({ kind: 'available', agentAddresses: [ethers.getAddress(CURATOR_AGENT)] });
 
       const refusal = await member.resolveWorkspaceGossipSigningAgent(CONTEXT_GRAPH).catch((error: unknown) => error);
@@ -332,7 +345,7 @@ describe('a join approval whose member list is pending (#3421)', () => {
         await held;
         return { status: 'approved', requestGeneration: '1' };
       });
-      const run = () => readCallerJoinState(member, approvals, row, address, { concurrency: 1, ms: 500 });
+      const run = () => readCallerJoinState(member, approvals, row, address, { ms: 500 });
       const active = run(), waiting = run();
       await vi.waitFor(() => expect(reads).toHaveBeenCalledOnce());
       approvals.set(CONTEXT_GRAPH, CURATOR_AGENT);
@@ -343,24 +356,45 @@ describe('a join approval whose member list is pending (#3421)', () => {
 
     it('keeps a skipped waiter uncacheable even when its wallet returns', async () => {
       const { member, address } = await approvedMember();
-      const gate = Promise.withResolvers<void>();
+      let releaseGate!: () => void;
+      const gate = new Promise<void>(resolve => { releaseGate = resolve; });
       const active = new Map([[CONTEXT_GRAPH, address]]);
       const queued = new Map(active);
       const row = { id: CONTEXT_GRAPH, callerInvolved: false };
       const reads = vi.spyOn(member, 'readRequesterJoinRequestState').mockImplementation(async () => {
-        await gate.promise;
+        await gate;
         return null;
       });
-      const run = (approvals: Map<string, string>) => readCallerJoinState(member, approvals, row, address, { concurrency: 1, ms: 500 });
+      const run = (approvals: Map<string, string>) => readCallerJoinState(member, approvals, row, address, { ms: 500 });
       const first = run(active);
       await vi.waitFor(() => expect(reads).toHaveBeenCalledOnce());
       vi.spyOn(queued, 'get').mockReturnValueOnce(address).mockReturnValueOnce(CURATOR_AGENT);
       const waiting = run(queued);
-      gate.resolve();
+      releaseGate();
       await first;
       expect(await waiting).toEqual({ row, available: false });
       expect(queued.get(CONTEXT_GRAPH)).toBe(address);
       expect(reads).toHaveBeenCalledOnce();
+    });
+
+    it('only gives metadata the time remaining after requester lookup', async () => {
+      vi.useFakeTimers();
+      const row = { id: CONTEXT_GRAPH, callerInvolved: false };
+      const facts = vi.fn(async () => new Promise<never>(() => {}));
+      const result = readCallerJoinState({
+        readRequesterJoinRequestState: async () => {
+          await new Promise(resolve => setTimeout(resolve, 70));
+          return { status: 'approved', requestGeneration: '1' };
+        },
+        getOwnCgMetaFacts: facts,
+      }, new Map([[CONTEXT_GRAPH, CURATOR_AGENT]]), row, CURATOR_AGENT, { ms: 100 });
+      const settled = vi.fn();
+      void result.then(settled);
+      await vi.advanceTimersByTimeAsync(99);
+      expect(facts).toHaveBeenCalledOnce();
+      expect(settled).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toHaveBeenCalledWith({ row, available: false });
     });
 
     it('rejects overflow immediately and reuses the place of a timed-out waiter', async () => {
@@ -374,7 +408,7 @@ describe('a join approval whose member list is pending (#3421)', () => {
         await held;
         return null;
       });
-      const run = (ms: number) => readCallerJoinState(member, approvals, row, address, { concurrency: 1, ms });
+      const run = (ms: number) => readCallerJoinState(member, approvals, row, address, { ms });
       const active = run(500), waiter = run(10);
       await vi.advanceTimersByTimeAsync(0);
       expect(await run(500)).toEqual({ row, available: false });
@@ -392,9 +426,9 @@ describe('a join approval whose member list is pending (#3421)', () => {
       const { member, address } = await approvedMember();
       const row = { id: CONTEXT_GRAPH, callerInvolved: false };
 
-      await expect(readCallerJoinState(member, new Map([[CONTEXT_GRAPH, address]]), row, address, { concurrency: 1, ms: 500 }).then(r => r.row))
+      await expect(readCallerJoinState(member, new Map([[CONTEXT_GRAPH, address]]), row, address, { ms: 500 }).then(r => r.row))
         .resolves.toEqual({ ...row, joinState: 'approved-metadata-pending' });
-      await expect(readCallerJoinState(member, new Map([[CONTEXT_GRAPH, address]]), row, CURATOR_AGENT, { concurrency: 1, ms: 500 }).then(r => r.row)).resolves.toBe(row);
+      await expect(readCallerJoinState(member, new Map([[CONTEXT_GRAPH, address]]), row, CURATOR_AGENT, { ms: 500 }).then(r => r.row)).resolves.toBe(row);
     });
 
     it('is what the context-graph listing shows the caller', async () => {
@@ -452,7 +486,7 @@ describe('a join approval whose member list is pending (#3421)', () => {
     it.each(['request', 'metadata'])('aborts a stalled %s read without holding the listing open', async phase => {
       const { member, address } = await approvedMember();
       const row = { id: CONTEXT_GRAPH, callerInvolved: false };
-      const budget = { ms: 10, concurrency: 1 };
+      const budget = { ms: 10 };
       let seen: AbortSignal | undefined;
       const stalled = (signal?: AbortSignal) => {
         seen = signal;
@@ -475,12 +509,12 @@ describe('a join approval whose member list is pending (#3421)', () => {
       const { member, address } = await approvedMember();
       const ownFacts = vi.spyOn(member, 'getOwnCgMetaFacts');
       const involved = { id: CONTEXT_GRAPH, callerInvolved: true };
-      await expect(readCallerJoinState(member, new Map([[CONTEXT_GRAPH, address]]), involved, address, { concurrency: 1, ms: 500 }).then(r => r.row)).resolves.toBe(involved);
+      await expect(readCallerJoinState(member, new Map([[CONTEXT_GRAPH, address]]), involved, address, { ms: 500 }).then(r => r.row)).resolves.toBe(involved);
       expect(ownFacts).not.toHaveBeenCalled();
 
       ownFacts.mockRejectedValue(new Error('store fault'));
       const row = { id: CONTEXT_GRAPH, callerInvolved: false };
-      await expect(readCallerJoinState(member, new Map([[CONTEXT_GRAPH, address]]), row, address, { concurrency: 1, ms: 500 }).then(r => r.row)).resolves.toBe(row);
+      await expect(readCallerJoinState(member, new Map([[CONTEXT_GRAPH, address]]), row, address, { ms: 500 }).then(r => r.row)).resolves.toBe(row);
     });
   });
 
