@@ -9,7 +9,7 @@ import {
   catchupPeersQuietForGrace,
   catchupPeersThatDeliveredRows,
   resolveCatchupStragglerGraceMs,
-  CatchupSlots, runWaveSettlingOnProof,
+  CatchupSlots, runWaveSettlingOnProof, withCatchupSlot,
   type SettleOnProofWave, type EarlySettlement,
 } from '../src/catchup-straggler-settle.js';
 import { runSwmCatchupContinuations, SwmCatchupPassTracker } from '@origintrail-official/dkg-agent/dist/sync/catchup-pass-policy.js';
@@ -84,7 +84,7 @@ function controlledWave(peers: string[], overrides: Partial<EarlySettlement<stri
 
 function hold(slots: CatchupSlots) {
   let release!: () => void;
-  const done = slots.run(() => new Promise<void>(resolve => { release = resolve; }), () => {}, error => { throw error; });
+  const done = slots.claim()!.run(() => new Promise<void>(resolve => { release = resolve; }), () => {}, error => { throw error; });
   return () => { release(); return done; };
 }
 
@@ -122,22 +122,40 @@ describe('a wave that settles on proof', () => {
       units: [{ key: 'cg', tracker, planeProven: () => false }],
       config: { maxPasses: 2, budgetMs: 10 },
       nowMs: () => now,
-      runPass: async ([candidate], end) => runWaveSettlingOnProof({
-        peers: candidate!.peers, slots, run, deadline: { now: () => now, end },
-        admitFirst: launch => {
-          expect(slots.available).toBe(1);
-          if (expired) now = end;
-          return candidate!.runStarted(() => {
-            expect(tracker.continuationPasses()).toBe(1);
-            now = end;
-            return launch();
+      runPass: async ([candidate], end) => withCatchupSlot(slots, { now: () => now, end }, firstSlot => {
+        expect(slots.available).toBe(1);
+        if (expired) now = end;
+        return candidate!.runStarted(() => {
+          expect(tracker.continuationPasses()).toBe(1);
+          now = end;
+          return runWaveSettlingOnProof({
+            peers: candidate!.peers, slots, firstSlot, run, deadline: { now: () => now, end },
           });
-        },
+        });
       }),
     });
     expect(run.mock.calls).toEqual(expired ? [] : [['a']]);
     expect(summary.continuationPasses).toBe(expired ? 0 : 1);
     expect(slots.available).toBe(2);
+  });
+
+  it('returns detached capacity without polling the settled membership', async () => {
+    const slots = new CatchupSlots(2);
+    const quiet = vi.fn(async (peers: readonly string[]) => [...peers]);
+    const previous = controlledWave(['a', 'b'], { slots, quiet, settlement: () => true });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect((await previous.settled).leftRunning).toEqual(['a', 'b']);
+    expect(slots.available).toBe(0);
+    const next = controlledWave(['c'], { slots, waitForAll: true });
+    expect(next.started).toEqual([]);
+    await previous.finish('a');
+    expect(next.started).toEqual(['c']);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(quiet).toHaveBeenCalledTimes(1);
+    await next.finish('c');
+    await previous.finish('b');
+    expect(slots.available).toBe(2);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('expires queued members but waits for a continuation already running', async () => {

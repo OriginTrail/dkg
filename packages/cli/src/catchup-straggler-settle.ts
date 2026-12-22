@@ -44,10 +44,8 @@ type Deadline = { end: number; now: () => number };
 
 export interface SettleOnProofWave<Round> {
   readonly peers: readonly string[];
-  /** Called inside the first physical slot. A refusal releases it without launching work. */
-  readonly admitFirst?: (launch: () => Promise<Round>) => Promise<
-    { started: true; result: Round } | { started: false }
-  >;
+  /** The continuation owner may already have reserved this wave's first slot. */
+  readonly firstSlot?: CatchupPermit;
   readonly deadline?: Deadline;
   readonly slots: CatchupSlots;
   readonly run: (peerId: string) => Promise<Round>;
@@ -189,6 +187,7 @@ export function runWaveSettlingOnProof<Round>(
 
     let cancelWait = () => {};
     const changedMembership = () => {
+      if (settled) return;
       if (!queued() && !active.size) settle([]);
       else observer?.publish(() => ({ running: running(), rounds: finishedRounds(), queued: queued() }));
     };
@@ -198,9 +197,11 @@ export function runWaveSettlingOnProof<Round>(
     };
     const dispatch = (): void => {
       while (!settled && queued()) {
-        if (wave.deadline && wave.deadline.now() >= wave.deadline.end) return expire();
-        if (!wave.slots.available) {
-          cancelWait = wave.slots.wait(dispatch, expire, wave.deadline);
+        const reserved = next === 0 ? wave.firstSlot : undefined;
+        if (!reserved && wave.deadline && wave.deadline.now() >= wave.deadline.end) return expire();
+        const permit = reserved ?? wave.slots.claim();
+        if (!permit) {
+          cancelWait = waitForCapacity(wave.slots, dispatch, expire, wave.deadline);
           return;
         }
         const index = next++;
@@ -215,16 +216,7 @@ export function runWaveSettlingOnProof<Round>(
           results[index] = round;
           changedMembership();
         };
-        const admit = index === 0 && wave.admitFirst;
-        if (admit) {
-          void wave.slots.run(() => admit(() => {
-            const first = launch();
-            dispatch();
-            return first;
-          }), outcome => outcome.started ? complete(outcome.result) : expire(), fail);
-          return;
-        }
-        void wave.slots.run(launch, complete, fail);
+        void permit.run(launch, complete, fail);
       }
     };
     if (queued()) dispatch();
@@ -241,40 +233,74 @@ export class CatchupSlots {
 
   get available(): number { return this.limit - this.active; }
 
-  async run<T>(call: () => Promise<T>, complete: (result: T) => void, fail: (error: unknown) => void): Promise<void> {
-    if (!this.available) throw new Error('No catch-up capacity');
+  claim(): CatchupPermit | undefined {
+    if (!this.available) return;
     this.active++;
+    return new CatchupPermit(() => { this.active--; }, () => this.wake?.());
+  }
+
+  onAvailable(wake: () => void): () => void {
+    if (this.wake) throw new Error('Concurrent catch-up waves');
+    this.wake = wake;
+    return () => { if (this.wake === wake) this.wake = undefined; };
+  }
+}
+
+export class CatchupPermit {
+  private taken = false;
+  constructor(private readonly release: () => void, private readonly notify: () => void) {}
+
+  releaseUnused(): void {
+    if (this.taken) return;
+    this.taken = true;
+    this.release();
+    this.notify();
+  }
+
+  async run<T>(call: () => Promise<T>, complete: (result: T) => void, fail: (error: unknown) => void): Promise<void> {
+    if (this.taken) throw new Error('Catch-up slot already used');
+    this.taken = true;
     try {
       let result: T;
       try { result = await call(); }
-      finally { this.active--; }
-      // Proof checks on the next wave must see the capacity returned by this one.
+      finally { this.release(); }
       complete(result);
     } catch (error) {
       fail(error);
     } finally {
-      this.wake?.();
+      this.notify();
     }
   }
+}
 
-  wait(ready: () => void, expire: () => void, deadline?: Deadline): () => void {
-    if (this.wake) throw new Error('Concurrent catch-up waves');
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const cancel = () => {
-      if (timer !== undefined) clearTimeout(timer);
-      if (this.wake === check) this.wake = undefined;
-    };
-    const check = () => {
-      cancel();
-      const left = deadline && deadline.end - deadline.now();
-      if (left !== undefined && left <= 0) return expire();
-      if (this.available) return ready();
-      this.wake = check;
-      if (left !== undefined) timer = setTimeout(check, Math.min(Math.ceil(left), 2_147_483_647));
-    };
-    check();
-    return cancel;
-  }
+function waitForCapacity(slots: CatchupSlots, ready: () => void, expire: () => void, deadline?: Deadline): () => void {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const cancel = () => {
+    unsubscribe();
+    if (timer !== undefined) clearTimeout(timer);
+  };
+  const check = () => {
+    const left = deadline && deadline.end - deadline.now();
+    if (left !== undefined && left <= 0) { cancel(); expire(); }
+    else if (slots.available) { cancel(); ready(); }
+    else if (left !== undefined) timer = setTimeout(check, Math.min(Math.ceil(left), 2_147_483_647));
+  };
+  const unsubscribe = slots.onAvailable(check);
+  check();
+  return cancel;
+}
+
+/** Count a continuation only after capacity exists. The caller starts the pass
+ * synchronously with its first physical launch, or releases an unused slot. */
+export async function withCatchupSlot<T>(
+  slots: CatchupSlots, deadline: Deadline, start: (permit: CatchupPermit) => Promise<T>,
+): Promise<T | undefined> {
+  const permit = slots.claim() ?? await new Promise<CatchupPermit | undefined>(resolve => {
+    waitForCapacity(slots, () => resolve(slots.claim()), () => resolve(undefined), deadline);
+  });
+  if (!permit) return;
+  try { return await start(permit); }
+  finally { permit.releaseUnused(); }
 }
 
 /**
