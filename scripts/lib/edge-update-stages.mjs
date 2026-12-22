@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-import { spawn } from 'node:child_process';
 import { packWorkspacePackage } from './pack-workspace-package.mjs';
 import { accessSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ownProcessGroup } from '../testing/owned-process.mjs';
+import { spawnProcessGroup } from '../testing/owned-process.mjs';
 import { discoverPublishablePackages } from './release-policy.mjs';
 
 const cli = '@origintrail-official/dkg';
@@ -37,8 +36,8 @@ async function pack({ repo, root, run }) {
 
 export function runStage(command, args, { cwd, env, signal, timeoutMs = 1_200_000 }) {
   signal.throwIfAborted();
-  const child = spawn(command, args, { detached: true, cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
-  return ownProcessGroup(child, { label: command + ' ' + args[0] }).waitForExit(timeoutMs, signal);
+  return spawnProcessGroup(command, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] },
+    { label: command + ' ' + args[0] }).waitForExit(timeoutMs, signal);
 }
 
 export async function exerciseEdgeUpdate({ repo, root, url, env, signal }) {

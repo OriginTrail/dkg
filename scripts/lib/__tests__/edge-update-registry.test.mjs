@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile, spawn, spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { readdirSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -10,7 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { Writable } from 'node:stream';
 import { runStage } from '../edge-update-stages.mjs';
-import { ownProcessGroup } from '../../testing/owned-process.mjs';
+import { spawnProcessGroup } from '../../testing/owned-process.mjs';
 import { runStages, startRegistry, configureRegistry, edgeClient, prepareBinary, workspaceBinary } from '../edge-update-registry.mjs';
 import test from 'node:test';
 import { parse } from 'yaml';
@@ -167,8 +167,8 @@ async function assertGone(pid) {
 test('a timed out command reports diagnostics and stops its worker', async t => {
   const root = scratch(t);
   const marker = join(root, 'running');
-  const command = ownProcessGroup(spawn('sh', ['-c', 'trap "" TERM; echo $$ > "$1"; exec sleep 30', 'sh', marker],
-    { detached: true }), { label: 'slow' }).waitForExit(1000);
+  const command = spawnProcessGroup('sh', ['-c', 'trap "" TERM; echo $$ > "$1"; exec sleep 30', 'sh', marker],
+    {}, { label: 'slow' }).waitForExit(1000);
   const rejection = assert.rejects(command, /timed out/);
   for (let i = 0; i < 60 && !readdirSync(root).includes('running'); i++) await delay(10);
   const pid = Number(readFileSync(marker, 'utf8'));
@@ -187,15 +187,22 @@ test('an interrupt during registry shutdown cancels a successful exercise before
   const output = t.mock.method(console, 'log', () => {});
   const task = runStages(parent, controller, {
     env: { EDGE_UPDATE_SCRATCH: parent }, openLog: () => log,
-    start: async () => ({ owner, url: 'http://127.0.0.1:4873/' }), exercise: async () => {},
+    start: async () => ({ owner, url: 'http://127.0.0.1:4873/' }),
+    exercise: async () => ({ target: '1.0.1', stages: [
+      { stage: 'installed', version: '1.0.0' }, { stage: 'previous', version: '1.0.0' },
+      { stage: 'upgraded', version: '1.0.1' }, { stage: 'rolledBack', version: '1.0.0' },
+    ] }),
   });
+  const assertNoSuccess = () => assert.ok(!output.mock.calls.some(call =>
+    /PASS|\[edge-result\]/.test(String(call.arguments[0]))));
   await Promise.race([stopping.promise, task]);
+  assertNoSuccess();
   controller.abort(new Error('shutdown requested'));
   release.resolve();
   await assert.rejects(task, error => error === controller.signal.reason);
   assert.equal(log.closed, true);
   assert.deepEqual(readdirSync(parent), []);
-  assert.ok(!output.mock.calls.some(call => String(call.arguments[0]).includes('PASS')));
+  assertNoSuccess();
 });
 
 for (const failStop of [true, false]) {
@@ -365,6 +372,19 @@ for (const [stage, tool] of [['original pack', 'pnpm'], ['update tarball', 'tar'
   });
 }
 
+test('the gate deadline stops npm and releases the port before a retry', { timeout: 30_000 }, async t => {
+  const { env, start, marker, check } = await stalledHandoff(t, 'npm');
+  env.EDGE_UPDATE_TIMEOUT_MS = '5000';
+  const { task, result } = start();
+  await interruptWorker(t, task, marker, () => result);
+  const failure = await check(result);
+  assert.match(failure.stderr, /Edge gate timed out after 5000 ms/);
+  for (const pid of JSON.parse(readFileSync(env.PIDS))) await assertGone(pid);
+  const next = await startRegistry({ root: scratch(t), env, binary: env.EDGE_VERDACCIO_BIN,
+    port: Number(env.VERDACCIO_PORT), timeoutMs: 5000 });
+  await next.owner.stop();
+});
+
 test('registry exit interrupts a stalled pack and reaps descendants', { timeout: 25_000 }, async t => {
   const { env, start, marker, check } = await stalledHandoff(t, 'pnpm');
   const { task, result } = start();
@@ -372,6 +392,56 @@ test('registry exit interrupts a stalled pack and reaps descendants', { timeout:
   const failure = await check(result);
   assert.match(failure.stderr, /Verdaccio quit during the edge update/);
   for (const pid of JSON.parse(readFileSync(env.PIDS))) await assertGone(pid);
+});
+
+test('real npm installs both repacked CLI versions with their workspace dependency', { timeout: 90_000 }, async t => {
+  const repo = scratch(t);
+  const cli = join(repo, 'packages/cli');
+  const dependency = join(repo, 'packages/edge-helper');
+  mkdirSync(join(cli, 'dist'), { recursive: true });
+  mkdirSync(dependency);
+  writeFileSync(join(repo, 'package.json'), '{"private":true}');
+  writeFileSync(join(repo, 'pnpm-workspace.yaml'), 'packages: ["packages/*"]\n');
+  writeFileSync(join(dependency, 'package.json'), JSON.stringify({
+    name: '@origintrail-official/edge-helper', version: '1.2.3', main: 'index.cjs',
+  }));
+  writeFileSync(join(dependency, 'index.cjs'), 'module.exports = require("./package.json").version;');
+  const manifest = JSON.stringify({
+    name: '@origintrail-official/dkg', version: '1.0.0', bin: { dkg: 'dist/cli.js' },
+    dependencies: { '@origintrail-official/edge-helper': 'workspace:*' },
+  });
+  writeFileSync(join(cli, 'package.json'), manifest);
+  writeFileSync(join(cli, 'dist/cli.js'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const { execFileSync } = require('node:child_process');
+const { name, version, dependencies } = require('../package.json');
+const dependency = '@origintrail-official/edge-helper';
+require('node:assert/strict').equal(require(dependency), '1.2.3');
+require('node:assert/strict').equal(dependencies[dependency], '1.2.3');
+const previous = process.env.DKG_HOME + '/previous-version';
+const action = process.argv[2];
+if (action === '--version') console.log(version);
+else {
+  if (action === 'update') fs.writeFileSync(previous, version);
+  const target = action === 'rollback' ? fs.readFileSync(previous, 'utf8') : process.argv[3];
+  execFileSync('npm', ['install', '-g', name + '@' + target], { stdio: 'inherit' });
+}
+`, { mode: 0o755 });
+  const env = { PATH: process.env.PATH, HOME: repo, VERDACCIO_PORT: String(await freePort()),
+    EDGE_UPDATE_SCRATCH: join(repo, 'work'), EDGE_REGISTRY_UPLINK: 'http://127.0.0.1:1/',
+    npm_config_audit: 'false', npm_config_fund: 'false', EDGE_UPDATE_TIMEOUT_MS: '75000' };
+  await run('pnpm', ['install', '--offline', '--ignore-scripts', '--no-frozen-lockfile'],
+    { cwd: repo, env, timeout: 10_000 });
+  const { stdout } = await run(process.execPath, [helper, repo], { env, timeout: 80_000 });
+  const target = '1.0.0-edge-update-test.1';
+  const markers = stdout.split(/\r?\n/).filter(line => line.startsWith('[edge-result] '));
+  assert.equal(markers.length, 1);
+  assert.deepEqual(JSON.parse(markers[0].slice('[edge-result] '.length)), { target, stages: [
+    { stage: 'installed', version: '1.0.0' }, { stage: 'previous', version: '1.0.0' },
+    { stage: 'upgraded', version: target }, { stage: 'rolledBack', version: '1.0.0' },
+  ] });
+  assert.equal(readFileSync(join(cli, 'package.json'), 'utf8'), manifest);
+  assert.deepEqual(readdirSync(env.EDGE_UPDATE_SCRATCH), []);
 });
 
 test('anonymous cold install runs a scoped CLI with an upstream dependency', { timeout: 90_000 }, async t => {

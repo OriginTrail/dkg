@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 
 /** Attach immediately after spawn. Services supply readiness; this utility owns lifetime. */
@@ -22,18 +23,20 @@ export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killT
     child.off('error', onError);
     resolve(result);
   }));
-  // A leader may exit while a descendant still holds the output pipes. Signal
-  // the group immediately, but report errors through the same owned waits.
-  let shutdownError;
-  const drained = reapOnExit ? Promise.race([closed, new Promise(resolve => {
-    child.once('exit', () => {
-      try { kill('SIGKILL'); }
-      catch (cause) {
-        shutdownError = new ShutdownError(cause?.message ?? String(cause), { cause });
-        resolve({ error: shutdownError });
-      }
-    });
-  })]) : closed;
+  // Only close proves pipes have drained. A failed group signal can make
+  // close unreachable, so complete all owned waits with that failure.
+  let finish;
+  const completion = new Promise(resolve => { finish = resolve; });
+  closed.then(exit => finish({ exit }));
+  if (reapOnExit) child.once('exit', () => {
+    try { kill('SIGKILL'); }
+    catch (cause) { finish({ failure: new ShutdownError(cause?.message ?? String(cause), { cause }) }); }
+  });
+  async function completed() {
+    const outcome = await completion;
+    if (outcome.failure) throw outcome.failure;
+    return outcome.exit;
+  }
 
   const failure = () => new Error(`${label} closed (code ${result?.code}, signal ${result?.signal})${spawnError ? `: ${spawnError.message}` : ''}`);
   const diagnosticError = (error) => new Error(`${error.message}\nstderr: ${stderr}\nstdout: ${stdout}`, { cause: error });
@@ -59,7 +62,6 @@ export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killT
         operation(lifetime),
       ]), timeoutMs);
       signal?.throwIfAborted();
-      if (shutdownError) throw shutdownError;
       return value;
     } catch (error) {
       controller.abort();
@@ -77,16 +79,17 @@ export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killT
     get stderr() { return stderr; },
     stop() {
       stopping ??= (async () => {
-        if (shutdownError) throw shutdownError;
-        if (result) return;
-        kill('SIGTERM');
-        try { await deadline(drained, graceMs); }
-        catch {
-          kill('SIGKILL');
-          // Never delete a service's files or claim teardown before close.
-          await deadline(drained, killTimeoutMs);
+        if (result || child.exitCode != null || child.signalCode != null) {
+          await deadline(completed(), killTimeoutMs);
+          return;
         }
-        if (shutdownError) throw shutdownError;
+        kill('SIGTERM');
+        try { await deadline(completed(), graceMs); }
+        catch (error) {
+          if (error instanceof ShutdownError) throw error;
+          kill('SIGKILL');
+          await deadline(completed(), killTimeoutMs);
+        }
       })().catch(error => {
         if (error instanceof ShutdownError) throw error;
         throw new ShutdownError(error?.message ?? String(error), { cause: error });
@@ -96,7 +99,7 @@ export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killT
     async ready(probe, { timeoutMs = 45_000, intervalMs = 100, signal } = {}) {
       return wait(timeoutMs, signal, async probeSignal => {
         const value = await Promise.race([
-          drained.then(() => { throw failure(); }),
+          completed().then(() => { throw failure(); }),
           (async () => {
             while (true) {
               probeSignal.throwIfAborted();
@@ -112,7 +115,7 @@ export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killT
     },
     async waitForExit(timeoutMs = 300_000, signal) {
       return wait(timeoutMs, signal, async () => {
-        const exit = await drained;
+        const exit = await completed();
         if (exit.error || exit.code !== 0 || exit.signal) throw failure();
         return { stdout, stderr };
       });
@@ -121,9 +124,9 @@ export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killT
   return owner;
 }
 
-/** POSIX child spawned with detached:true. Reap descendants on leader exit,
- * including when they inherited a pipe that would otherwise postpone close. */
-export function ownProcessGroup(child, options = {}) {
+// Create the POSIX group before granting ownership of its descendants.
+export function spawnProcessGroup(command, args, spawnOptions = {}, options = {}) {
+  const child = spawn(command, args, { ...spawnOptions, detached: true });
   const kill = signal => {
     if (!child.pid) return;
     try { process.kill(-child.pid, signal); }

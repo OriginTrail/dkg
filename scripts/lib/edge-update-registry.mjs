@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { accessSync, constants, realpathSync, createWriteStream, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { finished } from 'node:stream/promises';
@@ -7,7 +6,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stringify } from 'yaml';
 import { exerciseEdgeUpdate } from './edge-update-stages.mjs';
-import { ShutdownError, ownProcessGroup } from '../testing/owned-process.mjs';
+import { ShutdownError, spawnProcessGroup } from '../testing/owned-process.mjs';
 
 export const workspaceBinary = fileURLToPath(new URL('../../node_modules/.bin/verdaccio', import.meta.url));
 
@@ -28,10 +27,11 @@ export async function prepareBinary(root, env, signal) {
     const rc = resolve(root, 'override.npmrc');
     writeFileSync(rc, 'bin-links=true\n');
     signal?.throwIfAborted();
-    const installer = spawn('npm', ['install', '--registry=https://registry.npmjs.org/', '--prefix', prefix,
+    const installer = spawnProcessGroup('npm', ['install', '--registry=https://registry.npmjs.org/', '--prefix', prefix,
       '--ignore-scripts', '--no-fund', '--no-audit', 'verdaccio@' + env.VERDACCIO_VERSION],
-    { detached: true, cwd: prefix, env: clientEnv(env, root, rc, 'https://registry.npmjs.org/'), stdio: ['ignore', 2, 2] });
-    await ownProcessGroup(installer, { label: 'Verdaccio install' }).waitForExit(60_000, signal);
+    { cwd: prefix, env: clientEnv(env, root, rc, 'https://registry.npmjs.org/'), stdio: ['ignore', 2, 2] },
+    { label: 'Verdaccio install' });
+    await installer.waitForExit(60_000, signal);
     signal?.throwIfAborted();
     binary = join(prefix, 'node_modules/.bin/verdaccio');
   }
@@ -72,9 +72,9 @@ export async function startRegistry({ root, env, uplink, binary = workspaceBinar
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid VERDACCIO_PORT');
   signal?.throwIfAborted();
   const settings = configureRegistry(root, port, uplink);
-  const child = spawn(binary, ['--listen', settings.bind, '--config', settings.file],
-    { cwd: root, env, detached: true, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
-  const owner = ownProcessGroup(child, { label: 'Edge registry' });
+  const owner = spawnProcessGroup(binary, ['--listen', settings.bind, '--config', settings.file],
+    { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] }, { label: 'Edge registry' });
+  const { child } = owner;
   let listening = false;
   // Verdaccio sends this on its own IPC channel only after listen succeeds.
   child.on('message', message => { if (message?.verdaccio_started === true) listening = true; });
@@ -102,9 +102,46 @@ async function runGate(repo) {
   const controller = new AbortController();
   const events = ['SIGTERM', 'SIGINT', 'SIGHUP'];
   const cancel = () => controller.abort();
+  const budget = Number(process.env.EDGE_UPDATE_TIMEOUT_MS ?? 1_200_000);
+  if (!Number.isInteger(budget) || budget < 1 || budget > 2_147_483_647) throw new Error('Invalid EDGE_UPDATE_TIMEOUT_MS');
+  const timer = setTimeout(() => controller.abort(new Error('Edge gate timed out after ' + budget + ' ms')), budget);
   for (const event of events) process.on(event, cancel);
   try { await runStages(repo, controller); }
-  finally { for (const event of events) process.off(event, cancel); }
+  finally {
+    clearTimeout(timer);
+    for (const event of events) process.off(event, cancel);
+  }
+}
+
+async function withRegistry({ root, env, controller, openLog, start, errors }, work) {
+  const { signal } = controller;
+  let log, registry;
+  try {
+    log = openLog(join(root, 'verdaccio.log'));
+    log.on('error', error => controller.abort(error));
+    const binary = await prepareBinary(root, env, signal);
+    registry = await start({ root, port: Number(env.VERDACCIO_PORT || 4873), binary,
+      env, uplink: env.EDGE_REGISTRY_UPLINK || undefined, signal, log });
+    const stages = new AbortController();
+    registry.owner.closed.then(() => stages.abort(new Error('Verdaccio quit during the edge update')));
+    const stageSignal = AbortSignal.any([signal, stages.signal]);
+    const result = await work(registry.url, stageSignal);
+    stageSignal.throwIfAborted();
+    return result;
+  } catch (error) {
+    errors.add(error);
+  } finally {
+    try { await registry?.owner.stop(); }
+    catch (error) {
+      errors.add(error instanceof ShutdownError ? error : new ShutdownError(error.message, { cause: error }));
+    }
+    try {
+      if (log) {
+        log.end();
+        await finished(log);
+      }
+    } catch (error) { errors.add(error); }
+  }
 }
 
 export async function runStages(repo, controller, {
@@ -116,30 +153,11 @@ export async function runStages(repo, controller, {
   const root = mkdtempSync(join(parent, 'dkg-edge-update-'));
   const errors = new Set();
   let versions;
-  let log, registry, retain = env.EDGE_UPDATE_KEEP_SCRATCH === '1';
   try {
-    log = openLog(join(root, 'verdaccio.log'));
-    log.on('error', error => controller.abort(error));
-    const binary = await prepareBinary(root, env, signal);
-    registry = await start({ root, port: Number(env.VERDACCIO_PORT || 4873), binary,
-      env, uplink: env.EDGE_REGISTRY_UPLINK || undefined, signal, log });
-    const stages = new AbortController();
-    registry.owner.closed.then(() => stages.abort(new Error('Verdaccio quit during the edge update')));
-    const stageSignal = AbortSignal.any([signal, stages.signal, AbortSignal.timeout(1_200_000)]);
-    versions = await exercise({ repo, root, url: registry.url, env: edgeClient(root, env, registry.url), signal: stageSignal });
-    stageSignal.throwIfAborted();
-  } catch (error) {
-    retain ||= error instanceof ShutdownError;
-    errors.add(error);
+    versions = await withRegistry({ root, env, controller, openLog, start, errors }, (url, stageSignal) =>
+      exercise({ repo, root, url, env: edgeClient(root, env, url), signal: stageSignal }));
   } finally {
-    try { await registry?.owner.stop(); }
-    catch (error) { retain = true; errors.add(error); }
-    try {
-      if (log) {
-        log.end();
-        await finished(log);
-      }
-    } catch (error) { errors.add(error); }
+    const retain = env.EDGE_UPDATE_KEEP_SCRATCH === '1' || [...errors].some(error => error instanceof ShutdownError);
     try {
       if (retain) console.log('Kept edge scratch at ' + root);
       else rmSync(root, { recursive: true, force: true });

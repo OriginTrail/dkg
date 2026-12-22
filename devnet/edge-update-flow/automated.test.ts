@@ -36,9 +36,8 @@ describe('RFC-41 Bundle B — Edge npm-only update + rollback round-trip', () =>
       cwd: REPO_ROOT,
       env: {
         ...process.env,
-        // Honour any operator overrides the runbook documents, but
-        // do not silently inject anything else — keep this transparent
-        // for debugging.
+        // Allow one minute for the gate to stop owned children and flush logs.
+        EDGE_UPDATE_TIMEOUT_MS: String(9 * 60_000),
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });

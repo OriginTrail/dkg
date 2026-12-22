@@ -9,7 +9,7 @@ import { run } from '../release-process.mjs';
 import { requireCleanSource } from './source.mjs';
 import { startRegistry } from './registry.mjs';
 import { recordAttempt } from './attempt.mjs';
-import { ownProcess, ownProcessGroup } from '../../testing/owned-process.mjs';
+import { ownProcess, spawnProcessGroup } from '../../testing/owned-process.mjs';
 
 const scripts = path.dirname(fileURLToPath(import.meta.url));
 async function execute(command, args, { cwd, log, signal, timeout = 20 * 60_000 } = {}) {
@@ -42,11 +42,10 @@ async function startChain(rootDir, output, signal) {
   signal.throwIfAborted();
   const contextFile = path.join(output, 'chain-context.json');
   const fd = fs.openSync(path.join(output, 'chain.log'), 'w');
-  const child = spawn(process.execPath, ['--import', 'tsx', path.join(scripts, 'chain-fixture.mjs'), contextFile], {
-    cwd: rootDir, detached: true, env: { ...process.env, PATH: `${path.dirname(process.execPath)}:${process.env.PATH}` }, stdio: ['ignore', fd, fd],
-  });
+  const owner = spawnProcessGroup(process.execPath, ['--import', 'tsx', path.join(scripts, 'chain-fixture.mjs'), contextFile], {
+    cwd: rootDir, env: { ...process.env, PATH: `${path.dirname(process.execPath)}:${process.env.PATH}` }, stdio: ['ignore', fd, fd],
+  }, { label: 'Hardhat fixture; see chain.log', graceMs: 30_000 });
   fs.closeSync(fd);
-  const owner = ownProcessGroup(child, { label: 'Hardhat fixture; see chain.log', graceMs: 30_000 });
   const stop = () => owner.stop();
   try {
     const context = await owner.ready(() => fs.existsSync(contextFile) ? readJson(contextFile) : undefined,
