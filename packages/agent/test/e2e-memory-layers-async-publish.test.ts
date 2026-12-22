@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { createProvider, HARDHAT_KEYS } from '../../chain/test/evm-test-context.js';
 import { ethers } from 'ethers';
 import {
-  readConfirmedGraphKnowledgeAssetMetadataEnvelope,
+  readConfirmedGraphKnowledgeAssetMetadataEnvelope, readMaterializedVersion, writeMaterializedVersion,
   FileWorkspacePublicSnapshotStore,
   TripleStoreAsyncLiftPublisher,
   type AsyncKnowledgeAssetVmPublishRecoveryEvidence,
@@ -248,7 +248,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
     expect(vmRows.bindings.map((row) => row['name'])).toContain('"Queued Async VM"');
   }, 60_000);
 
-  it.each(['catalog journal refusal', 'same-content policy update', 'lost VM content'])('recovers a real confirmed queued transaction after %s without another submission', async scenario => {
+  it.each(['catalog journal refusal', 'same-content policy update', 'later sweep', 'lost VM content'])('recovers a real confirmed queued transaction after %s without another submission', async scenario => {
     const update = scenario !== 'catalog journal refusal';
     const dataDir = await mkdtemp(join(tmpdir(), 'dkg-confirmed-catalog-obligation-'));
     const publicSnapshotStore = new FileWorkspacePublicSnapshotStore(join(dataDir, 'snapshots'), undefined,
@@ -372,7 +372,10 @@ describe('rootless graph-scoped KA lifecycle', () => {
         const graph = initial.envelope.assertionGraph;
         const content = () => agent.store.query(`ASK { GRAPH <${graph}> {
           <urn:confirmed:catalog> <http://schema.org/name> "Confirmed" } }`);
-        if (mismatch) {
+        const later = { blockNumber: Number(canonical.receipt.blockNumber) + 5, txIndex: 0 };
+        if (scenario === 'later sweep') {
+          await writeMaterializedVersion(agent.store, contextGraphMetaUri(CG_ID), request.kaUal!, later);
+        } else if (mismatch) {
           // A v3 request cannot use the independently verified v2 receipt.
           const handler = agent.getOrCreateFinalizationHandler();
           const checked = vi.spyOn(handler, 'handleChainReconciledKC');
@@ -394,6 +397,9 @@ describe('rootless graph-scoped KA lifecycle', () => {
         expect((await publisher.getStatus(jobId))?.status).toBe('finalized');
         expect(await metadata()).toMatchObject({ state: 'confirmed', envelope: { assertionVersion: '2' } });
         expect(await policy()).toMatchObject({ bindings: [{ policy: '"public"' }] });
+        if (scenario === 'later sweep') {
+          expect(await readMaterializedVersion(agent.store, contextGraphMetaUri(CG_ID), request.kaUal!)).toEqual(later);
+        }
         expect(execute).toHaveBeenCalledOnce();
         expect(host.chain.updateKnowledgeCollectionV10).toHaveBeenCalledOnce();
         return;

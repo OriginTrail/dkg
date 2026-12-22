@@ -2010,21 +2010,19 @@ export class FinalizationHandler {
         : undefined;
       const incomingVersionIsStale = currentMaterializedVersion !== null
         && compareMaterializedVersion(materializedVersion, currentMaterializedVersion) < 0;
-      // A verified receipt may arrive after a sweep observed this same
-      // assertion at a later block. Repair that exact metadata while retaining
-      // the later ordering stamp. Within one block, however, txIndex provides
-      // a total order and an older transaction must not rewrite provenance.
-      const canRepairStaleExactMetadata = contentAlreadyMaterialized
-        && confirmedAssertionVersion === scope.assertionVersion
+      // A later root-only observation can still describe the predecessor.
+      // Only the receipt's independent position can advance its policy. Keep
+      // the sweep watermark, and never reverse tx ordering in the same block.
+      const advancesConfirmedVersion = confirmedAssertionVersion !== undefined
+        && confirmation.kind === 'transaction' && confirmation.verifiedAssertionVersion === scope.assertionVersion
+        && BigInt(confirmedAssertionVersion) < BigInt(scope.assertionVersion);
+      const canRepairBehindSweep = contentAlreadyMaterialized
+        && (confirmedAssertionVersion === scope.assertionVersion || advancesConfirmedVersion)
         && currentMaterializedVersion !== null
         && materializedVersion.blockNumber < currentMaterializedVersion.blockNumber;
-      if (incomingVersionIsStale && !canRepairStaleExactMetadata) {
-        return 'stale' as const;
-      }
+      if (incomingVersionIsStale && !canRepairBehindSweep) return 'stale' as const;
       const preserveConfirmedMetadata = confirmedAssertionVersion !== undefined
-        && confirmedAssertionVersion !== scope.assertionVersion
-        && !(confirmation.kind === 'transaction' && confirmation.verifiedAssertionVersion === scope.assertionVersion
-          && BigInt(confirmedAssertionVersion) < BigInt(scope.assertionVersion));
+        && confirmedAssertionVersion !== scope.assertionVersion && !advancesConfirmedVersion;
       const metadataAccessPolicy = source === 'chain-reconcile'
         && requestedAccess === undefined
         ? 'ownerOnly'

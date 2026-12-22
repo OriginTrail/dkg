@@ -3,7 +3,8 @@ import { resolveWithinAbort, ASSERTION_SEAL_PREDICATES, type AssertionSeal, cont
 import { tryWithKeyedLocks, withKeyedLocks, swmKaWriteLockKey } from './keyed-lock.js';
 import { assertionLifecycleWriteLockKey } from './store-write-locks.js';
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
-import { VM_CURRENT_ASSERTION_PRED, WM_CURRENT_ASSERTION_PRED, SWM_CURRENT_ASSERTION_PRED, RESERVED_UAL_PRED, readConfirmedGraphKnowledgeAssetMetadataEnvelope, toHex, withMaterializationLock } from './metadata.js';
+import { VM_CURRENT_ASSERTION_PRED, WM_CURRENT_ASSERTION_PRED, SWM_CURRENT_ASSERTION_PRED, RESERVED_UAL_PRED, readConfirmedGraphKnowledgeAssetMetadataEnvelope, toHex } from './metadata.js';
+import { withMaterializationLocks } from './materialization-lock-group.js';
 import { SWM_SHARE_COMPLETE_PRED } from './shared-memory-author-seal.js';
 import { workspaceHeadIncludesShareOperationId } from './workspace-operation-equivalence.js';
 import type { KnowledgeAssetWorkspaceHead } from './workspace-resolution.js';
@@ -152,9 +153,28 @@ export function withCurrentConfirmation(
   recovery?: SupersededRecovery,
 ): Promise<void> {
   const { contextGraphId, subGraphName, graphScope: { ual, assertionVersion } } = target;
-  const targetMetaGraphUri = target.targetMetaGraphUri ?? contextGraphMetaUri(contextGraphId);
-  return withMaterializationLock(targetMetaGraphUri, ual, async () => {
-    const result = await preflight(recovery, () => readConfirmedGraphKnowledgeAssetMetadataEnvelope(store, { contextGraphId, ual, targetMetaGraphUri }));
+  const canonical = contextGraphMetaUri(contextGraphId);
+  const destination = target.targetMetaGraphUri ?? canonical;
+  const read = (targetMetaGraphUri: string) => preflight(recovery, () =>
+    readConfirmedGraphKnowledgeAssetMetadataEnvelope(store, { contextGraphId, ual, targetMetaGraphUri }));
+  // Sync can copy a create into canonical VM, where direct updates advance
+  // independently. Hold both confirmations stable through the named write.
+  return withMaterializationLocks([{ metaGraph: destination, ual }, { metaGraph: canonical, ual }], async () => {
+    let result = await read(destination);
+    if (canonical !== destination) {
+      const live = await read(canonical);
+      if (live.state === 'invalid' || (live.state === 'confirmed' && live.envelope.subGraphName !== subGraphName)) {
+        throw new Error('Cannot verify canonical publication before updating its lifecycle');
+      }
+      if (live.state === 'confirmed' && result.state === 'confirmed') {
+        const a = live.envelope, b = result.envelope;
+        if (b.subGraphName !== subGraphName || (a.assertionVersion === b.assertionVersion
+          && toHex(a.merkleRoot) !== toHex(b.merkleRoot))) {
+          throw new Error('Conflicting confirmations for the queued publication');
+        }
+        if (BigInt(a.assertionVersion) > BigInt(b.assertionVersion)) result = live;
+      }
+    }
     if (recovery) {
       recovery.checkDeadline();
       // The old transaction cannot authorize writing its version over the new

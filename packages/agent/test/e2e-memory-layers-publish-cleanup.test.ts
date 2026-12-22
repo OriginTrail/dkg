@@ -112,7 +112,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
     await expectSharedNames(agent, retainedRoot, 1);
   }, 60_000);
 
-  it.each(['initial', 'update', 'policy-only', 'restore', 'replay', 'partial', 'signature', 'staged', 'restart', 'restart-torn', 'restart-ack', 'restart-ambiguous', 'archive-failure', 'rejected', 'early-rejection', 'settled', 'settled-missing', 'draft-recovery', 'draft-recovery-ordered', 'lagging', 'lagging-draft', 'duplicate'])('publishes the next named update after direct confirmation overtakes %s', async mode => {
+  it.each(['initial', 'alternate-live', 'update', 'policy-only', 'restore', 'replay', 'partial', 'signature', 'staged', 'restart', 'restart-torn', 'restart-ack', 'restart-ambiguous', 'archive-failure', 'rejected', 'early-rejection', 'settled', 'settled-missing', 'draft-recovery', 'draft-recovery-ordered', 'lagging', 'lagging-draft', 'duplicate'])('publishes the next named update after direct confirmation overtakes %s', async mode => {
     const agent = await createAgent('DirectOvertake');
     await registerGraph(agent, 'Overtaken creation');
     const name = 'direct-after-initial';
@@ -121,7 +121,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
     await shareReady(agent, name);
     let intent = await agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, name);
     const queue = new TripleStoreAsyncLiftPublisher(agent.store, {
-      resolvedSliceOverrides: mode === 'restart' ? { targetMetaGraphUri: 'urn:test:alternate-create' } : undefined,
+      resolvedSliceOverrides: mode === 'restart' || mode === 'alternate-live' ? { targetMetaGraphUri: 'urn:test:alternate-create' } : undefined,
       knowledgeAssetVmPublishHandler: {
         execute: ({ request, publishOptions }) => agent.publishQueuedKnowledgeAssetVmPublish(request, publishOptions),
       },
@@ -218,7 +218,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
       : undefined;
     try {
       await vi.waitFor(() => expect(release).toBeDefined(), { timeout: 15000 });
-      if (mode === 'restart') {
+      if (mode === 'restart' || mode === 'alternate-live') {
         // A direct update requires local materialization. Simulate sync of
         // v1 into canonical VM while its queued create still targets the
         // alternate graph. Only canonical VM will receive v2.
@@ -368,6 +368,28 @@ describe('rootless graph-scoped KA lifecycle', () => {
           if (mode === 'draft-recovery-ordered') {
             (agent as any).publishedNamedKaVmLifecycleWriter = (input: PublishedNamedKaVmLifecycleInput) =>
               applyPublishedNamedKaVmLifecycle(agent.store, input);
+            // Stop between the two pins while SWM still inherits the old VM.
+            let attemptedPin = false;
+            const stop = vi.spyOn(agent.store, 'insert').mockImplementation(async (rows, ...args) => {
+              if (rows.some(row => row.subject === lifecycle && row.predicate.endsWith('/swmCurrentAssertion'))) {
+                attemptedPin = true;
+                throw new Error('interrupted SWM pin');
+              }
+              return archive(rows, ...args);
+            });
+            try {
+              await expect(replayConfirmed(agent, intent, processed)).rejects.toThrow();
+              const partial = await agent.assertion.history(CG_ID, name);
+              expect(partial.wmCurrentAssertion).toBe(initialRoot);
+              expect(attemptedPin).toBe(true);
+              expect(partial.swmCurrentAssertion).toBe(initialRoot);
+              expect(await agent.store.query(`ASK { GRAPH <${contextGraphMetaUri(CG_ID)}> {
+                <${lifecycle}> <http://dkg.io/ontology/swmCurrentAssertion> ?v } }`)).toMatchObject({ value: false });
+              expect(partial.vmCurrentAssertion).toBe(initialRoot);
+              expect(partial.memoryLayer).toBe(MemoryLayer.WorkingMemory);
+            } finally {
+              stop.mockRestore();
+            }
           }
         }
         await replayConfirmed(agent, intent, processed);
@@ -513,7 +535,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
       expect.soft(await agent.publisher.hasSwmShareComplete(CG_ID, name, owner)).toBe(false);
     }
     expect(history.vmCurrentAssertion).toBe(liveRoot);
-    if (mode === 'policy-only') {
+    if (mode === 'policy-only' || mode === 'alternate-live') {
       expect(await hasSeal(contextGraphMetaUri(CG_ID), subject)).toMatchObject({ value: false });
       expect(await agent.publisher.hasSwmShareComplete(CG_ID, name, owner)).toBe(false);
     }

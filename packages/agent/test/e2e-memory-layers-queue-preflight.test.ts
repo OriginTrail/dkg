@@ -14,7 +14,7 @@ import { makeSwmSyncHarness } from './_helpers/swm-sync-harness.js';
 import { createAgent, CG_ID, ENTITY_BASE, registerGraph, writeDraft, shareReady } from './_helpers/memory-layers.js';
 
 describe('rootless graph-scoped KA lifecycle', () => {
-  it.each([undefined, 'urn:test:other-metadata', 'urn:test:empty-destination', 'urn:test:alternate-tentative'])('async VM publish no-ops when the queued seal is already current in VM (%s)', async targetMetaGraphUri => {
+  it.each([undefined, 'urn:test:other-metadata', 'urn:test:empty-destination', 'urn:test:alternate-tentative', 'urn:test:conflicting-tentative'])('async VM publish checks destination before accepting canonical confirmation (%s)', async targetMetaGraphUri => {
     const agent = await createAgent('QueuedAsyncVmAlreadyPublishedBot');
     await registerGraph(agent, 'Queued Async VM Already Published E2E');
 
@@ -38,13 +38,14 @@ describe('rootless graph-scoped KA lifecycle', () => {
     });
     const jobId = await asyncPublisher.enqueueKnowledgeAssetVmPublish(intent);
 
-    if (targetMetaGraphUri === 'urn:test:alternate-tentative') {
+    const conflict = targetMetaGraphUri === 'urn:test:conflicting-tentative';
+    if (conflict || targetMetaGraphUri === 'urn:test:alternate-tentative') {
       const ual = intent.kaUal!;
       const scope = createGraphKnowledgeAssetScope(ual, intent.assertionVersion!);
       await agent.store.insert(generateGraphKnowledgeAssetMetadata({
         contextGraphId: CG_ID, ual, assertionVersion: scope.assertionVersion,
         assertionGraph: knowledgeAssetLayerGraphUri(CG_ID, MemoryLayer.VerifiableMemory, scope),
-        merkleRoot: ethers.getBytes(intent.sealMerkleRoot), publicTripleCount: 1,
+        merkleRoot: conflict ? new Uint8Array(32).fill(23) : ethers.getBytes(intent.sealMerkleRoot), publicTripleCount: 1,
         publisherPeerId: agent.peerId, timestamp: new Date(), authorAddress: intent.seal.authorAddress,
       }, { status: 'tentative' }).map(row => ({ ...row, graph: targetMetaGraphUri })));
       expect(await readGraphKnowledgeAssetMetadataEnvelope(agent.store,
@@ -58,6 +59,15 @@ describe('rootless graph-scoped KA lifecycle', () => {
 
     const processed = await asyncPublisher.processNext('wallet-1');
     expect(processed?.jobId).toBe(jobId);
+    if (conflict) {
+      expect(await asyncPublisher.getStatus(jobId)).toMatchObject({
+        status: 'failed', failure: { code: 'publish_intent_stale' },
+      });
+      expect(processed?.broadcast).toBeUndefined();
+      expect(preflight).toHaveBeenCalled();
+      expect(executor).not.toHaveBeenCalled();
+      return;
+    }
     expect(processed?.status, JSON.stringify((processed as any)?.failure)).toBe('finalized');
     expect(processed?.finalization?.mode).toBe('noop');
     expect(preflight).toHaveBeenCalled();
