@@ -6,7 +6,7 @@ import { resolveVmPredecessor, planKnowledgeAssetVmPublication, type KnowledgeAs
 import { assertConfirmedCatalogSealAdmissionV1 } from './internal/confirmed-catalog-obligation.js';
 import { contextGraphMetaUri, contextGraphAssertionUri, parseAssertionSealQuads, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope, ASYNC_PUBLISH_FOREIGN_AUTHOR_CODE, type ContextGraphIdV1 } from '@origintrail-official/dkg-core';
 import { controlStoreOptions, GraphManager } from '@origintrail-official/dkg-storage';
-import { DKGPublisher, resolveKnowledgeAssetWorkspaceHead, workspaceHeadIncludesShareOperationId, type LiftRequestAuthorSeal, type KnowledgeAssetVmPublishRequest, type AsyncKnowledgeAssetVmPublishPreflightResult } from '@origintrail-official/dkg-publisher';
+import { DKGPublisher, readConfirmedGraphKnowledgeAssetMetadataEnvelope, resolveKnowledgeAssetWorkspaceHead, workspaceHeadIncludesShareOperationId, type LiftRequestAuthorSeal, type KnowledgeAssetVmPublishRequest, type AsyncKnowledgeAssetVmPublishPreflightResult } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { resolveDurableGraphScopedAuthorSealCandidateV1 } from './durable-author-seal-resolver-v1.js';
 import { packKnowledgeAssetIdFromIdentity } from './ka-identity.js';
@@ -326,7 +326,17 @@ export class VmPublishIntentMethods extends DKGAgentBase {
     }
 
     if (liveVmBare === queuedSealBare) {
-      return { action: 'noop', reason: 'already-published' };
+      // A policy-only update can reuse its predecessor's content root.
+      const current = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(this.store, {
+        contextGraphId: request.contextGraphId, ual: queuedScope.ual,
+      });
+      if (current.state !== 'confirmed' || current.envelope.subGraphName !== request.subGraphName
+        || bareRoot(ethers.hexlify(current.envelope.merkleRoot)) !== queuedSealBare) {
+        throw stale('Cannot verify the confirmed version of the queued assertion.');
+      }
+      const version = BigInt(current.envelope.assertionVersion);
+      if (version === BigInt(queuedScope.assertionVersion)) return { action: 'noop', reason: 'already-published' };
+      if (version + 1n !== BigInt(queuedScope.assertionVersion)) throw stale('Queued assertion version changed.');
     }
 
     const queuedVmBare = bareRoot(request.vmCurrentAssertion);

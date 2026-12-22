@@ -16,6 +16,7 @@ import { confirmedPublicationCatalogConfigV1 } from './support/confirmed-publica
  */
 import { describe, expect, it, vi } from 'vitest';
 import { assertionLifecycleUri, contextGraphMetaUri, canonicalGraphScopedAuthorSealFromAssertionSealV1 } from '@origintrail-official/dkg-core';
+import { withMaterializationLock } from '@origintrail-official/dkg-publisher';
 import type { ChainAdapter } from '@origintrail-official/dkg-chain';
 import { applyPublishedNamedKaVmLifecycle } from '../src/named-ka-vm-lifecycle.js';
 import { ConfirmedCatalogObligationErrorV1 } from '../src/confirmed-catalog-obligation-error.js';
@@ -141,6 +142,10 @@ describe('a confirmed publication and its catalog placement', () => {
       clock.now = 1_000;
       // The executor tail returns although its placement attempt has not ended.
       await fulfilledWithinV1(path.publisher.drainDetachedExecutions(), 'the executor tail');
+      // Confirm the real signer is still holding this exact VM lock when recovery joins.
+      await expect(withMaterializationLock(contextGraphMetaUri(CONTEXT_GRAPH_ID), asset.seal.kaUal!,
+        async () => undefined, { onBusy: () => { throw new Error('signing lock held'); } }))
+        .rejects.toThrow('signing lock held');
       // Recovery proves the transaction, observes the same confirmation again from the agent's
       // recovery finalizer, and writes the terminal record: one job reconciled.
       expect(await fulfilledWithinV1(path.publisher.recover(), 'the recovery pass')).toBe(1);

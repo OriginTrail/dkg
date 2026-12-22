@@ -110,7 +110,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
     await expectSharedNames(agent, retainedRoot, 1);
   }, 60_000);
 
-  it.each(['initial', 'update', 'restore', 'replay', 'partial', 'signature', 'staged', 'rejected', 'early-rejection', 'settled', 'draft-recovery', 'lagging', 'lagging-draft', 'duplicate'])('publishes the next named update after direct confirmation overtakes %s', async mode => {
+  it.each(['initial', 'update', 'restore', 'replay', 'partial', 'signature', 'staged', 'rejected', 'early-rejection', 'settled', 'settled-missing', 'draft-recovery', 'lagging', 'lagging-draft', 'duplicate'])('publishes the next named update after direct confirmation overtakes %s', async mode => {
     const agent = await createAgent('DirectOvertake');
     await registerGraph(agent, 'Overtaken creation');
     const name = 'direct-after-initial';
@@ -164,7 +164,8 @@ describe('rootless graph-scoped KA lifecycle', () => {
       }
       return remove(rows);
     }) : undefined;
-    const unstamped = mode === 'draft-recovery'
+    const skipStamp = mode === 'draft-recovery' || mode === 'settled-missing';
+    const unstamped = skipStamp
       ? vi.spyOn(agent.publisher, 'stampQueuedPublication').mockResolvedValueOnce(undefined) : undefined;
     const pending = processIntent(queue, intent);
     const payload = [{ ...quad, object: mode === 'restore' ? quad.object : '"direct"', graph: '' }];
@@ -185,7 +186,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
       : undefined;
     try {
       await vi.waitFor(() => expect(release).toBeDefined(), { timeout: 15000 });
-      if (mode === 'settled' || mode === 'draft-recovery' || lagging) {
+      if (mode === 'settled' || skipStamp || lagging) {
         // In the second case the draft opens during the paused confirmation,
         // then the queued tail stops before writing its named VM pointer.
         if (mode === 'settled' || lagging) {
@@ -194,7 +195,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
         }
         await agent.assertion.pullFrom(CG_ID, name, 'vm', { onConflict: 'replace' });
         await agent.assertion.write(CG_ID, name, [{ ...quad, object: '"edited before direct update"' }]);
-        if (mode === 'draft-recovery') {
+        if (skipStamp) {
           release?.();
           expect((await pending).processed?.status).toBe('finalized');
           unstamped?.mockRestore();
@@ -207,6 +208,22 @@ describe('rootless graph-scoped KA lifecycle', () => {
           const pendingConfirmation = { code: 'KA_VM_CONFIRMATION_PENDING', retryable: true };
           await expect(agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, name)).rejects.toMatchObject(pendingConfirmation);
           await expect(agent.publishFromFinalizedAssertion(CG_ID, name)).rejects.toMatchObject(pendingConfirmation);
+          const graph = contextGraphMetaUri(CG_ID);
+          const targetMetaGraphUri = 'urn:test:queued-confirmation';
+          const rows = await agent.store.query(
+            `CONSTRUCT { <${intent.kaUal}> ?p ?o } WHERE { GRAPH <${graph}> { <${intent.kaUal}> ?p ?o } }`);
+          if (rows.type !== 'quads' || !rows.quads.length) throw new Error('missing confirmation');
+          // Only the worker sees the target graph. Its guard must check both locations.
+          await agent.store.insert(rows.quads.map(row => ({ ...row, graph: targetMetaGraphUri })));
+          await agent.store.deleteByPattern({ graph, subject: intent.kaUal! });
+          try {
+            await expect(agent.publishQueuedKnowledgeAssetVmPublish(intent, {
+              quads: [{ ...quad, graph: '' }], publisherPeerId: 'queued-duplicate', targetMetaGraphUri,
+            })).rejects.toMatchObject(pendingConfirmation);
+          } finally {
+            await agent.store.insert(rows.quads.map(row => ({ ...row, graph })));
+            await agent.store.deleteByPattern({ graph: targetMetaGraphUri });
+          }
           expect(create).not.toHaveBeenCalled();
         } finally {
           create.mockRestore();
@@ -228,7 +245,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
           signature: { r: ethers.getBytes(sig.r), vs: ethers.getBytes(sig.yParityAndS) },
         },
       });
-      if (mode === 'settled') {
+      if (mode === 'settled' || mode === 'settled-missing') {
         // Confirm v2 after v1 reconciliation, before its final lifecycle check.
         const receipt = agent._writeQueuedKnowledgeAssetVmPublishReceipt.bind(agent);
         const barrier = vi.spyOn(agent, '_writeQueuedKnowledgeAssetVmPublishReceipt').mockImplementationOnce(async (...args) => {
@@ -237,7 +254,9 @@ describe('rootless graph-scoped KA lifecycle', () => {
         });
         const stamp = vi.spyOn(agent, '_stampQueuedKnowledgeAssetVmPublishedLifecycle');
         try {
-          await replayConfirmed(agent, intent, (await pending).processed);
+          const recovery = replayConfirmed(agent, intent, (await pending).processed);
+          if (skipStamp) await expect(recovery).rejects.toThrow('newer confirmation');
+          else await recovery;
           expect(barrier).toHaveBeenCalledOnce();
           expect(stamp).not.toHaveBeenCalled();
         } finally {
@@ -245,7 +264,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
           stamp.mockRestore();
         }
       }
-      const updateAttempt = mode === 'settled' ? undefined : attempt();
+      const updateAttempt = mode === 'settled' || mode === 'settled-missing' ? undefined : attempt();
       if (rejected) {
         await expect(updateAttempt).rejects.toThrow('direct update rejected before broadcast');
         release?.();
@@ -269,8 +288,8 @@ describe('rootless graph-scoped KA lifecycle', () => {
     }
     interrupt?.mockRestore();
     const { processed } = await pending;
-    if (mode === 'settled' || mode === 'draft-recovery' || lagging) {
-      if (mode === 'draft-recovery') {
+    if (mode === 'settled' || skipStamp || lagging) {
+      if (skipStamp) {
         await replayConfirmed(agent, intent, processed);
         const after = await agent.assertion.history(CG_ID, name);
         expect(after.memoryLayer).toBe(MemoryLayer.WorkingMemory);

@@ -48,8 +48,8 @@ export async function readConfirmedGraphKnowledgeAssetMetadataEnvelope(
 /** Preserve valid tentative state for consumers which do not require confirmation. */
 export async function readGraphKnowledgeAssetMetadataEnvelope(
   store: TripleStore,
-  input: { contextGraphId: string; ual: string },
+  input: { contextGraphId: string; ual: string; targetMetaGraphUri?: string },
 ): Promise<GraphKnowledgeAssetMetadataRead> {
-  const rows = await readGraphKnowledgeAssetMetadataRows(store, input.contextGraphId, input.ual);
+  const rows = await readGraphKnowledgeAssetMetadataRows(store, input.contextGraphId, input.ual, input.targetMetaGraphUri);
   return parseGraphKnowledgeAssetMetadataEnvelope(rows, input);
 }

@@ -25,7 +25,7 @@ import {
   knowledgeAssetLayerGraphUri,
 } from '@origintrail-official/dkg-core';
 import { GraphManager, OxigraphStore, PrivateContentStore, type Quad } from '@origintrail-official/dkg-storage';
-import { DKGPublisher, computeFlatKCRootV10, computeStructuredKCRootV10, computePrivateRootV10, assertionLifecycleWriteLockKey, readAssertionLifecycleCandidates } from '@origintrail-official/dkg-publisher';
+import { DKGPublisher, generateGraphKnowledgeAssetMetadata, readGraphKnowledgeAssetMetadataEnvelope, computeFlatKCRootV10, computeStructuredKCRootV10, computePrivateRootV10, assertionLifecycleWriteLockKey, readAssertionLifecycleCandidates } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { DKGAgent } from '../src/dkg-agent.js';
 import { applyPublishedNamedKaVmLifecycle } from '../src/named-ka-vm-lifecycle.js';
@@ -422,6 +422,27 @@ describe('GH#2958 enqueue refuses a seal that is not confirmed + 1 (typed, befor
     expect((await editAndFinalize(ka.agent, 'C')).assertionVersion).toBe('3');
     await share(ka.agent);
     expect((await enqueueIntent(ka.agent)).assertionVersion).toBe('3');
+  });
+
+  it('permits a chain publish after a completed local tentative publish', async () => {
+    const store = new OxigraphStore();
+    const agent = await makeAgent(store);
+    await agent.assertion.create(CG, NAME);
+    await draft(agent, 'first');
+    const seal = await finalize(agent);
+    await share(agent);
+    expect((await enqueueIntent(agent)).assertionVersion).toBe('1');
+
+    const scope = createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion);
+    await store.insert(generateGraphKnowledgeAssetMetadata({
+      contextGraphId: CG, ual: seal.kaUal, assertionVersion: scope.assertionVersion,
+      assertionGraph: knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory, scope),
+      merkleRoot: seal.merkleRoot, publicTripleCount: Number(seal.publicTripleCount), privateTripleCount: 0,
+      publisherPeerId: 'local', timestamp: new Date(0),
+    }, { status: 'tentative' }));
+    expect((await readGraphKnowledgeAssetMetadataEnvelope(store, { contextGraphId: CG, ual: seal.kaUal })).state)
+      .toBe('tentative');
+    expect((await enqueueIntent(agent)).assertionVersion).toBe('1');
   });
 
   it('admits a fresh mint but defers it when the same UAL has metadata and no named pointer', async () => {

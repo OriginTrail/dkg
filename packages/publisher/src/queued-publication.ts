@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { ASSERTION_SEAL_PREDICATES, type AssertionSeal, contextGraphMetaUri, MemoryLayer, type GraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
+import { resolveWithinAbort, ASSERTION_SEAL_PREDICATES, type AssertionSeal, contextGraphMetaUri, MemoryLayer, type GraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
 import { tryWithKeyedLocks, withKeyedLocks, swmKaWriteLockKey } from './keyed-lock.js';
 import { assertionLifecycleWriteLockKey } from './store-write-locks.js';
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
@@ -152,17 +152,10 @@ export async function preflight<T>(recovery: SupersededRecovery | undefined, rea
   recovery?.checkDeadline();
   const signal = recovery?.signal;
   if (!signal) return read();
-  let abort!: () => void;
-  const expired = new Promise<never>((_, reject) => {
-    abort = () => reject(signal.reason ?? new Error('Recovery deadline reached'));
-    signal.addEventListener('abort', abort, { once: true });
-  });
-  try {
-    signal.throwIfAborted();
-    return await Promise.race([read(), expired]);
-  } finally {
-    signal.removeEventListener('abort', abort);
-  }
+  // Some readers legitimately return null. Reserve the outer null for abort.
+  const result = await resolveWithinAbort(async () => ({ value: await read() }), signal);
+  if (!result) throw signal.reason ?? new Error('Recovery deadline reached');
+  return result.value;
 }
 
 interface SealRecord { seal: AssertionSeal; subject: string; quads: Quad[] }

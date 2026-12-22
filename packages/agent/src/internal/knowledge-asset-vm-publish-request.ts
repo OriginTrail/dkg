@@ -1,5 +1,5 @@
 import type { TripleStore } from '@origintrail-official/dkg-storage';
-import { KA_ID_PRED, VM_CURRENT_ASSERTION_PRED, RESERVED_UAL_PRED, readConfirmedGraphKnowledgeAssetMetadataEnvelope, type LiftJobTailStepObserver } from '@origintrail-official/dkg-publisher';
+import { KA_ID_PRED, VM_CURRENT_ASSERTION_PRED, RESERVED_UAL_PRED, readGraphKnowledgeAssetMetadataEnvelope, type LiftJobTailStepObserver } from '@origintrail-official/dkg-publisher';
 // SPDX-License-Identifier: Apache-2.0
 
 import { createHash } from 'node:crypto';
@@ -179,7 +179,7 @@ export async function resolveVmPredecessor(
   // pointer is still empty. In that gap even a v1 create needs proof of absence.
   if (namedRoot && BigInt(scope.assertionVersion) <= 1n) return namedRoot;
   const { ual } = scope;
-  const current = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(store, { contextGraphId, ual });
+  const current = await readGraphKnowledgeAssetMetadataEnvelope(store, { contextGraphId, ual });
   if (namedRoot) {
     // A direct update has no named tail to wait for. Bind the next update
     // to the confirmed predecessor even when its named pointer is behind.
@@ -188,8 +188,14 @@ export async function resolveVmPredecessor(
     const root = ethers.hexlify(current.envelope.merkleRoot).slice(2);
     if (root === namedRoot.toLowerCase().replace(/^0x/, '')) return namedRoot;
     if (binding.reservedUal === ual && binding.subGraphName === current.envelope.subGraphName) return root;
-  } else if (current.state === 'absent' && (!targetMetaGraphUri || (await readConfirmedGraphKnowledgeAssetMetadataEnvelope(
-    store, { contextGraphId, ual, targetMetaGraphUri })).state === 'absent')) return;
+  } else {
+    // A completed local-only v1 leaves a valid tentative record without a chain mint.
+    const canMint = (record: typeof current) => record.state === 'absent'
+      || (record.state === 'tentative' && binding.subGraphName === record.envelope.subGraphName
+        && BigInt(record.envelope.assertionVersion) === 1n && BigInt(scope.assertionVersion) === 1n);
+    if (canMint(current) && (!targetMetaGraphUri || canMint(await readGraphKnowledgeAssetMetadataEnvelope(
+      store, { contextGraphId, ual, targetMetaGraphUri })))) return;
+  }
   throw Object.assign(new Error(`The preceding VM confirmation for ${ual} is pending. Retry after its lifecycle is updated.`),
     { code: 'KA_VM_CONFIRMATION_PENDING', retryable: true });
 }

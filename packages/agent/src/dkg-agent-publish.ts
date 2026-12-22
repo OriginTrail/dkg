@@ -10,7 +10,7 @@ import { parseFinalizeGuard, readGuardedFinalizeLifecycle, requireFinalizeMatch 
 import { admitQueuedCatalogPublicationV1 } from './internal/queued-catalog-publication-admission.js';
 import { afterConfirmedGraphScopedVmPublishV1 } from './internal/confirmed-publish-tail.js';
 import { repairPublishedDescriptor, type PublishedDescriptorRepairInput } from './published-descriptor-repair.js';
-import { raceContextGraphBindingAgainstAbort } from './internal/context-graph-binding-abort.js';
+import { resolveWithinAbort } from '@origintrail-official/dkg-core';
 import { incompleteNamedKaLifecycleOwner } from './incomplete-named-ka-lifecycle.js';
 import { tryWithKeyedLocks, readConfirmedGraphKnowledgeAssetMetadataEnvelope, assertionLifecycleWriteLockKey, type PromoteExecutionAuthority } from '@origintrail-official/dkg-publisher';
 
@@ -4270,7 +4270,7 @@ export class PublishMethods extends DKGAgentBase {
     this: DKGAgent,
     request: KnowledgeAssetVmPublishRequest,
     onlyReplacement = false,
-  ): Promise<{ author: string; incomplete: boolean; preserveDraft?: boolean; inheritedRoots?: PublishedNamedKaVmLifecycleInput['inheritedRoots'] } | false> {
+  ): Promise<{ author: string; incomplete: boolean; missingVm?: boolean; preserveDraft?: boolean; inheritedRoots?: PublishedNamedKaVmLifecycleInput['inheritedRoots'] } | false> {
     const bareRoot = (value?: string | null): string | undefined => {
       const trimmed = value?.trim().toLowerCase();
       if (!trimmed) return undefined;
@@ -4308,7 +4308,7 @@ export class PublishMethods extends DKGAgentBase {
       // A replacement owns the mutable layers. Only repair the confirmed VM
       // pointer, and only for a name still bound to this exact asset.
       if (!request.kaUal || history.reservedUal !== request.kaUal || history.agentAddress !== agentAddress) return false;
-      return { author: history.agentAddress, incomplete: false, preserveDraft: true,
+      return { author: history.agentAddress, incomplete: false, missingVm: !liveVm, preserveDraft: true,
         inheritedRoots: liveWm === liveVm ? { wm: liveVm, swm: liveSwm === liveVm ? liveVm : undefined } : undefined };
     }
 
@@ -4326,7 +4326,7 @@ export class PublishMethods extends DKGAgentBase {
     if (!liveShareOperationId || liveShareOperationId !== request.shareOperationId.trim()) {
       return false;
     }
-    return { author: history.agentAddress, incomplete: false };
+    return { author: history.agentAddress, incomplete: false, missingVm: !liveVm };
   }
 
   async finalizeRecoveredQueuedKnowledgeAssetVmPublish(
@@ -4606,8 +4606,8 @@ export class PublishMethods extends DKGAgentBase {
       const lifecycleRepair = await tryWithKeyedLocks(this.writeLocks, [lifecycleKey], async () => {
         throwIfRecoveryDeadlineReached(signal);
         const stale = materialization === 'stale-target';
-        const lifecycleAuthor = await raceContextGraphBindingAgainstAbort(
-          this._resolveRecoveredKnowledgeAssetVmLifecycleAuthor(request, stale), signal);
+        const lifecycleAuthor = await resolveWithinAbort(
+          () => this._resolveRecoveredKnowledgeAssetVmLifecycleAuthor(request, stale), signal);
         throwIfRecoveryDeadlineReached(signal);
         if (lifecycleAuthor && (!stale || lifecycleAuthor.preserveDraft)) {
           const stamp = () => this._stampQueuedKnowledgeAssetVmPublishedLifecycle(
@@ -4627,13 +4627,17 @@ export class PublishMethods extends DKGAgentBase {
             throw Object.assign(new Error(`Named KA recovery will retry: ${reason}`), { code: KA_VM_RECOVERY_INCONSISTENT_CODE });
           };
           await withRecoveryVmRead(this.store, contextGraphMetaUri(contextGraphId), ual, async () => {
-            const current = await raceContextGraphBindingAgainstAbort(
-              readConfirmedGraphKnowledgeAssetMetadataEnvelope(this.store, { contextGraphId, ual }), signal);
+            const current = await resolveWithinAbort(
+              () => readConfirmedGraphKnowledgeAssetMetadataEnvelope(this.store, { contextGraphId, ual }), signal);
             throwIfRecoveryDeadlineReached(signal);
-            if (current.state !== 'confirmed' || current.envelope.subGraphName !== request.subGraphName
+            if (current?.state !== 'confirmed' || current.envelope.subGraphName !== request.subGraphName
               || !request.assertionVersion) return retry('cannot verify current VM publication');
             const version = BigInt(current.envelope.assertionVersion);
-            if (version > BigInt(request.assertionVersion)) return;
+            if (version > BigInt(request.assertionVersion)) {
+              // Replay through superseded recovery to install a missing first pointer.
+              if (lifecycleAuthor.missingVm) return retry('newer confirmation before first VM stamp');
+              return;
+            }
             if (version !== BigInt(request.assertionVersion) || ethers.hexlify(current.envelope.merkleRoot)
               !== ethers.hexlify(ethers.getBytes(recovered.materialization.merkleRoot))) return retry('VM confirmation changed');
             await stamp();

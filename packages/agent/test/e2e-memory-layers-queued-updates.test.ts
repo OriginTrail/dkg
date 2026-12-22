@@ -242,7 +242,7 @@ describe('queued named KA UPDATE retry [GH#2482]', () => {
     };
   }
 
-  it.each(['promoted', 'sealed', 'promoting', 'interrupted', 'editing', 'restored', 'predecessor'])('retains a %s v3 during delayed v2 cleanup and advances VM history', async phase => {
+  it.each(['promoted', 'sealed', 'promoting', 'interrupted', 'editing', 'restored', 'predecessor', 'same-content'])('retains a %s v3 during delayed v2 cleanup and advances VM history', async phase => {
     await withUpdateFixture({ label: 'late-v2-' + phase, accessPolicy: 'ownerOnly', sweep: true }, async (fixture) => {
       const { agent, cg, name, root, intent, queue, jobId, settlement } = fixture;
       const owner = intent.agentAddress ?? agent.defaultAgentAddress ?? agent.peerId;
@@ -268,7 +268,7 @@ describe('queued named KA UPDATE retry [GH#2482]', () => {
           await agent.store.deleteByPattern({ graph, subject: root, predicate: 'http://schema.org/name' });
         }
         await agent.assertion.write(cg, name, [
-          { subject: root, predicate: 'http://schema.org/name', object: phase === 'restored' ? '"v1"' : '"full v3"' },
+          { subject: root, predicate: 'http://schema.org/name', object: phase === 'restored' ? '"v1"' : phase === 'same-content' ? '"v2"' : '"full v3"' },
         ]);
         if (phase !== 'editing') expect((await agent.assertion.finalize(cg, name)).assertionVersion).toBe('3');
         if (phase === 'promoting') {
@@ -325,14 +325,18 @@ describe('queued named KA UPDATE retry [GH#2482]', () => {
           } finally {
             seam.mockRestore();
           }
-        } else if (phase === 'promoted' || phase === 'restored' || phase === 'predecessor') {
-          expect((await agent.assertion.promote(cg, name, { accessPolicy: 'ownerOnly' })).publishReady).toBe(true);
+        } else if (phase === 'promoted' || phase === 'restored' || phase === 'predecessor' || phase === 'same-content') {
+          expect((await agent.assertion.promote(cg, name, { accessPolicy: phase === 'same-content' ? 'public' : 'ownerOnly' })).publishReady).toBe(true);
           expect(await agent.publisher.hasSwmShareComplete(cg, name, owner)).toBe(true);
-          if (phase === 'predecessor') {
+          if (phase === 'predecessor' || phase === 'same-content') {
             // v2 is confirmed. The name still reports v1 until the paused cleanup resumes.
             const before = await agent.assertion.history(cg, name);
             expect(before.vmCurrentAssertion).toBe(intent.vmCurrentAssertion!.replace(/^0x/, ''));
             early = await agent.resolveFinalizedAssertionVmPublishIntent(cg, name);
+            if (phase === 'same-content') {
+              expect(early.sealMerkleRoot).toBe(intent.sealMerkleRoot);
+              expect(early.accessPolicy).toBe('public');
+            }
             expect(early.vmCurrentAssertion?.replace(/^0x/, '')).toBe(intent.sealMerkleRoot.slice(2));
             await expect(agent.preflightQueuedKnowledgeAssetVmPublishExecution(early))
               .resolves.toMatchObject({ action: 'execute' });
@@ -372,7 +376,7 @@ describe('queued named KA UPDATE retry [GH#2482]', () => {
         expect((await agent.assertion.finalize(cg, name)).assertionVersion).toBe('3');
       } else {
         expect(history.wmCurrentAssertion).toBeDefined();
-        expect(history.wmCurrentAssertion).not.toBe(v2);
+        if (phase !== 'same-content') expect(history.wmCurrentAssertion).not.toBe(v2);
       }
       if (phase === 'interrupted') {
         const graph = knowledgeAssetLayerGraphUri(cg, MemoryLayer.SharedWorkingMemory,
