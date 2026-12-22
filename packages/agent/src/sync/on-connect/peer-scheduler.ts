@@ -16,6 +16,11 @@ export type SyncOnConnectSchedulerInternalStage =
   | 'runner-finalizer'
   | 'scheduler-drain';
 
+export interface OrdinarySyncRequest {
+  readonly contextGraphIds: SyncOnConnectGraphScope;
+  readonly source: 'connect' | 'authority';
+}
+
 interface OrdinaryLane {
   readonly kind: 'ordinary';
   readonly handleSyncError: SyncOnConnectErrorHandler;
@@ -106,10 +111,10 @@ export class SyncOnConnectPeerScheduler<SelectedPlan> {
     remotePeer: string,
     handleSyncError: SyncOnConnectErrorHandler,
     delayMs: number,
-    contextGraphIds: SyncOnConnectGraphScope = null,
-    coverage: 'pending-only' | 'running-or-pending' = 'running-or-pending',
+    request: OrdinarySyncRequest = { source: 'connect', contextGraphIds: null },
   ): boolean {
     if (this.closed) return false;
+    const { contextGraphIds } = request;
     const existing = this.jobs.get(remotePeer);
     if (existing === undefined) {
       this.schedule(remotePeer, {
@@ -119,6 +124,10 @@ export class SyncOnConnectPeerScheduler<SelectedPlan> {
       }, delayMs);
       return true;
     }
+    // A running pass predates a new acceptance, but still covers a repeat
+    // connection. Do not let that repeat widen or take over a queued catch-up.
+    if (request.source === 'connect'
+      && syncOnConnectGraphScopeCovers(existing.startedOrdinaryScope, contextGraphIds)) return false;
     const pending = existing.pendingOrdinary;
     if (pending !== null) {
       const widened = widenSyncOnConnectGraphScope(pending.contextGraphIds, contextGraphIds);
@@ -131,8 +140,6 @@ export class SyncOnConnectPeerScheduler<SelectedPlan> {
       };
       return true;
     }
-    // A running plan predates this acceptance. Only a pending lane can cover it.
-    if (coverage === 'running-or-pending' && syncOnConnectGraphScopeCovers(existing.startedOrdinaryScope, contextGraphIds)) return false;
     existing.pendingOrdinary = {
       kind: 'ordinary',
       handleSyncError,

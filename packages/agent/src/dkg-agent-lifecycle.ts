@@ -248,7 +248,7 @@ import {
   type SyncOnConnectPeerOutcome,
 } from './sync/on-connect/sync-on-connect.js';
 import {
-  SyncOnConnectPeerScheduler,
+  SyncOnConnectPeerScheduler, type OrdinarySyncRequest,
 } from './sync/on-connect/peer-scheduler.js';
 import {
   captureSyncOnConnectAttempt,
@@ -3885,9 +3885,10 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     if (!this.networkAdmissionCoordinator.isAcceptedPeer(remotePeer)) {
       return false;
     }
-    const authorityScopeChanged = options.authorityCatchup !== undefined;
-    const coverage = authorityScopeChanged ? 'pending-only' : 'running-or-pending';
-    const ordinaryScope: SyncOnConnectGraphScope = options.authorityCatchup?.contextGraphIds ?? null;
+    const request: OrdinarySyncRequest = options.authorityCatchup === undefined
+      ? { source: 'connect', contextGraphIds: null }
+      : { source: 'authority', contextGraphIds: options.authorityCatchup.contextGraphIds };
+    const authorityScopeChanged = request.source === 'authority';
     if (authorityScopeChanged) this.peerSyncSession.clearBackoff(remotePeer);
     const now = Date.now();
     const disconnectBoundary = this.syncOnConnectDisconnectBoundary(remotePeer, now);
@@ -3913,47 +3914,28 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     }
 
     const scheduler = this.getSyncOnConnectPeerScheduler();
-    if (scheduler.has(remotePeer)) {
-      if (exactRecoveryPlan !== undefined) {
-        const enqueued = scheduler.enqueueSelected(
-          remotePeer,
-          handleSyncError,
-          delayMs,
-          exactRecoveryPlan,
-        );
-        if (enqueued) this.peerSyncSession.recordExactQueued(remotePeer, now);
-        return enqueued;
-      }
-      return selectedSwmRetryRequired
-        ? false
-        : scheduler.enqueueOrdinary(remotePeer, handleSyncError, delayMs, ordinaryScope, coverage);
+    const active = scheduler.has(remotePeer);
+    if (active) {
+      if (selectedSwmRetryRequired && exactRecoveryPlan === undefined) return false;
+    } else if (!authorityScopeChanged) {
+      const { lastQueued, backoff } = admissionState;
+      // Exact post-catalog recovery uses the dedicated cooldown above.
+      if (exactRecoveryPlan === undefined && lastQueued > disconnectBoundary
+        && now - lastQueued < CATCHUP_ON_CONNECT_COOLDOWN_MS) return false;
+      if (backoff && now < backoff.nextRetryAt) return false;
     }
 
-    const { lastQueued, backoff } = admissionState;
-    if (lastQueued > disconnectBoundary && now - lastQueued < CATCHUP_ON_CONNECT_COOLDOWN_MS) {
-      // One exact post-catalog recovery may arrive just after an ordinary
-      // timer completed. Its dedicated timestamp above permits that upgrade
-      // once while keeping subsequent periodic exact plans bounded.
-      if (exactRecoveryPlan === undefined && !authorityScopeChanged) return false;
-    }
-
-    if (!authorityScopeChanged && backoff && now < backoff.nextRetryAt) {
-      return false;
-    }
-
-    // A graph-scoped pass leaves the peer's other graphs unsynced, so it must
-    // not hold off the next whole-scope on-connect pass.
-    if (ordinaryScope === null || selectedSwmRetryRequired) {
+    const enqueued = selectedSwmRetryRequired
+      ? scheduler.enqueueSelected(remotePeer, handleSyncError, delayMs, exactRecoveryPlan)
+      : scheduler.enqueueOrdinary(remotePeer, handleSyncError, delayMs, request);
+    if (!enqueued) return false;
+    if (active) {
+      if (exactRecoveryPlan !== undefined) this.peerSyncSession.recordExactQueued(remotePeer, now);
+    } else if (request.contextGraphIds === null || selectedSwmRetryRequired) {
+      // A scoped pass must not delay a subsequent whole-peer pass.
       this.peerSyncSession.recordQueued(remotePeer, now, exactRecoveryPlan !== undefined);
     }
-    return selectedSwmRetryRequired
-      ? scheduler.enqueueSelected(
-        remotePeer,
-        handleSyncError,
-        delayMs,
-        exactRecoveryPlan,
-      )
-      : scheduler.enqueueOrdinary(remotePeer, handleSyncError, delayMs, ordinaryScope, coverage);
+    return true;
   }
 
   async attemptSyncFromPeerWithReconcilerAccounting(

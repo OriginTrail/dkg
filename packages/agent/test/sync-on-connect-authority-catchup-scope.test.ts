@@ -2,7 +2,7 @@ import { TEST_SNAPSHOT_STORAGE } from '../../../scripts/testing/snapshot-storage
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   contextGraphWorkspaceGraphUri,
   contextGraphWorkspaceMetaGraphUri,
@@ -19,6 +19,7 @@ import type {
   SyncPageFetchOptions,
   SyncPageResult,
 } from '../src/sync/requester/page-fetch.js';
+import { createIncompleteDurableSyncResult } from '../src/sync/durable-progress.js';
 import { DKGAgent } from '../src/index.js';
 import {
   allowAllNetworkAdmission,
@@ -136,11 +137,10 @@ describe('graph-scoped authority catch-up', () => {
     target.config.syncContextGraphs = [CHANGED_GRAPH, UNCHANGED_GRAPH];
     const errors: unknown[] = [];
     const onError = (_peer: string, error: unknown) => { errors.push(error); };
-    const durableGraphs = recorder(async (_id: string) => ({
-      result: { ...emptyDetailedSync({ completedPhases: 1 }), complete: true },
-    }));
-    (target as unknown as { syncDurableRecoveryContextGraph: unknown })
-      .syncDurableRecoveryContextGraph = durableGraphs;
+    const durableGraphs = vi.spyOn(target, 'syncDurableRecoveryContextGraph').mockResolvedValue({
+      outcome: 'terminal', slices: 1, safeOffset: 0, peerResults: [],
+      result: { ...createIncompleteDurableSyncResult(), completedPhases: 1, complete: true },
+    });
     let entered!: () => void, resume!: () => void;
     const planned = new Promise<void>(resolve => { entered = resolve; });
     const release = new Promise<void>(resolve => { resume = resolve; });
@@ -158,11 +158,12 @@ describe('graph-scoped authority catch-up', () => {
       expect(target.queueSyncFromPeerOnConnect(REMOTE_PEER, onError, 0, {
         authorityCatchup: { contextGraphIds: new Set([CHANGED_GRAPH]) },
       })).toBe(true);
+      expect(target.queueSyncFromPeerOnConnect(REMOTE_PEER, onError, 0)).toBe(false);
     } finally { resume(); }
     await whenPeerJobDone(target);
     expect(errors).toEqual([]);
     expect(scopes).toEqual([[CHANGED_GRAPH, UNCHANGED_GRAPH], [CHANGED_GRAPH]]);
-    expect(durableGraphs.calls.map(([id]) => id)).toEqual([CHANGED_GRAPH, UNCHANGED_GRAPH, CHANGED_GRAPH]);
+    expect(durableGraphs.mock.calls.map(([id]) => id)).toEqual([CHANGED_GRAPH, UNCHANGED_GRAPH, CHANGED_GRAPH]);
   });
 
   it('keeps a graph-scoped pass to its graphs even when one is listed by its wire id', async () => {

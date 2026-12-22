@@ -68,7 +68,7 @@ describe('sync-on-connect peer-job phase accounting', () => {
     const running = runner.runAutomaticSelectedThenOrdinary();
     await vi.waitFor(() => expect(runSelected).toHaveBeenCalledOnce());
     lifecycle.abort();
-    resolveSelected(completed({ reconcilerDisposition: 'retry', fresh: true, progress: true }));
+    resolveSelected(completed({ reconcilerDisposition: 'retry', fresh: false, progress: true }));
     await running;
     runner.finish();
     expect(acquireProbe).toHaveBeenCalledOnce();
@@ -168,6 +168,25 @@ describe('sync-on-connect peer-job phase accounting', () => {
     runner.finish();
 
     expect(commitAccounting).not.toHaveBeenCalled();
+  });
+
+  it.each(['retry', 'clear'] as const)('preserves only an owed retry after scoped local failure (%s)', async disposition => {
+    const failure = nonBackoffOrdinaryFailure();
+    const { runner, commitAccounting, resetBackoffBeforeRetry } = createRunner({
+      runOrdinary: async ids => {
+        if (ids !== null) throw failure;
+        return completed({ reconcilerDisposition: disposition, fresh: false, progress: false });
+      },
+    });
+    await runner.runAutomaticSelectedThenOrdinary();
+    await expect(runner.runAutomaticSelectedThenOrdinary(new Set(['a']))).rejects.toBe(failure);
+    runner.finish();
+    expect(resetBackoffBeforeRetry).not.toHaveBeenCalled();
+    if (disposition === 'retry') {
+      expect(commitAccounting).toHaveBeenCalledExactlyOnceWith({
+        reconcilerDisposition: 'retry', fresh: false, progress: false,
+      }, PROBE);
+    } else expect(commitAccounting).not.toHaveBeenCalled();
   });
 
   it('preserves selected retry when ordinary fails without accounting', async () => {

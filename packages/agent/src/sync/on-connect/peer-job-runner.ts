@@ -133,33 +133,15 @@ implements SyncOnConnectPeerJobRunner<SelectedPlan> {
     let entries: readonly SyncOnConnectPeerAccountingEntry<Probe>[] =
       this.accountingEntries;
     if (this.ordinaryFailedWithoutAccounting) {
-      // A later ordinary post-sync failure must not let an earlier selected
-      // result establish peer freshness/progress and suppress the next retry.
-      // Preserve a selected retry as bounded peer backoff, but normalize away
-      // its peer-level progress: the selected transfer owns that persisted
-      // terminal state and ordinary work still needs a prompt retry.
-      let selectedRetry: SyncOnConnectPeerAccountingEntry<Probe> | undefined;
-      for (let i = this.accountingEntries.length - 1; i >= 0; i -= 1) {
-        const entry = this.accountingEntries[i]!;
-        if (
-          entry.lane === 'selected'
-          && entry.outcome.reconcilerDisposition === 'retry'
-        ) {
-          selectedRetry = entry;
-          break;
-        }
-      }
-      entries = selectedRetry === undefined
-        ? []
-        : [{
-          lane: 'selected',
-          probe: selectedRetry.probe,
-          outcome: {
-            reconcilerDisposition: 'retry',
-            fresh: false,
-            progress: false,
-          },
-        }];
+      // Local maintenance failures cannot establish freshness or backoff.
+      // Preserve a transport retry already owed by either lane, once.
+      const retry = this.accountingEntries.slice().reverse().find(
+        entry => entry.outcome.reconcilerDisposition === 'retry',
+      );
+      entries = retry === undefined ? [] : [{
+        ...retry,
+        outcome: { reconcilerDisposition: 'retry', fresh: false, progress: false },
+      }];
     }
     const combined = combineSyncOnConnectPeerAccounting(entries);
     this.accountingEntries.length = 0;
