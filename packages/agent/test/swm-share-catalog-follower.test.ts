@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-import { encodeRootlessWorkspaceRequest, rootlessSharedMemoryGraph } from '../../publisher/test/_helpers/rootless-workspace.js';
+import { encodeRootlessWorkspaceRequest, rootlessSharedMemoryGraphFromWire } from '../../publisher/test/_helpers/rootless-workspace.js';
 import { createResolveCurrentWorkspaceGossipPayload } from '@origintrail-official/dkg-publisher';
-import { decodeWorkspacePublishRequest, createOperationContext, contextGraphDataUri, assertCanonicalDigest, assertContextGraphIdV1 } from '@origintrail-official/dkg-core';
+import { createOperationContext, contextGraphDataUri, assertCanonicalDigest, assertContextGraphIdV1 } from '@origintrail-official/dkg-core';
 import { multiaddr } from '@multiformats/multiaddr';
 import type { Rfc64PublicCatalogServiceV1 } from '../src/rfc64/public-catalog-service-v1.js';
 import type { DKGAgent } from '../src/index.js';
@@ -52,15 +52,36 @@ function catalog(agent: DKGAgent) {
     'acceptedPolicySnapshot' | 'announceCatalogHead' | 'requestCatalogHeadReplay'> }).rfc64PublicCatalogServiceV1;
 }
 
-it('keeps a requesting peer eligible for subgraph shares while replay stalls and after failure', async () => {
+async function waitForReplaySend(entered: Promise<void>, request: Promise<unknown>, timeoutMs = 5_000) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      entered,
+      request.then(() => { throw new Error('replay completed before outbound send'); }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('outbound replay did not start')), timeoutMs);
+      }),
+    ]);
+  } finally { clearTimeout(timer); }
+}
+
+it('bounds the wait when neither replay nor send settles', async () => {
+  const pending = new Promise<void>(() => {});
+  await expect(waitForReplaySend(pending, pending, 10)).rejects.toThrow('outbound replay did not start');
+  await expect(waitForReplaySend(pending, Promise.resolve())).rejects.toThrow('completed before outbound send');
+});
+
+it.each(['stalled', 'denied'] as const)('handles a %s catalog replay without leaking either test agent', async scenario => {
   const { startAgent, cleanup } = createRfc64RolloutAgentHarness();
   const entered = Promise.withResolvers<void>();
+  const nodes: DKGAgent['node']['libp2p'][] = [];
   let release!: () => void;
   const stalled = new Promise<void>(resolve => { release = resolve; });
   try {
     const activation = rfc64RolloutActivation('catalog');
     const responder = await startAgent({ name: 'share-responder', activation });
     const requester = await startAgent({ name: 'share-requester', activation });
+    nodes.push(responder.node.libp2p, requester.node.libp2p);
     for (const agent of [responder, requester]) {
       vi.spyOn(agent, 'prepareRfc64CatalogConnectionReplayV1').mockReturnValue(null);
       vi.spyOn(agent.networkAdmissionCoordinator, 'isAcceptedPeer').mockReturnValue(true);
@@ -106,7 +127,7 @@ it('keeps a requesting peer eligible for subgraph shares while replay stalls and
       await responder.awaitInFlightSubstrateFanOuts();
       const recipients = direct.mock.calls.filter(([, protocol]) => protocol === SHARE_PROTOCOL).map(([peer]) => peer);
       expect(recipients).toEqual(expected ? [requester.peerId] : []);
-      const graph = rootlessSharedMemoryGraph(contextGraphId, decodeWorkspacePublishRequest(bytes), 'reports');
+      const graph = rootlessSharedMemoryGraphFromWire(bytes);
       const applied = async () => {
         const result = await requester.store.query(`SELECT ?title WHERE { GRAPH <${graph}> {
           <${subject}> <http://schema.org/name> ?title } }`);
@@ -117,25 +138,40 @@ it('keeps a requesting peer eligible for subgraph shares while replay stalls and
       else await applied();
     }
     await report(1, false);
-    const failedReplay = expect(catalog(requester).requestCatalogHeadReplay({
+    if (scenario === 'denied') {
+      vi.spyOn(catalog(requester), 'requestCatalogHeadReplay').mockRejectedValueOnce(new Error('early denial'));
+    }
+    const replay = catalog(requester).requestCatalogHeadReplay({
       remotePeerId: responder.peerId, networkId, contextGraphId,
-    })).rejects.toThrow('remote peer could not complete the catalog-head replay request');
-    await entered.promise;
+    });
+    const requesterSettled = vi.fn();
+    void replay.then(requesterSettled, requesterSettled);
+    const starting = waitForReplaySend(entered.promise, replay);
+    if (scenario === 'denied') {
+      await expect(starting).rejects.toThrow('early denial');
+      return;
+    }
+    await starting;
     expect(announce).toHaveBeenCalledWith(expect.objectContaining({ peers: [requester.peerId] }));
     expect(queue).toHaveBeenCalledWith(requester.peerId, expect.objectContaining({ policyDigest: accepted.policyDigest }));
     const admission = queue.mock.results.at(-1)?.value;
     if (admission?.status !== 'admitted') throw new Error('expected admitted replay');
+    const completionSettled = vi.fn();
+    void admission.completion.then(completionSettled, completionSettled);
     await report(2, true);
+    expect(requesterSettled).not.toHaveBeenCalled();
+    expect(completionSettled).not.toHaveBeenCalled();
     release();
     await expect(admission.completion).resolves.toMatchObject({ announced: 0, failed: 1 });
     await expect(announce.mock.results.at(-1)?.value).resolves.toMatchObject({
       failedPeers: [{ peerId: requester.peerId }],
     });
-    await failedReplay;
+    await expect(replay).rejects.toThrow('remote peer could not complete the catalog-head replay request');
     await report(3, true);
   } finally {
     release();
     vi.restoreAllMocks();
     await cleanup();
+    for (const node of nodes) expect(node.status).toBe('stopped');
   }
 }, 30_000);
