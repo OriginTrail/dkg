@@ -472,6 +472,18 @@ describe('claimNext store sequence', () => {
     }
   });
 
+  it('opens the claim scan at a known expiry after another queue completed that lease', async () => {
+    const { queue, inner, setNow } = await seeded([{ id: 'short', state: 'running', leaseExpiresAt: NOW + 100 }]);
+    queue.workScheduling.attachScheduler({ onWorkAvailable() {} });
+    expect(await queue.claimNext('watcher')).toBeNull();
+    const writer = new TripleStoreAsyncPromoteQueue(inner, { now: () => NOW + 50, idGenerator: () => 'waiting' });
+    await writer.recordCommitMarker('short', 'other:short:t', 'swmInserted');
+    await writer.succeed('short', 'other:short:t', { promotedCount: 1, succeededAt: NOW + 50, gossipMessageSize: 100 });
+    await writer.enqueue(row({ id: 'waiting', state: 'queued' }).request);
+    setNow(NOW + 100);
+    expect((await queue.claimNext('watcher'))?.jobId).toBe('waiting');
+  });
+
   it('checks expiry inside the idle window with no intervening store write', async () => {
     const { queue, inner, setNow } = await seeded([{ id: 'short', state: 'running', leaseExpiresAt: NOW + 50 }]);
     queue.workScheduling.attachScheduler({ onWorkAvailable() {} });

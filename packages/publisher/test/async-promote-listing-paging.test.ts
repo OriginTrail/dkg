@@ -1022,6 +1022,14 @@ describe('the post-commit sweep reads only its candidates and decides them as be
         expect(await queue.recoverPostCommitFailures(observer)).toEqual([]);
       }
       expect(seen).toEqual(['first', 'second']);
+      const graph = DEFAULT_PROMOTE_CONTROL_GRAPH_URI;
+      await store.deleteByPattern({ subject, graph });
+      await queue.recoverPostCommitFailures(first);
+      await putShareRow(store, failed('disputed', 1));
+      await store.insert([{ subject, graph, predicate: PROMOTE_STATE, object: '"queued"' }]);
+      await queue.recoverPostCommitFailures(first);
+      await queue.recoverPostCommitFailures(second);
+      expect(seen).toEqual(['first', 'second', 'first']);
     });
 
     it('never lets subject A schedule a late B by naming B in its payload', async () => {

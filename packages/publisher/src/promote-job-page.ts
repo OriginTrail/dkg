@@ -82,6 +82,22 @@ export function promoteKeyQuery(graphUri: string, where: string[], read: Promote
   return `SELECT DISTINCT ?job ?enq WHERE { GRAPH <${graphUri}> { ${where.join(' ')} } } ORDER BY ?enq ?job LIMIT ${read.pageSize + 1}`;
 }
 
+export async function readPromoteKeyBindings(host: PromoteListingHost, where: string[], read: PromoteKeyRead) {
+  const query = promoteKeyQuery(host.graphUri, where, read);
+  // Limit distinct keys before expanding all of their terms. The marker
+  // narrows discovery only. A full policy check owns admission to this sweep.
+  const rows = expectBindings(await host.store.query(
+    `SELECT ?job ?enq ?state ?payload WHERE {
+       { ${query} }
+       GRAPH <${host.graphUri}> { ?job <${PROMOTE_STATE}> ?state ; <${PROMOTE_PAYLOAD}> ?payload . }
+     } ORDER BY ?enq ?job`,
+    controlStoreOptions('share', 'publisher.asyncPromote.recoverPostCommit'),
+  ));
+  const unique = rows.filter((row, index) =>
+    row.job !== rows[index - 1]?.job || row.enq !== rows[index - 1]?.enq);
+  return { ...promoteKeyPage(unique, read), rows };
+}
+
 function buildPayloadQuery(graphUri: string, jobIds: readonly string[]): string {
   return `SELECT ?job ?payload WHERE { GRAPH <${graphUri}> { VALUES ?job { ${jobIds.map((id) => `<${jobSubject(id)}>`).join(' ')} } ?job <${PROMOTE_PAYLOAD}> ?payload } }`;
 }

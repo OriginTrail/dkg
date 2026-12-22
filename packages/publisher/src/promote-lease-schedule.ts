@@ -41,7 +41,7 @@ export class PromoteLeaseSchedule {
   }
 
   plan(now: number, scheduled: boolean) {
-    const idle = scheduled && now < this.idleUntil;
+    const idle = scheduled && now < this.idleUntil && now < this.observedExpiry;
     return { idle, checkRunning: this.#needsRecovery(now, idle) };
   }
 

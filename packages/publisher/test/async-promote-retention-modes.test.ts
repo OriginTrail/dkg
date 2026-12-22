@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { OxigraphStore, StoreSchedulerBusyError, type TripleStore } from '@origintrail-official/dkg-storage';
 import { TripleStoreAsyncPromoteQueue } from '../src/async-promote-queue-impl.js';
 import { PromoteAdmissionAttempt, PromoteAdmissionCoordinator } from '../src/promote-admission.js';
+import { POST_COMMIT_ERRORS } from './_helpers/share-listing-models.js';
 import { jobSubject } from '../src/async-promote-queue-utils.js';
 import { ShareRetentionAdmissionUnavailableError, createShareRetention, type ShareRetentionBatchResult } from '../src/async-promote-retention.js';
 import { emptyClassCounts } from '../src/async-promote-retention-policy.js';
@@ -611,6 +612,19 @@ describe('the admission coordinator the sweep consults is the queue\'s own', () 
     await put(raw, mk('lost-ack-1', 'succeeded', {}, 10 * W));
     return { raw, store, queue };
   }
+  it('settles a lost admission before replaying two failed jobs for the same assertion', async () => {
+    const { raw, store, queue } = await lostAckQueue();
+    await raw.deleteByPattern({ subject: jobSubject('lost-ack-1'), graph: GRAPH });
+    const request = { contextGraphId: 'cg', assertionName: 'lost', agentAddress: AG, entities: 'all' };
+    const attempt = { count: 1, maxRetries: 5, lastError: POST_COMMIT_ERRORS.code };
+    await put(raw, mk('earlier', 'failed', { request, attempt }, 2 * W),
+      mk('lost-ack-1', 'failed', { request, attempt }, W));
+    expect(PromoteAdmissionCoordinator.for(store, GRAPH).hasPendingJob('lost-ack-1')).toBe(true);
+    const events = await queue.recoverPostCommitFailures();
+    expect(events.map(event => event.jobId)).toEqual(['earlier']);
+    expect(PromoteAdmissionCoordinator.for(store, GRAPH).hasPendingJob('lost-ack-1')).toBe(false);
+  });
+
   /** Another object over the same data: the coordinator of the queue's store object is not its coordinator. */
   const anotherObjectOver = (raw: TripleStore) => new Proxy(raw, { get(t, p) { const v = Reflect.get(t, p, t); return typeof v === 'function' ? v.bind(t) : v; } }) as TripleStore;
   const direct = (store: TripleStore, over: Record<string, unknown> = {}) =>

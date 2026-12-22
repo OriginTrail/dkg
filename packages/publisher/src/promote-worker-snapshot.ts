@@ -90,7 +90,8 @@ export function workerReads(store: TripleStore, graph: string, leases: PromoteLe
     for (const job of snapshot.jobs) work.observe(job);
     return { snapshot, finish };
   };
-  const recover = async ({ snapshot, finish }: Awaited<ReturnType<typeof read>>) => {
+  const scan = async (scope: 'running' | 'active') => {
+    const { snapshot, finish } = await read(scope);
     const summary: PromoteRecoverySummary = { reclaimed: 0, abandoned: 0 };
     if (snapshot.inspection.length) summary.inspection = snapshot.inspection;
     let next = Infinity;
@@ -103,7 +104,15 @@ export function workerReads(store: TripleStore, graph: string, leases: PromoteLe
     }
     const changed = summary.reclaimed + summary.abandoned > 0;
     finish(next, changed);
-    return { summary, changed };
+    return { summary, changed, snapshot };
   };
-  return { read, recover };
+  return {
+    running: () => scan('running'),
+    async candidates() {
+      const active = await scan('active');
+      // A recovery write invalidates the claim view. A fresh read must not
+      // publish a lease hint until it has itself been checked for expiry.
+      return active.changed ? (await read('active')).snapshot : active.snapshot;
+    },
+  };
 }

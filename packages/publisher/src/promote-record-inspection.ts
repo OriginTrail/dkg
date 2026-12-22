@@ -2,7 +2,7 @@
 import type { PromoteRecordInspection, PromoteInspectionObserver } from './async-promote-queue-types.js';
 
 const sources = { startup: 'recoverOnStartup', claim: 'claimNext', replay: 'recoverPostCommitFailures' } as const;
-type Collect = (records: readonly PromoteRecordInspection[], coverage?: 'running' | 'active') => void;
+type Collect = (records: readonly PromoteRecordInspection[], coverage: 'partial' | 'complete') => void;
 type Lane = 'claim' | 'replay' | 'startup';
 
 /** Keep evidence even when a later mutation rejects. Only delivery invokes user code. */
@@ -11,21 +11,17 @@ export class PromoteRecordInspections {
 
   async run<T>(lane: Lane, operation: (collect: Collect) => Promise<T>, observer?: PromoteInspectionObserver): Promise<T> {
     const records = new Map<string, PromoteRecordInspection>();
-    let inspected = lane === 'replay';
-    let broad = lane === 'replay';
-    let complete = false;
+    let coverage: 'partial' | 'complete' | undefined;
+    let succeeded = false;
     try {
-      const value = await operation((batch, coverage) => {
-        if (coverage === 'active') broad = true;
-        inspected = true;
+      const value = await operation((batch, scope) => {
+        if (coverage !== 'complete') coverage = scope;
         for (const record of batch) records.set(record.subject, record);
       });
-      // Only a completed scan of the whole lane may retire old reports.
-      complete = broad;
+      succeeded = true;
       return value;
     } finally {
-      // The operation owns the lock. All its holds have ended on both paths.
-      if (inspected) this.deliver(lane, records, complete, observer);
+      if (coverage) this.deliver(lane, records, succeeded && coverage === 'complete', observer);
     }
   }
 

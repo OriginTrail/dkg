@@ -1,9 +1,8 @@
-import { controlStoreOptions } from '@origintrail-official/dkg-storage';
 import type { PromoteRecordInspection, PromoteJob, PromotePostCommitRecoveryEvent } from './async-promote-queue-types.js';
-import { expectBindings, jobSubject, PROMOTE_STATE, PROMOTE_PAYLOAD, PROMOTE_ENQUEUED_AT, literal, comparePromoteJobs, postCommitRecoveryExhaustedReason, type PromoteReadyOrder } from './async-promote-queue-utils.js';
+import { jobSubject, PROMOTE_STATE, PROMOTE_PAYLOAD, PROMOTE_ENQUEUED_AT, literal, comparePromoteJobs, postCommitRecoveryExhaustedReason, type PromoteReadyOrder } from './async-promote-queue-utils.js';
 import { isAutomaticallyRecoverablePostCommitFailure } from './async-promote-recovery-policy.js';
 import { assessFailures, readConsistentFailures } from './promote-worker-snapshot.js';
-import { promoteKeyQuery, promoteKeyPage, type PromoteListingHost } from './promote-job-page.js';
+import { readPromoteKeyBindings, type PromoteListingHost } from './promote-job-page.js';
 import type { PromoteJobCursor } from './promote-list-cursor.js';
 import { PROMOTE_POST_COMMIT_FAILURE_CODE, PROMOTE_POST_COMMIT_FAILURE_MESSAGE } from './promote-replay-safety.js';
 
@@ -40,29 +39,17 @@ export const POST_COMMIT_SWEEP_PAGE_SIZE = 50;
 export const POST_COMMIT_MARKERS = [PROMOTE_POST_COMMIT_FAILURE_CODE, JSON.stringify(PROMOTE_POST_COMMIT_FAILURE_MESSAGE).slice(1, -1)] as const;
 async function discoveryPage(host: PromoteListingHost, pageSize: number, cursor?: PromoteJobCursor) {
   const read = { cursor, pageSize };
-  const query = promoteKeyQuery(host.graphUri, [
+  const { keys, next, rows } = await readPromoteKeyBindings(host, [
     `?job <${PROMOTE_STATE}> ?state ; <${PROMOTE_ENQUEUED_AT}> ?enq ; <${PROMOTE_PAYLOAD}> ?payload .`,
     `VALUES ?state { "failed" }`,
     `FILTER (${POST_COMMIT_MARKERS.map(text => `CONTAINS(STR(?payload), ${literal(text)})`).join(' || ')})`,
   ], read);
-  // Limit distinct keys before expanding all of their terms. The marker
-  // narrows discovery only. A full policy check owns admission to this sweep.
-  const rows = expectBindings(await host.store.query(
-    `SELECT ?job ?enq ?state ?payload WHERE {
-       { ${query} }
-       GRAPH <${host.graphUri}> { ?job <${PROMOTE_STATE}> ?state ; <${PROMOTE_PAYLOAD}> ?payload . }
-     } ORDER BY ?enq ?job`,
-    controlStoreOptions('share', 'publisher.asyncPromote.recoverPostCommit'),
-  ));
-  const unique = rows.filter((row, index) =>
-    row.job !== rows[index - 1]?.job || row.enq !== rows[index - 1]?.enq);
-  const { keys, next } = promoteKeyPage(unique, read);
   const records = assessFailures(keys.map(key => jobSubject(key.jobId)), rows);
   return { ...records, next };
 }
 
 export interface PostCommitSweepOps {
-  collect(records: readonly PromoteRecordInspection[]): void;
+  collect(records: readonly PromoteRecordInspection[], coverage: 'partial' | 'complete'): void;
   readonly backoff: (attemptCount: number) => number;
   /** Whether another active job owns the failed job's assertion (the in-hold conflict lookup). */
   ownedElsewhere(job: PromoteJob): Promise<boolean>;
@@ -76,8 +63,10 @@ export async function sweepPostCommitFailures(host: PromoteListingHost, ops: Pos
   do {
     cursor = await host.locked('sweepCandidates', async () => {
       const page = await discoveryPage(host, pageSize, cursor);
-      ops.collect(page.inspection);
+      ops.collect(page.inspection, page.next ? 'partial' : 'complete');
       for (const job of page.jobs) {
+        // Settle every consistent admission before ranking competing failures.
+        host.observe(job);
         if (found.has(job.jobId) || !isAutomaticallyRecoverablePostCommitFailure(job)) continue;
         found.set(job.jobId, { jobId: job.jobId, enqueuedAt: job.enqueuedAt, attempt: { nextRetryAt: job.attempt.nextRetryAt } });
       }
@@ -92,7 +81,7 @@ export async function sweepPostCommitFailures(host: PromoteListingHost, ops: Pos
     await host.locked('sweepDecisions', async () => {
       const now = host.now();
       const { jobs, inspection } = await readConsistentFailures(host.store, host.graphUri, turn.map(row => row.jobId));
-      ops.collect(inspection);
+      ops.collect(inspection, 'partial');
       for (const job of jobs) {
         host.observe(job);
         if (!isAutomaticallyRecoverablePostCommitFailure(job)) continue;
