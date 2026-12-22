@@ -11,13 +11,11 @@ All notable changes to the DKG V10 node are documented here. The format is based
   from 1 to 16. Before, they ran one after the other, however many clients
   the node served. A seller runs up to `marketplace.seller.parallelCalls`
   calls of one subscription at once for each service, also four by default,
-  and says so in its quotes. It runs fewer for a service with a small
-  `capacity`, and one at a time on llama.cpp unless the number is set. A
-  seller on an earlier release still gets one call at a time. Each call sets
-  aside the most it may cost before it is sent, so calls at once never pass a
-  service's budget or an access key's. One that does not fit only because of
-  the calls running waits for them instead of being refused. Where several
-  run at once, one access key never takes every place.
+  and says so in its quotes. A small `capacity` means fewer, and llama.cpp
+  stays at one unless both that number and the service's `capacity` are set.
+  A seller on an earlier release still gets one call at a time. Calls at once
+  never pass a service's budget or an access key's, and where several run at
+  once, one access key never takes every place. (#4349)
 
 ### Fixed
 
@@ -25,6 +23,10 @@ All notable changes to the DKG V10 node are documented here. The format is based
   takes, no longer counting its wait for the read graph while writes to
   the read graph's member graphs go first. On a node with steady writes,
   that wait alone kept its batches small. (#4296)
+- More than ten requests sent to a peer in the same instant on a new
+  connection closed it, and all of them were lost. That could happen when a
+  connection failed and the requests under way were sent again. A node now
+  takes up to 64 streams while it sets up its side of a connection. (#4349)
 - On Blazegraph, a read-graph build no longer copies a large member graph
   again because the count that ends its copy timed out. The build records
   that the count is due before it counts, and a later build starts with
