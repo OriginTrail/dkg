@@ -36,7 +36,7 @@ import {
   type Rfc64PublicCatalogReplayOverloadRetryV1,
   type Rfc64PublicCatalogTransportOptionsV1,
 } from '../src/rfc64/public-catalog-transport-v1.js';
-import { deferred } from './support/rfc64-control-object-store-fixtures.js';
+import { readinessHead, readinessTarget } from './_helpers/private-catalog-readiness-fixture.js';
 import { createRfc64CatalogAccessPolicyRegistryFixture } from './support/rfc64-catalog-access-policy-fixture.js';
 import { Rfc64CatalogReplaySnapshotChangedErrorV1 } from '../src/rfc64/catalog-replay-provider-contract-v1.js';
 
@@ -201,10 +201,10 @@ function requesterTransportForReplay(
 describe('RFC-64 author catalog transport v1', () => {
   it('stops a canceled announcement before outbound admission when a policy check settles late', async () => {
     const node = await startNode();
-    const announcement = await stageOpenCatalogHead(await openPersistence('late-policy'));
+    const announcement = { ...readinessTarget(readinessHead({ authorAddress: AUTHOR })), policyDigest: POLICY_DIGEST };
     const admitted = vi.fn(async () => false);
-    const checking = deferred();
-    const release = deferred();
+    const checking = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
     const transport = new Rfc64PublicCatalogTransportV1(new ProtocolRouter(node, { isPeerAccepted: admitted }), {
       controlObjects: { getVerifiedObject: async () => null },
       authorizeCatalogOperation: async () => {

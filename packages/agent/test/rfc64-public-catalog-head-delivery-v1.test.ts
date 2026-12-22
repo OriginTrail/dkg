@@ -4,7 +4,6 @@
  * failures, and one budget bounds a whole fan-out. The scope owner's rules and the lifecycle
  * have their own suites beside this one.
  */
-import { deferred } from './support/rfc64-control-object-store-fixtures.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -659,31 +658,52 @@ describe('RFC-64 catalog head delivery: one budget, bounded waves', () => {
   it('starts no send while too many sends of earlier fan-outs have not ended', async () => {
     vi.useFakeTimers();
     const { delivery, sends, outcomes, policyChecks, transportCalls } = harness({ maxAbandonedSends: 2 });
-    for (const version of [1, 3]) {
-      const check = deferred();
-      policyChecks.set('hung-a', check.promise);
-      policyChecks.set('hung-b', check.promise);
-      delivery.deliver({ announcement: head(String(version)), peers: ['hung-a', 'hung-b'] });
+    const expire = async (version: string, peers: string[]) => {
+      delivery.deliver({ announcement: head(version), peers });
       await vi.advanceTimersByTimeAsync(BUDGET_MS + RFC64_CATALOG_HEAD_FANOUT_ABORT_GRACE_MS_V1);
       await settle();
-      delivery.deliver({ announcement: head(String(version + 1)), peers: ['member'] });
-      await settle();
-      expect(outcomes[version]!.announcedPeers).toEqual([]);
-      expect(outcomes[version]!.failedPeers).toEqual([{
-        peerId: 'member',
-        error: 'RFC-64 catalog head sends of earlier fan-outs have not ended: no new send is started',
-      }]);
-      expect(transportCalls.slice(version - 1)).toEqual(['hung-a', 'hung-b']);
-      check.resolve();
-      await settle();
+    };
+    const blocked = async (version: string) => {
+      const start = transportCalls.length;
+      delivery.deliver({ announcement: head(version), peers: ['member'] });
+      await delivery.whenIdle();
+      expect(transportCalls.slice(start)).toEqual([]);
+      expect(outcomes.find(row => row.announcement.catalogVersion === version)).toMatchObject({
+        announcedPeers: [], failedPeers: [{
+          peerId: 'member',
+          error: 'RFC-64 catalog head sends of earlier fan-outs have not ended: no new send is started',
+        }],
+      });
+    };
+    for (const first of [1, 5]) {
+      const start = transportCalls.length;
+      const checks = ['a', 'b', 'c'].map(peer => {
+        const gate = Promise.withResolvers<void>();
+        policyChecks.set(peer, gate.promise);
+        return gate;
+      });
+      try {
+        await expire(String(first), ['a', 'b']);
+        await blocked(String(first + 1));
+        checks[0]!.resolve();
+        await settle();
+        await expire(String(first + 2), ['c']);
+        expect(transportCalls.slice(start)).toEqual(['a', 'b', 'c']);
+        await blocked(String(first + 3));
+      } finally {
+        for (const gate of checks) gate.resolve();
+        await settle();
+      }
       expect(sends).toEqual([]);
     }
-    delivery.deliver({ announcement: head('5'), peers: ['member'] });
+    const start = transportCalls.length;
+    delivery.deliver({ announcement: head('9'), peers: ['member'] });
     await delivery.whenIdle();
-    expect(transportCalls).toEqual(['hung-a', 'hung-b', 'hung-a', 'hung-b', 'member']);
-    expect(sends.map(({ peerId, version }) => [peerId, version])).toEqual([['member', '5']]);
-    expect(outcomes).toHaveLength(5);
-    expect(outcomes[4]).toMatchObject({ announcedPeers: ['member'], failedPeers: [] });
+    expect(transportCalls.slice(start)).toEqual(['member']);
+    expect(sends.map(({ peerId, version }) => [peerId, version])).toEqual([['member', '9']]);
+    expect(outcomes.find(row => row.announcement.catalogVersion === '9')).toMatchObject({
+      announcedPeers: ['member'], failedPeers: [],
+    });
     expect(delivery.pendingScopes).toBe(0);
   });
 
