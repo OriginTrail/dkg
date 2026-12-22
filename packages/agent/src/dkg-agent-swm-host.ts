@@ -5032,6 +5032,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
   ): ChainReconcilerDeps {
     const capturedCursor = execution?.identityCursor ?? target.cursor;
     const refusedReads = execution?.refusedReads;
+    const inventory = execution?.inventory ?? new VmInventoryPass(this.vmRegistrationHints);
     const isTargetCurrent = (): boolean => this.isVmReconcileTargetCurrent(
       localCgId,
       target,
@@ -5044,7 +5045,6 @@ export class SwmHostModeMethods extends DKGAgentBase {
       lifecycleGeneration,
       signal,
     );
-    const inventory = execution?.inventory ?? new VmInventoryPass(this.vmRegistrationHints);
     return {
       getKCCount: cg => inventory.read(cg, this.chain, DKGAgentBase.VM_RECONCILE_CONFIRMATION_DEPTH, () => {
         if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
