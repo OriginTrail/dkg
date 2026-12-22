@@ -7,6 +7,7 @@ import {
   type ContextGraphIdV1,
   type Digest32V1,
   type TimestampMsV1,
+  type PositiveDecimalU64V1, type DecimalU64V1,
 } from '@origintrail-official/dkg-core';
 import {
   OxigraphStore,
@@ -347,14 +348,30 @@ describe('RFC-64 local SWM catalog projection repair', () => {
     expect(observed.mostHeld).toBe(1);
   }, 60_000);
 
-  async function placementFixture() {
+  async function placementFixture(track2 = false) {
+    const autoPublish = { peers: [], catalogIssuerDelegationExpiresAt: '1893456000000' as TimestampMsV1 };
     const agent = await startRepairAgentV1({
       name: 'repair-scoped-completion',
-      autoPublish: {
-        peers: [],
-        catalogIssuerDelegationExpiresAt: '1893456000000' as TimestampMsV1,
-      },
+      ...(track2 ? {
+        activation: {
+          deploymentProfile: NATIVE_DEPLOYMENT, autoPublish,
+          bootstrap: { acceptedPublicPolicies: [{
+            policyEnvelope: unsignedOpenContextGraphPolicyEnvelopeV1(buildOpenOwnerContextGraphPolicyV1({
+              networkId: NETWORK_ID, contextGraphId: CONTEXT_GRAPH_ID, ownerAddress: AUTHOR,
+            })) as import('../src/dkg-agent-types.js').Rfc64PublicCatalogBootstrapPolicyV1['policyEnvelope'],
+            targets: [{ authorAddress: AUTHOR, providers: ['local-provider'] }],
+          }] },
+        },
+        beforeStart(instance) {
+          vi.spyOn(instance, 'synchronizeRfc64CatalogRolloutFromProvidersV1').mockResolvedValue(null);
+        },
+      } : { autoPublish }),
     });
+    if (track2) {
+      await agent.whenRfc64PublicCatalogBootstrapIdleV1();
+      await agent.closeRfc64PublicCatalogBootstrapV1();
+      await agent.closeRfc64SwmCatalogProjectionSupervisorV1();
+    }
     const privateContextGraphId =
       '0x1111111111111111111111111111111111111111/private-repair' as ContextGraphIdV1;
     const ordinaryContextGraphId =
@@ -384,16 +401,37 @@ describe('RFC-64 local SWM catalog projection repair', () => {
         ownershipTransitionDigest: null,
         authorAddress: AUTHOR,
         subGraphName: null,
-        era: '1' as const,
+        era: '1' as DecimalU64V1,
       }),
       assertionCoordinate: 'private-repair' as never,
-      assertionVersion: '1' as const,
+      assertionVersion: '1' as PositiveDecimalU64V1,
       kaUal: `did:dkg:otp:20430/${AUTHOR}/1` as never,
       sealDigest: `0x${'aa'.repeat(32)}` as Digest32V1,
     });
     await (agent as any).rfc64PersistenceV1.finalizedPrivatePlacementRepairs.put(repair);
     return { agent, repair, ordinaryContextGraphId };
   }
+
+  it('keeps private admission closed through standalone Track-2 bootstrap restart', async () => {
+    const { agent, repair } = await placementFixture(true);
+    const ctx = createOperationContext('system');
+    const store = (agent as any).rfc64PersistenceV1.finalizedPrivatePlacementRepairs;
+    const accept = vi.spyOn(agent, 'acceptRfc64CatalogAccessSnapshotV1');
+    const publish = vi.spyOn(agent as any, 'publishRfc64FinalizedPrivateCatalogPlacementV1')
+      .mockResolvedValue({ action: 'private-placement', status: 'applied' });
+    agent.startRfc64PublicCatalogBootstrapV1(ctx);
+    await agent.whenRfc64PublicCatalogBootstrapIdleV1();
+    expect(accept).toHaveBeenCalled();
+    const request = agent.requestRfc64FinalizedPrivateCatalogPlacementRepairV1({ repair });
+    expect(request.accepted).toBe(false);
+    await agent.whenRfc64SwmCatalogProjectionSupervisorIdleV1();
+    expect(publish).not.toHaveBeenCalled();
+    expect(store.list()).toContainEqual(repair);
+    agent.startRfc64SwmCatalogProjectionSupervisorV1(ctx);
+    await agent.whenRfc64SwmCatalogProjectionSupervisorIdleV1();
+    expect(publish).toHaveBeenCalledOnce();
+    expect(store.list()).not.toContainEqual(repair);
+  });
 
   it.each([true, false])('preserves ownership across queue refusal and admitted failure (closed=%s)', async closed => {
     const { agent, repair } = await placementFixture();
@@ -563,10 +601,10 @@ describe('RFC-64 local SWM catalog projection repair', () => {
         ownershipTransitionDigest: null,
         authorAddress: AUTHOR,
         subGraphName: null,
-        era: '1' as const,
+        era: '1' as DecimalU64V1,
       }),
       assertionCoordinate: 'policy-transition' as never,
-      assertionVersion: '1' as const,
+      assertionVersion: '1' as PositiveDecimalU64V1,
       kaUal: `did:dkg:otp:20430/${AUTHOR}/2` as never,
       sealDigest: `0x${'bb'.repeat(32)}` as Digest32V1,
     });

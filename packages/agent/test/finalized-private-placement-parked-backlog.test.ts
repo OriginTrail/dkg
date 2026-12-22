@@ -119,7 +119,7 @@ describe('a supervisor pass over a parked backlog', () => {
     await runtime.close();
   });
 
-  it('resumes a transient shutdown failure after its remaining cooldown without polling', async () => {
+  it.each([false, true])('resumes a restored cooldown once without polling (failed listing=%s)', async failRead => {
     vi.useFakeTimers();
     try {
       const n = node(backlogV1(1));
@@ -138,12 +138,40 @@ describe('a supervisor pass over a parked backlog', () => {
       await vi.advanceTimersByTimeAsync(3_999);
       expect(n.calls.place).toHaveBeenCalledOnce();
       expect(n.failures.get(key)).toEqual(saved);
+      const listings = n.state.listings;
+      if (failRead) n.calls.list.mockRejectedValueOnce(new Error('temporary queue failure'));
       await vi.advanceTimersByTimeAsync(1);
+      await n.owner.whenIdle();
+      expect(n.state.listings).toBe(listings + 1);
+      if (failRead) {
+        expect(n.calls.place).toHaveBeenCalledOnce();
+        await vi.advanceTimersByTimeAsync(4_999);
+        expect(n.state.listings).toBe(listings + 1);
+        await vi.advanceTimersByTimeAsync(1);
+      }
       await n.owner.whenIdle();
       expect(n.calls.place).toHaveBeenCalledTimes(2);
       expect(n.state.markers).toHaveLength(0);
+      const settled = n.state.listings;
+      expect(settled).toBe(listings + (failRead ? 2 : 1));
       await vi.advanceTimersByTimeAsync(10_000);
+      expect(n.state.listings).toBe(settled);
       expect(n.calls.place).toHaveBeenCalledTimes(2);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('leaves a fresh failure on the configured zero polling interval', async () => {
+    vi.useFakeTimers();
+    try {
+      const n = node(backlogV1(1));
+      n.full.clear();
+      n.calls.place.mockRejectedValueOnce(new Error('temporary placement failure'));
+      await n.pass();
+      expect(n.state.markers).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(n.state.listings).toBe(1);
+      expect(n.calls.place).toHaveBeenCalledOnce();
+      await n.owner.close();
     } finally { vi.useRealTimers(); }
   });
 

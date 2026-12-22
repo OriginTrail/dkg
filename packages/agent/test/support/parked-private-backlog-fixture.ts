@@ -107,6 +107,7 @@ export function parkedBacklogNodeV1(markers: Marker[], options: { full?: readonl
     ? catalogScopeDigestV1(repair.contextGraphId, repair.inventoryScope.era)
     : catalogScopeDigestV1(repair.contextGraphId, state.era));
   const calls = {
+    list: vi.fn(async () => state.markers),
     reconcile: vi.fn(async (): Promise<null> => null),
     authority: vi.fn((contextGraphId: string): FinalizedPlacementAuthorityV1 => {
       if (state.unavailable !== undefined) return { status: 'unavailable', error: state.unavailable };
@@ -136,7 +137,7 @@ export function parkedBacklogNodeV1(markers: Marker[], options: { full?: readonl
     readFinalizedPlacementAuthority: calls.authority,
     readRepairObservation: () => ({ kind: 'unavailable' }),
     listFinalizedPrivateRepairs: () => state.markers,
-    listFinalizedPrivateRepairsAsync: async () => { state.listings += 1; return state.markers; },
+    listFinalizedPrivateRepairsAsync: async () => { state.listings += 1; return calls.list(); },
     readPrivateFailure: calls.failureReads,
     writePrivateFailures: calls.failureWrites,
     repairFinalizedPrivatePlacement: completedPlacement(calls.place),

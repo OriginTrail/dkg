@@ -7,6 +7,8 @@ export class FinalizedPrivateRepairRetryV1 {
   #failure: PrivatePlacementFailureStateV1 | null = null;
   #restoredDeadline: number | null = null;
 
+  /** A fresh failure hands scheduling back to the configured retry loop. */
+  get restartWakeAtMs(): number | null { return this.parked ? null : this.#restoredDeadline; }
   get generation(): number { return this.#generation; }
   get consecutiveFailures(): number { return this.#failure?.consecutiveFailures ?? 0; }
   get nextAttemptAtMs(): number | null {

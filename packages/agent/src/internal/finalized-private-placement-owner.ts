@@ -408,11 +408,10 @@ export class FinalizedPrivatePlacementOwnerV1 {
       if (this.#options.fullCatalogs.park(key, repair, lane.decision.capacityScope)) { this.#waiters.release(key); continue; }
       if (entry.retry.parked) { this.#waiters.release(key); continue; }
       if (!entry.retry.eligible(Date.now())) {
-        // Resume a deferred first attempt once, even when periodic retries are
-        // disabled. Failures during this run retain the configured retry policy.
-        if (entry.attempts === 0) {
+        const due = entry.retry.restartWakeAtMs;
+        if (due !== null) {
           const id = repair.contextGraphId;
-          this.#restartWakes.set(id, Math.min(this.#restartWakes.get(id) ?? Infinity, entry.retry.nextAttemptAtMs ?? Infinity));
+          this.#restartWakes.set(id, Math.min(this.#restartWakes.get(id) ?? Infinity, due));
         }
         timing.cooldownSkipped(); this.#waiters.cooldownSkipped(key); continue;
       }
