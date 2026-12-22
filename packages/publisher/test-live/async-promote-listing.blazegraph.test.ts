@@ -192,6 +192,26 @@ describe('share queue paging (live Blazegraph)', () => {
     }
   }, 300_000);
 
+  it('leaves a disputed holder untouched and claims only the independent sibling', async () => {
+    const graph = graphOf('disputed-holder');
+    await seedShareRows(store, [
+      { id: 'ambiguous', state: 'queued', name: 'same' },
+      { id: 'blocked', state: 'queued', name: 'same' },
+      { id: 'free', state: 'queued' },
+    ], graph);
+    const subject = jobSubject('ambiguous');
+    await store.insert([{ subject, predicate: PROMOTE_STATE, object: JSON.stringify('running'), graph }]);
+    const read = () => store.query(`SELECT ?p ?o WHERE { GRAPH <${graph}> { <${subject}> ?p ?o } } ORDER BY ?p ?o`);
+    const before = await read();
+    const queue = queueFor(graph);
+    const reports: unknown[] = [];
+    expect((await queue.claimNext('worker', record => { reports.push(record); }))?.jobId).toBe('free');
+    expect(reports).toEqual([{ subject, reason: 'conflicting-states' }]);
+    expect(await queue.claimNext('worker')).toBeNull();
+    expect((await queue.getStatus('blocked'))?.state).toBe('queued');
+    expect(await read()).toEqual(before);
+  });
+
   it('lists a record with a second state triple once: SELECT DISTINCT with ORDER BY and LIMIT on a real engine', async () => {
     const graph = graphOf('duplicate-state');
     await seedShareRows(store, Array.from({ length: 7 }, (_, i): ShareRowSpec => ({ id: `d-${i}`, state: 'queued', enqueuedAt: NOW + i })), graph);

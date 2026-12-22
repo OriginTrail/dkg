@@ -336,13 +336,10 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
       if (this.paused) return null;
 
       const now = this.now();
-      const { idle, checkRunning } = this.leases.plan(now, !!this.workScheduler);
-      const leases = leaseReconciliation(this.store, this.graphUri, this.leases, now, {
-        ...this.recovery, collect: scan.collect, complete: scope => { if (scope === 'active') scan.complete(); },
-      });
-      const recovered = checkRunning && (await leases.recoverRunning()).changed;
-      if (idle && !recovered) return null;
-      const { jobs, holders } = await leases.candidates();
+      const leases = leaseReconciliation(this.store, this.graphUri, this.leases, now, this.recovery, scan);
+      const snapshot = await leases.candidates(!!this.workScheduler);
+      if (!snapshot) return null;
+      const { jobs, holders } = snapshot;
       const candidates = jobs.filter((j) => {
         if (!isSupportedPromoteFormat(j.formatVersion)) return false;
         if (j.state === 'queued') return true;
@@ -451,8 +448,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
   async recoverOnStartup(onInspection?: PromoteInspectionObserver): Promise<PromoteRecoverySummary> {
     return this.inspections.run('startup', scan => this.withMutationLock('recoverOnStartup', async () => {
       await this.ensureGraph();
-      const leases = leaseReconciliation(this.store, this.graphUri, this.leases, this.now(), { ...this.recovery, collect: scan.collect, complete: scan.complete });
-      return (await leases.recoverRunning()).summary;
+      return leaseReconciliation(this.store, this.graphUri, this.leases, this.now(), this.recovery, scan).startup();
     }), onInspection);
   }
 

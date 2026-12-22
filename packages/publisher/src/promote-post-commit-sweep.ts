@@ -49,7 +49,7 @@ export async function sweepPostCommitFailures(host: PromoteListingHost, ops: Pos
   do {
     cursor = await host.locked('sweepCandidates', async () => {
       const page = await readReplayDiscovery(host, pageSize, cursor);
-      ops.collect(page.inspection);
+      ops.collect(page.inspection, page.next ? 'replay-page' : 'replay-complete');
       for (const job of page.jobs) {
         // Settle every consistent admission before ranking competing failures.
         host.observe(job);
@@ -59,7 +59,6 @@ export async function sweepPostCommitFailures(host: PromoteListingHost, ops: Pos
       return page.next;
     });
   } while (cursor);
-  ops.complete();
   const candidates = [...found.values()].sort(comparePromoteJobs);
   // Decide: `pageSize` candidates per hold, in that order, each on the row as the hold reads it (a candidate that left the failed state since is not touched).
   const events: PromotePostCommitRecoveryEvent[] = [];
@@ -68,7 +67,7 @@ export async function sweepPostCommitFailures(host: PromoteListingHost, ops: Pos
     await host.locked('sweepDecisions', async () => {
       const now = host.now();
       const { jobs, inspection } = await readConsistentFailures(host.store, host.graphUri, turn.map(row => row.jobId));
-      ops.collect(inspection);
+      ops.collect(inspection, 'replay-page');
       for (const job of jobs) {
         host.observe(job);
         if (!isAutomaticallyRecoverablePostCommitFailure(job)) continue;

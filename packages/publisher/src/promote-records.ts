@@ -38,34 +38,48 @@ export function promoteRecordTerms(rows: readonly Record<string, string>[]) {
   return subjects;
 }
 
-export function matchesIndexedState(term: string, state: string) {
-  try { return JSON.parse(term) === state; } catch { return false; }
+// Structural validity does not imply a state that this worker understands.
+// Retention uses the structural job. Claim and replay require a known state.
+function decodeRecord(subject: string, { state, payload }: RecordValues) {
+  const parsed = classifyJobPayload(payload.kind === 'single' ? payload.term : undefined);
+  const structural = parsed.kind === 'job' ? parsed.job : undefined;
+  const conflict = state.kind === 'conflicting' ? 'conflicting-states' as const
+    : payload.kind === 'conflicting' ? 'conflicting-payloads' as const : undefined;
+  return { structural, known: knownPromoteJob(parsed), conflict,
+    subjectMatches: !!structural && subject === jobSubject(structural.jobId),
+    stateTerm: state.kind === 'single' ? state.term : undefined };
+}
+
+export function retentionRecord(subject: string, record: Terms) {
+  const { structural: job, conflict, subjectMatches, stateTerm } = decodeRecord(subject, recordValues(record));
+  let indexed = false;
+  if (job && !conflict && subjectMatches && stateTerm !== undefined) {
+    try { indexed = JSON.parse(stateTerm) === job.state; } catch { /* malformed index */ }
+  }
+  return { job, indexed };
 }
 
 function matchesWorkerState(term: string, state: string) {
   return term === state || term === literal(state);
 }
 
-// Retention needs structural jobs even when later writers use unknown states.
-export function assessPromoteRecord(subject: string, { state, payload }: RecordValues,
-  matches: (term: string, state: string) => boolean) {
-  const parsed = classifyJobPayload(payload.kind === 'single' ? payload.term : undefined);
-  const single = parsed.kind === 'job' ? parsed.job : undefined;
-  const reason: PromoteRecordInspection['reason'] | undefined =
-    state.kind === 'conflicting' ? 'conflicting-states'
-    : payload.kind === 'conflicting' ? 'conflicting-payloads'
-    : !single ? 'unreadable-payload'
-    : subject !== jobSubject(single.jobId) ? 'subject-mismatch'
-    : state.kind !== 'single' || !matches(state.term, single.state) ? 'state-mismatch' : undefined;
-  return { reason, single, parsed };
+export function workerRecord(subject: string, values: RecordValues) {
+  const { known: job, conflict, subjectMatches, stateTerm } = decodeRecord(subject, values);
+  const reason = conflict ?? (!job ? 'unreadable-payload'
+    : !subjectMatches ? 'subject-mismatch'
+    : stateTerm === undefined || !matchesWorkerState(stateTerm, job.state) ? 'state-mismatch' : undefined);
+  if (job && !reason) return { job };
+  const inspection: PromoteRecordInspection = { subject, reason: reason ?? 'unreadable-payload' };
+  return { inspection };
 }
 
-export function workerRecord(subject: string, values: RecordValues) {
-  const { parsed, reason } = assessPromoteRecord(subject, values, matchesWorkerState);
-  const job = knownPromoteJob(parsed);
-  if (!reason && job) return { job };
-  const inspection: PromoteRecordInspection = { subject,
-    reason: !job && reason !== 'conflicting-states' && reason !== 'conflicting-payloads'
-      ? 'unreadable-payload' : reason ?? 'unreadable-payload' };
-  return { inspection };
+/** Even an inconsistent subject can own work. Preserve every readable
+ * payload's lane if either the state index or a payload reports a holder. */
+export function claimRecord(subject: string, record: Terms) {
+  const decision = workerRecord(subject, recordValues(record));
+  const readable = decision.job ? [decision.job] : [...record.payloads]
+    .map(term => knownPromoteJob(classifyJobPayload(term))).filter(job => job !== null);
+  const held = record.states.has('running') || record.states.has(literal('running'))
+    || readable.some(job => job.state === 'running');
+  return { ...decision, holders: held ? readable : [] };
 }

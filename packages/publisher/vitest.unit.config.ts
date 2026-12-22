@@ -136,6 +136,7 @@ export default defineConfig({
       'test/async-promote-share-control-static.test.ts',
       'test/async-promote-share-lane-trace.test.ts',
       'test/async-promote-claim-order.test.ts',
+      'test/async-promote-post-commit-sweep.test.ts',
       'test/async-promote-retention.test.ts',
       'test/promote-job-retirement.test.ts',
       'test/async-promote-retention-holds.test.ts',

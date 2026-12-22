@@ -3,8 +3,7 @@ import type { PromoteRecordInspection, PromoteInspectionObserver } from './async
 
 const sources = { startup: 'recoverOnStartup', claim: 'claimNext', replay: 'recoverPostCommitFailures' } as const;
 export interface InspectionScan {
-  collect(records: readonly PromoteRecordInspection[]): void;
-  complete(): void;
+  collect(records: readonly PromoteRecordInspection[], coverage: 'running' | 'active' | 'replay-page' | 'replay-complete'): void;
 }
 type Alert = { reason: string };
 type Lane = 'claim' | 'replay' | 'startup';
@@ -19,8 +18,12 @@ export class PromoteRecordInspections {
     let succeeded = false;
     try {
       const value = await operation({
-        collect(batch) { for (const record of batch) records.set(record.subject, record); },
-        complete() { complete = true; },
+        collect(batch, coverage) {
+          for (const record of batch) records.set(record.subject, record);
+          // A running-only poll cannot clear earlier queued diagnostics.
+          if (coverage === 'active' || coverage === 'replay-complete'
+            || (coverage === 'running' && lane === 'startup')) complete = true;
+        },
       });
       succeeded = true;
       return value;

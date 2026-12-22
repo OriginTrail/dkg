@@ -1,10 +1,11 @@
 import { controlStoreOptions, type TripleStore } from '@origintrail-official/dkg-storage';
-import { promoteRecordTerms, recordValues, workerRecord } from './promote-records.js';
+import type { InspectionScan } from './promote-record-inspection.js';
+import { promoteRecordTerms, claimRecord } from './promote-records.js';
 import type { PromoteLeaseSchedule } from './promote-lease-schedule.js';
 import { countLeaseRecovery } from './async-promote-recovery-policy.js';
 import type { PromoteJob, PromoteRecordInspection, PromoteRecoverySummary } from './async-promote-queue-types.js';
 import { ACTIVE_PROMOTE_STATES, PROMOTE_PAYLOAD, PROMOTE_STATE, comparePromoteJobs,
-  expectBindings, literal, classifyJobPayload, knownPromoteJob } from './async-promote-queue-utils.js';
+  expectBindings, literal } from './async-promote-queue-utils.js';
 
 export async function readWorkerSnapshot(store: TripleStore, graphUri: string, scope: 'active' | 'running') {
   const states = scope === 'active' ? [...ACTIVE_PROMOTE_STATES] : ['running'];
@@ -30,11 +31,8 @@ export async function readWorkerSnapshot(store: TripleStore, graphUri: string, s
   const holders: PromoteJob[] = [];
   const recoverable: PromoteJob[] = [];
   for (const [subject, record] of subjects) {
-    const assessed = workerRecord(subject, recordValues(record));
-    const readable = assessed.job ? [assessed.job] : [...record.payloads].map(term => knownPromoteJob(classifyJobPayload(term)))
-      .filter((job): job is PromoteJob => job !== null);
-    if (record.states.has('running') || record.states.has(literal('running'))
-      || readable.some(job => job.state === 'running')) holders.push(...readable);
+    const assessed = claimRecord(subject, record);
+    holders.push(...assessed.holders);
     if (assessed.inspection) inspection.push(assessed.inspection);
     if (!assessed.job) continue;
     jobs.push(assessed.job);
@@ -44,17 +42,14 @@ export async function readWorkerSnapshot(store: TripleStore, graphUri: string, s
 }
 
 export interface RecoveryWork {
-  collect?(records: readonly PromoteRecordInspection[]): void;
-  complete?(scope: 'active' | 'running'): void;
   observe(job: PromoteJob): void;
   recover(job: PromoteJob, now: number): Promise<'reclaimed' | 'abandoned' | 'pending'>;
 }
 
-export function leaseReconciliation(store: TripleStore, graph: string, leases: PromoteLeaseSchedule, now: number, work: RecoveryWork) {
+export function leaseReconciliation(store: TripleStore, graph: string, leases: PromoteLeaseSchedule, now: number, work: RecoveryWork, scan: InspectionScan) {
   const read = async (scope: 'active' | 'running') => {
     const snapshot = await readWorkerSnapshot(store, graph, scope);
-    work.collect?.(snapshot.inspection);
-    work.complete?.(scope);
+    scan.collect(snapshot.inspection, scope);
     for (const job of snapshot.jobs) work.observe(job);
     return snapshot;
   };
@@ -76,8 +71,12 @@ export function leaseReconciliation(store: TripleStore, graph: string, leases: P
     return { summary, changed, snapshot };
   };
   return {
-    recoverRunning: () => reconcile('running'),
-    async candidates() {
+    startup: async () => (await reconcile('running')).summary,
+    async candidates(scheduled: boolean) {
+      const { idle, checkRunning } = leases.plan(now, scheduled);
+      // Recover due jobs before risking a timeout in the broader scan.
+      const recovered = checkRunning && (await reconcile('running')).changed;
+      if (idle && !recovered) return null;
       const active = await reconcile('active');
       // A recovery write invalidates the claim view. A fresh read must not
       // publish a lease hint until it has itself been checked for expiry.

@@ -503,11 +503,18 @@ describe('claimNext store sequence', () => {
     expect(revision.stable).toBe(true);
     expect(late.inner.getWriteRevision(DEFAULT_PROMOTE_CONTROL_GRAPH_URI)).toEqual(revision);
     early.setNow(NOW + 50);
-    expect(await early.queue.claimNext('first-worker')).toMatchObject({
-      jobId: 'first', state: 'running', lease: { workerId: 'first-worker' },
-    });
     late.setNow(NOW + 50);
-    expect(await late.queue.claimNext('late-worker')).toBeNull();
+    const query = early.recorder.store.query.bind(early.recorder.store);
+    early.recorder.store.query = async (sparql, options) => {
+      if (options?.source === 'publisher.asyncPromote.claimNext.candidates') throw new Error('candidate timeout');
+      return query(sparql, options);
+    };
+    try {
+      await expect(early.queue.claimNext('first-worker')).rejects.toThrow('candidate timeout');
+      expect((await early.queue.getStatus('first'))?.state).toBe('queued');
+      expect((await late.queue.getStatus('second'))?.state).toBe('running');
+      expect(await late.queue.claimNext('late-worker')).toBeNull();
+    } finally { early.recorder.store.query = query; }
   });
 
   it.each([false, true])('bounds idle process-local queries and respects lease deadlines, lease=%s', async lease => {
