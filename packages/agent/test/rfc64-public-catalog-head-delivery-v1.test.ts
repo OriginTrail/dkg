@@ -658,50 +658,61 @@ describe('RFC-64 catalog head delivery: one budget, bounded waves', () => {
   it('starts no send while too many sends of earlier fan-outs have not ended', async () => {
     vi.useFakeTimers();
     const { delivery, sends, outcomes, policyChecks, transportCalls } = harness({ maxAbandonedSends: 2 });
-    const expire = async (version: string, peers: string[]) => {
-      delivery.deliver({ announcement: head(version), peers });
+    let version = 0;
+    const nextHead = () => head(String(++version));
+    const expire = async (peers: string[]) => {
+      delivery.deliver({ announcement: nextHead(), peers });
       await vi.advanceTimersByTimeAsync(BUDGET_MS + RFC64_CATALOG_HEAD_FANOUT_ABORT_GRACE_MS_V1);
       await settle();
     };
-    const blocked = async (version: string) => {
+    const expectSaturated = async () => {
+      const announcement = nextHead();
       const start = transportCalls.length;
-      delivery.deliver({ announcement: head(version), peers: ['member'] });
+      delivery.deliver({ announcement, peers: ['member'] });
       await delivery.whenIdle();
       expect(transportCalls.slice(start)).toEqual([]);
-      expect(outcomes.find(row => row.announcement.catalogVersion === version)).toMatchObject({
+      expect(outcomes.find(row => row.announcement.catalogVersion === announcement.catalogVersion)).toMatchObject({
         announcedPeers: [], failedPeers: [{
           peerId: 'member',
           error: 'RFC-64 catalog head sends of earlier fan-outs have not ended: no new send is started',
         }],
       });
     };
-    for (const first of [1, 5]) {
+    async function exerciseSlotRecovery() {
       const start = transportCalls.length;
-      const checks = ['a', 'b', 'c'].map(peer => {
+      const holdPolicyCheck = (peer: string) => {
         const gate = Promise.withResolvers<void>();
         policyChecks.set(peer, gate.promise);
-        return gate;
-      });
+        return gate.resolve;
+      };
+      const releaseFirst = holdPolicyCheck('a');
+      const releaseSecond = holdPolicyCheck('b');
+      const releaseReplacement = holdPolicyCheck('c');
       try {
-        await expire(String(first), ['a', 'b']);
-        await blocked(String(first + 1));
-        checks[0]!.resolve();
+        await expire(['a', 'b']);
+        await expectSaturated();
+        releaseFirst();
         await settle();
-        await expire(String(first + 2), ['c']);
+        await expire(['c']);
         expect(transportCalls.slice(start)).toEqual(['a', 'b', 'c']);
-        await blocked(String(first + 3));
+        await expectSaturated();
       } finally {
-        for (const gate of checks) gate.resolve();
+        releaseFirst();
+        releaseSecond();
+        releaseReplacement();
         await settle();
       }
       expect(sends).toEqual([]);
     }
+    await exerciseSlotRecovery();
+    await exerciseSlotRecovery();
     const start = transportCalls.length;
-    delivery.deliver({ announcement: head('9'), peers: ['member'] });
+    const announcement = nextHead();
+    delivery.deliver({ announcement, peers: ['member'] });
     await delivery.whenIdle();
     expect(transportCalls.slice(start)).toEqual(['member']);
-    expect(sends.map(({ peerId, version }) => [peerId, version])).toEqual([['member', '9']]);
-    expect(outcomes.find(row => row.announcement.catalogVersion === '9')).toMatchObject({
+    expect(sends.map(({ peerId, version }) => [peerId, version])).toEqual([['member', announcement.catalogVersion]]);
+    expect(outcomes.find(row => row.announcement.catalogVersion === announcement.catalogVersion)).toMatchObject({
       announcedPeers: ['member'], failedPeers: [],
     });
     expect(delivery.pendingScopes).toBe(0);
