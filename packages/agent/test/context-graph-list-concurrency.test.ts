@@ -57,18 +57,20 @@ describe('context graph list row concurrency', () => {
     const rows = ['a', 'b', 'c', 'd', 'fast'].map(id => ({ id, callerInvolved: false }));
     const approvals = new Map(rows.map(row => [row.id, CALLER_ADDRESS]));
     let active = 0, peak = 0;
-    const listing = new ListingJoinState({
-      readRequesterJoinRequestState: async id => {
+    const owner = {
+      localApprovedAgentByCG: approvals,
+      readRequesterJoinRequestState: async (id: string) => {
         peak = Math.max(peak, ++active);
         if (id !== 'fast') await new Promise(resolve => setTimeout(resolve, 110));
         active--;
         return { status: 'approved', requestGeneration: '1' };
       },
-      getOwnCgMetaFacts: async id => projectedMeta(id),
-    }, 2);
+      getOwnCgMetaFacts: async (id: string) => projectedMeta(id),
+    };
+    const listing = new ListingJoinState(owner, 2);
     try {
       for (let pass = 0; pass < 3; pass++) {
-        const read = listing.enrich(approvals, rows, CALLER_ADDRESS, 100);
+        const read = listing.enrich(rows, CALLER_ADDRESS, 100);
         await vi.advanceTimersByTimeAsync(100);
         const { annotated, complete } = await read;
         expect(complete).toBe(false);
@@ -78,6 +80,49 @@ describe('context graph list row concurrency', () => {
         await vi.advanceTimersByTimeAsync(10);
       }
       expect(peak).toBe(2);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('keeps the original projection deadline and prioritizes the unfinished graph on the next matching list', async () => {
+    vi.useFakeTimers();
+    const cap = DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_CONCURRENCY;
+    const budget = DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_BUDGET_MS;
+    const ids = IDS.slice(0, cap + 1);
+    const last = ids.at(-1)!;
+    const starts: string[] = [];
+    let first = 0;
+    const host = {
+      contextGraphMetaProjection: { listDeclaredContextGraphIds: async () => ids },
+      subscribedContextGraphs: new Map(), wireIdToLocalCgId: new Map(), onChainContextGraphFacts: new Map(),
+      store: { listGraphsByPrefix: async () => [] },
+      getCgMeta: async (id: string) => ({ ...projectedMeta(id), accessPolicy: 'public' }),
+      curatorDidMatchesChecksumAgent: () => false, callerIsAllowlistedAgentParticipant: async () => false,
+      localApprovedAgentByCG: new Map(ids.map(id => [id, CALLER_ADDRESS])),
+      readRequesterJoinRequestState: async (id: string, _address: string, signal: AbortSignal) => {
+        if (!starts.length) first = performance.now();
+        starts.push(id);
+        await new Promise<void>(resolve => {
+          const timer = setTimeout(resolve, Math.ceil(budget * 0.75));
+          signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+        });
+        return { status: 'approved', requestGeneration: '1' };
+      },
+      getOwnCgMetaFacts: async (id: string) => projectedMeta(id),
+    };
+    try {
+      for (const namedOnly of [false, true, false]) {
+        starts.length = 0;
+        const pending = ContextGraphResolveMethods.prototype.listContextGraphsFromProjection.call(
+          host as never, { callerAgentAddress: CALLER_ADDRESS, filter: { namedOnly } });
+        await vi.runAllTimersAsync();
+        const rows = await pending;
+        expect(performance.now() - first).toBe(budget);
+        expect(starts).toHaveLength(ids.length);
+        expect(rows.map(row => row.id)).toEqual(ids);
+        expect(rows.filter(row => row.joinState).map(row => row.id)).toEqual(ids.filter(id => id !== starts.at(-1)));
+        if (namedOnly) expect(starts[0]).toBe(ids[0]);
+      }
+      expect(starts[0]).toBe(last);
     } finally { vi.useRealTimers(); }
   });
 
@@ -109,15 +154,20 @@ describe('context graph list row concurrency', () => {
     expect(probe.peak()).toBeGreaterThan(1);
     expect(probe.peak()).toBeLessThanOrEqual(DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_CONCURRENCY);
 
-    const failing = {
-      ...fakeAgent,
-      callerIsAllowlistedAgentParticipant: async (id: string) => {
-        if (id === IDS[0]) throw new Error('membership storage failed');
-        return new Promise<never>(() => {});
-      },
-    };
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const membership = vi.fn(async (id: string) => {
+      if (id === IDS[0]) throw new Error('membership storage failed');
+      await held;
+      return false;
+    });
+    const failing = { ...fakeAgent, callerIsAllowlistedAgentParticipant: membership };
     await expect(ContextGraphResolveMethods.prototype.listContextGraphsFromProjection.call(
       failing as never, { callerAgentAddress: CALLER_ADDRESS })).rejects.toThrow('membership storage failed');
+    const started = membership.mock.calls.length;
+    release();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(membership).toHaveBeenCalledTimes(started);
 
     const requests = vi.fn(() => new Promise<never>(() => {}));
     const blocked = Object.assign(fakeAgent, {
@@ -183,7 +233,10 @@ describe('context graph list row concurrency', () => {
       await list();
       expect(errors).toHaveLength(cap);
       expect(errors[0]).toMatchObject({ code: 'OXIGRAPH_WORKER_OP_TIMEOUT' });
-      expect(trace.mock.calls.filter(([q, options]) => q.includes('SELECT ?status ?generation') && options?.signal)).toHaveLength(cap);
+      const pattern = phase === 'requester' ? 'SELECT ?status ?generation' : 'SELECT ?p ?o WHERE';
+      const owned = trace.mock.calls.filter(([q, options]) => q.includes(pattern) && options?.signal && options.workerReadDrain);
+      expect(owned).toHaveLength(cap);
+      expect(held.every(message => !('workerReadDrain' in (message as { args: object[] }).args[1]!))).toBe(true);
       await list();
       expect(held).toHaveLength(cap);
       intercept.mockRestore();
@@ -258,7 +311,9 @@ describe('context graph list row concurrency', () => {
     }
   });
 
-  it.each([false, true])('shares a legacy join deadline after membership checks (stalled %s)', async stalled => {
+  it.each(['complete', 'blocked', 'staggered'])('shares a legacy join deadline after membership checks (%s)', async mode => {
+    const stalled = mode !== 'complete';
+    const cap = DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_CONCURRENCY;
     vi.useFakeTimers();
     const probe = concurrencyProbe();
     let releaseGate!: () => void;
@@ -267,8 +322,12 @@ describe('context graph list row concurrency', () => {
     const read = vi.fn(async () => {
       if (stalled) {
         started ??= performance.now();
-        vi.setSystemTime(Date.now() - 60_000);
-        await gate;
+        if (mode === 'staggered' && read.mock.calls.length <= cap) {
+          await new Promise(resolve => setTimeout(resolve, DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_BUDGET_MS - 10));
+        } else {
+          vi.setSystemTime(Date.now() - 60_000);
+          await gate;
+        }
       }
       return { status: 'approved', requestGeneration: '1' };
     });
@@ -310,8 +369,8 @@ describe('context graph list row concurrency', () => {
       const result = await list;
       if (stalled) expect(performance.now() - started!).toBe(DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_BUDGET_MS);
       expect(result.rows).toHaveLength(IDS.length);
-      expect(read).toHaveBeenCalledTimes(stalled ? DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_CONCURRENCY : IDS.length);
-      expect(result.rows.filter((row: { joinState?: string }) => row.joinState)).toHaveLength(stalled ? 0 : IDS.length);
+      expect(read).toHaveBeenCalledTimes(mode === 'staggered' ? 2 * cap : stalled ? cap : IDS.length);
+      expect(result.rows.filter((row: { joinState?: string }) => row.joinState)).toHaveLength(mode === 'staggered' ? cap : stalled ? 0 : IDS.length);
       expect(result.cacheable).toBe(!stalled);
     } finally {
       releaseGate();

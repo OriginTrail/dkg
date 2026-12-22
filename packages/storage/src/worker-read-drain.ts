@@ -1,25 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
-import { AsyncLocalStorage } from 'node:async_hooks';
+/** Explicit parent-thread ownership. Only queries passed this tracker hold the caller's slot. */
+export type WorkerReadDrain = () => () => void;
 
-// Storage decorators may compose cancellation signals. The read scope follows
-// the operation through dispatch independently of its cancellation strategy.
-const scopes = new AsyncLocalStorage<{ open: boolean; pending: Promise<void>[] }>();
-
-export async function withWorkerReadDrain<T>(read: () => Promise<T>): Promise<T> {
-  const scope = { open: true, pending: [] as Promise<void>[] };
+export async function withWorkerReadDrain<T>(read: (track: WorkerReadDrain) => Promise<T>): Promise<T> {
+  const pending: Promise<void>[] = [];
+  let open = true;
   try {
-    return await scopes.run(scope, read);
+    return await read(() => {
+      if (!open) throw new Error('Worker read drain is closed');
+      let retire!: () => void;
+      pending.push(new Promise<void>(resolve => { retire = resolve; }));
+      return retire;
+    });
   } finally {
-    scope.open = false;
-    await Promise.all(scope.pending);
+    open = false;
+    await Promise.all(pending);
   }
-}
-
-/** Called at dispatch, after any respawn wait. Retired by reply, exit or failed post. */
-export function registerWorkerRead(): (() => void) | undefined {
-  const scope = scopes.getStore();
-  if (!scope?.open) return;
-  let retire!: () => void;
-  scope.pending.push(new Promise<void>(done => { retire = done; }));
-  return retire;
 }

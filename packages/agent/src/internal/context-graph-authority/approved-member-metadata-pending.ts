@@ -28,7 +28,7 @@ import {
   DKG_ONTOLOGY,
   type OperationContext,
 } from '@origintrail-official/dkg-core';
-import type { Quad } from '@origintrail-official/dkg-storage';
+import type { Quad, WorkerReadDrain } from '@origintrail-official/dkg-storage';
 
 import { hasAuthoritativePrivateMetaDefinition } from '../../context-graph-private-meta-proof.js';
 import { hasAuthoritativePublicMetaDefinition } from '../../context-graph-public-meta-proof.js';
@@ -51,7 +51,7 @@ interface ApprovedMemberMetadataAgent {
     info(ctx: OperationContext, message: string): void;
     warn(ctx: OperationContext, message: string): void;
   };
-  readRequesterJoinRequestState(contextGraphId: string, agentAddress: string, resultGuard?: AbortSignal): Promise<{
+  readRequesterJoinRequestState(contextGraphId: string, agentAddress: string, resultGuard?: AbortSignal, workerReadDrain?: WorkerReadDrain): Promise<{
     readonly requestGeneration: string;
     readonly status: string;
     readonly curatorPeerId?: string;
@@ -63,7 +63,7 @@ interface ApprovedMemberMetadataAgent {
     appliedStatus: 'approved',
     curatorPeerId: string,
   ): Promise<boolean>;
-  getOwnCgMetaFacts(contextGraphId: string, options?: { signal?: AbortSignal }): Promise<{
+  getOwnCgMetaFacts(contextGraphId: string, options?: { signal?: AbortSignal; workerReadDrain?: WorkerReadDrain }): Promise<{
     readonly allowedAgents: readonly string[];
     readonly participantAgents: readonly string[];
     readonly revokedAgents: readonly string[];
@@ -109,12 +109,12 @@ async function ownMetadataNamesMember(
   agent: JoinReads,
   contextGraphId: string,
   agentAddress: string,
-  signal?: AbortSignal,
+  signal?: AbortSignal, workerReadDrain?: WorkerReadDrain,
 ): Promise<boolean> {
   signal?.throwIfAborted();
   // A worker can reject its caller on abort while it is still using the store.
   // Keep the physical query attached to this slot and bound the listing separately.
-  const facts = await agent.getOwnCgMetaFacts(contextGraphId, { signal });
+  const facts = await agent.getOwnCgMetaFacts(contextGraphId, { signal, workerReadDrain });
   signal?.throwIfAborted();
   return [facts.allowedAgents, facts.participantAgents, facts.revokedAgents]
     .some((agents) => agents.some((listed) => listed.toLowerCase() === agentAddress));
@@ -133,22 +133,23 @@ export async function readApprovedMemberMetadataPending(
   signal?: AbortSignal,
 ): Promise<ApprovedMemberMetadataPending | undefined> {
   const agent = agentObject as ApprovedMemberMetadataAgent;
-  const approved = approvalCandidate(agent.localApprovedAgentByCG, contextGraphId, agentAddress);
+  const approved = approvalCandidate(agent, contextGraphId, agentAddress);
   if (approved === undefined) return undefined;
   return readCandidate(agent, contextGraphId, approved, signal);
 }
 
-export function approvalCandidate(approvals: ReadonlyMap<string, string>, id: string, caller?: string): string | undefined {
-  const address = approvals.get(id)?.toLowerCase();
+export function approvalCandidate(owner: JoinReads, id: string, caller?: string): string | undefined {
+  const address = (owner as ApprovedMemberMetadataAgent).localApprovedAgentByCG.get(id)?.toLowerCase();
   return caller === undefined || caller.toLowerCase() === address ? address : undefined;
 }
 
 export async function readCandidate(
-  agent: JoinReads, contextGraphId: string, approved: string, signal?: AbortSignal,
+  agent: JoinReads, contextGraphId: string, approved: string, signal?: AbortSignal, workerReadDrain?: WorkerReadDrain,
 ): Promise<ApprovedMemberMetadataPending | undefined> {
-  const request = await agent.readRequesterJoinRequestState(contextGraphId, approved, signal);
+  if (approvalCandidate(agent, contextGraphId, approved) !== approved) throw new Error('Approval changed before join read');
+  const request = await agent.readRequesterJoinRequestState(contextGraphId, approved, signal, workerReadDrain);
   if (request?.status !== 'approved') return undefined;
-  if (await ownMetadataNamesMember(agent, contextGraphId, approved, signal)) return undefined;
+  if (await ownMetadataNamesMember(agent, contextGraphId, approved, signal, workerReadDrain)) return undefined;
   return {
     agentAddress: approved,
     requestGeneration: request.requestGeneration,

@@ -1,5 +1,4 @@
 import { storeGraphEnumerationVisibility } from '../graph-enumeration-visibility.js';
-import { registerWorkerRead } from '../worker-read-drain.js';
 import { serializableQueryOptions } from './serializable-query-options.js';
 import { registerStoreRecoveryGeneration, storeWorkerExecutionFailure } from '../store-recovery-generation.js';
 import { runTrackedStoreWrite } from '../tracked-store-write.js';
@@ -681,7 +680,9 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
         if (timer) clearTimeout(timer);
         if (signal && onAbort) signal.removeEventListener('abort', onAbort);
       };
-      const drain = method === 'query' ? registerWorkerRead() : undefined;
+      const queryOptions = method === 'query' ? args[1] as TripleStoreQueryOptions | undefined : undefined;
+      if (method === 'query') args[1] = serializableQueryOptions(queryOptions);
+      const drain = queryOptions?.workerReadDrain?.();
       const retire = () => {
         this.pending.delete(id);
         cleanup();
@@ -810,7 +811,7 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
     );
   }
   async query(sparql: string, options?: TripleStoreQueryOptions): Promise<QueryResult> {
-    return this.callWithTimeout<QueryResult>(this.operationTimeoutMs, options?.signal, 'query', sparql, serializableQueryOptions(options));
+    return this.callWithTimeout<QueryResult>(this.operationTimeoutMs, options?.signal, 'query', sparql, options);
   }
   async hasGraph(graphUri: string, options?: TripleStoreQueryOptions): Promise<boolean> {
     return this.callWithTimeout<boolean>(this.operationTimeoutMs, options?.signal, 'hasGraph', graphUri);

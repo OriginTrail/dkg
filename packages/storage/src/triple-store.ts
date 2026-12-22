@@ -96,6 +96,8 @@ export interface StorePressureSnapshot {
 }
 
 export interface QueryOptions {
+  /** Parent-only. Retain the caller's slot across abort or timeout until the worker retires this query. */
+  workerReadDrain?: import('./worker-read-drain.js').WorkerReadDrain;
   /** Internal durable membership fence: a catalog must have scanned after observing this revision. */
   graphInventoryRevision?: Readonly<{ key: string; revision: string }>;
   /** Wait for a due graph-catalog revalidation even when warm reads normally refresh in the background. */

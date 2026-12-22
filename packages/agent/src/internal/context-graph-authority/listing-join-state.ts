@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { withWorkerReadDrain } from '@origintrail-official/dkg-storage';
-import { mapWithConcurrency } from '../../map-with-concurrency.js';
+import { withWorkerReadDrain, type WorkerReadDrain } from '@origintrail-official/dkg-storage';
+import { mapWithConcurrencyAbortAndDrain } from '../../map-with-concurrency.js';
 import { runBoundedOperation } from '../../bounded-operation.js';
 import { approvalCandidate, readCandidate, APPROVED_METADATA_PENDING_JOIN_STATE, type JoinReads } from './approved-member-metadata-pending.js';
 
@@ -11,7 +11,7 @@ class JoinReadSlots {
   private active = 0;
   private readonly waiting = new Set<() => void>();
 
-  async run<T>(signal: AbortSignal, work: () => Promise<T>): Promise<T> {
+  async run<T>(signal: AbortSignal, work: (tracker: WorkerReadDrain) => Promise<T>): Promise<T> {
     signal.throwIfAborted();
     if (this.active < this.limit) this.active++;
     else {
@@ -47,47 +47,59 @@ type Enriched<Row> = Row & { joinState?: typeof APPROVED_METADATA_PENDING_JOIN_S
 
 export class ListingJoinState {
   private readonly slots: JoinReadSlots;
-  private next = 0;
+  private readonly progress = new Map<string, { next: string; pass: symbol }>();
 
   constructor(private readonly owner: JoinReads, private readonly limit: number) {
     this.slots = new JoinReadSlots(limit);
   }
 
   async enrich<Row extends ListingRow>(
-    approvals: ReadonlyMap<string, string>, rows: readonly Row[], caller: string, ms: number,
+    rows: readonly Row[], caller: string, ms: number, scope = '',
   ) {
     const annotated: Enriched<Row>[] = rows.slice();
     const candidates = rows.flatMap((row, index) => {
-      const approved = row.callerInvolved === false && approvalCandidate(approvals, row.id, caller);
+      const approved = row.callerInvolved === false && approvalCandidate(this.owner, row.id, caller);
       return approved ? [{ row, index, approved }] : [];
     });
     if (!candidates.length) return { annotated, complete: true };
 
     // Rotate admission after an incomplete listing. Keep the output in input order.
-    const start = this.next % candidates.length;
+    const key = caller.toLowerCase() + scope;
+    const pass = Symbol();
+    const next = this.progress.get(key)?.next;
+    const start = Math.max(0, candidates.findIndex(({ row }) => row.id === next));
     const work = candidates.slice(start).concat(candidates.slice(0, start));
     const done = new Map<number, boolean>();
-    let admitted = 0;
+    const admitted = new Set<number>();
     try {
-      await runBoundedOperation(signal => mapWithConcurrency(work, this.limit, async ({ row, index, approved }) => {
+      await runBoundedOperation(signal => mapWithConcurrencyAbortAndDrain(work, this.limit, async ({ row, index, approved }, i) => {
         if (signal.aborted) return;
         try {
-          const pending = await this.slots.run(signal, async () => {
-            if (approvalCandidate(approvals, row.id, caller) !== approved) throw new Error('Approval changed before join read');
-            admitted++;
-            return readCandidate(this.owner, row.id, approved, signal);
+          const pending = await this.slots.run(signal, tracker => {
+            admitted.add(index);
+            // Limit retained caller/filter cursors. Later admissions supersede older passes.
+            this.progress.delete(key);
+            if (this.progress.size >= 64) this.progress.delete(this.progress.keys().next().value!);
+            this.progress.set(key, { next: work[(i + 1) % work.length]!.row.id, pass });
+            return readCandidate(this.owner, row.id, approved, signal, tracker);
           });
           if (!signal.aborted) done.set(index, !!pending);
         } catch { /* Preserve other completed rows. */ }
-      }), { timeoutMs: ms, label: 'Context graph join state' });
+      }, signal), { timeoutMs: ms, label: 'Context graph join state' });
     } catch { /* Timed-out reads retain their physical slots until retired. */ }
 
     let complete = true;
     for (const { row, index, approved } of candidates) {
-      if (!done.has(index) || approvalCandidate(approvals, row.id, caller) !== approved) complete = false;
+      if (!done.has(index) || approvalCandidate(this.owner, row.id, caller) !== approved) complete = false;
       else if (done.get(index)) annotated[index] = { ...row, joinState: APPROVED_METADATA_PENDING_JOIN_STATE };
     }
-    if (!complete && admitted) this.next = (start + admitted) % candidates.length;
+    if (this.progress.get(key)?.pass === pass) {
+      if (complete) this.progress.delete(key);
+      else {
+        const unfinished = work.find(item => !admitted.has(item.index)) ?? work.find(item => !done.has(item.index));
+        if (unfinished) this.progress.set(key, { next: unfinished.row.id, pass });
+      }
+    }
     return { annotated, complete };
   }
 }

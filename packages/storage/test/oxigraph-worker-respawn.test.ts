@@ -234,14 +234,15 @@ describe('OxigraphWorkerStore respawn after unexpected worker exit', () => {
         restore = () => spy.mockRestore();
         return spy;
       });
-      const query = (signal: AbortSignal) => store.query('ASK { GRAPH <urn:test:g> { ?s ?p ?o } }', { signal });
-      const skipped = withWorkerReadDrain(() => query(expired.signal));
+      const query = (signal: AbortSignal, workerReadDrain: import('../src/index.js').WorkerReadDrain) =>
+        store.query('ASK { GRAPH <urn:test:g> { ?s ?p ?o } }', { signal, workerReadDrain });
+      const skipped = withWorkerReadDrain(track => query(expired.signal, track));
       expired.abort(new Error('listing expired'));
       await expect(skipped).rejects.toThrow('listing expired');
       expect(internals(store).respawnPromise).toBe(replacement);
       let retired = false;
-      const read = withWorkerReadDrain(async () => {
-        await expect(query(active.signal)).rejects.toThrow('listing cancelled');
+      const read = withWorkerReadDrain(async track => {
+        await expect(query(active.signal, track)).rejects.toThrow('listing cancelled');
         detached.resolve();
       }).finally(() => { retired = true; });
       const spy = await observe;
