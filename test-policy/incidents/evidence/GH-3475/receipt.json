@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "GH-3475",
   "method": "guard-mutation",
-  "sourceCommit": "3eda86db5219fab42123aa38f18cb946afac3289",
+  "sourceCommit": "592ac17d4445a0a0a78e19c49292f554979bdd41",
   "production": {
     "file": "packages/agent/src/dkg-agent-lifecycle.ts",
-    "sha256": "1c9d87d2e875d6709bf84ff144f07c4abef6f26d1043479ec29b5d014d0a585d"
+    "sha256": "f00eedeb5bc670c21e67a5aa472eed50221ba632165c9ba4f9e475adf61cad0c"
   },
   "test": {
     "file": "packages/agent/test/peer-profile-follow-up-agent.test.ts",
@@ -18,10 +18,10 @@
   },
   "red": {
     "file": "test-policy/incidents/evidence/GH-3475/red.json",
-    "sha256": "ec0919f50c013d93233b09f8fdb6cd8df742acd3de4fa3e06a1290f3fc6467dd"
+    "sha256": "3acb9bdf3ab9c21a40fbf43540514eb25be742d6da304f99576581fa2e598849"
   },
   "green": {
     "file": "test-policy/incidents/evidence/GH-3475/green.json",
-    "sha256": "7fbfac9ffcf09f7ccb4b1173c5d69492be49b3b6816f497eb4fad72347681b79"
+    "sha256": "4153ea8536919e5521ec2dc00f97ac50347b1c5ae976b4deac2c725c1536c6bd"
   }
 }
