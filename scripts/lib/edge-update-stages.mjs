@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-import { accessSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { readdirSync, accessSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { runOwnedCommand } from '../testing/owned-process.mjs';
+import { ownProcessGroup } from '../testing/owned-process.mjs';
 import { discoverPublishablePackages } from './release-policy.mjs';
 
 const cli = '@origintrail-official/dkg';
@@ -12,9 +13,14 @@ async function pack({ repo, root, run }) {
   const packages = discoverPublishablePackages(repo);
   const artifacts = [];
   for (const pkg of packages) {
-    const tarball = join(root, 'release-' + artifacts.length + '.tgz');
-    await run('pnpm', ['pack', '--out', tarball], dirname(pkg.packageJsonPath));
-    artifacts.push({ ...pkg, tarball, tag: 'latest' });
+    // --out treats %v in a parent path as a version placeholder. A dedicated
+    // destination preserves arbitrary scratch paths and identifies exactly one artifact.
+    const destination = join(root, 'release-' + artifacts.length);
+    mkdirSync(destination);
+    await run('pnpm', ['pack', '--pack-destination', destination], dirname(pkg.packageJsonPath));
+    const names = readdirSync(destination).filter(name => name.endsWith('.tgz'));
+    if (names.length !== 1) throw new Error('Expected a single tarball for ' + pkg.name);
+    artifacts.push({ ...pkg, tarball: join(destination, names[0]), tag: 'latest' });
   }
   const original = artifacts.find(pkg => pkg.name === cli);
   if (!original) throw new Error('Missing release package ' + cli);
@@ -38,8 +44,11 @@ export async function exerciseEdgeUpdate({ repo, root, url, env, signal }) {
   mkdirSync(home);
   const binary = join(prefix, 'bin/dkg');
   const client = { ...env, DKG_HOME: home, PATH: join(prefix, 'bin') + ':' + env.PATH };
-  const run = (command, args, cwd = root) =>
-    runOwnedCommand(command + ' ' + args[0], command, args, { cwd, env: client }, signal, 1_200_000);
+  const run = (command, args, cwd = root) => {
+    signal.throwIfAborted();
+    const child = spawn(command, args, { detached: true, cwd, env: client });
+    return ownProcessGroup(child, { label: command + ' ' + args[0] }).waitForExit(1_200_000, signal);
+  };
   log('scratch root: ' + root);
   log('verdaccio ready at ' + url);
   const { artifacts, original, update } = await pack({ repo, root, run });
@@ -56,14 +65,14 @@ export async function exerciseEdgeUpdate({ repo, root, url, env, signal }) {
     }
   }
   log('verdaccio knows CLI v1 + v2');
-  const verify = async (version, stage) => {
+  const verify = async (version, stage, suffix = '') => {
     const { stdout } = await run(binary, ['--version']);
     const actual = stdout.trim().split(/\r?\n/).at(-1);
     if (actual !== version) throw new Error(stage + ': expected ' + version + ', got ' + actual);
-    log(stage + ': ' + actual);
+    log(stage + actual + suffix);
   };
   await run('npm', ['install', '-g', cli + '@' + original.version]);
-  await verify(original.version, 'initial install');
+  await verify(original.version, 'v1 installed and reports version ');
   writeFileSync(join(home, 'config.json'), JSON.stringify({
     name: 'dkg-edge-update-test', nodeRole: 'edge', apiPort: 8901,
     autoUpdate: { enabled: false, source: 'npm' }, auth: { enabled: false },
@@ -71,9 +80,9 @@ export async function exerciseEdgeUpdate({ repo, root, url, env, signal }) {
   await run(binary, ['update', update.version]);
   const previous = readFileSync(join(home, 'previous-version'), 'utf8').trim();
   if (previous !== original.version) throw new Error('Unexpected previous-version: ' + previous);
-  log('previous-version=' + previous);
-  await verify(update.version, 'updated');
+  log('previous-version=' + previous + ' (matches v1)');
+  await verify(update.version, 'binary now reports ');
   await run(binary, ['rollback']);
-  await verify(original.version, 'rolled back');
+  await verify(original.version, 'binary back to ', ' after rollback — round-trip complete');
   log('PASS — Edge npm-only update + rollback round-trip');
 }

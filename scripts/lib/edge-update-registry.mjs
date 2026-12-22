@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stringify } from 'yaml';
 import { exerciseEdgeUpdate } from './edge-update-stages.mjs';
-import { runOwnedCommand, ShutdownError, ownProcessGroup } from '../testing/owned-process.mjs';
+import { ShutdownError, ownProcessGroup } from '../testing/owned-process.mjs';
 
 export const workspaceBinary = fileURLToPath(new URL('../../node_modules/.bin/verdaccio', import.meta.url));
 
@@ -27,9 +27,11 @@ export async function prepareBinary(root, env, signal) {
     mkdirSync(prefix, { recursive: true });
     const rc = resolve(root, 'override.npmrc');
     writeFileSync(rc, 'bin-links=true\n');
-    await runOwnedCommand('Verdaccio install', 'npm', ['install', '--registry=https://registry.npmjs.org/', '--prefix', prefix,
+    signal?.throwIfAborted();
+    const installer = spawn('npm', ['install', '--registry=https://registry.npmjs.org/', '--prefix', prefix,
       '--ignore-scripts', '--no-fund', '--no-audit', 'verdaccio@' + env.VERDACCIO_VERSION],
-    { cwd: prefix, env: clientEnv(env, root, rc, 'https://registry.npmjs.org/'), stdio: ['ignore', 2, 2] }, signal, 60_000);
+    { detached: true, cwd: prefix, env: clientEnv(env, root, rc, 'https://registry.npmjs.org/'), stdio: ['ignore', 2, 2] });
+    await ownProcessGroup(installer, { label: 'Verdaccio install' }).waitForExit(60_000, signal);
     signal?.throwIfAborted();
     binary = join(prefix, 'node_modules/.bin/verdaccio');
   }

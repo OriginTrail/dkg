@@ -1,15 +1,15 @@
 import assert from 'node:assert/strict';
-import { execFile, spawnSync } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { copyFileSync, readdirSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { readdirSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { Writable } from 'node:stream';
-import { runOwnedCommand } from '../../testing/owned-process.mjs';
+import { ownProcessGroup } from '../../testing/owned-process.mjs';
 import { runStages, startRegistry, configureRegistry, prepareBinary, workspaceBinary } from '../edge-update-registry.mjs';
 import test from 'node:test';
 import { parse } from 'yaml';
@@ -164,8 +164,8 @@ async function assertGone(pid) {
 test('a timed out command reports diagnostics and stops its worker', async t => {
   const root = scratch(t);
   const marker = join(root, 'running');
-  const command = runOwnedCommand('slow', 'sh', ['-c', 'trap "" TERM; echo $$ > "$1"; exec sleep 30', 'sh', marker],
-    {}, undefined, 1000);
+  const command = ownProcessGroup(spawn('sh', ['-c', 'trap "" TERM; echo $$ > "$1"; exec sleep 30', 'sh', marker],
+    { detached: true }), { label: 'slow' }).waitForExit(1000);
   const rejection = assert.rejects(command, /timed out/);
   for (let i = 0; i < 60 && !readdirSync(root).includes('running'); i++) await delay(10);
   const pid = Number(readFileSync(marker, 'utf8'));
@@ -237,57 +237,18 @@ test('a stalled registry override install is cancelled before listener startup',
   assert.deepEqual(readdirSync(env.EDGE_UPDATE_SCRATCH), []);
 });
 
-// Publish both versions from a tiny fake workspace, then stop before the global install.
-for (const interrupt of [false, 'v1', 'v2', 'registry-exit']) {
-  test(`shell registry handoff and cleanup (interrupt during pack: ${interrupt})`, { timeout: 45_000 }, async t => {
-    const repo = scratch(t);
-    const scripts = join(repo, 'scripts');
-    const pkg = join(repo, 'packages/cli');
-    mkdirSync(join(scripts, 'lib'), { recursive: true });
-    mkdirSync(join(pkg, 'dist'), { recursive: true });
-    for (const file of ['devnet-test-edge-update.sh', 'lib/edge-update-stages.mjs', 'lib/edge-update-registry.mjs']) {
-      copyFileSync(resolve(dirname(shell), file), join(scripts, file));
-    }
-    writeFileSync(join(repo, 'package.json'), '{"private": true}');
-    symlinkSync(resolve(dirname(shell), 'lib/release-policy.mjs'), join(scripts, 'lib/release-policy.mjs'));
-    for (const [dir, manifest] of [
-      ['private', { name: '@origintrail-official/internal', private: true }],
-      ['outside', { name: 'not-our-package' }],
-    ]) {
-      mkdirSync(join(repo, 'packages', dir));
-      writeFileSync(join(repo, 'packages', dir, 'package.json'), JSON.stringify(manifest));
-    }
-    symlinkSync(resolve(dirname(shell), 'testing'), join(scripts, 'testing'), 'dir');
-    symlinkSync(resolve(dirname(shell), '../node_modules'), join(repo, 'node_modules'), 'dir');
-    const manifest = JSON.stringify({ name: '@origintrail-official/dkg', version: '1.0.0', dependencies: { fixture: '1.2.3' } });
-    writeFileSync(join(pkg, 'package.json'), manifest);
-    writeFileSync(join(pkg, 'dist/cli.js'), '');
-    const marker = join(repo, 'pack-started');
-    const receipt = join(repo, 'npm-observed');
-    writeFileSync(join(repo, 'pnpm'), `#!/bin/sh
-set -eu
-version=$(node -p 'require("./package.json").version')
-[ "$PWD" -ef "$CLI_DIR" ] || exit 88
-if [ "$INTERRUPT" = v1 ] || [ "$INTERRUPT" = registry-exit ]; then
-  trap '' TERM
-  echo $$ > "$MARKER"
-  exec sleep 30
-fi
-EDGE_UPDATE_SCRATCH=$(dirname "$3")
-mkdir -p "$EDGE_UPDATE_SCRATCH/v1/package"
-cp -R package.json dist "$EDGE_UPDATE_SCRATCH/v1/package/"
-tar -czf "$3" -C "$EDGE_UPDATE_SCRATCH/v1" package
-`, { mode: 0o755 });
-    writeFileSync(join(repo, 'tar'), `#!/bin/sh
-set -eu
-if [ "$INTERRUPT" = v2 ] && [ "$1" = -czf ] && [ "$4" -ef "$PWD/cli-v2" ]; then
-  trap '' TERM
-  echo $$ > "$MARKER"
-  exec sleep 30
-fi
-exec "$REAL_TAR" "$@"
-`, { mode: 0o755 });
-    writeFileSync(join(repo, 'npm'), `#!/bin/sh
+// Exercise the installed entry point against an isolated, tiny workspace.
+async function handoff(t) {
+  const repo = scratch(t);
+  const pkg = join(repo, 'packages/cli');
+  mkdirSync(join(pkg, 'dist'), { recursive: true });
+  writeFileSync(join(repo, 'package.json'), '{"private": true}');
+  const manifest = JSON.stringify({ name: '@origintrail-official/dkg', version: '1.0.0', dependencies: { fixture: '1.2.3' } });
+  writeFileSync(join(pkg, 'package.json'), manifest);
+  writeFileSync(join(pkg, 'dist/cli.js'), '');
+  const marker = join(repo, 'pack-started');
+  const receipt = join(repo, 'npm-observed');
+  writeFileSync(join(repo, 'npm'), `#!/bin/sh
 set -eu
 EDGE_UPDATE_SCRATCH=$(dirname "$NPM_CONFIG_CACHE")
 EDGE_REGISTRY_URL=$NPM_CONFIG_REGISTRY
@@ -306,53 +267,85 @@ fi
 curl -fsS "$EDGE_REGISTRY_URL"@origintrail-official%2Fdkg > "$RECEIPT"
 exit 42
 `, { mode: 0o755 });
-    const port = await freePort();
-    const url = 'http://127.0.0.1:' + port + '/';
-    const snapshot = join(repo, 'manifest-snapshot');
-    writeFileSync(snapshot, manifest);
-    const env = { PATH: repo + ':' + process.env.PATH, HOME: repo, VERDACCIO_PORT: String(port), NO_PROXY: '*',
-      CLI_DIR: pkg, REAL_TAR: (await run('sh', ['-c', 'command -v tar'])).stdout.trim(),
-      REAL_NPM: (await run('sh', ['-c', 'command -v npm'])).stdout.trim(), CHECKOUT: join(pkg, 'package.json'),
-      SNAPSHOT: snapshot, npm_config_registry: 'http://127.0.0.1:1/', npm_config_prefix: join(repo, 'wrong-prefix'),
-      npm_config_userconfig: join(repo, 'wrong-userconfig'), npm_config_cache: join(repo, 'wrong-cache'),
-      EDGE_UPDATE_SCRATCH: join(repo, 'work'), MARKER: marker, RECEIPT: receipt, INTERRUPT: String(interrupt) };
-    if (interrupt) {
-      Object.assign(env, { EDGE_VERDACCIO_BIN: registryWrapper(repo), PIDS: join(repo, 'pids'),
-        QUIT: join(repo, 'quit'), RETIRING: join(repo, 'retiring') });
-    }
-    for (let attempt = 0; attempt < (interrupt ? 1 : 2); attempt++) {
-      rmSync(receipt, { force: true });
-      const task = run('bash', [join(scripts, 'devnet-test-edge-update.sh')], { env, timeout: 18_000 });
-      const result = task.catch(error => error);
-      if (interrupt) await interruptWorker(t, task, marker, async () => {
-        assert.equal(readFileSync(env.CHECKOUT, 'utf8'), manifest);
-        if (interrupt === 'registry-exit') {
-          writeFileSync(env.QUIT, 'stop');
-          return;
-        }
-        task.child.kill('SIGTERM');
-        for (let i = 0; i < 200 && !readdirSync(repo).includes('retiring'); i++) await delay(10);
-        assert.equal(readFileSync(env.RETIRING, 'utf8'), 'received');
-        assert.ok(task.child.kill('SIGTERM'));
-      });
-      const failure = await result;
-      assert.ok(Number.isInteger(failure.code) && failure.code !== 0, failure.stderr || failure.stdout);
-      if (!interrupt) {
-        assert.match(failure.stdout, /verdaccio knows CLI v1 \+ v2/, failure.stderr);
-        const tags = JSON.parse(readFileSync(receipt, 'utf8'))['dist-tags'];
-        assert.equal(tags.latest, '1.0.0');
-        assert.equal(tags['edge-update-test'], '1.0.0-edge-update-test.1');
-      } else if (interrupt === 'registry-exit') {
-        assert.match(failure.stderr, /Verdaccio quit during the edge update/);
-        for (const pid of JSON.parse(readFileSync(env.PIDS))) await assertGone(pid);
-      }
+  const port = await freePort();
+  const url = 'http://127.0.0.1:' + port + '/';
+  const snapshot = join(repo, 'manifest-snapshot');
+  writeFileSync(snapshot, manifest);
+  const env = { PATH: repo + ':' + process.env.PATH, HOME: repo, VERDACCIO_PORT: String(port), NO_PROXY: '*',
+    CLI_DIR: pkg, REAL_TAR: (await run('sh', ['-c', 'command -v tar'])).stdout.trim(),
+    REAL_NPM: (await run('sh', ['-c', 'command -v npm'])).stdout.trim(), CHECKOUT: join(pkg, 'package.json'),
+    SNAPSHOT: snapshot, npm_config_registry: 'http://127.0.0.1:1/', npm_config_prefix: join(repo, 'wrong-prefix'),
+    npm_config_userconfig: join(repo, 'wrong-userconfig'), npm_config_cache: join(repo, 'wrong-cache'),
+    EDGE_UPDATE_SCRATCH: join(repo, 'work-%v'), MARKER: marker, RECEIPT: receipt };
+  const start = () => {
+    const task = run(process.execPath, [helper, repo], { env, timeout: 18_000 });
+    return { task, result: task.catch(error => error) };
+  };
+  const check = async result => {
+    const failure = await result;
+    assert.ok(Number.isInteger(failure.code) && failure.code !== 0, failure.stderr || failure.stdout);
+    assert.equal(readFileSync(env.CHECKOUT, 'utf8'), manifest);
+    assert.deepEqual(readdirSync(env.EDGE_UPDATE_SCRATCH), []);
+    assert.ok(!readdirSync(repo).includes('work-1.0.0'));
+    await assert.rejects(fetch(url + '-/ping', { signal: AbortSignal.timeout(1000) }),
+      error => error.cause?.code === 'ECONNREFUSED');
+    return failure;
+  };
+  return { repo, env, manifest, receipt, marker, start, check };
+}
+
+test('publishes both versions with real pnpm under a literal %v path and retries cleanly', { timeout: 45_000 }, async t => {
+  const { receipt, start, check } = await handoff(t);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    rmSync(receipt, { force: true });
+    const failure = await check(start().result);
+    assert.match(failure.stdout, /verdaccio knows CLI v1 \+ v2/, failure.stderr);
+    const tags = JSON.parse(readFileSync(receipt, 'utf8'))['dist-tags'];
+    assert.equal(tags.latest, '1.0.0');
+    assert.equal(tags['edge-update-test'], '1.0.0-edge-update-test.1');
+  }
+});
+
+async function stalledHandoff(t, tool) {
+  const fixture = await handoff(t);
+  const { repo, env } = fixture;
+  Object.assign(env, { EDGE_VERDACCIO_BIN: registryWrapper(repo), PIDS: join(repo, 'pids'),
+    QUIT: join(repo, 'quit'), RETIRING: join(repo, 'retiring') });
+  const passThrough = tool === 'tar' ? '[ "$1" = -czf ] || exec "$REAL_TAR" "$@"' : '';
+  writeFileSync(join(repo, tool), `#!/bin/sh
+set -eu
+${passThrough}
+trap '' TERM
+echo $$ > "$MARKER"
+exec sleep 30
+`, { mode: 0o755 });
+  return fixture;
+}
+
+for (const [stage, tool] of [['original pack', 'pnpm'], ['update tarball', 'tar']]) {
+  test('cancels ' + stage + ' and reaps the registry on repeated interruption', { timeout: 25_000 }, async t => {
+    const { env, manifest, start, marker, check } = await stalledHandoff(t, tool);
+    const { task, result } = start();
+    await interruptWorker(t, task, marker, async () => {
       assert.equal(readFileSync(env.CHECKOUT, 'utf8'), manifest);
-      assert.deepEqual(readdirSync(env.EDGE_UPDATE_SCRATCH), []);
-      await assert.rejects(fetch(url + '-/ping', { signal: AbortSignal.timeout(1000) }),
-        error => error.cause?.code === 'ECONNREFUSED');
-    }
+      task.child.kill('SIGTERM');
+      for (let i = 0; i < 200 && !readdirSync(env.HOME).includes('retiring'); i++) await delay(10);
+      assert.equal(readFileSync(env.RETIRING, 'utf8'), 'received');
+      assert.ok(task.child.kill('SIGTERM'));
+    });
+    await check(result);
+    for (const pid of JSON.parse(readFileSync(env.PIDS))) await assertGone(pid);
   });
 }
+
+test('registry exit interrupts a stalled pack and reaps descendants', { timeout: 25_000 }, async t => {
+  const { env, start, marker, check } = await stalledHandoff(t, 'pnpm');
+  const { task, result } = start();
+  await interruptWorker(t, task, marker, () => writeFileSync(env.QUIT, 'stop'));
+  const failure = await check(result);
+  assert.match(failure.stderr, /Verdaccio quit during the edge update/);
+  for (const pid of JSON.parse(readFileSync(env.PIDS))) await assertGone(pid);
+});
 
 test('anonymous cold install runs a scoped CLI with an upstream dependency', { timeout: 90_000 }, async t => {
   const calls = [];

@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import ts from 'typescript';
-import { ownProcess } from '../../testing/owned-process.mjs';
+import { ownProcess, ShutdownError } from '../../testing/owned-process.mjs';
 
 function child(code) {
   return spawn(process.execPath, ['-e', code], { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -99,4 +99,16 @@ test('custom termination target preserves graceful stop and escalation policy', 
   await live.stop();
   assert.deepEqual(signals, process.platform === 'win32' ? ['SIGTERM'] : ['SIGTERM', 'SIGKILL']);
   assert.equal((await live.closed).signal, process.platform === 'win32' ? 'SIGTERM' : 'SIGKILL');
+});
+
+test('cancellation surfaces failed shutdown without waiting for the command timeout', { timeout: 3000 }, async t => {
+  const proc = child('setInterval(() => {}, 1000)');
+  t.after(() => proc.kill('SIGKILL'));
+  const owner = ownProcess(proc, { graceMs: 5, killTimeoutMs: 10, kill() {} });
+  const controller = new AbortController();
+  const completion = owner.waitForExit(20_000, controller.signal);
+  controller.abort();
+  await assert.rejects(completion, ShutdownError);
+  proc.kill('SIGKILL');
+  await owner.closed;
 });

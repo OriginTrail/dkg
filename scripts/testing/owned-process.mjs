@@ -1,4 +1,3 @@
-import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 
 /** Attach immediately after spawn. Services supply readiness; this utility owns lifetime. */
@@ -84,14 +83,28 @@ export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killT
         if (onAbort) signal.removeEventListener('abort', onAbort);
       }
     },
-    async waitForExit(timeoutMs = 300_000) {
+    async waitForExit(timeoutMs = 300_000, signal) {
+      let cancel;
       try {
-        const exit = await deadline(closed, timeoutMs);
+        signal?.throwIfAborted();
+        const completion = signal ? Promise.race([closed, new Promise((_, reject) => {
+          cancel = () => reject(signal.reason);
+          signal.addEventListener('abort', cancel, { once: true });
+        })]) : closed;
+        const exit = await deadline(completion, timeoutMs);
+        signal?.throwIfAborted();
         if (exit.error || exit.code !== 0 || exit.signal) throw failure();
         return { stdout, stderr };
       } catch (error) {
-        await owner.stop();
+        try { await owner.stop(); }
+        catch (shutdown) {
+          if (shutdown instanceof ShutdownError) throw shutdown;
+          throw new ShutdownError(shutdown.message, { cause: shutdown });
+        }
+        if (signal?.aborted) throw signal.reason;
         throw diagnosticError(error);
+      } finally {
+        if (cancel) signal.removeEventListener('abort', cancel);
       }
     },
   };
@@ -111,23 +124,3 @@ export function ownProcessGroup(child, options = {}) {
 }
 
 export class ShutdownError extends Error {}
-
-/** Run one command to completion. An abort or timeout waits for the group to retire. */
-export async function runOwnedCommand(label, command, args, options, signal, timeoutMs) {
-  signal?.throwIfAborted();
-  const child = spawn(command, args, { ...options, detached: true });
-  const owner = ownProcessGroup(child, { label });
-  const abort = () => { void owner.stop().catch(() => {}); };
-  signal?.addEventListener('abort', abort, { once: true });
-  try {
-    const result = await owner.waitForExit(timeoutMs);
-    signal?.throwIfAborted();
-    return result;
-  } catch (error) {
-    if (error instanceof ShutdownError) throw error;
-    if (signal?.aborted) throw signal.reason;
-    throw error;
-  } finally {
-    signal?.removeEventListener('abort', abort);
-  }
-}
