@@ -197,7 +197,7 @@ describe('KA async VM publish broadcast progress', () => {
       detachReceiptReconciliation: true,
       chainProofResolver: async () => ({ status: 'pending-mempool' }),
       knowledgeAssetVmPublishRecoveryResolver: async () => null,
-      chainProofCapableForWallet: () => capability,
+      chainProofCapableForWallet: () => capability && ({ available: false, lookupUnavailable: capability }),
       knowledgeAssetVmPublishHandler: {
         execute: async (input) => {
           await input.publishOptions.onBeforeBroadcast?.({ txHash: KA_VM_EXECUTOR_TX_HASH });

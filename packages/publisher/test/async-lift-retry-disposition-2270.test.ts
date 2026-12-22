@@ -329,47 +329,47 @@ describe('GH#2270 failed-job retry disposition', () => {
     // DELEGATED (admission): the oracle IS the answer, per wallet and per operation. No local
     // collaborator is consulted — this role has none.
     const delegated = delegatedHeldJobSettlement((w, k) => w === 'wallet-a' && k === 'create');
-    expect(delegated(namedJob, 'wallet-a', 'create')).toBe(true);
-    expect(delegated(namedJob, 'wallet-a', 'update')).toBe(false);
-    expect(delegated(namedJob, 'wallet-b', 'create')).toBe(false);
+    expect(delegated(namedJob, 'wallet-a', 'create')).toEqual({ available: true });
+    expect(delegated(namedJob, 'wallet-a', 'update')).toEqual({ available: false });
+    expect(delegated(namedJob, 'wallet-b', 'create')).toEqual({ available: false });
     // Even with NO named recovery resolver anywhere in sight, which the local role would require.
-    expect(delegated(namedJob, 'wallet-a', 'create')).toBe(true);
+    expect(delegated(namedJob, 'wallet-a', 'create')).toEqual({ available: true });
 
     // LOCAL (runtime): the oracle only NARROWS; local wiring must also be complete. A named job
     // needs the named recovery resolver whatever its kind (r12); a raw lift does not.
-    expect(localHeldJobSettlement({ hasNamedRecoveryResolver: true })(namedJob, 'wallet-a', 'create')).toBe(true);
-    expect(localHeldJobSettlement({ hasNamedRecoveryResolver: false })(namedJob, 'wallet-a', 'create')).toBe(false);
-    expect(localHeldJobSettlement({ hasNamedRecoveryResolver: false })(rawJob, 'wallet-a', 'create')).toBe(true);
+    expect(localHeldJobSettlement({ hasNamedRecoveryResolver: true })(namedJob, 'wallet-a', 'create')).toEqual({ available: true });
+    expect(localHeldJobSettlement({ hasNamedRecoveryResolver: false })(namedJob, 'wallet-a', 'create')).toEqual({ available: false });
+    expect(localHeldJobSettlement({ hasNamedRecoveryResolver: false })(rawJob, 'wallet-a', 'create')).toEqual({ available: true });
     expect(localHeldJobSettlement({
       capableForWallet: () => false,
       hasNamedRecoveryResolver: true,
-    })(namedJob, 'wallet-a', 'create')).toBe(false);
+    })(namedJob, 'wallet-a', 'create')).toEqual({ available: false });
 
     // The discriminating pair: SAME oracle, SAME job, and the two roles legitimately DISAGREE.
     // That disagreement is precisely why the role must be named rather than re-derived where the
     // decision is made.
     const oracle = () => true;
-    expect(delegatedHeldJobSettlement(oracle)(namedJob, 'wallet-a', 'create')).toBe(true);
+    expect(delegatedHeldJobSettlement(oracle)(namedJob, 'wallet-a', 'create')).toEqual({ available: true });
     expect(localHeldJobSettlement({ capableForWallet: oracle, hasNamedRecoveryResolver: false })(
       namedJob, 'wallet-a', 'create',
-    )).toBe(false);
+    )).toEqual({ available: false });
 
     // Role selection reads wiring in exactly ONE place, and an instance wired with neither a
     // resolver nor an oracle offers nothing.
     expect(resolveHeldJobSettlementCapability({
       hasChainProofResolver: false,
       hasNamedRecoveryResolver: false,
-    })(namedJob, 'wallet-a', 'create')).toBe(false);
+    })(namedJob, 'wallet-a', 'create')).toEqual({ available: false });
     expect(resolveHeldJobSettlementCapability({
       hasChainProofResolver: false,
       capableForWallet: oracle,
       hasNamedRecoveryResolver: false,
-    })(namedJob, 'wallet-a', 'create')).toBe(true);
+    })(namedJob, 'wallet-a', 'create')).toEqual({ available: true });
     expect(resolveHeldJobSettlementCapability({
       hasChainProofResolver: true,
       capableForWallet: oracle,
       hasNamedRecoveryResolver: false,
-    })(namedJob, 'wallet-a', 'create')).toBe(false);
+    })(namedJob, 'wallet-a', 'create')).toEqual({ available: false });
   });
 
   it('carries job-level ADMISSION across a reset, so recovery cannot launder the enqueuer', async () => {

@@ -116,25 +116,32 @@ export function hasChainRecoveryCapabilityFor(
  */
 export type PublisherChainAdapters = ReadonlyMap<string, ChainAdapter>;
 
-/** A configuration gap is observable even when there is no dispatcher to produce a lastCheck. */
-export function forSigner<T>(adapters: ReadonlyMap<string, T>, walletId: string) {
-  const exact = adapters.get(walletId);
-  if (exact !== undefined || !/^0x[0-9a-f]{40}$/i.test(walletId)) return exact;
-  for (const [address, adapter] of adapters) {
-    if (address.toLowerCase() === walletId.toLowerCase()) return adapter;
+// Keep the journal key for exact selection. Only EVM identities are folded.
+// An ambiguous fallback takes the first configured spelling in insertion order.
+export function signerIndex<T>(entries: ReadonlyMap<string, T>) {
+  const fallback = new Map<string, T>();
+  for (const [key, value] of entries) {
+    if (/^0x[0-9a-f]{40}$/i.test(key) && !fallback.has(key.toLowerCase())) fallback.set(key.toLowerCase(), value);
   }
+  return (walletId: string) => {
+    const address = /^0x[0-9a-f]{40}$/i.test(walletId) ? walletId.toLowerCase() : walletId;
+    return { address, value: entries.get(walletId) ?? fallback.get(address) };
+  };
 }
 
-function walletLookup(adapters: PublisherChainAdapters, walletId: string) {
-  const chain = forSigner(adapters, walletId);
+function walletLookup(select: ReturnType<typeof signerIndex<ChainAdapter>>, walletId: string) {
+  const { value: chain, address } = select(walletId);
   if (!chain) return { reason: 'wallet-adapter-missing' } as const;
   if (!hasChainPublishLookup(chain)) return { reason: 'publish-lookup-unsupported' } as const;
-  return { chain } as const;
+  return { chain, address } as const;
 }
 
-export function assessWalletRecovery(adapters: PublisherChainAdapters, wallet: string, kind: 'create' | 'update' | undefined) {
-  const { reason, chain } = walletLookup(adapters, wallet);
-  return chain ? hasChainRecoveryCapabilityFor(chain, kind) : reason;
+export function walletRecoveryProbe(adapters: PublisherChainAdapters): import('@origintrail-official/dkg-publisher').RecoveryProbe {
+  const select = signerIndex(adapters);
+  return (wallet, kind) => {
+    const { reason, chain } = walletLookup(select, wallet);
+    return chain ? { available: hasChainRecoveryCapabilityFor(chain, kind) } : { available: false, lookupUnavailable: reason };
+  };
 }
 
 /** The wallet→adapter map for the recovery factories, from the wallets the runtime configured. */
@@ -175,9 +182,11 @@ export function createChainProofResolver(
   // resolver; this factory took no options at all, so in the composed system the signal was
   // dropped here and the abandoned RPC kept running while `recover()` moved on. Every adapter
   // read below now carries it, so a cancelled pass actually cancels its work.
-  return async (lookup, options) => {
-    const { chain, reason } = walletLookup(adapters, lookup.walletId);
+  const select = signerIndex(adapters);
+  return async (recorded, options) => {
+    const { chain, reason, address } = walletLookup(select, recorded.walletId);
     if (!chain) return { status: 'inconclusive', reason };
+    const lookup = { ...recorded, walletId: address };
     const resolution = await resolvePublishTransactionState(lookup, chain, options);
     // GH#2270 PR-3 r4 — a queued UPDATE's mined transaction carries `KnowledgeAssetUpdated`, not a
     // publish event, so the publish parser reports it `unrecognized` and the job could never
@@ -224,7 +233,7 @@ export function createChainProofResolver(
       lookup,
       resolution.publish,
       resolution.canonicalReceipt,
-      resolution.chain,
+      chain,
     );
     // The chain confirmed a publish this node cannot turn into recovery evidence
     // (no knowledge-assets contract, or fields the mapper rejects). That is a
@@ -419,35 +428,17 @@ async function resolvePublishTransactionState(
   lookup: AsyncLiftChainProofLookup,
   chain: LookupAdapter,
   options?: { readonly signal?: AbortSignal },
-): Promise<
-  | {
-      status: 'confirmed';
-      publish: OnChainPublishResult;
-      canonicalReceipt?: CanonicalFinalizationReceipt;
-      chain: ChainAdapter;
-    }
-  | Exclude<AsyncLiftChainProofResolution, { status: 'recovered' }>
-> {
+) {
   try {
-    const resolution = await chain.resolvePublishTransaction(lookup.txHash, options);
-    return resolution.status === 'confirmed'
-      ? {
-          status: 'confirmed',
-          publish: resolution.publish,
-          ...(resolution.canonicalReceipt
-            ? { canonicalReceipt: resolution.canonicalReceipt }
-            : {}),
-          chain,
-        }
-      : resolution;
+    return await chain.resolvePublishTransaction(lookup.txHash, options);
   } catch (error) {
     // Transient RPC/provider errors establish nothing — report that rather than
     // crashing the daemon, so the recovery timeout mechanism handles it. When the chain package's own
     // typed transport failure says no endpoint could answer, say so (GH#2945).
     // Any other throw stays unclassified.
     return isTypedRpcTransportFailure(error)
-      ? { status: 'inconclusive', reason: 'rpc-unavailable' }
-      : { status: 'inconclusive' };
+      ? { status: 'inconclusive', reason: 'rpc-unavailable' } as const
+      : { status: 'inconclusive' } as const;
   }
 }
 

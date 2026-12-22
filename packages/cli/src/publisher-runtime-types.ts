@@ -23,7 +23,7 @@ export interface PublisherRuntime {
    * recovery even on a node where recovery was configured and running. Admission now asks the
    * live runtime through this probe instead of inferring from its own wiring.
    */
-  readonly canSettleHeldJob: NonNullable<import('@origintrail-official/dkg-publisher').AsyncLiftPublisherConfig['chainProofCapableForWallet']>;
+  readonly canSettleHeldJob: import('@origintrail-official/dkg-publisher').RecoveryProbe;
 }
 
 export interface PublisherRuntimeWallet {

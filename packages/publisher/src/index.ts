@@ -421,6 +421,8 @@ export {
   type AsyncLiftClaimControl,
   type ClaimSessionAsyncLiftPublisher,
   type AsyncLiftPublisherConfig,
+  type RecoveryAssessment,
+  type RecoveryProbe,
   type AsyncLiftRetryOutcome,
   type AsyncLiftRetryStateReader,
   type AsyncKnowledgeAssetVmPublishExecutionInput,

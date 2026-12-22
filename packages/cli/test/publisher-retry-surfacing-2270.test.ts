@@ -7,7 +7,8 @@ import { addPublisherWallet } from '../src/publisher-wallets.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import * as walletResources from '../src/publisher-wallet-resources.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { QuorumUnmetError, type LiftJob, type PersistedLiftJob } from '@origintrail-official/dkg-publisher';
 import { createChainProofResolver, type PublisherChainAdapters } from '../src/publisher-chain-proof.js';
@@ -414,9 +415,21 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
       publisher: lastChainProofCheck === undefined ? {} : { lastChainProofCheck },
     });
 
-    it('uses the live runtime to distinguish a missing signer from a signer without transaction lookup', async () => {
+    it.each([true, false])('checks live runtime admission for a mixed-case signer (capable=%s)', async capable => {
       const dataDir = await mkdtemp(join(tmpdir(), 'dkg-lookup-'));
-      const wallet = Wallet.createRandom();
+      const wallet = new Wallet('0x' + '11'.repeat(32));
+      const acquire = walletResources.acquirePublisherWalletResources;
+      const spy = vi.spyOn(walletResources, 'acquirePublisherWalletResources');
+      if (capable) spy.mockImplementationOnce(async args => {
+        const resources = await acquire(args);
+        Object.assign(resources.wallets[0]!.chain, {
+          resolvePublishTransaction: async () => ({ status: 'pending-mempool' }),
+          readFinalizedChainProofSnapshot: async () => null,
+          resolveCanonicalFinalizationReceipt: async () => null,
+          isReceiptBlockFinalAndCanonical: async () => false,
+        });
+        return resources;
+      });
       const store = new OxigraphStore();
       stores.push(store);
       let runtime: Awaited<ReturnType<typeof createPublisherRuntimeFromAgent>> | undefined;
@@ -432,18 +445,21 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
         const detail = async (url: string) => (await request(control, 'GET', url, '', { available: true }, runtime)).body;
         expect((await detail(path)).retryState.blocker.lookupUnavailable).toBe('wallet-adapter-missing');
         const signer = wallet.address.toLowerCase();
+        expect(signer).not.toBe(wallet.address);
         await seedInheritedSigner(journal, jobId, job, signer);
         expect(await control.getStatus(jobId)).toMatchObject({
           claim: { walletId: 'wallet-rpc' }, recovery: { walletIdChecked: signer },
         });
-        const blocker = { code: 'recovery_not_configured', lookupUnavailable: 'publish-lookup-unsupported' };
+        const blocker = capable ? { code: 'chain_recheck_pending' }
+          : { code: 'recovery_not_configured', lookupUnavailable: 'publish-lookup-unsupported' };
         for (const route of [path, `/api/publisher/jobs/${jobId}`]) {
           expect((await detail(route)).retryState).toMatchObject({ autoRetryEligible: false, blocker });
         }
         await expect(control.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest('rpc'))).rejects.toMatchObject({
-          retryable: false, blocker,
+          retryable: capable, blocker,
         });
       } finally {
+        spy.mockRestore();
         await runtime?.stop();
         await rm(dataDir, { recursive: true, force: true });
       }

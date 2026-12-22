@@ -99,10 +99,12 @@ function proofSnapshot(
 describe('GH#2270 runner chain-proof resolution', () => {
   describe('reports the chain fact instead of collapsing it', () => {
     it('matches persisted EVM signer casing without folding other wallet identifiers', async () => {
-      const chain = triStateAdapter({ status: 'pending' }) as unknown as ChainAdapter;
+      const source = triStateAdapter({ status: 'pending-mempool' });
+      const chain = source as unknown as ChainAdapter;
       const address = '0x' + 'aB'.repeat(20);
       const resolve = createChainProofResolver(new Map([[address, chain], ['Wallet-A', chain]]));
-      expect(await resolve({ ...lookup, walletId: address.toLowerCase() })).toEqual({ status: 'pending' });
+      expect(await resolve({ ...lookup, walletId: address.toLowerCase() })).toEqual({ status: 'pending-mempool' });
+      expect(source.resolvePublishTransaction).toHaveBeenCalledWith(TX_HASH, undefined);
       expect(await resolve({ ...lookup, walletId: 'wallet-a' })).toEqual({ status: 'inconclusive', reason: 'wallet-adapter-missing' });
       const exact = createChainProofResolver(new Map([[address, chain], [address.toLowerCase(), {} as ChainAdapter]]));
       expect(await exact({ ...lookup, walletId: address.toLowerCase() })).toMatchObject({ reason: 'publish-lookup-unsupported' });
@@ -365,6 +367,21 @@ describe('GH#2270 runner chain-proof resolution', () => {
       blockNumber: 88,
       blockHash: `0x${'ef'.repeat(32)}`,
       txIndex: 2,
+    });
+
+    it('uses the normalized signer for verification and finalization without rewriting the journal', async () => {
+      const configured = '0x52908400098527886E0F7030069857D2E4169EE7';
+      const walletId = '0x52908400098527886e0F7030069857D2E4169EE7';
+      const recorded = Object.freeze({ ...updateLookup, walletId });
+      const verifyKAUpdate = vi.fn(async () => verifiedAnswer());
+      const chain = updateChain({ verifyKAUpdate }) as unknown as ChainAdapter;
+      const resolve = createChainProofResolver(new Map([[configured, chain]]));
+      expect(await resolve(recorded)).toMatchObject({
+        status: 'recovered',
+        recovery: { finalization: { publisherAddress: configured.toLowerCase() } },
+      });
+      expect(verifyKAUpdate).toHaveBeenCalledWith(TX_HASH, KA_ID, configured.toLowerCase(), undefined);
+      expect(recorded.walletId).toBe(walletId);
     });
 
     it('recovers a mined update whose receipt proves OUR txHash installed OUR intended root', async () => {

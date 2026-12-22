@@ -652,6 +652,8 @@ export type AsyncLiftChainProofResolution =
  *    is not provably spent, the pinned identity is minted or unreadable, or the snapshot could not be read).
  */
 const LOOKUP_UNAVAILABLE = ['wallet-adapter-missing', 'publish-lookup-unsupported'] as const;
+export type RecoveryAssessment = { available: true } | { available: false; lookupUnavailable?: typeof LOOKUP_UNAVAILABLE[number] };
+export type RecoveryProbe = (walletId: string, kind: 'create' | 'update' | undefined) => RecoveryAssessment;
 export const CHAIN_PROOF_REASONS = ['rpc-unavailable', 'absence-unproven', ...LOOKUP_UNAVAILABLE] as const;
 export type AsyncLiftChainProofInconclusiveReason = typeof CHAIN_PROOF_REASONS[number];
 
@@ -866,9 +868,7 @@ export interface AsyncLiftPublisherConfig {
    * Absent, every wallet is treated as capable — the single-adapter case, where the resolver's own
    * presence is the whole answer.
    */
-  chainProofCapableForWallet?: (
-    walletId: string, operationKind: 'create' | 'update' | undefined,
-  ) => boolean | typeof LOOKUP_UNAVAILABLE[number];
+  chainProofCapableForWallet?: (...args: Parameters<RecoveryProbe>) => boolean | RecoveryAssessment;
   knowledgeAssetVmPublishRecoveryResolver?: AsyncKnowledgeAssetVmPublishRecoveryResolver;
   /**
    * Return a named-KA queue job as soon as the RPC has accepted its signed transaction, leaving

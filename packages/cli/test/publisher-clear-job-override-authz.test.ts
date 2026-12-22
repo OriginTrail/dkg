@@ -308,19 +308,19 @@ describe('admission-to-runtime recovery capability bridge', () => {
     const { createAdmissionRecoveryCapabilityProbe } = await import('../src/publisher-runner.js');
     const calls: Array<[string, string | undefined]> = [];
     // The daemon builds the admission instance BEFORE the runtime, so the probe is captured here.
-    const state: { runtime: { canSettleHeldJob: (w: string, k: 'create' | 'update' | undefined) => boolean } | null } = { runtime: null };
+    const state: { runtime: { canSettleHeldJob: (w: string, k: 'create' | 'update' | undefined) => { available: true } } | null } = { runtime: null };
     const probe = createAdmissionRecoveryCapabilityProbe(() => state);
 
     // 'update', deliberately: a bridge that hardcoded 'create' would forward the right SHAPE with
     // the wrong value, and a row using 'create' on both sides could never see it.
-    expect(probe(WALLET, 'update')).toBe(false);
+    expect(probe(WALLET, 'update')).toEqual({ available: false });
 
     // ...and the runtime starts afterwards.
     state.runtime = {
-      canSettleHeldJob: (w, k) => { calls.push([w, k]); return true; },
+      canSettleHeldJob: (w, k) => { calls.push([w, k]); return { available: true }; },
     };
 
-    expect(probe(WALLET, 'update')).toBe(true);
+    expect(probe(WALLET, 'update')).toEqual({ available: true });
     // Both arguments reach the runtime: its answer is per wallet AND per operation, so dropping
     // either would silently widen the promise.
     expect(calls).toEqual([[WALLET, 'update']]);
@@ -347,20 +347,20 @@ describe('admission-to-runtime recovery capability bridge', () => {
       [LOOKUP_ONLY, asAdapter({ resolvePublishTransaction: () => null })],
     ]) as never);
 
-    expect(capability(CAPABLE, 'create')).toBe(true);
-    expect(capability(LOOKUP_ONLY, 'create')).toBe(false);
+    expect(capability(CAPABLE, 'create')).toEqual({ available: true });
+    expect(capability(LOOKUP_ONLY, 'create')).toEqual({ available: false });
     // Per OPERATION too: that same adapter cannot settle an update (no verification/finality/
     // contract-address path), so a blanket `true` would be caught here.
-    expect(capability(CAPABLE, 'update')).toBe(false);
+    expect(capability(CAPABLE, 'update')).toEqual({ available: false });
     // And an unknown wallet is not this runtime's to settle.
-    expect(capability('0x9999999999999999999999999999999999999999', 'create')).toBe('wallet-adapter-missing');
+    expect(capability('0x9999999999999999999999999999999999999999', 'create')).toEqual({ available: false, lookupUnavailable: 'wallet-adapter-missing' });
   });
 
   it('reports what the runtime says, not merely that one exists', async () => {
     const { createAdmissionRecoveryCapabilityProbe } = await import('../src/publisher-runner.js');
-    const state = { runtime: { canSettleHeldJob: () => false } };
+    const state = { runtime: { canSettleHeldJob: () => ({ available: false as const }) } };
     const probe = createAdmissionRecoveryCapabilityProbe(() => state);
 
-    expect(probe(WALLET, 'update')).toBe(false);
+    expect(probe(WALLET, 'update')).toEqual({ available: false });
   });
 });

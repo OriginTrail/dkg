@@ -105,7 +105,7 @@ import {
   needsPendingTransactionOverride,
   decideChainProofDisposition,
   hasAutomaticRecoveryExit,
-  resolveHeldJobSettlementCapability,
+  resolveHeldJobSettlementCapability, assessRecovery,
   type HeldJobSettlementCapability,
   isHeldForChainProof,
   selectLifecycleBindingJobs,
@@ -476,7 +476,7 @@ export class TripleStoreAsyncLiftPublisher
   private readonly idGenerator: () => string;
   private readonly rand: () => number;
   private readonly chainProofResolver?: AsyncLiftPublisherRecoveryResolver;
-  private readonly chainProofCapableForWallet?: AsyncLiftPublisherConfig['chainProofCapableForWallet'];
+  private readonly chainProofCapableForWallet?: import('./async-lift-publisher-types.js').RecoveryProbe;
   private readonly chainProofDispatchBatchSize: number;
   private readonly chainProofDispatchTimeBudgetMs: number;
   /**
@@ -642,7 +642,8 @@ export class TripleStoreAsyncLiftPublisher
     this.rand = config.rand ?? (() => Math.random());
     assertNoLegacyChainRecoveryResolver(config);
     this.chainProofResolver = config.chainProofResolver;
-    this.chainProofCapableForWallet = config.chainProofCapableForWallet;
+    const probe = config.chainProofCapableForWallet;
+    this.chainProofCapableForWallet = probe && ((wallet, kind) => assessRecovery(probe(wallet, kind)));
     this.chainProofDispatchBatchSize = config.chainProofDispatchBatchSize ?? 25;
     this.chainProofDispatchTimeBudgetMs = config.chainProofDispatchTimeBudgetMs ?? 15_000;
     this.reconciliationSnapshotCoordinator = new ReconciliationSnapshotCoordinator({
@@ -658,8 +659,8 @@ export class TripleStoreAsyncLiftPublisher
     this.publicSnapshotStore = config.publicSnapshotStore;
     this.heldJobSettlement = resolveHeldJobSettlementCapability({
       hasChainProofResolver: config.chainProofResolver !== undefined,
-      ...(config.chainProofCapableForWallet
-        ? { capableForWallet: config.chainProofCapableForWallet }
+      ...(this.chainProofCapableForWallet
+        ? { capableForWallet: this.chainProofCapableForWallet }
         : {}),
       hasNamedRecoveryResolver: config.knowledgeAssetVmPublishRecoveryResolver !== undefined,
     });
@@ -1163,7 +1164,7 @@ export class TripleStoreAsyncLiftPublisher
           && (this.chainProofCapableForWallet?.(
             walletId,
             queuedLiftOperationKind(claimed),
-          ) ?? true) === true;
+          ).available ?? true);
         // r9 (3877850638) — early release additionally requires a lifecycle finalizer: without
         // finalizeRecovered the settle path answers 'unsupported' and expects the wallet lock it
         // would otherwise synchronize, so a hint-driven release would strand an internally
@@ -2359,7 +2360,7 @@ export class TripleStoreAsyncLiftPublisher
    * proves; a create's absence release needs only the reset this class already owns.
    */
   private settlementCapability(job: PersistedFailedJob) {
-    if (!hasAutomaticRecoveryExit(job)) return false;
+    if (!hasAutomaticRecoveryExit(job)) return { available: false } as const;
     // r20 (🔴 3815617109) — per WALLET, not per node. A resolver's presence is node-wide, but the
     // ability to answer belongs to the adapter that signs for this job: on a node mixing a capable
     // adapter with a legacy one, a node-wide answer promised an automatic exit to jobs whose own
@@ -2368,7 +2369,7 @@ export class TripleStoreAsyncLiftPublisher
     // r23 (🔴 3817434406) — the SIGNER's adapter, from the same carrier as the hash. Reading the
     // claim here asked whether a wallet that never signed this transaction could settle it.
     const walletId = liftJobCheckedSigner(job);
-    if (!walletId) return false;
+    if (!walletId) return { available: false } as const;
     // 3825614002 — and per OPERATION KIND. Which policy answers was decided once, by role, when
     // this instance was built; this asks it directly rather than re-deriving the role from which
     // collaborators happen to be installed.
@@ -3306,7 +3307,7 @@ export class TripleStoreAsyncLiftPublisher
         `LiftJob ${current.jobId} failed as ${current.failure.code} after a transaction may have been submitted; `
           + 'it cannot be republished until chain recovery proves the transaction absent',
         current.jobId,
-        capability === true,
+        capability.available,
         describeHeldBlocker(current, () => capability),
       );
     }

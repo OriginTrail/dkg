@@ -239,13 +239,18 @@ export function respondAsyncVmPublishError(
   // that can move THIS job (the proof-first dispatcher re-checks it every recover() tick —
   // canonical recognition, or the create-only absence release), so re-submitting converges
   // without an operator; it is still not a deadline — while the chain stays silent the 503
-  // keeps coming. `false` means the record has no automatic exit (a legacy no-nonce create,
-  // an update with no formable recognition question): retrying will 503 forever, and the
-  // by-id clear is the only move.
+  // keeps coming. A held job may need restored runtime wiring or a record-specific remedy.
+  // The typed blocker distinguishes these even if the dispatcher never ran.
   if (err instanceof LiftJobPendingChainProofError) {
+    const lookup = err.blocker?.lookupUnavailable;
+    const restore = lookup === 'wallet-adapter-missing'
+      ? 'Restore the publisher adapter for the recorded signer so the pending transaction can be checked.'
+      : lookup === 'publish-lookup-unsupported'
+        ? 'Configure transaction lookup on the recorded signer’s publisher adapter.'
+        : err.blocker?.code === 'recovery_not_configured' ? 'Restore chain recovery for this publisher.' : undefined;
     return jsonResponse(res, 503, {
       code: err.code,
-      error: `${err.message}. ${err.retryable
+      error: restore ? `${err.message}. ${restore}` : `${err.message}. ${err.retryable
         ? 'Chain recovery re-checks this job every tick and releases it once the chain can '
           + 'account for the transaction: if it mined, recovery finalizes this job; if it is '
           + 'provably absent and this job may safely re-run, recovery puts it back on the '
