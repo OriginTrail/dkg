@@ -40,9 +40,7 @@ export function runStage(command, args, { cwd, env, signal, timeoutMs = 1_200_00
     { label: command + ' ' + args[0] }).waitForExit(timeoutMs, signal);
 }
 
-export async function exerciseEdgeUpdate({ repo, root, url, env, signal }) {
-  const home = env.DKG_HOME;
-  const binary = join(env.NPM_CONFIG_PREFIX, 'bin/dkg');
+export async function exerciseEdgeUpdate({ repo, root, url, env, home, binary, signal }) {
   const run = (command, args, cwd = root) => runStage(command, args, { cwd, env, signal });
   log('scratch root: ' + root);
   log('verdaccio ready at ' + url);

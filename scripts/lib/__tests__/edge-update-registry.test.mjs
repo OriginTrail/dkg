@@ -73,7 +73,7 @@ chmod +x "$prefix/node_modules/.bin/verdaccio"
 test('the local scope has no uplink and unrelated publishing requires login', t => {
   const root = scratch(t);
   const { bind, url, file } = configureRegistry(root, 54873);
-  const { NPM_CONFIG_USERCONFIG: rc } = edgeClient(root, process.env, url);
+  const { NPM_CONFIG_USERCONFIG: rc } = edgeClient(root, process.env, url).env;
   const config = parse(readFileSync(file, 'utf8'));
   assert.equal(bind, '127.0.0.1:54873');
   assert.equal(url, `http://${bind}/`);
@@ -113,7 +113,7 @@ async function registry(t, uplink, firstPort) {
     }
   }
   assert.notEqual(Number(new URL(fixture.url).port), firstPort);
-  return { ...fixture, root, env: edgeClient(root, env, fixture.url) };
+  return { ...fixture, root, ...edgeClient(root, env, fixture.url) };
 }
 
 test('a different registry answering ping cannot satisfy child readiness', { timeout: 15_000 }, async t => {

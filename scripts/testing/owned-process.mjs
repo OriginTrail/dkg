@@ -22,6 +22,11 @@ export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killT
   const shutdownFailure = cause => {
     const error = cause instanceof ShutdownError ? cause
       : new ShutdownError(cause?.message ?? String(cause), { cause });
+    // Failed teardown has no bounded close to await. Drop our own event-loop
+    // handles, preserving the error and the caller's scratch files for diagnosis.
+    // A normal close still waits for both output streams to drain.
+    child.unref();
+    for (const stream of [child.stdin, child.stdout, child.stderr]) stream?.destroy();
     fail(error);
     return error;
   };

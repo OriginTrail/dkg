@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -148,3 +148,61 @@ test('leader exit reaps a descendant holding output open', { skip: process.platf
   await owner.waitForExit(3000);
   assert.equal((await owner.closed).code, 0);
 });
+
+test('failed teardown cannot keep an outer runner alive on an owned pipe', { skip: process.platform === 'win32' }, t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'owned-timeout-'));
+  const pidFile = path.join(root, 'pid');
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const module = new URL('../../testing/owned-process.mjs', import.meta.url).href;
+  const runner = `
+    import { spawn } from 'node:child_process';
+    import { writeFileSync } from 'node:fs';
+    import { ownProcess, ShutdownError } from ${JSON.stringify(module)};
+    const worker = spawn(process.execPath, ['-e', 'setTimeout(()=>{}, 15000)'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    writeFileSync(${JSON.stringify(pidFile)}, String(worker.pid));
+    const owner = ownProcess(worker, { graceMs: 10, killTimeoutMs: 30, kill() {} });
+    try { await owner.stop(); }
+    catch (err) { if (!(err instanceof ShutdownError)) throw err; process.exitCode = 42; }
+  `;
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', runner], { timeout: 4000 });
+  try {
+    assert.ifError(result.error);
+    assert.equal(result.status, 42, String(result.stderr));
+  } finally {
+    if (fs.existsSync(pidFile)) terminateFixture(Number(fs.readFileSync(pidFile, 'utf8')));
+  }
+});
+
+function terminateFixture(pid) {
+  assert.ok(Number.isSafeInteger(pid) && pid > 1);
+  try { process.kill(pid, 'SIGKILL'); }
+  catch (error) { if (error.code !== 'ESRCH') throw error; }
+}
+
+test('a detached package launcher reaps a worker with output redirected to a log',
+  { skip: process.platform === 'win32', timeout: 7000 }, async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'owned-log-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const log = path.join(root, 'certify.log');
+    const fd = fs.openSync(log, 'w');
+    const launch = `
+      const worker = require('node:child_process').spawn(process.execPath, ['-e','setTimeout(()=>{},15000)'],
+        { stdio: ['ignore','inherit','inherit'] });
+      console.log(worker.pid);
+      worker.unref();
+    `;
+    const owner = spawnProcessGroup(process.execPath, ['-e', launch], { stdio: ['ignore', fd, fd] });
+    fs.closeSync(fd);
+    await owner.waitForExit(3000);
+    const pid = Number(fs.readFileSync(log, 'utf8').trim());
+    assert.ok(Number.isSafeInteger(pid) && pid > 1);
+    await owner.stop();
+    try {
+      for (let i = 0; i < 100; i++) {
+        try { process.kill(pid, 0); }
+        catch (error) { if (error.code === 'ESRCH') return; throw error; }
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      assert.fail('package worker still running after owner.stop()');
+    } finally { terminateFixture(pid); }
+  });

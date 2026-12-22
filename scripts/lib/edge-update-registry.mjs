@@ -65,7 +65,8 @@ export function edgeClient(root, env, url) {
   mkdirSync(home, { recursive: true });
   writeFileSync(rc, 'registry=' + url + '\n//' + new URL(url).host + '/:_authToken=anon-token-for-verdaccio\n@origintrail-official:registry=' + url + '\n');
   const client = clientEnv(env, root, rc, url);
-  return { ...client, DKG_HOME: home, PATH: join(client.NPM_CONFIG_PREFIX, 'bin') + ':' + env.PATH };
+  const bin = join(client.NPM_CONFIG_PREFIX, 'bin');
+  return { home, binary: join(bin, 'dkg'), env: { ...client, DKG_HOME: home, PATH: bin + ':' + env.PATH } };
 }
 
 export async function startRegistry({ root, env, uplink, binary = workspaceBinary, port, signal, log, timeoutMs = 60_000 }) {
@@ -138,7 +139,7 @@ export async function runStages(repo, controller, {
     );
     const stageSignal = AbortSignal.any([signal, stages.signal]);
     const { url } = registry;
-    versions = await exercise({ repo, root, url, env: edgeClient(root, env, url), signal: stageSignal });
+    versions = await exercise({ repo, root, url, ...edgeClient(root, env, url), signal: stageSignal });
     stageSignal.throwIfAborted();
   } catch (error) {
     errors.add(error);
