@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { trackPhysical } from '@origintrail-official/dkg-core';
+import { trackPhysical, withPhysicalWork } from '@origintrail-official/dkg-core';
 import { captureRpcActivityObserver, notifyRpcActivity, withRpcActivityObserver, type RpcActivityObserver } from './rpc-activity-observer.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { chainRpcFetch } from './rpc-http1-dispatcher.js';
@@ -159,9 +159,11 @@ function runOwnedRpcRequestContext<T>(
  * attribution. A request that serves several callers at once has none of
  * theirs; each of them waits for it under its own.
  */
-export function withDetachedRpcRequestContext<T>(requestClass: RpcRequestClass, fn: () => T): T {
-  return withRpcActivityObserver(undefined, () =>
-    rpcRequestContext.run({ requestClass }, () => withRpcUsageIssuerContext({}, fn)));
+export function withDetachedRpcRequestContext<T>(
+  requestClass: RpcRequestClass, fn: () => T, owner?: (operation: Promise<unknown>) => void,
+): T {
+  return withPhysicalWork(owner, () => withRpcActivityObserver(undefined, () =>
+    rpcRequestContext.run({ requestClass }, () => withRpcUsageIssuerContext({}, fn))));
 }
 
 /**

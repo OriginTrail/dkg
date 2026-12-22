@@ -80,6 +80,7 @@ import {
   type DecodedFrame,
 } from './message-frame.js';
 import type { DKGNode } from './node.js';
+import { trackPhysical } from './physical-work.js';
 
 /** Protocol id for the pooled, framed transport. */
 export const POOLED_MESSAGE_PROTOCOL = '/dkg/10.0.2/message';
@@ -461,12 +462,11 @@ export class MessageStreamPool {
     // #560 round 4: `getOrOpenPeer` is shared infrastructure that
     // doesn't observe per-caller cancellation (otherwise one caller's
     // timeout would abort the dial for everyone). To let an aborting
-    // caller reject IMMEDIATELY without waiting for the dial to
-    // complete, we race the open against an abort-signal-driven
+    // caller reject immediately, we race the open against an abort-signal-driven
     // promise. The dial itself continues for the other waiters.
     let state: PerPeerState;
     try {
-      const openPromise = this.getOrOpenPeer(peerIdStr, req.signal);
+      const openPromise = trackPhysical(this.getOrOpenPeer(peerIdStr, req.signal));
       if (req.signal) {
         const abortPromise = new Promise<never>((_, rej) => {
           if (req.signal!.aborted) {

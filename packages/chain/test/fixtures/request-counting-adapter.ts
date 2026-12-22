@@ -55,11 +55,11 @@ const countingAdapterConfig = () => ({
     allowNoAdminSigner: true,
   } as EVMAdapterConfig);
 
-export function makeAdapter(beforeAggregate?: () => Promise<void>) {
-  return instrumentAdapter(new EVMChainAdapter(countingAdapterConfig()), beforeAggregate);
+export function makeAdapter(beforeAggregate?: () => Promise<void>, beforeCode?: () => Promise<void>) {
+  return instrumentAdapter(new EVMChainAdapter(countingAdapterConfig()), beforeAggregate, undefined, beforeCode);
 }
 
-function instrumentAdapter<T extends Pick<EVMChainAdapter, 'getLatestMerkleRoot'>>(adapter: T, beforeAggregate?: () => Promise<void>, beforeDirect?: () => Promise<void>) {
+function instrumentAdapter<T extends Pick<EVMChainAdapter, 'getLatestMerkleRoot'>>(adapter: T, beforeAggregate?: () => Promise<void>, beforeDirect?: () => Promise<void>, beforeCode?: () => Promise<void>) {
   /** The label of every physical request, in order. */
   const requests: string[] = [];
   /** The read policy each contract read was issued with, by label. */
@@ -82,7 +82,7 @@ function instrumentAdapter<T extends Pick<EVMChainAdapter, 'getLatestMerkleRoot'
   internals.contracts.contextGraphStorage = new Contract(CG_STORAGE, loadAbi('ContextGraphStorage'));
   internals.readProvider = async (label, fn) => {
     requests.push(label);
-    return fn({ getCode: async () => MULTICALL3_RUNTIME_CODE });
+    return fn({ getCode: async () => { await beforeCode?.(); return MULTICALL3_RUNTIME_CODE; } });
   };
   internals.rpcFailover.readContract = async (descriptor, contract, fn, opts) => {
     // The client accepts labels for adapter views and explicit descriptors for

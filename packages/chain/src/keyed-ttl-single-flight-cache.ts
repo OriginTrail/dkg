@@ -221,6 +221,7 @@ class AbortableKeyedFlightCore<K, V> {
     waiterSignal?: AbortSignal,
     onSuccess?: (value: V) => void,
     abandonmentMessage = this.#options.abandonmentMessage,
+    onJoin?: (signal: AbortSignal, outcome: Promise<V>) => void,
   ): Promise<AbortableKeyedFlightResult<V>> {
     waiterSignal?.throwIfAborted();
     let state = this.#inflight.get(key);
@@ -229,6 +230,7 @@ class AbortableKeyedFlightCore<K, V> {
     else state.waiters += 1;
 
     try {
+      onJoin?.(state.controller.signal, state.outcome);
       const value = await waitForSignal(state.outcome, waiterSignal);
       if (state.invalidated !== undefined) throw state.invalidated;
       return { initiated, value };
@@ -399,6 +401,7 @@ export class AbortableKeyedSingleFlight<K, V> {
     waiterSignal?: AbortSignal,
     onSuccess?: (value: V) => void,
     abandonmentMessage = 'Shared request has no active waiters',
+    onJoin?: (signal: AbortSignal, outcome: Promise<V>) => void,
   ): Promise<V> {
     return (await this.#core.run(
       key,
@@ -406,6 +409,7 @@ export class AbortableKeyedSingleFlight<K, V> {
       waiterSignal,
       onSuccess,
       abandonmentMessage,
+      onJoin,
     )).value;
   }
 

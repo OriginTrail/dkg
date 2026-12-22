@@ -329,7 +329,6 @@ import {
   type ContextGraphAssetFetchResult,
   type ExactAssetFetchEvidence,
 } from './sync/exact-asset-fetch.js';
-import { trackPhysical, withPhysicalWork, activePhysicalOwner } from '@origintrail-official/dkg-core';
 import { VmRefreshCapacityError, type VmRefreshWork } from './vm-refresh-work.js';
 import {
   type VmRefreshAttempt, type VmRefreshDue,
@@ -4094,7 +4093,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
 
     const ctx = createOperationContext('system');
     const finalizer = this.getOrCreateFinalizationHandler();
-    const physicalRun = withPhysicalWork(activePhysicalOwner() ?? this.workLifetime.track, () => runExactAssetFetch({
+    const physicalRun = this.workLifetime.start(() => runExactAssetFetch({
       contextGraphId: localCgId,
       requestedUals,
       ...(options.peerIds === undefined ? {} : { peerIds: options.peerIds }),
@@ -4227,8 +4226,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       throw error;
     });
 
-    this.workLifetime.track(physicalRun);
-    return raceVmReconcileAbort(trackPhysical(physicalRun), signal);
+    return raceVmReconcileAbort(physicalRun, signal);
   }
 
   ensureVmReconcileScheduling(

@@ -1,5 +1,6 @@
 /// <reference lib="es2024.promise" />
 // SPDX-License-Identifier: Apache-2.0
+import { MessageStreamPool } from '@origintrail-official/dkg-core';
 import { expect, it } from 'vitest';
 import { withRpcRequestTimeout } from '@origintrail-official/dkg-chain';
 import { countingReads } from './support/counting-vm-reads.js';
@@ -62,4 +63,39 @@ it('holds an uncapped direct fallback after its caller aborts', async () => {
     await lifetime.drain();
     await expect(retry()).resolves.toBeInstanceOf(Uint8Array);
   } finally { release.resolve(); }
+});
+
+it('keeps a cancelled pooled dial charged to refresh and shutdown until the shared open retires', async () => {
+  const dialing = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<never>();
+  const node = { libp2p: {
+    getConnections: () => [],
+    dialProtocol: () => { dialing.resolve(); return gate.promise; },
+  } };
+  const pool = new MessageStreamPool(node as never, {
+    peerIdFromString: id => ({ toString: () => id }), keepaliveIntervalMs: 0, idleTimeoutMs: 0,
+  });
+  const lifetime = new AgentWorkLifetime();
+  const worker = new VmRefreshWork(1, 2000, lifetime);
+  const cancel = new AbortController();
+  try {
+    const sending = worker.run('a', 'peer', cancel.signal, signal =>
+      lifetime.start(() => pool.send('peer', Uint8Array.of(1), { signal })));
+    await dialing.promise;
+    cancel.abort(new Error('left'));
+    await expect(sending).rejects.toThrow('left');
+    await new Promise(resolve => setImmediate(resolve));
+    await expect(worker.run('b', 'peer', undefined, async () => true)).rejects.toBeInstanceOf(VmRefreshCapacityError);
+    lifetime.close();
+    let settled = false;
+    const shutdown = lifetime.drain().then(() => { settled = true; });
+    await new Promise(resolve => setImmediate(resolve));
+    expect(settled).toBe(false);
+    gate.reject(new Error('dial retired'));
+    await shutdown;
+    expect(settled).toBe(true);
+  } finally {
+    gate.reject(new Error('retired'));
+    await pool.close();
+  }
 });

@@ -1,5 +1,6 @@
 /// <reference lib="es2024.promise" />
 // SPDX-License-Identifier: Apache-2.0
+import { createHash } from 'node:crypto';
 import { adapterOver } from '../../chain/test/fixtures/version-snapshot-adapter.js';
 import { countingReads } from './support/counting-vm-reads.js';
 import { describe, expect, it, vi } from 'vitest';
@@ -9,30 +10,33 @@ import { activeRpcRequestAbortSignal, withRpcRequestTimeout } from '@origintrail
 import {
   CG,
   localRootHex,
-  agent,
-  overrideRefreshBound,
+  refreshFixture,
   logLines,
-  bootMember,
   ctx,
 } from './support/vm-refresh-member.js';
 
 describe('VM refresh physical retirement', () => {
-  it('keeps a proof sibling charged when the first parallel lookup fails', async () => {
+  it.each(['graph', 'snapshot'])('keeps a pending %s lookup charged when its proof sibling fails', async pending => {
+    const { bootMember, overrideRefreshBound } = refreshFixture();
     vi.useFakeTimers({ toFake: ['Date'] });
     overrideRefreshBound('VM_REFRESH_ATTEMPT_TIMEOUT_MS', 200);
     const { internals, kas, chain, updateOnChain } = await bootMember();
     const root = updateOnChain(7n, { label: 'B', assertionVersion: 2n });
     await internals.handleKAUpdatedNudge(kas[0]!.kaId, root, ctx);
     const sibling = Promise.withResolvers<never>();
-    const snapshot = vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot').mockImplementationOnce(() => sibling.promise);
+    const snapshot = vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot');
+    const graph = vi.spyOn(chain, 'getKAContextGraphId');
     const warn = vi.spyOn(internals.log, 'warn');
-    vi.spyOn(chain, 'getKAContextGraphId').mockRejectedValueOnce(new Error('slot lookup failed'));
+    const blocked = pending === 'graph' ? graph : snapshot;
+    const failing = pending === 'graph' ? snapshot : graph;
+    blocked.mockImplementationOnce(() => sibling.promise);
+    failing.mockRejectedValueOnce(new Error('slot lookup failed'));
     await internals.startVmRefreshWorker(CG, CG, () => true);
     expect(internals.vmRefreshQueue.pressure().graphs[0]?.nextRetry).toMatchObject({ reason: 'failed', failures: 1 });
     expect(logLines(warn).join(' ')).toContain('slot lookup failed');
     vi.setSystemTime(internals.vmRefreshQueue.snapshot()[0]!.nextAttemptAt);
     await internals.startVmRefreshWorker(CG, CG, () => true);
-    expect(snapshot).toHaveBeenCalledOnce();
+    expect(blocked).toHaveBeenCalledOnce();
     expect(internals.vmRefreshQueue.pressure().graphs[0]?.nextRetry).toMatchObject({ reason: 'capacity', failures: 1 });
     sibling.reject(new Error('retired'));
     await new Promise(resolve => setImmediate(resolve));
@@ -42,6 +46,7 @@ describe('VM refresh physical retirement', () => {
   });
 
   it('retains a cancelled requester wire send without monopolizing another asset', async () => {
+    const { bootMember, overrideRefreshBound } = refreshFixture();
     vi.useFakeTimers({ toFake: ['Date'] });
     overrideRefreshBound('VM_REFRESH_ATTEMPT_TIMEOUT_MS', 200);
     const { internals, kas, updateOnChain, fetches } = await bootMember({ kaNumbers: [7n, 8n] });
@@ -69,10 +74,11 @@ describe('VM refresh physical retirement', () => {
   });
 
   it('retains capacity across graphs and returns just one slot when one read retires', async () => {
+    const { bootMember, overrideRefreshBound } = refreshFixture();
     vi.useFakeTimers({ toFake: ['Date'] });
     overrideRefreshBound('VM_REFRESH_CHAIN_READ_TIMEOUT_MS', 100);
     const { internals, chain } = await bootMember();
-    const gates = [Promise.withResolvers<never>(), Promise.withResolvers<never>(), Promise.withResolvers<never>()];
+    const gates = Array.from({ length: 4 }, () => Promise.withResolvers<never>());
     const read = vi.spyOn(chain, 'getLatestMerkleRoot').mockImplementation(id => gates[Number(id)]!.promise);
     Object.assign(internals, {
       readVmRefreshLocalState: async () => ({ kind: 'confirmed', merkleRoot: '0x02', staged: false }),
@@ -90,10 +96,22 @@ describe('VM refresh physical retirement', () => {
     vi.setSystemTime(pending.nextAttemptAt);
     await internals.startVmRefreshWorker('g3', 'g3', () => true);
     expect(read).toHaveBeenCalledTimes(3);
-    for (const gate of gates.slice(1)) gate.reject(new Error('retired'));
+    internals.vmRefreshQueue.offer({ localCgId: 'g4', ual: 'urn:asset:g4', eventKind: 'legacy-unpositioned', kaId: 3n, merkleRoot: '0x01' });
+    await internals.startVmRefreshWorker('g4', 'g4', () => true);
+    expect(read).toHaveBeenCalledTimes(3);
+    const hash = createHash('sha256').update('g4').digest('hex').slice(0, 16);
+    expect(internals.vmRefreshQueue.pressure().graphs.find(g => g.graphHash === hash)?.nextRetry)
+      .toMatchObject({ reason: 'capacity', failures: 0 });
+    gates[1]!.reject(new Error('retired'));
+    await new Promise(resolve => setImmediate(resolve));
+    vi.setSystemTime(internals.vmRefreshQueue.snapshot().find(x => x.localCgId === 'g4')!.nextAttemptAt);
+    await internals.startVmRefreshWorker('g4', 'g4', () => true);
+    expect(read.mock.calls.map(([id]) => id)).toEqual([0n, 1n, 2n, 3n]);
+    for (const gate of gates.slice(2)) gate.reject(new Error('retired'));
   });
 
   it('retains timed-out transfers and retries the same peer window after capacity returns', async () => {
+    const { bootMember, overrideRefreshBound } = refreshFixture();
     vi.useFakeTimers({ toFake: ['Date'] });
     overrideRefreshBound('VM_REFRESH_ATTEMPT_TIMEOUT_MS', 200);
     let release!: () => void;
@@ -131,6 +149,7 @@ describe('VM refresh physical retirement', () => {
   });
 
   it('charges both timed-out transfers across assets until one retires', async () => {
+    const { bootMember, overrideRefreshBound } = refreshFixture();
     vi.useFakeTimers({ toFake: ['Date'] });
     overrideRefreshBound('VM_REFRESH_ATTEMPT_TIMEOUT_MS', 150);
     const gates = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
@@ -161,6 +180,7 @@ describe('VM refresh physical retirement', () => {
   });
 
   it('shares both read slots across different roots and snapshots until retirement', async () => {
+    const { bootMember, overrideRefreshBound } = refreshFixture();
     vi.useFakeTimers({ toFake: ['Date'] });
     overrideRefreshBound('VM_REFRESH_CHAIN_READ_TIMEOUT_MS', 100);
     const { internals, kas, chain, view, updateOnChain } = await bootMember({ kaNumbers: [7n, 8n, 9n] });
@@ -197,7 +217,8 @@ describe('VM refresh physical retirement', () => {
   });
 
   it.each(['operator', 'shared'])('rejects an %s exact fetch on abort and drains the physical proof at shutdown', async path => {
-    const { internals, kas, chain } = await bootMember();
+    const { bootMember } = refreshFixture();
+    const { agent, internals, kas, chain } = await bootMember();
     const { adapter, providers } = adapterOver([{ blockNumber: 500, latestRoot: `0x${'aa'.repeat(32)}`, rootCount: 2n }]);
     const gate = Promise.withResolvers<void>(), started = Promise.withResolvers<void>();
     const provider = providers[0]!;
@@ -208,11 +229,12 @@ describe('VM refresh physical retirement', () => {
       return getBlock(tag);
     };
     const snapshot = vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot')
-      .mockImplementationOnce((id, options) => adapter.readKnowledgeAssetVersionSnapshot(id, options));
+      .mockImplementationOnce((id, options?: Parameters<typeof adapter.readKnowledgeAssetVersionSnapshot>[1]) =>
+        adapter.readKnowledgeAssetVersionSnapshot(id, options));
     const controller = new AbortController();
     const result = path === 'operator'
-      ? agent!.fetchContextGraphAssets(CG, [kas[0]!.ual])
-      : agent!.runExactAssetFetchForContextGraph(CG, [kas[0]!.ual], {
+      ? agent.fetchContextGraphAssets(CG, [kas[0]!.ual])
+      : agent.runExactAssetFetchForContextGraph(CG, [kas[0]!.ual], {
         signal: controller.signal, isCurrent: () => true,
       });
     try {
@@ -231,6 +253,7 @@ describe('VM refresh physical retirement', () => {
   });
 
   it('retains an aborted Multicall3 request from the real refresh worker', async () => {
+    const { bootMember, overrideRefreshBound } = refreshFixture();
     vi.useFakeTimers({ toFake: ['Date'] });
     overrideRefreshBound('VM_REFRESH_CHAIN_READ_TIMEOUT_MS', 250);
     const gate = Promise.withResolvers<void>();
@@ -256,6 +279,7 @@ describe('VM refresh physical retirement', () => {
   });
 
   it('keeps detached reads charged across retries until a physical slot drains', async () => {
+    const { bootMember, overrideRefreshBound } = refreshFixture();
     vi.useFakeTimers({ toFake: ['Date'] });
     overrideRefreshBound('VM_REFRESH_CHAIN_READ_TIMEOUT_MS', 100);
     const { internals, kas, chain, updateOnChain } = await bootMember();
@@ -287,6 +311,7 @@ describe('VM refresh physical retirement', () => {
   });
 
   it('aborts a proof sibling and returns capacity after prompt lookup failure without closing the agent', async () => {
+    const { bootMember } = refreshFixture();
     const { internals, kas, chain, updateOnChain } = await bootMember();
     const root = updateOnChain(7n, { label: 'B', assertionVersion: 2n });
     await internals.handleKAUpdatedNudge(kas[0]!.kaId, root, ctx);
@@ -309,6 +334,7 @@ describe('VM refresh physical retirement', () => {
   });
 
   it('checks the same root version after direct fallback while its aggregate still drains', async () => {
+    const { bootMember } = refreshFixture();
     const gate = Promise.withResolvers<void>();
     const { read, requests } = await countingReads(() =>
       withRpcRequestTimeout(100, 'late aggregate', () => gate.promise));

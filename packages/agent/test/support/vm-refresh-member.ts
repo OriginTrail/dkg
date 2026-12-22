@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { afterEach, vi } from 'vitest';
+import { onTestFinished, vi } from 'vitest';
 import { ethers } from 'ethers';
 import {
   MockChainAdapter,
@@ -235,34 +235,38 @@ export async function stageWorkspaceCopy(
   });
 }
 
-export let agent: DKGAgent | null = null;
-export function registerAgent(member: DKGAgent) {
-  agent = member;
-  return member;
-}
-export const restores: Array<() => void | Promise<void>> = [];
-
-afterEach(async () => {
-  vi.useRealTimers();
-  vi.restoreAllMocks();
-  if (agent) {
-    await agent.stop().catch(() => undefined);
-    agent = null;
-  }
-  for (const restore of restores.splice(0)) await restore();
-});
-
-/** Shorten one of the refresh lane's time bounds for this test. */
-export function overrideRefreshBound(
-  name: 'VM_REFRESH_CHAIN_READ_TIMEOUT_MS' | 'VM_REFRESH_PEER_STEP_TIMEOUT_MS' | 'VM_REFRESH_ATTEMPT_TIMEOUT_MS',
-  value: number,
-): void {
-  const original = Object.getOwnPropertyDescriptor(DKGAgentBase, name)!;
-  Object.defineProperty(DKGAgentBase, name, { ...original, value });
-  restores.push(() => {
-    Object.defineProperty(DKGAgentBase, name, original);
+export function refreshFixture() {
+  const members: DKGAgent[] = [];
+  const restores: Array<() => void | Promise<void>> = [];
+  onTestFinished(async () => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    for (const member of members) await member.stop().catch(() => undefined);
+    for (const restore of restores) await restore();
   });
+  const registerAgent = (agent: DKGAgent) => {
+    members.push(agent);
+    return agent;
+  };
+  /** Shorten one of the refresh lane's time bounds for this test. */
+  function overrideRefreshBound(
+    name: 'VM_REFRESH_CHAIN_READ_TIMEOUT_MS' | 'VM_REFRESH_PEER_STEP_TIMEOUT_MS' | 'VM_REFRESH_ATTEMPT_TIMEOUT_MS',
+    value: number,
+  ): void {
+    const original = Object.getOwnPropertyDescriptor(DKGAgentBase, name)!;
+    Object.defineProperty(DKGAgentBase, name, { ...original, value });
+    restores.unshift(() => {
+      Object.defineProperty(DKGAgentBase, name, original);
+    });
+  }
+  return {
+    registerAgent,
+    afterStop: (fn: () => Promise<void>) => restores.push(fn),
+    overrideRefreshBound,
+    bootMember: (options?: Parameters<typeof createMember>[1]) => createMember(registerAgent, options),
+  };
 }
+
 
 /** Let the graph's refresh worker, when one runs, finish. */
 export async function refreshWorkerSettled(internals: RefreshInternals, localCgId = CG): Promise<void> {
@@ -282,7 +286,7 @@ export function logLines(spy: { mock: { calls: unknown[][] } }): string[] {
  * KA's current version from `chainVersions`; the peer transport materializes
  * that version, or nothing while `peerHasCurrent` is false.
  */
-export async function bootMember(options: {
+async function createMember(register: (agent: DKGAgent) => DKGAgent, options: {
   kaNumbers?: readonly bigint[];
   /** Connected peers, in connection order; the curator roster is empty when set. */
   peers?: readonly string[];
@@ -302,7 +306,7 @@ export async function bootMember(options: {
   const kaNumbers = options.kaNumbers ?? [7n];
   const peers = options.peers ?? [PEER];
   const chain = new MockChainAdapter();
-  agent = await DKGAgent.create({ name: 'VmRefreshMember', chainAdapter: chain });
+  const agent = register(await DKGAgent.create({ name: 'VmRefreshMember', chainAdapter: chain }));
   const internals = agent as unknown as RefreshInternals;
   (agent as unknown as { node: unknown }).node = {
     peerId: '12D3KooWRefreshMemberSelf',
@@ -421,6 +425,7 @@ export async function bootMember(options: {
     return contentOf(ka.ual, version).root;
   };
   return {
+    agent,
     chain,
     internals,
     kas,

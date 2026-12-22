@@ -1,3 +1,5 @@
+/// <reference lib="es2024.promise" />
+import { withPhysicalWork } from '@origintrail-official/dkg-core';
 import { describe, expect, it, vi } from 'vitest';
 import { ValidatedRpcEndpoint, ValidatedRpcEndpointPool } from '../src/validated-rpc-endpoint.js';
 import { RpcFailoverClient } from '../src/rpc-failover-client.js';
@@ -115,4 +117,29 @@ describe('validated RPC endpoints', () => {
       expect(operation).not.toHaveBeenCalled();
     },
   );
+});
+
+it('charges a late validation waiter until the provider settles even if every waiter leaves', async () => {
+  const gate = Promise.withResolvers<string>();
+  const send = vi.fn(() => gate.promise);
+  const endpoint = new ValidatedRpcEndpoint({ send } as never, URL, 31337n);
+  const first = new AbortController(), next = new AbortController();
+  const request = (signal: AbortSignal) =>
+    withOwnedRpcRequestContext({ signal, requestClass: 'background' }, () => endpoint.providerForRequest());
+  const ordinary = request(first.signal);
+  await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
+  const pending: Promise<unknown>[] = [];
+  const refresh = withPhysicalWork(op => pending.push(op), () => request(next.signal));
+  next.abort(new Error('cancel'));
+  await expect(refresh).rejects.toThrow('cancel');
+  first.abort(new Error('left'));
+  await expect(ordinary).rejects.toThrow('left');
+  const retired = vi.fn();
+  const drain = Promise.allSettled(pending).then(retired);
+  await new Promise(resolve => setImmediate(resolve));
+  expect(retired).not.toHaveBeenCalled();
+  expect(send).toHaveBeenCalledOnce();
+  gate.resolve('0x7a69');
+  await drain;
+  expect(retired).toHaveBeenCalledOnce();
 });

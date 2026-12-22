@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { activePhysicalOwner, withPhysicalWork } from '@origintrail-official/dkg-core';
+import { activePhysicalOwner } from '@origintrail-official/dkg-core';
 import { captureRpcActivityObserver, notifyRpcActivity } from './rpc-activity-observer.js';
 /**
  * Background contract views through Multicall3.
@@ -219,7 +219,7 @@ export class BackgroundContractReadBatching {
     this.#deps = deps;
     this.#now = deps.now ?? Date.now;
     this.#batcher = new ContractReadBatcher({
-      aggregate: (calls, track) => this.#aggregate(calls, track),
+      aggregate: calls => this.#aggregate(calls),
       isLocalRefusal: isRpcRequestGovernorQueueFullError,
       now: this.#now,
       observe: recordReadBatch,
@@ -356,18 +356,17 @@ export class BackgroundContractReadBatching {
 
   async #aggregate(
     calls: readonly BatchedContractCall[],
-    trackPhysical?: (operation: Promise<unknown>) => void,
   ): Promise<readonly BatchedContractCallResult[]> {
     // The request belongs to the adapter. No caller's cancellation, priority
     // or attribution may follow it: its callers wait on their own signals.
     // So nothing but its own policy bounds how long it stays out, and it has
     // somewhere to fall back to (the reads themselves) even on a node with one
     // endpoint, where a plain point read is left uncapped.
-    return withDetachedRpcRequestContext('background', () => withPhysicalWork(trackPhysical, () => this.#deps.readContract(
+    return withDetachedRpcRequestContext('background', () => this.#deps.readContract(
       this.#descriptor,
       this.#multicall3,
       (multicall3) => staticAggregate3(multicall3, calls),
       MULTICALL3_AGGREGATE_READ_OPTS,
-    )));
+    ), activePhysicalOwner());
   }
 }
