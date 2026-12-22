@@ -974,6 +974,56 @@ describe('the post-commit sweep reads only its candidates and decides them as be
       expect(await storedAs(raw, 'valid')).toMatchObject({ state: 'failed_retrying' });
     });
 
+    it('reserves the assertion for a discovery-time failure when an older marker match qualifies late', async () => {
+      const raw = openStore();
+      const name = 'asset-PROMOTE_POST_COMMIT_FAILURE';
+      const late = failed('late', 1, { name });
+      let replaced = false;
+      const tapped = tapStore(raw, { before: async call => {
+        if (call.source !== 'publisher.asyncPromote.recoverPostCommit.payloads' || replaced) return;
+        replaced = true;
+        await putShareRow(raw, late);
+      } });
+      await seedShareRows(raw, [{ ...late, lastError: other }, failed('qualified', 2, { name })]);
+      const { queue } = queueOver(tapped.store);
+      expect((await queue.recoverPostCommitFailures()).map(event => event.jobId)).toEqual(['qualified']);
+      expect(replaced).toBe(true);
+      expect((await storedAs(raw, 'late')).state).toBe('failed');
+    });
+
+    it('reports a missing state while skipping complete deletion between holds', async () => {
+      const raw = openStore();
+      const graph = DEFAULT_PROMOTE_CONTROL_GRAPH_URI;
+      const subject = jobSubject('partial');
+      const tapped = tapStore(raw, { before: async call => {
+        if (call.source !== 'publisher.asyncPromote.recoverPostCommit.payloads') return;
+        await raw.deleteByPattern({ graph, subject, predicate: PROMOTE_STATE });
+        await deleteShareRow(raw, 'deleted');
+      } });
+      await seedShareRows(raw, [failed('partial', 1), failed('deleted', 2)]);
+      const read = async () => expectBindings(await raw.query(`SELECT ?payload WHERE { GRAPH <${graph}> {
+        <${subject}> <${PROMOTE_PAYLOAD}> ?payload } }`));
+      const before = await read();
+      expect(before).toHaveLength(1);
+      const seen: unknown[] = [];
+      const { queue } = queueOver(tapped.store);
+      expect(await queue.recoverPostCommitFailures(record => { seen.push(record); })).toEqual([]);
+      expect(seen).toEqual([{ subject, reason: 'state-mismatch' }]);
+      expect(await read()).toEqual(before);
+    });
+
+    it('tracks each replay observer independently across repeated sweeps', async () => {
+      const { store, queue } = await sweepOf([failed('disputed', 1)]);
+      const subject = jobSubject('disputed');
+      await store.insert([{ subject, graph: DEFAULT_PROMOTE_CONTROL_GRAPH_URI, predicate: PROMOTE_STATE, object: '"queued"' }]);
+      const seen: string[] = [];
+      const first = () => { seen.push('first'); }, second = () => { seen.push('second'); };
+      for (const observer of [first, first, second, second, first]) {
+        expect(await queue.recoverPostCommitFailures(observer)).toEqual([]);
+      }
+      expect(seen).toEqual(['first', 'second']);
+    });
+
     it('never lets subject A schedule a late B by naming B in its payload', async () => {
       const raw = openStore();
       const graph = DEFAULT_PROMOTE_CONTROL_GRAPH_URI;

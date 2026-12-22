@@ -19,7 +19,8 @@ import type { PromoteListingHost } from './promote-job-page.js';
 import { sweepPostCommitFailures } from './promote-post-commit-sweep.js';
 import { isBoundPromoteJob, snapshotPromoteRequest, claimPromoteJob } from './bound-promote-job.js';
 import { DEFAULT_PROMOTE_RETRY_TUNING } from './promote-retry-policy.js';
-import { PromoteLeaseSchedule, type RecoveryWork } from './promote-lease-schedule.js';
+import { PromoteLeaseSchedule } from './promote-lease-schedule.js';
+import { workerReads, type RecoveryWork } from './promote-worker-snapshot.js';
 import { isAutomaticallyRecoverablePostCommitFailure, missingStorageLaneForAuthorOnlyJob, promoteFailureTransition, requiresManualInspection } from './async-promote-recovery-policy.js';
 /** RDF queue: immutable bound replay or conservative legacy recovery; one owner per assertion. */
 
@@ -48,7 +49,7 @@ import {
   type PromoteListFilter,
   type PromoteListPageRequest,
   type PromotePostCommitRecoveryEvent,
-  type PromoteRecoverySummary, type PromoteWorkScheduler,
+  type PromoteRecoverySummary, type PromoteWorkScheduler, type PromoteInspectionObserver,
   type PromoteRequest,
   type PromoteResult,
   type PromoteSelector,
@@ -103,7 +104,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
   private readonly claimTokenGenerator: () => string;
   private readonly backoff: (attemptCount: number) => number;
   private workScheduler?: PromoteWorkScheduler;
-  private readonly inspections = new PromoteRecordInspections(() => this.workScheduler);
+  private readonly inspections = new PromoteRecordInspections();
   private paused = false;
   private graphEnsured = false;
   private readonly leases: PromoteLeaseSchedule;
@@ -326,7 +327,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
 
   // Worker-side surface
 
-  async claimNext(workerId: string): Promise<PromoteJob | null> {
+  async claimNext(workerId: string, onInspection?: PromoteInspectionObserver): Promise<PromoteJob | null> {
     if (!workerId || typeof workerId !== 'string') {
       throw new Error('workerId is required');
     }
@@ -335,9 +336,13 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
       if (this.paused) return null;
 
       const now = this.now();
-      const snapshot = await this.leases.claimSnapshot(now, { ...this.recovery, collect }, !!this.workScheduler);
-      if (!snapshot) return null;
-      const { jobs, holders } = snapshot;
+      const { idle, checkRunning } = this.leases.plan(now, !!this.workScheduler);
+      const { read, recover } = workerReads(this.store, this.graphUri, this.leases, now, { ...this.recovery, collect });
+      const recovered = checkRunning && (await recover(await read('running'))).changed;
+      if (idle && !recovered) return null;
+      const active = await read('active');
+      // A newly expired lease can become a candidate during this hold.
+      const { jobs, holders } = (await recover(active)).changed ? (await read('active')).snapshot : active.snapshot;
       const candidates = jobs.filter((j) => {
         if (!isSupportedPromoteFormat(j.formatVersion)) return false;
         if (j.state === 'queued') return true;
@@ -364,7 +369,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
       const claimed = claimPromoteJob(next, workerId, this.now(), this.effectiveLeaseMs, this.claimTokenGenerator());
       await this.writeJob(claimed);
       return claimed;
-    }));
+    }), onInspection);
   }
 
   async heartbeat(jobId: string, claimToken: string): Promise<void> {
@@ -443,10 +448,11 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
   }
 
   // Startup and expired leases
-  async recoverOnStartup(onInspection?: PromoteWorkScheduler['onInspectionRequired']): Promise<PromoteRecoverySummary> {
+  async recoverOnStartup(onInspection?: PromoteInspectionObserver): Promise<PromoteRecoverySummary> {
     return this.inspections.run('startup', collect => this.withMutationLock('recoverOnStartup', async () => {
       await this.ensureGraph();
-      return this.leases.recoverRunning(this.now(), { ...this.recovery, collect });
+      const { read, recover } = workerReads(this.store, this.graphUri, this.leases, this.now(), { ...this.recovery, collect });
+      return (await recover(await read('running'))).summary;
     }), onInspection);
   }
 
@@ -519,7 +525,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
   }
 
   /** Requeue terminal post-commit failures for the publisher's idempotent replay (promote-post-commit-sweep.ts). */
-  async recoverPostCommitFailures(onInspection?: PromoteWorkScheduler['onInspectionRequired']): Promise<PromotePostCommitRecoveryEvent[]> {
+  async recoverPostCommitFailures(onInspection?: PromoteInspectionObserver): Promise<PromotePostCommitRecoveryEvent[]> {
     return this.inspections.run('replay', collect => sweepPostCommitFailures(this.listing, {
       collect, backoff: this.backoff, write: job => this.writeJob(job),
       ownedElsewhere: async job => (await this.findActiveConflict(this.conflictLookupForStoredJob(job), job.jobId)) !== null,
@@ -538,7 +544,6 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
   readonly workScheduling = {
     attachScheduler: (scheduler: PromoteWorkScheduler): (() => void) => {
       this.leases.wake();
-      this.inspections.resetClaims();
       this.workScheduler = scheduler;
       return () => {
         if (this.workScheduler === scheduler) this.workScheduler = undefined;

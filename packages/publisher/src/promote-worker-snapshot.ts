@@ -1,6 +1,8 @@
 import { controlStoreOptions, type TripleStore } from '@origintrail-official/dkg-storage';
 import { promoteRecordTerms, assessPromoteRecord } from './promote-records.js';
-import type { PromoteJob, PromoteRecordInspection } from './async-promote-queue-types.js';
+import type { PromoteLeaseSchedule } from './promote-lease-schedule.js';
+import { countLeaseRecovery } from './async-promote-recovery-policy.js';
+import type { PromoteJob, PromoteRecordInspection, PromoteRecoverySummary } from './async-promote-queue-types.js';
 import { ACTIVE_PROMOTE_STATES, PROMOTE_PAYLOAD, PROMOTE_STATE, comparePromoteJobs,
   expectBindings, literal, jobSubject, knownPromoteJob } from './async-promote-queue-utils.js';
 
@@ -52,12 +54,16 @@ export async function readConsistentFailures(store: TripleStore, graph: string, 
   const result = await store.query(
     `SELECT ?job ?payload ?state WHERE { GRAPH <${graph}> {
       VALUES ?job { ${subjects.map(id => `<${id}>`).join(' ')} }
-      ?job <${PROMOTE_STATE}> ?state .
+      OPTIONAL { ?job <${PROMOTE_STATE}> ?state }
       OPTIONAL { ?job <${PROMOTE_PAYLOAD}> ?payload }
     } }`,
     controlStoreOptions('share', 'publisher.asyncPromote.recoverPostCommit.payloads'),
   );
-  const records = promoteRecordTerms(expectBindings(result), 'worker');
+  return assessFailures(subjects, expectBindings(result));
+}
+
+export function assessFailures(subjects: string[], rows: readonly Record<string, string>[]) {
+  const records = promoteRecordTerms(rows, 'replay');
   const jobs: PromoteJob[] = [];
   const inspection: PromoteRecordInspection[] = [];
   for (const subject of subjects) {
@@ -68,4 +74,36 @@ export async function readConsistentFailures(store: TripleStore, graph: string, 
     if (job?.state === 'failed') jobs.push(job);
   }
   return { jobs, inspection };
+}
+
+export interface RecoveryWork {
+  collect?(records: readonly PromoteRecordInspection[], coverage: 'active' | 'running'): void;
+  observe(job: PromoteJob): void;
+  recover(job: PromoteJob, now: number): Promise<'reclaimed' | 'abandoned' | 'pending'>;
+}
+
+export function workerReads(store: TripleStore, graph: string, leases: PromoteLeaseSchedule, now: number, work: RecoveryWork) {
+  const read = async (scope: 'active' | 'running') => {
+    const finish = leases.beginRead();
+    const snapshot = await readWorkerSnapshot(store, graph, scope);
+    work.collect?.(snapshot.inspection, scope);
+    for (const job of snapshot.jobs) work.observe(job);
+    return { snapshot, finish };
+  };
+  const recover = async ({ snapshot, finish }: Awaited<ReturnType<typeof read>>) => {
+    const summary: PromoteRecoverySummary = { reclaimed: 0, abandoned: 0 };
+    if (snapshot.inspection.length) summary.inspection = snapshot.inspection;
+    let next = Infinity;
+    for (const job of snapshot.recoverable) {
+      const expiresAt = job.lease?.expiresAt ?? 0;
+      if (expiresAt > now) { next = Math.min(next, expiresAt); continue; }
+      const result = await work.recover(job, now);
+      if (result === 'pending') { next = 0; continue; }
+      countLeaseRecovery(summary, result);
+    }
+    const changed = summary.reclaimed + summary.abandoned > 0;
+    finish(next, changed);
+    return { summary, changed };
+  };
+  return { read, recover };
 }

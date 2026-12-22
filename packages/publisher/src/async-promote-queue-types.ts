@@ -255,9 +255,11 @@ export interface PromoteRecordInspection {
   reason: 'conflicting-states' | 'conflicting-payloads' | 'unreadable-payload' | 'subject-mismatch' | 'state-mismatch';
 }
 
+export type PromoteInspectionObserver = (record: PromoteRecordInspection,
+  source: 'claimNext' | 'recoverOnStartup' | 'recoverPostCommitFailures') => void;
+
 export interface PromoteWorkScheduler {
   onWorkAvailable(): void;
-  onInspectionRequired?(record: PromoteRecordInspection): void;
 }
 
 export interface PromoteRecoverySummary {
@@ -323,7 +325,7 @@ export interface AsyncPromoteQueue {
   // the daemon process id + a slot index).
   /** Ephemeral, process-local execution authority using this queue's lease clock; never HTTP supplied. */
   createExecutionAuthority(jobId: string, claimToken: string, assertRunning: () => void): PromoteExecutionAuthority;
-  claimNext(workerId: string): Promise<PromoteJob | null>;
+  claimNext(workerId: string, onInspection?: PromoteInspectionObserver): Promise<PromoteJob | null>;
   heartbeat(jobId: string, claimToken: string): Promise<void>;
   recordCommitMarker(jobId: string, claimToken: string, step: PromoteCommitMarkerStep): Promise<void>;
   succeed(jobId: string, claimToken: string, result: PromoteResult): Promise<void>;
@@ -331,7 +333,7 @@ export interface AsyncPromoteQueue {
   succeedWithShareEvidence?(jobId: string, claimToken: string, result: PromoteResult & { shareEvidence: ShareCompletionEvidence }): Promise<void>;
   fail(jobId: string, claimToken: string, error: PromoteAttemptError): Promise<PromoteFailureTransition>;
   // Startup / lifecycle.
-  recoverOnStartup(onInspection?: PromoteWorkScheduler['onInspectionRequired']): Promise<PromoteRecoverySummary>;
+  recoverOnStartup(onInspection?: PromoteInspectionObserver): Promise<PromoteRecoverySummary>;
   /**
    * Requeue terminal post-commit failures for the publisher's idempotent
    * replay, bounded by each job's retry budget with the queue backoff. The
@@ -339,7 +341,7 @@ export interface AsyncPromoteQueue {
    * operator must inspect (partial-promote ambiguity, legacy formats, missing
    * storage lanes, cancellations) are never touched.
    */
-  recoverPostCommitFailures(onInspection?: PromoteWorkScheduler['onInspectionRequired']): Promise<PromotePostCommitRecoveryEvent[]>;
+  recoverPostCommitFailures(onInspection?: PromoteInspectionObserver): Promise<PromotePostCommitRecoveryEvent[]>;
   pause(): Promise<void>;
   resume(): Promise<void>;
   getStats(): Promise<PromoteStats>;

@@ -4,11 +4,12 @@ import { jobSubject, literal, classifyJobPayload } from './async-promote-queue-u
 interface RecordTerms { states: Set<string>; payloads: Set<string> }
 
 /** Preserve every distinct term. Retention also inspects partially indexed records. */
-export function promoteRecordTerms(rows: readonly Record<string, string>[], scope: 'worker' | 'retention') {
+export function promoteRecordTerms(rows: readonly Record<string, string>[], scope: 'worker' | 'retention' | 'replay') {
   const subjects = new Map<string, RecordTerms>();
   for (const row of rows) {
     const id = row['job'], state = row['state'], payload = row['payload'];
-    if (id === undefined || (scope === 'worker' && (!id || !state))) continue;
+    if (id === undefined || (scope === 'worker' && (!id || !state))
+      || (scope === 'replay' && state === undefined && payload === undefined)) continue;
     const record = subjects.get(id) ?? { states: new Set<string>(), payloads: new Set<string>() };
     if (state !== undefined) record.states.add(state);
     if (payload !== undefined) record.payloads.add(payload);

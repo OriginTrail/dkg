@@ -1,14 +1,5 @@
 import { asGraphWriteRevisionSource, type TripleStore } from '@origintrail-official/dkg-storage';
-import type { PromoteJob, PromoteRecoverySummary, PromoteRecordInspection } from './async-promote-queue-types.js';
-
-import { readWorkerSnapshot } from './promote-worker-snapshot.js';
-import { countLeaseRecovery } from './async-promote-recovery-policy.js';
-
-export interface RecoveryWork {
-  collect?(records: readonly PromoteRecordInspection[], coverage: 'active' | 'running'): void;
-  observe(job: PromoteJob): void;
-  recover(job: PromoteJob, now: number): Promise<'reclaimed' | 'abandoned' | 'pending'>;
-}
+import type { PromoteJob } from './async-promote-queue-types.js';
 
 // A queue's hint belongs to its store and graph. Alternate wrappers rely on
 // all-writer generation changes. Local coverage may skip scans only during the bounded idle window.
@@ -21,7 +12,7 @@ export class PromoteLeaseSchedule {
   private idleUntil = 0;
   private observedExpiry = 0;
 
-  constructor(private readonly store: TripleStore, private readonly graph: string) {
+  constructor(store: TripleStore, private readonly graph: string) {
     this.hints = storeHints.get(store) ?? new Map<string, Hint>();
     storeHints.set(store, this.hints);
     this.revisions = asGraphWriteRevisionSource(store);
@@ -49,52 +40,21 @@ export class PromoteLeaseSchedule {
     return !hint || now >= hint.next || hint.revision !== this.revision();
   }
 
-  async claimSnapshot(now: number, work: RecoveryWork, scheduled: boolean) {
+  plan(now: number, scheduled: boolean) {
     const idle = scheduled && now < this.idleUntil;
-    const recovery = this.#needsRecovery(now, idle) ? await this.#scan('running', now, work) : undefined;
-    if (idle && !recovery?.changed) return null;
-    const { snapshot, changed } = await this.#scan('active', now, work);
-    // A reclaimed lease can turn the very same row into a candidate.
-    return changed ? this.#read('active', work) : snapshot;
+    return { idle, checkRunning: this.#needsRecovery(now, idle) };
   }
 
-  async recoverRunning(now: number, work: RecoveryWork): Promise<PromoteRecoverySummary> {
-    return (await this.#scan('running', now, work)).summary;
-  }
-
-  async #read(scope: 'active' | 'running', work: RecoveryWork) {
-    const snapshot = await readWorkerSnapshot(this.store, this.graph, scope);
-    work.collect?.(snapshot.inspection, scope);
-    for (const job of snapshot.jobs) work.observe(job);
-    return snapshot;
-  }
-
-  async #scan(scope: 'active' | 'running', now: number, work: RecoveryWork) {
+  /** Only an unchanged, stable all-writers snapshot can skip the next recovery read. */
+  beginRead() {
     this.hints.delete(this.graph);
     const revision = this.revision();
-    const snapshot = await this.#read(scope, work);
-    const { next, summary } = await this.#reconcile(now, snapshot.recoverable, work);
-    const changed = summary.reclaimed + summary.abandoned > 0;
-    this.observedExpiry = next;
-    if (snapshot.inspection.length) summary.inspection = snapshot.inspection;
-    if (revision !== undefined && !changed && this.revision() === revision) {
-      if (this.hints.size >= 512) this.hints.delete(this.hints.keys().next().value!);
-      this.hints.set(this.graph, { revision, next });
-    }
-    return { snapshot, summary, changed };
-  }
-
-  async #reconcile(now: number, running: PromoteJob[], work: RecoveryWork) {
-    const summary: PromoteRecoverySummary = { reclaimed: 0, abandoned: 0 };
-
-    let next = Infinity;
-    for (const job of running) {
-      const expiresAt = job.lease?.expiresAt ?? 0;
-      if (expiresAt > now) { next = Math.min(next, expiresAt); continue; }
-      const result = await work.recover(job, now);
-      if (result === 'pending') { next = 0; continue; }
-      countLeaseRecovery(summary, result);
-    }
-    return { next, summary };
+    return (next: number, changed: boolean) => {
+      this.observedExpiry = next;
+      if (revision !== undefined && !changed && this.revision() === revision) {
+        if (this.hints.size >= 512) this.hints.delete(this.hints.keys().next().value!);
+        this.hints.set(this.graph, { revision, next });
+      }
+    };
   }
 }

@@ -13,7 +13,7 @@ import {
 } from '@origintrail-official/dkg-storage';
 import {
   PromoteJobLeaseError, PromoteAdmissionUncertainError, jobFailureText,
-  type AsyncPromoteQueue, type PromoteRecoverySummary,
+  type AsyncPromoteQueue, type PromoteInspectionObserver,
   type PromoteAttemptError,
   type PromoteJob,
   type PromoteRequest, type PromoteExecutionAuthority,
@@ -501,8 +501,8 @@ export function createPromoteWorkerSupervisor(config: PromoteWorkerConfig): Prom
   const postCommitRecoveryIntervalMs = Math.max(0, config.postCommitRecoveryIntervalMs ?? 30_000);
   const now = config.now ?? (() => Date.now());
   const log = normalizePromoteWorkerLogger(config.log);
-  const inspect = (source: 'recoverOnStartup' | 'claimNext' | 'recoverPostCommitFailures') =>
-    (record: NonNullable<PromoteRecoverySummary['inspection']>[number]) => log(`${source}: manual inspection required ${JSON.stringify(record)}`);
+  const inspect: PromoteInspectionObserver = (record, source) =>
+    log(`${source}: manual inspection required ${JSON.stringify(record)}`);
   const workerIdPrefix = config.workerIdPrefix ?? `daemon-${process.pid}`;
   const slots: WorkerSlot[] = Array.from({ length: concurrency }, (_, i) => ({
     workerId: `${workerIdPrefix}-slot-${i}`,
@@ -556,7 +556,7 @@ export function createPromoteWorkerSupervisor(config: PromoteWorkerConfig): Prom
     const run = (async () => {
       if (shuttingDown) return;
       try {
-        const events = await config.agent.promoteQueue.recoverPostCommitFailures(inspect('recoverPostCommitFailures'));
+        const events = await config.agent.promoteQueue.recoverPostCommitFailures(inspect);
         for (const event of events) {
           if (event.action === 'requeued') counters.postCommitRequeued += 1;
           else counters.postCommitExhausted += 1;
@@ -606,7 +606,7 @@ export function createPromoteWorkerSupervisor(config: PromoteWorkerConfig): Prom
     if (!claimFailureBackoff.isDue()) return false;
     let claimed: PromoteJob | null;
     try {
-      claimed = await asyncAdmissionUsage.timeShareClaim(() => config.agent.promoteQueue.claimNext(slot.workerId));
+      claimed = await asyncAdmissionUsage.timeShareClaim(() => config.agent.promoteQueue.claimNext(slot.workerId, inspect));
       claimFailureBackoff.reset();
       clearClaimRetryTimer();
     } catch (err: unknown) {
@@ -773,7 +773,7 @@ export function createPromoteWorkerSupervisor(config: PromoteWorkerConfig): Prom
       claimFailureBackoff.reset();
       let recovering = true;
       try {
-        const summary = await config.agent.promoteQueue.recoverOnStartup(inspect('recoverOnStartup'));
+        const summary = await config.agent.promoteQueue.recoverOnStartup(inspect);
         recovering = false;
         if (summary.reclaimed > 0 || summary.abandoned > 0) {
           log(`recoverOnStartup: reclaimed=${summary.reclaimed} abandoned=${summary.abandoned}`);
@@ -786,7 +786,6 @@ export function createPromoteWorkerSupervisor(config: PromoteWorkerConfig): Prom
         if (supportsWorkWake) {
           detachWorkScheduler = config.agent.promoteQueue.workScheduling!.attachScheduler({
             onWorkAvailable: requestWake,
-            onInspectionRequired: inspect('claimNext'),
           });
         }
         pollTimer = setInterval(requestWake, pollIntervalMs);

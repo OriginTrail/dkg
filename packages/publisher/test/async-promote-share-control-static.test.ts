@@ -60,7 +60,7 @@ const SITE_FILES: Readonly<Record<string, readonly OptionsClass[]>> = {
   [`${SRC}promote-job-retirement.ts`]: ['control'],
   [`${SRC}promote-job-page.ts`]: ['control'],
   [`${SRC}promote-job-listing.ts`]: ['control'],
-  [`${SRC}promote-post-commit-sweep.ts`]: [],
+  [`${SRC}promote-post-commit-sweep.ts`]: ['control'],
   [`${SRC}async-promote-ownership.ts`]: ['parameter', 'reader'],
   [`${SRC}async-queue-depth.ts`]: ['parameter', 'monitoring'],
   [`${SRC}promote-admission-persistence.ts`]: [],

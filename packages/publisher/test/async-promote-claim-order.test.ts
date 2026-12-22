@@ -240,10 +240,8 @@ describe('claimNext store sequence', () => {
     const failure = new Error('write failed');
     const probe = probeInspections(queue, fails ? failure : undefined);
     let reads = 0;
-    queue.workScheduling.attachScheduler({ onWorkAvailable() {},
-      get onInspectionRequired(): never { reads++; throw new Error('observer unavailable'); },
-    });
-    const claim = queue.claimNext('test');
+    const sink = { get observe(): never { reads++; throw new Error('observer unavailable'); } };
+    const claim = queue.claimNext('test', () => sink.observe);
     if (fails) await expect(claim).rejects.toBe(failure);
     else await expect(claim).resolves.toMatchObject({ jobId: 'valid', state: 'running' });
     expect(probe.entered).toBe(true);
@@ -266,14 +264,14 @@ describe('claimNext store sequence', () => {
     const triple = { graph: DEFAULT_PROMOTE_CONTROL_GRAPH_URI, subject, predicate: PROMOTE_STATE, object: '"queued"' };
     await inner.insert([triple]);
     const probe = probeInspections(queue);
-    queue.workScheduling.attachScheduler({ onWorkAvailable() {}, onInspectionRequired: probe.observe });
-    await queue.claimNext('test');
+    queue.workScheduling.attachScheduler({ onWorkAvailable() {} });
+    await queue.claimNext('test', probe.observe);
     const start = recorder.calls.length;
     await inner.insert([{ ...triple, predicate: 'urn:revision' }]);
-    await queue.claimNext('test');
+    await queue.claimNext('test', probe.observe);
     expect(recorder.calls.slice(start).map(call => call.source)).toEqual(['publisher.asyncPromote.recoverExpired']);
     setNow(NOW + 1_001);
-    await queue.claimNext('test');
+    await queue.claimNext('test', probe.observe);
     expect(probe.seen).toEqual([{ held: false, record: { subject, reason: 'unreadable-payload' } }]);
   });
 
@@ -283,16 +281,15 @@ describe('claimNext store sequence', () => {
     await inner.insert([{ graph: DEFAULT_PROMOTE_CONTROL_GRAPH_URI, subject, predicate: PROMOTE_STATE, object: '"queued"' }]);
     const failure = new Error('sibling claim write failed');
     const probe = probeInspections(queue, failure);
-    queue.workScheduling.attachScheduler({ onWorkAvailable() {}, onInspectionRequired(record) {
+    await expect(queue.claimNext('test', record => {
       probe.observe(record);
       throw new Error('observer failed');
-    } });
-    await expect(queue.claimNext('test')).rejects.toBe(failure);
+    })).rejects.toBe(failure);
     expect(probe.entered).toBe(true);
     expect(probe.seen).toEqual([{ held: false, record: { subject, reason: 'unreadable-payload' } }]);
   });
 
-  it.each(['throw', 'reject'] as const)('isolates a scheduler diagnostic that can %s and reserves both disputed lanes', async mode => {
+  it.each(['throw', 'reject'] as const)('isolates a claim diagnostic that can %s and reserves both disputed lanes', async mode => {
     const { queue, inner, setNow } = await seeded([
       { id: 'a', state: 'queued', name: 'left' }, { id: 'b', state: 'queued', name: 'right' },
       { id: 'other', state: 'queued' },
@@ -304,19 +301,17 @@ describe('claimNext store sequence', () => {
     const before = await retained(inner, 'conflict');
     expect(before).toHaveLength(2);
     const seen: unknown[] = [];
-    queue.workScheduling.attachScheduler({
-      onWorkAvailable() {},
-      onInspectionRequired(record) {
-        seen.push(record);
-        if (mode === 'throw') throw new Error('broken observer');
-        return Promise.reject(new Error('rejected observer'));
-      },
-    });
-    expect((await queue.claimNext('worker'))?.jobId).toBe('other');
+    queue.workScheduling.attachScheduler({ onWorkAvailable() {} });
+    const observe = (record: unknown) => {
+      seen.push(record);
+      if (mode === 'throw') throw new Error('broken observer');
+      return Promise.reject(new Error('rejected observer'));
+    };
+    expect((await queue.claimNext('worker', observe))?.jobId).toBe('other');
     await new Promise<void>(resolve => setImmediate(resolve));
-    expect(await queue.claimNext('worker')).toBeNull();
+    expect(await queue.claimNext('worker', observe)).toBeNull();
     setNow(NOW + 1_001);
-    expect(await queue.claimNext('worker')).toBeNull();
+    expect(await queue.claimNext('worker', observe)).toBeNull();
     expect(seen).toEqual([{ subject: jobSubject('conflict'), reason: 'conflicting-payloads' }]);
     expect(await retained(inner, 'conflict')).toEqual(before);
     for (const id of ['a', 'b']) expect((await queue.getStatus(id))?.state).toBe('queued');
@@ -402,6 +397,22 @@ describe('claimNext store sequence', () => {
     expect(claimed?.lease?.acquiredAt).toBe(time);
     await queue.heartbeat('expired', claimed!.lease!.claimToken);
     const calls = recorder.calls.map(call => call.source);
+    expect(calls.indexOf('publisher.asyncPromote.writeJob')).toBeLessThan(calls.indexOf('publisher.asyncPromote.claimNext.candidates'));
+  });
+
+  it('recovers a late-visible lease while an all-writers generation stays unstable', async () => {
+    const { inner, recorder, queue } = await seeded([]);
+    expect(inner.writeRevisionCoverage).toBe('all-writers');
+    Object.defineProperty(inner, 'getWriteRevision', { configurable: true, value: () => ({ generation: 9, stable: false }) });
+    queue.workScheduling.attachScheduler({ onWorkAvailable() {} });
+    expect(await queue.claimNext('worker')).toBeNull();
+    const job = row({ id: 'late-visible', state: 'running', leaseExpiresAt: NOW - 1 });
+    await inner.insert(serializeJobRecord(job, DEFAULT_PROMOTE_CONTROL_GRAPH_URI).jobQuads);
+    const before = recorder.calls.length;
+    expect((await queue.claimNext('worker'))?.jobId).toBe(job.jobId);
+    const calls = recorder.calls.slice(before).map(call => call.source);
+    expect(calls[0]).toBe('publisher.asyncPromote.recoverExpired');
+    expect(calls).toContain('publisher.asyncPromote.writeJob');
     expect(calls.indexOf('publisher.asyncPromote.writeJob')).toBeLessThan(calls.indexOf('publisher.asyncPromote.claimNext.candidates'));
   });
 

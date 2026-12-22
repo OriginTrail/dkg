@@ -1,18 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
-import type { PromoteRecordInspection, PromoteWorkScheduler } from './async-promote-queue-types.js';
+import type { PromoteRecordInspection, PromoteInspectionObserver } from './async-promote-queue-types.js';
 
-type Observer = PromoteWorkScheduler['onInspectionRequired'];
+const sources = { startup: 'recoverOnStartup', claim: 'claimNext', replay: 'recoverPostCommitFailures' } as const;
 type Collect = (records: readonly PromoteRecordInspection[], coverage?: 'running' | 'active') => void;
 type Lane = 'claim' | 'replay' | 'startup';
 
 /** Keep evidence even when a later mutation rejects. Only delivery invokes user code. */
 export class PromoteRecordInspections {
-  private readonly reported = { startup: new Map<string, string>(), claim: new Map<string, string>(), replay: new Map<string, string>() };
-  constructor(private readonly scheduler: () => PromoteWorkScheduler | undefined) {}
+  private readonly history = new WeakMap<PromoteInspectionObserver, Partial<Record<Lane, Map<string, string>>>>();
 
-  resetClaims() { this.reported.claim.clear(); }
-
-  async run<T>(lane: Lane, operation: (collect: Collect) => Promise<T>, observer?: Observer): Promise<T> {
+  async run<T>(lane: Lane, operation: (collect: Collect) => Promise<T>, observer?: PromoteInspectionObserver): Promise<T> {
     const records = new Map<string, PromoteRecordInspection>();
     let inspected = lane === 'replay';
     let broad = lane === 'replay';
@@ -32,21 +29,17 @@ export class PromoteRecordInspections {
     }
   }
 
-  private deliver(lane: Lane, records: Map<string, PromoteRecordInspection>, complete: boolean, observer?: Observer) {
-    let notify: Observer;
-    try {
-      const scheduler = this.scheduler();
-      notify = observer ?? scheduler?.onInspectionRequired?.bind(scheduler);
-    } catch { return; }
-    if (!notify) return;
-    if (lane === 'startup') this.reported.startup.clear();
-    const previous = this.reported[lane];
+  private deliver(lane: Lane, records: Map<string, PromoteRecordInspection>, complete: boolean, observer?: PromoteInspectionObserver) {
+    if (!observer) return;
+    const reports = this.history.get(observer) ?? {};
+    this.history.set(observer, reports);
+    const previous = lane === 'startup' ? undefined : reports[lane];
     // A failed pass cannot establish that previously seen disputes are gone.
-    const next = this.reported[lane] = complete ? new Map<string, string>() : new Map(previous);
+    const next = reports[lane] = complete ? new Map<string, string>() : new Map(previous);
     for (const [id, record] of records) {
       next.set(id, record.reason);
-      if (previous.get(id) === record.reason) continue;
-      try { void Promise.resolve(notify(record)).catch(() => {}); }
+      if (previous?.get(id) === record.reason) continue;
+      try { void Promise.resolve(observer(record, sources[lane])).catch(() => {}); }
       catch { /* Diagnostic failure cannot replace the queue operation's result. */ }
     }
   }

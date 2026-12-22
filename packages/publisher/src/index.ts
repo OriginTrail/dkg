@@ -485,7 +485,7 @@ export {
   type PromoteListFilter,
   type PromoteListPageRequest,
   type PromotePostCommitRecoveryEvent,
-  type PromoteRecoverySummary,
+  type PromoteRecoverySummary, type PromoteInspectionObserver,
   type PromoteRequest,
   type BoundPromoteRequest,
   type BoundPromoteJob,
