@@ -14,7 +14,7 @@ warn() { echo "[edge-update] WARN: $*" >&2; }
 fail() { echo "[edge-update] FAIL: $*" >&2; exit 1; }
 
 # ---------------------------------------------------------------------------
-NPM_PREFIX="$SCRATCH_ROOT/npm-global"
+NPM_PREFIX="${NPM_CONFIG_PREFIX:?missing npm prefix}"
 DKG_HOME_DIR="$SCRATCH_ROOT/dkg-home"
 VERDACCIO_LOG="$SCRATCH_ROOT/verdaccio.log"
 TARBALL_DIR="$SCRATCH_ROOT/tarballs"
@@ -27,18 +27,6 @@ log "DKG_HOME:     $DKG_HOME_DIR"
 
 
 # ---------------------------------------------------------------------------
-# Cleanup trap.
-# ---------------------------------------------------------------------------
-
-ORIGINAL_PKG_JSON_BACKUP=""
-cleanup() {
-  if [ -n "$ORIGINAL_PKG_JSON_BACKUP" ] && [ -f "$ORIGINAL_PKG_JSON_BACKUP" ]; then
-    cp "$ORIGINAL_PKG_JSON_BACKUP" "$CLI_PKG_DIR/package.json"
-  fi
-}
-trap cleanup EXIT
-trap 'exit 1' INT HUP TERM
-export NPM_CONFIG_PREFIX="$NPM_PREFIX"
 export DKG_HOME="$DKG_HOME_DIR"
 export PATH="$NPM_PREFIX/bin:$PATH"
 log "verdaccio ready at $EDGE_REGISTRY_URL"
@@ -103,29 +91,20 @@ while IFS= read -r pkg_dir; do
 done <<< "$PUBLIC_PKG_DIRS_RAW"
 log "packed $PUBLIC_PKG_COUNT v1 tarballs into $TARBALL_DIR"
 
-# Bump ONLY the CLI to v2 → repack → restore. v2's workspace deps are
-# left at v1 (already in verdaccio); npm's semver matcher resolves them
-# against the v1 packages we just packed.
-ORIGINAL_PKG_JSON_BACKUP="$SCRATCH_ROOT/cli-package.json.v1.bak"
-cp "$CLI_PKG_DIR/package.json" "$ORIGINAL_PKG_JSON_BACKUP"
-
-log "packing v2 (CLI only, with bumped version $V2_VERSION)"
-node -e "
-  const fs = require('fs');
-  const pkg = JSON.parse(fs.readFileSync('packages/cli/package.json', 'utf8'));
-  pkg.version = '$V2_VERSION';
-  fs.writeFileSync('packages/cli/package.json', JSON.stringify(pkg, null, 2) + '\n');
-"
-( cd "$CLI_PKG_DIR" && pnpm pack --pack-destination "$TARBALL_DIR" >/dev/null ) \
-  || { cp "$ORIGINAL_PKG_JSON_BACKUP" "$CLI_PKG_DIR/package.json"; fail "pnpm pack v2 failed"; }
+# Derive v2 from the shipped artifact, including the resolved v1 workspace deps.
+# The checkout stays untouched even if interrupted mid-pack.
+V2_DIR="$SCRATCH_ROOT/cli-v2"
+mkdir -p "$V2_DIR"
+tar -xzf "$TARBALL_DIR/origintrail-official-dkg-$V1_VERSION.tgz" -C "$V2_DIR"
+node - "$V2_DIR/package/package.json" "$V2_VERSION" <<'NODE'
+const fs = require('node:fs');
+const [, , path, version] = process.argv;
+const manifest = JSON.parse(fs.readFileSync(path, 'utf8'));
+fs.writeFileSync(path, JSON.stringify({ ...manifest, version }, null, 2) + '\n');
+NODE
 V2_TARBALL="$TARBALL_DIR/origintrail-official-dkg-${V2_VERSION}.tgz"
-[ -f "$V2_TARBALL" ] || { cp "$ORIGINAL_PKG_JSON_BACKUP" "$CLI_PKG_DIR/package.json"; fail "expected v2 tarball at $V2_TARBALL"; }
+tar -czf "$V2_TARBALL" -C "$V2_DIR" package
 log "v2 tarball: $V2_TARBALL"
-
-# Restore package.json immediately (don't wait for EXIT trap).
-cp "$ORIGINAL_PKG_JSON_BACKUP" "$CLI_PKG_DIR/package.json"
-ORIGINAL_PKG_JSON_BACKUP=""
-log "restored $CLI_PKG_DIR/package.json"
 
 # ---------------------------------------------------------------------------
 # Stage 3 — publish every packed tarball to verdaccio.
@@ -138,7 +117,9 @@ log "restored $CLI_PKG_DIR/package.json"
 log "stage 3: publishing $(ls -1 "$TARBALL_DIR"/*.tgz | wc -l | tr -d ' ') tarballs to verdaccio"
 for tarball in "$TARBALL_DIR"/*.tgz; do
   pkg_name="$(tar -xOf "$tarball" package/package.json | node -p "JSON.parse(require('fs').readFileSync(0,'utf-8')).name")"
-  npm publish --registry "$NPM_CONFIG_REGISTRY" "$tarball" >/dev/null 2>&1 \
+  tag=latest
+  if [ "$tarball" = "$V2_TARBALL" ]; then tag=edge-update-test; fi
+  npm publish --registry "$NPM_CONFIG_REGISTRY" "$tarball" --tag "$tag" >/dev/null \
     || fail "npm publish failed for $tarball ($pkg_name) — see $VERDACCIO_LOG"
 done
 log "published all tarballs"

@@ -46,6 +46,8 @@
 # Exit 0 on full round-trip pass. Non-zero on any assertion failure
 # with a clear "[edge-update] FAIL: ..." line on stderr.
 #
+# EDGE_UPDATE_SCRATCH selects a parent for a fresh run directory.
+# EDGE_UPDATE_KEEP_SCRATCH=1 preserves that child directory for diagnosis.
 # Runtime: ~3-5 minutes (verdaccio cold-start + pack/publish of ~15
 # workspace packages + two `npm install -g` round-trips dominate).
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { execFileSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { accessSync, constants, realpathSync, createWriteStream, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { finished } from 'node:stream/promises';
@@ -10,16 +10,48 @@ import { ownProcess } from '../testing/owned-process.mjs';
 
 export const workspaceBinary = fileURLToPath(new URL('../../node_modules/.bin/verdaccio', import.meta.url));
 
-export function prepareBinary(root, env) {
+// Both stages and override installation can fork. A closed leader alone
+// cannot tell us that its detached process group is empty.
+function runGroup(label, cmd, args, options, signal, timeoutMs) {
+  signal?.throwIfAborted();
+  const child = spawn(cmd, args, { ...options, detached: true });
+  const kill = sig => {
+    if (!child.pid) return;
+    try { process.kill(-child.pid, sig); }
+    catch (error) { if (error.code !== 'ESRCH') throw error; }
+  };
+  const owner = ownProcess(child, { label, kill });
+  let stopping;
+  const stop = () => stopping ??= owner.stop().finally(() => kill('SIGKILL'));
+  const abort = () => { void stop().catch(() => {}); };
+  signal?.addEventListener('abort', abort, { once: true });
+  const done = owner.waitForExit(timeoutMs).finally(async () => {
+    signal?.removeEventListener('abort', abort);
+    await stop();
+  });
+  return { done, stop };
+}
+
+function clientEnv(env, root, rc, url) {
+  const client = { ...env };
+  for (const key of Object.keys(client)) {
+    if (/^npm_config_(registry|userconfig|prefix|cache|globalconfig)$/i.test(key)) delete client[key];
+  }
+  return { ...client, NPM_CONFIG_USERCONFIG: rc, NPM_CONFIG_REGISTRY: url,
+    NPM_CONFIG_PREFIX: join(root, 'npm-global'), NPM_CONFIG_CACHE: join(root, 'cache') };
+}
+
+export async function prepareBinary(root, env, signal) {
   let binary = env.EDGE_VERDACCIO_BIN ? resolve(env.EDGE_VERDACCIO_BIN) : workspaceBinary;
   if (!env.EDGE_VERDACCIO_BIN && env.VERDACCIO_VERSION) {
     const prefix = resolve(root, 'registry-override');
+    mkdirSync(prefix, { recursive: true });
     const rc = resolve(root, 'override.npmrc');
     writeFileSync(rc, 'bin-links=true\n');
-    execFileSync('npm', ['install', '--registry=https://registry.npmjs.org/', '--prefix', prefix,
+    await runGroup('Verdaccio install', 'npm', ['install', '--registry=https://registry.npmjs.org/', '--prefix', prefix,
       '--ignore-scripts', '--no-fund', '--no-audit', 'verdaccio@' + env.VERDACCIO_VERSION],
-    { cwd: root, env: { ...env, NPM_CONFIG_USERCONFIG: rc, npm_config_userconfig: rc },
-      timeout: 60_000, killSignal: 'SIGKILL', stdio: ['ignore', 2, 2] });
+    { cwd: prefix, env: clientEnv(env, root, rc, 'https://registry.npmjs.org/'), stdio: ['ignore', 2, 2] }, signal, 60_000).done;
+    signal?.throwIfAborted();
     binary = join(prefix, 'node_modules/.bin/verdaccio');
   }
   accessSync(binary, constants.X_OK);
@@ -70,35 +102,28 @@ export async function startRegistry({ root, env, uplink, binary = workspaceBinar
       if (res.ok) return true;
     } catch { /* Probe again until the owned listener serves HTTP. */ }
   }, { timeoutMs: 60_000, signal });
-  return { ...settings, root, env, owner };
+  return { ...settings, root, env: clientEnv(env, root, settings.rc, settings.url), owner };
 }
 
 async function runGate(repo) {
   const controller = new AbortController();
   const { signal } = controller;
   for (const event of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.once(event, () => controller.abort());
-  const custom = process.env.EDGE_UPDATE_SCRATCH;
-  const root = custom ? resolve(custom) : mkdtempSync(join(tmpdir(), 'dkg-edge-update-'));
-  mkdirSync(root, { recursive: true });
+  const parent = resolve(process.env.EDGE_UPDATE_SCRATCH || tmpdir());
+  mkdirSync(parent, { recursive: true });
+  const root = mkdtempSync(join(parent, 'dkg-edge-update-'));
   const log = createWriteStream(join(root, 'verdaccio.log'));
   log.on('error', error => controller.abort(error));
   let registry, stages;
   try {
-    const binary = prepareBinary(root, process.env);
+    const binary = await prepareBinary(root, process.env, signal);
     registry = await startRegistry({ root, port: Number(process.env.VERDACCIO_PORT || 4873), binary,
       env: process.env, uplink: process.env.EDGE_REGISTRY_UPLINK || undefined, signal, log });
     signal.throwIfAborted();
-    const env = { ...process.env, EDGE_UPDATE_SCRATCH: root, EDGE_REGISTRY_URL: registry.url,
-      NPM_CONFIG_REGISTRY: registry.url, NPM_CONFIG_USERCONFIG: registry.rc };
-    for (const key of ['npm_config_registry', 'npm_config_userconfig', 'npm_config_prefix']) delete env[key];
-    const child = spawn('bash', [join(repo, 'scripts/lib/edge-update-stages.sh')], {
-      cwd: repo, env, detached: true, stdio: 'inherit',
-    });
-    stages = ownProcess(child, { label: 'Edge stages', kill: sig => {
-      if (child.pid) try { process.kill(-child.pid, sig); } catch (error) { if (error.code !== 'ESRCH') throw error; }
-    } });
-    signal.addEventListener('abort', () => { void stages.stop(); }, { once: true });
-    await Promise.race([stages.waitForExit(1_200_000), registry.owner.closed.then(() => {
+    const env = { ...registry.env, EDGE_UPDATE_SCRATCH: root, EDGE_REGISTRY_URL: registry.url };
+    stages = runGroup('Edge stages', 'bash', [join(repo, 'scripts/lib/edge-update-stages.sh')],
+      { cwd: repo, env, stdio: 'inherit' }, signal, 1_200_000);
+    await Promise.race([stages.done, registry.owner.closed.then(() => {
       throw new Error('Verdaccio quit during the edge update');
     })]);
     signal.throwIfAborted();
@@ -108,7 +133,7 @@ async function runGate(repo) {
       await registry?.owner.stop();
       log.end();
       await finished(log);
-      if (!custom && process.env.EDGE_UPDATE_KEEP_SCRATCH !== '1') rmSync(root, { recursive: true, force: true });
+      if (process.env.EDGE_UPDATE_KEEP_SCRATCH !== '1') rmSync(root, { recursive: true, force: true });
       else console.log('Kept edge scratch at ' + root);
     }
   }

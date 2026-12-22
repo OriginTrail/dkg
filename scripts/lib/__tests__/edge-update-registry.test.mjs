@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, readdirSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -44,10 +44,10 @@ test('the manual override finishes installation before launch and an explicit bi
   const env = { PATH: root + ':' + process.env.PATH, HOME: root };
   writeFileSync(join(root, '.npmrc'), 'bin-links=false\n');
   const prepare = overrides => prepareBinary(root, { ...env, ...overrides });
-  assert.equal(prepare({}), workspaceBinary);
+  assert.equal(await prepare({}), workspaceBinary);
   writeFileSync(join(root, 'npm'), `#!/bin/sh
 set -eu
-grep -qx 'bin-links=true' "$npm_config_userconfig"
+grep -qx 'bin-links=true' "$NPM_CONFIG_USERCONFIG"
 while [ "$1" != "--prefix" ]; do shift; done
 prefix="$2"
 shift 2
@@ -56,10 +56,10 @@ mkdir -p "$prefix/node_modules/.bin"
 printf '#!/bin/sh\\necho prepared\\n' > "$prefix/node_modules/.bin/verdaccio"
 chmod +x "$prefix/node_modules/.bin/verdaccio"
 `, { mode: 0o755 });
-  const binary = prepare({ VERDACCIO_VERSION: '6.11.5' });
+  const binary = await prepare({ VERDACCIO_VERSION: '6.11.5' });
   assert.equal(binary, join(root, 'registry-override/node_modules/.bin/verdaccio'));
   assert.equal((await run(binary)).stdout.trim(), 'prepared');
-  assert.equal(prepare({ EDGE_VERDACCIO_BIN: binary, VERDACCIO_VERSION: 'unused' }), binary);
+  assert.equal(await prepare({ EDGE_VERDACCIO_BIN: binary, VERDACCIO_VERSION: 'unused' }), binary);
 });
 
 test('the local scope has no uplink and unrelated publishing requires login', t => {
@@ -93,7 +93,7 @@ async function registry(t, uplink, firstPort) {
     rmSync(root, { recursive: true, force: true });
   });
   const env = { PATH: process.env.PATH, HOME: root, NO_PROXY: '*', npm_config_update_notifier: 'false',
-    npm_config_userconfig: join(root, '.npmrc'), npm_config_cache: join(root, 'cache'), npm_config_fetch_retries: '0' };
+    npm_config_fetch_retries: '0' };
   for (let attempt = 0; attempt < 5; attempt++) {
     const port = (attempt === 0 && firstPort) || await freePort();
     try {
@@ -118,10 +118,44 @@ test('a different registry answering ping cannot satisfy child readiness', { tim
   await registry(t, undefined, port);
 });
 
-// Exercise the actual entry point without modifying the checkout's CLI manifest.
-// Stop at the first publish and inspect the environment inherited by npm.
+// Wait for the real worker PID so a missing or orphaned worker fails the test.
+async function interruptWorker(t, task, marker) {
+  let pid;
+  for (let i = 0; i < 200 && task.child.exitCode === null; i++) {
+    try { pid = Number(readFileSync(marker, 'utf8')); if (pid > 1) break; } catch {}
+    await delay(50);
+  }
+  assert.ok(Number.isSafeInteger(pid) && pid > 1, 'worker never announced its PID');
+  const live = () => {
+    try { process.kill(pid, 0); return true; }
+    catch (error) { if (error.code === 'ESRCH') return false; throw error; }
+  };
+  let stopped = false;
+  t.after(() => { if (!stopped && live()) process.kill(pid, 'SIGKILL'); });
+  assert.ok(live());
+  task.child.kill('SIGTERM');
+  for (let i = 0; i < 80 && live(); i++) await delay(50);
+  stopped = !live();
+  assert.ok(stopped, 'descendant outlived the shutdown window');
+}
+
+test('a stalled registry override install is cancelled before listener startup', { timeout: 15_000 }, async t => {
+  const repo = scratch(t);
+  const marker = join(repo, 'installer');
+  writeFileSync(join(repo, 'npm'), '#!/bin/sh\necho $$ > "$MARKER"\nexec sleep 30\n', { mode: 0o755 });
+  const env = { PATH: repo + ':' + process.env.PATH, HOME: repo, VERDACCIO_VERSION: '6.11.5',
+    MARKER: marker, EDGE_UPDATE_SCRATCH: join(repo, 'work') };
+  const task = run('bash', [shell], { env, timeout: 12_000 });
+  const result = task.catch(error => error);
+  await interruptWorker(t, task, marker);
+  const failure = await result;
+  assert.match(failure.stderr, /Verdaccio install closed/);
+  assert.deepEqual(readdirSync(env.EDGE_UPDATE_SCRATCH), []);
+});
+
+// Publish both versions from a tiny fake workspace, then stop before the global install.
 for (const interrupt of [false, true]) {
-  test(`shell registry handoff and cleanup (interrupt during pack: ${interrupt})`, { timeout: 25_000 }, async t => {
+  test(`shell registry handoff and cleanup (interrupt during pack: ${interrupt})`, { timeout: 45_000 }, async t => {
     const repo = scratch(t);
     const scripts = join(repo, 'scripts');
     const pkg = join(repo, 'packages/cli');
@@ -132,7 +166,7 @@ for (const interrupt of [false, true]) {
     }
     symlinkSync(resolve(dirname(shell), 'testing'), join(scripts, 'testing'), 'dir');
     symlinkSync(resolve(dirname(shell), '../node_modules'), join(repo, 'node_modules'), 'dir');
-    const manifest = JSON.stringify({ name: '@origintrail-official/dkg', version: '1.0.0' });
+    const manifest = JSON.stringify({ name: '@origintrail-official/dkg', version: '1.0.0', dependencies: { fixture: '1.2.3' } });
     writeFileSync(join(pkg, 'package.json'), manifest);
     writeFileSync(join(pkg, 'dist/cli.js'), '');
     const marker = join(repo, 'pack-started');
@@ -140,41 +174,57 @@ for (const interrupt of [false, true]) {
     writeFileSync(join(repo, 'pnpm'), `#!/bin/sh
 set -eu
 version=$(node -p 'require("./package.json").version')
-if [ "$INTERRUPT" = true ] && [ "$version" != 1.0.0 ]; then
-  touch "$MARKER"
+if [ "$INTERRUPT" = true ]; then
+  trap '' TERM
+  echo $$ > "$MARKER"
   exec sleep 30
 fi
-mkdir -p package
-cp package.json package/
-tar -czf "$3/origintrail-official-dkg-$version.tgz" package
+mkdir -p "$EDGE_UPDATE_SCRATCH/v1/package"
+cp -R package.json dist "$EDGE_UPDATE_SCRATCH/v1/package/"
+tar -czf "$3/origintrail-official-dkg-$version.tgz" -C "$EDGE_UPDATE_SCRATCH/v1" package
 `, { mode: 0o755 });
     writeFileSync(join(repo, 'npm'), `#!/bin/sh
 set -eu
-[ "$1" = publish ] && [ "$3" = "$NPM_CONFIG_REGISTRY" ] || exit 10
-grep -Fx "registry=$NPM_CONFIG_REGISTRY" "$NPM_CONFIG_USERCONFIG"
-curl -fsS "$NPM_CONFIG_REGISTRY-/ping"
+if [ "$1" = publish ]; then
+  [ "$3" = "$NPM_CONFIG_REGISTRY" ]
+  [ "$("$REAL_NPM" config get registry)" = "$EDGE_REGISTRY_URL" ]
+  [ "$("$REAL_NPM" config get prefix)" = "$EDGE_UPDATE_SCRATCH/npm-global" ]
+  [ "$("$REAL_NPM" config get userconfig)" = "$EDGE_UPDATE_SCRATCH/.npmrc" ]
+  [ "$("$REAL_NPM" config get cache)" = "$EDGE_UPDATE_SCRATCH/cache" ]
+  cmp "$CHECKOUT" "$SNAPSHOT"
+  tar -xOf "$4" package/package.json | node -e 'const p = JSON.parse(require("fs").readFileSync(0)); if (p.dependencies.fixture !== "1.2.3") process.exit(1)'
+  tar -tzf "$4" | grep -q package/dist/cli.js
+  exec "$REAL_NPM" "$@"
+fi
+[ "$1" = install ]
 printf %s "$NPM_CONFIG_REGISTRY" > "$RECEIPT"
 exit 42
 `, { mode: 0o755 });
     const port = await freePort();
     const url = 'http://127.0.0.1:' + port + '/';
+    const snapshot = join(repo, 'manifest-snapshot');
+    writeFileSync(snapshot, manifest);
     const env = { PATH: repo + ':' + process.env.PATH, HOME: repo, VERDACCIO_PORT: String(port), NO_PROXY: '*',
+      REAL_NPM: (await run('sh', ['-c', 'command -v npm'])).stdout.trim(), CHECKOUT: join(pkg, 'package.json'),
+      SNAPSHOT: snapshot, npm_config_registry: 'http://127.0.0.1:1/', npm_config_prefix: join(repo, 'wrong-prefix'),
+      npm_config_userconfig: join(repo, 'wrong-userconfig'), npm_config_cache: join(repo, 'wrong-cache'),
       EDGE_UPDATE_SCRATCH: join(repo, 'work'), MARKER: marker, RECEIPT: receipt, INTERRUPT: String(interrupt) };
-    const task = run('bash', [join(scripts, 'devnet-test-edge-update.sh')], { env, timeout: 18_000 });
-    const result = task.catch(error => error);
-    if (interrupt) {
-      for (let i = 0; i < 200 && task.child.exitCode === null; i++) {
-        try { readFileSync(marker); break; } catch { await delay(50); }
+    for (let attempt = 0; attempt < (interrupt ? 1 : 2); attempt++) {
+      rmSync(receipt, { force: true });
+      const task = run('bash', [join(scripts, 'devnet-test-edge-update.sh')], { env, timeout: 18_000 });
+      const result = task.catch(error => error);
+      if (interrupt) await interruptWorker(t, task, marker);
+      const failure = await result;
+      assert.ok(Number.isInteger(failure.code) && failure.code !== 0, failure.stderr || failure.stdout);
+      if (!interrupt) {
+        assert.match(failure.stdout, /verdaccio knows CLI v1 \+ v2/, failure.stderr);
+        assert.equal(readFileSync(receipt, 'utf8'), url);
       }
-      task.child.kill('SIGTERM');
+      assert.equal(readFileSync(env.CHECKOUT, 'utf8'), manifest);
+      assert.deepEqual(readdirSync(env.EDGE_UPDATE_SCRATCH), []);
+      await assert.rejects(fetch(url + '-/ping', { signal: AbortSignal.timeout(1000) }),
+        error => error.cause?.code === 'ECONNREFUSED');
     }
-    const failure = await result;
-    assert.ok(Number.isInteger(failure.code) && failure.code !== 0, failure.stderr || failure.stdout);
-    if (interrupt) readFileSync(marker);
-    else assert.equal(readFileSync(receipt, 'utf8'), url);
-    assert.equal(readFileSync(join(pkg, 'package.json'), 'utf8'), manifest);
-    await assert.rejects(fetch(url + '-/ping', { signal: AbortSignal.timeout(1000) }),
-      error => error.cause?.code === 'ECONNREFUSED');
   });
 }
 
@@ -231,7 +281,7 @@ test('anonymous cold install runs a scoped CLI with an upstream dependency', { t
   assert.equal(cli.stdout.trim(), '1.0.0');
   assert.ok(calls.includes('/edge-fixture'));
   assert.ok(calls.includes('/dependency.tgz'));
-  const bypass = await install(join(root, 'direct'), { ...env, npm_config_registry: uplink });
+  const bypass = await install(join(root, 'direct'), { ...env, NPM_CONFIG_REGISTRY: uplink });
   assert.ok(requested(bypass, uplink), bypass);
   assert.ok(!requested(bypass, url), bypass);
   assert.ok(calls.every(path => !path.includes('@origintrail-official')));
