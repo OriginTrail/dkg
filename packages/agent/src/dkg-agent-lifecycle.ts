@@ -7788,9 +7788,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         `Promoted wire-only Context Graph ${adoptedWire.id.slice(0, 18)}… to local identity "${contextGraphId}"`);
     }
     if (plan.continuesLine) continueContextGraphSubscriptionLine(previous!, canonicalNext);
-    if (hostId) this.bindSubscriptionOnChainId(contextGraphId, canonicalNext, hostId, previous ?? {});
-    const bindingFacts = hostId ? { admitted: true, reverseCandidateCleared: false }
-      : this.contextGraphBindingState.applySubscriptionTransition(contextGraphId, previous, canonicalNext, nextWireId);
+    const bindingFacts = this.contextGraphBindingState.applySubscriptionTransition(
+      contextGraphId, previous, canonicalNext, nextWireId, hostId);
+    if (bindingFacts.authoritative) this.applyAuthoritativeBindingEffects(contextGraphId, canonicalNext, bindingFacts.authoritative);
     if (previousWireId !== nextWireId && this.wireIdToLocalCgId.get(previousWireId) === contextGraphId)
       this.wireIdToLocalCgId.delete(previousWireId);
     this.subscribedContextGraphs.set(contextGraphId, canonicalNext);
@@ -7813,7 +7813,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         previousSubscribed: previous?.subscribed === true, nextSubscribed: canonicalNext.subscribed === true });
     }
     if (plan.reconcilesResponsibility) this.scheduleRfc64CatalogResponsibilityReconciliationV1(contextGraphId);
-    if (bindingFacts.reverseCandidateCleared) this.forceClearVmReconcileStateForContextGraph(contextGraphId);
+    if (bindingFacts.reverseCandidateCleared && !bindingFacts.authoritative?.onChainIdChanged) this.forceClearVmReconcileStateForContextGraph(contextGraphId);
     else if (!bindingFacts.admitted) this.clearVmReconcileStateForContextGraph(contextGraphId);
 
     const { persistence } = plan;
@@ -8859,12 +8859,12 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       // cannot admit gossip, sync or RFC-64 authority; installation owns no
       // subscription, membership or RDF writes. Unbound/invalid rows stay
       // absent, and the fresh authority gates below still own activation.
-      for (const [id, identity] of projectDormantContextGraphIdentities(rows)) {
+      const identities = projectDormantContextGraphIdentities(rows);
+      for (const [id, identity] of identities) {
         const current = this.subscribedContextGraphs.get(id);
         if (current?.subscribed || current?.coreHosted) continue;
-        this.setContextGraphSubscription(id, identity, {
-          persist: false, preserveAdmittedWireBinding: true,
-        });
+        const deferWireAdoption = !!identity.onChainHash && id !== identity.onChainHash && identities.has(identity.onChainHash);
+        this.setContextGraphSubscription(id, identity, { persist: false, preserveAdmittedWireBinding: true, deferWireAdoption });
       }
       if (!this.config.contextGraphSubscriptionRehydrationEnabled) {
         for (const row of rows) this.transitionContextGraphSubscriptionDormancy(row.id, 'rehydrationDisabled');

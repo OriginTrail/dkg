@@ -15,7 +15,7 @@ import { orderVmRecoveryCandidates } from './vm-recovery-candidate-order.js';
 import { readLatestMerkleRootAndPublisher } from './ka-latest-root-and-publisher.js';
 import { vmReconcilePausesFor } from './internal/vm-reconcile-pauses.js';
 import {
-  isCanonicalAuthoritativeContextGraphId, localContextGraphIdMatchesCommittedNameHash,
+  isCanonicalAuthoritativeContextGraphId, localContextGraphIdMatchesCommittedNameHash, type ContextGraphBindingTransition,
 } from './context-graph-binding-state.js';
 import { isAdmittedContextGraphSubscription } from './context-graph-subscription-policy.js';
 import { normalizeContextGraphNameHash } from './context-graph-name-candidate.js';
@@ -2673,13 +2673,14 @@ export class SwmHostModeMethods extends DKGAgentBase {
     localCgId: string,
     sub: ContextGraphSub,
     newOnChainId: string,
-    prior: Pick<ContextGraphSub, 'onChainId'> = sub,
   ): void {
-    const transition = this.contextGraphBindingState.bindAuthoritative(
-      localCgId,
-      sub,
-      newOnChainId, prior,
-    );
+    this.applyAuthoritativeBindingEffects(localCgId, sub,
+      this.contextGraphBindingState.bindAuthoritative(localCgId, sub, newOnChainId));
+  }
+
+  applyAuthoritativeBindingEffects(this: DKGAgent, localCgId: string, sub: ContextGraphSub,
+    transition: ContextGraphBindingTransition): void {
+    const newOnChainId = transition.current.onChainId;
     if (!transition.changed) return;
     this.vmReconcileScheduling?.releaseLiveHold(localCgId);
     // Some verified late-binding paths intentionally mutate the canonical
@@ -2910,13 +2911,19 @@ export class SwmHostModeMethods extends DKGAgentBase {
     let proof = known;
     let decision = inspect('initial', proof);
     if (typeof decision !== 'string' && decision.action === 'verify') {
-      const binding = await this.resolveHostingNamespace(numericStr, localCgId);
+      const binding = await runBoundedOperation(signal => this.resolveHostingNamespace(numericStr, localCgId, signal), {
+        timeoutMs: chainAuthorityReadBudgetsOf(this).requestTimeoutMs, label: 'host namespace commitment',
+      }).catch(error => {
+        if (isBoundedOperationTimeoutError(error)) return undefined;
+        throw error;
+      });
       if (this.coreHostRecordingsClosed || recordingGeneration !== this.coreHostRecordingGeneration) return 'closed';
+      if (!binding) return 'binding-pending';
       if ('source' in binding) proof = binding;
       // The public positional API accepts a caller-verified binding on an
       // unavailable lookup. A contradictory commitment still wins. Network
       // ACKs have a separate mandatory namespace gate before this recorder.
-      else if (evidence.source === 'verify' && binding.kind === 'unavailable') proof = { source: 'caller' };
+      else if (evidence.source === 'verify' && binding.kind !== 'conflict') proof = { source: 'caller' };
       else return 'binding-pending';
       decision = inspect('verified', proof);
     }

@@ -142,13 +142,47 @@ async function fixture(role: 'member' | 'host', options: { target?: 'member' | '
   };
   const retainedRows = () => retained.map(row => ({ ...row }));
   const retainedMembers = () => [...members.values()].map(row => ({ ...row }));
-  return { agent, state, saved, originalWire, originalWireSnapshot, originalRetained, originalMembers, originalTopics, originalHandlers, gossip, assertHostLive, ingest, hostTopic, probe, retainedRows, retainedMembers, drain, unchanged, remove, memberRemove, chain };
+  return { agent, state, saved, originalWire, originalWireSnapshot, originalRetained, originalMembers, originalTopics, originalHandlers, gossip, assertHostLive, ingest, hostTopic, probe, retainedRows, retainedMembers, drain, unchanged, save, memberSave, remove, memberRemove, chain };
 }
 
 describe('persisted activation commits admitted wire adoption after successful effects', () => {
+  async function restart(f: Awaited<ReturnType<typeof fixture>>, enabled: boolean, reverse = false) {
+    const dir = await mkdtemp(join(tmpdir(), 'dkg-restart-custody-'));
+    tempDirs.push(dir);
+    const restored = await DKGAgent.create({
+      name: 'RestartCustody', chainAdapter: f.chain, nodeRole: 'core', dataDir: dir,
+      rfc64CatalogActivation: { enabled: false }, syncContextGraphs: [HASH], contextGraphSubscriptionRehydrationEnabled: enabled,
+      contextGraphSubscriptionStore: { loadAll: async () => reverse ? f.retainedRows().reverse() : f.retainedRows(), save: f.save, delete: f.remove },
+      contextGraphMembershipStore: { loadAll: async () => f.retainedMembers(), upsert: f.memberSave, delete: f.memberRemove },
+    });
+    agents.push(restored);
+    const runtime = restored as unknown as Internals;
+    (restored as any).node = (f.agent as any).node;
+    (restored as any).gossip = new Gossip();
+    const sync = vi.spyOn(restored, 'trackSyncContextGraph');
+    await restored.rehydrateContextGraphSubscriptions(f.retainedMembers());
+    return { restored, runtime, sync };
+  }
+
+  it.each([false, true])('keeps both dormant identities until an explicit wire subscription, reverse=%s', async reverse => {
+    const f = await fixture('member', { target: 'host', ack: true });
+    vi.spyOn(f.agent as any, 'vmReconcileEnabled').mockReturnValue(true);
+    await expect(f.agent.recordCoreHostedPublicCg(SLOT, LOCAL, { durable: true, nudge: false })).resolves.toBe('recorded');
+    await f.drain();
+    const { restored, runtime } = await restart(f, false, reverse);
+    for (const id of [LOCAL, HASH]) {
+      expect(runtime.subscribedContextGraphs.get(id)).toMatchObject({ onChainId: SLOT, subscribed: false });
+    }
+    expect(runtime.wireIdToLocalCgId.get(HASH)).toBe(HASH);
+    restored.subscribeToContextGraph(HASH, { deferSharedMemoryGossipSubscribe: true });
+    expect(runtime.subscribedContextGraphs.get(HASH)?.subscribed).toBe(true);
+    expect(runtime.subscribedContextGraphs.get(LOCAL)?.subscribed).toBe(false);
+    expect(runtime.wireIdToLocalCgId.get(HASH)).toBe(HASH);
+  });
+
   it('retains a saved member and its wire route across a host-only ACK, refresh and restart', async () => {
     const f = await fixture('member', { target: 'host', ack: true });
-    const { agent, state, chain } = f;
+    const { agent, state } = f;
     vi.spyOn(agent as any, 'vmReconcileEnabled').mockReturnValue(true);
     await expect(agent.recordCoreHostedPublicCg(SLOT, LOCAL, { durable: true, nudge: false })).resolves.toBe('recorded');
     await f.drain();
@@ -162,20 +196,7 @@ describe('persisted activation commits admitted wire adoption after successful e
       expect.objectContaining({ id: LOCAL, subscribed: false, coreHosted: true, onChainId: SLOT }),
     ]));
     expect(f.retainedMembers()).toEqual(expect.arrayContaining(f.originalMembers));
-    const dir = await mkdtemp(join(tmpdir(), 'dkg-restart-custody-'));
-    tempDirs.push(dir);
-    const restored = await DKGAgent.create({
-      name: 'RestartCustody', chainAdapter: chain, nodeRole: 'core', dataDir: dir,
-      rfc64CatalogActivation: { enabled: false }, syncContextGraphs: [HASH], contextGraphSubscriptionRehydrationEnabled: true,
-      contextGraphSubscriptionStore: { loadAll: async () => f.retainedRows(), save: async () => {}, delete: f.remove },
-      contextGraphMembershipStore: { loadAll: async () => f.retainedMembers(), upsert: async () => {}, delete: f.memberRemove },
-    });
-    agents.push(restored);
-    const runtime = restored as unknown as Internals;
-    (restored as any).node = (agent as any).node;
-    (restored as any).gossip = new Gossip();
-    const sync = vi.spyOn(restored, 'trackSyncContextGraph');
-    await restored.rehydrateContextGraphSubscriptions(f.retainedMembers());
+    const { restored, runtime, sync } = await restart(f, true);
     expect(sync).toHaveBeenCalledWith(HASH);
     expect(runtime.subscribedContextGraphs.get(HASH)).toMatchObject({ subscribed: true, onChainId: SLOT });
     expect(runtime.subscribedContextGraphs.get(LOCAL)).toMatchObject({ coreHosted: true, onChainId: SLOT });
@@ -188,6 +209,14 @@ describe('persisted activation commits admitted wire adoption after successful e
     expect(runtime.subscribedContextGraphs.get(LOCAL)).toMatchObject({ subscribed: true, coreHosted: true });
     expect(runtime.subscribedContextGraphs.has(HASH)).toBe(false);
     expect(runtime.wireIdToLocalCgId.get(HASH)).toBe(LOCAL);
+    for (const id of [LOCAL, HASH]) {
+      await runtime.enqueueContextGraphSubscriptionPersistWrite(id, async () => undefined);
+      await runtime.enqueueContextGraphMembershipPersistWrite([id, 'node', restored.peerId].join('\0'), async () => undefined);
+    }
+    expect(f.retainedRows().find(row => row.id === LOCAL)).toMatchObject({ subscribed: true, coreHosted: true });
+    expect(f.retainedRows().some(row => row.id === HASH)).toBe(false);
+    expect(f.retainedMembers().map(row => row.contextGraphId)).toContain(LOCAL);
+    expect(f.retainedMembers().map(row => row.contextGraphId)).not.toContain(HASH);
   });
 
   const ordinaryCases = [false, true].flatMap(reverse => (['always-on', 'on-demand'] as const).map(syncMode => ({ reverse, syncMode })));

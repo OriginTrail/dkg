@@ -59,6 +59,7 @@ export type ContextGraphBindingSubscriptionState = ContextGraphBindingSubscripti
 };
 
 export type ContextGraphBindingSubscriptionFacts = {
+  readonly authoritative?: ContextGraphBindingTransition;
   readonly reverseCandidateCleared: boolean;
   readonly admitted: boolean;
 };
@@ -212,9 +213,14 @@ export class ContextGraphBindingState {
     previous: ContextGraphBindingSubscriptionState | undefined,
     next: ContextGraphBindingSubscriptionState,
     nextNameHash: string,
+    verifiedOnChainId?: string,
   ): ContextGraphBindingSubscriptionFacts {
     const reverseCandidate = this.reverseCandidates.get(localCgId);
     const admitted = next.subscribed === true || next.coreHosted === true;
+    if (verifiedOnChainId !== undefined) {
+      const authoritative = this.bindAuthoritative(localCgId, next, verifiedOnChainId, previous ?? {});
+      return { admitted, reverseCandidateCleared: reverseCandidate !== undefined, authoritative };
+    }
     const retainsReverseCandidate = previous !== undefined
       && previous.onChainId === undefined
       && next.onChainId === undefined

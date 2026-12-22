@@ -839,6 +839,10 @@ describe('Phase D — recordCoreHostedPublicCg', () => {
 
     expect(internals.subscribedContextGraphs.get('raced-first-ack')?.coreHosted).toBe(true);
     expect(tryWriteContextGraphSubscription.calls).toHaveLength(1);
+    await (internals as any).enqueueContextGraphSubscriptionPersistWrite('raced-first-ack', async () => undefined);
+    expect(saved.filter(row => row.id === 'raced-first-ack')).toEqual([
+      expect.objectContaining({ onChainId: '12', coreHosted: true, subscribed: false }),
+    ]);
   });
 
   it('keys the host row under the ACK copy namespace even when another local row maps the graph', async () => {

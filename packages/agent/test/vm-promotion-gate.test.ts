@@ -685,11 +685,14 @@ describe('core VM-promotion guarantees', () => {
       const agent = await boot() as Internals & Record<string, any>;
       const name = vi.fn(async () => null);
       agent.chain.getContextGraphNameHash = name;
-      const record = (id: string, local: string) => (agent as any).recordCoreHostedPublicCg(id, local, {
+      const record = (id: string, local?: string) => (agent as any).recordCoreHostedPublicCg(id, local, {
         namespaceVerified: true, durable: true, nudge: false,
       });
       agent.chain.getContextGraphAccessPolicy = async () => 0;
-      await expect(record('007', '7')).resolves.toBe('recorded');
+      await expect(record('007')).resolves.toBe('recorded');
+      expect(agent.subscribedContextGraphs.has('007')).toBe(false);
+      expect(saved.length).toBeGreaterThan(0);
+      for (const row of saved) expect(row).toMatchObject({ id: '7', onChainId: '7' });
       expect(agent.subscribedContextGraphs.get('7')?.onChainId).toBe('7');
       vi.spyOn(agent, 'vmReconcileEnabled').mockReturnValue(false);
       await expect(record('008', 'named')).resolves.toBe('vm-reconcile-disabled');
@@ -723,6 +726,57 @@ describe('core VM-promotion guarantees', () => {
       expect(agent.reconcileCursors.get(namespace)).toBe(cursor);
       expect(agent.wireIdToLocalCgId.get(stale)).toBe(namespace);
       expect(saved.some(record => record.id === namespace)).toBe(false);
+    });
+
+    it.each(['retired', 'live', 'contradiction'])('checks a verified positional rebind against a %s predecessor', async scenario => {
+      const agent = await boot() as Internals & Record<string, any>;
+      agent.chain.getContextGraphAccessPolicy = async () => 0;
+      agent.chain.isContextGraphActiveOnChain = async id => id === 7n || scenario === 'live';
+      agent.chain.getContextGraphNameHash = scenario === 'contradiction' ? async () => nameHash('other') : undefined;
+      agent.setContextGraphSubscription('demo', {
+        subscribed: false, coreHosted: true, synced: false, syncMode: 'always-on', onChainId: '5',
+        onChainHash: nameHash('demo'), lastReconciledOrdinal: 8,
+      }, { persist: false });
+      const before = agent.subscribedContextGraphs.get('demo');
+      const outcome = await agent.recordCoreHostedPublicCg('7', 'demo', {
+        namespaceVerified: true, durable: true, nudge: false,
+      });
+      expect(before).toMatchObject({ onChainId: '5', lastReconciledOrdinal: 8 });
+      if (scenario === 'retired') {
+        expect(outcome).toBe('recorded');
+        expect(saved.at(-1)).toMatchObject({ id: 'demo', onChainId: '7', lastReconciledOrdinal: 0 });
+      } else {
+        expect(outcome).toBe(scenario === 'live' ? 'namespace-conflict' : 'binding-pending');
+        expect(agent.subscribedContextGraphs.get('demo')).toBe(before);
+        expect(saved).toEqual([]);
+      }
+    });
+
+    it('backs off a stalled namespace lookup while backfilling the next graph', async () => {
+      const agent = await boot({ authorityReadTimeoutMs: 50 }) as Internals & Record<string, any>;
+      const namespace = 'a-stalled';
+      agent.chain.getContextGraphAccessPolicy = async () => 0;
+      agent.chain.getKAContextGraphId = async () => 0n;
+      agent.chain.isContextGraphActiveOnChain = async id => id !== 5n;
+      let finish!: (value: string) => void;
+      const delayed = new Promise<string>(resolve => { finish = resolve; });
+      const name = vi.fn(async (id: bigint) => id === 7n ? delayed : nameHash('z-next'));
+      agent.chain.getContextGraphNameHash = name;
+      await agent.ensureStorageAckLedgerReady();
+      await seedCopy(agent.store, { namespace, n: 85, ageMs: 0, target: '7' });
+      await seedCopy(agent.store, { namespace: 'z-next', n: 86, ageMs: 0, target: '8' });
+      agent.setContextGraphSubscription(namespace, {
+        syncMode: 'always-on', subscribed: false, synced: false, coreHosted: false,
+        onChainId: '5', onChainHash: nameHash('earlier'), lastReconciledOrdinal: 17,
+      }, { persist: false });
+      expect(await agent.runVmPromotionAudit()).toMatchObject({ backfilledGraphs: 1, unresolvedGraphs: 1 });
+      expect(name).toHaveBeenCalledWith(7n);
+      expect(agent.vmPromotionBackfillBackoff.has(namespace)).toBe(true);
+      finish(nameHash(namespace));
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(agent.storageAckNamespaceBindings.has(namespace + '\0' + '7')).toBe(false);
+      expect(agent.subscribedContextGraphs.get(namespace)?.onChainId).toBe('5');
+      expect(saved.at(-1)).toMatchObject({ id: 'z-next', onChainId: '8', coreHosted: true });
     });
 
     it.each(['5', '005'])('repairs a stale wire hash from retired ledger graph %s without a new ACK', async retired => {

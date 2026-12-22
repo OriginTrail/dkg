@@ -1276,12 +1276,12 @@ export class VmPromotionMethods extends DKGAgentBase {
     };
     const binding = await this.resolveHostingNamespace(cgId, namespace);
     if ('source' in binding) return record(binding);
-    return { ok: false, message: binding.message, code: binding.kind === 'conflict'
+    return { ok: false, message: binding.message, code: binding.kind !== 'unavailable'
       ? STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_DISABLED : STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_UNAVAILABLE };
   }
 
-  protected async resolveHostingNamespace(this: DKGAgent, cgId: string, namespace: string):
-    Promise<NamespaceProof | { kind: 'conflict' | 'unavailable'; message: string }> {
+  protected async resolveHostingNamespace(this: DKGAgent, cgId: string, namespace: string, signal?: AbortSignal):
+    Promise<NamespaceProof | { kind: 'conflict' | 'different-slot' | 'unavailable'; message: string }> {
     const conflict = (message: string) => ({ kind: 'conflict' as const, message });
     const bindingKey = `${namespace}\0${cgId}`;
     const cached = this.storageAckNamespaceBindings.get(bindingKey);
@@ -1295,7 +1295,7 @@ export class VmPromotionMethods extends DKGAgentBase {
     if (typeof readNameHash === 'function') {
       try {
         committed = await withRpcRequestContext(
-          { admissionPriority: 'authority' },
+          { admissionPriority: 'authority', ...(signal ? { signal } : {}) },
           () => readNameHash.call(this.chain, BigInt(cgId)),
         );
       } catch {
@@ -1305,6 +1305,7 @@ export class VmPromotionMethods extends DKGAgentBase {
         };
       }
     }
+    signal?.throwIfAborted();
     if (typeof committed === 'string') {
       if (committed.toLowerCase() === this.contextGraphNameCommitment(namespace)) {
         const commitment = committed.toLowerCase();
@@ -1321,7 +1322,7 @@ export class VmPromotionMethods extends DKGAgentBase {
     }
     if (local === cgId) return { source: 'local' };
     if (local !== null) {
-      return conflict(`SWM graph id "${namespace}" is bound to context graph ${local} on this core, not ${cgId}`);
+      return { kind: 'different-slot', message: `SWM graph id "${namespace}" is bound to context graph ${local} on this core, not ${cgId}` };
     }
     // Nothing contradicts the name yet: a brand-new graph's registration may
     // not be visible here. Retryable, not final.
