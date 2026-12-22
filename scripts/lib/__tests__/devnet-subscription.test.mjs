@@ -424,3 +424,25 @@ test('a replacement honors Retry-After and retains its pinned job while authorit
   assert.equal((await flow.approvedCatchup({ polls: 3, intervalSeconds: 1 })).jobId, 'b');
   assert.deepEqual(posts, [0, 0, 3]);
 });
+
+test('a pinned job can continue under the requested cleartext name', async () => {
+  for (const [id, resolved] of [['a', 'cg'], ['b', 'cg'], ['a', 'other']]) {
+    const replies = [response(200, subscribed('a')), response(200, {
+      ...job(id, 'done'), contextGraphId: 'original-name-hash', resolvedContextGraphId: resolved,
+    })];
+    const run = subscriptionFlow({ graph: 'cg', request: async () => replies.shift() }).approvedCatchup({ polls: 1 });
+    if (id === 'a' && resolved === 'cg') assert.equal((await run).jobId, 'a');
+    else await assert.rejects(run, /did not match/);
+  }
+});
+
+test('a final missing job cannot schedule an unobserved replacement', async () => {
+  const replies = [response(200, subscribed('a')), response(404, missing.body)];
+  let posts = 0;
+  const flow = subscriptionFlow({ graph: 'cg', request: async ({ body }) => {
+    if (body) posts++;
+    return replies.shift();
+  } });
+  await assert.rejects(flow.approvedCatchup({ polls: 1 }), /Last observation was job a missing/);
+  assert.equal(posts, 1);
+});

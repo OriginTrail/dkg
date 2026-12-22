@@ -6,7 +6,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
-import { latestCatchupJobIdFor } from '../src/daemon/routes/query.js';
+import { lookupCatchupStatus } from '../src/daemon/catchup-status-lookup.js';
 import { resolveConfiguredOnChainContextGraphIds } from '../src/daemon/lifecycle.js';
 import { mayFollowOnChainIdToRow } from '../src/daemon/context-graph-on-chain-id-gate.js';
 
@@ -67,9 +67,15 @@ describe('following an on-chain id to a row', () => {
 
 describe('catch-up status by on-chain id', () => {
   const tracker = (entries: Record<string, string>) => ({
-    jobs: new Map(),
+    jobs: new Map(Object.entries(entries).map(([contextGraphId, jobId]) => [jobId, { contextGraphId, jobId }])),
     latestByContextGraph: new Map(Object.entries(entries)),
   });
+  const latestCatchupJobIdFor = async (
+    agent: DKGAgent, jobs: ReturnType<typeof tracker>, graph: string, caller: Parameters<typeof lookupCatchupStatus>[4],
+  ) => {
+    const result = await lookupCatchupStatus(agent, jobs as Parameters<typeof lookupCatchupStatus>[1], graph, null, caller);
+    return result.kind === 'found' ? result.job.jobId : undefined;
+  };
   /** An agent whose lookup finds `row` for on-chain id 32 and nothing else. */
   const agentKnowing = (row: { contextGraphId: string; nameHash: string } | null) => authorityAgent({
     lookupContextGraphOnChainIdReference: (reference: string) => {
@@ -77,6 +83,13 @@ describe('catch-up status by on-chain id', () => {
       return row === null ? { kind: 'not-held', onChainId: '32' } : { kind: 'held', onChainId: '32', ...row };
     },
   }).agent;
+
+  it('distinguishes eviction of a resolved on-chain job from absence for an outsider', async () => {
+    const agent = agentKnowing({ contextGraphId: CLEARTEXT, nameHash: NAME_HASH });
+    const jobs = { jobs: new Map(), latestByContextGraph: new Map([[CLEARTEXT, 'gone']]) };
+    await expect(lookupCatchupStatus(agent, jobs, '#32', null, MEMBER)).resolves.toEqual({ kind: 'evicted' });
+    await expect(lookupCatchupStatus(agent, jobs, '#32', null, OUTSIDER)).resolves.toEqual({ kind: 'absent' });
+  });
 
   it('finds the job of the graph the id names, under its cleartext id or its name hash', async () => {
     const cleartextRow = agentKnowing({ contextGraphId: CLEARTEXT, nameHash: NAME_HASH });

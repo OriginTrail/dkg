@@ -8,6 +8,7 @@ import { execFile } from 'node:child_process';
 import { setTimeout as wait } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import { graphJobMissing, graphJobEvicted, pinnedJobMissing } from '../../../packages/cli/scripts/catchup-status-wire.mjs';
 import { legacyDenial, legacyMissing } from './devnet-subscription-legacy.mjs';
 const exhausted = message => Object.assign(new Error(message), { exitCode: 2 });
 
@@ -107,8 +108,11 @@ export function subscriptionFlow({ graph, request, now = () => performance.now()
    *     observation: string, status: string, data: object,
    *     dataSynced?: number, sharedMemorySynced?: number}} CatchupObservation
    */
-  /** @returns {Promise<CatchupObservation>} A missing job ID requests the latest job for this graph. */
-  async function poll(job, send = request) {
+  const targetFor = job => job ? { kind: 'pinned', job } : { kind: 'graph' };
+
+  /** @returns {Promise<CatchupObservation>} */
+  async function poll(target, send = request) {
+    const job = target.kind === 'pinned' ? target.job : undefined;
     const query = new URLSearchParams({ contextGraphId: graph });
     if (job) query.set('jobId', job);
     const reply = await send({ path: '/api/sync/catchup-status?' + query, timeout: statusTimeout });
@@ -122,16 +126,17 @@ export function subscriptionFlow({ graph, request, now = () => performance.now()
     }
     if (reply.exit) throw new Error('Catch-up transport failed');
     const data = decode(reply);
-    if (!job && reply.status === 404 && (data.code === 'CATCHUP_GRAPH_JOB_NOT_FOUND'
-      || data.code === 'CATCHUP_GRAPH_JOB_EVICTED' || legacyMissing(data))) {
+    if (target.kind === 'graph' && reply.status === 404 && (data.code === graphJobMissing.code
+      || data.code === graphJobEvicted.code || legacyMissing(data))) {
       return { kind: 'transient', observation: 'graph catch-up not yet visible' };
     }
-    if (job && reply.status === 404 && (data.code === 'CATCHUP_JOB_NOT_FOUND'
+    if (target.kind === 'pinned' && reply.status === 404 && (data.code === pinnedJobMissing(job).code
       || legacyMissing(data, job))) {
       return { kind: 'missing', observation: 'job ' + job + ' missing' };
     }
     if (reply.status !== 200) throw new Error('Catch-up poll failed (HTTP ' + reply.status + ')' + daemonCode(data));
-    if (data.contextGraphId !== graph || (job && data.jobId !== job)) {
+    const matchesGraph = data.contextGraphId === graph || data.resolvedContextGraphId === graph;
+    if (!matchesGraph || (target.kind === 'pinned' && data.jobId !== job)) {
       throw new Error('Catch-up did not match the requested graph and job');
     }
     const status = Object.hasOwn(data, 'jobStatus') ? data.jobStatus : data.status;
@@ -146,7 +151,7 @@ export function subscriptionFlow({ graph, request, now = () => performance.now()
 
   async function pollDenied(job, phase, interval) {
     for (;;) {
-      const result = await poll(job, phase.send);
+      const result = await poll(targetFor(job), phase.send);
       if (result.kind === 'missing') throw new Error('Refusal catch-up job disappeared');
       if (result.kind === 'transient') {
         await phase.wait(interval);
@@ -205,19 +210,20 @@ export function subscriptionFlow({ graph, request, now = () => performance.now()
   }
 
   async function approvedCatchup({ polls = 90, intervalSeconds = 3 } = {}) {
-    let job = await admit();
+    let target = targetFor(await admit());
     let replacements = 0;
     let last;
     for (let attempt = 1; attempt <= polls; attempt++) {
-      const result = await poll(job);
+      const result = await poll(target);
       last = result.observation;
       if (result.kind === 'done') return { ...result.data, status: result.status };
       let delay = intervalSeconds;
       if (['missing', 'partial', 'interrupted'].includes(result.kind)) {
+        if (attempt === polls) break;
         if (replacements >= 3) throw new Error('Approved catch-up kept failing after ' + last);
         const next = await subscribe();
-        if (next.kind === 'subscribed' && (next.job || !job)) {
-          job = next.job;
+        if (next.kind === 'subscribed' && (next.job || target.kind === 'graph')) {
+          target = targetFor(next.job);
           replacements++;
         } else if (next.kind === 'pending') {
           delay = Math.max(delay, next.retrySeconds);

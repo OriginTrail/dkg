@@ -173,7 +173,7 @@ async function nodeWithNameHashJob(options: { resolveDuringCatchup: boolean }) {
   expect(subscribed.body.subscribed).toBe(NAME_HASH);
   const jobId: string = subscribed.body.catchup.jobId;
   await vi.waitFor(() => expect(catchupTracker.jobs.get(jobId)?.finishedAt).toBeDefined(), { timeout: 10_000 });
-  return { agent, adopt, catchupTracker, jobId, operator, member, outsider };
+  return { agent, adopt, catchupTracker, jobId, operator, member, outsider, onChainId };
 }
 
 describe('catch-up status looked up by a resolved name hash', () => {
@@ -184,6 +184,12 @@ describe('catch-up status looked up by a resolved name hash', () => {
     const evicted = await node.operator.catchupStatus(CLEARTEXT);
     expect(evicted.status).toBe(404);
     expect(JSON.parse(evicted.text).code).toBe('CATCHUP_GRAPH_JOB_EVICTED');
+    for (const id of [CLEARTEXT, NAME_HASH, '#' + node.onChainId]) {
+      const visible = await node.member.catchupStatus(id);
+      expect(visible.status).toBe(404);
+      expect(JSON.parse(visible.text).code).toBe('CATCHUP_GRAPH_JOB_EVICTED');
+      expect(await node.outsider.catchupStatus(id)).toMatchObject(NO_JOB);
+    }
     expect(await node.operator.catchupStatus('unknown')).toMatchObject(NO_JOB);
     expect(await node.outsider.catchupStatus(NAME_HASH)).toMatchObject(NO_JOB);
     expect(await node.outsider.catchupStatus(CLEARTEXT)).toMatchObject(NO_JOB);

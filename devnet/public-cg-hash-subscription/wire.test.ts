@@ -20,8 +20,7 @@
  * What this cannot prove: that a live daemon still emits these shapes. The devnet
  * run does that, through the same validators.
  */
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { graphJobMissing, graphJobEvicted, pinnedJobMissing } from '../../packages/cli/scripts/catchup-status-wire.mjs';
 import { describe, expect, it } from 'vitest';
 import { CATCHUP_JOB_STATES } from '../../packages/cli/src/catchup-status.js';
 import { toCatchupStatusResponse, type CatchupJob } from '../../packages/cli/src/daemon/types.js';
@@ -313,11 +312,10 @@ describe('isNoCatchupJobReply', () => {
     expect(isNoCatchupJobReply(status, body)).toBe(false);
   });
 
-  it('matches what the route sends: the message is the literal of the route\'s no-job reply', () => {
-    // The daemon's 404 body is built inline and exported nowhere, so the suite's copy of the
-    // message is tied to the route's source: a reworded route fails here, without a devnet.
-    const route = readFileSync(resolve(import.meta.dirname, '../../packages/cli/src/daemon/routes/query.ts'), 'utf8');
-    expect(route).toMatch(new RegExp(`jsonResponse\\(res,\\s*404,\\s*\\{\\s*code:\\s*["']CATCHUP_GRAPH_JOB_NOT_FOUND["'],\\s*error:\\s*["']${NO_CATCHUP_JOB_ERROR}["']\\s*\\}\\)`));
+  it('accepts only the graph absence response emitted by the daemon', () => {
+    expect(isNoCatchupJobReply(404, graphJobMissing)).toBe(true);
+    expect(isNoCatchupJobReply(404, graphJobEvicted)).toBe(false);
+    expect(isNoCatchupJobReply(404, pinnedJobMissing('old'))).toBe(false);
   });
 });
 
