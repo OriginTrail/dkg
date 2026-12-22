@@ -94,3 +94,15 @@ export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killT
   };
   return owner;
 }
+
+/** POSIX child spawned with detached:true. Reap descendants on leader exit,
+ * including when they inherited a pipe that would otherwise postpone close. */
+export function ownProcessGroup(child, options = {}) {
+  const kill = signal => {
+    if (!child.pid) return;
+    try { process.kill(-child.pid, signal); }
+    catch (error) { if (error.code !== 'ESRCH') throw error; }
+  };
+  child.once('exit', () => kill('SIGKILL'));
+  return ownProcess(child, { ...options, kill });
+}

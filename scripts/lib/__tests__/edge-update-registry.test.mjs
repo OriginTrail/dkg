@@ -119,7 +119,52 @@ test('a different registry answering ping cannot satisfy child readiness', { tim
 });
 
 // Wait for the real worker PID so a missing or orphaned worker fails the test.
-async function interruptWorker(t, task, marker) {
+function registryWrapper(root) {
+  const binary = join(root, 'registry-wrapper');
+  writeFileSync(binary, `#!/usr/bin/env node
+const { spawn } = require('node:child_process');
+const { existsSync, writeFileSync } = require('node:fs');
+const { createServer } = require('node:http');
+const server = createServer((req,res) => res.end('{}'));
+const child = spawn(process.execPath, ['-e', 'process.on("SIGTERM", () => {});setInterval(() => {}, 1000)'], {
+  stdio: ['ignore', 'inherit', 'inherit'],
+});
+writeFileSync(process.env.PIDS, JSON.stringify([process.pid, child.pid]));
+server.listen(Number(process.env.VERDACCIO_PORT), '127.0.0.1', () => {
+  if (!process.env.SILENT) process.send({ verdaccio_started: true });
+});
+if (process.env.RETIRING) process.on('SIGTERM', () => {
+  writeFileSync(process.env.RETIRING, 'received');
+  setTimeout(() => process.exit(0), 250);
+});
+if (process.env.QUIT) setInterval(() => { if (existsSync(process.env.QUIT)) process.exit(9); }, 20);
+`, { mode: 0o755 });
+  return binary;
+}
+
+async function assertGone(pid) {
+  for (let i = 0; i < 80; i++) {
+    try { process.kill(pid, 0); }
+    catch (error) { if (error.code === 'ESRCH') return; throw error; }
+    await delay(50);
+  }
+  assert.fail('Process survived shutdown: ' + pid);
+}
+
+for (const silent of [false, true]) {
+  test('registry wrapper and descendants exit, missing handshake=' + silent, { timeout: 15_000 }, async t => {
+    const root = scratch(t);
+    const port = await freePort();
+    const env = { PATH: process.env.PATH, PIDS: join(root, 'pids'), VERDACCIO_PORT: String(port), SILENT: silent ? 'yes' : '' };
+    const started = startRegistry({ root, binary: registryWrapper(root), env, port, timeoutMs: silent ? 2000 : 8000 });
+    if (silent) await assert.rejects(started, /verdaccio_started=true over IPC/);
+    else await (await started).owner.stop();
+    for (const pid of JSON.parse(readFileSync(env.PIDS))) await assertGone(pid);
+    await assert.rejects(fetch('http://127.0.0.1:' + port + '/-/ping'), error => error.cause?.code === 'ECONNREFUSED');
+  });
+}
+
+async function interruptWorker(t, task, marker, interrupt = () => task.child.kill('SIGTERM')) {
   let pid;
   for (let i = 0; i < 200 && task.child.exitCode === null; i++) {
     try { pid = Number(readFileSync(marker, 'utf8')); if (pid > 1) break; } catch {}
@@ -133,7 +178,7 @@ async function interruptWorker(t, task, marker) {
   let stopped = false;
   t.after(() => { if (!stopped && live()) process.kill(pid, 'SIGKILL'); });
   assert.ok(live());
-  task.child.kill('SIGTERM');
+  await interrupt();
   for (let i = 0; i < 80 && live(); i++) await delay(50);
   stopped = !live();
   assert.ok(stopped, 'descendant outlived the shutdown window');
@@ -154,7 +199,7 @@ test('a stalled registry override install is cancelled before listener startup',
 });
 
 // Publish both versions from a tiny fake workspace, then stop before the global install.
-for (const interrupt of [false, true]) {
+for (const interrupt of [false, 'v1', 'v2', 'registry-exit']) {
   test(`shell registry handoff and cleanup (interrupt during pack: ${interrupt})`, { timeout: 45_000 }, async t => {
     const repo = scratch(t);
     const scripts = join(repo, 'scripts');
@@ -163,6 +208,15 @@ for (const interrupt of [false, true]) {
     mkdirSync(join(pkg, 'dist'), { recursive: true });
     for (const file of ['devnet-test-edge-update.sh', 'lib/edge-update-stages.sh', 'lib/edge-update-registry.mjs']) {
       copyFileSync(resolve(dirname(shell), file), join(scripts, file));
+    }
+    writeFileSync(join(repo, 'package.json'), '{"private": true}');
+    symlinkSync(resolve(dirname(shell), 'lib/release-policy.mjs'), join(scripts, 'lib/release-policy.mjs'));
+    for (const [dir, manifest] of [
+      ['private', { name: '@origintrail-official/internal', private: true }],
+      ['outside', { name: 'not-our-package' }],
+    ]) {
+      mkdirSync(join(repo, 'packages', dir));
+      writeFileSync(join(repo, 'packages', dir, 'package.json'), JSON.stringify(manifest));
     }
     symlinkSync(resolve(dirname(shell), 'testing'), join(scripts, 'testing'), 'dir');
     symlinkSync(resolve(dirname(shell), '../node_modules'), join(repo, 'node_modules'), 'dir');
@@ -174,7 +228,8 @@ for (const interrupt of [false, true]) {
     writeFileSync(join(repo, 'pnpm'), `#!/bin/sh
 set -eu
 version=$(node -p 'require("./package.json").version')
-if [ "$INTERRUPT" = true ]; then
+[ "$PWD" -ef "$CLI_DIR" ] || exit 88
+if [ "$INTERRUPT" = v1 ] || [ "$INTERRUPT" = registry-exit ]; then
   trap '' TERM
   echo $$ > "$MARKER"
   exec sleep 30
@@ -182,6 +237,15 @@ fi
 mkdir -p "$EDGE_UPDATE_SCRATCH/v1/package"
 cp -R package.json dist "$EDGE_UPDATE_SCRATCH/v1/package/"
 tar -czf "$3/origintrail-official-dkg-$version.tgz" -C "$EDGE_UPDATE_SCRATCH/v1" package
+`, { mode: 0o755 });
+    writeFileSync(join(repo, 'tar'), `#!/bin/sh
+set -eu
+if [ "$INTERRUPT" = v2 ] && [ "$1" = -czf ] && [ "$4" = "$EDGE_UPDATE_SCRATCH/cli-v2" ]; then
+  trap '' TERM
+  echo $$ > "$MARKER"
+  exec sleep 30
+fi
+exec "$REAL_TAR" "$@"
 `, { mode: 0o755 });
     writeFileSync(join(repo, 'npm'), `#!/bin/sh
 set -eu
@@ -197,7 +261,7 @@ if [ "$1" = publish ]; then
   exec "$REAL_NPM" "$@"
 fi
 [ "$1" = install ]
-printf %s "$NPM_CONFIG_REGISTRY" > "$RECEIPT"
+curl -fsS "$EDGE_REGISTRY_URL"@origintrail-official%2Fdkg > "$RECEIPT"
 exit 42
 `, { mode: 0o755 });
     const port = await freePort();
@@ -205,20 +269,40 @@ exit 42
     const snapshot = join(repo, 'manifest-snapshot');
     writeFileSync(snapshot, manifest);
     const env = { PATH: repo + ':' + process.env.PATH, HOME: repo, VERDACCIO_PORT: String(port), NO_PROXY: '*',
+      CLI_DIR: pkg, REAL_TAR: (await run('sh', ['-c', 'command -v tar'])).stdout.trim(),
       REAL_NPM: (await run('sh', ['-c', 'command -v npm'])).stdout.trim(), CHECKOUT: join(pkg, 'package.json'),
       SNAPSHOT: snapshot, npm_config_registry: 'http://127.0.0.1:1/', npm_config_prefix: join(repo, 'wrong-prefix'),
       npm_config_userconfig: join(repo, 'wrong-userconfig'), npm_config_cache: join(repo, 'wrong-cache'),
       EDGE_UPDATE_SCRATCH: join(repo, 'work'), MARKER: marker, RECEIPT: receipt, INTERRUPT: String(interrupt) };
+    if (interrupt) {
+      Object.assign(env, { EDGE_VERDACCIO_BIN: registryWrapper(repo), PIDS: join(repo, 'pids'),
+        QUIT: join(repo, 'quit'), RETIRING: join(repo, 'retiring') });
+    }
     for (let attempt = 0; attempt < (interrupt ? 1 : 2); attempt++) {
       rmSync(receipt, { force: true });
       const task = run('bash', [join(scripts, 'devnet-test-edge-update.sh')], { env, timeout: 18_000 });
       const result = task.catch(error => error);
-      if (interrupt) await interruptWorker(t, task, marker);
+      if (interrupt) await interruptWorker(t, task, marker, async () => {
+        assert.equal(readFileSync(env.CHECKOUT, 'utf8'), manifest);
+        if (interrupt === 'registry-exit') {
+          writeFileSync(env.QUIT, 'stop');
+          return;
+        }
+        task.child.kill('SIGTERM');
+        for (let i = 0; i < 200 && !readdirSync(repo).includes('retiring'); i++) await delay(10);
+        assert.equal(readFileSync(env.RETIRING, 'utf8'), 'received');
+        assert.ok(task.child.kill('SIGTERM'));
+      });
       const failure = await result;
       assert.ok(Number.isInteger(failure.code) && failure.code !== 0, failure.stderr || failure.stdout);
       if (!interrupt) {
         assert.match(failure.stdout, /verdaccio knows CLI v1 \+ v2/, failure.stderr);
-        assert.equal(readFileSync(receipt, 'utf8'), url);
+        const tags = JSON.parse(readFileSync(receipt, 'utf8'))['dist-tags'];
+        assert.equal(tags.latest, '1.0.0');
+        assert.equal(tags['edge-update-test'], '1.0.0-edge-update-test.1');
+      } else if (interrupt === 'registry-exit') {
+        assert.match(failure.stderr, /Verdaccio quit during the edge update/);
+        for (const pid of JSON.parse(readFileSync(env.PIDS))) await assertGone(pid);
       }
       assert.equal(readFileSync(env.CHECKOUT, 'utf8'), manifest);
       assert.deepEqual(readdirSync(env.EDGE_UPDATE_SCRATCH), []);

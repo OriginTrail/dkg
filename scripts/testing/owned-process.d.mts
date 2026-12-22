@@ -9,3 +9,4 @@ export interface OwnedProcess {
   waitForExit(timeoutMs?: number): Promise<{ stdout: string; stderr: string }>;
 }
 export function ownProcess(child: ChildProcess, options?: { label?: string; graceMs?: number; killTimeoutMs?: number; kill?: (signal: NodeJS.Signals) => void }): OwnedProcess;
+export function ownProcessGroup(child: ChildProcess, options?: { label?: string; graceMs?: number; killTimeoutMs?: number }): OwnedProcess;

@@ -46,6 +46,11 @@
 # Exit 0 on full round-trip pass. Non-zero on any assertion failure
 # with a clear "[edge-update] FAIL: ..." line on stderr.
 #
+# EDGE_VERDACCIO_BIN selects a local executable and takes precedence over
+# VERDACCIO_VERSION, which installs that version into the temporary prefix.
+# Both overrides must support the Verdaccio IPC readiness message
+# {verdaccio_started:true} after binding and serve /-/ping. A wrapper must
+# exec the binary or forward its IPC notification and stay in the group.
 # EDGE_UPDATE_SCRATCH selects a parent for a fresh run directory.
 # EDGE_UPDATE_KEEP_SCRATCH=1 preserves that child directory for diagnosis.
 # Runtime: ~3-5 minutes (verdaccio cold-start + pack/publish of ~15

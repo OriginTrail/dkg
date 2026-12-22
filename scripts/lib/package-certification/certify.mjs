@@ -9,7 +9,7 @@ import { run } from '../release-process.mjs';
 import { requireCleanSource } from './source.mjs';
 import { startRegistry } from './registry.mjs';
 import { recordAttempt } from './attempt.mjs';
-import { ownProcess } from '../../testing/owned-process.mjs';
+import { ownProcess, ownProcessGroup } from '../../testing/owned-process.mjs';
 
 const scripts = path.dirname(fileURLToPath(import.meta.url));
 async function execute(command, args, { cwd, log, signal, timeout = 20 * 60_000 } = {}) {
@@ -46,15 +46,8 @@ async function startChain(rootDir, output, signal) {
     cwd: rootDir, detached: true, env: { ...process.env, PATH: `${path.dirname(process.execPath)}:${process.env.PATH}` }, stdio: ['ignore', fd, fd],
   });
   fs.closeSync(fd);
-  const killGroup = signal => {
-    if (!child.pid) return;
-    try { process.kill(-child.pid, signal); } catch (error) { if (error.code !== 'ESRCH') throw error; }
-  };
-  const owner = ownProcess(child, { label: 'Hardhat fixture; see chain.log', graceMs: 30_000, kill: killGroup });
-  const stop = async () => {
-    try { await owner.stop(); }
-    finally { killGroup('SIGKILL'); } // Reap descendants even if the controller already closed.
-  };
+  const owner = ownProcessGroup(child, { label: 'Hardhat fixture; see chain.log', graceMs: 30_000 });
+  const stop = () => owner.stop();
   try {
     const context = await owner.ready(() => fs.existsSync(contextFile) ? readJson(contextFile) : undefined,
       { timeoutMs: 300_000, intervalMs: 500, signal });

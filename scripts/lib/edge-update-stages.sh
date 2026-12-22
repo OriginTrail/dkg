@@ -62,22 +62,13 @@ if [ ! -f "$CLI_PKG_DIR/dist/cli.js" ]; then
   fail "CLI build output missing at $CLI_PKG_DIR/dist/cli.js — run 'pnpm build' from the repo root first"
 fi
 
-# Discover public packages — same logic the CI workflow uses, kept in
-# sync deliberately.
-PUBLIC_PKG_DIRS_RAW="$(node -e "
-  const fs = require('fs');
-  const path = require('path');
-  const pkgsDir = path.join(process.cwd(), 'packages');
-  const result = [];
-  for (const dir of fs.readdirSync(pkgsDir)) {
-    const pkgPath = path.join(pkgsDir, dir, 'package.json');
-    if (!fs.existsSync(pkgPath)) continue;
-    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
-    if (pkg.private) continue;
-    result.push(path.join(pkgsDir, dir));
-  }
-  process.stdout.write(result.join('\n'));
-")"
+# Keep this list identical to the release workflow.
+PUBLIC_PKG_DIRS_RAW="$(node --input-type=module <<'NODE'
+import { dirname } from 'node:path';
+import { discoverPublishablePackages } from './scripts/lib/release-policy.mjs';
+for (const pkg of discoverPublishablePackages(process.cwd())) console.log(dirname(pkg.packageJsonPath));
+NODE
+)"
 [ -n "$PUBLIC_PKG_DIRS_RAW" ] || fail "no public workspace packages discovered under packages/*"
 
 # Pack every public package at v1.
@@ -144,6 +135,11 @@ printf '%s' "$VERSIONS_JSON" | \
       const versions = Object.keys(meta.versions || {});
       const want1 = process.env.V1_VERSION;
       const want2 = process.env.V2_VERSION;
+      const tags = meta["dist-tags"];
+      if (tags?.latest !== want1 || tags?.["edge-update-test"] !== want2) {
+        console.error("incorrect CLI dist-tags", tags);
+        process.exit(1);
+      }
       if (!versions.includes(want1)) {
         console.error("missing v1: " + want1);
         process.exit(1);
