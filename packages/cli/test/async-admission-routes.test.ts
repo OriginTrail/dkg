@@ -432,10 +432,21 @@ describe('async admission outcomes by route and phase', () => {
             outcome: 'not_started', reason: 'queue_wait_timeout', priority: 'control',
           });
           release.resolve();
-          await owner;
-          expect(await publisher.list()).toHaveLength(1);
+          // A distinct intent must pass the same lock before we inspect the
+          // result. A same-intent retry could otherwise mask late creation.
+          const barrier = await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest({
+            name: 'barrier', shareOperationId: 'barrier-op', intentKey: `sha256:${'ef'.repeat(32)}`,
+          }));
+          expect(reads).toBe(2);
+          expect((await publisher.list()).map(j => j.jobId).sort()).toEqual([await owner, barrier].sort());
+          const { contextGraphId, name, intentKey } = kaVmPublishRequest({ name: NAME });
+          const journal = () => publisher.readJournalByIntent({ contextGraphId, name, intentKey });
+          expect((await journal()).entries).toHaveLength(0);
           expect(await post('vm/publish-async', publishBody)).toBe(202);
-          expect(await publisher.list()).toHaveLength(2);
+          const entries = (await journal()).entries;
+          expect(entries).toHaveLength(1);
+          expect(await publisher.list()).toHaveLength(3);
+          expect([await owner, barrier]).not.toContain(entries[0]!.jobId);
           return;
         }
         expect(res.status).toBe(202);
