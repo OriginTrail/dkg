@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   OxigraphStore, activeDefaultStoreWorkPriority, controlStoreOptions, withDefaultStoreWorkPriority,
 } from '@origintrail-official/dkg-storage';
@@ -341,6 +341,32 @@ describe('publisher admission convoy', () => {
 });
 
 describe('bounded admission wait', () => {
+  it('emits one terminal withdrawal at the exact queue deadline', async () => {
+    const queues = new Map<string, ClaimLockQueue>();
+    const events: Array<Record<string, unknown>> = [];
+    const trace = new ClaimTrace({ enabled: () => true, clock: () => Date.now(), wallClock: () => 100,
+      write: (line) => { events.push(JSON.parse(line.slice('async_publish_claim_trace '.length))); } });
+    const release = deferred();
+    const owner = withClaimDomainLock(queues, 'graph', 'admin', () => release.promise);
+    const refusal = new Error('withdrawn');
+    vi.useFakeTimers();
+    try {
+      const call = withObservedClaimLock(queues, 'graph', async () => {}, 'admission', undefined, trace,
+        { timeoutMs: 40, refusal });
+      const rejected = expect(call).rejects.toBe(refusal);
+      await vi.advanceTimersByTimeAsync(39);
+      expect(events.map(e => e.event)).toEqual(['claim_lock_wait']);
+      await vi.advanceTimersByTimeAsync(1);
+      await rejected;
+    } finally {
+      vi.useRealTimers();
+      release.resolve();
+      await owner;
+    }
+    expect(events.map(e => e.event)).toEqual(['claim_lock_wait', 'claim_lock_withdrawn']);
+    expect(events[1]?.operationId).toBe(events[0]?.operationId);
+  });
+
   it('withdraws only the waiting admission and keeps the other waiters ordered', async () => {
     const queues = new Map<string, ClaimLockQueue>();
     const release = deferred();

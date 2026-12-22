@@ -72,7 +72,7 @@ export async function admitKnowledgeAssetVmPublish(
   const control = getStoreControlPath().publisher;
   const claimWait = control && storeControlQueueInUse('publisher') ? {
     timeoutMs: control.snapshot.queueWaitTimeoutMs,
-    refusal: new StoreSchedulerBusyError('queue_wait_timeout', 'control', 'publisher.asyncLift.admissionLock'),
+    refusal: new StoreSchedulerBusyError('queue_wait_timeout', 'control', 'vmPublish.admissionLock'),
   } : undefined;
   try {
     const jobId = await step('enqueue', () => publisher.enqueueKnowledgeAssetVmPublish(intent, {

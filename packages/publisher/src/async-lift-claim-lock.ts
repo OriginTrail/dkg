@@ -5,6 +5,7 @@ export type AdmissionWait = NonNullable<AsyncLiftAdmissionContext['claimWait']>;
 /** Synchronous, best-effort boundary observations; hooks never control lock ownership. */
 export interface ClaimLockObservation {
   queued?: () => void;
+  withdrawn?: () => void;
   acquired?: () => void;
   released?: () => void;
 }
@@ -65,6 +66,7 @@ export async function withClaimDomainLock<T>(
       const index = queue.waiting.indexOf(waiter);
       if (index < 0) return;
       queue.waiting.splice(index, 1);
+      observe(observation, 'withdrawn');
       refuse(refusal);
     }, timeoutMs);
     try {

@@ -65,6 +65,7 @@ export async function withObservedClaimLock<T>(
     return value;
   }, {
     queued: () => { waitingAt = observer.emit('claim_lock_wait', fields, walletId); },
+    withdrawn: () => { observer.emit('claim_lock_withdrawn', fields, walletId); },
     acquired: () => { acquiredAt = observer.emit('claim_lock_acquired', fields, walletId); },
     released: () => {
       observer.emit('claim_lock_released', {

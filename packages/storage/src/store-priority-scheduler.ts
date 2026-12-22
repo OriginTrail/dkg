@@ -407,11 +407,15 @@ export class StorePriorityScheduler extends ObservableScheduler {
       healthReservedSlots: legacyHealthReservedSlots,
     });
     const resolvedNow = options.now ?? (() => performance.now());
-    const resolvedQueueWaitTimeoutMs = options.queueWaitTimeoutMs
+    const waitMs = options.queueWaitTimeoutMs
       ?? parsePositiveIntegerEnv(
         'DKG_STORE_QUEUE_WAIT_TIMEOUT_MS',
         DEFAULT_STORE_QUEUE_WAIT_TIMEOUT_MS,
       );
+    // Node converts overflowing timers to 1 ms. All lanes and their consumers
+    // must see the same usable wait, including the VM admission lock.
+    const resolvedQueueWaitTimeoutMs = Number.isInteger(waitMs) && waitMs > 0 && waitMs <= 2_147_483_647
+      ? waitMs : DEFAULT_STORE_QUEUE_WAIT_TIMEOUT_MS;
     const queues: Record<StoreWorkPriority, Array<QueueEntry<unknown>>> = { ack: [], health: [], normal: [], background: [] };
     const stats = new StoreSchedulerObserver(options.controlId === undefined ? Object.keys(queues) : ['control']);
     super({
