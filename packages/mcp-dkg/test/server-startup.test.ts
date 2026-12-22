@@ -2,6 +2,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { DkgClient } from '../src/client.js';
 import { main } from '../src/index.js';
 import { loadConfig } from '../src/config.js';
 import { makeConfig } from './harness.js';
@@ -65,6 +66,45 @@ it('boots the real MCP server, advertises its tool families, and serves a daemon
   } finally {
     await client.close();
     await serverTransport.close();
+  }
+});
+
+it('cancels a registered read during backoff before the retry timer can fire', async () => {
+  const [transport, server] = InMemoryTransport.createLinkedPair();
+  bridge.server = server;
+  const client = new Client({ name: 'cancel', version: '1' });
+  const fetcher = vi.fn(async () => Response.json(
+    { code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true }, { status: 503 },
+  ));
+  vi.stubGlobal('fetch', fetcher);
+  const list = DkgClient.prototype.listProjects;
+  let finished = false;
+  vi.spyOn(DkgClient.prototype, 'listProjects').mockImplementation(async function (this: DkgClient) {
+    try { return await list.call(this); } finally { finished = true; }
+  });
+  try {
+    await main(['node', 'umbrella-cli']);
+    await client.connect(transport);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const timers = vi.spyOn(globalThis, 'setTimeout');
+    const controller = new AbortController();
+    const call = client.callTool({ name: 'dkg_list_context_graphs', arguments: {} }, undefined, { signal: controller.signal });
+    for (let turn = 0; turn < 20 && !timers.mock.calls.some(([, delay]) => delay === 1000); turn++) {
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    expect(timers.mock.calls.some(([, delay]) => delay === 1000)).toBe(true);
+    expect(finished).toBe(false);
+    controller.abort();
+    await expect(call).rejects.toBeDefined();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(finished).toBe(true);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+    await client.close();
+    await server.close();
   }
 });
 

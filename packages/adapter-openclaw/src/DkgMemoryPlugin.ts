@@ -161,7 +161,7 @@ export class DkgMemorySearchManager implements MemorySearchManager {
     options?: MemorySearchOptions,
   ): Promise<MemorySearchResult[]> {
     const cap = options?.maxResults ?? 5;
-    return this.runSearch(query, { ...options, maxResults: cap });
+    return this.runSearch(query, { ...options, maxResults: cap }, 'prompt');
   }
 
   async search(query: string, options?: MemorySearchOptions): Promise<MemorySearchResult[]> {
@@ -170,7 +170,7 @@ export class DkgMemorySearchManager implements MemorySearchManager {
 
   private async runSearch(
     query: string,
-    options?: MemorySearchOptions,
+    options?: MemorySearchOptions, mode: 'prompt' | 'interactive' = 'interactive',
   ): Promise<MemorySearchResult[]> {
     // B37: The clamped value is interpolated directly into the SPARQL
     // `LIMIT` clause below, so it must be an integer. A fractional
@@ -303,7 +303,7 @@ export class DkgMemorySearchManager implements MemorySearchManager {
             contextGraphId: plan.contextGraphId,
             ...(plan.subGraphName !== undefined ? { subGraphName: plan.subGraphName } : {}),
             view: plan.view, agentAddress,
-            ...(options?.retryAuthority === false ? { retryAuthority: false } : {}),
+            ...(mode === 'prompt' ? { retryAuthority: false } : {}),
           })
           .then(r => ({ plan, bindings: extractBindings(r), succeeded: true }))
           .catch(err => {

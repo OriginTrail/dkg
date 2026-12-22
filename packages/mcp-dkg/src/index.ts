@@ -11,8 +11,7 @@
  * (`join`, `status`, etc.) cleanly.
  */
 import { fileURLToPath } from 'node:url';
-import { bindToolCancellation } from './tool-cancellation.js';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { DkgToolServer } from './tool-cancellation.js';
 import { BoundedStdioServerTransport } from './bounded-stdio-transport.js';
 import { loadConfig, describeConfig } from './config.js';
 import { DkgClient } from './client.js';
@@ -53,9 +52,8 @@ export async function main(argv: string[] = process.argv): Promise<void> {
   process.stderr.write(`[dkg-mcp ${VERSION}] ${describeConfig(config)}\n`);
 
   const client = new DkgClient({ config });
-  const server = new McpServer({ name: 'dkg', version: VERSION });
+  const server = new DkgToolServer({ name: 'dkg', version: VERSION });
 
-  bindToolCancellation(server);
   registerReadTools(server, client, config);
   registerAssertionTools(server, client, config);
   registerMemorySearchTool(server, client, config);

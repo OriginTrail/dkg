@@ -1,7 +1,3 @@
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { bindToolCancellation } from '../src/tool-cancellation.js';
 import { describe, expect, it } from 'vitest';
 import { DkgClient } from '../src/client.js';
 import { makeConfig } from './harness.js';
@@ -68,8 +64,8 @@ it('repeats a query on a temporary authority refusal under the same deadline', a
   expect(calls[1]!.body).toBe(calls[0]!.body);
 });
 
-it('keeps the original publish refusal and never replays the mutation', async () => {
-  const body = { code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true };
+it.each(['CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE'])('keeps the original publish refusal and never replays the mutation (%s)', async code => {
+  const body = { code, retryable: true };
   let calls = 0;
   const client = new DkgClient({ config: makeConfig(), fetcher: async () => {
     calls++;
@@ -77,36 +73,4 @@ it('keeps the original publish refusal and never replays the mutation', async ()
   } });
   await expect(client.knowledgeAssetPublish({ contextGraphId: 'cg', name: 'asset' })).rejects.toMatchObject({ status: 503, body });
   expect(calls).toBe(1);
-});
-
-it('cancels an MCP tool during a retry delay without sending another query', async () => {
-  const server = new McpServer({ name: 'dkg', version: '1' });
-  bindToolCancellation(server);
-  const sent = Promise.withResolvers<void>();
-  const retired = Promise.withResolvers<void>();
-  let calls = 0;
-  const daemon = new DkgClient({ config: makeConfig(), fetcher: async () => {
-    calls++;
-    sent.resolve();
-    return Response.json({ code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true }, { status: 503 });
-  } });
-  server.registerTool('query', {}, async () => {
-    try {
-      await daemon.query({ sparql: 'SELECT * WHERE { ?s ?p ?o }' });
-      return { content: [] };
-    } finally { retired.resolve(); }
-  });
-  const client = new Client({ name: 'test', version: '1' });
-  const [a, b] = InMemoryTransport.createLinkedPair();
-  try {
-    await Promise.all([server.connect(a), client.connect(b)]);
-    const controller = new AbortController();
-    const call = client.callTool({ name: 'query' }, undefined, { signal: controller.signal });
-    await sent.promise;
-    await new Promise(resolve => setImmediate(resolve));
-    controller.abort();
-    await expect(call).rejects.toBeDefined();
-    await retired.promise;
-    expect(calls).toBe(1);
-  } finally { await Promise.all([client.close(), server.close()]); }
 });

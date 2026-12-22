@@ -33,8 +33,8 @@ describe('DkgDaemonClient', () => {
     expect(fetchCalls[1]![1]!.body).toBe(fetchCalls[0]![1]!.body);
   });
 
-  it('returns a publish refusal without replaying the mutation', async () => {
-    const body = { code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true };
+  it.each(['CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE'])('returns a publish refusal without replaying the mutation (%s)', async code => {
+    const body = { code, retryable: true };
     fetchResponses.push(Response.json(body, { status: 503 }));
     await expect(client.knowledgeAssetPublish('cg', 'asset')).rejects.toMatchObject({ status: 503, body });
     expect(fetchCalls).toHaveLength(1);
