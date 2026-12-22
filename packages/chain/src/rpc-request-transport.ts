@@ -67,14 +67,14 @@ function noteAttemptProgress(
 }
 
 /** Track a logical read through nested deadlines, including retried physical attempts. */
-export function observeRpcAdmission<T>(read: (waitingOnly: () => boolean) => Promise<T>): Promise<T> {
+export function observeRpcAdmission<T>(read: (waitingOnly: () => boolean, dispatched: () => boolean) => Promise<T>): Promise<T> {
   const parent = activeRpcRequestContext();
   const progress: RpcAttemptProgress = {
     waitingForAdmission: 0, inFlight: 0,
     ...(parent.attemptProgress && { enclosing: parent.attemptProgress }),
   };
   return rpcRequestContext.run({ ...parent, attemptProgress: progress }, () =>
-    read(() => progress.waitingForAdmission > 0 && !progress.dispatched));
+    read(() => progress.waitingForAdmission > 0 && !progress.dispatched, () => !!progress.dispatched));
 }
 
 /** A response deadline starts after admission and includes the complete body. */

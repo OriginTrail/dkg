@@ -534,8 +534,12 @@ describe('VM reconcile that goes on without a read the node did not send', () =>
     } finally { await host.close(); }
   });
 
-  async function bindingHost(size: number, postFetch: boolean, mixed = false,
-    disposition: 'found' | 'clean-absent' | 'incomplete' = 'found', committed: boolean | 'partial' | 'paged' | 'quarantined' = false) {
+  async function bindingHost({ size = 1, refuseAt, mixed = false, disposition = 'found', evidence }: {
+    size?: number; refuseAt: 'scan' | 'recheck'; mixed?: boolean;
+    disposition?: 'found' | 'clean-absent' | 'incomplete';
+    evidence?: 'partial' | 'paged' | 'quarantined' | 'delayed' | 'missing';
+  }) {
+    const postFetch = refuseAt === 'recheck';
     let remaining = postFetch ? 0 : 1;
     let fetches = 0;
     const host = await subscribedHost({
@@ -550,8 +554,8 @@ describe('VM reconcile that goes on without a read the node did not send', () =>
     });
     const { h, seams, runtime, logged, visited: visits } = host;
     const local = new Set<string>();
-    const partial = committed === 'partial' || committed === 'paged';
-    if (committed) {
+    const partial = evidence === 'partial' || evidence === 'paged';
+    if (evidence) {
       const fetch = h.internals.syncExactKnowledgeAssetsFromPeerDetailed;
       h.internals.syncExactKnowledgeAssetsFromPeerDetailed = async (...args) => {
         const result = await fetch(...args);
@@ -560,11 +564,17 @@ describe('VM reconcile that goes on without a read the node did not send', () =>
           local.add(requested[0]!);
           return result;
         }
-        const saved = committed === 'quarantined' ? [] : partial ? requested.slice(0, 1) : requested;
+        const saved = evidence === 'quarantined' || evidence === 'missing' ? [] : partial ? requested.slice(0, 1) : requested;
         for (const ual of saved) local.add(ual);
-        if (committed === 'paged' || committed === 'quarantined') return { ...result, committedExactAssetUals: saved };
+        if (evidence === 'paged' || evidence === 'quarantined') return { ...result, committedExactAssetUals: saved };
         return { ...result, disposition: 'incomplete', interruption: 'transport-failed', committedExactAssetUals: saved };
       };
+    }
+    function confirmed(ual: string) {
+      if (!postFetch) return true;
+      if (evidence === 'delayed' || evidence === 'missing') return host.count.mock.calls.length > 1 && local.has(ual);
+      if (evidence) return local.has(ual);
+      return fetches > 0 && disposition === 'found';
     }
     const binding = (h.agent as unknown as { contextGraphBindingState: ContextGraphBindingState }).contextGraphBindingState;
     const sub = seams.subscribedContextGraphs.get(localCgId) as Parameters<typeof binding.bindReverseCandidate>[1];
@@ -582,8 +592,7 @@ describe('VM reconcile that goes on without a read the node did not send', () =>
       },
       getOrCreateFinalizationHandler: () => ({
         classifyChainReconcileLocalCandidate: async ({ ual }: { ual: string }) => ({
-          kind: partial || committed === 'quarantined' ? (local.has(ual) ? 'confirmed-vm' : 'none')
-            : postFetch && (!fetches || (disposition !== 'found' && !committed)) ? 'none' : 'confirmed-vm',
+          kind: confirmed(ual) ? 'confirmed-vm' : 'none',
         }),
       }),
     });
@@ -593,7 +602,7 @@ describe('VM reconcile that goes on without a read the node did not send', () =>
 
   it.each([false, true])('retries a binding refused during the scan only for local failures (mixed %s)', async mixed => {
     const size = mixed ? 2 : 1;
-    const { host, runtime, logged, visits, remaining, execute } = await bindingHost(size, false, mixed);
+    const { host, runtime, logged, visits, remaining, execute } = await bindingHost({ size, refuseAt: 'scan', mixed });
     useFakeClock();
     try {
       expect(await runtime.dispatch(localCgId, 'live')).toMatchObject({ status: 'pending', unresolvedOrdinals: size });
@@ -617,7 +626,7 @@ describe('VM reconcile that goes on without a read the node did not send', () =>
   });
 
   it.each(['clean-absent', 'incomplete', 'found'] as const)('combines a post-fetch refusal with the %s verdict', async disposition => {
-    const { host, runtime, remaining, execute } = await bindingHost(1, true, false, disposition);
+    const { host, runtime, remaining, execute } = await bindingHost({ refuseAt: 'recheck', disposition });
     useFakeClock();
     try {
       expect(await runtime.dispatch(localCgId, 'live')).toMatchObject({ unresolvedOrdinals: 1, reconciledOrdinals: 0 });
@@ -641,7 +650,7 @@ describe('VM reconcile that goes on without a read the node did not send', () =>
   });
 
   it.each(['partial', 'paged'] as const)('keeps the uncommitted asset on peer cadence (%s)', async mode => {
-    const { host, runtime, remaining, execute } = await bindingHost(3, true, false, 'found', mode);
+    const { host, runtime, remaining, execute } = await bindingHost({ size: 3, refuseAt: 'recheck', evidence: mode });
     useFakeClock();
     try {
       await runtime.dispatch(localCgId, 'live');
@@ -660,7 +669,7 @@ describe('VM reconcile that goes on without a read the node did not send', () =>
   });
 
   it('does not equate a paged hit and an empty commit list with a local asset', async () => {
-    const { host, runtime, remaining, execute } = await bindingHost(1, true, false, 'found', 'quarantined');
+    const { host, runtime, remaining, execute } = await bindingHost({ refuseAt: 'recheck', evidence: 'quarantined' });
     useFakeClock();
     try {
       await runtime.dispatch(localCgId, 'live');
@@ -672,7 +681,7 @@ describe('VM reconcile that goes on without a read the node did not send', () =>
   });
 
   it('fences promotion until the automatic retry has proved the binding', async () => {
-    const { host, runtime, remaining, execute } = await bindingHost(1, false);
+    const { host, runtime, remaining, execute } = await bindingHost({ refuseAt: 'scan' });
     const handleChainReconciledKC = vi.fn(async () => 'promoted');
     Object.assign(host.h.agent, { getOrCreateFinalizationHandler: () => ({
       classifyChainReconcileLocalCandidate: async () => ({ kind: 'present' }), handleChainReconciledKC,
@@ -694,21 +703,23 @@ describe('VM reconcile that goes on without a read the node did not send', () =>
     } finally { execute.mockRestore(); await host.close(); }
   });
 
-  it('retries just the binding after an asset was committed before a failed stream close', async () => {
-    const { host, runtime, execute } = await bindingHost(1, true, false, 'incomplete', true);
+  it.each(['delayed', 'missing'] as const)('uses only commit evidence on a failed close when visibility is %s', async evidence => {
+    const { host, runtime, execute } = await bindingHost({ refuseAt: 'recheck', disposition: 'incomplete', evidence });
     useFakeClock();
     try {
       expect(await runtime.dispatch(localCgId, 'live')).toMatchObject({ unresolvedOrdinals: 1, reconciledOrdinals: 0 });
       await vi.advanceTimersByTimeAsync(RETRY_MS);
       await runtime.waitForIdle();
-      expect(host.count).toHaveBeenCalledTimes(2);
       expect(host.h.fetched).toHaveLength(1);
-      expect(await execute.mock.results[1]!.value).toMatchObject({ unresolvedOrdinals: 0, reconciledOrdinals: 1 });
+      expect(host.count).toHaveBeenCalledTimes(evidence === 'delayed' ? 2 : 1);
+      if (evidence === 'delayed') {
+        expect(await execute.mock.results[1]!.value).toMatchObject({ unresolvedOrdinals: 0, reconciledOrdinals: 1 });
+      }
     } finally { execute.mockRestore(); await host.close(); }
   });
 
   it('settles both post-fetch binding refusals on the automatic pass without refetching', async () => {
-    const { host, runtime, logged, visits, remaining, execute } = await bindingHost(3, true);
+    const { host, runtime, logged, visits, remaining, execute } = await bindingHost({ size: 3, refuseAt: 'recheck' });
     useFakeClock();
     try {
       expect(await runtime.dispatch(localCgId, 'live')).toMatchObject({ status: 'progress', unresolvedOrdinals: 2 });

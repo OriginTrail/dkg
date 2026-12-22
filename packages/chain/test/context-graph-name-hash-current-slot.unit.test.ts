@@ -242,6 +242,40 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
     }
   });
 
+  it.each(['deadline', 'sibling'])('retains an endpoint 429 when the queued retry meets a %s', async mode => {
+    const rpc = await startLoopbackRpc({ throttle: ['eth_call'] });
+    const governor = new RpcRequestGovernor({
+      maxRequestsPerSecond: 0.1, foregroundReservePercent: 0, burstRequests: 1, maxQueueSize: 1, startupJitterMs: 0,
+    });
+    const provider = createRpcRequestProvider(rpc.url, { maxRetries: 1, admission: governor });
+    const { adapter } = providerQuorumFixture({
+      providers: [provider], readHighWater: () => mode === 'sibling' ? 2n : 1n,
+      readNameHash: async (_provider, id) => {
+        if (id === 2n) {
+          await vi.waitFor(() => expect(governor.snapshot().foregroundQueued).toBe(1), { timeout: 3_000 });
+          throw Object.assign(new Error('refused'), { code: 'RPC_REQUEST_GOVERNOR_QUEUE_FULL' });
+        }
+        await provider._send({ id: 1, jsonrpc: '2.0', method: 'eth_call', params: [{}, 'latest'] });
+        return NAME_HASH;
+      },
+    });
+    const schedule = globalThis.setTimeout;
+    // Shorten only the governed deadline, keeping real timers for the loopback and ethers retry.
+    const timer = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn, ms, ...args) =>
+      schedule(fn, ms === CONTEXT_GRAPH_NAME_HASH_GOVERNED_READ_TIMEOUT_MS ? 3_500 : ms, ...args)) as typeof setTimeout);
+    try {
+      const lookup = adapter.resolveContextGraphIdByNameHash(NAME_HASH).catch(error => error);
+      await vi.waitFor(() => expect(governor.snapshot().foregroundQueued).toBe(1), { timeout: 3_000 });
+      expect(rpc.hits('eth_call')).toBe(1);
+      const error = await lookup;
+      expect(error).toBeInstanceOf(Error);
+      expect(isRpcRequestGovernorQueueFullError(error)).toBe(false);
+      if (mode === 'sibling') expect(error.message).toMatch(/unresolved sibling RPC/);
+      expect(governor.snapshot()).toMatchObject({ foregroundQueued: 0, cancelled: 1 });
+      expect(rpc.totalHits()).toBe(1);
+    } finally { timer.mockRestore(); provider.destroy(); await rpc.close(); }
+  }, 8_000);
+
   it.each([true, false])('cancels a sibling while preserving only local refusals (queued=%s)', async queued => {
     const rpc = await startLoopbackRpc({ hang: ['eth_call'] });
     const governor = new RpcRequestGovernor({

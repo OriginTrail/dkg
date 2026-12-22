@@ -15,13 +15,20 @@ export async function runSlotReadBatch<T>(count: number, limit: number, read: (i
   const results: T[] = [];
   let next = 0;
   let grace: ReturnType<typeof setTimeout> | undefined;
-  let refusal: unknown;
+  type Decision = { kind: 'refusal' | 'failure'; error: unknown };
+  const batch: { decision?: Decision } = {};
+  function finish(decision: Decision) {
+    if (stop.signal.aborted) return;
+    batch.decision = decision;
+    stop.abort(decision.error);
+  }
   function cancelSiblings() {
-    const queuedOnly = [...pending].every(waitingOnly => waitingOnly());
-    stop.abort(queuedOnly ? refusal : new Error('slot read cancelled with unresolved sibling RPC'));
+    if (!batch.decision) return;
+    finish([...pending].every(waitingOnly => waitingOnly()) ? batch.decision
+      : { kind: 'failure', error: new Error('slot read cancelled with unresolved sibling RPC') });
   }
   const worker = async () => {
-    while (!refusal && !stop.signal.aborted && !parent?.aborted && next < count) {
+    while (!batch.decision && !stop.signal.aborted && !parent?.aborted && next < count) {
       const index = next++;
       try {
         results[index] = await observeRpcAdmission(async waitingOnly => {
@@ -30,9 +37,9 @@ export async function runSlotReadBatch<T>(count: number, limit: number, read: (i
           finally { pending.delete(waitingOnly); }
         });
       } catch (error) {
-        if (!isRpcRequestGovernorQueueFullError(error)) stop.abort(error);
-        else if (!refusal && !stop.signal.aborted) {
-          refusal = error;
+        if (!isRpcRequestGovernorQueueFullError(error)) finish({ kind: 'failure', error });
+        else if (!batch.decision) {
+          batch.decision = { kind: 'refusal', error };
           grace = setTimeout(cancelSiblings, SLOT_REFUSAL_GRACE_MS);
         }
         return;
@@ -44,7 +51,6 @@ export async function runSlotReadBatch<T>(count: number, limit: number, read: (i
       Promise.allSettled(Array.from({ length: Math.min(count, limit) }, worker)));
   } finally { clearTimeout(grace); }
   parent?.throwIfAborted();
-  stop.signal.throwIfAborted();
-  if (refusal) throw refusal;
+  if (batch.decision) throw batch.decision.error;
   return results;
 }
