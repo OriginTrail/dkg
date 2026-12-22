@@ -354,7 +354,7 @@ describe('the marketplace mixin on Hardhat', () => {
     expect(await seller.budgetLeft(subscriptionId, 1)).toBe(0n);
     expect(await seller.nonceWord(subscriptionId, sellerId, 0n)).toBe(0b111n);
     const snapshot = await seller.settlementSnapshot();
-    for (const view of [snapshot, await seller.confirmedSettlement()]) {
+    for (const view of [snapshot, await seller.settlementSnapshot('released')]) {
       expect(await view.budgetLeft(subscriptionId, 0)).toBe(10n ** 9n - 500_000n);
       expect(await view.budgetUsed!(subscriptionId, 0)).toBe(500_000n);
     }
@@ -413,7 +413,11 @@ describe('the marketplace mixin on Hardhat', () => {
     await (await admin.setContractAddress('QueryInferenceStorage', next)).wait();
     expect(await admin.getContractAddress('QueryInferenceStorage')).toBe(next);
     expect(await contractAt('QueryInferenceStorage', next).nonceWord(subscriptionId, sellerId, 0n)).toBe(0n);
-    for (const reader of [await seller.settlementSnapshot(), await seller.confirmedSettlement()]) {
+    const live = await seller.settlementBalances();
+    expect(await live.budgetUsed(subscriptionId, 0)).toBe(await previous.budgetUsed!(subscriptionId, 0));
+    expect(await live.budgetUsed(subscriptionId, 0)).toBeGreaterThan(0n);
+    expect(await live.budgetLeft(subscriptionId, 0)).toBe(await previous.budgetLeft(subscriptionId, 0));
+    for (const reader of [await seller.settlementSnapshot(), await seller.settlementSnapshot('released')]) {
       expect(await reader.nonceWord(subscriptionId, sellerId, 0n)).toBe(before);
       expect(await reader.budgetLeft(subscriptionId, 0)).toBe(await previous.budgetLeft(subscriptionId, 0));
     }

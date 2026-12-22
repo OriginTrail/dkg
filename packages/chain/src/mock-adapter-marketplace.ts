@@ -24,7 +24,7 @@
  */
 import { ethers } from 'ethers';
 import type { IdentityReadOptions, TxResult, V10PublishingConvictionAccountInfo } from './chain-adapter.js';
-import { mockSettlementReader } from './mock-settlement-reader.js';
+import { MockSettlement } from './mock-settlement-reader.js';
 import type { MockChainAdapter } from './mock-adapter.js';
 import { MockMarketplaceVersionMethods } from './mock-adapter-marketplace-versions.js';
 import { enrichEvmError, getErrorInterface } from './evm-adapter-errors.js';
@@ -158,9 +158,7 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
     /** accountId/buyer/nonce => the digest of the terms the grant that consumed the nonce was added with. */
     grantDigests: new Map<string, string>(),
     subscriptions: new Map<string, Subscription>(),
-    budgets: new Map<string, ServiceBudget[]>(),
-    budgetUsed: new Map<string, bigint>(),
-    usedNonces: new Map<string, Set<bigint>>(),
+    settlement: new MockSettlement(key),
     funding: new Map<number, EpochFunding>(),
     totals: new Map<number, EpochTotals>(),
     nodeEpochs: new Map<string, NodeEpoch>(),
@@ -169,7 +167,6 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
     spent: new Map<bigint, { window: bigint; topUp: bigint }>(),
     /** transaction hash => the batch it landed. */
     batches: new Map<string, ReceiptBatch>(),
-    settlementRevision: 0,
     /** signed transaction => the batch, hash and nonce it was signed with; and the hashes mined as reverted. */
     signed: new Map<string, { groups: ReceiptGroup[]; hash: string; nonce: number }>(),
     reverted: new Set<string>(),
@@ -310,7 +307,7 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
   }
 
   async getBudgets(subscriptionId: string): Promise<ServiceBudget[]> {
-    return (this.marketplace.budgets.get(key(subscriptionId)) ?? []).map((b) => ({ ...b }));
+    return this.marketplace.settlement.budgets(subscriptionId);
   }
 
   async subscriptionExists(subscriptionId: string): Promise<boolean> {
@@ -392,7 +389,7 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
       if (!s) revert('GroupFault', g, FAULT.UnknownSubscription);
       if (group.budgetIndex >= s.budgetCount) revert('GroupFault', g, FAULT.UnknownBudget);
       if (s.epoch !== epoch) revert('GroupFault', g, FAULT.OutsideEpoch);
-      const budget = this.marketplace.budgets.get(id)![group.budgetIndex]!;
+      const budget = this.marketplace.settlement.budgets(id)[group.budgetIndex]!;
       const grantEnd = s.accountId === 0n ? Infinity : this.grantEndOf(s.accountId, s.buyer, s.grantNonce);
       const nonceKey = key(id, seller);
       const batchNonces = nonces.get(nonceKey) ?? new Set<bigint>();
@@ -406,7 +403,7 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
         });
         if (recoverSigner(requestDigest, ethers.concat([it.sigR, it.sigVS])) !== s.sessionKey) revert('ReceiptFault', g, j, FAULT.BadSignature);
         if (it.issuedAt >= grantEnd) revert('ReceiptFault', g, j, FAULT.InactiveGrant);
-        if (this.marketplace.usedNonces.get(nonceKey)?.has(it.nonce) || batchNonces.has(it.nonce)) revert('ReceiptFault', g, j, FAULT.DuplicateNonce);
+        if (this.marketplace.settlement.hasNonce(nonceKey, it.nonce) || batchNonces.has(it.nonce)) revert('ReceiptFault', g, j, FAULT.DuplicateNonce);
         batchNonces.add(it.nonce);
         if (it.issuedAt < s.startsAt || it.completedAt < it.issuedAt || it.completedAt > it.expiry || it.completedAt > now) {
           revert('ReceiptFault', g, j, FAULT.OutsideTime);
@@ -422,7 +419,7 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
         }));
       });
       const budgetKey = key(id, group.budgetIndex);
-      const usedSoFar = used.get(budgetKey) ?? this.marketplace.budgetUsed.get(budgetKey) ?? 0n;
+      const usedSoFar = used.get(budgetKey) ?? this.marketplace.settlement.used(budgetKey);
       const left = budget.value - usedSoFar;
       const counted = value < left ? value : left;
       if (counted < group.minCounted) revert('GroupFault', g, FAULT.BelowMinCounted);
@@ -440,13 +437,7 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
     this.marketplace.signed.set(signedTx, { groups, hash, nonce });
     await opts.onBroadcast?.({ txHash: hash, nonce, wallet, signedTx });
     this.marketplace.sent.set(wallet, nonce + 1);
-    for (const [nonceKey, batchNonces] of nonces) {
-      const stored = this.marketplace.usedNonces.get(nonceKey) ?? new Set<bigint>();
-      for (const nonce of batchNonces) stored.add(nonce);
-      this.marketplace.usedNonces.set(nonceKey, stored);
-    }
-    for (const [budgetKey, value] of used) this.marketplace.budgetUsed.set(budgetKey, value);
-    this.marketplace.settlementRevision++;
+    this.marketplace.settlement.land(nonces, used);
     for (const group of landed) this.countServed(seller, epoch, group.subscriptionId, group.counted);
     const batch: ReceiptBatch = {
       ...tx,
@@ -484,12 +475,12 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
     return this.mockBaseFee;
   }
 
-  async settlementSnapshot() { return this.confirmedSettlement(); }
-  async confirmedSettlement() {
-    return mockSettlementReader(this.marketplace, key);
+  async settlementBalances() {
+    return { budgetLeft: this.budgetLeft.bind(this), budgetUsed: this.budgetUsed.bind(this) };
   }
+  async settlementSnapshot() { return this.marketplace.settlement.snapshot(); }
   async budgetLeft(id: string, i: number): Promise<bigint> {
-    return mockSettlementReader(this.marketplace, key, false).budgetLeft(id, i);
+    return this.marketplace.settlement.budgetLeft(id, i);
   }
 
   async stakeFactor(_identityId: bigint): Promise<bigint> {
@@ -522,11 +513,11 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
   }
 
   async nonceWord(subscriptionId: string, identityId: bigint, word: bigint): Promise<bigint> {
-    return mockSettlementReader(this.marketplace, key, false).nonceWord(subscriptionId, identityId, word);
+    return this.marketplace.settlement.nonceWord(subscriptionId, identityId, word);
   }
 
   async budgetUsed(subscriptionId: string, budgetIndex: number): Promise<bigint> {
-    return mockSettlementReader(this.marketplace, key, false).budgetUsed(subscriptionId, budgetIndex);
+    return this.marketplace.settlement.budgetUsed(subscriptionId, budgetIndex);
   }
 
   async fundingIn(epoch: number): Promise<EpochFunding> {
@@ -680,8 +671,7 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
       epoch: request.epoch, planDigest: request.planDigest, startsAt, endsAt, fundedEpoch: current, fundedWindow: 0, discountBps,
       budgetCount: request.budgets.length, value, cost, spentFromWindow: spent.fromWindow, spentFromTopUp: spent.fromTopUp,
     });
-    this.marketplace.budgets.set(key(subscriptionId), request.budgets.map((b) => ({ ...b })));
-    this.marketplace.settlementRevision++;
+    this.marketplace.settlement.fund(subscriptionId, request.budgets);
     return { ...this.txResult(true), subscriptionId, value, cost };
   }
 
@@ -707,7 +697,7 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
       if (fundedUnder <= s.startsAt) revert('GrantEndsBeforeSubscription', s.accountId, buyer, fundedUnder, s.startsAt);
     }
 
-    const stored = this.marketplace.budgets.get(key(subscriptionId))!;
+    const stored = this.marketplace.settlement.budgets(subscriptionId);
     if (additions.length === 0) revert('InvalidFundingRequest', 'budgetCount');
     const added = new Map<number, bigint>();
     const appended: ServiceBudget[] = [];
@@ -739,7 +729,7 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
     this.book(s.epoch, fromAccount, cost);
     for (const [i, v] of added) stored[i]!.value += v;
     stored.push(...appended);
-    this.marketplace.settlementRevision++;
+    this.marketplace.settlement.fund(subscriptionId, stored);
     Object.assign(s, {
       budgetCount: stored.length, value: s.value + value, cost: s.cost + cost, planDigest,
       spentFromWindow: s.spentFromWindow + spent.fromWindow, spentFromTopUp: s.spentFromTopUp + spent.fromTopUp,

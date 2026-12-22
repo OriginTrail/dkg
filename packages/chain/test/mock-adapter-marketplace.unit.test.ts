@@ -67,18 +67,18 @@ describe('settlement snapshot selection', () => {
     const balance = await withSettlementSnapshot(chain, async (view, evidence) => {
       modes.push(evidence);
       const left = await view.budgetLeft(subscriptionId, 0);
-      if (evidence === 'primary') await chain.topUpFromWallet(subscriptionId, [budget(SERVICE_A, 20n * TRAC)], PLAN);
+      if (evidence === 'all') await chain.topUpFromWallet(subscriptionId, [budget(SERVICE_A, 20n * TRAC)], PLAN);
       await view.verifyCanonical!();
       return [left, await view.budgetUsed!(subscriptionId, 0)];
     });
-    expect(modes).toEqual(['primary', 'retry']);
+    expect(modes).toEqual(['all', 'released']);
     expect(balance).toEqual([120n * TRAC, 0n]);
   });
 
   it('restarts an unsupported primary read on a new view', async () => {
-    vi.spyOn(chain, 'settlementSnapshot').mockRejectedValue(new Error('hash reads unsupported'));
+    vi.spyOn(chain, 'settlementSnapshot').mockRejectedValueOnce(new Error('hash reads unsupported'));
     const read = vi.fn(async (_view: unknown, attempt: string) => attempt);
-    expect(await withSettlementSnapshot(chain, read)).toBe('retry');
+    expect(await withSettlementSnapshot(chain, read)).toBe('released');
     expect(read).toHaveBeenCalledOnce();
   });
 

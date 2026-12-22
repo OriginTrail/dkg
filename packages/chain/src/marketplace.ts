@@ -481,10 +481,10 @@ type AdapterMethod<K extends keyof ChainAdapter> = NonNullable<ChainAdapter[K]>;
  * returns it, so the compiler checks that the adapter implements all of it.
  */
 export interface MarketplaceChainAdapter extends MarketplaceChain {
-  /** Both methods read a single identified settlement state or reject. */
-  settlementSnapshot?(): Promise<SettlementView>;
-  /** Retry against a fresh height, still requiring block-bound execution. */
-  confirmedSettlement?(): Promise<SettlementView>;
+  /** Each call opens a fresh block. A retry asks only for released receipt evidence. */
+  settlementSnapshot?(evidence?: ReceiptEvidence): Promise<SettlementView>;
+  /** Live reads must use storage bound to the same settlement as budgetLeft. */
+  settlementBalances?(): Promise<Pick<MarketplaceChain, 'budgetLeft' | 'budgetUsed'>>;
   getPublishingConvictionAccountInfo: AdapterMethod<'getPublishingConvictionAccountInfo'>;
   getConvictionAccountLockDurationEpochs: AdapterMethod<'getConvictionAccountLockDurationEpochs'>;
   getPublishingConvictionAgents: AdapterMethod<'getPublishingConvictionAgents'>;
@@ -693,16 +693,16 @@ export type SettlementView = Pick<MarketplaceChain, 'budgetLeft' | 'nonceWord'> 
 
 export class SettlementChanged extends Error {}
 
-// Always restart the entire read on a new view. Policy for accepting
-// evidence (including which receipts it may release) belongs to the caller.
+export type ReceiptEvidence = 'all' | 'released';
+
+/** Retry the entire computation on a fresh view with a stricter evidence policy. */
 export async function withSettlementSnapshot<T>(
-  chain: MarketplaceChainAdapter, read: (view: SettlementView, attempt: 'primary' | 'retry') => Promise<T>,
+  chain: MarketplaceChainAdapter, read: (view: SettlementView, evidence: ReceiptEvidence) => Promise<T>,
 ): Promise<T | undefined> {
+  if (!chain.settlementSnapshot) return;
   let invalidated: SettlementChanged | undefined;
-  for (const attempt of ['primary', 'retry'] as const) {
-    const open = attempt === 'primary' ? chain.settlementSnapshot : chain.confirmedSettlement;
-    if (!open) continue;
-    try { return await read(await open.call(chain), attempt); }
+  for (const evidence of ['all', 'released'] as const) {
+    try { return await read(await chain.settlementSnapshot(evidence), evidence); }
     catch (error) { if (error instanceof SettlementChanged) invalidated = error; }
   }
   if (invalidated) throw invalidated;

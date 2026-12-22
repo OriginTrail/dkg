@@ -29,7 +29,7 @@ export async function usedCalls(
 
 type Budget = { index: number; value: bigint };
 type LedgerSnapshot = ReturnType<BuyerLedger['budgetSnapshot']>;
-type Balance = { left: bigint; credit: bigint; used?: bigint };
+type Balance = { left: bigint; credit: bigint; funded: bigint };
 
 async function readBalances(
   chain: MarketplaceChainAdapter, snapshot: LedgerSnapshot, id: string, budgets: readonly Budget[],
@@ -55,19 +55,25 @@ async function readBalances(
       try { await reader.verifyCanonical?.(); }
       catch { throw new SettlementChanged('Could not confirm settlement block'); }
     }
-    return budgets.map((b, i) => ({ left: left[i]!, used: used[i], credit: credit.get(b.index) ?? 0n }));
+    return budgets.map((b, i) => {
+      const spent = used[i];
+      const funded = spent === undefined ? b.value : left[i]! + spent;
+      return { left: left[i]! < funded ? left[i]! : funded, funded, credit: credit.get(b.index) ?? 0n };
+    });
   };
   const live = snapshot.charges.length ? undefined : await balances(chain);
-  if (live?.every((left, i) => left <= budgets[i]!.value)) return live.map(left => ({ left, credit: 0n }));
-  const result = await withSettlementSnapshot(chain, (view, attempt) =>
-    read(view, attempt === 'primary' ? 'all' : 'released'));
+  if (live?.every((left, i) => left <= budgets[i]!.value)) {
+    return live.map((left, i) => ({ left, credit: 0n, funded: budgets[i]!.value }));
+  }
+  const result = await withSettlementSnapshot(chain, read);
   if (result) return result;
 
   // Unpinned reads can tighten a limit, never release a receipt. Two matching
   // spend totals cannot prove which nonces the balance already includes.
-  const spend = () => Promise.all(budgets.map(b => chain.budgetUsed(id, b.index)));
+  const reader = await chain.settlementBalances?.() ?? chain;
+  const spend = () => Promise.all(budgets.map(b => reader.budgetUsed(id, b.index)));
   const before = await spend();
-  const left = live ?? await balances(chain);
+  const left = await balances(reader);
   const after = await spend();
   // A balance above the old metadata may be a top-up. Use the independently
   // published budget value, never infer new funding by adding unrelated reads.
@@ -77,7 +83,7 @@ async function readBalances(
     const funded = fresh?.[b.index]?.value ?? b.value;
     const bound = funded - spent;
     const available = left[i]! < bound ? left[i]! : bound;
-    return { left: available, credit: 0n, used: funded - available };
+    return { left: available, credit: 0n, funded };
   });
 }
 
@@ -90,14 +96,11 @@ export async function availableAtSettlement(
     const snapshot = ledger.budgetSnapshot(epoch, keys);
     const result = await readBalances(chain, snapshot, id, budgets);
     if (!snapshot.current()) continue;
-    return result.map(({ left, credit, used }, i) => {
+    return result.map(({ left, credit, funded }, i) => {
       const bound = budgets[i]!.value;
       const pending = snapshot.views[i]!.total - credit;
-      // Catalog rows describe the captured budget. Admission can use a newer
-      // ceiling only with the exact spend from the same settlement block.
       const covered = (left < bound ? left : bound) - pending;
-      return used === undefined ? { covered, funded: bound, available: covered }
-        : { covered, funded: left + used, available: left - pending };
+      return { covered, funded, available: left - pending };
     });
   }
   throw new Error('Buyer reservations changed during the budget read');

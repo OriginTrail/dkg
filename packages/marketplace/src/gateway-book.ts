@@ -73,8 +73,11 @@ export interface BudgetExposure {
   readonly reserved: bigint;
 }
 
-type BudgetRecord = BudgetExposure & { readonly total: bigint };
-const EMPTY_EXPOSURE: BudgetRecord = Object.freeze({ held: 0n, reserved: 0n, total: 0n });
+type BudgetRecord = BudgetExposure & {
+  readonly total: bigint;
+  readonly calls: Map<string, HeldReceipt>;
+};
+const EMPTY_EXPOSURE: BudgetRecord = Object.freeze({ held: 0n, reserved: 0n, total: 0n, calls: new Map() });
 
 function reservedValueOf(row: HeldReceipt): bigint {
   return isKept(row) ? 0n : BigInt(row.request.maxValueWei);
@@ -109,10 +112,9 @@ export class CallBook {
 
   snapshot(epoch: number, budgets: string[]) {
     const views = budgets.map(key => this.account(key));
-    const included = new Set(budgets);
-    const charges = views.some(view => view.total > 0n) ? this.callsOf(epoch)
-      .filter(call => included.has(budgetOf(call)))
-      .map(call => ({ call, value: exposureOf(call), released: !this.unlanded.has(call.callId) })) : [];
+    const charges = views.flatMap(view => [...view.calls.values()]
+      .filter(call => call.epoch === epoch)
+      .map(call => ({ call, value: exposureOf(call), released: !this.unlanded.has(call.callId) })));
     return { views, charges, current: () => budgets.every((key, i) => views[i] === this.account(key)) };
   }
 
@@ -123,7 +125,11 @@ export class CallBook {
     else this.unlanded.delete(after.callId);
     const budget = budgetOf(after);
     const current = this.account(budget);
+    // Captured snapshots materialize immutable charge lists before any await.
+    const calls = current === EMPTY_EXPOSURE ? new Map<string, HeldReceipt>() : current.calls;
+    calls.set(after.callId, after);
     this.budgets.set(budget, {
+      calls,
       total: current.total - (before ? exposureOf(before) : 0n) + exposureOf(after),
       held: current.held - (previousHold ? exposureOf(previousHold) : 0n) + (held ? exposureOf(after) : 0n),
       reserved: current.reserved - (previousHold ? reservedValueOf(previousHold) : 0n) + (held ? reservedValueOf(after) : 0n),
