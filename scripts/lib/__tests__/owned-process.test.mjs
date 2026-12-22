@@ -160,7 +160,7 @@ test('a direct owner can stop a worker holding stdout after the launcher exits',
       catch (error) { if (error.code !== 'ESRCH') throw error; }
     };
     t.after(() => kill('SIGKILL'));
-    const owner = ownProcess(launcher, { kill(signal) { signals.push(signal); kill(signal); } });
+    const owner = ownProcess(launcher, { signalAfterExit: true, kill(signal) { signals.push(signal); kill(signal); } });
     await new Promise(resolve => launcher.once('exit', resolve));
     await owner.stop();
     const pid = Number(owner.stdout.trim());

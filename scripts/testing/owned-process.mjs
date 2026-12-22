@@ -3,10 +3,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 /** Attach immediately after spawn. Services supply readiness; this utility owns lifetime. */
 export function ownProcess(child, options = {}) {
-  // A custom target can outlive the child, e.g. a worker holding a pipe.
-  const target = options.kill
-    ? { signal: options.kill, afterExit: 'signal-on-stop' }
-    : { signal: signal => child.kill(signal), afterExit: 'drain' };
+  const target = {
+    signal: options.kill ?? (signal => child.kill(signal)),
+    signalAfterExit: options.signalAfterExit ?? false,
+  };
   return ownTarget(child, target, options);
 }
 
@@ -18,6 +18,7 @@ function ownTarget(child, target, { label = 'Owned child', graceMs = 1200, killT
   let stopping;
   let shutdownError;
   const kill = target.signal;
+  const force = target.force ?? (() => kill('SIGKILL'));
   const capture = (previous, chunk) => (previous + chunk.toString()).slice(-2 * 1024 * 1024);
   const onStdout = (chunk) => { stdout = capture(stdout, chunk); };
   const onStderr = (chunk) => { stderr = capture(stderr, chunk); };
@@ -51,9 +52,9 @@ function ownTarget(child, target, { label = 'Owned child', graceMs = 1200, killT
     child.off('error', onError);
     finish(result);
   });
-  if (target.afterExit === 'reap-group') child.once('exit', () => {
+  if (target.force) child.once('exit', () => {
     if (shutdownError) return;
-    try { kill('SIGKILL'); }
+    try { force(); }
     catch (cause) { shutdownFailure(cause); }
   });
 
@@ -102,7 +103,7 @@ function ownTarget(child, target, { label = 'Owned child', graceMs = 1200, killT
         // exit precedes close when a descendant inherits a pipe. A caller's
         // group terminator still owns it unless the exit hook already ran.
         const exited = child.exitCode != null || child.signalCode != null;
-        if (result || (exited && target.afterExit !== 'signal-on-stop')) {
+        if (result || (exited && !target.signalAfterExit)) {
           await deadline(closed, killTimeoutMs);
           return;
         }
@@ -110,7 +111,7 @@ function ownTarget(child, target, { label = 'Owned child', graceMs = 1200, killT
         try { await deadline(closed, graceMs); }
         catch (error) {
           if (error instanceof ShutdownError) throw error;
-          kill('SIGKILL');
+          force();
           await deadline(closed, killTimeoutMs);
         }
       })().catch(error => { throw shutdownFailure(error); });
@@ -156,7 +157,14 @@ export function ownProcessGroup(child, options = {}) {
     try { process.kill(-child.pid, signal); }
     catch (error) { if (error.code !== 'ESRCH') throw error; }
   };
-  return ownTarget(child, { signal: options.kill ?? kill, afterExit: 'reap-group' }, options);
+  const signal = options.kill ?? kill;
+  let forced = false;
+  const force = () => {
+    if (forced) return;
+    forced = true;
+    signal('SIGKILL');
+  };
+  return ownTarget(child, { signal, force }, options);
 }
 
 export class ShutdownError extends Error {}

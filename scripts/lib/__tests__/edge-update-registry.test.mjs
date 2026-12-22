@@ -137,7 +137,10 @@ function registryWrapper(root) {
 const { spawn } = require('node:child_process');
 const { existsSync, writeFileSync } = require('node:fs');
 const { createServer } = require('node:http');
-const server = createServer((req,res) => res.end('{}'));
+const server = createServer((req,res) => {
+  if (process.env.BAD_PING) { res.statusCode = 503; writeFileSync(process.env.BAD_PING, req.url); }
+  res.end('{}');
+});
 const child = spawn(process.execPath, ['-e', 'process.on("SIGTERM", () => {});setInterval(() => {}, 1000)'], {
   stdio: ['ignore', 'inherit', 'inherit'],
 });
@@ -165,9 +168,9 @@ async function assertGone(pid) {
 test('a timed out command reports diagnostics and stops its worker', async t => {
   const root = scratch(t);
   const marker = join(root, 'running');
-  const command = spawnProcessGroup('sh', ['-c', 'trap "" TERM; echo $$ > "$1"; exec sleep 30', 'sh', marker],
+  const command = spawnProcessGroup('sh', ['-c', 'trap "" TERM; echo edge-worker-stalled >&2; echo $$ > "$1"; exec sleep 30', 'sh', marker],
     {}, { label: 'slow' }).waitForExit(1000);
-  const rejection = assert.rejects(command, /timed out/);
+  const rejection = assert.rejects(command, /timed out[\s\S]*edge-worker-stalled/);
   // Opening the marker precedes the shell's write. Wait for a complete PID.
   let pid;
   for (let i = 0; i < 60; i++) {
@@ -210,6 +213,32 @@ test('an interrupt during registry shutdown cancels a successful exercise before
   assertNoSuccess();
 });
 
+test('SIGTERM during synchronous scratch removal prevents a success report', async t => {
+  const parent = scratch(t);
+  // Isolate the real signal from the test runner and its own handlers.
+  const { stdout } = await run(process.execPath, ['--input-type=module', '-e', `
+    import { rmSync } from 'node:fs';
+    import { pathToFileURL } from 'node:url';
+    import assert from 'node:assert/strict';
+    const { runStages } = await import(pathToFileURL(process.argv[2]));
+    const controller = new AbortController();
+    process.once('SIGTERM', () => controller.abort(new Error('interrupted during cleanup')));
+    const owner = { closed: new Promise(() => {}), async stop() {} };
+    const parent = process.argv[1];
+    await assert.rejects(runStages(parent, controller, {
+      env: { EDGE_UPDATE_SCRATCH: parent },
+      start: async () => ({ owner, url: 'http://127.0.0.1:4873/' }),
+      exercise: async () => ({}),
+      remove: (path, options) => {
+        process.kill(process.pid, 'SIGTERM');
+        rmSync(path, options);
+      },
+    }), /interrupted during cleanup/);
+  `, parent, helper]);
+  assert.deepEqual(readdirSync(parent), []);
+  assert.doesNotMatch(stdout, /PASS|\[edge-result\]/);
+});
+
 test('scratch cleanup crossing the deadline cannot report a successful exercise', async t => {
   const parent = scratch(t);
   const output = t.mock.method(console, 'log', () => {});
@@ -246,6 +275,16 @@ for (const failStop of [true, false]) {
     assert.equal(readdirSync(parent).length, failStop ? 1 : 0);
   });
 }
+
+test('IPC readiness alone cannot admit a registry returning HTTP 503', { timeout: 15_000 }, async t => {
+  const root = scratch(t);
+  const port = await freePort();
+  const env = { PATH: process.env.PATH, VERDACCIO_PORT: String(port), PIDS: join(root, 'pids'), BAD_PING: join(root, 'ping') };
+  const started = startRegistry({ root, binary: registryWrapper(root), env, port, timeoutMs: 2000 });
+  await assert.rejects(started, /timed out/);
+  assert.equal(readFileSync(env.BAD_PING, 'utf8'), '/-/ping');
+  for (const pid of JSON.parse(readFileSync(env.PIDS))) await assertGone(pid);
+});
 
 for (const silent of [false, true]) {
   test('registry wrapper and descendants exit, missing handshake=' + silent, { timeout: 15_000 }, async t => {

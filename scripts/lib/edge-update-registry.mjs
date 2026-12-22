@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { setImmediate as yieldToLoop } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
 import { accessSync, constants, realpathSync, createWriteStream, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { finished } from 'node:stream/promises';
@@ -122,6 +123,34 @@ async function exerciseWithRegistry(owner, signal, exercise, options) {
   return versions;
 }
 
+/** Own the registry and its log until both have drained, even if startup fails. */
+async function withRegistryLog({ repo, root, env, controller, openLog, start, exercise, record }) {
+  const { signal } = controller;
+  let owner, log;
+  try {
+    signal.throwIfAborted();
+    log = openLog(join(root, 'verdaccio.log'));
+    log.on('error', error => controller.abort(error));
+    const binary = await prepareBinary(root, env, signal);
+    const registry = await start({ root, port: Number(env.VERDACCIO_PORT || 4873), binary,
+      env, uplink: env.EDGE_REGISTRY_UPLINK || undefined, signal, log });
+    owner = registry.owner;
+    const url = registry.url;
+    return await exerciseWithRegistry(owner, signal, exercise, { repo, root, url, ...edgeClient(root, env, url) });
+  } catch (error) { record(error); }
+  finally {
+    // Stop the log producer before draining its output and removing its files.
+    try { await owner?.stop(); }
+    catch (error) {
+      record(error instanceof ShutdownError ? error : new ShutdownError(error?.message, { cause: error }));
+    }
+    if (log) {
+      try { log.end(); await finished(log); }
+      catch (error) { record(error); }
+    }
+  }
+}
+
 export async function runStages(repo, controller, {
   env = process.env, openLog = createWriteStream, start = startRegistry, exercise = exerciseEdgeUpdate,
   remove = rmSync, now = () => performance.now(),
@@ -136,37 +165,23 @@ export async function runStages(repo, controller, {
   mkdirSync(parent, { recursive: true });
   const root = mkdtempSync(join(parent, 'dkg-edge-update-'));
   const timer = setTimeout(timeout, Math.max(1, deadline - now()));
-  let versions, owner, log;
+  let versions;
   const record = error => {
     if (error instanceof AggregateError && error.errors.length) error.errors.forEach(record);
     else errors.add(error);
   };
   try {
-    signal.throwIfAborted();
-    log = openLog(join(root, 'verdaccio.log'));
-    log.on('error', error => controller.abort(error));
-    const binary = await prepareBinary(root, env, signal);
-    const registry = await start({ root, port: Number(env.VERDACCIO_PORT || 4873), binary,
-      env, uplink: env.EDGE_REGISTRY_UPLINK || undefined, signal, log });
-    owner = registry.owner;
-    const url = registry.url;
-    versions = await exerciseWithRegistry(owner, signal, exercise, { repo, root, url, ...edgeClient(root, env, url) });
-  } catch (error) { record(error); }
-  finally {
-    // Stop the log producer before draining its output and removing its files.
-    try { await owner?.stop(); }
-    catch (error) {
-      record(error instanceof ShutdownError ? error : new ShutdownError(error?.message, { cause: error }));
-    }
-    if (log) {
-      try { log.end(); await finished(log); }
-      catch (error) { record(error); }
-    }
+    versions = await withRegistryLog({ repo, root, env, controller, openLog, start, exercise, record });
+  } finally {
     const retain = env.EDGE_UPDATE_KEEP_SCRATCH === '1' || [...errors].some(error => error instanceof ShutdownError);
     try {
       if (retain) console.log('Kept edge scratch at ' + root);
       else await remove(root, { recursive: true, force: true });
     } catch (error) { errors.add(error); }
+    // The first immediate may run in the current check phase. Cross a poll
+    // phase so queued signals reach the handlers before reporting success.
+    await yieldToLoop();
+    await yieldToLoop();
     // Synchronous filesystem work may starve the timer past the deadline.
     clearTimeout(timer);
     if (now() >= deadline) timeout();
