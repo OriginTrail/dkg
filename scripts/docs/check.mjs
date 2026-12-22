@@ -49,14 +49,11 @@ for (const item of capabilities) {
   if (!item.owner || !/^\d{4}-\d{2}-\d{2}$/.test(item.reviewedOn) || !item.validation) {
     failures.push(`Incomplete capability metadata: ${item.name}`);
   }
-  if (!['released baseline', 'released, not validated', 'source only', 'proposal'].includes(item.availability)) {
+  if (!['released baseline', 'source only', 'proposal'].includes(item.availability)) {
     failures.push(`Invalid availability: ${item.name}`);
   }
   if (item.availability === 'released baseline' && !/^\d+\.\d+\.\d+$/.test(item.baseline || '')) {
     failures.push(`Missing supported baseline: ${item.name}`);
-  }
-  if (item.availability === 'released, not validated' && (item.baseline || !/^\d+\.\d+\.\d+$/.test(item.firstRelease || ''))) {
-    failures.push(`Expected a first release and no baseline: ${item.name}`);
   }
   if (!pages.includes(item.page)) failures.push(`Capability page is not published: ${item.page}`);
   for (const path of item.sources) if (!existsSync(resolve(root, path))) failures.push(`Missing capability source: ${path}`);
@@ -64,7 +61,7 @@ for (const item of capabilities) {
 
 const availability = `| Capability | Availability | Supported baseline | Validation recorded | Owner | Reviewed |
 | --- | --- | --- | --- | --- | --- |
-${capabilities.map(item => `| [${item.name}](${relative('docs/references', item.page).split('\\').join('/')}) | ${item.availability} | ${item.baseline || (item.firstRelease ? `None yet (first released in ${item.firstRelease})` : 'Not a released baseline')} | ${item.validation} | ${item.owner} | ${item.reviewedOn} |`).join('\n')}`;
+${capabilities.map(item => `| [${item.name}](${relative('docs/references', item.page).split('\\').join('/')}) | ${item.availability} | ${item.baseline || 'Not a released baseline'} | ${item.validation} | ${item.owner} | ${item.reviewedOn} |`).join('\n')}`;
 
 // Derive the route map from the same maintained skill shipped with the daemon.
 // This eliminates a second hand-maintained mapping, not the need for runtime tests.

@@ -10,7 +10,7 @@ description: "Check which DKG features are released, which version each guide wa
 
 <!-- Only the marked capability table is generated; edit scripts/docs/capabilities.json. -->
 
-Use the running node's version and discovered capabilities. A supported baseline is a version reviewed for this guide, not a claim about the first release that introduced a feature. Newer source code and open proposals are separate from installed-package support. Minimum introduction versions remain unclaimed until release evidence establishes them. "Released, not validated" means that the feature is in a published release, but nobody has validated it for this guide yet.
+Use the running node's version and discovered capabilities. A supported baseline is a version reviewed for this guide, not a claim about the first release that introduced a feature. Newer source code and open proposals are separate from installed-package support. Minimum introduction versions remain unclaimed until release evidence establishes them.
 
 <!-- BEGIN GENERATED: capabilities -->
 | Capability | Availability | Supported baseline | Validation recorded | Owner | Reviewed |

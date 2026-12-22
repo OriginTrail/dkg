@@ -6,7 +6,7 @@ Run these tools with Node.js 22.13+ (check `node --version` in the shell running
 
 - Human guides and task procedures live in `docs/`; `docs/SUMMARY.md` defines the GitBook navigation. A file existing in the repository is not evidence that it is published.
 - Exact operational instructions remain in `packages/cli/skills/dkg-node/SKILL.md`, its runtime rendering, and runtime tool schemas. The generated tool/route map is a discovery aid, not an OpenAPI schema or proof of executable route parity.
-- `scripts/docs/capabilities.json` records the responsible maintainer role, supported baseline, review date, availability, and validation coverage. DKG maintainers must replace a role with a concrete owner when assigning a work item. A reviewed baseline is not the feature's earliest release version. A feature that has shipped but has not been validated uses the availability `released, not validated`, with `firstRelease` set and no baseline.
+- `scripts/docs/capabilities.json` records the responsible maintainer role, supported baseline, review date, availability, and validation coverage. DKG maintainers must replace a role with a concrete owner when assigning a work item. A reviewed baseline is not the feature's earliest release version.
 - Feature changes should update their guide, task pack, capability record, examples, and operational skill in the same PR. If a surface is unaffected, explain why in the PR.
 - Private specifications are internal coverage inputs. Publish only public, reviewed explanations; a draft or prototype does not establish released availability. Do not copy private customer or infrastructure details into docs.
 
