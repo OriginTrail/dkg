@@ -2,7 +2,7 @@
 
 import { vi } from 'vitest';
 import {
-  AUTHOR_CATALOG_HEAD_OBJECT_TYPE_V1, computeAuthorCatalogHeadObjectDigestV1,
+  assertCanonicalDigest, AUTHOR_CATALOG_HEAD_OBJECT_TYPE_V1, computeAuthorCatalogHeadObjectDigestV1,
   computeAuthorCatalogScopeDigestV1, deriveAuthorCatalogScopeFromHeadV1, TypedEventBus,
   type AuthorCatalogHeadV1, type AuthorCatalogScopeV1, type Digest32V1,
   type SignedAuthorCatalogHeadEnvelopeV1, type UnsignedControlEnvelopeV1,
@@ -43,6 +43,7 @@ export function readinessHead(options: Partial<AuthorCatalogScopeV1> & { version
 }
 
 export function readinessApplied(head: SignedAuthorCatalogHeadEnvelopeV1): AppliedCatalogHeadSnapshotV1 {
+  assertCanonicalDigest(head.objectDigest);
   return Object.freeze({
     catalogScopeDigest: computeAuthorCatalogScopeDigestV1(deriveAuthorCatalogScopeFromHeadV1(head.payload)),
     authorAddress: head.payload.authorAddress, currentCatalogHeadDigest: head.objectDigest,
