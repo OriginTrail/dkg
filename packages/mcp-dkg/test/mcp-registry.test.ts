@@ -1,13 +1,20 @@
-import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
-// @ts-expect-error plain .mjs release script, no type declarations
+import { afterAll, describe, expect, it } from 'vitest';
 import { checkInitialize } from '../scripts/mcp-registry/initialize-check.mjs';
-// @ts-expect-error plain .mjs release script, no type declarations
-import { npmPackageSpec, renderServerJson } from '../scripts/mcp-registry/manifest.mjs';
+import {
+  assertPromoted,
+  assertRenderedFor,
+  npmPackageSpec,
+  renderServerJson,
+  type Listing,
+} from '../scripts/mcp-registry/manifest.mjs';
 
 // Checks for the scripts behind .github/workflows/publish-mcp-registry.yml.
-const serverJson = JSON.parse(readFileSync(new URL('../../../server.json', import.meta.url), 'utf8'));
+const serverJson: Listing = JSON.parse(readFileSync(new URL('../../../server.json', import.meta.url), 'utf8'));
 const packageJson = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 const fixture = (name: string) => fileURLToPath(new URL(`./fixtures/mcp-registry/${name}`, import.meta.url));
 const raw = (mode: string, timeoutMs = 5_000) =>
@@ -16,7 +23,7 @@ const raw = (mode: string, timeoutMs = 5_000) =>
 describe('server.json', () => {
   it('lists this package under the MCP Registry name it declares', () => {
     expect(serverJson.name).toBe(packageJson.mcpName);
-    const npm = serverJson.packages.filter((p: { registryType: string }) => p.registryType === 'npm');
+    const npm = (serverJson.packages ?? []).filter((p) => p.registryType === 'npm');
     expect(npm).toHaveLength(1);
     expect(npm[0].identifier).toBe(packageJson.name);
   });
@@ -26,15 +33,15 @@ describe('listing render', () => {
   it('writes the release into the listing and every package version', () => {
     const { listing, npmSpec } = renderServerJson(serverJson, '99.1.2');
     expect(listing.version).toBe('99.1.2');
-    expect(listing.packages.length).toBeGreaterThan(0);
-    for (const p of listing.packages) expect(p.version).toBe('99.1.2');
+    expect(listing.packages?.length).toBeGreaterThan(0);
+    for (const p of listing.packages ?? []) expect(p.version).toBe('99.1.2');
     expect(npmSpec).toBe(`${packageJson.name}@99.1.2`);
   });
 
   it('rewrites every package entry, not only the npm one', () => {
-    const withTwo = { ...serverJson, packages: [...serverJson.packages, { registryType: 'oci', identifier: 'example/image', version: '1.0.0' }] };
+    const withTwo = { ...serverJson, packages: [...(serverJson.packages ?? []), { registryType: 'oci', identifier: 'example/image', version: '1.0.0' }] };
     const { listing } = renderServerJson(withTwo, '99.1.2');
-    expect(listing.packages.map((p: { version: string }) => p.version)).toEqual(['99.1.2', '99.1.2']);
+    expect(listing.packages?.map((p) => p.version)).toEqual(['99.1.2', '99.1.2']);
   });
 
   it.each(['latest', 'next', '^10.2.3', '10.2', 'v10.2.3'])('rejects %s as a version', (v) => {
@@ -49,9 +56,82 @@ describe('listing render', () => {
   });
 
   it("takes the npx target from the listing's npm entry", () => {
-    const renamed = { ...serverJson, packages: serverJson.packages.map((p: object) => ({ ...p, identifier: '@example/other-server' })) };
+    const renamed = { ...serverJson, packages: (serverJson.packages ?? []).map((p) => ({ ...p, identifier: '@example/other-server' })) };
     expect(renderServerJson(renamed, '1.0.0').npmSpec).toBe('@example/other-server@1.0.0');
     expect(npmPackageSpec(renderServerJson(renamed, '1.0.0').listing)).toBe('@example/other-server@1.0.0');
+  });
+});
+
+describe('publish preflight', () => {
+  it('accepts a listing rendered for the release and leaves it untouched', () => {
+    const { listing } = renderServerJson(serverJson, '99.1.2');
+    const before = JSON.stringify(listing);
+    expect(assertRenderedFor(listing, '99.1.2')).toBe(`${packageJson.name}@99.1.2`);
+    expect(JSON.stringify(listing)).toBe(before);
+  });
+
+  it('rejects a listing rendered for another release', () => {
+    const { listing } = renderServerJson(serverJson, '99.1.2');
+    expect(() => assertRenderedFor(listing, '99.1.3')).toThrow(/not rendered for 99\.1\.3/);
+  });
+
+  it('rejects a listing where one package version differs', () => {
+    const { listing } = renderServerJson(serverJson, '99.1.2');
+    const stale = { ...listing, packages: (listing.packages ?? []).map((p) => ({ ...p, version: '99.1.1' })) };
+    expect(() => assertRenderedFor(stale, '99.1.2')).toThrow(/not rendered/);
+  });
+
+  it('requires the npm "latest" dist-tag to point at the release', () => {
+    expect(() => assertPromoted({ latest: '10.2.4', canary: '10.2.4' }, 'pkg', '10.2.4')).not.toThrow();
+    expect(() => assertPromoted({ latest: '10.2.3', canary: '10.2.4' }, 'pkg', '10.2.4')).toThrow(/not promoted.*latest.*10\.2\.3/);
+    expect(() => assertPromoted({ canary: '10.2.4' }, 'pkg', '10.2.4')).toThrow(/unset/);
+  });
+});
+
+describe('smoke.mjs', { timeout: 30_000 }, () => {
+  // A fake npx first on PATH: it exits 3 unless it gets exactly
+  // `--yes <expected spec>`, and otherwise serves the raw MCP fixture.
+  const shimDir = mkdtempSync(join(tmpdir(), 'dkg-mcp-npx-shim-'));
+  afterAll(() => rmSync(shimDir, { recursive: true, force: true }));
+  if (process.platform === 'win32') {
+    writeFileSync(join(shimDir, 'npx.cmd'), '@echo off\r\nif not "%~1"=="--yes" exit /b 3\r\nif not "%~2"=="%EXPECTED_SPEC%" exit /b 3\r\n"%NODE_BIN%" "%FIXTURE%"\r\n');
+  } else {
+    writeFileSync(join(shimDir, 'npx'), '#!/bin/sh\n[ "$1" = "--yes" ] && [ "$2" = "$EXPECTED_SPEC" ] || exit 3\nexec "$NODE_BIN" "$FIXTURE"\n');
+    chmodSync(join(shimDir, 'npx'), 0o755);
+  }
+  const listingFile = join(shimDir, 'server.json');
+  writeFileSync(listingFile, JSON.stringify(renderServerJson(serverJson, '99.1.2').listing));
+  const smoke = (expectedSpec: string, mode = 'valid') =>
+    spawnSync(process.execPath, [fileURLToPath(new URL('../scripts/mcp-registry/smoke.mjs', import.meta.url)), listingFile], {
+      env: {
+        ...process.env,
+        PATH: `${shimDir}${delimiter}${process.env.PATH ?? ''}`,
+        EXPECTED_SPEC: expectedSpec,
+        NODE_BIN: process.execPath,
+        FIXTURE: fixture('raw-reply.mjs'),
+        MODE: mode,
+      },
+      encoding: 'utf8',
+      timeout: 25_000,
+    });
+
+  it('launches npx with the exact name@version from the listing', () => {
+    const run = smoke(`${packageJson.name}@99.1.2`);
+    expect(run.stderr).toBe('');
+    expect(run.status).toBe(0);
+    expect(run.stdout).toContain(`OK ${packageJson.name}@99.1.2`);
+  });
+
+  it('fails when npx gets a different package spec', () => {
+    const run = smoke(`${packageJson.name}@99.1.1`);
+    expect(run.status).not.toBe(0);
+    expect(run.stderr).toMatch(/start-up check failed/);
+  });
+
+  it('fails when the launched server does not complete the MCP exchange', () => {
+    const run = smoke(`${packageJson.name}@99.1.2`, 'exit-on-initialized');
+    expect(run.status).not.toBe(0);
+    expect(run.stderr).toMatch(/start-up check failed/);
   });
 });
 

@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, expect, it } from 'vitest';
-// @ts-expect-error plain .mjs release script, no type declarations
 import { checkInitialize } from '../scripts/mcp-registry/initialize-check.mjs';
 
 // Checks the built package the way it is used: imported by name, as
