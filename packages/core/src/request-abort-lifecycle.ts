@@ -45,7 +45,7 @@ export function isTransportTimeoutError(error: unknown): boolean {
 export function startRequestAbortLifecycle(
   timeoutMs: number,
   linked: ReadonlyArray<AbortSignal | undefined>,
-): RequestAbortLifecycle {
+): RequestAbortLifecycle & { dispose(): void } {
   const deadlineController = new AbortController();
   const controller = new AbortController();
   const abort = (reason: unknown): void => {
@@ -77,7 +77,13 @@ export function startRequestAbortLifecycle(
   return {
     signal: controller.signal,
     deadline: deadlineController.signal,
-    release: () => {
+    release() {
+      for (const detach of detachers.splice(0)) detach();
+    },
+    // Only the consumer that owns the entire request, including its body,
+    // can retire the deadline. Existing release() callers keep their timer.
+    dispose() {
+      clearTimeout(timer);
       for (const detach of detachers.splice(0)) detach();
     },
   };

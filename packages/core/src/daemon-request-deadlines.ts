@@ -6,7 +6,7 @@
  */
 
 import { startRequestAbortLifecycle } from './request-abort-lifecycle.js';
-import { authorityRetryDelayMs, isRetryableAuthorityAnswer } from '../runtime/daemon-authority-retry.mjs';
+import { authorityRetryDelayMs, isRetryableAuthorityAnswer, RETRYABLE_AUTHORITY_CODES } from '../runtime/daemon-authority-retry.mjs';
 import { MAX_NODE_TIMER_DELAY_MS } from './node-timer.js';
 
 /** Deadline for GET reads, which answer from local daemon state. */
@@ -148,6 +148,13 @@ export {
 
 const RETRY_RESERVE_MS = 1_000;
 
+/** Only GETs and the two read-only POST routes share the ordinary read policy. */
+export function daemonReadReplayCodes({ method, path }: DaemonRequestRoute): readonly string[] {
+  const read = method === 'GET' || (method === 'POST'
+    && ['/api/query', '/api/profile/query-catalog/read'].includes(withoutQuery(path)));
+  return read ? RETRYABLE_AUTHORITY_CODES : [];
+}
+
 export function daemonAuthorityRetryWaitMs(
   response: Pick<Response, 'status' | 'headers'>, body: unknown, retry: number,
   repeatOn: readonly string[] | undefined, remainingMs: number,
@@ -169,8 +176,25 @@ export function daemonRequestBudget(timeoutMs: number, caller?: AbortSignal): Da
   const remainingMs = () => end - performance.now();
   if (!caller) return { signal: AbortSignal.timeout(timeoutMs), remainingMs };
   // Keep the deadline alive independently of the combined signal on older Node releases.
-  const { signal, release } = startRequestAbortLifecycle(timeoutMs, [caller]);
-  return { signal, caller, release, remainingMs };
+  const { signal, dispose } = startRequestAbortLifecycle(timeoutMs, [caller]);
+  return { signal, caller, release: dispose, remainingMs };
+}
+
+/** The request owns its deadline through retries and the last body read. */
+export async function withDaemonRequestBudget<T>(
+  timeoutMs: number,
+  run: (budget: DaemonRequestBudget) => Promise<T>,
+  mapFailure: (error: unknown, signal: AbortSignal) => unknown,
+  caller?: AbortSignal,
+): Promise<T> {
+  const budget = daemonRequestBudget(timeoutMs, caller);
+  try {
+    return await run(budget);
+  } catch (error) {
+    throw mapFailure(error, budget.signal);
+  } finally {
+    budget.release?.();
+  }
 }
 
 export function decodeDaemonBody(text: string): unknown {
@@ -181,13 +205,19 @@ export function decodeDaemonBody(text: string): unknown {
 export async function fetchDaemonReadWithRetry(
   repeatOn: readonly string[], { signal, caller, remainingMs }: DaemonRequestBudget,
   send: (signal: AbortSignal) => Promise<Response>,
-  failure: (response: Response, body: unknown, text: string) => Error,
+  failure: (response: Response, body: unknown, text: string, bodyFailure?: unknown) => Error,
 ): Promise<Response> {
   for (let retry = 0; ; retry++) {
     signal.throwIfAborted();
     const response = await send(signal);
     if (response.ok) return response;
-    const text = await response.text().catch(() => '');
+    let text: string;
+    try {
+      text = await response.text();
+    } catch (error) {
+      caller?.throwIfAborted();
+      throw failure(response, undefined, '', error);
+    }
     caller?.throwIfAborted();
     const body = decodeDaemonBody(text);
     const wait = repeatOn.length && !signal.aborted

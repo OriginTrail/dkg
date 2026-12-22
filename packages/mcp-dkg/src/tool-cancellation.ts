@@ -1,21 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 
-// Install before the first tool is registered. The SDK installs one tools/call
-// handler lazily and reuses it for callback replacements and input-free tools.
 export class DkgToolServer extends McpServer {
   private readonly requests = new AsyncLocalStorage<AbortSignal>();
   readonly readRequestSignal = () => this.requests.getStore();
 
-  constructor(...args: ConstructorParameters<typeof McpServer>) {
-    super(...args);
-    const register = this.server.setRequestHandler.bind(this.server);
-    this.server.setRequestHandler = (schema, handler) => {
-      if (!Object.is(schema, CallToolRequestSchema)) return register(schema, handler);
-      return register(schema, (request, extra) =>
-        this.requests.run(extra.signal, () => handler(request, extra)));
-    };
+  // The SDK passes request metadata last, including for input-free tools.
+  private scoped<T extends (...args: never[]) => unknown>(callback: T): T {
+    return new Proxy(callback, {
+      apply: (fn, receiver, args) => this.requests.run(args.at(-1).signal, () => Reflect.apply(fn, receiver, args)),
+    });
   }
+
+  override registerTool: McpServer['registerTool'] = (name, config, callback) => {
+    const tool = super.registerTool(name, config, this.scoped(callback));
+    const update = tool.update.bind(tool);
+    tool.update = patch => update(patch.callback ? { ...patch, callback: this.scoped(patch.callback) } : patch);
+    return tool;
+  };
 }

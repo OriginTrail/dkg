@@ -6,7 +6,7 @@
  * and Node UI.
  */
 
-import { daemonRequestBudget, type DaemonRequestBudget, DAEMON_RETRYABLE_AUTHORITY_CODES, fetchDaemonReadWithRetry, decodeDaemonBody } from '@origintrail-official/dkg-core/daemon-request-deadlines';
+import { withDaemonRequestBudget, daemonReadReplayCodes, type DaemonRequestBudget, fetchDaemonReadWithRetry, decodeDaemonBody } from '@origintrail-official/dkg-core/daemon-request-deadlines';
 import { loadAuthTokenSync } from '@origintrail-official/dkg-core';
 import {
   serializeAgentListOptions,
@@ -538,7 +538,7 @@ export class DkgDaemonClient {
       subGraphName: opts?.subGraphName,
       verifiedGraph: opts?.verifiedGraph,
       minTrust: opts?.minTrust,
-    }, 'default', request.retryAuthority === false ? [] : DAEMON_RETRYABLE_AUTHORITY_CODES);
+    }, 'default', request.retryAuthority === false ? [] : undefined);
   }
 
   // ---------------------------------------------------------------------------
@@ -553,8 +553,7 @@ export class DkgDaemonClient {
    * `prof:sparqlQuery` text through `query()`.
    */
   async readQueryCatalog(contextGraphId: string): Promise<Record<string, unknown>> {
-    return this.post('/api/profile/query-catalog/read', { contextGraphId: normalizeContextGraphId(contextGraphId) },
-      'default', DAEMON_RETRYABLE_AUTHORITY_CODES);
+    return this.post('/api/profile/query-catalog/read', { contextGraphId: normalizeContextGraphId(contextGraphId) });
   }
 
   /** Write profile query/catalog subjects for a context graph. */
@@ -1160,7 +1159,7 @@ export class DkgDaemonClient {
   private async post<T>(
     path: string,
     body: unknown,
-    timeoutClass: RequestTimeoutClass = 'default', repeatOn: readonly string[] = [],
+    timeoutClass: RequestTimeoutClass = 'default', repeatOn?: readonly string[],
   ): Promise<T> {
     return this.requestJson<T>(path, {
       method: 'POST',
@@ -1180,7 +1179,7 @@ export class DkgDaemonClient {
   private async requestJson<T>(
     path: string,
     init: RequestInit,
-    timeoutClass: RequestTimeoutClass = 'default', repeatOn: readonly string[] = init.method === 'GET' ? DAEMON_RETRYABLE_AUTHORITY_CODES : [],
+    timeoutClass: RequestTimeoutClass = 'default', repeatOn = daemonReadReplayCodes({ method: init.method ?? 'GET', path }),
   ): Promise<T> {
     return this.withDeadline(path, timeoutClass, async budget => {
       const res = await fetchDaemonReadWithRetry(repeatOn, budget,
@@ -1201,19 +1200,9 @@ export class DkgDaemonClient {
     run: (budget: DaemonRequestBudget) => Promise<T>,
   ): Promise<T> {
     const timeoutMs = timeoutClass === 'longMutation' ? this.longMutationTimeoutMs : this.timeoutMs;
-    const budget = daemonRequestBudget(timeoutMs);
-    try {
-      return await run(budget);
-    } catch (err) {
-      if (
-        timeoutClass === 'longMutation'
-        && !(err instanceof DkgDaemonHttpError)
-        && (budget.signal.aborted || isDispatcherTimeout(err))
-      ) {
-        throw new DkgDaemonOutcomeUnknownError(path, timeoutMs);
-      }
-      throw err;
-    }
+    return withDaemonRequestBudget(timeoutMs, run, (err, signal) =>
+      timeoutClass === 'longMutation' && !(err instanceof DkgDaemonHttpError) && (signal.aborted || isDispatcherTimeout(err))
+        ? new DkgDaemonOutcomeUnknownError(path, timeoutMs) : err);
   }
 
   // -- OT-RFC-43 Section 10.5 -- GitHub-shaped Knowledge Asset client --------------

@@ -27,8 +27,8 @@ import type {
   QueryCatalogWriteQuad,
 } from '@origintrail-official/dkg-core/query-catalog';
 import {
-  fetchDaemonReadWithRetry, resolveDaemonRequestDeadlines, DAEMON_RETRYABLE_AUTHORITY_CODES,
-  daemonRequestBudget, type DaemonRequestBudget, decodeDaemonBody,
+  fetchDaemonReadWithRetry, resolveDaemonRequestDeadlines,
+  withDaemonRequestBudget, daemonReadReplayCodes, type DaemonRequestBudget, decodeDaemonBody,
   type DaemonRequestDeadlines,
 } from '@origintrail-official/dkg-core/daemon-request-deadlines';
 
@@ -468,18 +468,24 @@ export class DkgClient {
     method: HttpMethod,
     route: string,
     body?: unknown,
-    opts: { longMutation?: boolean; readOnly?: boolean } = {},
+    opts: { longMutation?: boolean } = {},
   ): Promise<T> {
     const headers: Record<string, string> = {};
     if (this.token) headers['Authorization'] = `Bearer ${this.token}`;
     if (body !== undefined) headers['Content-Type'] = 'application/json';
 
-    const read = method === 'GET' || opts.readOnly === true;
+    const repeatOn = daemonReadReplayCodes({ method, path: route });
     return this.withDeadline(method, route, opts.longMutation === true, async budget => {
       const payload = body !== undefined ? JSON.stringify(body) : undefined;
-      const res = await fetchDaemonReadWithRetry(read ? DAEMON_RETRYABLE_AUTHORITY_CODES : [], budget,
+      const res = await fetchDaemonReadWithRetry(repeatOn, budget,
         signal => this.fetcher(`${this.api}${route}`, { method, headers, body: payload, signal }),
-        (response, data, text) => {
+        (response, data, text, bodyFailure) => {
+          if (opts.longMutation && bodyFailure !== undefined && (budget.signal.aborted || isDispatcherTimeout(bodyFailure))) {
+            // Headers alone cannot distinguish refusal from a post-submit receipt lookup failure.
+            return new DkgHttpError(response.status, undefined,
+              `${method} ${route} → HTTP ${response.status}. Response timed out, outcome unknown. ` +
+              'Check dkg_knowledge_asset_history before retrying.');
+          }
           const parsed = data === undefined && text ? { raw: text } : data;
           const detail = typeof parsed === 'object' && parsed && 'error' in parsed ? parsed.error : parsed;
           return new DkgHttpError(response.status, parsed,
@@ -488,7 +494,7 @@ export class DkgClient {
       const text = await res.text();
       const data = decodeDaemonBody(text);
       return (data === undefined && text ? { raw: text } : data) as T;
-    }, read ? this.readRequestSignal?.() : undefined);
+    }, repeatOn.length ? this.readRequestSignal?.() : undefined);
   }
 
   /**
@@ -504,17 +510,9 @@ export class DkgClient {
     run: (budget: DaemonRequestBudget) => Promise<T>, caller?: AbortSignal,
   ): Promise<T> {
     const timeoutMs = this.deadlines.timeoutMsFor({ method, path: route });
-    const budget = daemonRequestBudget(timeoutMs, caller);
-    try {
-      return await run(budget);
-    } catch (err) {
-      if (longMutation && !(err instanceof DkgHttpError) && (budget.signal.aborted || isDispatcherTimeout(err))) {
-        throw new DkgOutcomeUnknownError(method, route, timeoutMs);
-      }
-      throw err;
-    } finally {
-      budget.release?.();
-    }
+    return withDaemonRequestBudget(timeoutMs, run, (err, signal) =>
+      longMutation && !(err instanceof DkgHttpError) && (signal.aborted || isDispatcherTimeout(err))
+        ? new DkgOutcomeUnknownError(method, route, timeoutMs) : err, caller);
   }
 
   // ── Listing endpoints ──────────────────────────────────────────
@@ -563,7 +561,7 @@ export class DkgClient {
     if (args.agentAddress) body.agentAddress = args.agentAddress;
     if (args.minTrust != null) body.minTrust = args.minTrust;
 
-    const r = await this.request<{ result?: unknown }>('POST', '/api/query', body, { readOnly: true });
+    const r = await this.request<{ result?: unknown }>('POST', '/api/query', body);
     return normalizeDaemonQueryResult(r.result, args.sparql);
   }
 
@@ -574,7 +572,6 @@ export class DkgClient {
       'POST',
       '/api/profile/query-catalog/read',
       { contextGraphId: normalizeContextGraphId(contextGraphId) },
-      { readOnly: true },
     );
   }
 

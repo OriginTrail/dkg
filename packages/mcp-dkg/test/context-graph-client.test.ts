@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { DkgClient } from '../src/client.js';
-import { makeConfig } from './harness.js';
+import { FakeServer, makeConfig } from './harness.js';
+import { registerAssertionTools } from '../src/tools/assertions.js';
 
 describe('DkgClient context-graph registration', () => {
   const makeClient = () => {
@@ -85,4 +86,27 @@ it('retries a catalog read on a temporary authority refusal', async () => {
   });
   await expect(client.readQueryCatalog('cg')).resolves.toEqual({ items: [] });
   expect(calls).toBe(2);
+});
+
+it('keeps HTTP 503 and warns about uncertain submission when the publish error body times out', async () => {
+  const server = new FakeServer();
+  let attempts = 0;
+  const config = makeConfig();
+  const client = new DkgClient({ config, readTimeoutMs: 100, longTimeoutMs: 100, fetcher: async (url, init) => {
+    expect(String(url)).toContain('/vm/publish');
+    attempts++;
+    return new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"error":"receipt lookup'));
+        init!.signal!.addEventListener('abort', () => controller.error(init!.signal!.reason), { once: true });
+      },
+    }), { status: 503 });
+  } });
+  registerAssertionTools(server.asMcpServer(), client, config);
+  const result = await server.call('dkg_knowledge_asset_publish', { name: 'doc' });
+  expect(result.isError).toBe(true);
+  expect(result.content[0].text).toContain('HTTP 503');
+  expect(result.content[0].text).toContain('outcome unknown');
+  expect(result.content[0].text).toContain('dkg_knowledge_asset_history');
+  expect(attempts).toBe(1);
 });

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
-  daemonRequestBudget, fetchDaemonReadWithRetry,
+  daemonRequestBudget, fetchDaemonReadWithRetry, withDaemonRequestBudget,
   DAEMON_LIST_READ_ROUTES,
   DAEMON_LIST_READ_TIMEOUT_MS,
   DAEMON_LONG_TIMEOUT_ENV,
@@ -246,7 +246,9 @@ describe('retrying authority reads inside one daemon deadline', () => {
 
   it.each(['caller', 'deadline'])('honors %s cancellation while consuming a streaming 503', async source => {
     const caller = new AbortController();
-    const budget = daemonRequestBudget(source === 'deadline' ? 60 : 30_000, caller.signal);
+    const budget = daemonRequestBudget(source === 'deadline' ? 250 : 30_000, caller.signal);
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
+    let gc: ReturnType<typeof setInterval> | undefined;
     const reason = new Error('cancelled by caller');
     const send = vi.fn(async (signal: AbortSignal) => new Response(new ReadableStream({
       start(controller) {
@@ -261,12 +263,43 @@ describe('retrying authority reads inside one daemon deadline', () => {
         caller.abort(reason);
         await expect(result).rejects.toBe(reason);
       } else {
-        await expect(result).rejects.toMatchObject({ response: { status: 503 } });
+        // On Node 20 with --expose-gc a weak timeout source can disappear
+        // while the caller and the combined signal are both still live.
+        if (globalThis.gc) gc = setInterval(() => globalThis.gc?.(), 20);
+        const guard = new Promise<never>((_, reject) => {
+          watchdog = setTimeout(() => reject(new Error('stream outlived its deadline')), 2_000);
+        });
+        await expect(Promise.race([result, guard])).rejects.toMatchObject({ response: { status: 503 } });
         expect(budget.signal.reason.name).toBe('TimeoutError');
         expect(caller.signal.aborted).toBe(false);
       }
       expect(send).toHaveBeenCalledOnce();
-    } finally { budget.release?.(); }
+    } finally {
+      clearInterval(gc);
+      clearTimeout(watchdog);
+      budget.release?.();
+    }
+  });
+
+  it.each(['success', 'failure', 'cancel', 'deadline'])('retires the linked deadline on %s', async mode => {
+    vi.useFakeTimers();
+    const caller = new AbortController();
+    try {
+      const pending = withDaemonRequestBudget(100, async ({ signal }) => {
+        expect(vi.getTimerCount()).toBe(1);
+        if (mode === 'success') return 1;
+        if (mode === 'failure') throw new Error('broken');
+        return new Promise<never>((_, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
+      }, error => error, caller.signal);
+      if (mode === 'cancel') caller.abort(new Error('left'));
+      if (mode === 'deadline') vi.advanceTimersByTime(100);
+      if (mode === 'success') await expect(pending).resolves.toBe(1);
+      else if (mode === 'deadline') await expect(pending).rejects.toMatchObject({ name: 'TimeoutError' });
+      else await expect(pending).rejects.toThrow(mode === 'cancel' ? 'left' : 'broken');
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
   });
 
   it('stops following the caller after a completed read releases the budget', () => {
