@@ -31,7 +31,7 @@ const ON_CHAIN_ID = 77n;
 
 type FinalizedVmReconcileBinding =
   | { kind: 'legacy-current' }
-  | { kind: 'absent' }
+  | { kind: 'absent'; throughBlock?: number }
   | { kind: 'resolved'; nameHash: string; onChainId: string; onChainCgId: bigint };
 
 /** Public method graph exercised here; the fixture agent is a real prototype. */
@@ -93,8 +93,9 @@ function resolvedIdTargetFixture(capability: ReaderCapability) {
     _options?: {
       signal?: AbortSignal;
       onContextGraphAuthorityProjectionServed?: (evidence: unknown) => void;
+      onFinalizedNameLookup?: (block: number) => void;
     },
-  ) => ON_CHAIN_ID);
+  ): Promise<bigint | null> => ON_CHAIN_ID);
   Reflect.set(fixture.agent.chain, 'contextGraphAuthorityIndexRevisionReader', {
     resolveFinalizedContextGraphIdByNameHash,
     whenIdle,
@@ -124,6 +125,16 @@ const UNSUPPORTED_CAPABILITY = {
 };
 
 describe('resolveFinalizedVmReconcileBinding snapshot acquisition', () => {
+  it('forwards finalized coverage on an absent reverse binding', async () => {
+    const { agent, resolveFinalizedContextGraphIdByNameHash } = resolvedIdTargetFixture(UNSUPPORTED_CAPABILITY);
+    resolveFinalizedContextGraphIdByNameHash.mockImplementationOnce(async (_nameHash, options) => {
+      options?.onFinalizedNameLookup?.(1024);
+      return null;
+    });
+    await expect(agent.resolveFinalizedVmReconcileBinding(LOCAL_ID, () => true))
+      .resolves.toEqual({ kind: 'absent', throughBlock: 1024 });
+  });
+
   it('fails closed when a snapshotless finalized target has no authority reader', async () => {
     const { agent, whenIdle, resolveFinalizedContextGraphIdByNameHash } =
       resolvedIdTargetFixture(UNSUPPORTED_CAPABILITY);
@@ -172,6 +183,7 @@ describe('resolveFinalizedVmReconcileBinding snapshot acquisition', () => {
     expect(resolveFinalizedContextGraphIdByNameHash)
       .toHaveBeenCalledWith(NAME_HASH, {
         signal: expect.any(AbortSignal),
+        onFinalizedNameLookup: expect.any(Function),
         onContextGraphAuthorityProjectionServed: expect.any(Function),
       });
     const forwarded = reader.getContextGraphAuthoritySnapshot.mock
