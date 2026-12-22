@@ -14,7 +14,7 @@ import { GRAPH_KA_CONTENT_SCOPE_VERSION } from '@origintrail-official/dkg-core';
 import { describe, expect, it, vi } from 'vitest';
 import type { ChainAdapter, PublishTransactionResolution } from '@origintrail-official/dkg-chain';
 import {
-  activeRpcRequestAbortSignal,
+  activeRpcRequestAbortSignal, activeRpcRequestContext,
   ChainRpcTransportError,
   RpcEndpointsExhaustedError,
   createRpcTimeoutError,
@@ -24,7 +24,7 @@ import type { AsyncLiftChainProofLookup, DKGPublisher, LiftJob } from '@origintr
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import {
   createChainProofResolver,
-  hasChainPublishLookup, walletRecoveryProbe,
+  hasChainPublishLookup, walletRecoveryProbe, RecoveryChains,
   hasChainRecoveryCapabilityFor,
   type PublisherChainAdapters,
 } from '../src/publisher-chain-proof.js';
@@ -99,6 +99,55 @@ function proofSnapshot(
 
 describe('GH#2270 runner chain-proof resolution', () => {
   describe('reports the chain fact instead of collapsing it', () => {
+    it('keeps observations with the runtime that read the chain', async () => {
+      const chain = Object.assign(triStateAdapter({ status: 'pending-mempool' }), proofSnapshot(null), {
+        resolveCanonicalFinalizationReceipt: async () => null, isReceiptBlockFinalAndCanonical: async () => true,
+      }) as unknown as ChainAdapter;
+      const wallets = new Map([[WALLET, chain]]);
+      const live = new RecoveryChains();
+      const probe = walletRecoveryProbe(wallets, live);
+      const other = walletRecoveryProbe(wallets);
+      const binding = { kind: 'sealed', sealChainId: '31338' } as const;
+      expect(probe(WALLET, 'create', binding).available).toBe(true);
+      expect(await createChainProofResolver(wallets, live)({ ...lookup, sealChainId: binding.sealChainId }))
+        .toEqual({ status: 'inconclusive' });
+      expect(probe(WALLET, 'create', binding).available).toBe(false);
+      expect(other(WALLET, 'create', binding).available).toBe(true);
+      expect(probe(WALLET, 'create', { kind: 'capability' }).available).toBe(true);
+    });
+
+    it('cancels a stalled optional observation on daemon shutdown', async () => {
+      const shutdown = new AbortController();
+      let observed: AbortSignal | undefined;
+      const chain = { resolvePublishTransaction() {}, getEvmChainId() {
+        observed = activeRpcRequestAbortSignal();
+        return new Promise<bigint>(() => {});
+      } } as unknown as ChainAdapter;
+      const priming = new RecoveryChains().prime([{ chain }], shutdown.signal);
+      shutdown.abort(new Error('stopped'));
+      await expect(priming).rejects.toThrow('stopped');
+      expect(observed?.aborted).toBe(true);
+    });
+
+    it('carries the seal into both lookup and failover snapshot reads', async () => {
+      const seen: (bigint | undefined)[] = [];
+      const chain = {
+        getEvmChainId: async () => 31337n,
+        resolvePublishTransaction: async () => {
+          seen.push(activeRpcRequestContext().expectedChainId);
+          return { status: 'not-found' };
+        },
+        readFinalizedChainProofSnapshot: async () => {
+          seen.push(activeRpcRequestContext().expectedChainId);
+          throw new Error('wrong network');
+        },
+      } as unknown as ChainAdapter;
+      expect(await createChainProofResolver(new Map([[WALLET, chain]]))({
+        ...lookupWithNonce, publishIdentityKaId: KA_ID.toString(),
+      })).toMatchObject({ status: 'inconclusive' });
+      expect(seen).toEqual([31337n, 31337n]);
+    });
+
     it('propagates cancellation to a cold chain read before transaction lookup', async () => {
       const source = triStateAdapter({ status: 'pending-mempool' });
       const abort = new AbortController();
@@ -127,9 +176,9 @@ describe('GH#2270 runner chain-proof resolution', () => {
       const probe = walletRecoveryProbe(new Map([[address, Object.assign(chain, proofSnapshot(null), {
         resolveCanonicalFinalizationReceipt: async () => null, isReceiptBlockFinalAndCanonical: async () => true,
       })]]));
-      expect(probe(alias.walletId, 'create', {})).toEqual({ available: false });
-      expect(probe(address, 'create', {})).toEqual({ available: true });
-      expect(probe(alias.walletId, 'create', { sealChainId: '0x7a69' })).toEqual({ available: true });
+      expect(probe(alias.walletId, 'create', { kind: 'unsealed' })).toEqual({ available: false });
+      expect(probe(address, 'create', { kind: 'unsealed' })).toEqual({ available: true });
+      expect(probe(alias.walletId, 'create', { kind: 'sealed', sealChainId: '0x7a69' })).toEqual({ available: true });
       expect(await resolve({ ...alias, sealChainId: '0x7a6a' })).toEqual({ status: 'inconclusive' });
       expect(await resolve({ ...alias, sealChainId: '0x7a69' })).toEqual({ status: 'pending-mempool' });
       expect(await resolve({ ...alias, sealChainId: undefined })).toEqual({ status: 'inconclusive' });

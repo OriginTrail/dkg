@@ -3,6 +3,7 @@ import type { ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
 import { generateEd25519Keypair } from '@origintrail-official/dkg-core';
 import { DEFAULT_CONTROL_GRAPH_URI, jobSubject, serializeJob } from '../../publisher/src/async-lift-control-plane.js';
+import { activeRpcRequestAbortSignal, ChainRpcTransportError } from '@origintrail-official/dkg-chain';
 import { Wallet } from 'ethers';
 import { addPublisherWallet } from '../src/publisher-wallets.js';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -455,6 +456,7 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
     }
 
     it.each([
+      ['wrong-chain', 'create', false],
       ['capable', 'create', true], ['legacy', 'create', false],
       ['capable', 'update', false], ['legacy', 'update', false],
     ] as const)('gates detachment for the %s wallet signing %s', async (kind, operationKind, detach) => {
@@ -463,7 +465,9 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
       let release!: () => void, accepted!: () => void;
       const receipt = new Promise<void>(resolve => { release = resolve; });
       const broadcast = new Promise<void>(resolve => { accepted = resolve; });
-      await withRuntime([capable, legacy], record => Object.assign(record.chain, createOnly), {
+      await withRuntime([capable, legacy], record => Object.assign(record.chain, createOnly, {
+        getEvmChainId: async () => kind === 'wrong-chain' ? 31338n : 31337n,
+      }), {
         execute: async input => {
           await input.publishOptions.onBeforeBroadcast?.({ txHash: KA_VM_EXECUTOR_TX_HASH, operationKind });
           await input.publishOptions.onBroadcastAccepted?.({ txHash: KA_VM_EXECUTOR_TX_HASH, operationKind });
@@ -493,7 +497,7 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
         await stageKnowledgeAssetShareSnapshot({ store, graphManager: new GraphManager(store) });
         const jobId = await runtime.publisher.enqueueKnowledgeAssetVmPublish(namedRequest());
         let done = false;
-        const selected = kind === 'capable' ? capable : legacy;
+        const selected = kind === 'legacy' ? legacy : capable;
         const processing = runtime.publisher.processNext(selected.address).finally(() => { done = true; });
         await Promise.race([broadcast, processing]);
         await new Promise(resolve => setImmediate(resolve));
@@ -510,6 +514,33 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
         }
       }, release);
     });
+
+    it('starts after the optional observation stalls and keeps an RPC outage visible on recheck', async () => {
+      const wallet = new Wallet('0x' + '11'.repeat(32));
+      let first: AbortSignal | undefined;
+      let calls = 0;
+      await withRuntime([wallet], record => Object.assign(record.chain, createOnly, {
+        getEvmChainId: async () => {
+          if (++calls === 1) {
+            first = activeRpcRequestAbortSignal();
+            return new Promise<bigint>(() => {});
+          }
+          throw new ChainRpcTransportError('RPC_REQUEST_GOVERNOR_QUEUE_FULL', 'busy');
+        },
+      }), {
+        execute: async () => { throw new Error('unexpected retry'); }, finalizeRecovered: vi.fn(),
+      }, async (runtime, store) => {
+        expect(first?.aborted).toBe(true);
+        const { control, jobId, store: journal } = await heldJob(createAdmissionRecoveryCapabilityProbe(() => ({ runtime })), store);
+        const job = await control.getStatus(jobId);
+        if (job?.status !== 'failed') throw new Error('missing held job');
+        await seedInheritedSigner(journal, jobId, job, wallet.address);
+        await runtime.publisher.recover();
+        const held = await control.getStatus(jobId);
+        expect(held?.status).toBe('failed');
+        expect(runtime.publisher.lastChainProofCheck?.(held!)).toMatchObject({ outcome: 'rpc-unavailable' });
+      });
+    }, 10_000);
 
     it.each(['matching', 'unsupported', 'wrong-chain'] as const)('checks %s admission for a mixed-case signer', async mode => {
       const capable = mode === 'matching';

@@ -387,6 +387,7 @@ export {
   type AsyncLiftRetryTuning,
   type AsyncLiftRetryTuningInput,
 } from './async-lift-retry-tuning.js';
+export { recoveryBinding, type RecoveryBinding } from './chain-proof-binding.js';
 // GH#2270 — only the READ MODEL of the failed-job policy is public (never persisted; see the
 // module header). The predicates and the action vocabulary that produce it — `classifyRetryAction`,
 // `isHeldForChainProof`, `FailedJobRetryAction` — are the publisher's internal decisions: a

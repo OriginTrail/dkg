@@ -1,11 +1,34 @@
 import { describe, expect, it, vi } from 'vitest';
 import { ValidatedRpcEndpoint, ValidatedRpcEndpointPool } from '../src/validated-rpc-endpoint.js';
 import { RpcFailoverClient } from '../src/rpc-failover-client.js';
-import { activeRpcRequestContext, withOwnedRpcRequestContext } from '../src/rpc-request-transport.js';
+import { withRpcRequestContext, activeRpcRequestContext, withOwnedRpcRequestContext } from '../src/rpc-request-transport.js';
 
 const URL = 'https://rpc.example';
 
 describe('validated RPC endpoints', () => {
+  it('fences every failover endpoint to the sealed chain, independent of configured validation', async () => {
+    const primary = { send: vi.fn(async () => '0x7a6a') };
+    const backup = { send: vi.fn(async () => '0x7a69') };
+    const endpoints = [primary, backup].map((provider, i) => new ValidatedRpcEndpoint(provider as never, URL + i));
+    const client = new RpcFailoverClient(() => endpoints, () => 'evm');
+    const snapshot = vi.fn(async (provider: unknown) => {
+      if (provider === primary) return null;
+      return { nonce: 9n, minted: false };
+    });
+    const read = () => client.read('snapshot', snapshot, { isEmptyResult: value => value == null });
+    await expect(withRpcRequestContext({ expectedChainId: 31338n }, read)).rejects.toThrow();
+    expect(backup.send).toHaveBeenCalledWith('eth_chainId', []);
+    expect(snapshot).not.toHaveBeenCalledWith(backup);
+    backup.send.mockResolvedValue('0x7a6a');
+    await expect(withRpcRequestContext({ expectedChainId: 31338n }, read)).resolves.toMatchObject({ nonce: 9n });
+    const pinned = new ValidatedRpcEndpoint(primary as never, URL, 31338n);
+    await expect(withRpcRequestContext({ expectedChainId: 31337n }, () => pinned.providerForRequest()))
+      .rejects.toThrow('conflicts');
+    expect(() => withRpcRequestContext({ expectedChainId: 1n }, () =>
+      withOwnedRpcRequestContext({ expectedChainId: 2n }, read))).toThrow('Conflicting RPC');
+    expect(activeRpcRequestContext().expectedChainId).toBeUndefined();
+  });
+
   it('shares one validation per endpoint within the TTL and rechecks at its boundary', async () => {
     let now = 0;
     const send = vi.fn(async () => '0x7a69');

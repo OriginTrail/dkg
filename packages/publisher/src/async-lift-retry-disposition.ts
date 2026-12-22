@@ -18,6 +18,7 @@
  * persist, how is it rebuilt). Nothing here is persisted, and the persisted job shape
  * (`lift-job-types.ts`) stays free of derived fields.
  */
+import { recoveryBinding } from './chain-proof-binding.js';
 import {
   compareAcceptedJobs,
   getLiftJobTransactionEvidence,
@@ -355,10 +356,6 @@ export type HeldJobSettlementCapability = (
   walletId: string,
   operationKind: 'create' | 'update' | undefined,
 ) => RecoveryAssessment;
-
-function recoveryBinding(job: PersistedFailedJob) {
-  return isKnowledgeAssetVmPublishJobRequest(job.request) ? { sealChainId: job.request.knowledgeAssetVmPublish.sealChainId } : {};
-}
 
 /** Neither a local lane nor an oracle: this instance genuinely has no automatic exit to offer. */
 export const NO_HELD_JOB_SETTLEMENT: HeldJobSettlementCapability = () => ({ available: false });

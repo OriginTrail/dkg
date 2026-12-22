@@ -19,7 +19,7 @@ import {
   type Ed25519Keypair,
 } from '@origintrail-official/dkg-core';
 import {
-  ACKCollector,
+  recoveryBinding, ACKCollector,
   AsyncLiftRunner,
   type AsyncLiftRunnerConfig,
   DKGPublisher,
@@ -72,7 +72,7 @@ import { PublisherStartupAdmission } from './publisher-startup-admission.js';
 import {
   asLiftJobBigInt,
   asLiftJobHex,
-  recoveryWallets, observeRecoveryChain,
+  recoveryWallets, RecoveryChains,
   createChainProofResolver,
   hasChainPublishLookup, walletRecoveryProbe,
   mapOnChainPublishResultToLiftRecovery,
@@ -616,18 +616,15 @@ async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): P
 
     const { publishers, chainAdapters, ids: validWalletIds } = configuredWallets(wallets);
     const hasChainRecovery = validWalletIds.some(id => hasChainPublishLookup(chainAdapters.get(id)!));
-    // Admission is synchronous. Prime its chain identity inside the bounded wallet startup phase.
-    for (const { chain } of wallets) {
-      if (!hasChainPublishLookup(chain)) continue;
-      try { await startup.readIdentity(() => observeRecoveryChain(chain)); }
-      catch { startup.assertActive(); } // A temporary outage can be retried by dispatch.
-    }
-    const assessHeldJob = walletRecoveryProbe(chainAdapters);
+    const observations = new RecoveryChains();
+    await observations.prime(wallets, args.startupSignal);
+    startup.assertActive();
+    const assessHeldJob = walletRecoveryProbe(chainAdapters, observations);
     const scopedKnowledgeAssetVmPublishHandler =
       scopeKnowledgeAssetVmPublishHandler(publishers, args.knowledgeAssetVmPublishHandler);
     // Recovered verdicts carry canonical evidence so the finalizer never repeats verification.
     const asyncPublisher = new TripleStoreAsyncLiftPublisher(args.store, {
-      chainProofResolver: hasChainRecovery ? createChainProofResolver(chainAdapters) : undefined,
+      chainProofResolver: hasChainRecovery ? createChainProofResolver(chainAdapters, observations) : undefined,
       // Detach only with independent chain proof; library processNext() remains blocking by default.
       detachReceiptReconciliation: hasChainRecovery,
       // r20 (🔴 3815617109) — `hasChainRecovery` is `.some(...)`, so on a node mixing a capable
@@ -636,7 +633,7 @@ async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): P
       // than inherit the node-wide answer.
       recoveryProbe: assessHeldJob,
       knowledgeAssetVmPublishRecoveryResolver: hasChainRecovery
-        ? createKnowledgeAssetVmPublishRecoveryResolver(chainAdapters)
+        ? createKnowledgeAssetVmPublishRecoveryResolver(chainAdapters, observations)
         : undefined,
       maxRetries: args.maxRetries,
       // GH#2270 — spread rather than four copied fields, so a knob added to
@@ -884,62 +881,66 @@ function createV10ACKProviderForPublisher(
 
 
 export function createKnowledgeAssetVmPublishRecoveryResolver(
-  adapters: PublisherChainAdapters | WalletResources<WalletChain>,
+  adapters: PublisherChainAdapters | WalletResources<WalletChain>, observations = new RecoveryChains(),
 ): AsyncKnowledgeAssetVmPublishRecoveryResolver {
-  const select = recoveryWallets(adapters);
+  const select = recoveryWallets(adapters, observations);
   return async (job, recorded, verdictRecovery, options) => {
-    const { chain, address, matches } = select(recorded.walletId);
-    const seal = job.request?.jobType === 'knowledge-asset-vm-publish' ? job.request.knowledgeAssetVmPublish.sealChainId : undefined;
-    if (!chain || !await matches(recorded.sealChainId, options?.signal, seal)) return null;
-    if (verdictRecovery?.canonicalCreate && verdictRecovery.canonicalCreate.chainId !== chain.chainId) return null;
-    const lookup = { ...recorded, walletId: address };
-    // GH#2270 PR-3 r4 — an UPDATE transaction has no publish receipt to resolve canonically; its
-    // proof is the update-verification machinery, against the exact root the queued seal
-    // intended. PR #2300 r2 — when the dispatcher's verdict already CARRIES the canonical
-    // evidence, it is consumed directly (one verification per recovery, no shared state); the
-    // LIVE interrupted lane arrives with no verdict and verifies once here, behind the same
-    // finality gate.
-    if (lookup.operationKind === 'update') {
-      return resolveCanonicalUpdateRecoveryEvidence(job, lookup, chain, verdictRecovery, options);
-    }
-    // The generic CREATE verdict already read this exact receipt and gated its block for
-    // canonical finality. Carrying those immutable facts into this same-operation finalizer
-    // removes a second receipt+header round trip. A verdict-less LIVE interrupted lane (or an
-    // adapter that cannot project the strict receipt) keeps the established live read below.
-    const carried = verdictRecovery?.canonicalCreate;
-    const recovered = carried
-      ? recoverCanonicalCreateFromVerdict(job, lookup, verdictRecovery, carried)
-      : await resolveCanonicalOnChainPublish(lookup, chain, options);
-    if (!recovered) return null;
-    const evidence = mapCanonicalFinalizationReceiptToKnowledgeAssetVmRecovery(
-      recovered.receipt,
-      recovered.chainId,
-      recovered.knowledgeAssetsContract,
-    );
-    if (!evidence) return null;
+    const { chain, address, verify } = select(recorded.walletId);
+    if (!chain) return null;
+    const binding = recoveryBinding(job);
+    const proof = await verify(recorded.sealChainId, options?.signal, binding.kind === 'sealed' ? binding.sealChainId : undefined);
+    if (!proof.matched) return null;
+    return proof.run(async () => {
+      if (verdictRecovery?.canonicalCreate && verdictRecovery.canonicalCreate.chainId !== chain.chainId) return null;
+      const lookup = { ...recorded, walletId: address };
+      // GH#2270 PR-3 r4 — an UPDATE transaction has no publish receipt to resolve canonically; its
+      // proof is the update-verification machinery, against the exact root the queued seal
+      // intended. PR #2300 r2 — when the dispatcher's verdict already CARRIES the canonical
+      // evidence, it is consumed directly (one verification per recovery, no shared state); the
+      // LIVE interrupted lane arrives with no verdict and verifies once here, behind the same
+      // finality gate.
+      if (lookup.operationKind === 'update') {
+        return resolveCanonicalUpdateRecoveryEvidence(job, lookup, chain, verdictRecovery, options);
+      }
+      // The generic CREATE verdict already read this exact receipt and gated its block for
+      // canonical finality. Carrying those immutable facts into this same-operation finalizer
+      // removes a second receipt+header round trip. A verdict-less LIVE interrupted lane (or an
+      // adapter that cannot project the strict receipt) keeps the established live read below.
+      const carried = verdictRecovery?.canonicalCreate;
+      const recovered = carried
+        ? recoverCanonicalCreateFromVerdict(job, lookup, verdictRecovery, carried)
+        : await resolveCanonicalOnChainPublish(lookup, chain, options);
+      if (!recovered) return null;
+      const evidence = mapCanonicalFinalizationReceiptToKnowledgeAssetVmRecovery(
+        recovered.receipt,
+        recovered.chainId,
+        recovered.knowledgeAssetsContract,
+      );
+      if (!evidence) return null;
 
-    // The chain receipt identifies the minted token by its packed id, so the
-    // generic recovery mapper correctly reconstructs the public
-    // contract/token UAL. A graph-scoped named-KA job, however, persisted its
-    // exact WM/SWM/VM graphs under the immutable author/KA-number UAL. Preserve
-    // that queued identity for local materialization; the agent independently
-    // binds it to the receipt's packed batch/start/end id and signed author.
-    const request = job.request?.jobType === 'knowledge-asset-vm-publish'
-      ? job.request.knowledgeAssetVmPublish
-      : undefined;
-    if (
-      request?.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION
-      || request.kaUal === undefined
-    ) {
-      return evidence;
-    }
-    return {
-      ...evidence,
-      finalization: {
-        ...evidence.finalization,
-        ual: request.kaUal,
-      },
-    };
+      // The chain receipt identifies the minted token by its packed id, so the
+      // generic recovery mapper correctly reconstructs the public
+      // contract/token UAL. A graph-scoped named-KA job, however, persisted its
+      // exact WM/SWM/VM graphs under the immutable author/KA-number UAL. Preserve
+      // that queued identity for local materialization; the agent independently
+      // binds it to the receipt's packed batch/start/end id and signed author.
+      const request = job.request?.jobType === 'knowledge-asset-vm-publish'
+        ? job.request.knowledgeAssetVmPublish
+        : undefined;
+      if (
+        request?.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION
+        || request.kaUal === undefined
+      ) {
+        return evidence;
+      }
+      return {
+        ...evidence,
+        finalization: {
+          ...evidence.finalization,
+          ual: request.kaUal,
+        },
+      };
+    });
   };
 }
 

@@ -305,6 +305,7 @@ describe('named KA publisher recovery wiring', () => {
       },
     } as const;
     const mutations = [
+      { ...base, canonicalCreate: { ...base.canonicalCreate, chainId: 'evm:31338' } },
       { ...base, canonicalCreate: { ...base.canonicalCreate, txHash: otherHash } },
       { ...base, canonicalCreate: { ...base.canonicalCreate, merkleRoot: otherRoot } },
       { ...base, canonicalCreate: { ...base.canonicalCreate, kaId: (kaId + 1n).toString() } },
@@ -312,6 +313,7 @@ describe('named KA publisher recovery wiring', () => {
     ];
 
     const resolver = createKnowledgeAssetVmPublishRecoveryResolver(publishers);
+    await expect(resolver(job, lookup, base as never)).resolves.not.toBeNull();
     for (const mutated of mutations) {
       await expect(resolver(job, lookup, mutated as never)).resolves.toBeNull();
     }

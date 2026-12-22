@@ -73,6 +73,8 @@ export interface RpcResponseStallPolicy {
 
 /** One raw-RPC policy context: priority and cancellation cannot drift apart. */
 export interface RpcRequestContext {
+  /** A sealed job requires live identity on every contributing endpoint. */
+  readonly expectedChainId?: bigint;
   readonly requestClass: RpcRequestClass;
   readonly admissionPriority?: RpcRequestAdmissionPriority;
   readonly signal?: AbortSignal;
@@ -82,6 +84,8 @@ export interface RpcRequestContext {
 }
 
 export interface RpcRequestContextInput {
+  /** A sealed job requires live identity on every contributing endpoint. */
+  readonly expectedChainId?: bigint;
   readonly requestClass?: RpcRequestClass;
   readonly admissionPriority?: RpcRequestAdmissionPriority;
   readonly signal?: AbortSignal;
@@ -102,6 +106,10 @@ export function activeRpcRequestContext(): RpcRequestContext {
  */
 export function withRpcRequestContext<T>(input: RpcRequestContextInput, fn: () => T): T {
   const parent = activeRpcRequestContext();
+  const expectedChainId = input.expectedChainId ?? parent.expectedChainId;
+  if (parent.expectedChainId !== undefined && expectedChainId !== parent.expectedChainId) {
+    throw new Error('Conflicting RPC chain bindings');
+  }
   const admissionPriority = input.admissionPriority ?? parent.admissionPriority;
   const inheritedSignal = parent.signal;
   const signal = inheritedSignal === undefined
@@ -113,6 +121,7 @@ export function withRpcRequestContext<T>(input: RpcRequestContextInput, fn: () =
   const responseStallPolicy = input.responseStallPolicy ?? parent.responseStallPolicy;
   return withRpcActivityObserver(observer, () => rpcRequestContext.run({
     requestClass: input.requestClass ?? parent.requestClass,
+    ...(expectedChainId === undefined ? {} : { expectedChainId }),
     ...(admissionPriority === undefined ? {} : { admissionPriority }),
     ...(signal === undefined ? {} : { signal }),
     ...(responseStallPolicy === undefined ? {} : { responseStallPolicy }),
@@ -138,10 +147,15 @@ function runOwnedRpcRequestContext<T>(
   fn: () => T,
 ): T {
   const parent = activeRpcRequestContext();
+  const expectedChainId = input.expectedChainId ?? parent.expectedChainId;
+  if (parent.expectedChainId !== undefined && expectedChainId !== parent.expectedChainId) {
+    throw new Error('Conflicting RPC chain bindings');
+  }
   const admissionPriority = input.admissionPriority ?? parent.admissionPriority;
   const observer = input.onProgress ?? undefined;
   return withRpcActivityObserver(observer, () => rpcRequestContext.run({
     requestClass: input.requestClass ?? parent.requestClass,
+    ...(expectedChainId === undefined ? {} : { expectedChainId }),
     ...(admissionPriority === undefined ? {} : { admissionPriority }),
     ...(input.signal === undefined ? {} : { signal: input.signal }),
     // Owned physical/background work cannot keep a first waiter's observer.

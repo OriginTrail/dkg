@@ -649,8 +649,7 @@ export const LOOKUP_UNAVAILABLE = ['wallet-adapter-missing', 'publish-lookup-uns
 export type RecoveryAssessment = { available: true } | { available: false; lookupUnavailable?: typeof LOOKUP_UNAVAILABLE[number] };
 export type RecoveryProbe = (
   walletId: string, kind: 'create' | 'update' | undefined,
-  /** Absent for capability-only callers. An empty binding identifies an unsealed legacy job. */
-  binding?: { readonly sealChainId?: string },
+  binding?: import('./chain-proof-binding.js').RecoveryBinding,
 ) => RecoveryAssessment;
 export const CHAIN_PROOF_REASONS = ['rpc-unavailable', 'absence-unproven'] as const;
 export type AsyncLiftChainProofInconclusiveReason = typeof CHAIN_PROOF_REASONS[number];
@@ -867,7 +866,7 @@ export interface AsyncLiftPublisherConfig {
    *
    * Without either probe, capability follows the configured resolver.
    */
-  chainProofCapableForWallet?: (...args: Parameters<RecoveryProbe>) => boolean;
+  chainProofCapableForWallet?: (walletId: string, kind: 'create' | 'update' | undefined) => boolean;
   /** Typed probe takes precedence when both it and the legacy predicate are configured. */
   recoveryProbe?: RecoveryProbe;
   knowledgeAssetVmPublishRecoveryResolver?: AsyncKnowledgeAssetVmPublishRecoveryResolver;

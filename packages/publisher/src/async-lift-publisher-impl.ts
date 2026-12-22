@@ -110,6 +110,7 @@ import {
   selectLifecycleBindingJobs,
   type LiftJobRetryProjection,
 } from './async-lift-retry-disposition.js';
+import { recoveryBinding } from './chain-proof-binding.js';
 import type { TargetedLiftJobClearOptions, TerminalJobClearOutcome } from './terminal-job-clear.js';
 import type { LiftJobPage, LiftJobPageRequest } from './lift-job-page.js';
 import { isSafeJobId } from './job-id.js';
@@ -296,7 +297,8 @@ function finishChainProofLookup(
 ): AsyncLiftChainProofLookup {
   const operationKind = queuedLiftOperationKind(job);
   const queued = isKnowledgeAssetVmPublishJobRequest(job.request) ? job.request.knowledgeAssetVmPublish : undefined;
-  const bound = queued ? { ...base, sealChainId: queued.sealChainId } : base;
+  const binding = recoveryBinding(job);
+  const bound = binding.kind === 'sealed' ? { ...base, sealChainId: binding.sealChainId } : base;
   if (operationKind === 'create') return { ...bound, operationKind };
   return { ...bound, operationKind, ...(queued?.sealMerkleRoot ? { intendedUpdateRoot: queued.sealMerkleRoot } : {}) };
 }
@@ -1335,7 +1337,7 @@ export class TripleStoreAsyncLiftPublisher
   private receiptMode(job: LiftJobBroadcast) {
     const binding = finishChainProofLookup(job, job.broadcast!);
     return { detach: this.detachReceiptReconciliation && !!this.chainProofResolver && !!this.knowledgeAssetVmPublishRecoveryResolver
-      && (this.chainProofCapableForWallet?.(binding.walletId, binding.operationKind, binding).available ?? true) };
+      && (this.chainProofCapableForWallet?.(binding.walletId, binding.operationKind, recoveryBinding(job)).available ?? true) };
   }
 
   /** Complete only the original claim and transaction, including after proof releases its wallet. */

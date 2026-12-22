@@ -117,15 +117,38 @@ export function hasChainRecoveryCapabilityFor(
  */
 export type PublisherChainAdapters = ReadonlyMap<string, ChainAdapter>;
 
-// Only admission uses this last observed ID. Dispatch always rechecks the live adapter.
-const observedIds = new WeakMap<ChainAdapter, bigint>();
+// One runtime owns its admission observations. Dispatch always checks live.
+export class RecoveryChains {
+  readonly #observed = new WeakMap<ChainAdapter, bigint>();
 
-export async function observeRecoveryChain(chain: ChainAdapter, signal?: AbortSignal): Promise<bigint> {
-  signal?.throwIfAborted();
-  const id = await withRpcRequestContext({ signal }, () => chain.getEvmChainId());
-  signal?.throwIfAborted();
-  observedIds.set(chain, id);
-  return id;
+  last(chain: ChainAdapter) { return this.#observed.get(chain); }
+
+  async observe(chain: ChainAdapter, signal?: AbortSignal): Promise<bigint> {
+    signal?.throwIfAborted();
+    const id = await withRpcRequestContext({ signal }, () => chain.getEvmChainId());
+    signal?.throwIfAborted();
+    this.#observed.set(chain, id);
+    return id;
+  }
+
+  /** Optional observations share one short budget, independent of wallet identity reads. */
+  async prime(wallets: readonly { chain: ChainAdapter }[], parent?: AbortSignal): Promise<void> {
+    parent?.throwIfAborted();
+    const controller = new AbortController();
+    const signal = parent ? AbortSignal.any([parent, controller.signal]) : controller.signal;
+    const timer = setTimeout(() => controller.abort(), 2_000);
+    timer.unref?.();
+    const interrupted = new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+    try {
+      const probes = wallets.filter(({ chain }) => hasChainPublishLookup(chain))
+        .map(({ chain }) => this.observe(chain, signal));
+      await Promise.race([Promise.allSettled(probes), interrupted]);
+      parent?.throwIfAborted();
+    } finally {
+      clearTimeout(timer);
+      controller.abort();
+    }
+  }
 }
 
 function parseSeal(id: string): bigint | undefined {
@@ -137,7 +160,7 @@ function parseSeal(id: string): bigint | undefined {
 
 // Claims keep exact IDs. Both recovery paths may normalize EVM signers only for sealed jobs.
 // A standalone interrupted publish can still finalize through a receipt-only adapter.
-export function recoveryWallets(adapters: PublisherChainAdapters | WalletResources<ChainAdapter>) {
+export function recoveryWallets(adapters: PublisherChainAdapters | WalletResources<ChainAdapter>, observations = new RecoveryChains()) {
   const select = walletResources(adapters).recover;
   return (wallet: string) => {
     const { value: chain, address, alias } = select(wallet);
@@ -149,26 +172,32 @@ export function recoveryWallets(adapters: PublisherChainAdapters | WalletResourc
     };
     return {
       chain, address,
-      configuredFor: (seal?: string) => accepts(seal, observedIds.get(chain)),
-      async matches(recorded: string | undefined, signal?: AbortSignal, queued?: string) {
-        if (signal?.aborted) return false;
-        if (queued !== undefined && recorded !== undefined && parseSeal(queued) !== parseSeal(recorded)) return false;
+      configuredFor: (seal?: string) => accepts(seal, observations.last(chain)),
+      async verify(recorded: string | undefined, signal?: AbortSignal, queued?: string) {
+        const mismatch = { matched: false } as const;
+        if (signal?.aborted) return mismatch;
+        if (queued !== undefined && recorded !== undefined && parseSeal(queued) !== parseSeal(recorded)) return mismatch;
         const seal = queued ?? recorded;
-        if (seal === undefined) return accepts(seal, undefined);
-        try { return accepts(seal, await observeRecoveryChain(chain, signal)); }
-        catch { return false; }
+        const expectedChainId = seal === undefined ? undefined : parseSeal(seal);
+        if (!accepts(seal, undefined)) return mismatch;
+        if (expectedChainId !== undefined) {
+          try { if (await observations.observe(chain, signal) !== expectedChainId) return mismatch; }
+          catch (error) { return { matched: false, outage: isTypedRpcTransportFailure(error) } as const; }
+        }
+        return { matched: true, run: <T>(read: () => T) => withRpcRequestContext({ expectedChainId, signal }, read) } as const;
       },
     } as const;
   };
 }
 
-export function walletRecoveryProbe(adapters: PublisherChainAdapters | WalletResources<ChainAdapter>): import('@origintrail-official/dkg-publisher').RecoveryProbe {
-  const select = recoveryWallets(adapters);
-  return (wallet, kind, binding) => {
+export function walletRecoveryProbe(adapters: PublisherChainAdapters | WalletResources<ChainAdapter>, observations = new RecoveryChains()): import('@origintrail-official/dkg-publisher').RecoveryProbe {
+  const select = recoveryWallets(adapters, observations);
+  return (wallet, kind, binding = { kind: 'capability' }) => {
     const { chain, reason, configuredFor } = select(wallet);
     if (!chain) return { available: false, lookupUnavailable: reason };
     if (!hasChainPublishLookup(chain)) return { available: false, lookupUnavailable: 'publish-lookup-unsupported' };
-    return { available: hasChainRecoveryCapabilityFor(chain, kind) && (!binding || configuredFor(binding.sealChainId)) };
+    return { available: hasChainRecoveryCapabilityFor(chain, kind) && (binding.kind === 'capability'
+      || configuredFor(binding.kind === 'sealed' ? binding.sealChainId : undefined)) };
   };
 }
 
@@ -193,76 +222,80 @@ export function walletRecoveryProbe(adapters: PublisherChainAdapters | WalletRes
  * EARNED here, from nonce consumption at finality, or it is downgraded.
  */
 export function createChainProofResolver(
-  adapters: PublisherChainAdapters | WalletResources<ChainAdapter>,
+  adapters: PublisherChainAdapters | WalletResources<ChainAdapter>, observations = new RecoveryChains(),
 ): (
   lookup: AsyncLiftChainProofLookup,
   options?: { readonly signal?: AbortSignal },
 ) => Promise<AsyncLiftChainProofResolution> {
-  const select = recoveryWallets(adapters);
+  const select = recoveryWallets(adapters, observations);
   // r21 (🔴 3816664753) — the dispatch DEADLINE has to reach the adapter, not stop at this
   // boundary. r19 gave the publisher an abort signal and proved it against a hand-written
   // resolver; this factory took no options at all, so in the composed system the signal was
   // dropped here and the abandoned RPC kept running while `recover()` moved on. Every adapter
   // read below now carries it, so a cancelled pass actually cancels its work.
   return async (recorded, options) => {
-    const { chain, reason, address, matches } = select(recorded.walletId);
+    const { chain, reason, address, verify } = select(recorded.walletId);
     if (!chain) return { status: 'inconclusive', lookupUnavailable: reason };
     if (!hasChainPublishLookup(chain)) return { status: 'inconclusive', lookupUnavailable: 'publish-lookup-unsupported' };
-    if (!await matches(recorded.sealChainId, options?.signal)) return { status: 'inconclusive' };
-    const lookup = { ...recorded, walletId: address };
-    const resolution = await resolvePublishTransactionState(lookup, chain, options);
-    // GH#2270 PR-3 r4 — a queued UPDATE's mined transaction carries `KnowledgeAssetUpdated`, not a
-    // publish event, so the publish parser reports it `unrecognized` and the job could never
-    // resolve. When the lookup says the queued operation WAS an update, ask the update-verification
-    // machinery whether this exact transaction installed the exact intended root. PR #2300 r2 —
-    // the recovered verdict CARRIES the canonical evidence, so the named finalizer consumes this
-    // one verification instead of re-proving it (no shared verifier instance, no memo).
-    if (resolution.status === 'unrecognized' && lookup.operationKind === 'update') {
-      return resolveCanonicalUpdateRecognition(lookup, chain, options);
-    }
-    if (resolution.status === 'not-found' && lookup.operationKind === 'update') {
-      // Release-by-absence stays CREATE-ONLY, deliberately. A create's identity register is
-      // MONOTONE — a token, once minted, never unmints — so "unminted at a finalized block with
-      // the nonce consumed" is a proof no later event can invalidate. An update has no such
-      // register: any absence statement about it reduces to "the current root is not the intended
-      // root", and that observation cannot distinguish "our update never landed" from "it landed
-      // and a LATER third-party update superseded it" (nor from "still in flight"). Releasing on
-      // it re-signs and re-applies a STALE root over newer state — the ABA hazard. An update whose
-      // transaction cannot be proven canonical therefore stays held, with the operator's by-id
-      // clear as the exit. (GH#2945 - the chain DID answer "no record", so say that: the reason is
-      // observability only and changes no disposition.)
-      return { status: 'inconclusive', reason: 'absence-unproven' };
-    }
-    if (resolution.status === 'not-found') {
-      // TWO independent proofs, and both must hold. Nonce consumption settles that the recorded
-      // HASH can never mine; the identity check settles that no OTHER transaction performed this
-      // publish. Either one alone is a resend waiting to happen.
-      //
-      // GH#2270 PR-3 r4 — both proofs are observed in ONE adapter snapshot, at ONE finalized
-      // block on ONE provider. Read separately they could be served by different endpoints at
-      // different heights, and "nonce consumed" (a fresh endpoint) plus "identity unminted" (a
-      // lagging endpoint that has not seen the replacement's mint) composes into a release
-      // verdict no single chain state ever contained. The DECISION still lives here — the
-      // adapter reports atomically-observed facts; policy decides what they establish.
-      return await isPublishProvenAbsent(lookup, chain, options)
-        ? { status: 'not-found' }
-        // GH#2945 - the chain said "no record" but the proof of absence is not established (nonce not
-        // provably spent, the pinned identity already minted or unreadable, no identity pinned, or the
-        // snapshot unreadable): say so, change nothing else.
-        : { status: 'inconclusive', reason: 'absence-unproven' };
-    }
-    if (resolution.status !== 'confirmed') return resolution;
-    const recovery = await mapConfirmedPublishToLiftRecovery(
-      lookup,
-      resolution.publish,
-      resolution.canonicalReceipt,
-      chain,
-    );
-    // The chain confirmed a publish this node cannot turn into recovery evidence
-    // (no knowledge-assets contract, or fields the mapper rejects). That is a
-    // gap in what we can USE, not a fact about the chain: it must not read as
-    // absence.
-    return recovery ? { status: 'recovered', recovery } : { status: 'inconclusive' };
+    const proof = await verify(recorded.sealChainId, options?.signal);
+    if (!proof.matched) return 'outage' in proof && proof.outage
+      ? { status: 'inconclusive', reason: 'rpc-unavailable' } : { status: 'inconclusive' };
+    return proof.run(async (): Promise<AsyncLiftChainProofResolution> => {
+      const lookup = { ...recorded, walletId: address };
+      const resolution = await resolvePublishTransactionState(lookup, chain, options);
+      // GH#2270 PR-3 r4 — a queued UPDATE's mined transaction carries `KnowledgeAssetUpdated`, not a
+      // publish event, so the publish parser reports it `unrecognized` and the job could never
+      // resolve. When the lookup says the queued operation WAS an update, ask the update-verification
+      // machinery whether this exact transaction installed the exact intended root. PR #2300 r2 —
+      // the recovered verdict CARRIES the canonical evidence, so the named finalizer consumes this
+      // one verification instead of re-proving it (no shared verifier instance, no memo).
+      if (resolution.status === 'unrecognized' && lookup.operationKind === 'update') {
+        return resolveCanonicalUpdateRecognition(lookup, chain, options);
+      }
+      if (resolution.status === 'not-found' && lookup.operationKind === 'update') {
+        // Release-by-absence stays CREATE-ONLY, deliberately. A create's identity register is
+        // MONOTONE — a token, once minted, never unmints — so "unminted at a finalized block with
+        // the nonce consumed" is a proof no later event can invalidate. An update has no such
+        // register: any absence statement about it reduces to "the current root is not the intended
+        // root", and that observation cannot distinguish "our update never landed" from "it landed
+        // and a LATER third-party update superseded it" (nor from "still in flight"). Releasing on
+        // it re-signs and re-applies a STALE root over newer state — the ABA hazard. An update whose
+        // transaction cannot be proven canonical therefore stays held, with the operator's by-id
+        // clear as the exit. (GH#2945 - the chain DID answer "no record", so say that: the reason is
+        // observability only and changes no disposition.)
+        return { status: 'inconclusive', reason: 'absence-unproven' };
+      }
+      if (resolution.status === 'not-found') {
+        // TWO independent proofs, and both must hold. Nonce consumption settles that the recorded
+        // HASH can never mine; the identity check settles that no OTHER transaction performed this
+        // publish. Either one alone is a resend waiting to happen.
+        //
+        // GH#2270 PR-3 r4 — both proofs are observed in ONE adapter snapshot, at ONE finalized
+        // block on ONE provider. Read separately they could be served by different endpoints at
+        // different heights, and "nonce consumed" (a fresh endpoint) plus "identity unminted" (a
+        // lagging endpoint that has not seen the replacement's mint) composes into a release
+        // verdict no single chain state ever contained. The DECISION still lives here — the
+        // adapter reports atomically-observed facts; policy decides what they establish.
+        return await isPublishProvenAbsent(lookup, chain, options)
+          ? { status: 'not-found' }
+          // GH#2945 - the chain said "no record" but the proof of absence is not established (nonce not
+          // provably spent, the pinned identity already minted or unreadable, no identity pinned, or the
+          // snapshot unreadable): say so, change nothing else.
+          : { status: 'inconclusive', reason: 'absence-unproven' };
+      }
+      if (resolution.status !== 'confirmed') return resolution;
+      const recovery = await mapConfirmedPublishToLiftRecovery(
+        lookup,
+        resolution.publish,
+        resolution.canonicalReceipt,
+        chain,
+      );
+      // The chain confirmed a publish this node cannot turn into recovery evidence
+      // (no knowledge-assets contract, or fields the mapper rejects). That is a
+      // gap in what we can USE, not a fact about the chain: it must not read as
+      // absence.
+      return recovery ? { status: 'recovered', recovery } : { status: 'inconclusive' };
+    });
   };
 }
 
