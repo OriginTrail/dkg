@@ -1226,7 +1226,7 @@ export class JoinRequestMethods extends DKGAgentBase {
   async readRequesterJoinRequestState(
     this: DKGAgent,
     contextGraphId: string,
-    agentAddress: string, resultGuard?: AbortSignal, workerReadDrain?: import('@origintrail-official/dkg-storage').WorkerReadDrain,
+    agentAddress: string, resultGuard?: AbortSignal, waitForWorkerRetirement?: boolean,
   ): Promise<RequesterJoinRequestState | null> {
     const key = requesterJoinStateKey(contextGraphId, agentAddress);
     const cached = this.requesterJoinStateCache().get(key);
@@ -1247,7 +1247,7 @@ export class JoinRequestMethods extends DKGAgentBase {
             <${subject}> <${REQUESTER_JOIN_STATE_CURATOR_ERA}> ?curatorAuthorityEra .
           }
         }
-      } LIMIT 1`, { signal: resultGuard, workerReadDrain },
+      } LIMIT 1`, { signal: resultGuard, waitForWorkerRetirement },
     );
     resultGuard?.throwIfAborted();
     if (result.type !== 'bindings' || result.bindings.length === 0) return null;

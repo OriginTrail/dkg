@@ -100,27 +100,19 @@ function mapContextGraphListRows<T, R>(
 
 const listingJoinStateOf = listingJoinStates(DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_CONCURRENCY);
 async function scopedCallerRows<Row extends InternalContextGraphListRow>(
-  agent: DKGAgent, scope: string, rows: readonly Row[], caller: string,
+  agent: DKGAgent, scope: string, rows: readonly Row[], caller: string, approved: (id: string) => string | undefined,
   privacy: (row: Row) => ListContextGraphsPrivacy, membership: (id: string) => Promise<{ involved?: boolean; cacheable: boolean }>,
 ) {
-  let failed = false;
-  const checks = await mapContextGraphListRows(rows, async row => {
-    if (failed) return { involved: undefined, cacheable: false };
-    try {
-      return agent.curatorDidMatchesChecksumAgent(row.curator, caller)
-        ? { involved: true, cacheable: true } : await membership(row.id);
-    } catch (error) {
-      failed = true;
-      throw error;
-    }
-  });
+  const checks = await mapWithConcurrency(rows, DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_CONCURRENCY, async row =>
+    agent.curatorDidMatchesChecksumAgent(row.curator, caller)
+      ? { involved: true, cacheable: true } : membership(row.id), { stopOnError: true });
   const visible = rows.flatMap((row, index) => {
     const { involved } = checks[index]!;
     if (involved !== true && privacy(row) !== 'public') return [];
     return [involved === undefined ? row : { ...row, callerInvolved: involved }];
   });
   const listing = listingJoinStateOf(agent);
-  const result = await listing.enrich(visible, caller, DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_BUDGET_MS, scope);
+  const result = await listing.enrich(visible, caller, DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_BUDGET_MS, approved, scope);
   return { annotated: result.annotated, complete: result.complete && checks.every(check => check.cacheable) };
 }
 async function mapContextGraphListRowsSettled<T, R>(
@@ -174,7 +166,7 @@ function provenProjectedOnChainId(
 
 async function applyContextGraphListPrivacy(
   agent: DKGAgent,
-  rows: InternalContextGraphListRow[], scope: string,
+  rows: InternalContextGraphListRow[], scope: string, approved: (id: string) => string | undefined,
   opts?: { callerAgentAddress?: string | null },
 ): Promise<ListContextGraphsRow[]> {
   const scopedList = opts !== undefined;
@@ -200,7 +192,7 @@ async function applyContextGraphListPrivacy(
       .map(({ policyKnown: _policyKnown, ...row }) => row);
   }
 
-  const { annotated } = await scopedCallerRows(agent, scope, visibleRows, checksum,
+  const { annotated } = await scopedCallerRows(agent, scope, visibleRows, checksum, approved,
     row => contextGraphListRowPrivacy(row.accessPolicy), async id => ({ involved: await agent.callerIsAllowlistedAgentParticipant(id, checksum), cacheable: false }));
   return annotated.map(({ policyKnown: _policyKnown, ...row }) => row);
 }
@@ -520,7 +512,7 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
       filter,
     );
     return annotateContextGraphListRows(
-      await applyContextGraphListPrivacy(this, local, contextGraphListFilterCacheKey(filter), opts),
+      await applyContextGraphListPrivacy(this, local, contextGraphListFilterCacheKey(filter), id => this.localApprovedAgentByCG.get(id), opts),
       wireOnly,
       chainState,
       filter,
@@ -2554,7 +2546,7 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
       };
     }
 
-    const { annotated, complete } = await scopedCallerRows(this, contextGraphListFilterCacheKey(filter), rows, checksum, rowPrivacy, async id => {
+    const { annotated, complete } = await scopedCallerRows(this, contextGraphListFilterCacheKey(filter), rows, checksum, id => this.localApprovedAgentByCG.get(id), rowPrivacy, async id => {
       let usedLiveChainAuth = false;
       const read = await withBudget(
         signal => this.callerIsAllowlistedAgentParticipant(id, checksum, {

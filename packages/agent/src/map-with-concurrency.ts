@@ -9,6 +9,7 @@ export async function mapWithConcurrency<T, R>(
   items: readonly T[],
   limit: number,
   fn: (item: T, index: number) => Promise<R>,
+  options: { stopOnError?: boolean } = {},
 ): Promise<R[]> {
   if (items.length === 0) return [];
   if (!Number.isInteger(limit) || limit <= 0 || limit >= items.length) {
@@ -17,11 +18,16 @@ export async function mapWithConcurrency<T, R>(
 
   const results = new Array<R>(items.length);
   let nextIndex = 0;
+  let stopped = false;
   const worker = async (): Promise<void> => {
-    for (;;) {
+    while (!stopped) {
       const i = nextIndex++;
       if (i >= items.length) return;
-      results[i] = await fn(items[i], i);
+      try { results[i] = await fn(items[i], i); }
+      catch (error) {
+        if (options.stopOnError) stopped = true;
+        throw error;
+      }
     }
   };
   await Promise.all(Array.from({ length: limit }, () => worker()));

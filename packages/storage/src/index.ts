@@ -332,7 +332,6 @@ export {
   OxigraphStoreReadOnlyError,
   type OxigraphStoreOptions,
 } from './adapters/oxigraph-read-only.js';
-export { withWorkerReadDrain, type WorkerReadDrain } from './worker-read-drain.js';
 export { OxigraphWorkerStore } from './adapters/oxigraph-worker.js';
 export {
   BlazegraphStore,

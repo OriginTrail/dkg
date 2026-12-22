@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Worker } from 'node:worker_threads';
 import {
-  OxigraphWorkerStore, withWorkerReadDrain,
+  OxigraphWorkerStore,
   asGraphWriteRevisionSource,
   asStoreRecoveryGenerationReader,
   type Quad,
@@ -221,7 +221,7 @@ describe('OxigraphWorkerStore respawn after unexpected worker exit', () => {
   it('skips expired reads during backoff and drains a cancelled read posted to the replacement', async () => {
     const store = makeStore(path);
     const expired = new AbortController(), active = new AbortController();
-    const posted = Promise.withResolvers<unknown>(), detached = Promise.withResolvers<void>();
+    const posted = Promise.withResolvers<unknown>();
     let restore = () => {};
     try {
       await store.insert(quads(1));
@@ -234,27 +234,28 @@ describe('OxigraphWorkerStore respawn after unexpected worker exit', () => {
         restore = () => spy.mockRestore();
         return spy;
       });
-      const query = (signal: AbortSignal, workerReadDrain: import('../src/index.js').WorkerReadDrain) =>
-        store.query('ASK { GRAPH <urn:test:g> { ?s ?p ?o } }', { signal, workerReadDrain });
-      const skipped = withWorkerReadDrain(track => query(expired.signal, track));
+      const options = { withheldGraphRoots: ['urn:hidden'], maxResponseBytes: 256, waitForWorkerRetirement: true };
+      const query = (signal: AbortSignal) => store.query('ASK { GRAPH <urn:test:g> { ?s ?p ?o } }', { ...options, signal });
+      const skipped = query(expired.signal);
       expired.abort(new Error('listing expired'));
       await expect(skipped).rejects.toThrow('listing expired');
       expect(internals(store).respawnPromise).toBe(replacement);
       let retired = false;
-      const read = withWorkerReadDrain(async track => {
-        await expect(query(active.signal, track)).rejects.toThrow('listing cancelled');
-        detached.resolve();
-      }).finally(() => { retired = true; });
+      const reused = { ...options, signal: active.signal };
+      const read = store.query('ASK { GRAPH <urn:test:g> { ?s ?p ?o } }', reused).finally(() => { retired = true; });
+      reused.withheldGraphRoots.length = 0;
+      reused.maxResponseBytes = 1;
+      reused.waitForWorkerRetirement = false;
       const spy = await observe;
       const message = await posted.promise;
       expect(spy).toHaveBeenCalledOnce();
       active.abort(new Error('listing cancelled'));
-      await detached.promise;
+      expect(message).toMatchObject({ args: [expect.any(String), { withheldGraphRoots: ['urn:hidden'], maxResponseBytes: 256 }] });
       await new Promise(resolve => setImmediate(resolve));
       expect(retired).toBe(false);
       restore();
       internals(store).worker.postMessage(message);
-      await read;
+      await expect(read).rejects.toThrow('listing cancelled');
       expect(retired).toBe(true);
     } finally { restore(); await store.close().catch(() => {}); }
   }, 15_000);

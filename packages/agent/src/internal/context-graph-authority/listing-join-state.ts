@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { withWorkerReadDrain, type WorkerReadDrain } from '@origintrail-official/dkg-storage';
 import { mapWithConcurrencyAbortAndDrain } from '../../map-with-concurrency.js';
 import { runBoundedOperation } from '../../bounded-operation.js';
-import { approvalCandidate, readCandidate, APPROVED_METADATA_PENDING_JOIN_STATE, type JoinReads } from './approved-member-metadata-pending.js';
+import { approvalCandidate, readCandidate, APPROVED_METADATA_PENDING_JOIN_STATE, joinReads, type JoinQueries, type JoinReads } from './approved-member-metadata-pending.js';
 
 class JoinReadSlots {
   constructor(private readonly limit: number) {}
@@ -11,7 +10,7 @@ class JoinReadSlots {
   private active = 0;
   private readonly waiting = new Set<() => void>();
 
-  async run<T>(signal: AbortSignal, work: (tracker: WorkerReadDrain) => Promise<T>): Promise<T> {
+  async run<T>(signal: AbortSignal, work: () => Promise<T>): Promise<T> {
     signal.throwIfAborted();
     if (this.active < this.limit) this.active++;
     else {
@@ -31,7 +30,7 @@ class JoinReadSlots {
     }
     try {
       signal.throwIfAborted();
-      return await withWorkerReadDrain(work);
+      return await work();
     } finally {
       const next = this.waiting.values().next().value;
       if (next) {
@@ -47,66 +46,66 @@ type Enriched<Row> = Row & { joinState?: typeof APPROVED_METADATA_PENDING_JOIN_S
 
 export class ListingJoinState {
   private readonly slots: JoinReadSlots;
-  private readonly progress = new Map<string, { next: string; pass: symbol }>();
+  private readonly progress = new Map<string, { next: string }>();
 
-  constructor(private readonly owner: JoinReads, private readonly limit: number) {
+  constructor(private readonly queries: JoinQueries, private readonly limit: number) {
     this.slots = new JoinReadSlots(limit);
   }
 
   async enrich<Row extends ListingRow>(
-    rows: readonly Row[], caller: string, ms: number, scope = '',
+    rows: readonly Row[], caller: string, ms: number, getApprovedAgent: JoinReads['getApprovedAgent'], scope = '',
   ) {
+    const owner = joinReads(this.queries, getApprovedAgent);
     const annotated: Enriched<Row>[] = rows.slice();
     const candidates = rows.flatMap((row, index) => {
-      const approved = row.callerInvolved === false && approvalCandidate(this.owner, row.id, caller);
-      return approved ? [{ row, index, approved }] : [];
+      const approved = row.callerInvolved === false && approvalCandidate(owner, row.id, caller);
+      return approved ? [{ row, index, approved, admitted: false, pending: undefined as boolean | undefined }] : [];
     });
     if (!candidates.length) return { annotated, complete: true };
 
     // Rotate admission after an incomplete listing. Keep the output in input order.
     const key = caller.toLowerCase() + scope;
-    const pass = Symbol();
     const next = this.progress.get(key)?.next;
     const start = Math.max(0, candidates.findIndex(({ row }) => row.id === next));
     const work = candidates.slice(start).concat(candidates.slice(0, start));
-    const done = new Map<number, boolean>();
-    const admitted = new Set<number>();
+    // Install the owner once. A late admission from an older listing cannot reclaim this cursor.
+    this.progress.delete(key);
+    if (this.progress.size >= 64) this.progress.delete(this.progress.keys().next().value!);
+    const cursor = { next: work[0]!.row.id };
+    this.progress.set(key, cursor);
     try {
-      await runBoundedOperation(signal => mapWithConcurrencyAbortAndDrain(work, this.limit, async ({ row, index, approved }, i) => {
+      await runBoundedOperation(signal => mapWithConcurrencyAbortAndDrain(work, this.limit, async (item, i) => {
         if (signal.aborted) return;
         try {
-          const pending = await this.slots.run(signal, tracker => {
-            admitted.add(index);
-            // Limit retained caller/filter cursors. Later admissions supersede older passes.
-            this.progress.delete(key);
-            if (this.progress.size >= 64) this.progress.delete(this.progress.keys().next().value!);
-            this.progress.set(key, { next: work[(i + 1) % work.length]!.row.id, pass });
-            return readCandidate(this.owner, row.id, approved, signal, tracker);
+          const pending = await this.slots.run(signal, () => {
+            item.admitted = true;
+            cursor.next = work[(i + 1) % work.length]!.row.id;
+            return readCandidate(owner, item.row.id, item.approved, signal, true);
           });
-          if (!signal.aborted) done.set(index, !!pending);
+          if (!signal.aborted) item.pending = !!pending;
         } catch { /* Preserve other completed rows. */ }
       }, signal), { timeoutMs: ms, label: 'Context graph join state' });
     } catch { /* Timed-out reads retain their physical slots until retired. */ }
 
-    let complete = true;
-    for (const { row, index, approved } of candidates) {
-      if (!done.has(index) || approvalCandidate(this.owner, row.id, caller) !== approved) complete = false;
-      else if (done.get(index)) annotated[index] = { ...row, joinState: APPROVED_METADATA_PENDING_JOIN_STATE };
+    for (const item of candidates) {
+      if (approvalCandidate(owner, item.row.id, caller) !== item.approved) item.pending = undefined;
+      if (item.pending) annotated[item.index] = { ...item.row, joinState: APPROVED_METADATA_PENDING_JOIN_STATE };
     }
-    if (this.progress.get(key)?.pass === pass) {
-      if (complete) this.progress.delete(key);
-      else {
-        const unfinished = work.find(item => !admitted.has(item.index)) ?? work.find(item => !done.has(item.index));
-        if (unfinished) this.progress.set(key, { next: unfinished.row.id, pass });
-      }
-    }
+    // Prioritize work never started, then rotate among unfinished reads. A
+    // permanently slow first graph must not take the first turn on every pass.
+    const nextAttempt = work.find(item => !item.admitted)
+      ?? work.find((item, i) => i > 0 && item.pending === undefined)
+      ?? work.find(item => item.pending === undefined);
+    const complete = !nextAttempt;
+    if (nextAttempt) cursor.next = nextAttempt.row.id;
+    else if (this.progress.get(key) === cursor) this.progress.delete(key);
     return { annotated, complete };
   }
 }
 
 export function listingJoinStates(limit: number) {
-  const listings = new WeakMap<JoinReads, ListingJoinState>();
-  return (owner: JoinReads): ListingJoinState => {
+  const listings = new WeakMap<JoinQueries, ListingJoinState>();
+  return (owner: JoinQueries): ListingJoinState => {
     let listing = listings.get(owner);
     if (!listing) listings.set(owner, listing = new ListingJoinState(owner, limit));
     return listing;
