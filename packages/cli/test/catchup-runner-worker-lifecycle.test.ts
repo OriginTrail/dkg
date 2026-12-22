@@ -76,11 +76,11 @@ describe('WorkerCatchupRunner lifecycle', () => {
     expect(worker.posted).toHaveLength(1);
     expect(worker.posted[0]).toMatchObject({ type: 'run' });
 
-    await runner.close();
+    worker.emitEvent('exit', 17);
 
     const outcome = await withinTick(settled);
     expect(outcome).toBeInstanceOf(Error);
-    expect((outcome as Error).message).toContain('exited');
+    expect((outcome as Error).message).toContain('exited (code 17)');
   });
 
   it('fails a run started after the worker died instead of posting into the void', async () => {
@@ -88,7 +88,7 @@ describe('WorkerCatchupRunner lifecycle', () => {
     // per daemon, and `postMessage` to a dead worker neither throws nor
     // delivers, so without the latch every LATER subscribe hung too.
     const { runner, worker } = withWorker(() => createCatchupRunner(stubAgent));
-    await runner.close();
+    worker.emitEvent('exit', 17);
     const postedBeforeLaterRun = worker.posted.length;
 
     const later = runner.run({ contextGraphId: 'cg-later', includeSharedMemory: false })
@@ -96,7 +96,7 @@ describe('WorkerCatchupRunner lifecycle', () => {
 
     const outcome = await withinTick(later);
     expect(outcome).toBeInstanceOf(Error);
-    expect((outcome as Error).message).toContain('exited');
+    expect((outcome as Error).message).toContain('exited (code 17)');
     // …and it must not have queued work onto the dead worker.
     expect(worker.posted).toHaveLength(postedBeforeLaterRun);
   });
