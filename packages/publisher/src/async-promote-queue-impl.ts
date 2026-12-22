@@ -20,7 +20,7 @@ import { sweepPostCommitFailures } from './promote-post-commit-sweep.js';
 import { isBoundPromoteJob, snapshotPromoteRequest, claimPromoteJob } from './bound-promote-job.js';
 import { DEFAULT_PROMOTE_RETRY_TUNING } from './promote-retry-policy.js';
 import { PromoteLeaseSchedule } from './promote-lease-schedule.js';
-import { workerReads, type RecoveryWork } from './promote-worker-snapshot.js';
+import { leaseReconciliation, type RecoveryWork } from './promote-worker-snapshot.js';
 import { isAutomaticallyRecoverablePostCommitFailure, missingStorageLaneForAuthorOnlyJob, promoteFailureTransition, requiresManualInspection } from './async-promote-recovery-policy.js';
 /** RDF queue: immutable bound replay or conservative legacy recovery; one owner per assertion. */
 
@@ -337,12 +337,12 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
 
       const now = this.now();
       const { idle, checkRunning } = this.leases.plan(now, !!this.workScheduler);
-      const scan = workerReads(this.store, this.graphUri, this.leases, now, {
+      const leases = leaseReconciliation(this.store, this.graphUri, this.leases, now, {
         ...this.recovery, collect: (records, scope) => collect(records, scope === 'active' ? 'complete' : 'partial'),
       });
-      const recovered = checkRunning && (await scan.running()).changed;
+      const recovered = checkRunning && (await leases.recoverRunning()).changed;
       if (idle && !recovered) return null;
-      const { jobs, holders } = await scan.candidates();
+      const { jobs, holders } = await leases.candidates();
       const candidates = jobs.filter((j) => {
         if (!isSupportedPromoteFormat(j.formatVersion)) return false;
         if (j.state === 'queued') return true;
@@ -451,8 +451,8 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
   async recoverOnStartup(onInspection?: PromoteInspectionObserver): Promise<PromoteRecoverySummary> {
     return this.inspections.run('startup', collect => this.withMutationLock('recoverOnStartup', async () => {
       await this.ensureGraph();
-      const scan = workerReads(this.store, this.graphUri, this.leases, this.now(), { ...this.recovery, collect: records => collect(records, 'complete') });
-      return (await scan.running()).summary;
+      const leases = leaseReconciliation(this.store, this.graphUri, this.leases, this.now(), { ...this.recovery, collect: records => collect(records, 'complete') });
+      return (await leases.recoverRunning()).summary;
     }), onInspection);
   }
 

@@ -1,8 +1,8 @@
 import type { PromoteRecordInspection, PromoteJob, PromotePostCommitRecoveryEvent } from './async-promote-queue-types.js';
-import { jobSubject, PROMOTE_STATE, PROMOTE_PAYLOAD, PROMOTE_ENQUEUED_AT, literal, comparePromoteJobs, postCommitRecoveryExhaustedReason, type PromoteReadyOrder } from './async-promote-queue-utils.js';
+import { PROMOTE_STATE, PROMOTE_PAYLOAD, PROMOTE_ENQUEUED_AT, literal, comparePromoteJobs, postCommitRecoveryExhaustedReason, type PromoteReadyOrder } from './async-promote-queue-utils.js';
 import { isAutomaticallyRecoverablePostCommitFailure } from './async-promote-recovery-policy.js';
-import { assessFailures, readConsistentFailures } from './promote-worker-snapshot.js';
-import { readPromoteKeyBindings, type PromoteListingHost } from './promote-job-page.js';
+import { readReplayPage, readConsistentFailures } from './promote-replay-reader.js';
+import { type PromoteListingHost } from './promote-job-page.js';
 import type { PromoteJobCursor } from './promote-list-cursor.js';
 import { PROMOTE_POST_COMMIT_FAILURE_CODE, PROMOTE_POST_COMMIT_FAILURE_MESSAGE } from './promote-replay-safety.js';
 
@@ -39,13 +39,11 @@ export const POST_COMMIT_SWEEP_PAGE_SIZE = 50;
 export const POST_COMMIT_MARKERS = [PROMOTE_POST_COMMIT_FAILURE_CODE, JSON.stringify(PROMOTE_POST_COMMIT_FAILURE_MESSAGE).slice(1, -1)] as const;
 async function discoveryPage(host: PromoteListingHost, pageSize: number, cursor?: PromoteJobCursor) {
   const read = { cursor, pageSize };
-  const { keys, next, rows } = await readPromoteKeyBindings(host, [
+  return readReplayPage(host, [
     `?job <${PROMOTE_STATE}> ?state ; <${PROMOTE_ENQUEUED_AT}> ?enq ; <${PROMOTE_PAYLOAD}> ?payload .`,
     `VALUES ?state { "failed" }`,
     `FILTER (${POST_COMMIT_MARKERS.map(text => `CONTAINS(STR(?payload), ${literal(text)})`).join(' || ')})`,
   ], read);
-  const records = assessFailures(keys.map(key => jobSubject(key.jobId)), rows);
-  return { ...records, next };
 }
 
 export interface PostCommitSweepOps {

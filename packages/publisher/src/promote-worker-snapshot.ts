@@ -6,8 +6,8 @@ import type { PromoteJob, PromoteRecordInspection, PromoteRecoverySummary } from
 import { ACTIVE_PROMOTE_STATES, PROMOTE_PAYLOAD, PROMOTE_STATE, comparePromoteJobs,
   expectBindings, literal, jobSubject, knownPromoteJob } from './async-promote-queue-utils.js';
 
-function workerRecord(subject: string, record: Parameters<typeof assessPromoteRecord>[1]) {
-  const { matches, payloads } = assessPromoteRecord(subject, record, 'worker');
+export function workerRecord(subject: string, record: Parameters<typeof assessPromoteRecord>[1]) {
+  const { workerMatches: matches, payloads } = assessPromoteRecord(subject, record);
   const readable = payloads.map(knownPromoteJob).filter((job): job is PromoteJob => job !== null);
   const job = readable[0];
   if (matches && job) return { job, readable };
@@ -31,7 +31,7 @@ export async function readWorkerSnapshot(store: TripleStore, graphUri: string, s
   );
   // The state filter selects subjects. Inspect ALL their states, including any
   // terminal sibling, before letting either recovery or claim rewrite a row.
-  const subjects = promoteRecordTerms(expectBindings(result), 'worker');
+  const subjects = promoteRecordTerms(expectBindings(result).filter(row => row.job && row.state));
   const inspection: PromoteRecordInspection[] = [];
   const jobs: PromoteJob[] = [];
   const holders: PromoteJob[] = [];
@@ -48,50 +48,22 @@ export async function readWorkerSnapshot(store: TripleStore, graphUri: string, s
   return { inspection, jobs: jobs.sort(comparePromoteJobs), holders, recoverable: recoverable.sort(comparePromoteJobs) };
 }
 
-/** Recheck all state and payload bindings in bounded decision order under the mutation lock. */
-export async function readConsistentFailures(store: TripleStore, graph: string, ids: string[]) {
-  const subjects = ids.map(jobSubject);
-  const result = await store.query(
-    `SELECT ?job ?payload ?state WHERE { GRAPH <${graph}> {
-      VALUES ?job { ${subjects.map(id => `<${id}>`).join(' ')} }
-      OPTIONAL { ?job <${PROMOTE_STATE}> ?state }
-      OPTIONAL { ?job <${PROMOTE_PAYLOAD}> ?payload }
-    } }`,
-    controlStoreOptions('share', 'publisher.asyncPromote.recoverPostCommit.payloads'),
-  );
-  return assessFailures(subjects, expectBindings(result));
-}
-
-export function assessFailures(subjects: string[], rows: readonly Record<string, string>[]) {
-  const records = promoteRecordTerms(rows, 'replay');
-  const jobs: PromoteJob[] = [];
-  const inspection: PromoteRecordInspection[] = [];
-  for (const subject of subjects) {
-    const record = records.get(subject);
-    if (!record) continue;
-    const { job, inspection: problem } = workerRecord(subject, record);
-    if (problem) inspection.push(problem);
-    if (job?.state === 'failed') jobs.push(job);
-  }
-  return { jobs, inspection };
-}
-
 export interface RecoveryWork {
   collect?(records: readonly PromoteRecordInspection[], coverage: 'active' | 'running'): void;
   observe(job: PromoteJob): void;
   recover(job: PromoteJob, now: number): Promise<'reclaimed' | 'abandoned' | 'pending'>;
 }
 
-export function workerReads(store: TripleStore, graph: string, leases: PromoteLeaseSchedule, now: number, work: RecoveryWork) {
+export function leaseReconciliation(store: TripleStore, graph: string, leases: PromoteLeaseSchedule, now: number, work: RecoveryWork) {
   const read = async (scope: 'active' | 'running') => {
-    const finish = leases.beginRead();
     const snapshot = await readWorkerSnapshot(store, graph, scope);
     work.collect?.(snapshot.inspection, scope);
     for (const job of snapshot.jobs) work.observe(job);
-    return { snapshot, finish };
+    return snapshot;
   };
-  const scan = async (scope: 'running' | 'active') => {
-    const { snapshot, finish } = await read(scope);
+  const reconcile = async (scope: 'running' | 'active') => {
+    const finish = leases.beginRead();
+    const snapshot = await read(scope);
     const summary: PromoteRecoverySummary = { reclaimed: 0, abandoned: 0 };
     if (snapshot.inspection.length) summary.inspection = snapshot.inspection;
     let next = Infinity;
@@ -107,12 +79,12 @@ export function workerReads(store: TripleStore, graph: string, leases: PromoteLe
     return { summary, changed, snapshot };
   };
   return {
-    running: () => scan('running'),
+    recoverRunning: () => reconcile('running'),
     async candidates() {
-      const active = await scan('active');
+      const active = await reconcile('active');
       // A recovery write invalidates the claim view. A fresh read must not
       // publish a lease hint until it has itself been checked for expiry.
-      return active.changed ? (await read('active')).snapshot : active.snapshot;
+      return active.changed ? read('active') : active.snapshot;
     },
   };
 }

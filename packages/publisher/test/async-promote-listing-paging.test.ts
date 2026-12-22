@@ -953,6 +953,44 @@ describe('the post-commit sweep reads only its candidates and decides them as be
       expect(await storedAs(store, 'Y')).toMatchObject({ state: 'failed_retrying' });
     });
 
+    it.each(['discovery', 'decision'])('bounds disputed payloads and observes a conflict at %s', async phase => {
+      const raw = openStore();
+      const graph = DEFAULT_PROMOTE_CONTROL_GRAPH_URI;
+      const subject = jobSubject('disputed');
+      const alternatives = Array.from({ length: 80 }, (_, index) =>
+        serializeJobRecord(shareRow(failed('disputed', 3, { name: 'alternate-' + index, lastError: other })), graph)
+          .jobQuads.find(quad => quad.predicate === PROMOTE_PAYLOAD)!);
+      await seedShareRows(raw, [failed('disputed', 1), failed('valid', 2)]);
+      if (phase === 'discovery') await raw.insert(alternatives);
+      const sizes: number[] = [];
+      let changed = false;
+      const tapped = tapStore(raw, {
+        before: async call => {
+          if (changed || call.source !== 'publisher.asyncPromote.recoverPostCommit.payloads') return;
+          changed = true;
+          if (phase === 'discovery') await raw.delete(alternatives);
+          else await raw.insert(alternatives);
+        },
+        after: (call, result) => {
+          if (call.source?.startsWith('publisher.asyncPromote.recoverPostCommit') && result.type === 'bindings') {
+            sizes.push(result.bindings.length);
+          }
+          return result;
+        },
+      });
+      const { queue, setNow } = queueOver(tapped.store);
+      setNow(NOW + 5_000);
+      const seen: unknown[] = [];
+      const events = await queue.recoverPostCommitFailures(record => { seen.push(record); });
+      expect(changed).toBe(true);
+      expect(sizes).toEqual([2, phase === 'discovery' ? 1 : 2]);
+      expect(seen).toEqual([{ subject, reason: 'conflicting-payloads' }]);
+      expect(events.map(event => event.jobId)).toEqual(['valid']);
+      if (phase === 'decision') await raw.delete(alternatives);
+      expect(await storedAs(raw, 'disputed')).toMatchObject({ state: 'failed' });
+      expect(await storedAs(raw, 'valid')).toMatchObject({ state: 'failed_retrying' });
+    });
+
     it('inspects both payloads already present before paging and recovers the valid sibling', async () => {
       const raw = openStore();
       const graph = DEFAULT_PROMOTE_CONTROL_GRAPH_URI;

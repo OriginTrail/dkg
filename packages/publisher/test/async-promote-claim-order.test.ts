@@ -428,6 +428,34 @@ describe('claimNext store sequence', () => {
     ]);
   });
 
+  it('recovers an earlier lease before a timed-out broad read on another control graph revision', async () => {
+    const { inner, recorder } = await seeded([]);
+    const first = DEFAULT_PROMOTE_CONTROL_GRAPH_URI;
+    const second = first + ':second';
+    let now = NOW;
+    const warm = async (graphUri: string, delay: number) => {
+      await inner.insert(serializeJobRecord(row({ id: 'shared', state: 'running', leaseExpiresAt: NOW + delay }), graphUri).jobQuads);
+      const queue = new TripleStoreAsyncPromoteQueue(recorder.store, { graphUri, now: () => now });
+      queue.workScheduling.attachScheduler({ onWorkAvailable() {} });
+      expect(await queue.claimNext('watcher')).toBeNull();
+      return queue;
+    };
+    const early = await warm(first, 50);
+    const late = await warm(second, 900);
+    expect(inner.getWriteRevision(first)).toEqual(inner.getWriteRevision(second));
+    const read = inner.query.bind(inner);
+    now += 50;
+    inner.query = async (query, options) => {
+      if (options?.source === 'publisher.asyncPromote.claimNext.candidates') throw new Error('candidate timeout');
+      return read(query, options);
+    };
+    try {
+      await expect(early.claimNext('watcher')).rejects.toThrow('candidate timeout');
+      expect((await early.getStatus('shared'))?.state).toBe('queued');
+      expect((await late.getStatus('shared'))?.state).toBe('running');
+    } finally { inner.query = read; }
+  });
+
   it('does not let a second store replace the first store’s idle lease deadline at the same revision', async () => {
     const early = await seeded([{ id: 'first', state: 'running', leaseExpiresAt: NOW + 50 }]);
     const late = await seeded([{ id: 'second', state: 'running', leaseExpiresAt: NOW + 900 }]);

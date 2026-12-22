@@ -372,12 +372,12 @@ class ShareRetentionImpl implements ShareRetention {
         const startedAt = this.mono();
         b.phase = 'verify';
         const rows = expectBindings(await this.ctx.store.query(buildRetentionVerifyQuery(this.cfg.graphUri, slice.map(s => s.iri)), controlStoreOptions('share', VERIFY_SOURCE)));
-        const records = promoteRecordTerms(rows, 'retention');
+        const records = promoteRecordTerms(rows);
         const doomed: Array<{ row: SliceRow; entry: ShareRetentionJob }> = [];
         for (const c of slice) {
           const record = records.get(c.iri);
           if (!record?.payloads.size) { this.keep(b, c, keepPromoteRetention('vanished')); continue; }
-          const { single: job, matches } = assessPromoteRecord(c.iri, record, 'retention');
+          const { single: job, indexedStateMatches: matches } = assessPromoteRecord(c.iri, record);
           if (!job || job.jobId !== c.jobId || !Number.isFinite(job.updatedAt)) { this.keep(b, c, keepPromoteRetention('unreadable')); continue; }
           if (!matches) { this.keep(b, c, keepPromoteRetention('index_mismatch')); continue; }
           let decision;
