@@ -54,6 +54,7 @@ const GRAPH_REFERENCE_FILES: Readonly<Record<string, string>> = {
  */
 const SITE_FILES: Readonly<Record<string, readonly OptionsClass[]>> = {
   [`${SRC}async-promote-queue-impl.ts`]: ['control'],
+  [`${SRC}promote-worker-snapshot.ts`]: ['control'],
   [`${SRC}bound-promote-job.ts`]: ['control'],
   [`${SRC}share-reconciliation-inventory.ts`]: ['control'],
   [`${SRC}promote-job-retirement.ts`]: ['control'],
