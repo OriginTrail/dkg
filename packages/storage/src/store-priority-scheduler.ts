@@ -414,10 +414,7 @@ export class StorePriorityScheduler extends ObservableScheduler {
         'DKG_STORE_QUEUE_WAIT_TIMEOUT_MS',
         DEFAULT_STORE_QUEUE_WAIT_TIMEOUT_MS,
       );
-    // Node converts overflowing timers to 1 ms. All lanes and their consumers
-    // must see the same usable wait, including the VM admission lock.
-    // Node truncates in-range fractions. Check the original upper bound
-    // first so MAX_NODE_TIMER_DELAY_MS + 0.5 still takes the safe fallback.
+    // Truncate like Node, but check for overflow first to avoid a 1 ms timer.
     const delay = Number.isFinite(waitMs) && waitMs >= 1 && waitMs <= MAX_NODE_TIMER_DELAY_MS
       ? Math.trunc(waitMs) : waitMs;
     const resolvedQueueWaitTimeoutMs = resolveNodeTimerDelayMs(delay, DEFAULT_STORE_QUEUE_WAIT_TIMEOUT_MS);
