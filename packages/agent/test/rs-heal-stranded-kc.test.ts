@@ -1,3 +1,4 @@
+import { VmRegistrationHints } from '../src/internal/vm-registration-hints.js';
 import { AgentWorkLifetime } from '../src/agent-work-lifetime.js';
 /**
  * RS-heal content-binding GATE.
@@ -115,6 +116,7 @@ function makeAgentLike(store: OxigraphStore): unknown {
     config: { nodeRole: 'edge' },
     contextGraphBindingState: new ContextGraphBindingState(),
     // Object.create(DKGAgent.prototype) bypasses class field initializers.
+    vmRegistrationHints: new VmRegistrationHints(DKGAgent.VM_RECONCILE_UNBOUND_BATCH_SIZE),
     // This synthetic bound-graph fixture has no local-create provenance.
     localContextGraphProvenance: { hasLocalCreate: () => false },
     rsHealCursorByCg: new Map<string, string>(),

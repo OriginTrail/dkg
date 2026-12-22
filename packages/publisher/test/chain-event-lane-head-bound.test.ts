@@ -229,7 +229,7 @@ describe('chain event lane head bound', () => {
 
     expect(filters.map((f) => [f.eventTypes, f.fromBlock, f.toBlock])).toEqual([
       [['NameClaimed', 'ContextGraphCreated'], 49_501, 50_000],
-      [['KnowledgeAssetRegisteredToContextGraph'], 49_501, 50_000],
+      [['KnowledgeAssetRegisteredToContextGraph'], 49_501 - 64, 50_000],
     ]);
     expect(cursor.saved).toEqual([50_000]);
   });

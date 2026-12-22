@@ -229,6 +229,10 @@ export function isContextGraphSubscriptionPersistenceTargetCurrent(
     && snapshot.subscribed === current.subscribed && snapshot.coreHosted === current.coreHosted;
 }
 
+export function isProcessLocalSubscription(sub: ContextGraphSub | undefined): boolean {
+  return sub?.syncMode === 'on-demand' && sub.coreHosted !== true;
+}
+
 /**
  * Canonical durable projection for live Context Graph subscription state.
  *
@@ -244,7 +248,7 @@ export function projectContextGraphSubscriptionPersistence(input: {
   preserveInactiveIntent?: boolean;
 }): ContextGraphSubscriptionPersistenceProjection {
   const sub = input.subscription;
-  if (sub?.syncMode === 'on-demand' && sub.coreHosted !== true) {
+  if (isProcessLocalSubscription(sub)) {
     return { action: 'skip', persistMemberIntent: false };
   }
   if (!sub?.subscribed && !sub?.coreHosted) {

@@ -25,8 +25,17 @@ export function finalizedTargetPlan(
   return { targets, reverseBindingTargets };
 }
 
+export function finalizedBatchReader(reader: ContextGraphAuthorityIndexRevisionReader) {
+  const legacy = reader.resolveFinalizedContextGraphAuthoritySnapshotsByNameHashes;
+  if (reader.readFinalizedNameBatch) return reader.readFinalizedNameBatch.bind(reader);
+  if (!legacy) return undefined;
+  return async (names: readonly string[], options?: ContextGraphAuthorityReadOptions) => ({
+    snapshots: await legacy.call(reader, names, options),
+  });
+}
+
 export function projectFinalizedTargets(
-  plan: ReturnType<typeof finalizedTargetPlan>, snapshots: ReadonlyMap<string, ContextGraphAuthoritySnapshot>,
+  plan: ReturnType<typeof finalizedTargetPlan>, { snapshots, throughBlock }: { snapshots: ReadonlyMap<string, ContextGraphAuthoritySnapshot>; throughBlock?: number },
 ): FinalizedContextGraphAuthorityTargetsResolutionV1 {
   for (const { contextGraphId, expectedNameHash } of plan.reverseBindingTargets) {
     const finalizedSnapshot = snapshots.get(expectedNameHash);
@@ -34,7 +43,7 @@ export function projectFinalizedTargets(
       kind: 'resolved-snapshot', expectedNameHash, expectedOnChainId: BigInt(finalizedSnapshot.contextGraphId), finalizedSnapshot,
     }));
   }
-  return { kind: 'finalized-index', targets: plan.targets };
+  return { kind: 'finalized-index', targets: plan.targets, throughBlock };
 }
 
 /** An explicit local-read capability; no normal-reader fallback or circuit policy. */
@@ -48,5 +57,5 @@ export async function peekFinalizedTargets(
     plan.reverseBindingTargets.map(target => target.expectedNameHash), options,
   );
   options.signal?.throwIfAborted();
-  return snapshots === undefined ? undefined : projectFinalizedTargets(plan, snapshots);
+  return snapshots === undefined ? undefined : projectFinalizedTargets(plan, { snapshots });
 }

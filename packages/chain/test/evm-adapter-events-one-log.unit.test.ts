@@ -323,7 +323,20 @@ describe('listenForEvents over the one log', () => {
     );
     expect(liveScans).toEqual([]);
     expect(events).toHaveLength(1);
-    expect((events[0] as { data: { kaId: string } }).data.kaId).toBe('900');
+    expect(events[0]).toMatchObject({ data: { kaId: '900', blockHash: hash(60), logIndex: 0 } });
+    adapter.destroy();
+  });
+
+  it('carries the live registration block hash and RPC index when the index has no coverage', async () => {
+    const { adapter } = makeAdapter(undefined);
+    const { topics, data } = registrationRow(60, 7n, 900n);
+    adapter.readContractWith = async () => [{ topics, data, blockNumber: 60, blockHash: hash(61),
+      transactionHash: hash(62), index: 3, transactionIndex: 1 }];
+    try {
+      const events = await collect(adapter, ['KnowledgeAssetRegisteredToContextGraph'], 10, 100);
+      expect(events).toMatchObject([{ data: { contextGraphId: '7', kaId: '900', txIndex: 1,
+        blockHash: hash(61), logIndex: 3 } }]);
+    } finally { adapter.destroy(); }
   });
 
   it('falls back to the live scan when coverage is short of the asked range', async () => {

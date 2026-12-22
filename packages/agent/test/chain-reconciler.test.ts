@@ -985,6 +985,38 @@ describe('reconcileContextGraph — sweep', () => {
 });
 
 describe('VmReconcileDispatcher scheduling', () => {
+  it('retries pending ordinals after a head-block timeout and returns to idle', async () => {
+    const state = createCursorState(0);
+    let reads = 0;
+    let passes = 0;
+    const { deps } = makeDeps({
+      getKCCount: async () => { passes++; return 1; },
+      getHeadBlock: async () => {
+        if (++reads === 1) throw new Error('timeout');
+        return 100;
+      },
+      reconcileOrdinal: async () => ({ status: 'reconciled', blockNumber: 10 }),
+    });
+    const runtime = new VmReconcileSchedulingRuntime(
+      key => reconcileContextGraph(deps, state, key, 1n), () => undefined,
+      { pendingLive: result => result.pending > 0 },
+    );
+    runtime.triggerLive('cg');
+    await runtime.waitForIdle();
+    expect(state.watermark).toBe(0);
+    expect(passes).toBe(1);
+    runtime.revisitLiveOnly(['cg'], new Set(), () => false);
+    await runtime.waitForIdle();
+    expect(state.watermark).toBe(1);
+    expect(passes).toBe(2);
+    runtime.revisitLiveOnly(['cg'], new Set(), () => false);
+    await runtime.waitForIdle();
+    expect(passes).toBe(2);
+    expect(reads).toBe(2);
+    expect(state.watermark).toBe(1);
+    await runtime.close();
+  });
+
   it('places a self-scheduled next slice behind context graphs already waiting', async () => {
     const observed: string[] = [];
     let scheduler!: VmReconcileDispatcher<void>;

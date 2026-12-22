@@ -1466,9 +1466,7 @@ export interface ContextGraphAuthorityReadOptions extends ChainReadOptions, Pick
    * statement of each member. Every other reader ignores this and no other read
    * reports it.
    */
-  onContextGraphAuthorityProjectionServed?: (
-    evidence: ContextGraphAuthorityProjectionServedEvidence,
-  ) => void;
+  onContextGraphAuthorityProjectionServed?: (evidence: ContextGraphAuthorityProjectionServedEvidence) => void;
 }
 
 /**
@@ -2511,11 +2509,11 @@ export interface ChainAdapter extends MarketplaceCapability {
    * key (Phase B). It is the on-chain "head" for a CG: a node has reconciled
    * up to ordinal `N` means it has promoted the first `N` registered KAs.
    *
-   * Returns `0n` for a CG with no registered KAs (or an unknown CG — the
-   * Solidity default-zero array length). Optional so non-V10 / no-chain
-   * adapters can omit the surface.
+   * Returns `0n` for an empty or unknown CG. Optional on non-V10 adapters.
    */
   getContextGraphKCCount?(contextGraphId: bigint): Promise<bigint>;
+  /** Inventory at an explicit registration block or later confirmed tip. */
+  getContextGraphKCCountAtBlock?(contextGraphId: bigint, block: number, registration?: import('./registration-count-policy.js').RegistrationCountPolicy): Promise<bigint>;
 
   /**
    * The `kaId` registered at ordinal `index` within `contextGraphId`, sourced

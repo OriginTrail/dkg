@@ -996,16 +996,14 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
     rawNameHashes: readonly string[],
     options: ContextGraphAuthorityReadOptions,
     operationLabel = 'resolveFinalizedContextGraphAuthoritySnapshotsByNameHashes',
-  ): Promise<ReadonlyMap<string, ContextGraphAuthoritySnapshot>> => {
+  ): Promise<import('./context-graph-authority-index-reader.js').FinalizedNameSnapshots> => {
     const nameHashes = snapshotAuthorityNameHashTargetsV1(rawNameHashes);
     options.signal?.throwIfAborted();
-    if (nameHashes.length === 0) return new Map();
-    return readFinalizedProjection(
-      operationLabel,
-      options,
-      (projection) => projectAuthoritySnapshotsByNameHashesV1(nameHashes, projection),
-      finalizedNameAbsenceAdmission(operationLabel, options),
-    );
+    if (nameHashes.length === 0) return { snapshots: new Map() };
+    return readFinalizedProjection(operationLabel, options, projection => {
+      const { complete, value } = projectAuthoritySnapshotsByNameHashesV1(nameHashes, projection);
+      return { complete, value: { snapshots: value, throughBlock: projection.finalized.number } };
+    }, finalizedNameAbsenceAdmission(operationLabel, options));
   };
 
   return Object.freeze({
@@ -1251,18 +1249,19 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
     ): Promise<ContextGraphAuthoritySnapshot | null> {
       const nameHashes = snapshotAuthorityNameHashTargetsV1([nameHash]);
       if (nameHashes.length === 0) return null;
-      const snapshots = await resolveFinalizedSnapshotsByNameHashes(
-        nameHashes,
-        options,
+      const { snapshots } = await resolveFinalizedSnapshotsByNameHashes(
+        nameHashes, options,
         'resolveFinalizedContextGraphAuthoritySnapshotByNameHash',
       );
       return snapshots.get(nameHashes[0]!) ?? null;
     },
-    resolveFinalizedContextGraphAuthoritySnapshotsByNameHashes(
+    readFinalizedNameBatch: (names: readonly string[], options: ContextGraphAuthorityReadOptions = {}) =>
+      resolveFinalizedSnapshotsByNameHashes(names, options),
+    async resolveFinalizedContextGraphAuthoritySnapshotsByNameHashes(
       nameHashes: readonly string[],
       options: ContextGraphAuthorityReadOptions = {},
     ): Promise<ReadonlyMap<string, ContextGraphAuthoritySnapshot>> {
-      return resolveFinalizedSnapshotsByNameHashes(nameHashes, options);
+      return (await resolveFinalizedSnapshotsByNameHashes(nameHashes, options)).snapshots;
     },
     async peekFinalizedContextGraphAuthoritySnapshotsByNameHashes(
       nameHashes: readonly string[],

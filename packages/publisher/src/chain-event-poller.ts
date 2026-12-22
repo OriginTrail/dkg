@@ -1,5 +1,5 @@
 import { fullHistoryCursorPolicy, liveTailCursorPolicy } from './chain-event-cursor-policy.js';
-import { prepareCollectionUpdateEvent, type NormalizedCollectionUpdateEvent } from './chain-event-boundary.js';
+import { prepareCollectionUpdateEvent, prepareRegistrationEvent, type PreparedRegistration, type NormalizedCollectionUpdateEvent } from './chain-event-boundary.js';
 import {
   withRpcRequestContext,
   type KnowledgeAssetUpdateIdentity,
@@ -86,14 +86,7 @@ export type OnProfileEvent = (info: {
  * (the event does not carry the per-CG ordinal), so a missed event is
  * harmless — the periodic/startup sweep fills it in.
  */
-export type OnKARegisteredToContextGraph = (info: {
-  contextGraphId: string;
-  kaId: bigint;
-  txHash: string;
-  txIndex?: number;
-  blockNumber: number;
-  signal?: AbortSignal;
-}) => Promise<void>;
+export type OnKARegisteredToContextGraph = (info: PreparedRegistration & { signal?: AbortSignal }) => Promise<void>;
 
 /**
  * Callback for `KnowledgeAssetCreated` events — OT-RFC-43 Option-1 allocator
@@ -372,7 +365,14 @@ export class ChainEventPoller {
         eventTypes: () => ['KnowledgeAssetRegisteredToContextGraph'],
         cursorPolicy: () => liveTailCursorPolicy({ legacyAggregateCursor: true }),
         cadenceMs: this.intervalMs,
-        dispatch: (event, ctx, signal) => this.handleKARegistered(event, ctx, signal),
+        // Live-head fallback may already have advanced past a replacement.
+        // A transaction can register multiple KAs even without log indices.
+        replayLookbackBlocks: 64,
+        prepare: (event) => {
+          const { registration, replayKey } = prepareRegistrationEvent(event);
+          return { event, replayKey,
+            dispatch: (ctx, signal) => this.handleKARegistered(registration, ctx, signal) };
+        },
       },
       {
         name: 'collectionUpdates',
@@ -575,20 +575,12 @@ export class ChainEventPoller {
   }
 
   private async handleKARegistered(
-    event: ChainEvent,
+    event: PreparedRegistration,
     ctx: OperationContext,
     signal?: AbortSignal,
   ): Promise<void> {
     if (!this.onKARegisteredToContextGraph) return;
-    const { data } = event;
-    const contextGraphId = String(data['contextGraphId'] ?? '');
-    const kaId = BigInt((data['kaId'] as string) ?? '0');
-    const txHash = String(data['txHash'] ?? '');
-    const rawTxIndex = data['txIndex'];
-    const txIndex = typeof rawTxIndex === 'number' && Number.isFinite(rawTxIndex) && rawTxIndex >= 0
-      ? rawTxIndex
-      : undefined;
-
+    const { contextGraphId, kaId } = event;
     if (!contextGraphId || kaId === 0n) return;
 
     this.log.info(ctx,
@@ -596,14 +588,7 @@ export class ChainEventPoller {
     );
 
     try {
-      await this.onKARegisteredToContextGraph({
-        contextGraphId,
-        kaId,
-        txHash,
-        txIndex,
-        blockNumber: event.blockNumber,
-        signal,
-      });
+      await this.onKARegisteredToContextGraph({ ...event, signal });
     } catch (err) {
       if (signal?.aborted) throw signal.reason;
       this.log.warn(ctx, `onKARegisteredToContextGraph callback failed: ${err instanceof Error ? err.message : String(err)}`);

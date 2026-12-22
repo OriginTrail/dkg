@@ -39,3 +39,30 @@ export function prepareCollectionUpdateEvent(incoming: ChainEvent): { readonly e
     data.merkleRoot,
   ].map((part) => String(part ?? '')).join('\0') };
 }
+
+export interface PreparedRegistration {
+  readonly contextGraphId: string;
+  readonly kaId: bigint;
+  readonly blockHash?: string;
+  readonly blockNumber: number;
+  readonly txHash: string;
+  readonly txIndex?: number;
+}
+
+/** Bind a callback and replay identity to the same registration, including its fork. */
+export function prepareRegistrationEvent(event: ChainEvent) {
+  const { blockNumber, data } = event;
+  const { blockHash, logIndex, txIndex } = data;
+  const registration: PreparedRegistration = {
+    blockNumber,
+    ...(typeof blockHash === 'string' && blockHash ? { blockHash: blockHash.toLowerCase() } : {}),
+    contextGraphId: String(data.contextGraphId ?? ''),
+    kaId: BigInt(String(data.kaId ?? '0')),
+    txHash: String(data.txHash ?? ''),
+    txIndex: typeof txIndex === 'number' && Number.isFinite(txIndex) && txIndex >= 0 ? txIndex : undefined,
+  };
+  const replayKey = JSON.stringify([blockNumber, typeof blockHash === 'string' ? blockHash.toLowerCase() : null,
+    registration.txHash.toLowerCase(), typeof logIndex === 'number' ? logIndex : null,
+    registration.contextGraphId, registration.kaId.toString()]);
+  return { event, registration, replayKey };
+}

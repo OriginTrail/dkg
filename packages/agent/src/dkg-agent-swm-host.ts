@@ -1,3 +1,4 @@
+import { handoffRegistration } from './internal/vm-registration-hints.js';
 import { type VmRecoveryExecutionEntry, type VmRecoveryTurnDecision, type VmRecoveryRotationTarget } from './vm-recovery-rotation-policy.js';
 import type { SwmHostCatchupOptions, SwmHostCatchupResult, SwmHostCatchupEntryReport, SwmConnectedHostCatchupOptions, SwmConnectedHostCatchupResult } from './swm/host-catchup-types.js';
 // SPDX-License-Identifier: Apache-2.0
@@ -556,6 +557,7 @@ import type { CuratorPeerIdsResolution } from './dkg-agent-lifecycle.js';
 import type {
   ContextGraphBindingTarget,
 } from './context-graph-binding-state.js';
+import { VmInventoryPass, snapshotVmCursor, publishVmCursor } from './internal/vm-registration-inventory.js';
 import { resolveExactBatchStreamEnabled, resolveVmReconcilerEnabled } from './sync/backpressure.js';
 import { mapWithConcurrencyDrained } from './map-with-concurrency.js';
 import { VM_RECOVERY_SYNC_PRIORITY } from './sync/catchup-policy.js';
@@ -613,7 +615,7 @@ type VmReconcileSelectedTarget = VmReconcileTargetBase & {
 type VmReconcileTarget = VmReconcileSubscriptionTarget | VmReconcileSelectedTarget;
 type FinalizedVmReconcileBinding =
   | { kind: 'legacy-current' }
-  | { kind: 'absent' }
+  | { kind: 'absent'; throughBlock?: number }
   | { kind: 'resolved'; nameHash: string; onChainId: string; onChainCgId: bigint };
 
 function requireVmReconcileDeploymentId(value: unknown): string {
@@ -636,7 +638,7 @@ function vmReconcileDeploymentMatches(value: unknown, expected: string): boolean
 type VmReconcileExecution = {
   identityCursor: CursorState;
   persistWatermark: (localCgId: string, watermark: number) => void;
-  /** Observation only; forwarded to the engine's pass-timing hook. */
+  inventory: VmInventoryPass;
   observePassTimings?: ChainReconcilerDeps['observePassTimings'];
   /** Told of the chain reads that fail where the pass goes on without them. */
   refusedReads?: VmReconcileRefusedSliceReads;
@@ -3261,18 +3263,15 @@ export class SwmHostModeMethods extends DKGAgentBase {
    *  1. The on-chain id is already bound to a local CG → trigger its reconcile
    *     (when subscribed or core-hosted).
    *  2. A known reverse-binding candidate matches the id → schedule its existing
-   *     revalidation path. Unknown ids cause no unbound store lookups; the
-   *     bounded periodic safety net resolves pre-subscribed public graphs.
-   *
-   * Best-effort and idempotent: a missed nudge heals on the periodic sweep.
-   * Returns the local CG id that was reconciled, or null if none matched.
+   *     revalidation path. Unknown IDs are hints for bounded discovery on
+   *     a later timer tick, including registrations replayed during startup.
    */
   async handleKARegisteredNudge(
     this: DKGAgent,
     onChainId: string,
     kaId: bigint,
     ctx: OperationContext,
-    signal?: AbortSignal,
+    signal?: AbortSignal, blockNumber?: number, blockHash?: string,
   ): Promise<string | null> {
     signal?.throwIfAborted();
     const lifecycleGeneration = this.workLifetime.generation;
@@ -3286,38 +3285,28 @@ export class SwmHostModeMethods extends DKGAgentBase {
     try { targetOnChain = BigInt(onChainId); } catch { targetOnChain = null; }
 
     const localCgId = targetOnChain === null ? null : this.resolveLocalCgIdByOnChainId(targetOnChain);
-    if (!localCgId) {
-      // Reverse candidates are in-memory scheduling hints. Do not resolve
-      // every unbound subscription for an unrelated live registration.
-      if (targetOnChain !== null) {
-        for (const [lcg, sub] of this.subscribedContextGraphs) {
-          if (!isLifecycleCurrent()) return null;
-          if (
-            sub.subscribed
-            && this.contextGraphBindingState.matchesReverseCandidate(
-              lcg,
-              sub,
-              targetOnChain.toString(),
-            )
-          ) {
-            // Candidate equality is only a scheduling hint. The dispatched VM
-            // target resolver re-enumerates the name hash before any chain/store
-            // use, so an appended duplicate still fails closed.
-            this.log.info(
-              ctx,
-              `Phase B: KACG nudge cg=${onChainId} ka=${kaId} -> schedule reverse-candidate revalidation for "${lcg}"`,
-            );
-            if (this.vmReconcileScheduling && isLifecycleCurrent()) {
-              signal?.throwIfAborted();
-              void this.vmReconcileScheduling.triggerLive(lcg);
-            }
-            return lcg;
-          }
-
-        }
+    const reverse: string[] = [];
+    if (targetOnChain !== null) {
+      for (const [id, row] of this.subscribedContextGraphs) {
+        if (id !== localCgId && row.subscribed
+          && this.contextGraphBindingState.matchesReverseCandidate(id, row, String(targetOnChain))) reverse.push(id);
       }
-      return null; // chain replay hasn't resolved the cleartext CG yet; periodic sweep is the safety net
+      const live = localCgId && this.isLiveOnlyVmTarget?.(localCgId);
+      if (!localCgId || live || reverse.length) this.vmRegistrationHints?.observe(
+        String(targetOnChain), blockNumber, live ? localCgId : undefined, { kaId, blockHash });
     }
+    const nudge = (kind: 'bound' | 'reverse', key: string) => {
+      if (!this.vmReconcileScheduling || !isLifecycleCurrent()) return;
+      signal?.throwIfAborted();
+      const request = handoffRegistration(this.vmRegistrationHints, kind, key, String(targetOnChain), { source: 'event', block: blockNumber });
+      if (!request) return;
+      if (request.discovery) this.vmReconcileScheduling.triggerLive(key, request.discovery);
+      else this.vmReconcileScheduling.triggerLive(key);
+    };
+    // Candidate equality only schedules revalidation. Hosted namespaces cannot
+    // consume an on-demand subscription's independent retry.
+    for (const id of reverse) nudge('reverse', id);
+    if (!localCgId) return reverse[0] ?? null;
 
     const sub = this.subscribedContextGraphs.get(localCgId);
     // Populate VM for CGs we member-subscribe to OR (Phase D) public CGs this
@@ -3326,13 +3315,14 @@ export class SwmHostModeMethods extends DKGAgentBase {
     this.log.info(ctx, `Phase B: KACG nudge cg=${onChainId} ka=${kaId} -> reconcile "${localCgId}"`);
     if (this.vmReconcileScheduling && isLifecycleCurrent()) {
       signal?.throwIfAborted();
-      void this.vmReconcileScheduling.triggerLive(localCgId);
+      if (reverse.length && !this.isLiveOnlyVmTarget?.(localCgId)) this.vmReconcileScheduling.triggerLive(localCgId);
+      else nudge('bound', localCgId);
       // Core-hosted rows are keyed by the SWM namespace of their ACK copies,
       // so one on-chain graph can have several; each promotes its own copies.
       for (const [otherCgId, other] of this.subscribedContextGraphs) {
         if (otherCgId === localCgId || other.coreHosted !== true) continue;
         if (other.onChainId !== targetOnChain?.toString()) continue;
-        void this.vmReconcileScheduling.triggerLive(otherCgId);
+        this.vmReconcileScheduling.triggerLive(otherCgId);
       }
     }
     return localCgId;
@@ -4261,10 +4251,17 @@ export class SwmHostModeMethods extends DKGAgentBase {
     let scheduling = this.vmReconcileScheduling;
     if (!scheduling) {
       scheduling = new VmReconcileSchedulingRuntime(
-        (localCgId, source) => this.executeVmReconcileForCg(localCgId, source),
+        async (localCgId, source) => {
+          const row = this.subscribedContextGraphs.get(localCgId);
+          const result = await this.executeVmReconcileForCg(localCgId, source);
+          if (row && result.onChainId && this.isLiveOnlyVmTarget?.(localCgId)) {
+            this.vmRegistrationHints?.progress(localCgId, row, result.onChainId,
+              result.unresolvedOrdinals > 0 || result.headOrdinal > result.watermarkAfter);
+          }
+          return result;
+        },
         (localCgId, err) => {
-          // Retired name-hash id: not a failure, nothing retries it
-          // (see supersedingContextGraphIdFor).
+          // Retired name-hash ids have no further retries.
           const supersedingId = this.supersedingContextGraphIdFor?.(localCgId);
           if (supersedingId) {
             this.log.debug(
@@ -4273,8 +4270,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
             );
             return;
           }
-          // Reported where the graph was parked (executeVmReconcileForCg): it
-          // is asked again shortly and does not wait for the sweep.
+          // Parked graphs already have a short retry scheduled.
           if (
             err instanceof VmReconcileReadAuthorityUnansweredError
             || err instanceof VmReconcileLocalRpcRefusalError
@@ -4286,6 +4282,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
           );
         },
         {
+          retainLive: id => this.isLiveOnlyVmTarget(id),
           concurrency: DKGAgentBase.VM_RECONCILE_CONCURRENCY,
           pauses: vmReconcilePausesFor(this),
           maxPending: DKGAgentBase.VM_RECONCILE_QUEUE_MAX_PENDING,
@@ -4389,15 +4386,18 @@ export class SwmHostModeMethods extends DKGAgentBase {
       // Reconcile on a private cursor snapshot. The caller-facing abort race may
       // finish before an adapter physically settles; a stale continuation must
       // never mutate the live cursor or persist a watermark into a new binding.
-      const workingCursor: CursorState = {
-        watermark: target.cursor.watermark,
-        ahead: new Map(target.cursor.ahead),
-        scanOrdinal: target.cursor.scanOrdinal,
-      };
+      const workingCursor = snapshotVmCursor(target.cursor);
       let pendingWatermark: number | undefined;
       let result: VmReconcileEngineResult;
       let engineTimings: ReconcilePassTimings | undefined;
       const refusedReads = new VmReconcileRefusedSliceReads();
+      const inventory = new VmInventoryPass({
+        working: workingCursor,
+        id: target.onChainCgId, localId: localCgId, chain: this.chain, hints: this.vmRegistrationHints,
+        depth: DKGAgentBase.VM_RECONCILE_CONFIRMATION_DEPTH,
+        fence: () => { if (!isTargetCurrent()) throw new VmReconcileQueueClosedError(); },
+        headFailed: error => refusedReads.headBlockFailed(error),
+      });
       try {
         result = await reconcileContextGraph(
           this.createVmReconcileDeps(
@@ -4406,7 +4406,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
             target,
             lifecycleSignal,
             {
-              identityCursor: target.cursor,
+              identityCursor: target.cursor, inventory,
               persistWatermark: (_lcg, watermark) => { pendingWatermark = watermark; },
               observePassTimings: (timings) => { engineTimings = timings; },
               refusedReads,
@@ -4422,12 +4422,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
         // the retry neither re-verifies settled ordinals nor restarts the
         // slice. The watermark and its persistence stay with a successful pass.
         if (isTargetCurrent()) {
-          for (const [heldOrdinal, observedBlock] of workingCursor.ahead) {
-            if (heldOrdinal >= target.cursor.watermark && !target.cursor.ahead.has(heldOrdinal)) {
-              target.cursor.ahead.set(heldOrdinal, observedBlock);
-            }
-          }
-          target.cursor.scanOrdinal = Math.max(target.cursor.watermark, workingCursor.scanOrdinal);
+          inventory.assertCurrent();
+          publishVmCursor(target.cursor, workingCursor, false);
         }
         throw err;
       }
@@ -4444,6 +4440,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       }
       let watermarkMs = 0;
       if (pendingWatermark !== undefined) {
+        inventory.assertCurrent();
         const watermarkStartedAt = performance.now();
         await this.persistVmReconcileWatermark(
           localCgId,
@@ -4453,10 +4450,10 @@ export class SwmHostModeMethods extends DKGAgentBase {
         watermarkMs = performance.now() - watermarkStartedAt;
         if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
       }
-      target.cursor.watermark = workingCursor.watermark;
-      target.cursor.ahead = new Map(workingCursor.ahead);
-      target.cursor.scanOrdinal = workingCursor.scanOrdinal;
+      inventory.assertCurrent();
+      publishVmCursor(target.cursor, workingCursor, true);
       const response = this.toContextGraphReconcileResult(localCgId, source, target, result);
+      inventory.committed(response.status === 'current' && !result.pending);
       this.emitVmReconcileTelemetry(localCgId, target, result, response.status);
       observeVmRecoveryTiming(() => {
         const timings = engineTimings;
@@ -4641,7 +4638,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       );
       if (finalized.kind === 'absent') {
         if (acceptedUnregistered) throw new ContextGraphNotFoundError(localCgId);
-        throw new ContextGraphNameAbsentError(localCgId);
+        throw new ContextGraphNameAbsentError(localCgId, finalized.throughBlock);
       }
       if (finalized.kind === 'legacy-current' && acceptedUnregistered) {
         throw new ContextGraphNotFoundError(localCgId);
@@ -4763,25 +4760,20 @@ export class SwmHostModeMethods extends DKGAgentBase {
     const indexReader = this.chain.contextGraphAuthorityIndexRevisionReader;
     if (indexReader === undefined) return { kind: 'legacy-current' };
     try {
-      // Reconciliation reads the same finalized authority index as the catalog
-      // refresh pass, so it shares the one governor rather than opening a
-      // second ungoverned lane into the pool. A reconcile deferred by an open
-      // circuit is retried by the queue's own cadence, so failing closed here
-      // costs a pass, not a binding.
+      // A deferred authority read keeps the registration pending for the next turn.
       return await this.rfc64AuthorityReadCoordinatorV1.run(
         signal,
         async (readSignal, evidence) => {
           const resolution = await raceVmReconcileAbort(
             this.resolveFinalizedContextGraphAuthorityTargetsV1(
-              [localCgId],
-              evidence.agentResolverReadOptions(readSignal),
+              [localCgId], evidence.agentResolverReadOptions(readSignal),
             ),
             signal,
           );
           if (!isCurrent()) throw new VmReconcileQueueClosedError();
           if (resolution.kind === 'legacy-current') return resolution;
           const target = resolution.targets.get(localCgId);
-          if (target === undefined) return { kind: 'absent' as const };
+          if (target === undefined) return { kind: 'absent' as const, throughBlock: resolution.throughBlock };
           let snapshot: ContextGraphAuthoritySnapshot;
           if (target.kind === 'resolved-snapshot') {
             snapshot = target.finalizedSnapshot;
@@ -5030,8 +5022,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
     localCgId: string,
     lifecycleGeneration: number,
     target: VmReconcileTarget,
-    signal?: AbortSignal,
-    execution?: VmReconcileExecution,
+    signal: AbortSignal | undefined,
+    execution: VmReconcileExecution,
   ): ChainReconcilerDeps {
     const capturedCursor = execution?.identityCursor ?? target.cursor;
     const refusedReads = execution?.refusedReads;
@@ -5048,28 +5040,12 @@ export class SwmHostModeMethods extends DKGAgentBase {
       signal,
     );
     return {
-      getKCCount: async (cg) => {
-        const head = Number(await this.chain.getContextGraphKCCount!(cg));
-        if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
-        if (!Number.isSafeInteger(head) || head < 0) {
-          throw new Error(`Invalid on-chain KC count for context graph "${localCgId}": ${head}`);
-        }
-        return head;
-      },
+      getKCCount: cg => execution.inventory.read(cg),
+      completionBlock: block => execution.inventory.completionBlock(block),
       getHeadBlock: async () => {
-        // Capability-absent chains disable the reorg gate; transient RPC
-        // failures still throw so the durable watermark cannot advance.
-        if (typeof this.chain.getBlockNumber !== 'function') return undefined;
-        let headBlock: number;
-        try {
-          headBlock = await this.chain.getBlockNumber();
-        } catch (err) {
-          // The engine holds the watermark and ends the slice; its pass is told why.
-          refusedReads?.headBlockFailed(err);
-          throw err;
-        }
+        const head = await execution.inventory.head();
         if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
-        return headBlock;
+        return head;
       },
       reconcileOrdinal: (lcg, ocg, ordinal, headBlock, context) =>
         this.reconcileChainOrdinal(lcg, ocg, ordinal, headBlock, {
@@ -5117,12 +5093,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       isTargetCurrent: () => isTargetCurrent(),
       persistWatermark: (lcg, watermark) => {
         if (!isTargetCurrent()) return;
-        if (execution) execution.persistWatermark(lcg, watermark);
-        else void this.persistVmReconcileWatermark(
-          lcg,
-          watermark,
-          target,
-        );
+        execution.persistWatermark(lcg, watermark);
       },
       confirmationDepth: DKGAgentBase.VM_RECONCILE_CONFIRMATION_DEPTH,
       log: (msg) => this.log.info(createOperationContext('system'), msg),
@@ -5790,10 +5761,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
 
   closeVmReconcileRotationState(this: DKGAgent): void {
     this.vmReconcileRotationClosed = true;
+    this.vmRegistrationHints?.restart();
     this.vmReconcileScheduling?.resetSweep();
-    // Some lifecycle tests intentionally construct a narrow partial agent
-    // without running the base constructor. Shutdown must remain best-effort
-    // for that supported test seam and never mask later teardown failures.
     this.vmReconcileRotationPolicy?.clear();
     this.vmReconcileTransportBudgetPolicy?.clear();
     this.vmReconcileStreamSetbackPolicy?.clear();

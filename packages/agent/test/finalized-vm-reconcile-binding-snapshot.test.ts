@@ -31,7 +31,7 @@ const ON_CHAIN_ID = 77n;
 
 type FinalizedVmReconcileBinding =
   | { kind: 'legacy-current' }
-  | { kind: 'absent' }
+  | { kind: 'absent'; throughBlock?: number }
   | { kind: 'resolved'; nameHash: string; onChainId: string; onChainCgId: bigint };
 
 /** Public method graph exercised here; the fixture agent is a real prototype. */
@@ -94,7 +94,7 @@ function resolvedIdTargetFixture(capability: ReaderCapability) {
       signal?: AbortSignal;
       onContextGraphAuthorityProjectionServed?: (evidence: unknown) => void;
     },
-  ) => ON_CHAIN_ID);
+  ): Promise<bigint | null> => ON_CHAIN_ID);
   Reflect.set(fixture.agent.chain, 'contextGraphAuthorityIndexRevisionReader', {
     resolveFinalizedContextGraphIdByNameHash,
     whenIdle,
@@ -124,6 +124,13 @@ const UNSUPPORTED_CAPABILITY = {
 };
 
 describe('resolveFinalizedVmReconcileBinding snapshot acquisition', () => {
+  it('keeps absence from a legacy point reader distinct from a covered batch', async () => {
+    const { agent, resolveFinalizedContextGraphIdByNameHash } = resolvedIdTargetFixture(UNSUPPORTED_CAPABILITY);
+    resolveFinalizedContextGraphIdByNameHash.mockResolvedValueOnce(null);
+    await expect(agent.resolveFinalizedVmReconcileBinding(LOCAL_ID, () => true))
+      .resolves.toEqual({ kind: 'absent', throughBlock: undefined });
+  });
+
   it('fails closed when a snapshotless finalized target has no authority reader', async () => {
     const { agent, whenIdle, resolveFinalizedContextGraphIdByNameHash } =
       resolvedIdTargetFixture(UNSUPPORTED_CAPABILITY);

@@ -2,6 +2,12 @@
 import type { ContextGraphAuthorityReadOptions, ContextGraphAuthoritySnapshot } from './chain-adapter.js';
 import type { ContextGraphAuthorityIndexId } from './context-graph-authority-index-id.js';
 
+/** The projection height also covers absent names. Legacy maps carry no height. */
+export interface FinalizedNameSnapshots {
+  readonly snapshots: ReadonlyMap<string, ContextGraphAuthoritySnapshot>;
+  readonly throughBlock?: number;
+}
+
 /**
  * Logical finalized-authority capability. Callers provide the complete target
  * set for one operation; the chain implementation owns validation, projection,
@@ -42,6 +48,11 @@ export interface ContextGraphAuthorityIndexRevisionReader {
     nameHashes: readonly string[],
     options?: ContextGraphAuthorityReadOptions,
   ): Promise<ReadonlyMap<string, ContextGraphAuthoritySnapshot>>;
+  /** Like the legacy map read, with coverage even for a negative result. */
+  readFinalizedNameBatch?(
+    nameHashes: readonly string[],
+    options?: ContextGraphAuthorityReadOptions,
+  ): Promise<FinalizedNameSnapshots>;
   /**
    * Retained-only counterpart: never initializes, refreshes or calls a provider.
    * `undefined` is an unproven cache miss; an empty map is proven name absence.

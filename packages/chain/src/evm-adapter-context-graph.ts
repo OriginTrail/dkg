@@ -9,6 +9,8 @@
  * via applyMixins(); see evm-adapter.ts for the assembly.
  */
 
+import type { RegistrationCountPolicy } from './registration-count-policy.js';
+import { readRegistrationCount } from './evm-registration-count.js';
 import { BATCHABLE_CONTRACT_VIEWS } from './evm-contract-view.js';
 import {
   EVMChainAdapterBase,
@@ -16,10 +18,7 @@ import {
   CG_REGISTRY_REORG_BUFFER_BLOCKS,
   type ScanProvider,
 } from './evm-adapter-base.js';
-import {
-  isTooLowAllowanceError,
-} from './evm-adapter-errors.js';
-import { errorCode as rpcErrorCode, errorMessage as rpcErrorMessage } from './evm-adapter-errors.js';
+import { isTooLowAllowanceError, errorCode as rpcErrorCode, errorMessage as rpcErrorMessage } from './evm-adapter-errors.js';
 import {
   ContextGraphLiveAuthorityUnsupportedError,
   type ContextGraphLiveAuthority,
@@ -1013,24 +1012,23 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
 
   async getContextGraphKCCount(contextGraphId: bigint): Promise<bigint> {
     await this.init();
-    // Count is mutable. Even complete coverage only proves the tick's last
-    // observed head, while this unpinned call must include a registration that
-    // lands immediately afterwards. Keep the live call for that distinction.
-    const cgs = this.requireContextGraphStorage();
-    const count: bigint = await this.readContractView(
-      { contract: cgs, ...BATCHABLE_CONTRACT_VIEWS.getContextGraphKaCount },
-      [contextGraphId],
-    );
-    return BigInt(count);
+    // The live count can include registrations after the last log fold.
+    return BigInt(await this.readContractView(
+      { contract: this.requireContextGraphStorage(), ...BATCHABLE_CONTRACT_VIEWS.getContextGraphKaCount }, [contextGraphId],
+    ));
   }
-
+  async getContextGraphKCCountAtBlock(id: bigint, blockTag: number, registration?: RegistrationCountPolicy): Promise<bigint> {
+    await this.init();
+    if (registration) return readRegistrationCount(this.readTipProvider.bind(this),
+      this.requireContextGraphStorage(), id, blockTag, registration);
+    const { label, method } = BATCHABLE_CONTRACT_VIEWS.getContextGraphKaCount;
+    return BigInt(await this.readContract(this.requireContextGraphStorage(), label, method, id, { blockTag }));
+  }
   async getContextGraphKCAt(contextGraphId: bigint, index: bigint): Promise<bigint> {
     await this.init();
     const cgs = this.requireContextGraphStorage();
     const knowledgeAssetsFromLog = await this.knowledgeAssetsFromLogFor(cgs);
-    // One ordinal, not the list: the read model answers it from its per-graph
-    // ordinal cache, so a walk over a graph's ordinals costs one fold per log
-    // revision instead of one per ordinal (scalar read from PR #2784).
+    // The per-graph ordinal cache costs one fold per log revision.
     const logged = await knowledgeAssetsFromLog?.readModel.readContextGraphKaAt(
       contextGraphId,
       index,

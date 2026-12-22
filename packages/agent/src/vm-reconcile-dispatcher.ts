@@ -1,3 +1,7 @@
+import { ContextGraphNameAbsentError } from './vm-reconcile-service.js';
+import { VmLiveRetry, type VmNameRetryPolicy } from './internal/vm-live-retry.js';
+import { VmDispatchSources } from './internal/vm-reconcile-dispatch-work.js';
+import type { VmReconcileAdmission, VmReconcileDispatchState, VmReconcileDispatchWork } from './internal/vm-reconcile-dispatch-work.js';
 /** Agent-owned admission and scheduling for chain-driven VM reconciliation. */
 import { DeferredVmSweeps, type SweepSlice } from './internal/vm-reconcile-deferred-sweeps.js';
 import { VmReconcilePauses } from './internal/vm-reconcile-pauses.js';
@@ -14,7 +18,6 @@ import { VmReconcileLocalRpcRefusalWindow } from './internal/vm-reconcile-local-
 import type { VmReconcileSweepAdmission } from './internal/vm-reconcile-sweep-admission.js';
 import { VmReconcileSweepPlanner } from './internal/vm-reconcile-sweep.js';
 import {
-  ContextGraphNameAbsentError,
   VmReconcileQueueClosedError,
   VmReconcileQueueFullError,
   type VmReconcileSource, type ContextGraphReconcileResult,
@@ -23,45 +26,13 @@ import {
 /**
  * Per-CG, source-aware single-flight scheduling policy for VM reconciliation.
  *
- * Live chain events are latency nudges, while the periodic sweep is the
- * reliability path. After a failed VM pass, live nudges for that CG are held so
- * they cannot hot-loop the same expensive store/RPC work. The next periodic
- * sweep explicitly releases the hold and retries. Failure logging also lives at
- * this scheduling boundary; the domain operation remains a normal rejecting
- * async function. Each key has one prioritized queued source and an explicit
- * live-failure hold, so invalid combinations of pending flags are impossible.
- * This is the single owner of per-key coalescing semantics: a burst produces at
- * most one trailing pass, with periodic work taking priority over live nudges.
+ * Keep an unfinished live obligation separate from the failure hold that
+ * throttles immediate nudges. Each key has one prioritized queued source
+ * and at most one trailing pass. A periodic pass can satisfy live work.
  * Trigger methods are deliberately fire-and-forget; callers that need a
  * completion boundary must use waitForIdle() explicitly. Agent/API result
  * models and route-facing errors live in `vm-reconcile-service.ts`.
  */
-type VmReconcileHold = 'ready' | 'live-blocked';
-
-interface VmReconcileDispatchWork<T> {
-  key: string;
-  source: VmReconcileSource;
-  automatic: boolean;
-  periodicRequested: boolean;
-  sequence: number;
-  promise: Promise<T>;
-  resolve: (value: T) => void;
-  reject: (error: unknown) => void;
-}
-
-interface VmReconcileDispatchState<T> {
-  hold: VmReconcileHold;
-  /** Increments whenever a binding change supplies fresh live-retry evidence. */
-  releaseGeneration: number;
-  active?: VmReconcileDispatchWork<T>;
-  pending?: VmReconcileDispatchWork<T>;
-  trailing?: VmReconcileDispatchWork<T>;
-}
-
-type VmReconcileAdmission<T> =
-  | { kind: 'admitted' | 'coalesced'; completion: Promise<T> }
-  | { kind: 'full' | 'closed' };
-
 export interface VmReconcileDispatcherOptions {
   /** Internal foreground owner; queued work is retained within the existing bounds. */
   pauses?: VmReconcilePauses;
@@ -70,17 +41,13 @@ export interface VmReconcileDispatcherOptions {
   maxForegroundBurst?: number;
 }
 
-export interface VmReconcileSchedulingOptions extends VmReconcileDispatcherOptions {
+export interface VmReconcileSchedulingOptions<T = unknown> extends VmReconcileDispatcherOptions {
+  pendingLive?: (result: T) => boolean;
+  retainLive?: (key: string) => boolean;
   discoveryBatchSize?: number;
   periodicBoundBatchSize?: number;
   /** How long the sweep's unbound lane leaves a graph the chain does not hold. */
   absentTargetBackoff?: VmReconcileAbsentTargetBackoffOptions;
-}
-
-function vmReconcileSourceRank(source: VmReconcileSource): number {
-  if (source === 'manual') return 2;
-  if (source === 'live') return 1;
-  return 0;
 }
 
 /**
@@ -113,7 +80,8 @@ export class VmReconcileDispatcher<T> {
   constructor(
     private readonly run: (key: string, source: VmReconcileSource) => Promise<T>,
     private readonly onFailure: (key: string, error: unknown) => void,
-    options: VmReconcileDispatcherOptions = {},
+    private readonly options: VmReconcileSchedulingOptions<T> = {},
+    private readonly names?: VmNameRetryPolicy,
   ) {
     const {
       concurrency = 1,
@@ -144,19 +112,36 @@ export class VmReconcileDispatcher<T> {
 
   /** Enqueue a low-latency chain-event nudge; suppressed until a sweep after failure. */
   triggerLive(key: string): void {
-    if (this.states.get(key)?.hold === 'live-blocked') return;
-    void this.dispatch(key, 'live').catch(() => undefined);
+    this.tryDispatchLive(key);
   }
 
-  /**
-   * A live nudge with its completion handle. Undefined in the two cases
-   * `triggerLive` drops without a trace: the nudge is held after a failed
-   * pass, or the bounded queue has no room for it.
-   */
-  protected tryDispatchLive(key: string): Promise<T> | undefined {
-    if (this.states.get(key)?.hold === 'live-blocked') return undefined;
-    const outcome = this.admit(key, 'live');
-    if (!('completion' in outcome)) return undefined;
+  remember(key: string, discovery?: { block?: number }): void {
+    if (this.closed || !this.options.retainLive?.(key)) return;
+    this.stateFor(key).retry.observe(discovery);
+  }
+
+  ready(keys: readonly string[], due: ReadonlySet<string>): string[] {
+    const selected = new Set(keys);
+    for (const [key, { retry }] of this.states) {
+      if (!retry.pending || selected.has(key) || this.isInFlight(key)) continue;
+      retry.forget();
+      if (!retry.needed) this.states.delete(key);
+    }
+    return keys.filter(key => !this.isInFlight(key) && (due.has(key) || this.states.get(key)?.retry.needed));
+  }
+
+  /** Only an admitted, idle timer retry can reopen a failed live pass. */
+  protected tryDispatchLive(key: string, origin: 'event' | 'timer' | 'deferred' = 'event', discovery?: { block?: number }): Promise<T> | undefined {
+    const existing = this.states.get(key);
+    if ((existing || discovery) && origin === 'event') this.remember(key, discovery);
+    if (origin === 'event' ? existing?.retry.blocked : this.isInFlight(key)) return undefined;
+    // A deferred waiter owns the failed pass's hold even if admission is full.
+    if (origin === 'deferred') this.releaseLiveHold(key);
+    const outcome = this.admit(key, 'live', origin === 'timer');
+    if (!('completion' in outcome)) {
+      if (outcome.kind === 'full' && !this.states.get(key)?.retry.pending) this.remember(key, discovery);
+      return undefined;
+    }
     void outcome.completion.catch(() => undefined);
     return outcome.completion;
   }
@@ -167,9 +152,8 @@ export class VmReconcileDispatcher<T> {
     if (!state) return;
     // Record the evidence even while a pass is active. Otherwise that older
     // pass could fail after the rebind and restore the hold over a fresh nudge.
-    state.releaseGeneration += 1;
-    state.hold = 'ready';
-    if (!state.active && !state.pending && !state.trailing) this.states.delete(key);
+    state.retry.rebind();
+    if (!state.active && !state.pending && !state.trailing && !state.retry.needed) this.states.delete(key);
   }
 
   /** Enqueue the reliability path; every periodic sweep gets one failure retry. */
@@ -271,7 +255,7 @@ export class VmReconcileDispatcher<T> {
   }
 
   pendingSource(key: string): VmReconcileSource | undefined {
-    return this.states.get(key)?.pending?.source;
+    return this.states.get(key)?.pending?.sources.priority;
   }
 
   snapshot(): { active: number; queued: number; closed: boolean } {
@@ -324,15 +308,15 @@ export class VmReconcileDispatcher<T> {
   private stateFor(key: string): VmReconcileDispatchState<T> {
     let state = this.states.get(key);
     if (!state) {
-      state = { hold: 'ready', releaseGeneration: 0 };
+      state = { retry: new VmLiveRetry(key, this.options.retainLive, this.names) };
       this.states.set(key, state);
     }
     return state;
   }
 
   /** One synchronous transition owns coalescing, capacity and source reservation. */
-  private admit(key: string, source: VmReconcileSource): VmReconcileAdmission<T> {
-    const outcome = this.admitState(key, source);
+  private admit(key: string, source: VmReconcileSource, resumeTimer = false): VmReconcileAdmission<T> {
+    const outcome = this.admitState(key, source, resumeTimer);
     // A newly admitted foreground trailing pass can make a waiting periodic
     // request coalescible without freeing queue capacity. Failed attempts never
     // wake other rejected attempts, which would recreate a retry spin.
@@ -340,7 +324,7 @@ export class VmReconcileDispatcher<T> {
     return outcome;
   }
 
-  private admitState(key: string, source: VmReconcileSource): VmReconcileAdmission<T> {
+  private admitState(key: string, source: VmReconcileSource, resumeTimer = false): VmReconcileAdmission<T> {
     if (this.closed) return { kind: 'closed' };
     const state = this.stateFor(key);
 
@@ -355,7 +339,7 @@ export class VmReconcileDispatcher<T> {
       // that request. It may share an already-active operator pass, but never
       // an older automatic pass. In that case it joins or creates one fresh
       // trailing pass; repeated operator requests coalesce there.
-      if (source === 'manual' && state.active.source === 'manual') {
+      if (source === 'manual' && state.active.sources.priority === 'manual') {
         return { kind: 'coalesced', completion: state.active.promise };
       }
       if (state.trailing) {
@@ -370,9 +354,10 @@ export class VmReconcileDispatcher<T> {
 
     const work = this.createQueuedWork(key, source, 'pending');
     if (!work) {
-      if (state.hold === 'ready') this.states.delete(key);
+      if (!state.retry.needed) this.states.delete(key);
       return { kind: 'full' };
     }
+    if (resumeTimer) state.retry.resume();
     state.pending = work;
     this.pending.push(work);
     this.sortPending();
@@ -402,9 +387,7 @@ export class VmReconcileDispatcher<T> {
     this.queued += 1;
     return {
       key,
-      source,
-      automatic: source !== 'manual',
-      periodicRequested: source === 'periodic',
+      sources: new VmDispatchSources(source),
       sequence: this.sequence++,
       promise,
       resolve: resolveWork,
@@ -414,18 +397,14 @@ export class VmReconcileDispatcher<T> {
 
   private sortPending(): void {
     this.pending.sort((a, b) => {
-      const priorityDelta = (a.source === 'periodic' ? 1 : 0)
-        - (b.source === 'periodic' ? 1 : 0);
+      const priorityDelta = (a.sources.priority === 'periodic' ? 1 : 0)
+        - (b.sources.priority === 'periodic' ? 1 : 0);
       return priorityDelta || a.sequence - b.sequence;
     });
   }
 
   private mergeWork(work: VmReconcileDispatchWork<T>, source: VmReconcileSource): void {
-    work.automatic ||= source !== 'manual';
-    work.periodicRequested ||= source === 'periodic';
-    if (vmReconcileSourceRank(source) > vmReconcileSourceRank(work.source)) {
-      work.source = source;
-    }
+    work.sources.add(source);
   }
 
   private takeNext(): VmReconcileDispatchWork<T> | undefined {
@@ -433,7 +412,7 @@ export class VmReconcileDispatcher<T> {
     let index = this.pending.findIndex(work => !this.pauses.isPaused(work.key));
     if (index < 0) return undefined;
     if (this.foregroundBurst >= this.maxForegroundBurst) {
-      const backgroundIndex = this.pending.findIndex((work) => work.source === 'periodic' && !this.pauses.isPaused(work.key));
+      const backgroundIndex = this.pending.findIndex((work) => work.sources.priority === 'periodic' && !this.pauses.isPaused(work.key));
       if (backgroundIndex >= 0) index = backgroundIndex;
     }
     const [work] = this.pending.splice(index, 1);
@@ -441,7 +420,7 @@ export class VmReconcileDispatcher<T> {
     const state = this.states.get(work.key);
     if (state?.pending === work) state.pending = undefined;
     this.queued -= 1;
-    if (work.source !== 'periodic') this.foregroundBurst += 1;
+    if (work.sources.priority !== 'periodic') this.foregroundBurst += 1;
     else this.foregroundBurst = 0;
     return work;
   }
@@ -467,25 +446,20 @@ export class VmReconcileDispatcher<T> {
       const state = this.stateFor(work.key);
       state.active = work;
       this.pauses.started(work.key);
-      if (work.periodicRequested) state.hold = 'ready';
-      const releaseGeneration = state.releaseGeneration;
+      const claim = state.retry.claim(work.sources);
       this.active += 1;
       let failure: unknown;
       void Promise.resolve()
-        .then(() => this.run(work.key, work.source))
+        .then(() => this.run(work.key, work.sources.priority))
         .then(
           (result) => {
-            // Any successful full pass, including an operator-forced recovery,
-            // proves the failed-live hold can be released.
-            state.hold = 'ready';
+            claim.complete(!this.closed && !!this.options.pendingLive?.(result) && !!this.options.retainLive?.(work.key));
             work.resolve(result);
           },
           (error) => {
             failure = error;
-            if (work.automatic) {
-              if (state.releaseGeneration === releaseGeneration) {
-                state.hold = 'live-blocked';
-              }
+            claim.fail(error);
+            if (work.sources.automatic) {
               try {
                 this.onFailure(work.key, error);
               } catch {
@@ -503,9 +477,9 @@ export class VmReconcileDispatcher<T> {
           state.trailing = undefined;
           if (
             trailing
-            && state.hold === 'live-blocked'
-            && trailing.source === 'live'
-            && !trailing.periodicRequested
+            && state.retry.blocked
+            && trailing.sources.priority === 'live'
+            && !trailing.sources.periodic
           ) {
             // A failing live pass must not immediately retry itself. Preserve
             // the failure hold until the periodic reliability path arrives.
@@ -516,7 +490,7 @@ export class VmReconcileDispatcher<T> {
             state.pending = trailing;
             this.pending.push(trailing);
             this.sortPending();
-          } else if (!trailing && state.hold === 'ready') {
+          } else if (!trailing && !state.retry.needed) {
             this.states.delete(work.key);
           }
           this.drain();
@@ -533,10 +507,11 @@ class VmReconcileRuntimeDispatcher<T> extends VmReconcileDispatcher<T> {
   constructor(
     run: (key: string, source: VmReconcileSource) => Promise<T>,
     onFailure: (key: string, error: unknown) => void,
-    options: VmReconcileDispatcherOptions,
+    policy: VmReconcileSchedulingOptions<T>,
+    names: VmNameRetryPolicy,
     installSweepAdmission: (admission: VmReconcileSweepAdmission<T>) => void,
   ) {
-    super(run, onFailure, options);
+    super(run, onFailure, { ...policy, retainLive: policy.retainLive ?? (() => true) }, names);
     installSweepAdmission(Object.freeze({
       tryAdmit: (key: string) => this.tryDispatchPeriodic(key),
       tryAdmitBoundTimer: (key: string) => this.tryDispatchPeriodicBoundTimer(key),
@@ -546,9 +521,11 @@ class VmReconcileRuntimeDispatcher<T> extends VmReconcileDispatcher<T> {
     }));
   }
 
+  retryLive(key: string): boolean { return this.tryDispatchLive(key, 'timer') !== undefined; }
+
   /** The runtime's nudge for a graph that waited for sync admission. */
-  nudgeLive(key: string): Promise<T> | undefined {
-    return this.tryDispatchLive(key);
+  nudgeLive(key: string, deferred = false, discovery?: { block?: number }): Promise<T> | undefined {
+    return this.tryDispatchLive(key, deferred ? 'deferred' : 'event', discovery);
   }
 }
 
@@ -570,12 +547,14 @@ export class VmReconcileSchedulingRuntime<T> {
   private readonly deferredSweeps = new DeferredVmSweeps();
   private readonly absentTargets: VmReconcileAbsentTargetBackoff;
 
+
   constructor(
     run: (key: string, source: VmReconcileSource) => Promise<T>,
     onFailure: (key: string, error: unknown) => void,
-    options: VmReconcileSchedulingOptions = {},
+    options: VmReconcileSchedulingOptions<T> = {},
   ) {
     let sweepAdmission!: VmReconcileSweepAdmission<T>;
+    this.absentTargets = new VmReconcileAbsentTargetBackoff(options.absentTargetBackoff);
     this.dispatcher = new VmReconcileRuntimeDispatcher(
       async (key, source) => {
         if (source !== 'periodic') this.deferredSweeps.clear(key);
@@ -584,11 +563,9 @@ export class VmReconcileSchedulingRuntime<T> {
         try {
           const result = await run(key, source);
           succeeded = true;
-          this.absentTargets.clear(key);
           return result;
         } catch (error) {
           this.deferredSweeps.clear(key);
-          if (error instanceof ContextGraphNameAbsentError) this.absentTargets.noteAbsent(key);
           throw error;
         } finally {
           this.localRpcRefusals.passEnded(key, succeeded);
@@ -597,27 +574,22 @@ export class VmReconcileSchedulingRuntime<T> {
       },
       onFailure,
       options,
+      {
+        clear: key => this.absentTargets.clear(key),
+        covered: (key, error, discovery) => {
+          if (!(error instanceof ContextGraphNameAbsentError)) return false;
+          this.absentTargets.noteAbsent(key);
+          return !!discovery && (discovery.block === undefined ||
+            (error.throughBlock !== undefined && error.throughBlock >= discovery.block));
+        },
+      },
       (admission) => { sweepAdmission = admission; },
     );
     this.localAdmissionWait = new VmReconcileLocalAdmissionWait({
-      nudge: (key, deferred) => {
-        if (deferred) {
-          // A pass of the graph that is queued or running, the sweep's for
-          // one, already asks what this nudge would, and parks the graph
-          // again if it must. A second pass queued behind it would run with
-          // no delay between the two and without the hold a failure leaves.
-          if (this.dispatcher.isInFlight(key)) return undefined;
-          // A deferred graph's failed pass left the live hold. This nudge is
-          // that pass's retry, so it lifts the hold it is about to use;
-          // nudges from elsewhere stayed held meanwhile.
-          this.dispatcher.releaseLiveHold(key);
-        }
-        return this.dispatcher.nudgeLive(key);
-      },
+      nudge: (key, deferred) => this.dispatcher.nudgeLive(key, deferred),
       maxWaiters: options.maxPending ?? 256,
     });
     this.localRpcRefusals = new VmReconcileLocalRpcRefusalWindow(options.maxPending ?? 256);
-    this.absentTargets = new VmReconcileAbsentTargetBackoff(options.absentTargetBackoff);
     this.planner = new VmReconcileSweepPlanner({
       discoveryBatchSize: options.discoveryBatchSize ?? 8,
       periodicBoundBatchSize: options.periodicBoundBatchSize ?? 8,
@@ -625,7 +597,26 @@ export class VmReconcileSchedulingRuntime<T> {
     this.sweepAdmission = sweepAdmission;
   }
 
-  triggerLive(key: string): void { this.dispatcher.triggerLive(key); }
+  triggerLive(key: string, discovery?: { block?: number }): void {
+    this.dispatcher.nudgeLive(key, false, discovery);
+  }
+
+  timerTick(targets: {
+    bound: string[]; unbound: string[]; liveOnly: string[];
+    requests: readonly { key: string; discovery?: { block?: number } }[];
+    isLifecycleCurrent: () => boolean;
+  }, due: ReadonlySet<string>, refreshing: (key: string) => boolean): void {
+    const { isLifecycleCurrent, requests } = targets;
+    if (!isLifecycleCurrent()) return;
+    for (const { key, discovery } of requests) this.dispatcher.remember(key, discovery);
+    this.revisitLiveOnly(targets.liveOnly, due, refreshing);
+    this.scheduleSweep(targets.bound, targets.unbound, isLifecycleCurrent);
+  }
+
+  revisitLiveOnly(keys: readonly string[], due: ReadonlySet<string>, refreshing: (key: string) => boolean): void {
+    const ready = this.absentTargets.due(this.dispatcher.ready(keys, due)).filter(key => !refreshing(key));
+    this.planner.admitLive(ready, key => this.dispatcher.retryLive(key));
+  }
   /**
    * Local sync pressure earns a bounded retry, rather than peer backoff: the
    * graph waits in arrival order and is nudged once the node's sync admission
