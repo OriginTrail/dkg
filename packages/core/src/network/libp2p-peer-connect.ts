@@ -7,7 +7,7 @@ import { PeerConnectionUnresolvedError } from './network.js';
 import { canonicalPeerIdString, type CanonicalPeerId } from './peer-id.js';
 import type { ConfiguredRelayTarget } from './relay-target.js';
 import { startRequestAbortLifecycle } from '../request-abort-lifecycle.js';
-import { resolveWithinAbort } from '../abort-boundary.js';
+import { resolveOwnedWithinAbort } from '../physical-work.js';
 
 export interface Libp2pConnectHost {
   getConnections(): Array<{ remotePeer: { toString(): string } }>;
@@ -404,7 +404,7 @@ export async function connectLibp2pPeer(
     options.candidateTimeoutMs ?? DEFAULT_CANDIDATE_TIMEOUT_MS, [options.signal],
   );
   try {
-    await resolveWithinAbort(
+    await resolveOwnedWithinAbort(
       signal => host.dial(peerIdFromString(canonicalPeerId), { signal }),
       fallback.signal,
     );

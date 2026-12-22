@@ -51,7 +51,7 @@ import {
   activeRpcRequestContext,
   bindActiveRpcRequestScope,
   waitForActiveRpcRequest,
-  withDetachedRpcRequestContext,
+  withAdapterOwnedRpcRequestContext, withDetachedRpcRequestContext,
 } from './rpc-request-transport.js';
 
 import { MULTICALL3_ADDRESS, MULTICALL3_RUNTIME_CODE_HASH, createMulticall3, staticAggregate3, decodeContractResult } from './evm-multicall-wire.js';
@@ -218,7 +218,7 @@ export class BackgroundContractReadBatching {
     this.#deps = deps;
     this.#now = deps.now ?? Date.now;
     this.#batcher = new ContractReadBatcher({
-      aggregate: (calls) => this.#aggregate(calls),
+      aggregate: calls => this.#aggregate(calls),
       isLocalRefusal: isRpcRequestGovernorQueueFullError,
       now: this.#now,
       observe: recordReadBatch,
@@ -332,7 +332,7 @@ export class BackgroundContractReadBatching {
     let retryAfterMs = MULTICALL3_CHECK_RETRY_MS;
     try {
       // Adapter-owned: the check outlives, and is not cancelled by, the read that started it.
-      const code = await withDetachedRpcRequestContext('background', () => this.#deps.readProvider(
+      const code = await withAdapterOwnedRpcRequestContext('background', () => this.#deps.readProvider(
         MULTICALL3_CODE_READ,
         (provider) => provider.getCode(MULTICALL3_ADDRESS),
         MULTICALL3_CODE_READ_OPTS,

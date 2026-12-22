@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { trackPhysical, withPhysicalWork } from '@origintrail-official/dkg-core';
 import { captureRpcActivityObserver, notifyRpcActivity, withRpcActivityObserver, type RpcActivityObserver } from './rpc-activity-observer.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { chainRpcFetch } from './rpc-http1-dispatcher.js';
@@ -158,9 +159,16 @@ function runOwnedRpcRequestContext<T>(
  * attribution. A request that serves several callers at once has none of
  * theirs; each of them waits for it under its own.
  */
-export function withDetachedRpcRequestContext<T>(requestClass: RpcRequestClass, fn: () => T): T {
+export function withDetachedRpcRequestContext<T>(
+  requestClass: RpcRequestClass, fn: () => T,
+): T {
   return withRpcActivityObserver(undefined, () =>
     rpcRequestContext.run({ requestClass }, () => withRpcUsageIssuerContext({}, fn)));
+}
+
+/** Independent adapter infrastructure has no initiating read's physical owner. */
+export function withAdapterOwnedRpcRequestContext<T>(requestClass: RpcRequestClass, fn: () => T): T {
+  return withPhysicalWork(undefined, () => withDetachedRpcRequestContext(requestClass, fn));
 }
 
 /**
@@ -211,7 +219,7 @@ export async function withRpcRequestTimeout<T>(
     ? timeoutController.signal
     : AbortSignal.any([parentSignal, timeoutController.signal]);
   const timeoutError = createRpcTimeoutError(`${label} timed out after ${timeoutMs}ms`);
-  const enclosing = activeRpcRequestContext().attemptProgress;
+  const { attemptProgress: enclosing } = activeRpcRequestContext();
   const progress: RpcAttemptProgress = {
     waitingForAdmission: 0,
     inFlight: 0,
@@ -248,6 +256,7 @@ export async function withRpcRequestTimeout<T>(
       signal,
       onProgress: captureRpcActivityObserver(),
     }, progress, fn));
+    trackPhysical(attempt);
     return await Promise.race([attempt, aborted]);
   } finally {
     clearTimeout(timer);

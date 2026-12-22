@@ -62,7 +62,7 @@ token and keys after a store reset.
   Memory refreshes in `vmRefreshPressure`: for up to 32 context graphs,
   `graphHash` (the first 16 hex digits of the SHA-256 of the graph id),
   `held`, `retrying`, `oldestAgeMs` and `nextRetry` with `at`, `failures`
-  and `reason` (`timeout`, `failed`, `chain-behind`, `version-unavailable`
+  and `reason` (`capacity`, `timeout`, `failed`, `chain-behind`, `version-unavailable`
   or `no-current-copy`), and `omittedGraphs` for the rest. Other callers
   do not get it. (#4239)
 - `GET /api/peer-info?peerId=...` now shows a node admin, in

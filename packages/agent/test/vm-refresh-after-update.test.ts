@@ -1,3 +1,4 @@
+/// <reference lib="es2024.promise" />
 /**
  * #2858 — a confirmed VM copy follows its Knowledge Asset through on-chain
  * updates.
@@ -26,7 +27,7 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import {
   activeRpcRequestAbortSignal,
@@ -39,436 +40,38 @@ import {
   type ChainEvent,
   type EventFilter,
 } from '@origintrail-official/dkg-chain';
-import {
-  MemoryLayer,
-  TypedEventBus,
-  createGraphKnowledgeAssetScope,
-  createOperationContext,
-  knowledgeAssetLayerGraphUri,
-} from '@origintrail-official/dkg-core';
-import {
-  ChainEventPoller,
-  PublishHandler,
-  computeFlatKCRootV10,
-  generateGraphKnowledgeAssetMetadata,
-  readConfirmedGraphKnowledgeAssetMetadataEnvelope,
-  resolveKnowledgeAssetWorkspaceHead,
-  storeKnowledgeAssetOperationPublicQuads,
-  storeKnowledgeAssetWorkspaceHead,
-} from '@origintrail-official/dkg-publisher';
-import { GraphManager, OxigraphStore, StoreSchedulerBusyError, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
+import { resolveOwnedWithinAbort, MemoryLayer, TypedEventBus, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
+import { ChainEventPoller, PublishHandler, resolveKnowledgeAssetWorkspaceHead } from '@origintrail-official/dkg-publisher';
+import { GraphManager, OxigraphStore, StoreSchedulerBusyError } from '@origintrail-official/dkg-storage';
 import { DKGAgent } from '../src/index.js';
 import { DKGAgentBase } from '../src/dkg-agent-base.js';
 import { resolveConfirmedGraphScopedVm } from '../src/confirmed-graph-scoped-vm-resolver.js';
-import { packKnowledgeAssetIdFromIdentity } from '../src/ka-identity.js';
-import { materializeVerifiedGraphScopedAsset } from '../src/sync/requester/graph-scoped-materialization.js';
-import type { OrdinalOutcome } from '../src/chain-reconciler.js';
-import type { ContextGraphReconcileResult } from '../src/vm-reconcile-service.js';
 import { VmRefreshQueue, type VmRefreshTarget } from '../src/vm-refresh.js';
 
-function recorder<A extends unknown[], R>(impl: (...args: A) => R) {
-  const calls: A[] = [];
-  const fn = (...args: A): R => {
-    calls.push(args);
-    return impl(...args);
-  };
-  return Object.assign(fn, { calls });
-}
+import {
+  recorder,
+  CG,
+  ON_CHAIN_CG,
+  AUTHOR,
+  PEER,
+  kaIdOf,
+  type RefreshInternals,
+  type KaVersion,
+  contentOf,
+  materialize,
+  localRootHex,
+  localVersion,
+  stageWorkspaceCopy,
+  refreshFixture,
+  refreshWorkerSettled,
+  logLines,
+  nudgeOptions,
+  ctx,
+} from './support/vm-refresh-member.js';
 
-const CG = '501';
-const ON_CHAIN_CG = 501n;
-const AUTHOR = '0x00000000000000000000000000000000000a0701';
-const PUBLISHER = '0x2222222222222222222222222222222222222222';
-const PEER = '12D3KooWRefreshProviderPeer';
-
-const kaIdOf = (kaNumber: bigint) => packKnowledgeAssetIdFromIdentity({ agentAddress: AUTHOR, kaNumber });
-
-interface RefreshInternals {
-  store: TripleStore;
-  chain: MockChainAdapter;
-  subscribedContextGraphs: Map<string, {
-    subscribed: boolean;
-    coreHosted?: boolean;
-    onChainId?: string;
-    lastReconciledOrdinal?: number;
-  }>;
-  vmRefreshQueue: VmRefreshQueue;
-  vmRefreshWorkers: Map<string, Promise<void>>;
-  vmReconcileScheduling?: unknown;
-  log: Record<'debug' | 'info' | 'warn', (...args: unknown[]) => void>;
-  handleKAUpdatedNudge(
-    kaId: bigint,
-    merkleRoot: Uint8Array,
-    ctx: ReturnType<typeof createOperationContext>,
-    options?: { eventIdentity?: KnowledgeAssetUpdateIdentity; signal?: AbortSignal },
-  ): Promise<VmRefreshTarget[]>;
-  runVmRefreshesForCg(
-    localCgId: string,
-    onChainId: string,
-    isTargetCurrent: () => boolean,
-    signal?: AbortSignal,
-  ): Promise<void>;
-  startVmRefreshWorker(
-    localCgId: string,
-    onChainId: string,
-    isTargetCurrent: () => boolean,
-    signal?: AbortSignal,
-  ): Promise<void> | undefined;
-  runVmReconcileForCg(
-    localCgId: string,
-    source?: 'live' | 'periodic' | 'manual',
-  ): Promise<ContextGraphReconcileResult>;
-  vmRefreshPersistCeiling(): number | undefined;
-  chainPoller: ChainEventPoller | null;
-  getVmRefreshStatus(): { heldTargets: number; storeBusyScansTotal: number };
-  reconcileChainOrdinal(
-    localCgId: string,
-    onChainCgId: bigint,
-    ordinal: number,
-    headBlock: number | undefined,
-    options?: Record<string, never>,
-  ): Promise<OrdinalOutcome>;
-}
-
-/** One version of a KA: its VM content, and the root and version the chain records. */
-interface KaVersion {
-  readonly label: string;
-  readonly assertionVersion: bigint;
-}
-
-function contentOf(ual: string, version: KaVersion, localCgId = CG) {
-  const scope = createGraphKnowledgeAssetScope(ual, version.assertionVersion);
-  const assertionGraph = knowledgeAssetLayerGraphUri(localCgId, MemoryLayer.VerifiableMemory, scope);
-  const dataQuads: Quad[] = [{
-    subject: `urn:refresh:${scope.kaNumber}`,
-    predicate: 'http://schema.org/name',
-    object: `"${version.label}"`,
-    graph: assertionGraph,
-  }];
-  const root = computeFlatKCRootV10(dataQuads.map((quad) => ({ ...quad, graph: '' })), []);
-  return { assertionGraph, dataQuads, root };
-}
-
-/**
- * Install one confirmed version exactly as a verified durable fetch does, or,
- * given `txHash`, as the receipt-backed confirmation of that transaction.
- */
-async function materialize(
-  store: TripleStore,
-  ual: string,
-  kaId: bigint,
-  version: KaVersion,
-  localCgId = CG,
-  txHash?: string,
-): Promise<string> {
-  const { assertionGraph, dataQuads, root } = contentOf(ual, version, localCgId);
-  return materializeVerifiedGraphScopedAsset({
-    store,
-    asset: {
-      merkleRootHex: Buffer.from(root).toString('hex'),
-      contextGraphId: localCgId,
-      ual,
-      assertionVersion: version.assertionVersion,
-      assertionGraph,
-      metaGraph: `did:dkg:context-graph:${localCgId}/_meta`,
-      dataQuads,
-      metadataQuads: generateGraphKnowledgeAssetMetadata({
-        contextGraphId: localCgId,
-        ual,
-        merkleRoot: root,
-        publisherPeerId: 'rfc64-finalized-catalog-v1',
-        accessPolicy: 'public',
-        allowedPeers: [],
-        timestamp: new Date('2026-09-27T08:00:00.000Z'),
-        assertionVersion: version.assertionVersion,
-        authorAddress: AUTHOR,
-        publicTripleCount: 1,
-        privateTripleCount: 0,
-        assertionGraph,
-      }, {
-        status: 'confirmed',
-        confirmation: txHash === undefined
-          ? {
-              kind: 'finalized-materialization',
-              provenance: {
-                batchId: kaId,
-                materializedVersion: { blockNumber: 100, txIndex: 0 },
-              },
-            }
-          : {
-              kind: 'transaction',
-              provenance: {
-                txHash,
-                blockNumber: 100,
-                blockTimestamp: 1_790_000_000,
-                publisherAddress: PUBLISHER,
-                batchId: kaId,
-                chainId: 'mock:31337',
-              },
-            },
-      }),
-    },
-  });
-}
-
-async function localRootHex(store: TripleStore, ual: string, localCgId = CG): Promise<string | undefined> {
-  const read = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(store, {
-    contextGraphId: localCgId,
-    ual,
-  });
-  return read.state === 'confirmed' ? ethers.hexlify(read.envelope.merkleRoot) : undefined;
-}
-
-async function localVersion(store: TripleStore, ual: string): Promise<string | undefined> {
-  const read = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(store, { contextGraphId: CG, ual });
-  return read.state === 'confirmed' ? read.envelope.assertionVersion : undefined;
-}
-
-/**
- * Stage one version in the graph's workspace with its head, as a share or a
- * StorageACK copy does: the chain's content of `content` when given, else a
- * draft of its own.
- */
-async function stageWorkspaceCopy(
-  store: TripleStore,
-  ual: string,
-  assertionVersion: string,
-  shareOperationId: string,
-  content?: KaVersion,
-): Promise<void> {
-  const graphManager = new GraphManager(store);
-  const scope = createGraphKnowledgeAssetScope(ual, assertionVersion);
-  const graph = knowledgeAssetLayerGraphUri(CG, MemoryLayer.SharedWorkingMemory, scope);
-  const quads = content
-    ? contentOf(ual, content).dataQuads.map((quad) => ({ ...quad, graph }))
-    : [{
-        subject: `urn:refresh:${shareOperationId}`,
-        predicate: 'http://schema.org/name',
-        object: `"${shareOperationId}"`,
-        graph,
-      }];
-  await store.insert(quads);
-  await storeKnowledgeAssetOperationPublicQuads({
-    store,
-    graphManager,
-    contextGraphId: CG,
-    shareOperationId,
-    kaUal: scope.ual,
-    assertionVersion: scope.assertionVersion,
-    quads,
-    privateTripleCount: 0,
-    publisherPeerId: '12D3KooWRefreshPublisher',
-  });
-  await storeKnowledgeAssetWorkspaceHead({
-    store,
-    graphManager,
-    contextGraphId: CG,
-    shareOperationId,
-    kaUal: scope.ual,
-    assertionVersion: scope.assertionVersion,
-  });
-}
-
-let agent: DKGAgent | null = null;
-const restores: Array<() => void | Promise<void>> = [];
-
-afterEach(async () => {
-  vi.useRealTimers();
-  vi.restoreAllMocks();
-  if (agent) {
-    await agent.stop().catch(() => undefined);
-    agent = null;
-  }
-  for (const restore of restores.splice(0)) await restore();
-});
-
-/** Shorten one of the refresh lane's time bounds for this test. */
-function overrideRefreshBound(
-  name: 'VM_REFRESH_CHAIN_READ_TIMEOUT_MS' | 'VM_REFRESH_PEER_STEP_TIMEOUT_MS' | 'VM_REFRESH_ATTEMPT_TIMEOUT_MS',
-  value: number,
-): void {
-  const original = Object.getOwnPropertyDescriptor(DKGAgentBase, name)!;
-  Object.defineProperty(DKGAgentBase, name, { ...original, value });
-  restores.push(() => {
-    Object.defineProperty(DKGAgentBase, name, original);
-  });
-}
-
-/** Let the graph's refresh worker, when one runs, finish. */
-async function refreshWorkerSettled(internals: RefreshInternals, localCgId = CG): Promise<void> {
-  await internals.vmRefreshWorkers.get(localCgId);
-}
-
-/** A step that never returns and ignores its signal, like a dial with no deadline. */
-const never = (): Promise<never> => new Promise<never>(() => undefined);
-
-function logLines(spy: { mock: { calls: unknown[][] } }): string[] {
-  return spy.mock.calls.map((call) => String(call[1]));
-}
-
-/**
- * A member node holding confirmed VM copies of KAs in graph 501, whose ordinal
- * cursor has already settled every registration. The chain double answers each
- * KA's current version from `chainVersions`; the peer transport materializes
- * that version, or nothing while `peerHasCurrent` is false.
- */
-async function bootMember(options: {
-  kaNumbers?: readonly bigint[];
-  /** Connected peers, in connection order; the curator roster is empty when set. */
-  peers?: readonly string[];
-  /** Peers that serve the current version; every peer does when unset. */
-  holders?: readonly string[];
-  /** The graph's curators, asked first; overrides the default roster. */
-  curators?: readonly string[];
-  /** Curator resolution never returns, like a registry read behind a stuck dial. */
-  curatorResolutionHangs?: boolean;
-  /** The connect step for one candidate; returns at once when unset. */
-  connect?: (peerId: string, signal: AbortSignal | undefined) => Promise<void>;
-  /** The transfer from one prepared peer; runs before the responder when set. */
-  beforeFetch?: (peerId: string) => Promise<void>;
-  /** Keep the responder on the version chosen when its transfer began. */
-  captureVersionAtFetchStart?: boolean;
-} = {}) {
-  const kaNumbers = options.kaNumbers ?? [7n];
-  const peers = options.peers ?? [PEER];
-  const chain = new MockChainAdapter();
-  agent = await DKGAgent.create({ name: 'VmRefreshMember', chainAdapter: chain });
-  const internals = agent as unknown as RefreshInternals;
-  (agent as unknown as { node: unknown }).node = {
-    peerId: '12D3KooWRefreshMemberSelf',
-    libp2p: {
-      getPeers: () => [],
-      getConnections: () => peers.map((peerId) => ({ remotePeer: { toString: () => peerId } })),
-    },
-  };
-  agent.canReadContextGraph = async () => true;
-
-  const kas = kaNumbers.map((kaNumber) => ({
-    kaNumber,
-    kaId: kaIdOf(kaNumber),
-    ual: buildKnowledgeAssetUal(chain.chainId, AUTHOR, kaNumber),
-  }));
-  const chainVersions = new Map<bigint, KaVersion>();
-  // The version before each KA's latest update, for a chain read that has not
-  // seen that update yet.
-  const previousVersions = new Map<bigint, KaVersion>();
-  /**
-   * What the chain double's reads see: the pinned view's block, and whether
-   * the live root read (a lagging endpoint) or the pinned view (a confirmation
-   * depth above one) still predates each KA's latest update.
-   */
-  const view = { blockNumber: 100, laggingRoot: false, laggingSnapshot: false };
-  const versionSeen = (kaId: bigint, lagging: boolean): KaVersion | undefined =>
-    (lagging ? previousVersions.get(kaId) : undefined) ?? chainVersions.get(kaId);
-  for (const ka of kas) {
-    const v1: KaVersion = { label: `A-${ka.kaNumber}`, assertionVersion: 1n };
-    chainVersions.set(ka.kaId, v1);
-    chain.__registerKC({
-      kaId: ka.kaId,
-      contextGraphId: ON_CHAIN_CG,
-      merkleRootHex: ethers.hexlify(contentOf(ka.ual, v1).root),
-      chunks: [],
-    });
-    await materialize(internals.store, ka.ual, ka.kaId, v1);
-  }
-  const uals = new Map(kas.map((ka) => [ka.ual, ka]));
-  // Every registration is settled: the ordinal walk has nothing left to visit.
-  internals.subscribedContextGraphs.set(CG, {
-    subscribed: true,
-    onChainId: CG,
-    lastReconciledOrdinal: kas.length,
-  });
-
-  const rootReads = recorder(async (kaId: bigint) => {
-    const version = versionSeen(kaId, view.laggingRoot);
-    const ka = kas.find((candidate) => candidate.kaId === kaId);
-    if (!version || !ka) throw new Error(`unknown KA ${kaId}`);
-    return contentOf(ka.ual, version).root;
-  });
-  chain.getLatestMerkleRoot = rootReads;
-  const snapshotReads = recorder(async (kaId: bigint) => {
-    const version = versionSeen(kaId, view.laggingSnapshot);
-    const ka = kas.find((candidate) => candidate.kaId === kaId);
-    if (!version || !ka) return null;
-    return {
-      latestRoot: ethers.hexlify(contentOf(ka.ual, version).root),
-      rootCount: version.assertionVersion,
-      latestAuthor: AUTHOR,
-      latestPublisher: PUBLISHER,
-      blockNumber: view.blockNumber,
-    };
-  });
-  chain.readKnowledgeAssetVersionSnapshot = snapshotReads as typeof chain.readKnowledgeAssetVersionSnapshot;
-  chain.getKAContextGraphId = async () => ON_CHAIN_CG;
-
-  const transport = { peerHasCurrent: true };
-  const fetches = recorder(async (
-    peerId: string,
-    _localCgId: string,
-    requested: readonly string[],
-    fetchOptions?: { exactFetchPurpose?: 'vm-update-refresh' },
-  ) => {
-    void fetchOptions;
-    const captured = options.captureVersionAtFetchStart
-      ? new Map(requested.map((ual) => {
-          const ka = uals.get(ual);
-          return [ual, ka ? chainVersions.get(ka.kaId) : undefined] as const;
-        }))
-      : undefined;
-    await options.beforeFetch?.(peerId);
-    if (transport.peerHasCurrent && (options.holders === undefined || options.holders.includes(peerId))) {
-      for (const ual of requested) {
-        const ka = uals.get(ual);
-        const version = captured ? captured.get(ual) : ka ? chainVersions.get(ka.kaId) : undefined;
-        if (ka && version) await materialize(internals.store, ual, ka.kaId, version);
-      }
-    }
-    return { result: {}, disposition: transport.peerHasCurrent ? 'found' : 'clean-absent' };
-  });
-  const connects = recorder(async (peerId: string, connectOptions: { signal?: AbortSignal } = {}) => {
-    await options.connect?.(peerId, connectOptions.signal);
-  });
-  Object.assign(agent as unknown as Record<string, unknown>, {
-    resolveCuratorPeerIdsForCg: async () => {
-      if (options.curatorResolutionHangs) await never();
-      return {
-        peerIds: options.curators ?? (options.peers === undefined ? [PEER] : []),
-        curatorIsLocal: false,
-        legacyTripleResolved: false,
-      };
-    },
-    ensurePeerConnected: connects,
-    waitForSyncProtocol: async () => true,
-    ensurePeerAdmittedForRecovery: async () => true,
-    syncExactKnowledgeAssetsFromPeerDetailed: fetches,
-  });
-
-  /** Move one KA's on-chain version, as a confirmed `/api/update` does. */
-  const updateOnChain = (kaNumber: bigint, version: KaVersion): Uint8Array => {
-    const ka = kas.find((candidate) => candidate.kaNumber === kaNumber)!;
-    previousVersions.set(ka.kaId, chainVersions.get(ka.kaId)!);
-    chainVersions.set(ka.kaId, version);
-    return contentOf(ka.ual, version).root;
-  };
-  return {
-    chain,
-    internals,
-    kas,
-    updateOnChain,
-    view,
-    rootReads,
-    snapshotReads,
-    fetches,
-    transport,
-    connects,
-  };
-}
-
-function nudgeOptions(metadata: KnowledgeAssetUpdateMetadata & { signal?: AbortSignal }) {
-  return { eventIdentity: normalizeKnowledgeAssetUpdateIdentity(metadata), signal: metadata.signal };
-}
-
-const ctx = createOperationContext('system');
+// Create the fixture inside each test so cleanup belongs to the test that boots the member.
+const bootMember = (...args: Parameters<ReturnType<typeof refreshFixture>['bootMember']>) =>
+  refreshFixture().bootMember(...args);
 
 describe('VmRefreshQueue', () => {
   const target = (
@@ -490,6 +93,24 @@ describe('VmRefreshQueue', () => {
     maxBackoffMs: 600_000,
     maxAgeMs: 24 * 60 * 60_000,
     now: clock,
+  });
+
+  it('defers capacity for one base interval without resetting the failure exponent', () => {
+    let now = 0;
+    const queue = queueAt(() => now);
+    const item = target('0xb2');
+    queue.offer(item);
+    const retry = (retryReason: 'timeout' | 'capacity') =>
+      queue.settle(item, { outcome: 'retry', retryReason });
+    expect(retry('timeout')).toBe(60_000);
+    now = 60_000;
+    expect(retry('timeout')).toBe(now + 120_000);
+    now += 120_000;
+    expect(retry('capacity')).toBe(now + 60_000);
+    expect(queue.snapshot()[0]?.failures).toBe(2);
+    now += 60_000;
+    expect(retry('timeout')).toBe(now + 240_000);
+    expect(queue.snapshot()[0]?.failures).toBe(3);
   });
 
   it('reports bounded graph pressure without disclosing graph names, targets or failure text', () => {
@@ -1329,13 +950,13 @@ describe('VM refresh worker (#2858)', () => {
   });
 
   it('starts no refresh in a graph this node may no longer read', async () => {
-    const { internals, kas, updateOnChain, fetches } = await bootMember();
+    const { agent, internals, kas, updateOnChain, fetches } = await bootMember();
     const ual = kas[0]!.ual;
     const rootA = await localRootHex(internals.store, ual);
     const rootB = updateOnChain(7n, { label: 'B', assertionVersion: 2n });
     await internals.handleKAUpdatedNudge(kas[0]!.kaId, rootB, ctx);
     // Revoked membership: the pass's read-authority gate refuses the graph.
-    agent!.canReadContextGraph = async () => false;
+    agent.canReadContextGraph = async () => false;
 
     await expect(internals.runVmReconcileForCg(CG, 'manual')).rejects.toThrow();
     expect(internals.vmRefreshWorkers.size).toBe(0);
@@ -1454,9 +1075,9 @@ describe('VM refresh worker (#2858)', () => {
   });
 
   it('refreshes a newer same-root update that arrives while the older transfer is running', async () => {
-    let entered = () => undefined;
+    let entered: () => void = () => undefined;
     const firstTransferStarted = new Promise<void>((resolve) => { entered = resolve; });
-    let release = () => undefined;
+    let release: () => void = () => undefined;
     const firstTransferMayFinish = new Promise<void>((resolve) => { release = resolve; });
     let transfers = 0;
     const { internals, kas, updateOnChain, view, fetches } = await bootMember({
@@ -1493,9 +1114,9 @@ describe('VM refresh worker (#2858)', () => {
   });
 
   it('keeps a canonical lower-log update while an old-fork transfer finishes', async () => {
-    let entered = () => undefined;
+    let entered: () => void = () => undefined;
     const firstTransferStarted = new Promise<void>((resolve) => { entered = resolve; });
-    let release = () => undefined;
+    let release: () => void = () => undefined;
     const firstTransferMayFinish = new Promise<void>((resolve) => { release = resolve; });
     let transfers = 0;
     const { internals, kas, updateOnChain, view, fetches } = await bootMember({
@@ -1588,18 +1209,20 @@ describe('VM refresh worker (#2858)', () => {
   });
 
   it.each(['latest root', 'version snapshot'])('backs off a stuck %s read before the transfer deadline and recovers', async step => {
+    const { bootMember, overrideRefreshBound } = refreshFixture();
     vi.useFakeTimers({ toFake: ['Date'] });
     overrideRefreshBound('VM_REFRESH_CHAIN_READ_TIMEOUT_MS', 100);
     overrideRefreshBound('VM_REFRESH_ATTEMPT_TIMEOUT_MS', 1_500);
     const { internals, kas, chain, updateOnChain, fetches, view } = await bootMember();
     const root = updateOnChain(7n, { label: 'B', assertionVersion: 2n });
     await internals.handleKAUpdatedNudge(kas[0]!.kaId, root, ctx);
+    const retired = Promise.withResolvers<never>();
     let ambient: AbortSignal | undefined;
     let active: AbortSignal | undefined;
     const stuck = (_id: bigint, options?: { signal?: AbortSignal }) => {
       active = options?.signal;
       ambient = activeRpcRequestAbortSignal();
-      return never();
+      return retired.promise;
     };
     if (step === 'latest root') vi.spyOn(chain, 'getLatestMerkleRoot').mockImplementationOnce(stuck);
     else {
@@ -1615,6 +1238,8 @@ describe('VM refresh worker (#2858)', () => {
     expect(internals.vmRefreshQueue.snapshot()).toMatchObject([{ failures: 1, nextAttemptAt: Date.now() + 60_000 }]);
     expect(fetches.calls).toHaveLength(0);
     vi.setSystemTime(Date.now() + 60_000);
+    retired.reject(new Error('read retired'));
+    await new Promise(resolve => setImmediate(resolve));
     view.laggingRoot = false;
     await internals.startVmRefreshWorker(CG, CG, () => true);
     expect(await localRootHex(internals.store, kas[0]!.ual)).toBe(ethers.hexlify(root));
@@ -1622,12 +1247,14 @@ describe('VM refresh worker (#2858)', () => {
   });
 
   it('retries an attempt that outlives its deadline instead of dropping it', async () => {
+    const { bootMember, overrideRefreshBound } = refreshFixture();
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-09-27T12:00:00.000Z'));
     overrideRefreshBound('VM_REFRESH_ATTEMPT_TIMEOUT_MS', 200);
+    const retirement = Promise.withResolvers<void>();
     let transferReturns = false;
     const { internals, kas, updateOnChain, fetches } = await bootMember({
-      beforeFetch: () => (transferReturns ? Promise.resolve() : never()),
+      beforeFetch: () => (transferReturns ? Promise.resolve() : retirement.promise),
     });
     const ual = kas[0]!.ual;
     const rootA = await localRootHex(internals.store, ual);
@@ -1655,6 +1282,8 @@ describe('VM refresh worker (#2858)', () => {
     ]);
 
     transferReturns = true;
+    retirement.reject(new Error('cancelled'));
+    await new Promise(resolve => setImmediate(resolve));
     vi.setSystemTime(Date.now() + 60_000);
     await internals.startVmRefreshWorker(CG, CG, () => true);
     expect(fetches.calls).toHaveLength(2);
@@ -1688,10 +1317,11 @@ describe('VM refresh worker (#2858)', () => {
   });
 
   it('asks connected peers when curator resolution does not finish in time', async () => {
+    const { bootMember, overrideRefreshBound, stall } = refreshFixture();
     overrideRefreshBound('VM_REFRESH_PEER_STEP_TIMEOUT_MS', 100);
     const { internals, kas, updateOnChain, fetches } = await bootMember({
       peers: [PEER],
-      curatorResolutionHangs: true,
+      curatorResolution: stall<void>().promise,
     });
     const ual = kas[0]!.ual;
     const rootB = updateOnChain(7n, { label: 'B', assertionVersion: 2n });
@@ -1708,6 +1338,7 @@ describe('VM refresh worker (#2858)', () => {
   });
 
   it('stops an attempt past its deadline at its next step', async () => {
+    const { bootMember, overrideRefreshBound } = refreshFixture();
     overrideRefreshBound('VM_REFRESH_ATTEMPT_TIMEOUT_MS', 100);
     let transferDone!: () => void;
     const transfer = new Promise<void>((resolve) => { transferDone = resolve; });
@@ -1789,7 +1420,9 @@ describe('VM refresh worker (#2858)', () => {
 
 describe('restarted member (#2858)', () => {
   it('converges from v1 to v3 when its target is queued after the copy was classified not current', async () => {
+    const { bootMember, overrideRefreshBound } = refreshFixture();
     overrideRefreshBound('VM_REFRESH_PEER_STEP_TIMEOUT_MS', 200);
+    const dial = Promise.withResolvers<void>();
     const CURATOR = '12D3KooWRefreshCuratorNotConnected';
     const CORE = '12D3KooWRefreshCoreHolder';
     let openCoreTransfer!: () => void;
@@ -1802,7 +1435,9 @@ describe('restarted member (#2858)', () => {
       curators: [CURATOR],
       peers: [CORE],
       holders: [CORE],
-      connect: (peerId) => (peerId === CURATOR ? never() : Promise.resolve()),
+      connect: async (peerId, signal) => {
+        if (peerId === CURATOR) await resolveOwnedWithinAbort(() => dial.promise, signal);
+      },
       beforeFetch: (peerId) => (peerId === CORE ? coreTransfer : Promise.resolve()),
     });
     const ual = kas[0]!.ual;
@@ -1839,6 +1474,16 @@ describe('restarted member (#2858)', () => {
     openCoreTransfer();
     await refreshWorkerSettled(internals);
 
+    // The identity fallback stops waiting at the preparation deadline. The
+    // caller can use the core, but shutdown must still account for the dial.
+    const retired = vi.fn();
+    const draining = internals.workLifetime.drain().then(retired);
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      expect(retired).not.toHaveBeenCalled();
+    } finally { dial.resolve(); }
+    await draining;
+    expect(retired).toHaveBeenCalledOnce();
     // The unreachable curator cost one bounded step; the core served v3.
     expect(connects.calls.map(([peerId]) => peerId)).toEqual([CURATOR, CORE]);
     expect(fetches.calls.map(([peerId]) => peerId)).toEqual([CORE]);
@@ -2042,17 +1687,18 @@ describe('lifecycle wiring (#2858)', () => {
     activation,
     plan,
   }) => {
+    const { registerAgent, afterStop } = refreshFixture();
     const dataDir = plan?.responsibilityDefaultMode === 'catalog'
       ? await mkdtemp(join(tmpdir(), 'dkg-vm-refresh-wiring-'))
       : undefined;
-    if (dataDir) restores.push(() => rm(dataDir, { recursive: true, force: true }));
-    agent = await DKGAgent.create({
+    if (dataDir) afterStop(() => rm(dataDir, { recursive: true, force: true }));
+    const agent = registerAgent(await DKGAgent.create({
       name: 'VmRefreshWiring',
       listenHost: '127.0.0.1',
       chainAdapter: new MockChainAdapter(),
       rfc64CatalogActivation: activation,
       ...(dataDir ? { dataDir } : {}),
-    });
+    }));
     await agent.start();
     if (plan) {
       expect((agent as unknown as { config: { rfc64CatalogExecutionPlan: unknown } })

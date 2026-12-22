@@ -47,7 +47,11 @@ export type VmRefreshTarget = KnowledgeAssetUpdateIdentity & {
 }
 
 /** A due target with the failed attempts before it. */
-export type VmRefreshDue = VmRefreshTarget & { readonly failures: number };
+export type VmRefreshDue = VmRefreshTarget & {
+  readonly failures: number;
+  /** The live read matched this local root but the pinned read had no capacity. */
+  readonly resumeVersionForRoot?: string;
+};
 
 /**
  * What one attempt concluded.
@@ -59,7 +63,7 @@ export type VmRefreshDue = VmRefreshTarget & { readonly failures: number };
  */
 export type VmRefreshOutcome = 'current' | 'refreshed' | 'not-applicable' | 'retry';
 
-type RetryReason = 'timeout' | 'failed' | 'chain-behind' | 'version-unavailable' | 'no-current-copy';
+type RetryReason = 'capacity' | 'timeout' | 'failed' | 'chain-behind' | 'version-unavailable' | 'no-current-copy';
 
 interface GraphPressure {
   graphHash: string;
@@ -71,7 +75,7 @@ interface GraphPressure {
 
 /** One attempt's outcome and what decided it, for the lane's log line. */
 type VmRefreshDecision =
-  | { readonly outcome: 'retry'; readonly retryReason: RetryReason }
+  | { readonly outcome: 'retry'; readonly retryReason: RetryReason; readonly resumeVersionForRoot?: string }
   | { readonly outcome: Exclude<VmRefreshOutcome, 'retry'>; readonly retryReason?: never };
 
 export type VmRefreshAttempt = VmRefreshDecision & {
@@ -110,6 +114,7 @@ interface VmRefreshRecord {
   /** Event identities superseded while this target is held. */
   readonly seenUpdateKeys: Set<string>;
   retryReason?: RetryReason;
+  resumeVersionForRoot?: string;
   failures: number;
   nextAttemptAt: number;
 }
@@ -220,7 +225,9 @@ export class VmRefreshQueue {
     for (const record of this.#records.values()) {
       if (out.length >= limit) break;
       if (record.target.localCgId !== localCgId || record.nextAttemptAt > now) continue;
-      out.push(Object.freeze({ ...record.target, failures: record.failures }));
+      out.push(Object.freeze({ ...record.target, failures: record.failures,
+        ...(record.resumeVersionForRoot ? { resumeVersionForRoot: record.resumeVersionForRoot } : {}),
+      }));
     }
     return out;
   }
@@ -267,6 +274,13 @@ export class VmRefreshQueue {
       return undefined;
     }
     held.retryReason = decision.retryReason;
+    if (decision.resumeVersionForRoot) held.resumeVersionForRoot = decision.resumeVersionForRoot;
+    else if (decision.retryReason !== 'capacity') delete held.resumeVersionForRoot;
+    if (decision.retryReason === 'capacity') {
+      // Nothing ran against this peer window. Keep the rotation and exponent.
+      held.nextAttemptAt = this.#now() + this.#baseBackoffMs;
+      return held.nextAttemptAt;
+    }
     held.failures += 1;
     const exponent = Math.min(held.failures - 1, 16);
     held.nextAttemptAt = this.#now()

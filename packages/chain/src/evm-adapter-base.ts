@@ -68,7 +68,7 @@ import {
   createRpcRequestProvider,
   activeRpcRequestAbortSignal,
   activeRpcRequestContext,
-  withDetachedRpcRequestContext,
+  withAdapterOwnedRpcRequestContext,
   withRpcRequestContext,
   withRpcRequestTimeout,
   waitForActiveRpcRequest,
@@ -1260,7 +1260,7 @@ export class EVMChainAdapterBase {
     if (!this.initialized) await this.init();
     caller.signal?.throwIfAborted();
     const identityId = await this.identityIdCache.getOrLoad(address, (checksum, onProgress) =>
-      withDetachedRpcRequestContext(caller.requestClass, () => withRpcRequestContext(
+      withAdapterOwnedRpcRequestContext(caller.requestClass, () => withRpcRequestContext(
         { admissionPriority: caller.admissionPriority },
         () => withRpcActivityObserver(onProgress, () => this.readIdentityIdFromStorage(checksum)),
       )), { signal: caller.signal, onProgress: captureRpcActivityObserver() });
@@ -3255,7 +3255,7 @@ export class EVMChainAdapterBase {
     // always has, and nothing else of it. An authority read that finds the
     // adapter uninitialized must not lend its admission priority to scans that
     // run for the process's lifetime.
-    await withDetachedRpcRequestContext(startsRequestClass, async () => {
+    await withAdapterOwnedRpcRequestContext(startsRequestClass, async () => {
       this.startChainIndexRuntime();
       await this.startHubRotationListener();
     });
