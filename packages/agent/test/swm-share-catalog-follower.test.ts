@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-import { encodeRootlessWorkspaceRequest, rootlessSharedMemoryGraphFromWire } from '../../publisher/test/_helpers/rootless-workspace.js';
+import { encodeRootlessWorkspaceRequest, rootlessSharedMemoryGraph } from '../../publisher/test/_helpers/rootless-workspace.js';
 import { createResolveCurrentWorkspaceGossipPayload } from '@origintrail-official/dkg-publisher';
-import { createOperationContext, contextGraphDataUri, assertCanonicalDigest, assertContextGraphIdV1 } from '@origintrail-official/dkg-core';
+import { decodeWorkspacePublishRequest, createOperationContext, contextGraphDataUri, assertCanonicalDigest, assertContextGraphIdV1 } from '@origintrail-official/dkg-core';
 import { multiaddr } from '@multiformats/multiaddr';
 import type { Rfc64PublicCatalogServiceV1 } from '../src/rfc64/public-catalog-service-v1.js';
 import type { DKGAgent } from '../src/index.js';
@@ -11,6 +11,7 @@ import { createRfc64RolloutAgentHarness, RFC64_ROLLOUT_NETWORK_ID as networkId,
 import { expect, it, vi } from 'vitest';
 import { answerRfc64CatalogHeadReplayRequestV1 } from '../src/internal/catalog-head-replay-peers.js';
 import {
+  RFC64_PUBLIC_CATALOG_HEAD_ANNOUNCEMENT_PROTOCOL_V1,
   RFC64_PUBLIC_CATALOG_HEAD_REPLAY_KIND_V1,
   type Rfc64PublicCatalogHeadReplayRequestV1,
 } from '../src/rfc64/public-catalog-transport-v1.js';
@@ -53,6 +54,7 @@ function catalog(agent: DKGAgent) {
 
 it('keeps a requesting peer eligible for subgraph shares while replay stalls and after failure', async () => {
   const { startAgent, cleanup } = createRfc64RolloutAgentHarness();
+  const entered = Promise.withResolvers<void>();
   let release!: () => void;
   const stalled = new Promise<void>(resolve => { release = resolve; });
   try {
@@ -71,7 +73,13 @@ it('keeps a requesting peer eligible for subgraph shares while replay stalls and
     const service = catalog(responder);
     const accepted = service.acceptedPolicySnapshot(networkId, contextGraphId);
     if (!accepted) throw new Error('missing open policy');
-    const announce = vi.spyOn(service, 'announceCatalogHead').mockImplementation(async () => {
+    const announce = vi.spyOn(service, 'announceCatalogHead');
+    const send = responder.router.send.bind(responder.router);
+    vi.spyOn(responder.router, 'send').mockImplementation(async (...args) => {
+      if (args[0] !== requester.peerId || args[1] !== RFC64_PUBLIC_CATALOG_HEAD_ANNOUNCEMENT_PROTOCOL_V1) {
+        return send(...args);
+      }
+      entered.resolve();
       await stalled;
       throw new Error('peer unavailable');
     });
@@ -82,16 +90,15 @@ it('keeps a requesting peer eligible for subgraph shares while replay stalls and
     await vi.waitFor(async () => {
       expect(await responder.isPeerDialable(requester.peerId)).toBe(true);
     }, { timeout: 4000 });
-    const wire = responder.contextGraphNameCommitment(contextGraphId);
     async function report(id: number, expected: boolean) {
       const subject = `urn:test:catalog-follower:report:${id}`;
       const subGraphName = 'reports';
       const shareOperationId = `report-${id}`;
       const bytes = encodeRootlessWorkspaceRequest({
-        contextGraphId: wire, subGraphName, publisherPeerId: responder.peerId,
+        contextGraphId, subGraphName, publisherPeerId: responder.peerId,
         shareOperationId, timestampMs: Date.now(),
         nquads: new TextEncoder().encode(
-          `<${subject}> <http://schema.org/name> "Report ${id}" <${contextGraphDataUri(wire)}> .`),
+          `<${subject}> <http://schema.org/name> "Report ${id}" <${contextGraphDataUri(contextGraphId)}> .`),
       });
       const payload = createResolveCurrentWorkspaceGossipPayload(bytes, { kind: 'known', subGraphName });
       direct.mockClear();
@@ -99,7 +106,7 @@ it('keeps a requesting peer eligible for subgraph shares while replay stalls and
       await responder.awaitInFlightSubstrateFanOuts();
       const recipients = direct.mock.calls.filter(([, protocol]) => protocol === SHARE_PROTOCOL).map(([peer]) => peer);
       expect(recipients).toEqual(expected ? [requester.peerId] : []);
-      const graph = rootlessSharedMemoryGraphFromWire(bytes);
+      const graph = rootlessSharedMemoryGraph(contextGraphId, decodeWorkspacePublishRequest(bytes), 'reports');
       const applied = async () => {
         const result = await requester.store.query(`SELECT ?title WHERE { GRAPH <${graph}> {
           <${subject}> <http://schema.org/name> ?title } }`);
@@ -113,13 +120,17 @@ it('keeps a requesting peer eligible for subgraph shares while replay stalls and
     const failedReplay = expect(catalog(requester).requestCatalogHeadReplay({
       remotePeerId: responder.peerId, networkId, contextGraphId,
     })).rejects.toThrow('remote peer could not complete the catalog-head replay request');
-    await vi.waitFor(() => expect(announce).toHaveBeenCalledWith(expect.objectContaining({ peers: [requester.peerId] })), { timeout: 4000 });
+    await entered.promise;
+    expect(announce).toHaveBeenCalledWith(expect.objectContaining({ peers: [requester.peerId] }));
     expect(queue).toHaveBeenCalledWith(requester.peerId, expect.objectContaining({ policyDigest: accepted.policyDigest }));
     const admission = queue.mock.results.at(-1)?.value;
     if (admission?.status !== 'admitted') throw new Error('expected admitted replay');
     await report(2, true);
     release();
     await expect(admission.completion).resolves.toMatchObject({ announced: 0, failed: 1 });
+    await expect(announce.mock.results.at(-1)?.value).resolves.toMatchObject({
+      failedPeers: [{ peerId: requester.peerId }],
+    });
     await failedReplay;
     await report(3, true);
   } finally {
