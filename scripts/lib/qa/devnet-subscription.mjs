@@ -80,8 +80,7 @@ export function subscriptionFlow({ graph, request, legacyBuilds, now = () => per
     };
   }
 
-  async function subscribe({ send = request, spacing = 5, spaceFromStart = false } = {}) {
-    const started = now();
+  async function subscribe({ send = request } = {}) {
     const reply = await send({ path: '/api/context-graph/subscribe', timeout: subscribeTimeout,
       readRetryAfter: true, body: { contextGraphId: graph } });
     if (reply.exit) throw new Error('Subscription transport failed');
@@ -95,10 +94,7 @@ export function subscriptionFlow({ graph, request, legacyBuilds, now = () => per
       return { kind: 'denied' };
     }
     if (reply.status === 503 && data.code === 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE' && !('subscribed' in data)) {
-      const received = now();
-      const after = (retryAfterMs(reply.retryAfter) ?? 0) / 1000;
-      const retryAt = Math.max(received + after, (spaceFromStart ? started : received) + spacing);
-      return { kind: 'pending', retryAt };
+      return { kind: 'pending', retryAt: now() + (retryAfterMs(reply.retryAfter) ?? 0) / 1000 };
     }
     if (reply.status === 403 && await legacyDenial(data, async () => {
       const build = await send({ path: '/api/status', timeout: statusTimeout });
@@ -172,13 +168,13 @@ export function subscriptionFlow({ graph, request, legacyBuilds, now = () => per
     }
   }
 
-  function delayUntilRetry(result) {
-    return Math.max(0, result.retryAt - now());
-  }
-
-  async function waitForAuthority(delay) {
+  async function waitForAuthority(localDeadline, retryAt, phase) {
+    const delay = Math.max(0, Math.max(localDeadline, retryAt ?? 0) - now());
+    // A pending response gives a lower bound. A polling pause alone may
+    // consume the last part of the shared refusal deadline.
+    if (retryAt !== undefined) phase?.requireTimeAfter(delay);
     if (delay * 1000 > 2_147_483_647) throw exhausted('Retry-After exceeds timer range');
-    await sleep(delay);
+    if (delay > 0) await (phase ? phase.wait(delay) : sleep(delay));
   }
 
   async function admit(attempts = 30) {
@@ -186,7 +182,7 @@ export function subscriptionFlow({ graph, request, legacyBuilds, now = () => per
       const result = await subscribe();
       if (result.kind === 'subscribed') return result.job;
       if (result.kind !== 'pending') throw new Error('Expected subscribed, observed ' + result.kind);
-      if (attempt < attempts) await waitForAuthority(delayUntilRetry(result));
+      if (attempt < attempts) await waitForAuthority(now() + 5, result.retryAt);
     }
     throw exhausted('Subscription retries exhausted after ' + attempts + ' attempts (authority unavailable)');
   }
@@ -195,20 +191,19 @@ export function subscriptionFlow({ graph, request, legacyBuilds, now = () => per
     const { subscription, catchup } = refusalBudget(timeoutSeconds);
     let reason;
     for (let attempt = 1; attempt <= 30; attempt++) {
-      const result = await subscribe({ send: subscription.send, spaceFromStart: true });
+      const started = now();
+      const result = await subscribe({ send: subscription.send });
       if (result.kind === 'denied') return;
-      let delay = 5;
       if (result.kind === 'pending') {
         // Keep probes five seconds apart and respect Retry-After from receipt of the answer.
-        delay = delayUntilRetry(result);
-        subscription.requireTimeAfter(delay);
+        if (attempt < 30) await waitForAuthority(started + 5, result.retryAt, subscription);
         reason = 'authority unavailable';
       } else {
         if (!result.job) throw new Error('Expected denial or catch-up job');
         if (await pollDenied(result.job, catchup, intervalSeconds) === 'denied') return;
         reason = 'catch-up deferred, failed or unreachable';
+        if (attempt < 30) await waitForAuthority(now() + 5, undefined, subscription);
       }
-      if (attempt < 30 && delay > 0) await subscription.wait(delay);
     }
     throw exhausted('Subscription retries exhausted after 30 attempts (' + reason + ')');
   }
@@ -221,22 +216,22 @@ export function subscriptionFlow({ graph, request, legacyBuilds, now = () => per
       const result = await poll(target);
       last = result.observation;
       if (result.kind === 'job' && result.status === 'done') return { ...result.data, status: result.status };
-      let delay = intervalSeconds;
+      let retryAt = 0;
       if (result.kind === 'missing' || (result.kind === 'job'
         && ['failed', 'deferred', 'unreachable', 'partial'].includes(result.status))) {
         if (attempt === polls) break;
         if (replacements >= 3) throw new Error('Approved catch-up kept failing after ' + last);
-        const next = await subscribe({ spacing: intervalSeconds });
+        const next = await subscribe();
         if (next.kind === 'subscribed' && (next.job || target.kind === 'graph')) {
           target = targetFor(next.job);
           replacements++;
         } else if (next.kind === 'pending') {
-          delay = delayUntilRetry(next);
+          retryAt = next.retryAt;
         } else throw new Error('Expected a replacement job');
       } else if (result.kind === 'job' && !['queued', 'running'].includes(result.status)) {
         throw new Error('Unexpected approved catch-up status ' + result.status);
       }
-      if (attempt < polls) await waitForAuthority(delay);
+      if (attempt < polls) await waitForAuthority(now() + intervalSeconds, retryAt);
     }
     throw new Error('Approved catch-up did not finish within ' + polls + ' polls. Last observation was ' + last);
   }

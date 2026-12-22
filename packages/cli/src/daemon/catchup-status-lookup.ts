@@ -15,12 +15,8 @@ export async function lookupCatchupStatus(
   if (!graph) return { kind: 'absent' };
   const target = resolveGraphTarget(agent, tracker, graph);
   if (!target) return { kind: 'absent' };
-  const { id, resolved, follow } = target;
-  const live = tracker.jobs.get(id);
-  if (live && follow === null) return { kind: 'found', job: live };
-
-  // A dangling index, like a resolved alias, must not disclose membership.
-  if (!caller.isNodeAdmin && await admitContextGraphFollow(agent, follow ?? resolved, caller) !== 'allowed') {
+  const { id, follow } = target;
+  if (follow !== null && !caller.isNodeAdmin && await admitContextGraphFollow(agent, follow, caller) !== 'allowed') {
     return { kind: 'absent' };
   }
   // Admission can outlive the job. Use the same decision to classify eviction.
@@ -33,13 +29,14 @@ function resolveGraphTarget(agent: DKGAgent, tracker: CatchupTracker, graph: str
   if (direct !== undefined) {
     const job = tracker.jobs.get(direct);
     const resolved = job?.resolvedContextGraphId ?? agent.resolveContextGraphIdAlias?.(graph) ?? graph;
-    return { id: direct, resolved, follow: resolved !== graph ? resolved : null };
+    // A dangling direct index must pass admission before revealing eviction.
+    return { id: direct, follow: job && resolved === graph ? null : resolved };
   }
   const row = agent.lookupContextGraphOnChainIdReference?.(graph);
   if (row?.kind !== 'held') return;
   const id = tracker.latestByContextGraph.get(row.contextGraphId) ?? tracker.latestByContextGraph.get(row.nameHash);
   if (id === undefined) return;
-  return { id, resolved: row.contextGraphId, follow: onChainFollowTarget(row) };
+  return { id, follow: onChainFollowTarget(row) };
 }
 
 /**

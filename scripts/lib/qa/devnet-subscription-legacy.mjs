@@ -29,7 +29,12 @@ export async function legacyDenial(data, status, releases = legacyReleases) {
   if (Object.keys(data).length !== 1 || typeof data.error !== 'string'
     || (data.error !== noAgent && !notInvited.test(data.error))) return false;
   const build = await status();
-  return !!build && releases.has(build.version) && build.commit === releases.get(build.version);
+  // /api/status falls back to the checkout SHA for an unstamped daemon.
+  return !!build && releases.has(build.version) && build.commit === releases.get(build.version)
+    && build.commitShort === build.commit.slice(0, 8)
+    && typeof build.buildTime === 'string' && Number.isFinite(Date.parse(build.buildTime))
+    && typeof build.distTag === 'string' && !!build.distTag.trim()
+    && !['monorepo', 'unknown'].includes(build.distTag);
 }
 
 export function legacyMissing(data, job) {

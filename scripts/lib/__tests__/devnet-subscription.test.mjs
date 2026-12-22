@@ -15,8 +15,9 @@ const helper = fileURLToPath(new URL('../../devnet-subscription-helpers.sh', imp
 const denied = { code: 'CONTEXT_GRAPH_READ_DENIED' };
 const pending = { code: 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE' };
 
-const release = { version: '10.2.2', commit: '53646b80c47a1041b10b8b773c196bc48146b62e' };
-const previous = { version: '10.2.1', commit: 'f36eba97989b55219a60ed1b510e6c324b56aa7b' };
+const stamp = { buildTime: '2026-12-01T10:00:00.000Z', distTag: 'latest' };
+const release = { ...stamp, commitShort: '53646b80', version: '10.2.2', commit: '53646b80c47a1041b10b8b773c196bc48146b62e' };
+const previous = { ...stamp, commitShort: 'f36eba97', version: '10.2.1', commit: 'f36eba97989b55219a60ed1b510e6c324b56aa7b' };
 const legacy = { error: 'This node has no agent authorized to read this project. Ask the curator to invite an agent first.' };
 
 for (const [status, body, expected, build, lookupFailure] of [
@@ -24,7 +25,12 @@ for (const [status, body, expected, build, lookupFailure] of [
   [403, legacy, undefined, release, 'truncated'],
   [403, legacy, 'denied', release],
   [403, legacy, 'denied', previous],
-  [403, legacy, 'denied', { version: '10.2.0', commit: '993908eea3013942ae36a08fafefd59a35af161d' }],
+  [403, legacy, undefined, { ...release, buildTime: null, distTag: 'monorepo' }],
+  [403, legacy, undefined, { ...release, buildTime: null }],
+  [403, legacy, undefined, { ...release, distTag: 'monorepo' }],
+  [403, legacy, undefined, { ...release, commitShort: 'uncommit' }],
+  [403, legacy, undefined, { version: release.version, commit: release.commit }],
+  [403, legacy, 'denied', { ...stamp, commitShort: '993908ee', version: '10.2.0', commit: '993908eea3013942ae36a08fafefd59a35af161d' }],
   [403, legacy, undefined, { version: '10.2.0', commit: previous.commit }],
   [403, legacy, undefined, { ...previous, commit: release.commit }],
   [403, { error: 'no access' }, undefined, previous],
@@ -86,7 +92,7 @@ for (const [status, body, expected, build, lookupFailure] of [
       return;
     }
     if (!expected) return assert.rejects(flow.subscribe());
-    const result = await flow.subscribe({ spacing: 1 });
+    const result = await flow.subscribe();
     assert.equal(result.kind, expected === 'retry' ? 'pending' : expected.split(':')[0]);
     assert.equal(result.job, expected.split(':')[1]);
     if (status === 503) assert.equal(result.retryAt, 14);
@@ -110,7 +116,7 @@ test('an explicitly configured older build must match the complete pin', async (
   const legacyBuilds = verifiedLegacyBuilds('10.1.0@' + commit);
   const subscribe = (sha, body = legacy) => subscriptionFlow({ graph: 'cg', legacyBuilds,
     request: async ({ path }) => path === '/api/status'
-      ? response(200, { version: '10.1.0', commit: sha }) : response(403, body),
+      ? response(200, { ...stamp, version: '10.1.0', commit: sha, commitShort: sha.slice(0, 8) }) : response(403, body),
   }).subscribe();
   assert.deepEqual(await subscribe(commit), { kind: 'denied' });
   await assert.rejects(subscribe(previous.commit), /HTTP 403/);
@@ -269,6 +275,10 @@ for (const [name, command, sequence, expected, exit = 0] of [
     { http: 404, body: { error: 'not found' } }], ['subscribe', null], 1],
   ['graph 404 cannot replace a pinned job', approved, [subscribed('a'),
     { http: 404, body: { error: 'No catch-up job found' } }], ['subscribe', 'a'], 1],
+  ['jobless retry pins its replacement', approved,
+    [{ subscribed: 'cg' }, job('a', 'deferred'), subscribed('b'), job('b', 'done')], ['subscribe', null, 'subscribe', 'b']],
+  ['jobless retry rejects completion for another job', approved,
+    [{ subscribed: 'cg' }, job('a', 'deferred'), subscribed('b'), job('a', 'done')], ['subscribe', null, 'subscribe', 'b'], 1],
   ['jobless retry remains graph-scoped', approved,
     [{ subscribed: 'cg' }, job('a', 'deferred'), { subscribed: 'cg' }, job('b', 'done')], ['subscribe', null, 'subscribe', null]],
   ['pinned retry rejects a jobless replacement', approved,
