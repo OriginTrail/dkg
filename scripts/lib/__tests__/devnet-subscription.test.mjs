@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { subscriptionFlow, curlRequest } from '../qa/devnet-subscription.mjs';
 import { execFile } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createServer } from 'node:http';
 import { promisify } from 'node:util';
 import test from 'node:test';
@@ -11,10 +14,14 @@ const denied = { code: 'CONTEXT_GRAPH_READ_DENIED' };
 const pending = { code: 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE' };
 
 const release = { version: '10.2.2', commit: '53646b80c47a1041b10b8b773c196bc48146b62e' };
+const previous = { version: '10.2.1', commit: 'f36eba97989b55219a60ed1b510e6c324b56aa7b' };
 const legacy = { error: 'This node has no agent authorized to read this project. Ask the curator to invite an agent first.' };
 
 for (const [status, body, expected, build] of [
   [403, legacy, 'denied', release],
+  [403, legacy, 'denied', previous],
+  [403, legacy, undefined, { ...previous, commit: release.commit }],
+  [403, { error: 'no access' }, undefined, previous],
   [403, { error: `Your agent (0x${'a'.repeat(40)}) is not authorized to read this project. Ask the curator to invite you first.` }, 'denied', release],
   [403, legacy, undefined, { ...release, version: '10.2.3' }],
   [403, legacy, undefined, { ...release, commit: 'different' }],
@@ -114,7 +121,7 @@ for (const scenario of scenarios) {
     let exit = 0;
     try {
       if (scenario.approved) await flow.admit();
-      else await flow.expectRefusal(15, 1);
+      else await flow.expectRefusal({ timeoutSeconds: 15, intervalSeconds: 1 });
     } catch (error) {
       exit = error.exitCode ?? 1;
       assert.match(error.message, scenario.error);
@@ -167,6 +174,15 @@ for (const [name, command, sequence, expected, exit = 0] of [
   ['lost refusal job', refusal, [subscribed('a'), missing], ['subscribe', 'a'], 1],
   ['permanent refusal poll error', refusal, [subscribed('a'), 403], ['subscribe', 'a'], 1],
   ['permanent approved poll error', approved, [subscribed('a'), 403], ['subscribe', 'a'], 1],
+  ['pending authority preserves replacement slots', 'devnet_approved_catchup "$2" cg 5 0',
+    [subscribed('a'), missing, 503, missing, 503, missing, 503, missing, subscribed('b'), job('b', 'done')],
+    ['subscribe', 'a', 'subscribe', 'a', 'subscribe', 'a', 'subscribe', 'a', 'subscribe', 'b']],
+  ['three replacement jobs maximum', approved,
+    [subscribed('a'), missing, subscribed('b'), job('b', 'failed'), subscribed('c'),
+      job('c', 'failed'), subscribed('d'), job('d', 'failed')],
+    ['subscribe', 'a', 'subscribe', 'b', 'subscribe', 'c', 'subscribe', 'd'], 1],
+  ['approved transfer counts', approved,
+    [subscribed('a'), job('a', 'done', { result: { dataSynced: 17, sharedMemorySynced: 31 } })], ['subscribe', 'a']],
   ['approved replacement', approved, [subscribed('a'), job('a', 'deferred'), subscribed('b'), job('b', 'done')],
     ['subscribe', 'a', 'subscribe', 'b']],
   ['authority unavailable on replacement', approved, [subscribed('a'), job('a', 'deferred'), 503, job('a', 'done')],
@@ -209,6 +225,9 @@ for (const [name, command, sequence, expected, exit = 0] of [
       .then(output => ({ code: 0, ...output }), error => error);
     assert.equal(result.code, exit, result.stderr);
     assert.deepEqual(calls, expected);
+    if (name === 'approved transfer counts') {
+      assert.deepEqual(JSON.parse(result.stdout).result, { dataSynced: 17, sharedMemorySynced: 31 });
+    }
     if (exit === 0 && command === approved) assert.equal(JSON.parse(result.stdout).status, 'done');
   });
 }
@@ -233,7 +252,42 @@ for (const [statusTimeout, last, detail] of [[undefined, response(200, job('a', 
       calls.push(options);
       return calls.length === 1 ? response(200, subscribed('a')) : last;
     } });
-    await assert.rejects(flow.approvedCatchup(1), detail);
+    await assert.rejects(flow.approvedCatchup({ polls: 1 }), detail);
     assert.equal(calls[1].timeout, statusTimeout ?? 30);
   });
 }
+
+test('elapsed request time and per-request timeout both constrain refusal polling', async () => {
+  const trace = [];
+  let clock = 0;
+  const flow = subscriptionFlow({ graph: 'cg', now: () => clock, statusTimeout: 2,
+    request: async ({ timeout }) => {
+      trace.push(['request', timeout]);
+      clock += timeout === 2 ? 2 : 1;
+      return { exit: 28 };
+    }, sleep: async seconds => { trace.push(['sleep', seconds]); clock += seconds; } });
+  await assert.rejects(flow.checkDenied('job-a', 5, 1.5), /Timed out/);
+  assert.deepEqual(trace, [['request', 2], ['sleep', 1.5], ['request', 1.5], ['sleep', 0.5]]);
+  assert.equal(clock, 5);
+});
+
+test('shell forwards independent subscribe and observation budgets to curl', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'devnet-timeouts-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const trace = join(dir, 'timeouts');
+  writeFileSync(join(dir, 'curl'), `#!/bin/sh
+set -eu
+cat >/dev/null
+while [ "$1" != '--max-time' ]; do shift; done
+echo "$2" >> "$TRACE"
+case "$*" in
+  */subscribe) echo '{"subscribed":"cg","catchup":{"jobId":"a"}}' ;;
+  *) echo '{"contextGraphId":"cg","jobId":"a","status":"denied","result":{"dataSynced":0,"sharedMemorySynced":0}}' ;;
+esac
+printf 200
+`, { mode: 0o755 });
+  await promisify(execFile)('bash', ['-ec', 'source "$1"; TOKEN=test; devnet_expect_refusal http://localhost cg 30 0',
+    'test', helper], { env: { PATH: dir + ':' + process.env.PATH, TRACE: trace,
+      DKG_SUBSCRIBE_MAXTIME: '13', DKG_OBSERVATION_MAXTIME: '1.5' } });
+  assert.equal(readFileSync(trace, 'utf8'), '13\n1.5\n');
+});
