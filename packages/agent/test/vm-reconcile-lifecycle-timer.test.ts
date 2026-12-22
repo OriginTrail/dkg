@@ -1,3 +1,5 @@
+import { ChainEventPoller } from '@origintrail-official/dkg-publisher';
+import { VmRegistrationHints } from '../src/internal/vm-registration-hints.js';
 import { expect, it, vi } from 'vitest';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { createOperationContext, type OperationContext } from '@origintrail-official/dkg-core';
@@ -111,11 +113,13 @@ it('reconciles a registration seen before binding, then advances its watermark a
   const runtime = agent.ensureVmReconcileScheduling();
   const tick = async () => { state.scheduleVmReconcileSweep(); await runtime.waitForIdle(); };
   try {
+    const resolve = vi.spyOn(agent, 'resolveContextGraphOnChainIdBinding')
+      .mockResolvedValue({ onChainId: '42', provenance: 'authoritative' });
     await agent.handleKARegisteredNudge('42', 1n, createOperationContext('system'));
+    expect(resolve).not.toHaveBeenCalled();
     await tick();
-    expect(execute).not.toHaveBeenCalled();
-    agent.bindSubscriptionOnChainId('ui', sub, '42');
-    await tick();
+    expect(resolve).toHaveBeenCalled();
+    expect(state.subscribedContextGraphs.get('ui')?.onChainId).toBe('42');
     expect(ordinal).toHaveBeenCalledOnce();
     expect(await execute.mock.results[0]!.value).toMatchObject({
       unresolvedOrdinals: 0, headOrdinal: 1, watermarkAfter: 0,
@@ -297,3 +301,105 @@ it('pairs a fresh dispatcher with startup admission after a same-instance restar
     vi.restoreAllMocks();
   }
 });
+
+it('bounds registration hints, refreshes duplicates and only discovers one batch per tick', () => {
+  const hints = new VmRegistrationHints(2);
+  for (let id = 1; id <= 512; id++) hints.observe(String(id));
+  hints.observe('1');
+  hints.observe('513');
+  expect(hints.match('2')).toBe(false);
+  expect(hints.match('1')).toBe(true);
+  expect(hints.match('1')).toBe(false);
+  expect(hints.discover(['a', 'b', 'c'])).toEqual(['a', 'b']);
+  expect(hints.discover(['a', 'b', 'c'])).toEqual(['c']);
+  expect(hints.discover(['a', 'b', 'c'])).toEqual([]);
+  hints.clear();
+  expect(hints.match('513')).toBe(false);
+  expect(hints.discover(['a'])).toEqual([]);
+});
+
+it('keeps newer registration evidence across an older pinned read and a failed provider', async () => {
+  const hints = new VmRegistrationHints(1);
+  const pending = Promise.withResolvers<bigint>();
+  const pinned = vi.fn().mockReturnValueOnce(pending.promise).mockRejectedValueOnce(new Error('tip behind')).mockResolvedValue(2n);
+  const chain = { getContextGraphKCCountAtBlock: pinned, getContextGraphKCCount: async () => 3n, getBlockNumber: async () => 103 };
+  hints.observe('42', 101);
+  expect(hints.match('42')).toBe(true);
+  expect(hints.match('42')).toBe(false);
+  const first = hints.count(42n, chain);
+  hints.observe('42', 105);
+  hints.observe('42', 102);
+  pending.resolve(1n);
+  expect(await first).toBe(1);
+  await expect(hints.count(42n, chain)).rejects.toThrow('tip behind');
+  expect(await hints.count(42n, chain)).toBe(2);
+  expect(pinned.mock.calls).toEqual([[42n, 103], [42n, 105], [42n, 105]]);
+  expect(await hints.count(42n, chain)).toBe(3);
+});
+
+it('retries a stale count equal to the watermark until the chain covers the registration', async () => {
+  const chain = new MockChainAdapter();
+  let head = 99;
+  const count = vi.fn(async () => head === 99 ? 1n : 2n);
+  Object.assign(chain, { getBlockNumber: async () => head, getContextGraphKCCount: count });
+  const agent = await DKGAgent.create({ name: 'LaggedTip', chainAdapter: chain, rfc64CatalogActivation: { enabled: false } });
+  const state = agent as unknown as TimerInternals;
+  const sub = { subscribed: true, syncMode: 'on-demand' as const, synced: false, lastReconciledOrdinal: 1, onChainId: '42' };
+  state.subscribedContextGraphs.clear();
+  state.subscribedContextGraphs.set('ui', sub);
+  vi.spyOn(agent, 'canReadContextGraph').mockResolvedValue(true);
+  const ordinal = vi.spyOn(agent, 'reconcileChainOrdinal').mockResolvedValue({ status: 'reconciled', blockNumber: 100 });
+  const runtime = agent.ensureVmReconcileScheduling();
+  try {
+    await agent.handleKARegisteredNudge('42', 99n, createOperationContext('system'), undefined, 100);
+    await runtime.waitForIdle();
+    expect(count).toHaveBeenCalledOnce();
+    expect(ordinal).not.toHaveBeenCalled();
+    head = 110;
+    state.scheduleVmReconcileSweep();
+    await runtime.waitForIdle();
+    expect(sub.lastReconciledOrdinal).toBe(2);
+    expect(ordinal).toHaveBeenCalledOnce();
+    state.scheduleVmReconcileSweep();
+    await runtime.waitForIdle();
+    expect(count).toHaveBeenCalledTimes(2);
+  } finally { await runtime.close(); await agent.stop(); }
+});
+
+it.each([true, false])('retains registrations through same-instance startup (already bound=%s)', async bound => {
+  const chain = new MockChainAdapter();
+  Object.assign(chain, { getContextGraphKCCount: async () => 1n });
+  const agent = await DKGAgent.create({ name: 'EarlyPoll', listenHost: '127.0.0.1', chainAdapter: chain,
+    rfc64CatalogActivation: { enabled: false } });
+  const state = agent as unknown as TimerInternals;
+  const gate = Promise.withResolvers<void>();
+  try {
+    await agent.start();
+    await agent.stop();
+    state.subscribedContextGraphs.clear();
+    const row = { subscribed: true, syncMode: 'on-demand', synced: false, onChainId: bound ? '42' : undefined, lastReconciledOrdinal: 0 };
+    if (!bound) vi.spyOn(agent, 'resolveContextGraphOnChainIdBinding')
+      .mockResolvedValue({ onChainId: '42', provenance: 'authoritative' });
+    state.subscribedContextGraphs.set('ui', row);
+    chain.__emitKARegisteredToContextGraph(42n, 3n);
+    const start = ChainEventPoller.prototype.start;
+    vi.spyOn(ChainEventPoller.prototype, 'start').mockImplementationOnce(async function (this: ChainEventPoller) {
+      await start.call(this);
+      await gate.promise;
+    });
+    vi.spyOn(agent, 'canReadContextGraph').mockResolvedValue(true);
+    const ordinal = vi.spyOn(agent, 'reconcileChainOrdinal').mockResolvedValue({ status: 'reconciled', blockNumber: 1 });
+    const intake = vi.spyOn(agent, 'handleKARegisteredNudge');
+    const starting = agent.start();
+    try {
+      await vi.waitFor(() => expect(intake).toHaveBeenCalledOnce(), { timeout: 5000 });
+      expect(state.vmReconcileScheduling).toBeUndefined();
+      expect(ordinal).not.toHaveBeenCalled();
+    } finally { gate.resolve(); await starting; }
+    state.scheduleVmReconcileSweep();
+    await state.vmReconcileScheduling!.waitForIdle('ui');
+    expect(ordinal).toHaveBeenCalledOnce();
+    expect(row.onChainId).toBe('42');
+    expect(row.lastReconciledOrdinal).toBe(1);
+  } finally { vi.restoreAllMocks(); await agent.stop(); }
+}, 30_000);

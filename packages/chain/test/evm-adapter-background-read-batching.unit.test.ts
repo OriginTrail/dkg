@@ -19,6 +19,15 @@ import {
 afterEach(() => { delete process.env.DKG_DISABLE_RPC_READ_BATCHING; });
 
 describe('adapter views in the background request class', () => {
+  it('pins a registration count to the requested block outside latest-only batching', async () => {
+    const { adapter } = makeAdapter();
+    const args: unknown[][] = [];
+    Reflect.get(adapter, 'rpcFailover').readContract = async (_label: unknown, _contract: unknown, call: (c: unknown) => unknown) =>
+      call({ getContextGraphKaCount: (...input: unknown[]) => { args.push(input); return 11n; } });
+    expect(await background(() => adapter.getContextGraphKCCountAtBlock(42n, 104))).toBe(11n);
+    expect(args).toEqual([[42n, { blockTag: 104 }]]);
+  });
+
   it('sends the first read directly while the bytecode check runs', async () => {
     const { adapter, requests } = makeAdapter();
 

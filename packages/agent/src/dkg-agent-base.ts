@@ -1,3 +1,4 @@
+import { VmRegistrationHints } from './internal/vm-registration-hints.js';
 import type { StoreContentFence } from './internal/store-content-fence.js';
 import { ContextGraphSubscriptionActivations } from './context-graph-subscription-activation-state.js';
 import { mergeRpcUsageWindows } from '@origintrail-official/dkg-chain';
@@ -1237,9 +1238,8 @@ export class DKGAgentBase {
   protected swmCleanupTimer: ReturnType<typeof setInterval> | null = null;
   /** Single-flight guard for SWM expiry cleanup. */
   protected swmCleanupInFlight: Promise<number> | null = null;
-  /** Phase B — periodic chain-driven VM reconciliation sweep timer. */
   protected vmReconcileTimer: ReturnType<typeof setInterval> | null = null;
-  /** One host-owned runtime for foreground dispatch and retained sweep admission. */
+  protected readonly vmRegistrationHints = new VmRegistrationHints(DKGAgentBase.VM_RECONCILE_UNBOUND_BATCH_SIZE);
   protected vmReconcileScheduling?: VmReconcileSchedulingRuntime<ContextGraphReconcileResult>;
   /** Node-owned cancellation, generation fencing and physical retirement. */
   protected readonly workLifetime = new AgentWorkLifetime();

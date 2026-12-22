@@ -44,7 +44,7 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
       }
     }
     return {
-      liveOnly, liveBindings, bound: [...bound],
+      liveOnly, liveBindings, registrations: this.vmRegistrationHints, bound: [...bound],
       unbound: unbound.filter(key => !bound.has(key)),
     };
   }

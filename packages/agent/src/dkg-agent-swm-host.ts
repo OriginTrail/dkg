@@ -3261,18 +3261,15 @@ export class SwmHostModeMethods extends DKGAgentBase {
    *  1. The on-chain id is already bound to a local CG → trigger its reconcile
    *     (when subscribed or core-hosted).
    *  2. A known reverse-binding candidate matches the id → schedule its existing
-   *     revalidation path. Unknown ids cause no unbound store lookups; the
-   *     bounded periodic safety net resolves pre-subscribed public graphs.
-   *
-   * Best-effort and idempotent: a missed nudge heals on the periodic sweep.
-   * Returns the local CG id that was reconciled, or null if none matched.
+   *     revalidation path. Unknown IDs are hints for bounded discovery on
+   *     a later timer tick, including registrations replayed during startup.
    */
   async handleKARegisteredNudge(
     this: DKGAgent,
     onChainId: string,
     kaId: bigint,
     ctx: OperationContext,
-    signal?: AbortSignal,
+    signal?: AbortSignal, blockNumber?: number,
   ): Promise<string | null> {
     signal?.throwIfAborted();
     const lifecycleGeneration = this.workLifetime.generation;
@@ -3286,6 +3283,9 @@ export class SwmHostModeMethods extends DKGAgentBase {
     try { targetOnChain = BigInt(onChainId); } catch { targetOnChain = null; }
 
     const localCgId = targetOnChain === null ? null : this.resolveLocalCgIdByOnChainId(targetOnChain);
+    if (targetOnChain !== null && (!localCgId || this.isLiveOnlyVmTarget?.(localCgId))) {
+      this.vmRegistrationHints?.observe(String(targetOnChain), blockNumber);
+    }
     if (!localCgId) {
       // Reverse candidates and unmatched registrations are scheduling hints only.
       if (targetOnChain !== null) {
@@ -3315,7 +3315,6 @@ export class SwmHostModeMethods extends DKGAgentBase {
 
         }
       }
-      if (targetOnChain !== null) this.vmReconcileScheduling?.noteUnmatchedRegistration(targetOnChain.toString());
       return null;
     }
 
@@ -5049,7 +5048,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     );
     return {
       getKCCount: async (cg) => {
-        const head = Number(await this.chain.getContextGraphKCCount!(cg));
+        const head = await this.vmRegistrationHints.count(cg, this.chain);
         if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
         if (!Number.isSafeInteger(head) || head < 0) {
           throw new Error(`Invalid on-chain KC count for context graph "${localCgId}": ${head}`);
@@ -5790,6 +5789,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
 
   closeVmReconcileRotationState(this: DKGAgent): void {
     this.vmReconcileRotationClosed = true;
+    this.vmRegistrationHints?.clear();
     this.vmReconcileScheduling?.resetSweep();
     // Some lifecycle tests intentionally construct a narrow partial agent
     // without running the base constructor. Shutdown must remain best-effort

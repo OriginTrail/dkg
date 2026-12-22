@@ -1013,17 +1013,17 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
 
   async getContextGraphKCCount(contextGraphId: bigint): Promise<bigint> {
     await this.init();
-    // Count is mutable. Even complete coverage only proves the tick's last
-    // observed head, while this unpinned call must include a registration that
-    // lands immediately afterwards. Keep the live call for that distinction.
-    const cgs = this.requireContextGraphStorage();
-    const count: bigint = await this.readContractView(
-      { contract: cgs, ...BATCHABLE_CONTRACT_VIEWS.getContextGraphKaCount },
-      [contextGraphId],
-    );
-    return BigInt(count);
+    // The live count can include registrations after the last log fold.
+    return BigInt(await this.readContractView(
+      { contract: this.requireContextGraphStorage(), ...BATCHABLE_CONTRACT_VIEWS.getContextGraphKaCount }, [contextGraphId],
+    ));
   }
 
+  async getContextGraphKCCountAtBlock(id: bigint, blockTag: number): Promise<bigint> {
+    await this.init();
+    const { label, method } = BATCHABLE_CONTRACT_VIEWS.getContextGraphKaCount;
+    return BigInt(await this.readContract(this.requireContextGraphStorage(), label, method, id, { blockTag }));
+  }
   async getContextGraphKCAt(contextGraphId: bigint, index: bigint): Promise<bigint> {
     await this.init();
     const cgs = this.requireContextGraphStorage();

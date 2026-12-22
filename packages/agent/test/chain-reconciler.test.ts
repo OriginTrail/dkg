@@ -1039,26 +1039,31 @@ describe('VmReconcileDispatcher scheduling', () => {
   it('retries on the timer after a deferred nudge was turned away by a full queue', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     const gate = Promise.withResolvers<void>();
-    let attempts = 0;
-    const runtime: VmReconcileSchedulingRuntime<void> = new VmReconcileSchedulingRuntime(async key => {
+    const attempts: string[] = [];
+    const canAdmit = vi.fn(() => true);
+    const runtime: VmReconcileSchedulingRuntime<void> = new VmReconcileSchedulingRuntime(async (key, source) => {
       if (key !== 'graph') return gate.promise;
-      if (++attempts === 1) {
-        runtime.deferForLocalRpcRefusal(key, { isCurrent: () => true, canAdmit: () => true });
+      attempts.push(source);
+      if (attempts.length === 1) {
+        runtime.deferForLocalRpcRefusal(key, { isCurrent: () => true, canAdmit });
         throw new Error('local refusal');
       }
     }, () => {}, { concurrency: 1, maxPending: 1 });
     try {
-      runtime.triggerLive('graph');
+      runtime.triggerPeriodic('graph');
       await runtime.waitForIdle();
       runtime.triggerLive('active');
       runtime.triggerLive('queued');
       await vi.advanceTimersByTimeAsync(2500);
-      expect(attempts).toBe(1);
+      expect(canAdmit).toHaveBeenCalled();
+      expect(attempts).toEqual(['periodic']);
       gate.resolve();
       await runtime.waitForIdle();
       runtime.revisitLiveOnly(['graph'], new Set(), () => false);
       await runtime.waitForIdle();
-      expect(attempts).toBe(2);
+      runtime.revisitLiveOnly(['graph'], new Set(), () => false);
+      await runtime.waitForIdle();
+      expect(attempts).toEqual(['periodic', 'live']);
     } finally { gate.resolve(); await runtime.close(); vi.useRealTimers(); }
   });
 
