@@ -9,7 +9,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { DKGAgent } from '../src/index.js';
 import { OxigraphWorkerStore } from '@origintrail-official/dkg-storage';
-import { type MessageStreamPool, resolveOwnedWithinAbort } from '@origintrail-official/dkg-core';
+import { type MessageStreamPool, PhysicalWork, resolveOwnedWithinAbort } from '@origintrail-official/dkg-core';
 import { MockChainAdapter, activeRpcRequestAbortSignal, withRpcRequestTimeout } from '@origintrail-official/dkg-chain';
 
 import {
@@ -231,7 +231,7 @@ describe('VM refresh physical retirement', () => {
     }
   });
 
-  it.each(['operator', 'shared'])('rejects an %s exact fetch on abort and drains the physical proof at shutdown', async path => {
+  it.each(['operator', 'nested operator', 'shared'])('rejects an %s exact fetch on abort and drains the physical proof at shutdown', async path => {
     const { stall, bootMember } = refreshFixture();
     const { agent, internals, kas, chain } = await bootMember();
     const { adapter, providers } = adapterOver([{ blockNumber: 500, latestRoot: `0x${'aa'.repeat(32)}`, rootCount: 2n }]);
@@ -247,14 +247,16 @@ describe('VM refresh physical retirement', () => {
       .mockImplementationOnce((id, options?: Parameters<typeof adapter.readKnowledgeAssetVersionSnapshot>[1]) =>
         adapter.readKnowledgeAssetVersionSnapshot(id, options));
     const controller = new AbortController();
-    const result = path === 'operator'
-      ? agent.fetchContextGraphAssets(CG, [kas[0]!.ual])
+    const outer = new PhysicalWork();
+    const fetch = () => agent.fetchContextGraphAssets(CG, [kas[0]!.ual]);
+    const result = path !== 'shared'
+      ? (path === 'nested operator' ? outer.run(fetch) : fetch())
       : agent.runExactAssetFetchForContextGraph(CG, [kas[0]!.ual], {
         signal: controller.signal, isCurrent: () => true,
       });
     try {
       await started.promise;
-      if (path === 'operator') internals.workLifetime.close();
+      if (path !== 'shared') internals.workLifetime.close();
       else controller.abort();
       await expect(result).rejects.toMatchObject({ name: 'VmReconcileQueueClosedError' });
       await expect(snapshot.mock.results[0]!.value).resolves.toBeNull();
@@ -262,8 +264,10 @@ describe('VM refresh physical retirement', () => {
       const done = internals.workLifetime.drain().then(() => { drained = true; });
       await new Promise(resolve => setImmediate(resolve));
       expect(drained).toBe(false);
+      if (path === 'nested operator') expect(outer.runs.size).toBeGreaterThan(0);
       gate.resolve();
       await done;
+      expect(outer.runs.size).toBe(0);
     } finally { gate.resolve(); }
   });
 
@@ -458,6 +462,32 @@ describe('VM refresh physical retirement', () => {
     const restarted = Reflect.get(Reflect.get(agent, 'router'), 'openingSignal');
     expect(restarted).not.toBe(openingSignal);
     expect(restarted.aborted).toBe(false);
+  });
+
+  it('immediately uses the only free read slot for a same-root version snapshot', async () => {
+    const { stall, bootMember, overrideRefreshBound } = refreshFixture();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    overrideRefreshBound('VM_REFRESH_CHAIN_READ_TIMEOUT_MS', 150);
+    const { internals, kas, chain, updateOnChain, view, snapshotReads } = await bootMember({ kaNumbers: [7n, 8n] });
+    const pending = stall<Uint8Array>();
+    vi.spyOn(chain, 'getLatestMerkleRoot').mockImplementationOnce(() => pending.promise);
+    const publish = async (index: number) => {
+      const ka = kas[index]!;
+      const root = updateOnChain(ka.kaNumber, { label: 'B', assertionVersion: 2n });
+      await internals.handleKAUpdatedNudge(ka.kaId, root, ctx);
+      await internals.startVmRefreshWorker(CG, CG, () => true);
+    };
+    try {
+      await publish(0);
+      view.laggingRoot = true;
+      await publish(1);
+      expect(snapshotReads.calls[0]?.[0]).toBe(kas[1]!.kaId);
+      expect(await localVersion(internals.store, kas[1]!.ual)).toBe('2');
+      expect(internals.vmRefreshQueue.snapshot().map(row => row.ual)).toEqual([kas[0]!.ual]);
+      await new Promise(resolve => setImmediate(resolve));
+      expect(internals.workLifetime.physicalRuns.size).toBeGreaterThan(0);
+    } finally { pending.resolve(new Uint8Array(32)); }
+    await internals.workLifetime.drain();
   });
 
   it('checks the same root version after direct fallback while its aggregate still drains', async () => {

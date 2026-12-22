@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { PhysicalWork, activePhysicalOwner, withPhysicalWork } from '@origintrail-official/dkg-core';
+import { PhysicalWork, trackPhysical } from '@origintrail-official/dkg-core';
 
 /** One node lifetime for asynchronous work shared across agent subsystems.
  * Cancellation fences callers; physical ownership remains until dependencies settle.
@@ -27,13 +27,13 @@ export class AgentWorkLifetime {
     if (this.closed) this.controller = new AbortController();
   }
 
-  /** Nested refreshes drain their own dependencies under this lifetime.
-   * A standalone exact fetch registers its root and children here directly. */
+  /** Shutdown and an enclosing refresh share one retirement, including
+   * dependencies that outlive the operator's own wait. */
   start<T>(run: () => Promise<T>): Promise<T> {
-    const owner = activePhysicalOwner() ?? this.track;
-    const root = withPhysicalWork(owner, run);
-    owner(root);
-    return root;
+    const { result, retirement } = PhysicalWork.start(run);
+    this.track(retirement);
+    trackPhysical(retirement);
+    return result;
   }
 
   readonly track = this.registry.track;

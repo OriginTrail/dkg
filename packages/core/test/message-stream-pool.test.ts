@@ -196,6 +196,36 @@ describe('MessageStreamPool', () => {
     vi.useRealTimers();
   });
 
+  it('leaves time to dial cached routes and retains a prime that ignores cancellation', async () => {
+    vi.useFakeTimers();
+    let release!: () => void, priming!: AbortSignal;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const node = makeFakeNode();
+    const pool = new MessageStreamPool(node, {
+      peerIdFromString: stubPeerIdFromString, openTimeoutMs: 100,
+      idleTimeoutMs: 0, keepaliveIntervalMs: 0,
+      primePeer: (_, options) => { priming = options.signal!; return gate; },
+    });
+    const tracked: Promise<unknown>[] = [];
+    try {
+      const sending = withPhysicalWork(op => tracked.push(op), () => pool.send(PEER_A, Uint8Array.of(1)));
+      await vi.advanceTimersByTimeAsync(49);
+      expect(node.state.dials.size).toBe(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(priming.aborted).toBe(true);
+      expect(node.state.dials.get(PEER_A)).toBe(1);
+      node.state.streams.get(PEER_A)!.feed(encodeFrame(FrameType.RESPONSE, Uint8Array.of(2)));
+      await expect(sending).resolves.toEqual(Uint8Array.of(2));
+      const retired = vi.fn();
+      const done = Promise.allSettled(tracked).then(retired);
+      await flush();
+      expect(retired).not.toHaveBeenCalled();
+      release();
+      await done;
+      expect(retired).toHaveBeenCalledOnce();
+    } finally { release(); await pool.close(); vi.useRealTimers(); }
+  });
+
   it('times out callers but holds a shared slot through late dial cleanup', async () => {
     vi.useFakeTimers();
     let finish!: (stream: FakeStream) => void;

@@ -427,3 +427,15 @@ it.each(['reply', 'exit'])('retires an abandoned worker query only at %s', async
     await store.close();
   }
 });
+
+it('retires a failed worker post immediately and allows another query', async () => {
+  const store = new OxigraphWorkerStore();
+  const worker = Reflect.get(store, 'worker') as import('node:worker_threads').Worker;
+  const post = vi.spyOn(worker, 'postMessage').mockImplementationOnce(() => { throw new Error('post failed'); });
+  try {
+    const op = PhysicalWork.start(() => store.query('ASK { ?s ?p ?o }'));
+    await expect(op.result).rejects.toThrow('post failed');
+    await op.retirement;
+    await expect(store.query('ASK { ?s ?p ?o }')).resolves.toBeDefined();
+  } finally { post.mockRestore(); await store.close(); }
+});

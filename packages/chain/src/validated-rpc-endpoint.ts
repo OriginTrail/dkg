@@ -17,7 +17,7 @@ export interface RpcEndpoint {
 export class ValidatedRpcEndpoint implements RpcEndpoint {
   private validatedAt: number | undefined;
   // Admission classes cannot borrow each other's physical validation work.
-  private readonly flights = new AbortableKeyedSingleFlight<RpcRequestClass, void>();
+  private readonly flights = new AbortableKeyedSingleFlight<RpcRequestClass, void>(trackPhysical);
 
   constructor(
     private readonly provider: JsonRpcProvider,
@@ -53,7 +53,6 @@ export class ValidatedRpcEndpoint implements RpcEndpoint {
       activeRpcRequestAbortSignal(),
       () => { this.validatedAt = this.now(); },
       'Configured chainId validation has no active waiters',
-      trackPhysical,
     );
   }
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { trackPhysical } from '@origintrail-official/dkg-core';
+import { startRequestAbortLifecycle, trackPhysical } from '@origintrail-official/dkg-core';
 
 /** A timeout raised by {@link runBoundedOperation}. */
 export class BoundedOperationTimeoutError extends Error {
@@ -73,7 +73,6 @@ export function runBoundedOperation<T>(
     timeoutMs: number;
     label: string;
     signal?: AbortSignal;
-    cancelSiblingsOnFailure?: boolean;
   },
 ): Promise<T> {
   const { timeoutMs, label, signal } = options;
@@ -82,59 +81,19 @@ export function runBoundedOperation<T>(
   }
   if (signal?.aborted) return Promise.reject(createAbortError(signal.reason));
 
+  const boundary = startRequestAbortLifecycle(timeoutMs, [signal],
+    () => new BoundedOperationTimeoutError(label, timeoutMs));
+  let onAbort: () => void;
   return new Promise<T>((resolve, reject) => {
-    let settled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const operationController = new AbortController();
-    const finish = (complete: () => void) => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      signal?.removeEventListener('abort', onAbort);
-      complete();
-    };
-    const abortOperation = (reason: unknown) => {
-      if (!operationController.signal.aborted) operationController.abort(reason);
-    };
-    const onAbort = () => {
-      const error = createAbortError(signal?.reason);
-      abortOperation(signal?.reason ?? error);
-      finish(() => reject(error));
-    };
-
-    signal?.addEventListener('abort', onAbort, { once: true });
-    timer = setTimeout(
-      () => {
-        const error = new BoundedOperationTimeoutError(label, timeoutMs);
-        abortOperation(error);
-        finish(() => reject(error));
-      },
-      timeoutMs,
-    );
-    timer.unref?.();
-    // Cover an abort between the initial check and listener registration
-    // without starting dependency work.
-    if (signal?.aborted) {
-      onAbort();
-      return;
-    }
-
-    let work: Promise<T>;
-    try {
-      work = trackPhysical(Promise.resolve(start(operationController.signal)));
-    } catch (error) {
-      finish(() => reject(error));
-      return;
-    }
-    work.catch(() => {
-      // The boundary may already have rejected on timeout or caller abort.
-    });
-    work.then(
-      (value) => finish(() => resolve(value)),
-      (error) => finish(() => {
-        if (options.cancelSiblingsOnFailure) abortOperation(error);
-        reject(error);
-      }),
-    );
+    onAbort = () => reject(boundary.deadline.aborted
+      ? boundary.deadline.reason : createAbortError(boundary.signal.reason));
+    if (boundary.signal.aborted) { onAbort(); return; }
+    boundary.signal.addEventListener('abort', onAbort, { once: true });
+    // The Promise executor captures synchronous throws. Both late outcomes of
+    // a non-cooperative operation are consumed even after the boundary aborts.
+    trackPhysical(Promise.resolve(start(boundary.signal))).then(resolve, reject);
+  }).finally(() => {
+    boundary.signal.removeEventListener('abort', onAbort);
+    boundary.dispose();
   });
 }

@@ -742,12 +742,15 @@ export class MessageStreamPool {
     // Match the RFC 07 one-shot path. Prime a cold peerStore before
     // dialProtocol so the first pooled message can reach a quiet peer.
     if (this.primePeer) {
+      // Leave at least half the opening budget for cached routes. A late
+      // resolver stays charged to the shared open even after we start dialing.
+      const prime = startRequestAbortLifecycle(Math.floor(this.openTimeoutMs / 2), [signal]);
       try {
-        await this.primePeer(peerIdStr, { signal });
+        const linked = AbortSignal.any([signal, prime.deadline]);
+        await resolveOwnedWithinAbort(() => this.primePeer!(peerIdStr, { signal: linked }), linked);
       } catch {
-        // primePeer never gates the dial — the existing
-        // identify-cache path may still resolve.
-      }
+        // Cached routes may still work.
+      } finally { prime.dispose(); }
     }
     signal.throwIfAborted();
     const peerId = await this.resolvePeerId(peerIdStr);

@@ -196,6 +196,7 @@ interface AbortableKeyedFlightState<V> {
 interface AbortableKeyedFlightCoreOptions {
   readonly defer: (dispatch: () => void) => void;
   readonly detachOnDispatch: boolean;
+  readonly joinRetirement?: (retirement: Promise<void>) => void;
   readonly abandonmentMessage: string;
 }
 
@@ -225,7 +226,6 @@ class AbortableKeyedFlightCore<K, V> {
     waiterSignal?: AbortSignal,
     onSuccess?: (value: V) => void,
     abandonmentMessage = this.#options.abandonmentMessage,
-    joinRetirement?: (retirement: Promise<void>) => void,
   ): Promise<AbortableKeyedFlightResult<V>> {
     waiterSignal?.throwIfAborted();
     let state = this.#inflight.get(key);
@@ -234,7 +234,7 @@ class AbortableKeyedFlightCore<K, V> {
     else state.waiters += 1;
 
     try {
-      joinRetirement?.(state.retirement);
+      this.#options.joinRetirement?.(state.retirement);
       const value = await waitForSignal(state.outcome, waiterSignal);
       if (state.invalidated !== undefined) throw state.invalidated;
       return { initiated, value };
@@ -367,7 +367,7 @@ export class AbortableDeferredKeyedFlight<K, V> {
   constructor(options: AbortableDeferredKeyedFlightOptions) {
     this.#core = new AbortableKeyedFlightCore({
       defer: options.defer,
-      detachOnDispatch: true,
+      detachOnDispatch: true, joinRetirement: trackPhysical,
       abandonmentMessage: options.abandonmentMessage
         ?? 'Deferred shared request has no active waiters',
     });
@@ -378,7 +378,7 @@ export class AbortableDeferredKeyedFlight<K, V> {
     load: (signal: AbortSignal) => Promise<V>,
     waiterSignal?: AbortSignal,
   ): Promise<AbortableKeyedFlightResult<V>> {
-    return this.#core.run(key, load, waiterSignal, undefined, undefined, trackPhysical);
+    return this.#core.run(key, load, waiterSignal);
   }
 
   detachAll(): void {
@@ -398,8 +398,9 @@ export class AbortableDeferredKeyedFlight<K, V> {
  */
 export class AbortableKeyedSingleFlight<K, V> {
   readonly #core: AbortableKeyedFlightCore<K, V>;
-  constructor() {
+  constructor(joinRetirement?: (retirement: Promise<void>) => void) {
     this.#core = new AbortableKeyedFlightCore({
+      joinRetirement,
       defer: (dispatch) => queueMicrotask(dispatch),
       detachOnDispatch: false,
       abandonmentMessage: 'Shared request has no active waiters',
@@ -412,7 +413,6 @@ export class AbortableKeyedSingleFlight<K, V> {
     waiterSignal?: AbortSignal,
     onSuccess?: (value: V) => void,
     abandonmentMessage = 'Shared request has no active waiters',
-    joinRetirement?: (retirement: Promise<void>) => void,
   ): Promise<V> {
     return (await this.#core.run(
       key,
@@ -420,7 +420,6 @@ export class AbortableKeyedSingleFlight<K, V> {
       waiterSignal,
       onSuccess,
       abandonmentMessage,
-      joinRetirement,
     )).value;
   }
 
