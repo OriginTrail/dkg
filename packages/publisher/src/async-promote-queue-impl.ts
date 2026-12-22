@@ -18,9 +18,8 @@ import type { PromoteListingHost } from './promote-job-page.js';
 import { sweepPostCommitFailures } from './promote-post-commit-sweep.js';
 import { isBoundPromoteJob, snapshotPromoteRequest, claimPromoteJob } from './bound-promote-job.js';
 import { DEFAULT_PROMOTE_RETRY_TUNING } from './promote-retry-policy.js';
-import { readWorkerSnapshot } from './promote-worker-snapshot.js';
-import { PromoteLeaseSchedule } from './promote-lease-schedule.js';
-import { countLeaseRecovery, isAutomaticallyRecoverablePostCommitFailure, missingStorageLaneForAuthorOnlyJob, promoteFailureTransition, requiresManualInspection } from './async-promote-recovery-policy.js';
+import { PromoteLeaseSchedule, type RecoveryWork } from './promote-lease-schedule.js';
+import { isAutomaticallyRecoverablePostCommitFailure, missingStorageLaneForAuthorOnlyJob, promoteFailureTransition, requiresManualInspection } from './async-promote-recovery-policy.js';
 /** RDF queue: immutable bound replay or conservative legacy recovery; one owner per assertion. */
 
 import { controlStoreOptions, deleteByPatternWithoutCount, withoutDefaultStoreWorkPriority, withoutShareStoreHold, type TripleStore } from '@origintrail-official/dkg-storage';
@@ -77,7 +76,7 @@ type ActivationConflict = { kind: 'pending'; error: PromoteAdmissionError }
 /**
  * Whether a commit marker write waits for disk. Lease recovery reads an unbound job's markers to decide
  * whether its promote may have started, so they must be on disk before the worker goes on. A bound job
- * is reclaimed and its admitted operation replayed whatever its markers say (`reconcileExpiredRunning`),
+ * is reclaimed and its admitted operation replayed whatever its markers say (`PromoteLeaseSchedule`),
  * and its success write waits for a flush: `succeedWithShareEvidence` sets `swmInserted` in that write and
  * requires `promoteStarted` in the stored job, and `succeed` requires `swmInserted`. Its markers reach
  * disk with that write, so a durable share waits for two whole-snapshot writes of an embedded store: at
@@ -244,11 +243,10 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
     return reconcileRetainedShare(this.store, input, this.graphUri, read => this.withMutationLock('reconcileShare', read));
   }
 
-  private async workerSnapshot(scope: 'active' | 'running') {
-    const snapshot = await readWorkerSnapshot(this.store, this.graphUri, scope);
-    for (const job of snapshot.jobs) this.admissions.observe(job);
-    return snapshot;
-  }
+  private readonly recovery: RecoveryWork = {
+    observe: job => this.admissions.observe(job),
+    recover: (job, now) => this.recoverExpiredJob(job, now),
+  };
 
   async retireFailedJob(jobId: string, approval?: PromoteRetirementApproval) {
     return this.withMutationLock('retirement', async () => {
@@ -337,7 +335,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
 
       const now = this.now();
       if (this.workScheduler && now < this.nextIdleClaimAt && !this.leases.due(now)) return null;
-      const { jobs, disputed } = await this.claimSnapshot(now);
+      const { jobs, holders } = await this.leases.claimSnapshot(now, this.recovery);
       const candidates = jobs.filter((j) => {
         if (!isSupportedPromoteFormat(j.formatVersion)) return false;
         if (j.state === 'queued') return true;
@@ -351,9 +349,8 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
       }
 
       // The mutation lock keeps the active snapshot valid until a recovery write.
-      const running = jobs.filter((job) => job.state === 'running').concat(disputed);
       const eligible = claimableCandidates.filter((candidate) =>
-        !running.some((active) => active.jobId !== candidate.jobId && this.jobsShareClaimLane(active, candidate)),
+        !holders.some((active) => active.jobId !== candidate.jobId && this.jobsShareClaimLane(active, candidate)),
       );
       if (eligible.length === 0) {
         // A hint only: bounded polling discovers out-of-process writes, while
@@ -450,42 +447,8 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
   async recoverOnStartup(): Promise<PromoteRecoverySummary> {
     return this.withMutationLock('recoverOnStartup', async () => {
       await this.ensureGraph();
-      return this.recoverRunning(this.now());
+      return this.leases.recoverRunning(this.now(), this.recovery);
     });
-  }
-
-  private async claimSnapshot(now: number) {
-    if (this.leases.due(now)) await this.recoverRunning(now);
-    const active = () => this.workerSnapshot('active');
-    return this.leases.scan(async () => {
-      const snapshot = await active();
-      const { next, changed } = await this.reconcileExpiredRunning(now, snapshot.jobs.filter(job => job.state === 'running'));
-      return { next, result: changed ? await active() : snapshot };
-    });
-  }
-
-  private recoverRunning(now: number): Promise<PromoteRecoverySummary> {
-    return this.leases.scan(async () => {
-      const { jobs: running } = await this.workerSnapshot('running');
-      const { next, summary } = await this.reconcileExpiredRunning(now, running);
-      return { next, result: summary };
-    });
-  }
-
-  private async reconcileExpiredRunning(now: number, running: PromoteJob[]) {
-    const summary: PromoteRecoverySummary = { reclaimed: 0, abandoned: 0 };
-
-    let next = Infinity;
-    let changed = false;
-    for (const job of running) {
-      const expiresAt = job.lease?.expiresAt ?? 0;
-      if (expiresAt > now) { next = Math.min(next, expiresAt); continue; }
-      const result = await this.recoverExpiredJob(job, now);
-      if (result === 'pending') { next = 0; continue; }
-      countLeaseRecovery(summary, result);
-      changed = true;
-    }
-    return { next, summary, changed };
   }
 
   private async recoverExpiredJob(job: PromoteJob, now: number): Promise<keyof PromoteRecoverySummary | 'pending'> {
