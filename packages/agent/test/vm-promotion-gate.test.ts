@@ -840,8 +840,10 @@ describe('core VM-promotion guarantees', () => {
       agent.reconcileCursors.set(namespace, { watermark: 17, ahead: new Map(), scanOrdinal: 18 });
       expect(await agent.runVmPromotionAudit()).toMatchObject({ backfilledGraphs: 1, unresolvedGraphs: 0 });
       expect(agent.reconcileCursors.has(namespace)).toBe(false);
-      expect(saved.filter(record => record.id === namespace).at(-1)).toMatchObject({
-        onChainId: '7', onChainHash: current, coreHosted: true, lastReconciledOrdinal: 0,
+      const rebound = saved.filter(record => record.id === namespace && record.onChainId === '7');
+      expect(rebound.length).toBeGreaterThan(0);
+      for (const record of rebound) expect(record).toMatchObject({
+        onChainHash: current, coreHosted: true, lastReconciledOrdinal: 0,
       });
       expect(name).toHaveBeenCalledWith(7n);
       expect(agent.subscribedContextGraphs.get(namespace)).toMatchObject({

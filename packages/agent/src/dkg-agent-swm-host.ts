@@ -15,7 +15,7 @@ import { orderVmRecoveryCandidates } from './vm-recovery-candidate-order.js';
 import { readLatestMerkleRootAndPublisher } from './ka-latest-root-and-publisher.js';
 import { vmReconcilePausesFor } from './internal/vm-reconcile-pauses.js';
 import {
-  isCanonicalAuthoritativeContextGraphId, localContextGraphIdMatchesCommittedNameHash, type ContextGraphBindingTransition,
+  isCanonicalAuthoritativeContextGraphId, localContextGraphIdMatchesCommittedNameHash, type AuthoritativeBindingTransition,
 } from './context-graph-binding-state.js';
 import { isAdmittedContextGraphSubscription } from './context-graph-subscription-policy.js';
 import { normalizeContextGraphNameHash } from './context-graph-name-candidate.js';
@@ -2687,7 +2687,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
   }
 
   applyAuthoritativeBindingEffects(this: DKGAgent, localCgId: string, sub: ContextGraphSub,
-    transition: ContextGraphBindingTransition): void {
+    transition: AuthoritativeBindingTransition): void {
     const newOnChainId = transition.current.onChainId;
     if (!transition.changed) return;
     this.vmReconcileScheduling?.releaseLiveHold(localCgId);
@@ -2703,7 +2703,11 @@ export class SwmHostModeMethods extends DKGAgentBase {
         localCgId,
       );
     }
-    if (!transition.onChainIdChanged) return;
+    if (transition.progress === 'retain') return;
+    if (transition.progress === 'clear-cursor') {
+      this.forceClearVmReconcileStateForContextGraph(localCgId);
+      return;
+    }
     // The bound on-chain id actually CHANGED (repair / recreate / re-register).
     // Any prior reconcile progress refers to the OLD chain graph and must be
     // dropped, otherwise the sweep resumes at the wrong ordinal and skips
@@ -2870,9 +2874,10 @@ export class SwmHostModeMethods extends DKGAgentBase {
     contextGraphId: string,
     swmGraphId?: string,
     options: { durable?: boolean; nudge?: boolean; namespaceVerified?: boolean } = {},
-  ): Promise<CoreHostedPublicCgRecordOutcome> {
-    return this.recordResolvedCoreHosting(hostingRequest(contextGraphId, swmGraphId, options,
+  ): Promise<Exclude<CoreHostedPublicCgRecordOutcome, 'activating'>> {
+    const outcome = await this.recordResolvedCoreHosting(hostingRequest(contextGraphId, swmGraphId, options,
       { source: options.namespaceVerified ? 'verify' : 'legacy' }));
+    return outcome === 'activating' ? 'binding-pending' : outcome;
   }
 
   protected async recordResolvedCoreHosting(

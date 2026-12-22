@@ -219,6 +219,35 @@ it('keeps the public ACK binding check empty on success and explicit on refusal'
   });
 });
 
+it('defers the public hosting call when activation starts during name verification', async () => {
+  const { a, row, id } = await fixture();
+  vi.spyOn(a, 'vmReconcileEnabled').mockReturnValue(true);
+  vi.spyOn(a, 'readCoreHostedPublicCgAccessPolicy').mockResolvedValue(0);
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  a.chain.getContextGraphNameHash = async () => {
+    entered.resolve();
+    await release.promise;
+    return a.contextGraphNameCommitment(id);
+  };
+  const save = vi.spyOn(a, 'persistCoreHostedPublicCgStrict').mockResolvedValue('recorded');
+  a.contextGraphSubscriptionDormancyById.delete(id);
+  const hosting: Promise<Exclude<import('../src/core-hosted-public-cg-record-decision.js').CoreHostedPublicCgRecordOutcome, 'activating'>> =
+    agent!.recordCoreHostedPublicCg('7', id, { namespaceVerified: true, durable: true, nudge: false });
+  await entered.promise;
+  const gate = Promise.withResolvers<void>();
+  const activation = a.activatePersistedContextGraphSubscriptionRecord(row, { prepare: () => gate.promise });
+  try {
+    const provisional = a.subscribedContextGraphs.get(id);
+    expect(provisional).toBeDefined();
+    const prior = { ...provisional };
+    release.resolve();
+    await expect(hosting).resolves.toBe('binding-pending');
+    expect(a.subscribedContextGraphs.get(id)).toBe(provisional);
+    expect(provisional).toEqual(prior);
+    expect(save).not.toHaveBeenCalled();
+  } finally { gate.resolve(); await activation; }
+});
+
 it('defers StorageACK hosting until the persisted activation releases its row', async () => {
   const { a, row, id, events } = await fixture();
   vi.spyOn(a, 'vmReconcileEnabled').mockReturnValue(true);
@@ -228,7 +257,7 @@ it('defers StorageACK hosting until the persisted activation releases its row', 
   const waiting = a.contextGraphSubscriptionActivations.wait(id, new AbortController().signal);
   const provisional = a.subscribedContextGraphs.get(id);
   const ack = () => a.recordCoreHostedPublicCg('7', id, { nudge: false });
-  await expect(ack()).resolves.toBe('activating');
+  await expect(ack()).resolves.toBe('binding-pending');
   expect(a.subscribedContextGraphs.get(id)).toBe(provisional);
   gate.resolve();
   const committed = await activation;
@@ -503,4 +532,16 @@ it('automatically retries a failed first-start binding save and resolves the act
     expect(a.getContextGraphSubscriptionRehydrationStatus()).toMatchObject({ activated: 1, dormant: 0 });
     expect(errors).toEqual([]);
   } finally { await recovery.close(); a.started = false; }
+});
+
+it.each([false, true])('indexes a hash-shaped literal name separately from the matching wire key (reverse %s)', async reverse => {
+  const { a } = await fixture();
+  const id = 'two distinct graphs', wire = a.contextGraphNameCommitment(id), literal = a.contextGraphNameCommitment(wire);
+  const rows = [{ id, onChainHash: wire, onChainId: '11' }, { id: wire, onChainHash: literal, onChainId: '12' }]
+    .map(row => ({ ...row, subscribed: true, synced: false, metaSynced: false, syncScoped: false }));
+  a.config.contextGraphSubscriptionRehydrationEnabled = false;
+  a.config.contextGraphSubscriptionStore = { loadAll: async () => reverse ? rows.reverse() : rows };
+  await a.rehydrateContextGraphSubscriptions(null);
+  expect(a.wireIdToLocalCgId.get(wire)).toBe(id);
+  expect(a.wireIdToLocalCgId.get(literal)).toBe(wire);
 });

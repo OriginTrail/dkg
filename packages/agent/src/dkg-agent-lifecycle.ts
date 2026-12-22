@@ -7789,8 +7789,10 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         `Promoted wire-only Context Graph ${adoptedWire.id.slice(0, 18)}… to local identity "${contextGraphId}"`);
     }
     if (plan.continuesLine) continueContextGraphSubscriptionLine(previous!, canonicalNext);
-    const bindingFacts = this.contextGraphBindingState.applySubscriptionTransition(contextGraphId, previous, canonicalNext, nextWireId, write.action);
-    if (bindingFacts.authoritative) this.applyAuthoritativeBindingEffects(contextGraphId, canonicalNext, bindingFacts.authoritative);
+    const ordinary = write.action === 'ordinary'
+      ? this.contextGraphBindingState.applySubscriptionTransition(contextGraphId, previous, canonicalNext, nextWireId) : undefined;
+    if (write.action === 'host') this.applyAuthoritativeBindingEffects(contextGraphId, canonicalNext,
+      this.contextGraphBindingState.bindAuthoritative(contextGraphId, canonicalNext, write.hosted.onChainId, previous ?? {}));
     if (previousWireId !== nextWireId && this.wireIdToLocalCgId.get(previousWireId) === contextGraphId)
       this.wireIdToLocalCgId.delete(previousWireId);
     this.subscribedContextGraphs.set(contextGraphId, canonicalNext);
@@ -7813,8 +7815,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         previousSubscribed: previous?.subscribed === true, nextSubscribed: canonicalNext.subscribed === true });
     }
     if (plan.reconcilesResponsibility) this.scheduleRfc64CatalogResponsibilityReconciliationV1(contextGraphId);
-    if (bindingFacts.requiresReverseCursorReset) this.forceClearVmReconcileStateForContextGraph(contextGraphId);
-    else if (!bindingFacts.admitted) this.clearVmReconcileStateForContextGraph(contextGraphId);
+    if (ordinary?.requiresReverseCursorReset) this.forceClearVmReconcileStateForContextGraph(contextGraphId);
+    else if (ordinary && !ordinary.admitted) this.clearVmReconcileStateForContextGraph(contextGraphId);
 
     const { persistence } = plan;
     if (options?.persist !== false && persistence.action !== 'skip') {
@@ -8854,16 +8856,13 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         activationCap: cap,
       });
 
-      // Restore exact saved identity before discovery, independently of every
-      // activation gate (disabled, capped or authority-denied). Inactive rows
-      // cannot admit gossip, sync or RFC-64 authority; installation owns no
-      // subscription, membership or RDF writes. Unbound/invalid rows stay
-      // absent, and the fresh authority gates below still own activation.
+      // Restore saved identity without activating or writing dormant subscriptions.
+      // A literal hash-shaped name only competes for a route if its commitment matches.
       const identities = projectDormantContextGraphIdentities(rows);
       for (const [id, identity] of identities) {
         const current = this.subscribedContextGraphs.get(id);
         if (current?.subscribed || current?.coreHosted) continue;
-        const deferWireAdoption = !!identity.onChainHash && id !== identity.onChainHash && identities.has(identity.onChainHash);
+        const deferWireAdoption = !!identity.onChainHash && id !== identity.onChainHash && identities.get(identity.onChainHash)?.onChainHash === identity.onChainHash;
         this.setContextGraphSubscription(id, identity, { persist: false, preserveAdmittedWireBinding: true, deferWireAdoption });
       }
       if (!this.config.contextGraphSubscriptionRehydrationEnabled) {

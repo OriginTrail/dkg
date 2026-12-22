@@ -48,6 +48,10 @@ export type ContextGraphBindingTransition = {
   onChainIdChanged: boolean;
 };
 
+export type AuthoritativeBindingTransition = ContextGraphBindingTransition & {
+  readonly progress: 'retain' | 'clear-cursor' | 'restart';
+};
+
 /** The durable portion of a subscription that owns an authoritative binding. */
 export type ContextGraphBindingSubscription = {
   onChainId?: string;
@@ -59,7 +63,6 @@ export type ContextGraphBindingSubscriptionState = ContextGraphBindingSubscripti
 };
 
 export type ContextGraphBindingSubscriptionFacts = {
-  readonly authoritative?: ContextGraphBindingTransition;
   readonly requiresReverseCursorReset: boolean;
   readonly admitted: boolean;
 };
@@ -213,15 +216,9 @@ export class ContextGraphBindingState {
     previous: ContextGraphBindingSubscriptionState | undefined,
     next: ContextGraphBindingSubscriptionState,
     nextNameHash: string,
-    mode: 'ordinary' | 'host' = 'ordinary',
   ): ContextGraphBindingSubscriptionFacts {
     const reverseCandidate = this.reverseCandidates.get(localCgId);
     const admitted = next.subscribed === true || next.coreHosted === true;
-    if (mode === 'host') {
-      if (!next.onChainId || !next.coreHosted) throw new Error('Missing authoritative hosted target');
-      const authoritative = this.bindAuthoritative(localCgId, next, next.onChainId, previous ?? {});
-      return { admitted, requiresReverseCursorReset: reverseCandidate !== undefined && !authoritative.onChainIdChanged, authoritative };
-    }
     const retainsReverseCandidate = previous !== undefined
       && previous.onChainId === undefined
       && next.onChainId === undefined
@@ -242,15 +239,16 @@ export class ContextGraphBindingState {
     subscription: ContextGraphBindingSubscription,
     newOnChainId: string,
     prior: ContextGraphBindingSubscription = subscription,
-  ): ContextGraphBindingTransition {
+  ): AuthoritativeBindingTransition {
     const current: AuthoritativeContextGraphBinding = {
       bindingKind: 'authoritative', onChainId: requireCanonicalAuthoritativeContextGraphId(newOnChainId),
     };
     const previous = this.currentBindingFor(localCgId, prior);
     const previousId = prior.onChainId ?? previous?.onChainId;
-    const transition = {
-      current, previous, changed: !bindingsEqual(previous, current),
-      onChainIdChanged: previousId !== undefined && previousId !== current.onChainId,
+    const onChainIdChanged = previousId !== undefined && previousId !== current.onChainId;
+    const transition: AuthoritativeBindingTransition = {
+      current, previous, changed: !bindingsEqual(previous, current), onChainIdChanged,
+      progress: onChainIdChanged ? 'restart' : previous?.bindingKind === 'reverse-name-hash' ? 'clear-cursor' : 'retain',
     };
     this.reverseCandidates.delete(localCgId);
     if (transition.changed) {
