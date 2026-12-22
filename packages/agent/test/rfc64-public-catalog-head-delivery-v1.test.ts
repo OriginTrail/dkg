@@ -8,6 +8,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { withCurrentRfc64CatalogPolicyV1 } from '../src/rfc64/catalog-transport-authorization-v1.js';
 import { noteRfc64CatalogPolicyUndecidedV1 } from '../src/rfc64/catalog-policy-decision-probe-v1.js';
 import { RFC64_CATALOG_HEAD_DELIVERY_MAX_ACTIVE_FANOUTS_V1 } from '../src/rfc64/public-catalog-head-delivery-v1.js';
 import {
@@ -24,6 +25,7 @@ import {
   head,
   peers,
   settle,
+  sendGate,
 } from './support/rfc64-catalog-head-delivery-harness.js';
 
 afterEach(() => {
@@ -655,62 +657,89 @@ describe('RFC-64 catalog head delivery: one budget, bounded waves', () => {
     expect(delivery.pendingScopes).toBe(0);
   });
 
-  it('reuses abandoned capacity after both a late rejection and a late acknowledgement', async () => {
+  it.each(['before-send', 'after-ack'] as const)('observes the original transport settling after a hung %s check', async stage => {
     vi.useFakeTimers();
-    const { delivery, sends, outcomes, holdPolicyCheck, transportCalls } = harness({ maxAbandonedSends: 2 });
+    const gate = sendGate();
+    const wire = vi.fn();
+    let original: Promise<void> | undefined;
+    let acknowledged = false;
+    const { delivery } = harness({
+      send: (peer, _, { signal }) => {
+        original = withCurrentRfc64CatalogPolicyV1(
+          async () => { if (acknowledged === (stage === 'after-ack')) await gate.promise; },
+          async () => {
+            signal!.throwIfAborted();
+            wire(peer);
+            acknowledged = true;
+          },
+        );
+        return original;
+      },
+    });
+    delivery.deliver({ announcement: head('1'), peers: ['a'] });
+    await settle();
+    await vi.advanceTimersByTimeAsync(BUDGET_MS + RFC64_CATALOG_HEAD_FANOUT_ABORT_GRACE_MS_V1);
+    await delivery.whenIdle();
+    expect(original).toBeDefined();
+    const sent = stage === 'after-ack' ? [['a']] : [];
+    expect(wire.mock.calls).toEqual(sent);
+    gate.resolve();
+    if (stage === 'before-send') await expect(original).rejects.toBeDefined();
+    else await expect(original).resolves.toBeUndefined();
+    expect(wire.mock.calls).toEqual(sent);
+  });
+
+  it.each(['reject', 'fulfill'])('reuses exactly one abandoned slot after a late %s', async outcome => {
+    vi.useFakeTimers();
+    const first = sendGate();
+    const second = sendGate();
+    const replacement = sendGate();
+    const gates = new Map([['a', first], ['b', second], ['c', replacement]]);
+    const calls: string[] = [];
+    const { delivery, outcomes } = harness({
+      maxAbandonedSends: 2,
+      send: peer => {
+        calls.push(peer);
+        return gates.get(peer)?.promise ?? Promise.resolve();
+      },
+    });
     let version = 0;
-    async function submit(peers: string[], expires = false) {
-      const before = transportCalls.length;
-      const sent = sends.length;
+    async function submit(peers: string[], started: string[]) {
+      const before = calls.length;
       const announcement = head(String(++version));
       delivery.deliver({ announcement, peers });
       await settle();
-      if (expires) await vi.advanceTimersByTimeAsync(BUDGET_MS + RFC64_CATALOG_HEAD_FANOUT_ABORT_GRACE_MS_V1);
+      await vi.advanceTimersByTimeAsync(BUDGET_MS + RFC64_CATALOG_HEAD_FANOUT_ABORT_GRACE_MS_V1);
       await delivery.whenIdle();
+      expect(calls.slice(before)).toEqual(started);
       expect(delivery.pendingScopes).toBe(0);
-      const outcome = outcomes.at(-1)!;
-      expect(outcome.announcement.catalogVersion).toBe(announcement.catalogVersion);
-      return { started: transportCalls.slice(before), sent: sends.slice(sent).map(row => row.peerId), outcome };
+      const result = outcomes.at(-1)!;
+      expect(result.announcement.catalogVersion).toBe(announcement.catalogVersion);
+      return result;
     }
-
     async function saturated() {
-      const attempt = await submit(['member']);
-      expect(attempt.started).toEqual([]);
-      expect(attempt.outcome).toMatchObject({
+      expect(await submit(['member'], [])).toMatchObject({
         announcedPeers: [], failedPeers: [{
           peerId: 'member',
           error: 'RFC-64 catalog head sends of earlier fan-outs have not ended: no new send is started',
         }],
       });
     }
-
-    for (const stage of ['before-send', 'after-ack'] as const) {
-      const first = holdPolicyCheck('a', stage);
-      const second = holdPolicyCheck('b');
-      const replacement = holdPolicyCheck('c');
-      try {
-        const pair = await submit(['a', 'b'], true);
-        expect(pair.started).toEqual(['a', 'b']);
-        expect(pair.sent).toEqual(stage === 'after-ack' ? ['a'] : []);
-        expect(pair.outcome.failedPeers).toHaveLength(2);
-        await saturated();
-        first();
-        await settle();
-        const reused = await submit(['c'], true);
-        expect(reused.started).toEqual(['c']);
-        expect(reused.sent).toEqual([]);
-        await saturated();
-      } finally {
-        first();
-        second();
-        replacement();
-        await settle();
-      }
-      const final = await submit(['member']);
-      expect(final.sent).toEqual(['member']);
-      expect(final.outcome).toMatchObject({ announcedPeers: ['member'], failedPeers: [] });
+    try {
+      expect((await submit(['a', 'b'], ['a', 'b'])).failedPeers).toHaveLength(2);
+      await saturated();
+      if (outcome === 'reject') first.reject(new Error('late failure'));
+      else first.resolve();
+      await settle();
+      expect((await submit(['c'], ['c'])).failedPeers).toHaveLength(1);
+      await saturated();
+    } finally {
+      for (const gate of gates.values()) gate.resolve();
+      await settle();
     }
+    expect(await submit(['member'], ['member'])).toMatchObject({ announcedPeers: ['member'], failedPeers: [] });
   });
+
   it('takes the times stated for 4, 11 and 64 peers that acknowledge, are refused, stall, or a third each', async () => {
     vi.useFakeTimers();
     // An acknowledging peer answers after 25 ms; a stalled peer never answers.

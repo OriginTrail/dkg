@@ -17,6 +17,13 @@ import {
   type Rfc64PublicCatalogHeadAnnouncementV1,
 } from '../../src/rfc64/public-catalog-transport-v1.js';
 
+export function sendGate() {
+  let resolve!: () => void;
+  let reject!: (reason: Error) => void;
+  const promise = new Promise<void>((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+
 export const BUDGET_MS = 10_000;
 export const AUTHOR = `0x${'a1'.repeat(20)}`;
 export const POLICY_DIGEST = `0x${'2e'.repeat(32)}`;
@@ -74,7 +81,7 @@ function policyDenied(message: string): Rfc64PublicCatalogTransportErrorV1 {
  *
  * The policy is the two sets: a peer in `refused` gets a plain no, and for a peer in
  * `undecidable` the decision cannot be made, as when an identity lookup fails. For a peer in
- * `holdPolicyCheck` the transport's specified check waits for release.
+ * `holdPolicyCheck` the transport's authorization waits for release.
  */
 export function harness(
   overrides: Partial<Rfc64CatalogHeadDeliveryOptionsV1> & { readonly ackDelayMs?: number } = {},
@@ -87,16 +94,14 @@ export function harness(
   const behaviour = new Map<string, PeerBehaviour>();
   const refused = new Set<string>();
   const undecidable = new Set<string>();
-  type PolicyStage = 'before-send' | 'after-ack';
-  const policyChecks = new Map<string, { stage: PolicyStage; wait: Promise<void> }>();
-  function holdPolicyCheck(peer: string, stage: PolicyStage = 'before-send') {
+  const policyChecks = new Map<string, Promise<void>>();
+  function holdPolicyCheck(peer: string) {
     if (policyChecks.has(peer)) throw new Error('Policy check already held for ' + peer);
-    let resume!: () => void;
-    const gate = { stage, wait: new Promise<void>(resolve => { resume = resolve; }) };
-    policyChecks.set(peer, gate);
+    const gate = sendGate();
+    policyChecks.set(peer, gate.promise);
     return () => {
-      if (policyChecks.get(peer) === gate) policyChecks.delete(peer);
-      resume();
+      if (policyChecks.get(peer) === gate.promise) policyChecks.delete(peer);
+      gate.resolve();
     };
   }
   /** Every peer the policy was asked about without a send, in order. */
@@ -155,18 +160,13 @@ export function harness(
   };
   const send: Rfc64CatalogHeadDeliveryOptionsV1['send'] = async (peerId, announcement, sendOptions) => {
     transportCalls.push(peerId);
-    let stage: PolicyStage = 'before-send';
     const reply = await withCurrentRfc64CatalogPolicyV1(
       async () => {
         const check = policyChecks.get(peerId);
-        if (check?.stage === stage) await check.wait;
+        if (check) await check;
         if (!authorizes(peerId)) throw policyDenied('catalog operation is not access-policy authorized');
       },
-      async () => {
-        const reply = await exchange(peerId, announcement, sendOptions);
-        stage = 'after-ack';
-        return reply;
-      },
+      () => exchange(peerId, announcement, sendOptions),
     );
     if (reply === 'denied') throw policyDenied('remote peer denied the catalog-head announcement');
   };
