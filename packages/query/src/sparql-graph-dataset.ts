@@ -114,8 +114,9 @@ export function readsNeedGraphList(scope: PreparedSparqlQuery): boolean {
 export function planGraphDataset(
   scope: PreparedSparqlQuery,
   engine: SparqlEngineFamily | null,
-  mergedDefault = false,
+  strategy: 'merged' | 'scoped' = 'scoped',
 ): GraphDatasetPlan {
+  const mergedDefault = strategy === 'merged';
   const graphlessDescription = scope.operation === 'DESCRIBE' && !scope.where;
   const scopedDescription = scope.operation === 'DESCRIBE' && (graphlessDescription || engine !== 'oxigraph');
   if (scopedDescription && scope.hasGraphClause) {
@@ -195,11 +196,11 @@ export function applyGraphDataset<Reason extends string>(
   scope: PreparedSparqlQuery,
   graphs: readonly string[],
   engine: SparqlEngineFamily | null,
-  rewrite: 'merged-default' | ((access: GraphAccessMode) => SparqlRewriteResult<PreparedSparqlQuery, Reason>),
+  rewrite?: (access: GraphAccessMode) => SparqlRewriteResult<PreparedSparqlQuery, Reason>,
 ): GraphDatasetRewriteResult<Reason | 'missing-where'> {
   assertGraphDatasetAllowed(graphs);
-  const plan = planGraphDataset(scope, engine, rewrite === 'merged-default');
-  const result = plan.preservePattern || rewrite === 'merged-default' ? sparqlRewriteReady(scope) : rewrite(plan.graphAccess);
+  const plan = planGraphDataset(scope, engine, rewrite ? 'scoped' : 'merged');
+  const result = plan.preservePattern ? sparqlRewriteReady(scope) : rewrite!(plan.graphAccess);
   if (result.kind !== 'ready') return result;
   let rewritten = result.value;
   // On Oxigraph a constant graph assignment over more graphs than the branches allow keeps

@@ -4,6 +4,7 @@ import { expect, it } from 'vitest';
 import { createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri, MemoryLayer } from '@origintrail-official/dkg-core';
 import { DKGQueryEngine } from '@origintrail-official/dkg-query';
 import { BlazegraphNamespaceManager, BlazegraphStore, blazegraphNamespaceApiUrlFromSparqlEndpoint } from '@origintrail-official/dkg-storage';
+import { AGENT_DATED_PEER_PREDICATE } from '../src/agent-profile-updates.js';
 import { DiscoveryClient } from '../src/discovery.js';
 import { AGENT_REGISTRY_CONTEXT_GRAPH, AGENT_REGISTRY_GRAPH, buildAgentProfile } from '../src/profile.js';
 
@@ -34,6 +35,9 @@ it('uses the timestamp of the registry copy containing the peer on Blazegraph', 
       expect(await discovery.findCurrentAgentPeerIds(wallet, options)).toEqual(['peer-z']);
       expect(await discovery.findCurrentAgentPeerIds(wallet, { ...options, staleAfterMs: 14_400_000 }))
         .toEqual(['peer-z', 'peer-a']);
+      await store.insert([{ graph, subject, predicate: AGENT_DATED_PEER_PREDICATE,
+        object: `"peer-z ${new Date(nowMs - 7_200_000).toISOString()}"` }]);
+      expect(await discovery.findCurrentAgentPeerIds(wallet, options)).toEqual([]);
     } finally { await store.close(); }
   } finally { await manager.disposeAll(handles); }
 });

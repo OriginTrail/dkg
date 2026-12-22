@@ -108,9 +108,9 @@ describe('hasNestedSelect', () => {
 describe('planGraphDataset', () => {
   it('keeps merged patterns and declares the named side only for mixed reads', () => {
     for (const engine of ['oxigraph', null] as const) {
-      expect(planGraphDataset(scope('SELECT * WHERE { ?s ?p ?o }'), engine, true))
+      expect(planGraphDataset(scope('SELECT * WHERE { ?s ?p ?o }'), engine, 'merged'))
         .toMatchObject({ preservePattern: true, datasetClauses: ['FROM'] });
-      expect(planGraphDataset(scope('SELECT * WHERE { ?s ?p ?o GRAPH ?g { ?s ?p ?o } }'), engine, true))
+      expect(planGraphDataset(scope('SELECT * WHERE { ?s ?p ?o GRAPH ?g { ?s ?p ?o } }'), engine, 'merged'))
         .toMatchObject({ preservePattern: true, datasetClauses: ['FROM', 'FROM NAMED'] });
     }
   });

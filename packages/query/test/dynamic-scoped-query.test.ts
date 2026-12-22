@@ -25,6 +25,34 @@ describe('fresh dynamic scoped query admission', () => {
     } finally { await store.close(); }
   });
 
+  it('retries a registry read when the evidence query sees a new root value before a VM copy was enumerated', async () => {
+    const store = new OxigraphStore();
+    const id = SYSTEM_CONTEXT_GRAPHS.AGENTS;
+    const graph = `did:dkg:context-graph:${id}`;
+    const vm = graph + '/_verifiable_memory/0x0000000000000000000000000000000000000001/41';
+    const subject = 'urn:subject';
+    try {
+      await store.insert([{ graph, subject, predicate: NAME, object: '"old"' }]);
+      const engine = new DKGQueryEngine(store);
+      const query = store.query.bind(store);
+      let inserted = false;
+      vi.spyOn(store, 'query').mockImplementation(async (text, options) => {
+        if (!inserted && text.includes('fresh')) {
+          inserted = true;
+          await store.insert([
+            { graph, subject, predicate: NAME, object: '"fresh"' },
+            { graph: vm, subject, predicate: TYPE, object: '"stale"' },
+          ]);
+        }
+        return query(text, options);
+      });
+      const result = await engine.query(`SELECT ?s WHERE { ?s <${NAME}> "fresh" FILTER NOT EXISTS { ?s <${TYPE}> "stale" } }`,
+        { contextGraphId: id, mergeAgentRegistry: true });
+      expect(inserted).toBe(true);
+      expect(result.bindings).toEqual([]);
+    } finally { await store.close(); }
+  });
+
   it('joins registry evidence across authorized VM partitions and excludes unrelated graphs', async () => {
     const store = new OxigraphStore();
     const id = SYSTEM_CONTEXT_GRAPHS.AGENTS;

@@ -123,13 +123,12 @@ export function assertExplicitGraphIrisAllowed(
 export function mergeDefaultGraphDataset(
   scope: PreparedGraphScope,
   graphUris: readonly string[],
-  includeNamed = false,
   engine: SparqlEngineFamily | null = null,
 ): GraphDatasetRewriteResult<GraphScopeUnsupportedReason> {
-  if ((scope.hasGraphClause && !includeNamed) || scope.hasDatasetClause || graphUris.length === 0) {
+  if (scope.graphTargets.some(target => target.kind !== 'variable') || scope.hasDatasetClause || graphUris.length === 0) {
     return sparqlRewriteUnsupported('strategy-rejected');
   }
-  return applyGraphDataset<GraphScopeUnsupportedReason>(scope, graphUris, engine, 'merged-default');
+  return applyGraphDataset<GraphScopeUnsupportedReason>(scope, graphUris, engine);
 }
 export function wrapWithGraph(
   scope: PreparedGraphScope,

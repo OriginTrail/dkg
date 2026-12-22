@@ -12,7 +12,7 @@ import { type ContentPartition } from './content-partition-policy.js';
 import { classifyScopedContentGraph, isKnownChildContextGraphPartition, queryOptionNamingReadGraphPartition } from './scoped-content-partition.js';
 import { stripSparqlLiteralValue } from './query-binding.js';
 import { readScopedContentGraphCatalog, readRegisteredViewSubGraphs, readChildContextGraphAuthority } from './scoped-content-graph-catalog.js';
-import { resolveRegistryScope } from './agent-registry-scope.js';
+import { withStableRegistryInventory, selectScopedDataset } from './agent-registry-scope.js';
 import { resolveLegacyRouteScope } from './legacy-route-scope.js';
 import { resolveQueryReadPlan, type QueryReadPlan } from './query-read-plan.js';
 import { classifyMeteredQuery, meterQueryScope, reportRoutedGraphs, reportGraphScopeRewrite, startRoutedRead } from './query-scope-meters.js';
@@ -218,12 +218,6 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     }
     if (plan.kind !== 'view') assertNoMergedSemanticsWithoutView(options);
     switch (plan.kind) {
-      case 'registry': {
-        const lane = this.requireReadDatasets(reads);
-        const scope = await resolveRegistryScope(initialGraphScope, plan, this.sparqlEngine,
-          await this.discoverGraphsByPrefix(plan.prefix, lane), lane.catalog, options?.signal);
-        return this.execWithExclusions(scope, lane, options?.excludeGraphPrefixes);
-      }
       case 'scoped': return this.queryScoped(initialGraphScope, options, plan, this.requireReadDatasets(reads));
       case 'view': return this.queryView(initialGraphScope, plan.options, this.requireReadDatasets(reads), reads.catalog);
       case 'unscoped': {
@@ -252,6 +246,14 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
 
   private queryScoped(scope: PreparedGraphScope, options: QueryOptions | undefined,
     plan: ScopedQueryReadPlan, reads: QueryStoreReadContext): Promise<QueryResult> {
+    if (plan.dataset.kind === 'registry') {
+      return withStableRegistryInventory(plan.dataset, reads, async candidates => {
+        const graphs = await selectScopedDataset(scope, candidates, this.sparqlEngine, reads.catalog, options?.signal);
+        const routed = 'kind' in graphs ? rewriteGraphSet(scope, graphs, 'union-only', this.sparqlEngine)
+          : mergeDefaultGraphDataset(prepareCallerGraphAssignments(this.sparqlEngine, scope), graphs, this.sparqlEngine);
+        return this.execWithExclusions(reportGraphScopeRewrite(routed), reads, plan.excludedGraphPrefixes);
+      });
+    }
     const execute = (discovery: ScopedContentGraphDiscoverySnapshot | null) => {
       const lane = discovery ? { query: reads.query,
         listGraphsByPrefix: async (prefix: string) => filterRouteGraphsByPrefix(discovery.inventory, prefix) } : reads;
@@ -288,9 +290,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     }
     assertExplicitGraphIrisAllowed(initialGraphScope, explicitAllowedGraphs);
     const candidates = mergeGraphCandidates(allowedCandidates, graphCandidates(privateAllowList, 'metadata'), graphCandidates(variableContentGraphs, 'inventory'));
-    const variableAllowedGraphs = graphCandidateIris(candidates);
-    const datasetGraphs = this.sparqlEngine === 'oxigraph' && initialGraphScope.hasGraphClause && requiresHeldGraphDataset(initialGraphScope)
-      ? await heldGraphSelection(candidates, catalogReads, options?.signal) : variableAllowedGraphs;
+    const datasetGraphs = await selectScopedDataset(initialGraphScope, candidates, this.sparqlEngine, catalogReads, options?.signal);
     // Explicit IRIs retain static route authority; only opted-in variables gain
     // classified same-CG content selected for this caller and sub-graph.
     const routedScope = 'kind' in datasetGraphs ? initialGraphScope : prepareCallerGraphAssignments(this.sparqlEngine, requireGraphScopeRewrite(constrainGraphVariablesToAllowedSet(initialGraphScope,

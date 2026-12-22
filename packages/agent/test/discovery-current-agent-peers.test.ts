@@ -330,6 +330,14 @@ describe('the peers to try for a wallet', () => {
     expect(await discovery.findCurrentAgentPeerIds(other, options)).toEqual(['peer-a', 'peer-b']);
     await store.insert([{ subject, graph, predicate: AGENT_DATED_PEER_PREDICATE, object: `"peer-a ${ago(1)}"` }]);
     expect(await discovery.findCurrentAgentPeerIds(WALLET, options)).toEqual([]);
+    const foreign = knowledgeAssetLayerGraphUri(AGENT_REGISTRY_CONTEXT_GRAPH, MemoryLayer.VerifiableMemory,
+      createGraphKnowledgeAssetScope(`did:dkg:base:8453/${other}/43`, 1));
+    await store.insert([
+      ...peerProfile('peer-a', ago(60_000)).filter(q => q.predicate !== `${DKG}agentAddress`).map(q => ({ ...q, graph: foreign })),
+      { subject, graph: foreign, predicate: AGENT_DATED_PEER_PREDICATE, object: `"peer-a ${ago(1)}"` },
+    ]);
+    expect(await discovery.findCurrentAgentPeerIds(WALLET, options)).toEqual([]);
+    expect(await discovery.findCurrentAgentPeerIds(other, options)).toContain('peer-a');
     await store.insert(peerProfile('peer-a', ago(60_000))
       .filter(q => q.predicate !== `${DKG}agentAddress`).map(q => ({ ...q, graph: vm(42) })));
     expect(await discovery.findCurrentAgentPeerIds(WALLET, options)).toEqual(['peer-a']);
@@ -456,9 +464,11 @@ describe('the peers to try for a wallet', () => {
 
   it('keeps other registries and private partitions out of the timestamp set', async () => {
     const root = peerProfile('local', ago(0));
-    const { discovery } = await fixture([...root, ...['did:dkg:context-graph:unrelated', `${AGENT_REGISTRY_GRAPH}/_private`].map(graph => ({
-      subject: root[0]!.subject, graph, predicate: AGENT_DATED_PEER_PREDICATE, object: `"local ${ago(4 * HOUR)}"`,
-    }))]);
+    const privateVm = `${AGENT_REGISTRY_GRAPH}/_verifiable_memory/${WALLET}/41/_private/hidden`;
+    const { discovery } = await fixture([...root, ...['did:dkg:context-graph:unrelated', `${AGENT_REGISTRY_GRAPH}/_private`, privateVm].flatMap(graph => [
+      { subject: root[0]!.subject, graph, predicate: AGENT_DATED_PEER_PREDICATE, object: `"local ${ago(4 * HOUR)}"` },
+      { subject: root[0]!.subject, graph, predicate: `${DKG}agentAddress`, object: `"${WALLET}"` },
+    ])]);
     expect(await discovery.findCurrentAgentPeerIds(WALLET, { limit: 1, nowMs: NOW, staleAfterMs: HOUR }))
       .toEqual(['local']);
   });

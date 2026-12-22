@@ -5,10 +5,11 @@ import type { QueryOptions } from './query-engine.js';
 import { type PreparedGraphScope } from './sparql-graph-scope.js';
 import { agentRegistryDataset, createScopedContentGraphRoutePolicy, scopedRouteContentPrefixes } from './scoped-content-graph-policy.js';
 
-export type QueryReadPlan = ReturnType<typeof agentRegistryDataset> | { kind: 'unscoped' } | {
+export type QueryReadPlan = { kind: 'unscoped' } | {
   kind: 'view'; options: QueryOptions & { contextGraphId: string; view: NonNullable<QueryOptions['view']> };
 } | {
-  kind: 'scoped'; policy: ReturnType<typeof createScopedContentGraphRoutePolicy>;
+  kind: 'scoped'; dataset: ReturnType<typeof agentRegistryDataset> | { kind: 'route' };
+  policy: ReturnType<typeof createScopedContentGraphRoutePolicy>;
   fallbackPolicy: 'compatibility' | 'preserve-scope'; excludedGraphPrefixes: readonly string[];
   discovery: {
     catalog: { kind: 'none' | 'shared' }
@@ -35,11 +36,10 @@ export function resolveQueryReadPlan(scope: PreparedGraphScope, options: QueryOp
     && (!scope.hasGraphClause || (scope.graphTargets.every(target => target.kind === 'variable') && hasDefaultGraphRead(scope)))
     && policy.execution.kind !== 'combined' && policy.execution.target.family === 'data'
     && policy.execution.target.root === contextGraphDataUri(SYSTEM_CONTEXT_GRAPHS.AGENTS);
-  if (mergeRegistry) return agentRegistryDataset(policy);
   const expandGraphVariables = options.includeContextGraphPartitions === true
     && scope.graphVariables.length > 0 && !policy.isSwmOnlyRoute;
-  return { kind: 'scoped', policy,
-    fallbackPolicy: options.requireCompleteGraphScope ? 'preserve-scope' : 'compatibility',
+  return { kind: 'scoped', policy, dataset: mergeRegistry ? agentRegistryDataset(policy) : { kind: 'route' },
+    fallbackPolicy: mergeRegistry || options.requireCompleteGraphScope ? 'preserve-scope' : 'compatibility',
     excludedGraphPrefixes: [...(options.excludeGraphPrefixes ?? [])],
     discovery: { contentPrefixes, privatePartitions: !!options.includePrivate && needsDiscovery,
       // Complete dynamic routes use the catalog inventory for prefix reads;

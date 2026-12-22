@@ -2,7 +2,7 @@
 import { escapeSparqlLiteral } from '@origintrail-official/dkg-core';
 import type { QueryEngine, QueryResult } from '@origintrail-official/dkg-query';
 import { rdfLiteralBody } from '@origintrail-official/dkg-rdf-utils';
-import { AGENT_REGISTRY_CONTEXT_GRAPH } from './profile.js';
+import { AGENT_REGISTRY_CONTEXT_GRAPH, AGENT_REGISTRY_GRAPH } from './profile.js';
 import { AGENT_DATED_PEER_PREDICATE, ProfilePeerDates } from './agent-profile-updates.js';
 import { MAX_AGENT_PEER_PAGE_SIZE } from './agent-peer-discovery.js';
 
@@ -32,21 +32,33 @@ export function walletPeerSelector(address: string): string {
 
 function currentPeerQuery(address: string): string {
   const profile = walletPeerSelector(address);
-  // A partial graph can supplement a matching subject, but a different
-  // wallet's copy supplies neither a peer nor evidence for that peer.
-  const compatible = (variable: string) => `FILTER NOT EXISTS {
-    ?agent <${DKG}agentAddress> ${variable} .
-    FILTER(!(${addressFilter(address, variable)}))
-  }`;
-  const localPeer = `?agent <${DKG}peerId> ?storedPeerId .
-    ${compatible('?peerWallet')}`;
-  const dated = `GRAPH ?datedCopy {
-    ?agent <${AGENT_DATED_PEER_PREDICATE}> ?date .
-    ${compatible('?dateWallet')}
-  }`;
-  const evidence = `{ GRAPH ?seenCopy { ${localPeer} ?agent <${DKG}lastSeen> ?lastSeen } }
-    UNION { ${dated} }
-    FILTER(!BOUND(?date) || STRSTARTS(STR(?date), CONCAT(STR(?storedPeerId), " ")))`;
+  // Only a graph whose own wallet matches can supply evidence. A partial
+  // VM copy can instead establish its author from its canonical graph name.
+  const prefix = escapeSparqlLiteral(`${AGENT_REGISTRY_GRAPH}/_verifiable_memory/${address.toLowerCase()}/`);
+  const copy = (graph: string, body: string) => {
+    const wallet = graph + 'Wallet';
+    const authored = /^0x[0-9a-fA-F]{40}$/.test(address)
+      ? `STRSTARTS(LCASE(STR(${graph})), "${prefix.toLowerCase()}") && REGEX(STRAFTER(LCASE(STR(${graph})), "${prefix.toLowerCase()}"), "^[0-9]+$")`
+      : 'false';
+    return `GRAPH ${graph} {
+      ${body}
+      FILTER NOT EXISTS {
+        ?agent <${DKG}agentAddress> ?otherWallet .
+        FILTER(!(${addressFilter(address, '?otherWallet')}))
+      }
+    } FILTER((${authored}) || EXISTS {
+      GRAPH ${graph} { ?agent <${DKG}agentAddress> ${wallet} . FILTER(${addressFilter(address, wallet)}) }
+    })`;
+  };
+  const localPeer = `?agent <${DKG}peerId> ?storedPeerId .`;
+  const dated = copy('?datedCopy', `?agent <${AGENT_DATED_PEER_PREDICATE}> ?date .`);
+  const matchesPeer = 'STRSTARTS(STR(?date), CONCAT(STR(?storedPeerId), " "))';
+  const legacy = (optional: boolean) => {
+    const seen = `?agent <${DKG}lastSeen> ?lastSeen .`;
+    return copy('?seenCopy', `${localPeer} ${optional ? `OPTIONAL { ${seen} }` : seen}`);
+  };
+  const evidence = `{ ${legacy(false)} } UNION { ${dated} }
+    FILTER(!BOUND(?date) || ${matchesPeer})`;
   const counted = `SELECT ?agent ?storedPeerId
     (IF(COUNT(DISTINCT ?date) + COUNT(DISTINCT ?lastSeen) > ${MAX_PROFILE_DATES}
       || MAX(STRLEN(COALESCE(STR(?date), STR(?lastSeen), ""))) > ${MAX_DATE_LENGTH}, "over", "") AS ?overflow)
@@ -57,10 +69,10 @@ function currentPeerQuery(address: string): string {
   const explicit = `SELECT ?agent ?storedPeerId ?overflow
     (GROUP_CONCAT(?dated; SEPARATOR="|") AS ?dates)
     WHERE { SELECT DISTINCT ?agent ?storedPeerId ?overflow
-      (IF(BOUND(?date), ENCODE_FOR_URI(STR(?date)), "") AS ?dated)
+      (IF(?overflow = "" && BOUND(?date), ENCODE_FOR_URI(STR(?date)), "") AS ?dated)
       WHERE { { ${counted} } OPTIONAL {
         ${dated}
-        FILTER(?overflow = "" && STRSTARTS(STR(?date), CONCAT(STR(?storedPeerId), " ")))
+        FILTER(${matchesPeer})
       } } ORDER BY ?dated
     } GROUP BY (?agent) ?storedPeerId ?overflow`;
   // Sort encoded lexical values across all copies. Ordering RDF date terms
@@ -69,10 +81,9 @@ function currentPeerQuery(address: string): string {
   return `SELECT DISTINCT (STR(?storedPeerId) AS ?peerId) ?overflow ?dates
     (SUBSTR(GROUP_CONCAT(DISTINCT ?seen; SEPARATOR=""), 2) AS ?legacy)
     WHERE {
-      GRAPH ?copy {
-        SELECT DISTINCT ?agent ?storedPeerId (STR(?localSeen) AS ?lexical) WHERE {
-          ${localPeer}
-          OPTIONAL { ?agent <${DKG}lastSeen> ?localSeen }
+      {
+        SELECT DISTINCT ?agent ?storedPeerId (STR(?lastSeen) AS ?lexical) WHERE {
+          ${legacy(true)}
         } ORDER BY ?lexical
       }
       # Keep the grouped join on the right of a left join to avoid per-row rescans.
