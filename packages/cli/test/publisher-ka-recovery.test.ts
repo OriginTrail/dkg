@@ -457,7 +457,7 @@ describe('named KA publisher recovery wiring', () => {
         blockTimestamp: 1_700_000_009,
         publisherAddress: walletId,
       })),
-      getDKGKnowledgeAssetsAddress: vi.fn(async () => '0x2222222222222222222222222222222222222222'),
+      getDKGKnowledgeAssetsAddress: vi.fn(async (height?: number) => height === 9 ? '0x2222222222222222222222222222222222222222' : walletId),
     };
     const publisher = chain as unknown as ChainAdapter;
 
@@ -466,7 +466,7 @@ describe('named KA publisher recovery wiring', () => {
       { txHash, walletId },
     );
 
-    expect(chain.getDKGKnowledgeAssetsAddress).toHaveBeenCalledOnce();
+    expect(chain.getDKGKnowledgeAssetsAddress.mock.calls).toEqual([[9]]);
     expect(resolved?.finalization.ual).toBe(
       `did:dkg:evm:31337/0x2222222222222222222222222222222222222222/${kaId}`,
     );

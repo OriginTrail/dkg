@@ -98,6 +98,16 @@ function proofSnapshot(
 }
 
 describe('GH#2270 runner chain-proof resolution', () => {
+  it('resolves missing CREATE deployment metadata at the receipt block', async () => {
+    const address = vi.fn(async (height?: number) => height === 77 ? KA_CONTRACT : WALLET);
+    const publish = { ...onChainPublish(), knowledgeAssetsContract: undefined };
+    const adapter = triStateAdapter({ status: 'confirmed', publish: publish as never }, { getDKGKnowledgeAssetsAddress: address });
+    const result = await createChainProofResolver(publishersWith(adapter))({
+      ...lookup, publishIdentityKaId: KA_ID.toString(),
+    });
+    expect(address.mock.calls).toEqual([[77]]);
+    expect(result.status === 'recovered' && result.recovery.finalization.ual.toLowerCase()).toContain(KA_CONTRACT.toLowerCase());
+  });
   describe('reports the chain fact instead of collapsing it', () => {
     it('keeps observations with the runtime that read the chain', async () => {
       const chain = Object.assign(triStateAdapter({ status: 'pending-mempool' }), proofSnapshot(null), {
@@ -476,6 +486,18 @@ describe('GH#2270 runner chain-proof resolution', () => {
       blockNumber: 88,
       blockHash: `0x${'ef'.repeat(32)}`,
       txIndex: 2,
+    });
+
+    it.each([true, false])('builds the UPDATE UAL at the verified deployment (carried %s)', async carried => {
+      const lookup = vi.fn(async (height?: number) => height === 88 ? KA_CONTRACT : WALLET);
+      const adapter = updateChain({
+        verifyKAUpdate: async () => ({ ...verifiedAnswer(), ...(carried && { knowledgeAssetsContract: KA_CONTRACT }) }),
+        getDKGKnowledgeAssetsAddress: lookup,
+      });
+      const result = await createChainProofResolver(publishersWith(adapter))(updateLookup);
+      expect(result.status === 'recovered' && result.recovery.finalization.ual.toLowerCase())
+        .toContain(KA_CONTRACT.toLowerCase());
+      expect(lookup.mock.calls).toEqual(carried ? [] : [[88]]);
     });
 
     it('uses the normalized signer for verification and finalization without rewriting the journal', async () => {
@@ -1018,14 +1040,30 @@ describe('GH#2270 runner chain-proof resolution', () => {
     }
 
     it.each([31337n, 31338n])('binds a case-only CREATE alias to the queued seal on chain %s', async evmId => {
+      const expected = '0x2222222222222222222222222222222222222222';
+      const snapshot = vi.fn(async ({ lifecycleAddress, signedNonce }: { lifecycleAddress?: string; signedNonce?: number }) =>
+        lifecycleAddress === expected && signedNonce === SIGNED_NONCE ? {
+          accountNonce: SIGNED_NONCE + 1, kaMinted: false, blockNumber: 90, blockHash: `0x${'cd'.repeat(32)}`,
+        } : null);
       const adapter = triStateAdapter({ status: 'not-found' }, {
-        ...proofSnapshot({ accountNonce: SIGNED_NONCE + 1, kaMinted: false }),
-        getEvmChainId: async () => evmId,
+        readFinalizedChainProofSnapshot: snapshot, getEvmChainId: async () => evmId,
       });
       const held = await heldJobOn(adapter, SIGNED_NONCE);
       await held.publisher.recover();
+      expect(snapshot.mock.calls.map(([call]) => call.lifecycleAddress)).toEqual(evmId === 31337n ? [expected] : []);
       expect(adapter.resolvePublishTransaction).toHaveBeenCalledTimes(evmId === 31337n ? 1 : 0);
       expect((await held.status())?.status).toBe(evmId === 31337n ? 'accepted' : 'failed');
+    });
+
+    it.each([undefined, WALLET])('holds CREATE when the sealed deployment cannot be matched (%s)', async lifecycle => {
+      const adapter = triStateAdapter({ status: 'not-found' }, {
+        readFinalizedChainProofSnapshot: vi.fn(async ({ lifecycleAddress }: { lifecycleAddress?: string }) =>
+          lifecycle && lifecycleAddress === lifecycle ? { accountNonce: SIGNED_NONCE + 1, kaMinted: false } : null),
+      });
+      const held = await heldJobOn(adapter, SIGNED_NONCE);
+      await held.publisher.recover();
+      expect((adapter as unknown as ChainAdapter).readFinalizedChainProofSnapshot).toHaveBeenCalledOnce();
+      expect((await held.status())?.status).toBe('failed');
     });
 
     it('keeps a held job held when a LEGACY adapter cannot see the mempool', async () => {

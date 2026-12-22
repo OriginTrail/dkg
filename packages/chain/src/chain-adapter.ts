@@ -494,6 +494,7 @@ export interface FinalizedChainProofSnapshot {
 }
 
 export interface KAUpdateVerification {
+  knowledgeAssetsContract?: string; // Storage which emitted the verified V10 event.
   verified: boolean;
   /** The merkle root stored on-chain for this batch (from KnowledgeBatchUpdated event). */
   onChainMerkleRoot?: Uint8Array;
@@ -1656,7 +1657,7 @@ export interface ChainAdapter extends MarketplaceCapability {
    * unpinned reads.
    */
   readFinalizedChainProofSnapshot?(
-    params: { address: string; kaId: bigint; lifecycleAddress?: string },
+    params: { address: string; kaId: bigint; lifecycleAddress?: string; signedNonce?: number },
     options?: ChainReadOptions,
   ): Promise<FinalizedChainProofSnapshot | null>;
 

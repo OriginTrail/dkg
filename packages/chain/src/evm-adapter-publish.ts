@@ -14,7 +14,7 @@ import { BATCHABLE_CONTRACT_VIEWS } from './evm-contract-view.js';
 import { EVMChainAdapterBase, decodeConvictionCostCovered, type EvmSigner } from './evm-adapter-base.js';
 import { numericChainIdOf } from './evm-adapter-storage-reads.js';
 import { ethers, Contract } from 'ethers';
-import { sealedCreateStorage, storageAtReceipt } from './sealed-recovery-storage.js';
+import { sealedCreateStorage, storageAtReceipt, storageAtSpentNonce } from './sealed-recovery-storage.js';
 import { activeRpcRequestContext } from './rpc-request-transport.js';
 import type {
   BatchMintParams,
@@ -495,6 +495,7 @@ export class PublishMethods extends EVMChainAdapterBase {
 
     return {
       verified: true,
+      ...(storage ? { knowledgeAssetsContract: String(storage.target) } : {}),
       onChainMerkleRoot,
       blockNumber: receipt.blockNumber,
       blockHash: receipt.blockHash,
@@ -631,7 +632,7 @@ export class PublishMethods extends EVMChainAdapterBase {
    * one flaky read on an otherwise healthy endpoint block a provable release.
    */
   async readFinalizedChainProofSnapshot(
-    params: { address: string; kaId: bigint; lifecycleAddress?: string },
+    params: { address: string; kaId: bigint; lifecycleAddress?: string; signedNonce?: number },
     options: ChainReadOptions = {},
   ): Promise<FinalizedChainProofSnapshot | null> {
     const sealed = sealedRead();
@@ -696,6 +697,8 @@ export class PublishMethods extends EVMChainAdapterBase {
               kaMinted = isNonexistentTokenRevert(err) ? false : null;
             }
           }
+          if (sealed && kaMinted === false && !await storageAtSpentNonce(provider, this.hubAddress, params,
+            block.number, accountNonce, String(storage!.target))) return null;
           return { blockNumber: block.number, blockHash: block.hash, accountNonce, kaMinted };
         },
         { signal: options.signal },
@@ -746,7 +749,7 @@ export class PublishMethods extends EVMChainAdapterBase {
   private async receiptStorage(receipt: ethers.TransactionReceipt, options: ChainReadOptions, sealed: boolean) {
     if (!sealed) return this.contracts.knowledgeAssetStorage;
     return this.readProvider('Hub.getAssetStorageAddress(DKGKnowledgeAssets)',
-      provider => storageAtReceipt(provider, this.hubAddress, receipt, height => this.sealedStorageAt(provider, height)),
+      provider => storageAtReceipt(provider, this.hubAddress, receipt, activeRpcRequestContext().sealedLifecycleAddress),
       { signal: options.signal });
   }
 

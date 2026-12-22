@@ -89,6 +89,7 @@ const EVM_INTERNAL_METHODS = new Set<string>([
   // These private/protected bindings have no offline contract handle to mirror.
   'receiptStorage',
   'sealedStorageAt',
+  'snapshotStoragePolicy', // Private binding policy for version reads.
   'firstMatchingUpdateReceiptFacts',
   'authenticateUpdateReceipt',
   // Physical EVM contract-binding and one-log generation fences. These are

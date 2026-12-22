@@ -47,6 +47,8 @@ export interface LoopbackOptions {
   results?: Record<string, unknown>;
   /** Optional dynamic response for a method. Undefined uses its canned answer. */
   respond?: (request: LoopbackJsonRpcRequest) => unknown;
+  /** Return a JSON-RPC error for one specific contract read. */
+  errorFor?: (request: LoopbackJsonRpcRequest) => { code: number; message: string; data?: string } | undefined;
   /** JSON-RPC methods that accept the request but never send a response. */
   hang?: Iterable<string>;
 }
@@ -109,6 +111,8 @@ export async function startLoopbackRpc(options: LoopbackOptions = {}): Promise<L
       const out: unknown[] = [];
       for (const r of reqs) {
         if (throttle.has(r.method)) { throttled = true; continue; }
+        const error = options.errorFor?.(r);
+        if (error) { out.push({ jsonrpc: '2.0', id: r.id, error }); continue; }
         const override = options.respond?.(r);
         const result = override !== undefined ? override : r.method in results ? results[r.method] : '0x';
         out.push({ jsonrpc: '2.0', id: r.id, result: result === '' ? null : result });

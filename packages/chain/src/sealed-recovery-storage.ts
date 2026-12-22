@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { Contract, Interface, ZeroAddress, getAddress, type JsonRpcProvider, type TransactionReceipt } from 'ethers';
+import { hubRotationDecoder } from './chain-index/hub-rotation-log.js';
 import { loadAbi } from './evm-adapter-abi.js';
 
 /** An unminted token at a replacement registry cannot release an old signed create. */
@@ -13,30 +14,71 @@ export async function sealedCreateStorage(
   return getAddress(address) === getAddress(await storage.getAddress()) ? storage : undefined;
 }
 
-// A numbered Hub lookup observes the end of the block. If this block changed
-// the registration, choose the last change before the receipt's transaction.
-// A registration change in the same transaction is ambiguous without traces.
+const decoder = hubRotationDecoder(new Interface(loadAbi('Hub')));
+
+/** initialize() copies the Hub pointer into the lifecycle and has no dedicated
+ * event. Registration can lead initialization by many blocks. A receipt only
+ * counts if the lifecycle binding spans it without ambiguous reinitialization. */
+async function stableStorage(
+  provider: JsonRpcProvider, hubAddress: string, lifecycle: string, height: number, hash: string, index?: number,
+): Promise<string | undefined> {
+  if (height < 1 || getAddress(lifecycle) === ZeroAddress) return;
+  const deployment = new Contract(lifecycle, ['function knowledgeAssetsStorage() view returns (address)'], provider);
+  const [before, after, logs] = await Promise.all([
+    deployment.knowledgeAssetsStorage({ blockTag: height - 1 }),
+    deployment.knowledgeAssetsStorage({ blockTag: height }),
+    provider.getLogs({ address: hubAddress, blockHash: hash, topics: [decoder.topic0] }),
+  ]);
+  const address = getAddress(before);
+  if (address === ZeroAddress || address !== getAddress(after)) return;
+  let changes = 0;
+  for (const log of logs) {
+    if (log.removed || log.blockHash !== hash || log.blockNumber !== height
+      || getAddress(log.address) !== getAddress(hubAddress)) return;
+    const event = decoder.decode({ ...log, logIndex: log.index, topics: [...log.topics] });
+    if (!event.assetStorage || event.contractName !== 'DKGKnowledgeAssets') continue;
+    if (index === undefined || log.transactionIndex === index || ++changes > 1) return;
+    // If the Hub returned to this address the lifecycle could have switched
+    // away and back inside the block. Block-edge reads alone cannot prove it.
+    if (event.contractAddress === address.toLowerCase()) return;
+  }
+  return address;
+}
+
+/** Only needed to RELEASE a sealed job by absence. Locate the block which
+ * spent its sender nonce on this endpoint. Empty replacement storage at the
+ * finality anchor cannot establish absence in the deployment that was used. */
+export async function storageAtSpentNonce(
+  provider: JsonRpcProvider, hub: string, params: { address: string; lifecycleAddress?: string; signedNonce?: number },
+  anchor: number, accountNonce: number, storage: string,
+): Promise<boolean> {
+  const { lifecycleAddress, signedNonce } = params;
+  if (!lifecycleAddress || signedNonce === undefined || !Number.isSafeInteger(signedNonce)
+    || signedNonce < 0 || accountNonce <= signedNonce || anchor < 1) return false;
+  const spent = async (height: number) => await provider.getTransactionCount(params.address, height) > signedNonce;
+  let high = anchor;
+  let low = high - 1;
+  // Most interrupted broadcasts are recent. Widen only as far as necessary.
+  while (await spent(low)) {
+    if (low === 0) return false;
+    high = low;
+    low = Math.max(0, anchor - 2 * (anchor - low));
+  }
+  while (high - low > 1) {
+    const mid = low + Math.floor((high - low) / 2);
+    if (await spent(mid)) high = mid;
+    else low = mid;
+  }
+  const block = await provider.getBlock(high);
+  if (!block?.hash || block.number !== high) return false;
+  return await stableStorage(provider, hub, lifecycleAddress, high, block.hash) === getAddress(storage);
+}
+
 export async function storageAtReceipt(
   provider: JsonRpcProvider, hubAddress: string, receipt: TransactionReceipt,
-  registered: (height: number) => Promise<Contract>,
+  lifecycle: string | undefined,
 ): Promise<Contract | undefined> {
-  const hub = new Interface(loadAbi('Hub'));
-  const topics = ['NewAssetStorage', 'AssetStorageChanged', 'AssetStorageRemoved']
-    .map(name => hub.getEvent(name)!.topicHash);
-  const logs = await provider.getLogs({ address: hubAddress, blockHash: receipt.blockHash, topics: [topics] });
-  let changed = false;
-  let address: string | undefined;
-  for (const log of logs.sort((a, b) => a.index - b.index)) {
-    if (log.removed || log.blockHash !== receipt.blockHash || getAddress(log.address) !== getAddress(hubAddress)) return;
-    const event = hub.parseLog(log);
-    if (!event || event.args[0] !== 'DKGKnowledgeAssets') continue;
-    changed = true;
-    if (log.transactionIndex === receipt.index) return;
-    if (log.transactionIndex < receipt.index) {
-      address = event.name === 'AssetStorageRemoved' ? ZeroAddress : event.args[1];
-    }
-  }
-  if (!changed) return registered(receipt.blockNumber);
-  if (address === undefined) return receipt.blockNumber > 0 ? registered(receipt.blockNumber - 1) : undefined;
-  if (address !== ZeroAddress) return new Contract(address, loadAbi('DKGKnowledgeAssets'), provider);
+  if (!receipt.to || !lifecycle || getAddress(receipt.to) !== getAddress(lifecycle)) return;
+  const address = await stableStorage(provider, hubAddress, lifecycle, receipt.blockNumber, receipt.blockHash, receipt.index);
+  if (address) return new Contract(address, loadAbi('DKGKnowledgeAssets'), provider);
 }

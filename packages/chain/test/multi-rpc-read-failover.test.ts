@@ -190,15 +190,49 @@ describe('multi-RPC read failover (real loopback providers)', () => {
     expect(calls).toEqual([AUTHOR, HUB]);
   });
 
-  it.each([[true, false], [false, false], [true, true], [false, true]])(
-    'decodes receipts only at the sealed deployment (matches %s, rotates %s)', async (matches, rotates) => {
+  it.each([false, true])('checks the spent nonce deployment before releasing a sealed CREATE (reinitialized %s)', async rotated => {
+    const replacement = '0x0000000000000000000000000000000000000003';
+    const word = (address: string) => '0x' + address.slice(2).padStart(64, '0');
+    const revert = new Interface(['error Error(string)']).encodeErrorResult('Error', ['ERC721: invalid token ID']);
+    const slots: unknown[] = [];
+    const rpc = trackServer(await startLoopbackRpc({
+      results: { eth_getTransactionByHash: null, eth_getTransactionReceipt: null, eth_getLogs: [] },
+      errorFor: ({ method, params }) => method === 'eth_call' && (params[0] as { to: string }).to === replacement
+        ? { code: 3, message: 'execution reverted', data: revert } : undefined,
+      respond: ({ method, params }) => {
+        const height = params[0] === 'latest' ? 16 : Number(params[0]);
+        if (method === 'eth_getBlockByNumber') return { ...block, number: '0x' + height.toString(16) };
+        if (method === 'eth_getTransactionCount') return Number(params[1]) >= 13 ? '0x9' : '0x8';
+        if (method !== 'eth_call') return;
+        const { to } = params[0] as { to: string };
+        if (to === KAS) return word(AUTHOR);
+        if (to === AUTHOR) slots.push(params[1]);
+        return word(rotated && Number(params[1]) < 15 ? KAS : replacement);
+      },
+    }));
+    const a = track(new EVMChainAdapter(minimalConfig({ rpcUrl: rpc.url })));
+    await withRpcRequestContext({ expectedChainId: 31337n, sealedLifecycleAddress: AUTHOR }, async () => {
+      expect(await a.resolvePublishTransaction(TX_HASH)).toEqual({ status: 'not-found' });
+      const params = { address: AUTHOR, lifecycleAddress: AUTHOR, kaId: 1n };
+      expect(await a.readFinalizedChainProofSnapshot(params)).toBeNull();
+      const snapshot = await a.readFinalizedChainProofSnapshot({ ...params, signedNonce: 8 });
+      expect(slots).toEqual(expect.arrayContaining(['0xc', '0xd', '0x10']));
+      if (rotated) expect(snapshot).toBeNull();
+      else expect(snapshot).toMatchObject({ accountNonce: 9, kaMinted: false });
+    });
+  });
+
+  it.each(['none', 'before', 'same', 'after', 'reinitialized'].flatMap(when => [true, false].map(matches => ({ when, matches }))))(
+    'decodes receipts only at the effective lifecycle storage ($when, matches $matches)', async ({ matches, when }) => {
+    const rotates = when !== 'none';
+    const confirmed = matches && when !== 'same' && when !== 'reinitialized';
     const stale = '0x0000000000000000000000000000000000000003';
     const abi = new Interface(KAS_ABI);
     const created = abi.encodeEventLog(abi.getEvent('KnowledgeAssetCreated')!,
       [1n, AUTHOR, 'publish-op', `0x${'11'.repeat(32)}`, 1n, 1n, 2n, 1n, false]);
-    const receipt = { ...reverted, status: '0x1', logs: [{
+    const receipt = { ...reverted, status: '0x1', to: AUTHOR, transactionIndex: '0x2', logs: [{
       ...created, address: matches ? KAS : stale, blockHash: BLOCK_HASH, blockNumber: '0x10',
-      logIndex: '0x0', transactionHash: TX_HASH, transactionIndex: '0x0', removed: false,
+      logIndex: '0x2', transactionHash: TX_HASH, transactionIndex: '0x2', removed: false,
     }] };
     const primary = trackServer(await startLoopbackRpc({ results: { eth_chainId: '0x7a6a', eth_call: '0x' + '0'.repeat(63) + '3' } }));
     const hub = new Interface(loadAbi('Hub'));
@@ -206,24 +240,28 @@ describe('multi-RPC read failover (real loopback providers)', () => {
     const tags: unknown[] = [];
     const backup = trackServer(await startLoopbackRpc({ results: {
       eth_getTransactionReceipt: receipt, eth_getBlockByNumber: block,
-      eth_getLogs: rotates ? [{ ...receipt.logs[0], ...rotation, transactionIndex: '0x5', logIndex: '0x5', address: HUB }] : [],
+      eth_getLogs: rotates ? [{ ...receipt.logs[0], ...rotation,
+        transactionIndex: when === 'after' ? '0x5' : when === 'same' ? '0x2' : '0x1',
+        logIndex: when === 'after' ? '0x5' : '0x1', address: HUB }] : [],
     }, respond: ({ method, params }) => {
       if (method !== 'eth_call') return;
       tags.push(params[1]);
-      return '0x' + '0'.repeat(63) + (params[1] === (rotates ? '0xf' : '0x10') ? '2' : '3');
+      const lifecycle = (params[0] as { to: string }).to === AUTHOR;
+      const replacement = lifecycle ? when === 'reinitialized' : rotates;
+      return '0x' + '0'.repeat(63) + (replacement && params[1] === '0x10' ? '3' : '2');
     } }));
     const a = track(new EVMChainAdapter(minimalConfig({ rpcUrl: primary.url, rpcUrls: [backup.url], staticNetwork: false })));
     const state = a as unknown as { contracts: Record<string, Contract> };
     state.contracts.knowledgeAssetStorage = new Contract(stale, KAS_ABI);
-    await withRpcRequestContext({ expectedChainId: 31337n }, async () => {
+    await withRpcRequestContext({ expectedChainId: 31337n, sealedLifecycleAddress: AUTHOR }, async () => {
       expect(await a.getDKGKnowledgeAssetsAddress(16)).toBe(rotates ? stale : KAS);
       const result = await a.resolvePublishTransaction(TX_HASH);
-      expect(result.status).toBe(matches ? 'confirmed' : 'unrecognized');
+      expect(result.status).toBe(confirmed ? 'confirmed' : 'unrecognized');
       if (result.status === 'confirmed') expect(result.publish.knowledgeAssetsContract).toBe(KAS);
       const canonical = await a.resolveCanonicalFinalizationReceipt(TX_HASH);
-      expect(canonical.status).toBe(matches ? 'confirmed' : 'rejected');
+      expect(canonical.status).toBe(confirmed ? 'confirmed' : 'rejected');
     });
-    expect(tags.slice(1)).toContain(rotates ? '0xf' : '0x10');
+    expect(tags.slice(1)).toEqual(expect.arrayContaining(['0xf', '0x10']));
     expect(tags).not.toContain('latest');
     expect(await a.getDKGKnowledgeAssetsAddress()).toBe(stale);
     expect(primary.hits('eth_call')).toBe(0);
@@ -233,7 +271,7 @@ describe('multi-RPC read failover (real loopback providers)', () => {
     const abi = new Interface(loadAbi('DKGKnowledgeAssets'));
     const root = '0x' + '12'.repeat(32);
     const updated = abi.encodeEventLog(abi.getEvent('KnowledgeAssetUpdated')!, [1n, AUTHOR, 'update', root, 10n, 100n]);
-    const receipt = { ...reverted, status: '0x1', logs: [{
+    const receipt = { ...reverted, to: AUTHOR, status: '0x1', logs: [{
       ...updated, address: KAS, blockHash: BLOCK_HASH, blockNumber: '0x10',
       logIndex: '0x0', transactionHash: TX_HASH, transactionIndex: '0x0', removed: false,
     }] };
@@ -244,6 +282,7 @@ describe('multi-RPC read failover (real loopback providers)', () => {
     }, respond: ({ method, params }) => {
       if (method !== 'eth_call') return;
       const tx = params[0] as { to: string; data: string };
+      if (tx.to === AUTHOR) return '0x' + '0'.repeat(63) + '2';
       if (tx.to === HUB) return '0x' + '0'.repeat(63) + (params[1] === '0x10' ? '2' : '3');
       if (tx.to !== KAS) return '0x';
       const fn = abi.parseTransaction(tx)!.name;
@@ -259,8 +298,10 @@ describe('multi-RPC read failover (real loopback providers)', () => {
     const state = a as unknown as { contracts: Record<string, Contract> };
     const original = new Contract('0x0000000000000000000000000000000000000003', KAS_ABI);
     state.contracts.knowledgeAssetStorage = original;
-    await withRpcRequestContext({ expectedChainId: 31337n }, async () => {
-      expect(await a.verifyKAUpdate(TX_HASH, 1n, AUTHOR)).toMatchObject({ verified: true, merkleRootCount: 2n });
+    await withRpcRequestContext({ expectedChainId: 31337n, sealedLifecycleAddress: AUTHOR }, async () => {
+      expect(await a.verifyKAUpdate(TX_HASH, 1n, AUTHOR)).toMatchObject({
+        verified: true, merkleRootCount: 2n, knowledgeAssetsContract: KAS,
+      });
       expect(await a.resolveCanonicalFinalizationReceipt(TX_HASH, { includeKnowledgeAssetUpdates: true }))
         .toMatchObject({ status: 'confirmed' });
       expect(reads).toEqual(['0x10', '0xf', '0x10', '0xf']);

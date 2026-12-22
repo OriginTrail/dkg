@@ -194,9 +194,14 @@ export function recoverySource(source: RecoveryWalletSource, observations?: Reco
 /** Live validation is required for proof. Repair uses the same binding without inheriting its deadline. */
 export async function readRecoveryTarget(source: RecoveryWallets,
   lookup: AsyncLiftChainProofLookup, signal?: AbortSignal, job?: RecoveryJob) {
-  const { configured, target } = recoveryTarget(source.signers, lookup.walletId, queuedChain(job), lookup.sealChainId);
+  const binding = recoveryTarget(source.signers, lookup.walletId, queuedChain(job), lookup.sealChainId);
+  return validateRecoveryTarget(source, binding, lookup, signal);
+}
+
+async function validateRecoveryTarget(source: RecoveryWallets,
+  { configured, target }: ReturnType<typeof recoveryTarget<ChainAdapter>>,
+  lookup: AsyncLiftChainProofLookup, signal?: AbortSignal) {
   if (!configured) return { status: 'unavailable', reason: 'wallet-adapter-missing' } as const;
-  if (!job && !hasChainPublishLookup(configured)) return { status: 'unavailable', reason: 'publish-lookup-unsupported' } as const;
   if (!target || signal?.aborted) return { status: 'blocked' } as const;
   const { value: chain, address, expectedChainId } = target;
   if (expectedChainId !== undefined) {
@@ -207,7 +212,7 @@ export async function readRecoveryTarget(source: RecoveryWallets,
     }
   }
   return { status: 'ready', chain, lookup: { ...lookup, walletId: address },
-    run: <R>(read: () => R) => withRpcRequestContext({ expectedChainId, signal }, read),
+    run: <R>(read: () => R) => withRpcRequestContext({ expectedChainId, signal, sealedLifecycleAddress: lookup.sealKav10Address }, read),
   } as const;
 }
 
@@ -259,7 +264,11 @@ export function createChainProofResolver(
   // dropped here and the abandoned RPC kept running while `recover()` moved on. Every adapter
   // read below now carries it, so a cancelled pass actually cancels its work.
   return async (recorded, options) => {
-    const target = await readRecoveryTarget(source, recorded, options?.signal);
+    const binding = recoveryTarget(source.signers, recorded.walletId, undefined, recorded.sealChainId);
+    if (binding.configured && !hasChainPublishLookup(binding.configured)) {
+      return { status: 'inconclusive', lookupUnavailable: 'publish-lookup-unsupported' };
+    }
+    const target = await validateRecoveryTarget(source, binding, recorded, options?.signal);
     if (target.status === 'unavailable') return { status: 'inconclusive', lookupUnavailable: target.reason };
     if (target.status !== 'ready') return target.status === 'outage'
       ? { status: 'inconclusive', reason: 'rpc-unavailable' } : { status: 'inconclusive' };
@@ -348,6 +357,7 @@ export function createChainProofResolver(
  * now CARRIES the evidence to the finalizer instead (see CanonicalUpdateEvidence).
  */
 export interface CanonicalUpdateFacts {
+  readonly knowledgeAssetsContract?: string;
   readonly kaId: bigint;
   readonly onChainRoot: LiftJobHex;
   readonly blockNumber: number;
@@ -405,6 +415,7 @@ export async function verifyCanonicalUpdateFacts(
     kaId,
     onChainRoot,
     blockNumber: verification.blockNumber,
+    knowledgeAssetsContract: verification.knowledgeAssetsContract,
     ...(verification.merkleRootCount !== undefined ? { merkleRootCount: verification.merkleRootCount.toString() } : {}),
     blockHash: verification.blockHash,
     ...(verification.txIndex !== undefined ? { txIndex: verification.txIndex } : {}),
@@ -423,12 +434,13 @@ async function resolveCanonicalUpdateRecognition(
   chain: ChainAdapter,
   options?: { readonly signal?: AbortSignal },
 ): Promise<AsyncLiftChainProofResolution> {
-  if (!chain?.getDKGKnowledgeAssetsAddress) return { status: 'inconclusive' };
   const facts = await verifyCanonicalUpdateFacts(lookup, chain, options);
   if (!facts) return { status: 'inconclusive' };
   let knowledgeAssetsContract: string;
   try {
-    knowledgeAssetsContract = await chain.getDKGKnowledgeAssetsAddress(facts.blockNumber);
+    const storage = facts.knowledgeAssetsContract ?? await chain.getDKGKnowledgeAssetsAddress?.(facts.blockNumber);
+    if (!storage) return { status: 'inconclusive' };
+    knowledgeAssetsContract = storage;
   } catch {
     return { status: 'inconclusive' };
   }
@@ -487,7 +499,7 @@ async function isPublishProvenAbsent(
   let snapshot: FinalizedChainProofSnapshot | null;
   try {
     snapshot = await chain.readFinalizedChainProofSnapshot({
-      address: lookup.walletId, kaId, ...(lookup.sealKav10Address ? { lifecycleAddress: lookup.sealKav10Address } : {}),
+      address: lookup.walletId, kaId, ...(lookup.sealKav10Address ? { lifecycleAddress: lookup.sealKav10Address, signedNonce: lookup.nonce } : {}),
     }, options);
   } catch {
     return false;
