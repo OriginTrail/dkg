@@ -1,3 +1,4 @@
+import { withRetainedQueryReads } from '../src/index.js';
 import type { Worker } from 'node:worker_threads';
 import { describe, it, expect, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -239,8 +240,8 @@ describe('OxigraphWorkerStore resilience', { timeout: 60_000 }, () => {
     const capture = vi.spyOn(worker, 'postMessage').mockImplementation(message => posted.resolve(message));
     try {
       let retired = false;
-      const read = store.query(BUSY_QUERY, { waitForWorkerRetirement: true,
-        signal: AbortSignal.any([controller.signal, new AbortController().signal]) })
+      const read = withRetainedQueryReads(store, () => store.query(BUSY_QUERY, {
+        signal: AbortSignal.any([controller.signal, new AbortController().signal]) }))
         .catch(error => error).finally(() => { retired = true; });
       const message = await posted.promise;
       capture.mockRestore();
@@ -267,7 +268,7 @@ describe('OxigraphWorkerStore resilience', { timeout: 60_000 }, () => {
     const capture = vi.spyOn(worker, 'postMessage').mockImplementation(message => { messages.push(message); });
     try {
       const cancel = new AbortController();
-      const tracked = store.query(BUSY_QUERY, { signal: cancel.signal, waitForWorkerRetirement: true });
+      const tracked = withRetainedQueryReads(store, () => store.query(BUSY_QUERY, { signal: cancel.signal }));
       let finished = false;
       const other = store.query(BUSY_QUERY).finally(() => { finished = true; });
       expect(messages).toHaveLength(2);
@@ -316,7 +317,7 @@ describe('OxigraphWorkerStore resilience', { timeout: 60_000 }, () => {
       const worker: Worker = Reflect.get(store, 'worker');
       const post = vi.spyOn(worker, 'postMessage');
       const signal = abortDuringListenerRegistration('listener registration aborted');
-      await expect(store.query(BUSY_QUERY, { signal, waitForWorkerRetirement: true })).rejects.toThrow(/listener registration aborted/);
+      await expect(withRetainedQueryReads(store, () => store.query(BUSY_QUERY, { signal }))).rejects.toThrow(/listener registration aborted/);
       expect(post).not.toHaveBeenCalled();
       expect(Reflect.get(store, 'pending').size).toBe(0);
       post.mockRestore();
@@ -331,7 +332,7 @@ describe('OxigraphWorkerStore resilience', { timeout: 60_000 }, () => {
     const post = vi.spyOn(worker, 'postMessage').mockImplementationOnce(() => { throw new Error('post failed'); });
     const { signal } = new AbortController();
     try {
-      await expect(store.query(BUSY_QUERY, { signal, waitForWorkerRetirement: true })).rejects.toThrow('post failed');
+      await expect(withRetainedQueryReads(store, () => store.query(BUSY_QUERY, { signal }))).rejects.toThrow('post failed');
       expect(Reflect.get(store, 'pending').size).toBe(0);
     } finally { post.mockRestore(); await closeQuietly(store); }
   });

@@ -2,7 +2,7 @@ import { Rfc64AuthorityReadCoordinatorV1 } from '../src/rfc64/authority-rpc-circ
 import { ListingJoinState } from '../src/internal/context-graph-authority/listing-join-state.js';
 import { describe, expect, it, vi } from 'vitest';
 import type { Worker } from 'node:worker_threads';
-import { OxigraphWorkerStore } from '@origintrail-official/dkg-storage';
+import { OxigraphWorkerStore, SparqlHttpStore } from '@origintrail-official/dkg-storage';
 import { contextGraphDataUri } from '@origintrail-official/dkg-core';
 import { JoinRequestMethods } from '../src/dkg-agent-join.js';
 import { ContextGraphMetaProjection } from '../src/context-graph-meta-projection.js';
@@ -66,10 +66,10 @@ describe('context graph list row concurrency', () => {
       },
       getOwnCgMetaFacts: async (id: string) => projectedMeta(id),
     };
-    const listing = new ListingJoinState(owner, 2);
+    const listing = new ListingJoinState({ ...owner, getApprovedAgent: id => approvals.get(id) }, 2);
     try {
       for (let pass = 0; pass < 3; pass++) {
-        const read = listing.enrich(rows, CALLER_ADDRESS, 100, id => approvals.get(id));
+        const read = listing.enrich(rows, CALLER_ADDRESS, 100);
         await vi.advanceTimersByTimeAsync(100);
         const { annotated, complete } = await read;
         expect(complete).toBe(false);
@@ -87,6 +87,7 @@ describe('context graph list row concurrency', () => {
     const rows = ['a', 'b', 'c'].map(id => ({ id, callerInvolved: false }));
     const starts: string[] = [];
     const listing = new ListingJoinState({
+      getApprovedAgent: () => CALLER_ADDRESS,
       readRequesterJoinRequestState: async id => {
         starts.push(id);
         await new Promise(resolve => setTimeout(resolve, id === 'a' ? 300 : id === 'b' ? 150 : 120));
@@ -97,7 +98,7 @@ describe('context graph list row concurrency', () => {
     try {
       for (const first of ['a', 'c']) {
         starts.length = 0;
-        const read = listing.enrich(rows, CALLER_ADDRESS, 200, () => CALLER_ADDRESS);
+        const read = listing.enrich(rows, CALLER_ADDRESS, 200);
         await vi.advanceTimersByTimeAsync(200);
         const result = await read;
         expect(starts[0]).toBe(first);
@@ -109,10 +110,35 @@ describe('context graph list row concurrency', () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it('rotates a mixed-duration schedule before C can repeatedly miss the same deadline', async () => {
+    vi.useFakeTimers();
+    const times = new Map([['a', 150], ['b', 60], ['c', 55], ['d', 20]]);
+    const rows = [...times.keys()].map(id => ({ id, callerInvolved: false }));
+    const listing = new ListingJoinState({
+      getApprovedAgent: () => CALLER_ADDRESS,
+      readRequesterJoinRequestState: async id => {
+        await new Promise(resolve => setTimeout(resolve, times.get(id)));
+        return { status: 'approved', requestGeneration: '1' };
+      },
+      getOwnCgMetaFacts: async id => projectedMeta(id),
+    }, 2);
+    try {
+      for (let pass = 0; pass < 4; pass++) {
+        const read = listing.enrich(rows, CALLER_ADDRESS, 100, 'filter');
+        await vi.advanceTimersByTimeAsync(100);
+        const { annotated } = await read;
+        expect(annotated.map(row => row.id)).toEqual([...times.keys()]);
+        expect(annotated[2]!.joinState).toBe(pass % 2 ? 'approved-metadata-pending' : undefined);
+        await vi.advanceTimersByTimeAsync(180);
+      }
+    } finally { vi.useRealTimers(); }
+  });
+
   it('keeps the newer cursor when an earlier listing finishes late', async () => {
     vi.useFakeTimers();
     const starts: string[] = [];
     const listing = new ListingJoinState({
+      getApprovedAgent: () => CALLER_ADDRESS,
       readRequesterJoinRequestState: async id => {
         starts.push(id);
         await new Promise(resolve => setTimeout(resolve, id === 'a' ? 180 : 80));
@@ -121,7 +147,7 @@ describe('context graph list row concurrency', () => {
       getOwnCgMetaFacts: async id => projectedMeta(id),
     }, 2);
     const run = (ids: string[], ms: number) => listing.enrich(ids.map(id => ({ id, callerInvolved: false })),
-      CALLER_ADDRESS, ms, () => CALLER_ADDRESS, 'same-filter');
+      CALLER_ADDRESS, ms, 'same-filter');
     try {
       const first = run(['a'], 200);
       await vi.advanceTimersByTimeAsync(0);
@@ -248,6 +274,57 @@ describe('context graph list row concurrency', () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it('keeps a managed HTTP listing at its physical cap until detached responses retire', async () => {
+    vi.useFakeTimers();
+    const store = new SparqlHttpStore({ queryEndpoint: 'http://listing.test/query', managedByDkg: true });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let active = 0, peak = 0;
+    const fetch = vi.fn(async () => {
+      peak = Math.max(peak, ++active);
+      await gate;
+      active--;
+      return new Response(JSON.stringify({ head: { vars: ['status'] }, results: { bindings: [] } }),
+        { headers: { 'content-type': 'application/sparql-results+json' } });
+    });
+    vi.stubGlobal('fetch', fetch);
+    const listing = new ListingJoinState({
+      store, getApprovedAgent: () => CALLER_ADDRESS,
+      readRequesterJoinRequestState: async (_id, _address, signal) => {
+        await store.query('SELECT ?status WHERE { ?s ?p ?status } LIMIT 1', { signal });
+        return { status: 'approved', requestGeneration: '1' };
+      },
+      getOwnCgMetaFacts: async id => projectedMeta(id),
+    }, 2);
+    const rows = ['first', 'second'].map(id => ({ id, callerInvolved: false }));
+    const run = () => listing.enrich(rows, CALLER_ADDRESS, 100);
+    try {
+      for (let pass = 0; pass < 2; pass++) {
+        const before = Date.now();
+        const pending = run();
+        await vi.advanceTimersByTimeAsync(100);
+        expect(await pending).toEqual({ annotated: rows, complete: false });
+        expect(Date.now() - before).toBe(100);
+        expect(fetch).toHaveBeenCalledTimes(2);
+        expect(active).toBe(2);
+      }
+      release();
+      await vi.advanceTimersByTimeAsync(1);
+      const retry = run();
+      await vi.advanceTimersByTimeAsync(100);
+      const result = await retry;
+      expect(result.complete).toBe(true);
+      expect(result.annotated.map(row => row.joinState)).toEqual(Array(2).fill('approved-metadata-pending'));
+      expect(fetch).toHaveBeenCalledTimes(4);
+      expect(peak).toBe(2);
+    } finally {
+      release();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+      await store.close();
+    }
+  });
+
   it.each(['requester', 'metadata'])('holds the real %s query slot through a worker timeout', async phase => {
     const store = new OxigraphWorkerStore(undefined, { operationTimeoutMs: 80 });
     const worker: Worker = Reflect.get(store, 'worker');
@@ -291,7 +368,7 @@ describe('context graph list row concurrency', () => {
       await list();
       expect(errors).toHaveLength(0);
       const pattern = phase === 'requester' ? 'SELECT ?status ?generation' : 'SELECT ?p ?o WHERE';
-      const owned = trace.mock.calls.filter(([q, options]) => q.includes(pattern) && options?.signal && options.waitForWorkerRetirement);
+      const owned = trace.mock.calls.filter(([q, options]) => q.includes(pattern) && options?.signal);
       expect(owned).toHaveLength(cap);
       expect(held.every(message => !('waitForWorkerRetirement' in (message as { args: object[] }).args[1]!))).toBe(true);
       await list();

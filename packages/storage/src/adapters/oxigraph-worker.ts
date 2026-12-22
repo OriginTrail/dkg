@@ -3,6 +3,7 @@ import { serializableQueryOptions } from './serializable-query-options.js';
 import { registerStoreRecoveryGeneration, storeWorkerExecutionFailure } from '../store-recovery-generation.js';
 import { runTrackedStoreWrite } from '../tracked-store-write.js';
 import { assertSubjectAndInsertPayload } from '../atomic-subject-insert.js';
+import { retainingQueryReads } from '../query-read-admission-capability.js';
 import { Worker } from 'node:worker_threads';
 import { existsSync } from 'node:fs';
 import { sep } from 'node:path';
@@ -811,7 +812,7 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
   }
   async query(sparql: string, options?: TripleStoreQueryOptions): Promise<QueryResult> {
     return this.dispatch<QueryResult>(this.operationTimeoutMs, options?.signal, 'query',
-      [sparql, serializableQueryOptions(options)], options?.waitForWorkerRetirement);
+      [sparql, serializableQueryOptions(options)], retainingQueryReads());
   }
   async hasGraph(graphUri: string, options?: TripleStoreQueryOptions): Promise<boolean> {
     return this.callWithTimeout<boolean>(this.operationTimeoutMs, options?.signal, 'hasGraph', graphUri);

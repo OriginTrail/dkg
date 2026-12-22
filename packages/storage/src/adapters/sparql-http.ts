@@ -1,3 +1,4 @@
+import { retainDetachedQuery } from '../query-read-admission-capability.js';
 import { graphCatalogFlightKey } from '../graph-catalog-flight-key.js';
 import { registerStoreRecoveryGeneration } from '../store-recovery-generation.js';
 import { isReadOnlyStoreOperation } from '../store-operation-outcome.js';
@@ -624,18 +625,12 @@ export class SparqlHttpStore implements TripleStore, BoundedQueryResponseCapabil
       throwIfAborted(detach.callerSignal);
       // The request is handed to the lifecycle, which keeps it in its drain
       // set until it has settled; `close()` aborts and waits for it.
-      // SCHEDULER SLOT: the race below settles this call, and so the scheduler
-      // operation awaiting it, the moment the caller aborts. The slot is
-      // therefore freed then, not when the detached request finishes. That is
-      // unchanged from before detaching: aborting the fetch settled the
-      // operation just as early. What differs with the answer is only what the
-      // server does meanwhile: a streamed evaluation stops when it next writes
-      // to the closed socket (so the slot is freed for work that is really
-      // over), a blocking one keeps evaluating either way. Holding the slot
-      // until the server finishes would be a different admission policy (a
-      // runaway read would occupy a slot for up to the client deadline), so it
-      // is left to the maintainers rather than changed here.
+      // The transport scheduler can release its slot when the caller stops
+      // waiting. A separately bounded read plan retains its own slot through
+      // physical settlement, including the response drain. Ordinary reads
+      // continue to return promptly on cancellation.
       detachedRequest = detach.work.runDetached(request);
+      retainDetachedQuery(detachedRequest);
       return await raceCallerAbandon(
         detachedRequest,
         detach.callerSignal,

@@ -1,3 +1,4 @@
+import { withRetainedQueryReads } from '../src/index.js';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -234,18 +235,17 @@ describe('OxigraphWorkerStore respawn after unexpected worker exit', () => {
         restore = () => spy.mockRestore();
         return spy;
       });
-      const options = { withheldGraphRoots: ['urn:hidden'], maxResponseBytes: 256, waitForWorkerRetirement: true };
-      const query = (signal: AbortSignal) => store.query('ASK { GRAPH <urn:test:g> { ?s ?p ?o } }', { ...options, signal });
+      const options = { withheldGraphRoots: ['urn:hidden'], maxResponseBytes: 256 };
+      const query = (signal: AbortSignal) => withRetainedQueryReads(store, () => store.query('ASK { GRAPH <urn:test:g> { ?s ?p ?o } }', { ...options, signal }));
       const skipped = query(expired.signal);
       expired.abort(new Error('listing expired'));
       await expect(skipped).rejects.toThrow('listing expired');
       expect(internals(store).respawnPromise).toBe(replacement);
       let retired = false;
       const reused = { ...options, signal: active.signal };
-      const read = store.query('ASK { GRAPH <urn:test:g> { ?s ?p ?o } }', reused).finally(() => { retired = true; });
+      const read = withRetainedQueryReads(store, () => store.query('ASK { GRAPH <urn:test:g> { ?s ?p ?o } }', reused)).finally(() => { retired = true; });
       reused.withheldGraphRoots.length = 0;
       reused.maxResponseBytes = 1;
-      reused.waitForWorkerRetirement = false;
       const spy = await observe;
       const message = await posted.promise;
       expect(spy).toHaveBeenCalledOnce();
