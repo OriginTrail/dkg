@@ -24,7 +24,7 @@
  */
 import { ethers } from 'ethers';
 import type { IdentityReadOptions, TxResult, V10PublishingConvictionAccountInfo } from './chain-adapter.js';
-import { mockSettlementReader, mockNonceWord } from './mock-settlement-reader.js';
+import { mockSettlementReader } from './mock-settlement-reader.js';
 import type { MockChainAdapter } from './mock-adapter.js';
 import { MockMarketplaceVersionMethods } from './mock-adapter-marketplace-versions.js';
 import { enrichEvmError, getErrorInterface } from './evm-adapter-errors.js';
@@ -446,6 +446,7 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
       this.marketplace.usedNonces.set(nonceKey, stored);
     }
     for (const [budgetKey, value] of used) this.marketplace.budgetUsed.set(budgetKey, value);
+    this.marketplace.settlementRevision++;
     for (const group of landed) this.countServed(seller, epoch, group.subscriptionId, group.counted);
     const batch: ReceiptBatch = {
       ...tx,
@@ -460,7 +461,6 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
       groups: landed,
     };
     this.marketplace.batches.set(tx.hash, batch);
-    this.marketplace.settlementRevision++;
     return batch;
   }
 
@@ -488,10 +488,8 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
   async confirmedSettlement() {
     return mockSettlementReader(this.marketplace, key);
   }
-  async budgetLeft(id: string, i: number): Promise<bigint> { return this.remaining(id, i); }
-  private remaining(subscriptionId: string, budgetIndex: number): bigint {
-    const budget = this.marketplace.budgets.get(key(subscriptionId))?.[budgetIndex];
-    return budget ? budget.value - (this.marketplace.budgetUsed.get(key(subscriptionId, budgetIndex)) ?? 0n) : 0n;
+  async budgetLeft(id: string, i: number): Promise<bigint> {
+    return mockSettlementReader(this.marketplace, key, false).budgetLeft(id, i);
   }
 
   async stakeFactor(_identityId: bigint): Promise<bigint> {
@@ -524,11 +522,11 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
   }
 
   async nonceWord(subscriptionId: string, identityId: bigint, word: bigint): Promise<bigint> {
-    return mockNonceWord(this.marketplace.usedNonces.get(key(subscriptionId, identityId)), word);
+    return mockSettlementReader(this.marketplace, key, false).nonceWord(subscriptionId, identityId, word);
   }
 
   async budgetUsed(subscriptionId: string, budgetIndex: number): Promise<bigint> {
-    return this.marketplace.budgetUsed.get(key(subscriptionId, budgetIndex)) ?? 0n;
+    return mockSettlementReader(this.marketplace, key, false).budgetUsed(subscriptionId, budgetIndex);
   }
 
   async fundingIn(epoch: number): Promise<EpochFunding> {
@@ -682,8 +680,8 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
       epoch: request.epoch, planDigest: request.planDigest, startsAt, endsAt, fundedEpoch: current, fundedWindow: 0, discountBps,
       budgetCount: request.budgets.length, value, cost, spentFromWindow: spent.fromWindow, spentFromTopUp: spent.fromTopUp,
     });
-    this.marketplace.settlementRevision++;
     this.marketplace.budgets.set(key(subscriptionId), request.budgets.map((b) => ({ ...b })));
+    this.marketplace.settlementRevision++;
     return { ...this.txResult(true), subscriptionId, value, cost };
   }
 
@@ -739,9 +737,9 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
       this.pull(buyer, value);
     }
     this.book(s.epoch, fromAccount, cost);
-    this.marketplace.settlementRevision++;
     for (const [i, v] of added) stored[i]!.value += v;
     stored.push(...appended);
+    this.marketplace.settlementRevision++;
     Object.assign(s, {
       budgetCount: stored.length, value: s.value + value, cost: s.cost + cost, planDigest,
       spentFromWindow: s.spentFromWindow + spent.fromWindow, spentFromTopUp: s.spentFromTopUp + spent.fromTopUp,

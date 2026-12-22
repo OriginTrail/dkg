@@ -22,7 +22,7 @@ describe('settlement availability', () => {
       },
     });
     const send = vi.spyOn(fixture.gatewayDeps, 'send');
-    expect(body(await fixture.call())).toMatchObject({ error: { code: 'soft_ceiling' } });
+    expect(body(await fixture.call())).toMatchObject({ error: { code: 'soft_ceiling' }, left: '545' });
     expect(send).not.toHaveBeenCalled();
   });
 
@@ -73,17 +73,38 @@ describe('settlement availability', () => {
     expect(verifyCanonical).toHaveBeenCalledOnce();
   });
 
-  it.each([false, true])('checks a legacy reader after tick (lagging=%s)', async lagging => {
+  it.each([250n, 300n])('retains released charges on unpinned reads with initial spend %s', async first => {
     await fixture.setUp(1_000n);
-    expect((await fixture.call()).status).toBe(200);
     expect((await fixture.call()).status).toBe(200);
     fixture.laterBy(31);
     await fixture.landAll();
     await fixture.gateway.tick();
-    Object.assign(fixture.chain, { settlementSnapshot: undefined, confirmedSettlement: undefined });
-    if (lagging) vi.spyOn(fixture.chain, 'budgetLeft').mockResolvedValue(950n);
-    expect((await catalogView(fixture.gateway)).services[0]!.covered?.left).toBe(lagging ? '520' : '760');
-    expect((await fixture.call()).status).toBe(lagging ? 402 : 200);
+    const { chain } = fixture;
+    Object.assign(chain, { settlementSnapshot: undefined, confirmedSettlement: undefined });
+    vi.spyOn(chain, 'budgetLeft').mockResolvedValue(750n);
+    const spend = vi.spyOn(chain, 'budgetUsed').mockResolvedValue(250n);
+    const nonces = vi.spyOn(chain, 'nonceWord').mockResolvedValue((1n << 256n) - 1n);
+    spend.mockResolvedValueOnce(first);
+    expect((await catalogView(fixture.gateway)).services[0]!.covered?.left).toBe(first === 250n ? '630' : '580');
+    spend.mockResolvedValueOnce(first);
+    expect(body(await fixture.call())).toMatchObject({ error: { code: 'soft_ceiling' }, left: first === 250n ? '580' : '530' });
+    expect(nonces).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('recognizes a top-up while preserving an unreleased hold (retry unavailable=%s)', async unavailable => {
+    await fixture.setUp(700n);
+    expect((await fixture.call()).status).toBe(200);
+    const { chain } = fixture;
+    await chain.approveServiceSubscriptionsWallet(200n);
+    const metadata = chain.getBudgets.bind(chain);
+    vi.spyOn(chain, 'getBudgets').mockImplementationOnce(async id => {
+      const before = await metadata(id);
+      await chain.topUpFromWallet(id, [{ ...before[0]!, value: 200n }], '0x' + 'ab'.repeat(32));
+      return before;
+    });
+    vi.spyOn(chain, 'settlementSnapshot').mockRejectedValue(new Error('unsupported'));
+    if (unavailable) vi.spyOn(chain, 'confirmedSettlement').mockRejectedValue(new Error('unsupported'));
+    expect((await fixture.call()).status).toBe(200);
   });
 
   it('credits only the released call when a numbered reader sees both receipts', async () => {

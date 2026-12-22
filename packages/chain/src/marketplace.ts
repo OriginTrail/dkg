@@ -483,7 +483,7 @@ type AdapterMethod<K extends keyof ChainAdapter> = NonNullable<ChainAdapter[K]>;
 export interface MarketplaceChainAdapter extends MarketplaceChain {
   /** Both methods read a single identified settlement state or reject. */
   settlementSnapshot?(): Promise<SettlementView>;
-  /** For nodes without EIP-1898, verify the canonical hash around each numbered call. */
+  /** Retry against a fresh height, still requiring block-bound execution. */
   confirmedSettlement?(): Promise<SettlementView>;
   getPublishingConvictionAccountInfo: AdapterMethod<'getPublishingConvictionAccountInfo'>;
   getConvictionAccountLockDurationEpochs: AdapterMethod<'getConvictionAccountLockDurationEpochs'>;
@@ -693,19 +693,16 @@ export type SettlementView = Pick<MarketplaceChain, 'budgetLeft' | 'nonceWord'> 
 
 export class SettlementChanged extends Error {}
 
-/** A transport retry always restarts the whole read against a fresh block. */
+// Always restart the entire read on a new view. Policy for accepting
+// evidence (including which receipts it may release) belongs to the caller.
 export async function withSettlementSnapshot<T>(
-  chain: MarketplaceChainAdapter,
-  allowNumbered: boolean,
-  read: (view: SettlementView, evidence: 'all' | 'released') => Promise<T>,
+  chain: MarketplaceChainAdapter, read: (view: SettlementView, attempt: 'primary' | 'retry') => Promise<T>,
 ): Promise<T | undefined> {
   let invalidated: SettlementChanged | undefined;
-  if (chain.settlementSnapshot) {
-    try { return await read(await chain.settlementSnapshot(), 'all'); }
-    catch (error) { if (error instanceof SettlementChanged) invalidated = error; }
-  }
-  if ((allowNumbered || invalidated) && chain.confirmedSettlement) {
-    try { return await read(await chain.confirmedSettlement(), 'released'); }
+  for (const attempt of ['primary', 'retry'] as const) {
+    const open = attempt === 'primary' ? chain.settlementSnapshot : chain.confirmedSettlement;
+    if (!open) continue;
+    try { return await read(await open.call(chain), attempt); }
     catch (error) { if (error instanceof SettlementChanged) invalidated = error; }
   }
   if (invalidated) throw invalidated;

@@ -64,29 +64,27 @@ describe('settlement snapshot selection', () => {
       epoch, sessionKey: SESSION.address, planDigest: PLAN, budgets: [budget(SERVICE_A, 100n * TRAC)],
     });
     const modes: string[] = [];
-    const balance = await withSettlementSnapshot(chain, false, async (view, evidence) => {
+    const balance = await withSettlementSnapshot(chain, async (view, evidence) => {
       modes.push(evidence);
       const left = await view.budgetLeft(subscriptionId, 0);
-      if (evidence === 'all') await chain.topUpFromWallet(subscriptionId, [budget(SERVICE_A, 20n * TRAC)], PLAN);
+      if (evidence === 'primary') await chain.topUpFromWallet(subscriptionId, [budget(SERVICE_A, 20n * TRAC)], PLAN);
       await view.verifyCanonical!();
       return [left, await view.budgetUsed!(subscriptionId, 0)];
     });
-    expect(modes).toEqual(['all', 'released']);
+    expect(modes).toEqual(['primary', 'retry']);
     expect(balance).toEqual([120n * TRAC, 0n]);
   });
 
-  it('only retries an unsupported hash read when released evidence is allowed', async () => {
+  it('restarts an unsupported primary read on a new view', async () => {
     vi.spyOn(chain, 'settlementSnapshot').mockRejectedValue(new Error('hash reads unsupported'));
-    const read = vi.fn(async (_view: unknown, evidence: string) => evidence);
-    expect(await withSettlementSnapshot(chain, false, read)).toBeUndefined();
-    expect(read).not.toHaveBeenCalled();
-    expect(await withSettlementSnapshot(chain, true, read)).toBe('released');
+    const read = vi.fn(async (_view: unknown, attempt: string) => attempt);
+    expect(await withSettlementSnapshot(chain, read)).toBe('retry');
     expect(read).toHaveBeenCalledOnce();
   });
 
   it('rejects invalidation of both views instead of returning unpinned evidence', async () => {
     const read = vi.fn(async () => { throw new SettlementChanged('invalidated'); });
-    await expect(withSettlementSnapshot(chain, true, read)).rejects.toThrow(SettlementChanged);
+    await expect(withSettlementSnapshot(chain, read)).rejects.toThrow(SettlementChanged);
     expect(read).toHaveBeenCalledTimes(2);
   });
 });
@@ -242,7 +240,11 @@ describe('mock marketplace: receipt batches', () => {
       subscriptionId, budgetIndex: 0, seller: 7n, itemCount: 2, value: 20_000n, counted: 15_000n, stakeFactor18: 10n ** 18n,
       groupDigest: receiptsDigest(digests),
     }]);
-    expect(await (await chain.settlementSnapshot()).budgetLeft(subscriptionId, 0)).toBe(0n);
+    const fresh = await chain.settlementSnapshot();
+    expect(await fresh.budgetLeft(subscriptionId, 0)).toBe(0n);
+    expect(await fresh.budgetLeft(subscriptionId, 0)).toBe(await chain.budgetLeft(subscriptionId, 0));
+    expect(await fresh.budgetUsed(subscriptionId, 0)).toBe(await chain.budgetUsed(subscriptionId, 0));
+    expect(await fresh.nonceWord(subscriptionId, 7n, 0n)).toBe(await chain.nonceWord(subscriptionId, 7n, 0n));
     await expect(snapshot.nonceWord(subscriptionId, 7n, 0n)).rejects.toThrow('snapshot changed');
     expect(await chain.nonceWord(subscriptionId, 7n, 0n)).toBe(0b11n);
     expect(await chain.getNodeEpoch(7n, epoch)).toEqual({ servedValue: 15_000n, weightedValue: 15_000n });

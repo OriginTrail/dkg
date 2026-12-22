@@ -57,29 +57,28 @@ async function readBalances(
     }
     return budgets.map((b, i) => ({ left: left[i]!, used: used[i], credit: credit.get(b.index) ?? 0n }));
   };
-  const released = snapshot.charges.some(charge => charge.released);
   const live = snapshot.charges.length ? undefined : await balances(chain);
-  if (!live || live.some((left, i) => left > budgets[i]!.value)) {
-    const result = await withSettlementSnapshot(chain, released || !!live, read);
-    if (result) return result;
-  }
-  if (released && !chain.settlementSnapshot && !chain.confirmedSettlement) {
-    // Legacy adapters only get credit for released receipts when both spend
-    // reads agree, the metadata reconciles exactly and every charge is proven.
-    const spend = () => Promise.all(budgets.map(b => chain.budgetUsed(id, b.index)));
-    try {
-      const before = await spend();
-      const rows = await read(chain, 'released');
-      return rows.map(({ left, credit, used }, i) => {
-        const spent = used !== undefined && used > before[i]! ? used : before[i]!;
-        const bound = budgets[i]!.value - spent;
-        const consistent = used === before[i] && left === bound
-          && credit === snapshot.views[i]!.total - snapshot.views[i]!.held && credit <= spent;
-        return { left: left < bound ? left : bound, credit: consistent ? credit : 0n };
-      });
-    } catch { /* Incomplete evidence keeps every local charge. */ }
-  }
-  return (live ?? await balances(chain)).map(left => ({ left, credit: 0n }));
+  if (live?.every((left, i) => left <= budgets[i]!.value)) return live.map(left => ({ left, credit: 0n }));
+  const result = await withSettlementSnapshot(chain, (view, attempt) =>
+    read(view, attempt === 'primary' ? 'all' : 'released'));
+  if (result) return result;
+
+  // Unpinned reads can tighten a limit, never release a receipt. Two matching
+  // spend totals cannot prove which nonces the balance already includes.
+  const spend = () => Promise.all(budgets.map(b => chain.budgetUsed(id, b.index)));
+  const before = await spend();
+  const left = live ?? await balances(chain);
+  const after = await spend();
+  // A balance above the old metadata may be a top-up. Use the independently
+  // published budget value, never infer new funding by adding unrelated reads.
+  const fresh = left.some((value, i) => value > budgets[i]!.value) ? await chain.getBudgets(id) : undefined;
+  return budgets.map((b, i) => {
+    const spent = after[i]! > before[i]! ? after[i]! : before[i]!;
+    const funded = fresh?.[b.index]?.value ?? b.value;
+    const bound = funded - spent;
+    const available = left[i]! < bound ? left[i]! : bound;
+    return { left: available, credit: 0n, used: funded - available };
+  });
 }
 
 export async function availableAtSettlement(

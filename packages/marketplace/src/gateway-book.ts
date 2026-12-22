@@ -116,12 +116,17 @@ export class CallBook {
     return { views, charges, current: () => budgets.every((key, i) => views[i] === this.account(key)) };
   }
 
-  private updateExposure(budget: string, remove?: HeldReceipt, add?: HeldReceipt, totalDelta = 0n): void {
+  /** A new account identity invalidates readers even if the price did not change. */
+  private transition(before: HeldReceipt | undefined, after: HeldReceipt, held: boolean): void {
+    const previousHold = this.unlanded.get(after.callId);
+    if (held) this.unlanded.set(after.callId, after);
+    else this.unlanded.delete(after.callId);
+    const budget = budgetOf(after);
     const current = this.account(budget);
     this.budgets.set(budget, {
-      total: current.total + totalDelta,
-      held: current.held - (remove ? exposureOf(remove) : 0n) + (add ? exposureOf(add) : 0n),
-      reserved: current.reserved - (remove ? reservedValueOf(remove) : 0n) + (add ? reservedValueOf(add) : 0n),
+      total: current.total - (before ? exposureOf(before) : 0n) + exposureOf(after),
+      held: current.held - (previousHold ? exposureOf(previousHold) : 0n) + (held ? exposureOf(after) : 0n),
+      reserved: current.reserved - (previousHold ? reservedValueOf(previousHold) : 0n) + (held ? reservedValueOf(after) : 0n),
     });
   }
 
@@ -154,17 +159,7 @@ export class CallBook {
     if (!calls) this.byEpoch.set(r.epoch, (calls = new Map()));
     const before = calls.get(r.callId);
     calls.set(r.callId, r);
-    const budget = budgetOf(r);
-    if (!before) {
-      this.unlanded.set(r.callId, r);
-      this.updateExposure(budget, undefined, r, exposureOf(r));
-    } else if (this.unlanded.has(r.callId)) {
-      this.unlanded.set(r.callId, r);
-      this.updateExposure(budget, before, r, exposureOf(r) - exposureOf(before));
-    } else {
-      // A receipt can replace a ceiling after its nonce has been observed.
-      this.updateExposure(budget, undefined, undefined, exposureOf(r) - exposureOf(before));
-    }
+    this.transition(before, r, !before || this.unlanded.has(r.callId));
     if (isKept(r)) this.keyHolds.delete(r.callId);
     else if (!before || this.keyHolds.has(r.callId)) this.keyHolds.set(r.callId, r);
   }
@@ -173,9 +168,7 @@ export class CallBook {
   landed(r: HeldReceipt): void {
     const kept = this.unlanded.get(r.callId);
     if (!kept) return;
-    this.unlanded.delete(r.callId);
-    const budget = budgetOf(kept);
-    this.updateExposure(budget, kept);
+    this.transition(kept, kept, false);
   }
 
   /**
