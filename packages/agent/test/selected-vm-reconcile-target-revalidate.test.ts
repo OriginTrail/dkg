@@ -54,7 +54,7 @@ interface VmReconcileTargetHost {
     lifecycleGeneration: number,
     signal?: AbortSignal,
   ): Promise<boolean>;
-  checkVmReconcileBinding(localCgId: string, target: unknown, generation: number): Promise<VmBindingCheck>;
+  checkVmReconcileBinding(localCgId: string, target: unknown, generation: number, signal?: AbortSignal): Promise<VmBindingCheck>;
 }
 
 function host(fixture: Fixture): VmReconcileTargetHost {
@@ -253,7 +253,7 @@ describe('revalidateVmReconcileTarget subscription binding proof', () => {
       else fixture.agent.contextGraphBindingState.invalidate(LOCAL_ID);
       throw new ChainRpcTransportError('RPC_REQUEST_GOVERNOR_QUEUE_FULL', 'local refusal');
     });
-    expect(await host(fixture).revalidateVmReconcileTarget(LOCAL_ID, target, 0, controller.signal)).toBe(false);
+    expect(await host(fixture).checkVmReconcileBinding(LOCAL_ID, target, 0, controller.signal)).toBe('stale');
   });
 
   it.each(['RPC_REQUEST_GOVERNOR_QUEUE_FULL', 'RPC_TIMEOUT'] as const)(

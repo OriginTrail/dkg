@@ -922,9 +922,9 @@ describe('GH #1098 — VM reconcile sweep self-primes onChainId for a pre-subscr
       _onChainCgId: bigint,
       _ordinal: number,
       _headBlock: number | undefined,
-      options: { revalidateTarget?: (ordinal: number) => Promise<boolean> },
+      options: { revalidateTarget?: () => Promise<boolean> },
     ) => {
-      expect(await options.revalidateTarget?.(_ordinal)).toBe(true);
+      expect(await options.revalidateTarget?.()).toBe(true);
       return { status: 'reconciled' as const, blockNumber: 1 };
     });
     (internals as any).reconcileChainOrdinal = reconcileOrdinal;

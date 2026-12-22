@@ -414,7 +414,9 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
           if (!isRpcRequestGovernorQueueFullError(error)) stop.abort(error);
           else if (!refusal) {
             refusal = error;
-            grace = setTimeout(() => stop.abort(error), 100);
+            // A sibling still outstanding at the deadline may already be on the wire.
+            // Its unknown outcome cannot certify a local-only admission failure.
+            grace = setTimeout(() => stop.abort(new Error('slot read cancelled with unresolved sibling RPC')), 100);
           }
           return;
         }
@@ -506,7 +508,10 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     const failures = reads.filter(
       (result): result is PromiseRejectedResult => result.status === 'rejected',
     );
-    checkLocalRefusal(failures, reads.length, 'high-water');
+    const refused = failures.filter(failure => isRpcRequestGovernorQueueFullError(failure.reason));
+    if (refused.length && refused.length === reads.length) throw refused[0]!.reason;
+    if (refused.length) throw new Error('resolveContextGraphIdByNameHash: mixed registry high-water outcomes',
+      { cause: failures.find(failure => !isRpcRequestGovernorQueueFullError(failure.reason))?.reason });
     const retryLater = failures.find(
       (failure) => classifyRpcRetryDisposition(failure.reason) === 'retry-later',
     );
@@ -569,6 +574,15 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     signal?: AbortSignal,
     capturedHighWaterSnapshot?: ContextGraphNameHashProviderHighWaters,
   ): Promise<string | null> {
+    const read = () => this.readCurrentSlot(contextGraphId, capturedHighWaterSnapshot);
+    return signal ? withRpcRequestContext({ signal }, read) : read();
+  }
+
+  private async readCurrentSlot(
+    contextGraphId: bigint, capturedHighWaterSnapshot?: ContextGraphNameHashProviderHighWaters,
+  ): Promise<string | null> {
+    const signal = activeRpcRequestAbortSignal();
+    signal?.throwIfAborted();
     await this.dependencies.initialize();
     const cgs = this.dependencies.requireContextGraphStorage();
     const highWaterSnapshot = capturedHighWaterSnapshot === undefined
@@ -579,7 +593,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     const coveringProviders = [...highWaters].filter(([, highWater]) => highWater >= contextGraphId);
     signal?.throwIfAborted();
     const reads = await Promise.allSettled(coveringProviders.map(([provider]) =>
-      this.loadProviderNameHash(cgs, provider, contextGraphId, signal)));
+      this.loadProviderNameHash(cgs, provider, contextGraphId)));
     if (signal?.aborted) signal.throwIfAborted();
 
     const observed = new Set(reads.flatMap((result) =>
@@ -589,7 +603,8 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     );
     // Preserve the typed local refusal only when no backend supplied a different outcome.
     const capturedCoveringProviderCount = coveringProviders.length + unavailableProviderCount;
-    checkLocalRefusal(failures, capturedCoveringProviderCount, 'slot');
+    if (failures.length && failures.length === capturedCoveringProviderCount
+      && failures.every(failure => isRpcRequestGovernorQueueFullError(failure.reason))) throw failures[0]!.reason;
     const nonRetryableFailures = failures.filter(failure => !isContractViewRetryable(failure.reason));
     if (nonRetryableFailures.length > 0) {
       throw new Error(
@@ -913,33 +928,21 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     contextGraphStorage: Contract,
     provider: JsonRpcProvider,
     contextGraphId: bigint,
-    signal?: AbortSignal,
   ): Promise<string | null> {
-    signal?.throwIfAborted();
+    activeRpcRequestAbortSignal()?.throwIfAborted();
     const startRead = () => Promise.resolve(
       this.dependencies.rebindContract(
         contextGraphStorage,
         provider,
       ).getNameHash(contextGraphId) as Promise<string>,
     );
-    const read = () => withRpcRequestTimeout(
+    const raw = await withRpcRequestTimeout(
       CONTEXT_GRAPH_NAME_HASH_GOVERNED_READ_TIMEOUT_MS,
       `resolveContextGraphIdByNameHash current-slot getNameHash(${contextGraphId.toString()})`,
       startRead,
     );
-    const raw = await (signal ? withRpcRequestContext({ signal }, read) : read());
     return !raw || raw === ethers.ZeroHash ? null : raw.toLowerCase();
   }
-}
-
-/** Only unanimity across the captured provider set proves no request was sent. */
-function checkLocalRefusal(failures: PromiseRejectedResult[], total: number, scope: 'high-water' | 'slot'): void {
-  const local = failures.find(failure => isRpcRequestGovernorQueueFullError(failure.reason));
-  if (!local) return;
-  const other = failures.find(failure => !isRpcRequestGovernorQueueFullError(failure.reason));
-  if (!other && failures.length === total) throw local.reason;
-  if (scope === 'high-water') throw new Error('resolveContextGraphIdByNameHash: mixed registry high-water outcomes',
-    { cause: other?.reason });
 }
 
 function sameContextGraphNameHashSlotScope(

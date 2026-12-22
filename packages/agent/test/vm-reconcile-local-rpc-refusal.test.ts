@@ -529,13 +529,13 @@ describe('VM reconcile that goes on without a read the node did not send', () =>
           candidatePeerIds: [CORE], installedRecord: undefined })),
         unavailablePeerIds: [], headBlock: 100, isRecoveryCurrent: () => true, ctx: createOperationContext('system'),
       });
-      expect(revalidateTarget).toHaveBeenCalledWith(0, 'found');
+      expect(revalidateTarget).toHaveBeenCalledWith();
       expect(result).toMatchObject({ kind: 'completed', outcomes: [[0, { status: 'skip' }]] });
     } finally { await host.close(); }
   });
 
   async function bindingHost(size: number, postFetch: boolean, mixed = false,
-    disposition: 'found' | 'clean-absent' | 'incomplete' = 'found') {
+    disposition: 'found' | 'clean-absent' | 'incomplete' = 'found', committed = false) {
     let remaining = postFetch ? 0 : 1;
     let fetches = 0;
     const host = await subscribedHost({
@@ -549,6 +549,13 @@ describe('VM reconcile that goes on without a read the node did not send', () =>
       afterFetch: () => { if (postFetch && ++fetches === (size === 1 ? 1 : 2)) remaining = Math.min(size, 2); },
     });
     const { h, seams, runtime, logged, visited: visits } = host;
+    if (committed) {
+      const fetch = h.internals.syncExactKnowledgeAssetsFromPeerDetailed;
+      h.internals.syncExactKnowledgeAssetsFromPeerDetailed = async (...args) => {
+        const result = await fetch(...args);
+        return { ...result, interruption: 'transport-failed', committedExactAssetUals: h.fetched.at(-1)!.uals };
+      };
+    }
     const binding = (h.agent as unknown as { contextGraphBindingState: ContextGraphBindingState }).contextGraphBindingState;
     const sub = seams.subscribedContextGraphs.get(localCgId) as Parameters<typeof binding.bindReverseCandidate>[1];
     const nameHash = `0x${'ab'.repeat(32)}`;
@@ -565,7 +572,7 @@ describe('VM reconcile that goes on without a read the node did not send', () =>
       },
       getOrCreateFinalizationHandler: () => ({
         classifyChainReconcileLocalCandidate: async () => ({
-          kind: postFetch && (!fetches || disposition !== 'found') ? 'none' : 'confirmed-vm',
+          kind: postFetch && (!fetches || (disposition !== 'found' && !committed)) ? 'none' : 'confirmed-vm',
         }),
       }),
     });
@@ -602,16 +609,37 @@ describe('VM reconcile that goes on without a read the node did not send', () =>
     const { host, runtime, remaining, execute } = await bindingHost(1, true, false, disposition);
     useFakeClock();
     try {
-      await runtime.dispatch(localCgId, 'live');
+      expect(await runtime.dispatch(localCgId, 'live')).toMatchObject({ unresolvedOrdinals: 1, reconciledOrdinals: 0 });
       expect(remaining()).toBe(0);
       await vi.advanceTimersByTimeAsync(RETRY_MS);
       await runtime.waitForIdle();
       expect(host.count).toHaveBeenCalledTimes(disposition === 'found' ? 2 : 1);
       expect(host.h.fetched).toHaveLength(1);
+      if (disposition !== 'found') {
+        // The ordinary peer cooldown still applies to unresolved work.
+        await vi.advanceTimersByTimeAsync(61_000);
+        runtime.scheduleSweep([localCgId], [], () => true);
+        await runtime.waitForIdle();
+        expect(host.h.fetched).toHaveLength(2);
+        expect(host.h.fetched[1]!.uals).toEqual(host.h.fetched[0]!.uals);
+      }
     } finally {
       execute.mockRestore();
       await host.close();
     }
+  });
+
+  it('retries just the binding after an asset was committed before a failed stream close', async () => {
+    const { host, runtime, execute } = await bindingHost(1, true, false, 'incomplete', true);
+    useFakeClock();
+    try {
+      expect(await runtime.dispatch(localCgId, 'live')).toMatchObject({ unresolvedOrdinals: 1, reconciledOrdinals: 0 });
+      await vi.advanceTimersByTimeAsync(RETRY_MS);
+      await runtime.waitForIdle();
+      expect(host.count).toHaveBeenCalledTimes(2);
+      expect(host.h.fetched).toHaveLength(1);
+      expect(await execute.mock.results[1]!.value).toMatchObject({ unresolvedOrdinals: 0, reconciledOrdinals: 1 });
+    } finally { execute.mockRestore(); await host.close(); }
   });
 
   it('settles both post-fetch binding refusals on the automatic pass without refetching', async () => {

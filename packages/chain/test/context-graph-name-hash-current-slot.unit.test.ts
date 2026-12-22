@@ -238,6 +238,28 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
     }
   });
 
+  it('does not classify a cancelled in-flight provider as an admission refusal', async () => {
+    const sent = deferred<AbortSignal>();
+    const response = deferred<string>();
+    const { adapter } = providerQuorumFixture({
+      providers: [{}], readHighWater: () => 2n,
+      readNameHash: async (_provider, id) => {
+        if (id === 1n) {
+          await sent.promise;
+          throw Object.assign(new Error('not sent'), { code: 'RPC_REQUEST_GOVERNOR_QUEUE_FULL' });
+        }
+        sent.resolve(activeRpcRequestAbortSignal()!);
+        return response.promise;
+      },
+    });
+    try {
+      const lookup = adapter.resolveContextGraphIdByNameHash(NAME_HASH);
+      const signal = await sent.promise;
+      await expect(lookup).rejects.toThrow('unresolved sibling RPC');
+      expect(signal.aborted).toBe(true);
+    } finally { response.reject(new Error('late provider revert')); }
+  });
+
   it.each(['range', 'verification'])('returns the original covering-provider refusal during %s', async phase => {
     let boundary = 0;
     const names = Array.from({ length: 7 }, (_, i) => ethers.id('slot-' + i));
@@ -772,7 +794,9 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
         await release.promise;
         return OTHER_HASH;
       });
-    const first = expect(adapter.resolveContextGraphIdByNameHash(NAME_HASH)).rejects.toBe(failure);
+    const lookup = adapter.resolveContextGraphIdByNameHash(NAME_HASH);
+    const first = mode === 'hard' ? expect(lookup).rejects.toBe(failure)
+      : expect(lookup).rejects.toThrow('unresolved sibling RPC');
     await aborted.promise;
     const next = adapter.resolveContextGraphIdByNameHash(OTHER_HASH);
     try {
