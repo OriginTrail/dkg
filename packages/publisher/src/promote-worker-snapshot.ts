@@ -9,14 +9,15 @@ import { ACTIVE_PROMOTE_STATES, PROMOTE_PAYLOAD, PROMOTE_STATE, comparePromoteJo
 export async function readWorkerSnapshot(store: TripleStore, graphUri: string, scope: 'active' | 'running') {
   const states = scope === 'active' ? [...ACTIVE_PROMOTE_STATES] : ['running'];
   const source = scope === 'active' ? 'publisher.asyncPromote.claimNext.candidates' : 'publisher.asyncPromote.recoverExpired';
+  // Keep the state join in one graph. Blazegraph can lose bindings when a
+  // DISTINCT subject subquery feeds a UNION. Outer DISTINCT collapses multiple
+  // active matches without multiplying states by payloads.
   const result = await store.query(
-    `SELECT ?job ?state ?payload WHERE {
-      { SELECT DISTINCT ?job WHERE { GRAPH <${graphUri}> {
+    `SELECT DISTINCT ?job ?state ?payload WHERE {
+      GRAPH <${graphUri}> {
         VALUES ?indexed { ${states.map(state => literal(state)).join(' ')} }
         ?job <${PROMOTE_STATE}> ?indexed .
-      } } }
-      GRAPH <${graphUri}> {
-        { ?job <${PROMOTE_STATE}> ?state } UNION { ?job <${PROMOTE_PAYLOAD}> ?payload }
+        { { ?job <${PROMOTE_STATE}> ?state } UNION { ?job <${PROMOTE_PAYLOAD}> ?payload } }
       }
     }`,
     controlStoreOptions('share', source),
