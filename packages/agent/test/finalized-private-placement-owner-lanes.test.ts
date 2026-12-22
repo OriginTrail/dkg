@@ -311,7 +311,7 @@ it('keeps private admission fenced through lazy public initialization and overla
   expect(observer.released).toHaveBeenCalledOnce();
   const close = f.owner.close();
   expect(f.owner.close()).toBe(close);
-  f.owner.start(ctx);
+  expect(() => f.owner.start(ctx)).toThrow(/projection is closing/);
   expect(f.owner.close()).toBe(close);
   await close;
   expect(f.list).not.toHaveBeenCalled();
@@ -340,7 +340,7 @@ it.each([false, true])('flushes parked siblings across an aborted listing (store
   f.setActive(false); f.owner.observeLaneAvailability(graph);
   f.setActive(true); f.owner.observeLaneAvailability(graph);
   const close = f.owner.close();
-  f.owner.start(ctx);
+  expect(() => f.owner.start(ctx)).toThrow(/projection is closing/);
   expect(f.owner.close()).toBe(close);
   held.resolve();
   await close;

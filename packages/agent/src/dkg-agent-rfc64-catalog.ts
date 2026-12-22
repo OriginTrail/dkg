@@ -1,4 +1,3 @@
-import { prepareCatalogSelection } from './internal/catalog-selection-transition.js';
 import type { Rfc64CatalogSelectionV1, Rfc64CatalogRuntimeSelectionStatusV1 } from './rfc64/catalog-selection-types-v1.js';
 export type { Rfc64CatalogSelectionV1, Rfc64CatalogConnectionReplayStatusV1, Rfc64CatalogRuntimeSelectionStatusV1 } from './rfc64/catalog-selection-types-v1.js';
 import { selectCatalogReplayGraphsV1, resolveCatalogReplayRolesV1, type CatalogReplayRolesV1 } from './rfc64/catalog-replay-selection-v1.js';
@@ -2103,13 +2102,14 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     reason: Parameters<Rfc64CatalogResponsibilityRegistryV1['setResponsibility']>[1],
   ): Rfc64CatalogResponsibilitySelectionV1 {
     const registry = rfc64CatalogResponsibilityRegistryForV1(this, this.config.rfc64CatalogExecutionPlan);
-    const publishSelection = prepareCatalogSelection(this, this.config, contextGraphId, { kind: 'responsibility',
-      previousActive: registry.read(contextGraphId).active, removing: reason === null });
+    const wasAuthoring = reason === null && this.isRfc64PrivatePlacementAuthoringActiveV1(contextGraphId);
     const transition = registry.setResponsibility(contextGraphId, reason);
-    if (transition.changed) publishSelection?.(
-      transition.previous.active && transition.previous.mode !== 'legacy',
-      transition.next.active && transition.next.mode !== 'legacy',
-    );
+    if (transition.changed && this.config.rfc64CatalogExecutionPlan.selectedAuthority[contextGraphId] === undefined) {
+      this.handleRfc64CatalogReceiverSelectionTransitionV1(contextGraphId, {
+        kind: 'responsibility', wasAuthoring, previousReceiverActive: transition.previous.active && transition.previous.mode !== 'legacy',
+        nextReceiverActive: transition.next.active && transition.next.mode !== 'legacy',
+      });
+    }
     // Authority acceptance has its own wake; responsibility only wakes on activation.
     if (transition.changed && transition.next.active && transition.next.mode !== 'legacy') {
       this.requestRfc64OwedShareInventoryDrainV1();

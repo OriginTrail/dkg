@@ -191,7 +191,9 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
   }
 
   start(ctx: OperationContext): void {
-    if (this.#phase === 'closing' || this.#phase === 'draining-observers') return;
+    if (this.#phase === 'closing' || this.#phase === 'draining-observers') {
+      throw new Error('RFC-64 projection is closing. Retry startup after retirement.');
+    }
     this.#closing = undefined;
     this.#phase = 'open';
     this.#privatePlacement.start();

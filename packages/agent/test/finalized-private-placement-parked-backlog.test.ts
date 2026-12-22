@@ -12,6 +12,8 @@ import { admittedPlacement } from './support/admitted-placement.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createOperationContext, type ContextGraphIdV1 } from '@origintrail-official/dkg-core';
 
+import { createRfc64RolloutAgentHarness, rfc64RolloutActivation, RFC64_ROLLOUT_AUTHOR,
+  RFC64_ROLLOUT_CONTEXT_GRAPH_ID } from './_helpers/rfc64-rollout-agent-harness.js';
 import { SwmCatalogAuthorityNotReady } from '../src/internal/swm-inventory-write.js';
 import { Rfc64CatalogRuntimeV1 } from '../src/rfc64/catalog-runtime-v1.js';
 import { CatalogRepairConditionErrorV1 } from '../src/rfc64/catalog-repair-diagnostics-v1.js';
@@ -147,6 +149,23 @@ describe('a supervisor pass over a parked backlog', () => {
     await stopping;
     n.owner.refresh(ctx);
     expect(n.owner.requestFinalizedPrivate({ repair: n.state.markers[0]!, ctx }).accepted).toBe(false);
+    runtime.start(ctx);
+    await runtime.whenIdle();
+    expect(n.calls.place).toHaveBeenCalledOnce();
+    await runtime.close();
+  });
+
+  it('rejects aggregate startup overlapping a standalone close and permits a later start', async () => {
+    const n = node(backlogV1(1), { full: [] });
+    const noop = async () => {};
+    const runtime = new Rfc64CatalogRuntimeV1({
+      workloads: [n.owner], inventoryObservers: { open() {}, close: noop },
+      mutationPersistence: { open() {}, close: noop },
+      publicCatalog: { start() {}, close: noop, whenIdle: noop, closeReceiverAdmission: noop },
+    });
+    const closing = n.owner.close();
+    expect(() => runtime.start(ctx)).toThrow(/projection is closing/);
+    await Promise.all([closing, runtime.close()]);
     runtime.start(ctx);
     await runtime.whenIdle();
     expect(n.calls.place).toHaveBeenCalledOnce();
@@ -302,7 +321,7 @@ describe('a supervisor pass over a parked backlog', () => {
     } finally { vi.useRealTimers(); }
   });
 
-  it('holds a restored retry across the release-native refresh fence, then wakes on acceptance', async () => {
+  it.each([false, true])('keeps a marker due across the release-native refresh fence (restored=%s)', async restored => {
     vi.useFakeTimers();
     try {
       const n = node(backlogV1(1), { full: [] });
@@ -310,7 +329,7 @@ describe('a supervisor pass over a parked backlog', () => {
       const key = n.state.markers[0]!.kaUal;
       const saved = { kind: 'unknown' as const, consecutiveFailures: 1, sameKindFailures: 1,
         firstFailedAtMs: Date.now(), lastFailedAtMs: Date.now(), nextAttemptAtMs: Date.now() + 5_000, parked: false };
-      n.failures.set(key, saved);
+      if (restored) n.failures.set(key, saved);
       Object.assign(host, { rfc64PublicCatalogServiceV1: {
         acceptedPolicySnapshot: () => ({ policy: { ...scopeBaseV1(BACKLOG_GRAPH), accessPolicy: 1, source: { kind: 'finalized-chain' } } }),
         deactivateReceiverContextGraph() {},
@@ -325,7 +344,7 @@ describe('a supervisor pass over a parked backlog', () => {
       await n.pass();
       await vi.advanceTimersByTimeAsync(6_000);
       await n.owner.whenIdle();
-      expect(n.failures.get(key)).toEqual(saved);
+      expect(n.failures.get(key)).toEqual(restored ? saved : undefined);
       expect(n.calls.place).not.toHaveBeenCalled();
       acceptComposed(host);
       expect(authority().authoringAllowed).toBe(true);
@@ -337,7 +356,83 @@ describe('a supervisor pass over a parked backlog', () => {
     } finally { vi.useRealTimers(); }
   });
 
-  it.each(['direct', 'composed', 'transient'])('resumes a restored repair on %s policy acceptance', async path => {
+  it('wakes a restored placement only once the real authority composition accepts policy', async () => {
+    const harness = createRfc64RolloutAgentHarness();
+    const n = node(backlogV1(1), { full: [] });
+    const key = n.state.markers[0]!.kaUal;
+    try {
+      const edge = await harness.startAgent({ name: 'private-repair-authority-refresh' });
+      const started = Promise.withResolvers<void>();
+      const gate = Promise.withResolvers<void>();
+      vi.spyOn(edge, 'isLocalFirstUnregisteredContextGraph').mockResolvedValue(true);
+      vi.spyOn(edge, 'getContextGraphOwner').mockImplementation(async () => {
+        started.resolve();
+        await gate.promise;
+        return `did:dkg:agent:${RFC64_ROLLOUT_AUTHOR}`;
+      });
+      vi.spyOn(edge, 'getExplicitAccessPolicy').mockResolvedValue('public');
+      n.state.unavailable = new SwmCatalogAuthorityNotReady('policy-not-accepted');
+      // Route the production notification to this test's repair store.
+      vi.spyOn(edge, 'notifyRfc64PrivatePlacementPolicyReadyV1').mockImplementation(id => {
+        if (id === BACKLOG_GRAPH) { n.state.unavailable = undefined; n.owner.policyReady(id); }
+      });
+      const pending = edge.reconcileRfc64CatalogAccessAuthorityV1(BACKLOG_GRAPH);
+      await Promise.race([started.promise, pending]);
+      const now = Date.now();
+      n.failures.set(key, { kind: 'unknown', consecutiveFailures: 1, sameKindFailures: 1,
+        firstFailedAtMs: now - 1, lastFailedAtMs: now, nextAttemptAtMs: now + 100, parked: false });
+      try {
+        await n.pass();
+        await vi.waitFor(() => expect(n.state.listings).toBeGreaterThanOrEqual(2));
+        await n.owner.whenIdle();
+        expect(n.calls.place).not.toHaveBeenCalled();
+      } finally { gate.resolve(); }
+      await expect(pending).resolves.not.toBeNull();
+      await n.owner.whenIdle();
+      expect(n.calls.place).toHaveBeenCalledOnce();
+    } finally { await n.owner.close(); await harness.cleanup(); }
+  }, 30_000);
+
+  it('observes ordinary unsubscribe and resubscribe during drain before the first repair scan', async () => {
+    const harness = createRfc64RolloutAgentHarness();
+    const id = RFC64_ROLLOUT_CONTEXT_GRAPH_ID;
+    const n = node([v1MarkerV1(1, id)], { full: [] });
+    const key = n.state.markers[0]!.kaUal;
+    n.failures.set(key, { kind: 'signer_mismatch', consecutiveFailures: 3, sameKindFailures: 3,
+      firstFailedAtMs: 1_000, lastFailedAtMs: 2_000, nextAttemptAtMs: null, parked: true });
+    const gate = Promise.withResolvers<void>();
+    const noop = async () => {};
+    const runtime = new Rfc64CatalogRuntimeV1({
+      workloads: [n.owner], inventoryObservers: { open() {}, close: () => gate.promise },
+      mutationPersistence: { open() {}, close: noop },
+      publicCatalog: { start() {}, close: noop, whenIdle: noop, closeReceiverAdmission: noop },
+    });
+    try {
+      const edge = await harness.startAgent({ name: 'ordinary-subscription-drain', activation: rfc64RolloutActivation('catalog') });
+      const subscriptions = (edge as any).subscribedContextGraphs;
+      const read = n.calls.authority.getMockImplementation()!;
+      n.calls.authority.mockImplementation(graph => {
+        n.state.active = subscriptions.get(graph)?.subscribed === true;
+        return read(graph);
+      });
+      vi.spyOn(edge, 'isRfc64PrivatePlacementAuthoringActiveV1').mockImplementation(graph => n.owner.authoringActive(graph));
+      vi.spyOn(edge, 'observeRfc64SwmCatalogProjectionLaneAvailabilityV1').mockImplementation(
+        (graph, was) => n.owner.observeLaneAvailability(graph, was));
+      runtime.start(ctx);
+      const stopping = runtime.close();
+      edge.unsubscribeFromContextGraph(id);
+      edge.subscribeToContextGraph(id);
+      expect(n.state.listings).toBe(0);
+      gate.resolve();
+      await stopping;
+      runtime.start(ctx);
+      await runtime.whenIdle();
+      expect(n.calls.place).toHaveBeenCalledOnce();
+      expect(n.state.markers).toHaveLength(0);
+    } finally { gate.resolve(); await runtime.close(); await harness.cleanup(); }
+  }, 30_000);
+
+  it.each(['direct', 'transient'])('resumes a restored repair on %s policy acceptance', async path => {
     vi.useFakeTimers();
     try {
       const n = node(backlogV1(1));
@@ -362,36 +457,17 @@ describe('a supervisor pass over a parked backlog', () => {
       expect(n.state.listings).toBe(3);
       expect(n.calls.place).not.toHaveBeenCalled();
       expect(n.failures.get(key)).toEqual(saved);
-      let accept!: () => void;
-      const composition = new Promise<void>(resolve => { accept = resolve; });
       n.calls.place.mockRejectedValueOnce(new Error('temporary placement failure'));
       const host = {
-        composeRfc64CatalogAccessAuthorityV1: vi.fn(async () => {
-          await composition;
-          n.state.unavailable = undefined;
-          acceptComposed(host);
-          return { policy: { contextGraphId: BACKLOG_GRAPH } };
-        }),
         requireRfc64PublicCatalogServiceV1: () => ({ acceptedPolicySnapshot: () => null, acceptPolicySnapshot: () => ({}) }),
         notifyRfc64PrivatePlacementPolicyReadyV1: Rfc64SwmCatalogProjectionSupervisorMethods.prototype.notifyRfc64PrivatePlacementPolicyReadyV1,
       } as unknown as import('../src/dkg-agent.js').DKGAgent;
       bindRfc64SwmCatalogProjectionOwnerV1(host, n.owner);
       if (path === 'transient') n.calls.list.mockRejectedValueOnce(new Error('transient read'));
-      if (path === 'composed') {
-        const pending = Rfc64CatalogMethods.prototype.reconcileRfc64CatalogAccessAuthorityV1.call(host, BACKLOG_GRAPH);
-        await vi.advanceTimersByTimeAsync(1);
-        await n.owner.whenIdle();
-        expect(n.state.listings).toBe(3);
-        expect(n.calls.place).not.toHaveBeenCalled();
-        accept();
-        await pending;
-      } else {
-        accept();
-        n.state.unavailable = undefined;
-        Rfc64CatalogMethods.prototype.acceptRfc64CatalogAccessSnapshotV1.call(host, {
-          policy: { contextGraphId: BACKLOG_GRAPH, networkId: 'test' },
-        } as never);
-      }
+      n.state.unavailable = undefined;
+      Rfc64CatalogMethods.prototype.acceptRfc64CatalogAccessSnapshotV1.call(host, {
+        policy: { contextGraphId: BACKLOG_GRAPH, networkId: 'test' },
+      } as never);
       await n.owner.whenIdle();
       if (path === 'transient') {
         expect(n.calls.place).not.toHaveBeenCalled();
@@ -403,7 +479,7 @@ describe('a supervisor pass over a parked backlog', () => {
       await vi.advanceTimersByTimeAsync(20_000);
       expect(n.calls.list).toHaveBeenCalledTimes(path === 'transient' ? 5 : 4);
       await n.owner.close();
-      await Rfc64CatalogMethods.prototype.reconcileRfc64CatalogAccessAuthorityV1.call(host, BACKLOG_GRAPH);
+      host.notifyRfc64PrivatePlacementPolicyReadyV1(BACKLOG_GRAPH);
       await vi.advanceTimersByTimeAsync(10_000);
       expect(n.calls.list).toHaveBeenCalledTimes(path === 'transient' ? 5 : 4);
     } finally { vi.useRealTimers(); }

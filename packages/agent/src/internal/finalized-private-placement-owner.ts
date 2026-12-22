@@ -184,14 +184,16 @@ class PrivatePlacementRun {
   readonly #restored = new RestoredDeadlines();
   readonly #runner: NextTurnRecurringTaskV1;
   #arrivedDuringListing: Map<string, ContextGraphIdV1> | undefined;
-  #waiterTimer: ReturnType<typeof setTimeout> | undefined;
+  #wakeTimer: ReturnType<typeof setTimeout> | undefined;
+  #pollAt = Infinity;
+  get retryDelayMs(): number { return this.retryIntervalMs || 5_000; }
 
   constructor(dependencies: Dependencies, options: Options, pendingResets: Set<string>) {
     this.#dependencies = dependencies;
     this.#options = options;
     this.#pendingResets = pendingResets;
     this.#runner = new NextTurnRecurringTaskV1(new CoalescingRecurringTask({
-      retryIntervalMs: options.retryIntervalMs,
+      retryIntervalMs: 0, // The earliest repair deadline owns the only timer.
       runPass: async signal => {
         let failed = false;
         try { await this.#runPass(signal); }
@@ -200,7 +202,7 @@ class PrivatePlacementRun {
           options.timing().passEnded();
           options.fullCatalogs.passEnded();
           // Failed queue reads must not spin on an already-due waiter.
-          this.#scheduleWaiterWake(failed);
+          this.#scheduleWake(failed);
         }
       },
       onError: error => this.#warn('catalog_private_repair_pass_failed', error),
@@ -253,7 +255,7 @@ class PrivatePlacementRun {
     }
     finally {
       // A refused durable marker still needs a bounded liveness pass.
-      if (!laneAccepts && this.#options.retryIntervalMs > 0) this.#runner.schedule(this.#options.retryIntervalMs);
+      if (!laneAccepts && this.retryIntervalMs > 0) this.#scheduleWake(false);
     }
     if (!laneAccepts) {
       try { this.observeLaneAvailability(repair.contextGraphId, this.#readAuthority(repair.contextGraphId)); }
@@ -287,8 +289,8 @@ class PrivatePlacementRun {
 
   closeAdmission(): void {
     if (this.#drain) return;
-    clearTimeout(this.#waiterTimer);
-    this.#waiterTimer = undefined;
+    clearTimeout(this.#wakeTimer);
+    this.#wakeTimer = undefined;
     this.#drain = this.#runner.close().finally(() => this.#waiters.releaseAll());
     // close() observes the rejection after the inventory observers drain.
     void this.#drain.catch(() => {});
@@ -490,7 +492,7 @@ class PrivatePlacementRun {
       snapshot = await this.#loadSnapshot(signal);
     } catch (error) {
       const now = Date.now();
-      this.#restored.listingFailed(now, now + (this.retryIntervalMs || 5_000), this.retryIntervalMs > 0);
+      this.#restored.listingFailed(now, now + this.retryDelayMs, this.retryIntervalMs > 0);
       throw error;
     } finally {
       this.#arrivedDuringListing = undefined;
@@ -565,22 +567,23 @@ class PrivatePlacementRun {
     }
   }
 
-  #scheduleWaiterWake(failed: boolean): void {
-    clearTimeout(this.#waiterTimer); this.#waiterTimer = undefined;
+  #scheduleWake(failed: boolean): void {
+    clearTimeout(this.#wakeTimer); this.#wakeTimer = undefined;
     if (this.closed) return;
     const now = Date.now();
-    const retryAt = now + (this.#options.retryIntervalMs || 5_000);
-    let earliest = this.#restored.earliest();
+    const retryAt = now + this.retryDelayMs;
+    if (this.retryIntervalMs > 0 && (this.#pollAt <= now || !Number.isFinite(this.#pollAt))) this.#pollAt = retryAt;
+    let earliest = Math.min(this.#pollAt, this.#restored.earliest());
     for (const key of this.#waiters.keys()) {
       const due = this.#retries.get(key)?.retry.nextAttemptAtMs ?? now;
       earliest = Math.min(earliest, failed ? Math.max(retryAt, due) : due);
     }
     if (!Number.isFinite(earliest)) return;
-    this.#waiterTimer = setTimeout(() => {
-      this.#waiterTimer = undefined;
+    this.#wakeTimer = setTimeout(() => {
+      this.#wakeTimer = undefined;
       if (!this.closed) this.#runner.request();
     }, Math.min(2_147_483_647, Math.max(0, earliest - Date.now())));
-    this.#waiterTimer.unref?.();
+    this.#wakeTimer.unref?.();
   }
 
   #warn(event: string, error: unknown): void {

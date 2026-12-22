@@ -13,11 +13,11 @@ export class FinalizedPrivateRepairRetryV1 {
   #restoredDeadline: number | null = null;
 
   /** Only a restored cooldown needs a one-shot wake without a live waiter.
-   * A loading authority leaves an expired restore due for the next refresh. */
+   * A loading authority leaves every eligible marker due for the acceptance wake. */
   schedule(nowMs: number, loading: boolean): RetryDisposition {
     if (this.parked) return { kind: 'defer' };
     if (!this.eligible(nowMs)) return { kind: 'cooldown', unattendedWakeAtMs: this.#restoredDeadline };
-    return loading && this.#restoredDeadline !== null ? { kind: 'defer' } : { kind: 'attempt' };
+    return loading ? { kind: 'defer' } : { kind: 'attempt' };
   }
 
   get generation(): number { return this.#generation; }
