@@ -3309,8 +3309,11 @@ export class SwmHostModeMethods extends DKGAgentBase {
             );
             if (this.vmReconcileScheduling && isLifecycleCurrent()) {
               signal?.throwIfAborted();
-              if (blockNumber === undefined) void this.vmReconcileScheduling.triggerLive(lcg);
-              else void this.vmReconcileScheduling.triggerLive(lcg, { block: blockNumber });
+              const hint = this.vmRegistrationHints?.candidate(String(targetOnChain), lcg);
+              if (!this.vmRegistrationHints || hint) {
+                if (blockNumber === undefined) void this.vmReconcileScheduling.triggerLive(lcg);
+                else void this.vmReconcileScheduling.triggerLive(lcg, { block: hint?.block ?? blockNumber });
+              }
             }
             return lcg;
           }
@@ -4262,7 +4265,15 @@ export class SwmHostModeMethods extends DKGAgentBase {
     let scheduling = this.vmReconcileScheduling;
     if (!scheduling) {
       scheduling = new VmReconcileSchedulingRuntime(
-        (localCgId, source) => this.executeVmReconcileForCg(localCgId, source),
+        async (localCgId, source) => {
+          const row = this.subscribedContextGraphs.get(localCgId);
+          const result = await this.executeVmReconcileForCg(localCgId, source);
+          if (row && result.onChainId && this.isLiveOnlyVmTarget?.(localCgId)) {
+            this.vmRegistrationHints?.progress(localCgId, row, result.onChainId,
+              result.unresolvedOrdinals > 0 || result.headOrdinal > result.watermarkAfter);
+          }
+          return result;
+        },
         (localCgId, err) => {
           // Retired name-hash ids have no further retries.
           const supersedingId = this.supersedingContextGraphIdFor?.(localCgId);
@@ -4285,7 +4296,6 @@ export class SwmHostModeMethods extends DKGAgentBase {
           );
         },
         {
-          pendingLive: result => result.unresolvedOrdinals > 0 || result.headOrdinal > result.watermarkAfter,
           retainLive: id => this.isLiveOnlyVmTarget(id),
           concurrency: DKGAgentBase.VM_RECONCILE_CONCURRENCY,
           pauses: vmReconcilePausesFor(this),
@@ -4464,11 +4474,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       target.cursor.ahead = new Map(workingCursor.ahead);
       target.cursor.scanOrdinal = workingCursor.scanOrdinal;
       const response = this.toContextGraphReconcileResult(localCgId, source, target, result);
-      if (response.status === 'current' && !result.pending) inventory.committed();
-      if (target.kind === 'subscription' && this.isLiveOnlyVmTarget?.(localCgId)) {
-        this.vmRegistrationHints?.progress(localCgId, target.sub, target.onChainId,
-          response.unresolvedOrdinals > 0 || response.headOrdinal > response.watermarkAfter);
-      }
+      inventory.committed(response.status === 'current' && !result.pending);
       this.emitVmReconcileTelemetry(localCgId, target, result, response.status);
       observeVmRecoveryTiming(() => {
         const timings = engineTimings;

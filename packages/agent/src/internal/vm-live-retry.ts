@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { VmDispatchSources } from './vm-reconcile-dispatch-work.js';
-import type { VmReconcileAbsentTargetBackoff } from './vm-reconcile-absent-target-backoff.js';
-import { ContextGraphNameAbsentError } from '../vm-reconcile-service.js';
+export interface VmNameRetryPolicy {
+  clear(key: string): void;
+  covered(key: string, error: unknown, discovery?: { block?: number }): boolean;
+}
 
 type LiveIntent =
   | { kind: 'event'; revision: number }
@@ -15,14 +17,10 @@ export class VmLiveRetry {
   private held = false;
 
   constructor(private readonly key: string, private readonly retain?: (key: string) => boolean,
-    private readonly absent?: VmReconcileAbsentTargetBackoff) {}
+    private readonly names?: VmNameRetryPolicy) {}
 
   private failure(error: unknown, claimed?: LiveIntent): 'covered-miss' | 'retain' | 'release' {
-    if (this.absent && error instanceof ContextGraphNameAbsentError) {
-      this.absent.noteAbsent(this.key);
-      if (claimed?.kind === 'discovery' && (claimed.block === undefined ||
-        (error.throughBlock !== undefined && error.throughBlock >= claimed.block))) return 'covered-miss';
-    }
+    if (this.names?.covered(this.key, error, claimed?.kind === 'discovery' ? claimed : undefined)) return 'covered-miss';
     return this.retain?.(this.key) ? 'retain' : 'release';
   }
 
@@ -35,7 +33,7 @@ export class VmLiveRetry {
 
   observe(discovery?: { block?: number }): void {
     if (discovery && (this.intent?.kind === 'event' || (!this.intent && this.held))) return;
-    if (discovery) this.absent?.clear(this.key);
+    if (discovery) this.names?.clear(this.key);
     this.intent = discovery
       ? { kind: 'discovery', revision: ++this.revision, block: discovery.block }
       : { kind: 'event', revision: ++this.revision };
@@ -49,7 +47,7 @@ export class VmLiveRetry {
     const owns = () => claimed && this.intent?.revision === claimed.revision;
     return {
       complete: (unfinished: boolean) => {
-        this.absent?.clear(this.key);
+        this.names?.clear(this.key);
         this.resume();
         if (owns()) this.forget();
         // A fresh manual or sweep pass can itself create a live obligation.

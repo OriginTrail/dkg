@@ -1,6 +1,7 @@
 import { vmTimerAdmission, type VmSweepTarget } from './internal/vm-reconcile-targets.js';
 import type { VmRegistrationHints } from './internal/vm-registration-hints.js';
-import { VmLiveRetry } from './internal/vm-live-retry.js';
+import { ContextGraphNameAbsentError } from './vm-reconcile-service.js';
+import { VmLiveRetry, type VmNameRetryPolicy } from './internal/vm-live-retry.js';
 import { VmDispatchSources } from './internal/vm-reconcile-dispatch-work.js';
 import type { VmReconcileAdmission, VmReconcileDispatchState, VmReconcileDispatchWork } from './internal/vm-reconcile-dispatch-work.js';
 /** Agent-owned admission and scheduling for chain-driven VM reconciliation. */
@@ -82,7 +83,7 @@ export class VmReconcileDispatcher<T> {
     private readonly run: (key: string, source: VmReconcileSource) => Promise<T>,
     private readonly onFailure: (key: string, error: unknown) => void,
     private readonly options: VmReconcileSchedulingOptions<T> = {},
-    private readonly absent?: VmReconcileAbsentTargetBackoff,
+    private readonly names?: VmNameRetryPolicy,
   ) {
     const {
       concurrency = 1,
@@ -311,7 +312,7 @@ export class VmReconcileDispatcher<T> {
   private stateFor(key: string): VmReconcileDispatchState<T> {
     let state = this.states.get(key);
     if (!state) {
-      state = { retry: new VmLiveRetry(key, this.options.retainLive, this.absent) };
+      state = { retry: new VmLiveRetry(key, this.options.retainLive, this.names) };
       this.states.set(key, state);
     }
     return state;
@@ -510,10 +511,10 @@ class VmReconcileRuntimeDispatcher<T> extends VmReconcileDispatcher<T> {
     run: (key: string, source: VmReconcileSource) => Promise<T>,
     onFailure: (key: string, error: unknown) => void,
     policy: VmReconcileSchedulingOptions<T>,
-    absent: VmReconcileAbsentTargetBackoff,
+    names: VmNameRetryPolicy,
     installSweepAdmission: (admission: VmReconcileSweepAdmission<T>) => void,
   ) {
-    super(run, onFailure, { ...policy, retainLive: policy.retainLive ?? (() => true) }, absent);
+    super(run, onFailure, { ...policy, retainLive: policy.retainLive ?? (() => true) }, names);
     installSweepAdmission(Object.freeze({
       tryAdmit: (key: string) => this.tryDispatchPeriodic(key),
       tryAdmitBoundTimer: (key: string) => this.tryDispatchPeriodicBoundTimer(key),
@@ -576,7 +577,15 @@ export class VmReconcileSchedulingRuntime<T> {
       },
       onFailure,
       options,
-      this.absentTargets,
+      {
+        clear: key => this.absentTargets.clear(key),
+        covered: (key, error, discovery) => {
+          if (!(error instanceof ContextGraphNameAbsentError)) return false;
+          this.absentTargets.noteAbsent(key);
+          return !!discovery && (discovery.block === undefined ||
+            (error.throughBlock !== undefined && error.throughBlock >= discovery.block));
+        },
+      },
       (admission) => { sweepAdmission = admission; },
     );
     this.localAdmissionWait = new VmReconcileLocalAdmissionWait({

@@ -5,7 +5,8 @@ import type { vmTimerAdmission } from './vm-reconcile-targets.js';
 import { rememberBounded } from '../bounded-map.js';
 
 interface ObservedAsset { readonly blockHash?: string; readonly kaId?: bigint }
-export interface Registration extends ObservedAsset { readonly block?: number; readonly revision: number; readonly inventory?: Readonly<{ count: number; block: number }> }
+export interface Registration extends ObservedAsset {
+  readonly replay?: { height: number; hash: string }; readonly block?: number; readonly revision: number; readonly inventory?: Readonly<{ count: number; block: number }> }
 interface Entry { registration: Registration; owner?: string; offered: boolean }
 
 /** Unresolved observations may rotate out. Selected obligations stay with
@@ -38,27 +39,25 @@ export class VmRegistrationHints {
     return keys;
   }
 
-  async legacyCovered(id: bigint, hint: Registration, count: number,
-    read: (index: bigint) => Promise<bigint>): Promise<boolean> {
-    if (!count || hint.kaId === undefined) return false;
-    const key = String(id);
-    const end = Math.min(this.legacyScan.get(key) ?? count, count);
-    const floor = Math.max(0, end - 8);
-    for (let j = end; j > floor; j--) {
-      if (await read(BigInt(j - 1)) === hint.kaId) return true;
-    }
-    if (this.lookup(id)?.revision === hint.revision) {
-      if (floor) this.legacyScan.set(key, floor);
-      else this.legacyScan.delete(key);
-    }
-    return false;
+  scanEnd(id: bigint, count: number): number {
+    return Math.min(this.legacyScan.get(String(id)) ?? count, count);
+  }
+
+  scanned(id: bigint, hint: Registration, floor: number): void {
+    if (this.lookup(id)?.revision !== hint.revision) return;
+    if (floor) this.legacyScan.set(String(id), floor);
+    else this.legacyScan.delete(String(id));
   }
 
   observe(id: string, block?: number, owner?: string, asset?: ObservedAsset): void {
     const prior = this.selected.get(id) ?? this.hints.get(id);
     this.legacyScan.delete(id);
     const latest = Math.max(prior?.registration.block ?? -1, block ?? -1);
+    const older = block !== undefined && block < latest;
+    const replay = older && asset?.blockHash && asset.kaId !== undefined && prior?.registration.kaId === asset.kaId
+      ? { height: block, hash: asset.blockHash } : undefined;
     const registration = Object.freeze({
+      replay: replay ?? (older || block === undefined ? prior?.registration.replay : undefined),
       block: latest < 0 ? undefined : latest, revision: ++this.revision,
       inventory: prior?.registration.inventory,
       ...((prior?.registration.block ?? -1) > (block ?? -1)

@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
+import { registrationCoverage } from '../src/internal/vm-registration-inventory.js';
 import { VmRegistrationHints } from '../src/internal/vm-registration-hints.js';
 import { VmReconcileSchedulingRuntime } from '../src/chain-reconciler.js';
 import { ContextGraphNameAbsentError } from '../src/vm-reconcile-service.js';
@@ -25,13 +26,22 @@ describe('live VM reconciliation', () => {
     hints.observe('42', 100, 'ui', { kaId: 91n });
     const observed = hints.lookup(42n)!;
     const read = vi.fn(async (index: bigint) => index === 0n ? 91n : 22n);
-    expect(await hints.legacyCovered(42n, observed, 9, read)).toBe(false);
+    expect(await registrationCoverage(42n, observed, 9, undefined, hints, read)).toBe('pending');
     expect(read).toHaveBeenCalledTimes(8);
     hints.reoffer(42n, observed);
-    expect(await hints.legacyCovered(42n, observed, 9, read)).toBe(true);
+    expect(await registrationCoverage(42n, observed, 9, undefined, hints, read)).toBe('asset-observed');
     expect(read).toHaveBeenCalledTimes(9);
     hints.acknowledge(42n, observed);
     expect(hints.lookup(42n)).toBeUndefined();
+  });
+
+  it('offers an immediate candidate once until another registration arrives', () => {
+    const hints = new VmRegistrationHints(1);
+    hints.observe('42', 100);
+    expect(hints.candidate('42', 'ui')?.block).toBe(100);
+    expect(hints.candidate('42', 'ui')).toBeUndefined();
+    hints.observe('42', 101);
+    expect(hints.candidate('42', 'ui')?.block).toBe(101);
   });
 
   it('revalidates a reverse candidate at startup without assigning it the registration', async () => {

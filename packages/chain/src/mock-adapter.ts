@@ -2458,9 +2458,9 @@ export class MockChainAdapter extends MockMarketplaceMethods implements ChainAda
    * The KA must already exist in `collections` (via `__registerKC` /
    * `createKnowledgeAssets`) so the ordinal reads stay coherent.
    */
-  __emitKARegisteredToContextGraph(contextGraphId: bigint, kaId: bigint): void {
+  __emitKARegisteredToContextGraph(contextGraphId: bigint, kaId: bigint, blockHash?: string): void {
     this.pushEvent('KnowledgeAssetRegisteredToContextGraph', {
-      contextGraphId: contextGraphId.toString(),
+      contextGraphId: contextGraphId.toString(), ...(blockHash ? { blockHash } : {}),
       kaId: kaId.toString(),
       txHash: `0x${kaId.toString(16).padStart(64, '0')}`,
       txIndex: 0,

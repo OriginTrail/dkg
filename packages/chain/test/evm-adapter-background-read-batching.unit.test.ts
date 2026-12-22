@@ -6,6 +6,7 @@
  */
 
 import { ethers } from 'ethers';
+import { makeClient } from './rpc-failover-test-helpers.js';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import {
@@ -28,11 +29,31 @@ describe('adapter views in the background request class', () => {
     expect(args).toEqual([[42n, { blockTag: 104 }]]);
   });
 
+  it.each([true, false])('restarts the pinned count and both fork checks after a mismatch (after=%s)', async after => {
+    const { adapter } = makeAdapter();
+    // The counting fixture intercepts reads. Restore the adapter's production failover loop.
+    Reflect.deleteProperty(adapter, 'readProvider');
+    const calls: string[] = [];
+    const primary = { send: async () => {
+      calls.push('primary');
+      return { hash: after && calls.length === 1 ? '0xa' : '0xb' };
+    } };
+    const backup = { send: async () => { calls.push('backup'); return { hash: '0xa' }; } };
+    Object.assign(adapter, {
+      rpcFailover: makeClient([primary, backup], ['http://primary.test', 'http://backup.test']),
+      requireContextGraphStorage: () => ({ connect: (p: unknown) => ({
+        async getContextGraphKaCount() { calls.push(p === primary ? 'old' : 'new'); return p === primary ? 1n : 6n; },
+      }) }),
+    });
+    expect(await adapter.getContextGraphKCCountAtBlock(42n, 104, { height: 100, hash: '0xa' })).toBe(6n);
+    expect(calls).toEqual([...(after ? ['primary', 'old', 'primary'] : ['primary']), 'backup', 'new', 'backup']);
+  });
+
   it('checks the registration block on the count provider before and after the read', async () => {
     const { adapter } = makeAdapter();
     const hashes = ['0xb', '0xa', '0xb', '0xa', '0xa'];
     const provider = { send: async (method: string, params: unknown[]) => {
-      expect([method, ...params]).toEqual(['eth_getBlockByNumber', '0x64', false]);
+      expect([method, ...params]).toEqual(['eth_getBlockByNumber', reads >= 2 ? expect.stringMatching(/^0x6[45]$/) : '0x64', false]);
       return { hash: hashes.shift() };
     } };
     let reads = 0;
@@ -42,7 +63,7 @@ describe('adapter views in the background request class', () => {
         expect(p).toBe(provider);
         return { getContextGraphKaCount: async (id: bigint, options: unknown) => {
           reads++;
-          expect([id, options]).toEqual([42n, { blockTag: 104 }]);
+          expect([id, options]).toEqual([42n, { blockTag: reads === 3 ? 106 : 104 }]);
           return 5n;
         } };
       } }),
@@ -54,6 +75,10 @@ describe('adapter views in the background request class', () => {
     await expect(read()).resolves.toBe(5n);
     expect(reads).toBe(2);
     expect(hashes).toEqual([]);
+    hashes.push('0xb', '0xc', '0xb', '0xc');
+    await expect(adapter.getContextGraphKCCountAtBlock(42n, 106, {
+      height: 101, hash: '0xa', replay: { height: 100, hash: '0xc' },
+    })).resolves.toBe(5n);
   });
 
   it('sends the first read directly while the bytecode check runs', async () => {

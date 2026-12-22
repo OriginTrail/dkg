@@ -9,7 +9,7 @@
  * via applyMixins(); see evm-adapter.ts for the assembly.
  */
 
-import { registrationCountOnFork } from './evm-registration-count.js';
+import { registrationCountOnFork, RegistrationBlockMismatch, type RegistrationAnchor } from './evm-registration-count.js';
 import { BATCHABLE_CONTRACT_VIEWS } from './evm-contract-view.js';
 import {
   EVMChainAdapterBase,
@@ -1017,10 +1017,11 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
     ));
   }
 
-  async getContextGraphKCCountAtBlock(id: bigint, blockTag: number, registration?: { height: number; hash: string }): Promise<bigint> {
+  async getContextGraphKCCountAtBlock(id: bigint, blockTag: number, registration?: RegistrationAnchor): Promise<bigint> {
     await this.init();
     if (registration) return this.readTipProvider('getContextGraphKCCountAtBlock',
-      provider => registrationCountOnFork(provider, this.requireContextGraphStorage(), id, blockTag, registration));
+      provider => registrationCountOnFork(provider, this.requireContextGraphStorage(), id, blockTag, registration),
+      { isRetryable: error => error instanceof RegistrationBlockMismatch || isRpcEndpointFailoverEligible(error) });
     const { label, method } = BATCHABLE_CONTRACT_VIEWS.getContextGraphKaCount;
     return BigInt(await this.readContract(this.requireContextGraphStorage(), label, method, id, { blockTag }));
   }

@@ -9,7 +9,10 @@ export async function readVmInventoryCount(id: bigint, chain: Pick<ChainAdapter,
   if (hint?.block !== undefined && chain.getContextGraphKCCountAtBlock) {
     const block = Math.max(head ?? 0, hint.block);
     const count = Number(await (hint.blockHash
-      ? chain.getContextGraphKCCountAtBlock(id, block, { height: hint.block, hash: hint.blockHash })
+      ? chain.getContextGraphKCCountAtBlock(id, block, {
+          height: hint.block, hash: hint.blockHash,
+          ...(hint.replay && head !== undefined && head >= hint.block + depth ? { replay: hint.replay } : {}),
+        })
       : chain.getContextGraphKCCountAtBlock(id, block)));
     const previous = hint.inventory;
     if (previous && count < previous.count) {
@@ -32,6 +35,24 @@ export async function readVmInventoryCount(id: bigint, chain: Pick<ChainAdapter,
   return { count, block: undefined };
 }
 
+type Coverage = 'unanchored' | 'pinned' | 'asset-observed' | 'pending';
+
+export async function registrationCoverage(
+  id: bigint, hint: Registration, count: number, block: number | undefined, hints: VmRegistrationHints,
+  read?: (index: bigint) => Promise<bigint>,
+): Promise<Coverage> {
+  if (hint.block === undefined) return 'unanchored';
+  if (block !== undefined) return 'pinned';
+  if (!count || !read || hint.kaId === undefined) return 'pending';
+  const end = hints.scanEnd(id, count);
+  const floor = Math.max(0, end - 8);
+  for (let j = end; j > floor; j--) {
+    if (await read(BigInt(j - 1)) === hint.kaId) return 'asset-observed';
+  }
+  hints.scanned(id, hint, floor);
+  return 'pending';
+}
+
 interface InventoryContext {
   id: bigint;
   localId: string;
@@ -45,7 +66,7 @@ interface InventoryContext {
 /** One resolved target owns both the tip sample and the registration revision.
  * The caller acknowledges only after materialization and watermark commit. */
 export class VmInventoryPass {
-  private observed?: { hint: Registration; covered: boolean };
+  private observed?: { hint: Registration; coverage: Coverage };
   private sampled?: number;
 
   constructor(private readonly context: InventoryContext) {}
@@ -73,22 +94,22 @@ export class VmInventoryPass {
     }
     hints?.recordCount(id, hint, count, block);
     if (hint && hints) {
-      const covered = hint.block === undefined || block !== undefined || (!!chain.getContextGraphKCAt
-        && await hints.legacyCovered(id, hint, count, async index => {
+      const coverage = await registrationCoverage(id, hint, count, block, hints,
+        chain.getContextGraphKCAt ? async index => {
           fence();
           return chain.getContextGraphKCAt!(id, index);
-        }));
+        } : undefined);
       fence();
-      this.observed = { hint, covered };
+      this.observed = { hint, coverage };
     }
     return count;
   }
 
-  committed(): void {
+  committed(current: boolean): void {
     if (!this.observed) return;
     const { hints, id } = this.context;
-    const { hint, covered } = this.observed;
-    if (covered) hints?.acknowledge(id, hint);
+    const { hint, coverage } = this.observed;
+    if (current && coverage !== 'pending') hints?.acknowledge(id, hint);
     else hints?.reoffer(id, hint);
   }
 }

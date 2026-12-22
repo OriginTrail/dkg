@@ -457,6 +457,23 @@ it('keeps newer registration evidence across an older pinned read and a failed p
   expect(await count()).toBe(3);
 });
 
+it('permits a lower replay only for the same asset after the orphan height has confirmation depth', async () => {
+  const hints = new VmRegistrationHints(1);
+  hints.observe('42', 101, 'ui', { kaId: 7n, blockHash: '0xaaa' });
+  hints.observe('42', 100, 'ui', { kaId: 7n, blockHash: '0xbbb' });
+  let head = 105;
+  const count = vi.fn(async (_id: bigint, _height: number, anchor?: { replay?: { height: number; hash: string } }) => {
+    if (anchor?.replay?.hash !== '0xbbb') throw new Error('unconfirmed');
+    return 6n;
+  });
+  const read = () => readVmInventoryCount(42n, { getContextGraphKCCountAtBlock: count }, hints.lookup(42n), 5, async () => head);
+  await expect(read()).rejects.toThrow('unconfirmed');
+  expect(hints.lookup(42n)?.block).toBe(101);
+  head++;
+  expect((await read()).count).toBe(6);
+  expect(count).toHaveBeenLastCalledWith(42n, 106, { height: 101, hash: '0xaaa', replay: { height: 100, hash: '0xbbb' } });
+});
+
 it('keeps an observed registration when an equal-height provider is on another fork', async () => {
   const chain = new MockChainAdapter();
   let canonical = false;
@@ -487,9 +504,9 @@ it('keeps an observed registration when an equal-height provider is on another f
   } finally { await runtime.close(); await agent.stop(); }
 });
 
-it('retries a stale count equal to the watermark until the chain covers the registration', async () => {
+it.each([0n, 1n])('retries a stale count %s at or below the watermark until covered', async stale => {
   const chain = new MockChainAdapter();
-  let head = 99, observed = 1n;
+  let head = 99, observed = stale;
   const count = vi.fn(async () => observed);
   // Exercise the fallback for adapters that have no block-pinned count method.
   Object.assign(chain, { getBlockNumber: async () => head, getContextGraphKCCount: count,
@@ -512,6 +529,9 @@ it('retries a stale count equal to the watermark until the chain covers the regi
     await runtime.waitForIdle();
     expect(count).toHaveBeenCalledTimes(2);
     expect(ordinal).not.toHaveBeenCalled();
+    state.scheduleVmReconcileSweep();
+    await runtime.waitForIdle();
+    expect(count).toHaveBeenCalledTimes(3);
     // The independent head is current, while the count endpoint still lags.
     observed = 2n;
     state.scheduleVmReconcileSweep();
@@ -520,7 +540,7 @@ it('retries a stale count equal to the watermark until the chain covers the regi
     expect(ordinal).toHaveBeenCalledOnce();
     state.scheduleVmReconcileSweep();
     await runtime.waitForIdle();
-    expect(count).toHaveBeenCalledTimes(3);
+    expect(count).toHaveBeenCalledTimes(4);
   } finally { await runtime.close(); await agent.stop(); }
 });
 
@@ -576,7 +596,8 @@ it('reconciles an on-demand registration replacing an already scanned live block
   const chain = new MockChainAdapter();
   let head = 10;
   Object.assign(chain, { getBlockNumber: async () => head });
-  const count = vi.spyOn(chain, 'getContextGraphKCCountAtBlock').mockResolvedValue(1n);
+  const count = vi.spyOn(chain, 'getContextGraphKCCountAtBlock')
+    .mockRejectedValueOnce(new Error('registration block changed')).mockResolvedValue(1n);
   const agent = await DKGAgent.create({ name: 'Replacement', listenHost: '127.0.0.1', chainAdapter: chain,
     rfc64CatalogActivation: { enabled: false } });
   const state = agent as unknown as TimerInternals & { chainPoller: { waitForCurrentPoll(): Promise<void>; poll(): Promise<void> } };
@@ -589,7 +610,7 @@ it('reconciles an on-demand registration replacing an already scanned live block
     await agent.start();
     await state.chainPoller.waitForCurrentPoll();
     expect(count).not.toHaveBeenCalled();
-    chain.__emitKARegisteredToContextGraph(42n, 3n);
+    chain.__emitKARegisteredToContextGraph(42n, 3n, '0xABC');
     head++;
     const now = Date.now();
     const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 60_000);
@@ -597,6 +618,11 @@ it('reconciles an on-demand registration replacing an already scanned live block
     await state.vmReconcileScheduling!.waitForIdle();
     expect(intake).toHaveBeenCalledOnce();
     expect(intake.mock.calls[0]![4]).toBeLessThanOrEqual(10);
+    expect(count).toHaveBeenCalledWith(42n, head, { height: intake.mock.calls[0]![4], hash: '0xabc' });
+    expect(ordinal).not.toHaveBeenCalled();
+    expect(sub.lastReconciledOrdinal).toBe(0);
+    state.scheduleVmReconcileSweep();
+    await state.vmReconcileScheduling!.waitForIdle();
     expect(ordinal).toHaveBeenCalledOnce();
     expect(sub.lastReconciledOrdinal).toBe(1);
   } finally { await agent.stop(); vi.restoreAllMocks(); }
