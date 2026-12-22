@@ -75,14 +75,14 @@ export function resetPeerSyncSessionForTest(
   const internalAgent = agent as unknown as {
     createSyncOnConnectPeerJobRunner: (
       peerId: string,
-      options?: Record<string, never>,
+      options?: { continuation?: boolean },
       session?: PeerSyncSession,
     ) => SyncOnConnectPeerJobRunner<Readonly<Rfc64AuthorizedSwmRecoveryPlanV1>>;
   };
   const session = new PeerSyncSession({
-    createJob: (remotePeer, owningSession) => internalAgent.createSyncOnConnectPeerJobRunner(
+    createJob: (remotePeer, owningSession, continuation) => internalAgent.createSyncOnConnectPeerJobRunner(
       remotePeer,
-      {},
+      { continuation },
       owningSession,
     ),
     onInternalError: () => undefined,
@@ -105,7 +105,10 @@ export function installPeerSyncSessionSchedulerForTest(
   callbacks: SyncOnConnectPeerSchedulerCallbacks<Readonly<Rfc64AuthorizedSwmRecoveryPlanV1>>,
 ): PeerSyncSession {
   const previous = agent.peerSyncSession;
-  const session = new PeerSyncSession(callbacks);
+  const session = new PeerSyncSession({
+    createJob: (peer, _session, continuation) => callbacks.createJob(peer, continuation),
+    onInternalError: callbacks.onInternalError,
+  });
   previous.close();
   agent.peerSyncSession = session;
   return session;

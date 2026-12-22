@@ -34,10 +34,14 @@ interface SelectedLane<SelectedPlan> {
 
 type PendingLane<SelectedPlan> = OrdinaryLane | SelectedLane<SelectedPlan>;
 
+interface PendingWork<SelectedPlan> {
+  selected: SelectedLane<SelectedPlan> | null;
+  ordinary: OrdinaryLane | null;
+}
+
 interface PeerJob<SelectedPlan> {
-  currentLane: PendingLane<SelectedPlan>['kind'] | null;
-  pendingSelected: SelectedLane<SelectedPlan> | null;
-  pendingOrdinary: OrdinaryLane | null;
+  readonly pending: PendingWork<SelectedPlan>;
+  readonly continuation: boolean;
   /** Graphs this job's ordinary passes have claimed so far. */
   startedOrdinaryScope: SyncOnConnectGraphScope;
   runner: SyncOnConnectPeerJobRunner<SelectedPlan> | null;
@@ -61,7 +65,7 @@ export interface SyncOnConnectPeerJobRunner<SelectedPlan> {
 export interface SyncOnConnectPeerSchedulerCallbacks<SelectedPlan> {
   /** One runner owns every phase and the combined outcome for one peer job. */
   readonly createJob: (
-    remotePeer: string,
+    remotePeer: string, continuation?: boolean,
   ) => SyncOnConnectPeerJobRunner<SelectedPlan>;
   /** Observe contained scheduler/consumer failures without breaking cleanup. */
   readonly onInternalError: (
@@ -135,19 +139,19 @@ export class SyncOnConnectPeerScheduler<SelectedPlan> {
     // connection. Do not let that repeat widen or take over a queued catch-up.
     if (source === 'connect'
       && syncOnConnectGraphScopeCovers(existing.startedOrdinaryScope, contextGraphIds)) return false;
-    const pending = existing.pendingOrdinary;
+    const pending = existing.pending.ordinary;
     if (pending !== null) {
       const widened = widenSyncOnConnectGraphScope(pending.contextGraphIds, contextGraphIds);
       if (widened === pending.contextGraphIds) return false;
       // A whole-scope request owns the widened pass and its error reporting.
-      existing.pendingOrdinary = {
+      existing.pending.ordinary = {
         kind: 'ordinary',
         handleSyncError: contextGraphIds === null ? handleSyncError : pending.handleSyncError,
         contextGraphIds: widened,
       };
       return true;
     }
-    existing.pendingOrdinary = {
+    existing.pending.ordinary = {
       kind: 'ordinary',
       handleSyncError,
       contextGraphIds,
@@ -172,7 +176,7 @@ export class SyncOnConnectPeerScheduler<SelectedPlan> {
       this.schedule(remotePeer, lane, delayMs);
       return true;
     }
-    existing.pendingSelected = lane;
+    existing.pending.selected = lane;
     return true;
   }
 
@@ -181,18 +185,14 @@ export class SyncOnConnectPeerScheduler<SelectedPlan> {
     lane: PendingLane<SelectedPlan>,
     delayMs: number,
   ): void {
-    const job: PeerJob<SelectedPlan> = {
-      currentLane: null,
-      pendingSelected: lane.kind === 'selected' ? lane : null,
-      pendingOrdinary: lane.kind === 'ordinary' ? lane : null,
-      startedOrdinaryScope: new Set(),
-      runner: null,
-      timer: null,
-    };
-    this.arm(remotePeer, job, delayMs);
+    this.arm(remotePeer, {
+      selected: lane.kind === 'selected' ? lane : null,
+      ordinary: lane.kind === 'ordinary' ? lane : null,
+    }, delayMs, false);
   }
 
-  private arm(remotePeer: string, job: PeerJob<SelectedPlan>, delayMs: number): void {
+  private arm(remotePeer: string, pending: PendingWork<SelectedPlan>, delayMs: number, continuation: boolean): void {
+    const job: PeerJob<SelectedPlan> = { pending, continuation, runner: null, timer: null, startedOrdinaryScope: new Set() };
     this.jobs.set(remotePeer, job);
     job.timer = setTimeout(() => {
       job.timer = null;
@@ -210,7 +210,7 @@ export class SyncOnConnectPeerScheduler<SelectedPlan> {
       let lane = this.claimNext(job);
       if (lane === null) return;
       try {
-        runner = job.runner ??= this.callbacks.createJob(remotePeer);
+        runner = job.runner = this.callbacks.createJob(remotePeer, job.continuation);
       } catch (error: unknown) {
         // Construction owns the whole accepted peer job, not just the lane
         // claimed first. Snapshot and fail every accepted lane before
@@ -261,14 +261,12 @@ export class SyncOnConnectPeerScheduler<SelectedPlan> {
               'lane-error-handler',
             );
           }
-        } finally {
-          if (this.jobs.get(remotePeer) === job) job.currentLane = null;
         }
         if (this.jobs.get(remotePeer) !== job) return;
         // Transfer both pending slots before finish() can enqueue reentrantly.
         // The next turn runs only after this runner commits retry accounting.
-        if (++passes === MAX_PASSES_PER_JOB && (job.pendingOrdinary || job.pendingSelected)) {
-          this.arm(remotePeer, { ...job, runner: null, startedOrdinaryScope: new Set() }, 0);
+        if (++passes === MAX_PASSES_PER_JOB && (job.pending.ordinary || job.pending.selected)) {
+          this.arm(remotePeer, job.pending, 0, true);
           return;
         }
         lane = this.claimNext(job);
@@ -304,20 +302,18 @@ export class SyncOnConnectPeerScheduler<SelectedPlan> {
   }
 
   private claimNext(job: PeerJob<SelectedPlan>): PendingLane<SelectedPlan> | null {
-    if (job.pendingSelected !== null) {
-      const selected = job.pendingSelected;
-      job.pendingSelected = null;
-      job.currentLane = 'selected';
+    if (job.pending.selected !== null) {
+      const selected = job.pending.selected;
+      job.pending.selected = null;
       return selected;
     }
-    if (job.pendingOrdinary !== null) {
-      const ordinary = job.pendingOrdinary;
-      job.pendingOrdinary = null;
+    if (job.pending.ordinary !== null) {
+      const ordinary = job.pending.ordinary;
+      job.pending.ordinary = null;
       job.startedOrdinaryScope = widenSyncOnConnectGraphScope(
         job.startedOrdinaryScope,
         ordinary.contextGraphIds,
       );
-      job.currentLane = 'ordinary';
       return ordinary;
     }
     return null;

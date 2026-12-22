@@ -260,6 +260,58 @@ describe('peer sync session lifecycle', () => {
     } finally { await f.close(); }
   });
 
+  it('carries accepted work through a three-pass retry commit without losing either slot', async () => {
+    const f = await createPeerEventFixture();
+    try {
+      vi.spyOn(f.agent.networkAdmissionCoordinator, 'isAcceptedPeer').mockReturnValue(true);
+      vi.spyOn(f.agent, 'isPeerConnectedForSyncBackoff').mockReturnValue(true);
+      vi.spyOn(f.agent, 'getSyncReconcilerProbe').mockResolvedValue(PROBE);
+      const order: string[] = [];
+      const errors = vi.fn();
+      const queue = (id: string) => f.agent.queueSyncFromPeerOnConnect(f.peerId, errors, 0,
+        { authorityCatchup: { contextGraphIds: new Set([id]) } });
+      const plan = { kind: 'rfc64-authorized-swm-recovery-v1', providerPeerId: f.peerId,
+        targets: [{ contextGraphId: 'exact', lane: 'selected-public' }] } as const;
+      const admissions: boolean[] = [];
+      let observedBackoff = false;
+      vi.spyOn(f.agent, 'trySelectedSwmRetryFromPeer').mockImplementation(async (_id, account, _source, exact) => {
+        observedBackoff = !!f.state.session.snapshot(f.peerId).backoff;
+        order.push(exact?.targets[0]?.contextGraphId ?? 'unexpected');
+        account?.({ reconcilerDisposition: 'clear', fresh: false, progress: false });
+        return 'synced';
+      });
+      vi.spyOn(f.agent, 'trySyncFromPeer').mockImplementation(async (_id, account, _source, ids) => {
+        order.push([...(ids ?? [])].join(','));
+        if (order.length <= 3) admissions.push(queue(String(order.length + 1)));
+        if (order.length === 3) admissions.push(f.agent.queueSyncFromPeerOnConnect(f.peerId, errors, 0, { rfc64RecoveryPlan: plan }));
+        account?.({ reconcilerDisposition: order.length === 1 ? 'retry' : 'clear', fresh: false, progress: false });
+        return 'synced';
+      });
+      expect(queue('1')).toBe(true);
+      await vi.waitFor(() => expect(f.agent.getSyncOnConnectPeerScheduler().size).toBe(0));
+      expect(admissions).toEqual([true, true, true, true]);
+      expect(errors).not.toHaveBeenCalled();
+      expect(observedBackoff).toBe(true);
+      expect(order).toEqual(['1', '2', '3', 'exact', '4']);
+    } finally { await f.close(); }
+  });
+
+  it('allows authority to override peer backoff for an exact plan but retains its own cooldown', async () => {
+    const f = await createPeerEventFixture();
+    try {
+      vi.spyOn(f.agent.networkAdmissionCoordinator, 'isAcceptedPeer').mockReturnValue(true);
+      const plan = { kind: 'rfc64-authorized-swm-recovery-v1', providerPeerId: f.peerId,
+        targets: [{ contextGraphId: 'exact', lane: 'selected-public' }] } as const;
+      f.state.session.recordBackoff(f.peerId, { failures: 2, nextRetryAt: Date.now() + 60_000, ...PROBE });
+      const exact = { rfc64RecoveryPlan: plan };
+      const combined = { ...exact, authorityCatchup: { contextGraphIds: null } };
+      expect(f.agent.queueSyncFromPeerOnConnect(f.peerId, vi.fn(), 60_000, exact)).toBe(false);
+      expect(f.agent.queueSyncFromPeerOnConnect(f.peerId, vi.fn(), 60_000, combined)).toBe(true);
+      expect(f.state.session.snapshot(f.peerId).backoff).toBeUndefined();
+      expect(f.agent.queueSyncFromPeerOnConnect(f.peerId, vi.fn(), 60_000, combined)).toBe(false);
+    } finally { await f.close(); }
+  });
+
   it('runs a graph-scoped authority catch-up without holding off the next whole-scope pass', async () => {
     const f = await createPeerEventFixture();
     try {

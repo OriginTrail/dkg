@@ -49,6 +49,21 @@ describe('sync-on-connect graph scope', () => {
     })).toEqual({ reconcilerDisposition: 'defer', fresh: false, progress: false });
   });
 
+  it('keeps the original quiet deadline for duplicate arrivals', async () => {
+    vi.useFakeTimers();
+    const batches: string[][] = [];
+    const batch = new AuthorityAcceptedCatchupBatch(3_000, ids => batches.push([...ids]));
+    try {
+      batch.add('a');
+      await vi.advanceTimersByTimeAsync(2_000);
+      batch.add('a');
+      await vi.advanceTimersByTimeAsync(999);
+      expect(batches).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(batches).toEqual([['a']]);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('flushes accepted authority during continuous discovery and starts a fresh window', async () => {
     vi.useFakeTimers();
     const batches: string[][] = [];

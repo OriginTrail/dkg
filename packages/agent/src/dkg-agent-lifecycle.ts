@@ -1567,7 +1567,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // can enqueue recovery. Connection listeners below retain this same session.
     this.peerSyncSession.close();
     const peerEvents = new PeerSyncSession({
-      createJob: (remotePeer, session) => this.createSyncOnConnectPeerJobRunner(remotePeer, {}, session),
+      createJob: (remotePeer, session, continuation) => this.createSyncOnConnectPeerJobRunner(remotePeer, { continuation }, session),
       onInternalError: (remotePeer, error, stage, session) => {
         if (!session.checkpoint()) return;
         const detail = error instanceof Error ? error.message : String(error);
@@ -3790,6 +3790,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     remotePeer: string,
     options: Readonly<{
       initialProbe?: SyncReconcilerProbe;
+      continuation?: boolean;
       source?: SyncAdmissionSource;
     }> = {},
     session: PeerSyncSession = this.peerSyncSession,
@@ -3798,18 +3799,16 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     SyncReconcilerProbe
   > {
     const source = options.source ?? 'on-connect';
-    const jobAdmittedByInitialProbe = options.initialProbe !== undefined;
+    const alreadyAdmitted = options.initialProbe !== undefined || options.continuation === true;
     const automaticSelectedContextGraphIds = syncOnConnectEnabled(this.config)
       && (this.config.syncSharedMemoryOnConnect ?? true)
       ? this.selectedSwmBootstrapContextGraphIdsForPeer(remotePeer)
       : [];
     return new ReconciledSyncOnConnectPeerJobRunner({
       acquireProbe: async () => {
-        // A supplied probe means the reconciler already admitted this whole
-        // peer-job transaction. Refresh later phase probes, but do not let the
-        // backoff that was explicitly bypassed suppress its invariant ordinary
-        // phase after optional selected work consumes the initial probe.
-        if (!jobAdmittedByInitialProbe) {
+        // Refresh the probe, but keep admission for phases and pending work
+        // accepted before the preceding runner committed peer backoff.
+        if (!alreadyAdmitted) {
           const backoff = session.backoffFor(remotePeer);
           if (backoff && Date.now() < backoff.nextRetryAt) return null;
         }
@@ -3876,9 +3875,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     if (!this.peerSyncSession.checkpoint()) return false;
     const syncTiming = this.config.syncReconcilerTiming;
     const work: PeerSyncWork = options.rfc64RecoveryPlan !== undefined
-      ? { kind: 'exact', plan: options.rfc64RecoveryPlan }
+      ? { kind: 'exact', plan: options.rfc64RecoveryPlan, authorityChanged: !!options.authorityCatchup }
       : options.selectedSwmRetry && this.selectedSwmBootstrapAdmission.isRetryRequired(remotePeer)
-        ? { kind: 'selected' }
+        ? { kind: 'selected', authorityChanged: !!options.authorityCatchup }
         : options.authorityCatchup ? { kind: 'authority', contextGraphIds: options.authorityCatchup.contextGraphIds }
           : { kind: 'connect' };
     if (!syncOnConnectEnabled(this.config) && work.kind !== 'selected' && work.kind !== 'exact') return false;

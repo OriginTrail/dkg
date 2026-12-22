@@ -20,14 +20,14 @@ type RecoveryPlan = Readonly<Rfc64AuthorizedSwmRecoveryPlanV1>;
 export type PeerSyncWork =
   | { kind: 'connect' }
   | { kind: 'authority'; contextGraphIds: import('./on-connect/graph-scope.js').SyncOnConnectGraphScope }
-  | { kind: 'selected' }
-  | { kind: 'exact'; plan: RecoveryPlan };
+  | { kind: 'selected'; authorityChanged?: boolean }
+  | { kind: 'exact'; plan: RecoveryPlan; authorityChanged?: boolean };
 
 export interface PeerSyncSessionCallbacks {
   /** The constructed session is supplied explicitly when the lazy job is created. */
   readonly createJob: (
     remotePeer: string,
-    session: PeerSyncSession,
+    session: PeerSyncSession, continuation?: boolean,
   ) => SyncOnConnectPeerJobRunner<RecoveryPlan>;
   readonly onInternalError: (
     remotePeer: string,
@@ -64,7 +64,9 @@ export class PeerSyncSession extends PeerEventLifetime implements PeerSyncLease 
   getScheduler(): SyncOnConnectPeerScheduler<RecoveryPlan> {
     if (this.scheduler === null) {
       this.scheduler = new SyncOnConnectPeerScheduler({
-        createJob: (remotePeer) => this.schedulerCallbacks.createJob(remotePeer, this),
+        createJob: (remotePeer, continuation) => continuation
+          ? this.schedulerCallbacks.createJob(remotePeer, this, true)
+          : this.schedulerCallbacks.createJob(remotePeer, this),
         onInternalError: (remotePeer, error, stage) => (
           this.schedulerCallbacks.onInternalError(remotePeer, error, stage, this)
         ),
@@ -102,53 +104,31 @@ export class PeerSyncSession extends PeerEventLifetime implements PeerSyncLease 
   }): boolean {
     if (!this.checkpoint()) return false;
     const { remotePeer, work, handleSyncError, now, disconnectBoundary, delayMs, stalenessThresholdMs } = input;
-    const authorityScopeChanged = work.kind === 'authority';
-    const selectedSwmRetryRequired = work.kind === 'selected' || work.kind === 'exact';
-    const exactRecoveryPlan = work.kind === 'exact' ? work.plan : undefined;
-    if (authorityScopeChanged) this.clearBackoff(remotePeer);
-    const admissionState = this.admissionState(remotePeer);
-    const { lastExactQueued } = admissionState;
-    if (
-      exactRecoveryPlan !== undefined
-      && lastExactQueued > disconnectBoundary
-      && now - lastExactQueued < CATCHUP_ON_CONNECT_COOLDOWN_MS
-    ) {
-      return false;
-    }
-    const { lastSuccessfulSync } = admissionState;
-    if (
-      !selectedSwmRetryRequired &&
-      !authorityScopeChanged &&
-      lastSuccessfulSync != null &&
-      lastSuccessfulSync > disconnectBoundary &&
-      now - lastSuccessfulSync < stalenessThresholdMs
-    ) {
-      return false;
-    }
-
+    const { lastExactQueued, lastSuccessfulSync, lastQueued, backoff } = this.admissionState(remotePeer);
+    const authority = work.kind === 'authority' || (work.kind !== 'connect' && work.authorityChanged === true);
+    if (work.kind === 'exact' && lastExactQueued > disconnectBoundary
+      && now - lastExactQueued < CATCHUP_ON_CONNECT_COOLDOWN_MS) return false;
+    if (work.kind === 'connect' && lastSuccessfulSync != null && lastSuccessfulSync > disconnectBoundary
+      && now - lastSuccessfulSync < stalenessThresholdMs) return false;
     const scheduler = this.getScheduler();
     const active = scheduler.has(remotePeer);
-    if (active) {
-      if (selectedSwmRetryRequired && exactRecoveryPlan === undefined) return false;
-    } else if (!authorityScopeChanged) {
-      const { lastQueued, backoff } = admissionState;
-      // Exact post-catalog recovery uses the dedicated cooldown above.
-      if (exactRecoveryPlan === undefined && lastQueued > disconnectBoundary
+    if (active && work.kind === 'selected') return false;
+    if (!active && !authority) {
+      if (work.kind !== 'exact' && lastQueued > disconnectBoundary
         && now - lastQueued < CATCHUP_ON_CONNECT_COOLDOWN_MS) return false;
       if (backoff && now < backoff.nextRetryAt) return false;
     }
-
-    const enqueued = selectedSwmRetryRequired
-      ? scheduler.enqueueSelected(remotePeer, handleSyncError, delayMs, exactRecoveryPlan)
-      : work.kind === 'authority'
-        ? scheduler.enqueueAuthority(remotePeer, handleSyncError, delayMs, work.contextGraphIds)
-        : scheduler.enqueueOrdinary(remotePeer, handleSyncError, delayMs);
+    const enqueued = work.kind === 'authority'
+      ? scheduler.enqueueAuthority(remotePeer, handleSyncError, delayMs, work.contextGraphIds)
+      : work.kind === 'connect'
+        ? scheduler.enqueueOrdinary(remotePeer, handleSyncError, delayMs)
+        : scheduler.enqueueSelected(remotePeer, handleSyncError, delayMs, work.kind === 'exact' ? work.plan : undefined);
     if (!enqueued) return false;
+    if (authority) this.clearBackoff(remotePeer);
     if (active) {
-      if (exactRecoveryPlan !== undefined) this.recordExactQueued(remotePeer, now);
+      if (work.kind === 'exact') this.recordExactQueued(remotePeer, now);
     } else if (work.kind !== 'authority' || work.contextGraphIds === null) {
-      // A scoped pass must not delay a subsequent whole-peer pass.
-      this.recordQueued(remotePeer, now, exactRecoveryPlan !== undefined);
+      this.recordQueued(remotePeer, now, work.kind === 'exact');
     }
     return true;
   }

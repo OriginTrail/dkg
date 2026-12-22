@@ -458,24 +458,47 @@ describe('sync-on-connect per-peer scheduler', () => {
     await vi.waitFor(() => expect(runOrdinary).toHaveBeenCalledWith(ids));
   });
 
-  it('commits accounting while authority keeps arriving and continues on the next turn', async () => {
+  it.each([true, false])('hands accepted lanes to a fresh runner after accounting (cancel=%s)', async cancel => {
     vi.useFakeTimers();
     const events: string[] = [];
     const ids = new Set(['cg-a']);
-    let passes = 0;
-    const scheduler = createScheduler({
-      runSelected: async () => undefined,
-      runOrdinary: async scope => {
-        expect(scope).toEqual(ids);
-        events.push(`run-${++passes}`);
-        if (passes < 5) scheduler.enqueueAuthority(PEER, vi.fn(), 0, ids);
+    let next = 0;
+    const scheduler: SyncOnConnectPeerScheduler<string> = new SyncOnConnectPeerScheduler<string>({
+      createJob(_peer, continuation) {
+        const id = ++next;
+        let finished = false;
+        let passes = 0;
+        events.push(`start-${id}-${continuation}`);
+        return {
+          async runAutomaticSelectedThenOrdinary(scope) {
+            events.push(`ordinary-${id}-${finished}-${[...(scope ?? [])].join(',')}`);
+            if (id === 1 && ++passes <= 3) {
+              scheduler.enqueueAuthority(PEER, vi.fn(), 0, ids);
+              if (passes === 3) scheduler.enqueueSelected(PEER, vi.fn(), 0, 'exact');
+            }
+            return 'synced';
+          },
+          async runSelected(plan) { events.push(`selected-${id}-${finished}-${plan}`); return 'synced'; },
+          cancel() { events.push(`cancel-${id}`); },
+          finish() {
+            events.push(`finish-${id}-${finished}`);
+            finished = true;
+            if (id === 1) scheduler.enqueueAuthority(PEER, vi.fn(), 0, new Set(['cg-b']));
+          },
+        };
       },
-      finish: () => { events.push('account'); },
+      onInternalError: () => { events.push('error'); },
     });
     try {
       scheduler.enqueueAuthority(PEER, vi.fn(), 0, ids);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(events).toEqual(['start-1-false', ...Array(3).fill('ordinary-1-false-cg-a'), 'finish-1-false']);
+      expect(scheduler.size).toBe(1);
+      if (cancel) scheduler.clear(PEER);
       await vi.runAllTimersAsync();
-      expect(events).toEqual(['run-1', 'run-2', 'run-3', 'account', 'run-4', 'run-5', 'account']);
+      expect(events.slice(5)).toEqual(cancel ? [] : [
+        'start-2-true', 'selected-2-false-exact', 'ordinary-2-false-cg-a,cg-b', 'finish-2-false',
+      ]);
       expect(scheduler.size).toBe(0);
     } finally { vi.useRealTimers(); }
   });
