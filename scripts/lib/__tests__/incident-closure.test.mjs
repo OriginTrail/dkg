@@ -51,6 +51,24 @@ test('changed production bytes invalidate a formerly passing mutation proof', t 
 });
 
 
+test('the GH-3502 receipt covers the previous owner and its seeded follower', t => {
+  const row = records.find(record => record.id === 'GH-3502');
+  const receipt = JSON.parse(fs.readFileSync(path.join(root, row.proof.file), 'utf8'));
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'incident-restart-'));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  for (const file of [row.proof.file, receipt.production.file, receipt.test.file]) {
+    fs.mkdirSync(path.dirname(path.join(scratch, file)), { recursive: true });
+    fs.copyFileSync(path.join(root, file), path.join(scratch, file));
+  }
+  const file = path.join(scratch, receipt.test.file);
+  const source = fs.readFileSync(file, 'utf8');
+  const changed = source.replace('sharedMemoryFollowersOf(previous).note(CONTEXT_GRAPH_ID, requester.peerId);', '');
+  assert.notEqual(source, changed);
+  fs.writeFileSync(file, changed);
+  assert.throws(() => validateIncidentClosure(scratch, [row], inventory, options),
+    error => error.message.includes('stale incident evidence: ' + receipt.test.file));
+});
+
 test('undiscovered and ambiguous detector names cannot close an incident', () => {
   assert.throws(() => validateIncidentClosure(root, records, inventory, { ...options, discover: () => [] }), /executable detector/);
   assert.throws(() => validateIncidentClosure(root, records, inventory, { ...options, discover: () => [...discover(), ...discover()] }), /executable detector/);

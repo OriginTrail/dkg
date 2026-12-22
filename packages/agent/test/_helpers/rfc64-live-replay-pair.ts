@@ -7,12 +7,17 @@ import { createRfc64RolloutAgentHarness, rfc64RolloutActivation } from './rfc64-
 export async function liveReplayPair({
   responderActivation = rfc64RolloutActivation('catalog'),
   requesterActivation = rfc64RolloutActivation('catalog'),
-  beforeRestart,
 }: {
   responderActivation?: ReturnType<typeof rfc64RolloutActivation>;
   requesterActivation?: ReturnType<typeof rfc64RolloutActivation>;
-  beforeRestart?: (previous: DKGAgent, requester: DKGAgent) => void;
 } = {}) {
+  const { startAgent } = replayHarness();
+  const requester = await startAgent({ name: 'replay-requester', activation: requesterActivation });
+  const responder = await startAgent({ name: 'replay-responder', activation: responderActivation });
+  return admittedReplayPair(responder, requester);
+}
+
+export function replayHarness() {
   const { startAgent, stopAgent, cleanup } = createRfc64RolloutAgentHarness();
   const nodes: DKGAgent['node']['libp2p'][] = [];
   onTestFinished(async () => {
@@ -21,15 +26,18 @@ export async function liveReplayPair({
       for (const node of nodes) expect(node.status).toBe('stopped');
     } finally { vi.restoreAllMocks(); }
   });
-  const requester = await startAgent({ name: 'replay-requester', activation: requesterActivation });
-  if (beforeRestart) {
-    const previous = await startAgent({ name: 'previous-responder', activation: responderActivation });
-    beforeRestart(previous, requester);
-    await stopAgent(previous);
-  }
-  const responder = await startAgent({ name: 'replay-responder', activation: responderActivation });
+  return {
+    stopAgent,
+    async startAgent(options: Parameters<typeof startAgent>[0]) {
+      const agent = await startAgent(options);
+      nodes.push(agent.node.libp2p);
+      return agent;
+    },
+  };
+}
+
+export function admittedReplayPair(responder: DKGAgent, requester: DKGAgent) {
   for (const agent of [responder, requester]) {
-    nodes.push(agent.node.libp2p);
     vi.spyOn(agent.networkAdmissionCoordinator, 'isAcceptedPeer').mockReturnValue(true);
     vi.spyOn(agent.networkAdmissionCoordinator, 'isRejectedPeer').mockReturnValue(false);
   }

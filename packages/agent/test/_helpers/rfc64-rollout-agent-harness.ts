@@ -57,16 +57,18 @@ export function rfc64RolloutPolicyEnvelope(ownerAddress: EvmAddressV1 = RFC64_RO
 export function rfc64RolloutActivation(
   mode: 'legacy' | 'shadow' | 'catalog',
   killSwitch = false,
+  policies?: readonly ReturnType<typeof rfc64RolloutPolicyEnvelope>[],
 ): Rfc64PublicCatalogActivationInputV1 {
+  const envelopes = policies ?? [rfc64RolloutPolicyEnvelope()];
   return {
     deploymentProfile: RFC64_ROLLOUT_DEPLOYMENT,
     rollout: {
       killSwitch,
-      contextGraphModes: { [RFC64_ROLLOUT_CONTEXT_GRAPH_ID]: mode },
+      contextGraphModes: Object.fromEntries(envelopes.map(({ payload }) => [payload.contextGraphId, mode])),
     },
     bootstrap: {
-      acceptedPublicPolicies: [{ policyEnvelope: rfc64RolloutPolicyEnvelope(), targets: [] }],
-      retryIntervalMs: 1_000,
+      acceptedPublicPolicies: envelopes.map(policyEnvelope => ({ policyEnvelope, targets: [] })),
+      ...(policies === undefined ? { retryIntervalMs: 1_000 } : {}),
     },
   };
 }

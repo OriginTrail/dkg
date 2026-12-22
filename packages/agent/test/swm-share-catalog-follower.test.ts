@@ -77,15 +77,9 @@ const otherGraph = `${contextGraphId}-unrequested`;
 
 function publicGraphs() {
   assertContextGraphIdV1(otherGraph);
-  const activation = rfc64RolloutActivation('catalog');
-  return {
-    ...activation,
-    rollout: { ...activation.rollout, contextGraphModes: { [contextGraphId]: 'catalog', [otherGraph]: 'catalog' } },
-    bootstrap: { acceptedPublicPolicies: [
-      { policyEnvelope: rfc64RolloutPolicyEnvelope(), targets: [] },
-      { policyEnvelope: rfc64RolloutPolicyEnvelope(undefined, otherGraph), targets: [] },
-    ] },
-  } as const;
+  return rfc64RolloutActivation('catalog', false, [
+    rfc64RolloutPolicyEnvelope(), rfc64RolloutPolicyEnvelope(undefined, otherGraph),
+  ]);
 }
 
 async function reportPair(requesterActivation: ReturnType<typeof rfc64RolloutActivation>) {
@@ -171,14 +165,7 @@ it('delivers reports while admitted catalog replay stalls and after its send fai
     await stalled;
     throw new Error('peer unavailable');
   });
-  const enqueue = responder.tryQueueRfc64CatalogHeadReplayV1.bind(responder);
-  const queued = Promise.withResolvers<ReturnType<typeof enqueue>>();
-  vi.spyOn(responder, 'tryQueueRfc64CatalogHeadReplayV1').mockImplementation((peer, scope) => {
-    const admission = enqueue(peer, scope);
-    if (peer === requester.peerId && scope.networkId === networkId && scope.contextGraphId === contextGraphId
-      && scope.policyDigest === accepted.policyDigest) queued.resolve(admission);
-    return admission;
-  });
+  const queued = vi.spyOn(responder, 'tryQueueRfc64CatalogHeadReplayV1');
   const before = await report(contextGraphId, 1);
   expect(before.recipients).toEqual([]);
   expect(await before.applied()).toEqual([]);
@@ -188,8 +175,13 @@ it('delivers reports while admitted catalog replay stalls and after its send fai
     });
     const requesterSettled = vi.fn();
     void replay.then(requesterSettled, requesterSettled);
-    await waitForReplaySend(Promise.all([entered.promise, queued.promise]).then(() => {}), replay);
-    const admission = await queued.promise;
+    await waitForReplaySend(entered.promise, replay);
+    const index = queued.mock.calls.findIndex(([peer, scope]) =>
+      peer === requester.peerId && scope.networkId === networkId && scope.contextGraphId === contextGraphId
+        && scope.policyDigest === accepted.policyDigest);
+    expect(index).toBeGreaterThanOrEqual(0);
+    const result = queued.mock.results[index];
+    const admission = result?.type === 'return' ? result.value : undefined;
     if (admission?.status !== 'admitted') throw new Error('expected admitted replay');
     const completionSettled = vi.fn();
     void admission.completion.then(completionSettled, completionSettled);

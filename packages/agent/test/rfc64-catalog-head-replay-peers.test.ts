@@ -6,7 +6,7 @@
  * replay now; and a peer that gives no answer to this node's own request is
  * said, with its reason, at debug.
  */
-import { liveReplayPair } from './_helpers/rfc64-live-replay-pair.js';
+import { admittedReplayPair, liveReplayPair, replayHarness } from './_helpers/rfc64-live-replay-pair.js';
 import { describe, expect, it, vi } from 'vitest';
 import {
   answerRfc64CatalogHeadReplayRequestV1,
@@ -18,6 +18,7 @@ import { Rfc64PublicCatalogTransportErrorV1 } from '../src/rfc64/public-catalog-
 import {
   RFC64_ROLLOUT_CONTEXT_GRAPH_ID as CONTEXT_GRAPH_ID,
   RFC64_ROLLOUT_NETWORK_ID as NETWORK_ID,
+  rfc64RolloutActivation,
 } from './_helpers/rfc64-rollout-agent-harness.js';
 
 const GRAPH = 'did:example:replay-peers';
@@ -204,9 +205,13 @@ describe('an agent answering a peer\'s replay request it cannot serve now', () =
   });
 
   it('GH-3502: a change before the first replay after an empty owner restart triggers the real notice receiver', async () => {
-    const { requester, responder, connect } = await liveReplayPair({
-      beforeRestart: (previous, member) => sharedMemoryFollowersOf(previous).note(CONTEXT_GRAPH_ID, member.peerId),
-    });
+    const { startAgent, stopAgent } = replayHarness();
+    const requester = await startAgent({ name: 'replay-requester', activation: rfc64RolloutActivation('catalog') });
+    const previous = await startAgent({ name: 'previous-responder', activation: rfc64RolloutActivation('catalog') });
+    sharedMemoryFollowersOf(previous).note(CONTEXT_GRAPH_ID, requester.peerId);
+    await stopAgent(previous);
+    const responder = await startAgent({ name: 'replay-responder', activation: rfc64RolloutActivation('catalog') });
+    const { connect } = admittedReplayPair(responder, requester);
     // Control ownership/policy and the expensive data pull. Replay admission,
     // notifier, real loopback notice transport and receiver dispatch are real.
     vi.spyOn(responder, 'isCuratorOf').mockResolvedValue(true);
