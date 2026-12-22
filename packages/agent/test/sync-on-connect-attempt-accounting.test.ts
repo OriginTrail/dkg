@@ -14,18 +14,20 @@ describe('sync-on-connect structured attempt accounting', () => {
   it('keeps whole-peer and selected retries until their own successful passes', () => {
     const retries = new PeerQueueRetries();
     const entry = (lane: 'selected' | 'ordinary', reconcilerDisposition: 'clear' | 'retry',
-      scope: Set<string> | null = null) => ({ lane, scope, probe: {},
-        outcome: { reconcilerDisposition, fresh: false, progress: false } });
+      scope: Set<string> | null = null) => ({
+        ...(lane === 'ordinary' ? { lane, scope } : { lane, targets: undefined }),
+        probe: {}, outcome: { reconcilerDisposition, fresh: false as const, progress: false },
+      });
     const account = (entries: ReturnType<typeof entry>[]) =>
-      retries.settle(entries, { continuing: false, localFailure: false, coverage: 'whole', selectedPending: false })
-        ?.outcome.reconcilerDisposition === 'defer';
-    account([entry('ordinary', 'retry'), entry('selected', 'retry')]);
-    expect(account([entry('ordinary', 'clear', new Set(['some']))])).toBe(true);
-    expect(account([entry('ordinary', 'clear')])).toBe(true);
-    expect(account([entry('selected', 'clear')])).toBe(false);
-    account([entry('ordinary', 'retry', new Set(['a', 'b']))]);
-    expect(account([entry('ordinary', 'clear', new Set(['a']))])).toBe(true);
-    expect(account([entry('ordinary', 'clear', new Set(['b']))])).toBe(false);
+      retries.settle(entries, { continuing: false, localFailure: false, selectedPending: false })
+        ?.outcome.reconcilerDisposition;
+    expect(account([entry('ordinary', 'retry'), entry('selected', 'retry')])).toBe('retry');
+    expect(account([entry('ordinary', 'clear', new Set(['some']))])).toBe('defer');
+    expect(account([entry('ordinary', 'clear')])).toBe('defer');
+    expect(account([entry('selected', 'clear')])).toBe('clear');
+    expect(account([entry('ordinary', 'retry', new Set(['a', 'b']))])).toBe('retry');
+    expect(account([entry('ordinary', 'clear', new Set(['a']))])).toBe('defer');
+    expect(account([entry('ordinary', 'clear', new Set(['b']))])).toBe('clear');
   });
 
   it('turns callback-free success into one explicit retry result', async () => {

@@ -251,7 +251,7 @@ import {
   SyncOnConnectPeerScheduler,
 } from './sync/on-connect/peer-scheduler.js';
 import {
-  captureSyncOnConnectAttempt,
+  captureSelectedAttempt, captureSyncOnConnectAttempt,
   type SyncReconcilerAttemptOutcome,
 } from './sync/on-connect/attempt-accounting.js';
 import { ReconciledSyncOnConnectPeerJobRunner } from
@@ -1567,7 +1567,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // can enqueue recovery. Connection listeners below retain this same session.
     this.peerSyncSession.close();
     const peerEvents = new PeerSyncSession({
-      createJob: (remotePeer, session, continuation) => this.createSyncOnConnectPeerJobRunner(remotePeer, { continuation }, session),
+      createJob: (remotePeer, session, admission) => this.createSyncOnConnectPeerJobRunner(remotePeer, { admission }, session),
       onInternalError: (remotePeer, error, stage, session) => {
         if (!session.checkpoint()) return;
         const detail = error instanceof Error ? error.message : String(error);
@@ -3790,7 +3790,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     remotePeer: string,
     options: Readonly<{
       initialProbe?: SyncReconcilerProbe;
-      continuation?: boolean;
+      admission?: 'retained';
       source?: SyncAdmissionSource;
     }> = {},
     session: PeerSyncSession = this.peerSyncSession,
@@ -3799,7 +3799,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     SyncReconcilerProbe
   > {
     const source = options.source ?? 'on-connect';
-    const alreadyAdmitted = options.initialProbe !== undefined || options.continuation === true;
+    const alreadyAdmitted = options.initialProbe !== undefined || options.admission === 'retained';
     const automaticSelectedContextGraphIds = syncOnConnectEnabled(this.config)
       && (this.config.syncSharedMemoryOnConnect ?? true)
       ? this.selectedSwmBootstrapContextGraphIdsForPeer(remotePeer)
@@ -3814,20 +3814,20 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         }
         return this.getSyncReconcilerProbe(remotePeer);
       },
-      runSelected: (recoveryPlan, report) => captureSyncOnConnectAttempt(
-        (onSyncAccounting) => this.trySelectedSwmRetryFromPeer(
+      runSelected: recoveryPlan => captureSelectedAttempt(
+        (onSyncAccounting, bind) => this.trySelectedSwmRetryFromPeer(
           remotePeer,
           onSyncAccounting,
-          source, recoveryPlan, report,
+          source, recoveryPlan, bind,
         ),
       ),
       ...(automaticSelectedContextGraphIds.length === 0
         ? {}
         : {
-          runAutomaticSelected: report => captureSyncOnConnectAttempt(
-            (onSyncAccounting) => this.trySelectedSwmRetryFromPeer(
+          runAutomaticSelected: () => captureSelectedAttempt(
+            (onSyncAccounting, bind) => this.trySelectedSwmRetryFromPeer(
               remotePeer,
-              onSyncAccounting, source, undefined, report,
+              onSyncAccounting, source, undefined, bind,
             ),
           ),
         }),
@@ -4133,7 +4133,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     onSyncAccounting?: (outcome: SyncOnConnectPeerOutcome) => void,
     source: SyncAdmissionSource = 'on-connect',
     recoveryPlan?: Readonly<Rfc64AuthorizedSwmRecoveryPlanV1>,
-    report?: (targets: ReadonlySet<string>) => void,
+    bind?: (targets: readonly Rfc64SwmRecoveryTargetV1[]) => void,
   ): Promise<SyncOnConnectOutcome | 'not-started'> {
     const session = this.peerSyncSession;
     const { signal } = session;
@@ -4175,7 +4175,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         requestedContextGraphIds,
       )
     ) return 'not-started';
-    report?.(new Set(requestedTargets.map(({ lane, contextGraphId }) => `${lane}:${contextGraphId}`)));
+    bind?.(requestedTargets);
     return runSelectedSharedMemoryRetry({
       remotePeer,
       syncingPeers: session,

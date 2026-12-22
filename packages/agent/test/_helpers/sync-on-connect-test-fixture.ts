@@ -58,14 +58,14 @@ export function asSyncOnConnectTestAgent(agent: DKGAgent): SyncOnConnectTestAgen
 
 export function createSyncOnConnectPeerJobRunnerForTest(
   agent: SyncOnConnectTestAgent,
-  remotePeer: string,
+  remotePeer: string, admission?: 'retained',
 ): SyncOnConnectPeerJobRunner<Readonly<Rfc64AuthorizedSwmRecoveryPlanV1>> {
   const internalAgent = agent as unknown as {
     createSyncOnConnectPeerJobRunner: (
-      peerId: string,
+      peerId: string, options: { admission?: 'retained' },
     ) => SyncOnConnectPeerJobRunner<Readonly<Rfc64AuthorizedSwmRecoveryPlanV1>>;
   };
-  return internalAgent.createSyncOnConnectPeerJobRunner(remotePeer);
+  return internalAgent.createSyncOnConnectPeerJobRunner(remotePeer, { admission });
 }
 
 /** Open a production-shaped peer-sync session for tests that bypass start(). */
@@ -75,14 +75,14 @@ export function resetPeerSyncSessionForTest(
   const internalAgent = agent as unknown as {
     createSyncOnConnectPeerJobRunner: (
       peerId: string,
-      options?: { continuation?: boolean },
+      options?: { admission?: 'retained' },
       session?: PeerSyncSession,
     ) => SyncOnConnectPeerJobRunner<Readonly<Rfc64AuthorizedSwmRecoveryPlanV1>>;
   };
   const session = new PeerSyncSession({
-    createJob: (remotePeer, owningSession, continuation) => internalAgent.createSyncOnConnectPeerJobRunner(
+    createJob: (remotePeer, owningSession, admission) => internalAgent.createSyncOnConnectPeerJobRunner(
       remotePeer,
-      { continuation },
+      { admission },
       owningSession,
     ),
     onInternalError: () => undefined,
@@ -106,7 +106,7 @@ export function installPeerSyncSessionSchedulerForTest(
 ): PeerSyncSession {
   const previous = agent.peerSyncSession;
   const session = new PeerSyncSession({
-    createJob: (peer, _session, continuation) => callbacks.createJob(peer, continuation),
+    createJob: (peer, _session, admission) => callbacks.createJob(peer, admission === 'retained' || undefined),
     onInternalError: callbacks.onInternalError,
   });
   previous.close();

@@ -98,8 +98,18 @@ export class SyncOnConnectPeerScheduler<SelectedPlan> {
     return this.jobs.has(remotePeer);
   }
 
-  isContinuation(peer: string): boolean {
-    return this.jobs.get(peer)?.continuation === true;
+  place(peer: string, work: { kind: 'connect' | 'selected' }
+    | { kind: 'authority'; contextGraphIds: SyncOnConnectGraphScope }
+    | { kind: 'exact'; plan: SelectedPlan },
+  onError: SyncOnConnectErrorHandler, delayMs: number, admitNew: boolean) {
+    const existing = this.jobs.get(peer);
+    if (this.closed || (!existing && !admitNew) || (existing && work.kind === 'selected')) return null;
+    const changed = work.kind === 'authority'
+      ? this.enqueueAuthority(peer, onError, delayMs, work.contextGraphIds)
+      : work.kind === 'connect'
+        ? this.enqueueOrdinary(peer, onError, delayMs)
+        : this.enqueueSelected(peer, onError, delayMs, work.kind === 'exact' ? work.plan : undefined);
+    return { changed, stage: !existing ? 'new' : existing.continuation ? 'continuation' : 'initial' } as const;
   }
 
   /** Cancel pending timers and fence final accounting from already running jobs. */

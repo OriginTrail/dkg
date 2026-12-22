@@ -53,21 +53,22 @@ function nonBackoffOrdinaryFailure(): SyncOnConnectPostSyncError {
 }
 
 describe('sync-on-connect peer-job phase accounting', () => {
-  it.each(['selected-public:A', 'selected-public:B', 'ordinary-private:A'])(
-    'respects lane and graph across selected turns for %s', async target => {
+  it.each([
+    ['selected-public', 'A'], ['selected-public', 'B'], ['ordinary-private', 'A'],
+  ] as const)('respects lane and graph across selected turns for %s:%s', async (lane, contextGraphId) => {
       const history = new PeerQueueRetries();
       const commitAccounting = vi.fn();
       const make = () => new ReconciledSyncOnConnectPeerJobRunner({
         acquireProbe: async () => PROBE, selectedRetryStillRequired: () => false, commitAccounting,
         resetBackoffBeforeRetry: vi.fn(), logBackpressure: vi.fn(),
-        runSelected: async (_, report) => {
-          report(new Set(['ordinary-private:A']));
-          return completed({ reconcilerDisposition: 'retry', progress: false, fresh: false });
-        },
-        runAutomaticSelected: async report => {
-          report(new Set([target]));
-          return completed({ reconcilerDisposition: 'clear', progress: true, fresh: true });
-        },
+        runSelected: async () => ({
+          ...completed({ reconcilerDisposition: 'retry', progress: false, fresh: false }),
+          targets: [{ lane: 'ordinary-private', contextGraphId: 'A' }],
+        }),
+        runAutomaticSelected: async () => ({
+          ...completed({ reconcilerDisposition: 'clear', progress: true, fresh: true }),
+          targets: [{ lane, contextGraphId }],
+        }),
         runOrdinary: async () => completed({ reconcilerDisposition: 'clear', progress: false, fresh: false }),
       }, { signal: ACTIVE_SYNC_LIFETIME });
       const first = make();
@@ -77,8 +78,44 @@ describe('sync-on-connect peer-job phase accounting', () => {
       await second.runAutomaticSelectedThenOrdinary(new Set(['C']));
       second.finish(history);
       expect(commitAccounting.mock.calls.map(([result]) => result.reconcilerDisposition))
-        .toEqual(['retry', target === 'ordinary-private:A' ? 'clear' : 'defer']);
+        .toEqual(['retry', lane === 'ordinary-private' && contextGraphId === 'A' ? 'clear' : 'defer']);
     });
+
+  it.each([false, true])('retains deferred work over an unrelated clear, rollover=%s', async split => {
+    const history = new PeerQueueRetries();
+    const make = () => createRunner({
+      runOrdinary: async ids => completed(ids?.has('B')
+        ? { reconcilerDisposition: 'defer', fresh: false, progress: true }
+        : { reconcilerDisposition: 'clear', fresh: true, progress: true }),
+    });
+    const first = make();
+    await first.runner.runAutomaticSelectedThenOrdinary();
+    await first.runner.runAutomaticSelectedThenOrdinary(new Set(['B']));
+    if (split) first.runner.finish(history, true);
+    const last = split ? make() : first;
+    await last.runner.runAutomaticSelectedThenOrdinary(new Set(['C']));
+    last.runner.finish(history);
+    expect(last.commitAccounting).toHaveBeenCalledWith({
+      reconcilerDisposition: 'defer', fresh: false, progress: true,
+    }, PROBE);
+  });
+
+  it.each(['A', 'B'])('carries only an earned backoff reset over a clean turn for %s', async graph => {
+    const history = new PeerQueueRetries();
+    let failures = 0;
+    for (const [id, verdict] of [['A', 'retry'], [graph, 'clear'], ['D', 'retry']] as const) {
+      const turn = createRunner({
+        runOrdinary: async () => completed({ reconcilerDisposition: verdict, fresh: false, progress: false }),
+      });
+      turn.resetBackoffBeforeRetry.mockImplementation(() => { failures = 0; });
+      turn.commitAccounting.mockImplementation(({ reconcilerDisposition }) => {
+        if (reconcilerDisposition === 'retry') failures++;
+      });
+      await turn.runner.runAutomaticSelectedThenOrdinary(new Set([id]));
+      turn.runner.finish(history, id !== 'D');
+    }
+    expect(failures).toBe(graph === 'A' ? 1 : 2);
+  });
 
   it('cancels an active selected phase without launching ordinary probes or committing late accounting', async () => {
     const lifecycle = new AbortController();

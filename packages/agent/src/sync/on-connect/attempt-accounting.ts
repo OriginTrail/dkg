@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import type { Rfc64SwmRecoveryTargetV1 } from '../../rfc64/swm-recovery-plan-v1.js';
 import { graphScopedSyncOnConnectPeerOutcome } from './graph-scope.js';
 import { SyncBackpressureBusyError } from '../backpressure.js';
 import {
@@ -15,9 +16,31 @@ export type SyncReconcilerAttemptOutcome =
   | 'deferred-backpressure';
 
 /** One explicit terminal value for a callback-based legacy sync operation. */
+type SelectedTargets = readonly Rfc64SwmRecoveryTargetV1[];
 export interface SyncOnConnectAttemptResult {
+  readonly targets?: SelectedTargets;
   readonly outcome: SyncOnConnectOutcome | 'not-started';
   readonly accounting: SyncOnConnectPeerOutcome | null;
+}
+
+// Resolve the legacy selected callback at the agent boundary. Both normal
+// accounting and retryable errors retain the exact admitted plan (if known).
+class SelectedAttemptFailure {
+  constructor(readonly error: unknown, readonly targets: SelectedTargets) {}
+}
+
+export async function captureSelectedAttempt(
+  attempt: (account: (outcome: SyncOnConnectPeerOutcome) => void, bind: (targets: SelectedTargets) => void) =>
+    Promise<SyncOnConnectOutcome | 'not-started'>,
+): Promise<SyncOnConnectAttemptResult> {
+  let targets: SelectedTargets | undefined;
+  try {
+    const result = await captureSyncOnConnectAttempt(account => attempt(account, plan => { targets = plan; }));
+    return { ...result, targets };
+  } catch (error) {
+    if (targets) throw new SelectedAttemptFailure(error, targets);
+    throw error;
+  }
 }
 
 const RETRY_ACCOUNTING: SyncOnConnectPeerOutcome = Object.freeze({
@@ -60,16 +83,21 @@ export async function captureSyncOnConnectAttempt(
 export async function executeSyncOnConnectAttempt(
   attempt: () => Promise<SyncOnConnectAttemptResult>,
   options: Readonly<{
-    recordAccounting: (accounting: SyncOnConnectPeerOutcome) => void;
+    recordAccounting: (accounting: SyncOnConnectPeerOutcome, targets?: SelectedTargets) => void;
     onBackpressure: (detail?: string) => void;
   }>,
 ): Promise<SyncReconcilerAttemptOutcome> {
   try {
     const result = await attempt();
-    if (result.accounting !== null) options.recordAccounting(result.accounting);
+    if (result.accounting !== null) {
+      if (result.targets) options.recordAccounting(result.accounting, result.targets);
+      else options.recordAccounting(result.accounting);
+    }
     if (result.outcome === 'deferred-backpressure') options.onBackpressure();
     return result.outcome;
-  } catch (error: unknown) {
+  } catch (failure: unknown) {
+    const scoped = failure instanceof SelectedAttemptFailure;
+    const error = scoped ? failure.error : failure;
     if (error instanceof SyncOnConnectBackpressureError) {
       options.onBackpressure(error.message);
       return 'deferred-backpressure';
@@ -81,7 +109,8 @@ export async function executeSyncOnConnectAttempt(
       return 'deferred-backpressure';
     }
     if (!(error instanceof SyncOnConnectPostSyncError) || error.backoffEligible) {
-      options.recordAccounting(RETRY_ACCOUNTING);
+      if (scoped) options.recordAccounting(RETRY_ACCOUNTING, failure.targets);
+      else options.recordAccounting(RETRY_ACCOUNTING);
     }
     throw error;
   }
@@ -94,12 +123,13 @@ export interface CombinedSyncOnConnectPeerAccounting<Probe> {
   readonly resetBackoffBeforeRetry: boolean;
 }
 
-export interface SyncOnConnectPeerAccountingEntry<Probe> {
-  readonly scope?: import('./graph-scope.js').SyncOnConnectGraphScope;
-  readonly lane: 'selected' | 'ordinary';
+export type SyncOnConnectPeerAccountingEntry<Probe> = {
   readonly outcome: SyncOnConnectPeerOutcome;
   readonly probe: Probe;
-}
+} & (
+  | { lane: 'selected'; targets: SelectedTargets | undefined }
+  | { lane: 'ordinary'; scope: import('./graph-scope.js').SyncOnConnectGraphScope }
+);
 
 /** Pure phase-order reduction; lifecycle and late-record gating stay in the runner. */
 export function combineSyncOnConnectPeerAccounting<Probe>(
@@ -165,12 +195,33 @@ export function combineSyncOnConnectPeerAccounting<Probe>(
   };
 }
 
-/** Only successful work covering a previous runner's retry can clear it.
- * A queued peer owns this history until its last runner finishes. */
+type Claim = {
+  lane: 'selected' | 'ordinary';
+  keys: ReadonlySet<string> | null;
+};
+
+function coverage(entry: SyncOnConnectPeerAccountingEntry<unknown>): Claim {
+  if (entry.lane === 'ordinary') return { lane: entry.lane, keys: entry.scope };
+  const keys = entry.targets?.map(({ lane, contextGraphId }) => `${lane}:${contextGraphId}`);
+  return { lane: entry.lane, keys: keys ? new Set(keys) : null };
+}
+
+// A whole ordinary pass covers every graph. A selected attempt whose
+// targets were never resolved can only supersede another unresolved attempt.
+function subtract<T extends Claim>(claims: T[], success: Claim): T[] {
+  return claims.flatMap(claim => {
+    if (claim.lane !== success.lane) return [claim];
+    if (success.keys === null) return claim.lane === 'ordinary' || claim.keys === null ? [] : [claim];
+    if (claim.keys === null) return [claim];
+    const keys = new Set([...claim.keys].filter(key => !success.keys!.has(key)));
+    return keys.size ? [{ ...claim, keys }] : [];
+  });
+}
+
+/** One ledger lives until the last runner releases this peer. */
 export class PeerQueueRetries {
-  private readonly failed: Record<'selected' | 'ordinary', Set<string> | null> = {
-    selected: new Set(), ordinary: new Set(),
-  };
+  private pending: (Claim & { retry: boolean })[] = [];
+  private resetDue = false;
   private fresh = false;
   private progress = false;
   private incomplete = false;
@@ -178,40 +229,53 @@ export class PeerQueueRetries {
 
   settle<Probe>(
     entries: readonly SyncOnConnectPeerAccountingEntry<Probe>[],
-    turn: { continuing: boolean; localFailure: boolean; selectedPending: boolean;
-      coverage: 'none' | 'graphs' | 'whole' },
+    turn: { continuing: boolean; localFailure: boolean; selectedPending: boolean },
   ): CombinedSyncOnConnectPeerAccounting<Probe> | null {
     this.incomplete ||= turn.localFailure;
-    if (this.coverage !== 'whole' && turn.coverage !== 'none') this.coverage = turn.coverage;
-    const combined = combineSyncOnConnectPeerAccounting(entries, this.incomplete);
-    if (!combined) return null;
-    // Retire covered previous retries before recording this turn's failures.
-    // Local failures do not confer a reset, even if another lane succeeded.
-    if (!this.incomplete) {
-      for (const { lane, scope, outcome } of entries) {
-        if (outcome.reconcilerDisposition !== 'clear') continue;
-        if (scope == null) this.failed[lane] = new Set();
-        else for (const target of scope) this.failed[lane]?.delete(target);
+    let phases: (Claim & { entry: SyncOnConnectPeerAccountingEntry<Probe> })[] = [];
+    const hadRetry = this.pending.some(claim => claim.retry);
+    for (const entry of entries) {
+      const claim = coverage(entry);
+      if (entry.lane === 'ordinary' && this.coverage !== 'whole') {
+        this.coverage = entry.scope === null ? 'whole' : 'graphs';
       }
+      const clear = entry.outcome.reconcilerDisposition === 'clear';
+      if (!this.incomplete && clear) this.pending = subtract(this.pending, claim);
+      // A later clear supersedes only the targets it actually covered.
+      if (clear && !this.incomplete) {
+        phases = phases.flatMap(phase => phase.entry.outcome.reconcilerDisposition === 'clear'
+          ? [phase] : subtract([phase], claim));
+      }
+      phases.push({ ...claim, entry });
     }
-    const retained = this.failed.selected?.size !== 0 || this.failed.ordinary?.size !== 0;
-    for (const { lane, scope, outcome } of entries) {
-      if (outcome.reconcilerDisposition !== 'retry') continue;
-      if (scope == null) this.failed[lane] = null;
-      else for (const target of scope) this.failed[lane]?.add(target);
+    const combined = combineSyncOnConnectPeerAccounting(phases.map(phase => phase.entry), this.incomplete);
+    if (!combined) return null;
+    const retainedRetry = this.pending.some(claim => claim.retry);
+    if (hadRetry && !retainedRetry) this.resetDue = true;
+    for (const { entry, lane, keys } of phases) {
+      const verdict = entry.outcome.reconcilerDisposition;
+      if (verdict === 'clear') continue;
+      // Repeated retries of one target across many turns take one ledger slot.
+      const retry = verdict === 'retry';
+      const prior = this.pending.find(item => item.lane === lane && item.retry === retry
+        && (item.keys === null) === (keys === null));
+      if (!prior) this.pending.push({ lane, keys, retry });
+      else if (keys && prior.keys) prior.keys = new Set([...prior.keys, ...keys]);
     }
-    const disposition = combined.outcome.reconcilerDisposition;
     this.fresh ||= combined.outcome.fresh;
     this.progress ||= combined.outcome.progress;
+    const disposition = combined.outcome.reconcilerDisposition;
     if (turn.continuing && disposition !== 'retry') return null;
-    const reconcilerDisposition = (retained || turn.selectedPending) && disposition === 'clear'
+    const reconcilerDisposition = (this.pending.length || turn.selectedPending) && disposition === 'clear'
       ? 'defer' : disposition;
     const outcome: SyncOnConnectPeerOutcome = reconcilerDisposition === 'clear'
       ? { reconcilerDisposition, fresh: this.fresh, progress: this.progress }
       : { reconcilerDisposition, fresh: false, progress: this.progress };
+    const resetBackoffBeforeRetry = disposition === 'retry' && !retainedRetry
+      && (this.resetDue || combined.resetBackoffBeforeRetry);
+    this.resetDue = false;
     return {
-      probe: combined.probe,
-      resetBackoffBeforeRetry: !retained && combined.resetBackoffBeforeRetry,
+      probe: combined.probe, resetBackoffBeforeRetry,
       outcome: turn.continuing || this.incomplete || this.coverage === 'graphs'
         ? graphScopedSyncOnConnectPeerOutcome(outcome) : outcome,
     };

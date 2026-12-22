@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { PROTOCOL_SYNC } from '@origintrail-official/dkg-core';
+import { PeerQueueRetries } from '../src/sync/on-connect/attempt-accounting.js';
+import { asSyncOnConnectTestAgent, createSyncOnConnectPeerJobRunnerForTest } from './_helpers/sync-on-connect-test-fixture.js';
 import { DKGAgent } from '../src/index.js';
 import { PeerCapabilityRegistry } from '../src/p2p/peer-capability.js';
 import {
@@ -313,6 +315,77 @@ describe('peer sync session lifecycle', () => {
       const retry = f.state.session.snapshot(f.peerId).backoff;
       if (nextGraph === '1') expect(retry).toBeUndefined();
       else expect(retry).toMatchObject({ failures: nextGraph === 'second-failure' ? 2 : 1 });
+    } finally { await f.close(); }
+  });
+
+  it('cannot upgrade an already-syncing skip to whole-peer freshness', async () => {
+    const f = await createPeerEventFixture();
+    try {
+      vi.spyOn(f.agent.networkAdmissionCoordinator, 'isAcceptedPeer').mockReturnValue(true);
+      vi.spyOn(f.agent, 'getSyncReconcilerProbe').mockResolvedValue(PROBE);
+      const errors = vi.fn();
+      const scopes: unknown[] = [];
+      vi.spyOn(f.agent, 'trySyncFromPeer').mockImplementation(async (_id, account, _source, ids) => {
+        scopes.push(ids);
+        if (!ids) {
+          f.agent.queueSyncFromPeerOnConnect(f.peerId, errors, 0,
+            { authorityCatchup: { contextGraphIds: new Set(['A']) } });
+          return 'already-syncing';
+        }
+        account?.({ reconcilerDisposition: 'clear', fresh: true, progress: true });
+        return 'synced';
+      });
+      expect(f.agent.queueSyncFromPeerOnConnect(f.peerId, errors, 0)).toBe(true);
+      await vi.waitFor(() => expect(f.agent.getSyncOnConnectPeerScheduler().size).toBe(0));
+      expect(scopes).toEqual([null, new Set(['A'])]);
+      expect(errors).not.toHaveBeenCalled();
+      expect(f.state.session.snapshot(f.peerId)).toMatchObject({
+        lastSuccessfulSync: undefined, lastSyncProgress: undefined,
+      });
+    } finally { await f.close(); }
+  });
+
+  it.each([
+    ['ordinary-private', 'A'], ['ordinary-private', 'B'], ['selected-public', 'A'],
+  ] as const)('retires only the admitted selected target on rollover to %s:%s', async (lane, contextGraphId) => {
+    const f = await createPeerEventFixture();
+    try {
+      const agent = asSyncOnConnectTestAgent(f.agent);
+      vi.spyOn(f.agent.networkAdmissionCoordinator, 'isAcceptedPeer').mockReturnValue(true);
+      vi.spyOn(f.agent, 'isPeerConnectedForSyncBackoff').mockReturnValue(true);
+      vi.spyOn(f.agent, 'getSyncReconcilerProbe').mockResolvedValue(PROBE);
+      vi.spyOn(f.agent, 'getPeerProtocols').mockResolvedValue([PROTOCOL_SYNC]);
+      vi.spyOn(agent.rfc64SwmRecoveryCoordinatorV1, 'revalidate').mockImplementation(plan => plan);
+      const requested = { kind: 'rfc64-authorized-swm-recovery-v1', providerPeerId: f.peerId,
+        targets: [{ contextGraphId: 'A', lane: 'ordinary-private' }] } as const;
+      const transfer = vi.spyOn(f.agent, 'syncSelectedSharedMemoryFromPeerDetailed')
+        .mockRejectedValueOnce(new Error('transfer interrupted'))
+        .mockImplementation(async (_peer, _ids, options) => {
+          if (options.requestedScope.kind !== 'rfc64-recovery-plan') throw new Error('Expected exact recovery');
+          const active = Number(lane === 'selected-public');
+          return {
+            kind: 'selected-shared-memory', requestedScope: options.requestedScope,
+            scopeComplete: true, selectedScopeComplete: true,
+            targetDiagnostics: { selectedPublic: { completed: active, total: active }, ordinaryPrivate: { completed: 1 - active, total: 1 - active } },
+            shared: {
+              insertedTriples: 1, fetchedMetaTriples: 0, fetchedDataTriples: 1, insertedMetaTriples: 0,
+              insertedDataTriples: 1, bytesReceived: 1, resumedPhases: 0, timedOutPhases: 0, completedPhases: 1,
+              checkpointAdvances: 0, emptyResponses: 0, droppedDataTriples: 0, failedPeers: 0, failedPhases: 0,
+              deniedPhases: 0, backoffWorthyFailures: 0, deferredBackpressure: 0,
+            },
+          };
+        });
+      const history = new PeerQueueRetries();
+      const first = createSyncOnConnectPeerJobRunnerForTest(agent, f.peerId);
+      await expect(first.runSelected(requested)).rejects.toThrow('transfer interrupted');
+      first.finish(history, true);
+      expect(f.state.session.snapshot(f.peerId).backoff).toMatchObject({ failures: 1 });
+      const next = createSyncOnConnectPeerJobRunnerForTest(agent, f.peerId, 'retained');
+      await next.runSelected({ ...requested, targets: [{ lane, contextGraphId }] });
+      next.finish(history);
+      expect(transfer).toHaveBeenCalledTimes(2);
+      expect(f.state.session.snapshot(f.peerId).backoff?.failures)
+        .toBe(lane === 'ordinary-private' && contextGraphId === 'A' ? undefined : 1);
     } finally { await f.close(); }
   });
 

@@ -13,16 +13,14 @@ import {
 import type { SyncOnConnectPeerJobRunner } from './peer-scheduler.js';
 import type { SyncOnConnectPeerOutcome } from './sync-on-connect.js';
 
-type ReportTargets = (targets: ReadonlySet<string>) => void;
-type SelectedAttempt = (report: ReportTargets) => Promise<SyncOnConnectAttemptResult>;
 type SyncAttempt = () => Promise<SyncOnConnectAttemptResult>;
 
 export interface ReconciledSyncOnConnectPeerJobDependencies<SelectedPlan, Probe> {
   readonly acquireProbe: () => Promise<Probe | null>;
   readonly runSelected: (
-    recoveryPlan: SelectedPlan | undefined, report: ReportTargets,
+    recoveryPlan: SelectedPlan | undefined,
   ) => Promise<SyncOnConnectAttemptResult>;
-  readonly runAutomaticSelected?: SelectedAttempt;
+  readonly runAutomaticSelected?: SyncAttempt;
   readonly runOrdinary: (
     contextGraphIds: SyncOnConnectGraphScope,
   ) => Promise<SyncOnConnectAttemptResult>;
@@ -43,11 +41,9 @@ export class ReconciledSyncOnConnectPeerJobRunner<SelectedPlan, Probe>
 implements SyncOnConnectPeerJobRunner<SelectedPlan> {
   private readonly accountingEntries: SyncOnConnectPeerAccountingEntry<Probe>[] = [];
   private selectedPhaseExecuted = false;
-  private automaticSelectedPhase: SelectedAttempt | null;
+  private automaticSelectedPhase: SyncAttempt | null;
   private pendingInitialProbe: Readonly<{ value: Probe }> | null;
   private ordinaryFailedWithoutAccounting = false;
-  /** What this job's ordinary passes covered: nothing yet, some graphs, or the whole scope. */
-  private ordinaryCoverage: 'none' | 'graphs' | 'whole' = 'none';
   private terminalState: 'active' | 'cancelled' | 'finished' = 'active';
   private readonly cancelForLifetime = () => this.cancel();
 
@@ -75,15 +71,13 @@ implements SyncOnConnectPeerJobRunner<SelectedPlan> {
   async runSelected(recoveryPlan?: SelectedPlan): Promise<SyncReconcilerAttemptOutcome> {
     this.assertActive();
     this.automaticSelectedPhase = null;
-    return this.runSelectedPhase(report => this.dependencies.runSelected(recoveryPlan, report));
+    return this.runSelectedPhase(() => this.dependencies.runSelected(recoveryPlan));
   }
 
   async runAutomaticSelectedThenOrdinary(
     contextGraphIds: SyncOnConnectGraphScope = null,
   ): Promise<SyncReconcilerAttemptOutcome> {
     this.assertActive();
-    if (contextGraphIds === null) this.ordinaryCoverage = 'whole';
-    else if (this.ordinaryCoverage === 'none') this.ordinaryCoverage = 'graphs';
     const automaticSelectedPhase = this.automaticSelectedPhase;
     this.automaticSelectedPhase = null;
     let selectedPhaseFailed = false;
@@ -132,7 +126,7 @@ implements SyncOnConnectPeerJobRunner<SelectedPlan> {
     if (this.terminalState !== 'active') return;
     this.terminalState = 'finished';
     const combined = retries.settle(this.accountingEntries, {
-      continuing, coverage: this.ordinaryCoverage, localFailure: this.ordinaryFailedWithoutAccounting,
+      continuing, localFailure: this.ordinaryFailedWithoutAccounting,
       selectedPending: this.selectedPhaseExecuted && this.dependencies.selectedRetryStillRequired(),
     });
     this.accountingEntries.length = 0;
@@ -156,42 +150,26 @@ implements SyncOnConnectPeerJobRunner<SelectedPlan> {
     return this.dependencies.acquireProbe();
   }
 
-  private async runSelectedPhase(attempt: SelectedAttempt): Promise<SyncReconcilerAttemptOutcome> {
+  private async runSelectedPhase(attempt: SyncAttempt): Promise<SyncReconcilerAttemptOutcome> {
     this.selectedPhaseExecuted = true;
     return this.attemptPhase('selected', attempt);
   }
 
   private async attemptPhase(
     lane: SyncOnConnectPeerAccountingEntry<Probe>['lane'],
-    attempt: SelectedAttempt | SyncAttempt, scope?: SyncOnConnectGraphScope,
+    attempt: SyncAttempt, scope: SyncOnConnectGraphScope = null,
   ): Promise<SyncReconcilerAttemptOutcome> {
     if (this.terminalState !== 'active') return 'not-started';
     const probe = await this.acquirePhaseProbe();
     if (probe === null || this.terminalState !== 'active') return 'not-started';
     const entriesBeforeAttempt = this.accountingEntries.length;
     try {
-      return await executeSyncOnConnectAttempt(() => attempt(targets => { scope = targets; }), {
-        recordAccounting: (outcome) => {
-          if (this.terminalState === 'active') {
-            // A later selected generation supersedes the earlier selected
-            // disposition for the same admission. Ordinary outcomes are kept:
-            // a selected clear must never erase an unrelated ordinary retry.
-            if (lane === 'selected') {
-              for (let i = this.accountingEntries.length - 1; i >= 0; i -= 1) {
-                const previous = this.accountingEntries[i]!;
-                if (previous.lane !== 'selected') continue;
-                if (previous.scope && scope) {
-                  const remaining = new Set([...previous.scope].filter(target => !scope!.has(target)));
-                  if (remaining.size) {
-                    this.accountingEntries[i] = { ...previous, scope: remaining };
-                    continue;
-                  }
-                } else if (previous.scope !== scope) continue;
-                this.accountingEntries.splice(i, 1);
-              }
-            }
-            this.accountingEntries.push({ lane, outcome, probe, scope });
-          }
+      return await executeSyncOnConnectAttempt(attempt, {
+        recordAccounting: (outcome, targets) => {
+          if (this.terminalState !== 'active') return;
+          this.accountingEntries.push(lane === 'selected'
+            ? { lane, outcome, probe, targets }
+            : { lane, outcome, probe, scope });
         },
         onBackpressure: (detail) => {
           if (this.terminalState === 'active') this.dependencies.logBackpressure(detail);

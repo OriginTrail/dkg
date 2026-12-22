@@ -27,7 +27,7 @@ export interface PeerSyncSessionCallbacks {
   /** The constructed session is supplied explicitly when the lazy job is created. */
   readonly createJob: (
     remotePeer: string,
-    session: PeerSyncSession, continuation?: boolean,
+    session: PeerSyncSession, admission?: 'retained',
   ) => SyncOnConnectPeerJobRunner<RecoveryPlan>;
   readonly onInternalError: (
     remotePeer: string,
@@ -65,7 +65,7 @@ export class PeerSyncSession extends PeerEventLifetime implements PeerSyncLease 
     if (this.scheduler === null) {
       this.scheduler = new SyncOnConnectPeerScheduler({
         createJob: (remotePeer, continuation) => continuation
-          ? this.schedulerCallbacks.createJob(remotePeer, this, true)
+          ? this.schedulerCallbacks.createJob(remotePeer, this, 'retained')
           : this.schedulerCallbacks.createJob(remotePeer, this),
         onInternalError: (remotePeer, error, stage) => (
           this.schedulerCallbacks.onInternalError(remotePeer, error, stage, this)
@@ -110,25 +110,16 @@ export class PeerSyncSession extends PeerEventLifetime implements PeerSyncLease 
       && now - lastExactQueued < CATCHUP_ON_CONNECT_COOLDOWN_MS) return false;
     if (work.kind === 'connect' && lastSuccessfulSync != null && lastSuccessfulSync > disconnectBoundary
       && now - lastSuccessfulSync < stalenessThresholdMs) return false;
-    const scheduler = this.getScheduler();
-    const active = scheduler.has(remotePeer);
-    if (active && work.kind === 'selected') return false;
-    if (!active && !authority) {
-      if (work.kind !== 'exact' && lastQueued > disconnectBoundary
-        && now - lastQueued < CATCHUP_ON_CONNECT_COOLDOWN_MS) return false;
-      if (backoff && now < backoff.nextRetryAt) return false;
-    }
-    const changed = work.kind === 'authority'
-      ? scheduler.enqueueAuthority(remotePeer, handleSyncError, delayMs, work.contextGraphIds)
-      : work.kind === 'connect'
-        ? scheduler.enqueueOrdinary(remotePeer, handleSyncError, delayMs)
-        : scheduler.enqueueSelected(remotePeer, handleSyncError, delayMs, work.kind === 'exact' ? work.plan : undefined);
-    // Covering delayed connections still need admission. A continuation already
-    // has it and may have committed backoff for another graph.
-    if (authority && (changed || work.kind === 'authority') && scheduler.has(remotePeer)
-      && !scheduler.isContinuation(remotePeer)) this.clearBackoff(remotePeer);
-    if (!changed) return false;
-    if (active) {
+    const cooling = work.kind !== 'exact' && lastQueued > disconnectBoundary
+      && now - lastQueued < CATCHUP_ON_CONNECT_COOLDOWN_MS;
+    const admitNew = authority || (!cooling && (!backoff || now >= backoff.nextRetryAt));
+    const placement = this.getScheduler().place(remotePeer, work, handleSyncError, delayMs, admitNew);
+    if (!placement) return false;
+    // An authority change may unblock a delayed, covering connection. Work
+    // carried across a rollover already owns admission, including its backoff.
+    if (authority && placement.stage !== 'continuation') this.clearBackoff(remotePeer);
+    if (!placement.changed) return false;
+    if (placement.stage !== 'new') {
       if (work.kind === 'exact') this.recordExactQueued(remotePeer, now);
     } else if (work.kind !== 'authority' || work.contextGraphIds === null) {
       this.recordQueued(remotePeer, now, work.kind === 'exact');
