@@ -8,13 +8,14 @@
  *     not settled, at the most they may cost, and those settled never pass the
  *     budget's soft ceiling, nor a key's budget over two services;
  *   - a call short only of what the calls running hold waits for them, and one
- *     short without them is refused;
+ *     short without them is refused; a key short of its own money keeps no
+ *     place from the other keys meanwhile;
  *   - one lost answer keeps its reservation, through a restart, while the
  *     calls beside it settle, and a restart with many calls running leaves the
- *     seller in routing;
+ *     seller in routing, with fewer at once after it too;
  *   - a seller whose quote does not say how many it runs gets one at a time,
  *     over every service; and a call whose seller changes while it waits is
- *     not sent to it as it was.
+ *     not sent to it as it was, nor counts by an older quote how many it runs.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { subscriptionIdOf } from '@origintrail-official/dkg-chain';
@@ -91,7 +92,8 @@ describe('several calls on one budget', () => {
     await onWire(4);
     await settle();
     expect(wire).toHaveLength(4);
-    expect(fixture.keys.reservedOf(fixture.caller.key.keyId)).toBe(3n * MOST);
+    // The one of this key's that waits for a place has its money set aside already. The budget's is for calls sent.
+    expect(fixture.keys.reservedOf(fixture.caller.key.keyId)).toBe(4n * MOST);
     expect(await held()).toBe(4n * MOST);
 
     // The last sent is answered first: each answer is its own call's.
@@ -250,6 +252,30 @@ describe('the money of calls at once', () => {
     expect(fixture.keys.reservedOf(fixture.caller.key.keyId)).toBe(0n);
   });
 
+  it.each([
+    ['one call at a time', { turns: { parallelCalls: 1 } }, false],
+    ['the usual number at once, at a seller that says nothing of calls at once', {}, true],
+  ])('of a key too short for a second call keeps no place from another key, with %s', async (_what, over, older) => {
+    await fixture.setUp(undefined, [MODEL, OTHER_MODEL], over);
+    // The older seller is another one: the first model's says how many it runs, so the two do not wait for each other.
+    if (older) fixture.behavior.quoted = (quote) => (quote.offers[0]!.serviceId === SERVICE ? quote : { ...quote, offers: quote.offers.map((o) => ({ ...o, parallelCalls: undefined })) });
+    holdCalls();
+    const [short, other] = [await fixture.callerWith(MOST + COST, 'short'), await fixture.callerWith(10n ** 30n, 'other')];
+    const first = fixture.gateway.chatCompletion(short, CHAT);
+    await onWire(1);
+    // It waits for the first call's money, not for the other model, where nothing runs.
+    const second = fixture.gateway.chatCompletion(short, OTHER_CHAT);
+    await settle();
+    expect(wire).toHaveLength(1);
+    const theirs = fixture.gateway.chatCompletion(other, OTHER_CHAT);
+    await onWire(2);
+    wire[1]!.go();
+    expect((await theirs).status).toBe(200);
+    expect(wire).toHaveLength(1);
+    expect(statuses(await letAllGo([first, second]))).toEqual([200, 200]);
+    expect(fixture.keys.reservedOf(short.key.keyId)).toBe(0n);
+  });
+
   it('is no longer held or waited for by a call whose client goes away while it waits for the budget', async () => {
     await fixture.setUp(779n);
     holdCalls();
@@ -330,20 +356,33 @@ describe('a lost answer among calls at once', () => {
   });
 
   it('leaves no nonce used twice, and the seller in routing, when a node restarts with as many running as it can', async () => {
-    await fixture.setUp(undefined, [MODEL, OTHER_MODEL], { turns: { parallelCalls: 8 }, seller: { parallelCalls: 8 } });
+    await fixture.setUp(undefined, [MODEL, OTHER_MODEL], { turns: { parallelCalls: 16 }, seller: { parallelCalls: 16 } });
     holdCalls();
     const other = await fixture.callerWith(10n ** 30n);
-    const running = [fixture.caller, other].flatMap((c) => [CHAT, OTHER_CHAT].flatMap((chat) => Array.from({ length: 4 }, () => fixture.gateway.chatCompletion(c, chat))));
-    await onWire(16);
+    const running = [fixture.caller, other].flatMap((c) => [CHAT, OTHER_CHAT].flatMap((chat) => Array.from({ length: 8 }, () => fixture.gateway.chatCompletion(c, chat))));
+    // As many as put a seller out where four run at once: this many run at once here in one go.
+    await onWire(MAX_UNSETTLED_PER_SELLER);
     // The node stops: what was running counts at the most it may cost, and the counter goes on after the last nonce.
     await fixture.restart();
-    expect(fixture.keys.reservedOf(fixture.caller.key.keyId) + fixture.keys.reservedOf(other.key.keyId)).toBe(16n * MOST);
-    expect(16).toBeGreaterThan(MAX_UNSETTLED_PER_SELLER);
+    expect(fixture.keys.reservedOf(fixture.caller.key.keyId) + fixture.keys.reservedOf(other.key.keyId)).toBe(BigInt(MAX_UNSETTLED_PER_SELLER) * MOST);
     const after = fixture.call();
-    await onWire(17);
+    await onWire(MAX_UNSETTLED_PER_SELLER + 1);
     expect(statuses(await letAllGo([after]))).toEqual([200]);
     await letAllGo(running);
     expect(new Set(sent).size).toBe(sent.length);
+  });
+
+  it('leaves the seller in routing when the node restarts with fewer at once than it had running', async () => {
+    await fixture.setUp(undefined, [MODEL, OTHER_MODEL]);
+    holdCalls();
+    const callers = await Promise.all(['a', 'b', 'c', 'd'].map((label) => fixture.callerWith(10n ** 30n, label)));
+    const running = callers.flatMap((c) => [CHAT, OTHER_CHAT].map((chat) => fixture.gateway.chatCompletion(c, chat)));
+    await onWire(8);
+    fixture.gatewayDeps.turns = { parallelCalls: 1 };
+    await fixture.restart();
+    const after = fixture.call();
+    await onWire(9);
+    expect(statuses(await letAllGo([after, ...running]))).toEqual(Array(9).fill(200));
   });
 });
 
@@ -362,6 +401,33 @@ describe('a seller that changes, or that says less', () => {
     expect(wire).toHaveLength(1);
     expect(statuses(await letAllGo(calls))).toEqual(Array(6).fill(200));
     expect([most, new Set(sent).size]).toEqual([1, 6]);
+  });
+
+  it('gets no more calls at once than its newest quote says, when a call that waited comes with an older one', async () => {
+    await fixture.setUp();
+    let says = 4;
+    fixture.behavior.quoted = (quote) => ({ ...quote, offers: quote.offers.map((o) => ({ ...o, parallelCalls: says })) });
+    holdCalls();
+    const [a, b, c, d, e] = await Promise.all(['a', 'b', 'c', 'd', 'e'].map((label) => fixture.callerWith(10n ** 30n, label)));
+    const calls = [];
+    for (const [i, caller] of [a!, b!, c!, d!].entries()) {
+      calls.push(fixture.gateway.chatCompletion(caller, CHAT));
+      await onWire(i + 1);
+    }
+    // One call waits for a place on the budget with the quote of four, and another with the next one, of one.
+    calls.push(fixture.gateway.chatCompletion(a!, CHAT));
+    await settle();
+    says = 1;
+    fixture.router.requote(fixture.seller.gate.identityId);
+    calls.push(fixture.gateway.chatCompletion(e!, CHAT));
+    await settle();
+    // The place `b` leaves goes to `e`, whose key has none running, and the one `c` leaves to the older quote's call.
+    wire[1]!.go();
+    await settle();
+    wire[1]!.go();
+    await settle();
+    expect(wire).toHaveLength(2);
+    expect(statuses(await letAllGo(calls))).toEqual(Array(6).fill(200));
   });
 
   it('is sent no call that waited for it once it stops answering', async () => {

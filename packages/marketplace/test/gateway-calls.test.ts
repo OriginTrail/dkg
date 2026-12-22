@@ -405,7 +405,7 @@ describe('calls that hold their bound (re-review)', () => {
   });
 
   it('takes a seller out of routing for the epoch once it refused or left unanswered so many calls, and lists them', async () => {
-    await setUp({ turns: { parallelCalls: 1 } });
+    await setUp();
     const { epoch } = await chain.getEpochTimes();
     const subscriptionId = subscriptionIdOf(NODE.address, epoch);
     // Refused for good: it is demoted, but alone it is still tried.
@@ -491,7 +491,7 @@ describe("a receipt's time", () => {
 
 describe('an answer that is not one', () => {
   it("of null counts as no answer, toward its seller's bound of unsettled calls", async () => {
-    await setUp({ turns: { parallelCalls: 1 } });
+    await setUp();
     const { epoch } = await chain.getEpochTimes();
     tamper = () => null as unknown as ServeResponse;
     // The seller stays reachable, so only the bound takes it out of routing.

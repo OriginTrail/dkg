@@ -116,6 +116,8 @@ export interface RouterDeps {
 
 export class Router {
   private readonly quotes = new Map<string, { at: number; quote: QuoteResponse }>();
+  /** The quotes asked for and not here yet: picks that need the same one at once share it, and what becomes of it. */
+  private readonly asked = new Map<string, Promise<QuoteResponse | null>>();
   /** The seller each service's calls stay with, and the pins it was chosen under. */
   private readonly sticky = new Map<string, { seller: bigint; pins: readonly bigint[] }>();
   private readonly unreachableUntil = new Map<string, number>();
@@ -290,15 +292,22 @@ export class Router {
   }
 
   /** The seller's quote for `serviceId` in `epoch`: the one kept, while it is for that epoch and within its five minutes, or a new one. */
-  private async quoteOf(seller: bigint, peerId: string, serviceId: string, epoch: number, now: number): Promise<QuoteResponse | null> {
-    const key = `${seller}:${serviceId}`;
+  private quoteOf(seller: bigint, peerId: string, serviceId: string, epoch: number, now: number): Promise<QuoteResponse | null> {
     const kept = this.keptQuote(seller, serviceId, epoch, now);
-    if (kept) return kept;
+    if (kept) return Promise.resolve(kept);
+    const key = `${seller}:${serviceId}:${epoch}`;
+    const asked = this.asked.get(key) ?? this.newQuote(seller, peerId, serviceId, now).finally(() => this.asked.delete(key));
+    this.asked.set(key, asked);
+    return asked;
+  }
+
+  /** A new quote, kept, or `null` when none came: the seller is then left out. */
+  private async newQuote(seller: bigint, peerId: string, serviceId: string, now: number): Promise<QuoteResponse | null> {
     try {
       // A quote that does not read as one counts as no answer.
       const quote = quoteResponseFromWire(await this.deps.quote(peerId, [serviceId]));
       if (quote.seller !== seller.toString()) return null;
-      this.quotes.set(key, { at: now, quote });
+      this.quotes.set(`${seller}:${serviceId}`, { at: now, quote });
       return quote;
     } catch {
       this.unreachable(seller);

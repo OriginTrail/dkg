@@ -59,13 +59,17 @@ describe('a place in the gateway', () => {
 });
 
 describe('a place on a budget', () => {
-  it('is one of so many, with a bounded queue, and none of another budget', async () => {
+  /** A call as the gateway makes it: among its budget's calls, then with a place on it. */
+  const send = (turns: Turns, budget: string, keyId: string, run: () => Promise<string>) =>
+    turns.forBudget(budget, key(keyId), () => turns.onBudget(budget, key(keyId), run));
+
+  it('is one of so many, with a bounded number waiting, and none of another budget', async () => {
     const turns = new Turns({ parallelCalls: 2, waitingPerBudget: 2 });
     const { run, end, now } = calls();
-    const taken = ['a', 'b', 'c', 'd'].map((k) => turns.onBudget('budget', key(k), run));
+    const taken = ['a', 'b', 'c', 'd'].map((k) => send(turns, 'budget', k, run));
     expect([await now(), turns.waiting]).toEqual([2, 2]);
-    await expect(turns.onBudget('budget', key('e'), run)).rejects.toMatchObject({ scope: 'budget' });
-    taken.push(turns.onBudget('other budget', key('a'), run));
+    await expect(send(turns, 'budget', 'e', run)).rejects.toMatchObject({ scope: 'budget' });
+    taken.push(send(turns, 'other budget', 'a', run));
     expect(await now()).toBe(3);
     for (let i = 0; i < 5; i++) await end();
     expect(await Promise.all(taken)).toEqual(Array(5).fill('done'));
@@ -75,13 +79,38 @@ describe('a place on a budget', () => {
   it('is never the last of four for one key: three of its calls run and four wait, and another key runs at once', async () => {
     const turns = new Turns();
     const { run, end, now } = calls();
-    const mine = Array.from({ length: 7 }, () => turns.onBudget('budget', key('mine'), run));
+    const mine = Array.from({ length: 7 }, () => send(turns, 'budget', 'mine', run));
     expect([await now(), turns.waiting]).toEqual([3, 4]);
-    await expect(turns.onBudget('budget', key('mine'), run)).rejects.toMatchObject({ scope: 'budget' });
-    const theirs = turns.onBudget('budget', key('theirs'), run);
+    await expect(send(turns, 'budget', 'mine', run)).rejects.toMatchObject({ scope: 'budget' });
+    const theirs = send(turns, 'budget', 'theirs', run);
     expect(await now()).toBe(4);
     for (let i = 0; i < 8; i++) await end();
     await Promise.all([...mine, theirs]);
+  });
+
+  it.each([[4, 5, 7], [16, 5, 19], [2, 5, 5], [1, 5, 5], [1, 1, 1], [1, 0, 1], [2, 0, 1]])(
+    'is with %i at once and %i waiting for %i calls of one key, and there is one more for another, unless there is one in all', async (parallelCalls, waitingPerBudget, most) => {
+      const turns = new Turns({ parallelCalls, waitingPerBudget });
+      const { run, end, now } = calls();
+      const mine = Array.from({ length: most }, () => send(turns, 'budget', 'mine', run));
+      await expect(send(turns, 'budget', 'mine', run)).rejects.toMatchObject({ scope: 'budget' });
+      if (parallelCalls + waitingPerBudget > 1) mine.push(send(turns, 'budget', 'theirs', run));
+      await now();
+      for (let i = 0; i < mine.length; i++) await end();
+      expect(await Promise.all(mine)).toEqual(mine.map(() => 'done'));
+    });
+
+  it('counts a call that waits for something else among those of its budget, and leaves the places to others', async () => {
+    const turns = new Turns({ parallelCalls: 1, waitingPerBudget: 0 });
+    const { run, end, now } = calls();
+    const first = turns.forBudget('budget', key('mine'), run);
+    // It is all the calls this budget may have, though its one place is free.
+    await expect(send(turns, 'budget', 'theirs', run)).rejects.toMatchObject({ scope: 'budget' });
+    const second = turns.onBudget('budget', key('theirs'), run);
+    expect(await now()).toBe(2);
+    await end();
+    await end();
+    await Promise.all([first, second]);
   });
 
   it('is left in line by a call whose client goes away', async () => {

@@ -2,25 +2,27 @@
 
 /**
  * How the gateway lets a call in beside those it runs already (OT-RFC-27):
- * from a place on its budget to its request, signed and on disk, and sent.
- *   1. a place on its budget, and then at the seller the router picks for it
- *      (gateway-turns.ts);
- *   2. the most it may cost, reserved of its key's budget;
- *   3. its budget's line, where one call at a time reads what the budget has
+ * from a seller to its request, signed and on disk, and sent.
+ *   1. the seller the router picks for it, whose price says the most it may
+ *      cost;
+ *   2. that much of its key's budget, in the key's line;
+ *   3. a place on its budget, and one at the seller (gateway-turns.ts);
+ *   4. its budget's line, where one call at a time reads what the budget has
  *      left, under the soft ceiling and beside every call let in before it, is
  *      signed, and is written to the ledger. That record is its reservation of
  *      the budget: the next call in line counts it, and so does a restart;
- *   4. it is sent, and the next call in line looks while it runs.
- * Every wait is over before a call is in its budget's line, but one: a call
- * that does not fit, of its key's budget or of the service's, only for what the
- * calls running now hold, waits for one of them to end (gateway-room.ts). One
- * that would not fit without them either is refused. A call whose seller went
- * out, or quoted something else, while it waited is given another before
- * anything is signed (`Router.stands`).
+ *   5. it is sent, and the next call in line looks while it runs.
+ * A call that does not fit, of its key's budget or of the service's, only for
+ * what the key's or the budget's other calls hold, waits for one of them to
+ * end (gateway-room.ts). One that would not fit without them either is refused.
+ * A key short of money waits in its own line and has no place yet, so it is in
+ * no other key's way. A call whose seller went out, or quoted something else,
+ * while it waited starts again with another, before anything is signed
+ * (`Router.stands`).
  *
- * Nothing waits for a call that came to an earlier step than its own, so no two
- * calls wait for each other: a call in line for a budget waits for calls sent,
- * which end within the time a seller has to answer.
+ * Nothing waits for a call at an earlier step than its own, so no two calls
+ * wait for each other: each waits for calls further on, and those sent end
+ * within the time a seller has to answer.
  */
 import type { ethers } from 'ethers';
 import {
@@ -101,7 +103,7 @@ export interface AdmissionDeps {
 }
 
 export class Admission {
-  /** What the calls running hold of each key's budget and of each budget. */
+  /** What the calls let in hold: of each key's budget from step 2 on, and of each budget once sent. */
   private readonly room = new Room();
   /** The ids of the calls sent whose answer, or its failing, is not kept yet. */
   private readonly sent = new Set<string>();
@@ -115,10 +117,10 @@ export class Admission {
 
   /**
    * Let a call in, and `send` it: the answer is what `send` answers, or why the call was refused. One whose client goes
-   * away before that rejects with `CallerGone`, and one its budget has no room to queue with `TurnsFull`.
+   * away before that rejects with `CallerGone`, and one its budget has no room for with `TurnsFull`.
    */
   run<Output>(c: BudgetCall<Output>, send: (call: AdmittedCall) => Promise<PaidAnswer<Output>>): Promise<PaidAnswer<Output>> {
-    return this.deps.turns.onBudget(budgetOf(c), c, async () => {
+    return this.deps.turns.forBudget(budgetOf(c), c, async () => {
       for (;;) {
         // Its client left while it waited: nothing is done for it.
         if (c.signal?.aborted) throw new CallerGone();
@@ -128,17 +130,15 @@ export class Admission {
             ? fail(400, 'tools_unsupported', 'no seller of this service takes tool calls now', { serviceId: c.serviceId })
             : fail(503, 'no_seller', 'no seller serves this service now', { serviceId: c.serviceId });
         }
-        const { route } = picked;
-        const answer = await this.deps.turns.atSeller(route, c.subscriptionId, c.serviceId, c, () => this.atSeller(c, route, send));
+        const answer = await this.onRoute(c, picked.route, send);
         if (answer) return answer;
       }
     });
   }
 
-  /** A call with its place at its seller, from its key's budget to the answer: `null` when it needs another route. */
-  private async atSeller<Output>(c: BudgetCall<Output>, route: Route, send: (call: AdmittedCall) => Promise<PaidAnswer<Output>>): Promise<PaidAnswer<Output> | null> {
-    if (!this.stands(c, route)) return null;
-    const { keys } = this.deps;
+  /** A call with its seller, from its key's budget to the answer: `null` when it needs another route. */
+  private async onRoute<Output>(c: BudgetCall<Output>, route: Route, send: (call: AdmittedCall) => Promise<PaidAnswer<Output>>): Promise<PaidAnswer<Output> | null> {
+    const { keys, turns } = this.deps;
     const maxValueWei = c.shape.maxUnits * route.pricePerUnit;
     const keyEnds = await this.room.alone(c.keyId, c.signal, async () =>
       (await this.room.has(c.keyId, c.signal, () => keys.reserveOrLack(c.keyId, maxValueWei, c.times.epoch))) ? this.room.hold(c.keyId, maxValueWei) : null);
@@ -146,14 +146,21 @@ export class Admission {
     // The reservation goes unless the call is sent: a sent call settles it, or keeps it while its cost is not known.
     let sent = false;
     try {
-      const admitted = await this.room.alone(budgetOf(c), c.signal, () => this.admit(c, route, maxValueWei));
-      if (!admitted || 'status' in admitted) return admitted;
-      sent = true;
-      try {
-        return await send(admitted.call);
-      } finally {
-        admitted.ends();
-      }
+      return await turns.onBudget(budgetOf(c), c, async () => {
+        // Looked at after every wait. Here too: how many places a seller has is what the newest call for it says.
+        if (!this.stands(c, route)) return null;
+        return turns.atSeller(route, c.subscriptionId, c.serviceId, c, async () => {
+          if (!this.stands(c, route)) return null;
+          const admitted = await this.room.alone(budgetOf(c), c.signal, () => this.admit(c, route, maxValueWei));
+          if (!admitted || 'status' in admitted) return admitted;
+          sent = true;
+          try {
+            return await send(admitted.call);
+          } finally {
+            admitted.ends();
+          }
+        });
+      });
     } finally {
       if (!sent) keys.release(c.keyId, maxValueWei);
       keyEnds();

@@ -11,16 +11,16 @@
  *      its turn comes; from then to the next epoch's start, the answer is 503
  *      with `Retry-After`;
  *   3. this epoch's subscription, and the call's service budget in it;
- *   4. a place on its budget (gateway-turns.ts): a few calls on one budget run
- *      at once (`marketplace.parallelCalls`), a few more wait, and the gateway
- *      takes a bounded number in all, from before the reads of steps 2 and 3;
- *      a call with no room is refused at once (429, or 503 for the gateway);
- *   5. a seller, from the router, and a place there; a call with tools
- *      (`usesTools`) only at one whose quote says it takes them, and 400
- *      `tools_unsupported` before anything is signed when no seller that
- *      serves now does;
+ *   4. room among its budget's calls (gateway-turns.ts): a few run at once
+ *      (`marketplace.parallelCalls`), a few more wait, and the gateway takes a
+ *      bounded number in all, from before the reads of steps 2 and 3; a call
+ *      with no room is refused at once (429, or 503 for the gateway);
+ *   5. a seller, from the router; a call with tools (`usesTools`) only at one
+ *      whose quote says it takes them, and 400 `tools_unsupported` before
+ *      anything is signed when no seller that serves now does;
  *   6. the key's own budget: the call reserves its most value of it, beside
- *      the key's other calls in flight;
+ *      the key's other calls in flight. Then a place on its budget, and one at
+ *      its seller;
  *   7. the soft ceiling: what the budget used on chain, what this node's calls
  *      on it may still cost, those running now at their most value, and this
  *      call's most value stay under 95% of the budget. Calls on one budget go
@@ -52,9 +52,9 @@
  * check counts at its request's most value, against the budget until the chain
  * shows its nonce used, and against its key until the epoch is made final,
  * when the key is charged that value if the request landed. A seller that
- * refuses or leaves unanswered `MAX_UNSETTLED_PER_SELLER` calls in an epoch,
- * for each that may run on a budget at once, is out of routing for the rest of
- * it, so its calls hold no more. The activity lists these calls too, at their
+ * refuses or leaves unanswered so many calls in an epoch
+ * (`MAX_UNSETTLED_PER_SELLER`) is out of routing for the rest of it, so its
+ * calls hold no more. The activity lists these calls too, at their
  * most value, with why.
  *
  * Its job, every tick: the calls whose nonces the chain shows used have
@@ -112,10 +112,11 @@ import {
 /** How long a caller refused for want of room is asked to wait. */
 const BUSY_RETRY_AFTER_SECONDS = 5;
 /**
- * The calls one seller may refuse or leave unanswered in an epoch before it is out of routing for the rest of it, times
- * the calls that may run on a budget at once: one outage may end as many of them together.
+ * The calls one seller may refuse or leave unanswered in an epoch before it is out of routing for the rest of it: at
+ * least so many, and more where more than four run on a budget at once, as one outage may end them all.
  */
-export const MAX_UNSETTLED_PER_SELLER = 8;
+export const MAX_UNSETTLED_PER_SELLER = 32;
+const UNSETTLED_PER_PARALLEL_CALL = 8;
 const DEFAULT_MAX_TOKENS = 512;
 
 /** Who calls, once checked: a live access key. A node or agent token is not one. */
@@ -589,7 +590,8 @@ export class Gateway {
   }
 
   private unsettled(r: HeldReceipt): void {
-    if (this.ledger.unsettledBy(r) >= MAX_UNSETTLED_PER_SELLER * this.turns.limits.parallelCalls) this.deps.router.failed(BigInt(r.seller), r.epoch);
+    const most = Math.max(MAX_UNSETTLED_PER_SELLER, UNSETTLED_PER_PARALLEL_CALL * this.turns.limits.parallelCalls);
+    if (this.ledger.unsettledBy(r) >= most) this.deps.router.failed(BigInt(r.seller), r.epoch);
   }
 
   private async rowsOf(epoch: number): Promise<ReconciledRow[]> {

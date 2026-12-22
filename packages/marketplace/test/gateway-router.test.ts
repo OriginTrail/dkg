@@ -3,7 +3,8 @@
  * The router's demotion of a seller that refuses a call for good: behind
  * every other seller for ten minutes, still tried when no other can serve.
  * A seller left out for a while, as long as it is told and never less.
- * Whether a route a call waited with still stands by the time its turn comes.
+ * One quote for the calls that need it at once, and whether a route a call
+ * waited with still stands by the time its turn comes.
  * And a call with tools among sellers that take them and sellers that do not:
  * which it goes to, in what order, and when it is told none takes them.
  */
@@ -87,7 +88,7 @@ describe('a seller that refuses for good', () => {
   });
 });
 
-describe('a route picked a while ago', () => {
+describe('a route picked a while ago, or by several calls at once', () => {
   const domain = requestDomain(31337, ethers.Wallet.createRandom().address);
   const wallet = ethers.Wallet.createRandom();
   const unsigned = {
@@ -114,6 +115,22 @@ describe('a route picked a while ago', () => {
     });
     return { state, router, pick: async (needs = {}) => (await router.pick(SERVICE, 1, 100n, needs))! };
   };
+
+  it('comes from one quote for all the calls that need it at once, and a later one asks again only when none is kept', async () => {
+    const { router, state } = setUp({ parallelCalls: 3 });
+    let open!: () => void;
+    state.gate = new Promise((resolve) => { open = resolve; });
+    const picks = [1, 2, 3].map(() => router.pick(SERVICE, 1, 100n));
+    await vi.waitFor(() => expect(state.asked).toBe(1));
+    await new Promise((resolve) => setImmediate(resolve));
+    open();
+    expect(await Promise.all(picks)).toEqual(Array(3).fill({ seller: 1n, peerId: 'peer-1', pricePerUnit: 10n, parallelCalls: 3 }));
+    await router.pick(SERVICE, 1, 100n);
+    expect(state.asked).toBe(1);
+    router.requote(1n);
+    await router.pick(SERVICE, 1, 100n);
+    expect(state.asked).toBe(2);
+  });
 
   it('says how many calls its seller runs at once, when the quote does', async () => {
     expect(await setUp({ parallelCalls: 3 }).pick()).toEqual({ seller: 1n, peerId: 'peer-1', pricePerUnit: 10n, parallelCalls: 3 });

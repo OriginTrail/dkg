@@ -4,14 +4,13 @@
  * Places (OT-RFC-27): how many calls run at once under a name, such as a
  * budget, a seller or the gateway itself. A call takes a place before it runs
  * and leaves it after, whatever became of it. One that finds none free waits,
- * or is refused at once when as many wait as may. One whose client goes away
- * while it waits leaves the queue, so it never takes a place.
+ * or is refused at once where none may wait. One whose client goes away while
+ * it waits leaves the queue, so it never takes a place.
  *
  * Where askers are named, as the gateway names its access keys, one asker
- * never holds the last of several places, nor the last of several that wait
- * for one: another asker's call always finds room. A place that comes free
- * goes to the asker with the fewest calls running, first come first served
- * among those with as many.
+ * never holds the last of several places, so it never keeps every other out. A
+ * place that comes free goes to the asker with the fewest calls running, first
+ * come first served among those with as many.
  */
 
 /** How many calls run at once by default: a buyer's on one budget, and one subscription's at a seller, for a service. */
@@ -28,12 +27,14 @@ export class CallerGone extends Error {
 }
 
 export interface PlaceAsk {
-  /** How many places the name has. */
+  /** How many places the name has by now: the newest call's number stands for every call that waits. */
   places: number;
   /** Who asks. Without one, first come first served. */
   asker?: string;
-  /** How many calls may wait for a place; any number when not given. */
-  waiting?: number;
+  /** The most of them one asker holds: all but one, or the only one, when not given. */
+  share?: number;
+  /** `false` for a call that is refused at once when no place is free for it, and does not wait for one. */
+  waits?: false;
   /** Aborted when the call's client goes away. */
   signal?: AbortSignal;
 }
@@ -44,6 +45,7 @@ interface Waiter {
 }
 
 interface Named {
+  places: number;
   running: number;
   /** asker => its calls running. */
   byAsker: Map<string, number>;
@@ -58,8 +60,8 @@ export function shareOf(places: number): number {
 export class Places {
   private readonly names = new Map<string, Named>();
 
-  /** @param full the error a call is refused with when as many wait as may */
-  constructor(private readonly full: () => Error = () => new Error('no place, and no room to wait for one')) {}
+  /** @param full the error a call that does not wait is refused with */
+  constructor(private readonly full: () => Error = () => new Error('no place is free')) {}
 
   /** Calls with a place, over every name. */
   get running(): number {
@@ -84,16 +86,16 @@ export class Places {
   /** Take a place now, or wait for one. */
   private async take(name: string, ask: PlaceAsk): Promise<void> {
     if (ask.signal?.aborted) throw new CallerGone();
-    const named = this.names.get(name) ?? { running: 0, byAsker: new Map(), queue: [] };
+    const named = this.names.get(name) ?? { places: 0, running: 0, byAsker: new Map(), queue: [] };
     this.names.set(name, named);
-    // A place is free only while no call that waits may take it, so one that may now takes it from nobody.
+    named.places = ask.places;
+    // Places there are more of than before go to the calls that wait. Any free after that is one none of them may take.
+    fill(named);
     if (mayRun(named, ask)) {
       begin(named, ask);
       return;
     }
-    const most = ask.waiting ?? Infinity;
-    const own = named.queue.filter((w) => w.ask.asker === ask.asker).length;
-    if (named.queue.length >= most || (ask.asker !== undefined && own >= shareOf(most))) throw this.full();
+    if (ask.waits === false) throw this.full();
     await this.placeOf(named, ask);
   }
 
@@ -128,11 +130,7 @@ export class Places {
       if (left > 0) named.byAsker.set(ask.asker, left);
       else named.byAsker.delete(ask.asker);
     }
-    for (let next = nextOf(named); next; next = nextOf(named)) {
-      named.queue.splice(named.queue.indexOf(next), 1);
-      begin(named, next.ask);
-      next.start();
-    }
+    fill(named);
     if (named.running === 0 && named.queue.length === 0) this.names.delete(name);
   }
 
@@ -145,13 +143,22 @@ export class Places {
 
 const runningOf = (named: Named, asker: string | undefined): number => (asker === undefined ? 0 : named.byAsker.get(asker) ?? 0);
 
-function mayRun(named: Named, ask: PlaceAsk): boolean {
-  return named.running < ask.places && (ask.asker === undefined || runningOf(named, ask.asker) < shareOf(ask.places));
+function mayRun(named: Named, { asker, share }: PlaceAsk): boolean {
+  return named.running < named.places && (asker === undefined || runningOf(named, asker) < (share ?? shareOf(named.places)));
 }
 
 function begin(named: Named, ask: PlaceAsk): void {
   named.running++;
   if (ask.asker !== undefined) named.byAsker.set(ask.asker, runningOf(named, ask.asker) + 1);
+}
+
+/** Give the places that are free to the calls waiting that may take them. */
+function fill(named: Named): void {
+  for (let next = nextOf(named); next; next = nextOf(named)) {
+    named.queue.splice(named.queue.indexOf(next), 1);
+    begin(named, next.ask);
+    next.start();
+  }
 }
 
 /** The call waiting that takes the place that came free: its asker has the fewest running, and it came first of those. */
