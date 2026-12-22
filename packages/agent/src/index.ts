@@ -725,4 +725,4 @@ export {
   type CatchupPlaneCompletionEvidence,
   type CatchupPlaneRoundDiagnostics,
 } from './sync/catchup-proof.js';
-export { tryDispatchLegacyCatchup, mayRequestSelectedCatchup, selectedCatchupState, type SharedMemoryCatchupAuthority } from './sync/shared-memory-catchup-admission.js';
+export { tryDispatchLegacyCatchup, selectedCatchupState, type SharedMemoryCatchupAuthority } from './sync/shared-memory-catchup-admission.js';

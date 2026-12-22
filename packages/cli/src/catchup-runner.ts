@@ -6,7 +6,6 @@ import {
   classifyDurableProgress,
   normalizeDurableSyncResult,
   normalizeSyncAdmissionSource,
-  tryDispatchLegacyCatchup, mayRequestSelectedCatchup, selectedCatchupState,
   type DKGAgent,
   type SwmCatchupDiagnostics,
   type DurableProgressClassification,
@@ -28,7 +27,7 @@ import { catalogOwnsDurablePlane, legacyDurableSyncAllowed, type CatchupPlanesNo
 import { catchupPeersQuietForGrace, catchupPeersThatDeliveredRows } from './catchup-straggler-settle.js';
 import {
   SelectedLaneActivationWait,
-  SelectedLaneCoverage,
+  SelectedLaneCoverage, dispatchSelectedCatchup,
 } from './catchup-selected-lane.js';
 
 export {
@@ -167,13 +166,6 @@ function catchupPlaneNotAttempted(
   reason: CatchupPlaneNotAttemptedReason,
 ): CatchupPlaneNotAttempted {
   return { kind: 'catchup-plane-not-attempted', reason };
-}
-
-/** `Rfc64SwmRecoveryTargetRevokedErrorV1`, thrown by a selected lane whose lease is not current. */
-function isRfc64SwmRecoveryLeaseRefusal(error: unknown): boolean {
-  return typeof error === 'object'
-    && error !== null
-    && (error as { code?: unknown }).code === 'RFC64_SWM_RECOVERY_TARGET_REVOKED';
 }
 
 export type DurableLegDiagnostics = DurableSyncDiagnostics
@@ -906,68 +898,22 @@ class WorkerCatchupRunner implements CatchupRunner {
             typeof source === 'string' ? source : undefined,
           ),
         };
-        const dispatchLegacy = () => tryDispatchLegacyCatchup(this.agent, contextGraphId,
-          async (): Promise<CatchupLegacySharedMemoryFallback> => ({
-            kind: 'legacy-shared-memory-fallback',
-            shared: await agent.syncSharedMemoryFromPeerDetailed(peerId, [contextGraphId], admission),
-          }));
-        // One bridge operation owns producer selection. The Worker supplies a
-        // closed boolean, and only literal `true` may enter the selected lane;
-        // malformed structured-clone values retain ordinary behavior.
-        if (selected === true) {
-          // Checked on every call, never once per job: a first subscribe
-          // commits the graph's RFC-64 authority in the background while the
-          // job is still preparing, and a later peer's call must then run.
-          // The walk can be over before that commit, so the calls of a job
-          // whose graph has an accepted public policy wait for it, together
-          // and bounded (`SelectedLaneActivationWait`).
-          // An active lane must acquire its lease before the first yield.
-          const selectedNow = () => mayRequestSelectedCatchup(selectedCatchupState(this.agent, contextGraphId));
-          if (!selectedNow()) {
-            const legacy = await dispatchLegacy();
-            if (legacy.kind === 'dispatched') return legacy.value;
-            const activation = this.selectedLaneWait.untilActive(agent, contextGraphId);
-            if (!(typeof activation === 'boolean' ? activation : await activation)) {
-              return { ...this.selectedLaneNotAttempted(contextGraphId, 'has no active RFC-64 public policy'),
-                selectedLaneFoundInactive: true };
-            }
-          }
-          try {
-            const execution = await this.agent.syncSelectedSharedMemoryFromPeerDetailed(
-              peerId,
-              [contextGraphId],
-              {
-                ...admission,
-                selectedSwmPriority: true,
-                requestedScope: {
-                  kind: 'selected-public',
-                  targets: [{ contextGraphId, lane: 'selected-public' }],
-                },
-                coveredElsewhere: (id: string) => this.selectedLaneCoverage.covered(id),
-              },
-            );
-            this.selectedLaneCoverage.note(contextGraphId, execution);
-            return execution;
-          } catch (error) {
-            // Revoked after the check above. The lease refused the lane for
-            // this graph, which says nothing about the peer. A stale lease
-            // can also follow a selected-provider refresh: only a now-inactive
-            // selected lane permits legacy fallback. Any other error keeps
-            // its failure semantics.
-            if (!isRfc64SwmRecoveryLeaseRefusal(error)) throw error;
-            const fallback = await dispatchLegacy();
-            if (fallback.kind === 'dispatched') return fallback.value;
-            return this.selectedLaneNotAttempted(
-              contextGraphId,
-              'refused by its RFC-64 recovery lease',
-            );
-          }
-        }
-        return agent.syncSharedMemoryFromPeerDetailed(
-          peerId,
-          [contextGraphId],
-          admission,
-        );
+        const legacy = () => this.agent.syncSharedMemoryFromPeerDetailed(peerId, [contextGraphId], admission);
+        // Only literal true on the worker boundary selects the RFC-64 lane.
+        if (selected !== true) return legacy();
+        return dispatchSelectedCatchup({
+          graph: contextGraphId, agent, activation: this.selectedLaneWait, coverage: this.selectedLaneCoverage,
+          legacy, skipped: reason => this.selectedLaneNotAttempted(contextGraphId, reason),
+          selected: () => this.agent.syncSelectedSharedMemoryFromPeerDetailed(peerId, [contextGraphId], {
+            ...admission,
+            selectedSwmPriority: true,
+            requestedScope: {
+              kind: 'selected-public',
+              targets: [{ contextGraphId, lane: 'selected-public' }],
+            },
+            coveredElsewhere: id => this.selectedLaneCoverage.covered(id),
+          }),
+        });
       }
       case 'logCatchupPass': {
         // The pass loop runs inside the Worker, which has no logger of its own,

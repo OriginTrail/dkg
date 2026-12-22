@@ -9,25 +9,22 @@ export interface SharedMemoryCatchupAuthority {
   canUseLegacySharedMemorySyncForContextGraphV1?(id: string): Promise<boolean>;
 }
 
-type SelectedState = 'selected' | 'pending' | 'inactive' | 'lease-only';
+type SelectedState = 'selected' | 'pending' | 'inactive';
 
-/** A host with no resolver delegates admission to the selected lease. */
-export function mayRequestSelectedCatchup(state: SelectedState): boolean {
-  return state === 'selected' || state === 'lease-only';
-}
-
+/** A host with no resolver delegates admission to the selected lease.
+ * A resolver that found no authority has instead declined this lane. */
 export function selectedCatchupState(
   agent: SharedMemoryCatchupAuthority,
   id: string,
 ): SelectedState {
-  if (typeof agent.resolveRfc64SwmRecoveryRuntimeAuthorityV1 !== 'function') return 'lease-only';
+  if (typeof agent.resolveRfc64SwmRecoveryRuntimeAuthorityV1 !== 'function') return 'selected';
   const authority = agent.resolveRfc64SwmRecoveryRuntimeAuthorityV1(id);
   if (authority?.lane !== 'selected-public') return 'inactive';
   return authority.active === true ? 'selected' : 'pending';
 }
 
 async function legacyPermission(agent: SharedMemoryCatchupAuthority, id: string): Promise<boolean> {
-  if (mayRequestSelectedCatchup(selectedCatchupState(agent, id))) return false;
+  if (selectedCatchupState(agent, id) === 'selected') return false;
   return typeof agent.canUseLegacySharedMemorySyncForContextGraphV1 === 'function'
     && await agent.canUseLegacySharedMemorySyncForContextGraphV1(id) === true;
 }
@@ -38,6 +35,6 @@ export async function tryDispatchLegacyCatchup<T>(
   agent: SharedMemoryCatchupAuthority, id: string, dispatch: () => Promise<T>,
 ): Promise<{ kind: 'dispatched'; value: T } | { kind: 'skipped' }> {
   if (!await legacyPermission(agent, id)) return { kind: 'skipped' };
-  if (mayRequestSelectedCatchup(selectedCatchupState(agent, id))) return { kind: 'skipped' };
+  if (selectedCatchupState(agent, id) === 'selected') return { kind: 'skipped' };
   return { kind: 'dispatched', value: await dispatch() };
 }

@@ -621,6 +621,28 @@ describe('WorkerCatchupRunner agent bridge', () => {
     });
   });
 
+  it('enters legacy sync in the same turn as the final authority read', async () => {
+    let permitted = false, activated = false;
+    const order: string[] = [];
+    const { agent, calls } = bridgeAgent({
+      canUseLegacySharedMemorySyncForContextGraphV1: async () => { permitted = true; return true; },
+      resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => {
+        if (permitted && !activated) queueMicrotask(() => { activated = true; order.push('activated'); });
+        return { lane: activated ? 'selected-public' : null, active: activated };
+      },
+      syncSharedMemoryFromPeerDetailed: async () => {
+        order.push('legacy');
+        return {};
+      },
+    });
+    const posted = await invokeThroughBridge(
+      agent, 'syncSharedMemory', ['peer-a', 'cg-transition', 2000, 'catchup-foreground', true],
+    );
+    expect(posted.result).toEqual({ kind: 'legacy-shared-memory-fallback', shared: {} });
+    expect(order).toEqual(['legacy', 'activated']);
+    expect(calls.selectedShared).toHaveLength(0);
+  });
+
   it('keeps the selected lease when authority commits during legacy admission', async () => {
     let active = false;
     const { agent, calls } = bridgeAgent({

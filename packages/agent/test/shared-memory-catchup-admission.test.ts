@@ -23,7 +23,7 @@ it.each([
 it('distinguishes a missing resolver from an inactive graph', async () => {
   const legacy = vi.fn(async () => true);
   const agent = { canUseLegacySharedMemorySyncForContextGraphV1: legacy };
-  expect(selectedCatchupState(agent, 'cg')).toBe('lease-only');
+  expect(selectedCatchupState(agent, 'cg')).toBe('selected');
   expect(await tryDispatchLegacyCatchup(agent, 'cg', async () => 'legacy')).toEqual({ kind: 'skipped' });
   expect(legacy).not.toHaveBeenCalled();
   expect(selectedCatchupState({
@@ -68,7 +68,7 @@ it('starts legacy in the same turn as the final authority read', async () => {
 
 it('treats non-callable host hooks as absent and reports void dispatch explicitly', async () => {
   const start = vi.fn(async () => {});
-  expect(selectedCatchupState({ resolveRfc64SwmRecoveryRuntimeAuthorityV1: true as never }, 'cg')).toBe('lease-only');
+  expect(selectedCatchupState({ resolveRfc64SwmRecoveryRuntimeAuthorityV1: true as never }, 'cg')).toBe('selected');
   const inactive = { resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => ({ lane: null, active: false }) };
   expect(await tryDispatchLegacyCatchup({ ...inactive, canUseLegacySharedMemorySyncForContextGraphV1: 1 as never },
     'cg', start)).toEqual({ kind: 'skipped' });
