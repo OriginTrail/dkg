@@ -250,6 +250,7 @@ class PrivatePlacementRun {
     let decision: FinalizedPlacementAdmissionDecisionV1;
     try {
       decision = resolveFinalizedPlacementAdmissionDecisionV1(repair, () => this.#readAuthority(repair.contextGraphId));
+      if (isFinalizedPlacementWarmingV1(decision)) this.#lane(repair.contextGraphId).awaitingPolicy = true;
       if (decision.status === 'unavailable') throw decision.error;
       laneAccepts = decision.status === 'ready';
     }

@@ -1,4 +1,4 @@
-import { subscriptionSelection } from './internal/catalog-selection-transition.js';
+import { captureCatalogSelection } from './internal/catalog-selection-transition.js';
 import { SwmCatchupRounds } from './sync/swm-catchup-rounds.js';
 import { runSyncSendAttempt } from './sync/send-attempt.js';
 import { backgroundWorkRetirementOf } from './background-work-retirement.js';
@@ -7783,7 +7783,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       this.log.info(createOperationContext('system'),
         `Promoted wire-only Context Graph ${adoptedWire.id.slice(0, 18)}… to local identity "${contextGraphId}"`);
     }
-    const selection = subscriptionSelection(this, this.config, contextGraphId, { kind: 'subscription',
+    const publishSelection = captureCatalogSelection(this, this.config, contextGraphId, { kind: 'subscription',
       previousSubscribed: previous?.subscribed === true, nextSubscribed: canonicalNext.subscribed === true });
     if (plan.continuesLine) continueContextGraphSubscriptionLine(previous!, canonicalNext);
     const bindingFacts = this.contextGraphBindingState.applySubscriptionTransition(contextGraphId, previous, canonicalNext, nextWireId);
@@ -7803,7 +7803,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       this.log.info(createOperationContext('init'),
         `Rehydrated context-graph subscription "${contextGraphId}" released its rolling activation slot`);
 
-    if (selection) this.handleRfc64CatalogReceiverSelectionTransitionV1(contextGraphId, selection);
+    publishSelection?.();
     if (plan.reconcilesResponsibility) this.scheduleRfc64CatalogResponsibilityReconciliationV1(contextGraphId);
     if (bindingFacts.reverseCandidateCleared) this.forceClearVmReconcileStateForContextGraph(contextGraphId);
     else if (!bindingFacts.admitted) this.clearVmReconcileStateForContextGraph(contextGraphId);
@@ -7961,11 +7961,11 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     this.invalidateListContextGraphsCache();
     this.forceClearVmReconcileStateForContextGraph(contextGraphId);
     const previous = this.subscribedContextGraphs.get(contextGraphId);
-    const selection = subscriptionSelection(this, this.config, contextGraphId, { kind: 'subscription',
+    const publishSelection = captureCatalogSelection(this, this.config, contextGraphId, { kind: 'subscription',
       previousSubscribed: previous?.subscribed === true, nextSubscribed: false });
     const deleted = this.subscribedContextGraphs.delete(contextGraphId);
     if (deleted) {
-      if (selection) this.handleRfc64CatalogReceiverSelectionTransitionV1(contextGraphId, selection);
+      publishSelection?.();
       this.scheduleRfc64CatalogResponsibilityReconciliationV1(contextGraphId);
     }
     // Every in-flight binding continuation also captures the subscription
