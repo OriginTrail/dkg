@@ -187,6 +187,7 @@
       "protobufjs"
     ],
     "overrides": {
+      "@verdaccio/config@8.1.1>js-yaml": "4.3.3",
       "compression@<1.8.2": "1.8.2",
       "dompurify@<3.5.0": "3.5.0",
       "axios@<1.20.0": "1.20.0",
