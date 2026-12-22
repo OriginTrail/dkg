@@ -52,7 +52,8 @@ export type RpcRequestAdmissionPriority = 'authority';
 interface RpcAttemptProgress {
   waitingForAdmission: number;
   inFlight: number;
-  readonly timeoutSignal: AbortSignal;
+  readonly timeoutSignal?: AbortSignal;
+  dispatched?: boolean;
   readonly enclosing?: RpcAttemptProgress;
 }
 
@@ -63,6 +64,17 @@ function noteAttemptProgress(
   for (let attempt = progress; attempt !== undefined; attempt = attempt.enclosing) {
     update(attempt);
   }
+}
+
+/** Track a logical read through nested deadlines, including retried physical attempts. */
+export function observeRpcAdmission<T>(read: (waitingOnly: () => boolean) => Promise<T>): Promise<T> {
+  const parent = activeRpcRequestContext();
+  const progress: RpcAttemptProgress = {
+    waitingForAdmission: 0, inFlight: 0,
+    ...(parent.attemptProgress && { enclosing: parent.attemptProgress }),
+  };
+  return rpcRequestContext.run({ ...parent, attemptProgress: progress }, () =>
+    read(() => progress.waitingForAdmission > 0 && !progress.dispatched));
 }
 
 /** A response deadline starts after admission and includes the complete body. */
@@ -448,7 +460,7 @@ async function admitAndObserveRpcAttempt(
       const signal = activeRpcRequestAbortSignal();
       let deadline = false;
       for (let attempt = progress; attempt !== undefined; attempt = attempt.enclosing) {
-        if (attempt.timeoutSignal.aborted && signal?.reason === attempt.timeoutSignal.reason) {
+        if (attempt.timeoutSignal?.aborted && signal?.reason === attempt.timeoutSignal.reason) {
           deadline = true;
           break;
         }
@@ -497,7 +509,7 @@ function createRpcProviderRequest(
     const callerSignal = activeRpcRequestAbortSignal();
     if (callerSignal?.aborted) throwRpcRequestAbortReason(callerSignal);
     const progress = activeRpcRequestContext().attemptProgress;
-    noteAttemptProgress(progress, (attempt) => { attempt.inFlight += 1; });
+    noteAttemptProgress(progress, (attempt) => { attempt.inFlight += 1; attempt.dispatched = true; });
     const sentAt = performance.now();
     let answered = false;
     try {

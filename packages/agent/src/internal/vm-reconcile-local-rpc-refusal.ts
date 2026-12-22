@@ -81,10 +81,10 @@ export class VmReconcileRefusedSliceReads {
     if (isLocalRpcRefusal(error)) this.#headBlock = error;
   }
 
-  /** The reads that resolve one ordinal failed with `error`. */
-  observeOrdinal(ordinal: number, result: import('../chain-reconciler.js').OrdinalOutcome): void {
-    const failure = result.readFailure;
-    if (failure) this.ordinalFailed(failure.reason, ordinal, failure.fetched !== false);
+  /** The final local check supersedes any earlier observation for that ordinal. */
+  afterRecovery(ordinal: number, error: unknown, localCopy: boolean): void {
+    this.#ordinals.delete(ordinal);
+    this.ordinalFailed(error, ordinal, localCopy);
   }
 
   ordinalFailed(error: unknown, ordinal: number, retryEligible = true): void {
@@ -203,5 +203,3 @@ export function askVmReconcileAgainAfterLocalRpcRefusal(input: {
   );
   return true;
 }
-
-export type VmBindingCheck = 'current' | 'stale' | { readonly readFailure: unknown };

@@ -242,26 +242,37 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
     }
   });
 
-  it('does not classify a cancelled in-flight provider as an admission refusal', async () => {
-    const sent = deferred<AbortSignal>();
-    const response = deferred<string>();
+  it.each([true, false])('cancels a sibling while preserving only local refusals (queued=%s)', async queued => {
+    const rpc = await startLoopbackRpc({ hang: ['eth_call'] });
+    const governor = new RpcRequestGovernor({
+      maxRequestsPerSecond: 0.1, foregroundReservePercent: 0, burstRequests: 1, maxQueueSize: 1, startupJitterMs: 0,
+    });
+    if (queued) await governor.acquire('foreground');
+    const provider = createRpcRequestProvider(rpc.url, { maxRetries: 0, admission: governor });
+    const refusal = Object.assign(new Error('local refusal'), { code: 'RPC_REQUEST_GOVERNOR_QUEUE_FULL' });
     const { adapter } = providerQuorumFixture({
-      providers: [{}], readHighWater: () => 2n,
+      providers: [provider], readHighWater: () => 2n,
       readNameHash: async (_provider, id) => {
         if (id === 1n) {
-          await sent.promise;
-          throw Object.assign(new Error('not sent'), { code: 'RPC_REQUEST_GOVERNOR_QUEUE_FULL' });
+          await vi.waitFor(() => expect(queued ? governor.snapshot().foregroundQueued : rpc.hits('eth_call')).toBe(1));
+          if (queued) await governor.acquire('foreground');
+          throw refusal;
         }
-        sent.resolve(activeRpcRequestAbortSignal()!);
-        return response.promise;
+        await provider._send({ id: 2, jsonrpc: '2.0', method: 'eth_call', params: [{}, 'latest'] });
+        return NAME_HASH;
       },
     });
     try {
       const lookup = adapter.resolveContextGraphIdByNameHash(NAME_HASH);
-      const signal = await sent.promise;
-      await expect(lookup).rejects.toThrow('unresolved sibling RPC');
-      expect(signal.aborted).toBe(true);
-    } finally { response.reject(new Error('late provider revert')); }
+      if (queued) {
+        await expect(lookup).rejects.toMatchObject({ code: 'RPC_REQUEST_GOVERNOR_QUEUE_FULL' });
+        expect(governor.snapshot()).toMatchObject({ foregroundQueued: 0, cancelled: 1 });
+        expect(rpc.totalHits()).toBe(0);
+      } else {
+        await expect(lookup).rejects.toThrow('unresolved sibling RPC');
+        await vi.waitFor(() => expect(rpc.aborted('eth_call')).toBe(1));
+      }
+    } finally { provider.destroy(); await rpc.close(); }
   });
 
   it.each(['range', 'verification'])('returns the original covering-provider refusal during %s', async phase => {

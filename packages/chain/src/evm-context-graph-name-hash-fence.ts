@@ -11,7 +11,7 @@ import type { RpcEndpoint } from './validated-rpc-endpoint.js';
 import { Contract, ethers, type JsonRpcProvider } from 'ethers';
 
 import { CG_REGISTRY_MAX_SCAN_PAGES } from './evm-adapter-constants.js';
-import { runRpcReadBatch } from './rpc-read-batch.js';
+import { runSlotReadBatch } from './rpc-read-batch.js';
 import { activeRpcRequestAbortSignal, withRpcRequestTimeout } from './rpc-request-transport.js';
 import { isContractViewRetryable } from './rpc-failover-client.js';
 import { classifyRpcRetryDisposition } from './evm-adapter-rpc.js';
@@ -383,7 +383,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     highWaterSnapshot?: ContextGraphNameHashProviderHighWaters,
   ): Promise<void> {
     const entries = [...bindings].filter((entry): entry is [string, bigint] => entry[1] !== null);
-    await runRpcReadBatch(entries.length, 4, async index => {
+    await runSlotReadBatch(entries.length, 4, async index => {
       const [nameHash, id] = entries[index]!;
       const currentHash = await this.readCurrentNameHash(id, highWaterSnapshot);
       activeRpcRequestAbortSignal()?.throwIfAborted();
@@ -402,7 +402,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     lastId: bigint,
     highWaterSnapshot: ContextGraphNameHashProviderHighWaters,
   ): Promise<readonly ContextGraphNameHashSlot[]> {
-    return runRpcReadBatch(Number(lastId - firstId + 1n), CONTEXT_GRAPH_NAME_HASH_ENUMERATION_CONCURRENCY,
+    return runSlotReadBatch(Number(lastId - firstId + 1n), CONTEXT_GRAPH_NAME_HASH_ENUMERATION_CONCURRENCY,
       async index => {
         const id = firstId + BigInt(index);
         return { id, nameHash: await this.readCurrentNameHash(id, highWaterSnapshot) };
@@ -458,6 +458,16 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     return this.dependencies.readAnchorHash(blockNumber);
   }
 
+  /** A missing covering provider prevents a slot from claiming unanimous local pressure. */
+  private providerOutcomes(reads: readonly PromiseSettledResult<unknown>[], unavailable = 0) {
+    const failures = reads.filter((read): read is PromiseRejectedResult => read.status === 'rejected');
+    const remote = failures.filter(failure => !isRpcRequestGovernorQueueFullError(failure.reason));
+    const refused = remote.length < failures.length;
+    if (refused && !remote.length && failures.length === reads.length + unavailable) throw failures[0]!.reason;
+    const nonRetryableFailures = failures.filter(failure => !isContractViewRetryable(failure.reason));
+    return { failures, remote, refused, nonRetryableFailures };
+  }
+
   /** Read all reachable providers and retain the largest observed counter. */
   async loadProviderHighWaters(): Promise<ContextGraphNameHashProviderHighWaters> {
     await this.dependencies.initialize();
@@ -469,15 +479,8 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
       result.status === 'fulfilled'
         ? [[providers[index]!, result.value] as const]
         : []));
-    const failures = reads.filter(
-      (result): result is PromiseRejectedResult => result.status === 'rejected',
-    );
-    const refused = failures.filter(failure => isRpcRequestGovernorQueueFullError(failure.reason));
-    if (refused.length && refused.length === reads.length) throw refused[0]!.reason;
-    if (refused.length) {
-      // A deterministic failure wins. Otherwise retain the actual provider
-      // error so endpoint retry and local admission remain distinct.
-      const remote = failures.filter(failure => !isRpcRequestGovernorQueueFullError(failure.reason));
+    const { failures, remote, refused, nonRetryableFailures } = this.providerOutcomes(reads);
+    if (refused) {
       const hard = remote.find(failure => !isContractViewRetryable(failure.reason));
       if (!hard && remote.length) throw remote[0]!.reason;
       throw new Error('resolveContextGraphIdByNameHash: mixed registry high-water outcomes', { cause: hard?.reason });
@@ -486,9 +489,6 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
       (failure) => classifyRpcRetryDisposition(failure.reason) === 'retry-later',
     );
     if (retryLater) throw retryLater.reason;
-    const nonRetryableFailures = failures.filter(
-      (failure) => !isContractViewRetryable(failure.reason),
-    );
     if (nonRetryableFailures.length > 0) {
       throw new Error(
         `resolveContextGraphIdByNameHash: ${nonRetryableFailures.length} of ` +
@@ -559,14 +559,8 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
 
     const observed = new Set(reads.flatMap((result) =>
       result.status === 'fulfilled' ? [result.value] : []));
-    const failures = reads.filter(
-      (result): result is PromiseRejectedResult => result.status === 'rejected',
-    );
-    // Preserve the typed local refusal only when no backend supplied a different outcome.
     const capturedCoveringProviderCount = coveringProviders.length + unavailableProviderCount;
-    if (failures.length && failures.length === capturedCoveringProviderCount
-      && failures.every(failure => isRpcRequestGovernorQueueFullError(failure.reason))) throw failures[0]!.reason;
-    const nonRetryableFailures = failures.filter(failure => !isContractViewRetryable(failure.reason));
+    const { failures, nonRetryableFailures } = this.providerOutcomes(reads, unavailableProviderCount);
     if (nonRetryableFailures.length > 0) {
       throw new Error(
         `resolveContextGraphIdByNameHash: ${nonRetryableFailures.length} of ` +

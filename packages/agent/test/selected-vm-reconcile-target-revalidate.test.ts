@@ -23,7 +23,6 @@
  * index reader is stubbed.
  */
 import { describe, expect, it, vi } from 'vitest';
-import { type VmBindingCheck } from '../src/internal/vm-reconcile-local-rpc-refusal.js';
 import { ChainRpcTransportError, type ContextGraphAuthoritySnapshot } from '@origintrail-official/dkg-chain';
 import {
   ContextGraphOnChainIdUnresolvedError,
@@ -54,7 +53,7 @@ interface VmReconcileTargetHost {
     lifecycleGeneration: number,
     signal?: AbortSignal,
   ): Promise<boolean>;
-  checkVmReconcileBinding(localCgId: string, target: unknown, generation: number, signal?: AbortSignal): Promise<VmBindingCheck>;
+  checkVmReconcileBinding(localCgId: string, target: unknown, generation: number, signal?: AbortSignal): Promise<boolean>;
 }
 
 function host(fixture: Fixture): VmReconcileTargetHost {
@@ -253,7 +252,7 @@ describe('revalidateVmReconcileTarget subscription binding proof', () => {
       else fixture.agent.contextGraphBindingState.invalidate(LOCAL_ID);
       throw new ChainRpcTransportError('RPC_REQUEST_GOVERNOR_QUEUE_FULL', 'local refusal');
     });
-    expect(await host(fixture).checkVmReconcileBinding(LOCAL_ID, target, 0, controller.signal)).toBe('stale');
+    expect(await host(fixture).checkVmReconcileBinding(LOCAL_ID, target, 0, controller.signal)).toBe(false);
   });
 
   it.each(['RPC_REQUEST_GOVERNOR_QUEUE_FULL', 'RPC_TIMEOUT'] as const)(
@@ -262,8 +261,7 @@ describe('revalidateVmReconcileTarget subscription binding proof', () => {
       const target = reverseBoundTarget(fixture);
       const failure = new ChainRpcTransportError(code, 'authority request failed');
       installFinalizedIndex(fixture, async () => { throw failure; });
-      const check = await host(fixture).checkVmReconcileBinding(LOCAL_ID, target, 0);
-      expect(check).toEqual({ readFailure: failure });
+      await expect(host(fixture).checkVmReconcileBinding(LOCAL_ID, target, 0)).rejects.toBe(failure);
       await expect(host(fixture).revalidateVmReconcileTarget(LOCAL_ID, target, 0)).resolves.toBe(false);
     },
   );
@@ -275,8 +273,7 @@ describe('revalidateVmReconcileTarget subscription binding proof', () => {
       : new Error('endpoint failed');
     fixture.resolveContextGraphIdByNameHash.mockResolvedValueOnce(ON_CHAIN_ID).mockRejectedValueOnce(failure);
     const target = await host(fixture).resolveSelectedVmReconcileTarget(LOCAL_ID, () => true);
-    const check = await host(fixture).checkVmReconcileBinding(LOCAL_ID, target, 0);
-    expect(check).toEqual({ readFailure: failure });
+    await expect(host(fixture).checkVmReconcileBinding(LOCAL_ID, target, 0)).rejects.toBe(failure);
     expect(fixture.resolveContextGraphIdByNameHash).toHaveBeenCalledTimes(2);
   });
 
@@ -288,7 +285,7 @@ describe('revalidateVmReconcileTarget subscription binding proof', () => {
       provenance: 'reverse-name-hash', onChainId: target.onChainId, nameHash: target.nameHash,
     });
     Object.assign(fixture.agent, { resolveCurrentNameHashContextGraphBinding: read });
-    await expect(host(fixture).checkVmReconcileBinding(LOCAL_ID, target, 0)).resolves.toEqual({ readFailure: refused });
+    await expect(host(fixture).checkVmReconcileBinding(LOCAL_ID, target, 0)).rejects.toBe(refused);
     await expect(host(fixture).revalidateVmReconcileTarget(LOCAL_ID, target, 0)).resolves.toBe(true);
     expect(read).toHaveBeenCalledTimes(2);
   });
