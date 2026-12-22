@@ -489,7 +489,7 @@ describe('RFC-64 local SWM catalog projection repair', () => {
     try {
       await observeConfirmedV1(f.agent, asset);
       await vi.waitFor(() => expect(admission).toHaveBeenCalledWith(key, expect.any(Function)));
-      expect(admission.mock.results[0]!.value).toBeInstanceOf(Promise);
+      expect(admission.mock.results[0]!.value).toEqual({ kind: 'admitted', completion: expect.any(Promise) });
       let drained = false;
       const stopping = f.agent.closeRfc64CatalogRuntimeV1().then(() => {
         drained = true;
@@ -526,7 +526,7 @@ describe('RFC-64 local SWM catalog projection repair', () => {
     try {
       await vi.waitFor(() => expect(admission).toHaveBeenCalledWith(key, expect.any(Function)));
       expect(request.accepted).toBe(true);
-      expect(admission.mock.results[0]!.value).toBeInstanceOf(Promise);
+      expect(admission.mock.results[0]!.value).toEqual({ kind: 'admitted', completion: expect.any(Promise) });
       const stopping = agent.closeRfc64CatalogRuntimeV1().then(() => {
         drained = true;
         expect(store.readFailure(repair)?.consecutiveFailures).toBe(1);

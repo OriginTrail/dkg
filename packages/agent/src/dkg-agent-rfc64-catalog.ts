@@ -666,6 +666,7 @@ function markRfc64DirectAcceptedCompatibilityV1(
     rfc64DirectAcceptedCompatibilityV1.set(agent, accepted);
   }
   accepted.add(contextGraphId);
+  agent.notifyRfc64PrivatePlacementPolicyReadyV1(contextGraphId);
 }
 
 /**
@@ -3303,11 +3304,9 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
         policyDigest: authority.policyDigest,
         roster: authority.roster,
       });
-      noteRfc64AcceptedAuthorityOriginV1(
-        this,
-        contextGraphId,
-        approvedPrivateReplicaAuthority === null ? 'authenticated' : 'join-approval',
-      );
+      noteRfc64AcceptedAuthorityOriginV1(this, contextGraphId,
+        approvedPrivateReplicaAuthority === null ? 'authenticated' : 'join-approval');
+      this.notifyRfc64PrivatePlacementPolicyReadyV1(contextGraphId);
       const authorityGenerationChanged = rfc64CatalogAuthorityGenerationChangedV1(
         previousAuthority,
         acceptedAuthority,

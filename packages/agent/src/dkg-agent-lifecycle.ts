@@ -8021,7 +8021,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     if (!receiverSelectionChanged && !recoverySelectionChanged) return;
     // Record the inactive edge synchronously: a same-tick resubscription can
     // otherwise look like an unchanged active lane to repair backoff.
-    this.observeRfc64SwmCatalogProjectionLaneAvailabilityV1(contextGraphId);
+    this.observeRfc64SwmCatalogProjectionLaneAvailabilityV1(contextGraphId, receiverSelectionChanged && !effects.nextReceiverActive);
     if (receiverSelectionChanged && !effects.nextReceiverActive) {
       this.rfc64PublicCatalogServiceV1?.deactivateReceiverContextGraph(contextGraphId);
       this.clearRfc64CatalogOperationalTargetsV1(contextGraphId);

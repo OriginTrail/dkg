@@ -307,8 +307,8 @@ describe('RFC-64 recovery-plan queue authorization', () => {
     expect(bootstrapMetadata).toHaveBeenCalledWith(RFC64_ROLLOUT_CONTEXT_GRAPH_ID);
     expect(startSupervisor).toHaveBeenCalledOnce();
     expect(observeLane).toHaveBeenCalledTimes(2);
-    expect(observeLane).toHaveBeenNthCalledWith(1, RFC64_ROLLOUT_CONTEXT_GRAPH_ID);
-    expect(observeLane).toHaveBeenNthCalledWith(2, RFC64_ROLLOUT_CONTEXT_GRAPH_ID);
+    expect(observeLane).toHaveBeenNthCalledWith(1, RFC64_ROLLOUT_CONTEXT_GRAPH_ID, true);
+    expect(observeLane).toHaveBeenNthCalledWith(2, RFC64_ROLLOUT_CONTEXT_GRAPH_ID, false);
     expect(observeLane.mock.invocationCallOrder[0]).toBeLessThan(deactivate.mock.invocationCallOrder[0]!);
     expect(observeLane.mock.invocationCallOrder[1]).toBeLessThan(startSupervisor.mock.invocationCallOrder[0]!);
     try {
@@ -366,7 +366,7 @@ describe('RFC-64 recovery-plan queue authorization', () => {
     expect(bootstrapMetadata).toHaveBeenCalledWith(RFC64_ROLLOUT_CONTEXT_GRAPH_ID);
     expect(startSupervisor).toHaveBeenCalledOnce();
     expect(observeLane).toHaveBeenCalledOnce();
-    expect(observeLane).toHaveBeenCalledWith(RFC64_ROLLOUT_CONTEXT_GRAPH_ID);
+    expect(observeLane).toHaveBeenCalledWith(RFC64_ROLLOUT_CONTEXT_GRAPH_ID, false);
   });
 
   it('wires runtime authority into one-way coordinator admission and revalidation', async () => {

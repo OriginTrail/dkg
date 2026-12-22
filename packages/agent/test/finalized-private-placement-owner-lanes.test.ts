@@ -1,3 +1,4 @@
+import { admittedPlacement } from './support/admitted-placement.js';
 import { Rfc64CatalogRuntimeV1 } from '../src/rfc64/catalog-runtime-v1.js';
 import { pinnedPrivatePlacementAuthorityV1 } from './support/finalized-placement-decision-fixture.js';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -47,7 +48,7 @@ function fixture(rows: readonly Rfc64FinalizedPrivatePlacementRepairV1[], listin
       : { kind: 'active', revision: { scopeIdentity: id, headRevision: 'same' } }, listFinalizedPrivateRepairs: syncList,
     listFinalizedPrivateRepairsAsync: list,
     readPrivateFailure: row => records.get(row.assertionCoordinate) ?? null, writePrivateFailures: write,
-    repairFinalizedPrivatePlacement: attempt, reconcile, warn: vi.fn(),
+    repairFinalizedPrivatePlacement: admittedPlacement(attempt), reconcile, warn: vi.fn(),
   });
   owners.push(owner);
   return { owner, records, attempt, write, list, syncList, reconcile,

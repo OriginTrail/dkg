@@ -23,12 +23,12 @@ type Submission<T> = { kind: 'refused' }
 
 /** A closed inventory lane refuses synchronously. A rejection belongs to the admitted attempt. */
 export function submitConfirmedPlacement<T>(timing: CatalogPlacementTimingV1, key: string,
-  submit: (attempt: CatalogPlacementAttemptV1) => Promise<T> | undefined,
+  submit: (attempt: CatalogPlacementAttemptV1) => InventoryAdmissionV1<T>,
 ): Submission<T> {
   const placement = timing.admit(key);
   try {
-    const completion = submit(placement.attempt);
-    return completion ? { kind: 'admitted', placement, completion } : { kind: 'refused' };
+    const admission = submit(placement.attempt);
+    return admission.kind === 'refused' ? admission : { ...admission, placement };
   } catch (error) {
     return { kind: 'admitted', placement, completion: Promise.reject(error) };
   }

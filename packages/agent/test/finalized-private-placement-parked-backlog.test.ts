@@ -4,6 +4,9 @@
  * between two awaits, and hands the event loop back every few milliseconds of work. It keeps
  * every durable obligation, lane reset and capacity rule it had.
  */
+import { Rfc64CatalogMethods } from '../src/dkg-agent-rfc64-catalog.js';
+import { bindRfc64SwmCatalogProjectionOwnerV1, Rfc64SwmCatalogProjectionSupervisorMethods } from '../src/dkg-agent-rfc64-swm-catalog-projection-supervisor.js';
+import { admittedPlacement } from './support/admitted-placement.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createOperationContext, type ContextGraphIdV1 } from '@origintrail-official/dkg-core';
 
@@ -79,7 +82,7 @@ describe('a supervisor pass over a parked backlog', () => {
     await runtime.close();
   });
 
-  it('observes a lane reset during observer drain without admitting a private placement', async () => {
+  it.each([true, false])('retains one inactive edge during observer drain (initial scan finished %s)', async scanned => {
     const n = node(backlogV1(1));
     n.full.clear();
     const key = n.state.markers[0]!.kaUal;
@@ -94,15 +97,15 @@ describe('a supervisor pass over a parked backlog', () => {
       publicCatalog: { start() {}, close: noop, whenIdle: noop, closeReceiverAdmission: noop },
     });
     runtime.start(ctx);
-    await runtime.whenIdle();
+    if (scanned) await runtime.whenIdle();
     expect(n.calls.place).not.toHaveBeenCalled();
     const stopping = runtime.close();
     try {
       await n.owner.whenIdle();
       n.state.active = false;
-      n.owner.observeLaneAvailability(BACKLOG_GRAPH);
+      n.owner.observeLaneAvailability(BACKLOG_GRAPH, true);
+      if (!scanned) expect(n.state.listings).toBe(0);
       n.state.active = true;
-      n.owner.observeLaneAvailability(BACKLOG_GRAPH);
       n.owner.refresh(ctx);
       await n.owner.whenIdle();
       expect(n.calls.place).not.toHaveBeenCalled();
@@ -188,7 +191,14 @@ describe('a supervisor pass over a parked backlog', () => {
       expect(n.failures.get(key)).toEqual(saved);
       n.state.unavailable = undefined;
       n.calls.place.mockRejectedValueOnce(new Error('temporary placement failure'));
-      n.owner.refresh(ctx);
+      const host = {
+        requireRfc64PublicCatalogServiceV1: () => ({ acceptedPolicySnapshot: () => null, acceptPolicySnapshot: () => ({}) }),
+        notifyRfc64PrivatePlacementPolicyReadyV1: Rfc64SwmCatalogProjectionSupervisorMethods.prototype.notifyRfc64PrivatePlacementPolicyReadyV1,
+      } as unknown as import('../src/dkg-agent.js').DKGAgent;
+      bindRfc64SwmCatalogProjectionOwnerV1(host, n.owner);
+      Rfc64CatalogMethods.prototype.acceptRfc64CatalogAccessSnapshotV1.call(host, {
+        policy: { contextGraphId: BACKLOG_GRAPH, networkId: 'test' },
+      } as never);
       await n.owner.whenIdle();
       expect(n.calls.place).toHaveBeenCalledOnce();
       expect(n.failures.get(key)?.consecutiveFailures).toBe(2);
@@ -472,7 +482,7 @@ describe('a pass that hands the event loop back between markers', () => {
       // The lane moves to era 2 after its first read: a transition while the pass is between turns.
       readFinalizedPlacementAuthority: (contextGraphId) => ({ status: 'active', lane: { kind: 'private',
         acceptsFinalizedVmRepair: true, scopeBase: scopeBaseV1(contextGraphId as ContextGraphIdV1, ++reads === 1 ? '1' : '2') } }),
-      repairFinalizedPrivatePlacement: async () => { throw new Error('the catalog is unreachable'); },
+      repairFinalizedPrivatePlacement: admittedPlacement(async () => { throw new Error('the catalog is unreachable'); }),
       readPrivateFailure: (repair) => {
         // The tenth marker's history read outlasts a slice, so the pass yields after it.
         if (repair === markers[9] && !slowed) {
