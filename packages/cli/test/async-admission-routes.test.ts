@@ -362,7 +362,9 @@ describe('async admission outcomes by route and phase', () => {
       }
     });
 
-    it.each(['withdrawn', 'granted', 'embedded'])('handles publisher lock contention (%s)', async (scenario) => {
+    it.each([
+      ['withdrawn', 40], ['withdrawn', 10_000], ['granted', 40], ['embedded', 40],
+    ] as const)('handles publisher lock contention (%s, %i ms)', async (scenario, timeoutMs) => {
       const embedded = scenario === 'embedded';
       const withdrawn = scenario === 'withdrawn';
       vi.stubEnv('DKG_STORE_CONTROL_RESERVED_SLOTS', undefined);
@@ -396,7 +398,7 @@ describe('async admission outcomes by route and phase', () => {
         expect(getStoreControlPath().publisher).toBeDefined();
       } else {
         setStoreControlPathForTesting(buildStoreControlPath(
-          { share: 0, publisher: 2 }, new StorePriorityScheduler({ queueWaitTimeoutMs: 40 }),
+          { share: 0, publisher: 2 }, new StorePriorityScheduler({ queueWaitTimeoutMs: timeoutMs }),
         ));
       }
       const owner = publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest({
@@ -404,8 +406,16 @@ describe('async admission outcomes by route and phase', () => {
       }));
       try {
         await entered.promise;
+        let enqueuedOnce = false;
+        const settled = vi.fn();
         const enqueue = vi.fn<TripleStoreAsyncLiftPublisher['enqueueKnowledgeAssetVmPublish']>((...args) => {
+          // Control just the contended call. HTTP setup and the retry use real time.
+          if (withdrawn && !enqueuedOnce) {
+            enqueuedOnce = true;
+            vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+          }
           const call = publisher.enqueueKnowledgeAssetVmPublish(...args);
+          void call.then(settled, settled);
           enqueued.resolve();
           return call;
         });
@@ -420,10 +430,17 @@ describe('async admission outcomes by route and phase', () => {
           method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(publishBody),
         });
         await enqueued.promise;
+        if (withdrawn) {
+          await vi.advanceTimersByTimeAsync(timeoutMs - 1);
+          expect(settled).not.toHaveBeenCalled();
+          await vi.advanceTimersByTimeAsync(1);
+          expect(settled).toHaveBeenCalledOnce();
+          vi.useRealTimers();
+        }
         if (embedded) await new Promise((resolve) => setTimeout(resolve, 80));
         if (!withdrawn) release.resolve();
         const res = await pending;
-        expect(enqueue.mock.calls[0]?.[1]?.claimWait?.timeoutMs).toBe(embedded ? undefined : 40);
+        expect(enqueue.mock.calls[0]?.[1]?.claimWait?.timeoutMs).toBe(embedded ? undefined : timeoutMs);
         if (withdrawn) {
           expect(res.status).toBe(503);
           expect(res.headers.get('retry-after')).toBe('1');
@@ -454,6 +471,7 @@ describe('async admission outcomes by route and phase', () => {
         expect(jobId).not.toBe(await owner);
         expect(await publisher.list()).toContainEqual(expect.objectContaining({ jobId }));
       } finally {
+        if (vi.isFakeTimers()) vi.useRealTimers();
         release.resolve();
         await owner;
         vi.unstubAllEnvs();

@@ -216,6 +216,7 @@ describe('StorePriorityScheduler', () => {
 
   it.each([
     { configured: undefined, expected: 10_000 },
+    { configured: 0.5, expected: 1 },
     { configured: 25.5, expected: 25 },
     { configured: 2_147_483_647.5, expected: 10_000 },
   ])('waits $expected ms on a full queue (constructor timeout $configured)', async ({ configured, expected }) => {

@@ -415,8 +415,8 @@ export class StorePriorityScheduler extends ObservableScheduler {
         DEFAULT_STORE_QUEUE_WAIT_TIMEOUT_MS,
       );
     // Truncate like Node, but check for overflow first to avoid a 1 ms timer.
-    const delay = Number.isFinite(waitMs) && waitMs >= 1 && waitMs <= MAX_NODE_TIMER_DELAY_MS
-      ? Math.trunc(waitMs) : waitMs;
+    const delay = Number.isFinite(waitMs) && waitMs > 0 && waitMs <= MAX_NODE_TIMER_DELAY_MS
+      ? Math.max(1, Math.trunc(waitMs)) : waitMs;
     const resolvedQueueWaitTimeoutMs = resolveNodeTimerDelayMs(delay, DEFAULT_STORE_QUEUE_WAIT_TIMEOUT_MS);
     const queues: Record<StoreWorkPriority, Array<QueueEntry<unknown>>> = { ack: [], health: [], normal: [], background: [] };
     const stats = new StoreSchedulerObserver(options.controlId === undefined ? Object.keys(queues) : ['control']);

@@ -437,15 +437,30 @@ describe('bounded admission wait', () => {
     expect(queues.size).toBe(0);
   });
 
-  it('never refuses work after handoff even if it runs beyond the deadline', async () => {
-    const queues = new Map<string, ClaimLockQueue>();
-    const owner = withClaimDomainLock(queues, 'graph', 'claim', async () => {});
-    const slow = withClaimDomainLock(queues, 'graph', 'admission', async () => {
-      await new Promise((resolve) => setTimeout(resolve, 30));
-      return 'committed';
-    }, undefined, { timeoutMs: 10, refusal: new Error('withdrawn') });
-    await owner;
-    await expect(slow).resolves.toBe('committed');
-    expect(queues.size).toBe(0);
+  it.each([40, 2_147_483_647])('clears wait timer on grant at %s ms', async timeoutMs => {
+    vi.useFakeTimers();
+    const release = deferred(), started = deferred(), finish = deferred();
+    try {
+      const queues = new Map<string, ClaimLockQueue>();
+      const owner = withClaimDomainLock(queues, 'graph', 'claim', () => release.promise);
+      const count = vi.getTimerCount();
+      const slow = withClaimDomainLock(queues, 'graph', 'admission', async () => {
+        started.resolve();
+        await finish.promise;
+        return 'committed';
+      }, undefined, { timeoutMs, refusal: new Error('withdrawn') });
+      expect(vi.getTimerCount()).toBe(count + 1);
+      release.resolve();
+      await Promise.all([owner, started.promise]);
+      expect(vi.getTimerCount()).toBe(count);
+      await vi.advanceTimersByTimeAsync(timeoutMs + 1);
+      finish.resolve();
+      await expect(slow).resolves.toBe('committed');
+      expect(queues.size).toBe(0);
+    } finally {
+      release.resolve();
+      finish.resolve();
+      vi.useRealTimers();
+    }
   });
 });
