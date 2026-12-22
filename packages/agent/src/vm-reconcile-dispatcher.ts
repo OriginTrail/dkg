@@ -1,5 +1,3 @@
-import { vmTimerAdmission, type VmSweepTarget } from './internal/vm-reconcile-targets.js';
-import type { VmRegistrationHints } from './internal/vm-registration-hints.js';
 import { ContextGraphNameAbsentError } from './vm-reconcile-service.js';
 import { VmLiveRetry, type VmNameRetryPolicy } from './internal/vm-live-retry.js';
 import { VmDispatchSources } from './internal/vm-reconcile-dispatch-work.js';
@@ -139,13 +137,11 @@ export class VmReconcileDispatcher<T> {
     if (origin === 'event' ? existing?.retry.blocked : this.isInFlight(key)) return undefined;
     // A deferred waiter owns the failed pass's hold even if admission is full.
     if (origin === 'deferred') this.releaseLiveHold(key);
-    const outcome = this.admit(key, 'live');
+    const outcome = this.admit(key, 'live', origin === 'timer');
     if (!('completion' in outcome)) {
       if (outcome.kind === 'full' && !this.states.get(key)?.retry.pending) this.remember(key, discovery);
       return undefined;
     }
-    // Allow self-continuations. Keep the generation so a fresh failure reinstates the hold.
-    if (origin === 'timer') this.stateFor(key).retry.resume();
     void outcome.completion.catch(() => undefined);
     return outcome.completion;
   }
@@ -319,8 +315,8 @@ export class VmReconcileDispatcher<T> {
   }
 
   /** One synchronous transition owns coalescing, capacity and source reservation. */
-  private admit(key: string, source: VmReconcileSource): VmReconcileAdmission<T> {
-    const outcome = this.admitState(key, source);
+  private admit(key: string, source: VmReconcileSource, resumeTimer = false): VmReconcileAdmission<T> {
+    const outcome = this.admitState(key, source, resumeTimer);
     // A newly admitted foreground trailing pass can make a waiting periodic
     // request coalescible without freeing queue capacity. Failed attempts never
     // wake other rejected attempts, which would recreate a retry spin.
@@ -328,7 +324,7 @@ export class VmReconcileDispatcher<T> {
     return outcome;
   }
 
-  private admitState(key: string, source: VmReconcileSource): VmReconcileAdmission<T> {
+  private admitState(key: string, source: VmReconcileSource, resumeTimer = false): VmReconcileAdmission<T> {
     if (this.closed) return { kind: 'closed' };
     const state = this.stateFor(key);
 
@@ -361,6 +357,7 @@ export class VmReconcileDispatcher<T> {
       if (!state.retry.needed) this.states.delete(key);
       return { kind: 'full' };
     }
+    if (resumeTimer) state.retry.resume();
     state.pending = work;
     this.pending.push(work);
     this.sortPending();
@@ -604,12 +601,14 @@ export class VmReconcileSchedulingRuntime<T> {
     this.dispatcher.nudgeLive(key, false, discovery);
   }
 
-  timerTick({ selected, registrations, isLifecycleCurrent }: {
-    selected: readonly VmSweepTarget[]; registrations?: VmRegistrationHints; isLifecycleCurrent: () => boolean;
+  timerTick(targets: {
+    bound: string[]; unbound: string[]; liveOnly: string[];
+    requests: readonly { key: string; discovery?: { block?: number } }[];
+    isLifecycleCurrent: () => boolean;
   }, due: ReadonlySet<string>, refreshing: (key: string) => boolean): void {
+    const { isLifecycleCurrent, requests } = targets;
     if (!isLifecycleCurrent()) return;
-    const targets = vmTimerAdmission(selected);
-    for (const { key, discovery } of registrations?.offer(targets) ?? []) this.dispatcher.remember(key, discovery);
+    for (const { key, discovery } of requests) this.dispatcher.remember(key, discovery);
     this.revisitLiveOnly(targets.liveOnly, due, refreshing);
     this.scheduleSweep(targets.bound, targets.unbound, isLifecycleCurrent);
   }

@@ -12,7 +12,11 @@ export function vmRotation(selected: readonly VmSweepTarget[]) {
   return { bound, unbound };
 }
 
-export function vmTimerAdmission(selected: readonly VmSweepTarget[]) {
+export function vmTimerAdmission({ selected, registrations, isLifecycleCurrent }: {
+  selected: readonly VmSweepTarget[];
+  registrations?: import('./vm-registration-hints.js').VmRegistrationHints;
+  isLifecycleCurrent: () => boolean;
+}) {
   const liveOnly: string[] = [], discovery: string[] = [];
   const candidates = new Map<string, string>();
   const liveBindings = new Map<string, string>();
@@ -24,5 +28,6 @@ export function vmTimerAdmission(selected: readonly VmSweepTarget[]) {
     if (target.kind === 'reverse') candidates.set(target.id, target.onChainId);
     if (target.kind === 'unbound') discovery.push(target.id);
   }
-  return { ...vmRotation(periodic), liveOnly, discovery, liveBindings, candidates };
+  const requests = registrations?.offer({ liveOnly, discovery, liveBindings, candidates }) ?? [];
+  return { ...vmRotation(periodic), liveOnly, requests, isLifecycleCurrent };
 }

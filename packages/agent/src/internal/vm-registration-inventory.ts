@@ -28,7 +28,8 @@ export async function readVmInventoryCount(id: bigint, chain: Pick<ChainAdapter,
     const count = validCount(await (hint.blockHash
       ? chain.getContextGraphKCCountAtBlock(id, block, {
           height: hint.block, hash: hint.blockHash,
-          ...(hint.replay && head !== undefined && head >= hint.block + depth ? { replay: hint.replay } : {}),
+          ...(head !== undefined && head >= hint.block + depth
+            ? { confirmed: true, ...(hint.replay ? { replay: hint.replay } : {}) } : {}),
         })
       : chain.getContextGraphKCCountAtBlock(id, block)), graph);
     const previous = hint.inventory;
@@ -59,7 +60,7 @@ export async function registrationCovered(
   read?: (index: bigint) => Promise<bigint>,
 ): Promise<boolean> {
   if (!count || !read || hint.kaId === undefined) return false;
-  const end = hints.scanEnd(id, count);
+  const end = hints.scanEnd(id, hint, count);
   const floor = Math.max(0, end - 8);
   for (let j = end; j > floor; j--) {
     if (await read(BigInt(j - 1)) === hint.kaId) return true;
@@ -120,6 +121,6 @@ export class VmInventoryPass {
     const { hints, id } = this.context;
     const { hint, covered } = this.observed;
     if (current && covered) hints?.acknowledge(id, hint);
-    else hints?.reoffer(id, hint);
+    else hints?.reoffer(id, hint, this.context.localId);
   }
 }

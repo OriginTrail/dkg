@@ -2,7 +2,7 @@
 
 /** Focused VM-reconcile candidate selection and sweep orchestration mixin. */
 
-import { vmRotation, type VmSweepTarget } from './internal/vm-reconcile-targets.js';
+import { vmTimerAdmission, vmRotation, type VmSweepTarget } from './internal/vm-reconcile-targets.js';
 import { isProcessLocalSubscription } from './context-graph-subscription-policy.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
@@ -74,8 +74,8 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
     if (!sweep) return;
     const due = new Set(this.vmRefreshQueue.dueContextGraphIds());
     for (const id of this.vmRegistrationHints?.resume(this.subscribedContextGraphs, this.contextGraphBindingState, key => this.isLiveOnlyVmTarget(key)) ?? []) due.add(id);
-    sweep.scheduling.timerTick({ selected: sweep.selected, registrations: this.vmRegistrationHints,
-      isLifecycleCurrent: sweep.isLifecycleCurrent }, due, id => this.vmRefreshWorkers.has(id));
+    sweep.scheduling.timerTick(vmTimerAdmission({ selected: sweep.selected, registrations: this.vmRegistrationHints,
+      isLifecycleCurrent: sweep.isLifecycleCurrent }), due, id => this.vmRefreshWorkers.has(id));
   }
 
   /** Complete one finite selected rotation and its bounded discovery allowance. */

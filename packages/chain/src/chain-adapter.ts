@@ -2513,7 +2513,7 @@ export interface ChainAdapter extends MarketplaceCapability {
    */
   getContextGraphKCCount?(contextGraphId: bigint): Promise<bigint>;
   /** Inventory at an explicit registration block or later confirmed tip. */
-  getContextGraphKCCountAtBlock?(contextGraphId: bigint, block: number, registration?: { height: number; hash: string; replay?: { height: number; hash: string } }): Promise<bigint>;
+  getContextGraphKCCountAtBlock?(contextGraphId: bigint, block: number, registration?: import('./evm-registration-count.js').RegistrationAnchor): Promise<bigint>;
 
   /**
    * The `kaId` registered at ordinal `index` within `contextGraphId`, sourced

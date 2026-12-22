@@ -49,6 +49,31 @@ describe('adapter views in the background request class', () => {
     expect(calls).toEqual([...(after ? ['primary', 'old', 'primary'] : ['primary']), 'backup', 'new', 'backup']);
   });
 
+  it('uses a confirmed replacement only after exhausting providers that could verify the original', async () => {
+    const { adapter } = makeAdapter();
+    Reflect.deleteProperty(adapter, 'readProvider');
+    let sibling: string | undefined = '0xb';
+    const primary = { send: async () => ({ hash: '0xb' }) };
+    const backup = { send: async () => ({ hash: sibling }) };
+    Object.assign(adapter, {
+      rpcFailover: makeClient([primary, backup], ['http://primary.test', 'http://backup.test']),
+      requireContextGraphStorage: () => ({ connect: () => ({
+        getContextGraphKaCount: async () => sibling === '0xa' ? 2n : 1n,
+      }) }),
+    });
+    const read = (confirmed = true) => adapter.getContextGraphKCCountAtBlock(42n, 106, {
+      height: 101, hash: '0xa', confirmed,
+    });
+    await expect(read(false)).rejects.toThrow();
+    await expect(read()).resolves.toBe(1n);
+    sibling = '0xc';
+    await expect(read()).rejects.toThrow('registration block');
+    sibling = undefined;
+    await expect(read()).rejects.toThrow();
+    sibling = '0xa';
+    await expect(read()).resolves.toBe(2n);
+  });
+
   it('checks the registration block on the count provider before and after the read', async () => {
     const { adapter } = makeAdapter();
     const originals: string[] = [];

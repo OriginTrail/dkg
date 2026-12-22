@@ -1,3 +1,4 @@
+import { vmTimerAdmission } from '../src/internal/vm-reconcile-targets.js';
 import { describe, it, expect, vi } from 'vitest';
 import { ContextGraphBindingState } from '../src/context-graph-binding-state.js';
 import { registrationCovered } from '../src/internal/vm-registration-inventory.js';
@@ -30,11 +31,23 @@ describe('live VM reconciliation', () => {
     const read = vi.fn(async (index: bigint) => index === 0n ? 91n : 22n);
     expect(await registrationCovered(42n, observed, 9, hints, read)).toBe(false);
     expect(read).toHaveBeenCalledTimes(8);
-    hints.reoffer(42n, observed);
+    hints.reoffer(42n, observed, 'ui');
     expect(await registrationCovered(42n, observed, 9, hints, read)).toBe(true);
     expect(read).toHaveBeenCalledTimes(9);
     hints.acknowledge(42n, observed);
     expect(hints.lookup(42n)).toBeUndefined();
+  });
+
+  it('does not carry progress from a superseded legacy scan into the next registration', async () => {
+    const hints = new VmRegistrationHints(1);
+    hints.observe('42', 100, 'ui', { kaId: 7n });
+    const first = hints.lookup(42n)!;
+    const pending = registrationCovered(42n, first, 17, hints, async () => 3n);
+    hints.observe('42', 101, 'ui', { kaId: 8n });
+    expect(await pending).toBe(false);
+    const read = vi.fn(async () => 8n);
+    expect(await registrationCovered(42n, hints.lookup(42n)!, 18, hints, read)).toBe(true);
+    expect(read).toHaveBeenCalledWith(17n);
   });
 
   it('offers an immediate candidate once until another registration arrives', () => {
@@ -52,11 +65,11 @@ describe('live VM reconciliation', () => {
     const read = vi.fn(async (_key: string) => undefined);
     const runtime = new VmReconcileSchedulingRuntime(read, () => undefined);
     const tick = async () => {
-      runtime.timerTick({ selected: [
+      runtime.timerTick(vmTimerAdmission({ selected: [
         { id: 'ui', mode: 'live', kind: 'reverse', onChainId: '42' },
         { id: 'unbound', mode: 'live', kind: 'unbound' },
       ],
-        registrations, isLifecycleCurrent: () => true }, new Set(), () => false);
+        registrations, isLifecycleCurrent: () => true }), new Set(), () => false);
       await runtime.waitForIdle();
     };
     try {
@@ -163,7 +176,7 @@ describe('live VM reconciliation', () => {
       { id: 'ui', mode: 'live', kind: 'reverse', onChainId: '42' },
       { id: 'idle', mode: 'live', kind: 'unbound' },
     ], isLifecycleCurrent: () => true } as const;
-    runtime.timerTick(targets, new Set(['ui']), () => false);
+    runtime.timerTick(vmTimerAdmission(targets), new Set(['ui']), () => false);
     await Promise.resolve();
     expect(seen).toEqual(['ui/live']);
     gate.resolve();
@@ -209,8 +222,8 @@ describe('live VM reconciliation', () => {
       await runtime.waitForIdle();
       expect(attempts).toHaveLength(1);
       for (let turn = 0; turn < 2; turn++) {
-        runtime.timerTick({ selected: [{ id: 'x', mode: 'live', kind: 'authoritative', onChainId: '42' }],
-          isLifecycleCurrent: () => true }, new Set(), () => false);
+        runtime.timerTick(vmTimerAdmission({ selected: [{ id: 'x', mode: 'live', kind: 'authoritative', onChainId: '42' }],
+          isLifecycleCurrent: () => true }), new Set(), () => false);
         await runtime.waitForIdle();
       }
       expect(attempts).toEqual([source === 'manual' ? 'manual' : 'periodic', 'live']);
@@ -228,8 +241,8 @@ describe('live VM reconciliation', () => {
       await gate.promise;
       throw new ContextGraphNameAbsentError(key, 101);
     }, () => {}, { absentTargetBackoff: { baseMs: 50, now: () => now } });
-    const tick = () => runtime.timerTick({ selected: [{ id: 'x', mode: 'live', kind: 'unbound' }],
-      registrations, isLifecycleCurrent: () => true }, new Set(), () => false);
+    const tick = () => runtime.timerTick(vmTimerAdmission({ selected: [{ id: 'x', mode: 'live', kind: 'unbound' }],
+      registrations, isLifecycleCurrent: () => true }), new Set(), () => false);
     try {
       registrations.observe('42', 100);
       tick();
@@ -259,7 +272,7 @@ describe('live VM reconciliation', () => {
       throw new ContextGraphNameAbsentError(key, through);
     }, () => {}, { absentTargetBackoff: { baseMs: 50, now: () => now } });
     const tick = async () => {
-      runtime.timerTick({ selected: [{ id: 'x', mode: 'live', kind: 'unbound' }], registrations, isLifecycleCurrent: () => true }, new Set(), () => false);
+      runtime.timerTick(vmTimerAdmission({ selected: [{ id: 'x', mode: 'live', kind: 'unbound' }], registrations, isLifecycleCurrent: () => true }), new Set(), () => false);
       await runtime.waitForIdle();
     };
     try {
@@ -289,7 +302,7 @@ describe('live VM reconciliation', () => {
     }, () => {});
     try {
       registrations.observe('42', 100);
-      runtime.timerTick({ selected: [{ id: 'x', mode: 'live', kind: 'unbound' }], registrations, isLifecycleCurrent: () => true }, new Set(), () => false);
+      runtime.timerTick(vmTimerAdmission({ selected: [{ id: 'x', mode: 'live', kind: 'unbound' }], registrations, isLifecycleCurrent: () => true }), new Set(), () => false);
       await Promise.resolve();
       expect(attempts).toBe(1);
       runtime.triggerLive('x');

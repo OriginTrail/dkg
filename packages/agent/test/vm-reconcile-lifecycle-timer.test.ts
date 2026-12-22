@@ -381,6 +381,87 @@ it('reconciles the surviving ordinal after a later registration disappears from 
   } finally { await runtime.close(); await agent.stop(); }
 });
 
+it.each([true, false])('retries uncovered legacy inventory through the real timer (reverse=%s)', async reverse => {
+  const chain = new MockChainAdapter();
+  let present = reverse;
+  let inventory = 0n;
+  const count = vi.fn(async () => inventory);
+  const read = vi.fn(async (names: readonly string[]) => present ? new Map([[names[0]!, {
+    contextGraphId: '42', nameHash: names[0]!, active: true, accessPolicy: 0,
+    sourceBlockNumber: '90', sourceBlockHash: '0xabc',
+  }]]) : new Map());
+  Object.assign(chain, {
+    getBlockNumber: async () => 110, getContextGraphKCCount: count, getContextGraphKCCountAtBlock: undefined,
+    getContextGraphKCAt: async () => 7n, contextGraphAuthorityIndexRevisionReader: reverse ? undefined : {
+      whenIdle: async () => {}, resolveFinalizedContextGraphAuthoritySnapshotsByNameHashes: read,
+    },
+  });
+  const agent = await DKGAgent.create({ name: 'LegacyDiscovery', chainAdapter: chain, rfc64CatalogActivation: { enabled: false } });
+  const state = agent as unknown as TimerInternals;
+  const revalidate = vi.spyOn(agent, 'resolveCurrentNameHashContextGraphBinding').mockResolvedValue({
+    provenance: 'reverse-name-hash', onChainId: '42', nameHash: agent.contextGraphNameCommitment('ui'),
+  });
+  const lookup = reverse ? revalidate : read;
+  const row = { subscribed: true, syncMode: 'on-demand' as const, synced: false, lastReconciledOrdinal: 0 };
+  state.subscribedContextGraphs.clear();
+  state.subscribedContextGraphs.set('ui', row);
+  if (reverse) agent.bindSubscriptionReverseNameHashOnChainId('ui', row, '42', agent.contextGraphNameCommitment('ui'));
+  vi.spyOn(agent, 'canReadContextGraph').mockResolvedValue(true);
+  const ordinal = vi.spyOn(agent, 'reconcileChainOrdinal').mockResolvedValue({ status: 'reconciled', blockNumber: 100 });
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const runtime = agent.ensureVmReconcileScheduling();
+  const tick = async () => {
+    vi.setSystemTime(Date.now() + 86_400_000);
+    state.scheduleVmReconcileSweep();
+    await runtime.waitForIdle();
+  };
+  try {
+    await agent.handleKARegisteredNudge('42', 7n, createOperationContext('system'), undefined, 100);
+    if (reverse) await runtime.waitForIdle();
+    else await tick();
+    expect(lookup).toHaveBeenCalledOnce();
+    expect(count).toHaveBeenCalledTimes(reverse ? 1 : 0);
+    expect(ordinal).not.toHaveBeenCalled();
+    present = true;
+    inventory = 1n;
+    await tick();
+    expect(lookup).toHaveBeenCalledTimes(2);
+    expect(ordinal).toHaveBeenCalledOnce();
+    expect(state.subscribedContextGraphs.get('ui')?.lastReconciledOrdinal).toBe(reverse ? 0 : 1);
+    await tick();
+    expect(count).toHaveBeenCalledTimes(reverse ? 2 : 1);
+  } finally { vi.useRealTimers(); await runtime.close(); await agent.stop(); }
+});
+
+it('reconciles the surviving asset after confirmation when a newer registration disappears', async () => {
+  const chain = new MockChainAdapter();
+  let head = 101;
+  const count = vi.fn(async (_id: bigint, _height: number, proof?: { confirmed?: boolean }) => {
+    if (!proof?.confirmed) throw new Error('registration block not confirmed');
+    return 1n;
+  });
+  Object.assign(chain, { getBlockNumber: async () => head, getContextGraphKCCountAtBlock: count });
+  const agent = await DKGAgent.create({ name: 'Orphan', chainAdapter: chain, rfc64CatalogActivation: { enabled: false } });
+  const state = agent as unknown as TimerInternals;
+  state.subscribedContextGraphs.clear();
+  state.subscribedContextGraphs.set('ui', { subscribed: true, syncMode: 'on-demand', onChainId: '42', lastReconciledOrdinal: 0 });
+  vi.spyOn(agent, 'canReadContextGraph').mockResolvedValue(true);
+  const ordinal = vi.spyOn(agent, 'reconcileChainOrdinal').mockResolvedValue({ status: 'reconciled', blockNumber: 100 });
+  const runtime = agent.ensureVmReconcileScheduling();
+  try {
+    await agent.handleKARegisteredNudge('42', 7n, createOperationContext('system'), undefined, 100, '0xaaa');
+    await agent.handleKARegisteredNudge('42', 8n, createOperationContext('system'), undefined, 101, '0xbbb');
+    await runtime.waitForIdle();
+    expect(ordinal).not.toHaveBeenCalled();
+    head = 120;
+    state.scheduleVmReconcileSweep();
+    await runtime.waitForIdle();
+    expect(count).toHaveBeenLastCalledWith(42n, head, { height: 101, hash: '0xbbb', confirmed: true });
+    expect(ordinal).toHaveBeenCalledOnce();
+    expect(state.subscribedContextGraphs.get('ui')?.lastReconciledOrdinal).toBe(1);
+  } finally { await runtime.close(); await agent.stop(); }
+});
+
 it.each([false, true])('only retires a covered finalized miss (direct reverse nudge=%s)', async reverse => {
   const chain = new MockChainAdapter();
   let through = 99;
@@ -476,11 +557,11 @@ it.each([7n, 8n])('only accepts a confirmed lower replay for asset 7 (replay %s)
   head++;
   if (replayId !== 7n) {
     await expect(read()).rejects.toThrow('unconfirmed');
-    expect(count).toHaveBeenLastCalledWith(42n, 106, { height: 101, hash: '0xaaa' });
+    expect(count).toHaveBeenLastCalledWith(42n, 106, { confirmed: true, height: 101, hash: '0xaaa' });
     return;
   }
   expect((await read()).count).toBe(6);
-  expect(count).toHaveBeenLastCalledWith(42n, 106, { height: 101, hash: '0xaaa', replay: { height: 100, hash: '0xbbb' } });
+  expect(count).toHaveBeenLastCalledWith(42n, 106, { confirmed: true, height: 101, hash: '0xaaa', replay: { height: 100, hash: '0xbbb' } });
 });
 
 it('keeps an observed registration when an equal-height provider is on another fork', async () => {
@@ -507,7 +588,7 @@ it('keeps an observed registration when an equal-height provider is on another f
     canonical = true;
     state.scheduleVmReconcileSweep();
     await runtime.waitForIdle();
-    expect(pinned.mock.calls).toEqual(Array(2).fill([42n, 106, { height: 100, hash: '0xaaa' }]));
+    expect(pinned.mock.calls).toEqual(Array(2).fill([42n, 106, { confirmed: true, height: 100, hash: '0xaaa' }]));
     expect(ordinal).toHaveBeenCalledOnce();
     expect(sub.lastReconciledOrdinal).toBe(5);
   } finally { await runtime.close(); await agent.stop(); }
@@ -627,7 +708,7 @@ it('reconciles an on-demand registration replacing an already scanned live block
     await state.vmReconcileScheduling!.waitForIdle();
     expect(intake).toHaveBeenCalledOnce();
     expect(intake.mock.calls[0]![4]).toBeLessThanOrEqual(10);
-    expect(count).toHaveBeenCalledWith(42n, head, { height: intake.mock.calls[0]![4], hash: '0xabc' });
+    expect(count).toHaveBeenCalledWith(42n, head, { confirmed: true, height: intake.mock.calls[0]![4], hash: '0xabc' });
     expect(ordinal).not.toHaveBeenCalled();
     expect(sub.lastReconciledOrdinal).toBe(0);
     state.scheduleVmReconcileSweep();

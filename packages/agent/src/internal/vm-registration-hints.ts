@@ -9,7 +9,7 @@ interface LiveTargets {
   candidates: ReadonlyMap<string, string>;
   discovery: readonly string[];
 }
-interface Request { key: string; discovery?: { block?: number } }
+export interface Request { key: string; discovery?: { block?: number } }
 type Target = { kind: 'bound' | 'reverse'; key: string; id: string };
 
 /** The same revision can reach both the event handler and the timer.
@@ -31,7 +31,7 @@ import { rememberBounded } from '../bounded-map.js';
 interface ObservedAsset { readonly blockHash?: string; readonly kaId?: bigint }
 export interface Registration extends ObservedAsset {
   readonly replay?: { height: number; hash: string }; readonly block?: number; readonly revision: number; readonly inventory?: Readonly<{ count: number; block: number }> }
-interface Entry { registration: Registration; owner?: string; offered: boolean }
+interface Entry { scanEnd?: number; registration: Registration; owner?: string; offered: boolean }
 
 /** Unresolved observations may rotate out. Selected obligations stay with
  * their graph until completion, removal, or a change of binding. */
@@ -44,7 +44,6 @@ export class VmRegistrationHints {
   private revision = 0;
 
   private readonly unfinished = new Map<string, { row: ContextGraphSub; id: string }>();
-  private readonly legacyScan = new Map<string, number>();
 
   constructor(private readonly batch: number) {}
 
@@ -63,19 +62,18 @@ export class VmRegistrationHints {
     return keys;
   }
 
-  scanEnd(id: bigint, count: number): number {
-    return Math.min(this.legacyScan.get(String(id)) ?? count, count);
+  scanEnd(id: bigint, hint: Registration, count: number): number {
+    const entry = this.entry(id);
+    return entry?.registration.revision === hint.revision ? Math.min(entry.scanEnd ?? count, count) : count;
   }
 
   scanned(id: bigint, hint: Registration, floor: number): void {
-    if (this.lookup(id)?.revision !== hint.revision) return;
-    if (floor) this.legacyScan.set(String(id), floor);
-    else this.legacyScan.delete(String(id));
+    const entry = this.entry(id);
+    if (entry?.registration.revision === hint.revision) entry.scanEnd = floor || undefined;
   }
 
   observe(id: string, block?: number, owner?: string, asset?: ObservedAsset): void {
     const prior = this.selected.get(id) ?? this.hints.get(id);
-    this.legacyScan.delete(id);
     const latest = Math.max(prior?.registration.block ?? -1, block ?? -1);
     const older = block !== undefined && block < latest;
     const replay = older && asset?.blockHash && asset.kaId !== undefined && prior?.registration.kaId === asset.kaId
@@ -114,7 +112,6 @@ export class VmRegistrationHints {
 
   retain(bindings: ReadonlyMap<string, string>, live: readonly string[]): void {
     const selected = new Set(live);
-    for (const id of this.legacyScan.keys()) if (!this.selected.has(id) && !this.hints.has(id)) this.legacyScan.delete(id);
     for (const key of this.reverseOffers.keys()) if (!selected.has(key)) this.reverseOffers.delete(key);
     for (const [id, { owner }] of this.selected) {
       if (owner && (!selected.has(owner) || (bindings.has(owner) && bindings.get(owner) !== id))) this.selected.delete(id);
@@ -187,16 +184,16 @@ export class VmRegistrationHints {
     entry.registration = Object.freeze({ ...current, inventory: Object.freeze({ count, block }) });
   }
 
-  reoffer(id: bigint, observed: Registration): void {
+  reoffer(id: bigint, observed: Registration, key: string): void {
     const entry = this.entry(id);
     if (!entry || entry.registration.revision !== observed.revision) return;
     entry.offered = false;
+    if (this.reverseOffers.get(key) === observed.revision) this.reverseOffers.delete(key);
     this.generation++;
   }
 
   acknowledge(id: bigint, observed: Registration | undefined): void {
     if (!observed || this.lookup(id)?.revision !== observed.revision) return;
-    this.legacyScan.delete(String(id));
     this.selected.delete(String(id));
     this.hints.delete(String(id));
   }
