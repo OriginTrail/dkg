@@ -8,14 +8,16 @@
 # "Publish to MCP Registry", Run workflow, and enter the released
 # @origintrail-official/dkg-mcp version (for example 10.2.3). See
 # RELEASE_PROCESS.md, section 6e. Each job builds the listing from the
-# checked-out server.json and that version with .github/mcp-registry/render.mjs,
-# which writes the version into every version field and checks the result:
+# checked-out server.json and that version with
+# packages/mcp-dkg/scripts/mcp-registry/render.mjs, which writes the version
+# into every version field and checks the result. The scripts' tests run in
+# the dkg-mcp package tests (packages/mcp-dkg/test/mcp-registry.test.ts).
 #
-# - validate: the registry check scripts' tests, then mcp-publisher validate
-#   on server.json and on the rendered listing. No credentials.
-# - smoke: waits for the release on npm, then starts the npm package that the
-#   rendered listing names with `npx`, as MCP clients do, and requires a valid
-#   MCP initialize handshake. It runs npm code, so it has no OIDC permission.
+# - validate: mcp-publisher validate on server.json and on the rendered
+#   listing. On a manual run it then waits for the release on npm and starts
+#   the npm package that the rendered listing names with `npx`, as MCP
+#   clients do, requiring a clean MCP initialize handshake. That runs npm
+#   code, so this job has no OIDC permission.
 # - publish: installs nothing from npm. It is the only job that can request
 #   the OIDC token, which it uses to sign in, so it needs no token or secret.
 name: Publish to MCP Registry
@@ -24,7 +26,7 @@ on:
     paths:
       - 'server.json'
       - 'glama.json'
-      - '.github/mcp-registry/**'
+      - 'packages/mcp-dkg/scripts/mcp-registry/**'
       - '.github/actions/setup-mcp-publisher/**'
       - '.github/workflows/publish-mcp-registry.yml'
   workflow_dispatch:
@@ -45,9 +47,12 @@ env:
 jobs:
   validate:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     permissions:
       contents: read
+    env:
+      # The npm checks run only on a manual run from main.
+      RELEASE_RUN: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -56,12 +61,6 @@ jobs:
       - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
         with:
           node-version: 22
-
-      - name: Install the registry check scripts' dependencies
-        run: npm ci --ignore-scripts --no-audit --no-fund --prefix .github/mcp-registry
-
-      - name: Test the registry check scripts
-        run: npm test --prefix .github/mcp-registry
 
       - uses: ./.github/actions/setup-mcp-publisher
         with:
@@ -81,49 +80,32 @@ jobs:
 
       - name: Render and validate the listing for a release
         env:
-          RELEASE_VERSION: ${{ inputs.version || env.CHECK_VERSION }}
+          RENDER_VERSION: ${{ inputs.version || env.CHECK_VERSION }}
         run: |
           set -euo pipefail
-          node .github/mcp-registry/render.mjs "$RELEASE_VERSION" server.json "$RUNNER_TEMP/server.json"
+          node packages/mcp-dkg/scripts/mcp-registry/render.mjs "$RENDER_VERSION" server.json "$RUNNER_TEMP/server.json"
           ./mcp-publisher validate "$RUNNER_TEMP/server.json"
-
-  smoke:
-    needs: validate
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
-        with:
-          node-version: 22
-
-      - name: Render the listing for this release
-        env:
-          RELEASE_VERSION: ${{ inputs.version }}
-        run: node .github/mcp-registry/render.mjs "$RELEASE_VERSION" server.json "$RUNNER_TEMP/server.json"
-
-      - uses: ./.github/actions/setup-mcp-publisher
-        with:
-          version: ${{ env.MCP_PUBLISHER_VERSION }}
 
       # Exact versions only (no dist-tags or ranges).
       - name: Wait for the release on npm
+        if: env.RELEASE_RUN == 'true'
         run: ./mcp-publisher wait-for-npm --timeout 5m "$RUNNER_TEMP/server.json"
 
-      - name: Install the registry check scripts' dependencies
-        run: npm ci --ignore-scripts --no-audit --no-fund --prefix .github/mcp-registry
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        if: env.RELEASE_RUN == 'true'
+
+      # The check uses the MCP SDK that dkg-mcp depends on, from the
+      # workspace lockfile.
+      - name: Install the dkg-mcp dependencies
+        if: env.RELEASE_RUN == 'true'
+        run: pnpm install --frozen-lockfile --ignore-scripts --filter @origintrail-official/dkg-mcp
 
       - name: Check that npx starts the listed package
-        run: node .github/mcp-registry/smoke.mjs "$RUNNER_TEMP/server.json"
+        if: env.RELEASE_RUN == 'true'
+        run: node packages/mcp-dkg/scripts/mcp-registry/smoke.mjs "$RUNNER_TEMP/server.json"
 
   publish:
-    needs: smoke
+    needs: validate
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -143,7 +125,7 @@ jobs:
       - name: Render the listing for this release
         env:
           RELEASE_VERSION: ${{ inputs.version }}
-        run: node .github/mcp-registry/render.mjs "$RELEASE_VERSION" server.json "$RUNNER_TEMP/server.json"
+        run: node packages/mcp-dkg/scripts/mcp-registry/render.mjs "$RELEASE_VERSION" server.json "$RUNNER_TEMP/server.json"
 
       - uses: ./.github/actions/setup-mcp-publisher
         with:
