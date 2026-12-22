@@ -45,11 +45,11 @@ export const RFC64_ROLLOUT_DEPLOYMENT = Object.freeze({
   assertedAtKav10Address: RFC64_ROLLOUT_KAV10,
 }) as CatalogSealDeploymentProfileV1;
 
-export function rfc64RolloutPolicyEnvelope() {
+export function rfc64RolloutPolicyEnvelope(ownerAddress: EvmAddressV1 = RFC64_ROLLOUT_AUTHOR) {
   const envelope = unsignedOpenContextGraphPolicyEnvelopeV1(buildOpenOwnerContextGraphPolicyV1({
     networkId: RFC64_ROLLOUT_NETWORK_ID,
     contextGraphId: RFC64_ROLLOUT_CONTEXT_GRAPH_ID,
-    ownerAddress: RFC64_ROLLOUT_AUTHOR,
+    ownerAddress,
   }));
   assertUnsignedContextGraphPolicyEnvelopeV1(envelope);
   return envelope;
