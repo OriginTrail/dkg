@@ -4,7 +4,6 @@ import type { SyncReconcilerBackoff } from '../dkg-agent-types.js';
 import type { Rfc64AuthorizedSwmRecoveryPlanV1 } from '../rfc64/swm-recovery-plan-v1.js';
 import {
   SyncOnConnectPeerScheduler, type PeerQueueRequest, type PeerSyncWork as Work,
-  type SyncOnConnectErrorHandler,
   type SyncOnConnectPeerJobRunner,
   type SyncOnConnectSchedulerInternalStage,
 } from './on-connect/peer-scheduler.js';
