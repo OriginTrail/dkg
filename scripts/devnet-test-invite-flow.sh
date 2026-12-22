@@ -475,14 +475,24 @@ hr "Step 7 — N2 subscribes after approval (retry bounded authority reads)"
 # but a just-started devnet may still have a cold finalized authority index.
 # Retry only the documented transient 503; a foreground job's zero delta
 # needs exact historical data in the member's backing store before it passes.
-devnet_expect_subscription "$N2" "$CG_ID" ||
+catchup_job=$(devnet_expect_subscription "$N2" "$CG_ID") ||
   fail "N2 did not subscribe after approval"
 ok "N2 subscribed to the registered graph"
 
 catchup_done=no
 catchup_retries=0
 for attempt in $(seq 1 90); do
-  catchup_resp=$(api "$N2" GET "/api/sync/catchup-status?contextGraphId=$CG_ID")
+  catchup_path="/api/sync/catchup-status?contextGraphId=$CG_ID"
+  if [ -n "$catchup_job" ]; then
+    encoded_job=$(python3 -c 'from urllib.parse import quote; import sys; print(quote(sys.argv[1],safe=""))' "$catchup_job") || fail "invalid catch-up job"
+    catchup_path="$catchup_path&jobId=$encoded_job"
+  fi
+  catchup_resp=$(api "$N2" GET "$catchup_path") || fail "approved catch-up poll failed"
+  if [ -n "$catchup_job" ]; then
+    [ "$(echo "$catchup_resp" | jq_field jobId)" = "$catchup_job" ] &&
+      [ "$(echo "$catchup_resp" | jq_field contextGraphId)" = "$CG_ID" ] ||
+      fail "approved catch-up did not match the requested graph and job"
+  fi
   catchup_status=$(echo "$catchup_resp" | jq_field status)
   case "$catchup_status" in
     done)
@@ -528,9 +538,11 @@ for attempt in $(seq 1 90); do
     failed|unreachable|deferred)
       [ "$catchup_retries" -lt 3 ] || fail "approved member's catch-up kept failing: $catchup_resp"
       catchup_retries=$((catchup_retries + 1))
-      retry_resp=$(devnet_subscription_outcome "$N2" "$CG_ID") || fail "catch-up subscription check failed"
-      [ "$retry_resp" = subscribed ] || [ "$retry_resp" = retry ] ||
-        fail "approved member's catch-up retry was refused: $retry_resp"
+      if next_job=$(devnet_expect_subscription "$N2" "$CG_ID" 1); then
+        catchup_job="$next_job"
+      else
+        [ "$?" -eq 2 ] || fail "approved member's catch-up retry was refused"
+      fi
       note "catch-up retry $catchup_retries after $catchup_status"
       ;;
   esac

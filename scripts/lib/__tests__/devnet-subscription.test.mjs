@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { execFile, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { promisify } from 'node:util';
@@ -72,11 +73,13 @@ for (const exit of [0, 28]) {
   });
 }
 
-for (const [initial, expected, status, data, shared, calls, failure] of [
+for (const [initial, expected, status, data, shared, calls, failure, graph = 'cg', job = 'job-a'] of [
   ['denied', 'denied', '', 0, 0, 'probe'],
   ['denied', 'subscribed', '', 0, 0, 'probe', /Expected subscribed .* observed denied/],
   ['retry', 'subscribed', '', 0, 0, 'probe sleep probe'],
   ['subscribed', 'denied', 'denied', 0, 0, 'probe catchup'],
+  ['subscribed', 'denied', 'denied', 0, 0, 'probe catchup', /did not match the requested graph and job/, 'other', 'job-a'],
+  ['subscribed', 'denied', 'denied', 0, 0, 'probe catchup', /did not match the requested graph and job/, 'cg', 'job-b'],
   ['subscribed', 'denied', 'denied', 1, 0, 'probe catchup', /denied .*dataSynced=1/],
   ['subscribed', 'denied', 'done', 0, 0, 'probe catchup', /Catch-up done/],
   ['subscribed', 'denied', 'deferred', 0, 0, 'probe catchup sleep probe'],
@@ -91,7 +94,7 @@ for (const [initial, expected, status, data, shared, calls, failure] of [
   ['always', 'denied', '', 0, 0, 'probe sleep '.repeat(29) + 'probe', /exhausted .*authority unavailable/],
   ['error', 'denied', '', 0, 0, 'probe', /invalid response/],
 ]) {
-  test(`waiting for ${expected} after ${initial} ${status} with ${data} regular and ${shared} shared rows`, () => {
+  test(`waiting for ${expected} after ${initial} ${status} for ${graph}/${job} with ${data} regular and ${shared} shared rows`, () => {
     const result = spawnSync('bash', ['-c', `
       set -euo pipefail
       source "$1"
@@ -119,7 +122,7 @@ for (const [initial, expected, status, data, shared, calls, failure] of [
       if [ "$3" = subscribed ]; then devnet_expect_subscription node cg
       else devnet_expect_refusal node cg 15 1; fi
     `, 'test', helper, initial, expected], { encoding: 'utf8',
-      env: { PATH: process.env.PATH, BODY: JSON.stringify({ status, contextGraphId: 'cg', jobId: 'job-a',
+      env: { PATH: process.env.PATH, BODY: JSON.stringify({ status, contextGraphId: graph, jobId: job,
         result: { dataSynced: data, sharedMemorySynced: shared } }) } });
     assert.equal(result.status === 0, !failure, result.stderr);
     if (failure) assert.match(result.stderr, failure);
@@ -137,4 +140,44 @@ test('an expired deadline never starts a catch-up request', () => {
   assert.equal(result.status, 1);
   assert.match(result.stderr, /Timed out/);
   assert.doesNotMatch(result.stderr, /unexpected/);
+});
+
+test('a matching unreachable result is distinct from denial and from partial transfer', () => {
+  const classify = dataSynced => spawnSync('bash', ['-c', 'source "$1"; devnet_catchup_verdict cg job-a', 'test', helper], {
+    encoding: 'utf8', input: JSON.stringify({ status: 'unreachable', contextGraphId: 'cg', jobId: 'job-a',
+      result: { dataSynced, sharedMemorySynced: 0 } }),
+  });
+  assert.equal(classify(0).stdout.trim(), 'unreachable');
+  assert.match(classify(1).stderr, /dataSynced=1/);
+});
+
+test('the approved-member invite step polls the new job after a deferred first catch-up', () => {
+  const invite = readFileSync(new URL('../../devnet-test-invite-flow.sh', import.meta.url), 'utf8');
+  const section = invite.slice(invite.indexOf('catchup_job=$(devnet_expect_subscription'), invite.indexOf('\nwidget_member_count='));
+  assert.ok(section.includes('next_job='));
+  const result = spawnSync('bash', ['-c', `
+    set -euo pipefail
+    source "$1"
+    N2=node CG_ID=cg TOKEN=test
+    ok() { :; }
+    note() { :; }
+    fail() { echo "$*" >&2; exit 1; }
+    sleep() { :; }
+    ${invite.match(/jq_field\(\) \{[\s\S]*?\n\}/)[0]}
+    devnet_capture() {
+      if [ "\${catchup_retries:-0}" -gt 0 ]; then job=b; else job=a; fi
+      printf '0\\n200\\n{"subscribed":"cg","catchup":{"jobId":"%s"}}' "$job"
+    }
+    api() {
+      echo "$3" >&2
+      case "$3" in
+        *jobId=a) echo '{"contextGraphId":"cg","jobId":"a","status":"deferred"}' ;;
+        *jobId=b) echo '{"contextGraphId":"cg","jobId":"b","status":"done","result":{"dataSynced":1,"sharedMemorySynced":1}}' ;;
+        *) return 1 ;;
+      esac
+    }
+    ${section}
+  `, 'test', helper], { encoding: 'utf8', timeout: 10_000 });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stderr.match(/jobId=[ab]/g), ['jobId=a', 'jobId=b']);
 });

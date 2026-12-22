@@ -108,19 +108,6 @@ for a in d.get('agents',[]):
   done
 }
 
-# Keep transport failure distinct from the authorization result this scenario
-# is meant to prove. These fixtures run with the live flow on every sweep.
-assert_refusal_classifier_fixtures() {
-  local denied unreachable partial
-  denied=$(printf '%s' '{"status":"denied","result":{"dataSynced":0,"sharedMemorySynced":0}}' | devnet_catchup_verdict 2>/dev/null || true)
-  unreachable=$(printf '%s' '{"status":"unreachable","result":{"dataSynced":0,"sharedMemorySynced":0}}' | devnet_catchup_verdict 2>/dev/null || true)
-  partial=$(printf '%s' '{"status":"denied","result":{"dataSynced":1,"sharedMemorySynced":0}}' | devnet_catchup_verdict 2>/dev/null || true)
-  [ "$denied" = denied ] || fail "explicit denied fixture was not classified as refusal"
-  case "$unreachable" in denied) fail "transport failure fixture was classified as refusal" ;; esac
-  case "$partial" in denied) fail "partial transfer fixture was classified as refusal" ;; esac
-}
-assert_refusal_classifier_fixtures
-
 ###############################################################################
 
 hr "Step 0 — identify nodes"

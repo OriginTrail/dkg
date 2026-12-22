@@ -74,28 +74,17 @@ devnet_check_catchup_denied() {
   return 1
 }
 
-devnet_expect_subscription() {
-  local node="$1" graph="$2" outcome attempt
-  for attempt in $(seq 1 30); do
+# Print the optional job ID only for successful membership. Exit 2 is
+# reserved for a transient outcome after the caller's attempt budget.
+devnet_wait_subscription() {
+  local node="$1" graph="$2" wanted="$3" attempts="$4" timeout="$5" interval="$6" outcome attempt rc
+  for attempt in $(seq 1 "$attempts"); do
     outcome=$(devnet_subscription_outcome "$node" "$graph") || return 1
-    case "$outcome" in
-      subscribed|subscribed:*) return 0 ;;
-      retry) [ "$attempt" -eq 30 ] || sleep 5 ;;
-      *) echo "Expected subscribed on $node, observed $outcome" >&2; return 1 ;;
-    esac
-  done
-  echo "Subscription retries exhausted on $node after 30 attempts (authority unavailable)" >&2
-  return 1
-}
-
-devnet_expect_refusal() {
-  local node="$1" graph="$2" timeout="$3" interval="$4" outcome attempt rc
-  for attempt in $(seq 1 30); do
-    outcome=$(devnet_subscription_outcome "$node" "$graph") || return 1
-    case "$outcome" in
-      denied) return 0 ;;
-      retry) outcome="authority unavailable" ;;
-      subscribed:?*)
+    case "$wanted/$outcome" in
+      subscribed/subscribed|denied/denied) return 0 ;;
+      subscribed/subscribed:?*) printf '%s' "${outcome#subscribed:}"; return 0 ;;
+      */retry) outcome="authority unavailable" ;;
+      denied/subscribed:?*)
         if devnet_check_catchup_denied "$node" "$graph" "${outcome#subscribed:}" "$timeout" "$interval"; then
           return 0
         else
@@ -103,12 +92,14 @@ devnet_expect_refusal() {
         fi
         [ "$rc" -eq 2 ] || return 1
         outcome="catch-up deferred or unreachable" ;;
-      *) echo "Expected denial or catch-up job on $node, observed $outcome" >&2; return 1 ;;
+      denied/*) echo "Expected denial or catch-up job on $node, observed $outcome" >&2; return 1 ;;
+      *) echo "Expected subscribed on $node, observed $outcome" >&2; return 1 ;;
     esac
-    if [ "$attempt" -eq 30 ]; then
-      echo "Subscription retries exhausted on $node after 30 attempts ($outcome)" >&2
-      return 1
-    fi
-    sleep 5
+    if [ "$attempt" -lt "$attempts" ]; then sleep 5; fi
   done
+  echo "Subscription retries exhausted on $node after $attempts attempts ($outcome)" >&2
+  return 2
 }
+
+devnet_expect_subscription() { devnet_wait_subscription "$1" "$2" subscribed "${3:-30}" 0 0; }
+devnet_expect_refusal() { devnet_wait_subscription "$1" "$2" denied 30 "$3" "$4"; }
