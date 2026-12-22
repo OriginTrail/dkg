@@ -59,10 +59,13 @@ describe('sync-on-connect graph scope', () => {
       await vi.advanceTimersByTimeAsync(2_000);
     }
     expect(batches).toEqual([['a', 'b', 'c', 'at-deadline']]);
+    await vi.advanceTimersByTimeAsync(500);
     batch.add('d');
-    await vi.advanceTimersByTimeAsync(2_000);
-    batch.add('d');
-    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(batches).toEqual([['a', 'b', 'c', 'at-deadline']]);
+    await vi.advanceTimersByTimeAsync(499);
+    expect(batches).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
     expect(batches).toEqual([['a', 'b', 'c', 'at-deadline'], ['d']]);
     expect(vi.getTimerCount()).toBe(0);
   });

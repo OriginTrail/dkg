@@ -102,6 +102,7 @@ export interface SyncOnConnectPeerAccountingEntry<Probe> {
 /** Pure phase-order reduction; lifecycle and late-record gating stay in the runner. */
 export function combineSyncOnConnectPeerAccounting<Probe>(
   entries: readonly Readonly<SyncOnConnectPeerAccountingEntry<Probe>>[],
+  localFailure = false,
 ): CombinedSyncOnConnectPeerAccounting<Probe> | null {
   if (entries.length === 0) return null;
   let disposition: SyncOnConnectPeerOutcome['reconcilerDisposition'] | undefined;
@@ -134,6 +135,12 @@ export function combineSyncOnConnectPeerAccounting<Probe>(
       effectiveClearBeforeRetry = true;
     }
   }
+  // A local failure can preserve a peer retry, never refresh the peer or
+  // grant a backoff reset earned before the incomplete ordinary pass.
+  if (localFailure) return disposition === 'retry' ? {
+    outcome: { reconcilerDisposition: 'retry', fresh: false, progress: false },
+    probe: ownerProbe, resetBackoffBeforeRetry: false,
+  } : null;
   if (disposition === 'clear') {
     return {
       outcome: {

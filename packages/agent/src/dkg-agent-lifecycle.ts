@@ -55,7 +55,7 @@ import {
 } from './bounded-curator-roster-traversal.js';
 
 import { setTimeout as waitForPeerEventTurn } from 'node:timers/promises';
-import { PeerSyncSession } from './sync/peer-sync-session.js';
+import { PeerSyncSession, type PeerSyncWork } from './sync/peer-sync-session.js';
 import { captureExactBatchStreamRefusalScope } from './sync/exact-batch-stream-capability.js';
 import { createStorageACKRegistrationPlan } from './p2p/storage-ack-registrar.js';
 import { isRedundantLimitedConnection, syncOpenedPeerConnection, syncClosedPeerConnection, type PeerConnectionSyncPorts } from './sync/peer-connection.js';
@@ -248,7 +248,7 @@ import {
   type SyncOnConnectPeerOutcome,
 } from './sync/on-connect/sync-on-connect.js';
 import {
-  SyncOnConnectPeerScheduler, type OrdinarySyncRequest,
+  SyncOnConnectPeerScheduler,
 } from './sync/on-connect/peer-scheduler.js';
 import {
   captureSyncOnConnectAttempt,
@@ -3875,23 +3875,19 @@ export class LifecycleSyncMethods extends DKGAgentBase {
   ): boolean {
     if (!this.peerSyncSession.checkpoint()) return false;
     const syncTiming = this.config.syncReconcilerTiming;
-    const selectedSwmRetryRequired = options.rfc64RecoveryPlan !== undefined
-      || (
-        options.selectedSwmRetry === true
-        && this.selectedSwmBootstrapAdmission.isRetryRequired(remotePeer)
-      );
-    if (!syncOnConnectEnabled(this.config) && !selectedSwmRetryRequired) return false;
-    if (!this.networkAdmissionCoordinator.isAcceptedPeer(remotePeer)) {
-      return false;
-    }
-    const request: OrdinarySyncRequest = options.authorityCatchup === undefined
-      ? { source: 'connect', contextGraphIds: null }
-      : { source: 'authority', contextGraphIds: options.authorityCatchup.contextGraphIds };
+    const work: PeerSyncWork = options.rfc64RecoveryPlan !== undefined
+      ? { kind: 'exact', plan: options.rfc64RecoveryPlan }
+      : options.selectedSwmRetry && this.selectedSwmBootstrapAdmission.isRetryRequired(remotePeer)
+        ? { kind: 'selected' }
+        : options.authorityCatchup ? { kind: 'authority', contextGraphIds: options.authorityCatchup.contextGraphIds }
+          : { kind: 'connect' };
+    if (!syncOnConnectEnabled(this.config) && work.kind !== 'selected' && work.kind !== 'exact') return false;
+    if (!this.networkAdmissionCoordinator.isAcceptedPeer(remotePeer)) return false;
     const now = Date.now();
     return this.peerSyncSession.enqueue({
-      remotePeer, request, handleSyncError, delayMs, now, selectedSwmRetryRequired,
+      remotePeer, work, handleSyncError, delayMs, now,
       disconnectBoundary: this.syncOnConnectDisconnectBoundary(remotePeer, now),
-      exactRecoveryPlan: options.rfc64RecoveryPlan, stalenessThresholdMs: syncTiming.stalenessThresholdMs,
+      stalenessThresholdMs: syncTiming.stalenessThresholdMs,
     });
   }
 

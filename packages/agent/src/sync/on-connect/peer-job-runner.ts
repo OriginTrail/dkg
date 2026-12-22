@@ -130,18 +130,9 @@ implements SyncOnConnectPeerJobRunner<SelectedPlan> {
     this.options.signal.removeEventListener('abort', this.cancelForLifetime);
     if (this.terminalState !== 'active') return;
     this.terminalState = 'finished';
-    const combined = combineSyncOnConnectPeerAccounting(this.accountingEntries);
+    const combined = combineSyncOnConnectPeerAccounting(this.accountingEntries, this.ordinaryFailedWithoutAccounting);
     this.accountingEntries.length = 0;
     if (combined === null) return;
-    if (this.ordinaryFailedWithoutAccounting) {
-      // A local failure cannot refresh the peer or reset an earlier transport retry.
-      if (combined.outcome.reconcilerDisposition === 'retry') {
-        this.dependencies.commitAccounting({
-          reconcilerDisposition: 'retry', fresh: false, progress: false,
-        }, combined.probe);
-      }
-      return;
-    }
     const peerOutcome: SyncOnConnectPeerOutcome = this.selectedPhaseExecuted
       && this.dependencies.selectedRetryStillRequired()
       && combined.outcome.reconcilerDisposition === 'clear'

@@ -16,10 +16,9 @@ export type SyncOnConnectSchedulerInternalStage =
   | 'runner-finalizer'
   | 'scheduler-drain';
 
-export interface OrdinarySyncRequest {
-  readonly contextGraphIds: SyncOnConnectGraphScope;
-  readonly source: 'connect' | 'authority';
-}
+// Budget one selected pass, one ordinary pass and one follow-up per job.
+// Later work gets a fresh runner even when authority keeps changing.
+const MAX_PASSES_PER_JOB = 3;
 
 interface OrdinaryLane {
   readonly kind: 'ordinary';
@@ -111,12 +110,18 @@ export class SyncOnConnectPeerScheduler<SelectedPlan> {
     remotePeer: string,
     handleSyncError: SyncOnConnectErrorHandler,
     delayMs: number,
-    input: OrdinarySyncRequest | SyncOnConnectGraphScope = null,
+    contextGraphIds: SyncOnConnectGraphScope = null,
   ): boolean {
+    return this.queueOrdinary(remotePeer, handleSyncError, delayMs, contextGraphIds, 'connect');
+  }
+
+  enqueueAuthority(remotePeer: string, onError: SyncOnConnectErrorHandler, delayMs: number, scope: SyncOnConnectGraphScope) {
+    return this.queueOrdinary(remotePeer, onError, delayMs, scope, 'authority');
+  }
+
+  private queueOrdinary(remotePeer: string, handleSyncError: SyncOnConnectErrorHandler, delayMs: number,
+    contextGraphIds: SyncOnConnectGraphScope, source: 'connect' | 'authority'): boolean {
     if (this.closed) return false;
-    const request: OrdinarySyncRequest = input !== null && 'source' in input
-      ? input : { source: 'connect', contextGraphIds: input };
-    const { contextGraphIds } = request;
     const existing = this.jobs.get(remotePeer);
     if (existing === undefined) {
       this.schedule(remotePeer, {
@@ -128,7 +133,7 @@ export class SyncOnConnectPeerScheduler<SelectedPlan> {
     }
     // A running pass predates a new acceptance, but still covers a repeat
     // connection. Do not let that repeat widen or take over a queued catch-up.
-    if (request.source === 'connect'
+    if (source === 'connect'
       && syncOnConnectGraphScopeCovers(existing.startedOrdinaryScope, contextGraphIds)) return false;
     const pending = existing.pendingOrdinary;
     if (pending !== null) {
@@ -184,6 +189,10 @@ export class SyncOnConnectPeerScheduler<SelectedPlan> {
       runner: null,
       timer: null,
     };
+    this.arm(remotePeer, job, delayMs);
+  }
+
+  private arm(remotePeer: string, job: PeerJob<SelectedPlan>, delayMs: number): void {
     this.jobs.set(remotePeer, job);
     job.timer = setTimeout(() => {
       job.timer = null;
@@ -230,6 +239,7 @@ export class SyncOnConnectPeerScheduler<SelectedPlan> {
         }
         return;
       }
+      let passes = 0;
       while (this.jobs.get(remotePeer) === job) {
         try {
           if (lane.kind === 'selected') {
@@ -253,6 +263,13 @@ export class SyncOnConnectPeerScheduler<SelectedPlan> {
           }
         } finally {
           if (this.jobs.get(remotePeer) === job) job.currentLane = null;
+        }
+        if (this.jobs.get(remotePeer) !== job) return;
+        // Transfer both pending slots before finish() can enqueue reentrantly.
+        // The next turn runs only after this runner commits retry accounting.
+        if (++passes === MAX_PASSES_PER_JOB && (job.pendingOrdinary || job.pendingSelected)) {
+          this.arm(remotePeer, { ...job, runner: null, startedOrdinaryScope: new Set() }, 0);
+          return;
         }
         lane = this.claimNext(job);
         if (lane === null) return;

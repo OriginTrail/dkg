@@ -4,7 +4,7 @@ import type { SyncReconcilerBackoff } from '../dkg-agent-types.js';
 import type { Rfc64AuthorizedSwmRecoveryPlanV1 } from '../rfc64/swm-recovery-plan-v1.js';
 import {
   SyncOnConnectPeerScheduler,
-  type OrdinarySyncRequest, type SyncOnConnectErrorHandler,
+  type SyncOnConnectErrorHandler,
   type SyncOnConnectPeerJobRunner,
   type SyncOnConnectSchedulerInternalStage,
 } from './on-connect/peer-scheduler.js';
@@ -16,6 +16,12 @@ import {
 } from './on-connect/sync-on-connect.js';
 
 type RecoveryPlan = Readonly<Rfc64AuthorizedSwmRecoveryPlanV1>;
+
+export type PeerSyncWork =
+  | { kind: 'connect' }
+  | { kind: 'authority'; contextGraphIds: import('./on-connect/graph-scope.js').SyncOnConnectGraphScope }
+  | { kind: 'selected' }
+  | { kind: 'exact'; plan: RecoveryPlan };
 
 export interface PeerSyncSessionCallbacks {
   /** The constructed session is supplied explicitly when the lazy job is created. */
@@ -91,14 +97,14 @@ export class PeerSyncSession extends PeerEventLifetime implements PeerSyncLease 
 
   /** Queue admission and its timestamps belong to the same session as the scheduler. */
   enqueue(input: {
-    remotePeer: string; request: OrdinarySyncRequest; handleSyncError: SyncOnConnectErrorHandler;
+    remotePeer: string; work: PeerSyncWork; handleSyncError: SyncOnConnectErrorHandler;
     now: number; disconnectBoundary: number; delayMs: number; stalenessThresholdMs: number;
-    selectedSwmRetryRequired: boolean; exactRecoveryPlan: RecoveryPlan | undefined;
   }): boolean {
     if (!this.checkpoint()) return false;
-    const { remotePeer, request, handleSyncError, now, disconnectBoundary, delayMs,
-      stalenessThresholdMs, selectedSwmRetryRequired, exactRecoveryPlan } = input;
-    const authorityScopeChanged = request.source === 'authority';
+    const { remotePeer, work, handleSyncError, now, disconnectBoundary, delayMs, stalenessThresholdMs } = input;
+    const authorityScopeChanged = work.kind === 'authority';
+    const selectedSwmRetryRequired = work.kind === 'selected' || work.kind === 'exact';
+    const exactRecoveryPlan = work.kind === 'exact' ? work.plan : undefined;
     if (authorityScopeChanged) this.clearBackoff(remotePeer);
     const admissionState = this.admissionState(remotePeer);
     const { lastExactQueued } = admissionState;
@@ -134,11 +140,13 @@ export class PeerSyncSession extends PeerEventLifetime implements PeerSyncLease 
 
     const enqueued = selectedSwmRetryRequired
       ? scheduler.enqueueSelected(remotePeer, handleSyncError, delayMs, exactRecoveryPlan)
-      : scheduler.enqueueOrdinary(remotePeer, handleSyncError, delayMs, request);
+      : work.kind === 'authority'
+        ? scheduler.enqueueAuthority(remotePeer, handleSyncError, delayMs, work.contextGraphIds)
+        : scheduler.enqueueOrdinary(remotePeer, handleSyncError, delayMs);
     if (!enqueued) return false;
     if (active) {
       if (exactRecoveryPlan !== undefined) this.recordExactQueued(remotePeer, now);
-    } else if (request.contextGraphIds === null || selectedSwmRetryRequired) {
+    } else if (work.kind !== 'authority' || work.contextGraphIds === null) {
       // A scoped pass must not delay a subsequent whole-peer pass.
       this.recordQueued(remotePeer, now, exactRecoveryPlan !== undefined);
     }

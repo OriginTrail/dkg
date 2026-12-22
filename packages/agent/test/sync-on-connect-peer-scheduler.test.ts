@@ -365,10 +365,10 @@ describe('sync-on-connect per-peer scheduler', () => {
     });
     const onError = () => undefined;
 
-    expect(scheduler.enqueueOrdinary(PEER, onError, 0, { source: 'connect', contextGraphIds: new Set(['cg-a']) })).toBe(true);
-    expect(scheduler.enqueueOrdinary(PEER, onError, 0, { source: 'connect', contextGraphIds: new Set(['cg-b']) })).toBe(true);
+    expect(scheduler.enqueueOrdinary(PEER, onError, 0, new Set(['cg-a']))).toBe(true);
+    expect(scheduler.enqueueOrdinary(PEER, onError, 0, new Set(['cg-b']))).toBe(true);
     // Already covered by the pending pass.
-    expect(scheduler.enqueueOrdinary(PEER, onError, 0, { source: 'connect', contextGraphIds: new Set(['cg-a']) })).toBe(false);
+    expect(scheduler.enqueueOrdinary(PEER, onError, 0, new Set(['cg-a']))).toBe(false);
 
     await vi.waitFor(() => expect(scheduler.size).toBe(0));
     expect(scopes.map((scope) => (scope === null ? null : [...scope].sort()))).toEqual([
@@ -389,11 +389,11 @@ describe('sync-on-connect per-peer scheduler', () => {
       },
     });
 
-    expect(scheduler.enqueueOrdinary(PEER, scopedError, 0, { source: 'connect', contextGraphIds: new Set(['cg-a']) })).toBe(true);
+    expect(scheduler.enqueueOrdinary(PEER, scopedError, 0, new Set(['cg-a']))).toBe(true);
     expect(scheduler.enqueueOrdinary(PEER, wholeScopeError, 0)).toBe(true);
     // Neither a second whole-scope request nor a graph request adds work now.
     expect(scheduler.enqueueOrdinary(PEER, scopedError, 0)).toBe(false);
-    expect(scheduler.enqueueOrdinary(PEER, scopedError, 0, { source: 'connect', contextGraphIds: new Set(['cg-b']) })).toBe(false);
+    expect(scheduler.enqueueOrdinary(PEER, scopedError, 0, new Set(['cg-b']))).toBe(false);
 
     await vi.waitFor(() => expect(scheduler.size).toBe(0));
     expect(scopes).toEqual([null]);
@@ -418,7 +418,7 @@ describe('sync-on-connect per-peer scheduler', () => {
     expect(scheduler.enqueueOrdinary(PEER, onError, 0, new Set(['cg-a']))).toBe(true);
     await vi.waitFor(() => expect(scopes).toHaveLength(1));
     // The running pass already covers this graph.
-    expect(scheduler.enqueueOrdinary(PEER, onError, 0, { source: 'connect', contextGraphIds: new Set(['cg-a']) })).toBe(false);
+    expect(scheduler.enqueueOrdinary(PEER, onError, 0, new Set(['cg-a']))).toBe(false);
     // It does not cover the peer's other graphs.
     expect(scheduler.enqueueOrdinary(PEER, onError, 0)).toBe(true);
     first.resolve();
@@ -443,11 +443,41 @@ describe('sync-on-connect per-peer scheduler', () => {
 
     expect(scheduler.enqueueOrdinary(PEER, onError, 0)).toBe(true);
     await vi.waitFor(() => expect(scopes).toHaveLength(1));
-    expect(scheduler.enqueueOrdinary(PEER, onError, 0, { source: 'connect', contextGraphIds: new Set(['cg-a']) })).toBe(false);
+    expect(scheduler.enqueueOrdinary(PEER, onError, 0, new Set(['cg-a']))).toBe(false);
     ordinary.resolve();
 
     await vi.waitFor(() => expect(scheduler.size).toBe(0));
     expect(scopes).toEqual([null]);
+  });
+
+  it('keeps the scope of a legacy set with unrelated source metadata', async () => {
+    const ids = Object.assign(new Set(['cg-a']), { source: 'annotation' });
+    const runOrdinary = vi.fn(async (_ids?: SyncOnConnectGraphScope) => undefined);
+    const scheduler = createScheduler({ runOrdinary, runSelected: async () => undefined });
+    expect(scheduler.enqueueOrdinary(PEER, vi.fn(), 0, ids)).toBe(true);
+    await vi.waitFor(() => expect(runOrdinary).toHaveBeenCalledWith(ids));
+  });
+
+  it('commits accounting while authority keeps arriving and continues on the next turn', async () => {
+    vi.useFakeTimers();
+    const events: string[] = [];
+    const ids = new Set(['cg-a']);
+    let passes = 0;
+    const scheduler = createScheduler({
+      runSelected: async () => undefined,
+      runOrdinary: async scope => {
+        expect(scope).toEqual(ids);
+        events.push(`run-${++passes}`);
+        if (passes < 5) scheduler.enqueueAuthority(PEER, vi.fn(), 0, ids);
+      },
+      finish: () => { events.push('account'); },
+    });
+    try {
+      scheduler.enqueueAuthority(PEER, vi.fn(), 0, ids);
+      await vi.runAllTimersAsync();
+      expect(events).toEqual(['run-1', 'run-2', 'run-3', 'account', 'run-4', 'run-5', 'account']);
+      expect(scheduler.size).toBe(0);
+    } finally { vi.useRealTimers(); }
   });
 
   it('follows a running whole-peer plan with graphs accepted during that pass', async () => {
@@ -463,7 +493,7 @@ describe('sync-on-connect per-peer scheduler', () => {
     });
     const onError = () => undefined;
     const batch = new AuthorityAcceptedCatchupBatch(3000, ids => {
-      expect(scheduler.enqueueOrdinary(PEER, onError, 0, { source: 'authority', contextGraphIds: ids })).toBe(true);
+      expect(scheduler.enqueueAuthority(PEER, onError, 0, ids)).toBe(true);
     });
     try {
       scheduler.enqueueOrdinary(PEER, onError, 0, null);

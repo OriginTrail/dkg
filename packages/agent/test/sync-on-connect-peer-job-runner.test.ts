@@ -171,7 +171,7 @@ describe('sync-on-connect peer-job phase accounting', () => {
     expect(commitAccounting).not.toHaveBeenCalled();
   });
 
-  it.each(['ordinary', 'selected', 'none'] as const)('commits the %s retry after scoped local failure', async owner => {
+  it.each(['ordinary', 'selected', 'none', 'clear-then-ordinary'] as const)('commits the %s retry after scoped local failure', async owner => {
     const failure = nonBackoffOrdinaryFailure();
     const selected = { ...PROBE };
     const ordinary = { ...PROBE };
@@ -179,11 +179,11 @@ describe('sync-on-connect peer-job phase accounting', () => {
     const { runner, commitAccounting, resetBackoffBeforeRetry } = createRunner({
       acquireProbe,
       runAutomaticSelected: async () => completed({
-        reconcilerDisposition: owner === 'none' ? 'clear' : 'retry', fresh: false, progress: true,
+        reconcilerDisposition: owner === 'none' || owner === 'clear-then-ordinary' ? 'clear' : 'retry', fresh: false, progress: true,
       }),
       runOrdinary: async ids => {
         if (ids !== null) throw failure;
-        return completed(owner === 'ordinary'
+        return completed(owner === 'ordinary' || owner === 'clear-then-ordinary'
           ? { reconcilerDisposition: 'retry', fresh: false, progress: true }
           : { reconcilerDisposition: 'clear', fresh: true, progress: true });
       },
@@ -198,7 +198,7 @@ describe('sync-on-connect peer-job phase accounting', () => {
       expect(commitAccounting.mock.calls[0]![0]).toEqual({
         reconcilerDisposition: 'retry', fresh: false, progress: false,
       });
-      expect(commitAccounting.mock.calls[0]![1]).toBe(owner === 'ordinary' ? ordinary : selected);
+      expect(commitAccounting.mock.calls[0]![1]).toBe(owner === 'selected' ? selected : ordinary);
     }
   });
 
