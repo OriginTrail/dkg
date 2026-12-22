@@ -40,7 +40,7 @@ import {
   type ChainEvent,
   type EventFilter,
 } from '@origintrail-official/dkg-chain';
-import { resolveWithinAbort, MemoryLayer, TypedEventBus, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
+import { resolveOwnedWithinAbort, MemoryLayer, TypedEventBus, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
 import { ChainEventPoller, PublishHandler, resolveKnowledgeAssetWorkspaceHead } from '@origintrail-official/dkg-publisher';
 import { GraphManager, OxigraphStore, StoreSchedulerBusyError } from '@origintrail-official/dkg-storage';
 import { DKGAgent } from '../src/index.js';
@@ -1436,7 +1436,7 @@ describe('restarted member (#2858)', () => {
       peers: [CORE],
       holders: [CORE],
       connect: async (peerId, signal) => {
-        if (peerId === CURATOR) await resolveWithinAbort(() => dial.promise, signal);
+        if (peerId === CURATOR) await resolveOwnedWithinAbort(() => dial.promise, signal);
       },
       beforeFetch: (peerId) => (peerId === CORE ? coreTransfer : Promise.resolve()),
     });

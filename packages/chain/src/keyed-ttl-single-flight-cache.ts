@@ -184,7 +184,7 @@ export class KeyedSingleFlight<K, I = K> {
 type FlightLoader<V> = (signal: AbortSignal) => Promise<V>;
 
 interface AbortableKeyedFlightState<V> {
-  readonly retirement?: Promise<void>;
+  readonly retirement: Promise<void>;
   readonly controller: AbortController;
   readonly outcome: Promise<V>;
   readonly abandonmentMessage: string;
@@ -194,7 +194,6 @@ interface AbortableKeyedFlightState<V> {
 }
 
 interface AbortableKeyedFlightCoreOptions {
-  readonly trackRetirement?: boolean;
   readonly defer: (dispatch: () => void) => void;
   readonly detachOnDispatch: boolean;
   readonly abandonmentMessage: string;
@@ -226,6 +225,7 @@ class AbortableKeyedFlightCore<K, V> {
     waiterSignal?: AbortSignal,
     onSuccess?: (value: V) => void,
     abandonmentMessage = this.#options.abandonmentMessage,
+    joinRetirement?: (retirement: Promise<void>) => void,
   ): Promise<AbortableKeyedFlightResult<V>> {
     waiterSignal?.throwIfAborted();
     let state = this.#inflight.get(key);
@@ -234,7 +234,7 @@ class AbortableKeyedFlightCore<K, V> {
     else state.waiters += 1;
 
     try {
-      if (state.retirement) trackPhysical(state.retirement);
+      joinRetirement?.(state.retirement);
       const value = await waitForSignal(state.outcome, waiterSignal);
       if (state.invalidated !== undefined) throw state.invalidated;
       return { initiated, value };
@@ -275,9 +275,9 @@ class AbortableKeyedFlightCore<K, V> {
     });
     // Waiters share one retirement even when invalidation permits a new
     // flight while a provider from this generation is still running.
-    const scope = this.#options.trackRetirement ? new PhysicalWork() : undefined;
+    const scope = new PhysicalWork();
     const state: AbortableKeyedFlightState<V> = {
-      ...(scope && { retirement: scope.operation(outcome).retirement }),
+      retirement: scope.operation(outcome).retirement,
       controller,
       outcome,
       abandonmentMessage,
@@ -315,7 +315,7 @@ class AbortableKeyedFlightCore<K, V> {
         // Invoke synchronously inside the scheduled dispatch. Callers that
         // wait one microtask before invalidating must know the loader has
         // already subscribed to the physical signal.
-        loaded = scope ? scope.run(() => load(controller.signal)) : load(controller.signal);
+        loaded = scope.run(() => load(controller.signal));
       } catch (error) {
         complete(() => rejectOutcome(error));
         return;
@@ -378,7 +378,7 @@ export class AbortableDeferredKeyedFlight<K, V> {
     load: (signal: AbortSignal) => Promise<V>,
     waiterSignal?: AbortSignal,
   ): Promise<AbortableKeyedFlightResult<V>> {
-    return this.#core.run(key, load, waiterSignal);
+    return this.#core.run(key, load, waiterSignal, undefined, undefined, trackPhysical);
   }
 
   detachAll(): void {
@@ -398,12 +398,11 @@ export class AbortableDeferredKeyedFlight<K, V> {
  */
 export class AbortableKeyedSingleFlight<K, V> {
   readonly #core: AbortableKeyedFlightCore<K, V>;
-  constructor(options: { trackRetirement?: boolean } = {}) {
+  constructor() {
     this.#core = new AbortableKeyedFlightCore({
       defer: (dispatch) => queueMicrotask(dispatch),
       detachOnDispatch: false,
       abandonmentMessage: 'Shared request has no active waiters',
-      trackRetirement: options.trackRetirement,
     });
   }
 
@@ -413,6 +412,7 @@ export class AbortableKeyedSingleFlight<K, V> {
     waiterSignal?: AbortSignal,
     onSuccess?: (value: V) => void,
     abandonmentMessage = 'Shared request has no active waiters',
+    joinRetirement?: (retirement: Promise<void>) => void,
   ): Promise<V> {
     return (await this.#core.run(
       key,
@@ -420,6 +420,7 @@ export class AbortableKeyedSingleFlight<K, V> {
       waiterSignal,
       onSuccess,
       abandonmentMessage,
+      joinRetirement,
     )).value;
   }
 

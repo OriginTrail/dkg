@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { PhysicalWork, withPhysicalWork } from '@origintrail-official/dkg-core';
+import { PhysicalWork } from '@origintrail-official/dkg-core';
 import { withOwnedRpcRequestContext } from '@origintrail-official/dkg-chain';
 import type { AgentWorkLifetime } from './agent-work-lifetime.js';
 import type { VmRefreshAttempt } from './vm-refresh.js';
@@ -32,25 +32,16 @@ export class VmRefreshWork {
   }
 
   async run<T>(asset: string, label: string, signal: AbortSignal | undefined, start: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const parents = [signal, this.lifetime?.signal].filter((s): s is AbortSignal => s !== undefined);
     return runBoundedOperation(step => {
       if (this.active.size >= this.limit || this.active.has(asset)) throw new VmRefreshCapacityError(`${label} waiting for capacity`);
       this.active.add(asset);
-      const owner = new PhysicalWork();
-      // A failed sibling can end the bounded wait before shutdown. Link
-      // the operation directly to its lifetime until the last dependency retires.
-      const failed = new AbortController();
-      const physicalSignal = AbortSignal.any([failed.signal, step, ...(signal ? [signal] : []),
-        ...(this.lifetime ? [this.lifetime.signal] : [])]);
-      const result = withPhysicalWork(owner.track, () => withOwnedRpcRequestContext({
-        requestClass: 'background', signal: physicalSignal,
-      }, async () => start(physicalSignal)));
-      // A proof can fail before a parallel read returns. Cancel that sibling
-      // promptly, while keeping its physical work charged through retirement.
-      void result.catch(error => failed.abort(error));
-      const { retirement } = owner.operation(result);
+      const { result, retirement } = PhysicalWork.start(() => withOwnedRpcRequestContext({
+        requestClass: 'background', signal: step,
+      }, async () => start(step)));
       this.lifetime?.track(retirement);
       void retirement.then(() => this.active.delete(asset));
       return result;
-    }, { label, timeoutMs: this.timeoutMs, ...(signal ? { signal } : {}) });
+    }, { label, timeoutMs: this.timeoutMs, signal: AbortSignal.any(parents), cancelSiblingsOnFailure: true });
   }
 }

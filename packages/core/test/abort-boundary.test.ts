@@ -1,6 +1,6 @@
 /** Unit rows for the one lazy abort boundary (beside its module, r7 3877794566). */
 import { describe, expect, it } from 'vitest';
-import { activePhysicalOwner, withPhysicalWork } from '../src/physical-work.js';
+import { activePhysicalOwner, withPhysicalWork, resolveOwnedWithinAbort } from '../src/physical-work.js';
 import { resolveWithinAbort } from '../src/abort-boundary.js';
 
 describe('resolveWithinAbort', () => {
@@ -41,7 +41,7 @@ it('retains the physical operation after cancellation and isolates concurrent ow
   const logical = withPhysicalWork(owner, async () => {
     await Promise.resolve();
     expect(activePhysicalOwner()).toBe(owner);
-    return resolveWithinAbort(() => work, controller.signal);
+    return resolveOwnedWithinAbort(() => work, controller.signal);
   });
   await withPhysicalWork(undefined, async () => {
     await Promise.resolve();

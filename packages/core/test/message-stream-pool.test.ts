@@ -291,6 +291,13 @@ describe('MessageStreamPool', () => {
       const done = Promise.all(tracked).then(retired);
       await flush();
       expect(retired).not.toHaveBeenCalled();
+      await expect(pool.closePeerIfIdle(PEER_A)).resolves.toBe(true);
+      const next = pool.send(PEER_A, new Uint8Array([4]));
+      await flush();
+      expect(node.state.dials.get(PEER_A)).toBe(2);
+      node.state.streams.get(PEER_A)!.feed(encodeFrame(FrameType.RESPONSE, new Uint8Array([5])));
+      await expect(next).resolves.toEqual(new Uint8Array([5]));
+      expect(retired).not.toHaveBeenCalled();
       finish();
       await done;
       expect(retired).toHaveBeenCalledOnce();

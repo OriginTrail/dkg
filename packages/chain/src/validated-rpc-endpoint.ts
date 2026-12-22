@@ -1,3 +1,4 @@
+import { trackPhysical } from '@origintrail-official/dkg-core';
 // SPDX-License-Identifier: Apache-2.0
 import type { JsonRpcProvider } from 'ethers';
 import { AbortableKeyedSingleFlight } from './keyed-ttl-single-flight-cache.js';
@@ -16,7 +17,7 @@ export interface RpcEndpoint {
 export class ValidatedRpcEndpoint implements RpcEndpoint {
   private validatedAt: number | undefined;
   // Admission classes cannot borrow each other's physical validation work.
-  private readonly flights = new AbortableKeyedSingleFlight<RpcRequestClass, void>({ trackRetirement: true });
+  private readonly flights = new AbortableKeyedSingleFlight<RpcRequestClass, void>();
 
   constructor(
     private readonly provider: JsonRpcProvider,
@@ -52,6 +53,7 @@ export class ValidatedRpcEndpoint implements RpcEndpoint {
       activeRpcRequestAbortSignal(),
       () => { this.validatedAt = this.now(); },
       'Configured chainId validation has no active waiters',
+      trackPhysical,
     );
   }
 

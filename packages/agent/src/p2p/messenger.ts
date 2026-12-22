@@ -2,7 +2,7 @@ import type { SendReliableOpts, RequestOwnedSendOpts } from './messenger-send-op
 export type { SendReliableOpts, RequestOwnedSendOpts } from './messenger-send-options.js';
 import { randomUUID } from 'node:crypto';
 import {
-  encodeReliableEnvelope, resolveWithinAbort,
+  encodeReliableEnvelope, resolveOwnedWithinAbort,
   decodeReliableEnvelope,
   RELIABLE_ENVELOPE_VERSION,
   RESPONSE_GONE_MARKER,
@@ -1071,7 +1071,7 @@ export class Messenger {
   ): Promise<void> {
     this.firstAttemptAt.delete(sloK);
     if (!shouldTriggerDhtWalk(errMsg)) return;
-    await resolveWithinAbort(() => this.resolvePeerOnce(peerId, 'after a request-owned address failure'), signal);
+    await resolveOwnedWithinAbort(() => this.resolvePeerOnce(peerId, 'after a request-owned address failure'), signal);
     signal?.throwIfAborted();
   }
 

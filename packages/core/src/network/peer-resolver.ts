@@ -47,7 +47,7 @@ import type {
 } from './network.js';
 import { PeerConnectionUnresolvedError } from './network.js';
 import { startRequestAbortLifecycle } from '../request-abort-lifecycle.js';
-import { resolveWithinAbort } from '../abort-boundary.js';
+import { resolveOwnedWithinAbort } from '../physical-work.js';
 import type { NetworkStateRegistry } from './network-state-registry.js';
 
 /**
@@ -386,7 +386,7 @@ export class PeerResolver {
     // skipping steps 4+).
     if (aborted()) return accumulated;
     try {
-      const registryAddrs = await resolveWithinAbort(
+      const registryAddrs = await resolveOwnedWithinAbort(
         () => this.registry.lookup(peerId),
         opts?.signal,
       );
@@ -409,7 +409,7 @@ export class PeerResolver {
     try {
       let handledByRicher = false;
       if (typeof this.agentDirectory.findAgentDialAddresses === 'function') {
-        const dial = await resolveWithinAbort(
+        const dial = await resolveOwnedWithinAbort(
           (signal) => this.agentDirectory.findAgentDialAddresses!(peerId, { signal }),
           opts?.signal,
         );
@@ -450,7 +450,7 @@ export class PeerResolver {
         // PR yet) still resolves. Codex review of PR #700 caught this.
       }
       if (!handledByRicher) {
-        const relay = await resolveWithinAbort(
+        const relay = await resolveOwnedWithinAbort(
           (signal) => this.agentDirectory.findRelayForPeer(peerId, { signal }),
           opts?.signal,
         );

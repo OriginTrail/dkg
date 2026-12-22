@@ -73,6 +73,7 @@ export function runBoundedOperation<T>(
     timeoutMs: number;
     label: string;
     signal?: AbortSignal;
+    cancelSiblingsOnFailure?: boolean;
   },
 ): Promise<T> {
   const { timeoutMs, label, signal } = options;
@@ -130,7 +131,10 @@ export function runBoundedOperation<T>(
     });
     work.then(
       (value) => finish(() => resolve(value)),
-      (error) => finish(() => reject(error)),
+      (error) => finish(() => {
+        if (options.cancelSiblingsOnFailure) abortOperation(error);
+        reject(error);
+      }),
     );
   });
 }

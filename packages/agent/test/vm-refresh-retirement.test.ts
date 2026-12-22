@@ -8,7 +8,8 @@ import { countingReads } from './support/counting-vm-reads.js';
 import { describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { DKGAgent } from '../src/index.js';
-import { MessageStreamPool, resolveWithinAbort } from '@origintrail-official/dkg-core';
+import { OxigraphWorkerStore } from '@origintrail-official/dkg-storage';
+import { type MessageStreamPool, resolveOwnedWithinAbort } from '@origintrail-official/dkg-core';
 import { MockChainAdapter, activeRpcRequestAbortSignal, withRpcRequestTimeout } from '@origintrail-official/dkg-chain';
 
 import {
@@ -193,7 +194,7 @@ describe('VM refresh physical retirement', () => {
     const read = async <T>(label: string, provider: Promise<T>): Promise<T> => {
       const signal = activeRpcRequestAbortSignal()!;
       try {
-        const value = await resolveWithinAbort(() => provider, signal);
+        const value = await resolveOwnedWithinAbort(() => provider, signal);
         signal.throwIfAborted();
         return value!;
       } finally { settled.push(label); }
@@ -369,15 +370,22 @@ describe('VM refresh physical retirement', () => {
     }));
     await agent.start();
     const peer = 'directory-retirement-probe';
-    const gate = stall<never>(), entered = stall<void>();
+    const entered = stall<void>();
+    const store = new OxigraphWorkerStore();
+    const worker = Reflect.get(store, 'worker') as import('node:worker_threads').Worker;
+    const send = worker.postMessage.bind(worker);
+    let release!: () => void;
+    const post = vi.spyOn(worker, 'postMessage').mockImplementationOnce(message => {
+      release = () => send(message);
+      entered.resolve();
+    });
     const engine = Reflect.get(agent.discovery, 'engine') as import('@origintrail-official/dkg-query').QueryEngine;
     const original = engine.query.bind(engine);
     let directorySignal: AbortSignal | undefined;
     const query = vi.spyOn(engine, 'query').mockImplementation((text, options) => {
       if (!text.includes(peer)) return original(text, options);
       directorySignal = options?.signal;
-      entered.resolve();
-      return gate.promise;
+      return store.query(text, { signal: directorySignal }).then(() => ({ bindings: [] }));
     });
     const attempts = Reflect.get(agent, 'vmRefreshAttempts') as import('../src/vm-refresh-work.js').VmRefreshWork;
     const controller = new AbortController();
@@ -398,14 +406,14 @@ describe('VM refresh physical retirement', () => {
       await expect(agent.stop()).rejects.toBeInstanceOf(VmReconcileShutdownTimeoutError);
       expect(closeStore).not.toHaveBeenCalled();
       expect(stopNode).not.toHaveBeenCalled();
-      gate.reject(new Error('directory finished'));
+      release();
       Object.defineProperty(DKGAgentBase, 'VM_RECONCILE_SHUTDOWN_TIMEOUT_MS', { configurable: true, value: originalTimeout });
       await agent.stop();
       expect(closeStore).toHaveBeenCalledOnce();
       expect(stopNode).toHaveBeenCalledOnce();
     } finally {
       Object.defineProperty(DKGAgentBase, 'VM_RECONCILE_SHUTDOWN_TIMEOUT_MS', { configurable: true, value: originalTimeout });
-      gate.reject(new Error('cleanup')); query.mockRestore();
+      post.mockRestore(); query.mockRestore(); await store.close();
     }
   }, 10_000);
 
@@ -417,26 +425,31 @@ describe('VM refresh physical retirement', () => {
     await agent.start();
     const lifetime = Reflect.get(agent, 'workLifetime');
     const pending = stall<never>(), entered = stall<AbortSignal>();
-    const pool = new MessageStreamPool({ libp2p: {
-      handle: () => {}, unhandle: () => {},
-      dialProtocol: async () => { throw new Error('no addresses'); },
-      getConnections: () => [{
-        status: 'open', remotePeer: { toString: () => 'peer' },
-        newStream: async (_id, options) => {
-          const signal = options!.signal!;
-          entered.resolve(signal);
-          signal.addEventListener('abort', () => pending.reject(signal.reason), { once: true });
-          return pending.promise;
-        },
-      }],
-    } }, { openingSignal: lifetime.signal, peerIdFromString: id => id, idleTimeoutMs: 0, keepaliveIntervalMs: 0 });
-    const openingSignal = Reflect.get(Reflect.get(agent, 'router'), 'openingSignal');
-    expect(openingSignal).toBe(lifetime.signal);
-    Reflect.get(Reflect.get(agent, 'router'), 'pooledByLogical').set('test', { pool });
+    const router = Reflect.get(agent, 'router');
+    const transport = Reflect.get(router, 'node').libp2p;
+    const dial = vi.spyOn(transport, 'dialProtocol').mockRejectedValue(new Error('no addresses'));
+    const live = vi.spyOn(transport, 'getConnections').mockReturnValue([{
+      status: 'open', remotePeer: { toString: () => 'peer' },
+      newStream: async (_id: string, options: { signal: AbortSignal }) => {
+        const { signal } = options;
+        entered.resolve(signal);
+        signal.addEventListener('abort', () => pending.reject(signal.reason), { once: true });
+        return pending.promise;
+      },
+    }]);
+    router.enablePooling('test', {
+      protocolId: '/dkg/retirement-test/1', primePeer: async () => {}, openTimeoutMs: 60_000,
+      peerIdFromString: (id: string) => id, idleTimeoutMs: 0, keepaliveIntervalMs: 0,
+    });
+    const openingSignal = Reflect.get(router, 'openingSignal');
+    const pool: MessageStreamPool = Reflect.get(router, 'pooledByLogical').get('test').pool;
     const send = lifetime.start(() => pool.send('peer', Uint8Array.of(1)));
     const failed = expect(send).rejects.toThrow();
     const signal = await entered.promise;
     expect(signal.aborted).toBe(false);
+    expect(dial).toHaveBeenCalled();
+    live.mockRestore();
+    dial.mockRestore();
     await agent.stop();
     expect(signal.aborted).toBe(true);
     await failed;

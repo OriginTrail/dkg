@@ -7,7 +7,7 @@ import {
   SingleFlightInvalidatedError,
 } from '../src/keyed-ttl-single-flight-cache.js';
 import {
-  withRpcRequestContext,
+  withRpcRequestContext, withRpcRequestTimeout,
 } from '../src/rpc-request-transport.js';
 
 const ADDRESS = '0x0000000000000000000000000000000000000001';
@@ -39,7 +39,7 @@ describe('adapter initialization is shared by the callers that need it', () => {
     else signal.addEventListener('abort', () => done(), { once: true });
   });
 
-  function fixture() {
+  function fixture(throughTransport = false) {
     const adapter: any = new EVMChainAdapter({
       rpcUrl: 'http://127.0.0.1:1', privateKey: PRIVATE_KEY,
       hubAddress: ADDRESS, chainId: 'evm:31337', allowNoAdminSigner: true,
@@ -62,7 +62,8 @@ describe('adapter initialization is shared by the callers that need it', () => {
       if (hold) {
         hold.entered();
         // A read that is cancelled ends at once, whatever the chain is doing.
-        await (hold.answersWhenEnded
+        if (throughTransport) await withRpcRequestTimeout(30_000, name, () => hold.released);
+        else await (hold.answersWhenEnded
           ? hold.released
           : Promise.race([hold.released, cancelled(context.signal)]));
       }
@@ -295,7 +296,7 @@ describe('adapter initialization is shared by the callers that need it', () => {
   });
 
   it('releases a cancelled starter while shared Hub initialization remains with the joiner', async () => {
-    const { adapter, holdNext } = fixture();
+    const { adapter, holdNext } = fixture(true);
     const held = holdNext('Profile');
     const leaving = new AbortController();
     const starter = PhysicalWork.start(() => withRpcRequestContext({ signal: leaving.signal }, () => adapter.init()));

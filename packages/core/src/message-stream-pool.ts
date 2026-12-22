@@ -81,8 +81,8 @@ import {
 } from './message-frame.js';
 import type { DKGNode } from './node.js';
 import { startRequestAbortLifecycle } from './request-abort-lifecycle.js';
-import { PhysicalWork, trackPhysical, type TrackedOperation } from './physical-work.js';
-import { resolveWithinAbort, waitWithinAbort } from './abort-boundary.js';
+import { PhysicalWork, resolveOwnedWithinAbort, trackPhysical, type TrackedOperation } from './physical-work.js';
+import { waitWithinAbort } from './abort-boundary.js';
 
 /** Protocol id for the pooled, framed transport. */
 export const POOLED_MESSAGE_PROTOCOL = '/dkg/10.0.2/message';
@@ -717,7 +717,9 @@ export class MessageStreamPool {
         if (this.openLocks.get(peerIdStr) === opening) this.openLocks.delete(peerIdStr);
       };
       // Keep timed-out dials coalesced until even an uncooperative transport settles.
-      void opening.retirement.then(release);
+      // A published stream is reusable only through the live stream table.
+      // Failed opens stay coalesced until the unfinished dial retires.
+      void opening.result.then(release, () => opening!.retirement.then(release));
     }
     trackPhysical(opening.retirement);
     return opening.result;
@@ -728,7 +730,7 @@ export class MessageStreamPool {
       () => new PooledStreamResetError('pooled negotiation timed out'));
     const { signal } = lifetime;
     try {
-      const state = await resolveWithinAbort(() => this.negotiate(peerIdStr, signal), signal);
+      const state = await resolveOwnedWithinAbort(() => this.negotiate(peerIdStr, signal), signal);
       if (!state) throw signal.reason;
       return state;
     } finally {

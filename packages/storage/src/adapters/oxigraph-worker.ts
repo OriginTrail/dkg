@@ -17,7 +17,7 @@ import {
   type Rfc64ExactBindingsReadOperationV1,
   type Rfc64ExactBindingsStoreRowV1,
 } from '../rfc64-exact-bindings-read-capability.js';
-import type { Rfc64SemanticReadOperationV1 } from '@origintrail-official/dkg-core';
+import { activePhysicalOwner, type Rfc64SemanticReadOperationV1 } from '@origintrail-official/dkg-core';
 import {
   normalizeRfc64AuthorCommitCasV1,
   type Rfc64AuthorCommitCasInputV1,
@@ -206,6 +206,7 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
   // definite-assignment assertion instead of an initializer.
   private worker!: Worker;
   private nextId = 0;
+  private readonly posted = new Map<number, () => void>();
   private pending = new Map<number, { method: string; generation: number; resolve: (v: any) => void; reject: (e: Error) => void }>();
   // #1609: per-graph write generations, bumped client-side around every
   // mutation RPC and globally around persisted-worker replacement. Feeds
@@ -401,6 +402,8 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
         this.replacementRevisionLifecycle?.settle();
         this.replacementRevisionLifecycle = null;
       }
+      this.posted.get(msg.id)?.();
+      this.posted.delete(msg.id);
       const p = this.pending.get(msg.id);
       if (!p) return;
       this.pending.delete(msg.id);
@@ -441,6 +444,8 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
     //     rather than returning wrong-but-plausible results.
     worker.on('exit', (code) => {
       if (this.worker !== worker) return;
+      for (const retire of this.posted.values()) retire();
+      this.posted.clear();
       this.workerExited = true;
       const intentional = this.isClosing;
       // Distinguish the two unexpected exits up front so the log and the
@@ -568,18 +573,8 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
     return this.callWithTimeout<T>(timeoutMs, undefined, method, ...args);
   }
 
-  /**
-   * Post one op to the (live) worker and await its reply, bounding the caller's
-   * wait by `timeoutMs` (0 = wait indefinitely). The bound is per-CALLER: on
-   * timeout or caller abort we reject and drop the pending entry, but the
-   * single-threaded worker is STILL running the op — the late reply is then
-   * ignored (the message handler no-ops on a missing id) rather than
-   * double-settling this promise. Only read-only ops are ever given a non-zero
-   * timeout (see `call`), so a fired timeout is always a determinate,
-   * side-effect-free failure. If a crashed worker is being replaced, the op
-   * first parks on the respawn. The same timeout covers both recovery wait and
-   * posted work, so a backoff cannot extend the caller-visible read bound.
-   */
+  // A single deadline covers respawn and dispatch. Cancellation releases the
+  // read caller while the posted operation stays owned until reply or exit.
   private callWithTimeout<T>(
     timeoutMs: number,
     signal: AbortSignal | undefined,
@@ -715,6 +710,8 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
       }
       try {
         this.worker.postMessage({ id, method, args });
+        const own = activePhysicalOwner();
+        if (own) own(new Promise<void>(resolve => this.posted.set(id, resolve)));
       } catch (err) {
         if (this.pending.delete(id)) {
           cleanup();
