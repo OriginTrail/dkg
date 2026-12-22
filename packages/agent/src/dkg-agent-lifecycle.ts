@@ -7771,14 +7771,18 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     const previous = this.subscribedContextGraphs.get(contextGraphId);
     const options = write.action === 'ordinary' ? write.options : { preserveAdmittedWireBinding: true };
     const replacement = write.action === 'host'
-      ? this.contextGraphBindingState.planReplacement(contextGraphId, previous, write.hosted.onChainId) : undefined;
-    const plan = projectContextGraphSubscriptionWrite({ contextGraphId, previous, replacement: replacement?.transition, wireOnlySubscription: this.resolveWireOnlyContextGraphSubscription(contextGraphId),
+      ? this.contextGraphBindingState.prepareAuthoritative(contextGraphId, previous, write.hosted.onChainId, 'replacement') : undefined;
+    const plan = projectContextGraphSubscriptionWrite({ contextGraphId, previous, replacement,
+      routeOwner: wireId => {
+        const owner = this.wireIdToLocalCgId.get(wireId);
+        return owner === undefined || owner === contextGraphId ? undefined : this.subscribedContextGraphs.get(owner);
+      }, wireOnlySubscription: this.resolveWireOnlyContextGraphSubscription(contextGraphId),
       next: write.action === 'ordinary' ? write.next : write.hosted,
       hostingBlockedBy: write.action === 'ordinary' ? undefined : id => this.contextGraphSubscriptionActivations.isInstalling(id),
       localWireId: this.contextGraphNameCommitment(contextGraphId),
       normalizeWireId: hash => this.contextGraphWireId(hash),
       syncScoped: (this.config.syncContextGraphs ?? []).includes(contextGraphId), options });
-    const { subscription: canonicalNext, custody, previousWireId, nextWireId, retainsInactiveBinding } = plan;
+    const { subscription: canonicalNext, custody, previousWireId, nextWireId } = plan;
     if (custody.kind === 'defer') return undefined;
     const adoptedWire = custody.kind === 'retire' ? custody.predecessor : undefined;
     this.invalidateListContextGraphsCache();
@@ -7793,17 +7797,11 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     if (plan.continuesLine) continueContextGraphSubscriptionLine(previous!, canonicalNext);
     const ordinary = write.action === 'ordinary'
       ? this.contextGraphBindingState.applySubscriptionTransition(contextGraphId, previous, canonicalNext, nextWireId) : undefined;
-    if (replacement) this.applyAuthoritativeBindingEffects(contextGraphId, canonicalNext, replacement.commit());
+    if (replacement) this.commitAuthoritativeBinding(contextGraphId, replacement);
     if (previousWireId !== nextWireId && this.wireIdToLocalCgId.get(previousWireId) === contextGraphId)
       this.wireIdToLocalCgId.delete(previousWireId);
     this.subscribedContextGraphs.set(contextGraphId, canonicalNext);
-    const wireOwnerId = this.wireIdToLocalCgId.get(nextWireId);
-    const wireOwner = wireOwnerId === undefined ? undefined : this.subscribedContextGraphs.get(wireOwnerId);
-    const preserveWireOwner = custody.kind === 'keep' || options?.deferWireAdoption === true || (
-      (options?.preserveAdmittedWireBinding === true || retainsInactiveBinding || plan.refreshesHost)
-      && wireOwnerId !== contextGraphId && (wireOwner?.subscribed === true || wireOwner?.coreHosted === true)
-      && (retainsInactiveBinding || wireOwner.onChainId !== canonicalNext.onChainId));
-    if (!preserveWireOwner) this.wireIdToLocalCgId.set(nextWireId, contextGraphId);
+    if (custody.route === 'claim') this.wireIdToLocalCgId.set(nextWireId, contextGraphId);
     if (plan.requestsNameResolution) this.requestContextGraphNameResolutionFor(contextGraphId);
 
     if (this.contextGraphSubscriptionActivations.updateReadiness(contextGraphId, canonicalNext, options?.rollbackSlotRelease))

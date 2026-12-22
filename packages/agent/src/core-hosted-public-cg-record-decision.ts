@@ -121,62 +121,39 @@ export type HostedTarget = ContextGraphSub & { coreHosted: true; onChainId: stri
 type WriteHost = { action: 'host'; hosted: HostedTarget };
 type HostingStop = 'already-recorded' | 'namespace-conflict' | 'binding-pending' | 'dormant' | 'activating';
 
-type HostingStep = HostingStop | 'policy-unknown' | 'curated' | WriteHost | CheckRetirement
-  | { action: 'read-namespace' } | { action: 'read-policy' };
-type Observation =
-  | { kind: 'namespace'; result: NamespaceProof | { kind: 'conflict' | 'different-slot' | 'unavailable' } }
-  | { kind: 'policy'; access: 0 | 1 | null }
-  | { kind: 'retirement'; host: CheckRetirement; live: boolean };
+export function initialNamespaceProof(input: NamespaceInput): NamespaceProof | undefined {
+  return input.source === 'chain' || input.source === 'local' || input.source === 'caller' ? input : undefined;
+}
 
-/** One attempt owns read order and namespace evidence. The recorder supplies
- * fresh subscription facts after each await, including the final liveness read. */
-export class CoreHostingAttempt {
-  private proof?: NamespaceProof;
-  private readonly lookup?: 'verify' | 'ledger';
-  private publicPolicy = false;
-  constructor(private readonly id: string, input: NamespaceInput) {
-    if (input.source === 'chain' || input.source === 'local' || input.source === 'caller') this.proof = input;
-    else if (input.source === 'verify' || input.source === 'ledger') this.lookup = input.source;
+/** Re-evaluate the current row synchronously, including after each chain read.
+ * Only the initial inspection can trigger a namespace lookup. */
+export function inspectCoreHosting(
+  id: string, input: NamespaceInput, proof: NamespaceProof | undefined, existing: ContextGraphSub | undefined,
+  facts: HostingFacts, retirement?: { host: CheckRetirement; live: boolean },
+): HostingStop | 'needs-namespace' | WriteHost | CheckRetirement {
+  if (facts.installing) return 'activating';
+  if (isCoreHostedPublicCgRecorded(existing, id)) return 'already-recorded';
+  if (facts.nameConflict()) return 'namespace-conflict';
+  if (facts.dormant && !isAdmittedContextGraphSubscription(existing)) return 'dormant';
+  if (!facts.numeric && !proof && (input.source === 'verify' || (input.source === 'ledger'
+    && existing?.onChainHash !== undefined && existing.onChainId !== undefined && existing.onChainId !== id
+    && facts.wireId(existing.onChainHash) !== facts.commitment()))) {
+    return 'needs-namespace';
   }
-
-  advance(existing: ContextGraphSub | undefined, facts: HostingFacts, observation?: Observation): HostingStep {
-    const id = this.id;
-    if (observation?.kind === 'namespace') {
-      const { result } = observation;
-      if ('source' in result) this.proof = result;
-      // Only the public caller-verified path tolerates an unavailable lookup.
-      else if (this.lookup === 'verify' && result.kind !== 'conflict') this.proof = { source: 'caller' };
-      else return 'binding-pending';
-    }
-    if (observation?.kind === 'policy') {
-      if (observation.access !== 0) return observation.access === 1 ? 'curated' : 'policy-unknown';
-      this.publicPolicy = true;
-    }
-    if (facts.installing) return 'activating';
-    if (isCoreHostedPublicCgRecorded(existing, id)) return 'already-recorded';
-    if (facts.nameConflict()) return 'namespace-conflict';
-    if (facts.dormant && !isAdmittedContextGraphSubscription(existing)) return 'dormant';
-    if (!facts.numeric && !this.proof && (this.lookup === 'verify' || (this.lookup === 'ledger'
-      && existing?.onChainHash !== undefined && existing.onChainId !== undefined && existing.onChainId !== id
-      && facts.wireId(existing.onChainHash) !== facts.commitment()))) {
-      return this.publicPolicy ? 'binding-pending' : { action: 'read-namespace' };
-    }
-    if (existing?.subscribed) {
-      if (existing.onChainId === undefined && !this.proof && !facts.numeric) return 'binding-pending';
-      if (existing.onChainId !== undefined && existing.onChainId !== id) return 'namespace-conflict';
-    }
-    const predecessor = existing?.onChainId !== undefined && existing.onChainId !== id;
-    if (predecessor && this.proof?.source === 'local') return 'binding-pending';
-    if (!this.publicPolicy) return { action: 'read-policy' };
-    if (observation?.kind === 'retirement') {
-      return finishCoreHostingRetirement(existing, id, { ...facts, proof: this.proof }, observation.host, observation.live);
-    }
-    if (existing?.onChainId !== undefined && predecessor) return {
-      action: 'check-retirement', row: existing, id: existing.onChainId, generation: facts.generation,
-    };
-    const row = existing ?? { syncMode: 'always-on' as const, subscribed: false, synced: false };
-    return { action: 'host', hosted: { ...row, onChainId: id, coreHosted: true } };
+  if (existing?.subscribed) {
+    if (existing.onChainId === undefined && !proof && !facts.numeric) return 'binding-pending';
+    if (existing.onChainId !== undefined && existing.onChainId !== id) return 'namespace-conflict';
   }
+  const predecessor = existing?.onChainId !== undefined && existing.onChainId !== id;
+  if (predecessor && proof?.source === 'local') return 'binding-pending';
+  if (retirement) {
+    return finishCoreHostingRetirement(existing, id, { ...facts, proof }, retirement.host, retirement.live);
+  }
+  if (existing?.onChainId !== undefined && predecessor) return {
+    action: 'check-retirement', row: existing, id: existing.onChainId, generation: facts.generation,
+  };
+  const row = existing ?? { syncMode: 'always-on' as const, subscribed: false, synced: false };
+  return { action: 'host', hosted: { ...row, onChainId: id, coreHosted: true } };
 }
 
 /** A retirement verdict belongs only to the predecessor that triggered the read.

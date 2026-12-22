@@ -15,7 +15,7 @@ import { orderVmRecoveryCandidates } from './vm-recovery-candidate-order.js';
 import { readLatestMerkleRootAndPublisher } from './ka-latest-root-and-publisher.js';
 import { vmReconcilePausesFor } from './internal/vm-reconcile-pauses.js';
 import {
-  isCanonicalAuthoritativeContextGraphId, localContextGraphIdMatchesCommittedNameHash, type AuthoritativeBindingTransition,
+  isCanonicalAuthoritativeContextGraphId, localContextGraphIdMatchesCommittedNameHash, applyAuthoritativeFields, type AuthoritativeBindingTransition,
 } from './context-graph-binding-state.js';
 import { isAdmittedContextGraphSubscription } from './context-graph-subscription-policy.js';
 import { normalizeContextGraphNameHash } from './context-graph-name-candidate.js';
@@ -156,7 +156,7 @@ import {
 } from '@origintrail-official/dkg-query';
 import { DKGAgentWallet, type AgentWallet } from './agent-wallet.js';
 import {
-  hostingRequest, CoreHostingAttempt, type CoreHostingRequest, isCoreHostedPublicCgRecorded,
+  hostingRequest, initialNamespaceProof, inspectCoreHosting, type CoreHostingRequest, isCoreHostedPublicCgRecorded,
   type CoreHostedPublicCgRecordOutcome,
 } from './core-hosted-public-cg-record-decision.js';
 
@@ -2674,8 +2674,13 @@ export class SwmHostModeMethods extends DKGAgentBase {
     sub: ContextGraphSub,
     newOnChainId: string,
   ): void {
-    this.applyAuthoritativeBindingEffects(localCgId, sub,
-      this.contextGraphBindingState.bindAuthoritative(localCgId, sub, newOnChainId));
+    const transition = this.contextGraphBindingState.prepareAuthoritative(localCgId, sub, newOnChainId, 'confirmation');
+    applyAuthoritativeFields(sub, transition);
+    this.commitAuthoritativeBinding(localCgId, transition);
+    // In-place confirmation has no later subscription write to schedule the change.
+    if (transition.changed && this.subscribedContextGraphs.get(localCgId) === sub) {
+      this.scheduleRfc64CatalogResponsibilityReconciliationV1(localCgId);
+    }
   }
 
   protected resolveHostingNamespace(this: DKGAgent, cgId: string, namespace: string, signal?: AbortSignal) {
@@ -2686,23 +2691,11 @@ export class SwmHostModeMethods extends DKGAgentBase {
     }, signal);
   }
 
-  applyAuthoritativeBindingEffects(this: DKGAgent, localCgId: string, sub: ContextGraphSub,
-    transition: AuthoritativeBindingTransition): void {
+  commitAuthoritativeBinding(this: DKGAgent, localCgId: string, transition: AuthoritativeBindingTransition): void {
+    this.contextGraphBindingState.commitAuthority(localCgId, transition);
     const newOnChainId = transition.current.onChainId;
     if (!transition.changed) return;
     this.vmReconcileScheduling?.releaseLiveHold(localCgId);
-    // Some verified late-binding paths intentionally mutate the canonical
-    // in-memory subscription only after their durable write commits. They do
-    // not subsequently pass through setContextGraphSubscription(), so without
-    // this notification a subscribed Edge can remain outside the RFC-64
-    // responsibility registry until restart even though its chain id is now
-    // authoritative. Clone-based callers still let the canonical setter own
-    // the transition and avoid an eager decision against the old row.
-    if (this.subscribedContextGraphs.get(localCgId) === sub) {
-      this.scheduleRfc64CatalogResponsibilityReconciliationV1(
-        localCgId,
-      );
-    }
     if (transition.progress === 'retain') return;
     if (transition.progress === 'clear-cursor') {
       this.forceClearVmReconcileStateForContextGraph(localCgId);
@@ -2897,13 +2890,10 @@ export class SwmHostModeMethods extends DKGAgentBase {
     const alreadyRecorded = () => durable
       ? this.persistCoreHostedPublicCgStrict(localCgId, numericStr, recordingGeneration)
       : Promise.resolve('already-recorded' as const);
-    const attempt = new CoreHostingAttempt(numericStr, evidence);
-    const advance = (observation?: Parameters<CoreHostingAttempt['advance']>[2]) => {
-      // Once admitted to the policy read, a tracked recording may finish
-      // during drain. A restart or drain timeout invalidates every stage.
-      if (recordingGeneration !== this.coreHostRecordingGeneration
-        || (observation?.kind === 'namespace' && this.coreHostRecordingsClosed)) return 'closed' as const;
-      return attempt.advance(this.subscribedContextGraphs.get(localCgId), {
+    let proof = initialNamespaceProof(evidence);
+    const stale = () => recordingGeneration !== this.coreHostRecordingGeneration;
+    const inspect = (retirement?: Parameters<typeof inspectCoreHosting>[5]) =>
+      inspectCoreHosting(numericStr, evidence, proof, this.subscribedContextGraphs.get(localCgId), {
         installing: this.contextGraphSubscriptionActivations.isInstalling(localCgId),
         dormant: this.contextGraphSubscriptionDormancyById.has(localCgId),
         numeric: localCgId === numericStr,
@@ -2916,25 +2906,37 @@ export class SwmHostModeMethods extends DKGAgentBase {
           const committed = mapped === null ? undefined : this.subscribedContextGraphs.get(mapped)?.onChainHash;
           return committed !== undefined && this.contextGraphWireId(committed) !== this.contextGraphNameCommitment(localCgId);
         },
-      }, observation);
-    };
-    let write = advance();
-    while (typeof write !== 'string' && write.action !== 'host') {
-      if (write.action === 'read-namespace') {
-        const result = await runBoundedOperation(signal => this.resolveHostingNamespace(numericStr, localCgId, signal), {
-          timeoutMs: chainAuthorityReadBudgetsOf(this).requestTimeoutMs, label: 'host namespace commitment',
-        }).catch(error => {
-          if (isBoundedOperationTimeoutError(error)) return { kind: 'unavailable' as const };
-          throw error;
-        });
-        write = advance({ kind: 'namespace', result });
-      } else if (write.action === 'read-policy') {
-        write = advance({ kind: 'policy', access: await this.readCoreHostedPublicCgAccessPolicy(numericStr) });
-      } else {
-        write = advance({ kind: 'retirement', host: write, live: await this.isCoreHostedGraphStillLive(write.id) });
-      }
+      }, retirement);
+    let write = inspect();
+    if (write === 'needs-namespace') {
+      const result = await runBoundedOperation(signal => this.resolveHostingNamespace(numericStr, localCgId, signal), {
+        timeoutMs: chainAuthorityReadBudgetsOf(this).requestTimeoutMs, label: 'host namespace commitment',
+      }).catch(error => {
+        if (isBoundedOperationTimeoutError(error)) return { kind: 'unavailable' as const };
+        throw error;
+      });
+      if (stale() || this.coreHostRecordingsClosed) return 'closed';
+      if ('source' in result) proof = result;
+      else if (evidence.source === 'verify' && result.kind !== 'conflict') proof = { source: 'caller' };
+      else return 'binding-pending';
+      write = inspect();
     }
-    if (typeof write === 'string') return write === 'already-recorded' ? alreadyRecorded() : write;
+    const stop = (reason: Extract<typeof write, string>) => reason === 'already-recorded'
+      ? alreadyRecorded() : reason === 'needs-namespace' ? 'binding-pending' as const : reason;
+    if (typeof write === 'string') return stop(write);
+    // A recording admitted to policy work may finish during drain, unless its generation expires.
+    const access = await this.readCoreHostedPublicCgAccessPolicy(numericStr);
+    if (stale()) return 'closed';
+    if (access !== 0) return access === 1 ? 'curated' : 'policy-unknown';
+    write = inspect();
+    if (typeof write === 'string') return stop(write);
+    if (write.action === 'check-retirement') {
+      const live = await this.isCoreHostedGraphStillLive(write.id);
+      if (stale()) return 'closed';
+      write = inspect({ host: write, live });
+      if (typeof write === 'string') return stop(write);
+      if (write.action !== 'host') return 'binding-pending';
+    }
     const committed = this.commitContextGraphSubscription(localCgId, write);
     if (!committed) return 'activating';
     this.log.info(

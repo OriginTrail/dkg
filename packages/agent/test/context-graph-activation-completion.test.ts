@@ -94,7 +94,7 @@ it.each(['synced', 'metaSynced'] as const)('commits a %s rewrite during preparat
   const { a, id, row, events } = await fixture();
   const waiting = a.contextGraphSubscriptionActivations.wait(id, new AbortController().signal);
   let updated: unknown;
-  await a.activatePersistedContextGraphSubscriptionRecord(row, {
+  const activated = await a.activatePersistedContextGraphSubscriptionRecord(row, {
     prepare: async (installed: unknown) => {
       a.markContextGraphSubscriptionState(id, { [field]: true });
       updated = a.subscribedContextGraphs.get(id);
@@ -104,6 +104,7 @@ it.each(['synced', 'metaSynced'] as const)('commits a %s rewrite during preparat
   });
   expect(events).toHaveLength(1);
   expect(a.subscribedContextGraphs.get(id)).toBe(updated);
+  expect(activated).toBe(updated);
   const completion = await waiting;
   expect(completion).toMatchObject({ kind: 'committed', subscription: { [field]: true } });
   expect(completion.subscription).toBe(updated);

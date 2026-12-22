@@ -33,6 +33,7 @@ interface SubscriptionWrite {
   hostingBlockedBy?: (id: string) => boolean;
   wireOnlySubscription: { localId: string; subscription: ContextGraphSub } | null;
   localWireId: string;
+  routeOwner(wireId: string): ContextGraphSub | undefined;
   /** Pure canonical hash normalization supplied by the existing identity owner. */
   normalizeWireId(hash: string): string;
   syncScoped: boolean;
@@ -51,7 +52,6 @@ function wireAdoption({ next, options, wireOnlySubscription, localWireId, normal
 export function projectContextGraphSubscriptionWrite(input: SubscriptionWrite) {
   const { contextGraphId, previous, wireOnlySubscription, localWireId, normalizeWireId, options, next } = input;
   const adoption = wireAdoption(input);
-  const adoptsWireOnlySubscription = adoption.adopts;
   const normalizedNext = normalizeContextGraphSubscriptionTransition(previous, adoption.next);
   if (input.replacement) applyAuthoritativeFields(normalizedNext, input.replacement);
   const previousWireId = previous?.onChainHash
@@ -73,20 +73,14 @@ export function projectContextGraphSubscriptionWrite(input: SubscriptionWrite) {
     && contextGraphSubscriptionRowsEqual(previous, nextRow)
     ? previous
     : nextRow;
-  const predecessor = adoptsWireOnlySubscription
-    ? { ...wireOnlySubscription!.subscription, id: wireOnlySubscription!.localId } : undefined;
-  // Enrichment above does not imply transfer of membership. Once recorded,
-  // every ordinary host refresh must keep the same wire owner as the ACK.
-  const custody = !predecessor ? { kind: 'none' } as const
-    : input.hostingBlockedBy?.(predecessor.id) ? { kind: 'defer' } as const
-    : coexistingMember(canonicalNext, predecessor) ? { kind: 'keep' } as const
-    : { kind: 'retire', predecessor } as const;
+  const predecessor = adoption.adopts && wireOnlySubscription
+    ? { ...wireOnlySubscription.subscription, id: wireOnlySubscription.localId } : undefined;
   const retainsInactiveBinding = retainsInactiveContextGraphBinding(previous, canonicalNext);
+  const refreshesHost = previous?.coreHosted === true && canonicalNext.coreHosted === true && !canonicalNext.subscribed
+    && previous.onChainId === canonicalNext.onChainId && previousWireId === nextWireId;
+  const custody = projectWireCustody(input, canonicalNext, predecessor, nextWireId, retainsInactiveBinding, refreshesHost);
   return {
-    subscription: canonicalNext, custody,
-    previousWireId, nextWireId, retainsInactiveBinding,
-    refreshesHost: previous?.coreHosted === true && canonicalNext.coreHosted === true && !canonicalNext.subscribed
-      && previous.onChainId === canonicalNext.onChainId && previousWireId === nextWireId,
+    subscription: canonicalNext, custody, previousWireId, nextWireId,
     continuesLine: previous !== undefined && canonicalNext !== previous
       && previous.subscribed === canonicalNext.subscribed
       && (previous.coreHosted === true) === (canonicalNext.coreHosted === true),
@@ -121,4 +115,20 @@ export interface ContextGraphUnsubscribeOptions {
   updateRehydrationStatus?: boolean;
   rollbackSlotRelease?: ContextGraphSubscriptionRollbackSlotRelease;
   supersededBy?: string;
+}
+
+/** Saving verified host metadata need not transfer a member's delivery route. */
+function projectWireCustody(input: SubscriptionWrite, next: ContextGraphSub, predecessor: PersistedNameBinding | undefined,
+  wireId: string, retainsInactive: boolean, refreshesHost: boolean) {
+  if (predecessor) {
+    if (input.hostingBlockedBy?.(predecessor.id)) return { kind: 'defer' } as const;
+    if (coexistingMember(next, predecessor)) return { kind: 'keep', route: 'preserve' } as const;
+    return { kind: 'retire', predecessor, route: 'claim' } as const;
+  }
+  const owner = input.routeOwner(wireId);
+  const preserve = input.options?.deferWireAdoption === true || (
+    (input.options?.preserveAdmittedWireBinding === true || retainsInactive || refreshesHost)
+    && (owner?.subscribed === true || owner?.coreHosted === true)
+    && (retainsInactive || owner.onChainId !== next.onChainId));
+  return { kind: 'none', route: preserve ? 'preserve' : 'claim' } as const;
 }

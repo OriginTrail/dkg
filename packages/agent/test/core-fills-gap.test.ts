@@ -386,6 +386,27 @@ describe('Phase D — recordCoreHostedPublicCg', () => {
     expect(internals.subscribedContextGraphs.get('45')?.coreHosted).toBe(true);
   });
 
+  it('closes namespace verification before a durable recording can begin policy work', async () => {
+    const agent = await boot();
+    const host = agent as any;
+    const generation = host.coreHostRecordingGeneration;
+    const name = 'closing-during-name-read';
+    const pending = Promise.withResolvers<string>();
+    const started = Promise.withResolvers<void>();
+    host.chain.getContextGraphNameHash = async () => { started.resolve(); return pending.promise; };
+    const policy = recorder(async () => 0);
+    agent.chain.getContextGraphAccessPolicy = policy;
+    const recording = host.recordCoreHostedPublicCg('47', name, { namespaceVerified: true, durable: true });
+    await started.promise;
+    host.coreHostRecordingsClosed = true;
+    pending.resolve(ethers.keccak256(ethers.toUtf8Bytes(name)));
+    await expect(recording).resolves.toBe('closed');
+    expect(host.coreHostRecordingGeneration).toBe(generation);
+    expect(policy.calls).toHaveLength(0);
+    expect(agent.subscribedContextGraphs.has(name)).toBe(false);
+    expect(saved.some(row => row.id === name)).toBe(false);
+  });
+
   it('lets in-flight core-host recordings finish while shutdown is draining', async () => {
     const internals = await boot();
     let resolvePolicy!: (value: number) => void;

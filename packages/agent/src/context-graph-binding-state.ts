@@ -244,18 +244,13 @@ export class ContextGraphBindingState {
 
   bindAuthoritative(localCgId: string, subscription: ContextGraphBindingSubscription,
     newOnChainId: string): AuthoritativeBindingTransition {
-    const transition = this.authoritativeTransition(localCgId, subscription, newOnChainId, 'confirmation');
+    const transition = this.prepareAuthoritative(localCgId, subscription, newOnChainId, 'confirmation');
     applyAuthoritativeFields(subscription, transition);
     this.commitAuthority(localCgId, transition);
     return transition;
   }
 
-  planReplacement(localCgId: string, prior: ContextGraphBindingSubscription | undefined, id: string) {
-    const transition = this.authoritativeTransition(localCgId, prior, id, 'replacement');
-    return { transition, commit: () => { this.commitAuthority(localCgId, transition); return transition; } };
-  }
-
-  private authoritativeTransition(localCgId: string, prior: ContextGraphBindingSubscription | undefined,
+  prepareAuthoritative(localCgId: string, prior: ContextGraphBindingSubscription | undefined,
     newOnChainId: string, operation: 'confirmation' | 'replacement'): AuthoritativeBindingTransition {
     const current: AuthoritativeContextGraphBinding = {
       bindingKind: 'authoritative', onChainId: requireCanonicalAuthoritativeContextGraphId(newOnChainId),
@@ -274,7 +269,7 @@ export class ContextGraphBindingState {
     };
   }
 
-  private commitAuthority(localCgId: string, transition: AuthoritativeBindingTransition): void {
+  commitAuthority(localCgId: string, transition: AuthoritativeBindingTransition): void {
     this.reverseCandidates.delete(localCgId);
     if (transition.changed) {
       this.forgetChainAttestedResolutionsForLocalId(localCgId);
