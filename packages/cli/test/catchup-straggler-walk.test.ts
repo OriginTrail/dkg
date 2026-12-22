@@ -300,10 +300,11 @@ describe('a catch-up walk past a straggler, on a public graph that holds nothing
 
   beforeEach(() => {
     delete process.env.DKG_CATCHUP_STRAGGLER_GRACE_MS;
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'] });
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     vi.useRealTimers();
     if (previousGrace === undefined) delete process.env.DKG_CATCHUP_STRAGGLER_GRACE_MS;
     else process.env.DKG_CATCHUP_STRAGGLER_GRACE_MS = previousGrace;
@@ -498,6 +499,43 @@ describe('a catch-up walk past a straggler, on a public graph that holds nothing
     expect(classify(result)).toMatchObject(SYNCED);
     await vi.advanceTimersByTimeAsync(ROUND_BOUND_MS);
     expect(active).toBe(0);
+  });
+
+  it('expires before counting a continuation while detached retries hold every slot', async () => {
+    vi.stubEnv('DKG_SWM_CATCHUP_PASS_BUDGET_MS', '5000');
+    const cap = CATCHUP_MAX_CONCURRENT_PEER_SYNCS;
+    const retries = WALK.slice(0, cap);
+    let pending = 0;
+    const node = walkNode(async () => { throw new Error('unexpected fallback'); }, {
+      roundForPeer: async (peerId, attempt, agent) => {
+        const end = askStraggler(agent, peerId);
+        try {
+          if (retries.includes(peerId) && attempt === 2) {
+            pending++;
+            await sleep(ROUND_BOUND_MS);
+            pending--;
+            return resetBeforeFirstPage();
+          }
+          await sleep(ANSWER_MS);
+          if (retries.includes(peerId)) return resetAfterPage();
+          const round = answeredEmpty(peerId);
+          if (peerId === WALK[cap]) {
+            round.shared.emptyResponses = 0;
+            round.shared.failedPhases = 1;
+            Object.assign(round.shared.swmCoverage, { snapshotsTotal: 2, snapshotsResolved: 1, missingCount: 1 });
+          }
+          return round;
+        } finally { end(); }
+      },
+    });
+    const { result } = await runJob(node);
+    expect(pending).toBe(cap);
+    expect(result.diagnostics?.sharedMemory).toMatchObject({
+      continuationPasses: 0, continuationStopReason: 'budget-exhausted',
+    });
+    await vi.advanceTimersByTimeAsync(ROUND_BOUND_MS);
+    expect(pending).toBe(0);
+    expect(node.asked.filter(id => id === WALK[cap])).toHaveLength(1);
   });
 
   it('continues incomplete manifests in order within the slots left by detached retries', async () => {

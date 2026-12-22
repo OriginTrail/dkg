@@ -14,6 +14,7 @@
 // not asked, so its silence proves nothing, and the round's own outcome (a
 // deferral, say) still counts.
 
+import type { WavePlan } from './catchup-walk-waves.js';
 import {
   SHARED_MEMORY_DELIVERY_LOOKBACK_MS, type SharedMemoryRequestScope,
   sharedMemoryPeerDeliveriesFor,
@@ -40,8 +41,10 @@ export function resolveCatchupStragglerGraceMs(raw: string | undefined): number 
   return Math.min(Number(value), MAX_CATCHUP_STRAGGLER_GRACE_MS);
 }
 
-export interface SettleOnProofWave<Round> {
-  readonly peers: readonly string[];
+type Deadline = { end: number; now: () => number };
+
+export interface SettleOnProofWave<Round> extends WavePlan {
+  readonly deadline?: Deadline;
   readonly slots: CatchupSlots;
   readonly run: (peerId: string) => Promise<Round>;
   readonly policy?: EarlySettlement<Round>;
@@ -101,7 +104,7 @@ export function runWaveSettlingOnProof<Round>(
     const end = (): boolean => {
       if (settled) return false;
       settled = true;
-      wave.slots.remove(dispatch);
+      cancelWait();
       if (timer !== undefined) clearTimeout(timer);
       return true;
     };
@@ -117,7 +120,8 @@ export function runWaveSettlingOnProof<Round>(
     const observeOnce = async (): Promise<void> => {
       if (!policy || settled || !states.some(state => state.kind === 'running')) return;
       // Only optional retries can settle with unasked peers. Initial coverage needs proof.
-      if (!policy.settlement(finishedRounds(), states.some(state => state.kind === 'queued'))) return;
+      const queued = states.some(state => state.kind === 'queued');
+      if ((queued && wave.admission !== 'refill') || !policy.settlement(finishedRounds(), queued)) return;
       if (!graceElapsed) {
         timer ??= setTimeout(() => {
           timer = undefined;
@@ -182,54 +186,79 @@ export function runWaveSettlingOnProof<Round>(
       if (state.kind === 'finished' && --remaining === 0) settle([]);
       else if (!settled) observe();
     };
-    const start = async (index: number): Promise<void> => {
-      try {
-        const round = wave.run(peers[index]!);
-        transition(index, { kind: 'running', round });
-        transition(index, { kind: 'finished', result: await round });
-      } catch (error) {
-        fail(error);
-      } finally {
-        wave.slots.release();
-      }
+    let cancelWait = () => {};
+    const expire = () => {
+      remaining -= peers.length - next;
+      next = peers.length;
+      if (!remaining) settle([]);
     };
     const dispatch = (): void => {
-      while (!settled && next < peers.length && wave.slots.take()) {
+      while (!settled && next < peers.length) {
+        if (wave.deadline && wave.deadline.now() >= wave.deadline.end) return expire();
+        if (!wave.slots.available) {
+          cancelWait = wave.slots.wait(dispatch, expire, wave.deadline);
+          return;
+        }
         const index = next++;
-        if (next === peers.length) wave.slots.remove(dispatch);
-        void start(index);
+        void wave.slots.run(() => {
+          const round = wave.run(peers[index]!);
+          transition(index, { kind: 'running', round });
+          return round;
+        }, result => transition(index, { kind: 'finished', result }), fail);
       }
     };
     if (remaining === 0) settle([]);
-    else wave.slots.wait(dispatch);
+    else dispatch();
   });
 }
 
-/** Physical capacity belongs to the job. Each wave owns its queue and results. */
+/** One job executes one wave at a time. Detached rounds retain their physical slots. */
 export class CatchupSlots {
   private active = 0;
-  private readonly waiting = new Set<() => void>();
+  private wake?: () => void;
 
   constructor(private readonly limit: number) {}
 
   get available(): number { return this.limit - this.active; }
 
-  take(): boolean {
-    if (!this.available) return false;
+  async run<T>(call: () => Promise<T>, complete: (result: T) => void, fail: (error: unknown) => void): Promise<void> {
+    if (!this.available) throw new Error('No catch-up capacity');
     this.active++;
-    return true;
+    try {
+      let result: T;
+      try { result = await call(); }
+      finally { this.active--; }
+      // Proof checks on the next wave must see the capacity returned by this one.
+      complete(result);
+    } catch (error) {
+      fail(error);
+    } finally {
+      this.wake?.();
+    }
   }
 
-  wait(dispatch: () => void): void {
-    this.waiting.add(dispatch);
-    dispatch();
+  admitted(deadline: Deadline): Promise<boolean> {
+    if (this.available) return Promise.resolve(deadline.now() < deadline.end);
+    return new Promise(resolve => this.wait(() => resolve(true), () => resolve(false), deadline));
   }
 
-  remove(dispatch: () => void): void { this.waiting.delete(dispatch); }
-
-  release(): void {
-    this.active--;
-    for (const wake of this.waiting) wake();
+  wait(ready: () => void, expire: () => void, deadline?: Deadline): () => void {
+    if (this.wake) throw new Error('Concurrent catch-up waves');
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cancel = () => {
+      if (timer !== undefined) clearTimeout(timer);
+      if (this.wake === check) this.wake = undefined;
+    };
+    const check = () => {
+      cancel();
+      const left = deadline && deadline.end - deadline.now();
+      if (left !== undefined && left <= 0) return expire();
+      if (this.available) return ready();
+      this.wake = check;
+      if (left !== undefined) timer = setTimeout(check, Math.min(Math.ceil(left), 2_147_483_647));
+    };
+    check();
+    return cancel;
   }
 }
 

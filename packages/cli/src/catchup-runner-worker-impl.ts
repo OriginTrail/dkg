@@ -687,7 +687,8 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
       // Pass 1 and the retry settle once the graph is proven and the peers still
       // answering have delivered no row; a continuation pass only fetches more.
       const { rounds } = await runWaveSettlingOnProof({
-        peers: wave,
+        ...wave,
+        deadline: pass.mode === 'continuation' ? { end: pass.deadlineMs, now: catchupPassNowMs } : undefined,
         slots,
         run: (peerId) => syncWavePeer(peerId, pass),
         policy: stragglerGraceMs === undefined || pass.mode === 'continuation' ? undefined : {
@@ -774,7 +775,7 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
           + `${describeCoverage(diagnostics.sharedMemory.swmCoverage)}`);
       },
       runPass: async ([candidate], deadlineMs) => {
-        if (!candidate) return;
+        if (!candidate || !await slots.admitted({ end: deadlineMs, now: catchupPassNowMs })) return;
         await candidate.runStarted(async (pass) => {
           const passStartedMs = catchupPassNowMs();
           await runWalk(pass.peers, { mode: 'continuation', deadlineMs });
