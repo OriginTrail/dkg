@@ -403,6 +403,29 @@ printf 200
   assert.equal(readFileSync(trace, 'utf8'), '13\n1.5\n');
 });
 
+test('a present null job ID cannot fall back to a previously completed job', async () => {
+  const paths = [];
+  const flow = subscriptionFlow({ graph: 'cg', request: async ({ path }) => {
+    paths.push(path);
+    return response(200, paths.length === 1 ? subscribed(null) : job('old', 'done'));
+  } });
+  await assert.rejects(flow.approvedCatchup({ polls: 1 }), /Invalid catch-up job ID/);
+  assert.deepEqual(paths, ['/api/context-graph/subscribe']);
+});
+
+test('legacy build verification must finish within the original refusal budget', async () => {
+  let clock = 0;
+  const calls = [];
+  const flow = subscriptionFlow({ graph: 'cg', now: () => clock, request: async ({ path, timeout }) => {
+    calls.push([path, timeout]);
+    if (path === '/api/status') { clock += 2; return response(200, previous); }
+    clock += 9;
+    return response(403, legacy);
+  } });
+  await assert.rejects(flow.expectRefusal({ timeoutSeconds: 10 }), { exitCode: 2, message: /Timed out/ });
+  assert.deepEqual(calls, [['/api/context-graph/subscribe', 10], ['/api/status', 1]]);
+});
+
 test('refusal has one deadline across interrupted jobs, admissions and retry sleeps', async () => {
   let clock = 0;
   const limits = [];
