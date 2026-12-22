@@ -93,7 +93,6 @@ function resolvedIdTargetFixture(capability: ReaderCapability) {
     _options?: {
       signal?: AbortSignal;
       onContextGraphAuthorityProjectionServed?: (evidence: unknown) => void;
-      onFinalizedNameLookup?: (block: number) => void;
     },
   ): Promise<bigint | null> => ON_CHAIN_ID);
   Reflect.set(fixture.agent.chain, 'contextGraphAuthorityIndexRevisionReader', {
@@ -125,14 +124,11 @@ const UNSUPPORTED_CAPABILITY = {
 };
 
 describe('resolveFinalizedVmReconcileBinding snapshot acquisition', () => {
-  it('forwards finalized coverage on an absent reverse binding', async () => {
+  it('keeps absence from a legacy point reader distinct from a covered batch', async () => {
     const { agent, resolveFinalizedContextGraphIdByNameHash } = resolvedIdTargetFixture(UNSUPPORTED_CAPABILITY);
-    resolveFinalizedContextGraphIdByNameHash.mockImplementationOnce(async (_nameHash, options) => {
-      options?.onFinalizedNameLookup?.(1024);
-      return null;
-    });
+    resolveFinalizedContextGraphIdByNameHash.mockResolvedValueOnce(null);
     await expect(agent.resolveFinalizedVmReconcileBinding(LOCAL_ID, () => true))
-      .resolves.toEqual({ kind: 'absent', throughBlock: 1024 });
+      .resolves.toEqual({ kind: 'absent', throughBlock: undefined });
   });
 
   it('fails closed when a snapshotless finalized target has no authority reader', async () => {
@@ -183,7 +179,6 @@ describe('resolveFinalizedVmReconcileBinding snapshot acquisition', () => {
     expect(resolveFinalizedContextGraphIdByNameHash)
       .toHaveBeenCalledWith(NAME_HASH, {
         signal: expect.any(AbortSignal),
-        onFinalizedNameLookup: expect.any(Function),
         onContextGraphAuthorityProjectionServed: expect.any(Function),
       });
     const forwarded = reader.getContextGraphAuthoritySnapshot.mock

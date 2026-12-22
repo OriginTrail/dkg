@@ -26,7 +26,7 @@ export function finalizedTargetPlan(
 }
 
 export function projectFinalizedTargets(
-  plan: ReturnType<typeof finalizedTargetPlan>, snapshots: ReadonlyMap<string, ContextGraphAuthoritySnapshot>,
+  plan: ReturnType<typeof finalizedTargetPlan>, snapshots: ReadonlyMap<string, ContextGraphAuthoritySnapshot> & { readonly throughBlock?: number },
 ): FinalizedContextGraphAuthorityTargetsResolutionV1 {
   for (const { contextGraphId, expectedNameHash } of plan.reverseBindingTargets) {
     const finalizedSnapshot = snapshots.get(expectedNameHash);
@@ -34,7 +34,7 @@ export function projectFinalizedTargets(
       kind: 'resolved-snapshot', expectedNameHash, expectedOnChainId: BigInt(finalizedSnapshot.contextGraphId), finalizedSnapshot,
     }));
   }
-  return { kind: 'finalized-index', targets: plan.targets };
+  return { kind: 'finalized-index', targets: plan.targets, throughBlock: snapshots.throughBlock };
 }
 
 /** An explicit local-read capability; no normal-reader fallback or circuit policy. */

@@ -1,4 +1,4 @@
-import { markPending } from './helpers/chain-event-lane-fixture.js';
+import { markPending, makeChain as makeLaneChain, makeHandler } from './helpers/chain-event-lane-fixture.js';
 /**
  * Phase B — ChainEventPoller surfaces `KnowledgeAssetRegisteredToContextGraph`.
  *
@@ -36,6 +36,32 @@ function makeChain(head: number, events: ChainEvent[]): {
 }
 
 describe('ChainEventPoller — KnowledgeAssetRegisteredToContextGraph', () => {
+  it('revisits replaced live blocks and dispatches each replacement registration once', async () => {
+    let now = 0, head = 100;
+    const events: ChainEvent[] = [];
+    const { adapter, filters } = makeLaneChain({ head: () => head, events });
+    const seen: string[] = [];
+    const poller = new ChainEventPoller({
+      chain: adapter, publishHandler: makeHandler(), intervalMs: 20, clock: () => now,
+      onKARegisteredToContextGraph: async ({ contextGraphId, kaId, blockNumber }) => {
+        seen.push(`${contextGraphId}/${kaId}@${blockNumber}`);
+      },
+    });
+    const tick = async () => { await (poller as unknown as { poll(): Promise<void> }).poll(); now += 60_000; };
+    await tick();
+    expect(filters[0].toBlock).toBe(100);
+    head++;
+    for (const kaId of ['7', '8']) events.push({
+      type: 'KnowledgeAssetRegisteredToContextGraph', blockNumber: 100,
+      data: { contextGraphId: '42', kaId, txHash: '0xabc' },
+    });
+    await tick();
+    expect(seen).toEqual(['42/7@100', '42/8@100']);
+    head++;
+    await tick();
+    expect(seen).toHaveLength(2);
+  });
+
   it('subscribes to the event and dispatches parsed fields to the callback', async () => {
     const event: ChainEvent = {
       type: 'KnowledgeAssetRegisteredToContextGraph',

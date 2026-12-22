@@ -69,11 +69,11 @@ describe('ChainEventPoller cursor persistence', () => {
     await poll();
 
     // Each event is dispatched once and the aggregate cursor reaches the head;
-    // the update lane revisits its reorg window without redispatching a replay.
+    // both lanes revisit their reorg windows without redispatching a replay.
     expect(dispatched.sort()).toEqual(['registered', 'updated']);
     expect(cursor.saved.at(-1)).toBe(100);
     expect(filters.filter((filter) => filter.eventTypes.includes('KnowledgeAssetRegisteredToContextGraph')))
-      .toHaveLength(1);
+      .toHaveLength(3);
     expect(filters.filter((filter) => filter.eventTypes.includes('KnowledgeAssetUpdated')))
       .toHaveLength(3);
   });
@@ -220,7 +220,7 @@ describe('ChainEventPoller cursor persistence', () => {
     await restartPoller.stop();
 
     expect(restart.filters[0].eventTypes).toEqual(['KnowledgeAssetRegisteredToContextGraph']);
-    expect(restart.filters[0].fromBlock).toBe(101);
+    expect(restart.filters[0].fromBlock).toBe(101 - 64);
     expect(restart.filters[0].toBlock).toBe(150);
     expect(cursor.saved).toEqual([100, 150]);
   });
@@ -362,7 +362,7 @@ describe('ChainEventPoller cursor persistence', () => {
     ]);
     expect(filters[0].fromBlock).toBe(11);
     expect(filters[0].toBlock).toBe(9010);
-    expect(filters[1].fromBlock).toBe(9501);
+    expect(filters[1].fromBlock).toBe(9501 - 64);
     expect(filters[1].toBlock).toBe(10_000);
     expect(saveCalls).toEqual([
       { lane: 'contextGraphDiscovery', block: 9010 },

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { ChainAdapter } from '@origintrail-official/dkg-chain';
-import type { Registration } from './vm-registration-hints.js';
+import type { Registration, VmRegistrationHints } from './vm-registration-hints.js';
 
 export async function readVmInventoryCount(id: bigint, chain: Pick<ChainAdapter,
   'getContextGraphKCCount' | 'getContextGraphKCCountAtBlock' | 'getBlockNumber'>,
@@ -28,4 +28,27 @@ export async function readVmInventoryCount(id: bigint, chain: Pick<ChainAdapter,
   }
   if (hint?.inventory && count < hint.inventory.count) throw new Error('VM inventory needs a pinned confirmation');
   return { count, block: undefined };
+}
+
+/** Only the pass that read this revision can acknowledge it after cursor commit. */
+export class VmInventoryPass {
+  private observed?: { id: bigint; hint?: Registration };
+  constructor(private readonly hints: VmRegistrationHints | undefined) {}
+
+  async read(id: bigint, chain: Parameters<typeof readVmInventoryCount>[1], depth: number,
+    fence: () => void, localId: string): Promise<number> {
+    const hint = this.hints?.lookup(id);
+    const { count, block } = await readVmInventoryCount(id, chain, hint, depth);
+    fence();
+    if (!Number.isSafeInteger(count) || count < 0) {
+      throw new Error(`Invalid on-chain KC count for context graph "${localId}": ${count}`);
+    }
+    this.hints?.recordCount(id, hint, count, block);
+    this.observed = { id, hint };
+    return count;
+  }
+
+  committed(): void {
+    if (this.observed) this.hints?.acknowledge(this.observed.id, this.observed.hint);
+  }
 }

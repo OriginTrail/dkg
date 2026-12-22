@@ -1,3 +1,4 @@
+import { vmTimerAdmission, type VmSweepTarget } from './internal/vm-reconcile-targets.js';
 import type { VmRegistrationHints } from './internal/vm-registration-hints.js';
 import { VmDispatchSources, VmLiveRetry } from './internal/vm-reconcile-dispatch-work.js';
 import type { VmReconcileAdmission, VmReconcileDispatchState, VmReconcileDispatchWork } from './internal/vm-reconcile-dispatch-work.js';
@@ -439,6 +440,8 @@ export class VmReconcileDispatcher<T> {
     for (const resolve of waiters) resolve();
   }
 
+  protected settleFailure(_key: string, _error: unknown, _discovery?: { block?: number }): boolean { return false; }
+
   private drain(): void {
     while (!this.closed && this.active < this.concurrency && this.pending.length > 0) {
       const work = this.takeNext();
@@ -453,12 +456,12 @@ export class VmReconcileDispatcher<T> {
         .then(() => this.run(work.key, work.sources.priority))
         .then(
           (result) => {
-            claim.complete(claim.live && !!this.options.pendingLive?.(result) && !!this.options.retainLive?.(work.key));
+            claim.complete(!this.closed && !!this.options.pendingLive?.(result) && !!this.options.retainLive?.(work.key));
             work.resolve(result);
           },
           (error) => {
             failure = error;
-            claim.fail(error, claim.live && !!this.options.retainLive?.(work.key));
+            claim.fail(this.settleFailure(work.key, error, claim.discovery), !!this.options.retainLive?.(work.key));
             if (work.sources.automatic) {
               try {
                 this.onFailure(work.key, error);
@@ -508,6 +511,7 @@ class VmReconcileRuntimeDispatcher<T> extends VmReconcileDispatcher<T> {
     run: (key: string, source: VmReconcileSource) => Promise<T>,
     onFailure: (key: string, error: unknown) => void,
     policy: VmReconcileSchedulingOptions<T>,
+    private readonly absent: VmReconcileAbsentTargetBackoff,
     installSweepAdmission: (admission: VmReconcileSweepAdmission<T>) => void,
   ) {
     super(run, onFailure, { ...policy, retainLive: policy.retainLive ?? (() => true) });
@@ -518,6 +522,13 @@ class VmReconcileRuntimeDispatcher<T> extends VmReconcileDispatcher<T> {
       isClosed: () => this.closed,
       retainCapacity: (signal: AbortSignal) => this.retainPeriodicCapacity(signal),
     }));
+  }
+
+  protected override settleFailure(key: string, error: unknown, discovery?: { block?: number }): boolean {
+    if (!(error instanceof ContextGraphNameAbsentError)) return false;
+    this.absent.noteAbsent(key);
+    return !!discovery && (discovery.block === undefined
+      || (error.throughBlock !== undefined && error.throughBlock >= discovery.block));
   }
 
   retryLive(key: string): boolean { return this.tryDispatchLive(key, 'timer') !== undefined; }
@@ -553,6 +564,7 @@ export class VmReconcileSchedulingRuntime<T> {
     options: VmReconcileSchedulingOptions<T> = {},
   ) {
     let sweepAdmission!: VmReconcileSweepAdmission<T>;
+    this.absentTargets = new VmReconcileAbsentTargetBackoff(options.absentTargetBackoff);
     this.dispatcher = new VmReconcileRuntimeDispatcher(
       async (key, source) => {
         if (source !== 'periodic') this.deferredSweeps.clear(key);
@@ -565,7 +577,6 @@ export class VmReconcileSchedulingRuntime<T> {
           return result;
         } catch (error) {
           this.deferredSweeps.clear(key);
-          if (error instanceof ContextGraphNameAbsentError) this.absentTargets.noteAbsent(key);
           throw error;
         } finally {
           this.localRpcRefusals.passEnded(key, succeeded);
@@ -574,6 +585,7 @@ export class VmReconcileSchedulingRuntime<T> {
       },
       onFailure,
       options,
+      this.absentTargets,
       (admission) => { sweepAdmission = admission; },
     );
     this.localAdmissionWait = new VmReconcileLocalAdmissionWait({
@@ -581,7 +593,6 @@ export class VmReconcileSchedulingRuntime<T> {
       maxWaiters: options.maxPending ?? 256,
     });
     this.localRpcRefusals = new VmReconcileLocalRpcRefusalWindow(options.maxPending ?? 256);
-    this.absentTargets = new VmReconcileAbsentTargetBackoff(options.absentTargetBackoff);
     this.planner = new VmReconcileSweepPlanner({
       discoveryBatchSize: options.discoveryBatchSize ?? 8,
       periodicBoundBatchSize: options.periodicBoundBatchSize ?? 8,
@@ -593,10 +604,11 @@ export class VmReconcileSchedulingRuntime<T> {
     this.dispatcher.nudgeLive(key);
   }
 
-  timerTick(targets: { periodicBound: string[]; periodicUnbound: string[]; discovery: string[]; liveOnly: string[]; liveBindings: Map<string, string>; registrations?: VmRegistrationHints;
-    isLifecycleCurrent: () => boolean }, due: ReadonlySet<string>, refreshing: (key: string) => boolean): void {
-    if (!targets.isLifecycleCurrent()) return;
-    const registrations = targets.registrations;
+  timerTick({ selected, registrations, isLifecycleCurrent }: {
+    selected: readonly VmSweepTarget[]; registrations?: VmRegistrationHints; isLifecycleCurrent: () => boolean;
+  }, due: ReadonlySet<string>, refreshing: (key: string) => boolean): void {
+    if (!isLifecycleCurrent()) return;
+    const targets = vmTimerAdmission(selected);
     if (registrations) {
       registrations.retain(targets.liveBindings, targets.liveOnly);
       for (const [key, id] of targets.liveBindings) {
@@ -610,7 +622,7 @@ export class VmReconcileSchedulingRuntime<T> {
       }
     }
     this.revisitLiveOnly(targets.liveOnly, due, refreshing);
-    this.scheduleSweep(targets.periodicBound, targets.periodicUnbound, targets.isLifecycleCurrent);
+    this.scheduleSweep(targets.bound, targets.unbound, isLifecycleCurrent);
   }
 
   revisitLiveOnly(keys: readonly string[], due: ReadonlySet<string>, refreshing: (key: string) => boolean): void {

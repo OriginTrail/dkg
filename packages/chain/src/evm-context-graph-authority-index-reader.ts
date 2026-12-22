@@ -996,7 +996,7 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
     rawNameHashes: readonly string[],
     options: ContextGraphAuthorityReadOptions,
     operationLabel = 'resolveFinalizedContextGraphAuthoritySnapshotsByNameHashes',
-  ): Promise<ReadonlyMap<string, ContextGraphAuthoritySnapshot>> => {
+  ): Promise<import('./context-graph-authority-index-reader.js').FinalizedNameSnapshots> => {
     const nameHashes = snapshotAuthorityNameHashTargetsV1(rawNameHashes);
     options.signal?.throwIfAborted();
     if (nameHashes.length === 0) return new Map();
@@ -1004,8 +1004,7 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
       const { complete, value } = projectAuthoritySnapshotsByNameHashesV1(nameHashes, projection);
       return { complete, value: { snapshots: value, block: projection.finalized.number } };
     }, finalizedNameAbsenceAdmission(operationLabel, options));
-    options.onFinalizedNameLookup?.(result.block);
-    return result.snapshots;
+    return Object.defineProperty(new Map(result.snapshots), 'throughBlock', { value: result.block });
   };
 
   return Object.freeze({
@@ -1260,7 +1259,7 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
     resolveFinalizedContextGraphAuthoritySnapshotsByNameHashes(
       nameHashes: readonly string[],
       options: ContextGraphAuthorityReadOptions = {},
-    ): Promise<ReadonlyMap<string, ContextGraphAuthoritySnapshot>> {
+    ): Promise<import('./context-graph-authority-index-reader.js').FinalizedNameSnapshots> {
       return resolveFinalizedSnapshotsByNameHashes(nameHashes, options);
     },
     async peekFinalizedContextGraphAuthoritySnapshotsByNameHashes(

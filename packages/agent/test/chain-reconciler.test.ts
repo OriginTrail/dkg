@@ -1075,8 +1075,11 @@ describe('VmReconcileDispatcher scheduling', () => {
       seen.push(key + '/' + source);
       if (key === 'ui') await gate.promise;
     }, () => {}, { concurrency: 1, maxPending: 2, periodicBoundBatchSize: 1 });
-    const targets = { periodicBound: ['bound'], periodicUnbound: [], discovery: ['idle'], liveOnly: ['ui', 'idle'],
-      liveBindings: new Map<string, string>(), isLifecycleCurrent: () => true };
+    const targets = { selected: [
+      { id: 'bound', mode: 'periodic', kind: 'bound' },
+      { id: 'ui', mode: 'live', kind: 'reverse' },
+      { id: 'idle', mode: 'live', kind: 'unbound' },
+    ], isLifecycleCurrent: () => true } as const;
     runtime.timerTick(targets, new Set(['ui']), () => false);
     await Promise.resolve();
     expect(seen).toEqual(['ui/live']);
@@ -1111,6 +1114,59 @@ describe('VmReconcileDispatcher scheduling', () => {
     await runtime.close();
   });
 
+  it.each(['manual', 'sweep'])('retains a pending ordinal after a fresh explicit %s pass', async source => {
+    const attempts: string[] = [];
+    const runtime = new VmReconcileSchedulingRuntime(async (_id, kind) => {
+      attempts.push(kind);
+      return { pending: attempts.length === 1 ? 1 : 0 };
+    }, () => {}, { pendingLive: result => result.pending > 0, retainLive: key => key === 'x' });
+    try {
+      if (source === 'manual') await expect(runtime.triggerManual('x')).resolves.toEqual({ pending: 1 });
+      else await runtime.completeSweep(['x'], [], () => true);
+      await runtime.waitForIdle();
+      expect(attempts).toHaveLength(1);
+      for (let turn = 0; turn < 2; turn++) {
+        runtime.timerTick({ selected: [{ id: 'x', mode: 'live', kind: 'authoritative', onChainId: '42' }],
+          isLifecycleCurrent: () => true }, new Set(), () => false);
+        await runtime.waitForIdle();
+      }
+      expect(attempts).toEqual([source === 'manual' ? 'manual' : 'periodic', 'live']);
+    } finally { await runtime.close(); }
+  });
+
+  it('retains a newer discovery revision without a trailing pass across a covered miss', async () => {
+    let now = 0;
+    const attempts: number[] = [];
+    const gate = Promise.withResolvers<void>();
+    const registrations = new VmRegistrationHints(1);
+    const runtime = new VmReconcileSchedulingRuntime(async key => {
+      attempts.push(now);
+      if (attempts.length > 1) return;
+      await gate.promise;
+      throw new ContextGraphNameAbsentError(key, 101);
+    }, () => {}, { absentTargetBackoff: { baseMs: 50, now: () => now } });
+    const tick = () => runtime.timerTick({ selected: [{ id: 'x', mode: 'live', kind: 'unbound' }],
+      registrations, isLifecycleCurrent: () => true }, new Set(), () => false);
+    try {
+      registrations.observe('42', 100);
+      tick();
+      await Promise.resolve();
+      expect(attempts).toEqual([0]);
+      registrations.observe('43', 102);
+      tick();
+      gate.resolve();
+      await runtime.waitForIdle();
+      now = 49;
+      tick();
+      await runtime.waitForIdle();
+      expect(attempts).toEqual([0]);
+      now = 50;
+      tick();
+      await runtime.waitForIdle();
+      expect(attempts).toEqual([0, 50]);
+    } finally { gate.resolve(); await runtime.close(); }
+  });
+
   it('ends speculative discovery only once finalized absence covers the event', async () => {
     let now = 0, through = 99;
     const attempts: number[] = [];
@@ -1120,8 +1176,7 @@ describe('VmReconcileDispatcher scheduling', () => {
       throw new ContextGraphNameAbsentError(key, through);
     }, () => {}, { absentTargetBackoff: { baseMs: 50, now: () => now } });
     const tick = async () => {
-      runtime.timerTick({ periodicBound: [], periodicUnbound: [], liveOnly: ['x'], liveBindings: new Map(),
-        discovery: ['x'], registrations, isLifecycleCurrent: () => true }, new Set(), () => false);
+      runtime.timerTick({ selected: [{ id: 'x', mode: 'live', kind: 'unbound' }], registrations, isLifecycleCurrent: () => true }, new Set(), () => false);
       await runtime.waitForIdle();
     };
     try {
@@ -1151,8 +1206,7 @@ describe('VmReconcileDispatcher scheduling', () => {
     }, () => {});
     try {
       registrations.observe('42', 100);
-      runtime.timerTick({ periodicBound: [], periodicUnbound: [], liveOnly: ['x'], liveBindings: new Map(),
-        discovery: ['x'], registrations, isLifecycleCurrent: () => true }, new Set(), () => false);
+      runtime.timerTick({ selected: [{ id: 'x', mode: 'live', kind: 'unbound' }], registrations, isLifecycleCurrent: () => true }, new Set(), () => false);
       await Promise.resolve();
       expect(attempts).toBe(1);
       runtime.triggerLive('x');

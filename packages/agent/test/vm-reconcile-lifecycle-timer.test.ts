@@ -380,10 +380,7 @@ it('reconciles the surviving ordinal after a later registration disappears from 
 it('only retires an empty finalized batch when the reader covered the observed event', async () => {
   const chain = new MockChainAdapter();
   let through = 99;
-  const read = vi.fn(async (_hashes: readonly string[], options?: { onFinalizedNameLookup?: (block: number) => void }) => {
-    options?.onFinalizedNameLookup?.(through);
-    return new Map();
-  });
+  const read = vi.fn(async () => Object.assign(new Map(), { throughBlock: through }));
   Object.assign(chain, { contextGraphAuthorityIndexRevisionReader: {
     whenIdle: async () => {}, resolveFinalizedContextGraphAuthoritySnapshotsByNameHashes: read,
   } });
@@ -532,11 +529,42 @@ it.each([true, false])('retains registrations through same-instance startup (alr
   } finally { vi.restoreAllMocks(); await agent.stop(); }
 }, 30_000);
 
+it('reconciles an on-demand registration replacing an already scanned live block', async () => {
+  const chain = new MockChainAdapter();
+  let head = 10;
+  Object.assign(chain, { getBlockNumber: async () => head });
+  const count = vi.spyOn(chain, 'getContextGraphKCCountAtBlock').mockResolvedValue(1n);
+  const agent = await DKGAgent.create({ name: 'Replacement', listenHost: '127.0.0.1', chainAdapter: chain,
+    rfc64CatalogActivation: { enabled: false } });
+  const state = agent as unknown as TimerInternals & { chainPoller: { waitForCurrentPoll(): Promise<void>; poll(): Promise<void> } };
+  const sub = { subscribed: true, syncMode: 'on-demand', synced: false, onChainId: '42', lastReconciledOrdinal: 0 };
+  state.subscribedContextGraphs.set('replaced', sub);
+  vi.spyOn(agent, 'canReadContextGraph').mockResolvedValue(true);
+  const ordinal = vi.spyOn(agent, 'reconcileChainOrdinal').mockResolvedValue({ status: 'reconciled', blockNumber: 1 });
+  const intake = vi.spyOn(agent, 'handleKARegisteredNudge');
+  try {
+    await agent.start();
+    await state.chainPoller.waitForCurrentPoll();
+    expect(count).not.toHaveBeenCalled();
+    chain.__emitKARegisteredToContextGraph(42n, 3n);
+    head++;
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 60_000);
+    try { await state.chainPoller.poll(); } finally { clock.mockRestore(); }
+    await state.vmReconcileScheduling!.waitForIdle();
+    expect(intake).toHaveBeenCalledOnce();
+    expect(intake.mock.calls[0]![4]).toBeLessThanOrEqual(10);
+    expect(ordinal).toHaveBeenCalledOnce();
+    expect(sub.lastReconciledOrdinal).toBe(1);
+  } finally { await agent.stop(); vi.restoreAllMocks(); }
+}, 15_000);
+
 it('restores an unfinished registration after its event has been checkpointed', async () => {
   const chain = new MockChainAdapter();
   const count = vi.spyOn(chain, 'getContextGraphKCCountAtBlock').mockRejectedValue(new Error('node lagging'));
   const cursors = new Map<string, number>();
-  Object.assign(chain, { getBlockNumber: async () => 10 });
+  // The checkpoint is past the replay window. Recovery must use the retained intent.
+  Object.assign(chain, { getBlockNumber: async () => 100 });
   const agent = await DKGAgent.create({ name: 'Checkpoint', listenHost: '127.0.0.1', chainAdapter: chain,
     chainEventCursorStore: {
       loadLane: async lane => cursors.get(lane),

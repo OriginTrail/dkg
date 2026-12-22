@@ -1467,8 +1467,6 @@ export interface ContextGraphAuthorityReadOptions extends ChainReadOptions, Pick
    * reports it.
    */
   onContextGraphAuthorityProjectionServed?: (evidence: ContextGraphAuthorityProjectionServedEvidence) => void;
-  /** Finalized block that supplied the successful name snapshot lookup, including empty results. */
-  onFinalizedNameLookup?: (block: number) => void;
 }
 
 /**

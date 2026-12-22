@@ -204,7 +204,7 @@ describe('ChainEventPoller scheduler', () => {
     ]);
     expect(filters[2].fromBlock).toBe(1001);
     expect(filters[2].toBlock).toBe(1100);
-    expect(filters[3].fromBlock).toBe(1001);
+    expect(filters[3].fromBlock).toBe(1001 - 64);
     expect(filters[3].toBlock).toBe(1100);
   });
 
@@ -345,7 +345,7 @@ describe('ChainEventPoller scheduler', () => {
 
     expect(filters.map((filter) => [filter.fromBlock, filter.toBlock])).toEqual([
       [1, 100],
-      [101, 120],
+      [101 - 64, 120],
     ]);
     expect(seen).toEqual([110]);
   });

@@ -2,7 +2,6 @@
 import { rememberBounded } from '../bounded-map.js';
 
 export interface Registration { readonly block?: number; readonly revision: number; readonly inventory?: Readonly<{ count: number; block: number }> }
-export interface InventoryRead { observed?: Registration }
 interface Entry { registration: Registration; owner?: string; offered: boolean }
 
 /** Unresolved observations may rotate out. Selected obligations stay with

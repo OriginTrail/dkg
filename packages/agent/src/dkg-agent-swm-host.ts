@@ -556,7 +556,7 @@ import type { CuratorPeerIdsResolution } from './dkg-agent-lifecycle.js';
 import type {
   ContextGraphBindingTarget,
 } from './context-graph-binding-state.js';
-import { readVmInventoryCount } from './internal/vm-registration-inventory.js';
+import { VmInventoryPass } from './internal/vm-registration-inventory.js';
 import { resolveExactBatchStreamEnabled, resolveVmReconcilerEnabled } from './sync/backpressure.js';
 import { mapWithConcurrencyDrained } from './map-with-concurrency.js';
 import { VM_RECOVERY_SYNC_PRIORITY } from './sync/catchup-policy.js';
@@ -637,7 +637,7 @@ function vmReconcileDeploymentMatches(value: unknown, expected: string): boolean
 type VmReconcileExecution = {
   identityCursor: CursorState;
   persistWatermark: (localCgId: string, watermark: number) => void;
-  registration: import('./internal/vm-registration-hints.js').InventoryRead;
+  inventory: VmInventoryPass;
   observePassTimings?: ChainReconcilerDeps['observePassTimings'];
   /** Told of the chain reads that fail where the pass goes on without them. */
   refusedReads?: VmReconcileRefusedSliceReads;
@@ -4394,7 +4394,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         ahead: new Map(target.cursor.ahead),
         scanOrdinal: target.cursor.scanOrdinal,
       };
-      const registration: VmReconcileExecution['registration'] = {};
+      const inventory = new VmInventoryPass(this.vmRegistrationHints);
       let pendingWatermark: number | undefined;
       let result: VmReconcileEngineResult;
       let engineTimings: ReconcilePassTimings | undefined;
@@ -4407,7 +4407,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
             target,
             lifecycleSignal,
             {
-              identityCursor: target.cursor, registration,
+              identityCursor: target.cursor, inventory,
               persistWatermark: (_lcg, watermark) => { pendingWatermark = watermark; },
               observePassTimings: (timings) => { engineTimings = timings; },
               refusedReads,
@@ -4458,7 +4458,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       target.cursor.ahead = new Map(workingCursor.ahead);
       target.cursor.scanOrdinal = workingCursor.scanOrdinal;
       const response = this.toContextGraphReconcileResult(localCgId, source, target, result);
-      if (response.status === 'current' && !result.pending) this.vmRegistrationHints?.acknowledge(target.onChainCgId, registration.observed);
+      if (response.status === 'current' && !result.pending) inventory.committed();
       this.emitVmReconcileTelemetry(localCgId, target, result, response.status);
       observeVmRecoveryTiming(() => {
         const timings = engineTimings;
@@ -4769,17 +4769,16 @@ export class SwmHostModeMethods extends DKGAgentBase {
       return await this.rfc64AuthorityReadCoordinatorV1.run(
         signal,
         async (readSignal, evidence) => {
-          let throughBlock: number | undefined;
           const resolution = await raceVmReconcileAbort(
             this.resolveFinalizedContextGraphAuthorityTargetsV1(
-              [localCgId], { ...evidence.agentResolverReadOptions(readSignal), onFinalizedNameLookup: block => { throughBlock = block; } },
+              [localCgId], evidence.agentResolverReadOptions(readSignal),
             ),
             signal,
           );
           if (!isCurrent()) throw new VmReconcileQueueClosedError();
           if (resolution.kind === 'legacy-current') return resolution;
           const target = resolution.targets.get(localCgId);
-          if (target === undefined) return { kind: 'absent' as const, throughBlock };
+          if (target === undefined) return { kind: 'absent' as const, throughBlock: resolution.throughBlock };
           let snapshot: ContextGraphAuthoritySnapshot;
           if (target.kind === 'resolved-snapshot') {
             snapshot = target.finalizedSnapshot;
@@ -5045,18 +5044,11 @@ export class SwmHostModeMethods extends DKGAgentBase {
       lifecycleGeneration,
       signal,
     );
+    const inventory = execution?.inventory ?? new VmInventoryPass(this.vmRegistrationHints);
     return {
-      getKCCount: async (cg) => {
-        const observed = this.vmRegistrationHints?.lookup(cg);
-        const { count: head, block } = await readVmInventoryCount(cg, this.chain, observed, DKGAgentBase.VM_RECONCILE_CONFIRMATION_DEPTH);
+      getKCCount: cg => inventory.read(cg, this.chain, DKGAgentBase.VM_RECONCILE_CONFIRMATION_DEPTH, () => {
         if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
-        if (!Number.isSafeInteger(head) || head < 0) {
-          throw new Error(`Invalid on-chain KC count for context graph "${localCgId}": ${head}`);
-        }
-        if (execution) execution.registration.observed = observed;
-        this.vmRegistrationHints?.recordCount(cg, observed, head, block);
-        return head;
-      },
+      }, localCgId),
       getHeadBlock: async () => {
         // Capability-absent chains disable the reorg gate; transient RPC
         // failures still throw so the durable watermark cannot advance.

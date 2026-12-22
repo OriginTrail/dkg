@@ -477,7 +477,7 @@ export type FinalizedContextGraphAuthorityTargetV1 =
 export type FinalizedContextGraphAuthorityTargetsResolutionV1 = Readonly<
   | {
       kind: 'finalized-index';
-      targets: ReadonlyMap<string, FinalizedContextGraphAuthorityTargetV1>;
+      targets: ReadonlyMap<string, FinalizedContextGraphAuthorityTargetV1>; throughBlock?: number;
     }
   | { kind: 'legacy-current' }
 >;

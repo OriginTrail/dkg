@@ -372,7 +372,14 @@ export class ChainEventPoller {
         eventTypes: () => ['KnowledgeAssetRegisteredToContextGraph'],
         cursorPolicy: () => liveTailCursorPolicy({ legacyAggregateCursor: true }),
         cadenceMs: this.intervalMs,
-        dispatch: (event, ctx, signal) => this.handleKARegistered(event, ctx, signal),
+        // Live-head fallback may already have advanced past a replacement.
+        // A transaction can register multiple KAs even without log indices.
+        replayLookbackBlocks: 64,
+        prepare: (event) => {
+          const { blockHash, txHash, logIndex, contextGraphId, kaId } = event.data;
+          return { event, replayKey: [blockHash, txHash, logIndex, contextGraphId, kaId].join('\0'),
+            dispatch: (ctx, signal) => this.handleKARegistered(event, ctx, signal) };
+        },
       },
       {
         name: 'collectionUpdates',

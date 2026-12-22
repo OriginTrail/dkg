@@ -1,7 +1,5 @@
 import type { VmReconcileSource } from '../vm-reconcile-service.js';
 
-import { ContextGraphNameAbsentError } from '../vm-reconcile-service.js';
-
 export class VmDispatchSources {
   private readonly requested = new Set<VmReconcileSource>();
   constructor(source: VmReconcileSource) { this.add(source); }
@@ -55,16 +53,14 @@ export class VmLiveRetry {
     const released = this.released;
     const owns = () => claimed && this.intent?.revision === claimed.revision;
     return {
-      live: !!claimed,
+      discovery: claimed?.kind === 'discovery' ? claimed : undefined,
       complete: (unfinished: boolean) => {
         this.resume();
-        if (!owns()) return;
-        this.forget();
-        if (unfinished) this.observe();
+        if (owns()) this.forget();
+        // A fresh manual or sweep pass can itself create a live obligation.
+        if (unfinished && !this.intent) this.observe();
       },
-      fail: (error: unknown, retain: boolean) => {
-        const absent = claimed?.kind === 'discovery' && error instanceof ContextGraphNameAbsentError
-          && (claimed.block === undefined || (error.throughBlock !== undefined && error.throughBlock >= claimed.block));
+      fail: (absent: boolean, retain: boolean) => {
         if (owns() && (absent || !retain)) this.forget();
         if (absent) this.resume();
         else if (sources.automatic && released === this.released) this.held = true;

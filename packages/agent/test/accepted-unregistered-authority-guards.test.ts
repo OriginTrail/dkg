@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { vmRotation, type VmSweepTarget } from '../src/internal/vm-reconcile-targets.js';
 import { describe, expect, it } from 'vitest';
 import {
   CONTEXT_GRAPH_POLICY_OBJECT_TYPE_V1,
@@ -88,7 +89,7 @@ function digestFor(policy: ContextGraphPolicyV1): Digest32V1 {
 
 interface GuardAgentView {
   hasAcceptedRfc64UnregisteredAuthorityV1(contextGraphId: string): boolean;
-  selectVmReconcileTargets(): { bound: string[]; unbound: string[] };
+  selectVmReconcileTargets(): VmSweepTarget[];
 }
 
 /**
@@ -203,7 +204,7 @@ describe('VM-reconcile selection of RFC-64 selected targets', () => {
     const { fixture } = selectionFixture();
     const agent = fixture.agent as unknown as GuardAgentView;
 
-    const { bound, unbound } = agent.selectVmReconcileTargets();
+    const { bound, unbound } = vmRotation(agent.selectVmReconcileTargets());
 
     // Terminal evidence of "no finalized VM inventory": never sweep it.
     expect(bound).not.toContain(UNREGISTERED_CG);
@@ -225,7 +226,7 @@ describe('VM-reconcile selection of RFC-64 selected targets', () => {
     });
     const agent = fixture.agent as unknown as GuardAgentView;
 
-    expect(agent.selectVmReconcileTargets().bound).toContain(UNREGISTERED_CG);
+    expect(vmRotation(agent.selectVmReconcileTargets()).bound).toContain(UNREGISTERED_CG);
   });
 
   it('admits a selected target that holds no accepted policy at all', () => {
@@ -251,7 +252,7 @@ describe('VM-reconcile selection of RFC-64 selected targets', () => {
     };
     const agent = fixture.agent as unknown as GuardAgentView;
 
-    const { bound } = agent.selectVmReconcileTargets();
+    const { bound } = vmRotation(agent.selectVmReconcileTargets());
     expect(bound).toContain(UNKNOWN_CG);
     expect(bound).not.toContain(UNREGISTERED_CG);
     expect(installed.lookups).toContain(`${NETWORK_ID}|${UNKNOWN_CG}`);
