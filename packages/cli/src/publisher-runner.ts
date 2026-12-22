@@ -1,6 +1,6 @@
 import { createVmUpdateAuthorCheck } from './knowledge-asset-vm-admission.js';
 import { createPublisherLiveControl } from './publisher-live-control.js';
-import type { PublisherRuntime, PublisherRuntimeWallet } from './publisher-runtime-types.js';
+import type { PublisherRuntime, PublisherRuntimeWallet, RunningPublisherRuntime } from './publisher-runtime-types.js';
 export type { PublisherRuntime, PublisherRuntimeWallet } from './publisher-runtime-types.js';
 import { join } from 'node:path';
 import { ethers } from 'ethers';
@@ -217,12 +217,12 @@ export async function startPublisherRuntimeIfEnabled(args: {
   publicSnapshotStore?: WorkspacePublicSnapshotStore;
   storageAckCopyCleanup?: StorageAckCopyCleanupWriter;
   startupSignal?: AbortSignal;
-}): Promise<PublisherRuntime | null> {
+}): Promise<RunningPublisherRuntime | null> {
   if (!isPublisherRuntimeEnabled(args.config.publisher)) {
     return null;
   }
 
-  let runtime: PublisherRuntime | undefined;
+  let runtime: RunningPublisherRuntime | undefined;
   const stopStartingRunner = () => {
     // Cancellation only fences claims here. The startup owner awaits recovery
     // before the runtime's one memoized stop drains and releases resources.
@@ -286,7 +286,7 @@ export async function startPublisherRuntimeIfEnabled(args: {
 
 export type PublisherStartupOutcome =
   | {
-      runtime: PublisherRuntime;
+      runtime: RunningPublisherRuntime;
       availability: Extract<AsyncPublisherAvailability, { available: true }>;
     }
   | {
@@ -394,7 +394,7 @@ export async function createPublisherRuntime(args: {
   recoveryIntervalMs?: number;
   activeRecoveryIntervalMs?: number;
   maxRetries?: number;
-}): Promise<PublisherRuntime> {
+}): Promise<RunningPublisherRuntime> {
   const publisherWallets = await loadPublisherWallets(args.dataDir);
   if (publisherWallets.wallets.length === 0) {
     throw new Error('No publisher wallets configured. Use `dkg publisher wallet add <privateKey>` first.');
@@ -467,11 +467,11 @@ export function createRuntimeRecoveryCapability(chainAdapters: PublisherChainAda
 }
 
 export function createAdmissionRecoveryCapabilityProbe(
-  readState: () => { availability?: AsyncPublisherAvailability; runtime?: Pick<PublisherRuntime, 'canSettleHeldJob' | 'assessHeldJob'> | null },
+  readState: () => { availability?: AsyncPublisherAvailability; runtime?: Pick<RunningPublisherRuntime, 'assessHeldJob'> | null },
 ): RecoveryProbe {
   return (wallet, kind) => {
     const { availability, runtime } = readState();
-    if (runtime) return runtime.assessHeldJob?.(wallet, kind) ?? { available: runtime.canSettleHeldJob(wallet, kind) };
+    if (runtime) return runtime.assessHeldJob(wallet, kind);
     return availability?.available === false && availability.reason === 'no_publisher_wallets'
       ? { available: false, lookupUnavailable: 'wallet-adapter-missing' } : { available: false };
   };
@@ -535,7 +535,7 @@ export async function createPublisherRuntimeFromAgent(args: {
   storageAckCopyCleanup?: StorageAckCopyCleanupWriter;
   startPaused?: boolean;
   startupSignal?: AbortSignal;
-}): Promise<PublisherRuntime> {
+}): Promise<RunningPublisherRuntime> {
   return createPublisherRuntimeFromBase({
     dataDir: args.dataDir,
     keypair: args.keypair,
@@ -591,7 +591,7 @@ export function scopeKnowledgeAssetVmPublishHandler(
   };
 }
 
-async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): Promise<PublisherRuntime> {
+async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): Promise<RunningPublisherRuntime> {
   const startup = new PublisherStartupAdmission(args.startupSignal);
   let resources: PublisherWalletResources<DKGPublisher> | undefined;
   try {

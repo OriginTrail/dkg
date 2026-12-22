@@ -24,8 +24,11 @@ export interface PublisherRuntime {
    * live runtime through this probe instead of inferring from its own wiring.
    */
   readonly canSettleHeldJob: (walletId: string, operationKind: 'create' | 'update' | undefined) => boolean;
-  /** Details for admission and operator guidance. Older runtime implementations may omit it. */
-  readonly assessHeldJob?: import('@origintrail-official/dkg-publisher').RecoveryProbe;
+}
+
+/** Daemon-owned runtimes always provide per-operation recovery diagnostics. */
+export interface RunningPublisherRuntime extends PublisherRuntime {
+  readonly assessHeldJob: import('@origintrail-official/dkg-publisher').RecoveryProbe;
 }
 
 export interface PublisherRuntimeWallet {

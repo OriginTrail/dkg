@@ -41,6 +41,7 @@ import type {
 // Type-only, and erased at emit — the reverse edge (types importing `LiftJobRetryProjection`
 // from here) is type-only too, so nothing circular survives into the JavaScript. The verdict
 // vocabulary stays defined once, beside the resolver contract that produces it.
+import { LOOKUP_UNAVAILABLE } from './async-lift-publisher-types.js';
 import type { AsyncLiftChainProofResolution, AsyncLiftLastChainCheck, RecoveryProbe, RecoveryAssessment } from './async-lift-publisher-types.js';
 
 /**
@@ -678,7 +679,9 @@ export function describeHeldBlocker(
   if (!canSettleHeldJob) return undefined;
   const assessment = canSettleHeldJob(job);
   if (assessment.available) return blockerOf('chain_recheck_pending');
-  return { ...blockerOf('recovery_not_configured'), lookupUnavailable: assessment.lookupUnavailable };
+  const blocker = blockerOf('recovery_not_configured');
+  const reason = LOOKUP_UNAVAILABLE.find(value => value === assessment.lookupUnavailable);
+  return reason ? { ...blocker, lookupUnavailable: reason } : blocker;
 }
 
 /**

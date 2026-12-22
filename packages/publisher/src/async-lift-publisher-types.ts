@@ -651,7 +651,7 @@ export type AsyncLiftChainProofResolution =
  *    release the job is not established (absence is never proof for an UPDATE; for a CREATE the signed nonce
  *    is not provably spent, the pinned identity is minted or unreadable, or the snapshot could not be read).
  */
-const LOOKUP_UNAVAILABLE = ['wallet-adapter-missing', 'publish-lookup-unsupported'] as const;
+export const LOOKUP_UNAVAILABLE = ['wallet-adapter-missing', 'publish-lookup-unsupported'] as const;
 export type RecoveryAssessment = { available: true } | { available: false; lookupUnavailable?: typeof LOOKUP_UNAVAILABLE[number] };
 export type RecoveryProbe = (walletId: string, kind: 'create' | 'update' | undefined) => RecoveryAssessment;
 export const CHAIN_PROOF_REASONS = ['rpc-unavailable', 'absence-unproven', ...LOOKUP_UNAVAILABLE] as const;

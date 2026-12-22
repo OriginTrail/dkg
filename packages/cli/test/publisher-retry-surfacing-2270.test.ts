@@ -383,14 +383,15 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
   describe('the latest chain re-check, from the running publisher (GH#2945)', () => {
     const OBSERVATION = { outcome: 'rpc-unavailable', at: 1_234_567 } as const;
 
-    async function heldJob(capable: boolean | ReturnType<typeof createAdmissionRecoveryCapabilityProbe>, shared?: OxigraphStore) {
+    async function heldJob(capable: boolean | ReturnType<typeof createAdmissionRecoveryCapabilityProbe>,
+      shared?: OxigraphStore, operationKind: 'create' | 'update' = 'create') {
       const store = shared ?? new OxigraphStore();
       if (!shared) stores.push(store);
       const control = createPublisherControlFromStore(store, typeof capable === 'boolean'
         ? { chainProofCapableForWallet: () => capable } : { recoveryProbe: capable });
       const jobId = await claimedAndValidated(control, 'rpc');
       await control.update(jobId, 'broadcast', {
-        broadcast: { txHash: TX_HASH, walletId: 'wallet-rpc', operationKind: 'create', nonce: 7 },
+        broadcast: { txHash: TX_HASH, walletId: 'wallet-rpc', operationKind, nonce: 7 },
       });
       await control.recordPublishFailure(jobId, {
         error: new Error('RPC endpoint temporarily unavailable'),
@@ -501,6 +502,36 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
         expect(body.retryState.autoRetryEligible).toBe(false);
       },
     );
+
+    it('keeps unknown JavaScript lookup text out of both public blocker shapes', async () => {
+      const { control, jobId } = await heldJob(() => ({
+        available: false, lookupUnavailable: 'provider timed out' as never,
+      }));
+      const error = await control.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest('rpc')).catch(reason => reason);
+      const { body } = await request(control, 'GET', `/api/publisher/job?id=${jobId}`, '', { available: true });
+      for (const blocker of [error.blocker, body.retryState.blocker]) {
+        expect(blocker.code).toBe('recovery_not_configured');
+        expect(blocker).not.toHaveProperty('lookupUnavailable');
+      }
+    });
+
+    it('assesses a held update independently of create for the same signer', async () => {
+      const runtime = {
+        publisher: {},
+        assessHeldJob: vi.fn<import('@origintrail-official/dkg-publisher').RecoveryProbe>((signer, kind) =>
+          signer === 'wallet-rpc' && kind === 'create' ? { available: true }
+            : { available: false, lookupUnavailable: 'publish-lookup-unsupported' }),
+      };
+      const probe = createAdmissionRecoveryCapabilityProbe(() => ({ runtime }));
+      expect(probe('wallet-rpc', 'create')).toEqual({ available: true });
+      const { control, jobId } = await heldJob(probe, undefined, 'update');
+      const blocker = { code: 'recovery_not_configured', lookupUnavailable: 'publish-lookup-unsupported' };
+      await expect(control.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest('rpc')))
+        .rejects.toMatchObject({ retryable: false, blocker });
+      const { body } = await request(control, 'GET', `/api/publisher/job?id=${jobId}`, '', { available: true }, runtime);
+      expect(body.retryState.blocker).toMatchObject(blocker);
+      expect(runtime.assessHeldJob).toHaveBeenCalledWith('wallet-rpc', 'update');
+    });
 
     it.each(['wallet-adapter-missing', 'publish-lookup-unsupported'] as const)(
       'explains %s even when no chain dispatcher can run', async reason => {
