@@ -54,7 +54,6 @@ interface RpcAttemptProgress {
   inFlight: number;
   readonly timeoutSignal?: AbortSignal;
   dispatched?: boolean;
-  responseStatus?: number;
   readonly enclosing?: RpcAttemptProgress;
 }
 
@@ -264,15 +263,6 @@ export async function withRpcRequestTimeout<T>(
       onProgress: captureRpcActivityObserver(),
     }, progress, fn));
     return await Promise.race([attempt, aborted]);
-  } catch (cause) {
-    if (admission !== 'before-dispatch' || !progress.dispatched
-      || errorCode(cause) !== 'RPC_REQUEST_GOVERNOR_QUEUE_FULL') throw cause;
-    // A refused physical retry after a response must not hide the first
-    // endpoint failure. Preserve its transient disposition and status.
-    if (timeoutController.signal.aborted) throw timeoutError;
-    throw Object.assign(new Error(`${label}: retry refused after endpoint dispatch`, { cause }), {
-      code: 'SERVER_ERROR', status: progress.responseStatus,
-    });
   } finally {
     clearTimeout(timer);
     if (onAbort) signal.removeEventListener('abort', onAbort);
@@ -420,11 +410,26 @@ export function boundedRetryFetchRequest(
 ): FetchRequest {
   const request = new FetchRequest(url);
   request.getUrlFunc = cancellableRpcGetUrl;
-  request.retryFunc = async (_attemptRequest, _response, attempt) => {
+  request.retryFunc = async (attemptRequest, response, attempt) => {
     if (attempt >= maxRetries) return false;
     await waitForRetryBackoff(
       Math.min(500 * (attempt + 1), RPC_REQUEST_RETRY_BACKOFF_CAP_MS),
     );
+    // Ethers clones this request for its retry. Only that clone carries the
+    // preceding response, including when chain validation has many waiters.
+    const dispatch = request.getUrlFunc;
+    const status = response.statusCode;
+    attemptRequest.getUrlFunc = async (retry, signal) => {
+      try { return await dispatch(retry, signal); }
+      catch (cause) {
+        const caller = activeRpcRequestAbortSignal();
+        if (caller?.aborted) throwRpcRequestAbortReason(caller);
+        if (errorCode(cause) !== 'RPC_REQUEST_GOVERNOR_QUEUE_FULL') throw cause;
+        throw Object.assign(new Error('RPC readmission refused after HTTP ' + status, { cause }), {
+          code: 'SERVER_ERROR', status,
+        });
+      }
+    };
     return true;
   };
   return request;
@@ -534,7 +539,6 @@ function createRpcProviderRequest(
       const response = responsePolicy === undefined
         ? await fetchResponse()
         : await withRpcRequestTimeout(responsePolicy.timeoutMs, 'RPC response', fetchResponse);
-      noteAttemptProgress(progress, attempt => { attempt.responseStatus = response.statusCode; });
       answered = response.statusCode >= 200 && response.statusCode < 300;
       return response;
     } catch (error) {

@@ -62,6 +62,7 @@ export class VmReconcileLocalRpcRefusalError extends Error {
 export type VmReadRefusal = {
   readonly reason: { code: 'RPC_REQUEST_GOVERNOR_QUEUE_FULL' };
   readonly confirmedVm: boolean;
+  readonly ual?: string;
 };
 export type VmRecoveryObservation = {
   readonly refusal?: VmReadRefusal;
@@ -71,11 +72,11 @@ export type VmRecoveryObservation = {
 /** Capture observations locally while concurrent ordinal checks are running.
  * The caller settles these in ordinal order after its currency check. */
 export async function observeVmRead<T>(
-  read: (record: (error: unknown, confirmedVm: boolean) => void) => Promise<T>,
+  read: (record: (error: unknown, confirmedVm: boolean, ual?: string) => void) => Promise<T>,
 ) {
   let refusal: VmReadRefusal | undefined;
-  const outcome = await read((reason, confirmedVm) => {
-    if (isRpcRequestGovernorQueueFullError(reason)) refusal = { reason, confirmedVm };
+  const outcome = await read((reason, confirmedVm, ual) => {
+    if (isRpcRequestGovernorQueueFullError(reason)) refusal = { reason, confirmedVm, ual };
   });
   return { outcome, refusal };
 }

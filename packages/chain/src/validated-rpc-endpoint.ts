@@ -4,7 +4,7 @@ import { AbortableKeyedSingleFlight } from './keyed-ttl-single-flight-cache.js';
 import { CONFIGURED_CHAIN_ID_VALIDATION_TIMEOUT_MS } from './evm-adapter-constants.js';
 import {
   activeRpcRequestAbortSignal, activeRpcRequestContext, withOwnedRpcRequestContext,
-  withRpcRequestTimeout, type RpcRequestClass,
+  withRpcReadDeadline, type RpcRequestClass,
 } from './rpc-request-transport.js';
 
 export interface RpcEndpoint {
@@ -39,7 +39,7 @@ export class ValidatedRpcEndpoint implements RpcEndpoint {
     const requestClass = activeRpcRequestContext().requestClass;
     return this.flights.run(
       requestClass,
-      (signal) => withOwnedRpcRequestContext({ requestClass, signal }, () => withRpcRequestTimeout(
+      (signal) => withOwnedRpcRequestContext({ requestClass, signal }, () => withRpcReadDeadline(
         CONFIGURED_CHAIN_ID_VALIDATION_TIMEOUT_MS,
         'configured chainId validation',
         async () => {

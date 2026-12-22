@@ -643,7 +643,7 @@ type VmReconcileExecution = {
 };
 
 type VmReconcileOrdinalOptions = {
-  recordRead?: (error: unknown, confirmedVm: boolean) => void;
+  recordRead?: (error: unknown, confirmedVm: boolean, ual?: string) => void;
   /** Re-check a captured local/on-chain binding around slow fetch work. */
   isTargetCurrent?: () => boolean;
   /** Re-prove operation-local selected bindings immediately before materialization. */
@@ -690,14 +690,18 @@ interface VmRecoveryBatchAttempt {
  * and the next pass asks the curator first.
  */
 
+interface CheckedOrdinal extends VmRecoveryObservation {
+  readonly ordinal: number;
+  readonly outcome: OrdinalOutcome;
+}
+
 type VmRecoveryBatchExecutionResult =
   | { readonly kind: 'not-started-stale' }
   | { readonly kind: 'stale-after-attempt' }
   | { readonly kind: 'local-admission-deferred' }
   | {
     readonly kind: 'completed';
-    readonly outcomes: readonly (readonly [number, OrdinalOutcome])[];
-    readonly observations: ReadonlyMap<number, VmRecoveryObservation>;
+    readonly outcomes: readonly CheckedOrdinal[];
     readonly handledOrdinals: readonly number[];
     readonly attemptedOrdinals: readonly number[];
     readonly providerDisposition: VmRecoveryUalDisposition;
@@ -6104,8 +6108,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
 
     const handledOrdinals: number[] = [];
     const attemptedOrdinals: number[] = [];
-    const observations = new Map<number, VmRecoveryObservation>();
-    const outcomes: Array<readonly [number, OrdinalOutcome]> = [];
+    const outcomes: CheckedOrdinal[] = [];
     let workStarted = false;
     const onWorkStarted = (): void => {
       if (workStarted || !isRecoveryCurrent()) return;
@@ -6281,8 +6284,9 @@ export class SwmHostModeMethods extends DKGAgentBase {
     for (const [attemptIndex, attempt] of attempts.entries()) {
       const batchTarget = attempt.entry.target;
       const { outcome, refusal } = revalidated[attemptIndex]!;
-      observations.set(batchTarget.ordinal, { refusal, committed: committed?.has(batchTarget.ual) ?? false });
-      outcomes.push([batchTarget.ordinal, outcome]);
+      // The ordinal can resolve to another asset after the peer fetch.
+      outcomes.push({ ordinal: batchTarget.ordinal, outcome, refusal,
+        committed: refusal?.ual === batchTarget.ual && committed?.has(batchTarget.ual) === true });
       const perTargetDisposition: VmRecoveryUalDisposition = (
         outcome.status === 'reconciled' || outcome.status === 'already'
       )
@@ -6325,7 +6329,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     }
     return {
       kind: 'completed',
-      outcomes, observations,
+      outcomes,
       handledOrdinals,
       attemptedOrdinals,
       providerDisposition: disposition,
@@ -6943,9 +6947,9 @@ export class SwmHostModeMethods extends DKGAgentBase {
         candidates: eligible.length - eligibleIndex, kind: providerAttempt.kind,
         transport: exactRecoveryTransportMode, streamAdvertised: streamAdvertisedCount,
         streamPeers: experimentalStreamPeerIds.size, registeredAuthority: passAuthority.label });
-      for (const [ordinal, outcome] of execution.outcomes) {
-        refusedReads?.afterRecovery(ordinal, execution.observations.get(ordinal)!);
-        outcomes.set(ordinal, outcome);
+      for (const checked of execution.outcomes) {
+        refusedReads?.afterRecovery(checked.ordinal, checked);
+        outcomes.set(checked.ordinal, checked.outcome);
       }
       for (const ordinal of execution.handledOrdinals) handledBatchOrdinals.add(ordinal);
       for (const ordinal of execution.attemptedOrdinals) attemptedOrdinals.add(ordinal);
@@ -7127,7 +7131,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       try {
         if (!await options.revalidateTarget()) return { status: 'skip' };
       } catch (reason) {
-        options.recordRead?.(reason, localCandidate.kind === 'confirmed-vm');
+        options.recordRead?.(reason, localCandidate.kind === 'confirmed-vm', ual);
         return { status: 'skip' };
       }
     };

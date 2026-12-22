@@ -25,13 +25,14 @@ describe('binding checks during VM scan and exact recovery', () => {
         unavailablePeerIds: [], headBlock: 100, isRecoveryCurrent: () => true, ctx: createOperationContext('system'),
       });
       expect(revalidateTarget).toHaveBeenCalledWith();
-      expect(result).toMatchObject({ kind: 'completed', outcomes: [[0, { status: 'skip' }]] });
+      expect(result).toMatchObject({ kind: 'completed', outcomes: [{ ordinal: 0, outcome: { status: 'skip' } }] });
     } finally { await host.close(); }
   });
 
-  async function bindingHost({ size = 1, mixed = false, refuseAfterFetch, fetch, visible }: {
+  async function bindingHost({ size = 1, mixed = false, refuseAfterFetch, fetch, visible, replaced }: {
     size?: number;
     mixed?: boolean;
+    replaced?: boolean;
     refuseAfterFetch?: number;
     fetch?: (requested: string[]) => import('./_helpers/vm-recovery-host.js').VmRecoveryFetchAnswer;
     visible?: (ual: string, pass: number) => boolean;
@@ -42,7 +43,7 @@ describe('binding checks during VM scan and exact recovery', () => {
       count: scripted<[bigint], bigint>(() => BigInt(size)), assets: size,
       ordinal: async (_id, ordinal) => {
         if (mixed && ordinal !== 0n) throw reverted();
-        return ordinal;
+        return replaced && fetches > 0 ? ordinal + 1n : ordinal;
       },
       fetch: requested => {
         if (++fetches === refuseAfterFetch) remaining = requested.length;
@@ -196,11 +197,13 @@ describe('binding checks during VM scan and exact recovery', () => {
     } finally { execute.mockRestore(); await host.close(); }
   });
 
-  it.each(['delayed', 'missing'] as const)('uses only commit evidence on a failed close when visibility is %s', async evidence => {
+  it.each(['delayed', 'missing', 'paged', 'replaced'] as const)('uses matching commit evidence when visibility is %s', async evidence => {
+    const retry = evidence === 'delayed' || evidence === 'paged';
     const { host, runtime, execute } = await bindingHost({
-      refuseAfterFetch: 1, visible: (_, pass) => evidence === 'delayed' && pass > 1,
-      fetch: requested => ({ disposition: 'incomplete', interruption: 'transport-failed',
-        committedExactAssetUals: evidence === 'delayed' ? requested : [] }),
+      refuseAfterFetch: 1, visible: (_, pass) => retry && pass > 1, replaced: evidence === 'replaced',
+      fetch: requested => evidence === 'paged' || evidence === 'replaced'
+        ? { disposition: 'found', committedExactAssetUals: requested }
+        : { disposition: 'incomplete', interruption: 'transport-failed', committedExactAssetUals: retry ? requested : [] },
     });
     useFakeClock();
     try {
@@ -208,8 +211,8 @@ describe('binding checks during VM scan and exact recovery', () => {
       await vi.advanceTimersByTimeAsync(RETRY_MS);
       await runtime.waitForIdle();
       expect(host.h.fetched).toHaveLength(1);
-      expect(host.count).toHaveBeenCalledTimes(evidence === 'delayed' ? 2 : 1);
-      if (evidence === 'delayed') {
+      expect(host.count).toHaveBeenCalledTimes(retry ? 2 : 1);
+      if (retry) {
         expect(await execute.mock.results[1]!.value).toMatchObject({ unresolvedOrdinals: 0, reconciledOrdinals: 1 });
       }
     } finally { execute.mockRestore(); await host.close(); }

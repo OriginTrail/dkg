@@ -242,6 +242,29 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
     }
   });
 
+  it('gives both lookups the shared validation throttle when retry admission fails', async () => {
+    const rpc = await startLoopbackRpc({ throttle: ['eth_chainId'] });
+    const admission = { acquireActiveRequest: vi.fn().mockResolvedValueOnce(undefined)
+      .mockRejectedValue(Object.assign(new Error('queue full'), { code: 'RPC_REQUEST_GOVERNOR_QUEUE_FULL' })) };
+    const provider = createRpcRequestProvider(rpc.url, { network: ethers.Network.from(31337), maxRetries: 1, admission });
+    const { adapter } = providerQuorumFixture({ providers: [provider] });
+    const endpoint = new ValidatedRpcEndpoint(provider, rpc.url, 31337n);
+    const validation = vi.spyOn(endpoint, 'providerForRequest');
+    adapter.validatedRpcEndpoint = () => endpoint;
+    try {
+      const lookups = [NAME_HASH, OTHER_HASH].map(hash =>
+        adapter.resolveContextGraphIdByNameHash(hash).catch((error: unknown) => error));
+      for (const error of await Promise.all(lookups)) {
+        expect(error).toMatchObject({ code: 'SERVER_ERROR', status: 429 });
+        expect(classifyRpcRetryDisposition(error)).toBe('failover');
+        expect(isRpcRequestGovernorQueueFullError(error)).toBe(false);
+      }
+      expect(validation).toHaveBeenCalledTimes(2);
+      expect(rpc.hits('eth_chainId')).toBe(1);
+      expect(admission.acquireActiveRequest).toHaveBeenCalledTimes(2);
+    } finally { provider.destroy(); await rpc.close(); }
+  }, 8_000);
+
   it('keeps high-water failure transient after an endpoint throttles and the retry queue is full', async () => {
     const rpc = await startLoopbackRpc({ throttle: ['eth_call'] });
     const admission = { acquireActiveRequest: vi.fn()
