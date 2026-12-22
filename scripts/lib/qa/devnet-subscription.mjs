@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 import { decodeCaptureFrame } from './capture-frame.mjs';
+import { captureRetryAfter, retryAfterMs } from './authority-retry.mjs';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { setTimeout as wait } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -15,22 +19,28 @@ const exhausted = message => Object.assign(new Error(message), { exitCode: 2 });
 const capture = fileURLToPath(new URL('../../devnet-observation-helpers.sh', import.meta.url));
 
 export function curlRequest(node, token) {
-  return ({ path, timeout, body }) => new Promise((resolve, reject) => {
+  return async ({ path, timeout, body }) => {
     const args = ['-H', '@-', '--globoff'];
     if (body) args.push('-H', 'Content-Type: application/json', '--data', JSON.stringify(body));
-    const env = { ...process.env, DKG_OBSERVATION_MAXTIME: String(timeout) };
-    delete env.TOKEN;
-    delete env.DEVNET_CAPTURE_HEADERS;
-    const child = execFile('bash', ['-ec', 'source "$1"; shift; devnet_capture "$@"',
-      'capture', capture, ...args, '--', node + path], { env }, (error, frame) => {
-      if (error) return reject(error);
+    const dir = await mkdtemp(join(tmpdir(), 'dkg-subscribe-'));
+    const headers = join(dir, 'response');
+    try {
+      const env = { ...process.env, DKG_OBSERVATION_MAXTIME: String(timeout), DEVNET_CAPTURE_HEADERS: headers };
+      delete env.TOKEN;
+      const frame = await new Promise((resolve, reject) => {
+        const child = execFile('bash', ['-ec', 'source "$1"; shift; devnet_capture "$@"',
+          'capture', capture, ...args, '--', node + path], { env }, (error, stdout) => error ? reject(error) : resolve(stdout));
+        child.stdin.on('error', error => { if (error.code !== 'EPIPE') reject(error); });
+        child.stdin.end('Authorization: Bearer ' + token + '\n');
+      });
       const parsed = decodeCaptureFrame(frame);
-      if (parsed.exit === null || parsed.status === null) return reject(new Error('Invalid devnet capture frame'));
-      resolve(parsed);
-    });
-    child.stdin.on('error', error => { if (error.code !== 'EPIPE') reject(error); });
-    child.stdin.end('Authorization: Bearer ' + token + '\n');
-  });
+      if (parsed.exit === null || parsed.status === null) throw new Error('Invalid devnet capture frame');
+      if (!parsed.exit && parsed.status === 503) parsed.retryAfter = captureRetryAfter(await readFile(headers, 'utf8'));
+      return parsed;
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  };
 }
 
 function daemonCode(data) {
@@ -68,7 +78,7 @@ export function subscriptionFlow({ graph, request, now = () => performance.now()
       return { kind: 'denied' };
     }
     if (reply.status === 503 && data.code === 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE' && !('subscribed' in data)) {
-      return { kind: 'pending' };
+      return { kind: 'pending', retrySeconds: (retryAfterMs(reply.retryAfter) ?? 0) / 1000 };
     }
     if (reply.status === 403 && Object.keys(data).length === 1 && typeof data.error === 'string'
       && (data.error === noAgent || notInvited.test(data.error))) {
@@ -98,8 +108,8 @@ export function subscriptionFlow({ graph, request, now = () => performance.now()
     }
     if (reply.exit) throw new Error('Catch-up transport failed');
     const data = decode(reply);
-    if (target.kind === 'graph' && reply.status === 404 && Object.keys(data).length === 1
-      && data.error === 'No catch-up job found') {
+    if (target.kind === 'graph' && reply.status === 404 && (data.code === 'CATCHUP_GRAPH_JOB_NOT_FOUND'
+      || (Object.keys(data).length === 1 && data.error === 'No catch-up job found'))) {
       return { kind: 'transient', observation: 'graph catch-up not yet visible' };
     }
     if (job && reply.status === 404 && (data.code === 'CATCHUP_JOB_NOT_FOUND'
@@ -114,20 +124,8 @@ export function subscriptionFlow({ graph, request, now = () => performance.now()
     const kind = ['queued', 'running'].includes(status) ? 'active'
       : ['failed', 'deferred', 'unreachable'].includes(status) ? 'interrupted'
       : ['done', 'denied', 'partial'].includes(status) ? status : 'unexpected';
-    return { kind, status, data, observation: 'job ' + (data.jobId ?? job) + ' ' + status };
-  }
-
-  function refusalStatus(result) {
-    if (result.kind === 'transient') return 'waiting';
-    if (result.kind === 'missing') throw new Error('Refusal catch-up job disappeared');
-    const { data, status } = result;
     const { dataSynced, sharedMemorySynced } = data.result ?? {};
-    const counts = [dataSynced, sharedMemorySynced];
-    if (['denied', 'interrupted'].includes(result.kind) && counts.every(n => n === 0)) {
-      return status;
-    }
-    if (result.kind === 'active' && counts.every(n => n == null || n === 0)) return 'waiting';
-    throw new Error('Catch-up ' + status + ' (dataSynced=' + dataSynced + ', sharedMemorySynced=' + sharedMemorySynced + ')');
+    return { kind, status, data, dataSynced, sharedMemorySynced, observation: 'job ' + (data.jobId ?? job) + ' ' + status };
   }
 
   const checkDenied = (job, timeout, interval) => pollDenied(job, now() + timeout, interval);
@@ -135,10 +133,19 @@ export function subscriptionFlow({ graph, request, now = () => performance.now()
   async function pollDenied(job, deadline, interval) {
     const target = targetFor(job);
     for (;;) {
-      const status = refusalStatus(await poll(target, remaining(deadline, statusTimeout, true)));
+      const { kind, status, dataSynced, sharedMemorySynced } = await poll(target, remaining(deadline, statusTimeout, true));
       if (now() > deadline) throw new Error('Timed out waiting for catch-up denial');
-      if (status !== 'waiting') return status === 'denied';
-      await sleep(remaining(deadline, interval, true));
+      if (kind === 'missing') throw new Error('Refusal catch-up job disappeared');
+      const counts = [dataSynced, sharedMemorySynced];
+      if (kind === 'transient' || (kind === 'active' && counts.every(n => n == null || n === 0))) {
+        await sleep(remaining(deadline, interval, true));
+        continue;
+      }
+      if (counts.every(n => n === 0)) {
+        if (kind === 'denied') return 'denied';
+        if (kind === 'interrupted') return 'retry-subscription';
+      }
+      throw new Error('Catch-up ' + status + ' (dataSynced=' + dataSynced + ', sharedMemorySynced=' + sharedMemorySynced + ')');
     }
   }
 
@@ -162,13 +169,13 @@ export function subscriptionFlow({ graph, request, now = () => performance.now()
       if (result.kind === 'denied') return;
       let delay = 5;
       if (result.kind === 'pending') {
-        // Space authority probes by their start time. A slow read is
-        // already part of the five-second wait.
-        delay = Math.max(0, started + 5 - now());
+        // Keep probes five seconds apart and respect Retry-After from receipt of the answer.
+        delay = Math.max(result.retrySeconds, started + 5 - now());
+        if (result.retrySeconds >= deadline - now()) throw exhausted('Timed out waiting for subscription refusal');
         reason = 'authority unavailable';
       } else {
         if (!result.job) throw new Error('Expected denial or catch-up job');
-        if (await pollDenied(result.job, deadline, intervalSeconds)) return;
+        if (await pollDenied(result.job, deadline, intervalSeconds) === 'denied') return;
         reason = 'catch-up deferred, failed or unreachable';
       }
       if (attempt < 30 && delay > 0) await sleep(remaining(deadline, delay));
@@ -202,14 +209,15 @@ export function subscriptionFlow({ graph, request, now = () => performance.now()
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const [, , mode, node, graph, limit, interval] = process.argv;
+  const [, , mode, node, graph, budgetName, limit, intervalName, interval] = process.argv;
   try {
-    if (!Number.isSafeInteger(+limit) || +limit < 1 || !Number.isFinite(+interval) || +interval < 0) {
+    if (intervalName !== '--interval-seconds' || budgetName !== (mode === 'approved' ? '--polls' : '--timeout-seconds')
+      || !Number.isSafeInteger(+limit) || +limit < 1 || !Number.isFinite(+interval) || +interval < 0) {
       throw new Error('Invalid subscription poll budget');
     }
-    const subscribeTimeout = Number(process.env.DKG_SUBSCRIBE_MAXTIME || 150);
-    const statusTimeout = Number(process.env.DKG_OBSERVATION_MAXTIME || 30);
-    if (![subscribeTimeout, statusTimeout].every(n => Number.isFinite(n) && n >= 0.001)) {
+    const subscribeTimeout = process.env.DKG_SUBSCRIBE_MAXTIME ? Number(process.env.DKG_SUBSCRIBE_MAXTIME) : undefined;
+    const statusTimeout = process.env.DKG_OBSERVATION_MAXTIME ? Number(process.env.DKG_OBSERVATION_MAXTIME) : undefined;
+    if (![subscribeTimeout, statusTimeout].every(n => n === undefined || (Number.isFinite(n) && n >= 0.001))) {
       throw new Error('Invalid request timeout');
     }
     const flow = subscriptionFlow({ graph, request: curlRequest(node, process.env.TOKEN), subscribeTimeout, statusTimeout });

@@ -28,7 +28,7 @@ const UNKNOWN_HASH = ethers.keccak256(ethers.toUtf8Bytes('acme-unknown-graph')).
 const MEMBER = ethers.Wallet.createRandom().address;
 /** An agent on this node that the roster does not list. */
 const OUTSIDER = ethers.Wallet.createRandom().address;
-const NO_JOB = { status: 404, text: '{"error":"No catch-up job found"}' };
+const NO_JOB = { status: 404, text: '{"code":"CATCHUP_GRAPH_JOB_NOT_FOUND","error":"No catch-up job found"}' };
 
 const cleanups: Array<() => Promise<void>> = [];
 const previousCatchupRunner = daemonState.catchupRunner;

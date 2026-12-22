@@ -35,7 +35,7 @@ for (const [status, body, expected, build, lookupFailure] of [
   [200, { subscribed: 'cg' }, 'subscribed'],
   [200, { subscribed: 'cg', catchup: { jobId: 'job-a' } }, 'subscribed:job-a'],
   [200, { subscribed: 'cg', catchup: { jobId: 'a b' } }],
-  [403, { error: 'not authorized' }],
+  [403, { error: 'not authorized' }, undefined, release],
   [503, denied],
   [403, pending],
   [403, { ...denied, subscribed: 'cg' }],
@@ -65,6 +65,7 @@ for (const [status, body, expected, build, lookupFailure] of [
       let raw = '';
       for await (const chunk of request) raw += chunk;
       assert.deepEqual(JSON.parse(raw), { contextGraphId: 'cg' });
+      if (status === 503) response.setHeader('Retry-After', '3');
       response.writeHead(status);
       response.end(typeof body === 'string' ? body : JSON.stringify(body));
     });
@@ -76,15 +77,21 @@ for (const [status, body, expected, build, lookupFailure] of [
       assert.equal(lookups, 1);
       return;
     }
+    if (status === 403 && body.error === 'not authorized') {
+      await assert.rejects(flow.subscribe(), /Unexpected subscription response \(HTTP 403\)/);
+      assert.equal(lookups, 0);
+      return;
+    }
     if (!expected) return assert.rejects(flow.subscribe());
     const result = await flow.subscribe();
     assert.equal(result.kind, expected === 'retry' ? 'pending' : expected.split(':')[0]);
     assert.equal(result.job, expected.split(':')[1]);
+    if (status === 503) assert.equal(result.retrySeconds, 3);
   });
 }
 
 const job = (jobId, status, changes = {}) => ({ contextGraphId: 'cg', jobId, status,
-  result: { dataSynced: 0, sharedMemorySynced: 0 }, ...changes });
+  ...(['queued', 'running'].includes(status) ? {} : { result: { dataSynced: 0, sharedMemorySynced: 0 } }), ...changes });
 const subscribed = jobId => ({ subscribed: 'cg', catchup: { jobId } });
 const response = (status, body, exit = 0) => ({ status, text: JSON.stringify(body), exit });
 const refuse = response(403, denied);
@@ -164,7 +171,7 @@ test('one exhausted authority retry preserves the transient exit code', async ()
 
 const approved = 'devnet_approved_catchup "$2" cg 4 0';
 const refusal = 'devnet_expect_refusal "$2" cg 12 0';
-const rejectFlow = 'devnet_reject_flow_refusal "$2" cg';
+const rejectFlow = 'devnet_expect_refusal "$2" cg 150 1.5';
 const missing = { http: 404, body: { error: 'Catch-up job "a" not found' } };
 
 for (const [name, command, sequence, expected, exit = 0] of [
@@ -204,6 +211,10 @@ for (const [name, command, sequence, expected, exit = 0] of [
     subscribed('b'), job('b', 'done')], ['subscribe', 'a', 'subscribe', 'b']],
   ['jobless catch-up may not be visible yet', approved, [{ subscribed: 'cg' },
     { http: 404, body: { error: 'No catch-up job found' } }, job('a', 'done')], ['subscribe', null, null]],
+  ['coded graph absence waits for visibility', approved, [{ subscribed: 'cg' },
+    { http: 404, body: { code: 'CATCHUP_GRAPH_JOB_NOT_FOUND', detail: 'waiting' } }, job('a', 'done')], ['subscribe', null, null]],
+  ['coded graph absence never replaces a pinned job', approved, [subscribed('a'),
+    { http: 404, body: { code: 'CATCHUP_GRAPH_JOB_NOT_FOUND' } }], ['subscribe', 'a'], 1],
   ['unrelated graph 404 fails', approved, [{ subscribed: 'cg' },
     { http: 404, body: { error: 'not found' } }], ['subscribe', null], 1],
   ['graph 404 cannot replace a pinned job', approved, [subscribed('a'),
@@ -343,12 +354,9 @@ for (const code of [undefined, 'GRAPH_UNAVAILABLE']) {
 
 test('reject flow observes denial at second 100 even after slow authority reads', async () => {
   const source = readFileSync(new URL('../../devnet-test-reject-flow.sh', import.meta.url), 'utf8');
-  assert.match(source, /^devnet_reject_flow_refusal "\$N2" "\$CG_ID" \|\|/m);
-  const { stdout } = await promisify(execFile)('bash', ['-ec', `source "$1"
-    _devnet_subscription() { echo "$@"; }
-    devnet_reject_flow_refusal node cg`, 'test', helper]);
-  const [mode, node, graph, seconds, interval] = stdout.trim().split(' ');
-  assert.deepEqual([mode, node, graph], ['refusal', 'node', 'cg']);
+  const [, seconds, interval] = source.match(/^devnet_expect_refusal "\$N2" "\$CG_ID" (\d+) ([\d.]+) \|\|/m);
+  assert.deepEqual([seconds, interval], ['150', '1.5']);
+  const graph = 'cg';
   for (const admitted of [false, true]) {
     let clock = 0;
     const polls = [];
@@ -373,3 +381,23 @@ test('capture framing preserves transport failures and multiline bodies', () => 
   assert.equal(decodeCaptureFrame('invalid\n200\nbody').exit, null);
   assert.equal(decodeCaptureFrame('0\n200').status, null);
 });
+
+for (const [timeoutSeconds, expected] of [[12, [0, 7]], [7, [0]], [5, [0]]]) {
+  test('a slow 503 respects Retry-After within ' + timeoutSeconds + ' seconds', async () => {
+    let clock = 0;
+    const starts = [];
+    const flow = subscriptionFlow({ graph: 'cg', now: () => clock, sleep: async delay => { clock += delay; },
+      request: async () => {
+        starts.push(clock);
+        if (starts.length > 1) return refuse;
+        clock += 4;
+        return { ...busy, retryAfter: '3' };
+      },
+    });
+    const result = flow.expectRefusal({ timeoutSeconds });
+    if (expected.length === 1) await assert.rejects(result, { exitCode: 2, message: /Timed out/ });
+    else await result;
+    assert.deepEqual(starts, expected);
+    assert.ok(clock <= timeoutSeconds);
+  });
+}
