@@ -2,14 +2,11 @@ import { describe, expect, it, vi } from 'vitest';
 import { bridgeAgent, invokeThroughBridge } from './_helpers/catchup-bridge.js';
 import { PROTOCOL_NETWORK_IDENTITY, PROTOCOL_SYNC_POOLED } from '@origintrail-official/dkg-core';
 
-import { deferred, withWorker } from './_helpers/catchup-worker.js';
-
 vi.mock('node:worker_threads', async (importOriginal) => ({
   ...(await importOriginal<typeof import('node:worker_threads')>()),
   Worker: (await import('./_helpers/catchup-worker.js')).WorkerMock,
 }));
 
-const { createCatchupRunner } = await import('../src/catchup-runner.js');
 // The real admission predicate, so bridge doubles select through the agent's
 // own filter rather than a test copy of it.
 const { DKGAgent: RealDKGAgent } = await import('@origintrail-official/dkg-agent');
