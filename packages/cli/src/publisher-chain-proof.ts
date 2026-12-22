@@ -119,13 +119,14 @@ export type PublisherChainAdapters = ReadonlyMap<string, ChainAdapter>;
 // Keep the journal key for exact selection. Only EVM identities are folded.
 // An ambiguous fallback takes the first configured spelling in insertion order.
 export function signerIndex<T>(entries: ReadonlyMap<string, T>) {
-  const fallback = new Map<string, T>();
-  for (const [key, value] of entries) {
-    if (/^0x[0-9a-f]{40}$/i.test(key) && !fallback.has(key.toLowerCase())) fallback.set(key.toLowerCase(), value);
+  const fallback = new Map<string, string>();
+  for (const key of entries.keys()) {
+    if (/^0x[0-9a-f]{40}$/i.test(key) && !fallback.has(key.toLowerCase())) fallback.set(key.toLowerCase(), key);
   }
   return (walletId: string) => {
     const address = /^0x[0-9a-f]{40}$/i.test(walletId) ? walletId.toLowerCase() : walletId;
-    return { address, value: entries.get(walletId) ?? fallback.get(address) };
+    const key = entries.has(walletId) ? walletId : fallback.get(address) ?? walletId;
+    return { address, key, value: entries.get(key) };
   };
 }
 
@@ -136,8 +137,7 @@ function walletLookup(select: ReturnType<typeof signerIndex<ChainAdapter>>, wall
   return { chain, address } as const;
 }
 
-export function walletRecoveryProbe(adapters: PublisherChainAdapters): import('@origintrail-official/dkg-publisher').RecoveryProbe {
-  const select = signerIndex(adapters);
+export function walletRecoveryProbe(adapters: PublisherChainAdapters, select = signerIndex(adapters)): import('@origintrail-official/dkg-publisher').RecoveryProbe {
   return (wallet, kind) => {
     const { reason, chain } = walletLookup(select, wallet);
     return chain ? { available: hasChainRecoveryCapabilityFor(chain, kind) } : { available: false, lookupUnavailable: reason };
@@ -172,7 +172,7 @@ export function chainAdaptersForWallets(
  * EARNED here, from nonce consumption at finality, or it is downgraded.
  */
 export function createChainProofResolver(
-  adapters: PublisherChainAdapters,
+  adapters: PublisherChainAdapters, select = signerIndex(adapters),
 ): (
   lookup: AsyncLiftChainProofLookup,
   options?: { readonly signal?: AbortSignal },
@@ -182,7 +182,6 @@ export function createChainProofResolver(
   // resolver; this factory took no options at all, so in the composed system the signal was
   // dropped here and the abandoned RPC kept running while `recover()` moved on. Every adapter
   // read below now carries it, so a cancelled pass actually cancels its work.
-  const select = signerIndex(adapters);
   return async (recorded, options) => {
     const { chain, reason, address } = walletLookup(select, recorded.walletId);
     if (!chain) return { status: 'inconclusive', reason };

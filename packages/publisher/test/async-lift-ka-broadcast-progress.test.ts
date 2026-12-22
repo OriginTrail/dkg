@@ -183,8 +183,14 @@ describe('KA async VM publish broadcast progress', () => {
     expect((await publisher.getStatus(jobId))?.status).toBe('broadcast');
   });
 
-  it.each([false, 'wallet-adapter-missing', 'publish-lookup-unsupported'] as const)(
-    'keeps receipts attached for unavailable recovery (%s)', async capability => {
+  it('preserves boolean wrappers for existing wallet predicates', () => {
+    type Predicate = NonNullable<AsyncLiftPublisherConfig['chainProofCapableForWallet']>;
+    const wrap = (predicate: Predicate): Predicate => (wallet, kind): boolean => predicate(wallet, kind);
+    expect(wrap(() => false)('offline', 'update')).toBe(false);
+  });
+
+  it.each([false, true, 'wallet-adapter-missing', 'publish-lookup-unsupported'] as const)(
+    'detaches receipts only with capable recovery (%s)', async capability => {
     let releaseExecution!: () => void;
     const executionWait = new Promise<void>((resolve) => {
       releaseExecution = resolve;
@@ -197,7 +203,10 @@ describe('KA async VM publish broadcast progress', () => {
       detachReceiptReconciliation: true,
       chainProofResolver: async () => ({ status: 'pending-mempool' }),
       knowledgeAssetVmPublishRecoveryResolver: async () => null,
-      chainProofCapableForWallet: () => capability && ({ available: false, lookupUnavailable: capability }),
+      ...(capability === false
+        ? { chainProofCapableForWallet: () => false }
+        : { recoveryProbe: () => capability === true
+          ? { available: true } : { available: false, lookupUnavailable: capability } }),
       knowledgeAssetVmPublishHandler: {
         execute: async (input) => {
           await input.publishOptions.onBeforeBroadcast?.({ txHash: KA_VM_EXECUTOR_TX_HASH });
@@ -231,12 +240,18 @@ describe('KA async VM publish broadcast progress', () => {
       processSettled = true;
       return job;
     });
-    await accepted;
-    await Promise.resolve();
-    expect(processSettled).toBe(false);
-
-    releaseExecution();
-    expect((await processing)?.status).toBe('finalized');
+    try {
+      await accepted;
+      if (capability === true) {
+        expect((await processing)?.status).toBe('broadcast');
+      } else {
+        await Promise.resolve();
+        expect(processSettled).toBe(false);
+      }
+    } finally {
+      releaseExecution();
+    }
+    if (capability !== true) expect((await processing)?.status).toBe('finalized');
   });
 
   it('keeps a tx-bearing wallet proof-bound after its ordinary lease and recovery timeout expire', async () => {

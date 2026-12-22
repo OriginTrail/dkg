@@ -530,6 +530,26 @@ describe('named KA publisher recovery wiring', () => {
     expect(finalizeRecoveredQueuedKnowledgeAssetVmPublish).toHaveBeenCalledWith(input);
   });
 
+  it('accepts only the locked spelling for live preflight and execution while the signer is busy', async () => {
+    const id = `0x${'Be'.repeat(20)}`;
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const execute = vi.fn(async () => { await pending; throw new Error('finished'); });
+    const preflight = vi.fn();
+    const scoped = scopeKnowledgeAssetVmPublishHandler(new Map([[id, {} as DKGPublisher]]), { execute, preflight })!;
+    const active = scoped.execute({ walletId: id } as never);
+    try {
+      const alias = { walletId: id.toLowerCase() } as never;
+      expect(() => scoped.execute(alias)).toThrow(/No publisher/);
+      expect(() => scoped.preflight!(alias)).toThrow(/No publisher/);
+      expect(execute).toHaveBeenCalledOnce();
+      expect(preflight).not.toHaveBeenCalled();
+    } finally {
+      release();
+      await expect(active).rejects.toThrow('finished');
+    }
+  });
+
   it('selects the claimed wallet publisher for runtime recovery finalization', async () => {
     const walletA = '0x1111111111111111111111111111111111111111';
     const walletB = `0x${'be'.repeat(20)}`;

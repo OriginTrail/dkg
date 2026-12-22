@@ -158,10 +158,11 @@ describe('knowledge asset publish-errors', () => {
     expect(enqueueCalls).toBe(0);
   });
 
-  it.each([undefined, 'wallet-adapter-missing', 'publish-lookup-unsupported'] as const)(
+  it.each([undefined, 'generic', 'wallet-adapter-missing', 'publish-lookup-unsupported'] as const)(
     'vm/publish-async explains a pending chain proof with lookup %s', async lookupUnavailable => {
     const blocker = lookupUnavailable && {
-      code: 'recovery_not_configured' as const, summary: 'No recovery adapter', lookupUnavailable,
+      code: 'recovery_not_configured' as const, summary: 'No recovery adapter',
+      ...(lookupUnavailable === 'generic' ? {} : { lookupUnavailable }),
     };
     await startWith({}, {
       resolveFinalizedAssertionVmPublishIntent: async () => ({
@@ -200,9 +201,12 @@ describe('knowledge asset publish-errors', () => {
     expect(res.body.code).toBe('LIFT_JOB_PENDING_CHAIN_PROOF');
     if (blocker) {
       expect(res.body).toMatchObject({ retryable: false, blocker, existingJobId: 'job-7' });
-      expect(res.body.error).toContain(lookupUnavailable === 'wallet-adapter-missing'
-        ? 'Restore the publisher adapter' : 'Configure transaction lookup');
-      expect(res.body.error).not.toMatch(/clear-job|no automatic exit/);
+      if (lookupUnavailable === 'wallet-adapter-missing') {
+        expect(res.body.error).toMatch(/Restore the publisher adapter.*independently check.*clear-job.*job-7.*allowPendingTransaction/);
+      } else {
+        expect(res.body.error).toContain(lookupUnavailable === 'generic' ? 'Restore chain recovery' : 'Configure transaction lookup');
+        expect(res.body.error).not.toMatch(/clear-job|no automatic exit/);
+      }
       return;
     }
     // GH#2270 PR-3 — TRUE when the proof-first dispatcher has a lane for this job (it re-checks

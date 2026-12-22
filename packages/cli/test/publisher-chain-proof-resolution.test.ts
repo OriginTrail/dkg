@@ -170,7 +170,7 @@ describe('GH#2270 runner chain-proof resolution', () => {
       );
 
       expect(await createChainProofResolver(publishersWith(adapter))({
-        ...lookupWithNonce,
+        ...lookupWithNonce, walletId: WALLET.replace(/b/, 'B'),
         publishIdentityKaId: KA_ID.toString(),
       })).toEqual({ status: 'not-found' });
       // r21 (3816664753) — every adapter read now carries the dispatch signal as a second

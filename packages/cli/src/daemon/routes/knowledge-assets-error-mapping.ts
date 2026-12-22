@@ -244,7 +244,9 @@ export function respondAsyncVmPublishError(
   if (err instanceof LiftJobPendingChainProofError) {
     const lookup = err.blocker?.lookupUnavailable;
     const restore = lookup === 'wallet-adapter-missing'
-      ? 'Restore the publisher adapter for the recorded signer so the pending transaction can be checked.'
+      ? 'Restore the publisher adapter for the recorded signer. If restoration is impossible, '
+        + 'independently check the transaction before using POST /api/publisher/clear-job '
+        + `{"jobId":"${err.existingJobId}","allowPendingTransaction":true} as the enqueuing agent or node operator.`
       : lookup === 'publish-lookup-unsupported'
         ? 'Configure transaction lookup on the recorded signer’s publisher adapter.'
         : err.blocker?.code === 'recovery_not_configured' ? 'Restore chain recovery for this publisher.' : undefined;

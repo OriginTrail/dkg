@@ -387,7 +387,7 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
       const store = new OxigraphStore();
       stores.push(store);
       const control = createPublisherControlFromStore(store, {
-        chainProofCapableForWallet: typeof capable === 'boolean' ? () => capable : capable,
+        ...(typeof capable === 'boolean' ? { chainProofCapableForWallet: () => capable } : { recoveryProbe: capable }),
       });
       const jobId = await claimedAndValidated(control, 'rpc');
       await control.update(jobId, 'broadcast', {

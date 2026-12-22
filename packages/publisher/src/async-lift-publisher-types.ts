@@ -865,10 +865,11 @@ export interface AsyncLiftPublisherConfig {
    * the ability to answer is per adapter: with one capable wallet and one legacy wallet, a
    * node-wide boolean advertises an automatic exit for jobs that will never get one.
    *
-   * Absent, every wallet is treated as capable — the single-adapter case, where the resolver's own
-   * presence is the whole answer.
+   * Without either probe, capability follows the configured resolver.
    */
-  chainProofCapableForWallet?: (...args: Parameters<RecoveryProbe>) => boolean | RecoveryAssessment;
+  chainProofCapableForWallet?: (...args: Parameters<RecoveryProbe>) => boolean;
+  /** Typed probe takes precedence when both it and the legacy predicate are configured. */
+  recoveryProbe?: RecoveryProbe;
   knowledgeAssetVmPublishRecoveryResolver?: AsyncKnowledgeAssetVmPublishRecoveryResolver;
   /**
    * Return a named-KA queue job as soon as the RPC has accepted its signed transaction, leaving

@@ -203,7 +203,7 @@ describe('runDaemonInner publisher admission-config wiring (#1836, #2270)', () =
       {
         maxRetries?: number;
         retryTuning?: Record<string, unknown>;
-        chainProofCapableForWallet?: import('@origintrail-official/dkg-publisher').RecoveryProbe;
+        recoveryProbe?: import('@origintrail-official/dkg-publisher').RecoveryProbe;
       },
     ];
     return { store, options, agentStore: fakeAgent.store };
@@ -216,9 +216,9 @@ describe('runDaemonInner publisher admission-config wiring (#1836, #2270)', () =
   // every other row green while production went back to reporting `retryable: false`.
   it('installs the runtime capability probe on the admission control (#2270)', async () => {
     const { options } = await captureAdmissionControlCall({ enabled: true, maxRetries: 3 });
-    expect(typeof options.chainProofCapableForWallet).toBe('function');
+    expect(typeof options.recoveryProbe).toBe('function');
     // The daemon installs this probe before starting the publisher runtime.
-    expect(options.chainProofCapableForWallet?.('0xabc', 'create')).toEqual({ available: false });
+    expect(options.recoveryProbe?.('0xabc', 'create')).toEqual({ available: false });
   });
 
   it.each([0, 4, undefined])('passes one retry budget (%s) to agent and HTTP admission', async maxRetries => {

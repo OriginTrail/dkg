@@ -105,7 +105,7 @@ import {
   needsPendingTransactionOverride,
   decideChainProofDisposition,
   hasAutomaticRecoveryExit,
-  resolveHeldJobSettlementCapability, assessRecovery,
+  resolveHeldJobSettlementCapability,
   type HeldJobSettlementCapability,
   isHeldForChainProof,
   selectLifecycleBindingJobs,
@@ -643,7 +643,7 @@ export class TripleStoreAsyncLiftPublisher
     assertNoLegacyChainRecoveryResolver(config);
     this.chainProofResolver = config.chainProofResolver;
     const probe = config.chainProofCapableForWallet;
-    this.chainProofCapableForWallet = probe && ((wallet, kind) => assessRecovery(probe(wallet, kind)));
+    this.chainProofCapableForWallet = config.recoveryProbe ?? (probe && ((wallet, kind) => ({ available: probe(wallet, kind) })));
     this.chainProofDispatchBatchSize = config.chainProofDispatchBatchSize ?? 25;
     this.chainProofDispatchTimeBudgetMs = config.chainProofDispatchTimeBudgetMs ?? 15_000;
     this.reconciliationSnapshotCoordinator = new ReconciliationSnapshotCoordinator({

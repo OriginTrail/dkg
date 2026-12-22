@@ -328,7 +328,7 @@ describe('GH#2270 failed-job retry disposition', () => {
 
     // DELEGATED (admission): the oracle IS the answer, per wallet and per operation. No local
     // collaborator is consulted — this role has none.
-    const delegated = delegatedHeldJobSettlement((w, k) => w === 'wallet-a' && k === 'create');
+    const delegated = delegatedHeldJobSettlement((w, k) => ({ available: w === 'wallet-a' && k === 'create' }));
     expect(delegated(namedJob, 'wallet-a', 'create')).toEqual({ available: true });
     expect(delegated(namedJob, 'wallet-a', 'update')).toEqual({ available: false });
     expect(delegated(namedJob, 'wallet-b', 'create')).toEqual({ available: false });
@@ -341,14 +341,14 @@ describe('GH#2270 failed-job retry disposition', () => {
     expect(localHeldJobSettlement({ hasNamedRecoveryResolver: false })(namedJob, 'wallet-a', 'create')).toEqual({ available: false });
     expect(localHeldJobSettlement({ hasNamedRecoveryResolver: false })(rawJob, 'wallet-a', 'create')).toEqual({ available: true });
     expect(localHeldJobSettlement({
-      capableForWallet: () => false,
+      capableForWallet: () => ({ available: false }),
       hasNamedRecoveryResolver: true,
     })(namedJob, 'wallet-a', 'create')).toEqual({ available: false });
 
     // The discriminating pair: SAME oracle, SAME job, and the two roles legitimately DISAGREE.
     // That disagreement is precisely why the role must be named rather than re-derived where the
     // decision is made.
-    const oracle = () => true;
+    const oracle = () => ({ available: true });
     expect(delegatedHeldJobSettlement(oracle)(namedJob, 'wallet-a', 'create')).toEqual({ available: true });
     expect(localHeldJobSettlement({ capableForWallet: oracle, hasNamedRecoveryResolver: false })(
       namedJob, 'wallet-a', 'create',

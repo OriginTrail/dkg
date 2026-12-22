@@ -41,7 +41,7 @@ import type {
 // Type-only, and erased at emit — the reverse edge (types importing `LiftJobRetryProjection`
 // from here) is type-only too, so nothing circular survives into the JavaScript. The verdict
 // vocabulary stays defined once, beside the resolver contract that produces it.
-import type { AsyncLiftChainProofResolution, AsyncLiftLastChainCheck, AsyncLiftPublisherConfig, RecoveryAssessment } from './async-lift-publisher-types.js';
+import type { AsyncLiftChainProofResolution, AsyncLiftLastChainCheck, RecoveryProbe, RecoveryAssessment } from './async-lift-publisher-types.js';
 
 /**
  * Might a transaction have been submitted for this job? Keyed on persisted EVIDENCE, never on the
@@ -352,10 +352,6 @@ export function needsPendingTransactionOverride(job: PersistedLiftJob): boolean 
  * happened to be installed, so the same oracle meant different things depending on whether a
  * resolver sat beside it and a reader had to reconstruct constructor combinations to know which.
  */
-export function assessRecovery(value: boolean | RecoveryAssessment): RecoveryAssessment {
-  return typeof value === 'boolean' ? { available: value } : value;
-}
-type WalletCapability = NonNullable<AsyncLiftPublisherConfig['chainProofCapableForWallet']>;
 export type HeldJobSettlementCapability = (
   job: PersistedFailedJob,
   walletId: string,
@@ -372,9 +368,9 @@ export const NO_HELD_JOB_SETTLEMENT: HeldJobSettlementCapability = () => ({ avai
  * named-recovery resolver here would ask this instance about a collaborator only the runtime has.
  */
 export function delegatedHeldJobSettlement(
-  capableForWallet: WalletCapability,
+  capableForWallet: RecoveryProbe,
 ): HeldJobSettlementCapability {
-  return (_job, walletId, operationKind) => assessRecovery(capableForWallet(walletId, operationKind));
+  return (_job, walletId, operationKind) => capableForWallet(walletId, operationKind);
 }
 
 /**
@@ -384,11 +380,11 @@ export function delegatedHeldJobSettlement(
  * Named jobs need canonical evidence and lifecycle repair on a mined create or update.
  */
 export function localHeldJobSettlement(options: {
-  readonly capableForWallet?: WalletCapability;
+  readonly capableForWallet?: RecoveryProbe;
   readonly hasNamedRecoveryResolver: boolean;
 }): HeldJobSettlementCapability {
   return (job, walletId, operationKind) => {
-    const capability = assessRecovery(options.capableForWallet?.(walletId, operationKind) ?? true);
+    const capability = options.capableForWallet?.(walletId, operationKind) ?? { available: true };
     if (!capability.available) return capability;
     return { available: !isKnowledgeAssetVmPublishJobRequest(job.request) || options.hasNamedRecoveryResolver };
   };
@@ -400,7 +396,7 @@ export function localHeldJobSettlement(options: {
  */
 export function resolveHeldJobSettlementCapability(wiring: {
   readonly hasChainProofResolver: boolean;
-  readonly capableForWallet?: WalletCapability;
+  readonly capableForWallet?: RecoveryProbe;
   readonly hasNamedRecoveryResolver: boolean;
 }): HeldJobSettlementCapability {
   if (!wiring.hasChainProofResolver) {
@@ -673,15 +669,14 @@ function blockerOf(code: LiftJobRetryBlockerCode, missing?: readonly HeldRecover
 }
 
 /** Report record gaps before considering the current runtime's recovery capabilities. */
-type SettlementCapability = boolean | RecoveryAssessment;
 export function describeHeldBlocker(
   job: PersistedFailedJob,
-  canSettleHeldJob: ((job: PersistedFailedJob) => SettlementCapability) | undefined,
+  canSettleHeldJob: ((job: PersistedFailedJob) => RecoveryAssessment) | undefined,
 ): LiftJobRetryBlocker | undefined {
   const exit = describeAutomaticRecoveryExit(job);
   if (!exit.exit) return blockerOf(HELD_GAP_BLOCKER[exit.gaps[0]], exit.gaps);
   if (!canSettleHeldJob) return undefined;
-  const assessment = assessRecovery(canSettleHeldJob(job));
+  const assessment = canSettleHeldJob(job);
   if (assessment.available) return blockerOf('chain_recheck_pending');
   return { ...blockerOf('recovery_not_configured'), lookupUnavailable: assessment.lookupUnavailable };
 }
@@ -777,7 +772,7 @@ export function describeRetryProjection(
      * exist")? Only a held job with a COMPLETE record consults it. Omitted, such a job gets no
      * blocker rather than a guess, and the projection keeps the two keys it always had.
      */
-    readonly canSettleHeldJob?: (job: PersistedFailedJob) => SettlementCapability;
+    readonly canSettleHeldJob?: (job: PersistedFailedJob) => RecoveryAssessment;
   },
 ): LiftJobRetryProjection {
   const autoRetryEligible = isAutomaticallyRetryableLiftJob(job, options)
@@ -796,7 +791,7 @@ function describeRetryAction(
   autoRetryEligible: boolean,
   options: {
     readonly autoRetryEnabled: boolean;
-    readonly canSettleHeldJob?: (job: PersistedFailedJob) => SettlementCapability;
+    readonly canSettleHeldJob?: (job: PersistedFailedJob) => RecoveryAssessment;
   },
 ): { waitingReason?: LiftJobRetryWaitingReason; blocker?: LiftJobRetryBlocker } {
   switch (action) {
