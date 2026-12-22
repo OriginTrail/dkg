@@ -341,7 +341,9 @@ it('retries a stale count equal to the watermark until the chain covers the regi
   const chain = new MockChainAdapter();
   let head = 99;
   const count = vi.fn(async () => head === 99 ? 1n : 2n);
-  Object.assign(chain, { getBlockNumber: async () => head, getContextGraphKCCount: count });
+  // Exercise the fallback for adapters that have no block-pinned count method.
+  Object.assign(chain, { getBlockNumber: async () => head, getContextGraphKCCount: count,
+    getContextGraphKCCountAtBlock: undefined });
   const agent = await DKGAgent.create({ name: 'LaggedTip', chainAdapter: chain, rfc64CatalogActivation: { enabled: false } });
   const state = agent as unknown as TimerInternals;
   const sub = { subscribed: true, syncMode: 'on-demand' as const, synced: false, lastReconciledOrdinal: 1, onChainId: '42' };
@@ -368,7 +370,9 @@ it('retries a stale count equal to the watermark until the chain covers the regi
 
 it.each([true, false])('retains registrations through same-instance startup (already bound=%s)', async bound => {
   const chain = new MockChainAdapter();
-  Object.assign(chain, { getContextGraphKCCount: async () => 1n });
+  // The synthetic registration below emits only an event. Model its inventory
+  // at the same boundary used by the production scheduler.
+  const pinned = vi.spyOn(chain, 'getContextGraphKCCountAtBlock').mockResolvedValue(1n);
   const agent = await DKGAgent.create({ name: 'EarlyPoll', listenHost: '127.0.0.1', chainAdapter: chain,
     rfc64CatalogActivation: { enabled: false } });
   const state = agent as unknown as TimerInternals;
@@ -399,6 +403,7 @@ it.each([true, false])('retains registrations through same-instance startup (alr
     state.scheduleVmReconcileSweep();
     await state.vmReconcileScheduling!.waitForIdle('ui');
     expect(ordinal).toHaveBeenCalledOnce();
+    expect(pinned).toHaveBeenCalledWith(42n, expect.any(Number));
     expect(row.onChainId).toBe('42');
     expect(row.lastReconciledOrdinal).toBe(1);
   } finally { vi.restoreAllMocks(); await agent.stop(); }
