@@ -99,8 +99,26 @@ const MAX_PENDING = 64;
 const MAX_OBSERVATIONS = 1024;
 const OBSERVATION_TTL_MS = 5 * 60_000;
 
+// Accessed under the same graph lock as claims. A failed scan or uncertain
+// write must leave the next worker on the running-only recovery path.
+class PromoteLeaseSchedule {
+  #next = 0;
+  due(now: number): boolean { return now >= this.#next; }
+  invalidate(): void { this.#next = 0; }
+  include(job: PromoteJob): void {
+    if (job.state === 'running') this.#next = Math.min(this.#next, job.lease?.expiresAt ?? 0);
+  }
+  async scan<T>(work: () => Promise<{ next: number; result: T }>): Promise<T> {
+    this.invalidate();
+    const { next, result } = await work();
+    this.#next = next;
+    return result;
+  }
+}
+
 /** Positive observations only: no cache entry ever authorizes a new admission. */
 export class PromoteAdmissionCoordinator {
+  readonly leases = new PromoteLeaseSchedule();
   private readonly pending = new Map<string, Flight>();
   private readonly owners = new Map<string, Observation>();
 
