@@ -1,3 +1,4 @@
+import { classifySharedMemoryFreshness } from './shared-memory-freshness.js';
 import { catchupPhaseResponded, classifyDurableProgress, type DurableProgressClassification, type DurableProgressSummary } from './durable-progress.js';
 import { sharedMemoryRoundFoundNothingMissing, type SwmSnapshotCoverage } from './shared-memory-diagnostics.js';
 
@@ -578,23 +579,28 @@ export function catchupPlaneReady(
 }
 
 interface CatchupPeerPlane {
-  readonly payload: CatchupPhaseProgress;
+  readonly responded: boolean;
   readonly progress: DurableProgressClassification;
-  readonly terminalBoundaryRequired?: boolean;
+  readonly terminalBoundaryRequired: boolean;
 }
 
 export function classifyCatchupPlane(
   payload: (CatchupPhaseProgress & { notAttempted?: true | 'durable-disabled' }) | null | undefined,
-  complete?: boolean,
+  policy?: boolean | { selected: boolean; terminalBoundaryRequired: boolean; scopeComplete?: boolean },
 ): CatchupPeerPlane | undefined {
   if (!payload || payload.notAttempted) return undefined;
-  return { payload, progress: classifyDurableProgress(payload, { complete }) };
+  const selected = typeof policy === 'object' && policy.selected ? policy : undefined;
+  const terminalBoundaryRequired = selected?.terminalBoundaryRequired ?? false;
+  const progress = selected
+    ? classifySharedMemoryFreshness(payload, { complete: !terminalBoundaryRequired || selected.scopeComplete === true })
+    : classifyDurableProgress(payload, { complete: typeof policy === 'boolean' ? policy : undefined });
+  return { progress, terminalBoundaryRequired, responded: catchupPhaseResponded(payload, progress) };
 }
 
 /** Shared by initial, continuation and worker-backed catch-up rounds. */
 export function catchupPeerVerdict(durable?: CatchupPeerPlane, shared?: CatchupPeerPlane) {
   const planes = [durable, shared].filter((plane): plane is CatchupPeerPlane => plane !== undefined);
-  const responded = planes.some(({ payload, progress }) => catchupPhaseResponded(payload, progress));
+  const responded = planes.some(plane => plane.responded);
   const denied = planes.some(({ progress }) => progress.denied);
   const blocked = planes.some(({ progress, terminalBoundaryRequired }) =>
     progress.hasBlockingFailure || (terminalBoundaryRequired && !progress.completedWithoutFailure));

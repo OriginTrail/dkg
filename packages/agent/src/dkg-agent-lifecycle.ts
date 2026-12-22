@@ -300,7 +300,7 @@ import {
 import {
   createDurableSyncAccumulator,
   createFailedPeerDurableSyncResult,
-  createIncompleteDurableSyncResult,
+  createIncompleteDurableSyncResult, skippedDurableSync,
   durableSyncAccumulatorHasTerminalBoundary,
   durableSyncAccumulatorFromResult,
   finalizeDurableSyncCompletion,
@@ -4987,7 +4987,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     const ctx = createOperationContext('sync');
     if (!durableSyncEnabled(this.config)) {
       this.log.warn(ctx, `Skipping durable sync from ${remotePeerId.slice(-8)} (DKG_DURABLE_SYNC_ENABLED=0)`);
-      return { ...createIncompleteDurableSyncResult(), notAttempted: 'durable-disabled' };
+      return skippedDurableSync('durable-disabled');
     }
     const requestedContextGraphCount = contextGraphIds.length;
     const legacyDurableAllowed = await Promise.all(contextGraphIds.map((contextGraphId) =>
@@ -5001,7 +5001,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         `Skipped ${requestedContextGraphCount - contextGraphIds.length} catalog-authoritative CG(s) from legacy durable sync`,
       );
     }
-    if (contextGraphIds.length === 0) return { ...createIncompleteDurableSyncResult(), notAttempted: true };
+    if (contextGraphIds.length === 0) return skippedDurableSync(true);
     // OT-RFC-59 — peel off the public CGs this peer serves via the O(delta) changelog
     // lane; the rest fall through to the legacy full-scan lane below. STRICTLY ADDITIVE:
     // gated on this node's `store.changelog` flag, and ANY failure returns every CG to
@@ -6557,7 +6557,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
   ): Promise<DurableRecoveryExecution> {
     if (!durableSyncEnabled(this.config)) {
       return {
-        outcome: 'no-progress', result: { ...createIncompleteDurableSyncResult(), notAttempted: 'durable-disabled' },
+        outcome: 'no-progress', result: skippedDurableSync('durable-disabled'),
         peerResults: [], slices: 0, safeOffset: 0,
       };
     }
@@ -6593,8 +6593,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           toString: () => peerId,
         }),
         executeSlice: async (peerId, recovery) => {
-          if (!durableSyncEnabled(this.config) || !await this.canUseLegacyDurableSyncForContextGraphV1(contextGraphId)) {
-            return { result: createIncompleteDurableSyncResult(), decision: { strategy: 'not-started' }, admission: 'not-started' };
+          const enabled = durableSyncEnabled(this.config);
+          if (!enabled || !await this.canUseLegacyDurableSyncForContextGraphV1(contextGraphId)) {
+            return { result: skippedDurableSync(enabled ? true : 'durable-disabled'), decision: { strategy: 'not-started' }, admission: 'not-started' };
           }
           return this.runGraphOwnedDurableRecoveryRound({ ctx, remotePeerId: peerId, contextGraphId,
             recovery,

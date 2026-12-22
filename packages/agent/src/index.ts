@@ -645,7 +645,7 @@ export {
 } from './dkg-agent-cg-resolve.js';
 export {
   classifyDurableProgress,
-  createFailedPeerDurableSyncResult,
+  createFailedPeerDurableSyncResult, skippedDurableSync,
   isDurableSyncComplete,
   normalizeDurableSyncResult,
   type DurableProgressClassification,

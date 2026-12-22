@@ -1,3 +1,4 @@
+import { skippedDurableSync } from '../src/sync/durable-progress.js';
 import { describe, expect, it, vi } from 'vitest';
 import {
   DURABLE_RECOVERY_PARKED_IDLE_MS,
@@ -647,6 +648,28 @@ describe('durable recovery under local backpressure', () => {
     for (const graph of ['a', 'a', 'b', 'a']) await node.release(graph);
     expect((await a).outcome).toBe('terminal');
     expect(node.ran).toEqual(['a', 'a', 'b', 'a']);
+  });
+
+  it.each([false, true])('distinguishes a skipped graph from prior real slices (prior=%s)', async prior => {
+    const runner = new DurableRecoveryRunner({ turns: new DurableRecoveryTurns(manualClock().clock) });
+    const peers: string[] = [];
+    const slices: DurableRecoverySlice[] = [];
+    if (prior) slices.push({ result: { ...createIncompleteDurableSyncResult(), bytesReceived: 29 },
+      decision: { strategy: 'full', continuation: 'full-graph' }, admission: 'work-started' });
+    slices.push({ result: skippedDurableSync(true), decision: { strategy: 'not-started' }, admission: 'not-started' });
+    const execution = await runner.run({ contextGraphId: 'g', dependencies: {
+      checkpointStore: new MemorySyncCheckpointStore(), isRunning: () => true, resolvePreferredPeerId: async () => undefined,
+      connectRequestedPeer: async () => {}, primeConnections: async () => {}, liveConnectionPeerIds: () => PEERS,
+      admitPeer: async () => true, isPrivateContextGraph: async () => false, orderPeerIds: (peerIds) => [...peerIds],
+      isSyncCapable: async () => true,
+      executeSlice: async (peerId) => { peers.push(peerId); return slices.shift()!; },
+      logDebug: () => {}, logInfo: () => {}, logWarn: () => {},
+    } });
+
+    expect(execution.slices).toBe(prior ? 1 : 0);
+    expect(execution.peerResults).toHaveLength(prior ? 1 : 0);
+    expect(execution.result.notAttempted).toBe(prior ? undefined : true);
+    expect(execution.result.bytesReceived).toBe(prior ? 29 : 0);
   });
 
   it('reads a deferral from the slice\'s admission, not from its diagnostics', async () => {

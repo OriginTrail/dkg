@@ -1,4 +1,4 @@
-import { createIncompleteDurableSyncResult } from '@origintrail-official/dkg-agent/dist/sync/durable-progress.js';
+import { skippedDurableSync } from '@origintrail-official/dkg-agent';
 import { describe, expect, it, vi } from 'vitest';
 import {
   summarizeDurableLeg,
@@ -9,7 +9,7 @@ import { catchupPlaneCompletedWithoutFailure, catchupPeerVerdict, classifyCatchu
 
 describe('catchup runner progress accounting', () => {
   it('does not count a skipped plane or leak its marker into leg diagnostics', () => {
-    const skipped = { ...createIncompleteDurableSyncResult(), notAttempted: true as const };
+    const skipped = skippedDurableSync(true);
     expect(catchupPeerVerdict(classifyCatchupPlane(skipped), undefined).responded).toBe(false);
     expect(summarizeDurableLeg(skipped).diagnostics).not.toHaveProperty('notAttempted');
   });

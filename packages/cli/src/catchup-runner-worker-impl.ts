@@ -606,7 +606,7 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
       }
     }
 
-    const verdict = catchupPeerVerdict(durablePlane, sharedResult ?? undefined);
+    const verdict = catchupPeerVerdict(durablePlane, sharedResult?.verdict);
     if (verdict.denied) deniedPeers.add(peerId);
     if (verdict.responded) peersResponded.add(peerId);
     if (verdict.succeeded) peersSucceeded.add(peerId);

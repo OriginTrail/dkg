@@ -54,7 +54,14 @@ export async function catalogOwnsDurablePlane(agent: any, contextGraphId: string
 }
 
 /** One durable answer across the Worker RPC: a peer's result, or the host's refusal. */
-type DurableAnswer = DurableSyncResult | CatchupPlaneNotAttempted;
+type DurableReply = DurableSyncResult | CatchupPlaneNotAttempted;
+type DurableAnswer = Extract<DurableSyncResult, { notAttempted?: never }> | CatchupPlaneNotAttempted;
+
+export function durablePlane(answer: DurableReply): DurableAnswer {
+  if ('kind' in answer || !answer.notAttempted) return answer;
+  return { kind: 'catchup-plane-not-attempted',
+    reason: answer.notAttempted === 'durable-disabled' ? 'durable-disabled' : 'durable-skipped' };
+}
 
 /** The host's refusal of a durable request (`isCatchupPlaneNotAttempted`). */
 function isRefusal(answer: DurableAnswer): answer is CatchupPlaneNotAttempted {
@@ -82,10 +89,10 @@ export class CatchupDurableRequests {
    * Ask one peer and {@link record} its answer, noting what the walk needs
    * before it leaves a peer still answering (`catchup-straggler-settle.ts`).
    */
-  async ask(peerId: string, send: () => Promise<DurableAnswer>): Promise<DurableAnswer> {
+  async ask(peerId: string, send: () => Promise<DurableReply>): Promise<DurableAnswer> {
     this.#open.add(peerId);
     try {
-      const answer = await send();
+      const answer = durablePlane(await send());
       if (!isRefusal(answer)) this.#ran.add(peerId);
       return this.record(answer);
     } finally {
@@ -104,7 +111,8 @@ export class CatchupDurableRequests {
    * from the host, which proves nothing about the shape), so it is set to a
    * number here and accumulation never has to guard it.
    */
-  record(answer: DurableAnswer): DurableAnswer {
+  record(reply: DurableReply): DurableAnswer {
+    const answer = durablePlane(reply);
     if (isRefusal(answer)) {
       if (answer.reason === 'durable-disabled') this.#disabled = true;
       if (answer.reason === 'catalog-authoritative') this.#refusedAsCatalogAuthoritative += 1;

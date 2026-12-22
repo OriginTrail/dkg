@@ -1181,14 +1181,11 @@ export interface CatchupSyncDiagnostics {
   sharedMemory: SwmCatchupDiagnostics;
 }
 
-export interface DurableSyncResult extends DurableSyncDiagnostics {
-  insertedTriples: number;
-  deniedPhases: number;
-  /** A disabled or catalog-owned lane made no request of the peer. */
-  notAttempted?: true | 'durable-disabled';
-  /** All requested graphs verified. Incomplete results can still have committed prefixes. */
-  complete: boolean;
-}
+type DurableCounters = DurableSyncDiagnostics & { insertedTriples: number; deniedPhases: number };
+/** A local refusal carries zero counters for numeric callers and no peer evidence. */
+export type DurableSyncResult =
+  | (DurableCounters & { complete: boolean; notAttempted?: never })
+  | ({ [K in keyof DurableCounters]: 0 } & { complete: false; notAttempted: true | 'durable-disabled' });
 
 // ── DKGAgent configuration ──────────────────────────────────────────
 

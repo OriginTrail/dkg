@@ -449,15 +449,20 @@ function normalizeDurableSyncDiagnostics(
 export function normalizeDurableSyncResult(
   result: DurableSyncResult,
 ): InitializedDurableSyncResult {
+  if (result.notAttempted) return skippedDurableSync(result.notAttempted);
   return {
     ...normalizeDurableSyncDiagnostics(result),
     complete: result.complete === true,
-    ...(result.notAttempted ? { notAttempted: result.notAttempted } : {}),
   };
 }
 
+export function skippedDurableSync(reason: NonNullable<DurableSyncResult['notAttempted']>) {
+  const counters = createDurableSyncDiagnosticsBase() as { [K in keyof InitializedDurableSyncDiagnostics]: 0 };
+  return { ...counters, complete: false as const, notAttempted: reason };
+}
+
 /** No work completed, but the caller must keep retrying. */
-export function createIncompleteDurableSyncResult(): InitializedDurableSyncResult {
+export function createIncompleteDurableSyncResult(): InitializedDurableSyncResult & { notAttempted?: never } {
   return { ...createDurableSyncDiagnosticsBase(), complete: false };
 }
 

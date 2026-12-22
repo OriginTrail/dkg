@@ -55,9 +55,14 @@ it('keeps numeric snapshot counters on clean public detailed-sync and no-peer ca
     await agent.start();
     const durable = await agent.syncFromPeerDetailed('unused-peer', ['empty-cg']);
     expect(durable).toMatchObject({ notAttempted: 'durable-disabled', insertedTriples: 0, complete: false });
+    const admission = vi.spyOn(agent, 'ensurePeerAdmittedForRecovery');
+    const connection = vi.spyOn(agent, 'ensurePeerConnected');
+    const candidate = '12D3KooWPvHB21rJUKQuPb7sZDCyveJmtsL3PryNN3y99n6hqRNh';
     const recovery = await agent.syncDurableRecoveryContextGraph('empty-cg', {
-      candidatePeerIds: ['unused-peer'], candidatesAreSyncCapable: true,
+      candidatePeerIds: [candidate], candidatesAreSyncCapable: true,
     });
+    expect(admission).not.toHaveBeenCalled();
+    expect(connection).not.toHaveBeenCalled();
     expect(recovery).toMatchObject({
       outcome: 'no-progress', result: { notAttempted: 'durable-disabled', complete: false }, slices: 0, peerResults: [],
     });

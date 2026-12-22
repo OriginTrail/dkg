@@ -1,4 +1,4 @@
-import { classifyDurableProgress, classifySharedMemoryFreshness,
+import { classifyCatchupPlane,
   type DurableProgressClassification, type SharedMemorySyncResult, type SelectedSharedMemorySyncResult,
 } from '@origintrail-official/dkg-agent';
 import type { CatchupLegacySharedMemoryFallback, CatchupPlaneNotAttempted } from './catchup-runner.js';
@@ -35,6 +35,7 @@ function selectedSharedMemoryResult(
  */
 export interface CatchupSharedMemoryPlane {
   readonly payload: SharedMemorySyncResult;
+  readonly verdict: NonNullable<ReturnType<typeof classifyCatchupPlane>>;
   readonly progress: DurableProgressClassification;
   readonly terminalBoundaryRequired: boolean;
   readonly selectedScopeProven: boolean;
@@ -66,20 +67,17 @@ export function normalizeCatchupSharedMemoryResult(
   // terminal verdict describes only that peer's local manifest and must not
   // replace multi-peer union convergence. A complete-provider request that
   // receives an older/raw host response remains fail-closed.
-  const progress = policy.selectedSchedulingRequested && !legacyFallback
-    ? classifySharedMemoryFreshness(payload, {
-      complete: policy.terminalBoundaryRequired
-        ? selected?.scopeComplete === true
-        : true,
-    })
-    : classifyDurableProgress(payload);
+  const verdict = classifyCatchupPlane(payload, {
+    selected: policy.selectedSchedulingRequested && !legacyFallback,
+    terminalBoundaryRequired: policy.terminalBoundaryRequired && !legacyFallback,
+    scopeComplete: selected?.scopeComplete,
+  })!;
   return {
     payload,
-    progress,
-    terminalBoundaryRequired: policy.terminalBoundaryRequired && !legacyFallback,
-    selectedScopeProven: policy.terminalBoundaryRequired && !legacyFallback
-      && selected?.scopeComplete === true
-      && progress.completedWithoutFailure,
+    verdict,
+    progress: verdict.progress,
+    terminalBoundaryRequired: verdict.terminalBoundaryRequired,
+    selectedScopeProven: verdict.terminalBoundaryRequired && selected?.scopeComplete === true && verdict.progress.completedWithoutFailure,
     legacyFallback: legacyFallback !== undefined,
     deferredBackpressure: payload.deferredBackpressure,
   };

@@ -8,7 +8,7 @@ import {
   type ContextGraphReadinessMetadataV1,
   type DKGAgent,
 } from '@origintrail-official/dkg-agent';
-import { createIncompleteDurableSyncResult } from '@origintrail-official/dkg-agent/dist/sync/durable-progress.js';
+import { createIncompleteDurableSyncResult, skippedDurableSync } from '@origintrail-official/dkg-agent/dist/sync/durable-progress.js';
 import { Rfc64SwmRecoveryTargetRevokedErrorV1 } from '@origintrail-official/dkg-agent/dist/dkg-agent-rfc64-swm-recovery-runtime.js';
 import { recordSharedMemoryPhaseFailure } from '@origintrail-official/dkg-agent/dist/sync/shared-memory-diagnostics.js';
 import {
@@ -81,6 +81,31 @@ describe('context graph catch-up readiness classification', () => {
       durable: { verifiedDataPeers: 0, verifiedPrivateOnlyPeers: 0, emptyPeers: 0 },
       sharedMemory: { verifiedDataPeers: 1, emptyPeers: 0 },
     },
+  });
+
+  it('keeps independent readiness when only peer transfers are disabled', () => {
+    const disabled = { ...catchupReadinessResult(), durableSyncDisabled: true as const };
+    const proven = classifyContextGraphCatchupReadiness({
+      result: disabled, includeSharedMemory: false, readinessBeforeCatchup,
+      inspection: { kind: 'current', metadata: { kind: 'confirmed', accessPolicy: 'private' }, authority: { outcome: 'allowed' } },
+      independentPlaneEvidence: { durable: { ready: true, persistable: true } },
+    });
+    expect(proven).toMatchObject({ jobStatus: 'done', statePatch: { synced: true }, readinessPatch: { durableVerified: true } });
+    expect(proven.error).toBeUndefined();
+    const shared = classifyContextGraphCatchupReadiness({
+      result: { ...swmOnlyResult(), durableSyncDisabled: true }, includeSharedMemory: true, readinessBeforeCatchup,
+      inspection: { kind: 'current', metadata: { kind: 'confirmed', accessPolicy: 'public' }, authority: { outcome: 'allowed' } },
+    });
+    expect(shared).toMatchObject({ readinessPatch: { durableVerified: false, sharedMemoryVerified: true } });
+    expect(shared.error).toContain('requested data plane');
+    const unregistered = classifyContextGraphCatchupReadiness({
+      result: disabled, includeSharedMemory: false, readinessBeforeCatchup,
+      inspection: { kind: 'current', metadata: { kind: 'confirmed', accessPolicy: 'public' },
+        authority: { outcome: 'allowed', registration: 'unregistered' } },
+    });
+    expect(unregistered.durablePlane).toBe('not-applicable');
+    expect(unregistered.readinessPatch?.durableVerified).not.toBe(true);
+    expect(unregistered.error ?? '').not.toContain('DKG_DURABLE_SYNC_ENABLED');
   });
 
   it.each(['denied', 'unavailable'] as const)(
@@ -1232,8 +1257,25 @@ describe('catch-up terminal status through the bridge and worker', () => {
     })
   );
 
+  it.each(['graph', 'peer'])('keeps a generic %s lane refusal distinct from disabled and incomplete work', async owner => {
+    for (const skipped of [true, false]) {
+      const durable = vi.fn(async () => skipped ? skippedDurableSync(true)
+        : { ...createIncompleteDurableSyncResult(), bytesReceived: 80, failedPhases: 1 });
+      const { agent } = nodeAgent({
+        isPrivate: false, legacySyncAllowed: true, selectedLane: { lane: null, active: false }, durable,
+      });
+      if (owner === 'peer') Object.assign(agent, { syncDurableRecoveryContextGraph: undefined, syncFromPeerDetailed: durable });
+      const result = await runCatchupThroughBridge(agent, { contextGraphId: CG, includeSharedMemory: false });
+      expect(durable).toHaveBeenCalled();
+      expect(result.peersResponded).toBe(skipped ? 0 : owner === 'peer' ? PEERS.length : 1);
+      expect(result.peersSucceeded).toBe(0);
+      expect(result.durableSyncDisabled).toBeUndefined();
+      expect(result.planesNotAttempted).toBeUndefined();
+    }
+  });
+
   it.each(['graph', 'peer'])('counts no answer or completion with disabled %s recovery', async owner => {
-    const disabled = vi.fn(async () => ({ ...createIncompleteDurableSyncResult(), notAttempted: 'durable-disabled' as const }));
+    const disabled = vi.fn(async () => skippedDurableSync('durable-disabled'));
     const { agent } = nodeAgent({
       isPrivate: false, legacySyncAllowed: true, selectedLane: { lane: null, active: false },
       durable: disabled,

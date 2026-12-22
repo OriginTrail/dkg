@@ -403,7 +403,9 @@ export class DurableRecoveryRunner {
       return { diagnostics: exact.diagnostics, next: 'continue', accounting: selectionComplete ? 'success' : 'failure' };
     };
 
-    const executeGraphAction = async (action: Extract<DurableRecoveryAction, { kind: 'graph-round' }>): Promise<ActionOutcome> => {
+    const executeGraphAction = async (action: Extract<DurableRecoveryAction, { kind: 'graph-round' }>): Promise<
+      ActionOutcome | { next: 'skipped'; result: DurableSyncResult }
+    > => {
       const checkpointKey = getSyncCheckpointKey(
         action.peerId,
         contextGraphId,
@@ -433,6 +435,7 @@ export class DurableRecoveryRunner {
         round = { result: failedSlice(action.peerId, error), decision: { strategy: 'not-started' }, admission: 'not-started' };
       }
       const result = round.result;
+      if (result.notAttempted) return { next: 'skipped', result };
       if (round.admission === 'local-admission-deferred') return deferredAction(recoveryActionDiagnostics(result));
       const after = deps.checkpointStore.get(checkpointKey);
       resume.recordSlice({ peerId: action.peerId, checkpointKey, after,
@@ -526,10 +529,15 @@ export class DurableRecoveryRunner {
         action = { kind: 'graph-round', peerId: candidate.peerId };
       }
 
-      slices += 1;
-      lastPeerId = action.peerId;
       this.turns.sliceStarting(contextGraphId);
       const outcome = await (action.kind === 'exact-batch' ? executeExactAction(action) : executeGraphAction(action));
+      if (outcome.next === 'skipped') {
+        const prior = finish('no-progress');
+        // A late refusal never erases evidence from slices that actually ran.
+        return slices === 0 ? { ...prior, result: outcome.result } : prior;
+      }
+      slices += 1;
+      lastPeerId = action.peerId;
       if (outcome.next === 'deferred') {
         // The round ends here: the next peer would meet the same busy slot. The graph waits its turn.
         this.turns.refused(contextGraphId, retry);
