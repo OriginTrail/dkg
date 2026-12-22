@@ -12,11 +12,13 @@ import { Writable } from 'node:stream';
 import { runStage } from '../edge-update-stages.mjs';
 import { spawnProcessGroup } from '../../testing/owned-process.mjs';
 import { runStages, startRegistry, configureRegistry, edgeClient, prepareBinary, workspaceBinary } from '../edge-update-registry.mjs';
-import { test as nodeTest } from 'node:test';
+import { describe, test } from 'node:test';
 import { parse } from 'yaml';
 
 // These fixtures execute the POSIX manual gate (shell shims and process groups).
-const test = process.platform === 'win32' ? nodeTest.skip : nodeTest;
+describe('POSIX Edge update gate', {
+  skip: process.platform === 'win32' && 'Requires shell executables and POSIX process groups',
+}, () => {
 const helper = fileURLToPath(new URL('../edge-update-registry.mjs', import.meta.url));
 const run = promisify(execFile);
 
@@ -602,4 +604,5 @@ test('stage stdin reaches EOF and both output streams are captured', async () =>
   }).resume()`], { signal: new AbortController().signal, timeoutMs: 3000 });
   assert.equal(result.stdout.trim(), 'finished');
   assert.equal(result.stderr.trim(), 'diagnostic');
+});
 });
