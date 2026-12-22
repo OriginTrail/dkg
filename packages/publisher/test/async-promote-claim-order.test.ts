@@ -13,6 +13,7 @@ import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { TripleStoreAsyncPromoteQueue } from '../src/async-promote-queue-impl.js';
 import { ASYNC_PROMOTE_QUEUE_FORMAT_VERSION, type PromoteJob, type PromoteJobState } from '../src/async-promote-queue-types.js';
 import { DEFAULT_PROMOTE_CONTROL_GRAPH_URI, PROMOTE_STATE, PROMOTE_PAYLOAD, jobSubject, expectBindings, parseJobPayload, serializeJobRecord } from '../src/async-promote-queue-utils.js';
+import { readWorkerSnapshot } from '../src/promote-worker-snapshot.js';
 import { recordShareStore } from './_helpers/share-control-recorder.js';
 
 const AGENT = '0x1111111111111111111111111111111111111111';
@@ -121,6 +122,37 @@ describe('claimNext order', () => {
 });
 
 describe('claimNext store sequence', () => {
+  it('reads each state and payload once across multiple active indexes and terminal siblings', async () => {
+    const graph = DEFAULT_PROMOTE_CONTROL_GRAPH_URI;
+    const store = new OxigraphStore();
+    try {
+      const subject = jobSubject('contested');
+      await store.insert([
+        ...['lane-a', 'lane-b'].flatMap(name =>
+          serializeJobRecord(row({ id: 'contested', state: 'running', name }), graph).jobQuads),
+        { graph, subject, predicate: PROMOTE_STATE, object: '"queued"' },
+        { graph, subject, predicate: PROMOTE_STATE, object: '"succeeded"' },
+        { graph, subject: jobSubject('missing'), predicate: PROMOTE_STATE, object: '"queued"' },
+      ]);
+      const query = store.query.bind(store);
+      store.query = async (...args) => {
+        const result = await query(...args);
+        const rows = expectBindings(result);
+        expect(rows).toHaveLength(6);
+        expect(rows.filter(r => r.state !== undefined)).toHaveLength(4);
+        expect(rows.filter(r => r.payload !== undefined)).toHaveLength(2);
+        return result;
+      };
+      const result = await readWorkerSnapshot(store, graph, 'active');
+      expect(result.jobs).toEqual([]);
+      expect(result.holders).toHaveLength(2);
+      expect(result.inspection).toEqual(expect.arrayContaining([
+        { subject, reason: 'conflicting-states' },
+        { subject: jobSubject('missing'), reason: 'unreadable-payload' },
+      ]));
+    } finally { await store.close(); }
+  });
+
   it.each([false, true])('recovers before a timed-out broad scan can occupy the FIFO worker (warm=%s)', async warm => {
     const { queue, inner } = await seeded([]);
     if (warm) {

@@ -30,7 +30,7 @@ import {
   type AsyncPromoteQueue,
   type PromoteRequest,
 } from '@origintrail-official/dkg-publisher';
-import { DEFAULT_PROMOTE_CONTROL_GRAPH_URI, PROMOTE_STATE, jobSubject, expectBindings } from '../../publisher/src/async-promote-queue-utils.js';
+import { DEFAULT_PROMOTE_CONTROL_GRAPH_URI, PROMOTE_STATE, jobSubject, expectBindings, serializeJobRecord } from '../../publisher/src/async-promote-queue-utils.js';
 import { classifyExactSwmGraphReplaceFailure } from '../../publisher/test/_helpers/promote-replay-safety.js';
 import {
   expectShareTaggingTable,
@@ -1909,6 +1909,36 @@ describe('createPromoteWorkerSupervisor', () => {
         expect(recoveryEvents()).toEqual([expect.objectContaining({ jobId: other, action: 'requeued' })]);
         expect(await states()).toEqual(before);
       } finally { await sup.stop(); }
+    });
+
+    it('reports a terminal-only conflict introduced after startup and replays its sibling', async () => {
+      const graph = DEFAULT_PROMOTE_CONTROL_GRAPH_URI;
+      const staged = new OxigraphStore();
+      const sup = createPromoteWorkerSupervisor({
+        agent: makeAgentStub(async () => ({ promotedCount: 0 })), workerConcurrency: 1,
+        pollIntervalMs: 1_000_000, postCommitRecoveryIntervalMs: 20, heartbeatIntervalMs: 0,
+        log: m => logs.push(m), workerIdPrefix: 'test',
+      });
+      try {
+        await sup.start();
+        const source = new TripleStoreAsyncPromoteQueue(staged);
+        const id = await seedPostCommitFailure('periodic-conflict', source);
+        const valid = await seedPostCommitFailure('periodic-consistent', source);
+        const subject = jobSubject(id);
+        const jobs = await Promise.all([source.getStatus(id), source.getStatus(valid)]);
+        await store.insert([
+          ...jobs.flatMap(job => serializeJobRecord(job!, graph).jobQuads),
+          { graph, subject, predicate: PROMOTE_STATE, object: '"succeeded"' },
+        ]);
+        const read = async () => expectBindings(await store.query(`SELECT ?p ?o WHERE { GRAPH <${graph}> {
+          <${subject}> ?p ?o } } ORDER BY ?p ?o`));
+        const before = await read();
+        await waitFor(() => logs.some(m => m.includes('recoverPostCommitFailures: manual inspection required')
+          && m.includes(subject) && m.includes('conflicting-states')), 'periodic dispute');
+        await waitFor(() => recoveryEvents().some(e => e.jobId === valid && e.action === 'requeued'), 'periodic replay');
+        expect(await read()).toEqual(before);
+        expect(recoveryEvents().some(e => e.jobId === id)).toBe(false);
+      } finally { await sup.stop(); await staged.close(); }
     });
 
     it('reports a disputed terminal state at startup while replaying a valid sibling', async () => {

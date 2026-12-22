@@ -3,8 +3,7 @@ import { controlStoreOptions, type TripleStore } from '@origintrail-official/dkg
 import type { PromoteJob, PromoteRecordInspection } from './async-promote-queue-types.js';
 import { PROMOTE_ENQUEUED_AT, literal, jobSubject, PROMOTE_STATE, PROMOTE_PAYLOAD, expectBindings } from './async-promote-queue-utils.js';
 import { promoteKeyPage, promoteKeyQuery, type PromoteListingHost } from './promote-job-page.js';
-import { workerRecord } from './promote-worker-snapshot.js';
-import { replayRecordTerms } from './promote-records.js';
+import { workerRecord, replayRecordTerms } from './promote-records.js';
 import { PROMOTE_POST_COMMIT_FAILURE_CODE, PROMOTE_POST_COMMIT_FAILURE_MESSAGE } from './promote-replay-safety.js';
 import type { PromoteJobCursor } from './promote-list-cursor.js';
 
@@ -35,7 +34,7 @@ function assess(subjects: string[], rows: readonly Record<string, string>[]) {
     const row = indexed.get(subject);
     if (!row) continue;
     const record = replayRecordTerms(row);
-    if (!record.stateCount && !record.payloadCount) continue;
+    if (record.state.kind === 'missing' && record.payload.kind === 'missing') continue;
     const { job, inspection: problem } = workerRecord(subject, record);
     if (problem) inspection.push(problem);
     if (job?.state === 'failed') jobs.push(job);

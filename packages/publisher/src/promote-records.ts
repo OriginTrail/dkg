@@ -1,49 +1,71 @@
 // SPDX-License-Identifier: Apache-2.0
-import { jobSubject, literal, classifyJobPayload, parseIntegerLiteral } from './async-promote-queue-utils.js';
+import { jobSubject, literal, classifyJobPayload, knownPromoteJob, parseIntegerLiteral } from './async-promote-queue-utils.js';
+import type { PromoteRecordInspection } from './async-promote-queue-types.js';
 
+type Value = { kind: 'missing' } | { kind: 'single'; term: string } | { kind: 'conflicting' };
+interface RecordValues { state: Value; payload: Value }
 interface Terms { states: Set<string>; payloads: Set<string> }
-export interface RecordTerms extends Terms { stateCount: number; payloadCount: number }
 
-/** A replay sample represents exactly one stored term only at cardinality one. */
-export function replayRecordTerms(row: Record<string, string>): RecordTerms {
-  const stateCount = parseIntegerLiteral(row.states!);
-  const payloadCount = parseIntegerLiteral(row.payloads!);
+function value(count: number, term: string | undefined): Value {
+  if (count > 1) return { kind: 'conflicting' };
+  return count === 1 && term !== undefined ? { kind: 'single', term } : { kind: 'missing' };
+}
+
+export function replayRecordTerms(row: Record<string, string>): RecordValues {
   return {
-    stateCount, payloadCount,
-    states: new Set(stateCount === 1 && row.state !== undefined ? [row.state] : []),
-    payloads: new Set(payloadCount === 1 && row.payload !== undefined ? [row.payload] : []),
+    state: value(parseIntegerLiteral(row.states!), row.state),
+    payload: value(parseIntegerLiteral(row.payloads!), row.payload),
   };
 }
 
-/** Preserve every distinct term. Retention also inspects partially indexed records. */
+export function recordValues({ states, payloads }: Terms): RecordValues {
+  return {
+    state: value(states.size, states.values().next().value),
+    payload: value(payloads.size, payloads.values().next().value),
+  };
+}
+
+/** Preserve every distinct term until worker lane reservations have been determined. */
 export function promoteRecordTerms(rows: readonly Record<string, string>[]) {
-  const subjects = new Map<string, RecordTerms>();
-  for (const row of rows) {
-    const id = row['job'], state = row['state'], payload = row['payload'];
-    if (id === undefined) continue;
-    const record = subjects.get(id) ?? { states: new Set<string>(), payloads: new Set<string>(), stateCount: 0, payloadCount: 0 };
+  const subjects = new Map<string, Terms>();
+  for (const { job, state, payload } of rows) {
+    if (job === undefined) continue;
+    const record = subjects.get(job) ?? { states: new Set<string>(), payloads: new Set<string>() };
     if (state !== undefined) record.states.add(state);
     if (payload !== undefined) record.payloads.add(payload);
-    record.stateCount = record.states.size;
-    record.payloadCount = record.payloads.size;
-    subjects.set(id, record);
+    subjects.set(job, record);
   }
   return subjects;
 }
 
-// Validate the stored terms independently of worker policy. Retention must
-// still see structurally valid payloads written by a future version.
-export function assessPromoteRecord(subject: string, record: RecordTerms) {
-  const payloads = [...record.payloads].map(classifyJobPayload);
-  const single = record.payloadCount === 1 && payloads[0]?.kind === 'job' ? payloads[0].job : undefined;
-  const term = record.stateCount === 1 ? [...record.states][0] : undefined;
-  const consistent = !!single && subject === jobSubject(single.jobId) && term !== undefined;
-  const workerMatches = consistent && (term === single.state || term === literal(single.state));
-  let indexedState: unknown;
-  if (term) {
-    try { indexedState = JSON.parse(term); } catch { /* non-JSON legacy encoding */ }
-  }
-  const conflict = record.stateCount > 1 ? 'conflicting-states' as const
-    : record.payloadCount > 1 ? 'conflicting-payloads' as const : undefined;
-  return { conflict, single, workerMatches, indexedStateMatches: consistent && indexedState === single.state, payloads };
+export function matchesIndexedState(term: string, state: string) {
+  try { return JSON.parse(term) === state; } catch { return false; }
+}
+
+function matchesWorkerState(term: string, state: string) {
+  return term === state || term === literal(state);
+}
+
+// Retention needs structural jobs even when later writers use unknown states.
+export function assessPromoteRecord(subject: string, { state, payload }: RecordValues,
+  matches: (term: string, state: string) => boolean) {
+  const parsed = classifyJobPayload(payload.kind === 'single' ? payload.term : undefined);
+  const single = parsed.kind === 'job' ? parsed.job : undefined;
+  const reason: PromoteRecordInspection['reason'] | undefined =
+    state.kind === 'conflicting' ? 'conflicting-states'
+    : payload.kind === 'conflicting' ? 'conflicting-payloads'
+    : !single ? 'unreadable-payload'
+    : subject !== jobSubject(single.jobId) ? 'subject-mismatch'
+    : state.kind !== 'single' || !matches(state.term, single.state) ? 'state-mismatch' : undefined;
+  return { reason, single, parsed };
+}
+
+export function workerRecord(subject: string, values: RecordValues) {
+  const { parsed, reason } = assessPromoteRecord(subject, values, matchesWorkerState);
+  const job = knownPromoteJob(parsed);
+  if (!reason && job) return { job };
+  const inspection: PromoteRecordInspection = { subject,
+    reason: !job && reason !== 'conflicting-states' && reason !== 'conflicting-payloads'
+      ? 'unreadable-payload' : reason ?? 'unreadable-payload' };
+  return { inspection };
 }

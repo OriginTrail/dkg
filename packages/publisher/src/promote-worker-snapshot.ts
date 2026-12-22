@@ -1,43 +1,39 @@
 import { controlStoreOptions, type TripleStore } from '@origintrail-official/dkg-storage';
-import { promoteRecordTerms, assessPromoteRecord } from './promote-records.js';
+import { promoteRecordTerms, recordValues, workerRecord } from './promote-records.js';
 import type { PromoteLeaseSchedule } from './promote-lease-schedule.js';
 import { countLeaseRecovery } from './async-promote-recovery-policy.js';
 import type { PromoteJob, PromoteRecordInspection, PromoteRecoverySummary } from './async-promote-queue-types.js';
 import { ACTIVE_PROMOTE_STATES, PROMOTE_PAYLOAD, PROMOTE_STATE, comparePromoteJobs,
-  expectBindings, literal, jobSubject, knownPromoteJob } from './async-promote-queue-utils.js';
-
-export function workerRecord(subject: string, record: Parameters<typeof assessPromoteRecord>[1]) {
-  const { conflict, workerMatches: matches, payloads } = assessPromoteRecord(subject, record);
-  const readable = payloads.map(knownPromoteJob).filter((job): job is PromoteJob => job !== null);
-  const job = readable[0];
-  if (matches && job) return { job, readable };
-  const reason: PromoteRecordInspection['reason'] = conflict ?? (!job ? 'unreadable-payload'
-    : subject !== jobSubject(job.jobId) ? 'subject-mismatch' : 'state-mismatch');
-  return { inspection: { subject, reason }, readable };
-}
+  expectBindings, literal, classifyJobPayload, knownPromoteJob } from './async-promote-queue-utils.js';
 
 export async function readWorkerSnapshot(store: TripleStore, graphUri: string, scope: 'active' | 'running') {
   const states = scope === 'active' ? [...ACTIVE_PROMOTE_STATES] : ['running'];
   const source = scope === 'active' ? 'publisher.asyncPromote.claimNext.candidates' : 'publisher.asyncPromote.recoverExpired';
   const result = await store.query(
-    `SELECT ?job ?state ?payload WHERE { GRAPH <${graphUri}> {
-      VALUES ?indexed { ${states.map(state => literal(state)).join(' ')} }
-      ?job <${PROMOTE_STATE}> ?indexed ; <${PROMOTE_STATE}> ?state .
-      OPTIONAL { ?job <${PROMOTE_PAYLOAD}> ?payload }
-    } }`,
+    `SELECT ?job ?state ?payload WHERE {
+      { SELECT DISTINCT ?job WHERE { GRAPH <${graphUri}> {
+        VALUES ?indexed { ${states.map(state => literal(state)).join(' ')} }
+        ?job <${PROMOTE_STATE}> ?indexed .
+      } } }
+      GRAPH <${graphUri}> {
+        { ?job <${PROMOTE_STATE}> ?state } UNION { ?job <${PROMOTE_PAYLOAD}> ?payload }
+      }
+    }`,
     controlStoreOptions('share', source),
   );
   // The state filter selects subjects. Inspect ALL their states, including any
   // terminal sibling, before letting either recovery or claim rewrite a row.
-  const subjects = promoteRecordTerms(expectBindings(result).filter(row => row.job && row.state));
+  const subjects = promoteRecordTerms(expectBindings(result));
   const inspection: PromoteRecordInspection[] = [];
   const jobs: PromoteJob[] = [];
   const holders: PromoteJob[] = [];
   const recoverable: PromoteJob[] = [];
   for (const [subject, record] of subjects) {
-    const assessed = workerRecord(subject, record);
+    const assessed = workerRecord(subject, recordValues(record));
+    const readable = assessed.job ? [assessed.job] : [...record.payloads].map(term => knownPromoteJob(classifyJobPayload(term)))
+      .filter((job): job is PromoteJob => job !== null);
     if (record.states.has('running') || record.states.has(literal('running'))
-      || assessed.readable.some(job => job.state === 'running')) holders.push(...assessed.readable);
+      || readable.some(job => job.state === 'running')) holders.push(...readable);
     if (assessed.inspection) inspection.push(assessed.inspection);
     if (!assessed.job) continue;
     jobs.push(assessed.job);
