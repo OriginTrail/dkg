@@ -48,7 +48,7 @@ function controlledWave(peers: string[], overrides: Partial<EarlySettlement<stri
   const left: string[][] = [];
   let outcome: 'pending' | 'settled' | 'failed' = 'pending';
   const wave: SettleOnProofWave<string> = {
-    peers, admission: waitForAll ? 'wait' : 'refill',
+    peers,
     slots: slots ?? new CatchupSlots(peers.length),
     run: run ?? ((peerId) => new Promise<string>((resolve, reject) => {
       started.push(peerId);
@@ -100,8 +100,8 @@ describe('a wave that settles on proof', () => {
     const slots = new CatchupSlots(1);
     const release = hold(slots);
     const batches = [...catchupWalkWaves(slots, ['next'], [1], mode, () => false)];
-    expect(batches).toEqual([{ peers: ['next'], admission: 'wait' }]);
-    const wave = controlledWave(batches[0]!.peers, { slots, waitForAll: mode === 'continuation' });
+    expect(batches).toEqual([['next']]);
+    const wave = controlledWave(batches[0]!, { slots, waitForAll: mode === 'continuation' });
     expect(wave.started).toEqual([]);
     expect(wave.outcome()).toBe('pending');
     await release();
@@ -115,7 +115,7 @@ describe('a wave that settles on proof', () => {
     let finish!: (result: string) => void;
     const run = vi.fn(() => new Promise<string>(resolve => { finish = resolve; }));
     const wave = runWaveSettlingOnProof({
-      slots, run, admission: 'wait', peers: ['a', 'b'],
+      slots, run, peers: ['a', 'b'],
       deadline: { now: () => performance.now(), end: performance.now() + 100 },
     });
     await vi.advanceTimersByTimeAsync(200);
@@ -147,16 +147,16 @@ describe('a wave that settles on proof', () => {
     await wave.finish('c');
   });
 
-  it('checks authority proof before spending the slot A releases on queued provider B', async () => {
+  it.each([false, true])('checks proof before reusing A’s slot for B (A proved the graph: %s)', async proven => {
     const slots = new CatchupSlots(2);
     const release = hold(slots); // one detached initial peer
     const started: string[] = [];
-    for (const { peers } of catchupWalkWaves(slots, ['A', 'B'], [2], 'retry', () => true)) {
+    for (const peers of catchupWalkWaves(slots, ['A', 'B'], [2], 'retry', () => true)) {
       const wave = controlledWave(peers, { slots, run: async id => { started.push(id); return id; } });
       const { rounds } = await wave.settled;
-      if (rounds.includes('A')) break;
+      if (proven && rounds.includes('A')) break;
     }
-    expect(started).toEqual(['A']);
+    expect(started).toEqual(proven ? ['A'] : ['A', 'B']);
     expect(slots.available).toBe(1);
     await release();
   });

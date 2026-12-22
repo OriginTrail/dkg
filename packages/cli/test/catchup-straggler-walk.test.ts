@@ -501,41 +501,50 @@ describe('a catch-up walk past a straggler, on a public graph that holds nothing
     expect(active).toBe(0);
   });
 
-  it('expires before counting a continuation while detached retries hold every slot', async () => {
+  it.each([false, true])('counts a continuation only when a detached retry frees a slot in time (%s)', async release => {
     vi.stubEnv('DKG_SWM_CATCHUP_PASS_BUDGET_MS', '5000');
     const cap = CATCHUP_MAX_CONCURRENT_PEER_SYNCS;
     const retries = WALK.slice(0, cap);
     let pending = 0;
+    let retryStarted = 0;
+    const continued: string[] = [];
     const node = walkNode(async () => { throw new Error('unexpected fallback'); }, {
       roundForPeer: async (peerId, attempt, agent) => {
         const end = askStraggler(agent, peerId);
         try {
           if (retries.includes(peerId) && attempt === 2) {
+            retryStarted ||= Date.now();
             pending++;
-            await sleep(ROUND_BOUND_MS);
+            await sleep(release && peerId === retries[0] ? GRACE_MS + 2_000 : ROUND_BOUND_MS);
             pending--;
             return resetBeforeFirstPage();
           }
+          if (attempt > 1) continued.push(peerId);
           await sleep(ANSWER_MS);
           if (retries.includes(peerId)) return resetAfterPage();
           const round = answeredEmpty(peerId);
           if (peerId === WALK[cap]) {
             round.shared.emptyResponses = 0;
             round.shared.failedPhases = 1;
-            Object.assign(round.shared.swmCoverage, { snapshotsTotal: 2, snapshotsResolved: 1, missingCount: 1 });
+            Object.assign(round.shared.swmCoverage, { snapshotsTotal: 2, snapshotsResolved: attempt, missingCount: 2 - attempt });
           }
           return round;
         } finally { end(); }
       },
     });
-    const { result } = await runJob(node);
-    expect(pending).toBe(cap);
-    expect(result.diagnostics?.sharedMemory).toMatchObject({
-      continuationPasses: 0, continuationStopReason: 'budget-exhausted',
-    });
+    const { result, endedAtMs } = await runJob(node);
+    const diagnostics = result.diagnostics?.sharedMemory;
+    expect(continued).toEqual(release ? [WALK[cap]] : []);
+    expect(pending).toBe(release ? cap - 1 : cap);
+    expect(diagnostics?.continuationPasses).toBe(release ? 1 : 0);
+    if (!release) {
+      const deadline = retryStarted + GRACE_MS + 5_000;
+      expect(endedAtMs).toBeGreaterThanOrEqual(deadline);
+      expect(endedAtMs).toBeLessThanOrEqual(deadline + 1_000);
+      expect(diagnostics?.continuationStopReason).toBe('budget-exhausted');
+    }
     await vi.advanceTimersByTimeAsync(ROUND_BOUND_MS);
     expect(pending).toBe(0);
-    expect(node.asked.filter(id => id === WALK[cap])).toHaveLength(1);
   });
 
   it('continues incomplete manifests in order within the slots left by detached retries', async () => {

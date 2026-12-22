@@ -14,7 +14,6 @@
 // not asked, so its silence proves nothing, and the round's own outcome (a
 // deferral, say) still counts.
 
-import type { WavePlan } from './catchup-walk-waves.js';
 import {
   SHARED_MEMORY_DELIVERY_LOOKBACK_MS, type SharedMemoryRequestScope,
   sharedMemoryPeerDeliveriesFor,
@@ -43,7 +42,10 @@ export function resolveCatchupStragglerGraceMs(raw: string | undefined): number 
 
 type Deadline = { end: number; now: () => number };
 
-export interface SettleOnProofWave<Round> extends WavePlan {
+export interface SettleOnProofWave<Round> {
+  readonly peers: readonly string[];
+  /** First peer was admitted by runStarted in this turn. */
+  readonly firstAdmitted?: boolean;
   readonly deadline?: Deadline;
   readonly slots: CatchupSlots;
   readonly run: (peerId: string) => Promise<Round>;
@@ -89,8 +91,10 @@ export function runWaveSettlingOnProof<Round>(
   wave: SettleOnProofWave<Round>,
 ): Promise<SettledWave<Round>> {
   const { peers, policy } = wave;
-  type State = { kind: 'queued' } | { kind: 'running'; round: Promise<Round> } | { kind: 'finished'; result: Round };
-  const states = peers.map((): State => ({ kind: 'queued' }));
+  let next = 0;
+  const active = new Map<number, Promise<Round>>();
+  const results: Round[] = [];
+  const queued = () => next < peers.length;
   let revision = 0;
   let settled = false;
   /** The grace, and after it the next look at stragglers not quiet yet. */
@@ -98,9 +102,9 @@ export function runWaveSettlingOnProof<Round>(
   let graceElapsed = policy?.graceMs === 0;
 
   return new Promise((resolve, reject) => {
-    const finishedRounds = (): Round[] => states.flatMap(state => state.kind === 'finished' ? [state.result] : []);
-    const running = () => new Map(states.flatMap((state, i) =>
-      state.kind === 'running' ? [[peers[i]!, state.round] as const] : []));
+    // Array.filter skips holes left by active rounds and preserves walk order.
+    const finishedRounds = (): Round[] => results.filter(() => true);
+    const running = () => new Map([...active].map(([index, round]) => [peers[index]!, round] as const));
     const end = (): boolean => {
       if (settled) return false;
       settled = true;
@@ -118,10 +122,7 @@ export function runWaveSettlingOnProof<Round>(
     };
 
     const observeOnce = async (): Promise<void> => {
-      if (!policy || settled || !states.some(state => state.kind === 'running')) return;
-      // Only optional retries can settle with unasked peers. Initial coverage needs proof.
-      const queued = states.some(state => state.kind === 'queued');
-      if ((queued && wave.admission !== 'refill') || !policy.settlement(finishedRounds(), queued)) return;
+      if (!policy || settled || !active.size || !policy.settlement(finishedRounds(), queued())) return;
       if (!graceElapsed) {
         timer ??= setTimeout(() => {
           timer = undefined;
@@ -178,23 +179,20 @@ export function runWaveSettlingOnProof<Round>(
       }
     };
 
-    let next = 0;
-    let remaining = peers.length;
-    const transition = (index: number, state: State): void => {
-      states[index] = state;
-      revision++;
-      if (state.kind === 'finished' && --remaining === 0) settle([]);
-      else if (!settled) observe();
-    };
     let cancelWait = () => {};
+    const changedMembership = () => {
+      revision++;
+      if (!queued() && !active.size) settle([]);
+      else observe();
+    };
     const expire = () => {
-      remaining -= peers.length - next;
       next = peers.length;
-      if (!remaining) settle([]);
+      changedMembership();
     };
     const dispatch = (): void => {
-      while (!settled && next < peers.length) {
-        if (wave.deadline && wave.deadline.now() >= wave.deadline.end) return expire();
+      while (!settled && queued()) {
+        const admitted = next === 0 && wave.firstAdmitted;
+        if (!admitted && wave.deadline && wave.deadline.now() >= wave.deadline.end) return expire();
         if (!wave.slots.available) {
           cancelWait = wave.slots.wait(dispatch, expire, wave.deadline);
           return;
@@ -202,13 +200,18 @@ export function runWaveSettlingOnProof<Round>(
         const index = next++;
         void wave.slots.run(() => {
           const round = wave.run(peers[index]!);
-          transition(index, { kind: 'running', round });
+          active.set(index, round);
+          changedMembership();
           return round;
-        }, result => transition(index, { kind: 'finished', result }), fail);
+        }, result => {
+          active.delete(index);
+          results[index] = result;
+          changedMembership();
+        }, fail);
       }
     };
-    if (remaining === 0) settle([]);
-    else dispatch();
+    if (queued()) dispatch();
+    else settle([]);
   });
 }
 
@@ -237,9 +240,12 @@ export class CatchupSlots {
     }
   }
 
-  admitted(deadline: Deadline): Promise<boolean> {
-    if (this.available) return Promise.resolve(deadline.now() < deadline.end);
-    return new Promise(resolve => this.wait(() => resolve(true), () => resolve(false), deadline));
+  // The job has one dispatcher. Hand it the freed slot synchronously, with
+  // no promise turn between runStarted's deadline check and slots.run.
+  dispatchFirst(deadline: Deadline, launch: () => Promise<unknown>): Promise<void> {
+    return new Promise((resolve, reject) => {
+      this.wait(() => { void launch().then(() => resolve(), reject); }, resolve, deadline);
+    });
   }
 
   wait(ready: () => void, expire: () => void, deadline?: Deadline): () => void {

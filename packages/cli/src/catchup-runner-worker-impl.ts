@@ -372,25 +372,6 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
     const fromSharedMemoryAuthority = authoritativeSharedMemoryPeerIds.size > 0
       ? authoritativeSharedMemoryPeerIds.has(peerId)
       : prepared.authoritativePeerId !== undefined && peerId === prepared.authoritativePeerId;
-    // A deferred plane can burn up to CATCHUP_BACKPRESSURE_MAX_WAIT_MS (180 s)
-    // inside a single admission, so a continuation pass can go past its budget
-    // between one peer and the next. Decline to START another peer rather than
-    // interrupt one: a wave member already in flight is never cancelled, for the
-    // same reason the wave loop below never cancels one — an aborted resumed
-    // session is indistinguishable from a responder supersede.
-    //
-    // Pass 1 has no deadline. It is today's walk unchanged, and the budget bounds
-    // the REPEAT, not the original: a zero budget would otherwise expire before
-    // the first peer and turn the kill switch into "fetch nothing".
-    if (pass.mode === 'continuation' && catchupPassNowMs() >= pass.deadlineMs) {
-      return {
-        peerId,
-        fromDurableAuthority,
-        fromSharedMemoryAuthority,
-        durable: null,
-        shared: null,
-      };
-    }
     peersTried.add(peerId);
     // A peer left answering in the background asks the host for nothing more.
     const ask = <T>(method: string, ...args: unknown[]): Promise<T> => (leftRounds.has(peerId)
@@ -683,11 +664,12 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
           : CATCHUP_MAX_CONCURRENT_PEER_SYNCS,
       )
       : [walkPeers.length];
-    for (const wave of catchupWalkWaves(slots, walkPeers, waveSizes, pass.mode, peer => canStopEarly && isPlaneAuthority(peer))) {
+    let firstAdmitted = pass.mode === 'continuation';
+    for (const peers of catchupWalkWaves(slots, walkPeers, waveSizes, pass.mode, peer => canStopEarly && isPlaneAuthority(peer))) {
       // Pass 1 and the retry settle once the graph is proven and the peers still
       // answering have delivered no row; a continuation pass only fetches more.
       const { rounds } = await runWaveSettlingOnProof({
-        ...wave,
+        peers, firstAdmitted,
         deadline: pass.mode === 'continuation' ? { end: pass.deadlineMs, now: catchupPassNowMs } : undefined,
         slots,
         run: (peerId) => syncWavePeer(peerId, pass),
@@ -721,6 +703,7 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
           },
         },
       });
+      firstAdmitted = false;
       // Pass 1 is the mandatory round; the retry and the continuation passes are
       // extra. See the deferral gate inside `accumulate`.
       for (const round of rounds) accumulate(round, pass);
@@ -775,8 +758,8 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
           + `${describeCoverage(diagnostics.sharedMemory.swmCoverage)}`);
       },
       runPass: async ([candidate], deadlineMs) => {
-        if (!candidate || !await slots.admitted({ end: deadlineMs, now: catchupPassNowMs })) return;
-        await candidate.runStarted(async (pass) => {
+        if (!candidate) return;
+        await slots.dispatchFirst({ end: deadlineMs, now: catchupPassNowMs }, () => candidate.runStarted(async (pass) => {
           const passStartedMs = catchupPassNowMs();
           await runWalk(pass.peers, { mode: 'continuation', deadlineMs });
           // Progress BEFORE and AFTER on one line: a pass whose elapsed time is large
@@ -796,7 +779,7 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
             + 'summed across peers, '
             + `${Math.round(catchupPassNowMs() - passStartedMs)}ms; `
             + `${describeCoverage(diagnostics.sharedMemory.swmCoverage)}`);
-        });
+        }));
       },
     });
     if (execution.continuationPasses > 0) {
