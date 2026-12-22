@@ -35,14 +35,16 @@ async function pack({ repo, root, run }) {
   return { artifacts, original, update };
 }
 
+export function runStage(command, args, { cwd, env, signal, timeoutMs = 1_200_000 }) {
+  signal.throwIfAborted();
+  const child = spawn(command, args, { detached: true, cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  return ownProcessGroup(child, { label: command + ' ' + args[0] }).waitForExit(timeoutMs, signal);
+}
+
 export async function exerciseEdgeUpdate({ repo, root, url, env, signal }) {
   const home = env.DKG_HOME;
   const binary = join(env.NPM_CONFIG_PREFIX, 'bin/dkg');
-  const run = (command, args, cwd = root) => {
-    signal.throwIfAborted();
-    const child = spawn(command, args, { detached: true, cwd, env });
-    return ownProcessGroup(child, { label: command + ' ' + args[0] }).waitForExit(1_200_000, signal);
-  };
+  const run = (command, args, cwd = root) => runStage(command, args, { cwd, env, signal });
   log('scratch root: ' + root);
   log('verdaccio ready at ' + url);
   const { artifacts, original, update } = await pack({ repo, root, run });
@@ -59,14 +61,16 @@ export async function exerciseEdgeUpdate({ repo, root, url, env, signal }) {
     }
   }
   log('verdaccio knows CLI v1 + v2');
-  const verify = async (version, stage, suffix = '') => {
+  const stages = [];
+  const verify = async (id, version, stage, suffix = '') => {
     const { stdout } = await run(binary, ['--version']);
     const actual = stdout.trim().split(/\r?\n/).at(-1);
     if (actual !== version) throw new Error(stage + ': expected ' + version + ', got ' + actual);
     log(stage + actual + suffix);
+    stages.push({ stage: id, version: actual });
   };
   await run('npm', ['install', '-g', cli + '@' + original.version]);
-  await verify(original.version, 'v1 installed and reports version ');
+  await verify('installed', original.version, 'v1 installed and reports version ');
   writeFileSync(join(home, 'config.json'), JSON.stringify({
     name: 'dkg-edge-update-test', nodeRole: 'edge', apiPort: 8901,
     autoUpdate: { enabled: false, source: 'npm' }, auth: { enabled: false },
@@ -74,8 +78,10 @@ export async function exerciseEdgeUpdate({ repo, root, url, env, signal }) {
   await run(binary, ['update', update.version]);
   const previous = readFileSync(join(home, 'previous-version'), 'utf8').trim();
   if (previous !== original.version) throw new Error('Unexpected previous-version: ' + previous);
+  stages.push({ stage: 'previous', version: previous });
   log('previous-version=' + previous + ' (matches v1)');
-  await verify(update.version, 'binary now reports ');
+  await verify('upgraded', update.version, 'binary now reports ');
   await run(binary, ['rollback']);
-  await verify(original.version, 'binary back to ', ' after rollback — round-trip complete');
+  await verify('rolledBack', original.version, 'binary back to ', ' after rollback — round-trip complete');
+  return { target: update.version, stages };
 }

@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { Writable } from 'node:stream';
+import { runStage } from '../edge-update-stages.mjs';
 import { ownProcessGroup } from '../../testing/owned-process.mjs';
 import { runStages, startRegistry, configureRegistry, edgeClient, prepareBinary, workspaceBinary } from '../edge-update-registry.mjs';
 import test from 'node:test';
@@ -35,6 +36,7 @@ test('the manual gate reports early startup failures', async t => {
   const env = { PATH: process.env.PATH, EDGE_UPDATE_SCRATCH: scratch(t), EDGE_VERDACCIO_BIN: '/no/such/verdaccio' };
   await assert.rejects(run('bash', [shell], { env, timeout: 5000 }), error => {
     assert.equal(error.killed, false);
+    assert.match(error.stderr, /^\[edge-update\] FAIL: /m);
     assert.ok(Number.isInteger(error.code) && error.code !== 0);
     assert.match(error.stderr, /ENOENT.*no\/such\/verdaccio/);
     return true;
@@ -468,4 +470,13 @@ test('cancelling a proxied download releases upstream and allows a full retry', 
   assert.equal(retry.status, 200);
   assert.deepEqual(Buffer.from(await retry.arrayBuffer()), bytes);
   assert.equal(attempts, 2);
+});
+
+test('stage stdin reaches EOF and both output streams are captured', async () => {
+  const result = await runStage(process.execPath, ['-e', `process.stdin.on('end', () => {
+    console.log('finished');
+    console.error('diagnostic');
+  }).resume()`], { signal: new AbortController().signal, timeoutMs: 3000 });
+  assert.equal(result.stdout.trim(), 'finished');
+  assert.equal(result.stderr.trim(), 'diagnostic');
 });

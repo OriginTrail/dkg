@@ -115,6 +115,7 @@ export async function runStages(repo, controller, {
   mkdirSync(parent, { recursive: true });
   const root = mkdtempSync(join(parent, 'dkg-edge-update-'));
   const errors = new Set();
+  let versions;
   let log, registry, retain = env.EDGE_UPDATE_KEEP_SCRATCH === '1';
   try {
     log = openLog(join(root, 'verdaccio.log'));
@@ -125,7 +126,7 @@ export async function runStages(repo, controller, {
     const stages = new AbortController();
     registry.owner.closed.then(() => stages.abort(new Error('Verdaccio quit during the edge update')));
     const stageSignal = AbortSignal.any([signal, stages.signal, AbortSignal.timeout(1_200_000)]);
-    await exercise({ repo, root, url: registry.url, env: edgeClient(root, env, registry.url), signal: stageSignal });
+    versions = await exercise({ repo, root, url: registry.url, env: edgeClient(root, env, registry.url), signal: stageSignal });
     stageSignal.throwIfAborted();
   } catch (error) {
     retain ||= error instanceof ShutdownError;
@@ -147,7 +148,15 @@ export async function runStages(repo, controller, {
   if (signal.aborted) errors.add(signal.reason);
   if (errors.size > 1) throw new AggregateError(errors, 'Edge update and cleanup failed');
   if (errors.size) throw [...errors][0];
+  console.log('[edge-result] ' + JSON.stringify(versions));
   console.log('[edge-update] PASS — Edge npm-only update + rollback round-trip');
 }
 
-if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) await runGate(resolve(process.argv[2]));
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try { await runGate(resolve(process.argv[2])); }
+  catch (error) {
+    console.error('[edge-update] FAIL: ' + (error?.message ?? String(error)));
+    if (error instanceof AggregateError) for (const cause of error.errors) console.error(cause);
+    process.exitCode = 1;
+  }
+}

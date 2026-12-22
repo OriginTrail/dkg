@@ -1,7 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 
 /** Attach immediately after spawn. Services supply readiness; this utility owns lifetime. */
-export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killTimeoutMs = 2000, kill = signal => child.kill(signal) } = {}) {
+export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killTimeoutMs = 2000, kill = signal => child.kill(signal), reapOnExit = false } = {}) {
   let stdout = '';
   let stderr = '';
   let spawnError;
@@ -22,6 +22,19 @@ export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killT
     child.off('error', onError);
     resolve(result);
   }));
+  // A leader may exit while a descendant still holds the output pipes. Signal
+  // the group immediately, but report errors through the same owned waits.
+  let shutdownError;
+  const drained = reapOnExit ? Promise.race([closed, new Promise(resolve => {
+    child.once('exit', () => {
+      try { kill('SIGKILL'); }
+      catch (cause) {
+        shutdownError = new ShutdownError(cause?.message ?? String(cause), { cause });
+        resolve({ error: shutdownError });
+      }
+    });
+  })]) : closed;
+
   const failure = () => new Error(`${label} closed (code ${result?.code}, signal ${result?.signal})${spawnError ? `: ${spawnError.message}` : ''}`);
   const diagnosticError = (error) => new Error(`${error.message}\nstderr: ${stderr}\nstdout: ${stdout}`, { cause: error });
   async function deadline(promise, timeoutMs) {
@@ -32,20 +45,48 @@ export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killT
       })]);
     } finally { clearTimeout(timer); }
   }
+  async function wait(timeoutMs, signal, operation) {
+    const controller = new AbortController();
+    const lifetime = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal;
+    let cancel;
+    try {
+      signal?.throwIfAborted();
+      const value = await deadline(Promise.race([
+        new Promise((_, reject) => {
+          cancel = () => reject(lifetime.reason);
+          lifetime.addEventListener('abort', cancel, { once: true });
+        }),
+        operation(lifetime),
+      ]), timeoutMs);
+      signal?.throwIfAborted();
+      if (shutdownError) throw shutdownError;
+      return value;
+    } catch (error) {
+      controller.abort();
+      await owner.stop();
+      if (signal?.aborted) throw signal.reason;
+      throw diagnosticError(error);
+    } finally {
+      if (cancel) lifetime.removeEventListener('abort', cancel);
+      controller.abort();
+    }
+  }
   const owner = {
     child, closed,
     get stdout() { return stdout; },
     get stderr() { return stderr; },
     stop() {
       stopping ??= (async () => {
+        if (shutdownError) throw shutdownError;
         if (result) return;
         kill('SIGTERM');
-        try { await deadline(closed, graceMs); }
+        try { await deadline(drained, graceMs); }
         catch {
           kill('SIGKILL');
           // Never delete a service's files or claim teardown before close.
-          await deadline(closed, killTimeoutMs);
+          await deadline(drained, killTimeoutMs);
         }
+        if (shutdownError) throw shutdownError;
       })().catch(error => {
         if (error instanceof ShutdownError) throw error;
         throw new ShutdownError(error?.message ?? String(error), { cause: error });
@@ -53,17 +94,9 @@ export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killT
       return stopping;
     },
     async ready(probe, { timeoutMs = 45_000, intervalMs = 100, signal } = {}) {
-      const controller = new AbortController();
-      const probeSignal = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal;
-      let onAbort;
-      try {
-        signal?.throwIfAborted();
-        const value = await deadline(Promise.race([
-          closed.then(() => { throw failure(); }),
-          ...(signal ? [new Promise((_, reject) => {
-            onAbort = () => reject(signal.reason);
-            signal.addEventListener('abort', onAbort, { once: true });
-          })] : []),
+      return wait(timeoutMs, signal, async probeSignal => {
+        const value = await Promise.race([
+          drained.then(() => { throw failure(); }),
           (async () => {
             while (true) {
               probeSignal.throwIfAborted();
@@ -72,38 +105,17 @@ export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killT
               await delay(intervalMs, undefined, { signal: probeSignal });
             }
           })(),
-        ]), timeoutMs);
+        ]);
         if (result || spawnError || child.exitCode != null || child.signalCode != null) throw failure();
         return value;
-      } catch (error) {
-        controller.abort();
-        await owner.stop();
-        if (signal?.aborted) throw signal.reason;
-        throw diagnosticError(error);
-      } finally {
-        controller.abort();
-        if (onAbort) signal.removeEventListener('abort', onAbort);
-      }
+      });
     },
     async waitForExit(timeoutMs = 300_000, signal) {
-      let cancel;
-      try {
-        signal?.throwIfAborted();
-        const completion = signal ? Promise.race([closed, new Promise((_, reject) => {
-          cancel = () => reject(signal.reason);
-          signal.addEventListener('abort', cancel, { once: true });
-        })]) : closed;
-        const exit = await deadline(completion, timeoutMs);
-        signal?.throwIfAborted();
+      return wait(timeoutMs, signal, async () => {
+        const exit = await drained;
         if (exit.error || exit.code !== 0 || exit.signal) throw failure();
         return { stdout, stderr };
-      } catch (error) {
-        await owner.stop();
-        if (signal?.aborted) throw signal.reason;
-        throw diagnosticError(error);
-      } finally {
-        if (cancel) signal.removeEventListener('abort', cancel);
-      }
+      });
     },
   };
   return owner;
@@ -117,8 +129,7 @@ export function ownProcessGroup(child, options = {}) {
     try { process.kill(-child.pid, signal); }
     catch (error) { if (error.code !== 'ESRCH') throw error; }
   };
-  child.once('exit', () => kill('SIGKILL'));
-  return ownProcess(child, { ...options, kill });
+  return ownProcess(child, { kill, ...options, reapOnExit: true });
 }
 
 export class ShutdownError extends Error {}

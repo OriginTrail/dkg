@@ -9,30 +9,9 @@
  * previous-version breadcrumb survives a real exec round-trip — is
  * what this integration test closes.
  *
- * The actual orchestration lives in `scripts/devnet-test-edge-update.sh`
- * for two reasons:
- *
- *   1. The script is the form an operator can also run by hand for
- *      ad-hoc validation. Keeping the wiring in shell means the
- *      runbook in `docs/devnet/EDGE_UPDATE_VALIDATION.md` is a direct
- *      copy-paste of what CI executes — no test-runner-specific glue.
- *   2. Running `npm install -g` requires a clean process env (npm
- *      reads `NPM_CONFIG_*`, `.npmrc`, etc. up front, not per-spawn),
- *      so a child process boundary is the path of least resistance.
- *      Vitest+forks gives us that boundary naturally.
- *
- * This file is the thinnest possible vitest wrapper: it shells out to
- * the script, asserts a clean exit code, and surfaces failures with
- * the script's own stderr so the failure report is grep-friendly.
- *
- * Preconditions:
- *   - `pnpm install` + `pnpm build` from the repo root.
- *   - `npx -y verdaccio --version` works on the host (the script
- *     uses `npx -y verdaccio@latest` to boot the registry).
- *
- * Runtime: ~3-5 minutes — the publish stage iterates ~15 public
- * workspace packages and the install stage does two `npm install -g`
- * round-trips with the MarkItDown postinstall.
+ * The shell entry point and the wrapper use the same isolated registry
+ * and package preparation. The runner emits the observed stages after
+ * teardown. Run a frozen install and build first.
  *
  * Run via `pnpm test:devnet:edge-update-flow` from the repo root.
  */
@@ -94,14 +73,17 @@ describe('RFC-41 Bundle B — Edge npm-only update + rollback round-trip', () =>
     const stdout = Buffer.concat(stdoutChunks).toString('utf-8');
     const cli = resolve(REPO_ROOT, 'packages/cli/package.json');
     const v1 = JSON.parse(readFileSync(cli, 'utf8')).version;
-    const stages = stdout.split(/\r?\n/).filter(line =>
-      /^\[edge-update\] (v1 installed|previous-version=|binary |PASS)/.test(line));
+    const marker = '[edge-result] ';
+    const results = stdout.split(/\r?\n/).filter(line => line.startsWith(marker));
+    expect(results).toHaveLength(1);
+    const { target, stages } = JSON.parse(results[0]!.slice(marker.length));
+    expect(target).toEqual(expect.stringMatching(/\S/));
+    expect(target).not.toBe(v1);
     expect(stages).toEqual([
-      '[edge-update] v1 installed and reports version ' + v1,
-      '[edge-update] previous-version=' + v1 + ' (matches v1)',
-      '[edge-update] binary now reports ' + v1 + '-edge-update-test.1',
-      '[edge-update] binary back to ' + v1 + ' after rollback — round-trip complete',
-      '[edge-update] PASS — Edge npm-only update + rollback round-trip',
+      { stage: 'installed', version: v1 },
+      { stage: 'previous', version: v1 },
+      { stage: 'upgraded', version: target },
+      { stage: 'rolledBack', version: v1 },
     ]);
   });
 });

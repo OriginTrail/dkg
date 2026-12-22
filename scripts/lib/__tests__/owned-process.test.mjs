@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import ts from 'typescript';
-import { ownProcess, ShutdownError } from '../../testing/owned-process.mjs';
+import { ownProcess, ownProcessGroup, ShutdownError } from '../../testing/owned-process.mjs';
 
 function child(code) {
   return spawn(process.execPath, ['-e', code], { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -127,3 +127,22 @@ for (const action of ['stop', 'ready', 'waitForExit']) {
     await owner.closed;
   });
 }
+
+test('a process group kill error on exit reaches waitForExit and stop', async () => {
+  const cause = new Error('cannot stop descendants');
+  const proc = child('process.exit(0)');
+  const owner = ownProcessGroup(proc, { kill: () => { throw cause; } });
+  await assert.rejects(owner.waitForExit(3000), error => error instanceof ShutdownError && error.cause === cause);
+  await assert.rejects(owner.stop(), error => error instanceof ShutdownError && error.cause === cause);
+  await owner.closed;
+});
+
+test('leader exit reaps a descendant holding output open', { skip: process.platform === 'win32', timeout: 5000 }, async () => {
+  const cmd = `require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(()=>{}, 1000)'], {
+    stdio: ['ignore', 'inherit', 'inherit'],
+  }).unref()`;
+  const proc = spawn(process.execPath, ['-e', cmd], { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  const owner = ownProcessGroup(proc);
+  await owner.waitForExit(3000);
+  assert.equal((await owner.closed).code, 0);
+});
