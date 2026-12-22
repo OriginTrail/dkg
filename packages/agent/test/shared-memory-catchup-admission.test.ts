@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { admitSharedMemoryCatchup } from '../src/sync/shared-memory-catchup-admission.js';
+import { tryDispatchLegacyCatchup, selectedCatchupState } from '../src/sync/shared-memory-catchup-admission.js';
 
 it.each([
   ['selected-public', true, false, 'selected'],
@@ -13,15 +13,20 @@ it.each([
     resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => ({ lane, active }),
     canUseLegacySharedMemorySyncForContextGraphV1: check,
   };
-  expect(await admitSharedMemoryCatchup(agent, 'cg')).toBe(expected);
+  const start = vi.fn(async () => 'legacy');
+  const result = await tryDispatchLegacyCatchup(agent, 'cg', start);
+  expect(result ?? selectedCatchupState(agent, 'cg')).toBe(expected);
+  expect(start).toHaveBeenCalledTimes(expected === 'legacy' ? 1 : 0);
   expect(check).toHaveBeenCalledTimes(expected === 'selected' ? 0 : 1);
 });
 
 it('distinguishes a missing resolver from an inactive graph', async () => {
   const legacy = vi.fn(async () => true);
-  expect(await admitSharedMemoryCatchup({ canUseLegacySharedMemorySyncForContextGraphV1: legacy }, 'cg')).toBe('lease-only');
+  const agent = { canUseLegacySharedMemorySyncForContextGraphV1: legacy };
+  expect(selectedCatchupState(agent, 'cg')).toBe('lease-only');
+  expect(await tryDispatchLegacyCatchup(agent, 'cg', async () => 'legacy')).toBeUndefined();
   expect(legacy).not.toHaveBeenCalled();
-  expect(await admitSharedMemoryCatchup({
+  expect(selectedCatchupState({
     resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => undefined,
   }, 'cg')).toBe('inactive');
 });
@@ -31,12 +36,14 @@ it('uses the active selected lane if activation occurs during the membership pro
   let release!: (allowed: boolean) => void;
   const proof = new Promise<boolean>(resolve => { release = resolve; });
   const permission = vi.fn(() => proof);
-  const result = admitSharedMemoryCatchup({
+  const start = vi.fn(async () => 'legacy');
+  const result = tryDispatchLegacyCatchup({
     resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => ({ lane: 'selected-public', active }),
     canUseLegacySharedMemorySyncForContextGraphV1: permission,
-  }, 'cg');
+  }, 'cg', start);
   expect(permission).toHaveBeenCalledWith('cg');
   active = true;
   release(true);
-  await expect(result).resolves.toBe('selected');
+  await expect(result).resolves.toBeUndefined();
+  expect(start).not.toHaveBeenCalled();
 });

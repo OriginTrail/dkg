@@ -2,6 +2,8 @@
 type Listener = (...args: unknown[]) => void;
 
 export const workerControl = (() => {
+  type Answer = { type: 'invoke-result'; invokeId: number; result?: any; error?: string };
+  const pending = new Map<number, (reply: Answer) => void>();
   const state = {
     listeners: new Map<string, Listener[]>(),
     posted: [] as unknown[],
@@ -34,6 +36,11 @@ export const workerControl = (() => {
 
     postMessage(message: unknown) {
       state.posted.push(message);
+      const reply = message as Answer;
+      if (reply.type === 'invoke-result') {
+        pending.get(reply.invokeId)?.(reply);
+        pending.delete(reply.invokeId);
+      }
     }
 
     async terminate() {
@@ -44,5 +51,12 @@ export const workerControl = (() => {
       return 1;
     }
   }
-  return { state, FakeWorker };
+  function invoke(invokeId: number, method: string, args: unknown[]): Promise<Answer> {
+    if (pending.has(invokeId)) throw new Error('Duplicate invocation ' + invokeId);
+    return new Promise(resolve => {
+      pending.set(invokeId, resolve);
+      FakeWorker.emitToRunner({ type: 'invoke', invokeId, method, args });
+    });
+  }
+  return { state, FakeWorker, invoke };
 })();

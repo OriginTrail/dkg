@@ -12,7 +12,7 @@ export interface SharedMemoryCatchupAuthority {
 type SelectedState = 'selected' | 'pending' | 'inactive' | 'lease-only';
 
 /** A host with no resolver delegates admission to the selected lease. */
-export function mayRequestSelectedCatchup(state: SelectedState | 'legacy'): boolean {
+export function mayRequestSelectedCatchup(state: SelectedState): boolean {
   return state === 'selected' || state === 'lease-only';
 }
 
@@ -26,15 +26,17 @@ export function selectedCatchupState(
   return authority.active === true ? 'selected' : 'pending';
 }
 
-/** Decide afresh on each request, including after a refused recovery lease. */
-export async function admitSharedMemoryCatchup(
-  agent: SharedMemoryCatchupAuthority,
-  id: string,
-): Promise<SelectedState | 'legacy'> {
-  const state = selectedCatchupState(agent, id);
-  if (mayRequestSelectedCatchup(state) || !agent.canUseLegacySharedMemorySyncForContextGraphV1) return state;
-  const allowed = await agent.canUseLegacySharedMemorySyncForContextGraphV1(id);
-  // The selected authority can commit while the private member proof is in flight.
-  const current = selectedCatchupState(agent, id);
-  return !mayRequestSelectedCatchup(current) && allowed === true ? 'legacy' : current;
+async function legacyPermission(agent: SharedMemoryCatchupAuthority, id: string): Promise<boolean> {
+  if (mayRequestSelectedCatchup(selectedCatchupState(agent, id))) return false;
+  return await agent.canUseLegacySharedMemorySyncForContextGraphV1?.(id) === true;
+}
+
+/** Permission is provisional. Start the legacy request synchronously after
+ * checking current authority, including on fallback from a refused lease. */
+export async function tryDispatchLegacyCatchup<T>(
+  agent: SharedMemoryCatchupAuthority, id: string, dispatch: () => Promise<T>,
+): Promise<T | undefined> {
+  if (!await legacyPermission(agent, id)) return undefined;
+  if (mayRequestSelectedCatchup(selectedCatchupState(agent, id))) return undefined;
+  return dispatch();
 }
