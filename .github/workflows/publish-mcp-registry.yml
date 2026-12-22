@@ -1,0 +1,77 @@
+# Publishes server.json to the official MCP Registry
+# (https://registry.modelcontextprotocol.io) as io.github.OriginTrail/dkg.
+#
+# Run it by hand after a release is on npm: Actions, "Publish to MCP Registry",
+# Run workflow, on main. Before running, set both "version" fields in
+# server.json to the released @origintrail-official/dkg-mcp version.
+#
+# It signs in with GitHub Actions OIDC, which proves the run belongs to the
+# OriginTrail org, so it needs no token or secret. Steps follow
+# https://github.com/modelcontextprotocol/registry/blob/main/docs/modelcontextprotocol-io/github-actions.mdx
+name: Publish to MCP Registry
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write # OIDC sign-in to the MCP Registry
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.41
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: 22
+
+      - name: Check that server.json names an exact npm release
+        run: |
+          node --input-type=module <<'JS'
+          import { readFileSync } from 'node:fs'
+          const server = JSON.parse(readFileSync('server.json', 'utf8'))
+          for (const { registryType, identifier, version } of server.packages ?? []) {
+            if (registryType !== 'npm') continue
+            const url = 'https://registry.npmjs.org/' + encodeURIComponent(identifier) + '/' + encodeURIComponent(version)
+            const res = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(10000) })
+            if (!res.ok) throw Error(identifier + '@' + version + ' is not on npm (HTTP ' + res.status + ')')
+            const meta = await res.json()
+            if (meta.mcpName !== server.name) throw Error(identifier + '@' + version + ' has mcpName ' + meta.mcpName + ', expected ' + server.name)
+            console.log('OK', identifier + '@' + version, 'mcpName', meta.mcpName)
+          }
+          JS
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Download and verify mcp-publisher
+        run: |
+          set -euo pipefail
+          archive="mcp-publisher_linux_amd64.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+          curl --fail --location --silent --show-error --output "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error --output "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob \
+            --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$archive"
+          tar xzf "$archive" mcp-publisher
+          rm -f "$archive" "$archive.sigstore.json"
+
+      - name: Validate server.json
+        run: ./mcp-publisher validate
+
+      - name: Sign in to the MCP Registry
+        run: ./mcp-publisher login github-oidc
+
+      - name: Publish
+        run: ./mcp-publisher publish
