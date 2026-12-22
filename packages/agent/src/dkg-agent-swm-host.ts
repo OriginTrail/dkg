@@ -1,3 +1,4 @@
+import { registrationRequest } from './internal/vm-registration-hints.js';
 import { type VmRecoveryExecutionEntry, type VmRecoveryTurnDecision, type VmRecoveryRotationTarget } from './vm-recovery-rotation-policy.js';
 import type { SwmHostCatchupOptions, SwmHostCatchupResult, SwmHostCatchupEntryReport, SwmConnectedHostCatchupOptions, SwmConnectedHostCatchupResult } from './swm/host-catchup-types.js';
 // SPDX-License-Identifier: Apache-2.0
@@ -3287,6 +3288,14 @@ export class SwmHostModeMethods extends DKGAgentBase {
     if (targetOnChain !== null && (!localCgId || this.isLiveOnlyVmTarget?.(localCgId))) {
       this.vmRegistrationHints?.observe(String(targetOnChain), blockNumber, localCgId ?? undefined, { kaId, blockHash });
     }
+    const nudge = (kind: 'bound' | 'reverse', key: string) => {
+      if (!this.vmReconcileScheduling || !isLifecycleCurrent()) return;
+      signal?.throwIfAborted();
+      const request = registrationRequest(this.vmRegistrationHints, { kind, key, id: String(targetOnChain) }, { block: blockNumber });
+      if (!request) return;
+      if (request.discovery) this.vmReconcileScheduling.triggerLive(key, request.discovery);
+      else this.vmReconcileScheduling.triggerLive(key);
+    };
     if (!localCgId) {
       // Reverse candidates and unmatched registrations are scheduling hints only.
       if (targetOnChain !== null) {
@@ -3307,14 +3316,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
               ctx,
               `Phase B: KACG nudge cg=${onChainId} ka=${kaId} -> schedule reverse-candidate revalidation for "${lcg}"`,
             );
-            if (this.vmReconcileScheduling && isLifecycleCurrent()) {
-              signal?.throwIfAborted();
-              const hint = this.vmRegistrationHints?.candidate(String(targetOnChain), lcg);
-              if (!this.vmRegistrationHints || hint) {
-                if (blockNumber === undefined) void this.vmReconcileScheduling.triggerLive(lcg);
-                else void this.vmReconcileScheduling.triggerLive(lcg, { block: hint?.block ?? blockNumber });
-              }
-            }
+            nudge('reverse', lcg);
             return lcg;
           }
 
@@ -3330,13 +3332,13 @@ export class SwmHostModeMethods extends DKGAgentBase {
     this.log.info(ctx, `Phase B: KACG nudge cg=${onChainId} ka=${kaId} -> reconcile "${localCgId}"`);
     if (this.vmReconcileScheduling && isLifecycleCurrent()) {
       signal?.throwIfAborted();
-      void this.vmReconcileScheduling.triggerLive(localCgId);
+      nudge('bound', localCgId);
       // Core-hosted rows are keyed by the SWM namespace of their ACK copies,
       // so one on-chain graph can have several; each promotes its own copies.
       for (const [otherCgId, other] of this.subscribedContextGraphs) {
         if (otherCgId === localCgId || other.coreHosted !== true) continue;
         if (other.onChainId !== targetOnChain?.toString()) continue;
-        void this.vmReconcileScheduling.triggerLive(otherCgId);
+        nudge('bound', otherCgId);
       }
     }
     return localCgId;

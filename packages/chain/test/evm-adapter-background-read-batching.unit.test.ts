@@ -51,10 +51,12 @@ describe('adapter views in the background request class', () => {
 
   it('checks the registration block on the count provider before and after the read', async () => {
     const { adapter } = makeAdapter();
+    const originals: string[] = [];
     const hashes = ['0xb', '0xa', '0xb', '0xa', '0xa'];
     const provider = { send: async (method: string, params: unknown[]) => {
-      expect([method, ...params]).toEqual(['eth_getBlockByNumber', reads >= 2 ? expect.stringMatching(/^0x6[45]$/) : '0x64', false]);
-      return { hash: hashes.shift() };
+      const original = params[0] === '0x65';
+      expect([method, ...params]).toEqual(['eth_getBlockByNumber', original ? '0x65' : '0x64', false]);
+      return { hash: (original ? originals : hashes).shift() };
     } };
     let reads = 0;
     Object.assign(adapter, {
@@ -63,7 +65,7 @@ describe('adapter views in the background request class', () => {
         expect(p).toBe(provider);
         return { getContextGraphKaCount: async (id: bigint, options: unknown) => {
           reads++;
-          expect([id, options]).toEqual([42n, { blockTag: reads === 3 ? 106 : 104 }]);
+          expect([id, options]).toEqual([42n, { blockTag: reads >= 3 ? 106 : 104 }]);
           return 5n;
         } };
       } }),
@@ -75,10 +77,15 @@ describe('adapter views in the background request class', () => {
     await expect(read()).resolves.toBe(5n);
     expect(reads).toBe(2);
     expect(hashes).toEqual([]);
-    hashes.push('0xb', '0xc', '0xb', '0xc');
-    await expect(adapter.getContextGraphKCCountAtBlock(42n, 106, {
+    originals.push('0xb', '0xb', '0xb', '0xb');
+    hashes.push('0xc', '0xc', '0xc', '0xd');
+    const replay = () => adapter.getContextGraphKCCountAtBlock(42n, 106, {
       height: 101, hash: '0xa', replay: { height: 100, hash: '0xc' },
-    })).resolves.toBe(5n);
+    });
+    await expect(replay()).resolves.toBe(5n);
+    await expect(replay()).rejects.toThrow('registration block');
+    expect(reads).toBe(4);
+    expect([originals, hashes]).toEqual([[], []]);
   });
 
   it('sends the first read directly while the bytecode check runs', async () => {

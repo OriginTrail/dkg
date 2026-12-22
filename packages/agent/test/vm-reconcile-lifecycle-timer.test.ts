@@ -143,14 +143,18 @@ it('reconciles a registration seen before binding, then advances its watermark a
   } finally { await runtime.close(); await agent.stop(); }
 });
 
-it.each([0, 1])('keeps an on-demand graph moving until confirmation (unresolved=%i)', async unresolved => {
+it.each([[0, false], [1, false], [0, true], [1, true]] as const)('keeps an on-demand graph moving until confirmation (unresolved=%i, reverse=%s)', async (unresolved, reverse) => {
   const agent = await DKGAgent.create({
     name: 'Confirmation', chainAdapter: new MockChainAdapter(), syncReconcilerEnabled: true,
     rfc64CatalogActivation: { enabled: false },
   });
   const state = agent as unknown as TimerInternals;
   state.subscribedContextGraphs.clear();
-  state.subscribedContextGraphs.set('ui', { subscribed: true, onChainId: '2', syncMode: 'on-demand' });
+  const row = { subscribed: true, synced: false, syncMode: 'on-demand' as const };
+  if (reverse) {
+    state.subscribedContextGraphs.set('ui', row);
+    agent.bindSubscriptionReverseNameHashOnChainId('ui', row, '2', agent.contextGraphNameCommitment('ui'));
+  } else state.subscribedContextGraphs.set('ui', { ...row, onChainId: '2' });
   const runtime = agent.ensureVmReconcileScheduling();
   let passes = 0;
   const execute = vi.spyOn(agent, 'executeVmReconcileForCg').mockImplementation(async (contextGraphId, source) => ({
@@ -427,7 +431,7 @@ it('accepts a surviving registration after the old tip loses a later one to a re
   hints.recordCount(42n, hints.lookup(42n), first.count, first.block);
   tip = 106;
   await expect(read()).rejects.toThrow('fell behind');
-  await expect(read()).resolves.toEqual({ count: 1, block: 106 });
+  await expect(read()).resolves.toEqual({ count: 1, block: 106, covered: true });
   expect(pinned.mock.calls.map(([, block]) => block)).toEqual([101, 106, 101, 106, 101]);
 });
 
@@ -457,10 +461,10 @@ it('keeps newer registration evidence across an older pinned read and a failed p
   expect(await count()).toBe(3);
 });
 
-it('permits a lower replay only for the same asset after the orphan height has confirmation depth', async () => {
+it.each([7n, 8n])('only accepts a confirmed lower replay for asset 7 (replay %s)', async replayId => {
   const hints = new VmRegistrationHints(1);
   hints.observe('42', 101, 'ui', { kaId: 7n, blockHash: '0xaaa' });
-  hints.observe('42', 100, 'ui', { kaId: 7n, blockHash: '0xbbb' });
+  hints.observe('42', 100, 'ui', { kaId: replayId, blockHash: '0xbbb' });
   let head = 105;
   const count = vi.fn(async (_id: bigint, _height: number, anchor?: { replay?: { height: number; hash: string } }) => {
     if (anchor?.replay?.hash !== '0xbbb') throw new Error('unconfirmed');
@@ -470,6 +474,11 @@ it('permits a lower replay only for the same asset after the orphan height has c
   await expect(read()).rejects.toThrow('unconfirmed');
   expect(hints.lookup(42n)?.block).toBe(101);
   head++;
+  if (replayId !== 7n) {
+    await expect(read()).rejects.toThrow('unconfirmed');
+    expect(count).toHaveBeenLastCalledWith(42n, 106, { height: 101, hash: '0xaaa' });
+    return;
+  }
   expect((await read()).count).toBe(6);
   expect(count).toHaveBeenLastCalledWith(42n, 106, { height: 101, hash: '0xaaa', replay: { height: 100, hash: '0xbbb' } });
 });

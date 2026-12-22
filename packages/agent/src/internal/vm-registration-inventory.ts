@@ -2,18 +2,35 @@
 import type { ChainAdapter } from '@origintrail-official/dkg-chain';
 import type { Registration, VmRegistrationHints } from './vm-registration-hints.js';
 
+type InventoryObservation = {
+  count: number;
+  block: number | undefined;
+  covered: boolean;
+};
+
+function validCount(raw: bigint, graph: string): number {
+  const count = Number(raw);
+  if (!Number.isSafeInteger(count) || count < 0) {
+    throw new Error(`Invalid on-chain KC count for context graph "${graph}": ${count}`);
+  }
+  return count;
+}
+
 export async function readVmInventoryCount(id: bigint, chain: Pick<ChainAdapter,
   'getContextGraphKCCount' | 'getContextGraphKCCountAtBlock'>,
-  hint: Registration | undefined, depth: number, readHead: () => Promise<number | undefined>) {
+  hint: Registration | undefined, depth: number, readHead: () => Promise<number | undefined>,
+  scan?: { localId: string; hints?: VmRegistrationHints; read?: (index: bigint) => Promise<bigint> },
+): Promise<InventoryObservation> {
+  const graph = scan?.localId ?? String(id);
   const head = hint?.block === undefined ? undefined : await readHead();
   if (hint?.block !== undefined && chain.getContextGraphKCCountAtBlock) {
     const block = Math.max(head ?? 0, hint.block);
-    const count = Number(await (hint.blockHash
+    const count = validCount(await (hint.blockHash
       ? chain.getContextGraphKCCountAtBlock(id, block, {
           height: hint.block, hash: hint.blockHash,
           ...(hint.replay && head !== undefined && head >= hint.block + depth ? { replay: hint.replay } : {}),
         })
-      : chain.getContextGraphKCCountAtBlock(id, block)));
+      : chain.getContextGraphKCCountAtBlock(id, block)), graph);
     const previous = hint.inventory;
     if (previous && count < previous.count) {
       // A shorter answer can indicate lag, or a reorg of an unfinished tip.
@@ -25,32 +42,30 @@ export async function readVmInventoryCount(id: bigint, chain: Pick<ChainAdapter,
         throw new Error('VM inventory fell behind an unfinished registration');
       }
     }
-    return { count, block };
+    return { count, block, covered: true };
   }
-  const count = Number(await chain.getContextGraphKCCount!(id));
+  const count = validCount(await chain.getContextGraphKCCount!(id), graph);
   if (hint?.block !== undefined && head !== undefined && head < hint.block) {
     throw new Error('VM inventory has not reached the observed registration block');
   }
   if (hint?.inventory && count < hint.inventory.count) throw new Error('VM inventory needs a pinned confirmation');
-  return { count, block: undefined };
+  const covered = hint?.block === undefined || (!!scan?.hints &&
+    await registrationCovered(id, hint, count, scan.hints, scan.read));
+  return { count, block: undefined, covered };
 }
 
-type Coverage = 'unanchored' | 'pinned' | 'asset-observed' | 'pending';
-
-export async function registrationCoverage(
-  id: bigint, hint: Registration, count: number, block: number | undefined, hints: VmRegistrationHints,
+export async function registrationCovered(
+  id: bigint, hint: Registration, count: number, hints: VmRegistrationHints,
   read?: (index: bigint) => Promise<bigint>,
-): Promise<Coverage> {
-  if (hint.block === undefined) return 'unanchored';
-  if (block !== undefined) return 'pinned';
-  if (!count || !read || hint.kaId === undefined) return 'pending';
+): Promise<boolean> {
+  if (!count || !read || hint.kaId === undefined) return false;
   const end = hints.scanEnd(id, count);
   const floor = Math.max(0, end - 8);
   for (let j = end; j > floor; j--) {
-    if (await read(BigInt(j - 1)) === hint.kaId) return 'asset-observed';
+    if (await read(BigInt(j - 1)) === hint.kaId) return true;
   }
   hints.scanned(id, hint, floor);
-  return 'pending';
+  return false;
 }
 
 interface InventoryContext {
@@ -66,7 +81,7 @@ interface InventoryContext {
 /** One resolved target owns both the tip sample and the registration revision.
  * The caller acknowledges only after materialization and watermark commit. */
 export class VmInventoryPass {
-  private observed?: { hint: Registration; coverage: Coverage };
+  private observed?: { hint: Registration; covered: boolean };
   private sampled?: number;
 
   constructor(private readonly context: InventoryContext) {}
@@ -87,29 +102,24 @@ export class VmInventoryPass {
     fence();
     if (id !== this.context.id) throw new Error('VM inventory targeted another graph');
     const hint = hints?.lookup(id);
-    const { count, block } = await readVmInventoryCount(id, chain, hint, depth, () => this.head());
+    const { count, block, covered } = await readVmInventoryCount(id, chain, hint, depth, () => this.head(), {
+      localId, hints,
+      read: chain.getContextGraphKCAt ? async index => {
+        fence();
+        return chain.getContextGraphKCAt!(id, index);
+      } : undefined,
+    });
     fence();
-    if (!Number.isSafeInteger(count) || count < 0) {
-      throw new Error(`Invalid on-chain KC count for context graph "${localId}": ${count}`);
-    }
     hints?.recordCount(id, hint, count, block);
-    if (hint && hints) {
-      const coverage = await registrationCoverage(id, hint, count, block, hints,
-        chain.getContextGraphKCAt ? async index => {
-          fence();
-          return chain.getContextGraphKCAt!(id, index);
-        } : undefined);
-      fence();
-      this.observed = { hint, coverage };
-    }
+    this.observed = hint && hints ? { hint, covered } : undefined;
     return count;
   }
 
   committed(current: boolean): void {
     if (!this.observed) return;
     const { hints, id } = this.context;
-    const { hint, coverage } = this.observed;
-    if (current && coverage !== 'pending') hints?.acknowledge(id, hint);
+    const { hint, covered } = this.observed;
+    if (current && covered) hints?.acknowledge(id, hint);
     else hints?.reoffer(id, hint);
   }
 }

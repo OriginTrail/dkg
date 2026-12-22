@@ -1,7 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { ContextGraphSub } from '../dkg-agent-types.js';
 import { isContextGraphSubscriptionStoredAgain } from '../context-graph-subscription-policy.js';
-import type { vmTimerAdmission } from './vm-reconcile-targets.js';
+import type { ContextGraphBindingState } from '../context-graph-binding-state.js';
+
+interface LiveTargets {
+  liveOnly: readonly string[];
+  liveBindings: ReadonlyMap<string, string>;
+  candidates: ReadonlyMap<string, string>;
+  discovery: readonly string[];
+}
+interface Request { key: string; discovery?: { block?: number } }
+type Target = { kind: 'bound' | 'reverse'; key: string; id: string };
+
+/** The same revision can reach both the event handler and the timer.
+ * Direct, heightless nudges retain their legacy one-argument dispatch. */
+export function registrationRequest(hints: VmRegistrationHints | undefined, target: Target,
+  event?: { block?: number }): Request | undefined {
+  const { kind, id, key } = target;
+  if (kind === 'bound') {
+    if (event || hints?.match(id, key)) return { key };
+    return;
+  }
+  const hint = hints?.candidate(id, key);
+  if (hints && !hint) return;
+  if (event && event.block === undefined) return { key };
+  return { key, discovery: { block: hint?.block ?? event?.block } };
+}
 import { rememberBounded } from '../bounded-map.js';
 
 interface ObservedAsset { readonly blockHash?: string; readonly kaId?: bigint }
@@ -29,11 +53,11 @@ export class VmRegistrationHints {
     else this.unfinished.delete(key);
   }
 
-  resume(rows: ReadonlyMap<string, ContextGraphSub>, live: (key: string) => boolean): string[] {
+  resume(rows: ReadonlyMap<string, ContextGraphSub>, bindings: ContextGraphBindingState, live: (key: string) => boolean): string[] {
     const keys: string[] = [];
     for (const [key, { row, id }] of this.unfinished) {
       const current = rows.get(key);
-      if (current?.onChainId === id && isContextGraphSubscriptionStoredAgain(row, current) && live(key)) keys.push(key);
+      if (isContextGraphSubscriptionStoredAgain(row, current) && bindings.currentBindingFor(key, current)?.onChainId === id && live(key)) keys.push(key);
       else this.unfinished.delete(key);
     }
     return keys;
@@ -74,15 +98,14 @@ export class VmRegistrationHints {
     }
   }
 
-  offer(targets: ReturnType<typeof vmTimerAdmission>): { key: string; discovery?: { block?: number } }[] {
+  offer(targets: LiveTargets): Request[] {
     this.retain(targets.liveBindings, targets.liveOnly);
-    const work: { key: string; discovery?: { block?: number } }[] = [];
-    for (const [key, id] of targets.liveBindings) {
-      if (this.match(id, key)) work.push({ key });
-    }
-    for (const [key, id] of targets.candidates) {
-      const hint = this.candidate(id, key);
-      if (hint) work.push({ key, discovery: { block: hint.block } });
+    const work: Request[] = [];
+    for (const [kind, entries] of [['bound', targets.liveBindings], ['reverse', targets.candidates]] as const) {
+      for (const [key, id] of entries) {
+        const request = registrationRequest(this, { kind, key, id });
+        if (request) work.push(request);
+      }
     }
     const block = this.discoveryBlock();
     for (const key of this.discover(targets.discovery)) work.push({ key, discovery: { block } });

@@ -73,7 +73,7 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
     const sweep = this.prepareVmReconcileSweep();
     if (!sweep) return;
     const due = new Set(this.vmRefreshQueue.dueContextGraphIds());
-    for (const id of this.vmRegistrationHints?.resume(this.subscribedContextGraphs, key => this.isLiveOnlyVmTarget(key)) ?? []) due.add(id);
+    for (const id of this.vmRegistrationHints?.resume(this.subscribedContextGraphs, this.contextGraphBindingState, key => this.isLiveOnlyVmTarget(key)) ?? []) due.add(id);
     sweep.scheduling.timerTick({ selected: sweep.selected, registrations: this.vmRegistrationHints,
       isLifecycleCurrent: sweep.isLifecycleCurrent }, due, id => this.vmRefreshWorkers.has(id));
   }

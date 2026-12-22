@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
-import { registrationCoverage } from '../src/internal/vm-registration-inventory.js';
+import { ContextGraphBindingState } from '../src/context-graph-binding-state.js';
+import { registrationCovered } from '../src/internal/vm-registration-inventory.js';
 import { VmRegistrationHints } from '../src/internal/vm-registration-hints.js';
 import { VmReconcileSchedulingRuntime } from '../src/chain-reconciler.js';
 import { ContextGraphNameAbsentError } from '../src/vm-reconcile-service.js';
@@ -9,15 +10,16 @@ describe('live VM reconciliation', () => {
     const hints = new VmRegistrationHints(1);
     const row = { subscribed: true, syncMode: 'on-demand' as const, synced: false, onChainId: '42' };
     const current = new Map([['ui', row]]);
+    const bindings = new ContextGraphBindingState();
     for (const change of ['removed', 'replaced', 'rebound']) {
       hints.progress('ui', row, '42', true);
       hints.restart();
-      expect(hints.resume(current, () => true)).toEqual(['ui']);
+      expect(hints.resume(current, bindings, () => true)).toEqual(['ui']);
       const changed = change === 'removed' ? new Map() : new Map([['ui', change === 'replaced' ? { ...row } : row]]);
       if (change === 'rebound') row.onChainId = '43';
-      expect(hints.resume(changed, () => true)).toEqual([]);
+      expect(hints.resume(changed, bindings, () => true)).toEqual([]);
       row.onChainId = '42';
-      expect(hints.resume(current, () => true)).toEqual([]);
+      expect(hints.resume(current, bindings, () => true)).toEqual([]);
     }
   });
 
@@ -26,10 +28,10 @@ describe('live VM reconciliation', () => {
     hints.observe('42', 100, 'ui', { kaId: 91n });
     const observed = hints.lookup(42n)!;
     const read = vi.fn(async (index: bigint) => index === 0n ? 91n : 22n);
-    expect(await registrationCoverage(42n, observed, 9, undefined, hints, read)).toBe('pending');
+    expect(await registrationCovered(42n, observed, 9, hints, read)).toBe(false);
     expect(read).toHaveBeenCalledTimes(8);
     hints.reoffer(42n, observed);
-    expect(await registrationCoverage(42n, observed, 9, undefined, hints, read)).toBe('asset-observed');
+    expect(await registrationCovered(42n, observed, 9, hints, read)).toBe(true);
     expect(read).toHaveBeenCalledTimes(9);
     hints.acknowledge(42n, observed);
     expect(hints.lookup(42n)).toBeUndefined();
