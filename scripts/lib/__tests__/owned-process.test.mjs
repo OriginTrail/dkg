@@ -110,7 +110,7 @@ test('cancellation surfaces failed shutdown without waiting for the command time
   controller.abort();
   await assert.rejects(completion, ShutdownError);
   proc.kill('SIGKILL');
-  await owner.closed;
+  await assert.rejects(owner.closed, ShutdownError);
 });
 
 for (const action of ['stop', 'ready', 'waitForExit']) {
@@ -122,9 +122,13 @@ for (const action of ['stop', 'ready', 'waitForExit']) {
     const signal = AbortSignal.abort();
     const task = action === 'ready' ? owner.ready(() => {}, { signal })
       : action === 'stop' ? owner.stop() : owner.waitForExit(2000, signal);
+    const observed = owner.closed.catch(error => error);
     await assert.rejects(task, err => err instanceof ShutdownError && err.cause === failure);
+    const shutdown = await observed;
+    assert.equal(shutdown.cause, failure);
+    await assert.rejects(owner.stop(), error => error === shutdown);
+    await assert.rejects(owner.waitForExit(1000), error => error === shutdown);
     proc.kill('SIGKILL');
-    await owner.closed;
   });
 }
 
@@ -133,7 +137,7 @@ test('a process group kill error on exit reaches waitForExit and stop', async ()
   const owner = spawnProcessGroup(process.execPath, ['-e', 'process.exit(0)'], {}, { kill: () => { throw cause; } });
   await assert.rejects(owner.waitForExit(3000), error => error instanceof ShutdownError && error.cause === cause);
   await assert.rejects(owner.stop(), error => error instanceof ShutdownError && error.cause === cause);
-  await owner.closed;
+  await assert.rejects(owner.closed, ShutdownError);
 });
 
 test('leader exit reaps a descendant holding output open', { skip: process.platform === 'win32', timeout: 5000 }, async () => {

@@ -12,9 +12,11 @@ import { Writable } from 'node:stream';
 import { runStage } from '../edge-update-stages.mjs';
 import { spawnProcessGroup } from '../../testing/owned-process.mjs';
 import { runStages, startRegistry, configureRegistry, edgeClient, prepareBinary, workspaceBinary } from '../edge-update-registry.mjs';
-import test from 'node:test';
+import { test as nodeTest } from 'node:test';
 import { parse } from 'yaml';
 
+// These fixtures execute the POSIX manual gate (shell shims and process groups).
+const test = process.platform === 'win32' ? nodeTest.skip : nodeTest;
 const helper = fileURLToPath(new URL('../edge-update-registry.mjs', import.meta.url));
 const run = promisify(execFile);
 
@@ -205,6 +207,22 @@ test('an interrupt during registry shutdown cancels a successful exercise before
   assertNoSuccess();
 });
 
+test('scratch cleanup crossing the deadline cannot report a successful exercise', async t => {
+  const parent = scratch(t);
+  const output = t.mock.method(console, 'log', () => {});
+  let clock = 0;
+  const owner = { closed: new Promise(() => {}), async stop() {} };
+  await assert.rejects(runStages(parent, new AbortController(), {
+    env: { EDGE_UPDATE_SCRATCH: parent, EDGE_UPDATE_TIMEOUT_MS: '5000' },
+    now: () => clock,
+    start: async () => ({ owner, url: 'http://127.0.0.1:4873/' }),
+    exercise: async () => ({}),
+    remove: (path, options) => { rmSync(path, options); clock = 5001; },
+  }), /Edge gate timed out/);
+  assert.deepEqual(readdirSync(parent), []);
+  assert.ok(!output.mock.calls.some(call => /PASS|\[edge-result\]/.test(String(call.arguments[0]))));
+});
+
 for (const failStop of [true, false]) {
   test('log closes and scratch retention follows process shutdown, stop failure=' + failStop, async t => {
     const parent = scratch(t);
@@ -278,39 +296,14 @@ async function handoff(t) {
   writeFileSync(join(pkg, 'package.json'), manifest);
   writeFileSync(join(pkg, 'dist/cli.js'), '');
   const marker = join(repo, 'pack-started');
-  const receipt = join(repo, 'npm-observed');
-  writeFileSync(join(repo, 'npm'), `#!/bin/sh
-set -eu
-EDGE_UPDATE_SCRATCH=$(dirname "$NPM_CONFIG_CACHE")
-EDGE_REGISTRY_URL=$NPM_CONFIG_REGISTRY
-if [ "$1" = publish ]; then
-  [ "$3" = "$NPM_CONFIG_REGISTRY" ]
-  [ "$DKG_HOME" = "$EDGE_UPDATE_SCRATCH/dkg-home" ]
-  [ -d "$DKG_HOME" ]
-  [ "$("$REAL_NPM" config get @origintrail-official:registry)" = "$EDGE_REGISTRY_URL" ]
-  [ "$("$REAL_NPM" config get registry)" = "$EDGE_REGISTRY_URL" ]
-  [ "$("$REAL_NPM" config get prefix)" = "$EDGE_UPDATE_SCRATCH/npm-global" ]
-  [ "$("$REAL_NPM" config get userconfig)" = "$EDGE_UPDATE_SCRATCH/.npmrc" ]
-  [ "$("$REAL_NPM" config get cache)" = "$EDGE_UPDATE_SCRATCH/cache" ]
-  cmp "$CHECKOUT" "$SNAPSHOT"
-  tar -xOf "$4" package/package.json | node -e 'const p = JSON.parse(require("fs").readFileSync(0)); if (p.dependencies.fixture !== "1.2.3") process.exit(1)'
-  tar -tzf "$4" | grep -q package/dist/cli.js
-  exec "$REAL_NPM" "$@"
-fi
-[ "$1" = install ]
-curl -fsS "$EDGE_REGISTRY_URL"@origintrail-official%2Fdkg > "$RECEIPT"
-exit 42
-`, { mode: 0o755 });
   const port = await freePort();
   const url = 'http://127.0.0.1:' + port + '/';
-  const snapshot = join(repo, 'manifest-snapshot');
-  writeFileSync(snapshot, manifest);
   const env = { PATH: repo + ':' + process.env.PATH, HOME: repo, VERDACCIO_PORT: String(port), NO_PROXY: '*',
     CLI_DIR: pkg, REAL_TAR: (await run('sh', ['-c', 'command -v tar'])).stdout.trim(),
     REAL_NPM: (await run('sh', ['-c', 'command -v npm'])).stdout.trim(), CHECKOUT: join(pkg, 'package.json'),
-    SNAPSHOT: snapshot, npm_config_registry: 'http://127.0.0.1:1/', npm_config_prefix: join(repo, 'wrong-prefix'),
+    npm_config_registry: 'http://127.0.0.1:1/', npm_config_prefix: join(repo, 'wrong-prefix'),
     npm_config_userconfig: join(repo, 'wrong-userconfig'), npm_config_cache: join(repo, 'wrong-cache'),
-    EDGE_UPDATE_SCRATCH: join(repo, 'work-%v'), MARKER: marker, RECEIPT: receipt };
+    EDGE_UPDATE_SCRATCH: join(repo, 'work-%v'), MARKER: marker };
   const start = () => {
     const task = run(process.execPath, [helper, repo], { env, timeout: 18_000 });
     return { task, result: task.catch(error => error) };
@@ -325,15 +318,67 @@ exit 42
       error => error.cause?.code === 'ECONNREFUSED');
     return failure;
   };
-  return { repo, env, manifest, receipt, marker, start, check };
+  return { repo, env, manifest, url, marker, start, check };
+}
+
+function observePublishes({ repo, env, manifest, url }) {
+  const receipt = join(repo, 'npm-observed');
+  const observed = join(repo, 'publishes.jsonl');
+  Object.assign(env, { RECEIPT: receipt, OBSERVED: observed });
+  writeFileSync(join(repo, 'npm'), `#!/bin/sh
+set -eu
+if [ "$1" = publish ]; then
+  node "$HOME/observe.cjs" "$3" "$4" "$6"
+  exec "$REAL_NPM" "$@"
+fi
+[ "$1" = install ]
+curl -fsS "$NPM_CONFIG_REGISTRY"@origintrail-official%2Fdkg > "$RECEIPT"
+exit 42
+`, { mode: 0o755 });
+  writeFileSync(join(repo, 'observe.cjs'), `
+const { appendFileSync, existsSync, readFileSync } = require('node:fs');
+const { execFileSync } = require('node:child_process');
+const { REAL_NPM, REAL_TAR, OBSERVED, CHECKOUT, DKG_HOME } = process.env;
+const [registry, file, tag] = process.argv.slice(2);
+const read = (tool, args) => execFileSync(tool, args, { encoding: 'utf8' }).trim();
+const config = key => read(REAL_NPM, ['config', 'get', key]);
+const packed = JSON.parse(read(REAL_TAR, ['-xOf', file, 'package/package.json']));
+appendFileSync(OBSERVED, JSON.stringify({
+  tag, registry, scoped: config('@origintrail-official:registry'), fallback: config('registry'),
+  prefix: config('prefix'), userconfig: config('userconfig'), cache: config('cache'),
+  home: DKG_HOME, exists: existsSync(DKG_HOME), checkout: readFileSync(CHECKOUT, 'utf8'),
+  dependency: packed.dependencies.fixture,
+  cli: read(REAL_TAR, ['-tzf', file]).split('\\n').includes('package/dist/cli.js'),
+}) + '\\n');
+`);
+  return {
+    receipt,
+    reset() { for (const file of [receipt, observed]) rmSync(file, { force: true }); },
+    verify() {
+      const records = readFileSync(observed, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+      assert.deepEqual(records.map(item => item.tag), ['latest', 'edge-update-test']);
+      for (const record of records) {
+        const root = dirname(record.cache);
+        assert.equal(dirname(root), env.EDGE_UPDATE_SCRATCH);
+        assert.deepEqual(record, {
+          tag: record.tag, registry: url, scoped: url, fallback: url, prefix: join(root, 'npm-global'),
+          userconfig: join(root, '.npmrc'), cache: join(root, 'cache'), home: join(root, 'dkg-home'),
+          exists: true, checkout: manifest, dependency: '1.2.3', cli: true,
+        });
+      }
+    },
+  };
 }
 
 test('publishes both versions with real pnpm under a literal %v path and retries cleanly', { timeout: 45_000 }, async t => {
-  const { receipt, start, check } = await handoff(t);
+  const fixture = await handoff(t);
+  const { start, check } = fixture;
+  const { receipt, reset, verify } = observePublishes(fixture);
   for (let attempt = 0; attempt < 2; attempt++) {
-    rmSync(receipt, { force: true });
+    reset();
     const failure = await check(start().result);
     assert.match(failure.stdout, /verdaccio knows CLI v1 \+ v2/, failure.stderr);
+    verify();
     const tags = JSON.parse(readFileSync(receipt, 'utf8'))['dist-tags'];
     assert.equal(tags.latest, '1.0.0');
     assert.equal(tags['edge-update-test'], '1.0.0-edge-update-test.1');
@@ -394,7 +439,7 @@ test('registry exit interrupts a stalled pack and reaps descendants', { timeout:
   for (const pid of JSON.parse(readFileSync(env.PIDS))) await assertGone(pid);
 });
 
-test('real npm installs both repacked CLI versions with their workspace dependency', { timeout: 90_000 }, async t => {
+test('real npm installs both repacked CLI versions with their workspace dependency', { timeout: 170_000 }, async t => {
   const repo = scratch(t);
   const cli = join(repo, 'packages/cli');
   const dependency = join(repo, 'packages/edge-helper');
@@ -420,6 +465,7 @@ require('node:assert/strict').equal(require(dependency), '1.2.3');
 require('node:assert/strict').equal(dependencies[dependency], '1.2.3');
 const previous = process.env.DKG_HOME + '/previous-version';
 const action = process.argv[2];
+if (action === 'rollback' && process.env.IGNORE_ROLLBACK) process.exit(0);
 if (action === '--version') console.log(version);
 else {
   if (action === 'update') fs.writeFileSync(previous, version);
@@ -434,6 +480,13 @@ else {
     { cwd: repo, env, timeout: 10_000 });
   const { stdout } = await run(process.execPath, [helper, repo], { env, timeout: 80_000 });
   const target = '1.0.0-edge-update-test.1';
+  await assert.rejects(run(process.execPath, [helper, repo], {
+    env: { ...env, IGNORE_ROLLBACK: '1' }, timeout: 80_000,
+  }), error => {
+    assert.match(error.stderr, /binary back to .*expected 1\.0\.0, got 1\.0\.0-edge-update-test\.1/);
+    assert.doesNotMatch(error.stdout, /PASS|\[edge-result\]/);
+    return true;
+  });
   const markers = stdout.split(/\r?\n/).filter(line => line.startsWith('[edge-result] '));
   assert.equal(markers.length, 1);
   assert.deepEqual(JSON.parse(markers[0].slice('[edge-result] '.length)), { target, stages: [

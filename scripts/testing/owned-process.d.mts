@@ -9,6 +9,7 @@ export interface OwnedProcess {
   waitForExit(timeoutMs?: number, signal?: AbortSignal): Promise<{ stdout: string; stderr: string }>;
 }
 export function ownProcess(child: ChildProcess, options?: { label?: string; graceMs?: number; killTimeoutMs?: number; kill?: (signal: NodeJS.Signals) => void }): OwnedProcess;
+export function ownProcessGroup(child: ChildProcess, options?: Parameters<typeof ownProcess>[1]): OwnedProcess;
 export function spawnProcessGroup(command: string, args: readonly string[], spawnOptions?: SpawnOptions, options?: { label?: string; graceMs?: number; killTimeoutMs?: number; kill?: (signal: NodeJS.Signals) => void }): OwnedProcess;
 
 export class ShutdownError extends Error {}

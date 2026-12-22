@@ -102,32 +102,44 @@ async function runGate(repo) {
   const controller = new AbortController();
   const events = ['SIGTERM', 'SIGINT', 'SIGHUP'];
   const cancel = () => controller.abort();
-  const budget = Number(process.env.EDGE_UPDATE_TIMEOUT_MS ?? 1_200_000);
-  if (!Number.isInteger(budget) || budget < 1 || budget > 2_147_483_647) throw new Error('Invalid EDGE_UPDATE_TIMEOUT_MS');
-  const timer = setTimeout(() => controller.abort(new Error('Edge gate timed out after ' + budget + ' ms')), budget);
   for (const event of events) process.on(event, cancel);
   try { await runStages(repo, controller); }
   finally {
-    clearTimeout(timer);
     for (const event of events) process.off(event, cancel);
   }
 }
 
-async function withRegistry({ root, env, controller, openLog, start, errors }, work) {
+export async function runStages(repo, controller, {
+  env = process.env, openLog = createWriteStream, start = startRegistry, exercise = exerciseEdgeUpdate,
+  remove = rmSync, now = () => performance.now(),
+} = {}) {
   const { signal } = controller;
-  let log, registry;
+  const budget = Number(env.EDGE_UPDATE_TIMEOUT_MS ?? 1_200_000);
+  if (!Number.isInteger(budget) || budget < 1 || budget > 2_147_483_647) throw new Error('Invalid EDGE_UPDATE_TIMEOUT_MS');
+  const deadline = now() + budget;
+  const timeout = () => controller.abort(new Error('Edge gate timed out after ' + budget + ' ms'));
+  const errors = new Set();
+  const parent = resolve(env.EDGE_UPDATE_SCRATCH || tmpdir());
+  mkdirSync(parent, { recursive: true });
+  const root = mkdtempSync(join(parent, 'dkg-edge-update-'));
+  const timer = setTimeout(timeout, Math.max(1, deadline - now()));
+  let log, registry, versions;
   try {
+    signal.throwIfAborted();
     log = openLog(join(root, 'verdaccio.log'));
     log.on('error', error => controller.abort(error));
     const binary = await prepareBinary(root, env, signal);
     registry = await start({ root, port: Number(env.VERDACCIO_PORT || 4873), binary,
       env, uplink: env.EDGE_REGISTRY_UPLINK || undefined, signal, log });
     const stages = new AbortController();
-    registry.owner.closed.then(() => stages.abort(new Error('Verdaccio quit during the edge update')));
+    registry.owner.closed.then(
+      () => stages.abort(new Error('Verdaccio quit during the edge update')),
+      error => stages.abort(error),
+    );
     const stageSignal = AbortSignal.any([signal, stages.signal]);
-    const result = await work(registry.url, stageSignal);
+    const { url } = registry;
+    versions = await exercise({ repo, root, url, env: edgeClient(root, env, url), signal: stageSignal });
     stageSignal.throwIfAborted();
-    return result;
   } catch (error) {
     errors.add(error);
   } finally {
@@ -141,27 +153,14 @@ async function withRegistry({ root, env, controller, openLog, start, errors }, w
         await finished(log);
       }
     } catch (error) { errors.add(error); }
-  }
-}
-
-export async function runStages(repo, controller, {
-  env = process.env, openLog = createWriteStream, start = startRegistry, exercise = exerciseEdgeUpdate,
-} = {}) {
-  const { signal } = controller;
-  const parent = resolve(env.EDGE_UPDATE_SCRATCH || tmpdir());
-  mkdirSync(parent, { recursive: true });
-  const root = mkdtempSync(join(parent, 'dkg-edge-update-'));
-  const errors = new Set();
-  let versions;
-  try {
-    versions = await withRegistry({ root, env, controller, openLog, start, errors }, (url, stageSignal) =>
-      exercise({ repo, root, url, env: edgeClient(root, env, url), signal: stageSignal }));
-  } finally {
     const retain = env.EDGE_UPDATE_KEEP_SCRATCH === '1' || [...errors].some(error => error instanceof ShutdownError);
     try {
       if (retain) console.log('Kept edge scratch at ' + root);
-      else rmSync(root, { recursive: true, force: true });
+      else await remove(root, { recursive: true, force: true });
     } catch (error) { errors.add(error); }
+    // Synchronous filesystem work may starve the timer past the deadline.
+    clearTimeout(timer);
+    if (now() >= deadline) timeout();
   }
   if (signal.aborted) errors.add(signal.reason);
   if (errors.size > 1) throw new AggregateError(errors, 'Edge update and cleanup failed');
