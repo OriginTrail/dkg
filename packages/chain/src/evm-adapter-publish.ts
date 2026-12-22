@@ -12,9 +12,8 @@ import { decodeV9UpdateReceiptLog, decodeV10UpdateReceiptLog, type UpdateReceipt
 
 import { BATCHABLE_CONTRACT_VIEWS } from './evm-contract-view.js';
 import { EVMChainAdapterBase, decodeConvictionCostCovered, type EvmSigner } from './evm-adapter-base.js';
-import { numericChainIdOf } from './evm-adapter-storage-reads.js';
+import { matchesSnapshotEndpoint } from './validated-rpc-endpoint.js';
 import { ethers, Contract } from 'ethers';
-import { activeRpcRequestContext } from './rpc-request-transport.js';
 import { canonicalBlock, sealedCreateStorage, storageAtReceipt, storageAtSpentNonce } from './sealed-recovery-storage.js';
 
 import type {
@@ -93,11 +92,14 @@ function isNonexistentTokenRevert(err: unknown): boolean {
  * that must fail over — from a transport error or an abort, which the retry
  * machinery classifies itself.
  */
+interface ReceiptBinding {
+  v9?: Contract;
+  v10?: Contract;
+  current(): boolean;
+}
 interface ReceiptStorageSource {
   available: boolean;
-  v9?: Contract;
-  v10(receipt: ethers.TransactionReceipt): Promise<Contract | undefined>;
-  current(storage: Contract | undefined): boolean;
+  resolve(receipt: ethers.TransactionReceipt): Promise<ReceiptBinding>;
 }
 
 class ChainProofAnchorUnavailableError extends Error {
@@ -373,9 +375,9 @@ export class PublishMethods extends EVMChainAdapterBase {
     try {
       const receipt = await this.getTransactionReceiptWithFailover(txHash, { signal: options.signal });
       if (!receipt || receipt.status !== 1) return { verified: false };
-      const storage = await source.v10(receipt);
-      const facts = await this.firstMatchingUpdateReceiptFacts(receipt, batchId, storage, source.v9);
-      return facts ? await this.authenticateUpdateReceipt(receipt, facts, publisherAddress, options, storage) : { verified: false };
+      const binding = await source.resolve(receipt);
+      const facts = await this.firstMatchingUpdateReceiptFacts(receipt, batchId, binding);
+      return facts ? await this.authenticateUpdateReceipt(receipt, facts, publisherAddress, options, binding) : { verified: false };
     } catch (error) {
       if (isChainRpcTransportError(error)) throw error;
       return { verified: false };
@@ -383,7 +385,7 @@ export class PublishMethods extends EVMChainAdapterBase {
   }
 
   /** The legacy verifier preserves V9-first matching for the requested asset. */
-  private async firstMatchingUpdateReceiptFacts(receipt: ethers.TransactionReceipt, kaId: bigint, v10: Contract | undefined, v9: Contract | undefined): Promise<UpdateReceiptFacts | null> {
+  private async firstMatchingUpdateReceiptFacts(receipt: ethers.TransactionReceipt, kaId: bigint, { v9, v10 }: ReceiptBinding): Promise<UpdateReceiptFacts | null> {
     if (v9) {
       const address = await v9.getAddress();
       for (const log of receipt.logs) {
@@ -406,7 +408,7 @@ export class PublishMethods extends EVMChainAdapterBase {
     receipt: ethers.TransactionReceipt,
     facts: UpdateReceiptFacts,
     publisherAddress: string,
-    options: ChainReadOptions, storage: Contract | undefined,
+    options: ChainReadOptions, { v10: storage, v9, current }: ReceiptBinding,
   ): Promise<KAUpdateVerification> {
     const batchId = facts.kaId;
     const onChainMerkleRoot = facts.merkleRoot;
@@ -486,16 +488,16 @@ export class PublishMethods extends EVMChainAdapterBase {
     if (
       !storage
       && (!onChainPublisher || onChainPublisher === ethers.ZeroAddress)
-      && this.contracts.knowledgeAssetsStorage
+      && v9
     ) {
       try {
         onChainPublisher = await this.readContract(
-          this.contracts.knowledgeAssetsStorage, 'kasV9.getBatchPublisher',
+          v9, 'kasV9.getBatchPublisher',
           'getBatchPublisher', batchId,
         );
       } catch { /* not found in V9 storage */ }
     }
-    if (!onChainPublisher || onChainPublisher.toLowerCase() !== publisherAddress.toLowerCase()) {
+    if (!current() || !onChainPublisher || onChainPublisher.toLowerCase() !== publisherAddress.toLowerCase()) {
       return { verified: false };
     }
 
@@ -645,11 +647,7 @@ export class PublishMethods extends EVMChainAdapterBase {
       return await this.readProviderRetryingNull(
         'confirmation-depth chain-proof snapshot',
         async (provider) => {
-          const expectedChainId = activeRpcRequestContext().expectedChainId === undefined ? numericChainIdOf(this.chainId) : undefined;
-          if (expectedChainId !== undefined) {
-            const actual = sealed ? await provider.send('eth_chainId', []) : (await provider.getNetwork()).chainId;
-            if (BigInt(actual) !== expectedChainId) return null;
-          }
+          if (!await matchesSnapshotEndpoint(provider, this.chainId, sealed)) return null;
           // Reject a provider that answers at another height before combining any evidence.
           const block = await resolveEvmFinalityAnchorBlockV1({
             finalityConfirmations: this.finalityConfirmations,
@@ -718,7 +716,7 @@ export class PublishMethods extends EVMChainAdapterBase {
   ): Promise<{
     receipt: ethers.TransactionReceipt | null;
     publish: OnChainPublishResult | null;
-    storage?: Contract;
+    binding?: ReceiptBinding;
   }> {
     const receipt = await this.getTransactionReceiptWithFailover(txHash, {
       signal: options.signal,
@@ -726,28 +724,28 @@ export class PublishMethods extends EVMChainAdapterBase {
     });
     if (!receipt || receipt.status !== 1) return { receipt, publish: null };
 
-    const storage = await source.v10(receipt);
-    const facts = (storage ? this.decodeV10PublishReceipt(receipt, storage) : null)
-      ?? (source.v9 ? this.decodeV9PublishReceipt(receipt) : null);
-    return { receipt, storage, publish: facts ? await this.enrichPublishReceipt(receipt, facts, options) : null };
+    const binding = await source.resolve(receipt);
+    const facts = (binding.v10 ? this.decodeV10PublishReceipt(receipt, binding.v10) : null)
+      ?? (binding.v9 ? this.decodeV9PublishReceipt(receipt, binding.v9) : null);
+    const publish = facts ? await this.enrichPublishReceipt(receipt, facts, options) : null;
+    return { receipt, binding, publish: binding.current() ? publish : null };
   }
 
   private async receiptSource(options: PublishReceiptReadOptions): Promise<ReceiptStorageSource> {
     const lifecycle = options.sealedLifecycleAddress;
     if (lifecycle !== undefined) return {
       available: true,
-      v10: receipt => this.readProvider('Hub.getAssetStorageAddress(DKGKnowledgeAssets)',
-        provider => storageAtReceipt(provider, this.hubAddress, receipt, lifecycle),
-        { signal: options.signal, isEmptyResult: value => value == null }),
-      current: () => true,
+      resolve: async receipt => ({
+        v10: await this.readProvider('Hub.getAssetStorageAddress(DKGKnowledgeAssets)',
+          provider => storageAtReceipt(provider, this.hubAddress, receipt, lifecycle),
+          { signal: options.signal, isEmptyResult: value => value == null }),
+        current: () => true,
+      }),
     };
     await this.init();
-    return {
-      available: !!(this.contracts.knowledgeAssetStorage || this.contracts.knowledgeAssetsStorage),
-      v9: this.contracts.knowledgeAssetsStorage,
-      v10: async () => this.contracts.knowledgeAssetStorage,
-      current: storage => storage === this.contracts.knowledgeAssetStorage,
-    };
+    const { knowledgeAssetsStorage: v9, knowledgeAssetStorage: v10 } = this.contracts;
+    const current = () => v9 === this.contracts.knowledgeAssetsStorage && v10 === this.contracts.knowledgeAssetStorage;
+    return { available: !!(v9 || v10), resolve: async () => ({ v9, v10, current }) };
   }
 
   /**
@@ -798,7 +796,7 @@ export class PublishMethods extends EVMChainAdapterBase {
     options: CanonicalFinalizationReceiptReadOptions = {},
   ): Promise<CanonicalFinalizationReceiptResolution> {
     const source = await this.receiptSource(options);
-    const { receipt, storage, publish: parsedPublish } = await this.readPublishReceipt(
+    const { receipt, binding, publish: parsedPublish } = await this.readPublishReceipt(
       txHash,
       options,
       source, 'canonical finalization receipt',
@@ -817,6 +815,8 @@ export class PublishMethods extends EVMChainAdapterBase {
       return { status: 'reorged' };
     }
 
+    if (!binding?.current()) return { status: 'rejected' };
+    const storage = binding.v10;
     const updates = !parsedPublish && options.includeKnowledgeAssetUpdates === true && storage
       ? receipt.logs.flatMap(log => { const facts = decodeV10UpdateReceiptLog(log, storage, String(storage.target)); return facts ? [facts] : []; }) : [];
     const updateFacts = updates.length === 1 ? updates[0] : null;
@@ -827,9 +827,9 @@ export class PublishMethods extends EVMChainAdapterBase {
     if (!confirmation) return { status: 'rejected' };
     const canonicalReceipt = this.projectCanonicalFinalizationReceipt(receipt, confirmation);
     if (canonicalReceipt && updateFacts) {
-      const update = await this.authenticateUpdateReceipt(receipt, updateFacts, canonicalReceipt.publisherAddress, options, storage);
+      const update = await this.authenticateUpdateReceipt(receipt, updateFacts, canonicalReceipt.publisherAddress, options, binding);
       if (!update.verified || update.merkleRootCount === undefined || update.merkleRootCount <= 1n
-        || !source.current(storage)) return { status: 'rejected' };
+        || !binding.current()) return { status: 'rejected' };
       // The existing verifier excludes prior blocks and refuses same-block duplicate matches.
       // A latest count or repeated author signature cannot bind this receipt to its version.
       canonicalReceipt.assertionVersion = update.merkleRootCount;
@@ -927,14 +927,13 @@ export class PublishMethods extends EVMChainAdapterBase {
     receipt: NonNullable<Awaited<ReturnType<typeof this.provider.getTransactionReceipt>>>,
     options: PublishReceiptReadOptions = {},
   ): Promise<OnChainPublishResult | null> {
-    const facts = this.decodeV9PublishReceipt(receipt);
+    const facts = this.decodeV9PublishReceipt(receipt, this.contracts.knowledgeAssetsStorage);
     return facts ? this.enrichPublishReceipt(receipt, facts, options) : null;
   }
 
   private decodeV9PublishReceipt(
-    receipt: NonNullable<Awaited<ReturnType<typeof this.provider.getTransactionReceipt>>>,
+    receipt: ethers.TransactionReceipt, storage: Contract | undefined,
   ): Omit<OnChainPublishResult, 'blockTimestamp'> | null {
-    const storage = this.contracts.knowledgeAssetsStorage;
     if (!storage) return null;
 
     let batchId = 0n;

@@ -193,6 +193,10 @@ describe('multi-RPC read failover (real loopback providers)', () => {
 
   const receiptBlock = (height: unknown) => height === '0xf' ? { ...block, hash: TX_HASH, number: '0xf' } : block;
 
+  const hubGetter = new Interface(['function hub() view returns (address)']).getFunction('hub')!.selector;
+  const isHubGetter = (tx: unknown) => (tx as { to: string }).to === AUTHOR && (tx as { data: string }).data === hubGetter;
+  const hubWord = '0x' + HUB.slice(2).padStart(64, '0');
+
   function rotationLogs(filter: unknown, height: number, target: string, index: string) {
     const hub = new Interface(loadAbi('Hub'));
     const rotation = hub.encodeEventLog(hub.getEvent('AssetStorageChanged')!, ['DKGKnowledgeAssets', target]);
@@ -202,23 +206,34 @@ describe('multi-RPC read failover (real loopback providers)', () => {
       transactionHash: TX_HASH, transactionIndex: index, logIndex: index, removed: false }];
   }
 
-  it.each(['steady', 'reinitialized', 'rotation', 'fork', 'nonce-moved', 'wrong-primary'])('checks the spent nonce deployment before releasing a sealed CREATE (%s)', async mode => {
+  it.each(['steady', 'reinitialized', 'rotation', 'fork', 'spent-fork', 'anchor-fork', 'other-hub', 'nonce-moved', 'wrong-primary'])('checks the spent nonce deployment before releasing a sealed CREATE (%s)', async mode => {
     const replacement = '0x0000000000000000000000000000000000000003';
     const word = (address: string) => '0x' + address.slice(2).padStart(64, '0');
     const revert = new Interface(['error Error(string)']).encodeErrorResult('Error', ['ERC721: invalid token ID']);
     const slots: unknown[] = [];
     let reads = 0;
     let transitionReads = 0;
+    let rotationsChecked = false;
+    let lateHashChanged = false;
     const rpc = trackServer(await startLoopbackRpc({
       results: { eth_getTransactionByHash: null, eth_getTransactionReceipt: null },
       errorFor: ({ method, params }) => method === 'eth_call' && (params[0] as { to: string }).to === replacement
         ? { code: 3, message: 'execution reverted', data: revert } : undefined,
       respond: ({ method, params }) => {
-        if (method === 'eth_getLogs') return mode === 'rotation' ? rotationLogs(params[0], 13, KAS, '0x1') : [];
+        if (method === 'eth_getLogs') {
+          rotationsChecked = true;
+          if (mode === 'other-hub' && (params[0] as { address: string }).address === KAS) {
+            return [KAS, replacement].flatMap((target, i) =>
+              rotationLogs({ ...(params[0] as object), address: HUB }, 13, target, '0x' + i).map(log => ({ ...log, address: KAS })));
+          }
+          return mode === 'rotation' ? rotationLogs(params[0], 13, KAS, '0x1') : [];
+        }
         const height = params[0] === 'latest' ? 16 : Number(params[0]);
+        if (method === 'eth_getBlockByNumber' && rotationsChecked
+          && ((height === 13 && mode === 'spent-fork') || (height === 16 && mode === 'anchor-fork'))) lateHashChanged = true;
         if (method === 'eth_getBlockByNumber') return {
           ...block, number: '0x' + height.toString(16),
-          hash: mode === 'fork' && reads > 0 && height === 16 && params[0] !== 'latest' ? TX_HASH : BLOCK_HASH,
+          hash: lateHashChanged || (mode === 'fork' && reads > 0 && height === 16 && params[0] !== 'latest') ? TX_HASH : BLOCK_HASH,
         };
         if (method === 'eth_getTransactionCount') {
           ++reads;
@@ -228,6 +243,7 @@ describe('multi-RPC read failover (real loopback providers)', () => {
         if (method !== 'eth_call') return;
         const { to } = params[0] as { to: string };
         if (to === KAS) return word(AUTHOR);
+        if (isHubGetter(params[0])) return mode === 'other-hub' ? word(KAS) : hubWord;
         if (to === AUTHOR) slots.push(params[1]);
         return word(mode === 'reinitialized' && Number(params[1]) < 15 ? KAS : replacement);
       },
@@ -248,7 +264,9 @@ describe('multi-RPC read failover (real loopback providers)', () => {
       expect(await a.resolvePublishTransaction(TX_HASH, { sealedLifecycleAddress: AUTHOR })).toEqual({ status: 'not-found' });
       expect(await a.readFinalizedChainProofSnapshot(params)).toBeNull();
       const snapshot = await a.readFinalizedChainProofSnapshot({ ...params, signedNonce: 8 });
-      if (mode !== 'fork' && mode !== 'nonce-moved') expect(slots).toEqual(expect.arrayContaining(['0xc', '0xd', '0x10']));
+      if (mode === 'spent-fork' || mode === 'anchor-fork') expect(lateHashChanged).toBe(true);
+      if (mode === 'other-hub') expect(rotationsChecked).toBe(false);
+      if (mode !== 'fork' && mode !== 'nonce-moved' && mode !== 'other-hub') expect(slots).toEqual(expect.arrayContaining(['0xc', '0xd', '0x10']));
       if (mode !== 'steady') expect(snapshot).toBeNull();
       else expect(snapshot).toMatchObject({ accountNonce: 9, kaMinted: false });
     });
@@ -290,6 +308,7 @@ describe('multi-RPC read failover (real loopback providers)', () => {
       tags.push(params[1]);
       const lifecycle = (params[0] as { to: string }).to === AUTHOR;
       if (lifecycle && when === 'unavailable') return '0x';
+      if (isHubGetter(params[0])) return hubWord;
       const replacement = lifecycle ? when === 'reinitialized' : rotates;
       return '0x' + '0'.repeat(63) + (replacement && params[1] === '0x10' ? '3' : '2');
     } }));
@@ -309,7 +328,8 @@ describe('multi-RPC read failover (real loopback providers)', () => {
     if (when !== 'all-pruned') expect(tags).toEqual(expect.arrayContaining(['0xf', '0x10']));
     expect(tags).not.toContain('latest');
     expect(await a.getDKGKnowledgeAssetsAddress()).toBe(stale);
-    if (missingHistory) expect(primary.hits('eth_getLogs')).toBeGreaterThan(0);
+    // Unavailable lifecycle history refuses before consulting a Hub's logs.
+    if (missingHistory) expect(primary.hits('eth_call')).toBeGreaterThan(0);
     else expect(primary.hits('eth_call')).toBe(0);
   });
 
@@ -334,6 +354,7 @@ describe('multi-RPC read failover (real loopback providers)', () => {
       if (method === 'eth_getBlockByNumber') return receiptBlock(params[0]);
       if (method !== 'eth_call') return;
       const tx = params[0] as { to: string; data: string };
+      if (isHubGetter(tx)) return hubWord;
       if (tx.to === AUTHOR) return '0x' + '0'.repeat(63) + '2';
       if (tx.to === HUB) return '0x' + '0'.repeat(63) + '3';
       if (tx.to !== KAS) return '0x';
@@ -361,10 +382,10 @@ describe('multi-RPC read failover (real loopback providers)', () => {
       const view = await a.readKnowledgeAssetVersionSnapshot(1n, proof);
       expect(view).toMatchObject({ rootCount: 2n, knowledgeAssetStorageAddress: KAS, latestRoot: root });
       expect(view?.knowledgeAssetStorageGeneration).toBeUndefined();
-      expect(view?.receiptStorageAddress).toBe(KAS);
+      expect(view?.receiptPinned).toBe(true);
       expect(await a.knowledgeAssetVersionSnapshotIsCurrent(1n, view!, proof)).toBe(true);
       expect(await a.knowledgeAssetVersionSnapshotIsCurrent(1n, view!, { receiptStorageAddress: HUB })).toBe(false);
-      expect(await a.knowledgeAssetVersionSnapshotIsCurrent(1n, { ...view!, receiptStorageAddress: undefined }, proof)).toBe(false);
+      expect(await a.knowledgeAssetVersionSnapshotIsCurrent(1n, { ...view!, receiptPinned: undefined }, proof)).toBe(false);
     });
     expect(state.contracts.knowledgeAssetStorage).toBe(original);
     // Chain validation alone must preserve V9 precedence, even with V10 history.

@@ -497,11 +497,25 @@ describe('GH#2270 runner chain-proof resolution', () => {
       const lookup = vi.fn(async (height?: number) => height === 88 ? KA_CONTRACT : WALLET);
       const adapter = updateChain({
         verifyKAUpdate: async () => ({ ...verifiedAnswer(), ...(carried && { knowledgeAssetsContract: KA_CONTRACT }) }),
+        getDKGKnowledgeAssetsAddress: undefined,
         getDKGKnowledgeAssetsAddressAtBlock: lookup,
       });
       const result = await createChainProofResolver(publishersWith(adapter))(updateLookup);
       expect(result.status === 'recovered' && result.recovery.finalization.ual.toLowerCase())
         .toContain(KA_CONTRACT.toLowerCase());
+      const publishers = publishersWith(adapter);
+      expect(walletRecoveryProbe(publishers)(WALLET, 'update')).toMatchObject({ available: true });
+      const named = await createKnowledgeAssetVmPublishRecoveryResolver(publishers)({
+        status: 'failed',
+        request: { jobType: 'knowledge-asset-vm-publish', knowledgeAssetVmPublish: {
+          contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
+          kaUal: 'did:dkg:31337/0x1111111111111111111111111111111111111111/7',
+          seal: { merkleRoot: INTENDED_ROOT, authorAddress: WALLET, reservedKaId: PINNED_KA_ID },
+          sealMerkleRoot: INTENDED_ROOT,
+        } },
+      } as never, updateLookup, result.status === 'recovered' ? result.recovery : undefined);
+      expect(named).not.toBeNull();
+      expect(named?.publishProof.knowledgeAssetsContract).toBe(carried ? KA_CONTRACT : undefined);
       expect(lookup.mock.calls).toEqual(carried ? [] : [[88]]);
     });
 
@@ -1086,6 +1100,9 @@ describe('GH#2270 runner chain-proof resolution', () => {
           }
           if (method !== 'eth_call') return;
           const { to } = params[0] as { to: string };
+          if (to === lifecycle && (params[0] as { data: string }).data === new Interface(['function hub() view returns (address)']).getFunction('hub')!.selector) {
+            return '0x' + hub.slice(2).padStart(64, '0');
+          }
           if (to === lifecycle) lifecycleReads.push(params[1]);
           const changed = mode === 'mismatch' && to === lifecycle && Number(params[1]) <= 15;
           return '0x' + (changed ? hub : storage).slice(2).padStart(64, '0');

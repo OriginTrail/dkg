@@ -1401,8 +1401,8 @@ export interface KnowledgeAssetVersionSnapshot {
   blockHash?: string;
   knowledgeAssetStorageAddress?: string;
   knowledgeAssetStorageGeneration?: number;
-  /** Only receipt-pinned reads carry this identity, independent of live cache generations. */
-  receiptStorageAddress?: string;
+  /** Receipt-pinned snapshots keep their address independently of live generations. */
+  receiptPinned?: true;
 }
 
 /** Options honored only by the shared live-authority read. */

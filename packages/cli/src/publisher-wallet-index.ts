@@ -66,13 +66,21 @@ type RecordedIdentity = { sealChainId?: string; sealKav10Address?: string };
 
 /** Validate aliases and reconcile journal and lookup identity before any read or repair.
  * A chain-only record validates endpoints but keeps legacy storage selection. */
-export function bindRecovery<T>(signer: RecoverySigner<T>, binding?: RecoveryBinding, recorded?: RecordedIdentity) {
+export function resolveRecoveryWallet<T>(wallets: WalletResources<T>, id: string, binding?: RecoveryBinding, recorded?: RecordedIdentity) {
+  const signer = wallets.recover(id);
+  if (signer.value === undefined) return { status: 'unavailable', reason: 'wallet-adapter-missing' } as const;
+  const target = bindRecovery(signer, binding, recorded);
+  if (!target) return { status: 'blocked' } as const;
+  return { status: 'selected', ...target } as const;
+}
+
+function bindRecovery<T>(signer: RecoverySigner<T>, binding?: RecoveryBinding, recorded?: RecordedIdentity) {
   const { value, address, alias } = signer;
   if (value === undefined) return;
   const queued = binding?.kind === 'sealed' ? binding : undefined;
   const seal = queued?.sealChainId ?? recorded?.sealChainId;
   const lifecycle = queued?.sealKav10Address ?? recorded?.sealKav10Address;
-  if (seal === undefined) return alias || lifecycle !== undefined ? undefined
+  if (seal === undefined) return (alias && binding?.kind !== 'capability') || lifecycle !== undefined ? undefined
     : { value, address, expectedChainId: undefined, identity: {} };
   const expectedChainId = parseSeal(seal);
   if (expectedChainId === undefined || (recorded?.sealChainId !== undefined

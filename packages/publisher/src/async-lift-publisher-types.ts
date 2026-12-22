@@ -27,10 +27,8 @@ import type { TargetedLiftJobClearOptions, TerminalJobClearOutcome } from './ter
 import type { VmPublishJobPager } from './lift-job-page.js';
 import type { VmPublishRetentionAccess } from './async-lift-retention-access.js';
 import type { AsyncLiftWalletBalanceReader } from './async-lift-wallet-funding.js';
-
 export class AsyncLiftJobConflictError extends Error {
   readonly code = 'ASYNC_LIFT_JOB_CONFLICT';
-
   constructor(
     message: string,
     readonly existingJobId: string,
@@ -39,7 +37,6 @@ export class AsyncLiftJobConflictError extends Error {
     this.name = 'AsyncLiftJobConflictError';
   }
 }
-
 /**
  * GH#2270 — admission refused to republish a failed job that may already have submitted a
  * transaction. The job is untouched and keeps its lifecycle subject (`existingJobId`).
@@ -474,7 +471,10 @@ export interface CanonicalCreateEvidence {
   readonly kaId: `${bigint}`;
   readonly startKAId: `${bigint}`;
   readonly endKAId: `${bigint}`;
+  /** UAL address, including the compatibility fallback on older adapters. */
   readonly knowledgeAssetsContract: LiftJobHex;
+  /** Only a receipt-proven address may pin a historical storage read. */
+  readonly receiptEmitter?: LiftJobHex;
   readonly chainId: string;
 }
 

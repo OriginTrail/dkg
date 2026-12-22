@@ -1004,6 +1004,7 @@ function recoverCanonicalCreateFromVerdict(
     || !ethers.isAddress(evidence.publisherAddress)
     || !ethers.isAddress(evidence.authorAddress)
     || !ethers.isAddress(evidence.knowledgeAssetsContract)
+    || (evidence.receiptEmitter !== undefined && !sameHex(evidence.receiptEmitter, evidence.knowledgeAssetsContract))
     || !Number.isSafeInteger(evidence.blockNumber)
     || evidence.blockNumber < 0
     || !Number.isSafeInteger(evidence.txIndex)
@@ -1022,7 +1023,7 @@ function recoverCanonicalCreateFromVerdict(
       kaId,
       startKAId,
       endKAId,
-      knowledgeAssetsContract: evidence.knowledgeAssetsContract,
+      ...(evidence.receiptEmitter ? { knowledgeAssetsContract: evidence.receiptEmitter } : {}),
     },
     chainId: evidence.chainId,
     knowledgeAssetsContract: evidence.knowledgeAssetsContract,

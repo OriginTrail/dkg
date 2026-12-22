@@ -10,7 +10,6 @@
  */
 
 import { BATCHABLE_CONTRACT_VIEWS } from './evm-contract-view.js';
-import { numericChainIdOf } from './configured-chain-id.js';
 import { loadAbi } from './evm-adapter-abi.js';
 import { EVMChainAdapterBase } from './evm-adapter-base.js';
 import { Contract, ethers, type JsonRpcProvider } from 'ethers';
@@ -30,8 +29,8 @@ import {
 import { isContractViewRetryable } from './rpc-failover-client.js';
 import { readFirstProviderWithTransientRetry } from './rpc-provider-fallback.js';
 import { readRpcTuple } from './rpc-read-lifecycle.js';
-import { SealedEndpointMismatch } from './validated-rpc-endpoint.js';
-import { activeRpcRequestAbortSignal, activeRpcRequestContext } from './rpc-request-transport.js';
+import { SealedEndpointMismatch, matchesSnapshotEndpoint } from './validated-rpc-endpoint.js';
+import { activeRpcRequestAbortSignal } from './rpc-request-transport.js';
 import { withRpcUsageConsumer } from './rpc-usage.js';
 
 /** One in-place retry per endpoint for transient transport blips before fallback. */
@@ -75,11 +74,7 @@ export class StorageReadMethods extends EVMChainAdapterBase {
       throw error;
     }
     signal.throwIfAborted();
-    const expectedChainId = activeRpcRequestContext().expectedChainId === undefined ? numericChainIdOf(this.chainId) : undefined;
-    if (expectedChainId !== undefined) {
-      const network = await provider.getNetwork();
-      if (BigInt(network.chainId) !== expectedChainId) return null;
-    }
+    if (!await matchesSnapshotEndpoint(provider, this.chainId, false)) return null;
     signal.throwIfAborted();
     step('head-block');
     const head = await withRpcUsageConsumer(
@@ -207,7 +202,7 @@ export class StorageReadMethods extends EVMChainAdapterBase {
         blockHash,
         knowledgeAssetStorageAddress: storageAddress,
         ...(bindingPolicy.kind === 'live' ? { knowledgeAssetStorageGeneration: bindingPolicy.generation }
-          : { receiptStorageAddress: storageAddress }),
+          : { receiptPinned: true as const }),
       };
     });
     const view = await readFirstProviderWithTransientRetry(this.providers, readOne, {
@@ -228,7 +223,7 @@ export class StorageReadMethods extends EVMChainAdapterBase {
     activeRpcRequestAbortSignal()?.throwIfAborted();
     const snapshotBlockHash = snapshot.blockHash;
     const snapshotStorageAddress = snapshot.knowledgeAssetStorageAddress;
-    const snapshotStorageGeneration = snapshot.knowledgeAssetStorageGeneration;
+    const generation = snapshot.knowledgeAssetStorageGeneration;
     if (snapshot.knowledgeAssetId !== kaId
       || !Number.isSafeInteger(snapshot.blockNumber)
       || snapshot.blockNumber < 0
@@ -242,10 +237,13 @@ export class StorageReadMethods extends EVMChainAdapterBase {
     activeRpcRequestAbortSignal()?.throwIfAborted();
     const expectedAddress = ethers.getAddress(snapshotStorageAddress).toLowerCase();
     if (!bindingPolicy) return false;
-    const current = () => bindingPolicy.kind === 'receipt'
-      ? snapshot.receiptStorageAddress === expectedAddress && bindingPolicy.current(expectedAddress)
-      : snapshot.receiptStorageAddress === undefined && Number.isSafeInteger(snapshotStorageGeneration)
-        && snapshotStorageGeneration! >= 0 && bindingPolicy.current(expectedAddress, snapshotStorageGeneration);
+    const binding = snapshot.receiptPinned === true && generation === undefined
+      ? { kind: 'receipt' as const, address: expectedAddress }
+      : snapshot.receiptPinned === undefined && typeof generation === 'number' && Number.isSafeInteger(generation) && generation >= 0
+        ? { kind: 'live' as const, address: expectedAddress, generation } : undefined;
+    if (!binding || binding.kind !== bindingPolicy.kind) return false;
+    const current = () => binding.kind === 'receipt' ? bindingPolicy.current(binding.address)
+      : bindingPolicy.current(binding.address, binding.generation);
     if (!current()) return false;
 
     const readOne = async (provider: JsonRpcProvider, signal: AbortSignal) => {

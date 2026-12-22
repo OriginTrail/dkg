@@ -149,7 +149,7 @@ describe('named KA publisher recovery wiring', () => {
     expect(finalityGate).toHaveBeenCalledOnce();
   });
 
-  it('carries one canonical CREATE proof through verdict and named finalization without re-reading it', async () => {
+  it.each([true, false])('carries CREATE provenance through named finalization without re-reading (emitter=%s)', async emitted => {
     const txHash = `0x${'a1'.repeat(32)}` as `0x${string}`;
     const blockHash = `0x${'b1'.repeat(32)}` as `0x${string}`;
     const walletId = '0x1111111111111111111111111111111111111111';
@@ -160,7 +160,7 @@ describe('named KA publisher recovery wiring', () => {
     const publish = {
       batchId: kaId,
       kaId,
-      knowledgeAssetsContract,
+      ...(emitted ? { knowledgeAssetsContract } : {}),
       merkleRoot: Buffer.from(merkleRoot.slice(2), 'hex'),
       authorAddress,
       startKAId: kaId,
@@ -183,7 +183,7 @@ describe('named KA publisher recovery wiring', () => {
       kaId,
       startKAId: kaId,
       endKAId: kaId,
-      knowledgeAssetsContract,
+      ...(emitted ? { knowledgeAssetsContract } : {}),
     };
     const duplicateReceiptRead = vi.fn(async () => {
       throw new Error('carried evidence must make the second receipt read unreachable');
@@ -198,6 +198,8 @@ describe('named KA publisher recovery wiring', () => {
         publish,
         canonicalReceipt,
       })),
+      getDKGKnowledgeAssetsAddressAtBlock: async () => knowledgeAssetsContract,
+      getDKGKnowledgeAssetsAddress: async () => walletId,
       resolveCanonicalFinalizationReceipt: duplicateReceiptRead,
       isReceiptBlockFinalAndCanonical: duplicateHeaderRead,
     } as unknown as ChainAdapter;
@@ -224,6 +226,7 @@ describe('named KA publisher recovery wiring', () => {
       startKAId: kaId.toString(),
       endKAId: kaId.toString(),
       knowledgeAssetsContract,
+      ...(emitted ? { receiptEmitter: knowledgeAssetsContract } : {}),
       chainId: 'evm:31337',
     });
 
@@ -254,6 +257,9 @@ describe('named KA publisher recovery wiring', () => {
       },
       publishProof: { merkleRoot, authorAddress, txIndex: 4, operationKind: 'create' },
     });
+    expect(named?.publishProof.knowledgeAssetsContract).toBe(emitted ? knowledgeAssetsContract : undefined);
+    expect(named?.finalization.ual).toBe(`did:dkg:evm:31337/${authorAddress}/7`);
+    expect(verdictRecovery?.finalization.ual).toContain(knowledgeAssetsContract);
     expect(duplicateReceiptRead).not.toHaveBeenCalled();
     expect(duplicateHeaderRead).not.toHaveBeenCalled();
   });

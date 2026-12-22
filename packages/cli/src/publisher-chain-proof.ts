@@ -21,7 +21,7 @@
  * publisher holds forever on `inconclusive`, so anything that leaks in here as `not-found` becomes
  * a resend of a transaction that may be in flight.
  */
-import { bindRecovery, walletResources, type WalletResources } from './publisher-wallet-index.js';
+import { resolveRecoveryWallet, walletResources, type WalletResources } from './publisher-wallet-index.js';
 import { recoveryBinding, type RecoveryBinding } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { withRpcRequestContext, buildKnowledgeAssetUal, isChainRpcTransportError } from '@origintrail-official/dkg-chain';
@@ -104,7 +104,7 @@ function supportsRecovery(chain: LookupAdapter, operationKind: 'create' | 'updat
   // update, so there is no second outcome to cover.
   return typeof chain.verifyKAUpdate === 'function'
     && typeof chain.isReceiptBlockFinalAndCanonical === 'function'
-    && typeof chain.getDKGKnowledgeAssetsAddress === 'function';
+    && (typeof chain.getDKGKnowledgeAssetsAddressAtBlock === 'function' || typeof chain.getDKGKnowledgeAssetsAddress === 'function');
 }
 
 /**
@@ -161,17 +161,12 @@ export class RecoveryChains {
 
 type RecoveryJob = Parameters<typeof recoveryBinding>[0];
 
-function recoveryTarget<T>(wallets: WalletResources<T>, wallet: string, queued?: RecoveryBinding, recorded?: AsyncLiftChainProofLookup) {
-  const signer = wallets.recover(wallet);
-  return { configured: signer.value, target: bindRecovery(signer, queued, recorded) };
-}
-
 /** Once repair has crossed the mutation boundary it must not inherit a read pass deadline. */
 export function runRecoveryRepair<T, R>(
   publishers: WalletResources<T>, input: { walletId: string; job: RecoveryJob }, repair: (publisher: T) => R,
 ): R {
-  const { target } = recoveryTarget(publishers, input.walletId, recoveryBinding(input.job));
-  if (!target) throw new Error(`No publisher configured for wallet and chain ${input.walletId}`);
+  const target = resolveRecoveryWallet(publishers, input.walletId, recoveryBinding(input.job));
+  if (target.status !== 'selected') throw new Error(`No publisher configured for wallet and chain ${input.walletId}`);
   return withRpcRequestContext({ expectedChainId: target.expectedChainId }, () => repair(target.value));
 }
 
@@ -207,23 +202,22 @@ export function recoverySource(source: RecoveryWalletSource, observations?: Reco
 /** Live validation is required for proof. Repair uses the same binding without inheriting its deadline. */
 export async function readRecoveryTarget(source: RecoveryWallets,
   lookup: AsyncLiftChainProofLookup, signal?: AbortSignal, job?: RecoveryJob) {
-  const binding = recoveryTarget(source.signers, lookup.walletId, job && recoveryBinding(job), lookup);
-  return validateRecoveryTarget(source, binding.configured, binding.target, lookup, signal);
+  const target = resolveRecoveryWallet(source.signers, lookup.walletId, job && recoveryBinding(job), lookup);
+  return target.status === 'selected' ? validateRecoveryTarget(source, target, lookup, signal) : target;
 }
 
 function selectLookup(source: RecoveryWallets, wallet: string, binding?: RecoveryBinding, lookup?: AsyncLiftChainProofLookup) {
-  const { configured, target } = recoveryTarget(source.signers, wallet, binding, lookup);
-  if (!configured) return { status: 'unavailable', reason: 'wallet-adapter-missing' } as const;
-  if (!hasChainPublishLookup(configured)) return { status: 'unavailable', reason: 'publish-lookup-unsupported' } as const;
-  return { status: 'selected', chain: configured, target } as const;
+  const target = resolveRecoveryWallet(source.signers, wallet, binding, lookup);
+  if (target.status !== 'selected') return target;
+  if (!hasChainPublishLookup(target.value)) return { status: 'unavailable', reason: 'publish-lookup-unsupported' } as const;
+  return { ...target, value: target.value };
 }
 
 async function validateRecoveryTarget<T extends ChainAdapter>(source: RecoveryWallets,
-  chain: T | undefined, target: ReturnType<typeof bindRecovery<ChainAdapter>>,
+  target: Extract<ReturnType<typeof resolveRecoveryWallet<T>>, { status: 'selected' }>,
   lookup: AsyncLiftChainProofLookup, signal?: AbortSignal) {
-  if (!chain) return { status: 'unavailable', reason: 'wallet-adapter-missing' } as const;
-  if (!target || signal?.aborted) return { status: 'blocked' } as const;
-  const { address, expectedChainId } = target;
+  if (signal?.aborted) return { status: 'blocked' } as const;
+  const { address, expectedChainId, value: chain } = target;
   if (expectedChainId !== undefined) {
     try {
       if (await source.observations.observe(chain, signal, expectedChainId) !== expectedChainId) return { status: 'blocked' } as const;
@@ -241,12 +235,13 @@ export function walletRecoveryProbe(adapters: RecoveryWalletSource, observations
   return (wallet, kind, binding = { kind: 'capability' }) => {
     const selected = selectLookup(source, wallet, binding);
     if (selected.status === 'unavailable') return { available: false, lookupUnavailable: selected.reason };
-    const { chain, target } = selected;
+    if (selected.status === 'blocked') return { available: false };
+    const { value: chain } = selected;
     const capable = supportsRecovery(chain, kind);
     if (binding.kind === 'capability') return { available: capable };
     const observed = source.observations.last(chain);
-    return { available: capable && !!target && (target.expectedChainId === undefined || observed === undefined
-      || observed === target.expectedChainId) };
+    return { available: capable && (selected.expectedChainId === undefined || observed === undefined
+      || observed === selected.expectedChainId) };
   };
 }
 
@@ -285,8 +280,8 @@ export function createChainProofResolver(
   return async (recorded, options) => {
     const selected = selectLookup(source, recorded.walletId, undefined, recorded);
     if (selected.status === 'unavailable') return { status: 'inconclusive', lookupUnavailable: selected.reason };
-    const target = await validateRecoveryTarget(source, selected.chain, selected.target, recorded, options?.signal);
-    if (target.status === 'unavailable') return { status: 'inconclusive', lookupUnavailable: target.reason };
+    if (selected.status === 'blocked') return { status: 'inconclusive' };
+    const target = await validateRecoveryTarget(source, selected, recorded, options?.signal);
     if (target.status !== 'ready') return target.status === 'outage'
       ? { status: 'inconclusive', reason: 'rpc-unavailable' } : { status: 'inconclusive' };
     const { lookup, chain } = target;
@@ -564,7 +559,7 @@ async function mapConfirmedPublishToLiftRecovery(
   chain: ChainAdapter,
   options?: { readonly signal?: AbortSignal },
 ): Promise<AsyncLiftPublisherRecoveryResult | null> {
-  const knowledgeAssetsContract = await recoveryStorageAddress(chain, publish);
+  const knowledgeAssetsContract = canonicalReceipt?.knowledgeAssetsContract ?? await recoveryStorageAddress(chain, publish);
   if (!knowledgeAssetsContract) return null;
   const recovery = mapOnChainPublishResultToLiftRecovery(
     publish,
@@ -660,6 +655,7 @@ function projectCanonicalCreateEvidence(
     startKAId: receipt.startKAId.toString() as `${bigint}`,
     endKAId: receipt.endKAId.toString() as `${bigint}`,
     knowledgeAssetsContract: contract,
+    ...(receipt.knowledgeAssetsContract || publish.knowledgeAssetsContract ? { receiptEmitter: contract } : {}),
     chainId,
   };
 }

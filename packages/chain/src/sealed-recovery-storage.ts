@@ -37,7 +37,15 @@ async function stableStorage(
   provider: JsonRpcProvider, hubAddress: string, lifecycle: string, height: number, hash: string, index?: number,
 ): Promise<string | undefined> {
   if (height < 1 || getAddress(lifecycle) === ZeroAddress) return;
-  const deployment = new Contract(lifecycle, ['function knowledgeAssetsStorage() view returns (address)'], provider);
+  const deployment = new Contract(lifecycle, [
+    'function knowledgeAssetsStorage() view returns (address)', 'function hub() view returns (address)',
+  ], provider);
+  // The active node configuration may now name a different Hub. Its logs
+  // cannot rule out a round trip in the lifecycle's historical deployment.
+  const [priorHub, receiptHub] = await Promise.all([
+    deployment.hub({ blockTag: height - 1 }), deployment.hub({ blockTag: height }),
+  ]);
+  if (getAddress(priorHub) !== getAddress(hubAddress) || getAddress(receiptHub) !== getAddress(hubAddress)) return;
   const [before, after, logs] = await Promise.all([
     deployment.knowledgeAssetsStorage({ blockTag: height - 1 }),
     deployment.knowledgeAssetsStorage({ blockTag: height }),

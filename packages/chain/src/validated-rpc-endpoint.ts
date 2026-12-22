@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { numericChainIdOf } from './configured-chain-id.js';
 import type { JsonRpcProvider } from 'ethers';
 import { AbortableKeyedSingleFlight } from './keyed-ttl-single-flight-cache.js';
 import { CONFIGURED_CHAIN_ID_VALIDATION_TIMEOUT_MS } from './evm-adapter-constants.js';
@@ -9,6 +10,16 @@ import {
 
 import { validateSealedEndpoint } from './sealed-endpoint-validation.js';
 export { SealedEndpointMismatch } from './sealed-endpoint-validation.js';
+
+/** The request's sealed identity is checked by providerForRequest. Without
+ * that context, snapshot reads still need the adapter's configured identity. */
+export async function matchesSnapshotEndpoint(provider: JsonRpcProvider, chainId: string, sealed: boolean) {
+  if (activeRpcRequestContext().expectedChainId !== undefined) return true;
+  const expected = numericChainIdOf(chainId);
+  if (expected === undefined) return true;
+  const actual = sealed ? await provider.send('eth_chainId', []) : (await provider.getNetwork()).chainId;
+  return BigInt(actual) === expected;
+}
 
 export interface RpcEndpoint {
   readonly rpcUrl: string;
