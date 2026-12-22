@@ -99,7 +99,11 @@ it('skips graph-owned recovery before candidate setup when the catalog refuses l
     });
     expect(catalog).toHaveBeenCalledWith('catalog-cg');
     expect(recovery).toMatchObject({ outcome: 'no-progress', slices: 0, peerResults: [],
-      result: { notAttempted: true, insertedTriples: 0, complete: false } });
+      result: { notAttempted: 'catalog-authoritative', insertedTriples: 0, complete: false } });
+    expect(await agent.syncFromPeerDetailed(candidate, ['catalog-cg'])).toMatchObject({
+      notAttempted: 'catalog-authoritative', insertedTriples: 0, complete: false,
+    });
+    expect(await agent.syncFromPeerDetailed(candidate, [])).toMatchObject({ notAttempted: true });
     expect(admit).not.toHaveBeenCalled();
     expect(round).not.toHaveBeenCalled();
   } finally {

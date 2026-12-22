@@ -383,6 +383,7 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
     // A peer left answering in the background asks the host for nothing more.
     const ask = <T>(method: string, ...args: unknown[]): Promise<T> => (leftRounds.has(peerId)
       ? Promise.reject(new Error('left to finish in the background')) : invoke<T>(method, ...args));
+    let deferredDurable: CatchupDurableResult | undefined;
     const syncDurable = (
       { priority, source }: CatchupPlaneContext,
     ): Promise<CatchupDurableResult | NotAttemptedPlane> =>
@@ -393,7 +394,11 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
         priority,
         source,
       )
-        .catch(() => createFailedPeerDurableSyncResult()));
+        .catch(() => createFailedPeerDurableSyncResult())).then(answer => {
+          if (!isCatchupPlaneNotAttempted(answer) && answer.deferredBackpressure &&
+            classifyCatchupPlane(answer, false)?.responded) deferredDurable = { ...answer, complete: false };
+          return answer;
+        });
     let deferredShared: CatchupSharedMemoryPlane | undefined;
     const syncSharedMemory = (
       { priority, source }: CatchupPlaneContext,
@@ -499,7 +504,9 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
       peerId,
       fromDurableAuthority,
       fromSharedMemoryAuthority,
-      durable: attemptedPlane(round.durable),
+      // The refusal stops the policy loop. An earlier reply is still evidence,
+      // with its deferral intact so it cannot establish clean readiness.
+      durable: attemptedPlane(round.durable) ?? deferredDurable ?? null,
       shared: attemptedPlane(round.shared),
     };
   };

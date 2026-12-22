@@ -4974,6 +4974,13 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       && await this.rfc64PrivateRootSwmOnLegacyLaneV1(contextGraphId) === true;
   }
 
+  async durableSyncRefusalV1(this: DKGAgent, contextGraphId: string): Promise<DurableSyncResult['notAttempted']> {
+    if (!durableSyncEnabled(this.config)) return 'durable-disabled';
+    const canUse = this.canUseLegacyDurableSyncForContextGraphV1
+      ?? LifecycleSyncMethods.prototype.canUseLegacyDurableSyncForContextGraphV1;
+    return await canUse.call(this, contextGraphId) ? undefined : 'catalog-authoritative';
+  }
+
   async syncFromPeerDetailed(this: DKGAgent,
     remotePeerId: string,
     contextGraphIds: string[],
@@ -4990,18 +4997,13 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       return skippedDurableSync('durable-disabled');
     }
     const requestedContextGraphCount = contextGraphIds.length;
-    const legacyDurableAllowed = await Promise.all(contextGraphIds.map((contextGraphId) =>
-      LifecycleSyncMethods.prototype.canUseLegacyDurableSyncForContextGraphV1.call(
-        this, contextGraphId,
-      )));
-    contextGraphIds = contextGraphIds.filter((_, index) => legacyDurableAllowed[index]);
+    const refusals = await Promise.all(contextGraphIds.map(id =>
+      LifecycleSyncMethods.prototype.durableSyncRefusalV1.call(this, id)));
+    contextGraphIds = contextGraphIds.filter((_, index) => !refusals[index]);
     if (contextGraphIds.length !== requestedContextGraphCount) {
-      this.log.debug(
-        ctx,
-        `Skipped ${requestedContextGraphCount - contextGraphIds.length} catalog-authoritative CG(s) from legacy durable sync`,
-      );
+      this.log.debug(ctx, `Skipped ${requestedContextGraphCount - contextGraphIds.length} CG(s) from legacy durable sync`);
     }
-    if (contextGraphIds.length === 0) return skippedDurableSync(true);
+    if (!contextGraphIds.length) return skippedDurableSync(refusals[0] ?? true);
     // OT-RFC-59 — peel off the public CGs this peer serves via the O(delta) changelog
     // lane; the rest fall through to the legacy full-scan lane below. STRICTLY ADDITIVE:
     // gated on this node's `store.changelog` flag, and ANY failure returns every CG to
@@ -6592,10 +6594,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         isSyncCapable: (peerId) => this.waitForSyncProtocol({
           toString: () => peerId,
         }),
-        graphRoundRefusal: async () => {
-          if (!durableSyncEnabled(this.config)) return 'durable-disabled';
-          return await this.canUseLegacyDurableSyncForContextGraphV1(contextGraphId) ? undefined : true;
-        },
+        graphRoundRefusal: () => LifecycleSyncMethods.prototype.durableSyncRefusalV1.call(this, contextGraphId),
         executeSlice: async (peerId, recovery) => {
           return this.runGraphOwnedDurableRecoveryRound({ ctx, remotePeerId: peerId, contextGraphId,
             recovery,
@@ -6999,9 +6998,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       // or cleanly completed empty. Empty responses still count as a
       // legitimate host response, but a no-progress timeout must not make the
       // subscribe/VM catch-up path report a successful peer.
-      const attempted = r.durable?.notAttempted ? undefined : r.durable;
-      const durable = attempted ?? createIncompleteDurableSyncResult();
-      const durablePlane = classifyCatchupPlane(attempted, durable.complete);
+      const durable = r.durable;
+      const durablePlane = classifyCatchupPlane(durable, durable?.complete);
       const verdict = catchupPeerVerdict(durablePlane, classifyCatchupPlane(r.shared));
       if (r.shared) sharedRounds.fold(remotePeerId, r.shared);
       // Readiness is a per-plane, per-peer proof. Keep aggregate failures in
@@ -7011,14 +7009,17 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       // against promoting a partially inserted, subsequently timed-out round.
       // A plane deferred by local admission pressure did not complete, so it
       // cannot stand as readiness evidence either.
-      if (durablePlane?.progress.completedReadinessCleanly) {
+      deferredBackpressure += r.shared?.deferredBackpressure ?? 0;
+      if (verdict.denied) accessDeniedPeers.add(remotePeerId);
+      if (verdict.responded) peersResponded.add(remotePeerId);
+      if (verdict.succeeded) peersSucceeded.add(remotePeerId);
+      if (!durablePlane || !durable) continue;
+      if (durablePlane.progress.completedReadinessCleanly) {
         cleanDurableDataSynced += durable.insertedDataTriples;
         cleanDurablePrivateOnlyCompletions +=
           durablePlane.progress.hasVerifiedPrivateOnlyResponse ? 1 : 0;
         cleanDurableHeldAssets += durable.verifiedHeldAssets ?? 0;
       }
-      if (verdict.responded) peersResponded.add(remotePeerId);
-      if (verdict.succeeded) peersSucceeded.add(remotePeerId);
       dataSynced += durable.insertedDataTriples;
       diagnostics.durable.fetchedMetaTriples += durable.fetchedMetaTriples;
       diagnostics.durable.fetchedDataTriples += durable.fetchedDataTriples;
@@ -7040,8 +7041,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       diagnostics.durable.deferredBackpressure = (diagnostics.durable.deferredBackpressure ?? 0)
         + (durable.deferredBackpressure ?? 0);
       deferredBackpressure += durable.deferredBackpressure ?? 0;
-      deferredBackpressure += r.shared?.deferredBackpressure ?? 0;
-      if (verdict.denied) accessDeniedPeers.add(remotePeerId);
+
     }
 
     const accumulateContinuationShared = (

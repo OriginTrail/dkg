@@ -19,7 +19,7 @@ import type { CatchupPlaneNotAttempted } from './catchup-runner.js';
  * verified from it.
  */
 export interface CatchupPlanesNotAttempted {
-  readonly durable?: 'catalog-owned';
+  readonly durable?: 'catalog-owned' | 'disabled';
 }
 
 /**
@@ -62,7 +62,7 @@ export function durableWorkerReply(result: DurableSyncResult): DurableReply {
   const { notAttempted, ...answer } = result;
   if (!notAttempted) return answer;
   return { kind: 'catchup-plane-not-attempted',
-    reason: notAttempted === 'durable-disabled' ? 'durable-disabled' : 'durable-skipped' };
+    reason: notAttempted === true ? 'durable-skipped' : notAttempted };
 }
 
 /** The host's refusal of a durable request (`isCatchupPlaneNotAttempted`). */
@@ -79,6 +79,7 @@ function isRefusal(answer: DurableReply): answer is CatchupPlaneNotAttempted {
 export class CatchupDurableRequests {
   #refusedAsCatalogAuthoritative = 0;
   #disabled = false;
+  #skipped = false;
 
   #attempted = 0;
 
@@ -116,6 +117,7 @@ export class CatchupDurableRequests {
   record(reply: DurableReply): DurableReply {
     if (isRefusal(reply)) {
       if (reply.reason === 'durable-disabled') this.#disabled = true;
+      if (reply.reason === 'durable-skipped') this.#skipped = true;
       if (reply.reason === 'catalog-authoritative') this.#refusedAsCatalogAuthoritative += 1;
       return reply;
     }
@@ -132,12 +134,13 @@ export class CatchupDurableRequests {
    */
   async report(
     catalogOwns: () => Promise<unknown>,
-  ): Promise<{ planesNotAttempted?: CatchupPlanesNotAttempted; durableSyncDisabled?: true }> {
+  ): Promise<{ planesNotAttempted?: CatchupPlanesNotAttempted }> {
     if (this.#attempted > 0) return {};
     if (this.#refusedAsCatalogAuthoritative > 0
       && await catalogOwns().then(answer => answer === true, () => false)) {
       return { planesNotAttempted: { durable: 'catalog-owned' } };
     }
-    return this.#disabled ? { durableSyncDisabled: true } : {};
+    return this.#disabled && !this.#skipped && !this.#refusedAsCatalogAuthoritative
+      ? { planesNotAttempted: { durable: 'disabled' } } : {};
   }
 }

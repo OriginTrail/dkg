@@ -455,7 +455,7 @@ function selectCatchupTerminalStatus(input: {
     };
   }
 
-  if (input.registration !== 'unregistered' && result.durableSyncDisabled && (!readiness || readiness.planeReadiness.missingRequestedDurable)
+  if (input.registration !== 'unregistered' && result.planesNotAttempted?.durable === 'disabled' && (!readiness || readiness.planeReadiness.missingRequestedDurable)
     && !input.includeSharedMemory) {
     return {
       jobStatus: 'failed',

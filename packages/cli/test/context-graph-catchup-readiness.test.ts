@@ -84,7 +84,7 @@ describe('context graph catch-up readiness classification', () => {
   });
 
   it('keeps independent readiness when only peer transfers are disabled', () => {
-    const disabled = { ...catchupReadinessResult(), durableSyncDisabled: true as const };
+    const disabled = { ...catchupReadinessResult(), planesNotAttempted: { durable: 'disabled' as const } };
     const proven = classifyContextGraphCatchupReadiness({
       result: disabled, includeSharedMemory: false, readinessBeforeCatchup,
       inspection: { kind: 'current', metadata: { kind: 'confirmed', accessPolicy: 'private' }, authority: { outcome: 'allowed' } },
@@ -93,7 +93,7 @@ describe('context graph catch-up readiness classification', () => {
     expect(proven).toMatchObject({ jobStatus: 'done', statePatch: { synced: true }, readinessPatch: { durableVerified: true } });
     expect(proven.error).toBeUndefined();
     const shared = classifyContextGraphCatchupReadiness({
-      result: { ...swmOnlyResult(), durableSyncDisabled: true }, includeSharedMemory: true, readinessBeforeCatchup,
+      result: { ...swmOnlyResult(), planesNotAttempted: { durable: 'disabled' } }, includeSharedMemory: true, readinessBeforeCatchup,
       inspection: { kind: 'current', metadata: { kind: 'confirmed', accessPolicy: 'public' }, authority: { outcome: 'allowed' } },
     });
     expect(shared).toMatchObject({ readinessPatch: { durableVerified: false, sharedMemoryVerified: true } });
@@ -1259,6 +1259,23 @@ describe('catch-up terminal status through the bridge and worker', () => {
     })
   );
 
+  it.each(['graph', 'peer'])('preserves earlier %s progress when catalog authority refuses a retry', async owner => {
+    const durable = vi.fn()
+      .mockResolvedValueOnce({ ...createIncompleteDurableSyncResult(), deferredBackpressure: 1,
+        bytesReceived: 80, checkpointAdvances: 1, insertedDataTriples: 3 })
+      .mockResolvedValue(skippedDurableSync('catalog-authoritative'));
+    const { agent } = nodeAgent({
+      isPrivate: false, peers: ['peer'], legacySyncAllowed: true, selectedLane: { lane: null, active: false }, durable,
+    });
+    if (owner === 'peer') Object.assign(agent, { syncDurableRecoveryContextGraph: undefined, syncFromPeerDetailed: durable });
+    const result = await runCatchupThroughBridge(agent, { contextGraphId: CG, includeSharedMemory: false });
+    expect(durable).toHaveBeenCalledTimes(2);
+    expect(result).toMatchObject({ peersResponded: 1, peersSucceeded: 0, dataSynced: 3,
+      diagnostics: { durable: { bytesReceived: 80, checkpointAdvances: 1, insertedDataTriples: 3 } } });
+    expect(result.planesNotAttempted).toBeUndefined();
+    expect(result.cleanPlaneCompletions?.durable.verifiedDataPeers).toBe(0);
+  });
+
   it.each(['graph', 'peer'])('keeps a generic %s lane refusal distinct from disabled and incomplete work', async owner => {
     for (const skipped of [true, false]) {
       const durable = vi.fn(async () => skipped ? skippedDurableSync(true)
@@ -1271,7 +1288,6 @@ describe('catch-up terminal status through the bridge and worker', () => {
       expect(durable).toHaveBeenCalled();
       expect(result.peersResponded).toBe(skipped ? 0 : owner === 'peer' ? PEERS.length : 1);
       expect(result.peersSucceeded).toBe(0);
-      expect(result.durableSyncDisabled).toBeUndefined();
       expect(result.planesNotAttempted).toBeUndefined();
     }
   });
@@ -1285,7 +1301,7 @@ describe('catch-up terminal status through the bridge and worker', () => {
     });
     const result = await runCatchupThroughBridge(agent, { contextGraphId: CG, includeSharedMemory: true });
     expect(calls.ordinarySharedMemory).toBe(1);
-    expect(result).toMatchObject({ durableSyncDisabled: true, peersResponded: 1, peersSucceeded: 0 });
+    expect(result).toMatchObject({ planesNotAttempted: { durable: 'disabled' }, peersResponded: 1, peersSucceeded: 0 });
   });
 
   it('credits verified shared memory independently while durable recovery is disabled', async () => {
@@ -1302,7 +1318,7 @@ describe('catch-up terminal status through the bridge and worker', () => {
       }),
     });
     const result = await runCatchupThroughBridge(agent, { contextGraphId: CG, includeSharedMemory: true });
-    expect(result).toMatchObject({ durableSyncDisabled: true, peersResponded: 1, peersSucceeded: 1, sharedMemorySynced: 4 });
+    expect(result).toMatchObject({ planesNotAttempted: { durable: 'disabled' }, peersResponded: 1, peersSucceeded: 1, sharedMemorySynced: 4 });
     expect(classify(result, true).readinessPatch).toMatchObject({ durableVerified: false, sharedMemoryVerified: true });
   });
 
@@ -1319,8 +1335,7 @@ describe('catch-up terminal status through the bridge and worker', () => {
     const attempts = owner === 'graph' ? 1 : PEERS.length;
     expect(disabled).toHaveBeenCalledTimes(attempts);
     expect(result).toMatchObject({ peersTried: attempts, peersResponded: 0, peersSucceeded: 0 });
-    expect(result.planesNotAttempted).toBeUndefined();
-    expect(result.durableSyncDisabled).toBe(true);
+    expect(result.planesNotAttempted).toEqual({ durable: 'disabled' });
     expect(result.cleanPlaneCompletions?.durable).toEqual({
       verifiedDataPeers: 0, verifiedPrivateOnlyPeers: 0, emptyPeers: 0, authorityEmptyPeers: 0,
     });

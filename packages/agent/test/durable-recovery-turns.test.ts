@@ -719,6 +719,33 @@ describe('durable recovery under local backpressure', () => {
     expect(execution.result.bytesReceived).toBe(prior ? 29 : 0);
   });
 
+  it.each([1, 2])('stops while graph eligibility lookup %i is pending', async lookup => {
+    const runner = new DurableRecoveryRunner({ turns: new DurableRecoveryTurns(manualClock().clock) });
+    const entered = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    const discover = vi.fn(async () => undefined);
+    const executeSlice = vi.fn(async (): Promise<never> => { throw new Error('unexpected slice'); });
+    let running = true;
+    let checks = 0;
+    const result = runner.run({ contextGraphId: 'g', dependencies: {
+      checkpointStore: new MemorySyncCheckpointStore(), isRunning: () => running, resolvePreferredPeerId: discover,
+      connectRequestedPeer: async () => {}, primeConnections: async () => {}, liveConnectionPeerIds: () => PEERS,
+      admitPeer: async () => true, isPrivateContextGraph: async () => false, orderPeerIds: ids => [...ids],
+      isSyncCapable: async () => true, executeSlice,
+      graphRoundRefusal: async () => {
+        if (++checks === lookup) { entered.resolve(); await gate.promise; }
+        return undefined;
+      },
+      logDebug: () => {}, logInfo: () => {}, logWarn: vi.fn(),
+    } });
+    await entered.promise;
+    running = false;
+    gate.resolve();
+    expect(await result).toMatchObject({ slices: 0, peerResults: [], result: { notAttempted: true } });
+    expect(discover).toHaveBeenCalledTimes(lookup - 1);
+    expect(executeSlice).not.toHaveBeenCalled();
+  });
+
   it('reads a deferral from the slice\'s admission, not from its diagnostics', async () => {
     const runner = new DurableRecoveryRunner({ turns: new DurableRecoveryTurns(manualClock().clock) });
     const slices: DurableRecoverySlice[] = [

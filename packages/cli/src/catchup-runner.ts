@@ -90,7 +90,6 @@ export interface CatchupJobResult {
   };
   /** Requested planes no peer was asked for; see `CatchupPlanesNotAttempted`. */
   planesNotAttempted?: CatchupPlanesNotAttempted;
-  durableSyncDisabled?: true;
   diagnostics?: {
     noProtocolPeers: number;
     durable: {
@@ -809,7 +808,8 @@ class WorkerCatchupRunner implements CatchupRunner {
         const [peerId, contextGraphId, priority, source] = args as [
           string, string, number | undefined, unknown,
         ];
-        if (!(await legacyDurableSyncAllowed(agent, contextGraphId))) {
+        // Older agents lack a typed refusal. Current agents check at dispatch.
+        if (!agent.durableSyncRefusalV1 && !(await legacyDurableSyncAllowed(agent, contextGraphId))) {
           return this.durableNotAttempted(contextGraphId);
         }
         const result = await agent.syncFromPeerDetailed(
@@ -833,7 +833,8 @@ class WorkerCatchupRunner implements CatchupRunner {
       }
       case 'syncDurableRecovery': {
         const [peerId, contextGraphId] = args as [string, string];
-        if (!(await legacyDurableSyncAllowed(agent, contextGraphId))) {
+        // Older agents lack a typed refusal. Current agents check at dispatch.
+        if (!agent.durableSyncRefusalV1 && !(await legacyDurableSyncAllowed(agent, contextGraphId))) {
           return this.durableNotAttempted(contextGraphId);
         }
         const recovery = await this.agent.syncDurableRecoveryContextGraph(contextGraphId, {

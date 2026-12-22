@@ -1189,7 +1189,7 @@ export interface DurableSyncCounters extends DurableSyncDiagnostics {
 export interface DurableSyncResult extends DurableSyncCounters {
   complete: boolean;
   /** A local refusal has zero counters and carries no evidence of a peer response. */
-  notAttempted?: true | 'durable-disabled';
+  notAttempted?: true | 'durable-disabled' | 'catalog-authoritative';
 }
 
 // ── DKGAgent configuration ──────────────────────────────────────────
