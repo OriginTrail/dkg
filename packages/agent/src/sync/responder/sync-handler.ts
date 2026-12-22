@@ -57,8 +57,8 @@ import {
 import { resolveSyncResponderRequestProfile } from './page-framing-policy.js';
 import { createBoundedExactAssetExportCache, type ExactAssetExportLease, type ExactAssetExportCache } from './exact-asset-export-cache.js';
 import { createResponderDurableMetaPlanMemo } from './durable-meta-plan.js';
-import { encodeSyncRefusal, type SyncNotServable } from '../not-servable.js';
-import { createSyncResponderCooling } from './serve-cooling.js';
+import { encodeSyncRefusal } from '../not-servable.js';
+import { createSyncResponderCooling, SyncCoolingFailure } from './serve-cooling.js';
 import { raceAgainstAbort, throwIfAborted } from './responder-row-page.js';
 import { encodeResolvedExactSyncResponse } from '../wire-compression.js';
 
@@ -974,12 +974,11 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): { closeA
     };
 
     const plane: SyncResponderPlane = isWorkspace ? 'shared-memory' : 'durable';
-    let refusal: SyncNotServable | undefined;
     const serveCooled = (authDurationMs: number) => cooling.run({
       contextGraphId, plane, phase,
       selection: assetUals !== undefined ? `exact:${assetSelectionKey}` : sinceBatchId == null ? 'full' : 'delta',
       stage: offset > 0 && request.syncSessionId ? 'continuation' : 'start',
-    }, (reportDetachedFailure) => serveAuthorizedStage(authDurationMs, reportDetachedFailure), reply => { refusal = reply; });
+    }, (reportDetachedFailure) => serveAuthorizedStage(authDurationMs, reportDetachedFailure));
     const preAuthorizationScheduling: SyncResponderScheduling = {
       plane,
       lane: 'pre_authorization',
@@ -1036,12 +1035,13 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): { closeA
       const guarded = guardSyncResponseBytes(res);
       getMetrics().syncResponseTotal.add(1, { outcome: 'ok' });
       return guarded;
-    }).catch((err) => {
-      if (request.refusalV1 === true && refusal) {
+    }).catch((failure) => {
+      const err = failure instanceof SyncCoolingFailure ? failure.cause : failure;
+      if (request.refusalV1 === true && failure instanceof SyncCoolingFailure) {
         const outcome = err instanceof SyncResponderBusyError ? 'busy' : 'error';
         getMetrics().syncResponseTotal.add(1, { outcome });
         span.setAttribute('dkg.sync_response_outcome', outcome);
-        return encodeSyncRefusal(refusal);
+        return encodeSyncRefusal(failure.refusal);
       }
       if (err instanceof SyncResponderBusyError) {
         getMetrics().syncResponseTotal.add(1, { outcome: 'busy' });

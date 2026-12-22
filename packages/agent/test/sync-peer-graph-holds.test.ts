@@ -4,7 +4,7 @@ import { formatSyncNotServable, readSyncNotServableReply } from '../src/sync/not
 import { sendSyncRequest } from '../src/p2p/sync-transport.js';
 import {
   describeSyncPeerGraphHold,
-  observeSyncPageFetch,
+  trackSyncWalk,
   syncPeerGraphHoldScope,
   syncPeerGraphHoldsFor,
   SyncPeerGraphHeldError,
@@ -30,6 +30,15 @@ function holds(random = 0) {
   let now = 5_000_000;
   const ledger = new SyncPeerGraphHolds({ now: () => now, random: () => random });
   return { ledger, now: () => now, advance: (ms: number) => { now += ms; } };
+}
+
+function observeSyncPageFetch(
+  ledger: SyncPeerGraphHolds, fetch: { peerId: string; contextGraphId: string; scope: string | undefined },
+  promise: Promise<{ completed: boolean }>, report: (hold: SyncPeerGraphHold) => void,
+) {
+  return trackSyncWalk(ledger, fetch.peerId, fetch.contextGraphId, {
+    includeSharedMemory: fetch.scope === undefined, phase: fetch.scope ?? 'meta',
+  }, report).observe(promise);
 }
 
 describe('per-peer graph holds', () => {
@@ -222,7 +231,7 @@ describe('page fetch outcomes feed the holds', () => {
     const scope = 'data from a batch id';
     const observe = (walk: string, remaining: number, hint: number | null = 60_000) => ledger.refused(
       PEER, 'big', walk, { reason: 'store-deadline', ...(hint !== null && { retryAfterMs: hint }) },
-      true, walk === scope, now() + remaining,
+      { stage: 'continuation', probeUntil: walk === scope ? now() + remaining : undefined },
     );
     await observe('data', 600_000);
     expect(ledger.current(PEER, 'big', 'data')?.heldUntil).toBe(now() + 600_000);

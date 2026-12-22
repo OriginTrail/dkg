@@ -176,7 +176,7 @@ import {
   type SyncPageResult,
 } from './sync/requester/page-fetch.js';
 import {
-  describeSyncPeerGraphHold, observeSyncPageFetch, trackSyncWalk, syncPeerGraphHoldsFor, SyncPeerGraphHeldError,
+  describeSyncPeerGraphHold, trackSyncWalk, syncPeerGraphHoldsFor,
 } from './sync/requester/peer-graph-holds.js';
 import { sharedMemoryPeerDeliveriesFor } from './sync/shared-memory-peer-deliveries.js';
 import {
@@ -5615,7 +5615,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     const holds = syncPeerGraphHoldsFor(this);
     const report = (hold: Parameters<typeof describeSyncPeerGraphHold>[0]) => this.log.warn(ctx, describeSyncPeerGraphHold(hold));
     const walk = trackSyncWalk(holds, remotePeerId, contextGraphId, { includeSharedMemory, phase, assetUals, recovery, sinceBatchId }, report);
-    if (walk.heldAtStart) return Promise.reject(new SyncPeerGraphHeldError(walk.heldAtStart));
+    if (walk.heldAtStart) return Promise.reject(walk.heldAtStart);
     const effectiveWorkAdmission = workAdmission ?? composeSyncWorkAdmission({
       deadline,
       fetchSharingIdentity: defaultPageFetchSharingIdentity,
@@ -5803,7 +5803,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // Observing it keeps that from becoming unhandled while failures still
     // reach active waiters through the original promise; a peer that could not
     // serve a whole-graph durable fetch is held for it.
-    void observeSyncPageFetch(holds, walk, sharedFetch, report);
+    void walk.observe(sharedFetch);
     entry = { promise: sharedFetch, controller, waiters: 0, ownerSource: pageFetchSource };
     if (coalescingKey && fetchSharingIdentity) {
       coalescingLane = inFlight.get(fetchSharingIdentity);

@@ -184,6 +184,8 @@ function createResponderSessionId(includeSharedMemory: boolean, phase: SyncPhase
 }
 
 interface SyncPageResultFields {
+  /** Continuation suppressed locally. Its accepted prefix can still settle. */
+  heldContinuation?: true;
   quads: Quad[];
   /** Absolute raw responder row coordinate for every retained quad. */
   quadRawOffsets?: number[];
@@ -226,9 +228,9 @@ export interface SyncPageProgress {
 function acceptedIncompletePrefixResult(
   result: SyncPageResultFields,
 ): SyncPageResult {
-  return {
-    ...result, completed: false, timedOut: true,
-  };
+  return result.heldContinuation
+    ? { ...result, completed: false, timedOut: false }
+    : { ...result, completed: false, timedOut: true };
 }
 
 type SyncAdmissionTerminalOutcome = Extract<
@@ -835,7 +837,8 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     }
     : send;
 
-  let probeUntil: number | undefined;
+  // The checkpoint stores send-based expiry. Leave one second for dispatch.
+  const probeUntil = () => responderSession && responderSession.expiresAt - 1_000;
   const requestPage = async (
     requestOffset: number,
     selectPageSize: () => number,
@@ -891,15 +894,15 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
       },
       onRetry,
     });
-    const bytes = await (params.pageHold ? params.pageHold(requestOffset, probeUntil, sendPage) : sendPage());
+    const bytes = await (params.pageHold ? params.pageHold(requestOffset, probeUntil(), sendPage) : sendPage());
     if (decodedBody === undefined) {
       throw new Error('Sync response validator did not decode the accepted page');
     }
-    // Prime and regular pages renew locally on receipt. Bound probes by the
-    // earlier send time, allowing a second for dispatch before peer expiry.
+    // Persist the conservative expiry itself so a resumed walk has the same
+    // probe window, even before it receives its first successful response.
     if (responderSession) {
-      responderSession.expiresAt = Date.now() + DURABLE_DATA_SYNC_SESSION_TTL_MS;
-      probeUntil = sentAt + DURABLE_DATA_SYNC_SESSION_TTL_MS - 1_000;
+      const base = sinceBatchId !== undefined && phase === 'data' ? sentAt : Date.now();
+      responderSession.expiresAt = base + DURABLE_DATA_SYNC_SESSION_TTL_MS;
     }
     return { bytes, body: decodedBody };
   };
@@ -1157,46 +1160,16 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
         checkpointStore.delete(checkpointKey);
       }
     } else if (usesPageSession && responderSession && !recovery && !denied) {
-      if (resumedFromOffset > 0 && responsePages === 0
-        && (responderSessionNeedsPriming || (!(err instanceof SyncPeerGraphHeldError) && !readSyncNotServableReply(err)))) {
-        // R1 fix (2026-07-07 sync storm). This round RESUMED a saved session at
-        // offset>0 and then aborted. The responder supersedes any resume whose
-        // session token it no longer holds (a concurrent flow to the same
-        // peer+CG+phase rotated it), throwing "session superseded" — but that
-        // message never survives the router's stream.abort, so from here a
-        // supersede is indistinguishable from a plain mid-stream transport
-        // drop. Re-saving is a trap in BOTH readings: the retry resumes at
-        // offset>0 with a session id the responder won't honour (offset>0 +
-        // non-active token => it supersedes AGAIN), looping for the full
-        // session TTL (~10 min) while peer backoff compounds. When the offset
-        // is bound to a canonical verified-prefix digest, drop only the token:
-        // the next retry mints a fresh id, primes it at offset zero, then jumps
-        // back to the proven boundary. Legacy/custom stores without that proof
-        // still drop both halves and restart at zero. A FRESH round
-        // (resumedFromOffset === 0)
-        // that merely advanced then blipped is NOT dropped: its resume is
-        // likely valid, and a supersede there just costs one wasted resume
-        // attempt before this branch catches it next round. Precise
-        // per-supersede handling that never loses resume is the
-        // in-band-sentinel follow-up. This inference is valid only when the
-        // responder accepted ZERO pages in this round. Once at least one page
-        // has succeeded, the responder demonstrably accepted this exact token;
-        // a later stream/dial failure is therefore safe to retry from the last
-        // previously certified checkpoint. At worst, a concurrent supersession
-        // after that accepted page costs one extra retry: its zero-page failure
-        // reaches this branch and then rotates the session safely.
-        if (responderSessionLossCleanup === 'clear-session') {
-          forgetUnfinishedSyncResponderSession(checkpointStore, checkpointKey);
-        } else {
-          unfinishedSyncResponderSessions.delete(checkpointKey);
-          checkpointStore.delete(checkpointKey);
-        }
+      // A reset before the first resumed page may hide a superseded token.
+      // A local hold or an explicit refusal carries no such evidence.
+      const refusal = err instanceof SyncPeerGraphHeldError || readSyncNotServableReply(err) !== null;
+      const rotate = resumedFromOffset > 0 && responsePages === 0 && (responderSessionNeedsPriming || !refusal);
+      if (!rotate) retainResponderSession();
+      else if (responderSessionLossCleanup === 'clear-session') {
+        forgetUnfinishedSyncResponderSession(checkpointStore, checkpointKey);
       } else {
-        // Fresh round, or a resumed round that demonstrably delivered at least
-        // one page with this token: keep the session so a retry can resume from
-        // the last certified checkpoint. Recovery never persists a responder
-        // session to resume (see the timeout branch below + Codex #1173).
-        retainResponderSession();
+        unfinishedSyncResponderSessions.delete(checkpointKey);
+        checkpointStore.delete(checkpointKey);
       }
     }
     if (
@@ -1232,8 +1205,10 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
         ctx,
         `Durable data transport interrupted after ${allQuads.length} accepted triples for "${contextGraphId}"; returning a verifiable prefix at raw offset ${offset}`,
       );
-      phaseTelemetry.finish('timed_out', allQuads.length);
+      const held = err instanceof SyncPeerGraphHeldError;
+      phaseTelemetry.finish(held ? 'local_yield' : 'timed_out', allQuads.length);
       return acceptedIncompletePrefixResult({
+        ...(held ? { heldContinuation: true } : {}),
         quads: allQuads,
         ...(hasCompleteQuadRawOffsetMapping
           ? { quadRawOffsets: allQuadRawOffsets }

@@ -41,6 +41,9 @@ export function syncPeerGraphHoldScope(fetch: {
   };
 }
 
+type HoldStage = { stage: 'walk' | 'start' } | { stage: 'continuation'; probeUntil?: number };
+type HoldOperation = { peerId: string; contextGraphId: string; scope: string } & HoldStage;
+
 /**
  * Which graphs this node should not ask which peers for, for now.
  *
@@ -91,9 +94,9 @@ export class SyncPeerGraphHolds {
     contextGraphId: string,
     scope: string,
     reply: SyncNotServable,
-    continuation = false, batchData = false, resumeUntil?: number,
+    operation: HoldStage = { stage: 'walk' },
   ): SyncPeerGraphHold | undefined {
-    const key = this.key(peerId, contextGraphId, scope, continuation);
+    const key = this.key(peerId, contextGraphId, scope, operation.stage === 'continuation');
     const at = this.now();
     const previous = this.entries.get(key);
     if (previous && at < previous.heldUntil) return undefined;
@@ -104,8 +107,8 @@ export class SyncPeerGraphHolds {
     // A delta walk has only its expiring responder token to resume from.
     // Give a progressing walk one early probe. Repeated refusals back off normally.
     const hint = reply.retryAfterMs ?? 0;
-    const probe = resumeUntil !== undefined && at + hint < resumeUntil
-      && batchData && continuation && !previous && hint > 0 && hint < own;
+    const probe = operation.stage === 'continuation' && operation.probeUntil !== undefined
+      && at + hint < operation.probeUntil && !previous && hint > 0 && hint < own;
     const period = probe ? hint : Math.min(Math.max(own, hint), this.maxMs);
     const hold: SyncPeerGraphHold = {
       peerId,
@@ -121,12 +124,22 @@ export class SyncPeerGraphHolds {
     return hold;
   }
 
-  /** Only clear the history that this particular page was admitted against. */
-  admit(peer: string, id: string, scope: string, continuation: boolean) {
-    const key = this.key(peer, id, scope, continuation);
+  /** Only retire the refusal history observed at admission. */
+  begin(operation: HoldOperation, report?: (hold: SyncPeerGraphHold) => void) {
+    const { peerId, contextGraphId, scope } = operation;
+    const key = this.key(peerId, contextGraphId, scope, operation.stage === 'continuation');
     const previous = this.entries.get(key);
-    if (previous && previous.heldUntil > this.now()) throw new SyncPeerGraphHeldError(previous, this.now());
-    return () => { if (previous && this.entries.get(key) === previous) this.entries.delete(key); };
+    return {
+      held: previous && previous.heldUntil > this.now() ? new SyncPeerGraphHeldError(previous, this.now()) : undefined,
+      served: () => { if (previous && this.entries.get(key) === previous) this.entries.delete(key); },
+      failed: (error: unknown) => {
+        const reply = readSyncNotServableReply(error);
+        const hold = reply && this.refused(peerId, contextGraphId, scope, reply, operation);
+        if (hold) {
+          try { report?.(hold); } catch { /* Logging must preserve the original failure. */ }
+        }
+      },
+    };
   }
 
   /** The fetch completed from the peer: nothing is remembered against it. */
@@ -199,53 +212,28 @@ export function trackSyncWalk(
 ) {
   const scope = syncPeerGraphHoldScope(fetch);
   const data = fetch.phase === 'data';
+  const walk = scope && !data ? holds.begin({ peerId, contextGraphId, scope: scope.label, stage: 'walk' }, onHold) : undefined;
   return {
-    peerId, contextGraphId, scope: data ? undefined : scope?.label,
-    heldAtStart: scope && !data && holds.current(peerId, contextGraphId, scope.label),
+    heldAtStart: walk?.held,
     page: !data || !scope ? undefined : async <T>(offset: number, resumeUntil: number | undefined, send: () => Promise<T>) => {
-      const continuation = offset > 0;
-      const served = holds.admit(peerId, contextGraphId, scope.label, continuation);
+      const stage: HoldStage = offset === 0 ? { stage: 'start' }
+        : { stage: 'continuation', probeUntil: scope.batchData ? resumeUntil : undefined };
+      const page = holds.begin({ peerId, contextGraphId, scope: scope.label, ...stage }, onHold);
+      if (page.held) throw page.held;
       try {
         const result = await send();
-        served();
+        page.served();
         return result;
       } catch (error) {
-        const reply = readSyncNotServableReply(error);
-        const hold = reply && holds.refused(peerId, contextGraphId, scope.label, reply, continuation, scope.batchData, resumeUntil);
-        if (hold) onHold?.(hold);
+        page.failed(error);
         throw error;
       }
     },
+    // Keep observing even if every waiter leaves. Only complete META walks
+    // can clear their admission history. DATA already settled each page.
+    observe: (outcome: Promise<{ completed: boolean }>) => outcome.then(
+      result => { if (result.completed) walk?.served(); },
+      error => { walk?.failed(error); },
+    ),
   };
-}
-
-/**
- * Feed the outcome of one page fetch to the holds. Only a fetch with a hold
- * scope says something about "this graph from this peer": a refusal starts or
- * extends the hold, a completed walk clears it. The returned promise never
- * rejects, so observing a fetch every waiter has left is safe.
- */
-export function observeSyncPageFetch(
-  holds: SyncPeerGraphHolds,
-  fetch: {
-    readonly peerId: string;
-    readonly contextGraphId: string;
-    /** From {@link syncPeerGraphHoldScope}; `undefined` for a fetch holds do not apply to. */
-    readonly scope: string | undefined;
-  },
-  outcome: Promise<{ completed: boolean }>,
-  onHold: (hold: SyncPeerGraphHold) => void,
-): Promise<void> {
-  const { scope } = fetch;
-  if (scope === undefined) return outcome.then(() => {}, () => {});
-  return outcome.then(
-    result => { if (result.completed) holds.served(fetch.peerId, fetch.contextGraphId, scope); },
-    (error: unknown) => {
-      const reply = readSyncNotServableReply(error);
-      const hold = reply && holds.refused(fetch.peerId, fetch.contextGraphId, scope, reply);
-      if (hold) onHold(hold);
-    },
-  ).catch(() => {
-    // Reporting a hold must not turn an observed fetch into an unhandled rejection.
-  });
 }

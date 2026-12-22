@@ -116,7 +116,10 @@ export function createSyncResponderCooling(options: SyncResponderCoolingOptions)
     const recorded = entries.get(key);
     // A request that overlapped an already recorded failure is the same
     // evidence, not a further failure: it extends nothing.
-    if (reason === undefined || (recorded && startedTick <= recorded.recordedTick)) return;
+    if (reason === undefined) return;
+    if (recorded && startedTick <= recorded.recordedTick) {
+      return { reason: recorded.reason, retryAfterMs: Math.max(0, recorded.until - failedAt) };
+    }
     const failures = (recorded?.failures ?? 0) + 1;
     // A delta cannot re-prime its accepted offset. Leave time within the
     // ten-minute session for one retry, then use ordinary backoff.
@@ -131,6 +134,7 @@ export function createSyncResponderCooling(options: SyncResponderCoolingOptions)
       + `"${shape.contextGraphId}" for ${Math.round(period / 1000)}s: ${reason}, `
       + `${failures} in a row (${error instanceof Error ? error.message : String(error)})`,
     );
+    return { reason, retryAfterMs: period };
   };
 
   return {
@@ -143,14 +147,14 @@ export function createSyncResponderCooling(options: SyncResponderCoolingOptions)
     async run<T>(
       shape: SyncResponderRequestShape,
       work: (reportFailure: (error: unknown) => void) => Promise<T>,
-      onRefusal?: (reply: SyncNotServable) => void,
     ): Promise<T> {
       const key = keyOf(shape);
       const startedAt = now();
       const cooling = entries.get(key);
       if (cooling && startedAt < cooling.until) {
-        onRefusal?.({ reason: cooling.reason, retryAfterMs: cooling.until - startedAt });
-        throw options.busyError(formatSyncNotServable(cooling.reason, cooling.until - startedAt));
+        const retryAfterMs = cooling.until - startedAt;
+        throw new SyncCoolingFailure({ reason: cooling.reason, retryAfterMs },
+          options.busyError(formatSyncNotServable(cooling.reason, retryAfterMs)));
       }
       const startedTick = (tick += 1);
       try {
@@ -162,11 +166,8 @@ export function createSyncResponderCooling(options: SyncResponderCoolingOptions)
         if (recorded && startedTick > recorded.recordedTick) entries.delete(key);
         return result;
       } catch (error) {
-        record(shape, key, startedTick, error);
-        const reason = syncNotServableReasonOf(error);
-        const held = entries.get(key);
-        if (reason && held) onRefusal?.({ reason, retryAfterMs: Math.max(0, held.until - now()) });
-        throw error;
+        const refusal = record(shape, key, startedTick, error);
+        throw refusal ? new SyncCoolingFailure(refusal, error) : error;
       }
     },
     /** Shapes cooling right now, for tests and diagnostics. */
@@ -180,3 +181,9 @@ export function createSyncResponderCooling(options: SyncResponderCoolingOptions)
 }
 
 export type SyncResponderCooling = ReturnType<typeof createSyncResponderCooling>;
+
+export class SyncCoolingFailure extends Error {
+  constructor(readonly refusal: SyncNotServable, cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+  }
+}
