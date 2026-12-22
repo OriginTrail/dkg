@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createOperationContext, type ContextGraphIdV1, type OperationContext } from '@origintrail-official/dkg-core';
 import { withDefaultStoreWorkPriority } from '@origintrail-official/dkg-storage';
-import { InventoryAdmissionClosedV1 } from '../rfc64/swm-inventory-shadow-runtime-v1.js';
 import { DeferredCatalogResetV1 } from '../rfc64/catalog-runtime-v1.js';
 import { CoalescingRecurringTask } from '../coalescing-recurring-task.js';
 import { CatalogRepairConditionErrorV1, CatalogRepairLaneInactiveErrorV1, catalogRepairDiagnosticV1 } from '../rfc64/catalog-repair-diagnostics-v1.js';
@@ -52,11 +51,15 @@ type LaneReconciliation =
   | { readonly kind: 'decision'; readonly decision: FinalizedPlacementAdmissionDecisionV1; readonly resetCommitted: boolean }
   | { readonly kind: 'blocked'; readonly resetCommitted: false };
 const BLOCKED: LaneReconciliation = Object.freeze({ kind: 'blocked', resetCommitted: false });
+export type PrivatePlacementAttemptV1 = (
+  repair: Readonly<Rfc64FinalizedPrivatePlacementRepairV1>, placement: CatalogPlacementAttemptV1,
+) => Promise<void | 'refused'>;
+
 interface Dependencies {
   listFinalizedPrivateRepairsAsync(signal: AbortSignal): Promise<readonly Rfc64FinalizedPrivatePlacementRepairV1[]>;
   listFinalizedPrivateRepairs(): readonly Rfc64FinalizedPrivatePlacementRepairV1[];
   readFinalizedPlacementAuthority(contextGraphId: string): FinalizedPlacementAuthorityV1;
-  repairFinalizedPrivatePlacement(repair: Rfc64FinalizedPrivatePlacementRepairV1, placement: CatalogPlacementAttemptV1): Promise<void | 'repaired' | 'already-complete'>;
+  readonly repairFinalizedPrivatePlacement: PrivatePlacementAttemptV1;
   readPrivateFailure(repair: Rfc64FinalizedPrivatePlacementRepairV1): PrivatePlacementFailureStateV1 | null;
   writePrivateFailures(entries: readonly Rfc64PrivatePlacementFailureWriteV1[]): void;
   warn(ctx: OperationContext, message: string): void;
@@ -197,18 +200,17 @@ export class FinalizedPrivatePlacementOwnerV1 {
     try {
       // A detached service has no usable revision. Carry the edge into
       // startup's full pass without scanning a potentially large backlog.
-      const ready = new Map<string, string>();
+      const ready = new Set<string>();
       for (const id of this.#pendingResets) {
-        const revision = laneRevisionV1(this.#readAuthority(id));
-        if (revision !== undefined) ready.set(id, revision);
+        if (laneRevisionV1(this.#readAuthority(id)) !== undefined) ready.add(id);
       }
       if (ready.size) {
-        const repairs = this.#dependencies.listFinalizedPrivateRepairs();
-        this.#registerSnapshot(repairs.map(repair => ({ repair, key: finalizedPrivateRepairKeyV1(repair) })));
-        for (const [id, revision] of ready) {
-          const lane = this.#lanes.get(id);
-          if (lane) this.#commitLaneReset(lane, revision);
+        const resets: ResetPlan[] = [];
+        for (const repair of this.#dependencies.listFinalizedPrivateRepairs()) {
+          if (ready.has(repair.contextGraphId)) resets.push(this.#prepareReset(repair, finalizedPrivateRepairKeyV1(repair)));
         }
+        this.#commitResets(resets);
+        for (const id of ready) this.#pendingResets.delete(id);
       }
     } catch (cause) {
       throw new DeferredCatalogResetV1('Private lane reset deferred until catalog restart', { cause });
@@ -406,14 +408,16 @@ export class FinalizedPrivatePlacementOwnerV1 {
         // No await separates the reconciled authority from admission.
         if (lane.decision.status === 'inactive') throw new CatalogRepairLaneInactiveErrorV1();
         if (lane.decision.status === 'unavailable') throw lane.decision.error;
-        await withDefaultStoreWorkPriority('background', () =>
+        const result = await withDefaultStoreWorkPriority('background', () =>
           this.#dependencies.repairFinalizedPrivatePlacement(repair, placement.attempt));
+        if (result === 'refused') {
+          placement.end('failed');
+          continue;
+        }
         placement.end('completed');
         this.#forget(key);
       } catch (error) {
         placement.end('failed');
-        // A refused admission did no work. Keep the marker and retry history intact.
-        if (error instanceof InventoryAdmissionClosedV1) continue;
         // The attempt may have awaited: its outcome is judged on the lane as it reads now.
         pass.graphs.clear();
         const { kind } = catalogRepairDiagnosticV1(error);

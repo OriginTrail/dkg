@@ -1,3 +1,4 @@
+import { observePlacementAdmissionV1 } from '../../src/rfc64/swm-inventory-shadow-runtime-v1.js';
 /**
  * GH#3134 — a backlog of finalized-private placement markers parked on a full author catalog, for
  * the supervisor's pass-cost tests. Markers are the frozen snapshots the repair store lists, in the
@@ -137,7 +138,7 @@ export function parkedBacklogNodeV1(markers: Marker[], options: { full?: readonl
     listFinalizedPrivateRepairsAsync: async () => { state.listings += 1; return state.markers; },
     readPrivateFailure: calls.failureReads,
     writePrivateFailures: calls.failureWrites,
-    repairFinalizedPrivatePlacement: row => calls.place(row),
+    repairFinalizedPrivatePlacement: row => observePlacementAdmissionV1(() => calls.place(row)),
     reconcile: async () => null,
     readAppliedCatalogHead: calls.head as never,
     warn: () => {},

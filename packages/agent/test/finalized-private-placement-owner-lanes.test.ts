@@ -36,7 +36,7 @@ function fixture(rows: readonly Rfc64FinalizedPrivatePlacementRepairV1[], listin
     if (refuseWrites && entries.some(entry => entry.repair.contextGraphId === graph)) throw new Error('reset storage unavailable');
     for (const entry of entries) records.set(entry.repair.assertionCoordinate, entry.state);
   });
-  const list = vi.fn(async () => { await listing; return pending; });
+  const list = vi.fn(async (_signal: AbortSignal) => { await listing; return pending; });
   const syncList = vi.fn(() => pending);
   const owner = new Rfc64SwmCatalogProjectionOwnerV1({
     resolvePartition: () => ({ retryIntervalMs: 0, track2Policies: [], track2Targets: [], recoveryProviderPeerIds: [] }),
@@ -309,16 +309,24 @@ it('keeps private admission fenced through lazy public initialization and overla
   const close = f.owner.close();
   expect(f.owner.close()).toBe(close);
   f.owner.start(ctx);
+  expect(f.owner.close()).toBe(close);
   await close;
   expect(f.list).not.toHaveBeenCalled();
   await f.pass();
   expect(f.attempt).toHaveBeenCalledOnce();
 });
 
-it('flushes parked siblings when an observed transition crosses an aborted listing', async () => {
+it.each([false, true])('flushes parked siblings across an aborted listing (store rejects: %s)', async rejects => {
   const rows = [repair('first'), repair('second')];
   const held = deferred();
   const f = fixture(rows, held.promise);
+  const cancelled = vi.fn();
+  if (rejects) f.list.mockImplementationOnce(signal => new Promise((_, reject) => {
+    signal.addEventListener('abort', () => {
+      cancelled();
+      reject(signal.reason);
+    }, { once: true });
+  }));
   for (const row of rows) f.records.set(row.assertionCoordinate, parked);
   f.owner.start(ctx);
   await vi.advanceTimersByTimeAsync(0);
@@ -327,8 +335,11 @@ it('flushes parked siblings when an observed transition crosses an aborted listi
   f.setActive(false); f.owner.observeLaneAvailability(graph);
   f.setActive(true); f.owner.observeLaneAvailability(graph);
   const close = f.owner.close();
+  f.owner.start(ctx);
+  expect(f.owner.close()).toBe(close);
   held.resolve();
   await close;
+  expect(cancelled).toHaveBeenCalledTimes(rejects ? 1 : 0);
   expect(f.write).toHaveBeenCalledOnce();
   expect(f.attempt).not.toHaveBeenCalled();
   for (const row of rows) expect(f.records.get(row.assertionCoordinate)).toMatchObject({ parked: false });

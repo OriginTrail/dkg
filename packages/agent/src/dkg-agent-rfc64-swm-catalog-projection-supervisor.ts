@@ -1,5 +1,5 @@
 import type { PrivatePlacementFailureStateV1 } from './rfc64/private-placement-failure-state-v1.js';
-import { FinalizedPrivatePlacementOwnerV1, type Rfc64FinalizedPrivatePlacementRepairRequestV1 } from './internal/finalized-private-placement-owner.js';
+import { FinalizedPrivatePlacementOwnerV1, type PrivatePlacementAttemptV1, type Rfc64FinalizedPrivatePlacementRepairRequestV1 } from './internal/finalized-private-placement-owner.js';
 export type { Rfc64FinalizedPrivatePlacementRepairRequestV1 } from './internal/finalized-private-placement-owner.js';
 // SPDX-License-Identifier: Apache-2.0
 import { SwmCatalogAuthorityNotReady } from './internal/swm-inventory-write.js';
@@ -43,7 +43,6 @@ import {
 } from './internal/full-catalog-parking.js';
 import {
   catalogPlacementTimingV1,
-  type CatalogPlacementAttemptV1,
   type CatalogPlacementTimingV1,
   type CatalogPlacementWaiterObserverV1,
   type FinalizedPrivatePlacementQueueStatusV1,
@@ -141,10 +140,7 @@ interface ProjectionOwnerDependenciesV1 {
     Rfc64FinalizedPrivatePlacementRepairV1
   >[];
   /** `placement` is the admitted attempt's recorder (GH#3081, observation only). */
-  readonly repairFinalizedPrivatePlacement: (
-    repair: Readonly<Rfc64FinalizedPrivatePlacementRepairV1>,
-    placement: CatalogPlacementAttemptV1,
-  ) => Promise<void | 'repaired' | 'already-complete'>;
+  readonly repairFinalizedPrivatePlacement: PrivatePlacementAttemptV1;
   readonly reconcile: (params: Readonly<{
     readonly contextGraphId: ContextGraphIdV1;
     readonly authorAddress: EvmAddressV1;

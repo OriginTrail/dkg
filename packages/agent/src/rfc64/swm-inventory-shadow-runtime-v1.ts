@@ -96,6 +96,14 @@ export class InventoryAdmissionClosedV1 extends Error {
   }
 }
 
+export async function observePlacementAdmissionV1(work: () => Promise<unknown>): Promise<void | 'refused'> {
+  try { await work(); }
+  catch (error) {
+    if (error instanceof InventoryAdmissionClosedV1) return 'refused';
+    throw error;
+  }
+}
+
 /** Feature-owned process-local state for detached SWM inventory shadow work. */
 export class Rfc64SwmInventoryShadowRuntimeV1 {
   readonly #stats = {
