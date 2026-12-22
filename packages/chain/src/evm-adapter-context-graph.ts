@@ -9,7 +9,8 @@
  * via applyMixins(); see evm-adapter.ts for the assembly.
  */
 
-import { readRegistrationCount, type RegistrationAnchor } from './evm-registration-count.js';
+import type { RegistrationCountPolicy } from './registration-count-policy.js';
+import { readRegistrationCount } from './evm-registration-count.js';
 import { BATCHABLE_CONTRACT_VIEWS } from './evm-contract-view.js';
 import {
   EVMChainAdapterBase,
@@ -1016,8 +1017,7 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
       { contract: this.requireContextGraphStorage(), ...BATCHABLE_CONTRACT_VIEWS.getContextGraphKaCount }, [contextGraphId],
     ));
   }
-
-  async getContextGraphKCCountAtBlock(id: bigint, blockTag: number, registration?: RegistrationAnchor): Promise<bigint> {
+  async getContextGraphKCCountAtBlock(id: bigint, blockTag: number, registration?: RegistrationCountPolicy): Promise<bigint> {
     await this.init();
     if (registration) return readRegistrationCount(this.readTipProvider.bind(this),
       this.requireContextGraphStorage(), id, blockTag, registration);

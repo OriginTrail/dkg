@@ -45,7 +45,7 @@ describe('adapter views in the background request class', () => {
         async getContextGraphKaCount() { calls.push(p === primary ? 'old' : 'new'); return p === primary ? 1n : 6n; },
       }) }),
     });
-    expect(await adapter.getContextGraphKCCountAtBlock(42n, 104, { height: 100, hash: '0xa' })).toBe(6n);
+    expect(await adapter.getContextGraphKCCountAtBlock(42n, 104, { mode: 'match', height: 100, hash: '0xa' })).toBe(6n);
     expect(calls).toEqual([...(after ? ['primary', 'old', 'primary'] : ['primary']), 'backup', 'new', 'backup']);
   });
 
@@ -54,18 +54,26 @@ describe('adapter views in the background request class', () => {
     Reflect.deleteProperty(adapter, 'readProvider');
     let sibling: string | undefined = '0xb';
     const primary = { send: async () => ({ hash: '0xb' }) };
-    const backup = { send: async () => ({ hash: sibling }) };
+    let siblingTip = '0xb';
+    let siblingCount = 1n;
+    const backup = { send: async (_method: string, args: string[]) => ({ hash: args[0] === '0x6a' ? siblingTip : sibling }) };
     Object.assign(adapter, {
       rpcFailover: makeClient([primary, backup], ['http://primary.test', 'http://backup.test']),
-      requireContextGraphStorage: () => ({ connect: () => ({
-        getContextGraphKaCount: async () => sibling === '0xa' ? 2n : 1n,
+      requireContextGraphStorage: () => ({ connect: (provider: unknown) => ({
+        getContextGraphKaCount: async () => provider === primary ? 1n : sibling === '0xa' ? 2n : siblingCount,
       }) }),
     });
     const read = (confirmed = true) => adapter.getContextGraphKCCountAtBlock(42n, 106, {
-      height: 101, hash: '0xa', confirmed,
+      height: 101, hash: '0xa', mode: confirmed ? 'allow-confirmed-replacement' : 'match',
     });
     await expect(read(false)).rejects.toThrow();
     await expect(read()).resolves.toBe(1n);
+    siblingTip = '0xd';
+    await expect(read()).rejects.toThrow('registration block');
+    siblingTip = '0xb';
+    siblingCount = 4n;
+    await expect(read()).rejects.toThrow('registration block');
+    siblingCount = 1n;
     sibling = '0xc';
     await expect(read()).rejects.toThrow('registration block');
     sibling = undefined;
@@ -74,11 +82,35 @@ describe('adapter views in the background request class', () => {
     await expect(read()).resolves.toBe(2n);
   });
 
+  it('retries a disputed lower count on one canonical provider when both agree on the registration', async () => {
+    const { adapter } = makeAdapter();
+    Reflect.deleteProperty(adapter, 'readProvider');
+    const rpc = (tip: string) => ({ send: async (_method: string, [height]: string[]) =>
+      ({ hash: height === '0x64' ? '0xa' : tip }) });
+    const primary = rpc('0xb');
+    const backup = rpc('0xc');
+    const calls: string[] = [];
+    Object.assign(adapter, {
+      rpcFailover: makeClient([primary, backup], ['http://primary.test', 'http://backup.test']),
+      requireContextGraphStorage: () => ({ connect: (p: unknown) => ({
+        async getContextGraphKaCount(_id: bigint, { blockTag }: { blockTag: number }) {
+          calls.push((p === primary ? 'old-' : 'new-') + blockTag);
+          return p === primary && blockTag === 101 ? 2n : 1n;
+        },
+      }) }),
+    });
+    expect(await adapter.getContextGraphKCCountAtBlock(42n, 106, {
+      mode: 'allow-confirmed-replacement', height: 100, hash: '0xa', compareAt: 101,
+    })).toBe(1n);
+    expect(calls).toEqual(['old-106', 'old-101', 'new-106', 'new-101']);
+  });
+
   it('checks the registration block on the count provider before and after the read', async () => {
     const { adapter } = makeAdapter();
     const originals: string[] = [];
     const hashes = ['0xb', '0xa', '0xb', '0xa', '0xa'];
     const provider = { send: async (method: string, params: unknown[]) => {
+      if (params[0] === '0x6a') return { hash: '0xf' };
       const original = params[0] === '0x65';
       expect([method, ...params]).toEqual(['eth_getBlockByNumber', original ? '0x65' : '0x64', false]);
       return { hash: (original ? originals : hashes).shift() };
@@ -95,7 +127,7 @@ describe('adapter views in the background request class', () => {
         } };
       } }),
     });
-    const read = () => adapter.getContextGraphKCCountAtBlock(42n, 104, { height: 100, hash: '0xA' });
+    const read = () => adapter.getContextGraphKCCountAtBlock(42n, 104, { mode: 'match', height: 100, hash: '0xA' });
     await expect(read()).rejects.toThrow('registration block');
     expect(reads).toBe(0);
     await expect(read()).rejects.toThrow('registration block');
@@ -105,7 +137,7 @@ describe('adapter views in the background request class', () => {
     originals.push('0xb', '0xb', '0xb', '0xb');
     hashes.push('0xc', '0xc', '0xc', '0xd');
     const replay = () => adapter.getContextGraphKCCountAtBlock(42n, 106, {
-      height: 101, hash: '0xa', replay: { height: 100, hash: '0xc' },
+      mode: 'allow-confirmed-replacement', height: 101, hash: '0xa', replay: { height: 100, hash: '0xc' },
     });
     await expect(replay()).resolves.toBe(5n);
     await expect(replay()).rejects.toThrow('registration block');

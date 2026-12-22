@@ -10,23 +10,25 @@ interface LiveTargets {
   discovery: readonly string[];
 }
 export interface Request { key: string; discovery?: { block?: number } }
-type Target = { kind: 'bound' | 'reverse'; key: string; id: string };
+type TargetKind = 'bound' | 'reverse';
+type Delivery = { source: 'timer' } | { source: 'event'; block?: number };
+import { rememberBounded } from '../bounded-map.js';
 
-/** The same revision can reach both the event handler and the timer.
- * Direct, heightless nudges retain their legacy one-argument dispatch. */
-export function registrationRequest(hints: VmRegistrationHints | undefined, target: Target,
-  event?: { block?: number }): Request | undefined {
-  const { kind, id, key } = target;
+/** Transfer one revision to the dispatcher. Before startup the event
+ * handler only observes. Afterwards the dispatcher owns any full-queue retry. */
+export function handoffRegistration(hints: VmRegistrationHints | undefined, kind: TargetKind,
+  key: string, id: string, delivery: Delivery): Request | undefined {
   if (kind === 'bound') {
-    if (event || hints?.match(id, key)) return { key };
-    return;
+    // A verified numeric binding can take inventory ownership. A host with
+    // no live-only hint still receives its immediate event.
+    const offered = hints?.match(id, key);
+    return offered || delivery.source === 'event' ? { key } : undefined;
   }
   const hint = hints?.candidate(id, key);
   if (hints && !hint) return;
-  if (event && event.block === undefined) return { key };
-  return { key, discovery: { block: hint?.block ?? event?.block } };
+  if (delivery.source === 'event' && delivery.block === undefined) return { key };
+  return { key, discovery: { block: hint?.block ?? (delivery.source === 'event' ? delivery.block : undefined) } };
 }
-import { rememberBounded } from '../bounded-map.js';
 
 interface ObservedAsset { readonly blockHash?: string; readonly kaId?: bigint }
 export interface Registration extends ObservedAsset {
@@ -101,7 +103,7 @@ export class VmRegistrationHints {
     const work: Request[] = [];
     for (const [kind, entries] of [['bound', targets.liveBindings], ['reverse', targets.candidates]] as const) {
       for (const [key, id] of entries) {
-        const request = registrationRequest(this, { kind, key, id });
+        const request = handoffRegistration(this, kind, key, id, { source: 'timer' });
         if (request) work.push(request);
       }
     }

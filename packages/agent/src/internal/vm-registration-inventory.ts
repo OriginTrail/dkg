@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-import type { ChainAdapter } from '@origintrail-official/dkg-chain';
+import type { ChainAdapter, RegistrationCountPolicy } from '@origintrail-official/dkg-chain';
+import type { CursorState } from '../reconcile-cursor.js';
 import type { Registration, VmRegistrationHints } from './vm-registration-hints.js';
 
 type InventoryObservation = {
@@ -25,23 +26,20 @@ export async function readVmInventoryCount(id: bigint, chain: Pick<ChainAdapter,
   const head = hint?.block === undefined ? undefined : await readHead();
   if (hint?.block !== undefined && chain.getContextGraphKCCountAtBlock) {
     const block = Math.max(head ?? 0, hint.block);
-    const count = validCount(await (hint.blockHash
-      ? chain.getContextGraphKCCountAtBlock(id, block, {
-          height: hint.block, hash: hint.blockHash,
-          ...(head !== undefined && head >= hint.block + depth
-            ? { confirmed: true, ...(hint.replay ? { replay: hint.replay } : {}) } : {}),
-        })
-      : chain.getContextGraphKCCountAtBlock(id, block)), graph);
+    const policy: RegistrationCountPolicy = !hint.blockHash ? { mode: 'pinned' }
+      : head !== undefined && head >= hint.block + depth
+        ? { mode: 'allow-confirmed-replacement', height: hint.block, hash: hint.blockHash,
+          ...(hint.replay ? { replay: hint.replay } : {}) }
+        : { mode: 'match', height: hint.block, hash: hint.blockHash };
+    let count = validCount(await (policy.mode === 'pinned'
+      ? chain.getContextGraphKCCountAtBlock(id, block)
+      : chain.getContextGraphKCCountAtBlock(id, block, policy)), graph);
     const previous = hint.inventory;
     if (previous && count < previous.count) {
-      // A shorter answer can indicate lag, or a reorg of an unfinished tip.
-      // Re-read that height on the canonical chain once it has confirmation
-      // depth. Only the confirmed count can veto a new tip indefinitely.
-      const confirmed = head !== undefined && head >= previous.block + depth
-        ? Number(await chain.getContextGraphKCCountAtBlock(id, previous.block)) : undefined;
-      if (confirmed === undefined || !Number.isSafeInteger(confirmed) || confirmed < 0 || count < confirmed) {
-        throw new Error('VM inventory fell behind an unfinished registration');
-      }
+      if (head === undefined || head < previous.block + depth) throw new Error('VM inventory fell behind an unfinished registration');
+      // Repeat the whole observation with the historical comparison inside
+      // one provider attempt. Its tip is the one used for this pass.
+      count = validCount(await chain.getContextGraphKCCountAtBlock(id, block, { ...policy, compareAt: previous.block }), graph);
     }
     return { count, block, covered: true };
   }
@@ -69,7 +67,11 @@ export async function registrationCovered(
   return false;
 }
 
+// The in-memory completions belong to a specific registration revision.
+const heldRevision = new WeakMap<CursorState, number>();
 interface InventoryContext {
+  live?: CursorState;
+  working?: CursorState;
   id: bigint;
   localId: string;
   chain: Pick<ChainAdapter, 'getContextGraphKCCount' | 'getContextGraphKCCountAtBlock' | 'getBlockNumber' | 'getContextGraphKCAt'>;
@@ -111,15 +113,31 @@ export class VmInventoryPass {
       } : undefined,
     });
     fence();
-    hints?.recordCount(id, hint, count, block);
     this.observed = hint && hints ? { hint, covered } : undefined;
+    this.assertCurrent();
+    const { live, working } = this.context;
+    if (hint && live && working && working.ahead.size && heldRevision.get(live) !== hint.revision) {
+      // A same-count reorg may replace the KA at any uncommitted ordinal.
+      // Retry only uncommitted slots and keep the durable watermark intact.
+      working.ahead.clear();
+      working.scanOrdinal = working.watermark;
+    }
+    hints?.recordCount(id, hint, count, block);
     return count;
+  }
+
+  assertCurrent(): void {
+    const { hints, id } = this.context;
+    if (this.observed && hints?.lookup(id)?.revision !== this.observed.hint.revision) {
+      throw new Error('VM inventory changed during materialization');
+    }
   }
 
   committed(current: boolean): void {
     if (!this.observed) return;
     const { hints, id } = this.context;
     const { hint, covered } = this.observed;
+    if (this.context.live) heldRevision.set(this.context.live, hint.revision);
     if (current && covered) hints?.acknowledge(id, hint);
     else hints?.reoffer(id, hint, this.context.localId);
   }

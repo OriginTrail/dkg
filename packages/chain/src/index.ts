@@ -451,3 +451,4 @@ export {
   type ContextGraphRegistryDiscoveryOptions,
   type ContextGraphRegistryDiscoveryScan,
 } from './context-graph-registry-scan-policy.js';
+export type { RegistrationCountPolicy } from './registration-count-policy.js';

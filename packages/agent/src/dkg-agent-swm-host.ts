@@ -1,4 +1,4 @@
-import { registrationRequest } from './internal/vm-registration-hints.js';
+import { handoffRegistration } from './internal/vm-registration-hints.js';
 import { type VmRecoveryExecutionEntry, type VmRecoveryTurnDecision, type VmRecoveryRotationTarget } from './vm-recovery-rotation-policy.js';
 import type { SwmHostCatchupOptions, SwmHostCatchupResult, SwmHostCatchupEntryReport, SwmConnectedHostCatchupOptions, SwmConnectedHostCatchupResult } from './swm/host-catchup-types.js';
 // SPDX-License-Identifier: Apache-2.0
@@ -3291,7 +3291,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     const nudge = (kind: 'bound' | 'reverse', key: string) => {
       if (!this.vmReconcileScheduling || !isLifecycleCurrent()) return;
       signal?.throwIfAborted();
-      const request = registrationRequest(this.vmRegistrationHints, { kind, key, id: String(targetOnChain) }, { block: blockNumber });
+      const request = handoffRegistration(this.vmRegistrationHints, kind, key, String(targetOnChain), { source: 'event', block: blockNumber });
       if (!request) return;
       if (request.discovery) this.vmReconcileScheduling.triggerLive(key, request.discovery);
       else this.vmReconcileScheduling.triggerLive(key);
@@ -4412,6 +4412,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       let engineTimings: ReconcilePassTimings | undefined;
       const refusedReads = new VmReconcileRefusedSliceReads();
       const inventory = new VmInventoryPass({
+        live: target.cursor, working: workingCursor,
         id: target.onChainCgId, localId: localCgId, chain: this.chain, hints: this.vmRegistrationHints,
         depth: DKGAgentBase.VM_RECONCILE_CONFIRMATION_DEPTH,
         fence: () => { if (!isTargetCurrent()) throw new VmReconcileQueueClosedError(); },
@@ -4463,6 +4464,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       }
       let watermarkMs = 0;
       if (pendingWatermark !== undefined) {
+        inventory.assertCurrent();
         const watermarkStartedAt = performance.now();
         await this.persistVmReconcileWatermark(
           localCgId,

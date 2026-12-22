@@ -988,8 +988,9 @@ describe('VmReconcileDispatcher scheduling', () => {
   it('retries pending ordinals after a head-block timeout and returns to idle', async () => {
     const state = createCursorState(0);
     let reads = 0;
+    let passes = 0;
     const { deps } = makeDeps({
-      getKCCount: async () => 1,
+      getKCCount: async () => { passes++; return 1; },
       getHeadBlock: async () => {
         if (++reads === 1) throw new Error('timeout');
         return 100;
@@ -1003,10 +1004,14 @@ describe('VmReconcileDispatcher scheduling', () => {
     runtime.triggerLive('cg');
     await runtime.waitForIdle();
     expect(state.watermark).toBe(0);
-    for (let tick = 0; tick < 2; tick++) {
-      runtime.revisitLiveOnly(['cg'], new Set(), () => false);
-      await runtime.waitForIdle();
-    }
+    expect(passes).toBe(1);
+    runtime.revisitLiveOnly(['cg'], new Set(), () => false);
+    await runtime.waitForIdle();
+    expect(state.watermark).toBe(1);
+    expect(passes).toBe(2);
+    runtime.revisitLiveOnly(['cg'], new Set(), () => false);
+    await runtime.waitForIdle();
+    expect(passes).toBe(2);
     expect(reads).toBe(2);
     expect(state.watermark).toBe(1);
     await runtime.close();

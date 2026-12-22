@@ -375,7 +375,7 @@ it('reconciles the surviving ordinal after a later registration disappears from 
     ordinal.mockClear().mockResolvedValue({ status: 'reconciled', blockNumber: 100 });
     state.scheduleVmReconcileSweep();
     await runtime.waitForIdle();
-    expect(pinned.mock.calls).toEqual([[42n, 101], [42n, 106], [42n, 101]]);
+    expect(pinned.mock.calls).toEqual([[42n, 101], [42n, 106], [42n, 106, { mode: 'pinned', compareAt: 101 }]]);
     expect(ordinal).toHaveBeenCalledOnce();
     expect(state.subscribedContextGraphs.get('ui')?.lastReconciledOrdinal).toBe(1);
   } finally { await runtime.close(); await agent.stop(); }
@@ -436,8 +436,8 @@ it.each([true, false])('retries uncovered legacy inventory through the real time
 it('reconciles the surviving asset after confirmation when a newer registration disappears', async () => {
   const chain = new MockChainAdapter();
   let head = 101;
-  const count = vi.fn(async (_id: bigint, _height: number, proof?: { confirmed?: boolean }) => {
-    if (!proof?.confirmed) throw new Error('registration block not confirmed');
+  const count = vi.fn(async (_id: bigint, _height: number, proof?: { mode: string }) => {
+    if (proof?.mode !== 'allow-confirmed-replacement') throw new Error('registration block not confirmed');
     return 1n;
   });
   Object.assign(chain, { getBlockNumber: async () => head, getContextGraphKCCountAtBlock: count });
@@ -456,7 +456,7 @@ it('reconciles the surviving asset after confirmation when a newer registration 
     head = 120;
     state.scheduleVmReconcileSweep();
     await runtime.waitForIdle();
-    expect(count).toHaveBeenLastCalledWith(42n, head, { height: 101, hash: '0xbbb', confirmed: true });
+    expect(count).toHaveBeenLastCalledWith(42n, head, { height: 101, hash: '0xbbb', mode: 'allow-confirmed-replacement' });
     expect(ordinal).toHaveBeenCalledOnce();
     expect(state.subscribedContextGraphs.get('ui')?.lastReconciledOrdinal).toBe(1);
   } finally { await runtime.close(); await agent.stop(); }
@@ -503,7 +503,7 @@ it.each([false, true])('only retires a covered finalized miss (direct reverse nu
 it('accepts a surviving registration after the old tip loses a later one to a reorg', async () => {
   const hints = new VmRegistrationHints(1);
   hints.observe('42', 100, 'ui');
-  const pinned = vi.fn().mockResolvedValueOnce(2n).mockResolvedValueOnce(1n).mockResolvedValueOnce(2n)
+  const pinned = vi.fn().mockResolvedValueOnce(2n).mockResolvedValueOnce(1n).mockRejectedValueOnce(new Error('fell behind'))
     .mockResolvedValueOnce(1n).mockResolvedValueOnce(1n);
   let tip = 101;
   const chain = { getContextGraphKCCountAtBlock: pinned, getBlockNumber: async () => tip };
@@ -513,7 +513,8 @@ it('accepts a surviving registration after the old tip loses a later one to a re
   tip = 106;
   await expect(read()).rejects.toThrow('fell behind');
   await expect(read()).resolves.toEqual({ count: 1, block: 106, covered: true });
-  expect(pinned.mock.calls.map(([, block]) => block)).toEqual([101, 106, 101, 106, 101]);
+  expect(pinned.mock.calls.map(([, block]) => block)).toEqual([101, 106, 106, 106, 106]);
+  expect(pinned).toHaveBeenLastCalledWith(42n, 106, { mode: 'pinned', compareAt: 101 });
 });
 
 it('keeps newer registration evidence across an older pinned read and a failed provider', async () => {
@@ -557,11 +558,48 @@ it.each([7n, 8n])('only accepts a confirmed lower replay for asset 7 (replay %s)
   head++;
   if (replayId !== 7n) {
     await expect(read()).rejects.toThrow('unconfirmed');
-    expect(count).toHaveBeenLastCalledWith(42n, 106, { confirmed: true, height: 101, hash: '0xaaa' });
+    expect(count).toHaveBeenLastCalledWith(42n, 106, { mode: 'allow-confirmed-replacement', height: 101, hash: '0xaaa' });
     return;
   }
   expect((await read()).count).toBe(6);
-  expect(count).toHaveBeenLastCalledWith(42n, 106, { confirmed: true, height: 101, hash: '0xaaa', replay: { height: 100, hash: '0xbbb' } });
+  expect(count).toHaveBeenLastCalledWith(42n, 106, { mode: 'allow-confirmed-replacement', height: 101, hash: '0xaaa', replay: { height: 100, hash: '0xbbb' } });
+});
+
+it('rechecks held ordinals when a replacement registers a different asset at the same count', async () => {
+  const chain = new MockChainAdapter();
+  let head = 100;
+  let asset = 17n;
+  Object.assign(chain, {
+    getBlockNumber: async () => head,
+    getContextGraphKCCountAtBlock: async () => 2n,
+    getContextGraphKCAt: async () => asset,
+  });
+  const agent = await DKGAgent.create({ name: 'SameCount', chainAdapter: chain, rfc64CatalogActivation: { enabled: false } });
+  const state = agent as unknown as TimerInternals;
+  state.subscribedContextGraphs.clear();
+  const sub = { subscribed: true, syncMode: 'on-demand', onChainId: '42', lastReconciledOrdinal: 1 };
+  state.subscribedContextGraphs.set('ui', sub);
+  vi.spyOn(agent, 'canReadContextGraph').mockResolvedValue(true);
+  const materialized: bigint[] = [];
+  vi.spyOn(agent, 'reconcileChainOrdinal').mockImplementation(async (_key, id, ordinal) => {
+    expect(ordinal).toBe(1);
+    expect(sub.lastReconciledOrdinal).toBe(1);
+    materialized.push(await chain.getContextGraphKCAt(id, BigInt(ordinal)));
+    return { status: 'reconciled', blockNumber: 100 };
+  });
+  const runtime = agent.ensureVmReconcileScheduling();
+  try {
+    await agent.handleKARegisteredNudge('42', asset, createOperationContext('system'), undefined, 100, '0xaaa');
+    await runtime.waitForIdle();
+    expect(materialized).toEqual([17n]);
+    expect(sub.lastReconciledOrdinal).toBe(1);
+    head = 106;
+    asset = 18n;
+    await agent.handleKARegisteredNudge('42', asset, createOperationContext('system'), undefined, 100, '0xbbb');
+    await runtime.waitForIdle();
+    expect(materialized).toEqual([17n, 18n]);
+    expect(sub.lastReconciledOrdinal).toBe(2);
+  } finally { vi.restoreAllMocks(); await runtime.close(); await agent.stop(); }
 });
 
 it('keeps an observed registration when an equal-height provider is on another fork', async () => {
@@ -588,7 +626,7 @@ it('keeps an observed registration when an equal-height provider is on another f
     canonical = true;
     state.scheduleVmReconcileSweep();
     await runtime.waitForIdle();
-    expect(pinned.mock.calls).toEqual(Array(2).fill([42n, 106, { confirmed: true, height: 100, hash: '0xaaa' }]));
+    expect(pinned.mock.calls).toEqual(Array(2).fill([42n, 106, { mode: 'allow-confirmed-replacement', height: 100, hash: '0xaaa' }]));
     expect(ordinal).toHaveBeenCalledOnce();
     expect(sub.lastReconciledOrdinal).toBe(5);
   } finally { await runtime.close(); await agent.stop(); }
@@ -708,7 +746,7 @@ it('reconciles an on-demand registration replacing an already scanned live block
     await state.vmReconcileScheduling!.waitForIdle();
     expect(intake).toHaveBeenCalledOnce();
     expect(intake.mock.calls[0]![4]).toBeLessThanOrEqual(10);
-    expect(count).toHaveBeenCalledWith(42n, head, { confirmed: true, height: intake.mock.calls[0]![4], hash: '0xabc' });
+    expect(count).toHaveBeenCalledWith(42n, head, { mode: 'allow-confirmed-replacement', height: intake.mock.calls[0]![4], hash: '0xabc' });
     expect(ordinal).not.toHaveBeenCalled();
     expect(sub.lastReconciledOrdinal).toBe(0);
     state.scheduleVmReconcileSweep();
