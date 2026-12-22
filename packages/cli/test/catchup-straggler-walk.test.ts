@@ -504,7 +504,9 @@ describe('a catch-up walk past a straggler, on a public graph that holds nothing
   it.each([false, true])('counts a continuation only when a detached retry frees a slot in time (%s)', async release => {
     vi.stubEnv('DKG_SWM_CATCHUP_PASS_BUDGET_MS', '5000');
     const cap = CATCHUP_MAX_CONCURRENT_PEER_SYNCS;
-    const retries = WALK.slice(0, cap);
+    const retries = WALK.slice(0, cap + 1);
+    const queued = retries[cap]!;
+    const manifest = WALK[cap + 1]!;
     let pending = 0;
     let retryStarted = 0;
     const continued: string[] = [];
@@ -523,7 +525,7 @@ describe('a catch-up walk past a straggler, on a public graph that holds nothing
           await sleep(ANSWER_MS);
           if (retries.includes(peerId)) return resetAfterPage();
           const round = answeredEmpty(peerId);
-          if (peerId === WALK[cap]) {
+          if (peerId === manifest) {
             round.shared.emptyResponses = 0;
             round.shared.failedPhases = 1;
             Object.assign(round.shared.swmCoverage, { snapshotsTotal: 2, snapshotsResolved: attempt, missingCount: 2 - attempt });
@@ -534,7 +536,8 @@ describe('a catch-up walk past a straggler, on a public graph that holds nothing
     });
     const { result, endedAtMs } = await runJob(node);
     const diagnostics = result.diagnostics?.sharedMemory;
-    expect(continued).toEqual(release ? [WALK[cap]] : []);
+    expect(continued).toEqual(release ? [manifest] : []);
+    expect(node.asked.filter(peer => peer === queued)).toEqual([queued]);
     expect(pending).toBe(release ? cap - 1 : cap);
     expect(diagnostics?.continuationPasses).toBe(release ? 1 : 0);
     if (!release) {
@@ -545,9 +548,11 @@ describe('a catch-up walk past a straggler, on a public graph that holds nothing
     }
     await vi.advanceTimersByTimeAsync(ROUND_BOUND_MS);
     expect(pending).toBe(0);
+    expect(node.asked.filter(peer => peer === queued)).toEqual([queued]);
   });
 
-  it('continues incomplete manifests in order within the slots left by detached retries', async () => {
+  it.each([false, true])('continues incomplete manifests in order within available slots (deadline crossed %s)', async expires => {
+    if (expires) vi.stubEnv('DKG_SWM_CATCHUP_PASS_BUDGET_MS', '5000');
     const cap = CATCHUP_MAX_CONCURRENT_PEER_SYNCS;
     const retries = WALK.slice(0, cap - 1);
     const incomplete = WALK.slice(cap - 1, cap + 1);
@@ -561,6 +566,7 @@ describe('a catch-up walk past a straggler, on a public graph that holds nothing
           if (attempt === 2 && incomplete.includes(peerId)) {
             expect(active).toBe(cap);
             continued.push(peerId);
+            if (expires) await sleep(6_000);
           }
           await sleep(attempt === 2 && retries.includes(peerId) ? ROUND_BOUND_MS : ANSWER_MS);
           if (retries.includes(peerId)) return attempt === 1 ? resetAfterPage() : resetBeforeFirstPage();
@@ -576,8 +582,15 @@ describe('a catch-up walk past a straggler, on a public graph that holds nothing
         } finally { active--; end(); }
       },
     });
-    await runJob(node);
-    expect(continued).toEqual(incomplete);
+    const { result } = await runJob(node);
+    expect(continued).toEqual(expires ? incomplete.slice(0, 1) : incomplete);
+    const diagnostics = result.diagnostics?.sharedMemory;
+    expect(diagnostics?.continuationPasses).toBe(1);
+    expect(diagnostics?.swmCoverage).toMatchObject({ snapshotsResolved: 2, missingCount: 0 });
+    if (expires) {
+      expect(node.asked.filter(peer => peer === incomplete[1])).toEqual([incomplete[1]]);
+      expect(diagnostics?.continuationStopReason).toBe('budget-exhausted');
+    }
     expect(peak).toBe(cap);
     await vi.advanceTimersByTimeAsync(ROUND_BOUND_MS);
     expect(active).toBe(0);
