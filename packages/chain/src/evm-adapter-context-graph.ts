@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-
 /**
  * Context-graph create / publish / read / policy methods.
  *
@@ -8,7 +7,8 @@
  * are a 1:1 move — no behaviour change. Mixed into the concrete EVMChainAdapter
  * via applyMixins(); see evm-adapter.ts for the assembly.
  */
-
+import { activeRpcRequestContext } from './rpc-request-transport.js';
+import { recoveryGraphId } from './sealed-recovery-storage.js';
 import { BATCHABLE_CONTRACT_VIEWS } from './evm-contract-view.js';
 import {
   EVMChainAdapterBase,
@@ -56,9 +56,7 @@ import type {
 } from './chain-adapter.js';
 import { buildPublicContextGraphRegistryScanPlan, buildCursorContextGraphRegistryScanPlan, CONTEXT_GRAPH_REGISTRY_LIVE_SCAN_POLICY, type ContextGraphRegistryLiveScanPlan, type ContextGraphRegistryRepairScanPlan } from './context-graph-registry-scan-policy.js';
 import { readEvmContextGraphStorageRange } from './evm-context-graph-storage-range-read.js';
-
 type ContextGraphAuthorityMutation = 'addParticipantAgent' | 'removeParticipantAgent';
-
 /** Every authority writer invalidates projections, even when its receipt is lost. */
 function sendContextGraphAuthorityTransaction<T>(
   write: () => Promise<T>,
@@ -67,7 +65,6 @@ function sendContextGraphAuthorityTransaction<T>(
   // Also on failure: a submission whose receipt was lost may still have landed.
   return write().finally(dropProjections);
 }
-
 export class ContextGraphMethods extends EVMChainAdapterBase {
   /**
    * Legacy cost-independent authorized signer selection. New publish flows use
@@ -78,7 +75,6 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
     await this.init();
     return (await this.nextAuthorizedSigner(contextGraphId)).address;
   }
-
   // =====================================================================
   // Context Graphs (name-hash commitment via ContextGraphNameRegistry)
   //
@@ -87,7 +83,6 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
   // itself (publish policy, participant agents) lives in `ContextGraphs` /
   // `ContextGraphStorage` — see createOnChainContextGraph.
   // =====================================================================
-
   async createContextGraph(params: CreateContextGraphParams): Promise<TxResult> {
     await this.init();
     const registry = this.contracts.contextGraphNameRegistry;
@@ -118,13 +113,11 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
         }
       } catch { /* not this contract */ }
     }
-
     // Optionally reveal cleartext metadata on-chain
     if (params.revealOnChain) {
       const description = params.description ?? params.metadata?.['description'] ?? '';
       await this.revealContextGraphMetadata(nameHash, name, description);
     }
-
     return {
       hash: receipt.hash,
       blockNumber: receipt.blockNumber,
@@ -133,7 +126,6 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
       contextGraphId: contextGraphIdHex ?? nameHash,
     };
   }
-
   async submitToContextGraph(_kcId: string, _contextGraphId: string): Promise<TxResult> {
     throw new Error('submitToContextGraph: not yet implemented on EVM adapter (Milestone 5)');
   }
@@ -991,6 +983,13 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
   }
 
   async getKAContextGraphId(kaId: bigint, options: ChainReadOptions = {}): Promise<bigint> {
+    const lifecycle = activeRpcRequestContext().recoveryLifecycle;
+    if (lifecycle !== undefined) {
+      const id = await this.readProviderRetryingNull('sealed KA context graph',
+        provider => recoveryGraphId(provider, this.hubAddress, lifecycle, kaId), { signal: options.signal });
+      if (id === null) throw new Error('No coherent context graph binding for sealed recovery');
+      return id;
+    }
     await this.init();
     const cgs = this.requireContextGraphStorage();
     const knowledgeAssetsFromLog = await this.knowledgeAssetsFromLogFor(cgs);

@@ -906,7 +906,7 @@ export function createKnowledgeAssetVmPublishRecoveryResolver(
       const evidence = mapCanonicalFinalizationReceiptToKnowledgeAssetVmRecovery(
         recovered.receipt,
         recovered.chainId,
-        recovered.knowledgeAssetsContract,
+        recovered.storage,
       );
       if (!evidence) return null;
 
@@ -942,6 +942,8 @@ export function createKnowledgeAssetVmPublishRecoveryResolver(
  * it means the verdict and finalizer disagree about which operation they are settling. Only true
  * absence of the optional carrier selects the compatibility fallback above.
  */
+type RecoveryStorage = NonNullable<Awaited<ReturnType<typeof recoveryStorageAddress>>>;
+
 function recoverCanonicalCreateFromVerdict(
   job: PersistedLiftJob,
   lookup: AsyncLiftChainProofLookup,
@@ -950,7 +952,7 @@ function recoverCanonicalCreateFromVerdict(
 ): {
   receipt: CanonicalFinalizationReceipt;
   chainId: string;
-  knowledgeAssetsContract: string;
+  storage: RecoveryStorage;
 } | null {
   const request = job.request?.jobType === 'knowledge-asset-vm-publish'
     ? job.request.knowledgeAssetVmPublish
@@ -1023,10 +1025,9 @@ function recoverCanonicalCreateFromVerdict(
       kaId,
       startKAId,
       endKAId,
-      ...(evidence.receiptEmitter ? { knowledgeAssetsContract: evidence.receiptEmitter } : {}),
     },
     chainId: evidence.chainId,
-    knowledgeAssetsContract: evidence.knowledgeAssetsContract,
+    storage: { address: evidence.knowledgeAssetsContract, source: evidence.receiptEmitter ? 'receipt' : 'fallback' },
   };
 }
 
@@ -1122,7 +1123,7 @@ async function resolveCanonicalOnChainPublish(
 ): Promise<{
   receipt: CanonicalFinalizationReceipt;
   chainId: string;
-  knowledgeAssetsContract: string;
+  storage: RecoveryStorage;
 } | null> {
   if (!chain?.resolveCanonicalFinalizationReceipt) return null;
 
@@ -1152,9 +1153,9 @@ async function resolveCanonicalOnChainPublish(
     return null;
   }
 
-  const knowledgeAssetsContract = await recoveryStorageAddress(chain, resolution.receipt);
-  return knowledgeAssetsContract
-    ? { receipt: resolution.receipt, chainId: chain.chainId, knowledgeAssetsContract }
+  const storage = await recoveryStorageAddress(chain, resolution.receipt);
+  return storage
+    ? { receipt: resolution.receipt, chainId: chain.chainId, storage }
     : null;
 }
 
@@ -1162,7 +1163,7 @@ async function resolveCanonicalOnChainPublish(
 function mapCanonicalFinalizationReceiptToKnowledgeAssetVmRecovery(
   receipt: CanonicalFinalizationReceipt,
   chainId: string,
-  knowledgeAssetsContract: string,
+  storage: RecoveryStorage,
 ): AsyncKnowledgeAssetVmPublishRecoveryEvidence | null {
   const txHash = asLiftJobHex(receipt.txHash);
   const blockHash = asLiftJobHex(receipt.blockHash);
@@ -1195,14 +1196,14 @@ function mapCanonicalFinalizationReceiptToKnowledgeAssetVmRecovery(
     finalization: {
       mode: 'published',
       txHash,
-      ual: buildKnowledgeAssetUal(chainId, knowledgeAssetsContract, receipt.kaId),
+      ual: buildKnowledgeAssetUal(chainId, storage.address, receipt.kaId),
       batchId: receipt.batchId.toString() as `${bigint}`,
       startKAId: receipt.startKAId.toString() as `${bigint}`,
       endKAId: receipt.endKAId.toString() as `${bigint}`,
       publisherAddress,
     },
     publishProof: { merkleRoot, authorAddress, txIndex: receipt.txIndex, operationKind: 'create',
-      ...(receipt.knowledgeAssetsContract ? { knowledgeAssetsContract: receipt.knowledgeAssetsContract } : {}) },
+      ...(storage.source === 'receipt' ? { knowledgeAssetsContract: storage.address } : {}) },
   };
 }
 

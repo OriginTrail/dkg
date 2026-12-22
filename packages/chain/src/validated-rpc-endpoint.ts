@@ -8,22 +8,17 @@ import {
   withRpcRequestTimeout, type RpcRequestClass,
 } from './rpc-request-transport.js';
 
-import { validateSealedEndpoint } from './sealed-endpoint-validation.js';
+import { SealedEndpointMismatch, validateSealedEndpoint } from './sealed-endpoint-validation.js';
 export { SealedEndpointMismatch } from './sealed-endpoint-validation.js';
 
-/** The request's sealed identity is checked by providerForRequest. Without
- * that context, snapshot reads still need the adapter's configured identity. */
-export async function matchesSnapshotEndpoint(provider: JsonRpcProvider, chainId: string, sealed: boolean) {
-  if (activeRpcRequestContext().expectedChainId !== undefined) return true;
-  const expected = numericChainIdOf(chainId);
-  if (expected === undefined) return true;
-  const actual = sealed ? await provider.send('eth_chainId', []) : (await provider.getNetwork()).chainId;
-  return BigInt(actual) === expected;
+export interface SnapshotIdentity {
+  readonly chainId: string;
+  readonly sealed: boolean;
 }
 
 export interface RpcEndpoint {
   readonly rpcUrl: string;
-  providerForRequest(): Promise<JsonRpcProvider>;
+  providerForRequest(snapshot?: SnapshotIdentity): Promise<JsonRpcProvider>;
 }
 
 /** Owns endpoint identity and its static-network validation, independently of domain operations. */
@@ -41,10 +36,18 @@ export class ValidatedRpcEndpoint implements RpcEndpoint {
   ) {}
 
   /** Obtain a provider only after this endpoint's configured identity is proven. */
-  async providerForRequest(): Promise<JsonRpcProvider> {
+  async providerForRequest(snapshot?: SnapshotIdentity): Promise<JsonRpcProvider> {
     const { expectedChainId } = activeRpcRequestContext();
-    if (expectedChainId === undefined) await this.validate();
-    else await validateSealedEndpoint(this.provider, this.expectedChainId, expectedChainId);
+    if (expectedChainId !== undefined) {
+      await validateSealedEndpoint(this.provider, this.expectedChainId, expectedChainId);
+    } else {
+      await this.validate();
+      const expected = snapshot && numericChainIdOf(snapshot.chainId);
+      if (expected !== undefined) {
+        const actual = snapshot?.sealed ? await this.provider.send('eth_chainId', []) : (await this.provider.getNetwork()).chainId;
+        if (BigInt(actual) !== expected) throw new SealedEndpointMismatch('Snapshot network mismatch');
+      }
+    }
     activeRpcRequestAbortSignal()?.throwIfAborted();
     return this.provider;
   }

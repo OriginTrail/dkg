@@ -262,6 +262,15 @@ describe('named KA publisher recovery wiring', () => {
     expect(verdictRecovery?.finalization.ual).toContain(knowledgeAssetsContract);
     expect(duplicateReceiptRead).not.toHaveBeenCalled();
     expect(duplicateHeaderRead).not.toHaveBeenCalled();
+
+    const wrong = { ...canonicalReceipt, knowledgeAssetsContract: authorAddress,
+      ...(emitted ? {} : { txIndex: 99 }) };
+    const other = new Map([[walletId, { ...chain, resolvePublishTransaction: async () =>
+      ({ status: 'confirmed' as const, publish, canonicalReceipt: wrong }) } as ChainAdapter]]);
+    const fallback = await createChainProofResolver(other)(lookup);
+    if (fallback.status !== 'recovered') throw new Error('lost the confirmed publish');
+    expect(fallback.recovery.canonicalCreate).toBeUndefined();
+    expect(fallback.recovery.finalization.ual).toContain(knowledgeAssetsContract);
   });
 
   it('refuses stale or mismatched transported CREATE evidence without hiding it behind a fresh read', async () => {

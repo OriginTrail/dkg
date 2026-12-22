@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-
 /**
  * `RpcFailoverClient` — the pure per-endpoint RPC transport mechanism extracted
  * from `EVMChainAdapterBase`. It owns the read-failover loop, the contract
@@ -43,7 +42,6 @@
  * construct this concrete transport too, so endpoint ordering, failover, and
  * telemetry have one owner.
  */
-
 
 import { type RpcReadDescriptor, createRpcReadDescriptor, type RpcReadDescriptorInput, type ReadOpts } from './rpc-read-descriptor.js';
 export { type RpcReadDescriptor, createRpcReadDescriptor, rpcReadDescriptor, type RpcReadDescriptorInput, type ReadOpts } from './rpc-read-descriptor.js';
@@ -113,6 +111,7 @@ export interface ReceiptLookupOptions {
  * simply not mined yet even if another endpoint had a transient failure.
  */
 interface ProviderPassOptions<T> {
+  snapshotIdentity?: ReadOpts['snapshotIdentity'];
   isRetryable: (err: unknown) => boolean;
   intent: ReadStickinessIntent;
   attemptTimeoutMs: (providerCount: number) => number | undefined;
@@ -330,6 +329,7 @@ export class RpcFailoverClient {
         attemptTimeoutMs: providerCount => resolveCapMs(policy, providerCount),
         ...(opts?.deadlineMs === undefined ? {} : { deadlineMs: opts.deadlineMs }),
         isEmptyResult: opts?.isEmptyResult as ((value: T) => boolean) | undefined,
+        snapshotIdentity: opts?.snapshotIdentity,
         onServed: endpoint => noteRpcServed(label, endpoint.rpcUrl, {
           mode: 'read',
           key: this.servedReadBucketKey(policy, skipPreferred),
@@ -822,7 +822,7 @@ export class RpcFailoverClient {
       return async () => {
         const endpoint = attempt.endpoint;
         const provider = await this.runProviderAttemptStage(
-          () => { attempt.recordStart(); return endpoint.providerForRequest(); },
+          () => { attempt.recordStart(); return endpoint.providerForRequest(options.snapshotIdentity); },
           attemptDeadlineMs,
           `${label} chainId validation via RPC #${index + 1}`,
         );

@@ -349,7 +349,7 @@ describe('normalizeRecoveredNamedKaPublish — accepted representations (GH#1966
     })).rejects.toThrow(/could not be established from a single coherent chain view/);
   });
 
-  it('defers a coherent snapshot from another deployment without consulting the standalone root', async () => {
+  it.each([true, false])('defers a snapshot from another deployment without a standalone root (position=%s)', async positioned => {
     const latest = vi.fn(async () => SEAL_MERKLE_ROOT);
     const chain = Object.assign(seededChain(), {
       getLatestMerkleRoot: latest,
@@ -361,7 +361,7 @@ describe('normalizeRecoveredNamedKaPublish — accepted representations (GH#1966
     await expect(normalizeRecoveredNamedKaPublish({
       chain, request: baseRequest(), queued: queuedTx(),
       recovery: recoveryEvidence(GRAPH_LOCAL_UAL, { publishProof: {
-        merkleRoot: SEAL_MERKLE_ROOT, authorAddress: AUTHOR, txIndex: 4, merkleRootCount: '1',
+        merkleRoot: SEAL_MERKLE_ROOT, authorAddress: AUTHOR, txIndex: 4, ...(positioned ? { merkleRootCount: '1' as const } : {}),
         knowledgeAssetsContract: '0x' + '22'.repeat(20),
       } }),
     })).rejects.toThrow(/could not be established from a single coherent chain view/);

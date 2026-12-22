@@ -126,3 +126,41 @@ export async function storageAtReceipt(
   if (!address || !await canonicalBlock(provider, receipt.blockNumber, receipt.blockHash)) return;
   return new Contract(address, loadAbi('DKGKnowledgeAssets'), provider);
 }
+
+/** Never splice histories across endpoints. Missing archive state retries the entire proof. */
+export async function sealedUpdateHistory(provider: JsonRpcProvider, hub: string, receipt: TransactionReceipt,
+  lifecycle: string, emitter: string, kaId: bigint) {
+  const storage = await storageAtReceipt(provider, hub, receipt, lifecycle);
+  if (!storage || getAddress(await storage.getAddress()) !== getAddress(emitter)) return null;
+  try {
+    const roots = await storage.getMerkleRoots(kaId, { blockTag: receipt.blockNumber });
+    const before = await storage.getMerkleRoots(kaId, { blockTag: receipt.blockNumber - 1 });
+    if (!await canonicalBlock(provider, receipt.blockNumber, receipt.blockHash)) return null;
+    return { roots, preBlockCount: before.length };
+  } catch (error) {
+    if (isHistoricalStateUnavailable(error) || (isError(error, 'BAD_DATA') && error.value === '0x')) return null;
+    throw error;
+  }
+}
+
+/** A repair uses the lifecycle selected by the job. Never consult or change live index state. */
+export async function recoveryGraphId(provider: JsonRpcProvider, hub: string, lifecycle: string,
+  kaId: bigint): Promise<bigint | null> {
+  const block = await provider.getBlock('latest');
+  if (!block?.hash || getAddress(lifecycle) === ZeroAddress) return null;
+  const deployment = new Contract(lifecycle, [
+    'function contextGraphStorage() view returns (address)', 'function hub() view returns (address)',
+  ], provider);
+  const options = { blockTag: block.number };
+  try {
+    if (getAddress(await deployment.hub(options)) !== getAddress(hub)) return null;
+    const address = getAddress(await deployment.contextGraphStorage(options));
+    if (address === ZeroAddress) return null;
+    const graphs = new Contract(address, ['function kaToContextGraph(uint256) view returns (uint256)'], provider);
+    const id = BigInt(await graphs.kaToContextGraph(kaId, options));
+    return await canonicalBlock(provider, block.number, block.hash) ? id : null;
+  } catch (error) {
+    if (isHistoricalStateUnavailable(error) || (isError(error, 'BAD_DATA') && error.value === '0x')) return null;
+    throw error;
+  }
+}

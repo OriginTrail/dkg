@@ -165,9 +165,13 @@ type RecoveryJob = Parameters<typeof recoveryBinding>[0];
 export function runRecoveryRepair<T, R>(
   publishers: WalletResources<T>, input: { walletId: string; job: RecoveryJob }, repair: (publisher: T) => R,
 ): R {
-  const target = resolveRecoveryWallet(publishers, input.walletId, recoveryBinding(input.job));
+  const binding = recoveryBinding(input.job);
+  const target = resolveRecoveryWallet(publishers, input.walletId, binding);
   if (target.status !== 'selected') throw new Error(`No publisher configured for wallet and chain ${input.walletId}`);
-  return withRpcRequestContext({ expectedChainId: target.expectedChainId }, () => repair(target.value));
+  return withRpcRequestContext({
+    expectedChainId: target.expectedChainId,
+    recoveryLifecycle: 'sealKav10Address' in target.identity ? target.identity.sealKav10Address : undefined,
+  }, () => repair(target.value));
 }
 
 interface RecoveryWallets {
@@ -179,11 +183,12 @@ export type RecoveryWalletSource = PublisherChainAdapters | RecoveryWallets;
 /** Resolve the UAL address. Only the original receipt field is evidence of its emitter. */
 export async function recoveryStorageAddress(chain: ChainAdapter,
   receipt: { knowledgeAssetsContract?: string; blockNumber: number }) {
-  if (receipt.knowledgeAssetsContract) return receipt.knowledgeAssetsContract;
+  if (receipt.knowledgeAssetsContract) return { address: receipt.knowledgeAssetsContract, source: 'receipt' as const };
   try {
-    return chain.getDKGKnowledgeAssetsAddressAtBlock
+    const address = chain.getDKGKnowledgeAssetsAddressAtBlock
       ? await chain.getDKGKnowledgeAssetsAddressAtBlock(receipt.blockNumber)
       : await chain.getDKGKnowledgeAssetsAddress?.();
+    return address ? { address, source: 'fallback' as const } : undefined;
   } catch { return undefined; }
 }
 
@@ -447,8 +452,8 @@ async function resolveCanonicalUpdateRecognition(
 ): Promise<AsyncLiftChainProofResolution> {
   const facts = await verifyCanonicalUpdateFacts(lookup, chain, options);
   if (!facts) return { status: 'inconclusive' };
-  const knowledgeAssetsContract = await recoveryStorageAddress(chain, facts);
-  if (!knowledgeAssetsContract) return { status: 'inconclusive' };
+  const storage = await recoveryStorageAddress(chain, facts);
+  if (!storage) return { status: 'inconclusive' };
   const publisherAddress = asLiftJobHex(lookup.walletId);
   if (!publisherAddress) return { status: 'inconclusive' };
   const blockHash = facts.blockHash ? asLiftJobHex(facts.blockHash) : null;
@@ -459,14 +464,14 @@ async function resolveCanonicalUpdateRecognition(
       finalization: {
         mode: 'published',
         txHash: lookup.txHash,
-        ual: buildKnowledgeAssetUal(chain.chainId, knowledgeAssetsContract, facts.kaId),
+        ual: buildKnowledgeAssetUal(chain.chainId, storage.address, facts.kaId),
         batchId: facts.kaId.toString() as `${bigint}`,
         startKAId: facts.kaId.toString() as `${bigint}`,
         endKAId: facts.kaId.toString() as `${bigint}`,
         publisherAddress,
       },
       canonicalUpdate: {
-        ...(facts.knowledgeAssetsContract ? { knowledgeAssetsContract: facts.knowledgeAssetsContract } : {}),
+        ...(storage.source === 'receipt' ? { knowledgeAssetsContract: storage.address } : {}),
         onChainRoot: facts.onChainRoot,
         ...(facts.merkleRootCount !== undefined ? { merkleRootCount: facts.merkleRootCount } : {}),
         ...(blockHash ? { blockHash } : {}),
@@ -559,22 +564,19 @@ async function mapConfirmedPublishToLiftRecovery(
   chain: ChainAdapter,
   options?: { readonly signal?: AbortSignal },
 ): Promise<AsyncLiftPublisherRecoveryResult | null> {
-  const knowledgeAssetsContract = canonicalReceipt?.knowledgeAssetsContract ?? await recoveryStorageAddress(chain, publish);
-  if (!knowledgeAssetsContract) return null;
-  const recovery = mapOnChainPublishResultToLiftRecovery(
-    publish,
-    chain.chainId,
-    knowledgeAssetsContract,
-  );
+  const carried = lookup.operationKind === 'create' ? canonicalReceipt : undefined;
+  const candidate = publish.knowledgeAssetsContract ?? carried?.knowledgeAssetsContract;
+  let canonicalCreate = carried && candidate
+    ? projectCanonicalCreateEvidence(lookup, publish, carried, chain.chainId, candidate) : null;
+  // A mismatched optional receipt must not change the address of the generic recovery.
+  const storage = await recoveryStorageAddress(chain, canonicalCreate?.receiptEmitter
+    ? { blockNumber: publish.blockNumber, knowledgeAssetsContract: canonicalCreate.receiptEmitter } : publish);
+  if (!storage) return null;
+  const recovery = mapOnChainPublishResultToLiftRecovery(publish, chain.chainId, storage.address);
   if (!recovery) return null;
-  if (lookup.operationKind !== 'create' || !canonicalReceipt) return recovery;
-  const canonicalCreate = projectCanonicalCreateEvidence(
-    lookup,
-    publish,
-    canonicalReceipt,
-    chain.chainId,
-    knowledgeAssetsContract,
-  );
+  if (carried && !candidate) {
+    canonicalCreate = projectCanonicalCreateEvidence(lookup, publish, carried, chain.chainId, storage.address);
+  }
   return canonicalCreate
     ? {
         ...recovery,

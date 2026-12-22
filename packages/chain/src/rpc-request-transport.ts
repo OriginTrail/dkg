@@ -75,6 +75,7 @@ export interface RpcResponseStallPolicy {
 export interface RpcRequestContext {
   /** A sealed job requires live identity on every contributing endpoint. */
   readonly expectedChainId?: bigint;
+  readonly recoveryLifecycle?: string;
   readonly requestClass: RpcRequestClass;
   readonly admissionPriority?: RpcRequestAdmissionPriority;
   readonly signal?: AbortSignal;
@@ -86,6 +87,7 @@ export interface RpcRequestContext {
 export interface RpcRequestContextInput {
   /** A sealed job requires live identity on every contributing endpoint. */
   readonly expectedChainId?: bigint;
+  readonly recoveryLifecycle?: string;
   readonly requestClass?: RpcRequestClass;
   readonly admissionPriority?: RpcRequestAdmissionPriority;
   readonly signal?: AbortSignal;
@@ -127,6 +129,7 @@ export function withRpcRequestContext<T>(input: RpcRequestContextInput, fn: () =
   return withRpcActivityObserver(observer, () => rpcRequestContext.run({
     requestClass: input.requestClass ?? parent.requestClass,
     ...(expectedChainId === undefined ? {} : { expectedChainId }),
+    recoveryLifecycle: parent.recoveryLifecycle ?? input.recoveryLifecycle,
     ...(admissionPriority === undefined ? {} : { admissionPriority }),
     ...(signal === undefined ? {} : { signal }),
     ...(responseStallPolicy === undefined ? {} : { responseStallPolicy }),
@@ -158,6 +161,7 @@ function runOwnedRpcRequestContext<T>(
   return withRpcActivityObserver(observer, () => rpcRequestContext.run({
     requestClass: input.requestClass ?? parent.requestClass,
     ...(expectedChainId === undefined ? {} : { expectedChainId }),
+    recoveryLifecycle: parent.recoveryLifecycle ?? input.recoveryLifecycle,
     ...(admissionPriority === undefined ? {} : { admissionPriority }),
     ...(input.signal === undefined ? {} : { signal: input.signal }),
     // Owned physical/background work cannot keep a first waiter's observer.

@@ -12,9 +12,8 @@ import { decodeV9UpdateReceiptLog, decodeV10UpdateReceiptLog, type UpdateReceipt
 
 import { BATCHABLE_CONTRACT_VIEWS } from './evm-contract-view.js';
 import { EVMChainAdapterBase, decodeConvictionCostCovered, type EvmSigner } from './evm-adapter-base.js';
-import { matchesSnapshotEndpoint } from './validated-rpc-endpoint.js';
 import { ethers, Contract } from 'ethers';
-import { canonicalBlock, sealedCreateStorage, storageAtReceipt, storageAtSpentNonce } from './sealed-recovery-storage.js';
+import { canonicalBlock, sealedCreateStorage, storageAtReceipt, sealedUpdateHistory, storageAtSpentNonce } from './sealed-recovery-storage.js';
 
 import type {
   BatchMintParams,
@@ -93,6 +92,7 @@ function isNonexistentTokenRevert(err: unknown): boolean {
  * machinery classifies itself.
  */
 interface ReceiptBinding {
+  sealedLifecycleAddress?: string;
   v9?: Contract;
   v10?: Contract;
   current(): boolean;
@@ -408,7 +408,7 @@ export class PublishMethods extends EVMChainAdapterBase {
     receipt: ethers.TransactionReceipt,
     facts: UpdateReceiptFacts,
     publisherAddress: string,
-    options: ChainReadOptions, { v10: storage, v9, current }: ReceiptBinding,
+    options: ChainReadOptions, { v10: storage, v9, current, sealedLifecycleAddress }: ReceiptBinding,
   ): Promise<KAUpdateVerification> {
     const batchId = facts.kaId;
     const onChainMerkleRoot = facts.merkleRoot;
@@ -417,36 +417,19 @@ export class PublishMethods extends EVMChainAdapterBase {
     let merkleRootCount: bigint | undefined;
     if (storage) {
       try {
-        const roots = await this.readContractWithOptions(
-          storage,
-          'kas.getMerkleRootsAtUpdateBlock',
-          'getMerkleRoots',
-          [batchId, { blockTag: receipt.blockNumber }],
-          { signal: options.signal },
-        ) as Array<{ publisher?: string; merkleRoot?: string } | readonly unknown[]>;
-        // r17 (3814893084) / r28 (🔴 3821721213) — the register entries carry no transaction
-        // hash, so a (publisher, root) match is the only link back to this receipt. r17 counted
-        // those matches across the WHOLE register, which is the asset's entire history as of
-        // this block — not this block's writes. An A -> B -> A history by one publisher in three
-        // SEPARATE blocks therefore produced two matches for A, dropped the position, and left
-        // the third update permanently held: the exact case this PR exists to settle, made
-        // unrecoverable by its own ambiguity guard.
-        //
-        // Ambiguity is a property of the RECEIPT'S BLOCK. Entries written before it cannot be
-        // this transaction's, so the pre-block count marks where its candidates begin, and only
-        // matches at or after that boundary compete. A genuinely ambiguous same-block pair still
-        // drops the position; a historical repeat no longer can.
-        let preBlockCount = 0;
-        if (receipt.blockNumber > 0) {
-          const before = await this.readContractWithOptions(
-            storage,
-            'kas.getMerkleRootsBeforeUpdateBlock',
-            'getMerkleRoots',
-            [batchId, { blockTag: receipt.blockNumber - 1 }],
-            { signal: options.signal },
-          ) as ReadonlyArray<unknown>;
-          preBlockCount = before.length;
-        }
+        const history = sealedLifecycleAddress === undefined ? undefined : await this.readProviderRetryingNull(
+          'sealed update history', provider => sealedUpdateHistory(provider, this.hubAddress,
+            receipt, sealedLifecycleAddress, String(storage.target), batchId), { signal: options.signal });
+        if (history === null) return { verified: false };
+        const roots = (history?.roots ?? await this.readContractWithOptions(
+          storage, 'kas.getMerkleRootsAtUpdateBlock', 'getMerkleRoots',
+          [batchId, { blockTag: receipt.blockNumber }], { signal: options.signal },
+        )) as Array<{ publisher?: string; merkleRoot?: string } | readonly unknown[]>;
+        // Only matching entries written within this block can be ambiguous.
+        const preBlockCount = history?.preBlockCount ?? (receipt.blockNumber > 0 ? (await this.readContractWithOptions(
+          storage, 'kas.getMerkleRootsBeforeUpdateBlock', 'getMerkleRoots',
+          [batchId, { blockTag: receipt.blockNumber - 1 }], { signal: options.signal },
+        ) as ReadonlyArray<unknown>).length : 0);
         const entryAt = (i: number) => {
           const root = roots[i] as { publisher?: string; merkleRoot?: string };
           return {
@@ -647,7 +630,6 @@ export class PublishMethods extends EVMChainAdapterBase {
       return await this.readProviderRetryingNull(
         'confirmation-depth chain-proof snapshot',
         async (provider) => {
-          if (!await matchesSnapshotEndpoint(provider, this.chainId, sealed)) return null;
           // Reject a provider that answers at another height before combining any evidence.
           const block = await resolveEvmFinalityAnchorBlockV1({
             finalityConfirmations: this.finalityConfirmations,
@@ -690,7 +672,7 @@ export class PublishMethods extends EVMChainAdapterBase {
           if (sealed && !await canonicalBlock(provider, block.number, block.hash)) return null;
           return { blockNumber: block.number, blockHash: block.hash, accountNonce, kaMinted };
         },
-        { signal: options.signal },
+        { signal: options.signal, snapshotIdentity: { chainId: this.chainId, sealed } },
       );
     } catch {
       return null;
@@ -736,6 +718,7 @@ export class PublishMethods extends EVMChainAdapterBase {
     if (lifecycle !== undefined) return {
       available: true,
       resolve: async receipt => ({
+        sealedLifecycleAddress: lifecycle,
         v10: await this.readProvider('Hub.getAssetStorageAddress(DKGKnowledgeAssets)',
           provider => storageAtReceipt(provider, this.hubAddress, receipt, lifecycle),
           { signal: options.signal, isEmptyResult: value => value == null }),

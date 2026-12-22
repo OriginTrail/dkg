@@ -27,10 +27,11 @@ import type { AsyncLiftChainProofLookup, DKGPublisher, LiftJob } from '@origintr
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import {
   createChainProofResolver,
-  hasChainPublishLookup, walletRecoveryProbe, RecoveryChains,
+  hasChainPublishLookup, walletRecoveryProbe, RecoveryChains, runRecoveryRepair,
   hasChainRecoveryCapabilityFor,
   type PublisherChainAdapters,
 } from '../src/publisher-chain-proof.js';
+import { walletResources } from '../src/publisher-wallet-index.js';
 import { createKnowledgeAssetVmPublishRecoveryResolver } from '../src/publisher-runner.js';
 
 const TX_HASH = `0x${'ab'.repeat(32)}` as `0x${string}`;
@@ -165,6 +166,20 @@ describe('GH#2270 runner chain-proof resolution', () => {
       shutdown.abort(new Error('stopped'));
       await expect(priming).rejects.toThrow('stopped');
       expect(observed?.aborted).toBe(true);
+    });
+
+    it('preserves the sealed lifecycle for repair without changing the ordinary context', async () => {
+      const lifecycle = '0x2222222222222222222222222222222222222222';
+      const job = { request: { jobType: 'knowledge-asset-vm-publish', knowledgeAssetVmPublish: {
+        sealChainId: '31337', sealKav10Address: lifecycle,
+      } } } as Parameters<typeof runRecoveryRepair>[1]['job'];
+      const identity = await runRecoveryRepair(walletResources(new Map([[WALLET, 'publisher']])),
+        { walletId: WALLET, job }, async () => {
+          await Promise.resolve();
+          return activeRpcRequestContext();
+        });
+      expect(identity).toMatchObject({ expectedChainId: 31337n, recoveryLifecycle: lifecycle });
+      expect(activeRpcRequestContext().recoveryLifecycle).toBeUndefined();
     });
 
     it('carries the seal into both lookup and failover snapshot reads', async () => {
