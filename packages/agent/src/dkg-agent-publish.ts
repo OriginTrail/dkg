@@ -17,7 +17,7 @@ import { tryWithKeyedLocks, withMaterializationLock, readConfirmedGraphKnowledge
 import { createPromoteRetryableFailure, rejectUserAuthoredProtocolMetadata } from '@origintrail-official/dkg-publisher';
 import { isTransientInventorySignerFailure } from './internal/promote/share-inventory-signing-capability.js';
 import { resolvePromoteRecipientsWithinBound } from './internal/promote/assertion-promote-precommit.js';
-import { beginDirectUpdate } from './internal/staged-update-retirement.js';
+import { takeQueuedPredecessor } from './internal/staged-update-retirement.js';
 import { retireLegacySwmAfterConfirmedLocalPublish } from './queued-publish-finalization.js';
 
 /**
@@ -2154,9 +2154,7 @@ export class PublishMethods extends DKGAgentBase {
     // commitment, publisher, and immutable public payload without guessing.
     const updateOperationId = queuedOperation?.shareOperationId ?? ctx.operationId;
     const publisher = opts?.publisherOverride ?? this.publisher;
-    const direct = queuedOperation || opts[INTERNAL_ROOTLESS_UPDATE_ORIGIN] ? undefined
-      : beginDirectUpdate(this, contextGraphId, opts.subGraphName, updateScope);
-    try {
+    const direct = !queuedOperation && !opts[INTERNAL_ROOTLESS_UPDATE_ORIGIN];
     const stagedOperation = await this.publisher.stageKnowledgeAssetSharedWorkingMemoryV1({
       contextGraphId,
       shareOperationId: updateOperationId,
@@ -2282,14 +2280,15 @@ export class PublishMethods extends DKGAgentBase {
       );
     if (result.status === 'confirmed' && direct) {
       try {
-        for (const previous of direct.takeConfirmedPredecessors()) {
+        const previous = takeQueuedPredecessor(this, contextGraphId, opts.subGraphName, updateScope);
+        if (previous) {
           const { target, root, prior, packedKaId, publishedUal } = previous;
-          await this.publisher.stampQueuedPublication(target, root, prior, async (preserveDraft, newerRoot, inheritedRoots, retireOvertakenShare) => {
+          await this.publisher.stampQueuedPublication(target, root, prior, async (preserveDraft, newerRoot, inheritedRoots, retirement) => {
             if (!newerRoot) throw new Error('Expected the confirmed direct update');
             await this.publishedNamedKaVmLifecycleWriter({
               contextGraphId, agentAddress: target.agentAddress, name: target.name, subGraphName: target.subGraphName,
               publishedUal, packedKaId, priorAssertion: prior, merkleRoot: newerRoot,
-              preserveDraft, inheritedRoots, retireOvertakenShare,
+              preserveDraft, inheritedRoots, retireOvertakenShare: retirement === 'retire',
             });
           }, undefined, true);
         }
@@ -2348,9 +2347,6 @@ export class PublishMethods extends DKGAgentBase {
     onPhase?.('broadcast', 'end');
 
     return result;
-    } finally {
-      direct?.close();
-    }
     });
   }
 
@@ -4514,11 +4510,11 @@ export class PublishMethods extends DKGAgentBase {
         contextGraphId: request.contextGraphId, agentAddress, name: request.name, subGraphName: request.subGraphName,
         graphScope: createGraphKnowledgeAssetScope(recovered.localUal, request.assertionVersion),
         shareOperationId: request.shareOperationId,
-      }, request.sealMerkleRoot, request.vmCurrentAssertion, async (preserveDraft, newerRoot, inheritedRoots, retireOvertakenShare) => {
+      }, request.sealMerkleRoot, request.vmCurrentAssertion, async (preserveDraft, newerRoot, inheritedRoots, retirement) => {
         if (!newerRoot) throw new Error('Expected a superseding VM confirmation');
         if (preserveDraft) throwIfRecoveryDeadlineReached(signal);
         await this._stampQueuedKnowledgeAssetVmPublishedLifecycle(request, recovered.localUal, {
-          preserveDraft, inheritedRoots, retireOvertakenShare,
+          preserveDraft, inheritedRoots, retireOvertakenShare: retirement === 'retire',
           packedKaId: recovered.reservedKaId, priorAssertion: request.vmCurrentAssertion, merkleRoot: newerRoot,
         });
       }, {

@@ -63,7 +63,7 @@ export function queuedStamp(
   target: QueuedPublicationTarget,
   current: { root: string; prior?: string; newerRoot?: string; newerVersion?: bigint; newerShare: boolean; headVersion?: string },
   value: (predicate: string) => string | undefined, retirementOnly = false,
-): { preserve: boolean; archive?: boolean; inherited?: { wm?: string; swm?: string } } | undefined {
+): { preserve: boolean; archive?: boolean; stagedSuccessor?: boolean; inherited?: { wm?: string; swm?: string } } | undefined {
   const { root, prior, newerRoot, newerVersion, newerShare, headVersion } = current;
   const bare = (hex?: string) => hex?.replace(/^0x/i, '').toLowerCase();
   const vm = bare(value(VM_CURRENT_ASSERTION_PRED));
@@ -82,7 +82,12 @@ export function queuedStamp(
     // lock. Direct predecessors can leave the name one version behind.
     if (vm && vm !== bare(prior) && vm !== bare(root)
       && (!prior || reserved !== target.graphScope.ual || (published && published !== reserved))) return;
-    return { preserve, inherited };
+    // A staged direct update can already have failed by the time this tail
+    // runs. The next graph and the unchanged named claim are the evidence.
+    const stagedSuccessor = preserve && headVersion !== undefined
+      && BigInt(headVersion) === BigInt(target.graphScope.assertionVersion) + 1n
+      && value('http://dkg.io/ontology/shareOperationId') === target.shareOperationId;
+    return { preserve, inherited, stagedSuccessor };
   }
   if ((reserved && reserved !== target.graphScope.ual) || (published && published !== target.graphScope.ual)) {
     if (retirementOnly) return;

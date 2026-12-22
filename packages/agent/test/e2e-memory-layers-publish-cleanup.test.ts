@@ -110,7 +110,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
     await expectSharedNames(agent, retainedRoot, 1);
   }, 60_000);
 
-  it.each(['initial', 'update', 'restore', 'replay', 'partial', 'signature', 'staged', 'rejected', 'settled', 'draft-recovery', 'lagging', 'lagging-draft', 'duplicate'])('publishes the next named update after direct confirmation overtakes %s', async mode => {
+  it.each(['initial', 'update', 'restore', 'replay', 'partial', 'signature', 'staged', 'rejected', 'early-rejection', 'settled', 'draft-recovery', 'lagging', 'lagging-draft', 'duplicate'])('publishes the next named update after direct confirmation overtakes %s', async mode => {
     const agent = await createAgent('DirectOvertake');
     await registerGraph(agent, 'Overtaken creation');
     const name = 'direct-after-initial';
@@ -171,9 +171,11 @@ describe('rootless graph-scoped KA lifecycle', () => {
     const expectedNewMerkleRoot = computeFlatKCRootV10(payload, []);
     const liveRoot = ethers.hexlify(expectedNewMerkleRoot).slice(2);
     const sendUpdate = agent.publisher.updateKnowledgeAssetFromStagedSharedWorkingMemoryV1.bind(agent.publisher);
-    const staged = mode === 'staged' || mode === 'rejected'
+    const rejected = mode === 'rejected' || mode === 'early-rejection';
+    const staged = mode === 'staged' || rejected
       ? vi.spyOn(agent.publisher, 'updateKnowledgeAssetFromStagedSharedWorkingMemoryV1')
         .mockImplementationOnce(async (...args) => {
+          if (mode === 'early-rejection') throw new Error('direct update rejected before broadcast');
           // The graph is already staged. Let the older queue job finish before confirmation.
           release?.();
           expect((await pending).processed?.status).toBe('finalized');
@@ -243,8 +245,10 @@ describe('rootless graph-scoped KA lifecycle', () => {
         }
       }
       const updateAttempt = mode === 'settled' ? undefined : attempt();
-      if (mode === 'rejected') {
+      if (rejected) {
         await expect(updateAttempt).rejects.toThrow('direct update rejected before broadcast');
+        release?.();
+        expect((await pending).processed?.status).toBe('finalized');
         expect((await agent.assertion.history(CG_ID, name)).vmCurrentAssertion).toBe(initialRoot);
         expect(await hasSeal(contextGraphMetaUri(CG_ID), subject)).toMatchObject({ value: true });
         expect(await agent.publisher.hasSwmShareComplete(CG_ID, name, owner)).toBe(true);

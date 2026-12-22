@@ -862,7 +862,7 @@ describe('published snapshot cleanup: bounded by the version a publication confi
       expect(await read(contextGraphPrivateUri(CG), recovery)).toBeFalsy();
     }
     if (version !== queued || different) expect(stamp).toHaveBeenCalledWith(true, confirmedRoot);
-    else expect(stamp).toHaveBeenCalledWith(false, confirmedRoot, undefined, true);
+    else expect(stamp).toHaveBeenCalledWith(false, confirmedRoot, undefined, 'retire');
   });
 
   it('declines to repair a superseded stamp when the name has no binding or a different reservation', async () => {

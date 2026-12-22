@@ -182,13 +182,13 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
       }
     }
     const priorAssertion = operationPlan.kind === 'update' ? operationPlan.vmCurrentAssertion : undefined;
-    const stamp: Parameters<DKGPublisher['stampQueuedPublication']>[3] = async (preserveDraft, newerRoot, inheritedRoots, retireOvertakenShare) => {
+    const stamp: Parameters<DKGPublisher['stampQueuedPublication']>[3] = async (preserveDraft, newerRoot, inheritedRoots, retirement) => {
       await agent._stampQueuedKnowledgeAssetVmPublishedLifecycle(request, result.ual, {
         ...(inheritedRoots ? { inheritedRoots } : {}),
         packedKaId: packedKaId ?? seal.reservedKaId ?? result.onChainResult?.kaId ?? result.kaId,
-        priorAssertion, ...(newerRoot ? { merkleRoot: newerRoot, retireOvertakenShare } : {}), preserveDraft,
+        priorAssertion, ...(newerRoot ? { merkleRoot: newerRoot, retireOvertakenShare: retirement === 'retire' } : {}), preserveDraft,
       });
-      if (preserveDraft && !newerRoot) {
+      if (retirement === 'defer') {
         rememberQueuedPredecessor(agent, {
           target, root: request.sealMerkleRoot, prior: priorAssertion, publishedUal: result.ual, packedKaId,
         });
