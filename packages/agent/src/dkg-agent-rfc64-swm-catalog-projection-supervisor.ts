@@ -176,9 +176,9 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
   /** Observe a real inactive edge without reopening admission or starting work. */
   policyReady(id: string): void { this.#privatePlacement.policyReady(id); }
 
-  observeLaneAvailability(contextGraphId: string, inactive = false): void {
+  observeLaneAvailability(contextGraphId: string, receiverDeselected = false): void {
     // An already admitted attempt can still persist a failure during close.
-    this.#privatePlacement.observeLaneAvailability(contextGraphId, inactive);
+    this.#privatePlacement.observeLaneAvailability(contextGraphId, receiverDeselected);
     if (this.#publicClosed) return;
     for (const repair of this.#state?.repairs ?? []) {
       if (repair.contextGraphId !== contextGraphId) continue;
@@ -567,10 +567,10 @@ function projectionOwnerV1(agent: DKGAgent): Rfc64SwmCatalogProjectionOwnerV1 {
 export class Rfc64SwmCatalogProjectionSupervisorMethods extends DKGAgentBase {
   observeRfc64SwmCatalogProjectionLaneAvailabilityV1(
     this: DKGAgent,
-    contextGraphId: string, inactive = false,
+    contextGraphId: string, receiverDeselected = false,
   ): void {
     // Subscription selection can be initialized before the workload is bound.
-    projectionOwnersV1.get(this)?.observeLaneAvailability(contextGraphId, inactive);
+    projectionOwnersV1.get(this)?.observeLaneAvailability(contextGraphId, receiverDeselected);
   }
 
   notifyRfc64PrivatePlacementPolicyReadyV1(this: DKGAgent, id: string): void {

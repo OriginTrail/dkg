@@ -666,7 +666,6 @@ function markRfc64DirectAcceptedCompatibilityV1(
     rfc64DirectAcceptedCompatibilityV1.set(agent, accepted);
   }
   accepted.add(contextGraphId);
-  agent.notifyRfc64PrivatePlacementPolicyReadyV1(contextGraphId);
 }
 
 /**
@@ -2798,12 +2797,11 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     authorityRequest: Rfc64CatalogAuthorityRefreshRequestV1 = Object.freeze({ kind: 'auto' }),
   ): Promise<Rfc64ReleaseNativeAuthoritySnapshotV1 | null> {
     for (let retry = 0; ; retry += 1) {
-      const outcome = await this.composeRfc64CatalogAccessAuthorityV1(
-        contextGraphId,
-        signal,
-        authorityRequest,
-      );
-      if (!(outcome instanceof Rfc64AuthorityFactsMovedV1)) return outcome;
+      const outcome = await this.composeRfc64CatalogAccessAuthorityV1(contextGraphId, signal, authorityRequest);
+      if (!(outcome instanceof Rfc64AuthorityFactsMovedV1)) {
+        if (outcome) this.notifyRfc64PrivatePlacementPolicyReadyV1(contextGraphId);
+        return outcome;
+      }
       const retryDelayMs = RFC64_AUTHORITY_FACTS_MOVED_RETRY_DELAYS_MS_V1[retry];
       if (retryDelayMs === undefined) {
         this.log.warn(
@@ -3306,7 +3304,6 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
       });
       noteRfc64AcceptedAuthorityOriginV1(this, contextGraphId,
         approvedPrivateReplicaAuthority === null ? 'authenticated' : 'join-approval');
-      this.notifyRfc64PrivatePlacementPolicyReadyV1(contextGraphId);
       const authorityGenerationChanged = rfc64CatalogAuthorityGenerationChangedV1(
         previousAuthority,
         acceptedAuthority,
@@ -4197,6 +4194,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
       this.clearRfc64CatalogOperationalTargetsV1(input.contextGraphId);
     }
     markRfc64DirectAcceptedCompatibilityV1(this, input.contextGraphId);
+    this.notifyRfc64PrivatePlacementPolicyReadyV1(input.contextGraphId);
     return accepted;
   }
 
@@ -4221,6 +4219,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     }
     markRfc64DirectAcceptedCompatibilityV1(this, input.policy.contextGraphId);
     noteRfc64AcceptedAuthorityOriginV1(this, input.policy.contextGraphId, 'authenticated');
+    this.notifyRfc64PrivatePlacementPolicyReadyV1(input.policy.contextGraphId);
     return accepted;
   }
 
@@ -4266,6 +4265,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
       effectiveAt: params.policyEffectiveAt,
     });
     markRfc64DirectAcceptedCompatibilityV1(this, params.contextGraphId);
+    this.notifyRfc64PrivatePlacementPolicyReadyV1(params.contextGraphId);
     const scope: AuthorCatalogScopeV1 = {
       networkId: params.networkId,
       contextGraphId: params.contextGraphId,

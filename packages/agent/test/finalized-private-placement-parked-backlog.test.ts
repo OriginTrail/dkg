@@ -82,6 +82,27 @@ describe('a supervisor pass over a parked backlog', () => {
     await runtime.close();
   });
 
+  it('retains an active compatibility lane when only receiver selection ends', async () => {
+    const n = node(backlogV1(1));
+    n.full.clear();
+    const key = n.state.markers[0]!.kaUal;
+    const saved = { kind: 'signer_mismatch' as const, consecutiveFailures: 3, sameKindFailures: 3,
+      firstFailedAtMs: 1_000, lastFailedAtMs: 2_000, nextAttemptAtMs: null, parked: true };
+    n.failures.set(key, saved);
+    await n.pass();
+    n.owner.observeLaneAvailability(BACKLOG_GRAPH, true);
+    await n.pass();
+    expect(n.calls.place).not.toHaveBeenCalled();
+    expect(n.failures.get(key)).toEqual(saved);
+    expect(n.calls.failureWrites).not.toHaveBeenCalled();
+    n.state.active = false;
+    n.owner.observeLaneAvailability(BACKLOG_GRAPH, true);
+    n.state.active = true;
+    await n.pass();
+    expect(n.calls.place).toHaveBeenCalledOnce();
+    await n.owner.close();
+  });
+
   it.each([true, false])('retains one inactive edge during observer drain (initial scan finished %s)', async scanned => {
     const n = node(backlogV1(1));
     n.full.clear();
@@ -164,7 +185,7 @@ describe('a supervisor pass over a parked backlog', () => {
     } finally { vi.useRealTimers(); }
   });
 
-  it('keeps a restored repair due across an authority gap until the first actual attempt', async () => {
+  it.each(['direct', 'composed'])('resumes a restored repair on %s policy acceptance', async path => {
     vi.useFakeTimers();
     try {
       const n = node(backlogV1(1));
@@ -192,11 +213,14 @@ describe('a supervisor pass over a parked backlog', () => {
       n.state.unavailable = undefined;
       n.calls.place.mockRejectedValueOnce(new Error('temporary placement failure'));
       const host = {
+        composeRfc64CatalogAccessAuthorityV1: vi.fn(async () => ({ policy: { contextGraphId: BACKLOG_GRAPH } })),
         requireRfc64PublicCatalogServiceV1: () => ({ acceptedPolicySnapshot: () => null, acceptPolicySnapshot: () => ({}) }),
         notifyRfc64PrivatePlacementPolicyReadyV1: Rfc64SwmCatalogProjectionSupervisorMethods.prototype.notifyRfc64PrivatePlacementPolicyReadyV1,
       } as unknown as import('../src/dkg-agent.js').DKGAgent;
       bindRfc64SwmCatalogProjectionOwnerV1(host, n.owner);
-      Rfc64CatalogMethods.prototype.acceptRfc64CatalogAccessSnapshotV1.call(host, {
+      if (path === 'composed') {
+        await Rfc64CatalogMethods.prototype.reconcileRfc64CatalogAccessAuthorityV1.call(host, BACKLOG_GRAPH);
+      } else Rfc64CatalogMethods.prototype.acceptRfc64CatalogAccessSnapshotV1.call(host, {
         policy: { contextGraphId: BACKLOG_GRAPH, networkId: 'test' },
       } as never);
       await n.owner.whenIdle();
@@ -205,6 +229,9 @@ describe('a supervisor pass over a parked backlog', () => {
       await vi.advanceTimersByTimeAsync(20_000);
       expect(n.state.listings).toBe(4);
       await n.owner.close();
+      await Rfc64CatalogMethods.prototype.reconcileRfc64CatalogAccessAuthorityV1.call(host, BACKLOG_GRAPH);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(n.state.listings).toBe(4);
     } finally { vi.useRealTimers(); }
   });
 

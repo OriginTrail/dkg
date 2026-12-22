@@ -559,9 +559,9 @@ describe('RFC-64 local SWM catalog projection repair', () => {
         await ordinaryGate;
         return null;
       });
-    // The supervisor runs the observed repair body with its admitted attempt's recorder.
+    const completion = Promise.withResolvers<'repaired'>();
     const repairAttempt = vi.spyOn(agent as any, 'repairObservedRfc64FinalizedPrivateCatalogPlacementV1')
-      .mockReturnValue({ kind: 'admitted', completion: Promise.resolve('repaired') });
+      .mockReturnValue({ kind: 'admitted', completion: completion.promise });
 
     expect(agent.requestRfc64SwmCatalogProjectionV1({
       contextGraphId: ordinaryContextGraphId,
@@ -571,9 +571,15 @@ describe('RFC-64 local SWM catalog projection repair', () => {
     try {
       const request = agent.requestRfc64FinalizedPrivateCatalogPlacementRepairV1({ repair });
       expect(request.accepted).toBe(true);
-      await request.whenAttempted;
-      expect(repairAttempt).toHaveBeenCalledWith(repair, expect.anything());
+      const settled = vi.fn();
+      const waiter = request.whenAttempted.then(settled);
+      await vi.waitFor(() => expect(repairAttempt).toHaveBeenCalledWith(repair, expect.anything()));
+      expect(settled).not.toHaveBeenCalled();
+      completion.resolve('repaired');
+      await waiter;
+      expect(settled).toHaveBeenCalledOnce();
     } finally {
+      completion.resolve('repaired');
       releaseOrdinary();
     }
     await agent.whenRfc64SwmCatalogProjectionSupervisorIdleV1();
