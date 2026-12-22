@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { Contract, toQuantity, type JsonRpcProvider } from 'ethers';
 import { loadAbi } from './evm-adapter-abi.js';
-import type { SettlementView } from './marketplace.js';
+import { SettlementChanged, type SettlementView } from './marketplace.js';
 
 type Read = <T>(label: string, work: (provider: JsonRpcProvider) => Promise<T>) => Promise<T>;
 
@@ -20,7 +20,7 @@ export async function settlementReader(hubAddress: string, read: Read, mode: 'ha
       // this call, including on a failover retry.
       const verify = async () => {
         const block = await p.send('eth_getBlockByNumber', [height, false]);
-        if (block?.hash !== hash) throw new Error('Settlement block changed');
+        if (block?.hash !== hash) throw new SettlementChanged('Settlement block changed');
       };
       await verify();
       const value = await p.send('eth_call', [tx, height]);
@@ -35,6 +35,10 @@ export async function settlementReader(hubAddress: string, read: Read, mode: 'ha
   const bound = await call(settlement, 'queryInferenceStorage', []);
   const storage = new Contract(bound, loadAbi('QueryInferenceStorage'));
   return {
+    async verifyCanonical() {
+      const block = await read('verify settlement tip', p => p.send('eth_getBlockByNumber', [height, false]));
+      if (block?.hash !== hash) throw new SettlementChanged('Settlement block changed');
+    },
     budgetLeft: async (...args) => BigInt(await call(settlement, 'budgetLeft', args)),
     budgetUsed: async (...args) => BigInt(await call(storage, 'budgetUsed', args)),
     nonceWord: async (...args) => BigInt(await call(storage, 'nonceWord', args)),

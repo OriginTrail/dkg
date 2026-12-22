@@ -686,4 +686,27 @@ export function receiptBatchFaultOf(
   return { groupIndex: args[0]!, itemIndex: name === 'ReceiptFault' ? args[1]! : null, fault };
 }
 
-export type SettlementView = Pick<MarketplaceChain, 'budgetLeft' | 'nonceWord'> & Partial<Pick<MarketplaceChain, 'budgetUsed'>>;
+export type SettlementView = Pick<MarketplaceChain, 'budgetLeft' | 'nonceWord'> & Partial<Pick<MarketplaceChain, 'budgetUsed'>> & {
+  /** Revalidate the balance block if the receipt evidence cannot be read. */
+  verifyCanonical?(): Promise<void>;
+};
+
+export class SettlementChanged extends Error {}
+
+/** A transport retry always restarts the whole read against a fresh block. */
+export async function withSettlementSnapshot<T>(
+  chain: MarketplaceChainAdapter,
+  allowNumbered: boolean,
+  read: (view: SettlementView, evidence: 'all' | 'released') => Promise<T>,
+): Promise<T | undefined> {
+  let invalidated: SettlementChanged | undefined;
+  if (chain.settlementSnapshot) {
+    try { return await read(await chain.settlementSnapshot(), 'all'); }
+    catch (error) { if (error instanceof SettlementChanged) invalidated = error; }
+  }
+  if ((allowNumbered || invalidated) && chain.confirmedSettlement) {
+    try { return await read(await chain.confirmedSettlement(), 'released'); }
+    catch (error) { if (error instanceof SettlementChanged) invalidated = error; }
+  }
+  if (invalidated) throw invalidated;
+}

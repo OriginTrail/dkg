@@ -107,9 +107,13 @@ export class CallBook {
     return this.budgets.get(budget) ?? EMPTY_EXPOSURE;
   }
 
-  snapshot(budgets: string[]) {
+  snapshot(epoch: number, budgets: string[]) {
     const views = budgets.map(key => this.account(key));
-    return { views, current: () => budgets.every((key, i) => views[i] === this.account(key)) };
+    const included = new Set(budgets);
+    const charges = views.some(view => view.total > 0n) ? this.callsOf(epoch)
+      .filter(call => included.has(budgetOf(call)))
+      .map(call => ({ call, value: exposureOf(call), released: !this.unlanded.has(call.callId) })) : [];
+    return { views, charges, current: () => budgets.every((key, i) => views[i] === this.account(key)) };
   }
 
   private updateExposure(budget: string, remove?: HeldReceipt, add?: HeldReceipt, totalDelta = 0n): void {

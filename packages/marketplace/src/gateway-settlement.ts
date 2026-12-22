@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-import type { MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
+import { SettlementChanged, withSettlementSnapshot, type SettlementView, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
 import type { BuyerLedger } from './buyer-ledger.js';
-import { exposureOf, type HeldReceipt } from './gateway-book.js';
+import type { HeldReceipt } from './gateway-book.js';
 
 /** Deduplicate by seller and word, with at most four reads in flight per scan. */
 export async function usedCalls(
@@ -28,43 +28,58 @@ export async function usedCalls(
 }
 
 type Budget = { index: number; value: bigint };
-type Reader = Awaited<ReturnType<NonNullable<MarketplaceChainAdapter['settlementSnapshot']>>>;
+type LedgerSnapshot = ReturnType<BuyerLedger['budgetSnapshot']>;
 type Balance = { left: bigint; credit: bigint; used?: bigint };
 
-/** Only a single settlement state can say which local charges a balance includes.
- * A nonce failure leaves every charge in place without discarding a good balance. */
 async function readBalances(
-  chain: MarketplaceChainAdapter, ledger: BuyerLedger, epoch: number, id: string,
-  budgets: readonly Budget[], charges: readonly { total: bigint; held: bigint }[],
+  chain: MarketplaceChainAdapter, snapshot: LedgerSnapshot, id: string, budgets: readonly Budget[],
 ): Promise<Balance[]> {
-  const balances = (reader: Pick<Reader, 'budgetLeft'>) =>
+  const balances = (reader: Pick<SettlementView, 'budgetLeft'>) =>
     Promise.all(budgets.map(b => reader.budgetLeft(id, b.index)));
-  const read = async (reader: Reader, releasedOnly: boolean): Promise<Balance[]> => {
+  const read = async (reader: SettlementView, evidence: 'all' | 'released'): Promise<Balance[]> => {
     const left = await balances(reader);
-    // The on-chain funded value is left + used at this block. A concurrent
-    // top-up can make left equal to (or larger than) the earlier budget.
     const used = await Promise.all(budgets.map((b, i) =>
-      charges[i]!.total > 0n ? reader.budgetUsed?.(id, b.index) : 0n));
+      snapshot.views[i]!.total || left[i]! > b.value ? reader.budgetUsed?.(id, b.index) : undefined));
     const overlap = new Set(budgets.filter((_, i) => used[i] !== 0n).map(b => b.index));
-    const pending = releasedOnly ? new Set(ledger.unlandedOf(epoch).map(r => r.callId)) : undefined;
-    const calls = overlap.size ? ledger.callsOf(epoch).filter(r =>
-      r.subscriptionId.toLowerCase() === id.toLowerCase() && overlap.has(r.budgetIndex) && !pending?.has(r.callId)) : [];
-    const landed = await usedCalls(reader, calls).catch(() => new Set<string>());
+    const eligible = snapshot.charges.filter(({ call, released }) =>
+      overlap.has(call.budgetIndex) && (evidence === 'all' || released));
     const credit = new Map<number, bigint>();
-    for (const r of calls) if (landed.has(r.callId)) {
-      credit.set(r.budgetIndex, (credit.get(r.budgetIndex) ?? 0n) + exposureOf(r));
+    try {
+      const landed = await usedCalls(reader, eligible.map(charge => charge.call));
+      for (const { call, value } of eligible) if (landed.has(call.callId)) {
+        credit.set(call.budgetIndex, (credit.get(call.budgetIndex) ?? 0n) + value);
+      }
+    } catch (error) {
+      // Discard invalidated balances. An ordinary receipt outage keeps all charges.
+      if (error instanceof SettlementChanged) throw error;
+      try { await reader.verifyCanonical?.(); }
+      catch { throw new SettlementChanged('Could not confirm settlement block'); }
     }
-    return budgets.map((b, i) => ({ left: left[i]!, used: charges[i]!.total > 0n ? used[i] : undefined, credit: credit.get(b.index) ?? 0n }));
+    return budgets.map((b, i) => ({ left: left[i]!, used: used[i], credit: credit.get(b.index) ?? 0n }));
   };
-  if (charges.some(b => b.total > 0n)) {
-    const primary = await chain.settlementSnapshot?.().then(r => read(r, false)).catch(() => undefined);
-    if (primary) return primary;
-    if (charges.some(b => b.total > b.held)) {
-      const fallback = await chain.confirmedSettlement?.().then(r => read(r, true)).catch(() => undefined);
-      if (fallback) return fallback;
-    }
+  const released = snapshot.charges.some(charge => charge.released);
+  const live = snapshot.charges.length ? undefined : await balances(chain);
+  if (!live || live.some((left, i) => left > budgets[i]!.value)) {
+    const result = await withSettlementSnapshot(chain, released || !!live, read);
+    if (result) return result;
   }
-  return (await balances(chain)).map(left => ({ left, credit: 0n }));
+  if (released && !chain.settlementSnapshot && !chain.confirmedSettlement) {
+    // Legacy adapters only get credit for released receipts when both spend
+    // reads agree, the metadata reconciles exactly and every charge is proven.
+    const spend = () => Promise.all(budgets.map(b => chain.budgetUsed(id, b.index)));
+    try {
+      const before = await spend();
+      const rows = await read(chain, 'released');
+      return rows.map(({ left, credit, used }, i) => {
+        const spent = used !== undefined && used > before[i]! ? used : before[i]!;
+        const bound = budgets[i]!.value - spent;
+        const consistent = used === before[i] && left === bound
+          && credit === snapshot.views[i]!.total - snapshot.views[i]!.held && credit <= spent;
+        return { left: left < bound ? left : bound, credit: consistent ? credit : 0n };
+      });
+    } catch { /* Incomplete evidence keeps every local charge. */ }
+  }
+  return (live ?? await balances(chain)).map(left => ({ left, credit: 0n }));
 }
 
 export async function availableAtSettlement(
@@ -73,8 +88,8 @@ export async function availableAtSettlement(
 ): Promise<{ funded: bigint; available: bigint; covered: bigint }[]> {
   const keys = budgets.map(b => `${id.toLowerCase()}:${b.index}`);
   for (let attempt = 0; attempt < 3; attempt++) {
-    const snapshot = ledger.budgetSnapshot(keys);
-    const result = await readBalances(chain, ledger, epoch, id, budgets, snapshot.views);
+    const snapshot = ledger.budgetSnapshot(epoch, keys);
+    const result = await readBalances(chain, snapshot, id, budgets);
     if (!snapshot.current()) continue;
     return result.map(({ left, credit, used }, i) => {
       const bound = budgets[i]!.value;

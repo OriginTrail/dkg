@@ -1,3 +1,4 @@
+import { SettlementChanged } from '@origintrail-official/dkg-chain';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { catalogView, serviceDetailView, serviceIdOf } from '../src/index.js';
 
@@ -10,12 +11,15 @@ describe('settlement availability', () => {
     await fixture.setUp(700n);
     expect((await fixture.call()).status).toBe(200);
     fixture.laterBy(31);
-    const read = fixture.chain.budgetLeft.bind(fixture.chain);
-    vi.spyOn(fixture.chain, 'budgetLeft').mockImplementationOnce(async (...args) => {
-      const before = await read(...args);
-      await fixture.landAll();
-      await fixture.gateway.tick();
-      return before;
+    const snapshot = await fixture.chain.settlementSnapshot!();
+    vi.spyOn(fixture.chain, 'settlementSnapshot').mockResolvedValueOnce({
+      ...snapshot,
+      async budgetLeft(...args) {
+        const before = await snapshot.budgetLeft(...args);
+        await fixture.landAll();
+        await fixture.gateway.tick();
+        return before;
+      },
     });
     const send = vi.spyOn(fixture.gatewayDeps, 'send');
     expect(body(await fixture.call())).toMatchObject({ error: { code: 'soft_ceiling' } });
@@ -37,6 +41,65 @@ describe('settlement availability', () => {
     });
     expect((await catalogView(gateway)).services[0]!.covered?.left).toBe(landed ? '1000' : '880');
     expect((await catalogView(gateway)).services[0]!.covered?.left).toBe(landed ? '1000' : '1380');
+  });
+
+  it.each(['catalog', 'call'])('handles a top-up on an unused budget during the first %s', async path => {
+    await fixture.setUp(600n);
+    const { chain } = fixture;
+    await chain.approveServiceSubscriptionsWallet(300n);
+    const metadata = chain.getBudgets.bind(chain);
+    vi.spyOn(chain, 'getBudgets').mockImplementationOnce(async id => {
+      const before = await metadata(id);
+      await chain.topUpFromWallet(id, [{ ...before[0]!, value: 300n }], '0x' + 'ab'.repeat(32));
+      return before;
+    });
+    if (path === 'catalog') expect((await catalogView(fixture.gateway)).services[0]!.covered?.left).toBe('600');
+    else expect((await fixture.call()).status).toBe(200);
+  });
+
+  it.each([new SettlementChanged('fork'), new Error('offline')])('restarts an unverifiable nonce read (%s)', async failure => {
+    await fixture.setUp(1_000n);
+    expect((await fixture.call()).status).toBe(200);
+    const { chain } = fixture;
+    const verifyCanonical = vi.fn().mockRejectedValue(failure);
+    vi.spyOn(chain, 'settlementSnapshot').mockResolvedValue({
+      budgetLeft: async () => 2_000n, budgetUsed: async () => 120n, verifyCanonical,
+      nonceWord: async () => { throw new Error('noncanonical block'); },
+    });
+    vi.spyOn(chain, 'confirmedSettlement').mockResolvedValue({
+      budgetLeft: async () => 500n, budgetUsed: async () => 500n, nonceWord: async () => 0n,
+    });
+    expect(body(await fixture.call())).toMatchObject({ error: { code: 'soft_ceiling' } });
+    expect(verifyCanonical).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])('checks a legacy reader after tick (lagging=%s)', async lagging => {
+    await fixture.setUp(1_000n);
+    expect((await fixture.call()).status).toBe(200);
+    expect((await fixture.call()).status).toBe(200);
+    fixture.laterBy(31);
+    await fixture.landAll();
+    await fixture.gateway.tick();
+    Object.assign(fixture.chain, { settlementSnapshot: undefined, confirmedSettlement: undefined });
+    if (lagging) vi.spyOn(fixture.chain, 'budgetLeft').mockResolvedValue(950n);
+    expect((await catalogView(fixture.gateway)).services[0]!.covered?.left).toBe(lagging ? '520' : '760');
+    expect((await fixture.call()).status).toBe(lagging ? 402 : 200);
+  });
+
+  it('credits only the released call when a numbered reader sees both receipts', async () => {
+    await fixture.setUp(1_000n);
+    const { chain, gateway } = fixture;
+    expect((await fixture.call()).status).toBe(200);
+    fixture.laterBy(31);
+    await fixture.landAll();
+    await gateway.look();
+    expect((await fixture.call()).status).toBe(200);
+    vi.mocked(chain.getEpochTimes).mockRestore();
+    fixture.laterBy(62);
+    await fixture.landAll();
+    vi.spyOn(chain, 'settlementSnapshot').mockRejectedValue(new Error('unsupported'));
+    expect((await catalogView(gateway)).services[0]!.covered?.left).toBe('640');
+    expect(body(await fixture.call())).toMatchObject({ error: { code: 'soft_ceiling' } });
   });
 
   it('applies the funded ceiling from the same block as a landed charge offset by a top-up', async () => {
@@ -99,7 +162,9 @@ describe('settlement availability', () => {
     fixture.laterBy(31);
     await fixture.landAll();
     await fixture.gateway.look();
-    vi.spyOn(fixture.chain, 'budgetLeft').mockResolvedValue(700n);
+    vi.spyOn(fixture.chain, 'settlementSnapshot').mockResolvedValue({
+      budgetLeft: async () => 700n, budgetUsed: async () => 0n, nonceWord: async () => 0n,
+    });
     expect(body(await fixture.call())).toMatchObject({ error: { code: 'soft_ceiling' } });
   });
 
@@ -140,7 +205,10 @@ describe('settlement availability', () => {
     expect((await fixture.call()).status).toBe(200);
     fixture.laterBy(31);
     await fixture.landAll();
-    vi.spyOn(fixture.chain, 'nonceWord').mockRejectedValue(new Error('RPC timeout'));
+    const open = fixture.chain.settlementSnapshot!.bind(fixture.chain);
+    vi.spyOn(fixture.chain, 'settlementSnapshot').mockImplementation(async () => ({
+      ...await open(), nonceWord: vi.fn().mockRejectedValue(new Error('RPC timeout')),
+    }));
     expect((await catalogView(fixture.gateway)).services[0]!.covered?.left).toBe('760');
     expect((await fixture.call()).status).toBe(200);
     expect(body(await fixture.call())).toMatchObject({ error: { code: 'soft_ceiling' } });
@@ -165,7 +233,9 @@ describe('settlement availability', () => {
     fixture.laterBy(31);
     await fixture.landAll();
     expect((await fixture.call()).status).toBe(200);
-    const words = vi.spyOn(fixture.chain, 'nonceWord');
+    const snapshot = await fixture.chain.settlementSnapshot!();
+    const words = vi.spyOn(snapshot, 'nonceWord');
+    vi.spyOn(fixture.chain, 'settlementSnapshot').mockResolvedValue(snapshot);
     const { services } = await catalogView(fixture.gateway);
     expect(words).toHaveBeenCalledTimes(1);
     expect(services.find(s => s.serviceId === SERVICE)?.covered?.left).toBe('760');
@@ -207,7 +277,9 @@ describe('settlement availability', () => {
       await fixture.landAll();
       await fixture.gateway.look();
       expect((await catalogView(fixture.gateway)).services[0]!.covered?.left).toBe('880');
-      vi.spyOn(fixture.chain, 'budgetLeft').mockResolvedValue(1_000n);
+      vi.spyOn(fixture.chain, 'settlementSnapshot').mockResolvedValue({
+        budgetLeft: async () => 1_000n, budgetUsed: async () => 0n, nonceWord: async () => 0n,
+      });
       expect((await catalogView(fixture.gateway)).services[0]!.covered?.left).toBe('380');
     } finally {
       resume();

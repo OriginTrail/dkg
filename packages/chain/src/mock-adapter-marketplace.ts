@@ -24,7 +24,7 @@
  */
 import { ethers } from 'ethers';
 import type { IdentityReadOptions, TxResult, V10PublishingConvictionAccountInfo } from './chain-adapter.js';
-import { mockSettlementReader } from './mock-settlement-reader.js';
+import { mockSettlementReader, mockNonceWord } from './mock-settlement-reader.js';
 import type { MockChainAdapter } from './mock-adapter.js';
 import { MockMarketplaceVersionMethods } from './mock-adapter-marketplace-versions.js';
 import { enrichEvmError, getErrorInterface } from './evm-adapter-errors.js';
@@ -169,7 +169,7 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
     spent: new Map<bigint, { window: bigint; topUp: bigint }>(),
     /** transaction hash => the batch it landed. */
     batches: new Map<string, ReceiptBatch>(),
-    fundingRevision: 0,
+    settlementRevision: 0,
     /** signed transaction => the batch, hash and nonce it was signed with; and the hashes mined as reverted. */
     signed: new Map<string, { groups: ReceiptGroup[]; hash: string; nonce: number }>(),
     reverted: new Set<string>(),
@@ -460,6 +460,7 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
       groups: landed,
     };
     this.marketplace.batches.set(tx.hash, batch);
+    this.marketplace.settlementRevision++;
     return batch;
   }
 
@@ -485,8 +486,7 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
 
   async settlementSnapshot() { return this.confirmedSettlement(); }
   async confirmedSettlement() {
-    const m = this.marketplace;
-    return mockSettlementReader(this, () => `${m.fundingRevision}/${m.batches.size}`, (id, i) => this.remaining(id, i));
+    return mockSettlementReader(this.marketplace, key);
   }
   async budgetLeft(id: string, i: number): Promise<bigint> { return this.remaining(id, i); }
   private remaining(subscriptionId: string, budgetIndex: number): bigint {
@@ -524,11 +524,7 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
   }
 
   async nonceWord(subscriptionId: string, identityId: bigint, word: bigint): Promise<bigint> {
-    let bits = 0n;
-    for (const nonce of this.marketplace.usedNonces.get(key(subscriptionId, identityId)) ?? []) {
-      if (nonce >> 8n === word) bits |= 1n << (nonce & 0xffn);
-    }
-    return bits;
+    return mockNonceWord(this.marketplace.usedNonces.get(key(subscriptionId, identityId)), word);
   }
 
   async budgetUsed(subscriptionId: string, budgetIndex: number): Promise<bigint> {
@@ -686,7 +682,7 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
       epoch: request.epoch, planDigest: request.planDigest, startsAt, endsAt, fundedEpoch: current, fundedWindow: 0, discountBps,
       budgetCount: request.budgets.length, value, cost, spentFromWindow: spent.fromWindow, spentFromTopUp: spent.fromTopUp,
     });
-    this.marketplace.fundingRevision++;
+    this.marketplace.settlementRevision++;
     this.marketplace.budgets.set(key(subscriptionId), request.budgets.map((b) => ({ ...b })));
     return { ...this.txResult(true), subscriptionId, value, cost };
   }
@@ -743,7 +739,7 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
       this.pull(buyer, value);
     }
     this.book(s.epoch, fromAccount, cost);
-    this.marketplace.fundingRevision++;
+    this.marketplace.settlementRevision++;
     for (const [i, v] of added) stored[i]!.value += v;
     stored.push(...appended);
     Object.assign(s, {
