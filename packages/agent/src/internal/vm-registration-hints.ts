@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
+import type { ContextGraphSub } from '../dkg-agent-types.js';
+import { isContextGraphSubscriptionStoredAgain } from '../context-graph-subscription-policy.js';
+import type { vmTimerAdmission } from './vm-reconcile-targets.js';
 import { rememberBounded } from '../bounded-map.js';
 
-export interface Registration { readonly block?: number; readonly revision: number; readonly inventory?: Readonly<{ count: number; block: number }> }
+interface ObservedAsset { readonly blockHash?: string; readonly kaId?: bigint }
+export interface Registration extends ObservedAsset { readonly block?: number; readonly revision: number; readonly inventory?: Readonly<{ count: number; block: number }> }
 interface Entry { registration: Registration; owner?: string; offered: boolean }
 
 /** Unresolved observations may rotate out. Selected obligations stay with
@@ -14,14 +18,52 @@ export class VmRegistrationHints {
   private generation = 0;
   private revision = 0;
 
+  private readonly unfinished = new Map<string, { row: ContextGraphSub; id: string }>();
+  private readonly legacyScan = new Map<string, number>();
+
   constructor(private readonly batch: number) {}
 
-  observe(id: string, block?: number, owner?: string): void {
+  progress(key: string, row: ContextGraphSub, id: string, pending: boolean): void {
+    if (pending) this.unfinished.set(key, { row, id });
+    else this.unfinished.delete(key);
+  }
+
+  resume(rows: ReadonlyMap<string, ContextGraphSub>, live: (key: string) => boolean): string[] {
+    const keys: string[] = [];
+    for (const [key, { row, id }] of this.unfinished) {
+      const current = rows.get(key);
+      if (current?.onChainId === id && isContextGraphSubscriptionStoredAgain(row, current) && live(key)) keys.push(key);
+      else this.unfinished.delete(key);
+    }
+    return keys;
+  }
+
+  async legacyCovered(id: bigint, hint: Registration, count: number,
+    read: (index: bigint) => Promise<bigint>): Promise<boolean> {
+    if (!count || hint.kaId === undefined) return false;
+    const key = String(id);
+    const end = Math.min(this.legacyScan.get(key) ?? count, count);
+    const floor = Math.max(0, end - 8);
+    for (let j = end; j > floor; j--) {
+      if (await read(BigInt(j - 1)) === hint.kaId) return true;
+    }
+    if (this.lookup(id)?.revision === hint.revision) {
+      if (floor) this.legacyScan.set(key, floor);
+      else this.legacyScan.delete(key);
+    }
+    return false;
+  }
+
+  observe(id: string, block?: number, owner?: string, asset?: ObservedAsset): void {
     const prior = this.selected.get(id) ?? this.hints.get(id);
+    this.legacyScan.delete(id);
     const latest = Math.max(prior?.registration.block ?? -1, block ?? -1);
     const registration = Object.freeze({
       block: latest < 0 ? undefined : latest, revision: ++this.revision,
       inventory: prior?.registration.inventory,
+      ...((prior?.registration.block ?? -1) > (block ?? -1)
+        ? { kaId: prior?.registration.kaId, blockHash: prior?.registration.blockHash }
+        : { kaId: asset?.kaId, blockHash: asset?.blockHash }),
     });
     const entry = { registration, owner: owner ?? prior?.owner, offered: false };
     if (entry.owner) {
@@ -33,8 +75,24 @@ export class VmRegistrationHints {
     }
   }
 
+  offer(targets: ReturnType<typeof vmTimerAdmission>): { key: string; discovery?: { block?: number } }[] {
+    this.retain(targets.liveBindings, targets.liveOnly);
+    const work: { key: string; discovery?: { block?: number } }[] = [];
+    for (const [key, id] of targets.liveBindings) {
+      if (this.match(id, key)) work.push({ key });
+    }
+    for (const [key, id] of targets.candidates) {
+      const hint = this.candidate(id, key);
+      if (hint) work.push({ key, discovery: { block: hint.block } });
+    }
+    const block = this.discoveryBlock();
+    for (const key of this.discover(targets.discovery)) work.push({ key, discovery: { block } });
+    return work;
+  }
+
   retain(bindings: ReadonlyMap<string, string>, live: readonly string[]): void {
     const selected = new Set(live);
+    for (const id of this.legacyScan.keys()) if (!this.selected.has(id) && !this.hints.has(id)) this.legacyScan.delete(id);
     for (const key of this.reverseOffers.keys()) if (!selected.has(key)) this.reverseOffers.delete(key);
     for (const [id, { owner }] of this.selected) {
       if (owner && (!selected.has(owner) || (bindings.has(owner) && bindings.get(owner) !== id))) this.selected.delete(id);
@@ -110,11 +168,13 @@ export class VmRegistrationHints {
   reoffer(id: bigint, observed: Registration): void {
     const entry = this.entry(id);
     if (!entry || entry.registration.revision !== observed.revision) return;
-    this.observe(String(id), observed.block, entry.owner);
+    entry.offered = false;
+    this.generation++;
   }
 
   acknowledge(id: bigint, observed: Registration | undefined): void {
     if (!observed || this.lookup(id)?.revision !== observed.revision) return;
+    this.legacyScan.delete(String(id));
     this.selected.delete(String(id));
     this.hints.delete(String(id));
   }

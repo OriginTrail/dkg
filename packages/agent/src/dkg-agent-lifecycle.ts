@@ -2295,8 +2295,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         // sweep is the safety net if this is missed. Only wired when reconciliation
         // is actually possible (chain + ordinal reads present).
         onKARegisteredToContextGraph: this.vmReconcileEnabled()
-          ? async ({ contextGraphId: onChainId, kaId, signal, blockNumber }) => {
-              await this.handleKARegisteredNudge(onChainId, kaId, ctx, signal, blockNumber);
+          ? async ({ contextGraphId: onChainId, kaId, signal, blockNumber, blockHash }) => {
+              await this.handleKARegisteredNudge(onChainId, kaId, ctx, signal, blockNumber, blockHash);
             }
           : undefined,
         // #2858 — refresh nudge for KA updates. An update keeps the KA id and

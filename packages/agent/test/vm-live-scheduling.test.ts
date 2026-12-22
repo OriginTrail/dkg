@@ -4,21 +4,56 @@ import { VmReconcileSchedulingRuntime } from '../src/chain-reconciler.js';
 import { ContextGraphNameAbsentError } from '../src/vm-reconcile-service.js';
 
 describe('live VM reconciliation', () => {
+  it('drops an unfinished manual pass after removal, replacement or rebind', () => {
+    const hints = new VmRegistrationHints(1);
+    const row = { subscribed: true, syncMode: 'on-demand' as const, synced: false, onChainId: '42' };
+    const current = new Map([['ui', row]]);
+    for (const change of ['removed', 'replaced', 'rebound']) {
+      hints.progress('ui', row, '42', true);
+      hints.restart();
+      expect(hints.resume(current, () => true)).toEqual(['ui']);
+      const changed = change === 'removed' ? new Map() : new Map([['ui', change === 'replaced' ? { ...row } : row]]);
+      if (change === 'rebound') row.onChainId = '43';
+      expect(hints.resume(changed, () => true)).toEqual([]);
+      row.onChainId = '42';
+      expect(hints.resume(current, () => true)).toEqual([]);
+    }
+  });
+
+  it('checks a bounded page of legacy ordinals at a time and stops at the observed asset', async () => {
+    const hints = new VmRegistrationHints(1);
+    hints.observe('42', 100, 'ui', { kaId: 91n });
+    const observed = hints.lookup(42n)!;
+    const read = vi.fn(async (index: bigint) => index === 0n ? 91n : 22n);
+    expect(await hints.legacyCovered(42n, observed, 9, read)).toBe(false);
+    expect(read).toHaveBeenCalledTimes(8);
+    hints.reoffer(42n, observed);
+    expect(await hints.legacyCovered(42n, observed, 9, read)).toBe(true);
+    expect(read).toHaveBeenCalledTimes(9);
+    hints.acknowledge(42n, observed);
+    expect(hints.lookup(42n)).toBeUndefined();
+  });
+
   it('revalidates a reverse candidate at startup without assigning it the registration', async () => {
     const registrations = new VmRegistrationHints(1);
     registrations.observe('42', 100);
     const read = vi.fn(async (_key: string) => undefined);
     const runtime = new VmReconcileSchedulingRuntime(read, () => undefined);
     const tick = async () => {
-      runtime.timerTick({ selected: [{ id: 'ui', mode: 'live', kind: 'reverse', onChainId: '42' }],
+      runtime.timerTick({ selected: [
+        { id: 'ui', mode: 'live', kind: 'reverse', onChainId: '42' },
+        { id: 'unbound', mode: 'live', kind: 'unbound' },
+      ],
         registrations, isLifecycleCurrent: () => true }, new Set(), () => false);
       await runtime.waitForIdle();
     };
     try {
       await tick();
       await tick();
-      expect(read).toHaveBeenCalledOnce();
+      expect(read).toHaveBeenCalledTimes(2);
       expect(read).toHaveBeenCalledWith('ui', 'live');
+      expect(read).toHaveBeenCalledWith('unbound', 'live');
+      expect(registrations.discoveryBlock()).toBe(100);
       expect(registrations.match('42', 'real-owner')).toBe(true);
     } finally { await runtime.close(); }
   });

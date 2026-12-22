@@ -43,8 +43,8 @@ describe('ChainEventPoller — KnowledgeAssetRegisteredToContextGraph', () => {
     const seen: string[] = [];
     const poller = new ChainEventPoller({
       chain: adapter, publishHandler: makeHandler(), intervalMs: 20, clock: () => now,
-      onKARegisteredToContextGraph: async ({ contextGraphId, kaId, blockNumber }) => {
-        seen.push(`${contextGraphId}/${kaId}@${blockNumber}`);
+      onKARegisteredToContextGraph: async ({ contextGraphId, kaId, blockNumber, blockHash }) => {
+        seen.push(`${contextGraphId}/${kaId}@${blockNumber}${blockHash ?? ''}`);
       },
     });
     const tick = async () => { await (poller as unknown as { poll(): Promise<void> }).poll(); now += 60_000; };
@@ -71,7 +71,7 @@ describe('ChainEventPoller — KnowledgeAssetRegisteredToContextGraph', () => {
       head++;
       await tick();
     }
-    expect(seen).toEqual(['42/7@100', '42/8@100', '42/7@100', '42/7@100']);
+    expect(seen).toEqual(['42/7@100', '42/8@100', '42/7@1000xaaa', '42/7@1000xbbb']);
   });
 
   it('subscribes to the event and dispatches parsed fields to the callback', async () => {

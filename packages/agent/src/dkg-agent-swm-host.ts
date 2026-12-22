@@ -3270,7 +3270,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     onChainId: string,
     kaId: bigint,
     ctx: OperationContext,
-    signal?: AbortSignal, blockNumber?: number,
+    signal?: AbortSignal, blockNumber?: number, blockHash?: string,
   ): Promise<string | null> {
     signal?.throwIfAborted();
     const lifecycleGeneration = this.workLifetime.generation;
@@ -3285,7 +3285,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
 
     const localCgId = targetOnChain === null ? null : this.resolveLocalCgIdByOnChainId(targetOnChain);
     if (targetOnChain !== null && (!localCgId || this.isLiveOnlyVmTarget?.(localCgId))) {
-      this.vmRegistrationHints?.observe(String(targetOnChain), blockNumber, localCgId ?? undefined);
+      this.vmRegistrationHints?.observe(String(targetOnChain), blockNumber, localCgId ?? undefined, { kaId, blockHash });
     }
     if (!localCgId) {
       // Reverse candidates and unmatched registrations are scheduling hints only.
@@ -3309,7 +3309,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
             );
             if (this.vmReconcileScheduling && isLifecycleCurrent()) {
               signal?.throwIfAborted();
-              void this.vmReconcileScheduling.triggerLive(lcg);
+              void this.vmReconcileScheduling.triggerLive(lcg, { block: blockNumber });
             }
             return lcg;
           }
@@ -4394,11 +4394,16 @@ export class SwmHostModeMethods extends DKGAgentBase {
         ahead: new Map(target.cursor.ahead),
         scanOrdinal: target.cursor.scanOrdinal,
       };
-      const inventory = new VmInventoryPass(this.vmRegistrationHints);
       let pendingWatermark: number | undefined;
       let result: VmReconcileEngineResult;
       let engineTimings: ReconcilePassTimings | undefined;
       const refusedReads = new VmReconcileRefusedSliceReads();
+      const inventory = new VmInventoryPass({
+        id: target.onChainCgId, localId: localCgId, chain: this.chain, hints: this.vmRegistrationHints,
+        depth: DKGAgentBase.VM_RECONCILE_CONFIRMATION_DEPTH,
+        fence: () => { if (!isTargetCurrent()) throw new VmReconcileQueueClosedError(); },
+        headFailed: error => refusedReads.headBlockFailed(error),
+      });
       try {
         result = await reconcileContextGraph(
           this.createVmReconcileDeps(
@@ -4459,6 +4464,10 @@ export class SwmHostModeMethods extends DKGAgentBase {
       target.cursor.scanOrdinal = workingCursor.scanOrdinal;
       const response = this.toContextGraphReconcileResult(localCgId, source, target, result);
       if (response.status === 'current' && !result.pending) inventory.committed();
+      if (target.kind === 'subscription' && this.isLiveOnlyVmTarget?.(localCgId)) {
+        this.vmRegistrationHints?.progress(localCgId, target.sub, target.onChainId,
+          response.unresolvedOrdinals > 0 || response.headOrdinal > response.watermarkAfter);
+      }
       this.emitVmReconcileTelemetry(localCgId, target, result, response.status);
       observeVmRecoveryTiming(() => {
         const timings = engineTimings;
@@ -5027,29 +5036,11 @@ export class SwmHostModeMethods extends DKGAgentBase {
     localCgId: string,
     lifecycleGeneration: number,
     target: VmReconcileTarget,
-    signal?: AbortSignal,
-    execution?: VmReconcileExecution,
+    signal: AbortSignal | undefined,
+    execution: VmReconcileExecution,
   ): ChainReconcilerDeps {
     const capturedCursor = execution?.identityCursor ?? target.cursor;
     const refusedReads = execution?.refusedReads;
-    const inventory = execution?.inventory ?? new VmInventoryPass(this.vmRegistrationHints);
-    // Share one successful tip for count and ordinal confirmation. Failures hold the watermark.
-    let sampled: number | undefined;
-    const readInventoryHead = async () => {
-      if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
-      if (sampled !== undefined) return sampled;
-      if (typeof this.chain.getBlockNumber !== 'function') return undefined;
-      let headBlock: number;
-      try {
-        headBlock = await this.chain.getBlockNumber();
-      } catch (err) {
-        refusedReads?.headBlockFailed(err);
-        throw err;
-      }
-      if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
-      sampled = headBlock;
-      return headBlock;
-    };
     const isTargetCurrent = (): boolean => this.isVmReconcileTargetCurrent(
       localCgId,
       target,
@@ -5063,14 +5054,11 @@ export class SwmHostModeMethods extends DKGAgentBase {
       signal,
     );
     return {
-      getKCCount: cg => inventory.read(cg, this.chain, DKGAgentBase.VM_RECONCILE_CONFIRMATION_DEPTH, () => {
-        if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
-      }, localCgId, readInventoryHead),
+      getKCCount: cg => execution.inventory.read(cg),
       getHeadBlock: async () => {
-        // The confirmation stage can resume after a binding change, even on a cached read.
-        const headBlock = await readInventoryHead();
+        const head = await execution.inventory.head();
         if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
-        return headBlock;
+        return head;
       },
       reconcileOrdinal: (lcg, ocg, ordinal, headBlock, context) =>
         this.reconcileChainOrdinal(lcg, ocg, ordinal, headBlock, {
@@ -5118,12 +5106,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       isTargetCurrent: () => isTargetCurrent(),
       persistWatermark: (lcg, watermark) => {
         if (!isTargetCurrent()) return;
-        if (execution) execution.persistWatermark(lcg, watermark);
-        else void this.persistVmReconcileWatermark(
-          lcg,
-          watermark,
-          target,
-        );
+        execution.persistWatermark(lcg, watermark);
       },
       confirmationDepth: DKGAgentBase.VM_RECONCILE_CONFIRMATION_DEPTH,
       log: (msg) => this.log.info(createOperationContext('system'), msg),

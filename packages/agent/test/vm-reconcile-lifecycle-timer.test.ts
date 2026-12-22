@@ -377,17 +377,19 @@ it('reconciles the surviving ordinal after a later registration disappears from 
   } finally { await runtime.close(); await agent.stop(); }
 });
 
-it('only retires an empty finalized batch when the reader covered the observed event', async () => {
+it.each([false, true])('only retires a covered finalized miss (direct reverse nudge=%s)', async reverse => {
   const chain = new MockChainAdapter();
   let through = 99;
   const read = vi.fn(async () => ({ snapshots: new Map(), throughBlock: through }));
   Object.assign(chain, { contextGraphAuthorityIndexRevisionReader: {
     whenIdle: async () => {}, readFinalizedNameBatch: read,
+    resolveFinalizedContextGraphAuthoritySnapshotsByNameHashes: async () => new Map(),
   } });
   const agent = await DKGAgent.create({ name: 'FinalizedDiscovery', chainAdapter: chain, rfc64CatalogActivation: { enabled: false } });
   const state = agent as unknown as TimerInternals;
   state.subscribedContextGraphs.clear();
-  state.subscribedContextGraphs.set('ui', { subscribed: true, syncMode: 'on-demand' });
+  const unbound = { subscribed: true, syncMode: 'on-demand' as const, synced: false };
+  state.subscribedContextGraphs.set('ui', unbound);
   vi.spyOn(agent, 'canReadContextGraph').mockResolvedValue(true);
   vi.useFakeTimers({ toFake: ['Date'] });
   const runtime = agent.ensureVmReconcileScheduling();
@@ -397,8 +399,13 @@ it('only retires an empty finalized batch when the reader covered the observed e
     await runtime.waitForIdle();
   };
   try {
+    if (reverse) {
+      agent.bindSubscriptionReverseNameHashOnChainId('ui', unbound,
+        '42', agent.contextGraphNameCommitment('ui'));
+    }
     await agent.handleKARegisteredNudge('42', 1n, createOperationContext('system'), undefined, 100);
-    await tick();
+    if (reverse) await runtime.waitForIdle();
+    else await tick();
     expect(read).toHaveBeenCalledOnce();
     through = 100;
     await tick();
@@ -450,13 +457,43 @@ it('keeps newer registration evidence across an older pinned read and a failed p
   expect(await count()).toBe(3);
 });
 
+it('keeps an observed registration when an equal-height provider is on another fork', async () => {
+  const chain = new MockChainAdapter();
+  let canonical = false;
+  const pinned = vi.fn(async (_id: bigint, _height: number, registration?: { height: number; hash: string }) => {
+    if (registration?.hash !== (canonical ? '0xaaa' : '0xbbb')) throw new Error('fork has not converged');
+    return canonical ? 5n : 4n;
+  });
+  Object.assign(chain, { getBlockNumber: async () => 106, getContextGraphKCCountAtBlock: pinned });
+  const agent = await DKGAgent.create({ name: 'Forked', chainAdapter: chain, rfc64CatalogActivation: { enabled: false } });
+  const state = agent as unknown as TimerInternals;
+  const sub = { subscribed: true, syncMode: 'on-demand', onChainId: '42', lastReconciledOrdinal: 4 };
+  state.subscribedContextGraphs.clear();
+  state.subscribedContextGraphs.set('ui', sub);
+  vi.spyOn(agent, 'canReadContextGraph').mockResolvedValue(true);
+  const ordinal = vi.spyOn(agent, 'reconcileChainOrdinal').mockResolvedValue({ status: 'reconciled', blockNumber: 100 });
+  const runtime = agent.ensureVmReconcileScheduling();
+  try {
+    await agent.handleKARegisteredNudge('42', 99n, createOperationContext('system'), undefined, 100, '0xaaa');
+    await runtime.waitForIdle();
+    expect(ordinal).not.toHaveBeenCalled();
+    expect(sub.lastReconciledOrdinal).toBe(4);
+    canonical = true;
+    state.scheduleVmReconcileSweep();
+    await runtime.waitForIdle();
+    expect(pinned.mock.calls).toEqual(Array(2).fill([42n, 106, { height: 100, hash: '0xaaa' }]));
+    expect(ordinal).toHaveBeenCalledOnce();
+    expect(sub.lastReconciledOrdinal).toBe(5);
+  } finally { await runtime.close(); await agent.stop(); }
+});
+
 it('retries a stale count equal to the watermark until the chain covers the registration', async () => {
   const chain = new MockChainAdapter();
   let head = 99, observed = 1n;
   const count = vi.fn(async () => observed);
   // Exercise the fallback for adapters that have no block-pinned count method.
   Object.assign(chain, { getBlockNumber: async () => head, getContextGraphKCCount: count,
-    getContextGraphKCCountAtBlock: undefined });
+    getContextGraphKCCountAtBlock: undefined, getContextGraphKCAt: async (_id: bigint, index: bigint) => index === 1n ? 99n : 1n });
   const agent = await DKGAgent.create({ name: 'LaggedTip', chainAdapter: chain, rfc64CatalogActivation: { enabled: false } });
   const state = agent as unknown as TimerInternals;
   const sub = { subscribed: true, syncMode: 'on-demand' as const, synced: false, lastReconciledOrdinal: 1, onChainId: '42' };
@@ -481,6 +518,8 @@ it('retries a stale count equal to the watermark until the chain covers the regi
     await runtime.waitForIdle();
     expect(sub.lastReconciledOrdinal).toBe(2);
     expect(ordinal).toHaveBeenCalledOnce();
+    state.scheduleVmReconcileSweep();
+    await runtime.waitForIdle();
     expect(count).toHaveBeenCalledTimes(3);
   } finally { await runtime.close(); await agent.stop(); }
 });
@@ -562,6 +601,43 @@ it('reconciles an on-demand registration replacing an already scanned live block
     expect(sub.lastReconciledOrdinal).toBe(1);
   } finally { await agent.stop(); vi.restoreAllMocks(); }
 }, 15_000);
+
+it('resumes a manual pending ordinal on startup without a registration or an idle graph scan', async () => {
+  const chain = new MockChainAdapter();
+  let height = 100;
+  const count = vi.fn(async (id: bigint) => id === 42n ? 1n : 0n);
+  Object.assign(chain, { getBlockNumber: async () => height, getContextGraphKCCount: count });
+  const agent = await DKGAgent.create({ name: 'ManualRestart', listenHost: '127.0.0.1', chainAdapter: chain,
+    syncReconcilerEnabled: false, rfc64CatalogActivation: { enabled: false } });
+  const state = agent as unknown as TimerInternals;
+  const startup = Object.getOwnPropertyDescriptor(DKGAgentBase, 'VM_RECONCILE_STARTUP_MAX_DELAY_MS')!;
+  Object.defineProperty(DKGAgentBase, 'VM_RECONCILE_STARTUP_MAX_DELAY_MS', { ...startup, value: 1 });
+  try {
+    const sub = { subscribed: true, syncMode: 'on-demand', onChainId: '42', lastReconciledOrdinal: 0 };
+    state.subscribedContextGraphs.set('manual', sub);
+    state.subscribedContextGraphs.set('idle', { ...sub, onChainId: '43' });
+    vi.spyOn(agent, 'canReadContextGraph').mockResolvedValue(true);
+    const intake = vi.spyOn(agent, 'handleKARegisteredNudge');
+    vi.spyOn(agent, 'reconcileChainOrdinal').mockResolvedValue({ status: 'reconciled', blockNumber: 100 });
+    await agent.start();
+    const runtime = agent.ensureVmReconcileScheduling();
+    const first = await runtime.triggerManual('manual');
+    expect(first).toMatchObject({ headOrdinal: 1, watermarkAfter: 0 });
+    await runtime.waitForIdle();
+    await agent.stop();
+    height = 110;
+    count.mockClear();
+    await agent.start();
+    await vi.waitFor(() => expect(state.subscribedContextGraphs.get('manual')?.lastReconciledOrdinal).toBe(1), { timeout: 5000 });
+    expect(count).toHaveBeenCalledWith(42n);
+    expect(count).not.toHaveBeenCalledWith(43n);
+    expect(intake).not.toHaveBeenCalled();
+  } finally {
+    Object.defineProperty(DKGAgentBase, 'VM_RECONCILE_STARTUP_MAX_DELAY_MS', startup);
+    await agent.stop();
+    vi.restoreAllMocks();
+  }
+}, 30_000);
 
 it.each(['inventory', 'flush'])('restores a checkpointed registration after a failed %s', async failure => {
   const chain = new MockChainAdapter();

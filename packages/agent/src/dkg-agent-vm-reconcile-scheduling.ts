@@ -72,7 +72,10 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
   protected scheduleVmReconcileSweep(this: DKGAgent): void {
     const sweep = this.prepareVmReconcileSweep();
     if (!sweep) return;
-    sweep.scheduling.timerTick({ selected: sweep.selected, registrations: this.vmRegistrationHints, isLifecycleCurrent: sweep.isLifecycleCurrent }, new Set(this.vmRefreshQueue.dueContextGraphIds()), id => this.vmRefreshWorkers.has(id));
+    const due = new Set(this.vmRefreshQueue.dueContextGraphIds());
+    for (const id of this.vmRegistrationHints?.resume(this.subscribedContextGraphs, key => this.isLiveOnlyVmTarget(key)) ?? []) due.add(id);
+    sweep.scheduling.timerTick({ selected: sweep.selected, registrations: this.vmRegistrationHints,
+      isLifecycleCurrent: sweep.isLifecycleCurrent }, due, id => this.vmRefreshWorkers.has(id));
   }
 
   /** Complete one finite selected rotation and its bounded discovery allowance. */

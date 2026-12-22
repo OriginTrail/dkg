@@ -9,6 +9,7 @@
  * via applyMixins(); see evm-adapter.ts for the assembly.
  */
 
+import { registrationCountOnFork } from './evm-registration-count.js';
 import { BATCHABLE_CONTRACT_VIEWS } from './evm-contract-view.js';
 import {
   EVMChainAdapterBase,
@@ -16,10 +17,7 @@ import {
   CG_REGISTRY_REORG_BUFFER_BLOCKS,
   type ScanProvider,
 } from './evm-adapter-base.js';
-import {
-  isTooLowAllowanceError,
-} from './evm-adapter-errors.js';
-import { errorCode as rpcErrorCode, errorMessage as rpcErrorMessage } from './evm-adapter-errors.js';
+import { isTooLowAllowanceError, errorCode as rpcErrorCode, errorMessage as rpcErrorMessage } from './evm-adapter-errors.js';
 import {
   ContextGraphLiveAuthorityUnsupportedError,
   type ContextGraphLiveAuthority,
@@ -1019,8 +1017,10 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
     ));
   }
 
-  async getContextGraphKCCountAtBlock(id: bigint, blockTag: number): Promise<bigint> {
+  async getContextGraphKCCountAtBlock(id: bigint, blockTag: number, registration?: { height: number; hash: string }): Promise<bigint> {
     await this.init();
+    if (registration) return this.readTipProvider('getContextGraphKCCountAtBlock',
+      provider => registrationCountOnFork(provider, this.requireContextGraphStorage(), id, blockTag, registration));
     const { label, method } = BATCHABLE_CONTRACT_VIEWS.getContextGraphKaCount;
     return BigInt(await this.readContract(this.requireContextGraphStorage(), label, method, id, { blockTag }));
   }
@@ -1028,9 +1028,7 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
     await this.init();
     const cgs = this.requireContextGraphStorage();
     const knowledgeAssetsFromLog = await this.knowledgeAssetsFromLogFor(cgs);
-    // One ordinal, not the list: the read model answers it from its per-graph
-    // ordinal cache, so a walk over a graph's ordinals costs one fold per log
-    // revision instead of one per ordinal (scalar read from PR #2784).
+    // The per-graph ordinal cache costs one fold per log revision.
     const logged = await knowledgeAssetsFromLog?.readModel.readContextGraphKaAt(
       contextGraphId,
       index,

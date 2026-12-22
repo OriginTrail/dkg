@@ -43,6 +43,7 @@ export function prepareCollectionUpdateEvent(incoming: ChainEvent): { readonly e
 export interface PreparedRegistration {
   readonly contextGraphId: string;
   readonly kaId: bigint;
+  readonly blockHash?: string;
   readonly blockNumber: number;
   readonly txHash: string;
   readonly txIndex?: number;
@@ -54,6 +55,7 @@ export function prepareRegistrationEvent(event: ChainEvent) {
   const { blockHash, logIndex, txIndex } = data;
   const registration: PreparedRegistration = {
     blockNumber,
+    ...(typeof blockHash === 'string' && blockHash ? { blockHash: blockHash.toLowerCase() } : {}),
     contextGraphId: String(data.contextGraphId ?? ''),
     kaId: BigInt(String(data.kaId ?? '0')),
     txHash: String(data.txHash ?? ''),

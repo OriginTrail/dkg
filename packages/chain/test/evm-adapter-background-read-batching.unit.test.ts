@@ -28,6 +28,34 @@ describe('adapter views in the background request class', () => {
     expect(args).toEqual([[42n, { blockTag: 104 }]]);
   });
 
+  it('checks the registration block on the count provider before and after the read', async () => {
+    const { adapter } = makeAdapter();
+    const hashes = ['0xb', '0xa', '0xb', '0xa', '0xa'];
+    const provider = { send: async (method: string, params: unknown[]) => {
+      expect([method, ...params]).toEqual(['eth_getBlockByNumber', '0x64', false]);
+      return { hash: hashes.shift() };
+    } };
+    let reads = 0;
+    Object.assign(adapter, {
+      readTipProvider: (_label: string, operation: (p: unknown) => unknown) => operation(provider),
+      requireContextGraphStorage: () => ({ connect: (p: unknown) => {
+        expect(p).toBe(provider);
+        return { getContextGraphKaCount: async (id: bigint, options: unknown) => {
+          reads++;
+          expect([id, options]).toEqual([42n, { blockTag: 104 }]);
+          return 5n;
+        } };
+      } }),
+    });
+    const read = () => adapter.getContextGraphKCCountAtBlock(42n, 104, { height: 100, hash: '0xA' });
+    await expect(read()).rejects.toThrow('registration block');
+    expect(reads).toBe(0);
+    await expect(read()).rejects.toThrow('registration block');
+    await expect(read()).resolves.toBe(5n);
+    expect(reads).toBe(2);
+    expect(hashes).toEqual([]);
+  });
+
   it('sends the first read directly while the bytecode check runs', async () => {
     const { adapter, requests } = makeAdapter();
 

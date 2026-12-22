@@ -1,6 +1,7 @@
 import { vmTimerAdmission, type VmSweepTarget } from './internal/vm-reconcile-targets.js';
 import type { VmRegistrationHints } from './internal/vm-registration-hints.js';
-import { VmDispatchSources, VmLiveRetry } from './internal/vm-reconcile-dispatch-work.js';
+import { VmLiveRetry } from './internal/vm-live-retry.js';
+import { VmDispatchSources } from './internal/vm-reconcile-dispatch-work.js';
 import type { VmReconcileAdmission, VmReconcileDispatchState, VmReconcileDispatchWork } from './internal/vm-reconcile-dispatch-work.js';
 /** Agent-owned admission and scheduling for chain-driven VM reconciliation. */
 import { DeferredVmSweeps, type SweepSlice } from './internal/vm-reconcile-deferred-sweeps.js';
@@ -131,15 +132,15 @@ export class VmReconcileDispatcher<T> {
   }
 
   /** Only an admitted, idle timer retry can reopen a failed live pass. */
-  protected tryDispatchLive(key: string, origin: 'event' | 'timer' | 'deferred' = 'event'): Promise<T> | undefined {
+  protected tryDispatchLive(key: string, origin: 'event' | 'timer' | 'deferred' = 'event', discovery?: { block?: number }): Promise<T> | undefined {
     const existing = this.states.get(key);
-    if (existing && origin === 'event') this.remember(key);
+    if ((existing || discovery) && origin === 'event') this.remember(key, discovery);
     if (origin === 'event' ? existing?.retry.blocked : this.isInFlight(key)) return undefined;
     // A deferred waiter owns the failed pass's hold even if admission is full.
     if (origin === 'deferred') this.releaseLiveHold(key);
     const outcome = this.admit(key, 'live');
     if (!('completion' in outcome)) {
-      if (outcome.kind === 'full' && !existing?.retry.pending) this.remember(key);
+      if (outcome.kind === 'full' && !this.states.get(key)?.retry.pending) this.remember(key, discovery);
       return undefined;
     }
     // Allow self-continuations. Keep the generation so a fresh failure reinstates the hold.
@@ -525,8 +526,8 @@ class VmReconcileRuntimeDispatcher<T> extends VmReconcileDispatcher<T> {
   retryLive(key: string): boolean { return this.tryDispatchLive(key, 'timer') !== undefined; }
 
   /** The runtime's nudge for a graph that waited for sync admission. */
-  nudgeLive(key: string, deferred = false): Promise<T> | undefined {
-    return this.tryDispatchLive(key, deferred ? 'deferred' : 'event');
+  nudgeLive(key: string, deferred = false, discovery?: { block?: number }): Promise<T> | undefined {
+    return this.tryDispatchLive(key, deferred ? 'deferred' : 'event', discovery);
   }
 }
 
@@ -564,7 +565,6 @@ export class VmReconcileSchedulingRuntime<T> {
         try {
           const result = await run(key, source);
           succeeded = true;
-          this.absentTargets.clear(key);
           return result;
         } catch (error) {
           this.deferredSweeps.clear(key);
@@ -591,8 +591,8 @@ export class VmReconcileSchedulingRuntime<T> {
     this.sweepAdmission = sweepAdmission;
   }
 
-  triggerLive(key: string): void {
-    this.dispatcher.nudgeLive(key);
+  triggerLive(key: string, discovery?: { block?: number }): void {
+    this.dispatcher.nudgeLive(key, false, discovery);
   }
 
   timerTick({ selected, registrations, isLifecycleCurrent }: {
@@ -600,25 +600,7 @@ export class VmReconcileSchedulingRuntime<T> {
   }, due: ReadonlySet<string>, refreshing: (key: string) => boolean): void {
     if (!isLifecycleCurrent()) return;
     const targets = vmTimerAdmission(selected);
-    if (registrations) {
-      registrations.retain(targets.liveBindings, targets.liveOnly);
-      for (const [key, id] of targets.liveBindings) {
-        if (registrations.match(id, key)) this.dispatcher.remember(key);
-      }
-      for (const [key, id] of targets.candidates) {
-        const hint = registrations.candidate(id, key);
-        if (hint) {
-          this.absentTargets.clear(key);
-          this.dispatcher.remember(key, { block: hint.block });
-        }
-      }
-      const candidates = registrations.discover(targets.discovery);
-      const block = registrations.discoveryBlock();
-      for (const key of candidates) {
-        this.absentTargets.clear(key);
-        this.dispatcher.remember(key, { block });
-      }
-    }
+    for (const { key, discovery } of registrations?.offer(targets) ?? []) this.dispatcher.remember(key, discovery);
     this.revisitLiveOnly(targets.liveOnly, due, refreshing);
     this.scheduleSweep(targets.bound, targets.unbound, isLifecycleCurrent);
   }
