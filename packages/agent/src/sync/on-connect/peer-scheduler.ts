@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { PeerQueueRetries, type SyncReconcilerAttemptOutcome } from './attempt-accounting.js';
+import type { SyncReconcilerAttemptOutcome } from './attempt-accounting.js';
 import {
   syncOnConnectGraphScopeCovers,
   widenSyncOnConnectGraphScope,
@@ -42,7 +42,7 @@ interface PendingWork<SelectedPlan> {
 interface PeerQueue<SelectedPlan> {
   readonly pending: PendingWork<SelectedPlan>;
   continuation: boolean;
-  readonly retries: PeerQueueRetries;
+  execute?: (continuation: boolean) => SyncOnConnectPeerJobRunner<SelectedPlan>;
   /** Graphs this job's ordinary passes have claimed so far. */
   startedOrdinaryScope: SyncOnConnectGraphScope;
   active: { runner: SyncOnConnectPeerJobRunner<SelectedPlan>; remaining: number } | null;
@@ -60,14 +60,30 @@ export interface SyncOnConnectPeerJobRunner<SelectedPlan> {
   /** Discard deferred accounting when the owning peer job is cancelled. */
   readonly cancel: () => void;
   /** Commit the job's combined reconciler accounting exactly once. */
-  readonly finish: (retries?: PeerQueueRetries, continuing?: boolean) => void;
+  readonly finish: (continuing?: boolean) => void;
 }
 
-export interface SyncOnConnectPeerSchedulerCallbacks<SelectedPlan> {
+export type PeerSyncWork<SelectedPlan> =
+  | { kind: 'connect' }
+  | { kind: 'authority'; contextGraphIds: SyncOnConnectGraphScope }
+  | { kind: 'selected'; authorityChanged?: boolean }
+  | { kind: 'exact'; plan: SelectedPlan; authorityChanged?: boolean };
+
+export interface PeerQueueRequest<SelectedPlan> {
+  remotePeer: string;
+  work: PeerSyncWork<SelectedPlan>;
+  handleSyncError: SyncOnConnectErrorHandler;
+  delayMs: number;
+}
+
+export type SyncOnConnectPeerSchedulerCallbacks<SelectedPlan> = ({
+  readonly createExecution: (peer: string) => (continuation: boolean) => SyncOnConnectPeerJobRunner<SelectedPlan>;
+} | {
   /** One runner owns every phase and the combined outcome for one peer job. */
   readonly createJob: (
     remotePeer: string, continuation?: boolean,
   ) => SyncOnConnectPeerJobRunner<SelectedPlan>;
+}) & {
   /** Observe contained scheduler/consumer failures without breaking cleanup. */
   readonly onInternalError: (
     remotePeer: string,
@@ -98,17 +114,13 @@ export class SyncOnConnectPeerScheduler<SelectedPlan> {
     return this.jobs.has(remotePeer);
   }
 
-  place(peer: string, work: { kind: 'connect' | 'selected' }
-    | { kind: 'authority'; contextGraphIds: SyncOnConnectGraphScope }
-    | { kind: 'exact'; plan: SelectedPlan },
-  onError: SyncOnConnectErrorHandler, delayMs: number, admitNew: boolean) {
-    const existing = this.jobs.get(peer);
+  place({ remotePeer, work, handleSyncError, delayMs }: PeerQueueRequest<SelectedPlan>, admitNew: boolean) {
+    const existing = this.jobs.get(remotePeer);
     if (this.closed || (!existing && !admitNew) || (existing && work.kind === 'selected')) return null;
-    const changed = work.kind === 'authority'
-      ? this.enqueueAuthority(peer, onError, delayMs, work.contextGraphIds)
-      : work.kind === 'connect'
-        ? this.enqueueOrdinary(peer, onError, delayMs)
-        : this.enqueueSelected(peer, onError, delayMs, work.kind === 'exact' ? work.plan : undefined);
+    const changed = work.kind === 'authority' || work.kind === 'connect'
+      ? this.queueOrdinary(remotePeer, handleSyncError, delayMs,
+        work.kind === 'authority' ? work.contextGraphIds : null, work.kind)
+      : this.enqueueSelected(remotePeer, handleSyncError, delayMs, work.kind === 'exact' ? work.plan : undefined);
     return { changed, stage: !existing ? 'new' : existing.continuation ? 'continuation' : 'initial' } as const;
   }
 
@@ -205,7 +217,7 @@ export class SyncOnConnectPeerScheduler<SelectedPlan> {
         selected: lane.kind === 'selected' ? lane : null,
         ordinary: lane.kind === 'ordinary' ? lane : null,
       },
-      active: null, timer: null, continuation: false, startedOrdinaryScope: new Set(), retries: new PeerQueueRetries(),
+      active: null, timer: null, continuation: false, startedOrdinaryScope: new Set(),
     };
     this.jobs.set(remotePeer, job);
     this.arm(remotePeer, job, delayMs);
@@ -228,8 +240,11 @@ export class SyncOnConnectPeerScheduler<SelectedPlan> {
       let lane = this.claimNext(job);
       if (lane === null) return;
       try {
+        const factory = this.callbacks;
+        job.execute ??= 'createExecution' in factory ? factory.createExecution(remotePeer)
+          : continuing => factory.createJob(remotePeer, continuing);
         turn = job.active = {
-          runner: this.callbacks.createJob(remotePeer, job.continuation),
+          runner: job.execute(job.continuation),
           remaining: MAX_PASSES_PER_JOB,
         };
       } catch (error: unknown) {
@@ -301,7 +316,7 @@ export class SyncOnConnectPeerScheduler<SelectedPlan> {
     // Reentrant admissions must see the next queue state before the commit.
     if (more) queue.continuation = true;
     else if (this.jobs.get(remotePeer) === queue) this.jobs.delete(remotePeer);
-    try { runner.finish(queue.retries, more); }
+    try { runner.finish(more); }
     catch (error) { await this.reportInternalError(remotePeer, error, 'runner-finalizer'); }
     if (more && this.jobs.get(remotePeer) === queue) this.arm(remotePeer, queue, 0);
   }

@@ -19,28 +19,32 @@ export type SyncReconcilerAttemptOutcome =
 type SelectedTargets = readonly Rfc64SwmRecoveryTargetV1[];
 export interface SyncOnConnectAttemptResult {
   readonly targets?: SelectedTargets;
+  readonly failure?: { readonly error: unknown };
   readonly outcome: SyncOnConnectOutcome | 'not-started';
   readonly accounting: SyncOnConnectPeerOutcome | null;
 }
 
-// Resolve the legacy selected callback at the agent boundary. Both normal
-// accounting and retryable errors retain the exact admitted plan (if known).
-class SelectedAttemptFailure {
-  constructor(readonly error: unknown, readonly targets: SelectedTargets) {}
+export interface SelectedWork {
+  readonly targets: SelectedTargets;
+  execute(): Promise<SyncOnConnectOutcome>;
 }
 
 export async function captureSelectedAttempt(
-  attempt: (account: (outcome: SyncOnConnectPeerOutcome) => void, bind: (targets: SelectedTargets) => void) =>
-    Promise<SyncOnConnectOutcome | 'not-started'>,
+  prepare: (account: (outcome: SyncOnConnectPeerOutcome) => void) =>
+    Promise<SelectedWork | SyncOnConnectOutcome | 'not-started'>,
 ): Promise<SyncOnConnectAttemptResult> {
-  let targets: SelectedTargets | undefined;
+  let recorded: SyncOnConnectPeerOutcome | undefined;
+  const admitted = await prepare(outcome => { recorded = outcome; });
+  if (typeof admitted === 'string') return terminal(admitted, recorded);
   try {
-    const result = await captureSyncOnConnectAttempt(account => attempt(account, plan => { targets = plan; }));
-    return { ...result, targets };
+    return { ...terminal(await admitted.execute(), recorded), targets: admitted.targets };
   } catch (error) {
-    if (targets) throw new SelectedAttemptFailure(error, targets);
-    throw error;
+    return { outcome: 'not-started', accounting: null, targets: admitted.targets, failure: { error } };
   }
+}
+
+function terminal(outcome: SyncOnConnectAttemptResult['outcome'], recorded?: SyncOnConnectPeerOutcome) {
+  return { outcome, accounting: recorded ?? (outcomeNeedsRetryAccounting(outcome) ? RETRY_ACCOUNTING : null) };
 }
 
 const RETRY_ACCOUNTING: SyncOnConnectPeerOutcome = Object.freeze({
@@ -68,11 +72,7 @@ export async function captureSyncOnConnectAttempt(
 ): Promise<SyncOnConnectAttemptResult> {
   let accounting: SyncOnConnectPeerOutcome | undefined;
   const outcome = await attempt((next) => { accounting = next; });
-  return Object.freeze({
-    outcome,
-    accounting: accounting
-      ?? (outcomeNeedsRetryAccounting(outcome) ? RETRY_ACCOUNTING : null),
-  });
+  return Object.freeze(terminal(outcome, accounting));
 }
 
 /**
@@ -87,17 +87,18 @@ export async function executeSyncOnConnectAttempt(
     onBackpressure: (detail?: string) => void;
   }>,
 ): Promise<SyncReconcilerAttemptOutcome> {
+  let targets: SelectedTargets | undefined;
   try {
     const result = await attempt();
+    targets = result.targets;
+    if (result.failure) throw result.failure.error;
     if (result.accounting !== null) {
       if (result.targets) options.recordAccounting(result.accounting, result.targets);
       else options.recordAccounting(result.accounting);
     }
     if (result.outcome === 'deferred-backpressure') options.onBackpressure();
     return result.outcome;
-  } catch (failure: unknown) {
-    const scoped = failure instanceof SelectedAttemptFailure;
-    const error = scoped ? failure.error : failure;
+  } catch (error: unknown) {
     if (error instanceof SyncOnConnectBackpressureError) {
       options.onBackpressure(error.message);
       return 'deferred-backpressure';
@@ -109,7 +110,7 @@ export async function executeSyncOnConnectAttempt(
       return 'deferred-backpressure';
     }
     if (!(error instanceof SyncOnConnectPostSyncError) || error.backoffEligible) {
-      if (scoped) options.recordAccounting(RETRY_ACCOUNTING, failure.targets);
+      if (targets) options.recordAccounting(RETRY_ACCOUNTING, targets);
       else options.recordAccounting(RETRY_ACCOUNTING);
     }
     throw error;
@@ -128,72 +129,8 @@ export type SyncOnConnectPeerAccountingEntry<Probe> = {
   readonly probe: Probe;
 } & (
   | { lane: 'selected'; targets: SelectedTargets | undefined }
-  | { lane: 'ordinary'; scope: import('./graph-scope.js').SyncOnConnectGraphScope }
+  | { lane: 'ordinary'; unaccounted?: boolean; scope: import('./graph-scope.js').SyncOnConnectGraphScope }
 );
-
-/** Pure phase-order reduction; lifecycle and late-record gating stay in the runner. */
-export function combineSyncOnConnectPeerAccounting<Probe>(
-  entries: readonly Readonly<SyncOnConnectPeerAccountingEntry<Probe>>[],
-  localFailure = false,
-): CombinedSyncOnConnectPeerAccounting<Probe> | null {
-  if (entries.length === 0) return null;
-  let disposition: SyncOnConnectPeerOutcome['reconcilerDisposition'] | undefined;
-  let ownerProbe = entries[0]!.probe;
-  let progress = false;
-  let anyFresh = false;
-  let effectiveClearBeforeRetry = false;
-  let resetBackoffBeforeRetry = false;
-  // Reduce in phase order. A retry/defer owner cannot be erased by a later
-  // clear, while clear-before-retry begins a fresh backoff generation.
-  for (const { outcome, probe } of entries) {
-    progress ||= outcome.progress;
-    anyFresh ||= outcome.fresh;
-    if (outcome.reconcilerDisposition === 'retry') {
-      resetBackoffBeforeRetry ||= effectiveClearBeforeRetry;
-      disposition = 'retry';
-      ownerProbe = probe;
-      continue;
-    }
-    if (outcome.reconcilerDisposition === 'defer') {
-      if (disposition !== 'retry') {
-        disposition = 'defer';
-        ownerProbe = probe;
-      }
-      continue;
-    }
-    if (disposition === undefined || disposition === 'clear') {
-      disposition = 'clear';
-      ownerProbe = probe;
-      effectiveClearBeforeRetry = true;
-    }
-  }
-  // A local failure can preserve a peer retry, never refresh the peer or
-  // grant a backoff reset earned before the incomplete ordinary pass.
-  if (localFailure) return disposition === 'retry' ? {
-    outcome: { reconcilerDisposition: 'retry', fresh: false, progress: false },
-    probe: ownerProbe, resetBackoffBeforeRetry: false,
-  } : null;
-  if (disposition === 'clear') {
-    return {
-      outcome: {
-        reconcilerDisposition: 'clear',
-        fresh: anyFresh,
-        progress,
-      },
-      probe: ownerProbe,
-      resetBackoffBeforeRetry: false,
-    };
-  }
-  return {
-    outcome: {
-      reconcilerDisposition: disposition ?? 'defer',
-      fresh: false,
-      progress,
-    },
-    probe: ownerProbe,
-    resetBackoffBeforeRetry,
-  };
-}
 
 type Claim = {
   lane: 'selected' | 'ordinary';
@@ -218,64 +155,77 @@ function subtract<T extends Claim>(claims: T[], success: Claim): T[] {
   });
 }
 
-/** One ledger lives until the last runner releases this peer. */
+type Obligation = Claim & { disposition: 'retry' | 'defer'; index?: number };
+
+function compact(claims: Obligation[]): Obligation[] {
+  const result: Obligation[] = [];
+  for (const { lane, keys, disposition } of claims) {
+    const existing = result.find(item => item.lane === lane && item.disposition === disposition
+      && (item.keys === null) === (keys === null));
+    if (!existing) result.push({ lane, keys, disposition });
+    else if (keys && existing.keys) existing.keys = new Set([...existing.keys, ...keys]);
+  }
+  return result;
+}
+
+/** One ledger lives until the last runner releases this peer. Pending work
+ * retains a probe index only for the turn in which the failure occurred. */
 export class PeerQueueRetries {
-  private pending: (Claim & { retry: boolean })[] = [];
+  private pending: Obligation[] = [];
   private resetDue = false;
   private fresh = false;
   private progress = false;
   private incomplete = false;
   private coverage: 'none' | 'graphs' | 'whole' = 'none';
 
+  private observe(scope: import('./graph-scope.js').SyncOnConnectGraphScope): void {
+    if (this.coverage !== 'whole') this.coverage = scope === null ? 'whole' : 'graphs';
+  }
+
   settle<Probe>(
     entries: readonly SyncOnConnectPeerAccountingEntry<Probe>[],
     turn: { continuing: boolean; localFailure: boolean; selectedPending: boolean },
   ): CombinedSyncOnConnectPeerAccounting<Probe> | null {
     this.incomplete ||= turn.localFailure;
-    let phases: (Claim & { entry: SyncOnConnectPeerAccountingEntry<Probe> })[] = [];
-    const hadRetry = this.pending.some(claim => claim.retry);
-    for (const entry of entries) {
+    let clear = -1;
+    let lastRecorded = -1;
+    for (const [index, entry] of entries.entries()) {
+      if (entry.lane === 'ordinary') this.observe(entry.scope);
+      // A zero-progress refusal creates an obligation in pass order but
+      // cannot supply a probe for a peer accounting callback on its own.
+      if (entry.lane === 'ordinary' && entry.unaccounted) {
+        this.pending.push({ lane: entry.lane, keys: entry.scope, disposition: 'defer' });
+        continue;
+      }
+      lastRecorded = index;
       const claim = coverage(entry);
-      if (entry.lane === 'ordinary' && this.coverage !== 'whole') {
-        this.coverage = entry.scope === null ? 'whole' : 'graphs';
+      const outcome = entry.outcome;
+      this.progress ||= outcome.progress;
+      if (outcome.reconcilerDisposition !== 'clear') {
+        this.pending.push({ ...claim, disposition: outcome.reconcilerDisposition, index });
+        continue;
       }
-      const clear = entry.outcome.reconcilerDisposition === 'clear';
-      if (!this.incomplete && clear) this.pending = subtract(this.pending, claim);
-      // A later clear supersedes only the targets it actually covered.
-      if (clear && !this.incomplete) {
-        phases = phases.flatMap(phase => phase.entry.outcome.reconcilerDisposition === 'clear'
-          ? [phase] : subtract([phase], claim));
-      }
-      phases.push({ ...claim, entry });
+      if (this.incomplete || outcome.partial) continue;
+      clear = index;
+      this.fresh ||= outcome.fresh;
+      this.pending = subtract(this.pending, claim);
+      if (!this.pending.length) this.resetDue = true;
     }
-    const combined = combineSyncOnConnectPeerAccounting(phases.map(phase => phase.entry), this.incomplete);
-    if (!combined) return null;
-    const retainedRetry = this.pending.some(claim => claim.retry);
-    if (hadRetry && !retainedRetry) this.resetDue = true;
-    for (const { entry, lane, keys } of phases) {
-      const verdict = entry.outcome.reconcilerDisposition;
-      if (verdict === 'clear') continue;
-      // Repeated retries of one target across many turns take one ledger slot.
-      const retry = verdict === 'retry';
-      const prior = this.pending.find(item => item.lane === lane && item.retry === retry
-        && (item.keys === null) === (keys === null));
-      if (!prior) this.pending.push({ lane, keys, retry });
-      else if (keys && prior.keys) prior.keys = new Set([...prior.keys, ...keys]);
-    }
-    this.fresh ||= combined.outcome.fresh;
-    this.progress ||= combined.outcome.progress;
-    const disposition = combined.outcome.reconcilerDisposition;
-    if (turn.continuing && disposition !== 'retry') return null;
-    const reconcilerDisposition = (this.pending.length || turn.selectedPending) && disposition === 'clear'
-      ? 'defer' : disposition;
-    const outcome: SyncOnConnectPeerOutcome = reconcilerDisposition === 'clear'
-      ? { reconcilerDisposition, fresh: this.fresh, progress: this.progress }
-      : { reconcilerDisposition, fresh: false, progress: this.progress };
-    const resetBackoffBeforeRetry = disposition === 'retry' && !retainedRetry
-      && (this.resetDue || combined.resetBackoffBeforeRetry);
+    const current = (kind: Obligation['disposition']) =>
+      this.pending.slice().reverse().find(item => item.index !== undefined && item.disposition === kind)?.index;
+    const retry = current('retry');
+    const owner = retry ?? current('defer') ?? (clear >= 0 ? clear : lastRecorded);
+    const earned = this.resetDue && !this.incomplete
+      && !this.pending.some(item => item.index === undefined && item.disposition === 'retry');
+    this.pending = compact(this.pending);
+    if (owner < 0 || (retry === undefined && (turn.continuing || this.incomplete))) return null;
+    const unresolved = this.pending.length > 0 || turn.selectedPending || clear < 0;
+    const outcome: SyncOnConnectPeerOutcome = unresolved
+      ? { reconcilerDisposition: retry !== undefined ? 'retry' : 'defer', fresh: false, progress: this.progress }
+      : { reconcilerDisposition: 'clear', fresh: this.fresh, progress: this.progress };
     this.resetDue = false;
     return {
-      probe: combined.probe, resetBackoffBeforeRetry,
+      probe: entries[owner]!.probe, resetBackoffBeforeRetry: retry !== undefined && earned,
       outcome: turn.continuing || this.incomplete || this.coverage === 'graphs'
         ? graphScopedSyncOnConnectPeerOutcome(outcome) : outcome,
     };

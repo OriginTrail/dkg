@@ -3,7 +3,7 @@ import { PeerEventLifetime } from '../p2p/peer-event-lifetime.js';
 import type { SyncReconcilerBackoff } from '../dkg-agent-types.js';
 import type { Rfc64AuthorizedSwmRecoveryPlanV1 } from '../rfc64/swm-recovery-plan-v1.js';
 import {
-  SyncOnConnectPeerScheduler,
+  SyncOnConnectPeerScheduler, type PeerQueueRequest, type PeerSyncWork as Work,
   type SyncOnConnectErrorHandler,
   type SyncOnConnectPeerJobRunner,
   type SyncOnConnectSchedulerInternalStage,
@@ -17,17 +17,14 @@ import {
 
 type RecoveryPlan = Readonly<Rfc64AuthorizedSwmRecoveryPlanV1>;
 
-export type PeerSyncWork =
-  | { kind: 'connect' }
-  | { kind: 'authority'; contextGraphIds: import('./on-connect/graph-scope.js').SyncOnConnectGraphScope }
-  | { kind: 'selected'; authorityChanged?: boolean }
-  | { kind: 'exact'; plan: RecoveryPlan; authorityChanged?: boolean };
+import { PeerQueueRetries } from './on-connect/attempt-accounting.js';
+export type PeerSyncWork = Work<RecoveryPlan>;
 
 export interface PeerSyncSessionCallbacks {
   /** The constructed session is supplied explicitly when the lazy job is created. */
   readonly createJob: (
     remotePeer: string,
-    session: PeerSyncSession, admission?: 'retained',
+    session: PeerSyncSession, admission: 'retained' | undefined, retries: PeerQueueRetries,
   ) => SyncOnConnectPeerJobRunner<RecoveryPlan>;
   readonly onInternalError: (
     remotePeer: string,
@@ -64,9 +61,10 @@ export class PeerSyncSession extends PeerEventLifetime implements PeerSyncLease 
   getScheduler(): SyncOnConnectPeerScheduler<RecoveryPlan> {
     if (this.scheduler === null) {
       this.scheduler = new SyncOnConnectPeerScheduler({
-        createJob: (remotePeer, continuation) => continuation
-          ? this.schedulerCallbacks.createJob(remotePeer, this, 'retained')
-          : this.schedulerCallbacks.createJob(remotePeer, this),
+        createExecution: remotePeer => {
+          const retries = new PeerQueueRetries();
+          return continuing => this.schedulerCallbacks.createJob(remotePeer, this, continuing ? 'retained' : undefined, retries);
+        },
         onInternalError: (remotePeer, error, stage) => (
           this.schedulerCallbacks.onInternalError(remotePeer, error, stage, this)
         ),
@@ -98,12 +96,11 @@ export class PeerSyncSession extends PeerEventLifetime implements PeerSyncLease 
   }
 
   /** Queue admission and its timestamps belong to the same session as the scheduler. */
-  enqueue(input: {
-    remotePeer: string; work: PeerSyncWork; handleSyncError: SyncOnConnectErrorHandler;
-    now: number; disconnectBoundary: number; delayMs: number; stalenessThresholdMs: number;
+  enqueue(input: PeerQueueRequest<RecoveryPlan> & {
+    now: number; disconnectBoundary: number; stalenessThresholdMs: number;
   }): boolean {
     if (!this.checkpoint()) return false;
-    const { remotePeer, work, handleSyncError, now, disconnectBoundary, delayMs, stalenessThresholdMs } = input;
+    const { remotePeer, work, now, disconnectBoundary, stalenessThresholdMs } = input;
     const { lastExactQueued, lastSuccessfulSync, lastQueued, backoff } = this.admissionState(remotePeer);
     const authority = work.kind === 'authority' || (work.kind !== 'connect' && work.authorityChanged === true);
     if (work.kind === 'exact' && lastExactQueued > disconnectBoundary
@@ -113,7 +110,7 @@ export class PeerSyncSession extends PeerEventLifetime implements PeerSyncLease 
     const cooling = work.kind !== 'exact' && lastQueued > disconnectBoundary
       && now - lastQueued < CATCHUP_ON_CONNECT_COOLDOWN_MS;
     const admitNew = authority || (!cooling && (!backoff || now >= backoff.nextRetryAt));
-    const placement = this.getScheduler().place(remotePeer, work, handleSyncError, delayMs, admitNew);
+    const placement = this.getScheduler().place(input, admitNew);
     if (!placement) return false;
     // An authority change may unblock a delayed, covering connection. Work
     // carried across a rollover already owns admission, including its backoff.

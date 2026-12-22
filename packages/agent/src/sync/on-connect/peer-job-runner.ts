@@ -54,7 +54,7 @@ implements SyncOnConnectPeerJobRunner<SelectedPlan> {
     >,
     private readonly options: Readonly<{
       signal: AbortSignal;
-      initialProbe?: Probe;
+      initialProbe?: Probe; retries?: PeerQueueRetries;
     }>,
   ) {
     // A job is one explicit phase plan: optional automatic selected work,
@@ -121,11 +121,11 @@ implements SyncOnConnectPeerJobRunner<SelectedPlan> {
     this.accountingEntries.length = 0;
   }
 
-  finish(retries = new PeerQueueRetries(), continuing = false): void {
+  finish(continuing = false): void {
     this.options.signal.removeEventListener('abort', this.cancelForLifetime);
     if (this.terminalState !== 'active') return;
     this.terminalState = 'finished';
-    const combined = retries.settle(this.accountingEntries, {
+    const combined = (this.options.retries ?? new PeerQueueRetries()).settle(this.accountingEntries, {
       continuing, localFailure: this.ordinaryFailedWithoutAccounting,
       selectedPending: this.selectedPhaseExecuted && this.dependencies.selectedRetryStillRequired(),
     });
@@ -172,6 +172,12 @@ implements SyncOnConnectPeerJobRunner<SelectedPlan> {
             : { lane, outcome, probe, scope });
         },
         onBackpressure: (detail) => {
+          if (lane === 'ordinary' && this.terminalState === 'active' && this.accountingEntries.length === entriesBeforeAttempt) {
+            this.accountingEntries.push({
+              lane, scope, probe, unaccounted: true,
+              outcome: { reconcilerDisposition: 'defer', fresh: false, progress: false },
+            });
+          }
           if (this.terminalState === 'active') this.dependencies.logBackpressure(detail);
         },
       });

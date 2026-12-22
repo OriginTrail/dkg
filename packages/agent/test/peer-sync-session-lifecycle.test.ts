@@ -346,8 +346,9 @@ describe('peer sync session lifecycle', () => {
   });
 
   it.each([
-    ['ordinary-private', 'A'], ['ordinary-private', 'B'], ['selected-public', 'A'],
-  ] as const)('retires only the admitted selected target on rollover to %s:%s', async (lane, contextGraphId) => {
+    ['ordinary-private', 'A', false], ['ordinary-private', 'B', false], ['selected-public', 'A', false],
+    ['selected-public', 'A', true], ['selected-public', 'B', true],
+  ] as const)('retires only the admitted selected target on rollover to %s:%s (automatic %s)', async (lane, contextGraphId, automatic) => {
     const f = await createPeerEventFixture();
     try {
       const agent = asSyncOnConnectTestAgent(f.agent);
@@ -356,6 +357,13 @@ describe('peer sync session lifecycle', () => {
       vi.spyOn(f.agent, 'getSyncReconcilerProbe').mockResolvedValue(PROBE);
       vi.spyOn(f.agent, 'getPeerProtocols').mockResolvedValue([PROTOCOL_SYNC]);
       vi.spyOn(agent.rfc64SwmRecoveryCoordinatorV1, 'revalidate').mockImplementation(plan => plan);
+      if (automatic) {
+        agent.config.syncOnConnectEnabled = true;
+        agent.config.syncSharedMemoryOnConnect = true;
+        vi.spyOn(agent, 'selectedSwmBootstrapContextGraphIdsForPeer').mockReturnValue(['A']);
+        vi.spyOn(agent.rfc64SwmRecoveryCoordinatorV1, 'admitSelectedPublic').mockReturnValue(true);
+        vi.spyOn(f.agent, 'trySyncFromPeer').mockResolvedValue('not-started');
+      }
       const requested = { kind: 'rfc64-authorized-swm-recovery-v1', providerPeerId: f.peerId,
         targets: [{ contextGraphId: 'A', lane: 'ordinary-private' }] } as const;
       const transfer = vi.spyOn(f.agent, 'syncSelectedSharedMemoryFromPeerDetailed')
@@ -376,16 +384,43 @@ describe('peer sync session lifecycle', () => {
           };
         });
       const history = new PeerQueueRetries();
-      const first = createSyncOnConnectPeerJobRunnerForTest(agent, f.peerId);
-      await expect(first.runSelected(requested)).rejects.toThrow('transfer interrupted');
-      first.finish(history, true);
+      const first = createSyncOnConnectPeerJobRunnerForTest(agent, f.peerId, undefined, history);
+      await expect(automatic ? first.runAutomaticSelectedThenOrdinary() : first.runSelected(requested))
+        .rejects.toThrow('transfer interrupted');
+      if (automatic) expect(transfer.mock.calls[0]?.[2]?.requestedScope).toMatchObject({
+        kind: 'selected-public', targets: [{ contextGraphId: 'A', lane: 'selected-public' }],
+      });
+      first.finish(true);
       expect(f.state.session.snapshot(f.peerId).backoff).toMatchObject({ failures: 1 });
-      const next = createSyncOnConnectPeerJobRunnerForTest(agent, f.peerId, 'retained');
+      const next = createSyncOnConnectPeerJobRunnerForTest(agent, f.peerId, 'retained', history);
       await next.runSelected({ ...requested, targets: [{ lane, contextGraphId }] });
-      next.finish(history);
+      next.finish();
       expect(transfer).toHaveBeenCalledTimes(2);
       expect(f.state.session.snapshot(f.peerId).backoff?.failures)
-        .toBe(lane === 'ordinary-private' && contextGraphId === 'A' ? undefined : 1);
+        .toBe(lane === (automatic ? 'selected-public' : 'ordinary-private') && contextGraphId === 'A' ? undefined : 1);
+    } finally { await f.close(); }
+  });
+
+  it('does not publish selected progress when scoped ordinary work defers without accounting', async () => {
+    const f = await createPeerEventFixture();
+    try {
+      const agent = asSyncOnConnectTestAgent(f.agent);
+      agent.config.syncOnConnectEnabled = true;
+      agent.config.syncSharedMemoryOnConnect = true;
+      vi.spyOn(agent, 'selectedSwmBootstrapContextGraphIdsForPeer').mockReturnValue(['A']);
+      vi.spyOn(f.agent, 'getSyncReconcilerProbe').mockResolvedValue(PROBE);
+      const selected = vi.spyOn(f.agent, 'trySelectedSwmRetryFromPeer').mockImplementation(async (_, account) => {
+        account?.({ reconcilerDisposition: 'clear', fresh: true, progress: true });
+        return 'synced';
+      });
+      vi.spyOn(f.agent, 'trySyncFromPeer').mockResolvedValue('deferred-backpressure');
+      const runner = createSyncOnConnectPeerJobRunnerForTest(agent, f.peerId);
+      await runner.runAutomaticSelectedThenOrdinary(new Set(['B']));
+      runner.finish();
+      expect(selected).toHaveBeenCalledOnce();
+      expect(f.state.session.snapshot(f.peerId)).toMatchObject({
+        lastSuccessfulSync: undefined, lastSyncProgress: undefined,
+      });
     } finally { await f.close(); }
   });
 
@@ -399,16 +434,16 @@ describe('peer sync session lifecycle', () => {
       const sync = vi.spyOn(f.agent, 'trySyncFromPeer').mockImplementation(async (_id, account, _source, ids) => {
         const turn = sync.mock.calls.length;
         snapshots.push(f.state.session.snapshot(f.peerId));
-        if (turn < 4) f.agent.queueSyncFromPeerOnConnect(f.peerId, errors, 0,
+        if (turn < 7) f.agent.queueSyncFromPeerOnConnect(f.peerId, errors, 0,
           { authorityCatchup: { contextGraphIds: new Set([String(turn)]) } });
-        else if (fail) throw new SyncOnConnectPostSyncError(f.peerId, new Error('local'), { backoffEligible: false });
+        if (fail && turn === 4) throw new SyncOnConnectPostSyncError(f.peerId, new Error('local'), { backoffEligible: false });
         account?.(ids ? { reconcilerDisposition: 'clear', fresh: false, progress: false }
           : { reconcilerDisposition: 'clear', fresh: true, progress: true });
         return 'synced';
       });
       expect(f.agent.queueSyncFromPeerOnConnect(f.peerId, errors, 0)).toBe(true);
       await vi.waitFor(() => expect(f.agent.getSyncOnConnectPeerScheduler().size).toBe(0));
-      expect(snapshots).toHaveLength(4);
+      expect(snapshots).toHaveLength(7);
       for (const snapshot of snapshots) expect(snapshot).toMatchObject({
         lastSuccessfulSync: undefined, lastSyncProgress: undefined,
       });

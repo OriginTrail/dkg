@@ -53,6 +53,8 @@ export interface OrdinarySharedMemorySyncLane {
 export type SyncOnConnectPeerOutcome =
   | {
       reconcilerDisposition: 'clear';
+      /** Partial progress cannot certify the entire requested scope. */
+      partial?: true;
       fresh: boolean;
       progress: boolean;
     }
@@ -494,6 +496,7 @@ async function runSessionSyncOnConnect(
             }
           : {
               reconcilerDisposition: 'clear',
+              ...(sawFailedPhase ? { partial: true as const } : {}),
               fresh: !sawDeniedPhase && !sawFailedPhase && cleanDurableRound,
               progress: madeProgress,
             },

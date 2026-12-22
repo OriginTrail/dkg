@@ -1,3 +1,4 @@
+import type { PeerQueueRetries } from '../../src/sync/on-connect/attempt-accounting.js';
 import { PeerSyncSession } from '../../src/sync/peer-sync-session.js';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { PeerSyncSessionTestDriver } from './peer-sync-session-driver.js';
@@ -58,14 +59,14 @@ export function asSyncOnConnectTestAgent(agent: DKGAgent): SyncOnConnectTestAgen
 
 export function createSyncOnConnectPeerJobRunnerForTest(
   agent: SyncOnConnectTestAgent,
-  remotePeer: string, admission?: 'retained',
+  remotePeer: string, admission?: 'retained', retries?: PeerQueueRetries,
 ): SyncOnConnectPeerJobRunner<Readonly<Rfc64AuthorizedSwmRecoveryPlanV1>> {
   const internalAgent = agent as unknown as {
     createSyncOnConnectPeerJobRunner: (
-      peerId: string, options: { admission?: 'retained' },
+      peerId: string, options: { admission?: 'retained'; retries?: PeerQueueRetries },
     ) => SyncOnConnectPeerJobRunner<Readonly<Rfc64AuthorizedSwmRecoveryPlanV1>>;
   };
-  return internalAgent.createSyncOnConnectPeerJobRunner(remotePeer, { admission });
+  return internalAgent.createSyncOnConnectPeerJobRunner(remotePeer, { admission, retries });
 }
 
 /** Open a production-shaped peer-sync session for tests that bypass start(). */
@@ -75,14 +76,14 @@ export function resetPeerSyncSessionForTest(
   const internalAgent = agent as unknown as {
     createSyncOnConnectPeerJobRunner: (
       peerId: string,
-      options?: { admission?: 'retained' },
+      options?: { admission?: 'retained'; retries?: PeerQueueRetries },
       session?: PeerSyncSession,
     ) => SyncOnConnectPeerJobRunner<Readonly<Rfc64AuthorizedSwmRecoveryPlanV1>>;
   };
   const session = new PeerSyncSession({
-    createJob: (remotePeer, owningSession, admission) => internalAgent.createSyncOnConnectPeerJobRunner(
+    createJob: (remotePeer, owningSession, admission, retries) => internalAgent.createSyncOnConnectPeerJobRunner(
       remotePeer,
-      { admission },
+      { admission, retries },
       owningSession,
     ),
     onInternalError: () => undefined,
@@ -102,7 +103,7 @@ export function peerSyncSessionDriver(
 /** Install scheduler behavior when a fresh, unseeded test session is constructed. */
 export function installPeerSyncSessionSchedulerForTest(
   agent: SyncOnConnectTestAgent,
-  callbacks: SyncOnConnectPeerSchedulerCallbacks<Readonly<Rfc64AuthorizedSwmRecoveryPlanV1>>,
+  callbacks: Extract<SyncOnConnectPeerSchedulerCallbacks<Readonly<Rfc64AuthorizedSwmRecoveryPlanV1>>, { createJob: unknown }>,
 ): PeerSyncSession {
   const previous = agent.peerSyncSession;
   const session = new PeerSyncSession({

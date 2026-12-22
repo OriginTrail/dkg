@@ -49,7 +49,7 @@ describe('DKGAgent peer lifecycle integration', () => {
       expect(admitted).toBe(true);
       expect(internal.peerSyncSession).toBe(producerSession);
       await vi.waitFor(() => expect(selected).toHaveBeenCalledExactlyOnceWith(
-        plan.providerPeerId, expect.any(Function), 'on-connect', plan, expect.any(Function),
+        plan.providerPeerId, expect.any(Function), 'on-connect', plan, 'prepare',
       ));
       expect(ordinary).not.toHaveBeenCalled();
       expect(errors).not.toHaveBeenCalled();
