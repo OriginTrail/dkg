@@ -1,5 +1,6 @@
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
 import { PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE } from '@origintrail-official/dkg-core';
+import { getStoreControlPath, storeControlQueueInUse, StoreSchedulerBusyError } from '@origintrail-official/dkg-storage';
 import type { VmPublisherControl } from '@origintrail-official/dkg-publisher';
 
 type PublishIntent = Awaited<ReturnType<DKGAgent['resolveFinalizedAssertionVmPublishIntent']>>;
@@ -68,12 +69,20 @@ export async function admitKnowledgeAssetVmPublish(
   } catch (error) {
     return { kind: 'failed', phase: 'pre-enqueue', error };
   }
+  const control = getStoreControlPath().publisher;
+  const claimWait = control && storeControlQueueInUse('publisher') ? {
+    timeoutMs: control.snapshot.queueWaitTimeoutMs,
+    refusal: new StoreSchedulerBusyError('queue_wait_timeout', 'control', 'publisher.asyncLift.admissionLock'),
+  } : undefined;
   try {
     const jobId = await step('enqueue', () => publisher.enqueueKnowledgeAssetVmPublish(intent, {
       admittedByAgentAddress: request.admittedByAgentAddress,
+      ...(claimWait && { claimWait }),
     }));
     return { kind: 'accepted', intent, jobId };
   } catch (error) {
+    // Only this call's withdrawn waiter can prove it never owned the lock.
+    if (claimWait && error === claimWait.refusal) return { kind: 'failed', phase: 'pre-enqueue', error };
     return { kind: 'failed', phase: 'enqueue', error };
   }
 }

@@ -339,3 +339,36 @@ describe('publisher admission convoy', () => {
     expect((await admissionPublisher.getStats()).accepted).toBe(11);
   });
 });
+
+describe('bounded admission wait', () => {
+  it('withdraws only the waiting admission and keeps the other waiters ordered', async () => {
+    const queues = new Map<string, ClaimLockQueue>();
+    const release = deferred();
+    const run = (work: () => Promise<void>, ms?: number) =>
+      withClaimDomainLock(queues, 'graph', 'admission', work, undefined,
+        ms !== undefined ? { timeoutMs: ms, refusal } : undefined);
+    const refusal = new Error('withdrawn');
+    const order: string[] = [];
+    const owner = run(() => release.promise);
+    const first = run(async () => { order.push('first'); });
+    const expired = run(async () => { order.push('expired'); }, 10);
+    const last = run(async () => { order.push('last'); });
+    await expect(expired).rejects.toBe(refusal);
+    release.resolve();
+    await Promise.all([owner, first, last]);
+    expect(order).toEqual(['first', 'last']);
+    expect(queues.size).toBe(0);
+  });
+
+  it('never refuses work after handoff even if it runs beyond the deadline', async () => {
+    const queues = new Map<string, ClaimLockQueue>();
+    const owner = withClaimDomainLock(queues, 'graph', 'claim', async () => {});
+    const slow = withClaimDomainLock(queues, 'graph', 'admission', async () => {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      return 'committed';
+    }, undefined, { timeoutMs: 10, refusal: new Error('withdrawn') });
+    await owner;
+    await expect(slow).resolves.toBe('committed');
+    expect(queues.size).toBe(0);
+  });
+});

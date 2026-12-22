@@ -7,6 +7,11 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createServer, type Server } from 'node:http';
+import { kaVmPublishRequest } from '../../../scripts/testing/ka-vm-publish.js';
+import { TripleStoreAsyncLiftPublisher } from '@origintrail-official/dkg-publisher';
+import {
+  buildStoreControlPath, getStoreControlPath, setStoreControlPathForTesting, StorePriorityScheduler,
+} from '@origintrail-official/dkg-storage';
 import { OxigraphStore, StoreSchedulerBusyError, type TripleStore } from '@origintrail-official/dkg-storage';
 import { asyncAdmissionUsage } from '@origintrail-official/dkg-core';
 import { AsyncLiftJobConflictError, TripleStoreAsyncPromoteQueue } from '@origintrail-official/dkg-publisher';
@@ -327,6 +332,77 @@ describe('async admission outcomes by route and phase', () => {
       });
       expect(await post('vm/publish-async', publishBody)).toBe(409);
       expect(await recorded()).toEqual(['publish_async/enqueue/409/-:1']);
+    });
+
+    it('refuses a withdrawn lock waiter, leaves no late job and admits the retry', async () => {
+      const store = new OxigraphStore();
+      const publisher = new TripleStoreAsyncLiftPublisher(store, { journalWrites: true });
+      const request = kaVmPublishRequest({ name: NAME });
+      let enter!: () => void, release!: () => void;
+      const entered = new Promise<void>((resolve) => { enter = resolve; });
+      const released = new Promise<void>((resolve) => { release = resolve; });
+      const query = store.query.bind(store);
+      store.query = async (...args) => {
+        const result = await query(...args);
+        if (args[1]?.source === 'publisher.asyncLift.findActiveVmPublish') {
+          enter();
+          await released;
+        }
+        return result;
+      };
+      const previous = getStoreControlPath();
+      setStoreControlPathForTesting(buildStoreControlPath(
+        { share: 0, publisher: 2 }, new StorePriorityScheduler({ queueWaitTimeoutMs: 40 }),
+      ));
+      const owner = publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest({
+        name: 'other', shareOperationId: 'other-op', intentKey: `sha256:${'cd'.repeat(32)}`,
+      }));
+      try {
+        await entered;
+        await start({
+          agent: {
+            resolveFinalizedAssertionVmPublishIntent: async () => request,
+            preflightKnowledgeAssetVmPublishSnapshot: async () => {},
+          },
+          publisherControl: { enqueueKnowledgeAssetVmPublish: publisher.enqueueKnowledgeAssetVmPublish.bind(publisher) },
+        });
+        const res = await fetch(`${baseUrl}/api/knowledge-assets/${NAME}/vm/publish-async`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(publishBody),
+        });
+        expect(res.status).toBe(503);
+        expect(res.headers.get('retry-after')).toBe('1');
+        expect(await res.json()).toEqual({
+          code: 'STORE_SCHEDULER_BUSY', jobCreated: false, retryable: true, error: expect.any(String),
+          outcome: 'not_started', reason: 'queue_wait_timeout', priority: 'control',
+        });
+        release();
+        await owner;
+        expect(await publisher.list()).toHaveLength(1);
+        expect(await post('vm/publish-async', publishBody)).toBe(202);
+        expect(await publisher.list()).toHaveLength(2);
+      } finally {
+        release();
+        setStoreControlPathForTesting(previous);
+        await owner;
+        await store.close();
+      }
+    });
+
+    it('does not attest to a missing job for a similar error from enqueue', async () => {
+      await start({
+        agent: {
+          resolveFinalizedAssertionVmPublishIntent: async () => intent,
+          preflightKnowledgeAssetVmPublishSnapshot: async () => {},
+        },
+        publisherControl: { enqueueKnowledgeAssetVmPublish: async () => {
+          throw new StoreSchedulerBusyError('queue_wait_timeout', 'control', 'publisher.asyncLift.admissionLock');
+        } },
+      });
+      const res = await fetch(`${baseUrl}/api/knowledge-assets/${NAME}/vm/publish-async`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(publishBody),
+      });
+      expect(res.status).toBe(503);
+      expect(await res.json()).not.toHaveProperty('jobCreated');
     });
 
     it('records an accepted publish as enqueue', async () => {

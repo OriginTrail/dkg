@@ -1,3 +1,7 @@
+import type { AsyncLiftAdmissionContext } from './async-lift-publisher-types.js';
+
+export type AdmissionWait = NonNullable<AsyncLiftAdmissionContext['claimWait']>;
+
 /** Synchronous, best-effort boundary observations; hooks never control lock ownership. */
 export interface ClaimLockObservation {
   queued?: () => void;
@@ -30,9 +34,17 @@ export async function withClaimDomainLock<T>(
   kind: ClaimLockKind,
   work: () => Promise<T>,
   observation?: ClaimLockObservation,
+  claimWait?: AdmissionWait,
 ): Promise<T> {
+  // Read and validate caller options before changing the queue.
+  const limit = kind === 'admission' && claimWait
+    ? { timeoutMs: claimWait.timeoutMs, refusal: claimWait.refusal } : undefined;
+  if (limit && (!Number.isSafeInteger(limit.timeoutMs) || limit.timeoutMs < 1 || limit.timeoutMs > 2_147_483_647)) {
+    throw new RangeError('Invalid admission lock wait');
+  }
   let grant!: () => void;
-  const granted = new Promise<void>((resolve) => { grant = resolve; });
+  let refuse!: (error: Error) => void;
+  const granted = new Promise<void>((resolve, reject) => { grant = resolve; refuse = reject; });
   const waiter: ClaimWaiter = { kind, granted, grant, bypassed: false };
   let queue = queues.get(key);
   const first = queue === undefined;
@@ -45,7 +57,24 @@ export async function withClaimDomainLock<T>(
   // Ownership is reserved before a queued observer can synchronously reenter.
   observe(observation, 'queued');
   if (first) waiter.grant();
-  await waiter.granted;
+  if (!first && limit) {
+    const { timeoutMs, refusal } = limit;
+    const timer = setTimeout(() => {
+      // A grant removes the waiter synchronously before waking it. Only a
+      // successful removal proves this caller can never start its work.
+      const index = queue.waiting.indexOf(waiter);
+      if (index < 0) return;
+      queue.waiting.splice(index, 1);
+      refuse(refusal);
+    }, timeoutMs);
+    try {
+      await waiter.granted;
+    } finally {
+      clearTimeout(timer);
+    }
+  } else {
+    await waiter.granted;
+  }
   observe(observation, 'acquired');
   try {
     return await work();

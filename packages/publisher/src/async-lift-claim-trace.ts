@@ -1,5 +1,5 @@
 import { Logger, createOperationContext } from '@origintrail-official/dkg-core';
-import { withClaimDomainLock, type ClaimLockKind, type ClaimLockQueue } from './async-lift-claim-lock.js';
+import { withClaimDomainLock, type AdmissionWait, type ClaimLockKind, type ClaimLockQueue } from './async-lift-claim-lock.js';
 
 import { emitTrace, type TraceClockSnapshot, type TraceFields, type TraceSink } from './async-lift-trace-emitter.js';
 
@@ -49,6 +49,7 @@ export async function withObservedClaimLock<T>(
   kind: ClaimLockKind,
   walletId?: string,
   observer: ClaimTrace = claimTrace,
+  claimWait?: AdmissionWait,
 ): Promise<T> {
   const operationId = ++nextOperationId;
   const fields = { operationId, kind };
@@ -72,7 +73,7 @@ export async function withObservedClaimLock<T>(
         acquiredAtMs: acquiredAt,
       }, walletId);
     },
-  });
+  }, claimWait);
 }
 
 export async function traceProcessNext<T extends { readonly jobId: string }>(
