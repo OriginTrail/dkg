@@ -314,6 +314,10 @@ set -eu
 cat >/dev/null
 while [ "$1" != '--max-time' ]; do shift; done
 echo "$2" >> "$TRACE"
+case "$*" in
+  */subscribe) while [ "$1" != '-D' ]; do shift; done; : > "$2" ;;
+  *" -D "*) exit 1 ;;
+esac
 while [ "$1" != '-o' ]; do shift; done
 out="$2"
 case "$*" in

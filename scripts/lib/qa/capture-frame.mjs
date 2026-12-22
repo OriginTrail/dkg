@@ -9,3 +9,11 @@ export function decodeCaptureFrame(frame) {
     text: frame.slice(second + 1),
   };
 }
+
+// With redirects or interim answers a dump holds several blocks; the last one is the answer's.
+export function captureRetryAfter(headers) {
+  return headers.split(/\r?\n/).reduce((found, line) => {
+    const header = /^retry-after:(.*)$/i.exec(line);
+    return header ? header[1].trim() : line.startsWith('HTTP/') ? undefined : found;
+  }, undefined);
+}

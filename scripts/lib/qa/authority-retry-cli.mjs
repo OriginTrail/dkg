@@ -2,7 +2,8 @@
 // argv: the retry (from 0), a file holding the answer's response headers.
 // stdout: the wait in seconds. Exit 1: the client stops here.
 import { readFileSync } from 'node:fs';
-import { authorityRetryDelayMs, captureRetryAfter } from './authority-retry.mjs';
+import { authorityRetryDelayMs } from './authority-retry.mjs';
+import { captureRetryAfter } from './capture-frame.mjs';
 
 const [retry, headersFile] = process.argv.slice(2);
 let headers = '';

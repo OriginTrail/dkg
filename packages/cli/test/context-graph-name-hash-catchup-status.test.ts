@@ -177,6 +177,16 @@ async function nodeWithNameHashJob(options: { resolveDuringCatchup: boolean }) {
 }
 
 describe('catch-up status looked up by a resolved name hash', () => {
+  it('reports graph absence when a resolved graph still points to an evicted job', async () => {
+    const node = await nodeWithNameHashJob({ resolveDuringCatchup: true });
+    expect(node.catchupTracker.latestByContextGraph.get(CLEARTEXT)).toBe(node.jobId);
+    node.catchupTracker.jobs.delete(node.jobId);
+    expect(await node.operator.catchupStatus(CLEARTEXT)).toMatchObject(NO_JOB);
+    const pinned = await node.operator.catchupStatusByJobId(node.jobId);
+    expect(pinned.status).toBe(404);
+    expect(JSON.parse(pinned.text).code).toBe('CATCHUP_JOB_NOT_FOUND');
+  }, 60_000);
+
   it('keeps a missing pinned job a coded 404 even when the requested graph has a job', async () => {
     const node = await nodeWithNameHashJob({ resolveDuringCatchup: true });
     expect((await node.operator.catchupStatus(NAME_HASH)).status).toBe(200);
