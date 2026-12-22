@@ -182,6 +182,12 @@ describe('persisted activation commits admitted wire adoption after successful e
     expect(runtime.config.syncContextGraphs).toContain(HASH);
     expect(runtime.wireIdToLocalCgId.get(HASH)).toBe(HASH);
     expect(f.remove).not.toHaveBeenCalledWith(HASH);
+
+    // Only an actual membership transfer should adopt the same-slot member.
+    restored.subscribeToContextGraph(LOCAL, { deferSharedMemoryGossipSubscribe: true });
+    expect(runtime.subscribedContextGraphs.get(LOCAL)).toMatchObject({ subscribed: true, coreHosted: true });
+    expect(runtime.subscribedContextGraphs.has(HASH)).toBe(false);
+    expect(runtime.wireIdToLocalCgId.get(HASH)).toBe(LOCAL);
   });
 
   const ordinaryCases = [false, true].flatMap(reverse => (['always-on', 'on-demand'] as const).map(syncMode => ({ reverse, syncMode })));

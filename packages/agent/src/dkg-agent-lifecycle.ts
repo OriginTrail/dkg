@@ -16,6 +16,7 @@ import { runExactRecovery } from './exact-recovery-execution.js';
 import { runAdmittedDurableGraph } from './durable-recovery-graph.js';
 import { runSyncSingleFlight, syncSingleFlightKey } from './sync-single-flight.js';
 import { DURABLE_RECOVERY_HARD_TIMEOUT_MS } from './durable-recovery-scheduling.js';
+import type { PersistedNameBinding } from './context-graph-persisted-name-aliases.js';
 import type { ExactKnowledgeAssetSyncOptions, ExactKnowledgeAssetRefreshSyncOptions, DurableSyncOptions, ExactKnowledgeAssetSyncResult, PhysicalDurableSyncResult, AdmittedDurableSyncResult, LegacyDurableContextGraphOptions } from './durable-recovery-types.js';
 export type { DurableSyncOptions, ExactKnowledgeAssetSyncResult } from './durable-recovery-types.js';
 import { registerPublicBulkGraph } from './sync/responder/bulk-graph-stream.js';
@@ -7796,7 +7797,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     const wireOwnerId = this.wireIdToLocalCgId.get(nextWireId);
     const wireOwner = wireOwnerId === undefined ? undefined : this.subscribedContextGraphs.get(wireOwnerId);
     const preserveWireOwner = custody.kind === 'keep' || options?.deferWireAdoption === true || (
-      (options?.preserveAdmittedWireBinding === true || retainsInactiveBinding)
+      (options?.preserveAdmittedWireBinding === true || retainsInactiveBinding || plan.refreshesHost)
       && wireOwnerId !== contextGraphId && (wireOwner?.subscribed === true || wireOwner?.coreHosted === true)
       && (retainsInactiveBinding || wireOwner.onChainId !== canonicalNext.onChainId));
     if (!preserveWireOwner) this.wireIdToLocalCgId.set(nextWireId, contextGraphId);
@@ -8131,7 +8132,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       updateRehydrationStatus?: boolean;
       preserveInactiveIntent?: boolean;
       preserveDormantHosting?: boolean;
-      retiredNamePredecessor?: Pick<ContextGraphSubscriptionRecord, 'id' | 'onChainId' | 'onChainHash' | 'coreHosted'>;
+      retiredNamePredecessor?: PersistedNameBinding;
     },
   ): Promise<void> {
     this.invalidateListContextGraphsCache();

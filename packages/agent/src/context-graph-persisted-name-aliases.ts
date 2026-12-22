@@ -8,14 +8,10 @@ import {
 } from './context-graph-name-candidate.js';
 import type { ContextGraphMembershipStore, ContextGraphSub, ContextGraphSubscriptionRecord, ContextGraphSubscriptionStore } from './dkg-agent-types.js';
 
-type PersistedNameBinding = Pick<ContextGraphSubscriptionRecord, 'id' | 'onChainHash' | 'onChainId'>
-  & Partial<Pick<ContextGraphSubscriptionRecord, 'subscribed' | 'coreHosted'>>;
+import { coexistingMember } from './context-graph-subscription-policy.js';
 
-// Hosting a copy under its name does not transfer an independently saved subscription.
-function coexistingMember(destination: PersistedNameBinding, predecessor: PersistedNameBinding): boolean {
-  return destination.coreHosted === true && destination.subscribed === false && predecessor.subscribed === true;
-}
-type ContextGraphNameRetirementIdentity = PersistedNameBinding & Pick<ContextGraphSubscriptionRecord, 'coreHosted'>;
+export type PersistedNameBinding = Pick<ContextGraphSubscriptionRecord,
+  'id' | 'onChainHash' | 'onChainId' | 'subscribed' | 'coreHosted'>;
 
 /** Identity verification needs no membership activity or durable sync scope. */
 function nameRetirementIdentity(row: PersistedNameBinding) {
@@ -75,11 +71,11 @@ export function partitionSupersededContextGraphNamePlaceholders<T extends Persis
 
 
 /** Every case variant must prove the committed destination's exact slot. */
-export function matchingContextGraphNamePredecessors<T extends ContextGraphNameRetirementIdentity>(
+export function matchingContextGraphNamePredecessors<T extends PersistedNameBinding>(
   rows: readonly T[],
-  destination: ContextGraphNameRetirementIdentity,
+  destination: PersistedNameBinding,
   hostingPreserved: boolean,
-  retired?: ContextGraphNameRetirementIdentity,
+  retired?: PersistedNameBinding,
 ): T[] | null {
   const identity = nameRetirementIdentity(destination);
   const hash = identity?.onChainHash;
@@ -114,9 +110,9 @@ export function contextGraphSubscriptionRecordMatches(
 
 /** One durable alias migration, using the native membership-before-row lock order. */
 export async function retireCommittedContextGraphNamePredecessors(
-  destination: ContextGraphNameRetirementIdentity,
+  destination: PersistedNameBinding,
   hostingPreserved: boolean,
-  retired: ContextGraphNameRetirementIdentity | undefined,
+  retired: PersistedNameBinding | undefined,
   ports: {
     store: ContextGraphSubscriptionStore;
     membershipStore?: ContextGraphMembershipStore;
@@ -124,7 +120,7 @@ export async function retireCommittedContextGraphNamePredecessors(
     destinationCurrent(): boolean;
     queueSubscription(id: string, write: () => Promise<void>): Promise<void>;
     queueMembership(key: string, write: () => Promise<void>): Promise<void>;
-    captureSource(row: ContextGraphNameRetirementIdentity): { current(): boolean; complete(): void } | null;
+    captureSource(row: PersistedNameBinding): { current(): boolean; complete(): void } | null;
   },
 ): Promise<void> {
   // Raw wire destinations are leaves; literal hash-shaped names must prove
@@ -136,7 +132,7 @@ export async function retireCommittedContextGraphNamePredecessors(
   const predecessors = matchingContextGraphNamePredecessors(loaded, destination, hostingPreserved, retired);
   if (predecessors === null) return;
   const remaining = predecessors.map(row => ({ ...row }));
-  const candidates: ContextGraphNameRetirementIdentity[] = [...remaining];
+  const candidates: PersistedNameBinding[] = [...remaining];
   if (retired && !candidates.some(row => row.id === retired.id)) {
     const qualified = matchingContextGraphNamePredecessors([retired], destination, hostingPreserved);
     if (qualified?.length !== 1) return;
@@ -181,7 +177,7 @@ export async function retireCommittedContextGraphNamePredecessors(
 export function isInactiveContextGraphNamePredecessor(
   source: ContextGraphSub | undefined,
   predecessorId: string,
-  destination: ContextGraphNameRetirementIdentity,
+  destination: PersistedNameBinding,
 ): boolean {
   if (!source) return true;
   if (source.subscribed || source.coreHosted) return false;
@@ -193,8 +189,8 @@ export function isInactiveContextGraphNamePredecessor(
 
 /** Capture the existing native source generation and status callback revision. */
 export function captureInactiveContextGraphNamePredecessor(
-  row: ContextGraphNameRetirementIdentity,
-  destination: ContextGraphNameRetirementIdentity,
+  row: PersistedNameBinding,
+  destination: PersistedNameBinding,
   owner: {
     current(id: string): ContextGraphSub | undefined;
     binding: { capture(id: string): number; isGenerationCurrent(id: string, generation: number): boolean };

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-import type { ContextGraphSub, ContextGraphSubInput, ContextGraphSubscriptionRecord } from './dkg-agent-types.js';
+import type { PersistedNameBinding } from './context-graph-persisted-name-aliases.js';
+import type { ContextGraphSub, ContextGraphSubInput } from './dkg-agent-types.js';
 import type { ContextGraphSubscriptionRollbackSlotRelease } from './context-graph-subscription-authority-recovery.js';
-import { projectContextGraphWireAdoption, normalizeContextGraphSubscriptionTransition,
+import { coexistingMember, projectContextGraphWireAdoption, normalizeContextGraphSubscriptionTransition,
   projectContextGraphSubscriptionPersistence, contextGraphSubscriptionRowsEqual,
   retainsInactiveContextGraphBinding } from './context-graph-subscription-policy.js';
 
@@ -16,7 +17,7 @@ export type ContextGraphSubscriptionWriteOptions = Readonly<{
 
 export type SubscriptionWriteResult = Readonly<{
   subscription: ContextGraphSub;
-  adoptedWire: Readonly<Pick<ContextGraphSubscriptionRecord, 'id' | 'onChainId' | 'onChainHash' | 'coreHosted'>> | undefined;
+  adoptedWire: Readonly<PersistedNameBinding> | undefined;
 }>;
 
 interface SubscriptionWrite {
@@ -71,12 +72,14 @@ export function projectContextGraphSubscriptionWrite(input: SubscriptionWrite) {
   // every ordinary host refresh must keep the same wire owner as the ACK.
   const custody = !predecessor ? { kind: 'none' } as const
     : input.hostingBlockedBy?.(predecessor.id) ? { kind: 'defer' } as const
-    : !canonicalNext.subscribed && canonicalNext.coreHosted && predecessor.subscribed ? { kind: 'keep' } as const
+    : coexistingMember(canonicalNext, predecessor) ? { kind: 'keep' } as const
     : { kind: 'retire', predecessor } as const;
   const retainsInactiveBinding = retainsInactiveContextGraphBinding(previous, canonicalNext);
   return {
     subscription: canonicalNext, custody,
     previousWireId, nextWireId, retainsInactiveBinding,
+    refreshesHost: previous?.coreHosted === true && canonicalNext.coreHosted === true && !canonicalNext.subscribed
+      && previous.onChainId === canonicalNext.onChainId && previousWireId === nextWireId,
     continuesLine: previous !== undefined && canonicalNext !== previous
       && previous.subscribed === canonicalNext.subscribed
       && (previous.coreHosted === true) === (canonicalNext.coreHosted === true),

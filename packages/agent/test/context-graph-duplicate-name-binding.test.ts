@@ -493,6 +493,9 @@ describe('duplicate Context Graph name hash observations', () => {
     expect(f.internals.subscribedContextGraphs.get(FOREIGN_ID)?.onChainId).toBe(FOREIGN_ID);
     expect(f.internals.wireIdToLocalCgId.get(fallback)).toBe('already-live');
     expect(f.internals.wireIdToLocalCgId.has(stale)).toBe(false);
+    const rebound = f.internals.subscribedContextGraphs.get(FOREIGN_ID)!;
+    f.internals.setContextGraphSubscription(FOREIGN_ID, { ...rebound, metaSynced: !rebound.metaSynced });
+    expect(f.internals.wireIdToLocalCgId.get(fallback)).toBe('already-live');
   });
 
   it('uses the verified target commitment when the retired host repairs its hash during the ACK', async () => {
