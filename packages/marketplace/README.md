@@ -41,13 +41,22 @@ usage is charged.
 ## Calls at once
 
 A seller runs up to four calls of one buyer's subscription at once for each
-service. Its quotes say how many, and further calls wait their turn. To change
+service, and its quotes say how many. Further calls wait their turn. One that
+could be answered only after its buyer has stopped waiting is refused. To change
 the number, set `marketplace.seller.parallelCalls`, from 1 to 16.
 
-- A service with a `capacity` keeps one place for other buyers: with a
-  `capacity` of 4, one subscription gets at most three.
-- A service on llama.cpp with no `capacity` runs one call at a time for each
-  subscription. Set `capacity` to the server's number of slots to run more.
+Some services run fewer:
+
+- One subscription never gets all of a `capacity` of more than 1: with 4 it
+  gets at most three, and with 2, one. A call service that states none has a
+  `capacity` of 2.
+- A service on llama.cpp runs one call at a time for each subscription, as its
+  server may have a single slot. To run more, set both
+  `marketplace.seller.parallelCalls` and the service's `capacity`, to the
+  server's number of slots.
+
+A model's `capacity` is no limit on all buyers together: two of them can run
+more calls than it says.
 
 `marketplace.parallelCalls` is the buyer's side: how many of the node's own
 calls run at once for each service. See [Paying for Marketplace

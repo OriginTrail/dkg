@@ -11,11 +11,13 @@ All notable changes to the DKG V10 node are documented here. The format is based
   from 1 to 16. Before, they ran one after the other, however many clients
   the node served. A seller runs up to `marketplace.seller.parallelCalls`
   calls of one subscription at once for each service, also four by default,
-  and says so in its quotes. A seller on an earlier release still gets one
-  call at a time. Each call sets aside the most it may cost before it is
-  sent, so calls at once never pass a service's budget or an access key's.
-  One that does not fit only because of the calls running waits for them
-  instead of being refused, and one access key never takes the last place.
+  and says so in its quotes. It runs fewer for a service with a small
+  `capacity`, and one at a time on llama.cpp unless the number is set. A
+  seller on an earlier release still gets one call at a time. Each call sets
+  aside the most it may cost before it is sent, so calls at once never pass a
+  service's budget or an access key's. One that does not fit only because of
+  the calls running waits for them instead of being refused. Where several
+  run at once, one access key never takes every place.
 
 ### Fixed
 

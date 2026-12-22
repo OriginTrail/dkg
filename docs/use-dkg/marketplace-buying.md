@@ -23,10 +23,10 @@ and JSON body.
 
 A node runs up to four calls for one service at the same time. To change that, set `marketplace.parallelCalls` in `config.json`, from 1 to 16, and restart the node.
 
-- **What the seller takes.** A seller's quote says how many calls it runs at once for one buyer, and the node sends no more than that. A seller on an earlier release does not say, so it gets one call at a time.
+- **What the seller takes.** A seller's quote says how many calls it runs at once for one buyer, and the node sends no more than that. A seller on an earlier release does not say, so it gets one call at a time. When a seller changes its number, the node learns of it with the next quote, within five minutes.
 - **Waiting calls.** Up to five more calls wait for each service. The next one is refused with HTTP 429 `budget_busy` and a `Retry-After` header. Over all services the node takes 16 calls, running or waiting, or twice `parallelCalls` if that is more. Past that it answers 503 `gateway_busy`.
-- **Several access keys.** One access key never takes the last place, so a busy key cannot shut the others out. With four places, one key gets at most three; with two, it gets one. A place that comes free goes to the key with the fewest calls running.
-- **Budgets still hold.** Before a call is sent, the node sets aside the most it may cost, from the service's budget and from the key's. A call that does not fit only because of what the running calls have set aside waits for one of them to end. If it would not fit without them either, it is refused with HTTP 402 `soft_ceiling` or `key_budget`.
+- **Several access keys.** Where several calls run at once, one access key never takes every place, so a busy key cannot shut the others out. With four places, one key runs at most three calls, and has at most seven of the nine that run or wait. A place that comes free goes to the key with the fewest calls running.
+- **Budgets still hold.** Before a call is sent, the node sets aside the most it may cost, from the service's budget and from the key's. A call that does not fit only because of what other calls have set aside waits for one of them to end. If it would not fit without them either, it is refused with HTTP 402 `soft_ceiling` or `key_budget`.
 
 ## How the node pays
 
