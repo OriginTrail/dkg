@@ -129,48 +129,45 @@ export async function dispatchSelectedCatchup(
   { agent, peerId, graph, admission, activation, coverage, signal }: SelectedCatchupDispatch,
 ): Promise<DispatchResult> {
   const inactive = { kind: 'inactive' } as const;
-  // The same budget applies after a selected lease is revoked.
+  const refused = { kind: 'lease-refused' } as const;
+  let selectedRefused = false;
+  let needActivation = false;
   let remaining = 2;
-  const legacy = () => {
-    if (!remaining) return { kind: 'skipped' } as const;
-    remaining--;
-    return tryDispatchLegacyCatchup(agent, graph,
-      () => agent.syncSharedMemoryFromPeerDetailed(peerId, [graph], admission), () => signal.aborted);
-  };
-
-  // Called in the same turn as the final selected-authority check.
-  const selected = async (): Promise<DispatchResult> => {
-    if (signal.aborted) return inactive;
-    try {
-      const result = await agent.syncSelectedSharedMemoryFromPeerDetailed(peerId, [graph], {
-        ...admission, selectedSwmPriority: true,
-        requestedScope: { kind: 'selected-public', targets: [{ contextGraphId: graph, lane: 'selected-public' }] },
-        coveredElsewhere: id => coverage.covered(id),
-      });
-      coverage.note(graph, result);
-      return result;
-    } catch (error) {
-      if (!isRfc64SwmRecoveryLeaseRefusal(error)) throw error;
-      if (signal.aborted) return inactive;
-      const fallback = await legacy();
-      if (fallback.kind === 'dispatched') return { kind: 'legacy-shared-memory-fallback', shared: fallback.value };
-      return signal.aborted ? inactive : { kind: 'lease-refused' };
-    }
-  };
-
-  // At most two legacy checks and one activation window. After the retry
-  // is spent, only fresh selected authority may dispatch a transfer.
   let waited = false;
+  // One selected attempt, two permission checks and a single activation
+  // window. A preempted grant is never reused after authority withdraws.
   while (!signal.aborted) {
-    if (selectedCatchupState(agent, graph) === 'selected') return selected();
-    if (!remaining) return inactive;
-    const check = await legacy();
+    if (selectedCatchupState(agent, graph) === 'selected') {
+      if (signal.aborted) return inactive;
+      if (selectedRefused) return refused;
+      try {
+        const result = await agent.syncSelectedSharedMemoryFromPeerDetailed(peerId, [graph], {
+          ...admission, selectedSwmPriority: true,
+          requestedScope: { kind: 'selected-public', targets: [{ contextGraphId: graph, lane: 'selected-public' }] },
+          coveredElsewhere: id => coverage.covered(id),
+        });
+        coverage.note(graph, result);
+        return result;
+      } catch (error) {
+        if (!isRfc64SwmRecoveryLeaseRefusal(error)) throw error;
+        selectedRefused = true;
+        continue;
+      }
+    }
+    if (needActivation) {
+      if (waited || !await activation.waitForActivation(agent, graph)) return inactive;
+      waited = true;
+      needActivation = false;
+      continue;
+    }
+    if (!remaining) return selectedRefused ? refused : inactive;
+    remaining--;
+    const check = await tryDispatchLegacyCatchup(agent, graph,
+      () => agent.syncSharedMemoryFromPeerDetailed(peerId, [graph], admission), () => signal.aborted);
     if (check.kind === 'dispatched') return { kind: 'legacy-shared-memory-fallback', shared: check.value };
     if (signal.aborted) return inactive;
-    if (selectedCatchupState(agent, graph) === 'selected') return selected();
-    if (check.kind === 'preempted' && remaining > 0) continue;
-    if (waited || !await activation.waitForActivation(agent, graph)) return inactive;
-    waited = true;
+    needActivation = check.kind !== 'preempted' || remaining === 0;
+    if (selectedRefused && needActivation) return refused;
   }
   return inactive;
 }

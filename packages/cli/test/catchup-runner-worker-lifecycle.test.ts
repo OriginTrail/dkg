@@ -11,7 +11,7 @@
 // handler wiring, not Node's (documented) 'exit'-on-terminate behaviour.
 import { describe, expect, it, vi } from 'vitest';
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
-import { FakeWorker, WorkerMock, withWorker } from './_helpers/catchup-worker.js';
+import { deferred, FakeWorker, WorkerMock, withWorker } from './_helpers/catchup-worker.js';
 
 vi.mock('node:worker_threads', async (importOriginal) => ({
   ...(await importOriginal<typeof import('node:worker_threads')>()),
@@ -45,6 +45,26 @@ describe('WorkerCatchupRunner lifecycle', () => {
     const { runner, worker } = withWorker(() => createCatchupRunner(stubAgent));
     expect(worker.options?.env?.WS_NO_BUFFER_UTIL).toBe('1');
     await runner.close();
+  });
+
+  it('rejects active and new runs with the same cause before termination resolves', async () => {
+    const { runner, worker } = withWorker(() => createCatchupRunner(stubAgent));
+    const request = { contextGraphId: 'cg-hang', includeSharedMemory: false };
+    const termination = deferred<void>();
+    worker.termination = termination.promise;
+    const active = runner.run(request).catch((error: Error) => error);
+    const closing = runner.close();
+    try {
+      const next = runner.run(request).catch((error: Error) => error);
+      const cause = await withinTick(active);
+      expect(cause).toBeInstanceOf(Error);
+      expect((cause as Error).message).toContain('close');
+      expect(await withinTick(next)).toBe(cause);
+      expect(worker.posted).toHaveLength(1);
+    } finally {
+      termination.resolve();
+      await closing;
+    }
   });
 
   it('rejects an in-flight run when the worker exits instead of leaving it pending forever', async () => {

@@ -652,8 +652,7 @@ class WorkerCatchupRunner implements CatchupRunner {
   private readonly worker: Worker;
   private nextRunId = 0;
   private readonly pendingRuns = new Map<number, PendingRun>();
-  /** Set once the worker dies; every later run fails fast instead of hanging. */
-  private workerFailure: Error | undefined;
+  /** First terminal cause also cancels pending bridge invocations. */
   private readonly lifetime = new AbortController();
   private readonly selectedLaneWait = new SelectedLaneActivationWait(this.lifetime.signal, undefined, undefined, message => {
     (this.agent as any).log?.info?.(createOperationContext('sync'), message);
@@ -666,7 +665,7 @@ class WorkerCatchupRunner implements CatchupRunner {
     const workerUrl = existsSync(fileURLToPath(jsWorkerUrl)) ? jsWorkerUrl : tsWorkerUrl;
     this.worker = new Worker(fileURLToPath(workerUrl), { env: workerThreadEnv() });
     this.worker.on('message', (message: WorkerMessage) => {
-      if (this.workerFailure) return;
+      if (this.lifetime.signal.aborted) return;
       if (message.type === 'run-result') {
         const pending = this.pendingRuns.get(message.runId);
         if (!pending) return;
@@ -697,16 +696,15 @@ class WorkerCatchupRunner implements CatchupRunner {
 
   /** Latch the terminal failure and settle everything waiting on the worker. */
   private fail(error: Error): void {
-    if (this.workerFailure) return;
-    this.workerFailure = error;
-    this.lifetime.abort();
+    if (this.lifetime.signal.aborted) return;
+    this.lifetime.abort(error);
     const pending = [...this.pendingRuns.values()];
     this.pendingRuns.clear();
     for (const run of pending) run.reject(error);
   }
 
   run(request: CatchupRunRequest): Promise<CatchupJobResult> {
-    if (this.workerFailure) return Promise.reject(this.workerFailure);
+    if (this.lifetime.signal.aborted) return Promise.reject(this.lifetime.signal.reason);
     const runId = this.nextRunId++;
     const job = new Promise<CatchupJobResult>((resolve, reject) => {
       this.pendingRuns.set(runId, { resolve, reject, contextGraphId: request.contextGraphId, scopes: new Map() });
