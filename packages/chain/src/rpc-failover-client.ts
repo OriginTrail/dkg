@@ -83,7 +83,7 @@ import {
 } from './chain-rpc-transport-error.js';
 import { withRpcUsageConsumer } from './rpc-usage.js';
 import {
-  waitForActiveRpcRequest,
+  activeRpcRequestContext, waitForActiveRpcRequest,
   withRpcRequestContext,
   withRpcRequestTimeout,
 } from './rpc-request-transport.js';
@@ -797,20 +797,16 @@ export class RpcFailoverClient {
     // binding its endpoint + outcome recorders. Same members, possibly reordered —
     // so the cap/exhaustion contract stays canonical while only the try-order changes.
     const canonical = this.getEndpoints();
-    // A read that an endpoint has refused by policy starts at the others; the
-    // refusing endpoint stays in the pass, last. Stickiness owns the full plan
-    // using refusal memory before binding each outcome recorder. A
-    // tip-sensitive read keeps the configured order, as it does under
-    // stickiness, and so does every read when ordering is switched off.
-    const attempts = this.stickiness.readAttempts(canonical, options.intent, {
+    const { signal, expectedChainId } = activeRpcRequestContext();
+    let eligibleFailure: unknown;
+    const attempts = this.stickiness.readAttempts(canonical, expectedChainId !== undefined ? 'transparentRead' : options.intent, {
       label, memory: this.readRefusals,
     });
     const configuredAttemptTimeoutMs = options.attemptTimeoutMs(canonical.length);
     let allEndpointsThrottled = true;
     let retryAfterMs: number | undefined;
     const result = await runRpcProviderPass(attempts, (attempt, index) => {
-      // Prepare an immutable budget before observers, then attach it to this
-      // attempt's runner so validation and request share the same deadline.
+      // Validation and the request share one immutable attempt deadline.
       const attemptStartedAt = Date.now();
       const deadlineRemainingMs = options.deadlineMs === undefined
         ? undefined
@@ -838,7 +834,10 @@ export class RpcFailoverClient {
         );
       };
     }, {
-      isRetryable: error => error instanceof SealedEndpointMismatch || options.isRetryable(error),
+      isRetryable: error => {
+        signal?.throwIfAborted();
+        return error instanceof SealedEndpointMismatch || options.isRetryable(error);
+      },
       onAttempt: (_attempt, index) => options.onAttempt?.(index + 1),
       isEmptyResult: (value) => {
         const empty = options.isEmptyResult?.(value) ?? false;
@@ -851,6 +850,8 @@ export class RpcFailoverClient {
         options.onServed(attempt.endpoint, value);
       },
       onFailure: (attempt, error, index) => {
+        if (error instanceof SealedEndpointMismatch) return;
+        eligibleFailure = error;
         if (!isThrottleRpcError(error)) {
           allEndpointsThrottled = false;
         } else {
@@ -865,12 +866,10 @@ export class RpcFailoverClient {
       },
     });
     if (result.status === 'served') return result.value;
-    const lastRetryable = result.lastError;
     const sawEmpty = result.empty !== null;
-    // Ordinary nullable reads require an all-empty pass, so any real transport
-    // error still exhausts. Receipt polls opt into `any-empty`: one endpoint's
-    // real null response is enough to report "not mined yet" despite a transient
-    // peer failure, matching their long-standing saw-non-error contract.
+    // An excluded endpoint contributes no answer. Never accept an all-mismatch pass.
+    const lastRetryable = sawEmpty ? eligibleFailure : result.lastError;
+    // A receipt poll permits one empty response even with an eligible transport failure.
     if (lastRetryable && !(sawEmpty && options.emptyResultPolicy === 'any-empty')) {
       // Single provider → carry the typed code but keep the original message
       // (there is no second endpoint, so the raw message reads cleaner and any

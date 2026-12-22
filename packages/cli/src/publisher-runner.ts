@@ -72,7 +72,7 @@ import { PublisherStartupAdmission } from './publisher-startup-admission.js';
 import {
   asLiftJobBigInt,
   asLiftJobHex,
-  recoveryWallets, RecoveryChains, type RecoveryWalletSource,
+  recoveryWallets, recoverySource, readRecoveryTarget, RecoveryChains, type RecoveryWalletSource,
   createChainProofResolver,
   hasChainPublishLookup, walletRecoveryProbe,
   mapOnChainPublishResultToLiftRecovery,
@@ -82,7 +82,7 @@ import { createPublisherWalletBalanceReader } from './publisher-wallet-balances.
 
 export type { ACKTransportFactory } from '@origintrail-official/dkg-publisher';
 
-import { configuredWallets, walletResources, type WalletResources } from './publisher-wallet-index.js';
+import { bindRecovery, configuredWallets, walletResources, type WalletResources } from './publisher-wallet-index.js';
 import { acquirePublisherWalletResources, type PublisherWalletResources } from './publisher-wallet-resources.js';
 export { createPublisherWalletChain } from './publisher-wallet-resources.js';
 
@@ -568,11 +568,6 @@ export function scopeKnowledgeAssetVmPublishHandler(
 ): AsyncLiftPublisherConfig['knowledgeAssetVmPublishHandler'] {
   if (!handler) return undefined;
   const publishers = walletResources(configured);
-  function recoveredPublisher(id: string) {
-    const publisher = publishers.recover(id).value;
-    if (!publisher) throw new Error(`No publisher configured for wallet ${id}`);
-    return publisher;
-  }
   return {
     execute: (input) => handler.execute({ ...input, publisher: claimedPublisher(publishers, input.walletId) }),
     preflight: handler.preflight
@@ -581,9 +576,9 @@ export function scopeKnowledgeAssetVmPublishHandler(
     finalizeRecovered: handler.finalizeRecovered
       ? async input => {
           const binding = recoveryBinding(input.job);
-          const expectedChainId = binding.kind === 'sealed' ? BigInt(binding.sealChainId) : undefined;
-          if (expectedChainId !== undefined && expectedChainId <= 0n) throw new Error('Invalid recovery chain');
-          const publisher = recoveredPublisher(input.walletId);
+          const target = bindRecovery(publishers.recover(input.walletId), binding.kind === 'sealed' ? binding.sealChainId : undefined);
+          if (!target) throw new Error(`No publisher configured for wallet and chain ${input.walletId}`);
+          const { value: publisher, expectedChainId } = target;
           // Repair has crossed the mutation boundary. Retain its chain, without
           // attaching the read-only pass deadline to writes already in progress.
           return withRpcRequestContext({ expectedChainId }, () => handler.finalizeRecovered!({ ...input, publisher }));
@@ -891,12 +886,14 @@ function createV10ACKProviderForPublisher(
 export function createKnowledgeAssetVmPublishRecoveryResolver(
   adapters: RecoveryWalletSource, observations?: RecoveryChains,
 ): AsyncKnowledgeAssetVmPublishRecoveryResolver {
-  const select = recoveryWallets(adapters, observations);
+  const source = recoverySource(adapters, observations);
   return async (job, recorded, verdictRecovery, options) => {
-    const { chain, read } = select(recorded.walletId);
-    if (!chain) return null;
     const binding = recoveryBinding(job);
-    return read(recorded, options?.signal, binding.kind === 'sealed' ? binding.sealChainId : undefined, () => null, async lookup => {
+    const target = await readRecoveryTarget(source.signers.recover(recorded.walletId), source.observations,
+      recorded, options?.signal, binding.kind === 'sealed' ? binding.sealChainId : undefined);
+    if (target.status !== 'ready') return null;
+    const { chain, context, lookup } = target;
+    return withRpcRequestContext(context, async () => {
       if (verdictRecovery?.canonicalCreate && verdictRecovery.canonicalCreate.chainId !== chain.chainId) return null;
       // GH#2270 PR-3 r4 — an UPDATE transaction has no publish receipt to resolve canonically; its
       // proof is the update-verification machinery, against the exact root the queued seal
@@ -1165,7 +1162,7 @@ async function resolveCanonicalOnChainPublish(
   let knowledgeAssetsContract = resolution.receipt.knowledgeAssetsContract;
   if (!knowledgeAssetsContract && chain.getDKGKnowledgeAssetsAddress) {
     try {
-      knowledgeAssetsContract = await chain.getDKGKnowledgeAssetsAddress();
+      knowledgeAssetsContract = await chain.getDKGKnowledgeAssetsAddress(resolution.receipt.blockNumber);
     } catch {
       return null;
     }

@@ -1156,10 +1156,10 @@ export class TripleStoreAsyncLiftPublisher
         ...record, txHash: record.txHash as LiftJobHex, merkleRoot: request.sealMerkleRoot, publicByteSize,
       }),
       execute: async onBeforeBroadcast => {
-        let signalBroadcastAccepted!: (detach: boolean) => void;
-        const broadcastAccepted = new Promise<boolean>((resolve) => {
-          signalBroadcastAccepted = resolve;
-        });
+        let permitDetachment!: () => void;
+        const eligible = new Promise<void>(resolve => { permitDetachment = resolve; });
+        let detached = false;
+        let earlyConfirmation: { txHash: string } | undefined;
         const inheritedBroadcastAccepted = prepared.publishOptions.onBroadcastAccepted;
         const inheritedPublishConfirmed = prepared.publishOptions.onPublishConfirmed;
         const executionInput = {
@@ -1184,7 +1184,7 @@ export class TripleStoreAsyncLiftPublisher
               try {
                 await inheritedBroadcastAccepted?.(record);
               } finally {
-                signalBroadcastAccepted(detach);
+                if (detach) permitDetachment();
               }
             },
             // GH#2359 item 2 — the executor's receipt-confirmed scheduling hint: recorded and
@@ -1193,9 +1193,10 @@ export class TripleStoreAsyncLiftPublisher
             // evidence.
             onPublishConfirmed: (confirmation: { txHash: string }) => {
               this.chainObservations.receipt(claimed.jobId, confirmation.txHash, this.now());
-              if (handler.finalizeRecovered) void broadcastAccepted.then(detach => {
-                if (detach) this.recordExecutorProofHint(claimed.jobId, confirmation);
-              });
+              if (handler.finalizeRecovered) {
+                if (detached) this.recordExecutorProofHint(claimed.jobId, confirmation);
+                else earlyConfirmation = confirmation;
+              }
               // Scheduling-only: an inherited listener failure — synchronous or an async
               // rejection — must not touch the execution (r1 3877430465, r2 3877540214).
               bestEffortNotify(inheritedPublishConfirmed, confirmation);
@@ -1205,18 +1206,18 @@ export class TripleStoreAsyncLiftPublisher
         const execution = handler.execute({ ...executionInput, onPostConfirmationStep: this.chainObservations.tailObserver(claimed.jobId) });
         const outcome = await Promise.race([
           execution.then((result) => ({ kind: 'settled' as const, result })),
-          broadcastAccepted.then(detach => ({ kind: 'accepted' as const, detach })),
+          eligible.then(() => ({ kind: 'detach' as const })),
         ]);
-        if (outcome.kind === 'accepted' && outcome.detach) {
+        if (outcome.kind === 'detach') {
           // The executor keeps ownership through its local tail. A certified successful result
           // can finish this exact claim; every other outcome remains owned by chain recovery.
           // Tracking includes terminal persistence so recovery cannot run a competing repair.
           this.trackDetachedExecution(claim, execution, { publicByteSize });
+          detached = true;
+          if (earlyConfirmation) this.recordExecutorProofHint(claimed.jobId, earlyConfirmation);
           return { kind: 'detached' as const, job: await this.getRequiredJob(claimed.jobId) };
         }
-        const publishResult = outcome.kind === 'settled' ? outcome.result : await execution;
-        // Inline completion: the normal result path owns this record from here, so a recorded
-        // receipt hint has no consumer left (the early lane requires a DETACHED execution).
+        const publishResult = outcome.result;
         this.executorProofHints.delete(claimed.jobId);
         return { kind: 'published' as const, publishResult };
       },

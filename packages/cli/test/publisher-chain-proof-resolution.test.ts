@@ -120,12 +120,15 @@ describe('GH#2270 runner chain-proof resolution', () => {
       let eligible = true;
       const source = triStateAdapter({ status: 'confirmed', publish: onChainPublish() as never }, {
         ...proofSnapshot(null), resolveCanonicalFinalizationReceipt: async () => null,
-        isReceiptBlockFinalAndCanonical: async () => true, configuredRecoveryChainId: undefined,
-        getEvmChainId: async () => activeRpcRequestContext().expectedChainId === 31337n && eligible ? 31337n : 31338n,
+        isReceiptBlockFinalAndCanonical: async () => true,
+        recoveryIdentity: { validate: async (expected: bigint) =>
+          activeRpcRequestContext().expectedChainId === expected && eligible ? expected : 31338n },
       });
       const chain = source as unknown as ChainAdapter;
       const observations = new RecoveryChains();
+      const observe = vi.spyOn(chain, 'getEvmChainId');
       await observations.prime([{ chain }]);
+      expect(observe).not.toHaveBeenCalled();
       const wallets = new Map([[WALLET, chain]]);
       const probe = walletRecoveryProbe(wallets, observations);
       expect(probe(WALLET, 'create', { kind: 'sealed', sealChainId: '31337' }).available).toBe(true);
@@ -134,7 +137,7 @@ describe('GH#2270 runner chain-proof resolution', () => {
       eligible = false;
       expect(await resolve(lookup)).toEqual({ status: 'inconclusive' });
       expect(source.resolvePublishTransaction).toHaveBeenCalledOnce();
-      Object.assign(source, { configuredRecoveryChainId: 31338n });
+      Object.assign(chain.recoveryIdentity!, { configuredChainId: 31338n });
       expect(probe(WALLET, 'create', { kind: 'sealed', sealChainId: '31337' }).available).toBe(false);
     });
 

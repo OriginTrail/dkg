@@ -2074,7 +2074,7 @@ export interface ChainAdapter extends MarketplaceCapability {
   getMaxKaNumberForAuthor?(author: string): Promise<bigint>;
 
   /** Deployed `DKGKnowledgeAssets` (or legacy `KnowledgeCollectionStorage`) address. */
-  getDKGKnowledgeAssetsAddress?(): Promise<string>;
+  getDKGKnowledgeAssetsAddress?(blockTag?: number): Promise<string>;
 
   /**
    * Live ERC-721 owner of a V10 Knowledge Asset. Update preparation requires
@@ -2264,11 +2264,10 @@ export interface ChainAdapter extends MarketplaceCapability {
   getKnowledgeAssetsLifecycleAddress(): Promise<string>;
 
   /**
-   * Returns the numeric EVM chain id (e.g. 31337n for hardhat). Distinct
-   * from `chainId` above, which is namespaced (`evm:31337`, `mock:31337`)
-   * and not directly parseable with `BigInt()`. Required — used by the
-   * publisher to build the H5-prefixed publish digests.
+   * Adapters with endpoint validation need no startup observation.
    */
+  readonly recoveryIdentity?: { readonly configuredChainId?: bigint; validate(expected: bigint): Promise<bigint> };
+  /** Numeric chain ID for publisher digests, distinct from the namespaced chainId. */
   getEvmChainId(): Promise<bigint>;
 
   /**

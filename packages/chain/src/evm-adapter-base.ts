@@ -3293,19 +3293,8 @@ export class EVMChainAdapterBase {
     blockNumber: number,
     options: ChainReadOptions = {},
   ): Promise<number> {
-    // A CONCRETE (already-mined receipt) block — NOT the tip, so it uses normal
-    // endpoint stickiness (the endpoint that produced the receipt is the one most
-    // likely to already have the block). It is NOT a `skipPreferred` tip read:
-    // forcing canonical/primary-first here would instead risk querying a lagging
-    // primary that returns `null` for a block a healthy backup already has, and
-    // `null` isn't a retryable transport error, so it would surface as a bogus
-    // `blockTimestamp: 0`. Treat a `null` block as a FAILOVER condition so another
-    // endpoint that has the block can serve it; only if EVERY endpoint lacks it (or
-    // transport is down) do we fall back to the best-effort `0` callers tolerate.
-    // A `null` block (this endpoint hasn't imported it yet) fails over to another
-    // endpoint that has it; best-effort `0` only when EVERY endpoint lacks it and
-    // no transport error occurred. Non-retryable / transport-exhaustion errors
-    // propagate (never masked as a bogus `0`). Order-independent — see the helper.
+    // Concrete mined heights follow normal endpoint stickiness.
+    // Fail over on missing headers. Return zero only if all responses were empty.
     const block = await this.readProviderRetryingNull(
       'getBlock',
       (p) => p.getBlock(blockNumber),
@@ -3350,14 +3339,20 @@ export class EVMChainAdapterBase {
     });
   }
 
-  // =====================================================================
-  // V10 Publish (KnowledgeAssetsLifecycle → DKGKnowledgeAssets)
-  // =====================================================================
+  // Never reuse the unsealed deployment on another chain or publish a sealed binding into its cache.
+  protected async sealedStorageAt(provider: JsonRpcProvider, blockTag: number | 'latest'): Promise<Contract> {
+    const hub = this.rebindContract(this.contracts.hub, provider);
+    const address = await hub.getAssetStorageAddress('DKGKnowledgeAssets', { blockTag });
+    if (address === ethers.ZeroAddress) throw new Error('No sealed knowledge-asset storage');
+    return new Contract(address, loadAbi('DKGKnowledgeAssets'), provider);
+  }
 
-  async getDKGKnowledgeAssetsAddress(): Promise<string> {
-    if (!this.contracts.knowledgeAssetStorage) {
-      throw new Error('DKGKnowledgeAssets / DKGKnowledgeAssets not deployed on this chain.');
+  async getDKGKnowledgeAssetsAddress(blockTag?: number): Promise<string> {
+    if (activeRpcRequestContext().expectedChainId !== undefined) {
+      return this.readProvider('Hub.getAssetStorageAddress(DKGKnowledgeAssets)', async provider =>
+        String((await this.sealedStorageAt(provider, blockTag ?? 'latest')).target));
     }
+    if (!this.contracts.knowledgeAssetStorage) throw new Error('DKGKnowledgeAssets not deployed on this chain.');
     return this.contracts.knowledgeAssetStorage.target as string;
   }
 
@@ -3963,14 +3958,17 @@ export class EVMChainAdapterBase {
     return this.finalityConfirmations;
   }
 
-  get configuredRecoveryChainId(): bigint | undefined { return this.configuredStaticChainId; }
+  get recoveryIdentity() {
+    return {
+      configuredChainId: this.configuredStaticChainId,
+      validate: (expectedChainId: bigint) => withRpcRequestContext({ expectedChainId }, () =>
+        this.rpcFailover.read(createRpcReadDescriptor('validate configured chainId'), async () => expectedChainId)),
+    };
+  }
 
   async getEvmChainId(): Promise<bigint> {
-    // Each sealed endpoint must prove its current identity before the callback.
     const expected = activeRpcRequestContext().expectedChainId;
-    if (expected !== undefined) {
-      return this.rpcFailover.read(createRpcReadDescriptor('validate configured chainId'), async () => expected);
-    }
+    if (expected !== undefined) return this.recoveryIdentity.validate(expected);
     const now = Date.now();
     if (EVMChainAdapterBase.preflightCacheFresh(this.cachedChainId, now)) {
       return this.cachedChainId!.value;

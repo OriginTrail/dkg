@@ -456,10 +456,11 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
     }
 
     it.each([
-      ['wrong-chain', 'create', false],
-      ['capable', 'create', true], ['legacy', 'create', false],
-      ['capable', 'update', false], ['legacy', 'update', false],
-    ] as const)('gates detachment for the %s wallet signing %s', async (kind, operationKind, detach) => {
+      ['wrong-chain', 'create', 'create', false],
+      ['capable', 'create', 'create', true], ['legacy', 'create', 'create', false],
+      ['capable', 'update', 'update', false], ['legacy', 'update', 'update', false],
+      ['capable', 'update', 'create', false],
+    ] as const)('gates detachment for %s signing %s and accepting %s', async (kind, operationKind, acceptedKind, detach) => {
       const capable = new Wallet('0x' + '11'.repeat(32));
       const legacy = new Wallet('0x' + '22'.repeat(32));
       let release!: () => void, accepted!: () => void;
@@ -470,7 +471,7 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
       }), {
         execute: async input => {
           await input.publishOptions.onBeforeBroadcast?.({ txHash: KA_VM_EXECUTOR_TX_HASH, operationKind });
-          await input.publishOptions.onBroadcastAccepted?.({ txHash: KA_VM_EXECUTOR_TX_HASH, operationKind });
+          await input.publishOptions.onBroadcastAccepted?.({ txHash: KA_VM_EXECUTOR_TX_HASH, operationKind: acceptedKind });
           accepted();
           await receipt;
           return {
@@ -501,7 +502,7 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
         const processing = runtime.publisher.processNext(selected.address).finally(() => { done = true; });
         await Promise.race([broadcast, processing]);
         await new Promise(resolve => setImmediate(resolve));
-        expect((await runtime.publisher.getStatus(jobId))?.status).toBe('broadcast');
+        expect(await runtime.publisher.getStatus(jobId)).toMatchObject({ status: 'broadcast', broadcast: { operationKind } });
         if (detach) {
           await vi.waitFor(() => expect(done).toBe(true));
           expect((await processing)?.status).toBe('broadcast');

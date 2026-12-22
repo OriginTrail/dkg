@@ -21,7 +21,7 @@
  * publisher holds forever on `inconclusive`, so anything that leaks in here as `not-found` becomes
  * a resend of a transaction that may be in flight.
  */
-import { walletResources, type WalletResources } from './publisher-wallet-index.js';
+import { bindRecovery, walletResources, type WalletResources, type RecoverySigner } from './publisher-wallet-index.js';
 import { ethers } from 'ethers';
 import { withRpcRequestContext, buildKnowledgeAssetUal, isChainRpcTransportError } from '@origintrail-official/dkg-chain';
 import type {
@@ -122,19 +122,16 @@ export class RecoveryChains {
   readonly #observed = new WeakMap<ChainAdapter, bigint>();
 
   last(chain: ChainAdapter) {
-    // A dynamic EVM adapter may have endpoints on different chains. Only the
-    // configured identity can reject a seal before a live, endpoint-bound pass.
-    if ('configuredRecoveryChainId' in chain) {
-      return typeof chain.configuredRecoveryChainId === 'bigint' ? chain.configuredRecoveryChainId : undefined;
-    }
-    return this.#observed.get(chain);
+    return chain.recoveryIdentity ? chain.recoveryIdentity.configuredChainId : this.#observed.get(chain);
   }
 
   async observe(chain: ChainAdapter, signal?: AbortSignal, expectedChainId?: bigint): Promise<bigint> {
     signal?.throwIfAborted();
-    const id = await withRpcRequestContext({ expectedChainId, signal }, () => chain.getEvmChainId());
+    const id = await withRpcRequestContext({ expectedChainId, signal }, () =>
+      expectedChainId !== undefined && chain.recoveryIdentity
+        ? chain.recoveryIdentity.validate(expectedChainId) : chain.getEvmChainId());
     signal?.throwIfAborted();
-    this.#observed.set(chain, id);
+    if (!chain.recoveryIdentity) this.#observed.set(chain, id);
     return id;
   }
 
@@ -147,7 +144,7 @@ export class RecoveryChains {
     timer.unref?.();
     const interrupted = new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
     try {
-      const probes = wallets.filter(({ chain }) => hasChainPublishLookup(chain))
+      const probes = wallets.filter(({ chain }) => !chain.recoveryIdentity && hasChainPublishLookup(chain))
         .map(({ chain }) => this.observe(chain, signal));
       await Promise.race([Promise.allSettled(probes), interrupted]);
       parent?.throwIfAborted();
@@ -158,59 +155,49 @@ export class RecoveryChains {
   }
 }
 
-function parseSeal(id: string): bigint | undefined {
-  try {
-    const value = BigInt(id);
-    return value > 0n ? value : undefined;
-  } catch { return undefined; }
+interface RecoveryWallets {
+  signers: WalletResources<ChainAdapter>;
+  observations: RecoveryChains;
+}
+export type RecoveryWalletSource = PublisherChainAdapters | RecoveryWallets;
+
+export function recoveryWallets(signers: WalletResources<ChainAdapter>, observations = new RecoveryChains()): RecoveryWallets {
+  return { signers, observations };
 }
 
-// Claims keep exact IDs. Both recovery paths may normalize EVM signers only for sealed jobs.
-// A standalone interrupted publish can still finalize through a receipt-only adapter.
-export type RecoveryWalletSource = PublisherChainAdapters | WalletResources<ChainAdapter> | ReturnType<typeof bindWallets>;
-export function recoveryWallets(adapters: RecoveryWalletSource, observations?: RecoveryChains) {
-  return typeof adapters === 'function' ? adapters : bindWallets(adapters, observations);
+export function recoverySource(source: RecoveryWalletSource, observations?: RecoveryChains) {
+  return 'signers' in source ? source : recoveryWallets(walletResources(source), observations);
 }
 
-function bindWallets(adapters: PublisherChainAdapters | WalletResources<ChainAdapter>, observations = new RecoveryChains()) {
-  const select = walletResources(adapters).recover;
-  return (wallet: string) => {
-    const { value: chain, address, alias } = select(wallet);
-    if (!chain) return { reason: 'wallet-adapter-missing' } as const;
-    const accepts = (seal: string | undefined, actual: bigint | undefined) => {
-      if (seal === undefined) return !alias;
-      const expected = parseSeal(seal);
-      return expected !== undefined && (actual === undefined || actual === expected);
-    };
-    return {
-      chain,
-      configuredFor: (seal?: string) => accepts(seal, observations.last(chain)),
-      async read<T>(lookup: AsyncLiftChainProofLookup, signal: AbortSignal | undefined, queued: string | undefined,
-        blocked: (outage: boolean) => T, consume: (lookup: AsyncLiftChainProofLookup) => Promise<T>): Promise<T> {
-        if (signal?.aborted) return blocked(false);
-        const recorded = lookup.sealChainId;
-        if (queued !== undefined && recorded !== undefined && parseSeal(queued) !== parseSeal(recorded)) return blocked(false);
-        const seal = queued ?? recorded;
-        const expectedChainId = seal === undefined ? undefined : parseSeal(seal);
-        if (!accepts(seal, undefined)) return blocked(false);
-        if (expectedChainId !== undefined) {
-          try { if (await observations.observe(chain, signal, expectedChainId) !== expectedChainId) return blocked(false); }
-          catch (error) { return blocked(isTypedRpcTransportFailure(error)); }
-        }
-        return withRpcRequestContext({ expectedChainId, signal }, () => consume({ ...lookup, walletId: address }));
-      },
-    } as const;
-  };
+/** Live validation is required for proof. Repair uses the same binding without inheriting its deadline. */
+export async function readRecoveryTarget(signer: RecoverySigner<ChainAdapter>, observations: RecoveryChains,
+  lookup: AsyncLiftChainProofLookup, signal?: AbortSignal, queued?: string) {
+  const target = bindRecovery(signer, queued, lookup.sealChainId);
+  if (!target || signal?.aborted) return { status: 'blocked' } as const;
+  const { value: chain, address, expectedChainId } = target;
+  if (expectedChainId !== undefined) {
+    try {
+      if (await observations.observe(chain, signal, expectedChainId) !== expectedChainId) return { status: 'blocked' } as const;
+    } catch (error) {
+      return { status: isTypedRpcTransportFailure(error) ? 'outage' : 'blocked' } as const;
+    }
+  }
+  return { status: 'ready', chain, lookup: { ...lookup, walletId: address }, context: { expectedChainId, signal } } as const;
 }
 
 export function walletRecoveryProbe(adapters: RecoveryWalletSource, observations?: RecoveryChains): import('@origintrail-official/dkg-publisher').RecoveryProbe {
-  const select = recoveryWallets(adapters, observations);
+  const source = recoverySource(adapters, observations);
   return (wallet, kind, binding = { kind: 'capability' }) => {
-    const { chain, reason, configuredFor } = select(wallet);
-    if (!chain) return { available: false, lookupUnavailable: reason };
+    const signer = source.signers.recover(wallet);
+    const chain = signer.value;
+    if (!chain) return { available: false, lookupUnavailable: 'wallet-adapter-missing' };
     if (!hasChainPublishLookup(chain)) return { available: false, lookupUnavailable: 'publish-lookup-unsupported' };
-    return { available: hasChainRecoveryCapabilityFor(chain, kind) && (binding.kind === 'capability'
-      || configuredFor(binding.kind === 'sealed' ? binding.sealChainId : undefined)) };
+    const capable = hasChainRecoveryCapabilityFor(chain, kind);
+    if (binding.kind === 'capability') return { available: capable };
+    const target = bindRecovery(signer, binding.kind === 'sealed' ? binding.sealChainId : undefined);
+    const observed = source.observations.last(chain);
+    return { available: capable && !!target && (target.expectedChainId === undefined || observed === undefined
+      || observed === target.expectedChainId) };
   };
 }
 
@@ -240,18 +227,22 @@ export function createChainProofResolver(
   lookup: AsyncLiftChainProofLookup,
   options?: { readonly signal?: AbortSignal },
 ) => Promise<AsyncLiftChainProofResolution> {
-  const select = recoveryWallets(adapters, observations);
+  const source = recoverySource(adapters, observations);
   // r21 (🔴 3816664753) — the dispatch DEADLINE has to reach the adapter, not stop at this
   // boundary. r19 gave the publisher an abort signal and proved it against a hand-written
   // resolver; this factory took no options at all, so in the composed system the signal was
   // dropped here and the abandoned RPC kept running while `recover()` moved on. Every adapter
   // read below now carries it, so a cancelled pass actually cancels its work.
   return async (recorded, options) => {
-    const { chain, reason, read } = select(recorded.walletId);
-    if (!chain) return { status: 'inconclusive', lookupUnavailable: reason };
+    const signer = source.signers.recover(recorded.walletId);
+    const chain = signer.value;
+    if (!chain) return { status: 'inconclusive', lookupUnavailable: 'wallet-adapter-missing' };
     if (!hasChainPublishLookup(chain)) return { status: 'inconclusive', lookupUnavailable: 'publish-lookup-unsupported' };
-    return read<AsyncLiftChainProofResolution>(recorded, options?.signal, undefined,
-      outage => outage ? { status: 'inconclusive', reason: 'rpc-unavailable' } : { status: 'inconclusive' }, async lookup => {
+    const target = await readRecoveryTarget(signer, source.observations, recorded, options?.signal);
+    if (target.status !== 'ready') return target.status === 'outage'
+      ? { status: 'inconclusive', reason: 'rpc-unavailable' } : { status: 'inconclusive' };
+    const { lookup, context } = target;
+    return withRpcRequestContext(context, async (): Promise<AsyncLiftChainProofResolution> => {
       const resolution = await resolvePublishTransactionState(lookup, chain, options);
       // GH#2270 PR-3 r4 — a queued UPDATE's mined transaction carries `KnowledgeAssetUpdated`, not a
       // publish event, so the publish parser reports it `unrecognized` and the job could never
@@ -414,7 +405,7 @@ async function resolveCanonicalUpdateRecognition(
   if (!facts) return { status: 'inconclusive' };
   let knowledgeAssetsContract: string;
   try {
-    knowledgeAssetsContract = await chain.getDKGKnowledgeAssetsAddress();
+    knowledgeAssetsContract = await chain.getDKGKnowledgeAssetsAddress(facts.blockNumber);
   } catch {
     return { status: 'inconclusive' };
   }
@@ -528,7 +519,7 @@ async function mapConfirmedPublishToLiftRecovery(
   let knowledgeAssetsContract = publish.knowledgeAssetsContract;
   if (!knowledgeAssetsContract && chain.getDKGKnowledgeAssetsAddress) {
     try {
-      knowledgeAssetsContract = await chain.getDKGKnowledgeAssetsAddress();
+      knowledgeAssetsContract = await chain.getDKGKnowledgeAssetsAddress(publish.blockNumber);
     } catch {
       return null;
     }

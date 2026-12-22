@@ -45,6 +45,8 @@ export interface LoopbackOptions {
   throttle?: Iterable<string>;
   /** Override canned JSON-RPC results per method. */
   results?: Record<string, unknown>;
+  /** Optional dynamic response for a method. Undefined uses its canned answer. */
+  respond?: (request: LoopbackJsonRpcRequest) => unknown;
   /** JSON-RPC methods that accept the request but never send a response. */
   hang?: Iterable<string>;
 }
@@ -101,13 +103,14 @@ export async function startLoopbackRpc(options: LoopbackOptions = {}): Promise<L
     req.on('end', () => {
       let body: unknown;
       try { body = JSON.parse(raw); } catch { body = {}; }
-      const reqs = (Array.isArray(body) ? body : [body]) as Array<{ id: number; method: string }>;
+      const reqs = (Array.isArray(body) ? body : [body]) as LoopbackJsonRpcRequest[];
       httpRequestMethods.push(reqs.map((request) => request.method));
       let throttled = false;
       const out: unknown[] = [];
       for (const r of reqs) {
         if (throttle.has(r.method)) { throttled = true; continue; }
-        const result = r.method in results ? results[r.method] : '0x';
+        const override = options.respond?.(r);
+        const result = override !== undefined ? override : r.method in results ? results[r.method] : '0x';
         out.push({ jsonrpc: '2.0', id: r.id, result: result === '' ? null : result });
       }
       const hungMethods = reqs.filter(r => hang.has(r.method)).map(r => r.method);

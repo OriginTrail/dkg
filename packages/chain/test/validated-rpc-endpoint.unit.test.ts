@@ -16,6 +16,9 @@ describe('validated RPC endpoints', () => {
       return { nonce: 9n, minted: false };
     });
     const read = () => client.read('snapshot', snapshot, { isEmptyResult: value => value == null });
+    await expect(withRpcRequestContext({ expectedChainId: 31338n }, read)).resolves.toBeNull();
+    await expect(withRpcRequestContext({ expectedChainId: 1n }, read)).rejects.toThrow();
+    backup.send.mockRejectedValueOnce(Object.assign(new Error('network error'), { code: 'NETWORK_ERROR' }));
     await expect(withRpcRequestContext({ expectedChainId: 31338n }, read)).rejects.toThrow();
     expect(backup.send).toHaveBeenCalledWith('eth_chainId', []);
     expect(snapshot).not.toHaveBeenCalledWith(backup);

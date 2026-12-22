@@ -1,9 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { PublisherWalletResources } from './publisher-wallet-resources.js';
 
+export interface RecoverySigner<T> {
+  value: T | undefined;
+  address: string;
+  alias: boolean;
+}
+
 export interface WalletResources<T> {
   get(id: string): T | undefined;
-  recover(id: string): { value: T | undefined; address: string; alias: boolean };
+  recover(id: string): RecoverySigner<T>;
 }
 
 function signerAddress(id: string) {
@@ -45,4 +51,22 @@ export function configuredWallets<P>(wallets: PublisherWalletResources<P>['walle
 
 export function walletResources<T>(input: ReadonlyMap<string, T> | WalletResources<T>): WalletResources<T> {
   return 'recover' in input ? input : indexWallets(input)(record => record);
+}
+
+function parseSeal(id: string) {
+  try {
+    const value = BigInt(id);
+    return value > 0n ? value : undefined;
+  } catch { return undefined; }
+}
+
+/** All lookup and repair paths reconcile chain identity before following a signer alias. */
+export function bindRecovery<T>(signer: RecoverySigner<T>, queued?: string, recorded?: string) {
+  const { value, address, alias } = signer;
+  if (value === undefined) return;
+  const seal = queued ?? recorded;
+  if (seal === undefined) return alias ? undefined : { value, address, expectedChainId: undefined };
+  const expectedChainId = parseSeal(seal);
+  if (expectedChainId === undefined || (recorded !== undefined && parseSeal(recorded) !== expectedChainId)) return;
+  return { value, address, expectedChainId };
 }
