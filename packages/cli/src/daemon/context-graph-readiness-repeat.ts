@@ -62,7 +62,7 @@
 
 import { BoundedRepeatLifecycle, createUnrefRepeatTimers } from '../bounded-repeat-lifecycle.js';
 import { classifyDurableProgress, type ContextGraphReadAuthorityDecision } from '@origintrail-official/dkg-agent';
-import { selectedCatchupState } from '@origintrail-official/dkg-agent';
+import { selectedCatchupState } from '../shared-memory-catchup-admission.js';
 import { classifyNameHashOnlyCatchup } from '../context-graph-readiness.js';
 import type { ContextGraphCatchupProgressSource } from './context-graph-catchup-progress.js';
 import {

@@ -576,11 +576,33 @@ describe('WorkerCatchupRunner selected SWM bridge', () => {
     await expect(runner.run(request)).rejects.toBe(cause);
   });
 
-  it('uses a fresh grant when selected authority briefly preempts the first fallback after a refusal', async () => {
+  it('worker termination cancels a pending activation poll before the next tick', async () => {
+    vi.useFakeTimers();
+    try {
+      const { agent, calls } = bridgeAgent({
+        resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => ({ lane: 'selected-public', active: false }),
+        canUseLegacySharedMemorySyncForContextGraphV1: async () => false,
+      });
+      const { worker } = withWorker(() => createCatchupRunner(agent));
+      await worker.invoke(1, 'prepareCatchup', ['cg', true]);
+      const baseline = vi.getTimerCount();
+      void worker.invoke(2, 'syncSharedMemory', ['peer', 'cg', 2000, 'catchup-foreground', true]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(baseline + 1);
+      worker.emitEvent('exit', 1);
+      expect(vi.getTimerCount()).toBe(baseline);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(worker.posted).toHaveLength(1);
+      expect(calls.shared).toEqual([]);
+      expect(calls.selectedShared).toEqual([]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each([true, false])('rechecks permission after preemption of a refused lease (fresh grant=%s)', async grant => {
     let active = true;
     const permission = vi.fn(async () => {
       active = permission.mock.calls.length === 1;
-      return true;
+      return active || grant;
     });
     const selected = vi.fn(async () => {
       active = false;
@@ -596,10 +618,11 @@ describe('WorkerCatchupRunner selected SWM bridge', () => {
       },
     });
     const reply = await invokeThroughBridge(agent, 'syncSharedMemory', ['peer', 'cg', undefined, undefined, true]);
-    expect(reply.result).toMatchObject({ kind: 'legacy-shared-memory-fallback' });
+    expect(reply.result).toMatchObject(grant ? { kind: 'legacy-shared-memory-fallback' }
+      : { kind: 'catchup-plane-not-attempted', reason: 'selected-lane-refused' });
     expect(permission).toHaveBeenCalledTimes(2);
     expect(selected).toHaveBeenCalledOnce();
-    expect(calls.shared).toHaveLength(1);
+    expect(calls.shared).toHaveLength(grant ? 1 : 0);
   });
 
   it('rejects stale fallback after lease refusal and renewed authority', async () => {

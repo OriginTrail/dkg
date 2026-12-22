@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import type { Rfc64SwmRecoveryRuntimeAuthorityV1 } from '../rfc64/swm-recovery-plan-v1.js';
+import type { DKGAgent } from '@origintrail-official/dkg-agent';
+
+type Authority = NonNullable<ReturnType<DKGAgent['resolveRfc64SwmRecoveryRuntimeAuthorityV1']>>;
 
 /** Compatibility surface for hosts that predate the selected recovery lane. */
 export interface SharedMemoryCatchupAuthority {
   resolveRfc64SwmRecoveryRuntimeAuthorityV1?(id: string):
-    Pick<Rfc64SwmRecoveryRuntimeAuthorityV1, 'lane' | 'active'> | undefined;
+    Pick<Authority, 'lane' | 'active'> | undefined;
   canUseLegacySharedMemorySyncForContextGraphV1?(id: string): Promise<boolean>;
 }
 

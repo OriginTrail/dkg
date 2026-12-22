@@ -4,8 +4,8 @@
 // the bounded wait of a job whose graph is about to get its RFC-64 authority.
 
 import type { CatchupLegacySharedMemoryFallback } from './catchup-runner.js';
-import type { DKGAgent, SyncAdmissionSource } from '@origintrail-official/dkg-agent';
-import { tryDispatchLegacyCatchup, selectedCatchupState, type SharedMemoryCatchupAuthority, type SelectedSharedMemorySyncResult } from '@origintrail-official/dkg-agent';
+import type { DKGAgent, SyncAdmissionSource, SelectedSharedMemorySyncResult } from '@origintrail-official/dkg-agent';
+import { tryDispatchLegacyCatchup, selectedCatchupState, type SharedMemoryCatchupAuthority } from './shared-memory-catchup-admission.js';
 
 /**
  * How long the shared-memory calls of one catch-up job wait, together, for the
@@ -33,17 +33,23 @@ const SELECTED_LANE_ACTIVATION_POLL_MS = 50;
 export class SelectedLaneActivationWait {
   readonly #deadlines = new Map<string, number>();
 
-  readonly #waits = new Map<string, Promise<boolean>>();
+  readonly #waits = new Map<string, { result: Promise<boolean>; stop: () => void }>();
 
   constructor(
     private readonly signal: AbortSignal,
     private readonly waitMs: number = SELECTED_LANE_ACTIVATION_WAIT_MS,
     private readonly pollMs: number = SELECTED_LANE_ACTIVATION_POLL_MS,
     private readonly logActivation?: (message: string) => void,
-  ) {}
+  ) {
+    signal.addEventListener('abort', () => {
+      for (const wait of this.#waits.values()) wait.stop();
+      this.#deadlines.clear();
+    }, { once: true });
+  }
 
   /** A job for this graph starts: its calls may wait from now for `waitMs`. */
   begin(contextGraphId: string): void {
+    if (this.signal.aborted) return;
     const now = Date.now();
     for (const [known, deadline] of this.#deadlines) {
       if (deadline <= now) this.#deadlines.delete(known);
@@ -59,49 +65,48 @@ export class SelectedLaneActivationWait {
     if (state !== 'pending' || (this.#deadlines.get(contextGraphId) ?? 0) <= Date.now()) return false;
     let wait = this.#waits.get(contextGraphId);
     if (wait === undefined) {
-      wait = this.#poll(agent, contextGraphId)
-        .finally(() => { this.#waits.delete(contextGraphId); });
+      wait = this.#poll(agent, contextGraphId);
       this.#waits.set(contextGraphId, wait);
     }
-    return await wait && !this.signal.aborted;
+    return await wait.result && !this.signal.aborted;
   }
 
-  async #poll(agent: SharedMemoryCatchupAuthority, contextGraphId: string): Promise<boolean> {
+  #poll(agent: SharedMemoryCatchupAuthority, contextGraphId: string) {
     const startedAt = Date.now();
-    let waited = false;
-    for (;;) {
-      const state = waited ? selectedCatchupState(agent, contextGraphId) : 'pending';
-      const active = state === 'selected';
-      const remainingMs = (this.#deadlines.get(contextGraphId) ?? 0) - Date.now();
-      if (
-        state !== 'pending'
-        || this.signal.aborted
-        || remainingMs <= 0
-      ) {
-        // One line a job that waited, at info: it says why a subscribe took
-        // longer, or that its graph still has no authority to sync under.
-        if (waited) {
+    let timer: ReturnType<typeof setTimeout>;
+    let stop!: () => void;
+    const result = new Promise<boolean>((resolve, reject) => {
+      const finish = (active: boolean) => {
+        clearTimeout(timer);
+        if (!this.#waits.delete(contextGraphId)) return;
+        try {
           this.logActivation?.(
             `Catch-up for "${contextGraphId}": the selected SWM lane `
             + `${active ? 'became active' : 'is still not active'} after `
             + `${Date.now() - startedAt} ms`,
           );
-        }
-        return active;
-      }
-      waited = true;
-      await new Promise<void>((resolve) => {
-        const done = () => {
-          clearTimeout(timer);
-          this.signal.removeEventListener('abort', done);
-          resolve();
-        };
-        const timer = setTimeout(done, Math.min(this.pollMs, remainingMs));
+          resolve(active);
+        } catch (error) { reject(error); }
+      };
+      stop = () => finish(false);
+      const schedule = () => {
+        const remaining = (this.#deadlines.get(contextGraphId) ?? 0) - Date.now();
+        timer = setTimeout(() => {
+          try {
+            const state = selectedCatchupState(agent, contextGraphId);
+            if (state === 'pending' && !this.signal.aborted && Date.now() < (this.#deadlines.get(contextGraphId) ?? 0)) {
+              schedule();
+            } else finish(state === 'selected');
+          } catch (error) {
+            this.#waits.delete(contextGraphId);
+            reject(error);
+          }
+        }, Math.min(this.pollMs, Math.max(0, remaining)));
         timer.unref?.();
-        this.signal.addEventListener('abort', done, { once: true });
-        if (this.signal.aborted) done();
-      });
-    }
+      };
+      schedule();
+    });
+    return { result, stop };
   }
 }
 

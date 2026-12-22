@@ -43,6 +43,18 @@ describe('SelectedLaneActivationWait', () => {
   beforeEach(() => { vi.useFakeTimers(); });
   afterEach(() => { vi.useRealTimers(); });
 
+  it('stops all active graph timers together and logs once per graph', async () => {
+    const { wait, controller, agent, info } = waitingNode();
+    const graphs = ['a', 'b', 'c'];
+    for (const graph of graphs) wait.begin(graph);
+    const calls = [...graphs, 'a'].map(graph => wait.waitForActivation(agent, graph));
+    expect(vi.getTimerCount()).toBe(3);
+    controller.abort();
+    expect(vi.getTimerCount()).toBe(0);
+    await expect(Promise.all(calls)).resolves.toEqual([false, false, false, false]);
+    expect(info).toHaveBeenCalledTimes(3);
+  });
+
   it('gives a job ten seconds by default', () => {
     expect(SELECTED_LANE_ACTIVATION_WAIT_MS).toBe(10_000);
   });

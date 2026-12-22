@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { tryDispatchLegacyCatchup, selectedCatchupState } from '../src/sync/shared-memory-catchup-admission.js';
+import { tryDispatchLegacyCatchup, selectedCatchupState } from '../src/shared-memory-catchup-admission.js';
 
 it.each([
   ['selected-public', true, false, 'selected'],
