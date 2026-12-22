@@ -74,7 +74,7 @@ import {
   asLiftJobHex,
   chainAdaptersForWallets,
   createChainProofResolver,
-  hasChainPublishLookup, assessWalletRecovery,
+  hasChainPublishLookup, assessWalletRecovery, forSigner,
   mapOnChainPublishResultToLiftRecovery,
   verifyCanonicalUpdateFacts,
   type PublisherChainAdapters,
@@ -460,25 +460,19 @@ export function createPublisherInspectorFromStore(
 
 type RecoveryProbe = NonNullable<import('@origintrail-official/dkg-publisher').AsyncLiftPublisherConfig['chainProofCapableForWallet']>;
 
-// Boolean consumers (including receipt detachment) must opt in only on true.
-function recoveryProbe(assess: NonNullable<RecoveryProbe['assess']>): RecoveryProbe {
-  const capable: RecoveryProbe = (wallet, kind) => assess(wallet, kind) === true;
-  return Object.assign(capable, { assess });
-}
-
 export function createRuntimeRecoveryCapability(chainAdapters: PublisherChainAdapters): RecoveryProbe {
-  return recoveryProbe((wallet, kind) => assessWalletRecovery(chainAdapters, wallet, kind));
+  return (wallet, kind) => assessWalletRecovery(chainAdapters, wallet, kind);
 }
 
 export function createAdmissionRecoveryCapabilityProbe(
   readState: () => { availability?: AsyncPublisherAvailability; runtime?: { canSettleHeldJob: RecoveryProbe } | null },
 ): RecoveryProbe {
-  return recoveryProbe((wallet, kind) => {
+  return (wallet, kind) => {
     const { availability, runtime } = readState();
-    if (runtime) return (runtime.canSettleHeldJob.assess ?? runtime.canSettleHeldJob)(wallet, kind);
+    if (runtime) return runtime.canSettleHeldJob(wallet, kind);
     return availability?.available === false && availability.reason === 'no_publisher_wallets'
       ? 'wallet-adapter-missing' : false;
-  });
+  };
 }
 
 export function createPublisherControlFromStore(
@@ -574,7 +568,7 @@ export function scopeKnowledgeAssetVmPublishHandler(
 ): AsyncLiftPublisherConfig['knowledgeAssetVmPublishHandler'] {
   if (!handler) return undefined;
   const publisherFor = (walletId: string): DKGPublisher => {
-    const publisher = publishers.get(walletId);
+    const publisher = forSigner(publishers, walletId);
     if (!publisher) throw new Error(`No publisher configured for wallet ${walletId}`);
     return publisher;
   };
@@ -651,7 +645,7 @@ async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): P
       walletBalanceReader: createPublisherWalletBalanceReader(chainAdapters),
       knowledgeAssetVmPublishHandler: scopedKnowledgeAssetVmPublishHandler,
       publishExecutor: async ({ walletId, publishOptions }: AsyncLiftPublishExecutionInput) => {
-        const publisher = publishers.get(walletId);
+        const publisher = forSigner(publishers, walletId);
         if (!publisher) {
           throw new Error(`No publisher configured for wallet ${walletId}`);
         }
@@ -1087,7 +1081,7 @@ async function resolveCanonicalUpdateRecoveryEvidence(
         blockHash: verdictRecovery.canonicalUpdate.blockHash,
         txIndex: verdictRecovery.canonicalUpdate.txIndex,
       }
-    : await verifyCanonicalUpdateFacts(lookup, adapters, options);
+    : await verifyCanonicalUpdateFacts(lookup, forSigner(adapters, lookup.walletId), options);
   if (!facts) return null;
   if (facts.txIndex === undefined) return null;
   const blockHash = facts.blockHash ? asLiftJobHex(facts.blockHash) : null;
@@ -1130,7 +1124,7 @@ async function resolveCanonicalOnChainPublish(
   chainId: string;
   knowledgeAssetsContract: string;
 } | null> {
-  const chain = adapters.get(lookup.walletId);
+  const chain = forSigner(adapters, lookup.walletId);
   if (!chain?.resolveCanonicalFinalizationReceipt) return null;
 
   let resolution;

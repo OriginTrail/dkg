@@ -369,7 +369,7 @@ export const NO_HELD_JOB_SETTLEMENT: HeldJobSettlementCapability = () => false;
  * named-recovery resolver here would ask this instance about a collaborator only the runtime has.
  */
 export function delegatedHeldJobSettlement(
-  capableForWallet: NonNullable<WalletCapability['assess']>,
+  capableForWallet: WalletCapability,
 ): HeldJobSettlementCapability {
   return (_job, walletId, operationKind) => capableForWallet(walletId, operationKind);
 }
@@ -385,7 +385,7 @@ export function delegatedHeldJobSettlement(
  * mined create is held forever while the response promised convergence.
  */
 export function localHeldJobSettlement(options: {
-  readonly capableForWallet?: NonNullable<WalletCapability['assess']>;
+  readonly capableForWallet?: WalletCapability;
   readonly hasNamedRecoveryResolver: boolean;
 }): HeldJobSettlementCapability {
   return (job, walletId, operationKind) => {
@@ -402,7 +402,7 @@ export function localHeldJobSettlement(options: {
  */
 export function resolveHeldJobSettlementCapability(wiring: {
   readonly hasChainProofResolver: boolean;
-  readonly capableForWallet?: NonNullable<WalletCapability['assess']>;
+  readonly capableForWallet?: WalletCapability;
   readonly hasNamedRecoveryResolver: boolean;
 }): HeldJobSettlementCapability {
   if (!wiring.hasChainProofResolver) {
@@ -675,7 +675,7 @@ function blockerOf(code: LiftJobRetryBlockerCode, missing?: readonly HeldRecover
 }
 
 /** Report record gaps before considering the current runtime's recovery capabilities. */
-type SettlementCapability = ReturnType<NonNullable<WalletCapability['assess']>>;
+type SettlementCapability = ReturnType<WalletCapability>;
 export function describeHeldBlocker(
   job: PersistedFailedJob,
   canSettleHeldJob: ((job: PersistedFailedJob) => SettlementCapability) | undefined,

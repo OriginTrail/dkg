@@ -659,7 +659,7 @@ export class TripleStoreAsyncLiftPublisher
     this.heldJobSettlement = resolveHeldJobSettlementCapability({
       hasChainProofResolver: config.chainProofResolver !== undefined,
       ...(config.chainProofCapableForWallet
-        ? { capableForWallet: config.chainProofCapableForWallet.assess ?? config.chainProofCapableForWallet }
+        ? { capableForWallet: config.chainProofCapableForWallet }
         : {}),
       hasNamedRecoveryResolver: config.knowledgeAssetVmPublishRecoveryResolver !== undefined,
     });
@@ -1163,7 +1163,7 @@ export class TripleStoreAsyncLiftPublisher
           && (this.chainProofCapableForWallet?.(
             walletId,
             queuedLiftOperationKind(claimed),
-          ) ?? true);
+          ) ?? true) === true;
         // r9 (3877850638) — early release additionally requires a lifecycle finalizer: without
         // finalizeRecovered the settle path answers 'unsupported' and expects the wallet lock it
         // would otherwise synchronize, so a hint-driven release would strand an internally

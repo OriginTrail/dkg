@@ -353,7 +353,7 @@ describe('admission-to-runtime recovery capability bridge', () => {
     // contract-address path), so a blanket `true` would be caught here.
     expect(capability(CAPABLE, 'update')).toBe(false);
     // And an unknown wallet is not this runtime's to settle.
-    expect(capability('0x9999999999999999999999999999999999999999', 'create')).toBe(false);
+    expect(capability('0x9999999999999999999999999999999999999999', 'create')).toBe('wallet-adapter-missing');
   });
 
   it('reports what the runtime says, not merely that one exists', async () => {

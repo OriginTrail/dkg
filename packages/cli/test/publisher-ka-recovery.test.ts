@@ -19,7 +19,7 @@ describe('named KA publisher recovery wiring', () => {
   it('preserves the queued graph UAL while generic recovery retains the public token UAL', async () => {
     const txHash = `0x${'ab'.repeat(32)}` as `0x${string}`;
     const blockHash = `0x${'bc'.repeat(32)}` as `0x${string}`;
-    const walletId = '0x1111111111111111111111111111111111111111';
+    const walletId = `0x${'ab'.repeat(20)}`;
     const kaNumber = 7n;
     const kaId = (BigInt(walletId) << 96n) | kaNumber;
     const graphUal = `did:dkg:evm:31337/${walletId}/${kaNumber}`;
@@ -62,7 +62,7 @@ describe('named KA publisher recovery wiring', () => {
     const finalityGate = vi.fn(async () => true);
     // GH#2270 PR-3 r2 — the factories take a wallet→ADAPTER map, so tests supply one directly
     // instead of a publisher whose private `chain` field had to be asserted through.
-    const publishers: PublisherChainAdapters = new Map([[walletId, {
+    const publishers: PublisherChainAdapters = new Map([[walletId.replaceAll('b', 'B'), {
       chainId: 'evm:31337',
       resolvePublishByTxHash,
       // r17 — a receipt-only adapter is inconclusive in both directions, so a row whose subject is
@@ -321,7 +321,7 @@ describe('named KA publisher recovery wiring', () => {
   it('resolves a queued UPDATE through verifyKAUpdate, bound to the intended root [GH#2270 r4]', async () => {
     const txHash = `0x${'ee'.repeat(32)}` as `0x${string}`;
     const blockHash = `0x${'bd'.repeat(32)}` as `0x${string}`;
-    const walletId = '0x1111111111111111111111111111111111111111';
+    const walletId = `0x${'ab'.repeat(20)}`;
     const author = '0x3333333333333333333333333333333333333333';
     const kaNumber = 7n;
     const kaId = (BigInt(author) << 96n) | kaNumber;
@@ -338,7 +338,7 @@ describe('named KA publisher recovery wiring', () => {
     // would prove the lane fell through to the create path. This drives the resolver with NO
     // verdict recovery — the LIVE-lane path — so it verifies once itself, behind the finality
     // gate (PR #2300 r2).
-    const publishers: PublisherChainAdapters = new Map([[walletId, {
+    const publishers: PublisherChainAdapters = new Map([[walletId.replaceAll('b', 'B'), {
       chainId: 'evm:31337',
       verifyKAUpdate,
       isReceiptBlockFinalAndCanonical: vi.fn(async () => true),
@@ -532,12 +532,12 @@ describe('named KA publisher recovery wiring', () => {
 
   it('selects the claimed wallet publisher for runtime recovery finalization', async () => {
     const walletA = '0x1111111111111111111111111111111111111111';
-    const walletB = '0x2222222222222222222222222222222222222222';
+    const walletB = `0x${'be'.repeat(20)}`;
     const publisherA = { wallet: 'A' } as unknown as DKGPublisher;
     const publisherB = { wallet: 'B' } as unknown as DKGPublisher;
     const finalizeRecovered = vi.fn(async () => undefined);
     const scoped = scopeKnowledgeAssetVmPublishHandler(
-      new Map([[walletA, publisherA], [walletB, publisherB]]),
+      new Map([[walletA, publisherA], [walletB.replaceAll('b', 'B'), publisherB]]),
       {
         execute: async () => { throw new Error('not used'); },
         finalizeRecovered,

@@ -3,12 +3,13 @@ import { Readable } from 'node:stream';
 import { generateEd25519Keypair } from '@origintrail-official/dkg-core';
 import { DEFAULT_CONTROL_GRAPH_URI, jobSubject, serializeJob } from '../../publisher/src/async-lift-control-plane.js';
 import { Wallet } from 'ethers';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { addPublisherWallet } from '../src/publisher-wallets.js';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
-import { QuorumUnmetError, type LiftJob } from '@origintrail-official/dkg-publisher';
+import { QuorumUnmetError, type LiftJob, type PersistedLiftJob } from '@origintrail-official/dkg-publisher';
 import { createChainProofResolver, type PublisherChainAdapters } from '../src/publisher-chain-proof.js';
 import { createPublisherRuntimeFromAgent, createRuntimeRecoveryCapability, createAdmissionRecoveryCapabilityProbe, createPublisherControlFromStore, type AsyncPublisherAvailability } from '../src/publisher-runner.js';
 import { handlePublisherRoutes } from '../src/daemon/routes/publisher.js';
@@ -152,7 +153,7 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
     return jobId;
   }
 
-  async function statusOf(control: Control, jobId: string): Promise<LiftJob> {
+  async function statusOf(control: Control, jobId: string): Promise<PersistedLiftJob> {
     const job = await control.getStatus(jobId);
     if (!job) throw new Error(`job ${jobId} vanished`);
     return job;
@@ -399,6 +400,16 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
       return { control, jobId, store };
     }
 
+    async function seedInheritedSigner(journal: OxigraphStore, jobId: string, job: PersistedLiftJob, signer: string) {
+      if (job.status !== 'failed' || !job.claim || !job.failure || !job.validation) throw new Error('Expected a failed claim');
+      const recovered: LiftJob = { ...job, claim: job.claim, validation: job.validation, broadcast: undefined, inclusion: undefined, recovery: {
+        action: 'reset_to_accepted', recoveredFromStatus: 'broadcast', txHashChecked: TX_HASH,
+        walletIdChecked: signer, operationKind: 'create', nonceChecked: 7,
+      }, failure: { ...job.failure, failedFromState: 'validated', code: 'workspace_unavailable' } };
+      await journal.deleteByPattern({ subject: jobSubject(jobId), graph: DEFAULT_CONTROL_GRAPH_URI });
+      await journal.insert(serializeJob(recovered, DEFAULT_CONTROL_GRAPH_URI, { payloadSchema: 'legacy-v0' }));
+    }
+
     const runtimeWith = (lastChainProofCheck: ((job: { jobId: string }) => unknown) | undefined) => ({
       publisher: lastChainProofCheck === undefined ? {} : { lastChainProofCheck },
     });
@@ -410,9 +421,7 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
       stores.push(store);
       let runtime: Awaited<ReturnType<typeof createPublisherRuntimeFromAgent>> | undefined;
       try {
-        await writeFile(join(dataDir, 'publisher-wallets.json'), JSON.stringify({ wallets: [
-          { address: wallet.address, privateKey: wallet.privateKey },
-        ] }));
+        await addPublisherWallet(dataDir, wallet.privateKey);
         runtime = await createPublisherRuntimeFromAgent({
           dataDir, store, chainBase: undefined, keypair: await generateEd25519Keypair(),
         });
@@ -423,12 +432,7 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
         const detail = async (url: string) => (await request(control, 'GET', url, '', { available: true }, runtime)).body;
         expect((await detail(path)).retryState.blocker.lookupUnavailable).toBe('wallet-adapter-missing');
         const signer = wallet.address.toLowerCase();
-        const recovered = { ...job, broadcast: undefined, recovery: {
-          action: 'reset_to_accepted', recoveredFromStatus: 'broadcast', txHashChecked: TX_HASH,
-          walletIdChecked: signer, operationKind: 'create', nonceChecked: 7,
-        }, failure: { ...job.failure, failedFromState: 'claimed', code: 'workspace_unavailable' } } as LiftJob;
-        await journal.deleteByPattern({ subject: jobSubject(jobId), graph: DEFAULT_CONTROL_GRAPH_URI });
-        await journal.insert(serializeJob(recovered, DEFAULT_CONTROL_GRAPH_URI, { payloadSchema: 'legacy-v0' }));
+        await seedInheritedSigner(journal, jobId, job, signer);
         expect(await control.getStatus(jobId)).toMatchObject({
           claim: { walletId: 'wallet-rpc' }, recovery: { walletIdChecked: signer },
         });

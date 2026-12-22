@@ -37,6 +37,8 @@ import type {
   CanonicalCreateEvidence,
   LiftJobHex,
 } from '@origintrail-official/dkg-publisher';
+type LookupAdapter = ChainAdapter & Required<Pick<ChainAdapter, 'resolvePublishTransaction'>>;
+
 /**
  * Can this publisher's chain adapter be asked whether a broadcast tx published?
  *
@@ -44,7 +46,7 @@ import type {
  */
 export function hasChainPublishLookup(
   chain: ChainAdapter,
-): chain is ChainAdapter & Required<Pick<ChainAdapter, 'resolvePublishTransaction'>> {
+): chain is LookupAdapter {
   // r20 (🔴 3815617109) — the capability must name the lookup this lane ACTUALLY calls, which
   // r17 narrowed to the tri-state one: a legacy receipt-only result carries no block hash, so its
   // canonicality cannot be established and it can never support a confirmation. Accepting
@@ -115,16 +117,16 @@ export function hasChainRecoveryCapabilityFor(
 export type PublisherChainAdapters = ReadonlyMap<string, ChainAdapter>;
 
 /** A configuration gap is observable even when there is no dispatcher to produce a lastCheck. */
-export function adapterForSigner(adapters: PublisherChainAdapters, walletId: string) {
+export function forSigner<T>(adapters: ReadonlyMap<string, T>, walletId: string) {
   const exact = adapters.get(walletId);
-  if (exact || !/^0x[0-9a-f]{40}$/i.test(walletId)) return exact;
+  if (exact !== undefined || !/^0x[0-9a-f]{40}$/i.test(walletId)) return exact;
   for (const [address, adapter] of adapters) {
     if (address.toLowerCase() === walletId.toLowerCase()) return adapter;
   }
 }
 
 function walletLookup(adapters: PublisherChainAdapters, walletId: string) {
-  const chain = adapterForSigner(adapters, walletId);
+  const chain = forSigner(adapters, walletId);
   if (!chain) return { reason: 'wallet-adapter-missing' } as const;
   if (!hasChainPublishLookup(chain)) return { reason: 'publish-lookup-unsupported' } as const;
   return { chain } as const;
@@ -132,7 +134,7 @@ function walletLookup(adapters: PublisherChainAdapters, walletId: string) {
 
 export function assessWalletRecovery(adapters: PublisherChainAdapters, wallet: string, kind: 'create' | 'update' | undefined) {
   const { reason, chain } = walletLookup(adapters, wallet);
-  return reason ?? hasChainRecoveryCapabilityFor(chain!, kind);
+  return chain ? hasChainRecoveryCapabilityFor(chain, kind) : reason;
 }
 
 /** The wallet→adapter map for the recovery factories, from the wallets the runtime configured. */
@@ -174,7 +176,9 @@ export function createChainProofResolver(
   // dropped here and the abandoned RPC kept running while `recover()` moved on. Every adapter
   // read below now carries it, so a cancelled pass actually cancels its work.
   return async (lookup, options) => {
-    const resolution = await resolvePublishTransactionState(lookup, adapters, options);
+    const { chain, reason } = walletLookup(adapters, lookup.walletId);
+    if (!chain) return { status: 'inconclusive', reason };
+    const resolution = await resolvePublishTransactionState(lookup, chain, options);
     // GH#2270 PR-3 r4 — a queued UPDATE's mined transaction carries `KnowledgeAssetUpdated`, not a
     // publish event, so the publish parser reports it `unrecognized` and the job could never
     // resolve. When the lookup says the queued operation WAS an update, ask the update-verification
@@ -182,7 +186,7 @@ export function createChainProofResolver(
     // the recovered verdict CARRIES the canonical evidence, so the named finalizer consumes this
     // one verification instead of re-proving it (no shared verifier instance, no memo).
     if (resolution.status === 'unrecognized' && lookup.operationKind === 'update') {
-      return resolveCanonicalUpdateRecognition(lookup, adapters, options);
+      return resolveCanonicalUpdateRecognition(lookup, chain, options);
     }
     if (resolution.status === 'not-found' && lookup.operationKind === 'update') {
       // Release-by-absence stays CREATE-ONLY, deliberately. A create's identity register is
@@ -208,7 +212,7 @@ export function createChainProofResolver(
       // lagging endpoint that has not seen the replacement's mint) composes into a release
       // verdict no single chain state ever contained. The DECISION still lives here — the
       // adapter reports atomically-observed facts; policy decides what they establish.
-      return await isPublishProvenAbsent(lookup, adapters, options)
+      return await isPublishProvenAbsent(lookup, chain, options)
         ? { status: 'not-found' }
         // GH#2945 - the chain said "no record" but the proof of absence is not established (nonce not
         // provably spent, the pinned identity already minted or unreadable, no identity pinned, or the
@@ -270,10 +274,9 @@ export interface CanonicalUpdateFacts {
 
 export async function verifyCanonicalUpdateFacts(
   lookup: AsyncLiftUpdateChainProofLookup,
-  adapters: PublisherChainAdapters,
+  chain: ChainAdapter | undefined,
   options?: { readonly signal?: AbortSignal },
 ): Promise<CanonicalUpdateFacts | null> {
-  const chain = adapterForSigner(adapters, lookup.walletId);
   if (!chain?.verifyKAUpdate || !chain.isReceiptBlockFinalAndCanonical) return null;
   if (lookup.publishIdentityKaId === undefined || lookup.intendedUpdateRoot === undefined) {
     return null;
@@ -328,12 +331,11 @@ export async function verifyCanonicalUpdateFacts(
  */
 async function resolveCanonicalUpdateRecognition(
   lookup: AsyncLiftUpdateChainProofLookup,
-  adapters: PublisherChainAdapters,
+  chain: ChainAdapter,
   options?: { readonly signal?: AbortSignal },
 ): Promise<AsyncLiftChainProofResolution> {
-  const chain = adapterForSigner(adapters, lookup.walletId);
   if (!chain?.getDKGKnowledgeAssetsAddress) return { status: 'inconclusive' };
-  const facts = await verifyCanonicalUpdateFacts(lookup, adapters, options);
+  const facts = await verifyCanonicalUpdateFacts(lookup, chain, options);
   if (!facts) return { status: 'inconclusive' };
   let knowledgeAssetsContract: string;
   try {
@@ -381,12 +383,11 @@ async function resolveCanonicalUpdateRecognition(
  */
 async function isPublishProvenAbsent(
   lookup: AsyncLiftChainProofLookup,
-  adapters: PublisherChainAdapters,
+  chain: ChainAdapter,
   options?: { readonly signal?: AbortSignal },
 ): Promise<boolean> {
   if (lookup.nonce === undefined) return false;
   if (lookup.publishIdentityKaId === undefined) return false;
-  const chain = adapterForSigner(adapters, lookup.walletId);
   if (!chain?.readFinalizedChainProofSnapshot) return false;
   let kaId: bigint;
   try {
@@ -416,7 +417,7 @@ async function isPublishProvenAbsent(
  */
 async function resolvePublishTransactionState(
   lookup: AsyncLiftChainProofLookup,
-  adapters: PublisherChainAdapters,
+  chain: LookupAdapter,
   options?: { readonly signal?: AbortSignal },
 ): Promise<
   | {
@@ -428,8 +429,6 @@ async function resolvePublishTransactionState(
   | Exclude<AsyncLiftChainProofResolution, { status: 'recovered' }>
 > {
   try {
-    const { chain, reason } = walletLookup(adapters, lookup.walletId);
-    if (!chain) return { status: 'inconclusive', reason };
     const resolution = await chain.resolvePublishTransaction(lookup.txHash, options);
     return resolution.status === 'confirmed'
       ? {

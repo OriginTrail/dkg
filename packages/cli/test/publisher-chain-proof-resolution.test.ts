@@ -30,7 +30,7 @@ import {
 import { createKnowledgeAssetVmPublishRecoveryResolver } from '../src/publisher-runner.js';
 
 const TX_HASH = `0x${'ab'.repeat(32)}` as `0x${string}`;
-const WALLET = '0x1111111111111111111111111111111111111111';
+const WALLET = `0x${'ab'.repeat(20)}`;
 const KA_ID = (BigInt(WALLET) << 96n) | 7n;
 const KA_CONTRACT = '0xABCDEFabcdefABCDEFabcdefABCDEFabcdefABCD';
 
@@ -53,7 +53,7 @@ function onChainPublish() {
 
 /** The wallet→adapter map the factories take, exposing exactly the members passed in. */
 function publishersWith(chain: Record<string, unknown> | undefined): PublisherChainAdapters {
-  return new Map(chain ? [[WALLET, chain as unknown as ChainAdapter]] : []);
+  return new Map(chain ? [[WALLET.replaceAll('a', 'A'), chain as unknown as ChainAdapter]] : []);
 }
 
 function triStateAdapter(resolution: PublishTransactionResolution, extra: Record<string, unknown> = {}) {
@@ -104,6 +104,8 @@ describe('GH#2270 runner chain-proof resolution', () => {
       const resolve = createChainProofResolver(new Map([[address, chain], ['Wallet-A', chain]]));
       expect(await resolve({ ...lookup, walletId: address.toLowerCase() })).toEqual({ status: 'pending' });
       expect(await resolve({ ...lookup, walletId: 'wallet-a' })).toEqual({ status: 'inconclusive', reason: 'wallet-adapter-missing' });
+      const exact = createChainProofResolver(new Map([[address, chain], [address.toLowerCase(), {} as ChainAdapter]]));
+      expect(await exact({ ...lookup, walletId: address.toLowerCase() })).toMatchObject({ reason: 'publish-lookup-unsupported' });
     });
 
     // Each of these produced the SAME `null` before. They pass through untouched: none of them is
