@@ -4,6 +4,7 @@
  * between two awaits, and hands the event loop back every few milliseconds of work. It keeps
  * every durable obligation, lane reset and capacity rule it had.
  */
+import { LifecycleSyncMethods } from '../src/dkg-agent-lifecycle.js';
 import { Rfc64CatalogMethods } from '../src/dkg-agent-rfc64-catalog.js';
 import { bindRfc64SwmCatalogProjectionOwnerV1, Rfc64SwmCatalogProjectionSupervisorMethods } from '../src/dkg-agent-rfc64-swm-catalog-projection-supervisor.js';
 import { admittedPlacement } from './support/admitted-placement.js';
@@ -36,6 +37,26 @@ function node(...args: Parameters<typeof parkedBacklogNodeV1>) {
   const created = parkedBacklogNodeV1(...args);
   owners.push(created.owner);
   return created;
+}
+
+function receiver(n: ReturnType<typeof node>) {
+  const supervisor = Rfc64SwmCatalogProjectionSupervisorMethods.prototype;
+  const host = {
+    observeRfc64SwmCatalogProjectionLaneAvailabilityV1: supervisor.observeRfc64SwmCatalogProjectionLaneAvailabilityV1,
+    projectRfc64CatalogSubscriptionTransitionV1: (_id: string, t: { nextSubscribed: boolean }) => ({
+      receiverChanged: true, recoveryChanged: false, nextReceiverActive: t.nextSubscribed,
+    }),
+    clearRfc64CatalogOperationalTargetsV1() {}, invalidateRfc64PublicCatalogBootstrapPassV1() {},
+    queueSharedMemoryGossipSubscription() {},
+  } as unknown as import('../src/dkg-agent.js').DKGAgent;
+  bindRfc64SwmCatalogProjectionOwnerV1(host, n.owner);
+  return (subscribed: boolean, authoring = subscribed) => {
+    const wasAuthoring = supervisor.isRfc64PrivatePlacementAuthoringActiveV1.call(host, BACKLOG_GRAPH);
+    n.state.active = authoring;
+    LifecycleSyncMethods.prototype.handleRfc64CatalogReceiverSelectionTransitionV1.call(host, BACKLOG_GRAPH, {
+      kind: 'subscription', previousSubscribed: !subscribed, nextSubscribed: subscribed, wasAuthoring,
+    });
+  };
 }
 
 /** A timer set inside the pass, at its first applied-head read: how late it fires. */
@@ -82,6 +103,24 @@ describe('a supervisor pass over a parked backlog', () => {
     await runtime.close();
   });
 
+  it('preserves the durable failure when an already excluded author loses receiver selection', async () => {
+    const n = node(backlogV1(1));
+    n.full.clear();
+    n.state.active = false;
+    const key = n.state.markers[0]!.kaUal;
+    const saved = { kind: 'signer_mismatch' as const, consecutiveFailures: 3, sameKindFailures: 3,
+      firstFailedAtMs: 1_000, lastFailedAtMs: 2_000, nextAttemptAtMs: null, parked: true };
+    n.failures.set(key, saved);
+    await n.pass();
+    const select = receiver(n);
+    select(false);
+    select(true, false);
+    await n.pass();
+    expect(n.calls.failureWrites).not.toHaveBeenCalled();
+    expect(n.failures.get(key)).toEqual(saved);
+    expect(n.calls.place).not.toHaveBeenCalled();
+  });
+
   it('retains an active compatibility lane when only receiver selection ends', async () => {
     const n = node(backlogV1(1));
     n.full.clear();
@@ -123,10 +162,10 @@ describe('a supervisor pass over a parked backlog', () => {
     const stopping = runtime.close();
     try {
       await n.owner.whenIdle();
-      n.state.active = false;
-      n.owner.observeLaneAvailability(BACKLOG_GRAPH, true);
+      const select = receiver(n);
+      select(false);
       if (!scanned) expect(n.state.listings).toBe(0);
-      n.state.active = true;
+      select(true);
       n.owner.refresh(ctx);
       await n.owner.whenIdle();
       expect(n.calls.place).not.toHaveBeenCalled();
@@ -185,6 +224,33 @@ describe('a supervisor pass over a parked backlog', () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it('keeps a later restored deadline on the same graph after the first listing retry is spent', async () => {
+    vi.useFakeTimers();
+    try {
+      const n = node(backlogV1(2));
+      n.full.clear();
+      for (const [i, marker] of n.state.markers.entries()) {
+        expect(marker.contextGraphId).toBe(BACKLOG_GRAPH);
+        n.failures.set(marker.kaUal, { kind: 'unknown', consecutiveFailures: 1, sameKindFailures: 1,
+          firstFailedAtMs: Date.now(), lastFailedAtMs: Date.now(),
+          nextAttemptAtMs: Date.now() + (i === 0 ? 5_000 : 15_000), parked: false });
+      }
+      await n.pass();
+      n.calls.list.mockRejectedValueOnce(new Error('listing failed')).mockRejectedValueOnce(new Error('retry failed'));
+      for (let i = 0; i < 2; i++) {
+        await vi.advanceTimersByTimeAsync(5_000);
+        await n.owner.whenIdle();
+      }
+      expect(n.state.listings).toBe(3);
+      expect(n.calls.place).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(5_000);
+      await n.owner.whenIdle();
+      expect(n.state.listings).toBe(4);
+      expect(n.calls.place).toHaveBeenCalledTimes(2);
+      expect(n.state.markers).toHaveLength(0);
+    } finally { vi.useRealTimers(); }
+  });
+
   it.each(['direct', 'composed'])('resumes a restored repair on %s policy acceptance', async path => {
     vi.useFakeTimers();
     try {
@@ -210,19 +276,34 @@ describe('a supervisor pass over a parked backlog', () => {
       expect(n.state.listings).toBe(3);
       expect(n.calls.place).not.toHaveBeenCalled();
       expect(n.failures.get(key)).toEqual(saved);
-      n.state.unavailable = undefined;
+      let accept!: () => void;
+      const composition = new Promise<void>(resolve => { accept = resolve; });
       n.calls.place.mockRejectedValueOnce(new Error('temporary placement failure'));
       const host = {
-        composeRfc64CatalogAccessAuthorityV1: vi.fn(async () => ({ policy: { contextGraphId: BACKLOG_GRAPH } })),
+        composeRfc64CatalogAccessAuthorityV1: vi.fn(async () => {
+          await composition;
+          n.state.unavailable = undefined;
+          return { policy: { contextGraphId: BACKLOG_GRAPH } };
+        }),
         requireRfc64PublicCatalogServiceV1: () => ({ acceptedPolicySnapshot: () => null, acceptPolicySnapshot: () => ({}) }),
         notifyRfc64PrivatePlacementPolicyReadyV1: Rfc64SwmCatalogProjectionSupervisorMethods.prototype.notifyRfc64PrivatePlacementPolicyReadyV1,
       } as unknown as import('../src/dkg-agent.js').DKGAgent;
       bindRfc64SwmCatalogProjectionOwnerV1(host, n.owner);
       if (path === 'composed') {
-        await Rfc64CatalogMethods.prototype.reconcileRfc64CatalogAccessAuthorityV1.call(host, BACKLOG_GRAPH);
-      } else Rfc64CatalogMethods.prototype.acceptRfc64CatalogAccessSnapshotV1.call(host, {
-        policy: { contextGraphId: BACKLOG_GRAPH, networkId: 'test' },
-      } as never);
+        const pending = Rfc64CatalogMethods.prototype.reconcileRfc64CatalogAccessAuthorityV1.call(host, BACKLOG_GRAPH);
+        await vi.advanceTimersByTimeAsync(1);
+        await n.owner.whenIdle();
+        expect(n.state.listings).toBe(3);
+        expect(n.calls.place).not.toHaveBeenCalled();
+        accept();
+        await pending;
+      } else {
+        accept();
+        n.state.unavailable = undefined;
+        Rfc64CatalogMethods.prototype.acceptRfc64CatalogAccessSnapshotV1.call(host, {
+          policy: { contextGraphId: BACKLOG_GRAPH, networkId: 'test' },
+        } as never);
+      }
       await n.owner.whenIdle();
       expect(n.calls.place).toHaveBeenCalledOnce();
       expect(n.failures.get(key)?.consecutiveFailures).toBe(2);

@@ -36,24 +36,33 @@ interface GraphLane {
   awaitingPolicy?: boolean;
 }
 
-/** One restored deadline per graph. A fresh listing replaces the entire set. */
+// Keep every distinct wake for each graph. A transient listing failure can
+// spend the retry for a due wake without consuming a later sibling's wake.
 class RestoredDeadlines {
-  readonly #due = new Map<string, { at: number; retrying: boolean }>();
+  readonly #due = new Map<string, Map<number, 'initial' | 'retry'>>();
   listed(): void { this.#due.clear(); }
   reset(id: string): void { this.#due.delete(id); }
   observe(id: string, at: number | null): void {
-    if (at !== null && at < (this.#due.get(id)?.at ?? Infinity)) this.#due.set(id, { at, retrying: false });
+    if (at === null) return;
+    const wakes = this.#due.get(id) ?? new Map<number, 'initial' | 'retry'>();
+    wakes.set(at, 'initial');
+    this.#due.set(id, wakes);
   }
   listingFailed(now: number, retryAt: number, periodic: boolean): void {
-    for (const [id, wake] of this.#due) {
-      if (wake.at > now) continue;
-      if (wake.retrying && !periodic) this.#due.delete(id);
-      else this.#due.set(id, { at: retryAt, retrying: true });
+    for (const [id, wakes] of this.#due) {
+      let retry = false;
+      for (const [at, kind] of wakes) {
+        if (at > now) continue;
+        wakes.delete(at);
+        if (kind === 'initial' || periodic) retry = true;
+      }
+      if (retry && !wakes.has(retryAt)) wakes.set(retryAt, 'retry');
+      if (!wakes.size) this.#due.delete(id);
     }
   }
   earliest(): number {
     let at = Infinity;
-    for (const wake of this.#due.values()) at = Math.min(at, wake.at);
+    for (const wakes of this.#due.values()) for (const due of wakes.keys()) at = Math.min(at, due);
     return at;
   }
 }
@@ -135,12 +144,15 @@ export class FinalizedPrivatePlacementOwnerV1 {
     if (!this.#accepting) throw new Error('Catalog repair owner is closed');
     return this.#ensure(ctx).retryFailed();
   }
-  observeLaneAvailability(id: string, receiverDeselected = false): void {
-    if (!this.#run && !receiverDeselected) return;
+  authoringActive(id: string): boolean {
+    return readFinalizedPlacementAuthorityV1(() => this.dependencies.readFinalizedPlacementAuthority(id)).status === 'active';
+  }
+  observeLaneAvailability(id: string, wasAuthoring = false): void {
+    if (!this.#run && !wasAuthoring) return;
     // Receiver selection and the effective authoring lane can differ under
     // directly accepted compatibility policies. Only an inactive lane is an edge.
     const authority = readFinalizedPlacementAuthorityV1(() => this.dependencies.readFinalizedPlacementAuthority(id));
-    if (receiverDeselected && authority.status === 'inactive') this.#pendingResets.add(id);
+    if (wasAuthoring && authority.status === 'inactive') this.#pendingResets.add(id);
     this.#run?.observeLaneAvailability(id, authority);
   }
   policyReady(id: string): void {

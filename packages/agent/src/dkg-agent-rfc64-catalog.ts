@@ -2092,10 +2092,9 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     contextGraphId: string,
     reason: Parameters<Rfc64CatalogResponsibilityRegistryV1['setResponsibility']>[1],
   ): Rfc64CatalogResponsibilitySelectionV1 {
-    const registry = rfc64CatalogResponsibilityRegistryForV1(
-      this,
-      this.config.rfc64CatalogExecutionPlan,
-    );
+    const registry = rfc64CatalogResponsibilityRegistryForV1(this, this.config.rfc64CatalogExecutionPlan);
+    const wasAuthoring = reason === null && registry.read(contextGraphId).active
+      && this.isRfc64PrivatePlacementAuthoringActiveV1(contextGraphId);
     const transition = registry.setResponsibility(contextGraphId, reason);
     if (
       transition.changed
@@ -2107,7 +2106,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
       this.handleRfc64CatalogReceiverSelectionTransitionV1(
         contextGraphId,
         {
-          kind: 'responsibility',
+          kind: 'responsibility', wasAuthoring,
           previousReceiverActive:
             transition.previous.active && transition.previous.mode !== 'legacy',
           nextReceiverActive:

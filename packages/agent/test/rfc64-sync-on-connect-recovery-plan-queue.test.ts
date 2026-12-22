@@ -266,7 +266,7 @@ describe('RFC-64 recovery-plan queue authorization', () => {
     const handle = LifecycleSyncMethods.prototype
       .handleRfc64CatalogReceiverSelectionTransitionV1;
     const unsubscribe = {
-      kind: 'subscription' as const,
+      kind: 'subscription' as const, wasAuthoring: true,
       previousSubscribed: true,
       nextSubscribed: false,
     };

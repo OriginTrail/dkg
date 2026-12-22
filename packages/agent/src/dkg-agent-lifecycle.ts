@@ -7782,6 +7782,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       this.log.info(createOperationContext('system'),
         `Promoted wire-only Context Graph ${adoptedWire.id.slice(0, 18)}… to local identity "${contextGraphId}"`);
     }
+    const wasAuthoring = previous?.subscribed === true && !canonicalNext.subscribed
+      && this.isRfc64PrivatePlacementAuthoringActiveV1(contextGraphId);
     if (plan.continuesLine) continueContextGraphSubscriptionLine(previous!, canonicalNext);
     const bindingFacts = this.contextGraphBindingState.applySubscriptionTransition(contextGraphId, previous, canonicalNext, nextWireId);
     if (previousWireId !== nextWireId && this.wireIdToLocalCgId.get(previousWireId) === contextGraphId)
@@ -7803,7 +7805,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     if (this.config.rfc64CatalogExecutionPlan.selectedAuthority[contextGraphId] !== undefined
       && (this.config.nodeRole ?? 'edge') === 'edge') {
       this.handleRfc64CatalogReceiverSelectionTransitionV1(contextGraphId, { kind: 'subscription',
-        previousSubscribed: previous?.subscribed === true, nextSubscribed: canonicalNext.subscribed === true });
+        previousSubscribed: previous?.subscribed === true, nextSubscribed: canonicalNext.subscribed === true, wasAuthoring });
     }
     if (plan.reconcilesResponsibility) this.scheduleRfc64CatalogResponsibilityReconciliationV1(contextGraphId);
     if (bindingFacts.reverseCandidateCleared) this.forceClearVmReconcileStateForContextGraph(contextGraphId);
@@ -7962,22 +7964,13 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     this.invalidateListContextGraphsCache();
     this.forceClearVmReconcileStateForContextGraph(contextGraphId);
     const previous = this.subscribedContextGraphs.get(contextGraphId);
+    const wasAuthoring = previous?.subscribed === true && this.isRfc64PrivatePlacementAuthoringActiveV1(contextGraphId);
     const deleted = this.subscribedContextGraphs.delete(contextGraphId);
     if (deleted) {
-      const configuredRfc64Authority =
-        this.config.rfc64CatalogExecutionPlan.selectedAuthority[contextGraphId];
-      if (
-        configuredRfc64Authority !== undefined
-        && (this.config.nodeRole ?? 'edge') === 'edge'
-      ) {
-        this.handleRfc64CatalogReceiverSelectionTransitionV1(
-          contextGraphId,
-          {
-            kind: 'subscription',
-            previousSubscribed: previous?.subscribed === true,
-            nextSubscribed: false,
-          },
-        );
+      if (this.config.rfc64CatalogExecutionPlan.selectedAuthority[contextGraphId] !== undefined
+        && (this.config.nodeRole ?? 'edge') === 'edge') {
+        this.handleRfc64CatalogReceiverSelectionTransitionV1(contextGraphId, { kind: 'subscription',
+          previousSubscribed: previous?.subscribed === true, nextSubscribed: false, wasAuthoring });
       }
       this.scheduleRfc64CatalogResponsibilityReconciliationV1(contextGraphId);
     }
@@ -7994,7 +7987,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
   handleRfc64CatalogReceiverSelectionTransitionV1(
     this: DKGAgent,
     contextGraphId: string,
-    transition: Readonly<
+    transition: Readonly<{ wasAuthoring?: boolean } & (
       | {
         kind: 'subscription';
         previousSubscribed: boolean;
@@ -8005,7 +7998,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         previousReceiverActive: boolean;
         nextReceiverActive: boolean;
       }
-    >,
+    )>,
   ): void {
     const effects = transition.kind === 'subscription'
       ? this.projectRfc64CatalogSubscriptionTransitionV1(contextGraphId, transition)
@@ -8021,7 +8014,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     if (!receiverSelectionChanged && !recoverySelectionChanged) return;
     // Record the inactive edge synchronously: a same-tick resubscription can
     // otherwise look like an unchanged active lane to repair backoff.
-    this.observeRfc64SwmCatalogProjectionLaneAvailabilityV1(contextGraphId, receiverSelectionChanged && !effects.nextReceiverActive);
+    this.observeRfc64SwmCatalogProjectionLaneAvailabilityV1(contextGraphId,
+      receiverSelectionChanged && !effects.nextReceiverActive && transition.wasAuthoring === true);
     if (receiverSelectionChanged && !effects.nextReceiverActive) {
       this.rfc64PublicCatalogServiceV1?.deactivateReceiverContextGraph(contextGraphId);
       this.clearRfc64CatalogOperationalTargetsV1(contextGraphId);
