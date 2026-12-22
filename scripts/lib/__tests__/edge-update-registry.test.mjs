@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile, execFileSync, spawn } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -7,44 +7,53 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { ownProcess } from '../../testing/owned-process.mjs';
+import { startRegistry, configureRegistry, prepareBinary, workspaceBinary } from '../edge-update-registry.mjs';
 import test from 'node:test';
 import { parse } from 'yaml';
 
-const helper = fileURLToPath(new URL('../edge-update-registry.sh', import.meta.url));
+const helper = fileURLToPath(new URL('../edge-update-registry.mjs', import.meta.url));
 const run = promisify(execFile);
 
-function render(port, uplink = '') {
+function scratch(t) {
   const root = mkdtempSync(join(tmpdir(), 'edge-registry-'));
-  const [bind, url, file, rc, binary] = execFileSync('bash', ['-ec', `
-    source "$1"
-    render_edge_registry "$2" "$3" "$4"
-    printf '%s\\n' "$EDGE_REGISTRY_BIND" "$EDGE_REGISTRY_URL" "$VERDACCIO_CONFIG" "$NPMRC" "$(edge_registry_bin "$2")"
-  `, 'test', helper, root, String(port), uplink], { encoding: 'utf8', env: { PATH: process.env.PATH } }).trimEnd().split('\n');
-  return { root, bind, url, file, rc, binary, config: parse(readFileSync(file, 'utf8')) };
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  return root;
 }
 
-function launch({ root, bind, file, url }, env) {
-  const child = spawn('bash', ['-ec', 'source "$1"; launch_edge_registry "$2" "$3" "$4"',
-    'test', helper, root, bind, file], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
-  const owner = ownProcess(child, { label: 'Edge registry' });
-  return { owner, ready: () => owner.ready(async ({ signal }) => {
-    try {
-      await run('bash', ['-ec', 'source "$1"; edge_registry_ready "$2"', 'test', helper, url], { signal });
-      return true;
-    } catch { return undefined; }
-  }, { timeoutMs: 15_000 }) };
-}
+test('the manual gate reports early startup failures', async t => {
+  const root = scratch(t);
+  const probe = createServer();
+  const port = await listen(probe);
+  await new Promise(resolve => probe.close(resolve));
+  await assert.rejects(run(process.execPath, [helper, 'serve', root, '/no/such/verdaccio', join(root, 'ready')],
+    { env: { PATH: process.env.PATH, VERDACCIO_PORT: String(port) }, timeout: 5000 }), /no\/such\/verdaccio/);
+});
 
-test('an early registry exit includes stderr', async t => {
-  const fixture = render(0);
-  t.after(() => rmSync(fixture.root, { recursive: true, force: true }));
-  await assert.rejects(launch(fixture, { PATH: process.env.PATH, EDGE_VERDACCIO_BIN: '/no/such/verdaccio' }).ready(), /no\/such\/verdaccio/);
+test('the manual override finishes installation before launch and an explicit binary wins', async t => {
+  const root = scratch(t);
+  const env = { PATH: root + ':' + process.env.PATH, HOME: root };
+  const prepare = async overrides => (await run(process.execPath, [helper, 'prepare', root], { env: { ...env, ...overrides } })).stdout;
+  assert.equal(await prepare({}), workspaceBinary);
+  writeFileSync(join(root, 'npm'), `#!/bin/sh
+set -eu
+while [ "$1" != "--prefix" ]; do shift; done
+prefix="$2"
+shift 2
+[ "$4" = "verdaccio@6.11.5" ]
+mkdir -p "$prefix/node_modules/.bin"
+printf '#!/bin/sh\\necho prepared\\n' > "$prefix/node_modules/.bin/verdaccio"
+chmod +x "$prefix/node_modules/.bin/verdaccio"
+`, { mode: 0o755 });
+  const binary = await prepare({ VERDACCIO_VERSION: '6.11.5' });
+  assert.equal(binary, join(root, 'registry-override/node_modules/.bin/verdaccio'));
+  assert.equal((await run(binary)).stdout.trim(), 'prepared');
+  assert.equal(prepareBinary(root, { EDGE_VERDACCIO_BIN: '/manual', VERDACCIO_VERSION: 'unused' }), '/manual');
 });
 
 test('the local scope has no uplink and unrelated publishing requires login', t => {
-  const { root, config, rc, bind, url } = render(54873);
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const root = scratch(t);
+  const { rc, bind, url, file } = configureRegistry(root, 54873);
+  const config = parse(readFileSync(file, 'utf8'));
   assert.equal(bind, '127.0.0.1:54873');
   assert.equal(url, `http://${bind}/`);
   assert.equal(readFileSync(rc, 'utf8'), `registry=${url}
@@ -64,37 +73,18 @@ async function listen(server, port = 0) {
   return server.address().port;
 }
 
-async function startRegistry(t, uplink, firstPort) {
-  for (let attempt = 0; attempt < 5; attempt++) {
-    const probe = createServer();
-    let port;
-    try {
-      port = await listen(probe, attempt === 0 ? firstPort : 0);
-    } catch (error) {
-      if (error.code === 'EADDRINUSE') continue;
-      throw error;
-    }
-    const fixture = render(port, uplink);
-    const { root, rc, binary } = fixture;
-    const remove = () => rmSync(root, { recursive: true, force: true });
-    const env = { PATH: process.env.PATH, HOME: root, NO_PROXY: '*', npm_config_update_notifier: 'false', npm_config_userconfig: rc,
-      npm_config_cache: join(root, 'cache'), npm_config_fetch_retries: '0' };
-    await new Promise(resolve => probe.close(resolve));
-    const registry = launch(fixture, env);
-    try {
-      await registry.ready();
-    } catch (error) {
-      await registry.owner.stop();
-      remove();
-      if (/EADDRINUSE|address already in use/i.test(error.message)) continue;
-      throw error;
-    }
-    t.after(async () => { try { await registry.owner.stop(); } finally { remove(); } });
-    assert.equal(binary, fileURLToPath(new URL('../../../node_modules/.bin/verdaccio', import.meta.url)));
-    assert.notEqual(port, firstPort);
-    return { ...fixture, env };
-  }
-  throw new Error('Could not bind the test registry after five attempts');
+async function registry(t, uplink, firstPort) {
+  const root = mkdtempSync(join(tmpdir(), 'edge-registry-'));
+  let fixture;
+  t.after(async () => {
+    await fixture?.owner.stop();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const env = { PATH: process.env.PATH, HOME: root, NO_PROXY: '*', npm_config_update_notifier: 'false',
+    npm_config_userconfig: join(root, '.npmrc'), npm_config_cache: join(root, 'cache'), npm_config_fetch_retries: '0' };
+  fixture = await startRegistry({ root, env, uplink, firstPort });
+  assert.notEqual(Number(new URL(fixture.url).port), firstPort);
+  return fixture;
 }
 
 test('anonymous cold install runs a scoped CLI with an upstream dependency', { timeout: 90_000 }, async t => {
@@ -115,7 +105,7 @@ test('anonymous cold install runs a scoped CLI with an upstream dependency', { t
   });
   const uplink = `http://127.0.0.1:${await listen(upstream)}/`;
   t.after(() => { upstream.closeAllConnections(); upstream.close(); });
-  const { root, url, env } = await startRegistry(t, uplink, upstream.address().port);
+  const { root, url, env } = await registry(t, uplink, upstream.address().port);
   const dep = join(root, 'dependency');
   const cliDir = join(root, 'cli');
   mkdirSync(dep);
@@ -137,13 +127,60 @@ test('anonymous cold install runs a scoped CLI with an upstream dependency', { t
   };
   await publish('@origintrail-official/edge-probe');
   const prefix = join(root, 'consumer');
-  await run('npm', ['install', '-g', '--prefix', prefix, '--no-audit', '--no-fund', '--ignore-scripts',
-    '--cache', join(root, 'cold'), '@origintrail-official/edge-probe@1.0.0'], { cwd: root, env, timeout: 20_000 });
+  const install = async (destination, registryEnv) => {
+    const result = await run('npm', ['install', '--loglevel=http', '-g', '--prefix', destination, '--no-audit',
+      '--no-fund', '--ignore-scripts', '--cache', join(destination, 'cold'), '@origintrail-official/edge-probe@1.0.0'],
+    { cwd: root, env: registryEnv, timeout: 20_000 });
+    return result.stderr;
+  };
+  const requested = (log, registryUrl) => log.includes('GET 200 ' + registryUrl + 'edge-fixture ');
+  const log = await install(prefix, env);
+  assert.ok(requested(log, url), log);
   const cli = await run(join(prefix, 'bin/edge-probe'), [], { cwd: root, env, timeout: 5000 });
   assert.equal(cli.stdout.trim(), '1.0.0');
   assert.ok(calls.includes('/edge-fixture'));
   assert.ok(calls.includes('/dependency.tgz'));
+  const bypass = await install(join(root, 'direct'), { ...env, npm_config_registry: uplink });
+  assert.ok(requested(bypass, uplink), bypass);
+  assert.ok(!requested(bypass, url), bypass);
   assert.ok(calls.every(path => !path.includes('@origintrail-official')));
   await assert.rejects(publish('edge-unrelated-probe'), /E40[13]|40[13] (Unauthorized|Forbidden)/);
   assert.equal((await fetch(url + 'edge-unrelated-probe')).status, 404);
+});
+
+test('cancelling a proxied download releases upstream and allows a full retry', { timeout: 25_000 }, async t => {
+  const name = 'edge-stream';
+  const path = name + '/-/' + name + '-1.0.0.tgz';
+  const bytes = Buffer.alloc(128 * 1024, 42);
+  const disconnected = Promise.withResolvers();
+  let attempts = 0;
+  const upstream = createServer((req, res) => {
+    if (req.url === '/' + path) {
+      res.setHeader('content-length', bytes.length);
+      if (++attempts > 1) return res.end(bytes);
+      res.once('close', () => disconnected.resolve());
+      res.write(bytes.subarray(0, 8192));
+      return;
+    }
+    if (req.url !== '/' + name) return res.writeHead(404).end();
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ name, 'dist-tags': { latest: '1.0.0' }, versions: {
+      '1.0.0': { name, version: '1.0.0', dist: { tarball: uplink + path } },
+    } }));
+  });
+  const uplink = 'http://127.0.0.1:' + await listen(upstream) + '/';
+  t.after(() => { upstream.closeAllConnections(); upstream.close(); });
+  const { url } = await registry(t, uplink);
+  const metadata = await (await fetch(url + name)).json();
+  const tarball = metadata.versions['1.0.0'].dist.tarball;
+  assert.equal(tarball, url + path);
+  const download = await fetch(tarball);
+  const reader = download.body.getReader();
+  assert.equal((await reader.read()).done, false);
+  await reader.cancel();
+  await disconnected.promise;
+  const retry = await fetch(tarball);
+  assert.equal(retry.status, 200);
+  assert.deepEqual(Buffer.from(await retry.arrayBuffer()), bytes);
+  assert.equal(attempts, 2);
 });

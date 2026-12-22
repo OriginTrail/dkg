@@ -66,7 +66,7 @@ fail() { echo "[edge-update] FAIL: $*" >&2; exit 1; }
 # Tunables (env-overridable).
 # ---------------------------------------------------------------------------
 
-source "$REPO_ROOT/scripts/lib/edge-update-registry.sh"
+REGISTRY_HELPER="$REPO_ROOT/scripts/lib/edge-update-registry.mjs"
 # Allow the operator to pre-create a scratch root (useful for debugging
 # state between runs); otherwise mktemp.
 SCRATCH_ROOT="${EDGE_UPDATE_SCRATCH:-$(mktemp -d -t dkg-edge-update.XXXXXX)}"
@@ -124,8 +124,9 @@ trap cleanup EXIT
 # the publish ACL.
 # ---------------------------------------------------------------------------
 
-render_edge_registry "$SCRATCH_ROOT" "${VERDACCIO_PORT:-4873}" "${EDGE_REGISTRY_UPLINK:-}"
-log "verdaccio:    $EDGE_REGISTRY_URL (log: $VERDACCIO_LOG)"
+REGISTRY_BINARY="$(node "$REGISTRY_HELPER" prepare "$SCRATCH_ROOT" 2>"$VERDACCIO_LOG")" \
+  || fail "verdaccio preparation failed — see $VERDACCIO_LOG"
+NPMRC="$SCRATCH_ROOT/.npmrc"
 export NPM_CONFIG_USERCONFIG="$NPMRC"
 export NPM_CONFIG_PREFIX="$NPM_PREFIX"
 # `dkg init` and `dkg rollback` read DKG_HOME for state. Without this
@@ -137,24 +138,18 @@ export DKG_HOME="$DKG_HOME_DIR"
 export PATH="$NPM_PREFIX/bin:$PATH"
 
 log "stage 1: launching verdaccio"
-launch_edge_registry "$SCRATCH_ROOT" "$EDGE_REGISTRY_BIND" "$VERDACCIO_CONFIG" >"$VERDACCIO_LOG" 2>&1 &
+REGISTRY_READY="$SCRATCH_ROOT/registry-ready-$$"
+rm -f "$REGISTRY_READY"
+node "$REGISTRY_HELPER" serve "$SCRATCH_ROOT" "$REGISTRY_BINARY" "$REGISTRY_READY" >>"$VERDACCIO_LOG" 2>&1 &
 VERDACCIO_PID=$!
-
-# Wait for verdaccio to be ready.
-for i in $(seq 1 60); do
-  if edge_registry_ready "$EDGE_REGISTRY_URL"; then
-    log "verdaccio up after ${i}s (pid=$VERDACCIO_PID)"
-    break
-  fi
+while [ ! -s "$REGISTRY_READY" ]; do
   if ! kill -0 "$VERDACCIO_PID" 2>/dev/null; then
     fail "verdaccio process exited during startup — see $VERDACCIO_LOG"
   fi
-  sleep 1
+  sleep 0.2
 done
-if ! edge_registry_ready "$EDGE_REGISTRY_URL"; then
-  fail "verdaccio did not respond to /-/ping within 60s — see $VERDACCIO_LOG"
-fi
-
+read -r EDGE_REGISTRY_URL < "$REGISTRY_READY"
+log "verdaccio ready at $EDGE_REGISTRY_URL (pid=$VERDACCIO_PID)"
 # Verdaccio is now serving — safe to flip the default registry. Every
 # subsequent npm / dkg invocation in this shell now uses the scratch
 # verdaccio for resolution + publish.
