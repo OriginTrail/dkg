@@ -10,7 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { Writable } from 'node:stream';
 import { ownProcessGroup } from '../../testing/owned-process.mjs';
-import { runStages, startRegistry, configureRegistry, prepareBinary, workspaceBinary } from '../edge-update-registry.mjs';
+import { runStages, startRegistry, configureRegistry, edgeClient, prepareBinary, workspaceBinary } from '../edge-update-registry.mjs';
 import test from 'node:test';
 import { parse } from 'yaml';
 
@@ -66,7 +66,8 @@ chmod +x "$prefix/node_modules/.bin/verdaccio"
 
 test('the local scope has no uplink and unrelated publishing requires login', t => {
   const root = scratch(t);
-  const { rc, bind, url, file } = configureRegistry(root, 54873);
+  const { bind, url, file } = configureRegistry(root, 54873);
+  const { NPM_CONFIG_USERCONFIG: rc } = edgeClient(root, process.env, url);
   const config = parse(readFileSync(file, 'utf8'));
   assert.equal(bind, '127.0.0.1:54873');
   assert.equal(url, `http://${bind}/`);
@@ -106,7 +107,7 @@ async function registry(t, uplink, firstPort) {
     }
   }
   assert.notEqual(Number(new URL(fixture.url).port), firstPort);
-  return fixture;
+  return { ...fixture, root, env: edgeClient(root, env, fixture.url) };
 }
 
 test('a different registry answering ping cannot satisfy child readiness', { timeout: 15_000 }, async t => {
@@ -174,6 +175,27 @@ test('a timed out command reports diagnostics and stops its worker', async t => 
   await assertGone(pid);
 });
 
+test('an interrupt during registry shutdown cancels a successful exercise before PASS', { timeout: 5000 }, async t => {
+  const parent = scratch(t);
+  const controller = new AbortController();
+  const log = new Writable({ write(_chunk, _encoding, callback) { callback(); } });
+  const stopping = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const owner = { closed: new Promise(() => {}), stop() { stopping.resolve(); return release.promise; } };
+  const output = t.mock.method(console, 'log', () => {});
+  const task = runStages(parent, controller, {
+    env: { EDGE_UPDATE_SCRATCH: parent }, openLog: () => log,
+    start: async () => ({ owner, url: 'http://127.0.0.1:4873/' }), exercise: async () => {},
+  });
+  await Promise.race([stopping.promise, task]);
+  controller.abort(new Error('shutdown requested'));
+  release.resolve();
+  await assert.rejects(task, error => error === controller.signal.reason);
+  assert.equal(log.closed, true);
+  assert.deepEqual(readdirSync(parent), []);
+  assert.ok(!output.mock.calls.some(call => String(call.arguments[0]).includes('PASS')));
+});
+
 for (const failStop of [true, false]) {
   test('log closes and scratch retention follows process shutdown, stop failure=' + failStop, async t => {
     const parent = scratch(t);
@@ -187,7 +209,7 @@ for (const failStop of [true, false]) {
     } };
     await assert.rejects(runStages(parent, new AbortController(), {
       env: { EDGE_UPDATE_SCRATCH: parent }, openLog: () => log,
-      start: async () => ({ owner }), exercise: async () => { log.write('entry'); },
+      start: async () => ({ owner, url: 'http://127.0.0.1:4873/' }), exercise: async () => { log.write('entry'); },
     }), failStop ? /stop failed/ : /log unavailable/);
     assert.equal(stopped, true);
     assert.equal(log.closed, true);
@@ -254,6 +276,9 @@ EDGE_UPDATE_SCRATCH=$(dirname "$NPM_CONFIG_CACHE")
 EDGE_REGISTRY_URL=$NPM_CONFIG_REGISTRY
 if [ "$1" = publish ]; then
   [ "$3" = "$NPM_CONFIG_REGISTRY" ]
+  [ "$DKG_HOME" = "$EDGE_UPDATE_SCRATCH/dkg-home" ]
+  [ -d "$DKG_HOME" ]
+  [ "$("$REAL_NPM" config get @origintrail-official:registry)" = "$EDGE_REGISTRY_URL" ]
   [ "$("$REAL_NPM" config get registry)" = "$EDGE_REGISTRY_URL" ]
   [ "$("$REAL_NPM" config get prefix)" = "$EDGE_UPDATE_SCRATCH/npm-global" ]
   [ "$("$REAL_NPM" config get userconfig)" = "$EDGE_UPDATE_SCRATCH/.npmrc" ]

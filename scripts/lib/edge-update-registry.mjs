@@ -43,7 +43,6 @@ export function configureRegistry(root, port, uplink = 'https://registry.npmjs.o
   const bind = '127.0.0.1:' + port;
   const url = 'http://' + bind + '/';
   const file = join(root, 'verdaccio-config.yaml');
-  const rc = join(root, '.npmrc');
   const storage = join(root, 'verdaccio-storage');
   mkdirSync(storage, { recursive: true });
   const config = {
@@ -57,8 +56,16 @@ export function configureRegistry(root, port, uplink = 'https://registry.npmjs.o
     log: { type: 'stdout', format: 'pretty', level: 'warn' },
   };
   writeFileSync(file, stringify(config));
-  writeFileSync(rc, 'registry=' + url + '\n//' + bind + '/:_authToken=anon-token-for-verdaccio\n@origintrail-official:registry=' + url + '\n');
-  return { bind, url, file, rc, config };
+  return { bind, url, file, config };
+}
+
+export function edgeClient(root, env, url) {
+  const rc = join(root, '.npmrc');
+  const home = join(root, 'dkg-home');
+  mkdirSync(home, { recursive: true });
+  writeFileSync(rc, 'registry=' + url + '\n//' + new URL(url).host + '/:_authToken=anon-token-for-verdaccio\n@origintrail-official:registry=' + url + '\n');
+  const client = clientEnv(env, root, rc, url);
+  return { ...client, DKG_HOME: home, PATH: join(client.NPM_CONFIG_PREFIX, 'bin') + ':' + env.PATH };
 }
 
 export async function startRegistry({ root, env, uplink, binary = workspaceBinary, port, signal, log, timeoutMs = 60_000 }) {
@@ -88,7 +95,7 @@ export async function startRegistry({ root, env, uplink, binary = workspaceBinar
     }
     throw error;
   });
-  return { ...settings, root, env: clientEnv(env, root, settings.rc, settings.url), owner };
+  return { url: settings.url, owner };
 }
 
 async function runGate(repo) {
@@ -118,7 +125,7 @@ export async function runStages(repo, controller, {
     const stages = new AbortController();
     registry.owner.closed.then(() => stages.abort(new Error('Verdaccio quit during the edge update')));
     const stageSignal = AbortSignal.any([signal, stages.signal, AbortSignal.timeout(1_200_000)]);
-    await exercise({ repo, root, url: registry.url, env: registry.env, signal: stageSignal });
+    await exercise({ repo, root, url: registry.url, env: edgeClient(root, env, registry.url), signal: stageSignal });
     stageSignal.throwIfAborted();
   } catch (error) {
     retain ||= error instanceof ShutdownError;
@@ -137,8 +144,10 @@ export async function runStages(repo, controller, {
       else rmSync(root, { recursive: true, force: true });
     } catch (error) { errors.add(error); }
   }
+  if (signal.aborted) errors.add(signal.reason);
   if (errors.size > 1) throw new AggregateError(errors, 'Edge update and cleanup failed');
   if (errors.size) throw [...errors][0];
+  console.log('[edge-update] PASS — Edge npm-only update + rollback round-trip');
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) await runGate(resolve(process.argv[2]));

@@ -40,7 +40,7 @@ import { describe, it, expect } from 'vitest';
 import { spawn } from 'node:child_process';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '..', '..');
@@ -92,13 +92,16 @@ describe('RFC-41 Bundle B — Edge npm-only update + rollback round-trip', () =>
     }
 
     const stdout = Buffer.concat(stdoutChunks).toString('utf-8');
-    // Final assertion lines emitted by the script — anchor the test
-    // to the production contract so a regression that quietly skips
-    // a stage still fails here.
-    expect(stdout).toMatch(/\[edge-update\] v1 installed and reports version /);
-    expect(stdout).toMatch(/\[edge-update\] previous-version=.* \(matches v1\)/);
-    expect(stdout).toMatch(/\[edge-update\] binary now reports /);
-    expect(stdout).toMatch(/\[edge-update\] binary back to .* after rollback — round-trip complete/);
-    expect(stdout).toMatch(/\[edge-update\] PASS — Edge npm-only update \+ rollback round-trip/);
+    const cli = resolve(REPO_ROOT, 'packages/cli/package.json');
+    const v1 = JSON.parse(readFileSync(cli, 'utf8')).version;
+    const stages = stdout.split(/\r?\n/).filter(line =>
+      /^\[edge-update\] (v1 installed|previous-version=|binary |PASS)/.test(line));
+    expect(stages).toEqual([
+      '[edge-update] v1 installed and reports version ' + v1,
+      '[edge-update] previous-version=' + v1 + ' (matches v1)',
+      '[edge-update] binary now reports ' + v1 + '-edge-update-test.1',
+      '[edge-update] binary back to ' + v1 + ' after rollback — round-trip complete',
+      '[edge-update] PASS — Edge npm-only update + rollback round-trip',
+    ]);
   });
 });

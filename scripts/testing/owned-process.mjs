@@ -44,11 +44,12 @@ export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killT
         catch {
           kill('SIGKILL');
           // Never delete a service's files or claim teardown before close.
-          await deadline(closed, killTimeoutMs).catch(error => {
-            throw new ShutdownError(error.message, { cause: error });
-          });
+          await deadline(closed, killTimeoutMs);
         }
-      })();
+      })().catch(error => {
+        if (error instanceof ShutdownError) throw error;
+        throw new ShutdownError(error?.message ?? String(error), { cause: error });
+      });
       return stopping;
     },
     async ready(probe, { timeoutMs = 45_000, intervalMs = 100, signal } = {}) {
@@ -77,6 +78,7 @@ export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killT
       } catch (error) {
         controller.abort();
         await owner.stop();
+        if (signal?.aborted) throw signal.reason;
         throw diagnosticError(error);
       } finally {
         controller.abort();
@@ -96,11 +98,7 @@ export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killT
         if (exit.error || exit.code !== 0 || exit.signal) throw failure();
         return { stdout, stderr };
       } catch (error) {
-        try { await owner.stop(); }
-        catch (shutdown) {
-          if (shutdown instanceof ShutdownError) throw shutdown;
-          throw new ShutdownError(shutdown.message, { cause: shutdown });
-        }
+        await owner.stop();
         if (signal?.aborted) throw signal.reason;
         throw diagnosticError(error);
       } finally {

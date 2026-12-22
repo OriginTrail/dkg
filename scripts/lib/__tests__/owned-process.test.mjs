@@ -112,3 +112,18 @@ test('cancellation surfaces failed shutdown without waiting for the command time
   proc.kill('SIGKILL');
   await owner.closed;
 });
+
+for (const action of ['stop', 'ready', 'waitForExit']) {
+  test(action + ' classifies a throwing termination callback as failed shutdown', async t => {
+    const proc = child('setInterval(() => {}, 1000)');
+    t.after(() => proc.kill('SIGKILL'));
+    const failure = new Error('termination refused');
+    const owner = ownProcess(proc, { kill() { throw failure; } });
+    const signal = AbortSignal.abort();
+    const task = action === 'ready' ? owner.ready(() => {}, { signal })
+      : action === 'stop' ? owner.stop() : owner.waitForExit(2000, signal);
+    await assert.rejects(task, err => err instanceof ShutdownError && err.cause === failure);
+    proc.kill('SIGKILL');
+    await owner.closed;
+  });
+}

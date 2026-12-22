@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 import { spawn } from 'node:child_process';
-import { readdirSync, accessSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { packWorkspacePackage } from './pack-workspace-package.mjs';
+import { accessSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { ownProcessGroup } from '../testing/owned-process.mjs';
 import { discoverPublishablePackages } from './release-policy.mjs';
 
@@ -13,14 +14,10 @@ async function pack({ repo, root, run }) {
   const packages = discoverPublishablePackages(repo);
   const artifacts = [];
   for (const pkg of packages) {
-    // --out treats %v in a parent path as a version placeholder. A dedicated
-    // destination preserves arbitrary scratch paths and identifies exactly one artifact.
     const destination = join(root, 'release-' + artifacts.length);
     mkdirSync(destination);
-    await run('pnpm', ['pack', '--pack-destination', destination], dirname(pkg.packageJsonPath));
-    const names = readdirSync(destination).filter(name => name.endsWith('.tgz'));
-    if (names.length !== 1) throw new Error('Expected a single tarball for ' + pkg.name);
-    artifacts.push({ ...pkg, tarball: join(destination, names[0]), tag: 'latest' });
+    const tarball = await packWorkspacePackage(pkg, destination, run);
+    artifacts.push({ ...pkg, tarball, tag: 'latest' });
   }
   const original = artifacts.find(pkg => pkg.name === cli);
   if (!original) throw new Error('Missing release package ' + cli);
@@ -39,14 +36,11 @@ async function pack({ repo, root, run }) {
 }
 
 export async function exerciseEdgeUpdate({ repo, root, url, env, signal }) {
-  const prefix = env.NPM_CONFIG_PREFIX;
-  const home = join(root, 'dkg-home');
-  mkdirSync(home);
-  const binary = join(prefix, 'bin/dkg');
-  const client = { ...env, DKG_HOME: home, PATH: join(prefix, 'bin') + ':' + env.PATH };
+  const home = env.DKG_HOME;
+  const binary = join(env.NPM_CONFIG_PREFIX, 'bin/dkg');
   const run = (command, args, cwd = root) => {
     signal.throwIfAborted();
-    const child = spawn(command, args, { detached: true, cwd, env: client });
+    const child = spawn(command, args, { detached: true, cwd, env });
     return ownProcessGroup(child, { label: command + ' ' + args[0] }).waitForExit(1_200_000, signal);
   };
   log('scratch root: ' + root);
@@ -84,5 +78,4 @@ export async function exerciseEdgeUpdate({ repo, root, url, env, signal }) {
   await verify(update.version, 'binary now reports ');
   await run(binary, ['rollback']);
   await verify(original.version, 'binary back to ', ' after rollback — round-trip complete');
-  log('PASS — Edge npm-only update + rollback round-trip');
 }

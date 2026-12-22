@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { packWorkspacePackage } from '../pack-workspace-package.mjs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import { discoverPublishablePackages, findNodeSqliteInstallGuardViolations, findNodeSqliteEngineViolations } from '../release-policy.mjs';
@@ -31,12 +32,9 @@ export async function preparePackages({ rootDir, output, version }) {
   const packageRecords = [];
   for (const pkg of discoverPublishablePackages(rootDir)) {
     const destination = path.join(output, 'tarballs');
-    const beforeNames = new Set(fs.readdirSync(destination));
-    timed(`pack-${pkg.name.split('/')[1]}`, 'pnpm', ['pack', '--pack-destination', destination], path.dirname(pkg.packageJsonPath));
-    const added = fs.readdirSync(destination).filter(name => !beforeNames.has(name));
-    assert.equal(added.length, 1, `expected exactly one packed artifact for ${pkg.name}`);
-    const tarball = `tarballs/${added[0]}`;
-    const file = path.join(output, tarball);
+    const file = await packWorkspacePackage(pkg, destination,
+      (...args) => timed('pack-' + pkg.name.split('/')[1], ...args));
+    const tarball = 'tarballs/' + path.basename(file);
     const files = tarFiles(fs.readFileSync(file));
     packageRecords.push({ name: pkg.name, version, tarball, ...fileIdentity(file), files: Object.fromEntries([...files].map(([name, bytes]) => [name, hash(bytes)])) });
   }
