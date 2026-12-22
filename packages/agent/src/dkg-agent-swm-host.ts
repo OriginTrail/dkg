@@ -3287,8 +3287,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
 
     const localCgId = targetOnChain === null ? null : this.resolveLocalCgIdByOnChainId(targetOnChain);
     if (!localCgId) {
-      // Reverse candidates are in-memory scheduling hints. Do not resolve
-      // every unbound subscription for an unrelated live registration.
+      // Reverse candidates and unmatched registrations are scheduling hints only.
       if (targetOnChain !== null) {
         for (const [lcg, sub] of this.subscribedContextGraphs) {
           if (!isLifecycleCurrent()) return null;
@@ -3316,7 +3315,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
 
         }
       }
-      return null; // chain replay hasn't resolved the cleartext CG yet; periodic sweep is the safety net
+      if (targetOnChain !== null) this.vmReconcileScheduling?.noteUnmatchedRegistration(targetOnChain.toString());
+      return null;
     }
 
     const sub = this.subscribedContextGraphs.get(localCgId);

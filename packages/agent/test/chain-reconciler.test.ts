@@ -1009,6 +1009,80 @@ describe('VmReconcileDispatcher scheduling', () => {
     expect(attempts).toBe(3);
   });
 
+  it('keeps a failed live obligation when binding changed mid-pass and a retry found the queue full', async () => {
+    const gate = Promise.withResolvers<void>();
+    let attempts = 0;
+    const runtime: VmReconcileSchedulingRuntime<void> = new VmReconcileSchedulingRuntime(async key => {
+      if (key !== 'graph') return gate.promise;
+      if (++attempts === 1) {
+        runtime.releaseLiveHold(key);
+        throw new Error('asset count timeout');
+      }
+    }, () => {}, { concurrency: 1, maxPending: 1 });
+    runtime.triggerLive('graph');
+    await runtime.waitForIdle();
+    runtime.triggerLive('active');
+    runtime.triggerLive('queued');
+    const tick = () => runtime.revisitLiveOnly(['graph'], new Set(), () => false);
+    tick();
+    expect(attempts).toBe(1);
+    gate.resolve();
+    await runtime.waitForIdle();
+    tick();
+    await runtime.waitForIdle();
+    tick();
+    await runtime.waitForIdle();
+    expect(attempts).toBe(2);
+    await runtime.close();
+  });
+
+  it('retries on the timer after a deferred nudge was turned away by a full queue', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const gate = Promise.withResolvers<void>();
+    let attempts = 0;
+    const runtime: VmReconcileSchedulingRuntime<void> = new VmReconcileSchedulingRuntime(async key => {
+      if (key !== 'graph') return gate.promise;
+      if (++attempts === 1) {
+        runtime.deferForLocalRpcRefusal(key, { isCurrent: () => true, canAdmit: () => true });
+        throw new Error('local refusal');
+      }
+    }, () => {}, { concurrency: 1, maxPending: 1 });
+    try {
+      runtime.triggerLive('graph');
+      await runtime.waitForIdle();
+      runtime.triggerLive('active');
+      runtime.triggerLive('queued');
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(attempts).toBe(1);
+      gate.resolve();
+      await runtime.waitForIdle();
+      runtime.revisitLiveOnly(['graph'], new Set(), () => false);
+      await runtime.waitForIdle();
+      expect(attempts).toBe(2);
+    } finally { gate.resolve(); await runtime.close(); vi.useRealTimers(); }
+  });
+
+  it('prioritizes live work on a mixed timer tick while a full sweep waits for capacity', async () => {
+    const gate = Promise.withResolvers<void>();
+    const seen: string[] = [];
+    const runtime = new VmReconcileSchedulingRuntime(async (key, source) => {
+      seen.push(key + '/' + source);
+      if (key === 'ui') await gate.promise;
+    }, () => {}, { concurrency: 1, maxPending: 1, periodicBoundBatchSize: 1 });
+    const targets = { bound: ['ui', 'bound'], unbound: ['idle'], liveOnly: ['ui', 'idle'],
+      liveBindings: new Map<string, string>(), isLifecycleCurrent: () => true };
+    runtime.timerTick(targets, new Set(['ui']), () => false);
+    const complete = runtime.completeSweep(['explicit'], [], () => true);
+    await Promise.resolve();
+    expect(seen).toEqual(['ui/live']);
+    gate.resolve();
+    await complete;
+    await runtime.waitForIdle();
+    expect(seen).toContain('explicit/periodic');
+    expect(seen.some(id => id.startsWith('idle/'))).toBe(false);
+    await runtime.close();
+  });
+
   it('retains the live obligation when a queued pass is upgraded to manual', async () => {
     const gate = Promise.withResolvers<void>();
     const sources: string[] = [];
@@ -1047,7 +1121,7 @@ describe('VmReconcileDispatcher scheduling', () => {
     }
     expect(attempts).toEqual([0, 50]);
     runtime.releaseLiveHold('graph');
-    runtime.triggerLive('graph');
+    runtime.revisitLiveOnly(['graph'], new Set(), () => false);
     await runtime.waitForIdle();
     expect(attempts).toEqual([0, 50, 149]);
     await runtime.close();

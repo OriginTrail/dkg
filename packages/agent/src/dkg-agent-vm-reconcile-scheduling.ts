@@ -20,6 +20,7 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
   protected selectVmReconcileTargets(this: DKGAgent) {
     const bound = new Set<string>();
     const liveOnly: string[] = [];
+    const liveBindings = new Map<string, string>();
     const unbound: string[] = [];
     // The catalog selector omits active subscriptions and appends catalog-only
     // intent in deterministic order. Evaluate the shared admission rules once.
@@ -37,10 +38,13 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
       if (binding?.bindingKind !== 'authoritative' && this.hasAcceptedRfc64UnregisteredAuthorityV1(localCgId)) continue;
       if (catalog.has(localCgId) || binding) bound.add(localCgId);
       else if (sub?.subscribed) unbound.push(localCgId);
-      if (!catalog.has(localCgId) && this.isLiveOnlyVmTarget(localCgId)) liveOnly.push(localCgId);
+      if (!catalog.has(localCgId) && this.isLiveOnlyVmTarget(localCgId)) {
+        liveOnly.push(localCgId);
+        if (binding?.bindingKind === 'authoritative') liveBindings.set(localCgId, binding.onChainId);
+      }
     }
     return {
-      liveOnly, bound: [...bound],
+      liveOnly, liveBindings, bound: [...bound],
       unbound: unbound.filter(key => !bound.has(key)),
     };
   }
@@ -69,12 +73,7 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
   protected scheduleVmReconcileSweep(this: DKGAgent): void {
     const sweep = this.prepareVmReconcileSweep();
     if (!sweep) return;
-    const idle = new Set(sweep.liveOnly);
-    sweep.scheduling.revisitLiveOnly(sweep.liveOnly, new Set(this.vmRefreshQueue.dueContextGraphIds()),
-      id => this.vmRefreshWorkers.has(id));
-    sweep.scheduling.scheduleSweep(
-      sweep.bound.filter(id => !idle.has(id)), sweep.unbound.filter(id => !idle.has(id)), sweep.isLifecycleCurrent,
-    );
+    sweep.scheduling.timerTick(sweep, new Set(this.vmRefreshQueue.dueContextGraphIds()), id => this.vmRefreshWorkers.has(id));
   }
 
   /** Complete one finite selected rotation and its bounded discovery allowance. */

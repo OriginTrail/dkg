@@ -24,15 +24,9 @@ import {
 /**
  * Per-CG, source-aware single-flight scheduling policy for VM reconciliation.
  *
- * Live chain events are latency nudges, while the periodic sweep is the
- * reliability path. After a failed VM pass, live nudges for that CG are held so
- * they cannot hot-loop the same expensive store/RPC work. The next periodic
- * sweep explicitly releases the hold and retries. Failure logging also lives at
- * this scheduling boundary; the domain operation remains a normal rejecting
- * async function. Each key has one prioritized queued source and an explicit
- * live-failure hold, so invalid combinations of pending flags are impossible.
- * This is the single owner of per-key coalescing semantics: a burst produces at
- * most one trailing pass, with periodic work taking priority over live nudges.
+ * Keep an unfinished live obligation separate from the failure hold that
+ * throttles immediate nudges. Each key has one prioritized queued source
+ * and at most one trailing pass. A periodic pass can satisfy live work.
  * Trigger methods are deliberately fire-and-forget; callers that need a
  * completion boundary must use waitForIdle() explicitly. Agent/API result
  * models and route-facing errors live in `vm-reconcile-service.ts`.
@@ -77,7 +71,7 @@ export class VmReconcileDispatcher<T> {
   private foregroundBurst = 0;
   private periodicCapacityClaims = 0;
   protected closed = false;
-  protected readonly states = new Map<string, VmReconcileDispatchState<T>>();
+  private readonly states = new Map<string, VmReconcileDispatchState<T>>();
   private readonly pending: Array<VmReconcileDispatchWork<T>> = [];
   private readonly idleWaiters = new Set<() => void>();
   private readonly periodicStateWaiters = new Set<() => void>();
@@ -90,7 +84,7 @@ export class VmReconcileDispatcher<T> {
   constructor(
     private readonly run: (key: string, source: VmReconcileSource) => Promise<T>,
     private readonly onFailure: (key: string, error: unknown) => void,
-    options: VmReconcileDispatcherOptions = {},
+    private readonly options: VmReconcileSchedulingOptions<T> = {},
   ) {
     const {
       concurrency = 1,
@@ -124,11 +118,31 @@ export class VmReconcileDispatcher<T> {
     this.tryDispatchLive(key);
   }
 
+  remember(key: string): void {
+    if (!this.closed && this.options.retainLive?.(key)) this.stateFor(key).liveOwed = true;
+  }
+
+  ready(keys: readonly string[], due: ReadonlySet<string>): string[] {
+    const selected = new Set(keys);
+    for (const [key, state] of this.states) {
+      if (!state.liveOwed || selected.has(key)) continue;
+      state.liveOwed = false;
+      if (!this.isInFlight(key) && state.hold === 'ready') this.states.delete(key);
+    }
+    return keys.filter(key => {
+      const state = this.states.get(key);
+      return !this.isInFlight(key) && (due.has(key) || state?.liveOwed || state?.hold === 'live-blocked');
+    });
+  }
+
   /** Only an admitted, idle timer retry can reopen a failed live pass. */
   protected tryDispatchLive(key: string, retry = false): Promise<T> | undefined {
     if (retry ? this.isInFlight(key) : this.states.get(key)?.hold === 'live-blocked') return undefined;
     const outcome = this.admit(key, 'live');
-    if (!('completion' in outcome)) return undefined;
+    if (!('completion' in outcome)) {
+      if (outcome.kind === 'full') this.remember(key);
+      return undefined;
+    }
     // Allow self-continuations. Keep the generation so a fresh failure reinstates the hold.
     if (retry) this.stateFor(key).hold = 'ready';
     void outcome.completion.catch(() => undefined);
@@ -295,7 +309,7 @@ export class VmReconcileDispatcher<T> {
     return new Promise<void>((resolve) => this.idleWaiters.add(resolve));
   }
 
-  protected stateFor(key: string): VmReconcileDispatchState<T> {
+  private stateFor(key: string): VmReconcileDispatchState<T> {
     let state = this.states.get(key);
     if (!state) {
       state = { hold: 'ready', releaseGeneration: 0 };
@@ -445,6 +459,8 @@ export class VmReconcileDispatcher<T> {
       this.pauses.started(work.key);
       if (work.periodicRequested) state.hold = 'ready';
       const releaseGeneration = state.releaseGeneration;
+      const live = work.liveRequested || state.liveOwed;
+      state.liveOwed = false;
       this.active += 1;
       let failure: unknown;
       void Promise.resolve()
@@ -454,10 +470,14 @@ export class VmReconcileDispatcher<T> {
             // Any successful full pass, including an operator-forced recovery,
             // proves the failed-live hold can be released.
             state.hold = 'ready';
+            if (live && this.options.pendingLive?.(result)) this.remember(work.key);
             work.resolve(result);
           },
           (error) => {
             failure = error;
+            // A hold regulates when to retry. Binding evidence can release the
+            // hold before this pass fails without satisfying its obligation.
+            if (live) this.remember(work.key);
             if (work.automatic) {
               if (state.releaseGeneration === releaseGeneration) {
                 state.hold = 'live-blocked';
@@ -509,18 +529,10 @@ class VmReconcileRuntimeDispatcher<T> extends VmReconcileDispatcher<T> {
   constructor(
     run: (key: string, source: VmReconcileSource) => Promise<T>,
     onFailure: (key: string, error: unknown) => void,
-    private readonly policy: VmReconcileSchedulingOptions<T>,
+    policy: VmReconcileSchedulingOptions<T>,
     installSweepAdmission: (admission: VmReconcileSweepAdmission<T>) => void,
   ) {
-    super(async (key, source) => {
-      const state = this.stateFor(key);
-      // Priority upgrades change who awaits this pass, not which work it owes.
-      const live = state.active?.liveRequested || state.liveOwed;
-      state.liveOwed = false;
-      const result = await run(key, source);
-      if (live && policy.pendingLive?.(result)) this.remember(key);
-      return result;
-    }, onFailure, policy);
+    super(run, onFailure, { ...policy, retainLive: policy.retainLive ?? (() => true) });
     installSweepAdmission(Object.freeze({
       tryAdmit: (key: string) => this.tryDispatchPeriodic(key),
       tryAdmitBoundTimer: (key: string) => this.tryDispatchPeriodicBoundTimer(key),
@@ -528,23 +540,6 @@ class VmReconcileRuntimeDispatcher<T> extends VmReconcileDispatcher<T> {
       isClosed: () => this.closed,
       retainCapacity: (signal: AbortSignal) => this.retainPeriodicCapacity(signal),
     }));
-  }
-
-  remember(key: string): void {
-    if (!this.closed && this.policy.retainLive?.(key) !== false) this.stateFor(key).liveOwed = true;
-  }
-
-  ready(keys: readonly string[], due: ReadonlySet<string>): string[] {
-    const selected = new Set(keys);
-    for (const [key, state] of this.states) {
-      if (!state.liveOwed || selected.has(key)) continue;
-      state.liveOwed = false;
-      if (!this.isInFlight(key) && state.hold === 'ready') this.states.delete(key);
-    }
-    return keys.filter(key => {
-      const state = this.states.get(key);
-      return !this.isInFlight(key) && (due.has(key) || state?.liveOwed || state?.hold === 'live-blocked');
-    });
   }
 
   retryLive(key: string): boolean { return this.tryDispatchLive(key, true) !== undefined; }
@@ -572,6 +567,7 @@ export class VmReconcileSchedulingRuntime<T> {
   private readonly localRpcRefusals: VmReconcileLocalRpcRefusalWindow;
   private readonly deferredSweeps = new DeferredVmSweeps();
   private readonly absentTargets: VmReconcileAbsentTargetBackoff;
+  private readonly registrations = new Set<string>();
 
   constructor(
     run: (key: string, source: VmReconcileSource) => Promise<T>,
@@ -629,7 +625,25 @@ export class VmReconcileSchedulingRuntime<T> {
   }
 
   triggerLive(key: string): void {
-    if (!this.dispatcher.nudgeLive(key)) this.dispatcher.remember(key);
+    this.dispatcher.nudgeLive(key);
+  }
+
+  noteUnmatchedRegistration(id: string): void {
+    this.registrations.delete(id);
+    if (this.registrations.size >= 512) this.registrations.delete(this.registrations.values().next().value!);
+    this.registrations.add(id);
+  }
+
+  timerTick(targets: { bound: string[]; unbound: string[]; liveOnly: string[]; liveBindings: Map<string, string>;
+    isLifecycleCurrent: () => boolean }, due: ReadonlySet<string>, refreshing: (key: string) => boolean): void {
+    if (!targets.isLifecycleCurrent()) return;
+    for (const [key, id] of targets.liveBindings) {
+      if (this.registrations.delete(id)) this.dispatcher.remember(key);
+    }
+    this.revisitLiveOnly(targets.liveOnly, due, refreshing);
+    const idle = new Set(targets.liveOnly);
+    this.scheduleSweep(targets.bound.filter(key => !idle.has(key)),
+      targets.unbound.filter(key => !idle.has(key)), targets.isLifecycleCurrent);
   }
 
   revisitLiveOnly(keys: readonly string[], due: ReadonlySet<string>, refreshing: (key: string) => boolean): void {
@@ -773,6 +787,7 @@ export class VmReconcileSchedulingRuntime<T> {
   resetSweep(): void { this.planner.reset(); }
 
   close(): Promise<void> {
+    this.registrations.clear();
     this.localAdmissionWait.close();
     this.planner.reset();
     return this.dispatcher.close();

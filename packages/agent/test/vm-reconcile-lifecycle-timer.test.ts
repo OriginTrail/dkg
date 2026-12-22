@@ -1,6 +1,6 @@
 import { expect, it, vi } from 'vitest';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
-import type { OperationContext } from '@origintrail-official/dkg-core';
+import { createOperationContext, type OperationContext } from '@origintrail-official/dkg-core';
 import { VmRefreshQueue } from '../src/vm-refresh.js';
 import { DKGAgent } from '../src/index.js';
 import { DKGAgentBase } from '../src/dkg-agent-base.js';
@@ -94,6 +94,39 @@ it.each([false, true])('runs lifecycle startup and later interval admissions wit
     Object.defineProperty(DKGAgentBase, 'VM_RECONCILE_SWEEP_INTERVAL_MS', interval);
     vi.restoreAllMocks();
   }
+});
+
+it('reconciles a registration seen before binding, then advances its watermark after confirmation', async () => {
+  const chain = new MockChainAdapter();
+  let head = 100;
+  Object.assign(chain, { getBlockNumber: async () => head, getContextGraphKCCount: async () => 1n });
+  const agent = await DKGAgent.create({ name: 'EarlyRegistration', chainAdapter: chain, rfc64CatalogActivation: { enabled: false } });
+  const state = agent as unknown as TimerInternals;
+  const sub = { subscribed: true, syncMode: 'on-demand' as const, synced: false, lastReconciledOrdinal: 0 };
+  state.subscribedContextGraphs.clear();
+  state.subscribedContextGraphs.set('ui', sub);
+  vi.spyOn(agent, 'canReadContextGraph').mockResolvedValue(true);
+  const ordinal = vi.spyOn(agent, 'reconcileChainOrdinal').mockResolvedValue({ status: 'reconciled', blockNumber: 100 });
+  const execute = vi.spyOn(agent, 'executeVmReconcileForCg');
+  const runtime = agent.ensureVmReconcileScheduling();
+  const tick = async () => { state.scheduleVmReconcileSweep(); await runtime.waitForIdle(); };
+  try {
+    await agent.handleKARegisteredNudge('42', 1n, createOperationContext('system'));
+    await tick();
+    expect(execute).not.toHaveBeenCalled();
+    agent.bindSubscriptionOnChainId('ui', sub, '42');
+    await tick();
+    expect(ordinal).toHaveBeenCalledOnce();
+    expect(await execute.mock.results[0]!.value).toMatchObject({
+      unresolvedOrdinals: 0, headOrdinal: 1, watermarkAfter: 0,
+    });
+    head = 105;
+    await tick();
+    expect(await execute.mock.results[1]!.value).toMatchObject({ watermarkBefore: 0, watermarkAfter: 1 });
+    await tick();
+    expect(ordinal).toHaveBeenCalledOnce();
+    expect(execute.mock.calls.map(([, source]) => source)).toEqual(['live', 'live']);
+  } finally { await runtime.close(); await agent.stop(); }
 });
 
 it.each([0, 1])('keeps an on-demand graph moving until confirmation (unresolved=%i)', async unresolved => {

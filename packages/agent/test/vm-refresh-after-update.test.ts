@@ -1171,6 +1171,7 @@ describe('VM refresh worker (#2858)', () => {
     await internals.runVmRefreshesForCg(CG, CG, () => true);
     expect(fetches.calls).toHaveLength(1);
     const runtime = agent!.ensureVmReconcileScheduling();
+    const execute = vi.spyOn(agent!, 'executeVmReconcileForCg');
     const timer = internals as RefreshInternals & { scheduleVmReconcileSweep(): void };
     const tick = async () => {
       timer.scheduleVmReconcileSweep();
@@ -1180,8 +1181,10 @@ describe('VM refresh worker (#2858)', () => {
     transport.peerHasCurrent = true;
     await tick();
     expect(fetches.calls).toHaveLength(1);
+    expect(execute).not.toHaveBeenCalled();
     vi.setSystemTime(Date.now() + 60_000);
     await tick();
+    expect(execute.mock.calls.map(([key, source]) => [key, source])).toEqual([[CG, 'live']]);
     expect(fetches.calls).toHaveLength(2);
     expect(await localRootHex(internals.store, kas[0]!.ual)).toBe(ethers.hexlify(rootB));
     expect(internals.vmRefreshQueue.size).toBe(0);
