@@ -1,3 +1,4 @@
+import { getEventListeners } from 'node:events';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
   MessageStreamPool,
@@ -869,9 +870,11 @@ describe('MessageStreamPool', () => {
       idleTimeoutMs: 0,
     });
 
+    const signal = new AbortController().signal;
     await expect(
-      pool.send(PEER_A, new TextEncoder().encode('unreachable')),
+      pool.send(PEER_A, new TextEncoder().encode('unreachable'), { signal }),
     ).rejects.toThrow(/dial rejected/);
+    expect(getEventListeners(signal, 'abort')).toHaveLength(0);
     expect(wrongPeerNewStream).not.toHaveBeenCalled();
     expect(closedNewStream).not.toHaveBeenCalled();
 

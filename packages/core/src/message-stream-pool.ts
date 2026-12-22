@@ -80,6 +80,7 @@ import {
   type DecodedFrame,
 } from './message-frame.js';
 import type { DKGNode } from './node.js';
+import { composeAbortSignalsScoped } from './scoped-abort-signals.js';
 import { trackPhysical } from './physical-work.js';
 
 /** Protocol id for the pooled, framed transport. */
@@ -464,25 +465,22 @@ export class MessageStreamPool {
       return;
     }
 
-    // Race the shared open against this caller's signal. Codex PR
-    // #560 round 4: `getOrOpenPeer` is shared infrastructure that
-    // doesn't observe per-caller cancellation (otherwise one caller's
-    // timeout would abort the dial for everyone). To let an aborting
-    // caller reject immediately, we race the open against an abort-signal-driven
-    // promise. The dial itself continues for the other waiters.
+    // One caller may stop waiting while the shared dial continues for others.
     let state: PerPeerState;
     try {
       const openPromise = trackPhysical(this.getOrOpenPeer(peerIdStr));
       if (req.signal) {
+        let onAbort: (() => void) | undefined;
         const abortPromise = new Promise<never>((_, rej) => {
           if (req.signal!.aborted) {
             rej(new Error('request aborted'));
             return;
           }
-          const onAbort = (): void => rej(new Error('request aborted'));
+          onAbort = () => rej(new Error('request aborted'));
           req.signal!.addEventListener('abort', onAbort, { once: true });
         });
-        state = await Promise.race([openPromise, abortPromise]);
+        try { state = await Promise.race([openPromise, abortPromise]); }
+        finally { if (onAbort) req.signal.removeEventListener('abort', onAbort); }
       } else {
         state = await openPromise;
       }
@@ -710,15 +708,15 @@ export class MessageStreamPool {
   ): Promise<PerPeerState> {
     // A shared open belongs to the pool. Individual sends can stop waiting
     // without interrupting other users of the same negotiation.
-    const signal = this.node.stopSignal
-      ? AbortSignal.any([this.node.stopSignal, this.openingLifetime.signal])
-      : this.openingLifetime.signal;
-    signal.throwIfAborted();
+    this.node.stopSignal?.throwIfAborted();
+    this.openingLifetime.signal.throwIfAborted();
     const existing = this.peers.get(peerIdStr);
     if (existing && !existing.closed) return existing;
     const pending = this.openLocks.get(peerIdStr);
     if (pending) return pending;
 
+    const scope = composeAbortSignalsScoped(this.openingLifetime.signal, this.node.stopSignal);
+    const signal = scope.signal!;
     const opening = (async (): Promise<PerPeerState> => {
       // Cold-peer priming. The pool dials the wire variant directly
       // via `dialProtocol`, which consults libp2p's peerStore for
@@ -798,6 +796,7 @@ export class MessageStreamPool {
       const state = await opening;
       return state;
     } finally {
+      scope.dispose();
       // Only delete if we're still the registered open — close()
       // already cleared the map and a new caller might have
       // registered a fresh open in the interim. Idempotent delete
