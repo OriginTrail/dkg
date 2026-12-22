@@ -8,6 +8,7 @@ import type { Rfc64FinalizedPrivatePlacementRepairV1, Rfc64PrivatePlacementFailu
 import { resetPrivatePlacementFailureStateV1, summarizePrivatePlacementFailuresV1, type PrivatePlacementFailureStateV1 } from '../rfc64/private-placement-failure-state-v1.js';
 import { isFinalizedPlacementWarmingV1, finalizedPlacementAuthorityObservationV1, readFinalizedPlacementAuthorityV1, resolveFinalizedPlacementAdmissionDecisionV1, type FinalizedPlacementAdmissionDecisionV1, type FinalizedPlacementAuthorityV1 } from './finalized-placement-decision.js';
 import { FinalizedPrivateRepairRetryV1 } from './finalized-private-repair-retry.js';
+import { submitConfirmedPlacement } from './confirmed-placement-repair.js';
 import { finalizedPrivateRepairKeyV1 } from './finalized-private-placement-key.js';
 import type { CatalogPlacementTimingV1, CatalogPlacementAttemptV1, CatalogPlacementWaiterObserverV1, FinalizedPrivatePlacementQueueStatusV1 } from './catalog-placement-timing.js';
 import type { FullCatalogParkingV1 } from './full-catalog-parking.js';
@@ -33,10 +34,33 @@ interface GraphLane {
   readonly id: ContextGraphIdV1;
   readonly entries: Set<RetryEntry>;
   revision?: string;
-  /** Earliest restored deadline in the last successful listing, independent of live waiters. */
-  restartWakeAtMs?: number;
-  retryingListing?: boolean;
 }
+
+/** Restored timers are independent of the graph's authority and of active waiters. */
+class RestoredPlacementWakes {
+  readonly #byGraph = new Map<string, { at: number; retrying: boolean }>();
+
+  clear(): void { this.#byGraph.clear(); }
+  forget(graph: string): void { this.#byGraph.delete(graph); }
+  record(graph: string, at: number): void {
+    if (at < (this.#byGraph.get(graph)?.at ?? Infinity)) this.#byGraph.set(graph, { at, retrying: false });
+  }
+
+  earliest(now: number, failed: boolean, retryAt: number, periodic: boolean): number {
+    let earliest = Infinity;
+    for (const [id, wake] of this.#byGraph) {
+      if (failed && wake.at <= now) {
+        // With polling disabled allow one retry of a failed restored listing.
+        if (wake.retrying && !periodic) { this.forget(id); continue; }
+        wake.at = retryAt;
+        wake.retrying = true;
+      }
+      earliest = Math.min(earliest, wake.at);
+    }
+    return earliest;
+  }
+}
+
 /** GH#3134 — one graph's authority as a pass read it since its last await. */
 interface GraphRead {
   readonly authority: FinalizedPlacementAuthorityV1;
@@ -84,13 +108,15 @@ function refused(observer?: CatalogPlacementWaiterObserverV1): Rfc64FinalizedPri
   return Object.freeze({ accepted: false, whenAttempted: Promise.resolve() });
 }
 
-/** A lazy run and durable reset obligations. The projection owner controls admission. */
+/** A lazy run. Closing admission also fences requests before the first run exists. */
 export class FinalizedPrivatePlacementOwnerV1 {
   readonly #pendingResets = new Set<string>();
   #run?: PrivatePlacementRun;
+  #accepting = true;
+  start(): void { this.#accepting = true; }
   constructor(
     private readonly dependencies: Dependencies,
-    private readonly options: Pick<Options, 'timing' | 'fullCatalogs'> & { accepting: () => boolean },
+    private readonly options: Pick<Options, 'timing' | 'fullCatalogs'>,
     private readonly interval: () => number,
   ) {}
 
@@ -102,14 +128,14 @@ export class FinalizedPrivatePlacementOwnerV1 {
   get running(): boolean { return this.#run?.running ?? false; }
   get retryIntervalMs(): number | undefined { return this.#run?.retryIntervalMs; }
   refresh(ctx: OperationContext, interval: number): void {
-    if (this.options.accepting()) this.#ensure(ctx, interval).requestPass();
+    if (this.#accepting) this.#ensure(ctx, interval).requestPass();
   }
   request(ctx: OperationContext, repair: Rfc64FinalizedPrivatePlacementRepairV1, observer?: CatalogPlacementWaiterObserverV1) {
     this.options.timing().owed(finalizedPrivateRepairKeyV1(repair));
-    return this.options.accepting() ? this.#ensure(ctx).request(repair, observer) : refused(observer);
+    return this.#accepting ? this.#ensure(ctx).request(repair, observer) : refused(observer);
   }
   retryFailed(ctx: OperationContext): number {
-    if (!this.options.accepting()) throw new Error('Catalog repair owner is closed');
+    if (!this.#accepting) throw new Error('Catalog repair owner is closed');
     return this.#ensure(ctx).retryFailed();
   }
   observeLaneAvailability(id: string): void { this.#run?.observeLaneAvailability(id); }
@@ -118,6 +144,7 @@ export class FinalizedPrivatePlacementOwnerV1 {
   }
   whenIdle(): Promise<void> { return this.#run?.whenIdle() ?? Promise.resolve(); }
   closeAdmission(): void {
+    this.#accepting = false;
     this.#run?.closeAdmission();
   }
   async close(): Promise<void> {
@@ -132,6 +159,7 @@ class PrivatePlacementRun {
   readonly #dependencies: Dependencies;
   readonly #options: Options;
   readonly #retries = new Map<string, RetryEntry>();
+  readonly #wakes = new RestoredPlacementWakes();
   readonly #lanes = new Map<string, GraphLane>();
   readonly #waiters = new FinalizedPrivatePlacementWaitersV1();
   readonly #pendingResets: Set<string>;
@@ -257,6 +285,7 @@ class PrivatePlacementRun {
     } finally {
       this.#retries.clear();
       this.#lanes.clear();
+      this.#wakes.clear();
     }
   }
 
@@ -264,9 +293,8 @@ class PrivatePlacementRun {
     currentKeys = new Set(queued.map(row => row.key)), arrivingGraphs = new Set<string>()): void {
     for (const { repair, key } of queued) this.#entry(repair, key);
     for (const key of this.#retries.keys()) if (!currentKeys.has(key)) this.#forget(key, true);
+    this.#wakes.clear();
     for (const [graph, lane] of this.#lanes) {
-      lane.restartWakeAtMs = undefined;
-      lane.retryingListing = false;
       if (lane.entries.size === 0 && !arrivingGraphs.has(graph)) this.#lanes.delete(graph);
     }
     for (const graph of this.#pendingResets) if (!this.#lanes.has(graph)) this.#pendingResets.delete(graph);
@@ -311,7 +339,7 @@ class PrivatePlacementRun {
       return false;
     }
     // An obsolete deadline must not wake a lane whose reset is pending.
-    lane.restartWakeAtMs = undefined;
+    this.#wakes.forget(lane.id);
     this.#applyPendingResets([lane.id], lane.entries);
     // Publish the graph transition only after the complete durable batch commits.
     lane.revision = revision;
@@ -388,7 +416,7 @@ class PrivatePlacementRun {
     if (read.blocked) return BLOCKED;
     const lane = this.#lanes.get(contextGraphId)!;
     if (read.authority.status === 'unavailable' && this.#pendingResets.has(lane.id)) {
-      lane.restartWakeAtMs = undefined;
+      this.#wakes.forget(lane.id);
       this.#releaseLaneWaiters(lane, inFlightKey);
       // Until the next await nothing reads differently or adds a waiter.
       read.blocked = true;
@@ -451,24 +479,23 @@ class PrivatePlacementRun {
       if (scheduling.kind === 'defer') { this.#waiters.release(key); continue; }
       if (scheduling.kind === 'cooldown') {
         if (scheduling.unattendedWakeAtMs !== null) {
-          const graph = this.#lanes.get(repair.contextGraphId)!;
-          graph.restartWakeAtMs = Math.min(graph.restartWakeAtMs ?? Infinity, scheduling.unattendedWakeAtMs);
+          this.#wakes.record(repair.contextGraphId, scheduling.unattendedWakeAtMs);
         }
         timing.cooldownSkipped(); this.#waiters.cooldownSkipped(key); continue;
       }
       const attemptGeneration = entry.retry.generation;
-      const placement = timing.admit(key);
-      let admitted = true;
-      try {
-        // No await separates the reconciled authority from admission.
+      const submission = submitConfirmedPlacement(timing, key, attempt => {
         if (lane.decision.status === 'inactive') throw new CatalogRepairLaneInactiveErrorV1();
         if (lane.decision.status === 'unavailable') throw lane.decision.error;
-        const completion = withDefaultStoreWorkPriority('background', () =>
-          this.#dependencies.repairFinalizedPrivatePlacement(repair, placement.attempt));
-        if (!completion) {
-          admitted = false;
-          continue;
-        }
+        return withDefaultStoreWorkPriority('background', () =>
+          this.#dependencies.repairFinalizedPrivatePlacement(repair, attempt));
+      });
+      if (submission.kind === 'refused') {
+        this.#waiters.release(key);
+        continue;
+      }
+      const { placement, completion } = submission;
+      try {
         await completion;
         placement.end('completed');
         this.#forget(key);
@@ -496,7 +523,7 @@ class PrivatePlacementRun {
             'Private placement failure history could not persist; owed work is retained'), entry); }
         }
         if (!capacityOwned) this.#warnFailure(error, entry);
-      } finally { pass.graphs.clear(); this.#waiters.release(key, admitted ? placement : undefined); }
+      } finally { pass.graphs.clear(); this.#waiters.release(key, placement); }
     }
   }
 
@@ -505,21 +532,7 @@ class PrivatePlacementRun {
     if (this.closed) return;
     const now = Date.now();
     const retryAt = now + (this.#options.retryIntervalMs || 5_000);
-    let earliest = Infinity;
-    for (const lane of this.#lanes.values()) {
-      if (lane.restartWakeAtMs === undefined) continue;
-      if (failed && lane.restartWakeAtMs <= now) {
-        // Without periodic retries a restored wake gets one extra listing.
-        // The durable deadline remains due for an explicit refresh after that.
-        if (lane.retryingListing && !this.#options.retryIntervalMs) {
-          lane.restartWakeAtMs = undefined;
-          continue;
-        }
-        lane.restartWakeAtMs = retryAt;
-        lane.retryingListing = true;
-      }
-      earliest = Math.min(earliest, lane.restartWakeAtMs);
-    }
+    let earliest = this.#wakes.earliest(now, failed, retryAt, this.#options.retryIntervalMs > 0);
     for (const key of this.#waiters.keys()) {
       const due = this.#retries.get(key)?.retry.nextAttemptAtMs ?? now;
       earliest = Math.min(earliest, failed ? Math.max(retryAt, due) : due);

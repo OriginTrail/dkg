@@ -589,7 +589,9 @@ it('keeps a second graph’s restored wake when the earlier graph cannot reset',
   f.failWrites(true);
   f.setActive(false); f.owner.observeLaneAvailability(graph);
   f.setActive(true); f.owner.observeLaneAvailability(graph);
+  f.list.mockRejectedValueOnce(new Error('temporary queue failure'));
   await vi.advanceTimersByTimeAsync(899);
+  expect(f.list).toHaveBeenCalledTimes(2);
   expect(f.attempt).not.toHaveBeenCalled();
   await vi.advanceTimersByTimeAsync(1);
   await f.owner.whenIdle();

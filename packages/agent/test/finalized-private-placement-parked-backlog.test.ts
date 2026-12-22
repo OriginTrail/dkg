@@ -171,10 +171,19 @@ describe('a supervisor pass over a parked backlog', () => {
         firstFailedAtMs: Date.now(), lastFailedAtMs: Date.now(), nextAttemptAtMs: Date.now() + 5_000, parked: false };
       n.failures.set(key, saved);
       await n.pass();
+      const observer = { cooldownSkipped: vi.fn(), released: vi.fn() };
+      const waiter = n.owner.requestFinalizedPrivate({ ctx, repair: n.state.markers[0]!, observer });
+      expect(waiter.accepted).toBe(true);
       n.state.unavailable = new SwmCatalogAuthorityNotReady('policy-not-accepted');
       await vi.advanceTimersByTimeAsync(6_000);
+      await waiter.whenAttempted;
+      expect(observer.released).toHaveBeenCalledTimes(1);
+      expect(observer.released.mock.calls[0]?.[0]?.record).toBeUndefined();
       await n.owner.whenIdle();
-      expect(n.state.listings).toBe(2);
+      // Initial listing, waiter admission, and one restored deadline.
+      expect(n.state.listings).toBe(3);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(n.state.listings).toBe(3);
       expect(n.calls.place).not.toHaveBeenCalled();
       expect(n.failures.get(key)).toEqual(saved);
       n.state.unavailable = undefined;
@@ -184,7 +193,7 @@ describe('a supervisor pass over a parked backlog', () => {
       expect(n.calls.place).toHaveBeenCalledOnce();
       expect(n.failures.get(key)?.consecutiveFailures).toBe(2);
       await vi.advanceTimersByTimeAsync(20_000);
-      expect(n.state.listings).toBe(3);
+      expect(n.state.listings).toBe(4);
       await n.owner.close();
     } finally { vi.useRealTimers(); }
   });

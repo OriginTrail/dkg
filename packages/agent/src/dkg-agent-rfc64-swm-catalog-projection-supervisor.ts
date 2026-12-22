@@ -169,7 +169,7 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
     const timing = dependencies.placementTiming ?? (() => catalogPlacementTimingV1(this));
     this.#fullCatalogs = new FullCatalogParkingV1(dependencies);
     this.#privatePlacement = new FinalizedPrivatePlacementOwnerV1(dependencies,
-      { timing, fullCatalogs: this.#fullCatalogs, accepting: () => this.#phase === 'open' },
+      { timing, fullCatalogs: this.#fullCatalogs },
       () => dependencies.resolvePartition()?.retryIntervalMs ?? DEFAULT_PROJECTION_RETRY_INTERVAL_MS_V1);
   }
 
@@ -192,6 +192,7 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
     if (this.#phase === 'closing' || this.#phase === 'draining-observers') return;
     this.#closing = undefined;
     this.#phase = 'open';
+    this.#privatePlacement.start();
     this.refresh(ctx);
   }
 
