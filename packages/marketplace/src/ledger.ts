@@ -152,6 +152,8 @@ interface CallState {
 
 const isOpen = (state: ReceiptState) => state === 'served' || state === 'sent';
 
+const budgetKey = (subscriptionId: string, budgetIndex: number) => `${subscriptionId}:${budgetIndex}`;
+
 /**
  * Read errors for which the journal stays where it is and the load fails: those that may pass (the disk, or too
  * many open files), and a permission the operator can restore, whose journal still holds the epoch's receipts.
@@ -169,6 +171,12 @@ export class SellerLedger {
   private readonly nonces = new Map<string, Map<string, string>>();
   /** subscription id and budget index => the value of its receipts served or sent. */
   private readonly open = new Map<string, bigint>();
+  /**
+   * request digest => a call being served, at the most it may cost. In memory alone: a call that a stop cuts short has
+   * no receipt, and owes nothing.
+   */
+  private readonly serving = new Map<string, { budget: string; value: bigint }>();
+  private landed = 0;
 
   constructor(dir: string, private readonly log?: (message: string) => void) {
     this.journal = new Journal(join(dir, 'seller-ledger.jsonl'));
@@ -228,7 +236,23 @@ export class SellerLedger {
 
   /** The value of a budget's receipts that have not landed, nor been refused or missed. */
   unlanded(subscriptionId: string, budgetIndex: number): bigint {
-    return this.open.get(`${subscriptionId}:${budgetIndex}`) ?? 0n;
+    return this.open.get(budgetKey(subscriptionId, budgetIndex)) ?? 0n;
+  }
+
+  /**
+   * Goes up when receipts are recorded as landed, and no longer count as owed. A balance read from the chain while it
+   * went up may not have them either.
+   */
+  get landings(): number {
+    return this.landed;
+  }
+
+  /** What a budget's calls may still take of it: its receipts not landed, and the most its calls being served may cost. */
+  owed(subscriptionId: string, budgetIndex: number): bigint {
+    const budget = budgetKey(subscriptionId, budgetIndex);
+    let owed = this.open.get(budget) ?? 0n;
+    for (const call of this.serving.values()) if (call.budget === budget) owed += call.value;
+    return owed;
   }
 
   /** The calls in `state`, of `epoch` or of every epoch. */
@@ -308,6 +332,17 @@ export class SellerLedger {
 
   // -------------------------------------------------------------- writes
 
+  /** Count a call being served at `value`, the most it may cost, until its receipt is recorded or it is let go (`letGo`). */
+  hold(requestDigest: string, subscriptionId: string, budgetIndex: number, value: bigint): void {
+    this.serving.set(requestDigest, { budget: budgetKey(subscriptionId, budgetIndex), value });
+  }
+
+  /** A call no longer served: what it still held is given back. */
+  letGo(requestDigest: string): void {
+    this.serving.delete(requestDigest);
+  }
+
+  /** A call served, with its receipt, whose value counts from then in place of what the call held. */
   async recordServed(call: ServedCall): Promise<void> {
     await this.write({ type: 'served', ...call });
   }
@@ -398,6 +433,8 @@ export class SellerLedger {
         const index = this.nonces.get(call.subscriptionId) ?? new Map<string, string>();
         index.set(call.request.nonce, call.requestDigest);
         this.nonces.set(call.subscriptionId, index);
+        // In one step, so a check of the budget meanwhile counts the call once: at what it held, or at its receipt's value.
+        this.letGo(call.requestDigest);
         this.addOpen(call, 1n);
         return;
       }
@@ -412,6 +449,7 @@ export class SellerLedger {
         this.batches.get(entry.batchId)?.hashes.push(entry.hash);
         return;
       case 'landed': {
+        this.landed++;
         const batch = entry.batchId ? this.batches.get(entry.batchId) : undefined;
         if (batch) {
           batch.state = 'landed';
@@ -467,7 +505,7 @@ export class SellerLedger {
   }
 
   private addOpen(call: ServedCall, sign: bigint): void {
-    const key = `${call.subscriptionId}:${call.budgetIndex}`;
+    const key = budgetKey(call.subscriptionId, call.budgetIndex);
     this.open.set(key, (this.open.get(key) ?? 0n) + sign * BigInt(call.receipt.valueWei));
   }
 }

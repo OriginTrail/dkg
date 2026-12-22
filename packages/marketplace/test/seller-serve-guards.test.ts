@@ -34,6 +34,7 @@ import {
   type Completion,
   type Connector,
   type InferenceBody,
+  type SellerDeps,
   type ServeAnswer,
   type ServeResponse,
 } from '../src/index.js';
@@ -83,12 +84,13 @@ const connector: Connector = {
   },
 };
 
-function sellerWith(): Seller {
+function sellerWith(over: Partial<SellerDeps> = {}): Seller {
   return new Seller({
     chain, dir, signer: SELLER.address, peerId: 'seller-peer', stopServingSeconds: 180, tickSeconds: 300,
     services: [{
       model: MODEL, serviceId: A, pricePerUnit: PRICE, capacity: null, provenance: 'upstream-claimed', connector, backendTimeoutMs: BACKEND_TIMEOUT_MS,
     }],
+    ...over,
   });
 }
 
@@ -106,15 +108,15 @@ function wire(request: ServiceRequest, body: InferenceBody = BODY) {
 
 const codeOf = (r: ServeResponse) => (r.ok ? 'ok' : r.code);
 
-/**
- * Counts the calls that have reached their subscription's lock, where a call waits for the calls before it: the
- * point a test holds a later call at.
- */
-function lockEntries(of: Seller): () => number {
+/** Counts the calls that have reached the lock of nonce 0, where a call waits for one before it with the same nonce. */
+function nonceEntries(of: Seller): () => number {
   const lock = (of as unknown as { lock: { run: (key: string, fn: () => Promise<unknown>) => Promise<unknown> } }).lock;
   const run = vi.spyOn(lock, 'run');
-  return () => run.mock.calls.filter(([key]) => key === subscriptionId).length;
+  return () => run.mock.calls.filter(([key]) => key === `${subscriptionId}:0`).length;
 }
+
+/** The calls that wait for a place on their budget, where a call waits for those before it. */
+const waitingOf = (of: Seller) => (of as unknown as { serving: { places: { waiting: number } } }).serving.places.waiting;
 
 /** Wait until `done`, for 5 seconds at most: the calls write and sync files on the way. */
 async function until(done: () => boolean): Promise<void> {
@@ -172,18 +174,20 @@ describe('a request near its expiry', () => {
   });
 
   it('is checked again after it waited for the calls before it on its subscription', async () => {
+    seller = sellerWith({ parallelCalls: 1 });
+    await seller.load();
+    await seller.tick();
     const now = startsAt + clock;
     let release!: () => void;
     backend.hold = new Promise<void>((resolve) => { release = resolve; });
     let entered = false;
     backend.entered = () => { entered = true; };
     backend.takes = 20;
-    const entries = lockEntries(seller);
     const first = seller.serve(wire(await requestFor({ nonce: 0n })), BUYER_PEER);
     await until(() => entered);
     // Taken while the first runs: 30 seconds left then, 10 once the first is done.
     const second = seller.serve(wire(await requestFor({ nonce: 1n, expiry: now + 30 })), BUYER_PEER);
-    await until(() => entries() === 2);
+    await until(() => waitingOf(seller) === 1);
     await new Promise((resolve) => setImmediate(resolve));
     release();
     expect(codeOf(await first)).toBe('ok');
@@ -214,7 +218,7 @@ describe('a repeat of a call served', () => {
     backend.hold = new Promise<void>((resolve) => { release = resolve; });
     let entered = false;
     backend.entered = () => { entered = true; };
-    const entries = lockEntries(seller);
+    const entries = nonceEntries(seller);
     const first = seller.serve(wire(request), BUYER_PEER);
     await until(() => entered);
     const retry = seller.serve(wire(request), BUYER_PEER);

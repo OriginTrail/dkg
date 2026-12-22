@@ -10,6 +10,7 @@ import { CALL_LIMITS, catalogQueryServiceIdOf } from './calls.js';
 import { MAX_TOKENS_FIELDS, type ConnectorSettings } from './connector.js';
 import { DEFAULT_LANDING, type LandingSettings } from './landing.js';
 import { serviceIdOf } from './offers.js';
+import { DEFAULT_PARALLEL_CALLS, MAX_PARALLEL_CALLS } from './places.js';
 import { DEFAULT_STOP_SERVING_SECONDS } from './seller.js';
 import { DEFAULT_CALL_CAPACITY, MAX_CALL_TIMEOUT_MS } from './seller-call.js';
 
@@ -26,6 +27,8 @@ export interface MarketplaceConfig {
   prefundLeadMinutes?: number;
   /** How often the buyer's job runs. Default 300. */
   tickSeconds?: number;
+  /** How many of the node's calls run at once on one service's budget, from 1 to 16; more wait their turn. Default 4. */
+  parallelCalls?: number;
   /**
    * The Marketplace Context Graph, where sellers share their offers and buyers read them. A graph that admits every
    * node: registered on chain as public, or in its owner's wallet namespace (`0x<owner>/<name>`), whose owner's
@@ -90,6 +93,12 @@ export interface SellerConfig {
   stopServingSeconds?: number;
   /** How often the seller checks its gate, shares its offers and lands, from the epoch's start. Default 300. */
   tickSeconds?: number;
+  /**
+   * How many calls of one subscription run at once for a service, from 1 to 16, said in its quotes. Default 4. A
+   * service that states a `capacity` keeps one place of it for its other buyers, and one on llama.cpp that states none
+   * runs one call at a time.
+   */
+  parallelCalls?: number;
   /** The landing loop; each setting has its default. */
   landing?: LandingConfig;
 }
@@ -226,6 +235,7 @@ export interface ResolvedSellerConfig {
   calls: ResolvedSellerCall[];
   stopServingSeconds: number;
   tickSeconds: number;
+  parallelCalls: number;
   landing: LandingSettings;
 }
 
@@ -234,6 +244,7 @@ export interface ResolvedMarketplaceConfig {
   buyerWallet: string;
   prefundLeadSeconds: number;
   tickSeconds: number;
+  parallelCalls: number;
 }
 
 export const DEFAULT_PREFUND_LEAD_MINUTES = 120;
@@ -265,7 +276,15 @@ export function resolveMarketplaceConfig(
     buyerWallet: ethers.getAddress(buyer),
     prefundLeadSeconds: Math.round(lead * 60),
     tickSeconds: tick,
+    parallelCalls: parallelCallsFrom(config?.parallelCalls, 'marketplace.parallelCalls'),
   };
+}
+
+/** A `parallelCalls` setting with its default. */
+function parallelCallsFrom(value: number | undefined, at: string): number {
+  const calls = value ?? DEFAULT_PARALLEL_CALLS;
+  if (!Number.isSafeInteger(calls) || calls < 1 || calls > MAX_PARALLEL_CALLS) throw new Error(`${at} must be a whole number from 1 to ${MAX_PARALLEL_CALLS}`);
+  return calls;
 }
 
 const UINT96_MAX = (1n << 96n) - 1n;
@@ -339,7 +358,10 @@ export function resolveSellerConfig(config: MarketplaceConfig | undefined): Reso
   if (!Number.isInteger(stop) || stop < 0) throw new Error('marketplace.seller.stopServingSeconds must be a whole number of seconds');
   const tick = seller.tickSeconds ?? DEFAULT_TICK_SECONDS;
   if (!Number.isInteger(tick) || tick < 1) throw new Error('marketplace.seller.tickSeconds must be a positive integer');
-  return { contextGraphId: config?.contextGraphId, services, calls, stopServingSeconds: stop, tickSeconds: tick, landing: resolveLanding(seller.landing) };
+  return {
+    contextGraphId: config?.contextGraphId, services, calls, stopServingSeconds: stop, tickSeconds: tick,
+    parallelCalls: parallelCallsFrom(seller.parallelCalls, 'marketplace.seller.parallelCalls'), landing: resolveLanding(seller.landing),
+  };
 }
 
 /**

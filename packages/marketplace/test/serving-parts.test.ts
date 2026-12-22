@@ -328,7 +328,7 @@ describe("the seller's settings", () => {
     expect(resolveSellerConfig(undefined)).toBeNull();
     expect(resolveSellerConfig({ seller: { services: [service] } })).toBeNull();
     expect(resolveSellerConfig({ contextGraphId: 'cg', seller: { enabled: true, services: [service] } })).toEqual({
-      contextGraphId: 'cg', stopServingSeconds: 180, tickSeconds: 300, landing: DEFAULT_LANDING,
+      contextGraphId: 'cg', stopServingSeconds: 180, tickSeconds: 300, parallelCalls: 4, landing: DEFAULT_LANDING,
       // A llama.cpp backend takes no tool calls unless the settings say it does.
       services: [{ model: 'urn:test:model:a', serviceId: serviceIdOf('urn:test:model:a'), pricePerUnit: 1000n, capacity: null, provenance: 'weights-pinned', tools: false, backend: service.backend }],
       calls: [],

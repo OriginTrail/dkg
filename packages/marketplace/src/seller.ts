@@ -38,9 +38,11 @@
  *   back; if that write fails, the answer is an error and no result. A repeat
  *   of a call already served
  *   gets the stored answer, but only from the peer it was served to: once its
- *   receipt lands, the request and its signature are public. Calls on one
- *   subscription run one at a time, so a nonce is claimed once and a budget's
- *   check counts every call before it.
+ *   receipt lands, the request and its signature are public. Several calls of
+ *   one subscription run at once, as many for a service as its quotes say. A
+ *   nonce is claimed by one call at a time, and each call holds the most it may
+ *   cost of its budget while it runs, so a budget's check counts every call
+ *   before it (seller-serving.ts).
  * - **No backend work it is not paid for.** A request is taken only while its
  *   backend's longest answer, and the receipt after it, still come before the
  *   request expires, checked again after any wait for the calls before it; a
@@ -96,6 +98,7 @@ import { ServiceBackend } from './seller-backend.js';
 import { inputUnitsBound } from './seller-bounds.js';
 import { CallServices, type CallServeAnswer, type SellerCallService, type SellerCallSetting } from './seller-call.js';
 import { answerOf, minBig, resultOf } from './seller-results.js';
+import { ServingCalls } from './seller-serving.js';
 import {
   PEER_LIMITS,
   WireError,
@@ -193,6 +196,8 @@ export interface SellerDeps {
   wallets?: readonly string[];
   stopServingSeconds: number;
   tickSeconds: number;
+  /** How many calls of one subscription run at once for a service, at most; `DEFAULT_PARALLEL_CALLS` otherwise. */
+  parallelCalls?: number;
   /** The landing loop's settings; the defaults otherwise. */
   landing?: LandingSettings;
   /** Where the offers are published: the Marketplace Context Graph's Verifiable Memory. Without it, none are. */
@@ -219,6 +224,7 @@ export class Seller {
   lastLanding: LandingReport | undefined;
   readonly landing: LandingSettings;
   private readonly lock = new KeyedLock();
+  private readonly serving: ServingCalls;
   private readonly prices: SellerPrices;
   private identityId = 0n;
   private open = false;
@@ -252,6 +258,7 @@ export class Seller {
     ]));
     this.landing = deps.landing ?? DEFAULT_LANDING;
     this.ledger = new SellerLedger(deps.dir, deps.log);
+    this.serving = new ServingCalls(deps.chain, this.ledger, deps.parallelCalls);
     this.lander = new Lander({
       chain: deps.chain, ledger: this.ledger, settings: this.landing, ...(deps.log ? { log: deps.log } : {}),
       invalidateSubscription: id => this.subscriptions.delete(id.toLowerCase()),
@@ -423,11 +430,11 @@ export class Seller {
     for (const id of services) {
       const s = this.services.get(id);
       const c = this.calls.definitionOf(id) ? this.calls.services.get(id) : undefined;
-      if (c) offers.push({ serviceId: c.serviceId, pricePerUnit: (await this.prices.at(c, times.epoch)).toString(), available, capacity: c.capacity });
+      if (c) offers.push({ serviceId: c.serviceId, pricePerUnit: (await this.prices.at(c, times.epoch)).toString(), available, capacity: c.capacity, parallelCalls: this.serving.parallelCallsFor(c) });
       if (!s) continue;
       offers.push({
         serviceId: s.serviceId, pricePerUnit: (await this.prices.at(s, times.epoch)).toString(), available: available && this.offers?.states.serves(id) !== false, capacity: s.capacity,
-        ...(this.backendFor(s).takesTools ? { tools: true as const } : {}),
+        parallelCalls: this.serving.parallelCallsFor(s), ...(this.backendFor(s).takesTools ? { tools: true as const } : {}),
       });
     }
     return { seller: this.identityId.toString(), epoch: times.epoch, offers };
@@ -521,30 +528,32 @@ export class Seller {
       const end = await chain.grantEnd(subscription.accountId, subscription.buyer, subscription.grantNonce);
       if (request.issuedAt >= end) return refusal('GrantEnded');
     }
-    // One call at a time per subscription: its nonces are one set, whatever the budget.
-    return this.lock.run(request.subscriptionId, async () => {
+    // One call at a time per nonce: calls with nonces of their own run at once.
+    return this.lock.run(`${request.subscriptionId}:${request.nonce}`, async () => {
       // A repeat that came while the call it repeats was served gets its answer too.
       const repeated = this.repeatOf(domain, request, requestDigest, call.signature, from, call.body, startedAt);
       if (repeated) return repeated;
-      // 6. A nonce new to the ledger. 7. Budget left, less this seller's receipts not landed, covers the call.
+      // 6. A nonce new to the ledger. 7. A place on its budget, which covers the most it may cost beside every other call.
       if (this.ledger.nonceUsed(request.subscriptionId, request.nonce.toString())) return refusal('NonceUsed');
-      const left = await chain.budgetLeft(request.subscriptionId, budgetIndex);
-      // A call may have waited for its turn across a landing disagreement.
-      if (!this.isCurrent(entry)) return refusal('Unavailable');
-      if (left - this.ledger.unlanded(request.subscriptionId, budgetIndex) < request.maxValueWei) return refusal('BudgetExhausted');
-      // 4 again, by the time the calls before it took, on this host's clock.
-      const inTime = () => !this.expiresTooSoon(service, request, times.now + Math.ceil((Date.now() - readAt) / 1_000));
-      if (!inTime()) return refusal('Expired');
-      // 8. Units for an answer: a call service's call is one unit; a model's, more than the most its input could take.
-      const unitCap = minBig(request.maxUnits, request.maxValueWei / request.pricePerUnit);
-      if (definition) {
-        if (unitCap < 1n) return refusal('UnitsTooFew');
-        const at = { requestDigest, signature: call.signature, budgetIndex, buyer: subscription.buyer, epoch: times.epoch, from, startedAt, inTime };
-        return this.calls.serve(callService!, definition, request, inputs!, at, domain);
-      }
-      const room = unitCap - inputUnitsBound(call.body as InferenceBody);
-      if (room <= 0n) return refusal('UnitsTooFew');
-      return this.run(model!, request, call as { signature: string; body: InferenceBody }, { domain, requestDigest, budgetIndex, buyer: subscription.buyer, epoch: times.epoch, unitCap, room, from });
+      const paidBy = { requestDigest, subscriptionId: request.subscriptionId, budgetIndex, maxValueWei: request.maxValueWei };
+      return this.serving.run(paidBy, this.serving.parallelCallsFor(service), async (covered) => {
+        // A call may have waited for its place across a landing disagreement.
+        if (!this.isCurrent(entry)) return refusal('Unavailable');
+        if (!covered) return refusal('BudgetExhausted');
+        // 4 again, by the time the calls before it took, on this host's clock.
+        const inTime = () => !this.expiresTooSoon(service, request, times.now + Math.ceil((Date.now() - readAt) / 1_000));
+        if (!inTime()) return refusal('Expired');
+        // 8. Units for an answer: a call service's call is one unit; a model's, more than the most its input could take.
+        const unitCap = minBig(request.maxUnits, request.maxValueWei / request.pricePerUnit);
+        if (definition) {
+          if (unitCap < 1n) return refusal('UnitsTooFew');
+          const at = { requestDigest, signature: call.signature, budgetIndex, buyer: subscription.buyer, epoch: times.epoch, from, startedAt, inTime };
+          return this.calls.serve(callService!, definition, request, inputs!, at, domain);
+        }
+        const room = unitCap - inputUnitsBound(call.body as InferenceBody);
+        if (room <= 0n) return refusal('UnitsTooFew');
+        return this.run(model!, request, call as { signature: string; body: InferenceBody }, { domain, requestDigest, budgetIndex, buyer: subscription.buyer, epoch: times.epoch, unitCap, room, from });
+      });
     });
   }
 

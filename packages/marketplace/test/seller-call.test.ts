@@ -184,7 +184,7 @@ describe('a call service\'s quotes and offers', () => {
     await seller.callOffers!.run();
     const { epoch } = await chain.getEpochTimes();
     expect(await seller.quote({ services: [CALL] })).toEqual({
-      seller: String(seller.gate.identityId), epoch, offers: [{ serviceId: CALL, pricePerUnit: '50', available: true, capacity: 2 }],
+      seller: String(seller.gate.identityId), epoch, offers: [{ serviceId: CALL, pricePerUnit: '50', available: true, capacity: 2, parallelCalls: 1 }],
     });
     expect(published.map((p) => p.name)).toEqual([`offer-${CALL}`]);
     const offer = offerOf(published[0]!.quads);

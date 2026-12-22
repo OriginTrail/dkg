@@ -144,7 +144,7 @@ describe('an operation offered', () => {
     const seller = await ready({ offers: true });
     await seller.callOffers!.run();
     expect(seller.calls.listed()).toEqual([OP]);
-    expect((await seller.quote({ services: [OP] })).offers).toEqual([{ serviceId: OP, pricePerUnit: '70', available: true, capacity: 2 }]);
+    expect((await seller.quote({ services: [OP] })).offers).toEqual([{ serviceId: OP, pricePerUnit: '70', available: true, capacity: 2, parallelCalls: 1 }]);
     expect(offerOf(published[0]!.quads)).toMatchObject({
       serviceId: OP, kind: 'graph-operation', target: OPERATION.operationIri, definition: OPERATION, maxRows: 1_000, maxResultBytes: 65_536, timeoutMs: 30_000,
     });
