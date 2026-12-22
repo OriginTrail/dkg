@@ -32,27 +32,30 @@ function currentPeerQuery(addressMatch: string): string {
   // A legacy profile date describes only the peers listed in that copy.
   // Explicit dates are already tied to the subject and the peer across copies.
   const explicit = `SELECT ?agent ?storedPeerId ?overflow
-    (GROUP_CONCAT(?dated; SEPARATOR="") AS ?dates)
+    (GROUP_CONCAT(?dated; SEPARATOR="|") AS ?dates)
     WHERE { SELECT DISTINCT ?agent ?storedPeerId ?overflow
-      (IF(BOUND(?date), CONCAT("|D", ENCODE_FOR_URI(STR(?date))), "") AS ?dated)
+      (IF(BOUND(?date), ENCODE_FOR_URI(STR(?date)), "") AS ?dated)
       WHERE { { ${counted} } OPTIONAL {
         ?agent <${AGENT_DATED_PEER_PREDICATE}> ?date
         FILTER(?overflow = "" && STRSTARTS(STR(?date), CONCAT(STR(?storedPeerId), " ")))
       } } ORDER BY ?dated
     } GROUP BY (?agent) ?storedPeerId ?overflow`;
-  return `SELECT DISTINCT (STR(?storedPeerId) AS ?peerId) ?overflow
-    (SUBSTR(CONCAT(?dates, GROUP_CONCAT(DISTINCT ?seen; SEPARATOR="")), 2) AS ?evidence)
+  // Sort encoded lexical values across all copies. Ordering RDF date terms
+  // directly ties distinct spellings of the same instant, making otherwise
+  // equivalent subjects consume separate rows before the limit.
+  return `SELECT DISTINCT (STR(?storedPeerId) AS ?peerId) ?overflow ?dates
+    (SUBSTR(GROUP_CONCAT(DISTINCT ?seen; SEPARATOR=""), 2) AS ?legacy)
     WHERE {
       GRAPH ?copy {
-        SELECT DISTINCT ?agent ?storedPeerId ?localSeen WHERE {
+        SELECT DISTINCT ?agent ?storedPeerId (STR(?localSeen) AS ?lexical) WHERE {
           ?agent <${DKG}peerId> ?storedPeerId .
           OPTIONAL { ?agent <${DKG}lastSeen> ?localSeen }
-        } ORDER BY ?localSeen
+        } ORDER BY ?lexical
       }
       # Keep the grouped join on the right of a left join to avoid per-row rescans.
       OPTIONAL { ${explicit} }
       FILTER(BOUND(?overflow))
-      BIND(IF(?overflow = "" && BOUND(?localSeen), CONCAT("|S", ENCODE_FOR_URI(STR(?localSeen))), "") AS ?seen)
+      BIND(IF(?overflow = "" && BOUND(?lexical), CONCAT("|", ENCODE_FOR_URI(?lexical)), "") AS ?seen)
     } GROUP BY ?agent ?storedPeerId ?overflow ?dates LIMIT ${MAX_PEER_EVIDENCE_ROWS + 1}`;
 }
 
@@ -77,13 +80,14 @@ function currentPeerWindow(rows: QueryResult['bindings'], nowMs: number): Profil
     const before = peers.get(peer);
     const dates = new ProfilePeerDates(nowMs);
     let rank = before?.rank ?? '';
-    for (const item of stripQuotes(row.evidence ?? '').split('|')) {
-      const value = decodeURIComponent(item.slice(1));
-      if (item.startsWith('D')) dates.observeDatedLexical(value);
-      if (item.startsWith('S')) {
-        dates.observeSeenLexical(value);
-        if (rank < value) rank = value;
-      }
+    for (const item of stripQuotes(row.dates ?? '').split('|')) {
+      if (item) dates.observeDatedLexical(decodeURIComponent(item));
+    }
+    for (const item of stripQuotes(row.legacy ?? '').split('|')) {
+      if (!item) continue;
+      const value = decodeURIComponent(item);
+      dates.observeSeenLexical(value);
+      if (rank < value) rank = value;
     }
     const observed = Math.max(before?.observed ?? UNDATED, dates.forPeer(peer)?.ms ?? UNDATED);
     peers.set(peer, { peer, rank, observed });

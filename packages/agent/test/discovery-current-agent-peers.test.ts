@@ -223,7 +223,7 @@ describe('the peers to try for a wallet', () => {
   it('skip a row without a peer id', async () => {
     const { discovery } = await fixture([]);
     const engine = {
-      query: async () => ({ bindings: [{ evidence: 'S' + encodeURIComponent(ago(HOUR)) }, { peerId: '"peer-a"', evidence: '""' }] }),
+      query: async () => ({ bindings: [{ legacy: encodeURIComponent(ago(HOUR)) }, { peerId: '"peer-a"', legacy: '""' }] }),
     };
     const stubbed = new DiscoveryClient(engine as unknown as DKGQueryEngine);
     await expect(stubbed.findCurrentAgentPeerIds(WALLET, { limit: 8, nowMs: NOW })).resolves.toEqual(['peer-a']);
@@ -266,11 +266,11 @@ describe('the peers to try for a wallet', () => {
     const subject = root[0]!.subject;
     const history = peerProfile('peer-a', ago(3 * HOUR)).map(q => ({ ...q, graph, subject }));
     const { discovery, store } = await fixture([...root, ...history]);
-    const options = { limit: 1, nowMs: NOW, staleAfterMs: HOUR };
+    const options = { limit: 2, nowMs: NOW, staleAfterMs: HOUR };
     expect(await discovery.findCurrentAgentPeerIds(WALLET, options)).toEqual(['peer-z']);
     await store.insert([{ subject, graph: AGENT_REGISTRY_GRAPH,
       predicate: AGENT_DATED_PEER_PREDICATE, object: `"peer-a ${ago(1_000)}"` }]);
-    expect(await discovery.findCurrentAgentPeerIds(WALLET, options)).toEqual(['peer-a']);
+    expect(await discovery.findCurrentAgentPeerIds(WALLET, options)).toEqual(['peer-a', 'peer-z']);
   });
 
   it('honors inherited limits and pre-aborted signals before querying', async () => {
@@ -302,10 +302,12 @@ describe('the peers to try for a wallet', () => {
     const read = vi.spyOn(engine, 'query');
     const lookup = () => discovery.findCurrentAgentPeerIds(WALLET, { limit: 1, nowMs: NOW });
     expect(await lookup()).toEqual(['a']);
-    expect((await read.mock.results[0]!.value).bindings[0].evidence.split('|')).toHaveLength(1024);
+    const { dates, legacy } = (await read.mock.results[0]!.value).bindings[0];
+    expect(dates.split('|')).toHaveLength(512);
+    expect(legacy.split('|')).toHaveLength(512);
     await store.insert([seen(512)]);
     await expect(lookup()).rejects.toThrow(/evidence.*budget/);
-    expect((await read.mock.results[1]!.value).bindings[0]).toMatchObject({ overflow: '"over"', evidence: '""' });
+    expect((await read.mock.results[1]!.value).bindings[0]).toMatchObject({ overflow: '"over"', dates: '""', legacy: '""' });
   });
 
   it('applies a subject date across registry and VM copies', async () => {
@@ -334,9 +336,11 @@ describe('the peers to try for a wallet', () => {
       .toEqual([]);
     const { bindings } = await read.mock.results[0]!.value;
     expect(bindings).toHaveLength(1);
-    const entries = bindings[0].evidence.replaceAll('"', '').split('|');
-    expect(entries).toHaveLength(16);
-    for (const tag of ['D', 'S']) expect(entries.filter((entry: string) => entry.startsWith(tag))).toHaveLength(8);
+    for (const column of ['dates', 'legacy']) {
+      const entries = bindings[0][column].replaceAll('"', '').split('|');
+      expect(entries).toHaveLength(8);
+      expect(new Set(entries).size).toBe(8);
+    }
   });
 
   it('uses the profile timestamp if all matching dates are invalid', async () => {
@@ -398,7 +402,8 @@ describe('the peers to try for a wallet', () => {
     const { bindings } = await read.mock.results[0]!.value;
     expect(bindings).toHaveLength(1);
     expect(bindings[0].overflow).toContain('over');
-    expect(bindings[0].evidence.replaceAll('"', '')).toBe('');
+    expect(bindings[0].dates.replaceAll('"', '')).toBe('');
+    expect(bindings[0].legacy.replaceAll('"', '')).toBe('');
     expect(failure.message).toMatch(/evidence.*budget/);
   });
 
@@ -458,7 +463,18 @@ describe('the peers to try for a wallet', () => {
     // Reverse the insertion order on the alias of peer a. It has the
     // same date set, so its evidence must not consume the last row.
     const alias = [...profile, older].reverse().map(q => ({ ...q, subject: 'urn:alias:reverse' }));
-    const { discovery, store } = await fixture([...profile, older, ...rows, ...alias]);
+    const graph = knowledgeAssetLayerGraphUri(AGENT_REGISTRY_CONTEXT_GRAPH, MemoryLayer.VerifiableMemory,
+      createGraphKnowledgeAssetScope(`did:dkg:base:8453/${WALLET}/41`, 1));
+    const pair = (subject: string, reverse: boolean) => {
+      const values = ['2026-10-30T00:00:00Z', '2026-10-30T01:00:00+01:00'];
+      if (reverse) values.reverse();
+      return [AGENT_REGISTRY_GRAPH, graph].flatMap((copy, i) => [
+        { ...term, subject, graph: copy },
+        { ...older, subject, graph: copy, object: `"${values[i]}"^^<http://www.w3.org/2001/XMLSchema#dateTime>` },
+      ]);
+    };
+    const { discovery, store } = await fixture([...profile, older, ...rows, ...alias,
+      ...pair(term.subject, false), ...pair('urn:alias:reverse', true)]);
     const options = { limit: 1, nowMs: NOW };
     expect(await discovery.findCurrentAgentPeerIds(WALLET, options)).toEqual(['a']);
     await store.insert([{ ...term, object: '"overflow"' }]);
@@ -468,7 +484,7 @@ describe('the peers to try for a wallet', () => {
   it.each([[60_000, 3 * HOUR], [3 * HOUR, 60_000]])('takes the newest date with ages %i and %i', async (a, b) => {
     const engine = {
       query: async () => ({ bindings: [a, b].map(age => ({
-        peerId: '"peer-a"', evidence: 'D' + encodeURIComponent(`peer-a ${ago(age)}`),
+        peerId: '"peer-a"', dates: encodeURIComponent(`peer-a ${ago(age)}`),
       })) }),
     };
     const stubbed = new DiscoveryClient(engine as unknown as DKGQueryEngine);

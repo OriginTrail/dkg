@@ -3,6 +3,10 @@ import type { SparqlEngineFamily } from '@origintrail-official/dkg-storage';
 import { reportGraphScopeRewrite } from './query-scope-meters.js';
 import { mergeDefaultGraphDataset, rewriteGraphRoute, rewriteGraphSet, type GraphRouteSelection, type PreparedGraphScope } from './sparql-graph-scope.js';
 
+export function registryCandidates(candidates: readonly GraphCandidate[], root: string): GraphCandidate[] {
+  return candidates.filter(({ graph }) => graph === root || graph.startsWith(`${root}/_verifiable_memory/`));
+}
+
 interface LegacyRouteScopeOptions {
   root: string;
   datasetStrategy?: 'merged-default' | 'per-graph';
@@ -22,11 +26,10 @@ interface LegacyRouteScopeOptions {
 export async function resolveLegacyRouteScope(scope: PreparedGraphScope, {
   root, family, discover, authorizedDataset, datasetStrategy, selectHeld, fallbackPolicy = 'compatibility', engine = null,
 }: LegacyRouteScopeOptions): Promise<PreparedGraphScope> {
-  if (scope.hasGraphClause) {
-    if (datasetStrategy === 'merged-default' && !('kind' in authorizedDataset)) {
-      const registry = authorizedDataset.filter(graph => graph === root || graph.startsWith(`${root}/_verifiable_memory/`));
-      if (registry.length) return reportGraphScopeRewrite(mergeDefaultGraphDataset(scope, registry, true));
-    }
+  if (datasetStrategy === 'merged-default' && !('kind' in authorizedDataset) && authorizedDataset.length) {
+    return reportGraphScopeRewrite(mergeDefaultGraphDataset(scope, authorizedDataset, scope.hasGraphClause, engine));
+  }
+  if (scope.hasGraphClause || datasetStrategy === 'merged-default') {
     const rewritten = rewriteGraphSet(scope, authorizedDataset, 'union-only', engine);
     return reportGraphScopeRewrite(rewritten);
   }
@@ -37,9 +40,6 @@ export async function resolveLegacyRouteScope(scope: PreparedGraphScope, {
   );
   // Execution discovery owns its content families independently of explicit-GRAPH authority.
   const selected = selectHeld ? await selectHeld(candidates) : graphCandidateIris(candidates);
-  if (datasetStrategy === 'merged-default' && !('kind' in selected) && selected.length > 0) {
-    return reportGraphScopeRewrite(mergeDefaultGraphDataset(scope, selected));
-  }
   return reportGraphScopeRewrite(rewriteGraphRoute(scope,
     selected, root,
     data ? 'deduplicated-values-union' : 'union-only', fallbackPolicy, engine));

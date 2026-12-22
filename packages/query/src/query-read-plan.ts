@@ -31,17 +31,17 @@ export function resolveQueryReadPlan(scope: PreparedGraphScope, options: QueryOp
   const allowed = [...policy.staticContentGraphs, ...policy.metaAllowList, ...policy.staticPrivateAllowList];
   const needsDiscovery = !scope.hasGraphClause || hasDefaultGraphRead(scope)
     || scope.graphTargets.some(target => target.kind !== 'iri' || !allowed.includes(target.iri));
-  const expandGraphVariables = options.includeContextGraphPartitions === true
-    && scope.graphVariables.length > 0 && !policy.isSwmOnlyRoute;
   const contentPrefixes = needsDiscovery ? scopedRouteContentPrefixes(policy) : [];
   const mergeRegistry = options.mergeAgentRegistry === true
     && (!scope.hasGraphClause || (scope.graphTargets.every(target => target.kind === 'variable') && hasDefaultGraphRead(scope)))
     && policy.execution.kind !== 'combined' && policy.execution.target.family === 'data'
     && policy.execution.target.root === contextGraphDataUri(SYSTEM_CONTEXT_GRAPHS.AGENTS);
+  const expandGraphVariables = !mergeRegistry && options.includeContextGraphPartitions === true
+    && scope.graphVariables.length > 0 && !policy.isSwmOnlyRoute;
   return { kind: 'scoped', policy, datasetStrategy: mergeRegistry ? 'merged-default' : 'per-graph',
     fallbackPolicy: options.requireCompleteGraphScope ? 'preserve-scope' : 'compatibility',
     excludedGraphPrefixes: [...(options.excludeGraphPrefixes ?? [])],
-    discovery: { contentPrefixes, privatePartitions: !!options.includePrivate && needsDiscovery,
+    discovery: { contentPrefixes, privatePartitions: !mergeRegistry && !!options.includePrivate && needsDiscovery,
       // Complete dynamic routes use the catalog inventory for prefix reads;
       // private discovery adds metadata queries within the same owned admission.
       catalog: !expandGraphVariables ? { kind: 'none' }

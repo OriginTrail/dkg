@@ -33,12 +33,20 @@ describe('fresh dynamic scoped query admission', () => {
       expect((await engine.query(query, { contextGraphId: ID, mergeAgentRegistry: true })).bindings).toEqual([]);
       const result = await engine.query(query, { contextGraphId: id, mergeAgentRegistry: true });
       expect(result.bindings.map(row => row.name)).toEqual(['"owner"']);
-      const mixed = `SELECT DISTINCT ?name WHERE {
+      const mixed = `SELECT ?copy ?name WHERE {
         GRAPH ?copy { ?s <${TYPE}> <urn:agent-type> }
         ?s <${NAME}> ?name
       }`;
-      expect((await engine.query(mixed, { contextGraphId: id, mergeAgentRegistry: true })).bindings)
-        .toEqual([{ name: '"owner"' }]);
+      const copies = await engine.query(mixed, { contextGraphId: id, mergeAgentRegistry: true });
+      expect(copies.bindings.slice().sort((a, b) => a.copy!.localeCompare(b.copy!)))
+        .toEqual([1, 2].map(i => ({ copy: root + '/_verifiable_memory/a/' + i, name: '"owner"' })));
+      const constrained = `SELECT ?copy ?name WHERE {
+        GRAPH ?copy { { SELECT (<${root}/_verifiable_memory/a/1> AS ?copy) WHERE {} }
+          ?s <${TYPE}> <urn:agent-type> }
+        ?s <${NAME}> ?name
+      }`;
+      const matches = await engine.query(constrained, { contextGraphId: id, mergeAgentRegistry: true });
+      expect(matches.bindings).toEqual([{ copy: root + '/_verifiable_memory/a/1', name: '"owner"' }]);
     } finally { await store.close(); }
   });
 

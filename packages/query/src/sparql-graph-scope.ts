@@ -124,12 +124,14 @@ export function mergeDefaultGraphDataset(
   scope: PreparedGraphScope,
   graphUris: readonly string[],
   includeNamed = false,
+  engine: SparqlEngineFamily | null = null,
 ): GraphDatasetRewriteResult<GraphScopeUnsupportedReason> {
   if ((scope.hasGraphClause && !includeNamed) || scope.hasDatasetClause || graphUris.length === 0) {
     return sparqlRewriteUnsupported('strategy-rejected');
   }
+  if (includeNamed) return applyGraphDataset(scope, graphUris, engine, () => sparqlRewriteReady(scope), true);
   assertGraphDatasetAllowed(graphUris);
-  const source = withDatasetClauses(scope, graphUris, includeNamed ? ['FROM', 'FROM NAMED'] : 'FROM');
+  const source = withDatasetClauses(scope, graphUris, 'FROM');
   return source === null
     ? sparqlRewriteUnsupported('missing-where')
     : graphDatasetRewriteReady(transitionGraphScope(scope, source), graphUris);

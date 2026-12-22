@@ -194,6 +194,7 @@ export function applyGraphDataset<Reason extends string>(
   graphs: readonly string[],
   engine: SparqlEngineFamily | null,
   rewrite: (access: GraphAccessMode) => SparqlRewriteResult<PreparedSparqlQuery, Reason>,
+  mergedDefault = false,
 ): GraphDatasetRewriteResult<Reason | 'missing-where'> {
   assertGraphDatasetAllowed(graphs);
   const plan = planGraphDataset(scope, engine);
@@ -210,7 +211,7 @@ export function applyGraphDataset<Reason extends string>(
     const source = `${rewritten.source.slice(0, openEnd)} { SELECT * WHERE { ${rewritten.source.slice(openEnd, close)} } } ${rewritten.source.slice(close)}`;
     rewritten = transitionGraphScope(rewritten, source);
   }
-  const source = withDatasetClauses(rewritten, graphs, plan.datasetClauses);
+  const source = withDatasetClauses(rewritten, graphs, mergedDefault ? ['FROM', 'FROM NAMED'] : plan.datasetClauses);
   if (source === null) return sparqlRewriteUnsupported('missing-where');
   return graphDatasetRewriteReady(transitionGraphScope(rewritten, source), graphs);
 }
