@@ -14,7 +14,7 @@
  * rows; while the reader works, the store waits to send. A stock Blazegraph
  * closes a connection that waits longer than its idle timeout, 30 s, and the
  * read then fails as cut short, so a reader takes a batch well within that,
- * also while it works: the read-graph copy takes one every few seconds.
+ * also while it works: the read-graph copy takes one every second.
  *
  * The count that ends such a copy can take minutes before it answers
  * ({@link readBlazegraphLongSelect}). It gives its slot back once it is sent,

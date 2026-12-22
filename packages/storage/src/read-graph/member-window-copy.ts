@@ -59,15 +59,17 @@ const STREAM_BATCH = 1_000;
 /** Times a streamed read may break off in a row, with no copy sent between, before the job fails. */
 const STREAM_BREAKS = 3;
 /**
- * While the copy works on a window or waits for its lock, how often its streamed read takes one more batch: well
- * within the 30 s a stock Blazegraph lets an answer wait unread before it closes the connection.
+ * While the copy works on a window or waits for its lock, how often its streamed read takes one more batch: a stock
+ * Blazegraph closes a connection whose answer waits unread for 30 s. The rate is set so the connection stays alive also
+ * on hosts with large TCP send buffers, of 16 MB, where the store writes again only once a good part of the buffer has
+ * been read.
  */
-const STREAM_KEEP_ALIVE_MS = 5_000;
+const STREAM_KEEP_ALIVE_MS = 1_000;
 /**
- * The most rows a streamed read takes ahead of the copy beyond a window: five minutes of those batches, some tens of
- * MB. Past it the read waits for the copy.
+ * The most rows a streamed read takes ahead of the copy beyond a window: three minutes of those batches, about 75 MB at
+ * about 410 bytes of heap a row. Past it the read waits for the copy.
  */
-const STREAM_KEEP_ALIVE_ROWS = 60_000;
+const STREAM_KEEP_ALIVE_ROWS = 180_000;
 
 /** What a copy in windows works with: the job's store and read graph, and how it sends a copy. */
 export interface MemberWindowCopyContext {
@@ -300,7 +302,7 @@ export class MemberWindowCopy extends WindowKeysCopy {
  * taking a batch of rows every {@link STREAM_KEEP_ALIVE_MS}, which reads the
  * answer on so the store sends again, until it holds
  * {@link STREAM_KEEP_ALIVE_ROWS} rows beyond a window ({@link StreamWindows}).
- * A copy that waits longer than those reads last, about five minutes, can
+ * A copy that waits longer than those reads last, about three minutes, can
  * still lose its read. The copy then reads the graph again, and leaves out
  * each part of a window whose triples the read graph holds already, until it
  * reaches triples it has not copied. After {@link STREAM_BREAKS} breaks with
@@ -425,10 +427,11 @@ export interface StreamKeepAlive {
  * faster than the copy takes them and the copy holds about one window. Once
  * more wait, the read is held back until the copy takes the next window, but
  * not only: the copy can take minutes over a window, and a store closes a read
- * whose answer waits unread too long. So every `keepAlive.intervalMs` the read
- * takes one more batch, until it holds `keepAlive.rows` rows beyond a window,
- * and again once the copy has taken rows. The answer's body is read only as
- * its rows are taken, with little of it parsed or buffered ahead of them
+ * whose answer waits unread too long. So every `keepAlive.intervalMs`, by
+ * default a second, the read takes one more batch, until it holds
+ * `keepAlive.rows` rows beyond a window, by default 180,000, and again once
+ * the copy has taken rows. The answer's body is read only as its rows are
+ * taken, with little of it parsed or buffered ahead of them
  * (`../sparql-json-select-stream.ts`), so the batches the read takes pull the
  * answer on through the connection, and the store can send again.
  *
