@@ -11,10 +11,17 @@ const labels: Record<AsyncLiftChainCheckOutcome, string> = {
 void labels;
 
 interface ClientBlocker extends LiftJobRetryBlocker { readonly requestKey?: string }
-declare const legacy: import('../src/publisher-runner.js').PublisherRuntime;
+type Runtime = import('../src/publisher-runner.js').PublisherRuntime;
+declare const members: Pick<Runtime,
+  'runner' | 'publisher' | 'control' | 'checkVmUpdateAuthor' | 'walletIds' | 'wallets' | 'stop' | 'drainRpcUsage'>;
+const legacy = {
+  ...members,
+  canSettleHeldJob: (_walletId: string, _kind: 'create' | 'update' | undefined): boolean => true,
+};
 const ready: import('../src/daemon/plugin-api.js').RequestContext['publisherState'] = {
   runtime: legacy, availability: { available: true },
 };
 const client: ClientBlocker = { code: 'chain_recheck_pending', summary: '' };
-void ready;
+const answer: boolean = ready.runtime!.canSettleHeldJob('signer', 'create');
+void answer;
 void client;

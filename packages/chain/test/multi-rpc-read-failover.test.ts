@@ -39,6 +39,7 @@
 import { describe, it, expect, afterEach, beforeEach } from 'vitest';
 import { Contract, Interface, JsonRpcProvider } from 'ethers';
 import { EVMChainAdapter, type EVMAdapterConfig } from '../src/evm-adapter.js';
+import { withRpcRequestContext } from '../src/rpc-request-transport.js';
 import { RpcFailoverClient } from '../src/rpc-failover-client.js';
 import { createRpcTimeoutError } from '../src/chain-rpc-transport-error.js';
 import { startLoopbackRpc, type LoopbackRpc } from './loopback-rpc-harness.js';
@@ -115,6 +116,24 @@ describe('multi-RPC read failover (real loopback providers)', () => {
   });
 
   describe('caller-owned cancellation reaches concrete adapter reads', () => {
+    it('aborts a cold recovery chain-ID read before a backup can be tried', async () => {
+      const primary = trackServer(await startLoopbackRpc({ hang: ['eth_chainId'] }));
+      const backup = trackServer(await startLoopbackRpc());
+      const adapter = track(new EVMChainAdapter(minimalConfig({ rpcUrl: primary.url, rpcUrls: [backup.url] })));
+      const controller = new AbortController();
+      const pending = withRpcRequestContext({ signal: controller.signal }, () => adapter.getEvmChainId());
+      try {
+        await waitForRpc(primary, 'eth_chainId');
+        controller.abort(createRpcTimeoutError('recovery deadline'));
+        await expect(pending).rejects.toThrow();
+        await waitForRpc(primary, 'eth_chainId', 'aborted');
+        expect(backup.hits('eth_chainId')).toBe(0);
+      } finally {
+        controller.abort();
+        await pending.catch(() => {});
+      }
+    });
+
     it('aborts a hung getLatestMerkleRoot eth_call at the HTTP socket', async () => {
       const rpc = trackServer(await startLoopbackRpc({ hang: ['eth_call'] }));
       const a = track(new EVMChainAdapter(minimalConfig({ rpcUrl: rpc.url })));

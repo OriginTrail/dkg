@@ -482,7 +482,7 @@ export const PATH_TRIGGERS = Object.freeze([
     reason: 'the agent memory-layer tests import the CLI markdown extractor',
   },
   {
-    patterns: [/^packages\/cli\/src\/publisher-(?:chain-proof|wallet-resources)\.ts$/],
+    patterns: [/^packages\/cli\/src\/publisher-(?:chain-proof|wallet-resources|wallet-index)\.ts$/],
     lanes: ['tornado_agent'],
     evmScopes: [],
     reason: 'the agent memory-layer tests load the CLI confirmed-publication proof helper',

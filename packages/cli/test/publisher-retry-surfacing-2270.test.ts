@@ -416,58 +416,78 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
       publisher: lastChainProofCheck === undefined ? {} : { lastChainProofCheck },
     });
 
-    it.each(['capable', 'legacy'] as const)('gates detachment for the %s wallet in a mixed runtime', async kind => {
-      const dataDir = await mkdtemp(join(tmpdir(), 'dkg-receipts-'));
-      const capable = new Wallet('0x' + '11'.repeat(32));
-      const legacy = new Wallet('0x' + '22'.repeat(32));
+    const createOnly = {
+      getEvmChainId: async () => 31337n,
+      resolvePublishTransaction: async () => ({ status: 'pending-mempool' }),
+      readFinalizedChainProofSnapshot: async () => null,
+      resolveCanonicalFinalizationReceipt: async () => null,
+      isReceiptBlockFinalAndCanonical: async () => true,
+    };
+    type Runtime = Awaited<ReturnType<typeof createPublisherRuntimeFromAgent>>;
+    async function withRuntime(
+      wallets: Wallet[], configure: (record: walletResources.PublisherWalletResources<unknown>['wallets'][number]) => void,
+      handler: Parameters<typeof createPublisherRuntimeFromAgent>[0]['knowledgeAssetVmPublishHandler'],
+      run: (runtime: Runtime, store: OxigraphStore) => Promise<void>,
+      beforeStop?: () => void,
+    ) {
+      const dataDir = await mkdtemp(join(tmpdir(), 'dkg-recovery-'));
       const acquire = walletResources.acquirePublisherWalletResources;
       const spy = vi.spyOn(walletResources, 'acquirePublisherWalletResources').mockImplementationOnce(async args => {
         const resources = await acquire(args);
-        const adapter = resources.wallets.find(w => w.address === capable.address)!.chain;
-        Object.assign(adapter, {
-          resolvePublishTransaction: async () => ({ status: 'pending-mempool' }),
-          readFinalizedChainProofSnapshot: async () => null,
-          resolveCanonicalFinalizationReceipt: async () => null,
-          isReceiptBlockFinalAndCanonical: async () => true,
-        });
+        configure(resources.wallets.find(w => w.address === wallets[0]!.address)!);
         return resources;
       });
       const store = new OxigraphStore();
       stores.push(store);
+      let runtime: Runtime | undefined;
+      try {
+        for (const wallet of wallets) await addPublisherWallet(dataDir, wallet.privateKey);
+        runtime = await createPublisherRuntimeFromAgent({
+          dataDir, store, chainBase: undefined, keypair: await generateEd25519Keypair(),
+          knowledgeAssetVmPublishHandler: handler,
+        });
+        await run(runtime, store);
+      } finally {
+        beforeStop?.();
+        spy.mockRestore();
+        try { await runtime?.stop(); } finally { await rm(dataDir, { recursive: true, force: true }); }
+      }
+    }
+
+    it.each([
+      ['capable', 'create', true], ['legacy', 'create', false],
+      ['capable', 'update', false], ['legacy', 'update', false],
+    ] as const)('gates detachment for the %s wallet signing %s', async (kind, operationKind, detach) => {
+      const capable = new Wallet('0x' + '11'.repeat(32));
+      const legacy = new Wallet('0x' + '22'.repeat(32));
       let release!: () => void, accepted!: () => void;
       const receipt = new Promise<void>(resolve => { release = resolve; });
       const broadcast = new Promise<void>(resolve => { accepted = resolve; });
-      let runtime: Awaited<ReturnType<typeof createPublisherRuntimeFromAgent>> | undefined;
-      try {
-        for (const wallet of [capable, legacy]) await addPublisherWallet(dataDir, wallet.privateKey);
-        runtime = await createPublisherRuntimeFromAgent({
-          dataDir, store, chainBase: undefined, keypair: await generateEd25519Keypair(),
-          knowledgeAssetVmPublishHandler: {
-            execute: async input => {
-              await input.publishOptions.onBeforeBroadcast?.({ txHash: KA_VM_EXECUTOR_TX_HASH, operationKind: 'create' });
-              await input.publishOptions.onBroadcastAccepted?.({ txHash: KA_VM_EXECUTOR_TX_HASH, operationKind: 'create' });
-              accepted();
-              await receipt;
-              return {
-                localFinalizationComplete: true,
-                kaId: 11n,
-                ual: 'did:dkg:mock:31337/0xdef/11',
-                merkleRoot: new Uint8Array([0xde, 0xf0]),
-                kaManifest: [],
-                status: 'confirmed',
-                onChainResult: {
-                  batchId: 11n,
-                  startKAId: 11n,
-                  endKAId: 11n,
-                  txHash: KA_VM_EXECUTOR_TX_HASH,
-                  blockNumber: 77,
-                  blockTimestamp: 1_700_000_077,
-                  publisherAddress: '0x2222222222222222222222222222222222222222',
-                },
-              };
+      await withRuntime([capable, legacy], record => Object.assign(record.chain, createOnly), {
+        execute: async input => {
+          await input.publishOptions.onBeforeBroadcast?.({ txHash: KA_VM_EXECUTOR_TX_HASH, operationKind });
+          await input.publishOptions.onBroadcastAccepted?.({ txHash: KA_VM_EXECUTOR_TX_HASH, operationKind });
+          accepted();
+          await receipt;
+          return {
+            localFinalizationComplete: true,
+            kaId: 11n,
+            ual: 'did:dkg:mock:31337/0xdef/11',
+            merkleRoot: new Uint8Array([0xde, 0xf0]),
+            kaManifest: [],
+            status: 'confirmed',
+            onChainResult: {
+              batchId: 11n,
+              startKAId: 11n,
+              endKAId: 11n,
+              txHash: KA_VM_EXECUTOR_TX_HASH,
+              blockNumber: 77,
+              blockTimestamp: 1_700_000_077,
+              publisherAddress: '0x2222222222222222222222222222222222222222',
             },
-          },
-        });
+          };
+        },
+      }, async (runtime, store) => {
         expect(runtime.canSettleHeldJob(capable.address, 'create')).toBe(true);
         expect(runtime.canSettleHeldJob(legacy.address, 'create')).toBe(false);
         await stageKnowledgeAssetShareSnapshot({ store, graphManager: new GraphManager(store) });
@@ -478,29 +498,22 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
         await Promise.race([broadcast, processing]);
         await new Promise(resolve => setImmediate(resolve));
         expect((await runtime.publisher.getStatus(jobId))?.status).toBe('broadcast');
-        if (kind === 'capable') {
+        if (detach) {
           await vi.waitFor(() => expect(done).toBe(true));
           expect((await processing)?.status).toBe('broadcast');
           release();
-          await vi.waitFor(async () => expect((await runtime!.publisher.getStatus(jobId))?.status).toBe('finalized'));
+          await vi.waitFor(async () => expect((await runtime.publisher.getStatus(jobId))?.status).toBe('finalized'));
         } else {
           expect(done).toBe(false);
           release();
           expect((await processing)?.status).toBe('finalized');
         }
-      } finally {
-        release();
-        spy.mockRestore();
-        await runtime?.stop();
-        await rm(dataDir, { recursive: true, force: true });
-      }
+      }, release);
     });
 
-    it.each([true, false])('checks live runtime admission for a mixed-case signer (capable=%s)', async capable => {
-      const dataDir = await mkdtemp(join(tmpdir(), 'dkg-lookup-'));
+    it.each(['matching', 'unsupported', 'wrong-chain'] as const)('checks %s admission for a mixed-case signer', async mode => {
+      const capable = mode === 'matching';
       const wallet = new Wallet('0x' + '11'.repeat(32));
-      const acquire = walletResources.acquirePublisherWalletResources;
-      const spy = vi.spyOn(walletResources, 'acquirePublisherWalletResources');
       const finalizeRecovered = vi.fn(async () => undefined);
       let configuredPublisher: unknown;
       const requestBody = kaVmPublishRequest('rpc');
@@ -512,30 +525,19 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
         merkleRoot: Buffer.from(requestBody.sealMerkleRoot.slice(2), 'hex'),
       };
       const lookup = vi.fn(async () => ({ status: 'confirmed', publish }));
-      if (capable) spy.mockImplementationOnce(async args => {
-        const resources = await acquire(args);
-        const record = resources.wallets[0]!;
+      await withRuntime([wallet], record => {
+        if (mode === 'unsupported') return;
         configuredPublisher = record.publisher;
         Object.assign(record.chain, {
-          getEvmChainId: async () => 31337n, resolvePublishTransaction: lookup, readFinalizedChainProofSnapshot: async () => null,
+          getEvmChainId: async () => mode === 'wrong-chain' ? 31338n : 31337n, resolvePublishTransaction: lookup, readFinalizedChainProofSnapshot: async () => null,
           resolveCanonicalFinalizationReceipt: async () => ({
             status: 'confirmed', receipt: { ...publish, blockHash: `0x${'bc'.repeat(32)}` },
           }),
           isReceiptBlockFinalAndCanonical: async () => true,
         });
-        return resources;
-      });
-      const store = new OxigraphStore();
-      stores.push(store);
-      let runtime: Awaited<ReturnType<typeof createPublisherRuntimeFromAgent>> | undefined;
-      try {
-        await addPublisherWallet(dataDir, wallet.privateKey);
-        runtime = await createPublisherRuntimeFromAgent({
-          dataDir, store, chainBase: undefined, keypair: await generateEd25519Keypair(),
-          knowledgeAssetVmPublishHandler: {
-            execute: async () => { throw new Error('unexpected re-execution'); }, finalizeRecovered,
-          },
-        });
+      }, {
+        execute: async () => { throw new Error('unexpected re-execution'); }, finalizeRecovered,
+      }, async (runtime, store) => {
         const canSettle: boolean = runtime.canSettleHeldJob('wallet-rpc', 'create');
         expect(canSettle).toBe(false);
         const { control, jobId, store: journal } = await heldJob(createAdmissionRecoveryCapabilityProbe(() => ({ runtime })), store);
@@ -551,6 +553,7 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
           claim: { walletId: 'wallet-rpc' }, recovery: { walletIdChecked: signer },
         });
         const blocker = capable ? { code: 'chain_recheck_pending' }
+          : mode === 'wrong-chain' ? { code: 'recovery_not_configured' }
           : { code: 'recovery_not_configured', lookupUnavailable: 'publish-lookup-unsupported' };
         for (const route of [path, `/api/publisher/jobs/${jobId}`]) {
           expect((await detail(route)).retryState).toMatchObject({ autoRetryEligible: false, blocker });
@@ -558,7 +561,12 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
         await expect(control.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest('rpc'))).rejects.toMatchObject({
           retryable: capable, blocker,
         });
-        expect(runtime.canSettleHeldJob(signer, 'create')).toBe(capable);
+        expect(runtime.canSettleHeldJob(signer, 'create')).toBe(mode !== 'unsupported');
+        if (mode === 'wrong-chain') {
+          await runtime.publisher.recover();
+          expect(lookup).not.toHaveBeenCalled();
+          expect((await control.getStatus(jobId))?.status).toBe('failed');
+        }
         if (capable) {
           await runtime.publisher.recover();
           expect(lookup).toHaveBeenCalledOnce();
@@ -566,11 +574,7 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
           expect(finalizeRecovered).toHaveBeenCalledWith(expect.objectContaining({ walletId: signer, publisher: configuredPublisher }));
           expect((await control.getStatus(jobId))?.status).toBe('finalized');
         }
-      } finally {
-        spy.mockRestore();
-        await runtime?.stop();
-        await rm(dataDir, { recursive: true, force: true });
-      }
+      });
     });
 
     it.each(['no_publisher_wallets', 'publisher_starting', 'publisher_startup_failed'] as const)(
@@ -597,29 +601,10 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
     });
 
     it('holds an update when a real create-capable runtime lacks update verification', async () => {
-      const dataDir = await mkdtemp(join(tmpdir(), 'dkg-update-'));
       const wallet = new Wallet('0x' + '11'.repeat(32));
-      const acquire = walletResources.acquirePublisherWalletResources;
-      const spy = vi.spyOn(walletResources, 'acquirePublisherWalletResources').mockImplementationOnce(async args => {
-        const resources = await acquire(args);
-        Object.assign(resources.wallets[0]!.chain, {
-          getEvmChainId: async () => 31337n,
-          resolvePublishTransaction: async () => ({ status: 'pending-mempool' }),
-          readFinalizedChainProofSnapshot: async () => null,
-          resolveCanonicalFinalizationReceipt: async () => null,
-          isReceiptBlockFinalAndCanonical: async () => true,
-        });
-        return resources;
-      });
-      const store = new OxigraphStore();
-      stores.push(store);
-      let runtime: Awaited<ReturnType<typeof createPublisherRuntimeFromAgent>> | undefined;
-      try {
-        await addPublisherWallet(dataDir, wallet.privateKey);
-        runtime = await createPublisherRuntimeFromAgent({
-          dataDir, store, chainBase: undefined, keypair: await generateEd25519Keypair(),
-          knowledgeAssetVmPublishHandler: { execute: async () => { throw new Error('unexpected publish'); } },
-        });
+      await withRuntime([wallet], record => Object.assign(record.chain, createOnly), {
+        execute: async () => { throw new Error('unexpected publish'); },
+      }, async (runtime, store) => {
         expect(runtime.canSettleHeldJob(wallet.address, 'create')).toBe(true);
         expect(runtime.canSettleHeldJob(wallet.address, 'update')).toBe(false);
         const probe = createAdmissionRecoveryCapabilityProbe(() => ({ runtime }));
@@ -632,11 +617,7 @@ describe('GH#2270 publisher retry surfacing (routes over a real publisher)', () 
           expect(blocker.code).toBe('recovery_not_configured');
           expect(blocker).not.toHaveProperty('lookupUnavailable');
         }
-      } finally {
-        spy.mockRestore();
-        await runtime?.stop();
-        await rm(dataDir, { recursive: true, force: true });
-      }
+      });
     });
 
     it.each(['wallet-adapter-missing', 'publish-lookup-unsupported'] as const)(

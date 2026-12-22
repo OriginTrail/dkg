@@ -21,9 +21,9 @@
  * publisher holds forever on `inconclusive`, so anything that leaks in here as `not-found` becomes
  * a resend of a transaction that may be in flight.
  */
-import { walletResources, type WalletResources } from './publisher-wallet-resources.js';
+import { walletResources, type WalletResources } from './publisher-wallet-index.js';
 import { ethers } from 'ethers';
-import { buildKnowledgeAssetUal, isChainRpcTransportError } from '@origintrail-official/dkg-chain';
+import { withRpcRequestContext, buildKnowledgeAssetUal, isChainRpcTransportError } from '@origintrail-official/dkg-chain';
 import type {
   CanonicalFinalizationReceipt,
   ChainAdapter,
@@ -117,31 +117,58 @@ export function hasChainRecoveryCapabilityFor(
  */
 export type PublisherChainAdapters = ReadonlyMap<string, ChainAdapter>;
 
-// An EVM address alone cannot identify the chain on which the transaction was sent.
-// Raw legacy lifts have no seal, so preserve only their exact configured key.
-export async function matchesQueuedChain(
-  chain: ChainAdapter, alias: boolean, sealChainId: string | undefined, signal?: AbortSignal,
-): Promise<boolean> {
-  if (sealChainId === undefined) return !alias;
-  if (signal?.aborted) return false;
-  try {
-    const evmId = await chain.getEvmChainId();
-    return !signal?.aborted && evmId.toString(10) === sealChainId;
-  } catch { return false; }
+// Only admission uses this last observed ID. Dispatch always rechecks the live adapter.
+const observedIds = new WeakMap<ChainAdapter, bigint>();
+
+export async function observeRecoveryChain(chain: ChainAdapter, signal?: AbortSignal): Promise<bigint> {
+  signal?.throwIfAborted();
+  const id = await withRpcRequestContext({ signal }, () => chain.getEvmChainId());
+  signal?.throwIfAborted();
+  observedIds.set(chain, id);
+  return id;
 }
 
-function walletLookup(select: WalletResources<ChainAdapter>['recover'], walletId: string) {
-  const { value: chain, address, alias } = select(walletId);
-  if (!chain) return { reason: 'wallet-adapter-missing' } as const;
-  if (!hasChainPublishLookup(chain)) return { reason: 'publish-lookup-unsupported' } as const;
-  return { chain, address, alias } as const;
+function parseSeal(id: string): bigint | undefined {
+  try {
+    const value = BigInt(id);
+    return value > 0n ? value : undefined;
+  } catch { return undefined; }
+}
+
+// Claims keep exact IDs. Both recovery paths may normalize EVM signers only for sealed jobs.
+// A standalone interrupted publish can still finalize through a receipt-only adapter.
+export function recoveryWallets(adapters: PublisherChainAdapters | WalletResources<ChainAdapter>) {
+  const select = walletResources(adapters).recover;
+  return (wallet: string) => {
+    const { value: chain, address, alias } = select(wallet);
+    if (!chain) return { reason: 'wallet-adapter-missing' } as const;
+    const accepts = (seal: string | undefined, actual: bigint | undefined) => {
+      if (seal === undefined) return !alias;
+      const expected = parseSeal(seal);
+      return expected !== undefined && (actual === undefined || actual === expected);
+    };
+    return {
+      chain, address,
+      configuredFor: (seal?: string) => accepts(seal, observedIds.get(chain)),
+      async matches(recorded: string | undefined, signal?: AbortSignal, queued?: string) {
+        if (signal?.aborted) return false;
+        if (queued !== undefined && recorded !== undefined && parseSeal(queued) !== parseSeal(recorded)) return false;
+        const seal = queued ?? recorded;
+        if (seal === undefined) return accepts(seal, undefined);
+        try { return accepts(seal, await observeRecoveryChain(chain, signal)); }
+        catch { return false; }
+      },
+    } as const;
+  };
 }
 
 export function walletRecoveryProbe(adapters: PublisherChainAdapters | WalletResources<ChainAdapter>): import('@origintrail-official/dkg-publisher').RecoveryProbe {
-  const select = walletResources(adapters).recover;
-  return (wallet, kind) => {
-    const { reason, chain } = walletLookup(select, wallet);
-    return chain ? { available: hasChainRecoveryCapabilityFor(chain, kind) } : { available: false, lookupUnavailable: reason };
+  const select = recoveryWallets(adapters);
+  return (wallet, kind, binding) => {
+    const { chain, reason, configuredFor } = select(wallet);
+    if (!chain) return { available: false, lookupUnavailable: reason };
+    if (!hasChainPublishLookup(chain)) return { available: false, lookupUnavailable: 'publish-lookup-unsupported' };
+    return { available: hasChainRecoveryCapabilityFor(chain, kind) && (!binding || configuredFor(binding.sealChainId)) };
   };
 }
 
@@ -171,16 +198,17 @@ export function createChainProofResolver(
   lookup: AsyncLiftChainProofLookup,
   options?: { readonly signal?: AbortSignal },
 ) => Promise<AsyncLiftChainProofResolution> {
-  const select = walletResources(adapters).recover;
+  const select = recoveryWallets(adapters);
   // r21 (🔴 3816664753) — the dispatch DEADLINE has to reach the adapter, not stop at this
   // boundary. r19 gave the publisher an abort signal and proved it against a hand-written
   // resolver; this factory took no options at all, so in the composed system the signal was
   // dropped here and the abandoned RPC kept running while `recover()` moved on. Every adapter
   // read below now carries it, so a cancelled pass actually cancels its work.
   return async (recorded, options) => {
-    const { chain, reason, address, alias } = walletLookup(select, recorded.walletId);
+    const { chain, reason, address, matches } = select(recorded.walletId);
     if (!chain) return { status: 'inconclusive', lookupUnavailable: reason };
-    if (!await matchesQueuedChain(chain, alias, recorded.sealChainId, options?.signal)) return { status: 'inconclusive' };
+    if (!hasChainPublishLookup(chain)) return { status: 'inconclusive', lookupUnavailable: 'publish-lookup-unsupported' };
+    if (!await matches(recorded.sealChainId, options?.signal)) return { status: 'inconclusive' };
     const lookup = { ...recorded, walletId: address };
     const resolution = await resolvePublishTransactionState(lookup, chain, options);
     // GH#2270 PR-3 r4 — a queued UPDATE's mined transaction carries `KnowledgeAssetUpdated`, not a

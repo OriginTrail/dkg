@@ -14,6 +14,7 @@ import { GRAPH_KA_CONTENT_SCOPE_VERSION } from '@origintrail-official/dkg-core';
 import { describe, expect, it, vi } from 'vitest';
 import type { ChainAdapter, PublishTransactionResolution } from '@origintrail-official/dkg-chain';
 import {
+  activeRpcRequestAbortSignal,
   ChainRpcTransportError,
   RpcEndpointsExhaustedError,
   createRpcTimeoutError,
@@ -23,7 +24,7 @@ import type { AsyncLiftChainProofLookup, DKGPublisher, LiftJob } from '@origintr
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import {
   createChainProofResolver,
-  hasChainPublishLookup,
+  hasChainPublishLookup, walletRecoveryProbe,
   hasChainRecoveryCapabilityFor,
   type PublisherChainAdapters,
 } from '../src/publisher-chain-proof.js';
@@ -98,6 +99,23 @@ function proofSnapshot(
 
 describe('GH#2270 runner chain-proof resolution', () => {
   describe('reports the chain fact instead of collapsing it', () => {
+    it('propagates cancellation to a cold chain read before transaction lookup', async () => {
+      const source = triStateAdapter({ status: 'pending-mempool' });
+      const abort = new AbortController();
+      const stopped = vi.fn();
+      source.getEvmChainId = () => new Promise<bigint>((_, reject) => {
+        const signal = activeRpcRequestAbortSignal();
+        if (!signal) return reject(new Error('missing abort signal'));
+        signal.addEventListener('abort', () => { stopped(); reject(signal.reason); }, { once: true });
+      });
+      const resolve = createChainProofResolver(new Map([[WALLET, source as unknown as ChainAdapter]]));
+      const pending = resolve(lookup, { signal: abort.signal });
+      abort.abort();
+      expect(await pending).toEqual({ status: 'inconclusive' });
+      expect(stopped).toHaveBeenCalledOnce();
+      expect(source.resolvePublishTransaction).not.toHaveBeenCalled();
+    });
+
     it('matches persisted EVM signer casing without folding other wallet identifiers', async () => {
       const source = triStateAdapter({ status: 'pending-mempool' });
       const chain = source as unknown as ChainAdapter;
@@ -106,6 +124,14 @@ describe('GH#2270 runner chain-proof resolution', () => {
       expect(await resolve({ ...lookup, walletId: address.toLowerCase() })).toEqual({ status: 'pending-mempool' });
       expect(source.resolvePublishTransaction).toHaveBeenCalledWith(TX_HASH, undefined);
       const alias = { ...lookup, walletId: address.toLowerCase() };
+      const probe = walletRecoveryProbe(new Map([[address, Object.assign(chain, proofSnapshot(null), {
+        resolveCanonicalFinalizationReceipt: async () => null, isReceiptBlockFinalAndCanonical: async () => true,
+      })]]));
+      expect(probe(alias.walletId, 'create', {})).toEqual({ available: false });
+      expect(probe(address, 'create', {})).toEqual({ available: true });
+      expect(probe(alias.walletId, 'create', { sealChainId: '0x7a69' })).toEqual({ available: true });
+      expect(await resolve({ ...alias, sealChainId: '0x7a6a' })).toEqual({ status: 'inconclusive' });
+      expect(await resolve({ ...alias, sealChainId: '0x7a69' })).toEqual({ status: 'pending-mempool' });
       expect(await resolve({ ...alias, sealChainId: undefined })).toEqual({ status: 'inconclusive' });
       const second = triStateAdapter({ status: 'not-found' }) as unknown as ChainAdapter;
       const ordered = createChainProofResolver(new Map([[address, chain], [address.toLowerCase(), second]]));

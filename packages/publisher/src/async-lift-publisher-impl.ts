@@ -1179,12 +1179,7 @@ export class TripleStoreAsyncLiftPublisher
             // wallet lock deliberately remains owned by this tx-bearing job:
             // only chain proof may release it for another nonce.
             onBroadcastAccepted: async (record: PreBroadcastRecord) => {
-              const kind = await this.recordRpcAccepted(session, record);
-              canDetachReceiptReconciliation = kind !== undefined
-                && this.detachReceiptReconciliation
-                && this.chainProofResolver !== undefined
-                && this.knowledgeAssetVmPublishRecoveryResolver !== undefined
-                && (this.chainProofCapableForWallet?.(walletId, kind).available ?? true);
+              canDetachReceiptReconciliation = (await this.recordRpcAccepted(session, record))?.detach ?? false;
               try {
                 await inheritedBroadcastAccepted?.(record);
               } finally {
@@ -1285,7 +1280,7 @@ export class TripleStoreAsyncLiftPublisher
   private async recordRpcAccepted(
     session: WorkerLiftJobClaimSession,
     record: PreBroadcastRecord,
-  ): Promise<'create' | 'update' | undefined> {
+  ): Promise<{ detach: boolean } | undefined> {
     const claim = session.claim;
     return session.checkpoint(async (checkpoint) => {
       const jobId = claim.jobId;
@@ -1321,7 +1316,7 @@ export class TripleStoreAsyncLiftPublisher
           + `${current.broadcast.nonce} for job ${jobId}`,
         );
       }
-      if (current.timestamps.rpcAcceptedAt !== undefined) return queuedLiftOperationKind(current);
+      if (current.timestamps.rpcAcceptedAt !== undefined) return this.receiptMode(current);
       const acceptedAt = this.now();
       const next = {
         ...current,
@@ -1333,8 +1328,14 @@ export class TripleStoreAsyncLiftPublisher
       } as LiftJobBroadcast;
       this.assertJobMatchesStatus(next);
       await scope.commit(next, 'rpc-accepted');
-      return queuedLiftOperationKind(next);
+      return this.receiptMode(next);
     });
+  }
+
+  private receiptMode(job: LiftJobBroadcast) {
+    const binding = finishChainProofLookup(job, job.broadcast!);
+    return { detach: this.detachReceiptReconciliation && !!this.chainProofResolver && !!this.knowledgeAssetVmPublishRecoveryResolver
+      && (this.chainProofCapableForWallet?.(binding.walletId, binding.operationKind, binding).available ?? true) };
   }
 
   /** Complete only the original claim and transaction, including after proof releases its wallet. */

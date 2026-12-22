@@ -643,16 +643,15 @@ export type AsyncLiftChainProofResolution =
   /** Publisher-only: nothing was established. Never absence, never proof. */
   | { status: 'inconclusive'; reason?: AsyncLiftChainProofInconclusiveReason; lookupUnavailable?: typeof LOOKUP_UNAVAILABLE[number] };
 /**
- *  - Adapter availability is separate from chain outcomes, in `lookupUnavailable`.
- *  - `rpc-unavailable`: the chain RPC could not answer (every endpoint failed, a bounded request timed out,
- *    or the local request governor was full).
- *  - `absence-unproven`: the chain has no record of the transaction, but the proof that would let this node
- *    release the job is not established (absence is never proof for an UPDATE; for a CREATE the signed nonce
- *    is not provably spent, the pinned identity is minted or unreadable, or the snapshot could not be read).
+ * Lookup availability is separate from a transient RPC failure or an unproven absence.
  */
 export const LOOKUP_UNAVAILABLE = ['wallet-adapter-missing', 'publish-lookup-unsupported'] as const;
 export type RecoveryAssessment = { available: true } | { available: false; lookupUnavailable?: typeof LOOKUP_UNAVAILABLE[number] };
-export type RecoveryProbe = (walletId: string, kind: 'create' | 'update' | undefined) => RecoveryAssessment;
+export type RecoveryProbe = (
+  walletId: string, kind: 'create' | 'update' | undefined,
+  /** Absent for capability-only callers. An empty binding identifies an unsealed legacy job. */
+  binding?: { readonly sealChainId?: string },
+) => RecoveryAssessment;
 export const CHAIN_PROOF_REASONS = ['rpc-unavailable', 'absence-unproven'] as const;
 export type AsyncLiftChainProofInconclusiveReason = typeof CHAIN_PROOF_REASONS[number];
 

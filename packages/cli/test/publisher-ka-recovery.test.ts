@@ -80,7 +80,7 @@ describe('named KA publisher recovery wiring', () => {
         jobType: 'knowledge-asset-vm-publish',
         knowledgeAssetVmPublish: {
           contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
-          kaUal: graphUal,
+          kaUal: graphUal, sealChainId: '0x7a69',
         },
       },
       broadcast: { txHash, walletId },

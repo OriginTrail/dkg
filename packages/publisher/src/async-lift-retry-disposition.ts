@@ -348,10 +348,7 @@ export function needsPendingTransactionOverride(job: PersistedLiftJob): boolean 
  * could settle). This answers whether the components that would ask and act are wired up, per
  * WALLET and per OPERATION, because both narrow what can actually be settled.
  *
- * 3825614002 — a publisher instance has a ROLE, and the role is now named and chosen ONCE, at
- * construction. It used to be inferred inside the decision method from which collaborators
- * happened to be installed, so the same oracle meant different things depending on whether a
- * resolver sat beside it and a reader had to reconstruct constructor combinations to know which.
+ * The role is fixed at construction. Admission delegates to the runtime that owns recovery.
  */
 export type HeldJobSettlementCapability = (
   job: PersistedFailedJob,
@@ -359,19 +356,20 @@ export type HeldJobSettlementCapability = (
   operationKind: 'create' | 'update' | undefined,
 ) => RecoveryAssessment;
 
+function recoveryBinding(job: PersistedFailedJob) {
+  return isKnowledgeAssetVmPublishJobRequest(job.request) ? { sealChainId: job.request.knowledgeAssetVmPublish.sealChainId } : {};
+}
+
 /** Neither a local lane nor an oracle: this instance genuinely has no automatic exit to offer. */
 export const NO_HELD_JOB_SETTLEMENT: HeldJobSettlementCapability = () => ({ available: false });
 
 /**
- * The ADMISSION role: this instance holds no resolvers of its own and runs no scheduler, but it is
- * the one that answers clients. It therefore asks the lane that would actually do the work, and
- * that oracle IS the answer — not a narrowing of local wiring it does not have. Consulting a
- * named-recovery resolver here would ask this instance about a collaborator only the runtime has.
+ * Admission asks the live resolver owner. This instance runs no scheduler of its own.
  */
 export function delegatedHeldJobSettlement(
   capableForWallet: RecoveryProbe,
 ): HeldJobSettlementCapability {
-  return (_job, walletId, operationKind) => capableForWallet(walletId, operationKind);
+  return (job, walletId, operationKind) => capableForWallet(walletId, operationKind, recoveryBinding(job));
 }
 
 /**
@@ -385,7 +383,7 @@ export function localHeldJobSettlement(options: {
   readonly hasNamedRecoveryResolver: boolean;
 }): HeldJobSettlementCapability {
   return (job, walletId, operationKind) => {
-    const capability = options.capableForWallet?.(walletId, operationKind) ?? { available: true };
+    const capability = options.capableForWallet?.(walletId, operationKind, recoveryBinding(job)) ?? { available: true };
     if (!capability.available) return capability;
     return { available: !isKnowledgeAssetVmPublishJobRequest(job.request) || options.hasNamedRecoveryResolver };
   };

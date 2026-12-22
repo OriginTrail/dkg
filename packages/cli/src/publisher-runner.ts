@@ -72,7 +72,7 @@ import { PublisherStartupAdmission } from './publisher-startup-admission.js';
 import {
   asLiftJobBigInt,
   asLiftJobHex,
-  matchesQueuedChain,
+  recoveryWallets, observeRecoveryChain,
   createChainProofResolver,
   hasChainPublishLookup, walletRecoveryProbe,
   mapOnChainPublishResultToLiftRecovery,
@@ -83,7 +83,8 @@ import { createPublisherWalletBalanceReader } from './publisher-wallet-balances.
 
 export type { ACKTransportFactory } from '@origintrail-official/dkg-publisher';
 
-import { acquirePublisherWalletResources, configuredWallets, walletResources, type WalletResources, type PublisherWalletResources } from './publisher-wallet-resources.js';
+import { configuredWallets, walletResources, type WalletResources } from './publisher-wallet-index.js';
+import { acquirePublisherWalletResources, type PublisherWalletResources } from './publisher-wallet-resources.js';
 export { createPublisherWalletChain } from './publisher-wallet-resources.js';
 
 export type AsyncPublisherUnavailableReason =
@@ -464,9 +465,9 @@ type WalletChain = import('@origintrail-official/dkg-chain').ChainAdapter;
 export function createAdmissionRecoveryCapabilityProbe(
   readState: () => { availability?: AsyncPublisherAvailability; runtime?: Pick<RunningPublisherRuntime, 'assessHeldJob'> | null },
 ): RecoveryProbe {
-  return (wallet, kind) => {
+  return (wallet, kind, binding) => {
     const { availability, runtime } = readState();
-    if (runtime) return runtime.assessHeldJob(wallet, kind);
+    if (runtime) return runtime.assessHeldJob(wallet, kind, binding);
     return availability?.available === false && availability.reason === 'no_publisher_wallets'
       ? { available: false, lookupUnavailable: 'wallet-adapter-missing' } : { available: false };
   };
@@ -615,6 +616,12 @@ async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): P
 
     const { publishers, chainAdapters, ids: validWalletIds } = configuredWallets(wallets);
     const hasChainRecovery = validWalletIds.some(id => hasChainPublishLookup(chainAdapters.get(id)!));
+    // Admission is synchronous. Prime its chain identity inside the bounded wallet startup phase.
+    for (const { chain } of wallets) {
+      if (!hasChainPublishLookup(chain)) continue;
+      try { await startup.readIdentity(() => observeRecoveryChain(chain)); }
+      catch { startup.assertActive(); } // A temporary outage can be retried by dispatch.
+    }
     const assessHeldJob = walletRecoveryProbe(chainAdapters);
     const scopedKnowledgeAssetVmPublishHandler =
       scopeKnowledgeAssetVmPublishHandler(publishers, args.knowledgeAssetVmPublishHandler);
@@ -879,12 +886,11 @@ function createV10ACKProviderForPublisher(
 export function createKnowledgeAssetVmPublishRecoveryResolver(
   adapters: PublisherChainAdapters | WalletResources<WalletChain>,
 ): AsyncKnowledgeAssetVmPublishRecoveryResolver {
-  const select = walletResources(adapters).recover;
+  const select = recoveryWallets(adapters);
   return async (job, recorded, verdictRecovery, options) => {
-    const { value: chain, address, alias } = select(recorded.walletId);
+    const { chain, address, matches } = select(recorded.walletId);
     const seal = job.request?.jobType === 'knowledge-asset-vm-publish' ? job.request.knowledgeAssetVmPublish.sealChainId : undefined;
-    if (seal !== undefined && recorded.sealChainId !== undefined && seal !== recorded.sealChainId) return null;
-    if (!chain || !await matchesQueuedChain(chain, alias, seal ?? recorded.sealChainId, options?.signal)) return null;
+    if (!chain || !await matches(recorded.sealChainId, options?.signal, seal)) return null;
     if (verdictRecovery?.canonicalCreate && verdictRecovery.canonicalCreate.chainId !== chain.chainId) return null;
     const lookup = { ...recorded, walletId: address };
     // GH#2270 PR-3 r4 — an UPDATE transaction has no publish receipt to resolve canonically; its
