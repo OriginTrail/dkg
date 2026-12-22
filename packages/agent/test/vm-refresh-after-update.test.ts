@@ -69,6 +69,10 @@ import {
   ctx,
 } from './support/vm-refresh-member.js';
 
+// Create the fixture inside each test so cleanup belongs to the test that boots the member.
+const bootMember = (...args: Parameters<ReturnType<typeof refreshFixture>['bootMember']>) =>
+  refreshFixture().bootMember(...args);
+
 describe('VmRefreshQueue', () => {
   const target = (
     merkleRoot: string,
@@ -344,7 +348,6 @@ describe('VmRefreshQueue', () => {
 
 describe('KnowledgeAssetUpdated nudge (#2858)', () => {
   it('does nothing, and reads no chain state, for a KA no reconcile target holds', async () => {
-    const { bootMember } = refreshFixture();
     const { internals, rootReads, snapshotReads, chain } = await bootMember();
     const triggers = recorder((_localCgId: string) => undefined);
     internals.vmReconcileScheduling = { triggerLive: triggers };
@@ -369,7 +372,6 @@ describe('KnowledgeAssetUpdated nudge (#2858)', () => {
   });
 
   it('does nothing when the event\'s own transaction confirmed the copy', async () => {
-    const { bootMember } = refreshFixture();
     const { internals, kas, rootReads } = await bootMember();
     const ual = kas[0]!.ual;
     const txHash = '0x' + 'ab'.repeat(32);
@@ -392,7 +394,6 @@ describe('KnowledgeAssetUpdated nudge (#2858)', () => {
   });
 
   it('queues a version check for a copy that already holds the event root', async () => {
-    const { bootMember } = refreshFixture();
     const { internals, kas, rootReads, snapshotReads } = await bootMember();
     const ual = kas[0]!.ual;
     const current = await localRootHex(internals.store, ual);
@@ -413,7 +414,6 @@ describe('KnowledgeAssetUpdated nudge (#2858)', () => {
   });
 
   it('queues exactly one refresh carrying the new root for a copy behind the event', async () => {
-    const { bootMember } = refreshFixture();
     const { internals, kas, updateOnChain, rootReads, snapshotReads, fetches } = await bootMember();
     const triggers = recorder((_localCgId: string) => undefined);
     internals.vmReconcileScheduling = { triggerLive: triggers };
@@ -441,7 +441,6 @@ describe('KnowledgeAssetUpdated nudge (#2858)', () => {
   });
 
   it('fails the dispatch, so the lane holds the event, when it cannot read which graphs hold the KA', async () => {
-    const { bootMember } = refreshFixture();
     const { internals, kas, updateOnChain } = await bootMember();
     const rootB = updateOnChain(7n, { label: 'B', assertionVersion: 2n });
     const query = vi.spyOn(internals.store, 'query').mockRejectedValueOnce(new Error('store busy'));
@@ -460,7 +459,6 @@ describe('KnowledgeAssetUpdated nudge (#2858)', () => {
   });
 
   it('warns and scans the range again when a busy store refuses the holders read, and counts it (#3578)', async () => {
-    const { bootMember } = refreshFixture();
     const { internals, kas, updateOnChain } = await bootMember();
     const rootB = updateOnChain(7n, { label: 'B', assertionVersion: 2n });
     const events: ChainEvent[] = [{
@@ -518,7 +516,6 @@ describe('KnowledgeAssetUpdated nudge (#2858)', () => {
   });
 
   it('fails the dispatch, so the lane holds the event, when the target set is full', async () => {
-    const { bootMember } = refreshFixture();
     const { internals, kas, updateOnChain } = await bootMember();
     for (let index = 0; index < DKGAgentBase.VM_REFRESH_MAX_ENTRIES; index += 1) {
       expect(internals.vmRefreshQueue.offer({
@@ -540,7 +537,6 @@ describe('KnowledgeAssetUpdated nudge (#2858)', () => {
   });
 
   it('gives the lane that staged a newer version a grace period before the refresh', async () => {
-    const { bootMember } = refreshFixture();
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-09-27T12:00:00.000Z'));
     const { internals, kas, updateOnChain, rootReads } = await bootMember();
@@ -572,7 +568,6 @@ describe('KnowledgeAssetUpdated nudge (#2858)', () => {
 
 describe('VM refresh worker (#2858)', () => {
   it('replaces the older copy of a settled ordinal with the current version', async () => {
-    const { bootMember } = refreshFixture();
     const { internals, kas, updateOnChain, fetches, rootReads } = await bootMember();
     const ual = kas[0]!.ual;
     const rootA = await localRootHex(internals.store, ual);
@@ -611,7 +606,6 @@ describe('VM refresh worker (#2858)', () => {
   });
 
   it('settles an event older than the local copy with one root read and one pinned view, no fetch and no rollback', async () => {
-    const { bootMember } = refreshFixture();
     const { internals, kas, updateOnChain, fetches, rootReads, snapshotReads } = await bootMember();
     const ual = kas[0]!.ual;
     const rootA = await localRootHex(internals.store, ual);
@@ -633,7 +627,6 @@ describe('VM refresh worker (#2858)', () => {
   });
 
   it('settles from local state when another lane confirmed the new root first', async () => {
-    const { bootMember } = refreshFixture();
     const { internals, kas, updateOnChain, fetches, rootReads } = await bootMember();
     const ual = kas[0]!.ual;
     const rootB = updateOnChain(7n, { label: 'B', assertionVersion: 2n });
@@ -653,7 +646,6 @@ describe('VM refresh worker (#2858)', () => {
   });
 
   it('refreshes a version that stays staged past the grace, as on a restarted member', async () => {
-    const { bootMember } = refreshFixture();
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-09-27T12:00:00.000Z'));
     const { internals, kas, updateOnChain } = await bootMember();
@@ -679,7 +671,6 @@ describe('VM refresh worker (#2858)', () => {
   });
 
   it('refreshes to the chain version and keeps a version staged ahead of the chain', async () => {
-    const { bootMember } = refreshFixture();
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-09-27T12:00:00.000Z'));
     const { internals, kas, updateOnChain, fetches } = await bootMember();
@@ -717,7 +708,6 @@ describe('VM refresh worker (#2858)', () => {
   });
 
   it('refreshes past a workspace head left at the confirmed version', async () => {
-    const { bootMember } = refreshFixture();
     const { internals, kas, updateOnChain, fetches } = await bootMember();
     const ual = kas[0]!.ual;
     // A head from the version this node already holds (a retained copy of the
@@ -735,7 +725,6 @@ describe('VM refresh worker (#2858)', () => {
   });
 
   it('backs off a fetch no peer can serve and retries it only once it is due', async () => {
-    const { bootMember } = refreshFixture();
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-09-27T12:00:00.000Z'));
     const { internals, kas, updateOnChain, fetches, transport } = await bootMember();
@@ -776,7 +765,6 @@ describe('VM refresh worker (#2858)', () => {
   });
 
   it('asks the next window of peers on each retry until it reaches a holder', async () => {
-    const { bootMember } = refreshFixture();
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-09-27T12:00:00.000Z'));
     const peers = ['12D3KooWRefreshPeerA', '12D3KooWRefreshPeerB', '12D3KooWRefreshPeerC', '12D3KooWRefreshPeerD'];
@@ -801,7 +789,6 @@ describe('VM refresh worker (#2858)', () => {
   });
 
   it('keeps the curator at the head of every retry window', async () => {
-    const { bootMember } = refreshFixture();
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-09-27T12:00:00.000Z'));
     const CURATOR = '12D3KooWRefreshCurator';
@@ -834,7 +821,6 @@ describe('VM refresh worker (#2858)', () => {
   });
 
   it('never settles as current from a chain read that has not seen the update', async () => {
-    const { bootMember } = refreshFixture();
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-09-27T12:00:00.000Z'));
     const { internals, kas, updateOnChain, view, fetches, rootReads, snapshotReads } = await bootMember();
@@ -874,7 +860,6 @@ describe('VM refresh worker (#2858)', () => {
   });
 
   it('fetches the update when only the live root read lagged it', async () => {
-    const { bootMember } = refreshFixture();
     const { internals, kas, updateOnChain, view, fetches, snapshotReads } = await bootMember();
     const ual = kas[0]!.ual;
     const rootB = updateOnChain(7n, { label: 'B', assertionVersion: 2n });
@@ -897,7 +882,6 @@ describe('VM refresh worker (#2858)', () => {
   });
 
   it('fetches nothing from exact evidence pinned below the update\'s block', async () => {
-    const { bootMember } = refreshFixture();
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-09-27T12:00:00.000Z'));
     const { internals, kas, updateOnChain, view, fetches } = await bootMember();
@@ -929,7 +913,6 @@ describe('VM refresh worker (#2858)', () => {
   });
 
   it('settles an older event from a pinned view at or after its block', async () => {
-    const { bootMember } = refreshFixture();
     const { internals, kas, updateOnChain, view, fetches, rootReads, snapshotReads } = await bootMember();
     const ual = kas[0]!.ual;
     const rootA = await localRootHex(internals.store, ual);
@@ -949,7 +932,6 @@ describe('VM refresh worker (#2858)', () => {
   });
 
   it('starts no refresh in a graph this node may no longer read', async () => {
-    const { bootMember } = refreshFixture();
     const { agent, internals, kas, updateOnChain, fetches } = await bootMember();
     const ual = kas[0]!.ual;
     const rootA = await localRootHex(internals.store, ual);
@@ -965,7 +947,6 @@ describe('VM refresh worker (#2858)', () => {
   });
 
   it('follows an A -> B -> A history and ends on A, ignoring the late B event', async () => {
-    const { bootMember } = refreshFixture();
     const { internals, kas, updateOnChain, fetches, snapshotReads } = await bootMember();
     const ual = kas[0]!.ual;
     const kaId = kas[0]!.kaId;
@@ -997,7 +978,6 @@ describe('VM refresh worker (#2858)', () => {
   });
 
   it('moves a copy to the chain version when an update repeats its root', async () => {
-    const { bootMember } = refreshFixture();
     const { internals, kas, updateOnChain, view, fetches } = await bootMember();
     view.blockNumber = 200;
     const ual = kas[0]!.ual;
@@ -1017,7 +997,6 @@ describe('VM refresh worker (#2858)', () => {
   });
 
   it('checks the version of a same-root replacement block behind a materialized copy', async () => {
-    const { bootMember } = refreshFixture();
     const { internals, kas, updateOnChain, view, fetches } = await bootMember();
     view.blockNumber = 200;
     const { kaId, ual } = kas[0]!;
@@ -1042,7 +1021,6 @@ describe('VM refresh worker (#2858)', () => {
     { path: 'same-root confirmation', label: 'A-7' },
     { path: 'exact fetch', label: 'B' },
   ])('enforces the earlier fork proof boundary through the $path worker', async ({ label }) => {
-    const { bootMember } = refreshFixture();
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-09-27T12:00:00.000Z'));
     const { internals, kas, updateOnChain, view, fetches } = await bootMember();
@@ -1079,7 +1057,6 @@ describe('VM refresh worker (#2858)', () => {
   });
 
   it('refreshes a newer same-root update that arrives while the older transfer is running', async () => {
-    const { bootMember } = refreshFixture();
     let entered: () => void = () => undefined;
     const firstTransferStarted = new Promise<void>((resolve) => { entered = resolve; });
     let release: () => void = () => undefined;
@@ -1119,7 +1096,6 @@ describe('VM refresh worker (#2858)', () => {
   });
 
   it('keeps a canonical lower-log update while an old-fork transfer finishes', async () => {
-    const { bootMember } = refreshFixture();
     let entered: () => void = () => undefined;
     const firstTransferStarted = new Promise<void>((resolve) => { entered = resolve; });
     let release: () => void = () => undefined;
@@ -1164,7 +1140,6 @@ describe('VM refresh worker (#2858)', () => {
   });
 
   it('reaches the chain version of an A -> B -> A history it missed while offline', async () => {
-    const { bootMember } = refreshFixture();
     const { internals, kas, updateOnChain, view, fetches } = await bootMember();
     view.blockNumber = 200;
     const ual = kas[0]!.ual;
@@ -1189,7 +1164,6 @@ describe('VM refresh worker (#2858)', () => {
   });
 
   it('bounds the attempts one worker makes and hands the rest to the next pass', async () => {
-    const { bootMember } = refreshFixture();
     const { internals, kas, updateOnChain, fetches } = await bootMember({ kaNumbers: [7n, 8n, 9n] });
     const triggers = recorder((_localCgId: string) => undefined);
     internals.vmReconcileScheduling = { triggerLive: triggers };
@@ -1300,7 +1274,6 @@ describe('VM refresh worker (#2858)', () => {
   });
 
   it('keeps the target untouched when its reconcile target closes mid-attempt', async () => {
-    const { bootMember } = refreshFixture();
     const { internals, kas, updateOnChain, fetches, rootReads } = await bootMember();
     const rootB = updateOnChain(7n, { label: 'B', assertionVersion: 2n });
     await internals.handleKAUpdatedNudge(kas[0]!.kaId, rootB, ctx);
@@ -1377,7 +1350,6 @@ describe('VM refresh worker (#2858)', () => {
   });
 
   it('runs at most two workers and hands a freed slot to a waiting graph', async () => {
-    const { bootMember } = refreshFixture();
     const { internals } = await bootMember();
     const triggers = recorder((_localCgId: string) => undefined);
     internals.vmReconcileScheduling = { triggerLive: triggers };
@@ -1509,7 +1481,6 @@ describe('restarted member (#2858)', () => {
 
 describe('restart through the update event lane (#2858)', () => {
   it('applies a same-root replacement fork after the old event already settled, without a restart', async () => {
-    const { bootMember } = refreshFixture();
     const { internals, kas, updateOnChain, view, fetches } = await bootMember();
     const { kaId, ual } = kas[0]!;
     view.blockNumber = 200;
@@ -1570,7 +1541,6 @@ describe('restart through the update event lane (#2858)', () => {
   });
 
   it('replays an unsettled update from the persisted lane cursor and converges without a new update', async () => {
-    const { bootMember } = refreshFixture();
     const { internals, kas, updateOnChain, view, transport } = await bootMember();
     const ual = kas[0]!.ual;
     const kaId = kas[0]!.kaId;
@@ -1655,7 +1625,6 @@ describe('restart through the update event lane (#2858)', () => {
   });
 
   it('stops holding the lane cursor once a target that never settles is given up', async () => {
-    const { bootMember } = refreshFixture();
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-09-27T12:00:00.000Z'));
     const { internals, kas, updateOnChain } = await bootMember();
