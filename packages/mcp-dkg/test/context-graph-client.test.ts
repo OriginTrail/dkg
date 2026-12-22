@@ -114,6 +114,37 @@ it('keeps HTTP 503 and warns about uncertain submission when the publish error b
   });
 });
 
+it.each([
+  [503, 'UND_ERR_BODY_TIMEOUT', 'response-body-timeout'],
+  [503, 'UND_ERR_SOCKET', 'response-body-failure'],
+  [200, 'UND_ERR_SOCKET', 'response-body-failure'],
+] as const)('preserves publish uncertainty after HTTP %s and %s before expiry', async (status, code, reason) => {
+  const server = new FakeServer();
+  const config = makeConfig();
+  const failure = new TypeError('terminated', { cause: { code } });
+  const signals: AbortSignal[] = [];
+  const client = new DkgClient({ config, fetcher: async (_url, init) => {
+    signals.push(init!.signal!);
+    return new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"error":"receipt'));
+        queueMicrotask(() => controller.error(failure));
+      },
+    }), { status });
+  } });
+  registerAssertionTools(server.asMcpServer(), client, config);
+  const result = await server.call('dkg_knowledge_asset_publish', { name: 'doc' });
+  expect(result.content[0].text).toContain(`HTTP ${status}`);
+  expect(result.content[0].text).toContain('outcome unknown');
+  expect(result.content[0].text).toContain('dkg_knowledge_asset_history');
+  expect(signals).toHaveLength(1);
+  expect(signals[0]!.aborted).toBe(false);
+  await expect(client.knowledgeAssetPublish({ name: 'doc', contextGraphId: 'cg' })).rejects.toMatchObject({
+    name: 'DkgOutcomeUnknownError', reason, status, code: 'OUTCOME_UNKNOWN', cause: failure,
+  });
+  expect(signals).toHaveLength(2);
+});
+
 it('keeps the original read deadline while consuming an incomplete 200 response', async () => {
   const caller = new AbortController();
   let attempts = 0;

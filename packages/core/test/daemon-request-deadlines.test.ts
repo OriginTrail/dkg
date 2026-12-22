@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
-  daemonRequestBudget, daemonReadReplayCodes, fetchDaemonReadWithRetry, withDaemonRequestBudget,
+  daemonRequestBudget, daemonReadReplayCodes, fetchDaemonTextWithRetry, fetchDaemonReadWithRetry, withDaemonRequestBudget,
   DAEMON_LIST_READ_ROUTES,
   DAEMON_LIST_READ_TIMEOUT_MS,
   DAEMON_LONG_TIMEOUT_ENV,
@@ -323,4 +323,22 @@ describe('retrying authority reads inside one daemon deadline', () => {
     await expect(result).rejects.toThrow('caller left');
     expect(send).toHaveBeenCalledOnce();
   });
+});
+
+it.each([200, 503])('retains response status and phase after a broken HTTP %i stream', async status => {
+  const failure = new Error('closed');
+  const budget = daemonRequestBudget(3_000);
+  const send = async () => new Response(new ReadableStream({ start(c) { c.error(failure); } }), { status });
+  try {
+    await expect(fetchDaemonTextWithRetry([], budget, send)).rejects.toMatchObject({ status, phase: 'body', cause: failure });
+  } finally { budget.release?.(); }
+});
+
+it('distinguishes a complete refusal and a successful reply from broken bodies', async () => {
+  const budget = daemonRequestBudget(3_000);
+  try {
+    await expect(fetchDaemonTextWithRetry([], budget, async () => new Response('ok'))).resolves.toBe('ok');
+    await expect(fetchDaemonTextWithRetry([], budget, async () => Response.json({ refused: true }, { status: 403 })))
+      .rejects.toMatchObject({ status: 403, phase: 'http', data: { refused: true } });
+  } finally { budget.release?.(); }
 });

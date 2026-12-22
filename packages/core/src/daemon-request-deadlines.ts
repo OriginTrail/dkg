@@ -235,3 +235,25 @@ export async function fetchDaemonReadWithRetry(
     if (remainingMs() <= RETRY_RESERVE_MS) throw failure(response, body, text);
   }
 }
+
+/** Preserve the received status and whether the body was complete for the client's error policy. */
+export class DaemonResponseFailure extends Error {
+  constructor(readonly status: number, readonly phase: 'http' | 'body', readonly text: string,
+    readonly data: unknown, cause?: unknown) {
+    super(`Daemon HTTP ${status} (${phase})`, { cause });
+  }
+}
+
+export async function fetchDaemonTextWithRetry(
+  repeatOn: readonly string[], budget: DaemonRequestBudget, send: (signal: AbortSignal) => Promise<Response>,
+): Promise<string> {
+  const response = await fetchDaemonReadWithRetry(repeatOn, budget, send,
+    (res, data, text, ...failure) => new DaemonResponseFailure(res.status,
+      failure.length ? 'body' : 'http', text, data, failure[0]));
+  try {
+    return await response.text();
+  } catch (error) {
+    budget.caller?.throwIfAborted();
+    throw new DaemonResponseFailure(response.status, 'body', '', undefined, error);
+  }
+}

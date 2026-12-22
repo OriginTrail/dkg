@@ -223,7 +223,7 @@ it.each(['backoff', 'read', 'publish'] as const)('honors cancellation after call
   }
 });
 
-it('isolates overlapping calls and leaves non-tool reads outside tool cancellation', async () => {
+it.each(['empty', 'input'])('isolates overlapping calls when cancelling %s and leaves resources independent', async cancelled => {
   const [transport, endpoint] = InMemoryTransport.createLinkedPair();
   const server = new DkgToolServer({ name: 'overlap', version: '1' });
   const client = new Client({ name: 'caller', version: '1' });
@@ -256,18 +256,21 @@ it('isolates overlapping calls and leaves non-tool reads outside tool cancellati
     await server.connect(endpoint);
     await client.connect(transport);
     const cancel = new AbortController();
-    const first = client.callTool({ name: 'empty', arguments: {} }, undefined, { signal: cancel.signal });
+    const first = client.callTool({ name: 'empty', arguments: {} }, undefined,
+      cancelled === 'empty' ? { signal: cancel.signal } : {});
     await began.promise;
-    const second = client.callTool({ name: 'input', arguments: { id: 'second' } });
+    const second = client.callTool({ name: 'input', arguments: { id: 'second' } }, undefined,
+      cancelled === 'input' ? { signal: cancel.signal } : {});
     await vi.waitFor(() => expect(calls).toHaveLength(1));
     resume.resolve();
     await vi.waitFor(() => expect(calls).toHaveLength(2));
+    const [aborted, live] = cancelled === 'input' ? calls : [...calls].reverse();
     cancel.abort();
-    await expect(first).rejects.toBeDefined();
-    await vi.waitFor(() => expect(calls[1]!.signal.aborted).toBe(true));
-    expect(calls[0]!.signal.aborted).toBe(false);
-    calls[0]!.resolve(Response.json({ contextGraphs: [] }));
-    await expect(second).resolves.toMatchObject({ content: [{ type: 'text', text: 'done' }] });
+    await expect(cancelled === 'input' ? second : first).rejects.toBeDefined();
+    await vi.waitFor(() => expect(aborted!.signal.aborted).toBe(true));
+    expect(live!.signal.aborted).toBe(false);
+    live!.resolve(Response.json({ contextGraphs: [] }));
+    await expect(cancelled === 'input' ? first : second).resolves.toMatchObject({ content: [{ type: 'text', text: 'done' }] });
     await expect(client.readResource({ uri: 'dkg://info' })).resolves.toMatchObject({ contents: [{ text: 'resource' }] });
   } finally {
     resume.resolve();

@@ -27,7 +27,7 @@ import type {
   QueryCatalogWriteQuad,
 } from '@origintrail-official/dkg-core/query-catalog';
 import {
-  fetchDaemonReadWithRetry, resolveDaemonRequestDeadlines,
+  DaemonResponseFailure, fetchDaemonTextWithRetry, resolveDaemonRequestDeadlines,
   withDaemonRequestBudget, isDaemonRead, daemonReadReplayCodes, type DaemonRequestBudget, decodeDaemonBody,
   type DaemonRequestDeadlines,
 } from '@origintrail-official/dkg-core/daemon-request-deadlines';
@@ -415,13 +415,13 @@ export interface PeerInfo {
  */
 export class DkgOutcomeUnknownError extends Error {
   readonly code = 'OUTCOME_UNKNOWN';
-  readonly reason: 'response-body-timeout' | 'request-timeout';
-  constructor(readonly method: string, readonly route: string, readonly timeoutMs: number, readonly status?: number) {
+  constructor(readonly method: string, readonly route: string, readonly timeoutMs: number, readonly status?: number,
+    readonly reason: 'response-body-timeout' | 'request-timeout' | 'response-body-failure' =
+      status === undefined ? 'request-timeout' : 'response-body-timeout', cause?: unknown) {
     const detail = status === undefined ? `did not respond within ${Math.round(timeoutMs / 1000)}s`
-      : `→ HTTP ${status}. Response body timed out`;
-    super(`${method} ${route} ${detail}; outcome unknown. The operation may still complete.`);
+      : `→ HTTP ${status}. Response body ${reason === 'response-body-timeout' ? 'timed out' : 'was interrupted'}`;
+    super(`${method} ${route} ${detail}; outcome unknown. The operation may still complete.`, { cause });
     this.name = 'DkgOutcomeUnknownError';
-    this.reason = status === undefined ? 'request-timeout' : 'response-body-timeout';
   }
 }
 
@@ -472,19 +472,8 @@ export class DkgClient {
     const repeatOn = daemonReadReplayCodes(request);
     return this.withDeadline(method, route, opts.longMutation === true, async budget => {
       const payload = body !== undefined ? JSON.stringify(body) : undefined;
-      const res = await fetchDaemonReadWithRetry(repeatOn, budget,
-        signal => this.fetcher(`${this.api}${route}`, { method, headers, body: payload, signal }),
-        (response, data, text, bodyFailure) => {
-          if (opts.longMutation && bodyFailure !== undefined && (budget.signal.aborted || isDispatcherTimeout(bodyFailure))) {
-            // Headers alone cannot distinguish refusal from a post-submit receipt lookup failure.
-            return new DkgOutcomeUnknownError(method, route, this.deadlines.timeoutMsFor(request), response.status);
-          }
-          const parsed = data === undefined && text ? { raw: text } : data;
-          const detail = typeof parsed === 'object' && parsed && 'error' in parsed ? parsed.error : parsed;
-          return new DkgHttpError(response.status, parsed,
-            `${method} ${route} → ${response.status}: ${typeof detail === 'string' ? detail : JSON.stringify(detail)}${missingTokenHttpHint(response.status, this.token)}`);
-        });
-      const text = await res.text();
+      const text = await fetchDaemonTextWithRetry(repeatOn, budget,
+        signal => this.fetcher(`${this.api}${route}`, { method, headers, body: payload, signal }));
       const data = decodeDaemonBody(text);
       return (data === undefined && text ? { raw: text } : data) as T;
     }, isDaemonRead(request) ? this.readRequestSignal?.() : undefined);
@@ -503,9 +492,22 @@ export class DkgClient {
     run: (budget: DaemonRequestBudget) => Promise<T>, caller?: AbortSignal,
   ): Promise<T> {
     const timeoutMs = this.deadlines.timeoutMsFor({ method, path: route });
-    return withDaemonRequestBudget(timeoutMs, run, (err, signal) =>
-      longMutation && !(err instanceof DkgHttpError || err instanceof DkgOutcomeUnknownError) && (signal.aborted || isDispatcherTimeout(err))
-        ? new DkgOutcomeUnknownError(method, route, timeoutMs) : err, caller);
+    return withDaemonRequestBudget(timeoutMs, run, (err, signal) => {
+      if (err instanceof DaemonResponseFailure) {
+        const { status, text, data, cause } = err;
+        if (err.phase === 'body') {
+          if (!longMutation) return status < 300 ? cause : new DkgHttpError(status, undefined, err.message);
+          const reason = signal.aborted || isDispatcherTimeout(cause) ? 'response-body-timeout' : 'response-body-failure';
+          return new DkgOutcomeUnknownError(method, route, timeoutMs, status, reason, cause);
+        }
+        const parsed = data === undefined && text ? { raw: text } : data;
+        const detail = typeof parsed === 'object' && parsed && 'error' in parsed ? parsed.error : parsed;
+        return new DkgHttpError(status, parsed,
+          `${method} ${route} → ${status}: ${typeof detail === 'string' ? detail : JSON.stringify(detail)}${missingTokenHttpHint(status, this.token)}`);
+      }
+      return longMutation && !(err instanceof DkgHttpError) && (signal.aborted || isDispatcherTimeout(err))
+        ? new DkgOutcomeUnknownError(method, route, timeoutMs, undefined, 'request-timeout', err) : err;
+    }, caller);
   }
 
   // ── Listing endpoints ──────────────────────────────────────────

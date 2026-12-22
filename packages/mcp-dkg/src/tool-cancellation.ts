@@ -9,25 +9,22 @@ export class DkgToolServer extends McpServer {
   private readonly requests = new AsyncLocalStorage<AbortSignal>();
   readonly readRequestSignal = () => this.requests.getStore();
 
-  private inputFree(callback: ToolCallback): ToolCallback {
-    return metadata => this.requests.run(metadata.signal, callback, metadata);
-  }
-
-  private withInput<Input>(callback: InputCallback<Input>): InputCallback<Input> {
-    return (input, metadata) => this.requests.run(metadata.signal, callback, input, metadata);
-  }
-
-  // The SDK's generic callback signature depends on the registered schema.
-  private scoped<T extends ToolCallback | InputCallback<never>>(callback: T, hasInput: boolean): T {
-    return (hasInput ? this.withInput(callback as InputCallback<never>) : this.inputFree(callback as ToolCallback)) as T;
+  // The SDK always passes metadata last, with or without validated input.
+  private scoped<T extends ToolCallback | InputCallback<never>>(callback: T): T {
+    const requests = this.requests;
+    return new Proxy(callback, {
+      apply(target, receiver, args) {
+        const metadata: Metadata = args[args.length - 1];
+        return requests.run(metadata.signal, () => Reflect.apply(target, receiver, args));
+      },
+    });
   }
 
   override registerTool: McpServer['registerTool'] = (name, config, callback) => {
-    const tool = super.registerTool(name, config, this.scoped(callback, config.inputSchema !== undefined));
+    const tool = super.registerTool(name, config, this.scoped(callback));
     const update = tool.update.bind(tool);
     tool.update = patch => {
-      const hasInput = patch.paramsSchema !== undefined || tool.inputSchema !== undefined;
-      update(patch.callback ? { ...patch, callback: this.scoped(patch.callback, hasInput) } : patch);
+      update(patch.callback ? { ...patch, callback: this.scoped(patch.callback) } : patch);
     };
     return tool;
   };
