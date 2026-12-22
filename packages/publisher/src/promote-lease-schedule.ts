@@ -84,15 +84,14 @@ export class PromoteLeaseSchedule {
       finish(next, changed);
       return { summary, changed, snapshot };
     };
-    const leases = this;
     return {
       async startup() {
         const { summary } = await reconcile('running');
         scan.complete();
         return summary;
       },
-      async candidates(scheduled: boolean) {
-        const { idle, checkRunning } = leases.plan(now, scheduled);
+      candidates: async (scheduled: boolean) => {
+        const { idle, checkRunning } = this.plan(now, scheduled);
         // Recover due jobs before risking a timeout in the broader scan.
         const recovered = checkRunning && (await reconcile('running')).changed;
         if (idle && !recovered) return null;
