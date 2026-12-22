@@ -674,11 +674,11 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
   }
 
   /** Idempotent durable repair body owned by the catalog supervisor, charged to the attempt it admitted. */
-  protected async repairObservedRfc64FinalizedPrivateCatalogPlacementV1(
+  protected repairObservedRfc64FinalizedPrivateCatalogPlacementV1(
     this: DKGAgent,
     repair: Readonly<Rfc64FinalizedPrivatePlacementRepairV1>,
     placement: CatalogPlacementAttemptV1,
-  ): Promise<'repaired' | 'already-complete' | 'refused'> {
+  ): ReturnType<typeof repairConfirmedPlacement> {
     const persistence = this.rfc64PersistenceV1;
     if (persistence === undefined) throw new Error('RFC-64 persistence is unavailable');
     return repairConfirmedPlacement(this, repair, persistence.finalizedPrivatePlacementRepairs,

@@ -413,6 +413,8 @@ describe('RFC-64 local SWM catalog projection repair', () => {
       expect(store.readFailure(repair)?.consecutiveFailures).toBe(2);
       return;
     }
+    const status = () => agent.readRfc64SwmCatalogProjectionSupervisorStatusV1()?.finalizedPrivatePlacement;
+    expect(status()).toMatchObject({ pending: 1, waiters: 0 });
     await expect(agent.repairRfc64FinalizedPrivateCatalogPlacementV1(repair)).rejects.toThrow(InventoryAdmissionClosedV1);
     expect(publish).not.toHaveBeenCalled();
     expect(store.readFailure(repair)).toEqual(history);
@@ -422,6 +424,7 @@ describe('RFC-64 local SWM catalog projection repair', () => {
     await agent.whenRfc64SwmCatalogProjectionSupervisorIdleV1();
     expect(publish).toHaveBeenCalledOnce();
     expect(store.list()).not.toContainEqual(repair);
+    expect(status()).toMatchObject({ pending: 0, waiters: 0 });
   });
 
   it('settles a finalized-private repair without waiting for an unrelated projection', async () => {

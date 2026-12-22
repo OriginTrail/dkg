@@ -122,6 +122,7 @@ describe('the finalized-private supervisor as the owner of a placement', () => {
         const failure = state.failures.shift();
         if (failure !== undefined) throw failure;
         state.markers = state.markers.filter((candidate) => candidate.kaUal !== repair.kaUal);
+        return 'repaired' as const;
       },
       reconcile: async () => null,
       warn: () => {},

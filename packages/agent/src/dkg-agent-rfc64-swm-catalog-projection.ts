@@ -222,8 +222,8 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
     this: DKGAgent,
     repair: Readonly<Rfc64FinalizedPrivatePlacementRepairV1>,
   ): Promise<'repaired' | 'already-complete'> {
-    const result = await this.repairObservedRfc64FinalizedPrivateCatalogPlacementV1(repair, INERT_CATALOG_PLACEMENT_ATTEMPT_V1);
-    if (result === 'refused') throw new InventoryAdmissionClosedV1();
+    const result = this.repairObservedRfc64FinalizedPrivateCatalogPlacementV1(repair, INERT_CATALOG_PLACEMENT_ATTEMPT_V1);
+    if (!result) throw new InventoryAdmissionClosedV1();
     return result;
   }
 

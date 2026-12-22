@@ -53,7 +53,7 @@ type LaneReconciliation =
 const BLOCKED: LaneReconciliation = Object.freeze({ kind: 'blocked', resetCommitted: false });
 export type PrivatePlacementAttemptV1 = (
   repair: Readonly<Rfc64FinalizedPrivatePlacementRepairV1>, placement: CatalogPlacementAttemptV1,
-) => Promise<void | 'repaired' | 'already-complete' | 'refused'>;
+) => import('./confirmed-placement-repair.js').PlacementAdmission;
 
 interface Dependencies {
   listFinalizedPrivateRepairsAsync(signal: AbortSignal): Promise<readonly Rfc64FinalizedPrivatePlacementRepairV1[]>;
@@ -410,12 +410,13 @@ export class FinalizedPrivatePlacementOwnerV1 {
         // No await separates the reconciled authority from admission.
         if (lane.decision.status === 'inactive') throw new CatalogRepairLaneInactiveErrorV1();
         if (lane.decision.status === 'unavailable') throw lane.decision.error;
-        const result = await withDefaultStoreWorkPriority('background', () =>
+        const completion = withDefaultStoreWorkPriority('background', () =>
           this.#dependencies.repairFinalizedPrivatePlacement(repair, placement.attempt));
-        if (result === 'refused') {
+        if (!completion) {
           placement.end('failed');
           continue;
         }
+        await completion;
         placement.end('completed');
         this.#forget(key);
       } catch (error) {

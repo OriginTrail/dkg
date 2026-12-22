@@ -1,3 +1,4 @@
+import { completedPlacement } from './support/completed-placement.js';
 import { Rfc64CatalogRuntimeV1 } from '../src/rfc64/catalog-runtime-v1.js';
 import { pinnedPrivatePlacementAuthorityV1 } from './support/finalized-placement-decision-fixture.js';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -25,9 +26,9 @@ function repair(id: string, contextGraphId = graph): Rfc64FinalizedPrivatePlacem
 }
 function fixture(rows: readonly Rfc64FinalizedPrivatePlacementRepairV1[], listing?: Promise<void>) {
   let pending = rows;
-  let active = true;
+  const inactive = new Set<string>();
   let refuseWrites = false;
-  let refuseAuthority = false;
+  const unavailable = new Set<string>();
   const records = new Map<string, PrivatePlacementFailureStateV1 | null>();
   const attempt = vi.fn(async (row: Rfc64FinalizedPrivatePlacementRepairV1) => {
     pending = pending.filter(item => item !== row);
@@ -41,18 +42,18 @@ function fixture(rows: readonly Rfc64FinalizedPrivatePlacementRepairV1[], listin
   const owner = new Rfc64SwmCatalogProjectionOwnerV1({
     resolvePartition: () => ({ retryIntervalMs: 0, track2Policies: [], track2Targets: [], recoveryProviderPeerIds: [] }),
     listDurableInventoryScopes: () => [], listLocalAuthorAddresses: () => [], acceptsPublicRootLane: () => true,
-    readFinalizedPlacementAuthority: contextGraphId => pinnedPrivatePlacementAuthorityV1(repair('authority', contextGraphId as ContextGraphIdV1), contextGraphId === graph ? active : true, refuseAuthority && contextGraphId === graph ? new CatalogRepairConditionErrorV1('policy_conflict', 'authority unavailable') : undefined),
+    readFinalizedPlacementAuthority: contextGraphId => pinnedPrivatePlacementAuthorityV1(repair('authority', contextGraphId as ContextGraphIdV1), !inactive.has(contextGraphId), unavailable.has(contextGraphId) ? new CatalogRepairConditionErrorV1('policy_conflict', 'authority unavailable') : undefined),
     readRepairObservation: () => ({ kind: 'inactive' }), listFinalizedPrivateRepairs: syncList,
     listFinalizedPrivateRepairsAsync: list,
     readPrivateFailure: row => records.get(row.assertionCoordinate) ?? null, writePrivateFailures: write,
-    repairFinalizedPrivatePlacement: attempt, reconcile: async () => null, warn: vi.fn(),
+    repairFinalizedPrivatePlacement: completedPlacement(attempt), reconcile: async () => null, warn: vi.fn(),
   });
   owners.push(owner);
   return { owner, records, attempt, write, list, syncList,
-    setActive: (value: boolean) => { active = value; },
+    setActive: (value: boolean, id = graph) => { if (value) inactive.delete(id); else inactive.add(id); },
     setRows: (value: readonly Rfc64FinalizedPrivatePlacementRepairV1[]) => { pending = value; },
     failWrites: (value: boolean) => { refuseWrites = value; },
-    failAuthority: (value: boolean) => { refuseAuthority = value; },
+    failAuthority: (value: boolean, id = graph) => { if (value) unavailable.add(id); else unavailable.delete(id); },
     pass: async () => { owner.start(ctx); await owner.whenIdle(); },
   };
 }
@@ -349,6 +350,34 @@ it.each([false, true])('flushes parked siblings across an aborted listing (store
   expect(f.write.mock.calls[0]![0].map(entry => entry.repair)).toEqual(rows);
   expect(f.attempt.mock.calls.map(([row]) => row)).toEqual(rows);
   expect(f.records.get(other.assertionCoordinate)).toEqual(parked);
+});
+
+it('commits readable resets at close and retries the other graph on restart', async () => {
+  const other = 'other-reset' as ContextGraphIdV1;
+  const rows = [repair('first'), repair('second', other)];
+  const listing = deferred();
+  const f = fixture(rows, listing.promise);
+  for (const row of rows) f.records.set(row.assertionCoordinate, parked);
+  f.owner.start(ctx);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.list).toHaveBeenCalledOnce();
+  f.owner.closeAdmission();
+  for (const id of [graph, other]) {
+    f.setActive(false, id); f.owner.observeLaneAvailability(id);
+    f.setActive(true, id); f.owner.observeLaneAvailability(id);
+  }
+  f.failAuthority(true, other);
+  const closing = f.owner.close();
+  listing.resolve();
+  await closing;
+  expect(f.write.mock.calls.map(([batch]) => batch.map(item => item.repair.contextGraphId))).toEqual([[graph]]);
+  expect(f.records.get('first')?.parked).toBe(false);
+  expect(f.records.get('second')?.parked).toBe(true);
+  f.failAuthority(false, other);
+  await f.pass();
+  expect(f.write.mock.calls.map(([batch]) => batch.map(item => item.repair.contextGraphId))).toEqual([[graph], [other]]);
+  expect(f.records.get('second')?.parked).toBe(false);
+  expect(f.attempt).toHaveBeenCalledTimes(2);
 });
 
 it.each(['detached', 'failed write'] as const)('retries an interrupted reset after full catalog restart (%s)', async mode => {

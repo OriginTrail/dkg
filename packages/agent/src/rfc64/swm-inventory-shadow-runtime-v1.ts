@@ -89,6 +89,7 @@ export interface Rfc64SwmAuthorInventoryShadowStatusV1 {
 }
 
 /** Admission was refused before the inventory operation started. */
+export type InventoryAdmissionV1<T> = Promise<T> | undefined;
 export class InventoryAdmissionClosedV1 extends Error {
   constructor() {
     super('RFC-64 SWM inventory observer runtime is closed');
@@ -163,7 +164,7 @@ export class Rfc64SwmInventoryShadowRuntimeV1 {
   }
 
   /** Only a closed queue returns undefined. Once admitted, every failure belongs to the work. */
-  tryRunExclusive<T>(assetKey: string, observer: () => Promise<T>): Promise<T> | undefined {
+  tryRunExclusive<T>(assetKey: string, observer: () => Promise<T>): InventoryAdmissionV1<T> {
     return this.#closed ? undefined : this.enqueue(assetKey, observer, true);
   }
 
