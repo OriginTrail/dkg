@@ -121,7 +121,8 @@ interface HostingFacts {
 
 type CheckRetirement = { action: 'check-retirement'; row: ContextGraphSub; id: string; generation: number };
 type HostingDecision = HostingStop | CheckRetirement | WriteHost | { action: 'verify' };
-type WriteHost = { action: 'write'; hosted: ContextGraphSub };
+export type HostedTarget = ContextGraphSub & { coreHosted: true; onChainId: string };
+type WriteHost = { action: 'host'; hosted: HostedTarget };
 type HostingStop = 'already-recorded' | 'namespace-conflict' | 'binding-pending' | 'dormant' | 'activating';
 
 /** Read the same eligibility conditions on each side of an asynchronous boundary. */
@@ -142,28 +143,28 @@ export function inspectCoreHosting(
     if (existing.onChainId === undefined && !facts.proof && !facts.numeric) return 'binding-pending';
     if (existing.onChainId !== undefined && existing.onChainId !== id) return 'namespace-conflict';
   }
-  if (retirement) return finishCoreHostingRetirement(existing, facts, retirement.host, retirement.live);
+  if (retirement) return finishCoreHostingRetirement(existing, id, facts, retirement.host, retirement.live);
   if (existing?.onChainId !== undefined && existing.onChainId !== id) {
     if (facts.proof?.source === 'local') return 'binding-pending';
     return { action: 'check-retirement', row: existing, id: existing.onChainId, generation: facts.generation };
   }
-  if (!existing) return { action: 'write', hosted: {
+  if (!existing) return { action: 'host', hosted: {
     syncMode: 'always-on', subscribed: false, synced: false, coreHosted: true, onChainId: id,
   } };
-  return { action: 'write', hosted: { ...existing, coreHosted: true } };
+  return { action: 'host', hosted: { ...existing, onChainId: id, coreHosted: true } };
 }
 
 /** A retirement verdict belongs only to the predecessor that triggered the read.
  * Merge from the latest eligible row so concurrent metadata updates survive. */
 function finishCoreHostingRetirement(
-  existing: ContextGraphSub | undefined, facts: HostingFacts, host: CheckRetirement, live: boolean,
+  existing: ContextGraphSub | undefined, id: string, facts: HostingFacts, host: CheckRetirement, live: boolean,
 ): HostingStop | WriteHost {
   if (!existing || host.generation !== facts.generation || existing.onChainId !== host.id
     || !isContextGraphSubscriptionStoredAgain(host.row, existing)) return 'binding-pending';
   if (live) return 'namespace-conflict';
-  const hosted = { ...existing, coreHosted: true };
+  const hosted: HostedTarget = { ...existing, coreHosted: true, onChainId: id };
   if (facts.proof?.source === 'chain') hosted.onChainHash = facts.proof.commitment;
   else if (facts.numeric) delete hosted.onChainHash;
   else if (hosted.onChainHash && facts.wireId(hosted.onChainHash) !== facts.commitment()) return 'binding-pending';
-  return { action: 'write', hosted };
+  return { action: 'host', hosted };
 }

@@ -6,6 +6,10 @@ import { coexistingMember, projectContextGraphWireAdoption, normalizeContextGrap
   projectContextGraphSubscriptionPersistence, contextGraphSubscriptionRowsEqual,
   retainsInactiveContextGraphBinding } from './context-graph-subscription-policy.js';
 
+export type SubscriptionCommit =
+  | { action: 'ordinary'; next: ContextGraphSubInput; options?: ContextGraphSubscriptionWriteOptions }
+  | { action: 'host'; hosted: import('./core-hosted-public-cg-record-decision.js').HostedTarget };
+
 export type ContextGraphSubscriptionWriteOptions = Readonly<{
   persist?: boolean;
   updateRehydrationStatus?: boolean;

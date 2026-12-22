@@ -728,11 +728,13 @@ describe('core VM-promotion guarantees', () => {
       expect(saved.some(record => record.id === namespace)).toBe(false);
     });
 
-    it.each(['retired', 'live', 'contradiction'])('checks a verified positional rebind against a %s predecessor', async scenario => {
-      const agent = await boot() as Internals & Record<string, any>;
+    it.each(['retired', 'live', 'contradiction', 'timeout'])('checks a verified positional rebind against a %s predecessor', async scenario => {
+      const agent = await boot({ authorityReadTimeoutMs: 50 }) as Internals & Record<string, any>;
       agent.chain.getContextGraphAccessPolicy = async () => 0;
       agent.chain.isContextGraphActiveOnChain = async id => id === 7n || scenario === 'live';
-      agent.chain.getContextGraphNameHash = scenario === 'contradiction' ? async () => nameHash('other') : undefined;
+      const stall = vi.fn(() => new Promise<string>(() => {}));
+      agent.chain.getContextGraphNameHash = scenario === 'timeout' ? stall
+        : scenario === 'contradiction' ? async () => nameHash('other') : undefined;
       agent.setContextGraphSubscription('demo', {
         subscribed: false, coreHosted: true, synced: false, syncMode: 'always-on', onChainId: '5',
         onChainHash: nameHash('demo'), lastReconciledOrdinal: 8,
@@ -742,7 +744,8 @@ describe('core VM-promotion guarantees', () => {
         namespaceVerified: true, durable: true, nudge: false,
       });
       expect(before).toMatchObject({ onChainId: '5', lastReconciledOrdinal: 8 });
-      if (scenario === 'retired') {
+      if (scenario === 'timeout') expect(stall).toHaveBeenCalledWith(7n);
+      if (scenario === 'retired' || scenario === 'timeout') {
         expect(outcome).toBe('recorded');
         expect(saved.at(-1)).toMatchObject({ id: 'demo', onChainId: '7', lastReconciledOrdinal: 0 });
       } else {
@@ -750,6 +753,44 @@ describe('core VM-promotion guarantees', () => {
         expect(agent.subscribedContextGraphs.get('demo')).toBe(before);
         expect(saved).toEqual([]);
       }
+    });
+
+    it.each(['replacement', 'candidate'])('commits the named ACK after a %s without stale progress', async scenario => {
+      const a = await boot() as Internals & Record<string, any>;
+      const namespace = 'ack-retry';
+      const commitment = nameHash(namespace);
+      const member = scenario === 'candidate';
+      a.chain.getContextGraphNameHash = vi.fn(async () => commitment);
+      a.chain.getContextGraphAccessPolicy = async () => 0;
+      a.chain.isContextGraphActiveOnChain = async id => id === 7n;
+      a.setContextGraphSubscription(namespace, {
+        subscribed: member, coreHosted: !member, synced: false, syncMode: 'always-on', onChainHash: commitment,
+        ...(!member && { onChainId: '5', lastReconciledOrdinal: 17 }),
+      }, { persist: false });
+      const row = a.subscribedContextGraphs.get(namespace);
+      const state = a.contextGraphBindingState;
+      if (member) {
+        state.bindReverseCandidate(namespace, row, '7', commitment);
+        expect(state.currentBindingFor(namespace, row)).toMatchObject({ bindingKind: 'reverse-name-hash', onChainId: '7' });
+      }
+      a.reconcileCursors.set(namespace, { watermark: 17, ahead: new Map(), scanOrdinal: 18 });
+      const request = { contextGraphId: '7', swmGraphId: namespace, operation: 'publish' as const };
+      if (!member) {
+        failSaves = true;
+        await expect(a.ensureStorageAckVmPromotion(request)).resolves.toMatchObject({
+          ok: false, code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_UNAVAILABLE,
+        });
+        expect(saved).toEqual([]);
+        failSaves = false;
+      }
+      await expect(a.ensureStorageAckVmPromotion(request)).resolves.toEqual({ ok: true });
+      expect(a.chain.getContextGraphNameHash).toHaveBeenCalledWith(7n);
+      const current = a.subscribedContextGraphs.get(namespace);
+      expect(state.currentBindingFor(namespace, current)).toMatchObject({ bindingKind: 'authoritative', onChainId: '7' });
+      expect(current).toMatchObject({ subscribed: member, coreHosted: true, onChainId: '7' });
+      expect(a.reconcileCursors.has(namespace)).toBe(false);
+      expect(saved.at(-1)).toMatchObject({ id: namespace, onChainId: '7', coreHosted: true,
+        ...(!member && { lastReconciledOrdinal: 0 }) });
     });
 
     it('backs off a stalled namespace lookup while backfilling the next graph', async () => {
@@ -774,7 +815,8 @@ describe('core VM-promotion guarantees', () => {
       expect(agent.vmPromotionBackfillBackoff.has(namespace)).toBe(true);
       finish(nameHash(namespace));
       await new Promise<void>(resolve => setImmediate(resolve));
-      expect(agent.storageAckNamespaceBindings.has(namespace + '\0' + '7')).toBe(false);
+      await agent.resolveHostingNamespace('7', namespace);
+      expect(name.mock.calls.filter(([id]) => id === 7n)).toHaveLength(2);
       expect(agent.subscribedContextGraphs.get(namespace)?.onChainId).toBe('5');
       expect(saved.at(-1)).toMatchObject({ id: 'z-next', onChainId: '8', coreHosted: true });
     });

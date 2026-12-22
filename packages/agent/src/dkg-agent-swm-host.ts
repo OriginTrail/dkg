@@ -2678,6 +2678,14 @@ export class SwmHostModeMethods extends DKGAgentBase {
       this.contextGraphBindingState.bindAuthoritative(localCgId, sub, newOnChainId));
   }
 
+  protected resolveHostingNamespace(this: DKGAgent, cgId: string, namespace: string, signal?: AbortSignal) {
+    return this.hostingNamespace.resolve(cgId, namespace, {
+      chain: this.chain, subscription: () => this.subscribedContextGraphs.get(namespace),
+      nameCommitment: () => this.contextGraphNameCommitment(namespace),
+      readLocal: () => this.getContextGraphOnChainId(namespace, { source: 'agent.storageAckGate.namespaceBinding' }),
+    }, signal);
+  }
+
   applyAuthoritativeBindingEffects(this: DKGAgent, localCgId: string, sub: ContextGraphSub,
     transition: ContextGraphBindingTransition): void {
     const newOnChainId = transition.current.onChainId;
@@ -2914,11 +2922,10 @@ export class SwmHostModeMethods extends DKGAgentBase {
       const binding = await runBoundedOperation(signal => this.resolveHostingNamespace(numericStr, localCgId, signal), {
         timeoutMs: chainAuthorityReadBudgetsOf(this).requestTimeoutMs, label: 'host namespace commitment',
       }).catch(error => {
-        if (isBoundedOperationTimeoutError(error)) return undefined;
+        if (isBoundedOperationTimeoutError(error)) return { kind: 'unavailable' as const };
         throw error;
       });
       if (this.coreHostRecordingsClosed || recordingGeneration !== this.coreHostRecordingGeneration) return 'closed';
-      if (!binding) return 'binding-pending';
       if ('source' in binding) proof = binding;
       // The public positional API accepts a caller-verified binding on an
       // unavailable lookup. A contradictory commitment still wins. Network
@@ -2946,9 +2953,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
       decision = inspect('policy', proof, { host: decision, live });
     }
     if (typeof decision === 'string') return decision === 'already-recorded' ? alreadyRecorded() : decision;
-    if (decision.action !== 'write') return 'binding-pending';
-    const committed = this.tryWriteContextGraphSubscription(localCgId, decision.hosted,
-      { preserveAdmittedWireBinding: true }, numericStr);
+    if (decision.action !== 'host') return 'binding-pending';
+    const committed = this.commitContextGraphSubscription(localCgId, decision);
     if (!committed) return 'activating';
     this.log.info(
       createOperationContext('system'),

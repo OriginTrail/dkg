@@ -204,8 +204,15 @@ it('records a numeric ACK while a different graph installs under its name commit
 });
 
 it('keeps the public ACK binding check empty on success and explicit on refusal', async () => {
-  await fixture();
+  const { a } = await fixture();
   const request = { contextGraphId: '7', operation: 'publish' as const };
+  const name = vi.fn(async () => a.contextGraphNameCommitment('named-example'));
+  a.chain.getContextGraphNameHash = name;
+  await expect(agent!.checkStorageAckNamespaceBinding({ ...request, swmGraphId: 'named-example' })).resolves.toBeUndefined();
+  await expect(agent!.checkStorageAckNamespaceBinding({ ...request, swmGraphId: 'wrong-example' })).resolves.toMatchObject({
+    ok: false, code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_DISABLED,
+  });
+  expect(name.mock.calls).toEqual([[7n], [7n]]);
   await expect(agent!.checkStorageAckNamespaceBinding({ ...request, swmGraphId: '7' })).resolves.toBeUndefined();
   await expect(agent!.checkStorageAckNamespaceBinding({ ...request, swmGraphId: '8' })).resolves.toMatchObject({
     ok: false, code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_DISABLED,

@@ -512,7 +512,7 @@ import { runCuratorMetaRefreshFromPeer } from './curator-meta-refresh.js';
 import { ensureCoreHostedDefinition, noteCoreHostedOwnerShare, refreshCoreHostedDefinitionBeforeServing } from './core-hosted-definition.js';
 import { isCanonicalAuthoritativeContextGraphId } from
   './context-graph-binding-state.js';
-import { projectContextGraphSubscriptionWrite, type ContextGraphSubscriptionWriteOptions, type SubscriptionWriteResult } from './context-graph-subscription-writer.js';
+import { projectContextGraphSubscriptionWrite, type ContextGraphSubscriptionWriteOptions, type SubscriptionWriteResult, type SubscriptionCommit } from './context-graph-subscription-writer.js';
 import { projectDormantContextGraphIdentities } from './context-graph-dormant-identity.js';
 import {
   normalizeAgentDid,
@@ -7762,16 +7762,17 @@ export class LifecycleSyncMethods extends DKGAgentBase {
 
   writeContextGraphSubscription(this: DKGAgent, id: string, next: ContextGraphSubInput,
     options?: ContextGraphSubscriptionWriteOptions): SubscriptionWriteResult {
-    return this.tryWriteContextGraphSubscription(id, next, options)!;
+    return this.commitContextGraphSubscription(id, { action: 'ordinary', next, options });
   }
 
-  protected tryWriteContextGraphSubscription(this: DKGAgent, contextGraphId: string, next: ContextGraphSubInput,
-    options?: ContextGraphSubscriptionWriteOptions, hostId?: string): SubscriptionWriteResult | undefined {
+  protected commitContextGraphSubscription(this: DKGAgent, id: string, write: SubscriptionCommit & { action: 'ordinary' }): SubscriptionWriteResult;
+  protected commitContextGraphSubscription(this: DKGAgent, id: string, write: SubscriptionCommit): SubscriptionWriteResult | undefined;
+  protected commitContextGraphSubscription(this: DKGAgent, contextGraphId: string, write: SubscriptionCommit): SubscriptionWriteResult | undefined {
     const previous = this.subscribedContextGraphs.get(contextGraphId);
-    const wireOnlySubscription = this.resolveWireOnlyContextGraphSubscription(contextGraphId);
-    if (hostId) next = { ...next, onChainId: hostId };
-    const plan = projectContextGraphSubscriptionWrite({ contextGraphId, previous, next, wireOnlySubscription,
-      hostingBlockedBy: hostId ? id => this.contextGraphSubscriptionActivations.isInstalling(id) : undefined,
+    const options = write.action === 'ordinary' ? write.options : { preserveAdmittedWireBinding: true };
+    const plan = projectContextGraphSubscriptionWrite({ contextGraphId, previous, wireOnlySubscription: this.resolveWireOnlyContextGraphSubscription(contextGraphId),
+      next: write.action === 'ordinary' ? write.next : write.hosted,
+      hostingBlockedBy: write.action === 'ordinary' ? undefined : id => this.contextGraphSubscriptionActivations.isInstalling(id),
       localWireId: this.contextGraphNameCommitment(contextGraphId),
       normalizeWireId: hash => this.contextGraphWireId(hash),
       syncScoped: (this.config.syncContextGraphs ?? []).includes(contextGraphId), options });
@@ -7788,8 +7789,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         `Promoted wire-only Context Graph ${adoptedWire.id.slice(0, 18)}… to local identity "${contextGraphId}"`);
     }
     if (plan.continuesLine) continueContextGraphSubscriptionLine(previous!, canonicalNext);
-    const bindingFacts = this.contextGraphBindingState.applySubscriptionTransition(
-      contextGraphId, previous, canonicalNext, nextWireId, hostId);
+    const bindingFacts = this.contextGraphBindingState.applySubscriptionTransition(contextGraphId, previous, canonicalNext, nextWireId, write.action);
     if (bindingFacts.authoritative) this.applyAuthoritativeBindingEffects(contextGraphId, canonicalNext, bindingFacts.authoritative);
     if (previousWireId !== nextWireId && this.wireIdToLocalCgId.get(previousWireId) === contextGraphId)
       this.wireIdToLocalCgId.delete(previousWireId);
@@ -7813,7 +7813,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         previousSubscribed: previous?.subscribed === true, nextSubscribed: canonicalNext.subscribed === true });
     }
     if (plan.reconcilesResponsibility) this.scheduleRfc64CatalogResponsibilityReconciliationV1(contextGraphId);
-    if (bindingFacts.reverseCandidateCleared && !bindingFacts.authoritative?.onChainIdChanged) this.forceClearVmReconcileStateForContextGraph(contextGraphId);
+    if (bindingFacts.requiresReverseCursorReset) this.forceClearVmReconcileStateForContextGraph(contextGraphId);
     else if (!bindingFacts.admitted) this.clearVmReconcileStateForContextGraph(contextGraphId);
 
     const { persistence } = plan;

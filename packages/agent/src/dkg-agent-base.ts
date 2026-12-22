@@ -63,6 +63,7 @@ import { resolveVmReconcileStartupMaxDelayMs } from './startup-jitter.js';
 import { ContextGraphMembershipPersistScheduler } from './context-graph-membership-persist-scheduler.js';
 import { ContextGraphSubscriptionPersistScheduler } from './context-graph-subscription-persist-scheduler.js';
 import { GossipSession } from './gossip-session.js';
+import { HostingNamespaceResolver } from './hosting-namespace-resolver.js';
 import { ContextGraphBindingState } from './context-graph-binding-state.js';
 import { SlotFactsIndex } from './context-graph-claim-proof.js';
 import type { ContextGraphDormancyReason } from './context-graph-subscription-dormancy.js';
@@ -1297,8 +1298,7 @@ export class DKGAgentBase {
     candidate: import('./vm-promotion-audit.js').StorageAckLedgerCandidate;
     onChainId: string;
   }>();
-  /** `<namespace>\0<onChainId>` pairs with an on-chain name commitment. Local admission is never cached. */
-  protected readonly storageAckNamespaceBindings = new Map<string, string>();
+  protected readonly hostingNamespace = new HostingNamespaceResolver();
   /** When the gate first declined a namespace for a dormant subscription row. */
   protected readonly storageAckDormantSince = new Map<string, number>();
   /** Core ACK promotion audit (core-hosted backfill + promotion watchdog). */

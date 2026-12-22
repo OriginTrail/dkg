@@ -60,7 +60,7 @@ export type ContextGraphBindingSubscriptionState = ContextGraphBindingSubscripti
 
 export type ContextGraphBindingSubscriptionFacts = {
   readonly authoritative?: ContextGraphBindingTransition;
-  readonly reverseCandidateCleared: boolean;
+  readonly requiresReverseCursorReset: boolean;
   readonly admitted: boolean;
 };
 
@@ -213,25 +213,26 @@ export class ContextGraphBindingState {
     previous: ContextGraphBindingSubscriptionState | undefined,
     next: ContextGraphBindingSubscriptionState,
     nextNameHash: string,
-    verifiedOnChainId?: string,
+    mode: 'ordinary' | 'host' = 'ordinary',
   ): ContextGraphBindingSubscriptionFacts {
     const reverseCandidate = this.reverseCandidates.get(localCgId);
     const admitted = next.subscribed === true || next.coreHosted === true;
-    if (verifiedOnChainId !== undefined) {
-      const authoritative = this.bindAuthoritative(localCgId, next, verifiedOnChainId, previous ?? {});
-      return { admitted, reverseCandidateCleared: reverseCandidate !== undefined, authoritative };
+    if (mode === 'host') {
+      if (!next.onChainId || !next.coreHosted) throw new Error('Missing authoritative hosted target');
+      const authoritative = this.bindAuthoritative(localCgId, next, next.onChainId, previous ?? {});
+      return { admitted, requiresReverseCursorReset: reverseCandidate !== undefined && !authoritative.onChainIdChanged, authoritative };
     }
     const retainsReverseCandidate = previous !== undefined
       && previous.onChainId === undefined
       && next.onChainId === undefined
       && admitted
       && reverseCandidate?.nameHash === nextNameHash;
-    const reverseCandidateCleared = retainsReverseCandidate
+    const requiresReverseCursorReset = retainsReverseCandidate
       ? false
       : this.clear(localCgId);
     if (!admitted) this.forgetChainAttestedResolutionsForLocalId(localCgId);
     return {
-      reverseCandidateCleared,
+      requiresReverseCursorReset,
       admitted,
     };
   }

@@ -828,9 +828,9 @@ describe('Phase D — recordCoreHostedPublicCg', () => {
     // stop the loser from re-persisting and re-triggering the reconcile.
     const internals = await boot();
     internals.chain.getContextGraphAccessPolicy = async () => 0;
-    const origSet = (internals as any).tryWriteContextGraphSubscription.bind(internals);
-    const tryWriteContextGraphSubscription = recorder((...a: unknown[]) => origSet(...a));
-    (internals as any).tryWriteContextGraphSubscription = tryWriteContextGraphSubscription;
+    const origSet = (internals as any).commitContextGraphSubscription.bind(internals);
+    const commitContextGraphSubscription = recorder((...a: unknown[]) => origSet(...a));
+    (internals as any).commitContextGraphSubscription = commitContextGraphSubscription;
 
     await Promise.all([
       internals.recordCoreHostedPublicCg('12', 'raced-first-ack'),
@@ -838,7 +838,7 @@ describe('Phase D — recordCoreHostedPublicCg', () => {
     ]);
 
     expect(internals.subscribedContextGraphs.get('raced-first-ack')?.coreHosted).toBe(true);
-    expect(tryWriteContextGraphSubscription.calls).toHaveLength(1);
+    expect(commitContextGraphSubscription.calls).toHaveLength(1);
     await (internals as any).enqueueContextGraphSubscriptionPersistWrite('raced-first-ack', async () => undefined);
     expect(saved.filter(row => row.id === 'raced-first-ack')).toEqual([
       expect.objectContaining({ onChainId: '12', coreHosted: true, subscribed: false }),

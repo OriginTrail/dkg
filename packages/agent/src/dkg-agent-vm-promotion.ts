@@ -29,7 +29,7 @@ import { withOwnedRpcRequestContext, withRpcRequestContext } from '@origintrail-
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
 import {
-  type CoreHostedPublicCgRecordOutcome, type CoreHostingRequest, type NamespaceEvidence, type NamespaceProof, ackFlightKey, hostingRequest,
+  type CoreHostedPublicCgRecordOutcome, type CoreHostingRequest, type NamespaceEvidence, ackFlightKey, hostingRequest,
 } from './core-hosted-public-cg-record-decision.js';
 import { DEFAULT_SWM_TTL_MS } from './dkg-agent-constants.js';
 import { noteCoreHostedStorageAck } from './core-hosted-definition.js';
@@ -1278,58 +1278,6 @@ export class VmPromotionMethods extends DKGAgentBase {
     if ('source' in binding) return record(binding);
     return { ok: false, message: binding.message, code: binding.kind !== 'unavailable'
       ? STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_DISABLED : STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_UNAVAILABLE };
-  }
-
-  protected async resolveHostingNamespace(this: DKGAgent, cgId: string, namespace: string, signal?: AbortSignal):
-    Promise<NamespaceProof | { kind: 'conflict' | 'different-slot' | 'unavailable'; message: string }> {
-    const conflict = (message: string) => ({ kind: 'conflict' as const, message });
-    const bindingKey = `${namespace}\0${cgId}`;
-    const cached = this.storageAckNamespaceBindings.get(bindingKey);
-    if (cached) return { source: 'chain', commitment: cached };
-    const row = this.subscribedContextGraphs.get(namespace);
-    if (row?.onChainId === cgId && (row.coreHosted === true || row.subscribed === true)) {
-      return { source: 'local' };
-    }
-    let committed: string | null = null;
-    const readNameHash = this.chain.getContextGraphNameHash;
-    if (typeof readNameHash === 'function') {
-      try {
-        committed = await withRpcRequestContext(
-          { admissionPriority: 'authority', ...(signal ? { signal } : {}) },
-          () => readNameHash.call(this.chain, BigInt(cgId)),
-        );
-      } catch {
-        return {
-          kind: 'unavailable',
-          message: 'the on-chain name of the context graph could not be read',
-        };
-      }
-    }
-    signal?.throwIfAborted();
-    if (typeof committed === 'string') {
-      if (committed.toLowerCase() === this.contextGraphNameCommitment(namespace)) {
-        const commitment = committed.toLowerCase();
-        this.storageAckNamespaceBindings.set(bindingKey, commitment);
-        return { source: 'chain', commitment };
-      }
-      return conflict(`SWM graph id "${namespace}" is not the on-chain name of context graph ${cgId}`);
-    }
-    let local: string | null = row?.onChainId ?? null;
-    if (local === null) {
-      local = await this.getContextGraphOnChainId(namespace, {
-        source: 'agent.storageAckGate.namespaceBinding',
-      }).catch(() => null);
-    }
-    if (local === cgId) return { source: 'local' };
-    if (local !== null) {
-      return { kind: 'different-slot', message: `SWM graph id "${namespace}" is bound to context graph ${local} on this core, not ${cgId}` };
-    }
-    // Nothing contradicts the name yet: a brand-new graph's registration may
-    // not be visible here. Retryable, not final.
-    return {
-      kind: 'unavailable',
-      message: `the on-chain name of context graph ${cgId} cannot be confirmed yet`,
-    };
   }
 
   /**
