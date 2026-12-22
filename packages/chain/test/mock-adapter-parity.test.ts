@@ -85,6 +85,10 @@ const EVM_INTERNAL_METHODS = new Set<string>([
   // TS-private receipt facts/history beneath the verifier and confirmation reader.
   // TypeScript erases private visibility on the prototype; the mock implements
   // the public capabilities from its event state without ethers logs or root history.
+  // Sealed reads resolve a Hub storage contract at the receipt block.
+  // These private/protected bindings have no offline contract handle to mirror.
+  'receiptStorage',
+  'sealedStorageAt',
   'firstMatchingUpdateReceiptFacts',
   'authenticateUpdateReceipt',
   // Physical EVM contract-binding and one-log generation fences. These are
