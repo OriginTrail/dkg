@@ -53,6 +53,20 @@ All notable changes to the DKG V10 node are documented here. The format is based
   list: before, they could be served without a sub-graph that the store
   registered late. The daemon log says which read graphs paused, came back
   or were marked dirty, and why, on lines that start with `[read-graph]`.
+- On Blazegraph, a read-graph build no longer loses its read of a large
+  member graph while slow writes make its copy wait. Each lost read
+  started the graph's copy over, so under steady writes a graph of a
+  few million triples could fail to copy. The read now takes another
+  1,000 rows every second while the copy waits, so Blazegraph no longer
+  closes it after 30 idle seconds. It reads at most 180,000 rows ahead
+  of the copy, and stops once they take 128 MiB, or the 1,000-row batch
+  that reaches it: about three minutes of waiting for typical rows,
+  less for wide literals. That room comes
+  back only as the copy takes rows, so a copy that stays slower than
+  the read over many windows still runs out of it, after about five
+  minutes with a window taken every two minutes. Blazegraph then closes
+  the read. The copy still copies the whole windows it had read, then
+  reads the graph again as before, leaving out what it already copied.
 
 ## [10.2.2] - 2026-12-18
 
