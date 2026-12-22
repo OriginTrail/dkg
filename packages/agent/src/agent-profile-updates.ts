@@ -119,22 +119,24 @@ export function parseAgentDatedPeer(term: string, nowMs: number): { readonly pee
 
 /** One profile subject, merged across graph copies before combining peer aliases. */
 export class ProfilePeerDates {
-  readonly named = new Map<string, Seen>();
-  newest?: Seen;
+  private readonly peers = new Map<string, Seen>();
+  private latest?: Seen;
   constructor(private readonly nowMs: number) {}
 
-  observe(date?: string, lastSeen?: string): void {
-    if (date) {
-      const parsed = parseAgentDatedPeer(date, this.nowMs);
-      if (parsed && parsed.seen.ms > (this.named.get(parsed.peerId)?.ms ?? -Infinity)) {
-        this.named.set(parsed.peerId, parsed.seen);
-      }
+  get named(): ReadonlyMap<string, Seen> { return this.peers; }
+  get newest(): Seen | undefined { return this.latest; }
+
+  observeDatedPeer(term: string): void {
+    const parsed = parseAgentDatedPeer(term, this.nowMs);
+    if (parsed && parsed.seen.ms > (this.peers.get(parsed.peerId)?.ms ?? -Infinity)) {
+      this.peers.set(parsed.peerId, parsed.seen);
     }
-    if (lastSeen) {
-      const iso = literalBody(lastSeen);
-      const ms = usableLastSeenMs(iso, this.nowMs);
-      if (ms !== undefined && ms > (this.newest?.ms ?? -Infinity)) this.newest = { iso, ms };
-    }
+  }
+
+  observeLastSeen(term: string): void {
+    const iso = literalBody(term);
+    const ms = usableLastSeenMs(iso, this.nowMs);
+    if (ms !== undefined && ms > (this.latest?.ms ?? -Infinity)) this.latest = { iso, ms };
   }
 
   forPeer(peerId: string): Seen | undefined { return this.named.get(peerId) ?? this.newest; }
@@ -143,8 +145,8 @@ export class ProfilePeerDates {
 function profileDates(quads: readonly Quad[], nowMs: number): ProfilePeerDates {
   const dates = new ProfilePeerDates(nowMs);
   for (const quad of quads) {
-    if (quad.predicate === AGENT_DATED_PEER_PREDICATE) dates.observe(quad.object);
-    if (quad.predicate === LAST_SEEN) dates.observe(undefined, quad.object);
+    if (quad.predicate === AGENT_DATED_PEER_PREDICATE) dates.observeDatedPeer(quad.object);
+    if (quad.predicate === LAST_SEEN) dates.observeLastSeen(quad.object);
   }
   return dates;
 }

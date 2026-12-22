@@ -222,7 +222,7 @@ describe('the peers to try for a wallet', () => {
   it('skip a row without a peer id', async () => {
     const { discovery } = await fixture([]);
     const engine = {
-      query: async () => ({ bindings: [{ lastSeen: `"${ago(HOUR)}"` }, { peerId: '"peer-a"' }] }),
+      query: async () => ({ bindings: [{ seen: encodeURIComponent(ago(HOUR)) }, { peerId: '"peer-a"', dates: '""', seen: '""' }] }),
     };
     const stubbed = new DiscoveryClient(engine as unknown as DKGQueryEngine);
     await expect(stubbed.findCurrentAgentPeerIds(WALLET, { limit: 8, nowMs: NOW })).resolves.toEqual(['peer-a']);
@@ -282,7 +282,11 @@ describe('the peers to try for a wallet', () => {
     const read = vi.spyOn(engine, 'query');
     expect(await new DiscoveryClient(engine).findCurrentAgentPeerIds(WALLET, { limit: 1, nowMs: NOW, staleAfterMs: HOUR }))
       .toEqual([]);
-    expect((await read.mock.results[0]!.value).bindings).toHaveLength(16);
+    const { bindings } = await read.mock.results[0]!.value;
+    expect(bindings).toHaveLength(1);
+    for (const field of ['dates', 'seen']) {
+      expect(bindings[0][field].replaceAll('"', '').split('|').filter(Boolean)).toHaveLength(8);
+    }
   });
 
   it('uses the profile timestamp if all matching dates are invalid', async () => {
@@ -312,20 +316,35 @@ describe('the peers to try for a wallet', () => {
     expect(peers).toEqual(['z-live', 'a-4093']);
   }, 30_000);
 
-  it('rejects a truncated alias history instead of ranking incomplete dates', async () => {
-    const query = vi.fn(async (sparql: string) => {
-      expect(sparql).toMatch(/LIMIT 32769\s*$/);
-      return { bindings: Array.from({ length: 32769 }, (_, i) => ({ peerId: '"peer-a"', agent: `urn:alias:${i}` })) };
-    });
-    const discovery = new DiscoveryClient({ query } as unknown as DKGQueryEngine);
-    await expect(discovery.findCurrentAgentPeerIds(WALLET, { limit: 1 })).rejects.toThrow(/evidence.*budget/);
-    expect(query).toHaveBeenCalledOnce();
-  });
+  it('keeps a current peer when equivalent stale aliases would exceed the raw row budget', async () => {
+    const profile = peerProfile('stale', ago(0)).filter(q =>
+      ['type', 'peerId', 'agentAddress', 'lastSeen'].includes(q.predicate.split('#').at(-1)!));
+    const aliases = Array.from({ length: 16_384 }, (_, i) => {
+      const subject = `urn:alias:${i}`;
+      return [...profile.map(q => ({ ...q, subject })), {
+        subject, graph: AGENT_REGISTRY_GRAPH, predicate: AGENT_DATED_PEER_PREDICATE,
+        object: `"stale ${ago(3 * HOUR)}"`,
+      }];
+    }).flat();
+    const { discovery } = await fixture([...aliases, ...peerProfile('live', ago(60_000))]);
+    expect(await discovery.findCurrentAgentPeerIds(WALLET, { limit: 1, nowMs: NOW, staleAfterMs: HOUR })).toEqual(['live']);
+  }, 60_000);
+
+  it('accepts 32,768 distinct profile observations and rejects one more on the real registry', async () => {
+    const profile = peerProfile('a', ago(0));
+    const term = profile.find(q => q.predicate === `${DKG}peerId`)!;
+    const rows = Array.from({ length: 32_767 }, (_, i) => ({ ...term, object: `"peer-${i}"` }));
+    const { discovery, store } = await fixture([...profile, ...rows]);
+    const options = { limit: 1, nowMs: NOW };
+    expect(await discovery.findCurrentAgentPeerIds(WALLET, options)).toEqual(['a']);
+    await store.insert([{ ...term, object: '"overflow"' }]);
+    await expect(discovery.findCurrentAgentPeerIds(WALLET, options)).rejects.toThrow(/evidence.*budget/);
+  }, 60_000);
 
   it.each([[60_000, 3 * HOUR], [3 * HOUR, 60_000]])('takes the newest date with ages %i and %i', async (a, b) => {
     const engine = {
       query: async () => ({ bindings: [a, b].map(age => ({
-        peerId: '"peer-a"', agent: 'urn:subject', date: `"peer-a ${ago(age)}"`,
+        peerId: '"peer-a"', seen: '""', dates: encodeURIComponent(`peer-a ${ago(age)}`),
       })) }),
     };
     const stubbed = new DiscoveryClient(engine as unknown as DKGQueryEngine);
