@@ -90,6 +90,7 @@ interface MockKnowledgeCollection {
    * so a recovered materialization carried an ordering block from a different point in mock-chain
    * history than the state it described. Stamped on every write, like a real chain.
    */
+  readonly registrationBlock: number;
   versionBlockNumber: number;
   merkleRoot: Uint8Array;
   kaCount: number;
@@ -741,6 +742,7 @@ export class MockChainAdapter extends MockMarketplaceMethods implements ChainAda
   async createKnowledgeAsset(params: CreateKCParams): Promise<TxResult> {
     const kaId = this.nextBatchId++;
     this.collections.set(kaId, {
+      registrationBlock: this.nextBlock,
       versionBlockNumber: this.nextBlock,
       merkleRoot: params.merkleRoot,
       kaCount: params.knowledgeAssetsCount,
@@ -2212,6 +2214,7 @@ export class MockChainAdapter extends MockMarketplaceMethods implements ChainAda
     // fixtures that never set reservedKaId are unaffected).
     const kaId = params.reservedKaId ?? this.nextBatchId++;
     this.collections.set(kaId, {
+      registrationBlock: this.nextBlock,
       versionBlockNumber: this.nextBlock,
       merkleRoot: params.merkleRoot,
       kaCount: params.knowledgeAssetsAmount,
@@ -2424,6 +2427,7 @@ export class MockChainAdapter extends MockMarketplaceMethods implements ChainAda
       cgId: input.contextGraphId,
     });
     this.collections.set(input.kaId, {
+      registrationBlock: this.nextBlock,
       versionBlockNumber: this.nextBlock,
       merkleRoot: fromHex(input.merkleRootHex),
       kaCount: input.chunks.length,
@@ -2722,15 +2726,15 @@ export class MockChainAdapter extends MockMarketplaceMethods implements ChainAda
     return this.collections.get(kaId)?.cgId ?? 0n;
   }
 
-  /**
-   * Per-CG registration ordinal reads (Phase B cursor key). `collections` is
-   * keyed by kaId and iterated in insertion order, so filtering by cgId
-   * reproduces the on-chain `_contextGraphKAList[cgId]` push-append order.
-   */
+  // Insertion order matches the per-graph append order, independent of later updates.
   async getContextGraphKCCount(contextGraphId: bigint): Promise<bigint> {
+    return this.getContextGraphKCCountAtBlock(contextGraphId, this.nextBlock);
+  }
+
+  async getContextGraphKCCountAtBlock(contextGraphId: bigint, block: number): Promise<bigint> {
     let count = 0n;
     for (const entry of this.collections.values()) {
-      if (entry.cgId === contextGraphId) count += 1n;
+      if (entry.cgId === contextGraphId && entry.registrationBlock <= block) count += 1n;
     }
     return count;
   }
@@ -2747,12 +2751,7 @@ export class MockChainAdapter extends MockMarketplaceMethods implements ChainAda
     );
   }
 
-  /**
-   * Parity counterpart of `EVMChainAdapter.destroy()` — a no-op for the
-   * mock since it holds no RPC connections or sockets. Present so the
-   * `mock-adapter-parity.test.ts` API audit stays green and so callers
-   * can safely call `chain.destroy()` without branching on adapter type.
-   */
+  // Offline mode has no provider connections to close.
   destroy(): void {
     /* nothing to release */
   }

@@ -827,6 +827,11 @@ describe('MockChainAdapter API parity with EVMChainAdapter [CH-8]', () => {
       authorVS: new Uint8Array(32),
     });
 
+    // An update changes the version block but preserves the registration ordinal.
+    await expect(mock.getContextGraphKCCountAtBlock(1n, created.blockNumber - 1)).resolves.toBe(0n);
+    await expect(mock.getContextGraphKCCountAtBlock(1n, created.blockNumber)).resolves.toBe(1n);
+    await expect(mock.getContextGraphKCCountAtBlock(2n, update.blockNumber)).resolves.toBe(0n);
+    await expect(mock.getContextGraphKCCount(1n)).resolves.toBe(1n);
     expect(update.publisherAddress?.toLowerCase()).toBe(delegatedPublisher.toLowerCase());
     await expect(mock.getLatestMerkleRootPublisher(created.batchId)).resolves.toBe(delegatedPublisher);
     await expect(mock.getLatestMerkleRoot(created.batchId)).resolves.toEqual(newMerkleRoot);
