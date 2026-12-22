@@ -149,10 +149,13 @@ export {
 const RETRY_RESERVE_MS = 1_000;
 
 /** Only GETs and the two read-only POST routes share the ordinary read policy. */
-export function daemonReadReplayCodes({ method, path }: DaemonRequestRoute): readonly string[] {
-  const read = method === 'GET' || (method === 'POST'
+export function isDaemonRead({ method, path }: DaemonRequestRoute): boolean {
+  return method === 'GET' || (method === 'POST'
     && ['/api/query', '/api/profile/query-catalog/read'].includes(withoutQuery(path)));
-  return read ? RETRYABLE_AUTHORITY_CODES : [];
+}
+
+export function daemonReadReplayCodes(route: DaemonRequestRoute): readonly string[] {
+  return isDaemonRead(route) ? RETRYABLE_AUTHORITY_CODES : [];
 }
 
 export function daemonAuthorityRetryWaitMs(

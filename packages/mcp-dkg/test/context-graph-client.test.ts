@@ -104,9 +104,32 @@ it('keeps HTTP 503 and warns about uncertain submission when the publish error b
   } });
   registerAssertionTools(server.asMcpServer(), client, config);
   const result = await server.call('dkg_knowledge_asset_publish', { name: 'doc' });
-  expect(result.isError).toBe(true);
+  expect(result.isError).toBeFalsy();
   expect(result.content[0].text).toContain('HTTP 503');
   expect(result.content[0].text).toContain('outcome unknown');
   expect(result.content[0].text).toContain('dkg_knowledge_asset_history');
   expect(attempts).toBe(1);
+  await expect(client.knowledgeAssetPublish({ name: 'doc', contextGraphId: 'cg' })).rejects.toMatchObject({
+    name: 'DkgOutcomeUnknownError', reason: 'response-body-timeout', status: 503, code: 'OUTCOME_UNKNOWN',
+  });
 });
+
+it('keeps the original read deadline while consuming an incomplete 200 response', async () => {
+  const caller = new AbortController();
+  let attempts = 0;
+  const client = new DkgClient({ config: makeConfig(), readTimeoutMs: 100, longTimeoutMs: 100, readRequestSignal: () => caller.signal,
+    fetcher: async (_url, init) => {
+      attempts++;
+      const signal = init!.signal!;
+      return new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('{"items":['));
+          signal.addEventListener('abort', () => controller.error(signal.reason), { once: true });
+        },
+      }));
+    },
+  });
+  await expect(client.readQueryCatalog('cg')).rejects.toMatchObject({ name: 'TimeoutError' });
+  expect(caller.signal.aborted).toBe(false);
+  expect(attempts).toBe(1);
+}, 2_000);

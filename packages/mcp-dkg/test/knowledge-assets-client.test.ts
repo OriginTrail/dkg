@@ -413,12 +413,12 @@ describe('DkgClient per-route timeout classes', () => {
     await expect(client.registerContextGraph({ id: 'cg-1' })).resolves.toBeDefined();
   });
 
-  it('a long mutation past its deadline reports outcome unknown, pointing at the history tool', async () => {
+  it('a long mutation past its deadline reports outcome unknown with the request timeout', async () => {
     const err = await timed(400, 100).knowledgeAssetPublish({ contextGraphId: 'cg-1', name: 'f' })
       .catch((e: unknown) => e);
     expect(err).toBeInstanceOf(DkgOutcomeUnknownError);
     expect(err).toMatchObject({ code: 'OUTCOME_UNKNOWN', method: 'POST', route: '/api/knowledge-assets/f/vm/publish' });
-    expect((err as Error).message).toContain('dkg_knowledge_asset_history');
+    expect(err).toMatchObject({ reason: 'request-timeout', timeoutMs: 100 });
     const importErr = await timed(400, 100).importAssertionFile({
       contextGraphId: 'cg-1',
       assertionName: 'f',

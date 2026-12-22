@@ -28,7 +28,7 @@ import type {
 } from '@origintrail-official/dkg-core/query-catalog';
 import {
   fetchDaemonReadWithRetry, resolveDaemonRequestDeadlines,
-  withDaemonRequestBudget, daemonReadReplayCodes, type DaemonRequestBudget, decodeDaemonBody,
+  withDaemonRequestBudget, isDaemonRead, daemonReadReplayCodes, type DaemonRequestBudget, decodeDaemonBody,
   type DaemonRequestDeadlines,
 } from '@origintrail-official/dkg-core/daemon-request-deadlines';
 
@@ -415,19 +415,13 @@ export interface PeerInfo {
  */
 export class DkgOutcomeUnknownError extends Error {
   readonly code = 'OUTCOME_UNKNOWN';
-  readonly method: string;
-  readonly route: string;
-  readonly timeoutMs: number;
-  constructor(method: string, route: string, timeoutMs: number) {
-    super(
-      `${method} ${route} did not respond within ${Math.round(timeoutMs / 1000)}s; outcome unknown. ` +
-      'The daemon keeps working after the client disconnects, so the operation may still complete. ' +
-      'Check dkg_knowledge_asset_history before retrying.',
-    );
+  readonly reason: 'response-body-timeout' | 'request-timeout';
+  constructor(readonly method: string, readonly route: string, readonly timeoutMs: number, readonly status?: number) {
+    const detail = status === undefined ? `did not respond within ${Math.round(timeoutMs / 1000)}s`
+      : `→ HTTP ${status}. Response body timed out`;
+    super(`${method} ${route} ${detail}; outcome unknown. The operation may still complete.`);
     this.name = 'DkgOutcomeUnknownError';
-    this.method = method;
-    this.route = route;
-    this.timeoutMs = timeoutMs;
+    this.reason = status === undefined ? 'request-timeout' : 'response-body-timeout';
   }
 }
 
@@ -474,7 +468,8 @@ export class DkgClient {
     if (this.token) headers['Authorization'] = `Bearer ${this.token}`;
     if (body !== undefined) headers['Content-Type'] = 'application/json';
 
-    const repeatOn = daemonReadReplayCodes({ method, path: route });
+    const request = { method, path: route };
+    const repeatOn = daemonReadReplayCodes(request);
     return this.withDeadline(method, route, opts.longMutation === true, async budget => {
       const payload = body !== undefined ? JSON.stringify(body) : undefined;
       const res = await fetchDaemonReadWithRetry(repeatOn, budget,
@@ -482,9 +477,7 @@ export class DkgClient {
         (response, data, text, bodyFailure) => {
           if (opts.longMutation && bodyFailure !== undefined && (budget.signal.aborted || isDispatcherTimeout(bodyFailure))) {
             // Headers alone cannot distinguish refusal from a post-submit receipt lookup failure.
-            return new DkgHttpError(response.status, undefined,
-              `${method} ${route} → HTTP ${response.status}. Response timed out, outcome unknown. ` +
-              'Check dkg_knowledge_asset_history before retrying.');
+            return new DkgOutcomeUnknownError(method, route, this.deadlines.timeoutMsFor(request), response.status);
           }
           const parsed = data === undefined && text ? { raw: text } : data;
           const detail = typeof parsed === 'object' && parsed && 'error' in parsed ? parsed.error : parsed;
@@ -494,7 +487,7 @@ export class DkgClient {
       const text = await res.text();
       const data = decodeDaemonBody(text);
       return (data === undefined && text ? { raw: text } : data) as T;
-    }, repeatOn.length ? this.readRequestSignal?.() : undefined);
+    }, isDaemonRead(request) ? this.readRequestSignal?.() : undefined);
   }
 
   /**
@@ -511,7 +504,7 @@ export class DkgClient {
   ): Promise<T> {
     const timeoutMs = this.deadlines.timeoutMsFor({ method, path: route });
     return withDaemonRequestBudget(timeoutMs, run, (err, signal) =>
-      longMutation && !(err instanceof DkgHttpError) && (signal.aborted || isDispatcherTimeout(err))
+      longMutation && !(err instanceof DkgHttpError || err instanceof DkgOutcomeUnknownError) && (signal.aborted || isDispatcherTimeout(err))
         ? new DkgOutcomeUnknownError(method, route, timeoutMs) : err, caller);
   }
 

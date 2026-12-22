@@ -47,7 +47,7 @@ const formatError = (e: unknown): string =>
  * as a non-error result that points at dkg_knowledge_asset_history.
  */
 const outcomeUnknownResult = (e: unknown, operation: string): ToolResult | undefined =>
-  e instanceof DkgOutcomeUnknownError ? ok(`${operation}: ${e.message}`) : undefined;
+  e instanceof DkgOutcomeUnknownError ? ok(`${operation}: ${e.message} Check dkg_knowledge_asset_history before retrying.`) : undefined;
 
 // #1116 share-outcome warnings. These three constants + the classifier below are
 // duplicated byte-identical across the MCP, OpenClaw, and Hermes adapters. There

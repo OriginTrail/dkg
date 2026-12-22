@@ -240,7 +240,13 @@ it('isolates overlapping calls and leaves non-tool reads outside tool cancellati
     await daemon.listProjects();
     return { content: [{ type: 'text' as const, text: 'done' }] };
   };
-  server.registerTool('empty', {}, read);
+  const began = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  server.registerTool('empty', {}, async () => {
+    began.resolve();
+    await resume.promise;
+    return read();
+  });
   const other = server.registerTool('input', { inputSchema: { id: z.string() } }, async () => ({ content: [] }));
   other.update({ callback: read });
   server.registerResource('info', 'dkg://info', {}, async uri => ({
@@ -251,17 +257,20 @@ it('isolates overlapping calls and leaves non-tool reads outside tool cancellati
     await client.connect(transport);
     const cancel = new AbortController();
     const first = client.callTool({ name: 'empty', arguments: {} }, undefined, { signal: cancel.signal });
-    await vi.waitFor(() => expect(calls).toHaveLength(1));
+    await began.promise;
     const second = client.callTool({ name: 'input', arguments: { id: 'second' } });
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+    resume.resolve();
     await vi.waitFor(() => expect(calls).toHaveLength(2));
     cancel.abort();
     await expect(first).rejects.toBeDefined();
-    await vi.waitFor(() => expect(calls[0]!.signal.aborted).toBe(true));
-    expect(calls[1]!.signal.aborted).toBe(false);
-    calls[1]!.resolve(Response.json({ contextGraphs: [] }));
+    await vi.waitFor(() => expect(calls[1]!.signal.aborted).toBe(true));
+    expect(calls[0]!.signal.aborted).toBe(false);
+    calls[0]!.resolve(Response.json({ contextGraphs: [] }));
     await expect(second).resolves.toMatchObject({ content: [{ type: 'text', text: 'done' }] });
     await expect(client.readResource({ uri: 'dkg://info' })).resolves.toMatchObject({ contents: [{ text: 'resource' }] });
   } finally {
+    resume.resolve();
     for (const call of calls) call.resolve(Response.json({}));
     await client.close();
     await server.close();

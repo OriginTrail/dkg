@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
-  daemonRequestBudget, fetchDaemonReadWithRetry, withDaemonRequestBudget,
+  daemonRequestBudget, daemonReadReplayCodes, fetchDaemonReadWithRetry, withDaemonRequestBudget,
   DAEMON_LIST_READ_ROUTES,
   DAEMON_LIST_READ_TIMEOUT_MS,
   DAEMON_LONG_TIMEOUT_ENV,
@@ -202,13 +202,16 @@ describe('retrying authority reads inside one daemon deadline', () => {
   }, { status: 503, headers: { 'retry-after': seconds } });
 
   it.each([
-    ['POST', '/api/vm/publish', 30_000, '1'],
-    ['POST', '/api/query', 2_000, '1'],
-    ['GET', '/api/context-graph/list', 30_000, '16'],
-  ] as const)('keeps the original answer for %s %s at %i ms', async (method, path, ms, seconds) => {
+    ['POST', '/api/vm/publish', 30_000, '1', false],
+    ['POST', '/api/query', 2_000, '1', true],
+    ['POST', '/api/profile/query-catalog/read', 2_000, '1', true],
+    ['POST', '/api/profile/query-catalog/write', 30_000, '1', false],
+    ['GET', '/api/context-graph/list', 30_000, '16', true],
+  ] as const)('keeps the original answer for %s %s at %i ms', async (method, path, ms, seconds, read) => {
     const response = busy(seconds);
     const send = vi.fn(async () => response);
-    const codes = method === 'GET' || path === '/api/query' ? [DAEMON_READ_AUTHORITY_UNAVAILABLE_CODE] : [];
+    const codes = daemonReadReplayCodes({ method, path });
+    expect(codes.includes(DAEMON_READ_AUTHORITY_UNAVAILABLE_CODE)).toBe(read);
     await expect(fetchDaemonReadWithRetry(codes, daemonRequestBudget(ms), send, failure))
       .rejects.toMatchObject({ response, body: { retryable: true } });
     expect(send).toHaveBeenCalledOnce();
