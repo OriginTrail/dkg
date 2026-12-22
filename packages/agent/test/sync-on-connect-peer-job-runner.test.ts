@@ -85,6 +85,18 @@ describe('sync-on-connect peer-job phase accounting', () => {
         .toEqual(['retry', lane === 'ordinary-private' && contextGraphId === 'A' ? 'clear' : 'defer']);
     });
 
+  it('keeps a callback-free graph deferral after a whole-peer clear', async () => {
+    const { runner, commitAccounting } = createRunner({ runOrdinary: async scope => scope
+      ? { outcome: 'deferred-backpressure', accounting: null }
+      : completed({ reconcilerDisposition: 'clear', fresh: true, progress: true }) });
+    await runner.runAutomaticSelectedThenOrdinary();
+    await runner.runAutomaticSelectedThenOrdinary(new Set(['B']));
+    runner.finish();
+    expect(commitAccounting).toHaveBeenCalledWith({
+      reconcilerDisposition: 'defer', fresh: false, progress: true,
+    }, PROBE);
+  });
+
   it('retires a zero-progress deferral when the same scope later clears in this turn', async () => {
     let first = true;
     const { runner, commitAccounting } = createRunner({ runOrdinary: async () => {
@@ -122,7 +134,8 @@ describe('sync-on-connect peer-job phase accounting', () => {
     }, PROBE);
   });
 
-  it.each([false, true])('keeps A pending through mixed A+B progress until A succeeds (split %s)', async split => {
+  it.each([[false, 1], [true, 1], [true, 0], [false, 0]] as const)(
+    'keeps A pending through partial progress (split %s, failed phases %i)', async (split, failures) => {
     const retries = new PeerQueueRetries();
     let round = 0;
     const make = () => createRunner({ retries, runOrdinary: async ids => {
@@ -132,7 +145,7 @@ describe('sync-on-connect peer-job phase accounting', () => {
         signal: ACTIVE_SYNC_LIFETIME, remotePeer: 'peer', syncingPeers: new InMemoryPeerSyncLease(),
         getPeerProtocols: async () => [PROTOCOL_SYNC], peerCapabilities: new PeerCapabilityRegistry(),
         getSyncContextGraphs: () => graphs, getDurableSyncContextGraphs: () => graphs,
-        syncFromPeer: async () => emptyDetailedSync({ complete: round === 3, failedPhases: round < 3 ? 1 : 0,
+        syncFromPeer: async () => emptyDetailedSync({ complete: round === 3, failedPhases: round === 1 ? 1 : round === 2 ? failures : 0,
           completedPhases: round > 1 ? 1 : 0, insertedTriples: round > 1 ? 1 : 0, insertedDataTriples: round > 1 ? 1 : 0 }),
         refreshMetaSyncedFlags: async () => {}, discoverContextGraphsFromStore: async () => 0,
         logInfo: () => {}, onSyncAccounting: (_, outcome) => account(outcome),
@@ -142,7 +155,7 @@ describe('sync-on-connect peer-job phase accounting', () => {
     await first.runner.runAutomaticSelectedThenOrdinary(new Set(['A']));
     if (split) first.runner.finish(true);
     const mixed = split ? make() : first;
-    await mixed.runner.runAutomaticSelectedThenOrdinary(new Set(['A', 'B']));
+    await mixed.runner.runAutomaticSelectedThenOrdinary(new Set(failures ? ['A', 'B'] : ['A']));
     mixed.runner.finish();
     expect(mixed.commitAccounting.mock.calls.at(-1)?.[0]?.reconcilerDisposition).toBe(split ? 'defer' : 'retry');
     const restored = make();

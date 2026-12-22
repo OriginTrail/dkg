@@ -19,7 +19,6 @@ export type SyncReconcilerAttemptOutcome =
 type SelectedTargets = readonly Rfc64SwmRecoveryTargetV1[];
 export interface SyncOnConnectAttemptResult {
   readonly targets?: SelectedTargets;
-  readonly failure?: { readonly error: unknown };
   readonly outcome: SyncOnConnectOutcome | 'not-started';
   readonly accounting: SyncOnConnectPeerOutcome | null;
 }
@@ -29,19 +28,7 @@ export interface SelectedWork {
   execute(): Promise<SyncOnConnectOutcome>;
 }
 
-export async function captureSelectedAttempt(
-  prepare: (account: (outcome: SyncOnConnectPeerOutcome) => void) =>
-    Promise<SelectedWork | SyncOnConnectOutcome | 'not-started'>,
-): Promise<SyncOnConnectAttemptResult> {
-  let recorded: SyncOnConnectPeerOutcome | undefined;
-  const admitted = await prepare(outcome => { recorded = outcome; });
-  if (typeof admitted === 'string') return terminal(admitted, recorded);
-  try {
-    return { ...terminal(await admitted.execute(), recorded), targets: admitted.targets };
-  } catch (error) {
-    return { outcome: 'not-started', accounting: null, targets: admitted.targets, failure: { error } };
-  }
-}
+export type SelectedAdmission = (targets: SelectedTargets) => void;
 
 function terminal(outcome: SyncOnConnectAttemptResult['outcome'], recorded?: SyncOnConnectPeerOutcome) {
   return { outcome, accounting: recorded ?? (outcomeNeedsRetryAccounting(outcome) ? RETRY_ACCOUNTING : null) };
@@ -81,7 +68,7 @@ export async function captureSyncOnConnectAttempt(
  * local-backpressure logging, and error propagation stay centralized here.
  */
 export async function executeSyncOnConnectAttempt(
-  attempt: () => Promise<SyncOnConnectAttemptResult>,
+  attempt: (admitted: SelectedAdmission) => Promise<SyncOnConnectAttemptResult>,
   options: Readonly<{
     recordAccounting: (accounting: SyncOnConnectPeerOutcome, targets?: SelectedTargets) => void;
     onBackpressure: (detail?: string) => void;
@@ -89,11 +76,10 @@ export async function executeSyncOnConnectAttempt(
 ): Promise<SyncReconcilerAttemptOutcome> {
   let targets: SelectedTargets | undefined;
   try {
-    const result = await attempt();
-    targets = result.targets;
-    if (result.failure) throw result.failure.error;
+    const result = await attempt(scope => { targets = scope; });
+    targets = result.targets ?? targets;
     if (result.accounting !== null) {
-      if (result.targets) options.recordAccounting(result.accounting, result.targets);
+      if (targets) options.recordAccounting(result.accounting, targets);
       else options.recordAccounting(result.accounting);
     }
     if (result.outcome === 'deferred-backpressure') options.onBackpressure();
@@ -124,20 +110,23 @@ export interface CombinedSyncOnConnectPeerAccounting<Probe> {
   readonly resetBackoffBeforeRetry: boolean;
 }
 
-export type SyncOnConnectPeerAccountingEntry<Probe> = {
+type Recorded<Probe> = {
   readonly outcome: SyncOnConnectPeerOutcome;
   readonly probe: Probe;
 } & (
   | { lane: 'selected'; targets: SelectedTargets | undefined }
-  | { lane: 'ordinary'; unaccounted?: boolean; scope: import('./graph-scope.js').SyncOnConnectGraphScope }
+  | { lane: 'ordinary'; scope: import('./graph-scope.js').SyncOnConnectGraphScope }
 );
+
+export type SyncOnConnectPeerAccountingEntry<Probe> = Recorded<Probe> |
+  { lane: 'ordinary'; scope: import('./graph-scope.js').SyncOnConnectGraphScope; refused: true };
 
 type Claim = {
   lane: 'selected' | 'ordinary';
   keys: ReadonlySet<string> | null;
 };
 
-function coverage(entry: SyncOnConnectPeerAccountingEntry<unknown>): Claim {
+function coverage(entry: Recorded<unknown>): Claim {
   if (entry.lane === 'ordinary') return { lane: entry.lane, keys: entry.scope };
   const keys = entry.targets?.map(({ lane, contextGraphId }) => `${lane}:${contextGraphId}`);
   return { lane: entry.lane, keys: keys ? new Set(keys) : null };
@@ -155,7 +144,7 @@ function subtract<T extends Claim>(claims: T[], success: Claim): T[] {
   });
 }
 
-type Obligation = Claim & { disposition: 'retry' | 'defer'; index?: number };
+type Obligation = Claim & { disposition: 'retry' | 'defer' };
 
 function compact(claims: Obligation[]): Obligation[] {
   const result: Obligation[] = [];
@@ -169,7 +158,7 @@ function compact(claims: Obligation[]): Obligation[] {
 }
 
 /** One ledger lives until the last runner releases this peer. Pending work
- * retains a probe index only for the turn in which the failure occurred. */
+ * never retains the probes that were used to report an earlier turn. */
 export class PeerQueueRetries {
   private pending: Obligation[] = [];
   private resetDue = false;
@@ -187,45 +176,42 @@ export class PeerQueueRetries {
     turn: { continuing: boolean; localFailure: boolean; selectedPending: boolean },
   ): CombinedSyncOnConnectPeerAccounting<Probe> | null {
     this.incomplete ||= turn.localFailure;
-    let clear = -1;
-    let lastRecorded = -1;
-    for (const [index, entry] of entries.entries()) {
+    let clear: Recorded<Probe> | undefined;
+    let last: Recorded<Probe> | undefined;
+    let current: (Obligation & { owner: Recorded<Probe> })[] = [];
+    for (const entry of entries) {
       if (entry.lane === 'ordinary') this.observe(entry.scope);
-      // A zero-progress refusal creates an obligation in pass order but
-      // cannot supply a probe for a peer accounting callback on its own.
-      if (entry.lane === 'ordinary' && entry.unaccounted) {
+      if ('refused' in entry) {
         this.pending.push({ lane: entry.lane, keys: entry.scope, disposition: 'defer' });
         continue;
       }
-      lastRecorded = index;
+      last = entry;
       const claim = coverage(entry);
       const outcome = entry.outcome;
       this.progress ||= outcome.progress;
       if (outcome.reconcilerDisposition !== 'clear') {
-        this.pending.push({ ...claim, disposition: outcome.reconcilerDisposition, index });
+        current.push({ ...claim, disposition: outcome.reconcilerDisposition, owner: entry });
         continue;
       }
       if (this.incomplete || outcome.partial) continue;
-      clear = index;
+      clear = entry;
       this.fresh ||= outcome.fresh;
       this.pending = subtract(this.pending, claim);
-      if (!this.pending.length) this.resetDue = true;
+      current = subtract(current, claim);
+      if (!this.pending.length && !current.length) this.resetDue = true;
     }
-    const current = (kind: Obligation['disposition']) =>
-      this.pending.slice().reverse().find(item => item.index !== undefined && item.disposition === kind)?.index;
-    const retry = current('retry');
-    const owner = retry ?? current('defer') ?? (clear >= 0 ? clear : lastRecorded);
-    const earned = this.resetDue && !this.incomplete
-      && !this.pending.some(item => item.index === undefined && item.disposition === 'retry');
-    this.pending = compact(this.pending);
-    if (owner < 0 || (retry === undefined && (turn.continuing || this.incomplete))) return null;
-    const unresolved = this.pending.length > 0 || turn.selectedPending || clear < 0;
+    const retry = current.slice().reverse().find(item => item.disposition === 'retry');
+    const owner = retry?.owner ?? current.at(-1)?.owner ?? clear ?? last;
+    const earned = this.resetDue && !this.incomplete && !this.pending.some(item => item.disposition === 'retry');
+    this.pending = compact([...this.pending, ...current]);
+    if (!owner || (!retry && (turn.continuing || this.incomplete))) return null;
+    const unresolved = this.pending.length > 0 || turn.selectedPending || !clear;
     const outcome: SyncOnConnectPeerOutcome = unresolved
       ? { reconcilerDisposition: retry !== undefined ? 'retry' : 'defer', fresh: false, progress: this.progress }
       : { reconcilerDisposition: 'clear', fresh: this.fresh, progress: this.progress };
     this.resetDue = false;
     return {
-      probe: entries[owner]!.probe, resetBackoffBeforeRetry: retry !== undefined && earned,
+      probe: owner.probe, resetBackoffBeforeRetry: retry !== undefined && earned,
       outcome: turn.continuing || this.incomplete || this.coverage === 'graphs'
         ? graphScopedSyncOnConnectPeerOutcome(outcome) : outcome,
     };

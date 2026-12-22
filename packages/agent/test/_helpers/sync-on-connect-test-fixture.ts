@@ -107,7 +107,7 @@ export function installPeerSyncSessionSchedulerForTest(
 ): PeerSyncSession {
   const previous = agent.peerSyncSession;
   const session = new PeerSyncSession({
-    createJob: (peer, _session, admission) => callbacks.createJob(peer, admission === 'retained' || undefined),
+    createJob: (peer, _session, admission, retries) => callbacks.createJob(peer, admission === 'retained', retries),
     onInternalError: callbacks.onInternalError,
   });
   previous.close();

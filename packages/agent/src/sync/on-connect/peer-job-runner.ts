@@ -3,7 +3,7 @@
 import {
   PeerQueueRetries,
   executeSyncOnConnectAttempt,
-  type SyncOnConnectAttemptResult,
+  type SyncOnConnectAttemptResult, type SelectedAdmission,
   type SyncOnConnectPeerAccountingEntry,
   type SyncReconcilerAttemptOutcome,
 } from './attempt-accounting.js';
@@ -13,12 +13,12 @@ import {
 import type { SyncOnConnectPeerJobRunner } from './peer-scheduler.js';
 import type { SyncOnConnectPeerOutcome } from './sync-on-connect.js';
 
-type SyncAttempt = () => Promise<SyncOnConnectAttemptResult>;
+type SyncAttempt = (admitted: SelectedAdmission) => Promise<SyncOnConnectAttemptResult>;
 
 export interface ReconciledSyncOnConnectPeerJobDependencies<SelectedPlan, Probe> {
   readonly acquireProbe: () => Promise<Probe | null>;
   readonly runSelected: (
-    recoveryPlan: SelectedPlan | undefined,
+    recoveryPlan: SelectedPlan | undefined, admitted: SelectedAdmission,
   ) => Promise<SyncOnConnectAttemptResult>;
   readonly runAutomaticSelected?: SyncAttempt;
   readonly runOrdinary: (
@@ -71,7 +71,7 @@ implements SyncOnConnectPeerJobRunner<SelectedPlan> {
   async runSelected(recoveryPlan?: SelectedPlan): Promise<SyncReconcilerAttemptOutcome> {
     this.assertActive();
     this.automaticSelectedPhase = null;
-    return this.runSelectedPhase(() => this.dependencies.runSelected(recoveryPlan));
+    return this.runSelectedPhase(admitted => this.dependencies.runSelected(recoveryPlan, admitted));
   }
 
   async runAutomaticSelectedThenOrdinary(
@@ -173,10 +173,7 @@ implements SyncOnConnectPeerJobRunner<SelectedPlan> {
         },
         onBackpressure: (detail) => {
           if (lane === 'ordinary' && this.terminalState === 'active' && this.accountingEntries.length === entriesBeforeAttempt) {
-            this.accountingEntries.push({
-              lane, scope, probe, unaccounted: true,
-              outcome: { reconcilerDisposition: 'defer', fresh: false, progress: false },
-            });
+            this.accountingEntries.push({ lane, scope, refused: true });
           }
           if (this.terminalState === 'active') this.dependencies.logBackpressure(detail);
         },

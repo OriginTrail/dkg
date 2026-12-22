@@ -251,7 +251,7 @@ import {
   SyncOnConnectPeerScheduler,
 } from './sync/on-connect/peer-scheduler.js';
 import {
-  captureSelectedAttempt, captureSyncOnConnectAttempt, type PeerQueueRetries, type SelectedWork,
+  captureSyncOnConnectAttempt, type PeerQueueRetries, type SelectedWork,
   type SyncReconcilerAttemptOutcome,
 } from './sync/on-connect/attempt-accounting.js';
 import { ReconciledSyncOnConnectPeerJobRunner } from
@@ -3814,20 +3814,20 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         }
         return this.getSyncReconcilerProbe(remotePeer);
       },
-      runSelected: recoveryPlan => captureSelectedAttempt(
+      runSelected: (recoveryPlan, admitted) => captureSyncOnConnectAttempt(
         onSyncAccounting => this.trySelectedSwmRetryFromPeer(
           remotePeer,
           onSyncAccounting,
-          source, recoveryPlan, 'prepare',
+          source, recoveryPlan, admitted,
         ),
       ),
       ...(automaticSelectedContextGraphIds.length === 0
         ? {}
         : {
-          runAutomaticSelected: () => captureSelectedAttempt(
+          runAutomaticSelected: admitted => captureSyncOnConnectAttempt(
             onSyncAccounting => this.trySelectedSwmRetryFromPeer(
               remotePeer,
-              onSyncAccounting, source, undefined, 'prepare',
+              onSyncAccounting, source, undefined, admitted,
             ),
           ),
         }),
@@ -3873,16 +3873,16 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     if (!this.peerSyncSession.checkpoint()) return false;
     const syncTiming = this.config.syncReconcilerTiming;
     const work: PeerSyncWork = options.rfc64RecoveryPlan !== undefined
-      ? { kind: 'exact', plan: options.rfc64RecoveryPlan, authorityChanged: !!options.authorityCatchup }
+      ? { kind: 'exact', plan: options.rfc64RecoveryPlan }
       : options.selectedSwmRetry && this.selectedSwmBootstrapAdmission.isRetryRequired(remotePeer)
-        ? { kind: 'selected', authorityChanged: !!options.authorityCatchup }
+        ? { kind: 'selected' }
         : options.authorityCatchup ? { kind: 'authority', contextGraphIds: options.authorityCatchup.contextGraphIds }
           : { kind: 'connect' };
     if (!syncOnConnectEnabled(this.config) && work.kind !== 'selected' && work.kind !== 'exact') return false;
     if (!this.networkAdmissionCoordinator.isAcceptedPeer(remotePeer)) return false;
     const now = Date.now();
     return this.peerSyncSession.enqueue({
-      remotePeer, work, handleSyncError, delayMs, now,
+      remotePeer, work, authorityChanged: !!options.authorityCatchup, handleSyncError, delayMs, now,
       disconnectBoundary: this.syncOnConnectDisconnectBoundary(remotePeer, now),
       stalenessThresholdMs: syncTiming.stalenessThresholdMs,
     });
@@ -4133,14 +4133,26 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     onSyncAccounting?: (outcome: SyncOnConnectPeerOutcome) => void,
     source: SyncAdmissionSource = 'on-connect',
     recoveryPlan?: Readonly<Rfc64AuthorizedSwmRecoveryPlanV1>,
-    mode: 'prepare' | 'execute' = 'execute',
-  ): Promise<SelectedWork | SyncOnConnectOutcome | 'not-started'> {
+    admitted?: (targets: SelectedWork['targets']) => void,
+  ): Promise<SyncOnConnectOutcome | 'not-started'> {
+    const work = this.prepareSelectedSwmRetry(remotePeer, onSyncAccounting, source, recoveryPlan);
+    if (!work) return 'not-started';
+    admitted?.(work.targets);
+    return work.execute();
+  }
+
+  protected prepareSelectedSwmRetry(
+    this: DKGAgent, remotePeer: string,
+    onSyncAccounting: ((outcome: SyncOnConnectPeerOutcome) => void) | undefined,
+    source: SyncAdmissionSource,
+    recoveryPlan?: Readonly<Rfc64AuthorizedSwmRecoveryPlanV1>,
+  ): SelectedWork | undefined {
     const session = this.peerSyncSession;
     const { signal } = session;
-    if (!session.checkpoint()) return 'not-started';
-    if (!this.started) return 'not-started';
+    if (!session.checkpoint()) return;
+    if (!this.started) return;
     if (!this.networkAdmissionCoordinator.isAcceptedPeer(remotePeer)) {
-      return 'not-started';
+      return;
     }
     const validatedRecoveryPlan = recoveryPlan === undefined
       ? null
@@ -4166,7 +4178,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     const requestedContextGraphIds = requestedTargets.map(({ contextGraphId }) => contextGraphId);
     if (requestedContextGraphIds.length === 0) {
       this.selectedSwmBootstrapAdmission.request(remotePeer, requestedContextGraphIds);
-      return 'not-started';
+      return;
     }
     if (
       requestedScope.kind === 'selected-public'
@@ -4174,7 +4186,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         remotePeer,
         requestedContextGraphIds,
       )
-    ) return 'not-started';
+    ) return;
     const execute = () => runSelectedSharedMemoryRetry({
       remotePeer,
       syncingPeers: session,
@@ -4211,7 +4223,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         }
       },
     });
-    return mode === 'prepare' ? { targets: requestedTargets, execute } : execute();
+    return { targets: requestedTargets, execute };
   }
 
   async planSharedMemorySyncContextGraphs(

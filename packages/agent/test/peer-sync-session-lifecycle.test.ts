@@ -452,6 +452,16 @@ describe('peer sync session lifecycle', () => {
       expect(f.state.session.snapshot(f.peerId)).toMatchObject({
         lastSuccessfulSync: expected, lastSyncProgress: expected,
       });
+      if (fail) {
+        expect(f.agent.queueSyncFromPeerOnConnect(f.peerId, errors, 0, {
+          authorityCatchup: { contextGraphIds: null },
+        })).toBe(true);
+        await vi.waitFor(() => expect(f.agent.getSyncOnConnectPeerScheduler().size).toBe(0));
+        expect(sync).toHaveBeenCalledTimes(8);
+        expect(f.state.session.snapshot(f.peerId)).toMatchObject({
+          lastSuccessfulSync: expect.any(Number), lastSyncProgress: expect.any(Number),
+        });
+      }
     } finally { await f.close(); }
   });
 

@@ -16,7 +16,7 @@ import {
 
 type RecoveryPlan = Readonly<Rfc64AuthorizedSwmRecoveryPlanV1>;
 
-import { PeerQueueRetries } from './on-connect/attempt-accounting.js';
+import type { PeerQueueRetries } from './on-connect/attempt-accounting.js';
 export type PeerSyncWork = Work<RecoveryPlan>;
 
 export interface PeerSyncSessionCallbacks {
@@ -60,10 +60,8 @@ export class PeerSyncSession extends PeerEventLifetime implements PeerSyncLease 
   getScheduler(): SyncOnConnectPeerScheduler<RecoveryPlan> {
     if (this.scheduler === null) {
       this.scheduler = new SyncOnConnectPeerScheduler({
-        createExecution: remotePeer => {
-          const retries = new PeerQueueRetries();
-          return continuing => this.schedulerCallbacks.createJob(remotePeer, this, continuing ? 'retained' : undefined, retries);
-        },
+        createJob: (remotePeer, continuing, retries) =>
+          this.schedulerCallbacks.createJob(remotePeer, this, continuing ? 'retained' : undefined, retries),
         onInternalError: (remotePeer, error, stage) => (
           this.schedulerCallbacks.onInternalError(remotePeer, error, stage, this)
         ),
@@ -96,31 +94,31 @@ export class PeerSyncSession extends PeerEventLifetime implements PeerSyncLease 
 
   /** Queue admission and its timestamps belong to the same session as the scheduler. */
   enqueue(input: PeerQueueRequest<RecoveryPlan> & {
-    now: number; disconnectBoundary: number; stalenessThresholdMs: number;
+    authorityChanged?: boolean; now: number; disconnectBoundary: number; stalenessThresholdMs: number;
   }): boolean {
     if (!this.checkpoint()) return false;
     const { remotePeer, work, now, disconnectBoundary, stalenessThresholdMs } = input;
     const { lastExactQueued, lastSuccessfulSync, lastQueued, backoff } = this.admissionState(remotePeer);
-    const authority = work.kind === 'authority' || (work.kind !== 'connect' && work.authorityChanged === true);
+    const scheduler = this.getScheduler();
+    const stage = scheduler.stage(remotePeer);
+    if (stage === 'closed' || (stage !== 'new' && work.kind === 'selected')) return false;
+    const authority = work.kind === 'authority' || input.authorityChanged === true;
     if (work.kind === 'exact' && lastExactQueued > disconnectBoundary
       && now - lastExactQueued < CATCHUP_ON_CONNECT_COOLDOWN_MS) return false;
     if (work.kind === 'connect' && lastSuccessfulSync != null && lastSuccessfulSync > disconnectBoundary
       && now - lastSuccessfulSync < stalenessThresholdMs) return false;
     const cooling = work.kind !== 'exact' && lastQueued > disconnectBoundary
       && now - lastQueued < CATCHUP_ON_CONNECT_COOLDOWN_MS;
-    const admitNew = authority || (!cooling && (!backoff || now >= backoff.nextRetryAt));
-    const placement = this.getScheduler().place(input, admitNew);
-    if (!placement) return false;
-    // An authority change may unblock a delayed, covering connection. Work
-    // carried across a rollover already owns admission, including its backoff.
-    if (authority && placement.stage !== 'continuation') this.clearBackoff(remotePeer);
-    if (!placement.changed) return false;
-    if (placement.stage !== 'new') {
-      if (work.kind === 'exact') this.recordExactQueued(remotePeer, now);
-    } else if (work.kind !== 'authority' || work.contextGraphIds === null) {
-      this.recordQueued(remotePeer, now, work.kind === 'exact');
-    }
-    return true;
+    if (stage === 'new' && !authority && (cooling || (backoff && now < backoff.nextRetryAt))) return false;
+
+    const resetBackoff = authority && stage !== 'continuation';
+    const recordQueue = stage === 'new' && (work.kind !== 'authority' || work.contextGraphIds === null);
+    const changed = scheduler.place(input);
+    // Authority can unblock a delayed pass even if its pending scope already covers the request.
+    if (resetBackoff) this.clearBackoff(remotePeer);
+    if (changed && recordQueue) this.recordQueued(remotePeer, now, work.kind === 'exact');
+    else if (changed && work.kind === 'exact') this.recordExactQueued(remotePeer, now);
+    return changed;
   }
 
   admissionState(peerId: string): Readonly<{

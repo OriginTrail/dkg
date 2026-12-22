@@ -484,6 +484,9 @@ async function runSessionSyncOnConnect(
     }
     const retryRequired = sawBackoffWorthyFailure
       || (sawFailedPhase && !madeProgress);
+    // An access denial alone clears peer backoff without earning progress.
+    // A committed but incomplete prefix cannot retire a pending graph retry.
+    const partial = sawFailedPhase || (sawExplicitIncompleteDurableResult && madeProgress);
     const recordsPeerAccounting = madeProgress || retryRequired || cleanDurableRound || sawDeniedPhase;
     if (recordsPeerAccounting) {
       context.onSyncAccounting?.(
@@ -496,7 +499,7 @@ async function runSessionSyncOnConnect(
             }
           : {
               reconcilerDisposition: 'clear',
-              ...(sawFailedPhase ? { partial: true as const } : {}),
+              ...(partial ? { partial: true as const } : {}),
               fresh: !sawDeniedPhase && !sawFailedPhase && cleanDurableRound,
               progress: madeProgress,
             },
