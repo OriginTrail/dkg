@@ -532,13 +532,14 @@ export class ProtocolRouter {
     }));
   }
 
-  /**
-   * Tear down every pooled overlay. Idempotent. The router itself
-   * remains usable for one-shot sends after this — pooling is opt-in
-   * and reversible. Tests call this in `afterEach`; production
-   * daemons call it during shutdown.
-   */
+  /** Stop new pool negotiations before shutdown waits for tracked sends. */
+  stopPooledOpens(): void {
+    for (const { pool } of this.pooledByLogical.values()) pool.stopOpening();
+  }
+
+  /** Tear down overlays. One-shot sends remain usable and pooling can be re-enabled. */
   async closePooling(): Promise<void> {
+    this.stopPooledOpens();
     const overlays = [...this.pooledByLogical.values()];
     this.pooledByLogical.clear();
     this.logicalByWire.clear();
@@ -546,9 +547,7 @@ export class ProtocolRouter {
     for (const overlay of overlays) {
       try {
         await overlay.pool.close();
-      } catch {
-        // ignore — best-effort shutdown
-      }
+      } catch { /* best-effort shutdown */ }
     }
   }
 

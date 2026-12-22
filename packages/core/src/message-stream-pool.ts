@@ -350,6 +350,12 @@ export class MessageStreamPool {
   private inboundHandler: PooledStreamHandler | null = null;
   private inboundRegistered = false;
   private closed = false;
+  private readonly openingLifetime = new AbortController();
+
+  /** Cancel negotiations before graph work drains, without closing established streams. */
+  stopOpening(): void {
+    this.openingLifetime.abort(new PooledStreamResetError('pool closing'));
+  }
   private readonly peers = new Map<string, PerPeerState>();
   /**
    * Records the wall-clock when each per-peer state was created, so
@@ -466,7 +472,7 @@ export class MessageStreamPool {
     // promise. The dial itself continues for the other waiters.
     let state: PerPeerState;
     try {
-      const openPromise = trackPhysical(this.getOrOpenPeer(peerIdStr, req.signal));
+      const openPromise = trackPhysical(this.getOrOpenPeer(peerIdStr));
       if (req.signal) {
         const abortPromise = new Promise<never>((_, rej) => {
           if (req.signal!.aborted) {
@@ -665,6 +671,7 @@ export class MessageStreamPool {
    */
   async close(): Promise<void> {
     this.closed = true;
+    this.stopOpening();
     if (this.inboundRegistered) {
       try {
         this.node.libp2p.unhandle(this.protocolId);
@@ -700,23 +707,13 @@ export class MessageStreamPool {
 
   private async getOrOpenPeer(
     peerIdStr: string,
-    _signal?: AbortSignal,
   ): Promise<PerPeerState> {
-    // NOTE: `_signal` is intentionally NOT propagated into the
-    // dial. Codex PR #560 round-4 caught that openLocks shares one
-    // in-flight open across every concurrent caller — and the FIRST
-    // caller's signal was the one driving cancellation. If caller A
-    // timed out while caller B was still willing to wait, B's dial
-    // inherited A's abort and failed even though B's budget was
-    // intact.
-    //
-    // Each caller's individual signal is honored by `dispatchSend`'s
-    // post-open abort listener — see round-2 fix. The shared open
-    // itself runs to completion regardless of any one caller, with
-    // the dial's natural transport timeout providing the upper
-    // bound. Callers whose signal aborts while waiting on the
-    // shared open are rejected in `dispatchSend`'s post-await
-    // abort checkpoint.
+    // A shared open belongs to the pool. Individual sends can stop waiting
+    // without interrupting other users of the same negotiation.
+    const signal = this.node.stopSignal
+      ? AbortSignal.any([this.node.stopSignal, this.openingLifetime.signal])
+      : this.openingLifetime.signal;
+    signal.throwIfAborted();
     const existing = this.peers.get(peerIdStr);
     if (existing && !existing.closed) return existing;
     const pending = this.openLocks.get(peerIdStr);
@@ -743,18 +740,19 @@ export class MessageStreamPool {
       // peerStore so the dial CAN reach a routable address).
       if (this.primePeer) {
         try {
-          // No caller-bound signal — the shared open is infra,
-          // not per-caller. See top-of-method comment.
-          await this.primePeer(peerIdStr, {});
+          await this.primePeer(peerIdStr, { signal });
         } catch {
           // primePeer never gates the dial — the existing
           // identify-cache path may still resolve.
         }
       }
+      signal.throwIfAborted();
       const peerId = await this.resolvePeerId(peerIdStr);
+      signal.throwIfAborted();
       let stream: Stream;
       try {
         stream = await this.node.libp2p.dialProtocol(peerId, this.protocolId, {
+          signal,
           runOnLimitedConnection: true,
         });
       } catch (dialError) {
@@ -772,7 +770,7 @@ export class MessageStreamPool {
         // an automatic direct upgrade. If every live candidate misses, keep
         // the original dial error so retry classification and diagnostics do
         // not lose the root cause.
-        const reused = await this.openOnLiveConnection(peerIdStr, peerId);
+        const reused = await this.openOnLiveConnection(peerIdStr, peerId, signal);
         if (!reused) throw dialError;
         stream = reused;
       }
@@ -781,7 +779,7 @@ export class MessageStreamPool {
       // `installState` after close would re-create per-peer state
       // (with timers) AFTER shutdown, leaving a stream alive past
       // `closePooling()`. Close the just-opened stream instead.
-      if (this.closed) {
+      if (this.closed || signal.aborted) {
         try {
           // Use abort here — close() during shutdown is an error
           // path for the would-be caller, not a graceful peer
@@ -827,7 +825,9 @@ export class MessageStreamPool {
   private async openOnLiveConnection(
     peerIdStr: string,
     peerId: unknown,
+    signal: AbortSignal,
   ): Promise<Stream | null> {
+    signal.throwIfAborted();
     if (!this.node.libp2p.getConnections) return null;
 
     let candidates: PoolReusableConnection[];
@@ -858,11 +858,12 @@ export class MessageStreamPool {
     candidates.sort((a, b) => Number(Boolean(a.limits)) - Number(Boolean(b.limits)));
 
     for (const connection of candidates) {
+      signal.throwIfAborted();
       if (connection.status && connection.status !== 'open') continue;
       try {
         const stream = await connection.newStream(this.protocolId, {
           runOnLimitedConnection: true,
-          signal: this.node.stopSignal,
+          signal,
         });
         if (stream.writeStatus === 'closed' || stream.writeStatus === 'closing') {
           try {

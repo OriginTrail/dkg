@@ -160,10 +160,15 @@ function runOwnedRpcRequestContext<T>(
  * theirs; each of them waits for it under its own.
  */
 export function withDetachedRpcRequestContext<T>(
-  requestClass: RpcRequestClass, fn: () => T, owner?: (operation: Promise<unknown>) => void,
+  requestClass: RpcRequestClass, fn: () => T,
 ): T {
-  return withPhysicalWork(owner, () => withRpcActivityObserver(undefined, () =>
-    rpcRequestContext.run({ requestClass }, () => withRpcUsageIssuerContext({}, fn))));
+  return withRpcActivityObserver(undefined, () =>
+    rpcRequestContext.run({ requestClass }, () => withRpcUsageIssuerContext({}, fn)));
+}
+
+/** Independent adapter infrastructure has no initiating read's physical owner. */
+export function withAdapterOwnedRpcRequestContext<T>(requestClass: RpcRequestClass, fn: () => T): T {
+  return withPhysicalWork(undefined, () => withDetachedRpcRequestContext(requestClass, fn));
 }
 
 /**

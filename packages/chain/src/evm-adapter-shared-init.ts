@@ -12,7 +12,7 @@ import { hostOnlyRpcText, rpcHost } from './rpc-failover-log.js';
 import {
   activeRpcRequestAbortSignal,
   activeRpcRequestContext,
-  withDetachedRpcRequestContext,
+  withAdapterOwnedRpcRequestContext,
   withRpcRequestContext,
 } from './rpc-request-transport.js';
 import type { RpcRequestClass } from './rpc-request-transport.js';
@@ -87,7 +87,7 @@ export class SharedAdapterInitialization {
           // starts it, which is what that caller's own initialization had.
           // The starter also decides what it always did: the request class
           // of the long-running work initialization starts.
-          (signal) => withDetachedRpcRequestContext('foreground', () => withRpcRequestContext(
+          (signal) => withAdapterOwnedRpcRequestContext('foreground', () => withRpcRequestContext(
             {
               signal,
               ...(starter.admissionPriority === undefined

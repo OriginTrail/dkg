@@ -143,3 +143,32 @@ it('charges a late validation waiter until the provider settles even if every wa
   await drain;
   expect(retired).toHaveBeenCalledOnce();
 });
+
+it('shares validation retirement within a flight and isolates overlapping invalidations', async () => {
+  const old = Promise.withResolvers<string>(), next = Promise.withResolvers<string>();
+  const send = vi.fn().mockReturnValueOnce(old.promise).mockReturnValueOnce(next.promise);
+  const endpoint = new ValidatedRpcEndpoint({ send } as never, URL, 31337n);
+  const enroll = () => {
+    const tasks: Promise<unknown>[] = [];
+    const result = withPhysicalWork(op => tasks.push(op), () => endpoint.providerForRequest());
+    return { result, tasks };
+  };
+  const first = enroll(), second = enroll();
+  const invalid = Promise.all([first, second].map(w => expect(w.result).rejects.toThrow('invalidated')));
+  await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
+  expect(first.tasks).toHaveLength(1);
+  expect(second.tasks).toHaveLength(1);
+  expect(first.tasks[0]).toBe(second.tasks[0]);
+  endpoint.invalidate();
+  const fresh = enroll();
+  await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+  expect(fresh.tasks[0]).not.toBe(first.tasks[0]);
+  let retired = false;
+  void first.tasks[0]!.then(() => { retired = true; });
+  next.resolve('0x7a69');
+  await Promise.all([fresh.result, ...fresh.tasks]);
+  expect(retired).toBe(false);
+  old.resolve('0x7a69');
+  await Promise.all([invalid, ...first.tasks]);
+  expect(retired).toBe(true);
+});

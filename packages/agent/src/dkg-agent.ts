@@ -2671,9 +2671,8 @@ export class DKGAgent extends DKGAgentBase {
     // more work; the physical drain below completes before store teardown.
     const membershipPersistDrain = this.contextGraphMembershipPersistence?.closeAndDrain()
       ?? Promise.resolve();
-    // Invalidate VM reconcile callbacks before waiting for the chain poller.
-    // A poll can be inside the KACG nudge's self-prime lookup; aborting the
-    // lifecycle first lets that lookup's bounded race release poller shutdown.
+    // Release shared negotiations and self-prime reads before the physical drain.
+    this.router?.stopPooledOpens?.();
     this.vmReconcileRuntimeReady = false;
     this.workLifetime?.close();
     this.closeVmReconcileRotationState();

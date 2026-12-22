@@ -95,6 +95,24 @@ describe('VmRefreshQueue', () => {
     now: clock,
   });
 
+  it('defers capacity for one base interval without resetting the failure exponent', () => {
+    let now = 0;
+    const queue = queueAt(() => now);
+    const item = target('0xb2');
+    queue.offer(item);
+    const retry = (retryReason: 'timeout' | 'capacity') =>
+      queue.settle(item, { outcome: 'retry', retryReason });
+    expect(retry('timeout')).toBe(60_000);
+    now = 60_000;
+    expect(retry('timeout')).toBe(now + 120_000);
+    now += 120_000;
+    expect(retry('capacity')).toBe(now + 60_000);
+    expect(queue.snapshot()[0]?.failures).toBe(2);
+    now += 60_000;
+    expect(retry('timeout')).toBe(now + 240_000);
+    expect(queue.snapshot()[0]?.failures).toBe(3);
+  });
+
   it('reports bounded graph pressure without disclosing graph names, targets or failure text', () => {
     let now = 1_000;
     const queue = queueAt(() => now, 64);
@@ -1299,11 +1317,11 @@ describe('VM refresh worker (#2858)', () => {
   });
 
   it('asks connected peers when curator resolution does not finish in time', async () => {
-    const { bootMember, overrideRefreshBound } = refreshFixture();
+    const { bootMember, overrideRefreshBound, stall } = refreshFixture();
     overrideRefreshBound('VM_REFRESH_PEER_STEP_TIMEOUT_MS', 100);
     const { internals, kas, updateOnChain, fetches } = await bootMember({
       peers: [PEER],
-      curatorResolutionHangs: true,
+      curatorResolution: stall<void>().promise,
     });
     const ual = kas[0]!.ual;
     const rootB = updateOnChain(7n, { label: 'B', assertionVersion: 2n });

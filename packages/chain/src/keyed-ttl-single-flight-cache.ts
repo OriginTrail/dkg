@@ -180,7 +180,10 @@ export class KeyedSingleFlight<K, I = K> {
   }
 }
 
+type FlightLoader<V> = (signal: AbortSignal, retain: (work: Promise<unknown>) => void) => Promise<V>;
+
 interface AbortableKeyedFlightState<V> {
+  readonly retirement: Promise<void>;
   readonly controller: AbortController;
   readonly outcome: Promise<V>;
   readonly abandonmentMessage: string;
@@ -217,11 +220,11 @@ class AbortableKeyedFlightCore<K, V> {
 
   async run(
     key: K,
-    load: (signal: AbortSignal) => Promise<V>,
+    load: FlightLoader<V>,
     waiterSignal?: AbortSignal,
     onSuccess?: (value: V) => void,
     abandonmentMessage = this.#options.abandonmentMessage,
-    onJoin?: (signal: AbortSignal, outcome: Promise<V>) => void,
+    onRetirement?: (retirement: Promise<void>) => void,
   ): Promise<AbortableKeyedFlightResult<V>> {
     waiterSignal?.throwIfAborted();
     let state = this.#inflight.get(key);
@@ -230,7 +233,7 @@ class AbortableKeyedFlightCore<K, V> {
     else state.waiters += 1;
 
     try {
-      onJoin?.(state.controller.signal, state.outcome);
+      onRetirement?.(state.retirement);
       const value = await waitForSignal(state.outcome, waiterSignal);
       if (state.invalidated !== undefined) throw state.invalidated;
       return { initiated, value };
@@ -258,7 +261,7 @@ class AbortableKeyedFlightCore<K, V> {
 
   #open(
     key: K,
-    load: (signal: AbortSignal) => Promise<V>,
+    load: FlightLoader<V>,
     onSuccess: ((value: V) => void) | undefined,
     abandonmentMessage: string,
   ): AbortableKeyedFlightState<V> {
@@ -269,7 +272,13 @@ class AbortableKeyedFlightCore<K, V> {
       resolveOutcome = resolve;
       rejectOutcome = reject;
     });
+    // Waiters share one retirement even when invalidation permits a new
+    // flight while a provider from this generation is still running.
+    const retained: Promise<void>[] = [];
+    const retain = (work: Promise<unknown>) => { retained.push(work.then(() => {}, () => {})); };
+    const retire = async () => { await Promise.all(retained); };
     const state: AbortableKeyedFlightState<V> = {
+      retirement: outcome.then(retire, retire),
       controller,
       outcome,
       abandonmentMessage,
@@ -307,7 +316,7 @@ class AbortableKeyedFlightCore<K, V> {
         // Invoke synchronously inside the scheduled dispatch. Callers that
         // wait one microtask before invalidating must know the loader has
         // already subscribed to the physical signal.
-        loaded = load(controller.signal);
+        loaded = load(controller.signal, retain);
       } catch (error) {
         complete(() => rejectOutcome(error));
         return;
@@ -397,11 +406,11 @@ export class AbortableKeyedSingleFlight<K, V> {
 
   async run(
     key: K,
-    load: (signal: AbortSignal) => Promise<V>,
+    load: FlightLoader<V>,
     waiterSignal?: AbortSignal,
     onSuccess?: (value: V) => void,
     abandonmentMessage = 'Shared request has no active waiters',
-    onJoin?: (signal: AbortSignal, outcome: Promise<V>) => void,
+    onRetirement?: (retirement: Promise<void>) => void,
   ): Promise<V> {
     return (await this.#core.run(
       key,
@@ -409,7 +418,7 @@ export class AbortableKeyedSingleFlight<K, V> {
       waiterSignal,
       onSuccess,
       abandonmentMessage,
-      onJoin,
+      onRetirement,
     )).value;
   }
 

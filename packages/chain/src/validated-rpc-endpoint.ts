@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { activePhysicalOwner } from '@origintrail-official/dkg-core';
+import { activePhysicalOwner, withPhysicalWork } from '@origintrail-official/dkg-core';
 import type { JsonRpcProvider } from 'ethers';
 import { AbortableKeyedSingleFlight } from './keyed-ttl-single-flight-cache.js';
 import { CONFIGURED_CHAIN_ID_VALIDATION_TIMEOUT_MS } from './evm-adapter-constants.js';
@@ -15,9 +15,6 @@ export interface RpcEndpoint {
 
 /** Owns endpoint identity and its static-network validation, independently of domain operations. */
 export class ValidatedRpcEndpoint implements RpcEndpoint {
-  // A flight may time out before its provider settles. The signal identifies
-  // this generation even across invalidation and overlapping validations.
-  private readonly sends = new WeakMap<AbortSignal, Promise<unknown>>();
   private validatedAt: number | undefined;
   // Admission classes cannot borrow each other's physical validation work.
   private readonly flights = new AbortableKeyedSingleFlight<RpcRequestClass, void>();
@@ -43,25 +40,21 @@ export class ValidatedRpcEndpoint implements RpcEndpoint {
     const requestClass = activeRpcRequestContext().requestClass;
     return this.flights.run(
       requestClass,
-      (signal) => withOwnedRpcRequestContext({ requestClass, signal }, () => withRpcRequestTimeout(
-        CONFIGURED_CHAIN_ID_VALIDATION_TIMEOUT_MS,
-        'configured chainId validation',
-        async () => {
-          const sent = this.provider.send('eth_chainId', []);
-          this.sends.set(signal, sent);
-          const live = BigInt(await sent);
-          if (live !== this.expectedChainId) {
-            throw new Error(`Configured chainId ${this.expectedChainId} does not match RPC chainId ${live}`);
-          }
-        },
-      )),
+      (signal, retain) => withPhysicalWork(retain, () =>
+        withOwnedRpcRequestContext({ requestClass, signal }, () => withRpcRequestTimeout(
+          CONFIGURED_CHAIN_ID_VALIDATION_TIMEOUT_MS,
+          'configured chainId validation',
+          async () => {
+            const live = BigInt(await this.provider.send('eth_chainId', []));
+            if (live !== this.expectedChainId) {
+              throw new Error(`Configured chainId ${this.expectedChainId} does not match RPC chainId ${live}`);
+            }
+          },
+        ))),
       activeRpcRequestAbortSignal(),
       () => { this.validatedAt = this.now(); },
       'Configured chainId validation has no active waiters',
-      (signal, outcome) => {
-        const retire = () => this.sends.get(signal);
-        activePhysicalOwner()?.(outcome.then(retire, retire));
-      },
+      activePhysicalOwner(),
     );
   }
 

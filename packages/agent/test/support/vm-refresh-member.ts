@@ -238,11 +238,24 @@ export async function stageWorkspaceCopy(
 export function refreshFixture() {
   const members: DKGAgent[] = [];
   const restores: Array<() => void | Promise<void>> = [];
+  const releases = new Set<() => void>();
+  function stall<T>() {
+    const gate = Promise.withResolvers<T>();
+    // An assertion can fail before even handing the gate to its consumer.
+    void gate.promise.catch(() => {});
+    releases.add(() => gate.reject(new Error('fixture retired')));
+    return gate;
+  }
+  async function close() {
+    for (const release of releases) release();
+    releases.clear();
+    const stopped = await Promise.allSettled(members.splice(0).map(member => member.stop()));
+    for (const result of stopped) if (result.status === 'rejected') throw result.reason;
+  }
   onTestFinished(async () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
-    for (const member of members) await member.stop().catch(() => undefined);
-    for (const restore of restores) await restore();
+    try { await close(); } finally { for (const restore of restores) await restore(); }
   });
   const registerAgent = (agent: DKGAgent) => {
     members.push(agent);
@@ -260,7 +273,7 @@ export function refreshFixture() {
     });
   }
   return {
-    registerAgent,
+    registerAgent, stall, close,
     afterStop: (fn: () => Promise<void>) => restores.push(fn),
     overrideRefreshBound,
     bootMember: (options?: Parameters<typeof createMember>[1]) => createMember(registerAgent, options),
@@ -272,9 +285,6 @@ export function refreshFixture() {
 export async function refreshWorkerSettled(internals: RefreshInternals, localCgId = CG): Promise<void> {
   await internals.vmRefreshWorkers.get(localCgId);
 }
-
-/** A step that never returns and ignores its signal, like a dial with no deadline. */
-export const never = (): Promise<never> => new Promise<never>(() => undefined);
 
 export function logLines(spy: { mock: { calls: unknown[][] } }): string[] {
   return spy.mock.calls.map((call) => String(call[1]));
@@ -294,8 +304,8 @@ async function createMember(register: (agent: DKGAgent) => DKGAgent, options: {
   holders?: readonly string[];
   /** The graph's curators, asked first; overrides the default roster. */
   curators?: readonly string[];
-  /** Curator resolution never returns, like a registry read behind a stuck dial. */
-  curatorResolutionHangs?: boolean;
+  /** Hold the registry read until the test or fixture retires it. */
+  curatorResolution?: Promise<void>;
   /** The connect step for one candidate; returns at once when unset. */
   connect?: (peerId: string, signal: AbortSignal | undefined) => Promise<void>;
   /** The transfer from one prepared peer; runs before the responder when set. */
@@ -404,7 +414,7 @@ async function createMember(register: (agent: DKGAgent) => DKGAgent, options: {
   });
   Object.assign(agent as unknown as Record<string, unknown>, {
     resolveCuratorPeerIdsForCg: async () => {
-      if (options.curatorResolutionHangs) await never();
+      if (options.curatorResolution) await options.curatorResolution;
       return {
         peerIds: options.curators ?? (options.peers === undefined ? [PEER] : []),
         curatorIsLocal: false,
