@@ -38,11 +38,6 @@ function wireAdoption({ next, options, wireOnlySubscription, localWireId, normal
     localWireId, explicit);
 }
 
-/** Only a write taking custody of the predecessor must wait for its installation. */
-export function adoptsInstallingWire(input: Parameters<typeof wireAdoption>[0], installing: (id: string) => boolean) {
-  return input.wireOnlySubscription !== null && installing(input.wireOnlySubscription.localId) && wireAdoption(input).adopts;
-}
-
 /** Deterministic projection only: no collection writes, effects, retained plan or replay API.
  * The lifecycle consumes these facts synchronously in its complete write operation. */
 export function projectContextGraphSubscriptionWrite(input: SubscriptionWrite) {

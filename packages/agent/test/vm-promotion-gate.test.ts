@@ -681,6 +681,31 @@ describe('core VM-promotion guarantees', () => {
   });
 
   describe('ACK promotion audit', () => {
+    it('repairs a retired ledger namespace with a stale wire hash without a new ACK', async () => {
+      const agent = await boot() as Internals & Record<string, any>;
+      const namespace = nameHash('literal named graph');
+      const stale = nameHash('retired graph');
+      const current = nameHash(namespace);
+      agent.chain.getContextGraphAccessPolicy = async () => 0;
+      agent.chain.getKAContextGraphId = async () => 0n;
+      agent.chain.isContextGraphActiveOnChain = async id => id === 7n;
+      const name = vi.fn(async (id: bigint) => id === 7n ? current : null);
+      agent.chain.getContextGraphNameHash = name;
+      await agent.ensureStorageAckLedgerReady();
+      await seedCopy(agent.store, { namespace, n: 85, ageMs: 0, target: '7' });
+      agent.setContextGraphSubscription(namespace, {
+        syncMode: 'always-on', subscribed: false, synced: false, coreHosted: false,
+        onChainId: '5', onChainHash: stale, lastReconciledOrdinal: 17,
+      }, { persist: false });
+      await agent.runVmPromotionAudit();
+      expect(name).toHaveBeenCalledWith(7n);
+      expect(agent.subscribedContextGraphs.get(namespace)).toMatchObject({
+        onChainId: '7', onChainHash: current, coreHosted: true, lastReconciledOrdinal: 0,
+      });
+      expect(agent.wireIdToLocalCgId.get(current)).toBe(namespace);
+      expect(agent.wireIdToLocalCgId.has(stale)).toBe(false);
+    });
+
     it('backfills public namespaces holding ACK copies, skips curated ones, and is idempotent', async () => {
       const internals = await boot() as Internals & Record<string, any>;
       const policy = recorder(async (id: bigint) => (id === 56n ? 1 : 0));

@@ -7754,17 +7754,18 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     }
   }
 
-  setContextGraphSubscription(this: DKGAgent,
-    contextGraphId: string,
-    next: ContextGraphSubInput,
-    options?: ContextGraphSubscriptionWriteOptions,
-  ): ContextGraphSub {
+  setContextGraphSubscription(this: DKGAgent, contextGraphId: string, next: ContextGraphSubInput,
+    options?: ContextGraphSubscriptionWriteOptions): ContextGraphSub {
     return this.writeContextGraphSubscription(contextGraphId, next, options).subscription;
   }
 
-  writeContextGraphSubscription(this: DKGAgent,
-    contextGraphId: string, next: ContextGraphSubInput, options?: ContextGraphSubscriptionWriteOptions,
-  ): SubscriptionWriteResult {
+  writeContextGraphSubscription(this: DKGAgent, id: string, next: ContextGraphSubInput,
+    options?: ContextGraphSubscriptionWriteOptions): SubscriptionWriteResult {
+    return this.tryWriteContextGraphSubscription(id, next, options)!;
+  }
+
+  protected tryWriteContextGraphSubscription(this: DKGAgent, contextGraphId: string, next: ContextGraphSubInput,
+    options?: ContextGraphSubscriptionWriteOptions, admit?: (adopted?: string) => boolean): SubscriptionWriteResult | undefined {
     const previous = this.subscribedContextGraphs.get(contextGraphId);
     const wireOnlySubscription = this.resolveWireOnlyContextGraphSubscription(contextGraphId);
     const plan = projectContextGraphSubscriptionWrite({ contextGraphId, previous, next, wireOnlySubscription,
@@ -7772,6 +7773,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       normalizeWireId: hash => this.contextGraphWireId(hash),
       syncScoped: (this.config.syncContextGraphs ?? []).includes(contextGraphId), options });
     const { subscription: canonicalNext, adoptedWire, previousWireId, nextWireId, retainsInactiveBinding } = plan;
+    if (admit && !admit(adoptedWire?.id)) return undefined;
     this.invalidateListContextGraphsCache();
     if (options?.retireNamePlaceholder === true) this.retireLiveContextGraphNamePlaceholderFor(contextGraphId);
     if (adoptedWire) {
@@ -7822,16 +7824,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     return { subscription: canonicalNext, adoptedWire };
   }
 
-  /**
-   * Find the chain-created hash-only placeholder authenticated by the exact
-   * commitment of a newly learned local id. A hash-shaped cleartext id is not
-   * mistaken for a placeholder: the reverse index must point to the raw wire
-   * key and that row must explicitly claim the same `onChainHash`.
-   */
-  resolveWireOnlyContextGraphSubscription(
-    this: DKGAgent,
-    contextGraphId: string,
-  ): { localId: string; wireId: string; subscription: ContextGraphSub } | null {
+  /** Adopt only an authenticated hash-only placeholder. A hash-shaped cleartext id is distinct. */
+  resolveWireOnlyContextGraphSubscription(this: DKGAgent, contextGraphId: string):
+    { localId: string; wireId: string; subscription: ContextGraphSub } | null {
     const wireId = this.contextGraphNameCommitment(contextGraphId);
     const localId = this.wireIdToLocalCgId.get(wireId);
     if (localId === undefined || localId === contextGraphId || localId !== wireId) {

@@ -828,9 +828,9 @@ describe('Phase D — recordCoreHostedPublicCg', () => {
     // stop the loser from re-persisting and re-triggering the reconcile.
     const internals = await boot();
     internals.chain.getContextGraphAccessPolicy = async () => 0;
-    const origSet = (internals as any).setContextGraphSubscription.bind(internals);
-    const setContextGraphSubscription = recorder((...a: unknown[]) => origSet(...a));
-    (internals as any).setContextGraphSubscription = setContextGraphSubscription;
+    const origSet = (internals as any).tryWriteContextGraphSubscription.bind(internals);
+    const tryWriteContextGraphSubscription = recorder((...a: unknown[]) => origSet(...a));
+    (internals as any).tryWriteContextGraphSubscription = tryWriteContextGraphSubscription;
 
     await Promise.all([
       internals.recordCoreHostedPublicCg('12', 'raced-first-ack'),
@@ -838,7 +838,7 @@ describe('Phase D — recordCoreHostedPublicCg', () => {
     ]);
 
     expect(internals.subscribedContextGraphs.get('raced-first-ack')?.coreHosted).toBe(true);
-    expect(setContextGraphSubscription.calls).toHaveLength(1);
+    expect(tryWriteContextGraphSubscription.calls).toHaveLength(1);
   });
 
   it('keys the host row under the ACK copy namespace even when another local row maps the graph', async () => {

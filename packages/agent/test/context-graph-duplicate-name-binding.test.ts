@@ -309,19 +309,27 @@ describe('duplicate Context Graph name hash observations', () => {
     await expect(ack).resolves.toEqual({ ok: true });
   });
 
-  it('checks a verified positional namespace before binding an unbound member', async () => {
+  it.each([LOCAL_ID, '99'])('checks the positional namespace %s before binding an unbound member', async local => {
     const f = await fixture(true);
-    f.internals.setContextGraphSubscription(LOCAL_ID, {
-      ...f.subscription, onChainId: undefined, subscribed: true, coreHosted: false,
+    const row = f.internals.setContextGraphSubscription(local, {
+      ...f.subscription, onChainId: undefined, onChainHash: undefined, subscribed: true, coreHosted: false,
     }, { persist: false });
     vi.spyOn(f.chain, 'getContextGraphAccessPolicy').mockResolvedValue(0);
     vi.spyOn(f.chain, 'isContextGraphActiveOnChain').mockResolvedValue(true);
-    const read = vi.spyOn(f.chain, 'getContextGraphNameHash').mockResolvedValue(NAME_HASH);
-    await expect(f.agent.recordCoreHostedPublicCg(FOREIGN_ID, LOCAL_ID, {
+    const read = vi.spyOn(f.chain, 'getContextGraphNameHash').mockResolvedValueOnce(ethers.id('different'))
+      .mockResolvedValue(ethers.id(local));
+    const record = () => f.agent.recordCoreHostedPublicCg(FOREIGN_ID, local, {
       durable: true, namespaceVerified: true, nudge: false,
-    })).resolves.toBe('recorded');
+    });
+    await expect(record()).resolves.toBe('binding-pending');
+    expect(f.internals.subscribedContextGraphs.get(local)).toBe(row);
+    expect(row).toMatchObject({ coreHosted: false, subscribed: true });
+    expect(row.onChainId).toBeUndefined();
+    expect(f.save).not.toHaveBeenCalled();
+    expect(f.remove).not.toHaveBeenCalled();
+    await expect(record()).resolves.toBe('recorded');
     expect(read).toHaveBeenCalledWith(BigInt(FOREIGN_ID));
-    expect(f.save).toHaveBeenCalledWith(expect.objectContaining({ id: LOCAL_ID, subscribed: true, onChainId: FOREIGN_ID }));
+    expect(f.save).toHaveBeenCalledWith(expect.objectContaining({ id: local, subscribed: true, onChainId: FOREIGN_ID }));
   });
 
   it('keeps both rows if the target acquires a conflicting name during retirement', async () => {

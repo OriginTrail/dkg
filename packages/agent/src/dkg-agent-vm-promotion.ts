@@ -677,8 +677,14 @@ export class VmPromotionMethods extends DKGAgentBase {
         backOff(namespace);
         continue;
       }
+      const old = this.subscribedContextGraphs.get(namespace);
+      // A ledger target alone cannot replace another graph's wire hash.
+      const stale = old?.onChainHash && old.onChainId !== undefined && old.onChainId !== onChainId
+        && this.contextGraphWireId(old.onChainHash) !== this.contextGraphNameCommitment(namespace);
       const outcome = await this.awaitTrackedCoreHostRecording(
-        this.recordCoreHostedPublicCg(onChainId, namespace, { durable: true, nudge: false }),
+        this.recordCoreHostedPublicCg(onChainId, namespace, {
+          durable: true, nudge: false, ...(stale ? { namespaceVerified: true } : {}),
+        }),
       );
       switch (outcome) {
         case 'recorded':
@@ -1270,20 +1276,25 @@ export class VmPromotionMethods extends DKGAgentBase {
     const record = (evidence: NamespaceEvidence) => hostingRequest(cgId, namespace, { durable: true }, evidence);
     if (!isCanonicalOnChainContextGraphId(cgId)) return record({ source: 'legacy' });
     if (!namespace || namespace === cgId) return record({ source: 'numeric' });
-    const disabled = (message: string): Extract<StorageAckVmPromotionVerdict, { ok: false }> => ({
-      ok: false,
-      code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_DISABLED,
-      message,
-    });
-    if (/^[0-9]+$/.test(namespace)) {
-      return disabled(`SWM graph id "${namespace}" names a different context graph than ${cgId}`);
-    }
+    if (/^[0-9]+$/.test(namespace)) return {
+      ok: false, code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_DISABLED,
+      message: `SWM graph id "${namespace}" names a different context graph than ${cgId}`,
+    };
+    const binding = await this.resolveHostingNamespace(cgId, namespace);
+    if ('source' in binding) return record(binding);
+    return { ok: false, message: binding.message, code: binding.kind === 'conflict'
+      ? STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_DISABLED : STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_UNAVAILABLE };
+  }
+
+  protected async resolveHostingNamespace(this: DKGAgent, cgId: string, namespace: string):
+    Promise<NamespaceEvidence | { kind: 'conflict' | 'unavailable'; message: string }> {
+    const conflict = (message: string) => ({ kind: 'conflict' as const, message });
     const bindingKey = `${namespace}\0${cgId}`;
     const cached = this.storageAckNamespaceBindings.get(bindingKey);
-    if (cached) return record({ source: 'chain', commitment: cached });
+    if (cached) return { source: 'chain', commitment: cached };
     const row = this.subscribedContextGraphs.get(namespace);
     if (row?.onChainId === cgId && (row.coreHosted === true || row.subscribed === true)) {
-      return record({ source: 'local' });
+      return { source: 'local' };
     }
     let committed: string | null = null;
     const readNameHash = this.chain.getContextGraphNameHash;
@@ -1295,8 +1306,7 @@ export class VmPromotionMethods extends DKGAgentBase {
         );
       } catch {
         return {
-          ok: false,
-          code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_UNAVAILABLE,
+          kind: 'unavailable',
           message: 'the on-chain name of the context graph could not be read',
         };
       }
@@ -1305,9 +1315,9 @@ export class VmPromotionMethods extends DKGAgentBase {
       if (committed.toLowerCase() === this.contextGraphNameCommitment(namespace)) {
         const commitment = committed.toLowerCase();
         this.storageAckNamespaceBindings.set(bindingKey, commitment);
-        return record({ source: 'chain', commitment });
+        return { source: 'chain', commitment };
       }
-      return disabled(`SWM graph id "${namespace}" is not the on-chain name of context graph ${cgId}`);
+      return conflict(`SWM graph id "${namespace}" is not the on-chain name of context graph ${cgId}`);
     }
     let local: string | null = row?.onChainId ?? null;
     if (local === null) {
@@ -1315,17 +1325,14 @@ export class VmPromotionMethods extends DKGAgentBase {
         source: 'agent.storageAckGate.namespaceBinding',
       }).catch(() => null);
     }
-    if (local === cgId) {
-      return record({ source: 'local' });
-    }
+    if (local === cgId) return { source: 'local' };
     if (local !== null) {
-      return disabled(`SWM graph id "${namespace}" is bound to context graph ${local} on this core, not ${cgId}`);
+      return conflict(`SWM graph id "${namespace}" is bound to context graph ${local} on this core, not ${cgId}`);
     }
     // Nothing contradicts the name yet: a brand-new graph's registration may
     // not be visible here. Retryable, not final.
     return {
-      ok: false,
-      code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_UNAVAILABLE,
+      kind: 'unavailable',
       message: `the on-chain name of context graph ${cgId} cannot be confirmed yet`,
     };
   }
