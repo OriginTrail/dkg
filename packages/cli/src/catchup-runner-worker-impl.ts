@@ -19,7 +19,7 @@ import {
   type SwmSnapshotCoverage,
 } from '@origintrail-official/dkg-agent';
 import {
-  runSwmCatchupContinuations,
+  runSwmCatchupContinuations, type SwmCatchupStartedContinuation,
 } from '@origintrail-official/dkg-agent/dist/sync/catchup-pass-policy.js';
 import {
   addCatchupPlaneEvidence,
@@ -640,6 +640,7 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
   const runWalk = async (
     walkPeers: readonly string[],
     pass: CatchupPass,
+    admitFirst?: import('./catchup-straggler-settle.js').SettleOnProofWave<PeerRound>['admitFirst'],
   ): Promise<void> => {
     const isPlaneAuthority = (peerId: string): boolean => (
       peerId === prepared.authoritativePeerId
@@ -664,12 +665,11 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
           : CATCHUP_MAX_CONCURRENT_PEER_SYNCS,
       )
       : [walkPeers.length];
-    let firstAdmitted = pass.mode === 'continuation';
     for (const peers of catchupWalkWaves(slots, walkPeers, waveSizes, pass.mode, peer => canStopEarly && isPlaneAuthority(peer))) {
       // Pass 1 and the retry settle once the graph is proven and the peers still
       // answering have delivered no row; a continuation pass only fetches more.
       const { rounds } = await runWaveSettlingOnProof({
-        peers, firstAdmitted,
+        peers, admitFirst,
         deadline: pass.mode === 'continuation' ? { end: pass.deadlineMs, now: catchupPassNowMs } : undefined,
         slots,
         run: (peerId) => syncWavePeer(peerId, pass),
@@ -703,7 +703,8 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
           },
         },
       });
-      firstAdmitted = false;
+      if (admitFirst && !rounds.length) return;
+      admitFirst = undefined;
       // Pass 1 is the mandatory round; the retry and the continuation passes are
       // extra. See the deferral gate inside `accumulate`.
       for (const round of rounds) accumulate(round, pass);
@@ -759,9 +760,16 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
       },
       runPass: async ([candidate], deadlineMs) => {
         if (!candidate) return;
-        await slots.dispatchFirst({ end: deadlineMs, now: catchupPassNowMs }, () => candidate.runStarted(async (pass) => {
-          const passStartedMs = catchupPassNowMs();
-          await runWalk(pass.peers, { mode: 'continuation', deadlineMs });
+        let started: SwmCatchupStartedContinuation<string> | undefined;
+        let passStartedMs = 0;
+        await runWalk(candidate.peers, { mode: 'continuation', deadlineMs }, launch =>
+          candidate.runStarted(pass => {
+            started = pass;
+            passStartedMs = catchupPassNowMs();
+            return launch();
+          }));
+        const pass = started;
+        if (pass) {
           // Progress BEFORE and AFTER on one line: a pass whose elapsed time is large
           // and whose progress did not move is the signature of a job that is not
           // converging, and that is not visible from either number alone.
@@ -779,7 +787,7 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
             + 'summed across peers, '
             + `${Math.round(catchupPassNowMs() - passStartedMs)}ms; `
             + `${describeCoverage(diagnostics.sharedMemory.swmCoverage)}`);
-        }));
+        }
       },
     });
     if (execution.continuationPasses > 0) {

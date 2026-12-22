@@ -12,6 +12,7 @@ import {
   CatchupSlots, runWaveSettlingOnProof,
   type SettleOnProofWave, type EarlySettlement,
 } from '../src/catchup-straggler-settle.js';
+import { runSwmCatchupContinuations, SwmCatchupPassTracker } from '@origintrail-official/dkg-agent/dist/sync/catchup-pass-policy.js';
 import { catchupWalkWaves } from '../src/catchup-walk-waves.js';
 
 describe('the straggler grace setting', () => {
@@ -108,6 +109,35 @@ describe('a wave that settles on proof', () => {
     expect(wave.started).toEqual(['next']);
     await wave.finish('next');
     expect(await wave.settled).toEqual({ rounds: ['round-next'], leftRunning: [] });
+  });
+
+  it.each([false, true])('claims the first slot before the pass deadline check (expired=%s)', async expired => {
+    const slots = new CatchupSlots(2);
+    const tracker = new SwmCatchupPassTracker();
+    for (const id of ['a', 'b']) tracker.recordPeerRound(id,
+      { snapshotsResolved: 1, snapshotsTotal: 2, manifestComplete: true }, false);
+    const run = vi.fn(async (id: string) => id);
+    let now = 0;
+    const summary = await runSwmCatchupContinuations({
+      units: [{ key: 'cg', tracker, planeProven: () => false }],
+      config: { maxPasses: 2, budgetMs: 10 },
+      nowMs: () => now,
+      runPass: async ([candidate], end) => runWaveSettlingOnProof({
+        peers: candidate!.peers, slots, run, deadline: { now: () => now, end },
+        admitFirst: launch => {
+          expect(slots.available).toBe(1);
+          if (expired) now = end;
+          return candidate!.runStarted(() => {
+            expect(tracker.continuationPasses()).toBe(1);
+            now = end;
+            return launch();
+          });
+        },
+      }),
+    });
+    expect(run.mock.calls).toEqual(expired ? [] : [['a']]);
+    expect(summary.continuationPasses).toBe(expired ? 0 : 1);
+    expect(slots.available).toBe(2);
   });
 
   it('expires queued members but waits for a continuation already running', async () => {

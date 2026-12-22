@@ -44,8 +44,10 @@ type Deadline = { end: number; now: () => number };
 
 export interface SettleOnProofWave<Round> {
   readonly peers: readonly string[];
-  /** First peer was admitted by runStarted in this turn. */
-  readonly firstAdmitted?: boolean;
+  /** Called inside the first physical slot. A refusal releases it without launching work. */
+  readonly admitFirst?: (launch: () => Promise<Round>) => Promise<
+    { started: true; result: Round } | { started: false }
+  >;
   readonly deadline?: Deadline;
   readonly slots: CatchupSlots;
   readonly run: (peerId: string) => Promise<Round>;
@@ -77,6 +79,72 @@ export interface SettledWave<Round> {
   readonly leftRunning: string[];
 }
 
+type Membership<Round> = {
+  running: Map<string, Promise<Round>>;
+  rounds: Round[];
+  queued: boolean;
+};
+
+/** A new publication supersedes any in-flight proof. Materialize only the
+ * latest view when the serialized observer gets to run. */
+function quietObserver<Round>(
+  policy: EarlySettlement<Round>,
+  settle: (peers: string[], remaining: Map<string, Promise<Round>>) => void,
+  fail: (error: unknown) => void,
+) {
+  let latest: (() => Membership<Round>) | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let graceElapsed = policy.graceMs === 0;
+  let observing = false;
+  let changed = false;
+  const schedule = () => {
+    changed = true;
+    if (observing) return;
+    observing = true;
+    queueMicrotask(() => { void drain(); });
+  };
+  const observe = async (capture: () => Membership<Round>) => {
+    const { running, rounds, queued } = capture();
+    if (!running.size || !policy.settlement(rounds, queued)) return;
+    if (!graceElapsed) {
+      timer ??= setTimeout(() => {
+        timer = undefined;
+        graceElapsed = true;
+        schedule();
+      }, policy.graceMs);
+      return;
+    }
+    const peers = [...running.keys()];
+    let quiet: readonly string[] = [];
+    if (peers.every(peer => policy.mayLeave(peer))) {
+      try { quiet = await policy.quiet(peers); }
+      catch { /* An unavailable proof cannot justify detaching a peer. */ }
+    }
+    if (capture !== latest) return;
+    if (peers.every(peer => quiet.includes(peer))) return settle(peers, running);
+    timer ??= setTimeout(() => {
+      timer = undefined;
+      schedule();
+    }, CATCHUP_STRAGGLER_RECHECK_MS);
+  };
+  async function drain() {
+    try {
+      while (changed && latest) {
+        changed = false;
+        await observe(latest);
+      }
+    } catch (error) { fail(error); }
+    finally { observing = false; }
+  }
+  return {
+    publish(capture: () => Membership<Round>) { latest = capture; schedule(); },
+    close() {
+      latest = undefined;
+      if (timer !== undefined) clearTimeout(timer);
+    },
+  };
+}
+
 /**
  * Run one wave within the job's slot limit, and settle it early as described above. Nothing is
  * cancelled: a peer left running finishes in the agent, its answer unused.
@@ -95,11 +163,7 @@ export function runWaveSettlingOnProof<Round>(
   const active = new Map<number, Promise<Round>>();
   const results: Round[] = [];
   const queued = () => next < peers.length;
-  let revision = 0;
   let settled = false;
-  /** The grace, and after it the next look at stragglers not quiet yet. */
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let graceElapsed = policy?.graceMs === 0;
 
   return new Promise((resolve, reject) => {
     // Array.filter skips holes left by active rounds and preserves walk order.
@@ -109,81 +173,24 @@ export function runWaveSettlingOnProof<Round>(
       if (settled) return false;
       settled = true;
       cancelWait();
-      if (timer !== undefined) clearTimeout(timer);
+      observer?.close();
       return true;
     };
-    const settle = (leftRunning: string[]): void => {
+    const settle = (leftRunning: string[], remaining = running()): void => {
       if (!end()) return;
-      policy?.leave(leftRunning, running());
+      policy?.leave(leftRunning, remaining);
       resolve({ rounds: finishedRounds(), leftRunning });
     };
     const fail = (error: unknown): void => {
       if (end()) reject(error);
     };
 
-    const observeOnce = async (): Promise<void> => {
-      if (!policy || settled || !active.size || !policy.settlement(finishedRounds(), queued())) return;
-      if (!graceElapsed) {
-        timer ??= setTimeout(() => {
-          timer = undefined;
-          graceElapsed = true;
-          observe();
-        }, policy.graceMs);
-        return;
-      }
-      const observedRevision = revision;
-      const stragglers = [...running().keys()];
-      let quiet: readonly string[] = [];
-      if (stragglers.every((peerId) => policy.mayLeave(peerId))) {
-        try {
-          quiet = await policy.quiet(stragglers);
-        } catch {
-          // Without the agent's word, any of them may hold rows: keep waiting.
-        }
-      }
-      // A round that finished meanwhile asked for an observation of its own,
-      // which runs next and sees it.
-      if (settled || revision !== observedRevision) return;
-      if (stragglers.every((peerId) => quiet.includes(peerId))) {
-        settle(stragglers);
-        return;
-      }
-      // A round waiting on this node may yet ask its peer, and a peer asked
-      // may yet leave its request unanswered for the whole grace.
-      timer ??= setTimeout(() => {
-        timer = undefined;
-        observe();
-      }, CATCHUP_STRAGGLER_RECHECK_MS);
-    };
-    // Coalesce membership changes while a quiet-check RPC is outstanding.
-    let observing = false;
-    let changed = false;
-    const drain = async (): Promise<void> => {
-      try {
-        while (changed && !settled) {
-          changed = false;
-          await observeOnce();
-        }
-      } catch (error) {
-        fail(error);
-      } finally {
-        observing = false;
-      }
-    };
-    const observe = (): void => {
-      if (!policy || settled) return;
-      changed = true;
-      if (!observing) {
-        observing = true;
-        queueMicrotask(() => { void drain(); });
-      }
-    };
+    const observer = policy && quietObserver(policy, settle, fail);
 
     let cancelWait = () => {};
     const changedMembership = () => {
-      revision++;
       if (!queued() && !active.size) settle([]);
-      else observe();
+      else observer?.publish(() => ({ running: running(), rounds: finishedRounds(), queued: queued() }));
     };
     const expire = () => {
       next = peers.length;
@@ -191,23 +198,33 @@ export function runWaveSettlingOnProof<Round>(
     };
     const dispatch = (): void => {
       while (!settled && queued()) {
-        const admitted = next === 0 && wave.firstAdmitted;
-        if (!admitted && wave.deadline && wave.deadline.now() >= wave.deadline.end) return expire();
+        if (wave.deadline && wave.deadline.now() >= wave.deadline.end) return expire();
         if (!wave.slots.available) {
           cancelWait = wave.slots.wait(dispatch, expire, wave.deadline);
           return;
         }
         const index = next++;
-        void wave.slots.run(() => {
+        const launch = () => {
           const round = wave.run(peers[index]!);
           active.set(index, round);
           changedMembership();
           return round;
-        }, result => {
+        };
+        const complete = (round: Round) => {
           active.delete(index);
-          results[index] = result;
+          results[index] = round;
           changedMembership();
-        }, fail);
+        };
+        const admit = index === 0 && wave.admitFirst;
+        if (admit) {
+          void wave.slots.run(() => admit(() => {
+            const first = launch();
+            dispatch();
+            return first;
+          }), outcome => outcome.started ? complete(outcome.result) : expire(), fail);
+          return;
+        }
+        void wave.slots.run(launch, complete, fail);
       }
     };
     if (queued()) dispatch();
@@ -238,14 +255,6 @@ export class CatchupSlots {
     } finally {
       this.wake?.();
     }
-  }
-
-  // The job has one dispatcher. Hand it the freed slot synchronously, with
-  // no promise turn between runStarted's deadline check and slots.run.
-  dispatchFirst(deadline: Deadline, launch: () => Promise<unknown>): Promise<void> {
-    return new Promise((resolve, reject) => {
-      this.wait(() => { void launch().then(() => resolve(), reject); }, resolve, deadline);
-    });
   }
 
   wait(ready: () => void, expire: () => void, deadline?: Deadline): () => void {
