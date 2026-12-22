@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { decodeCaptureFrame } from './capture-frame.mjs';
 import { execFile } from 'node:child_process';
 import { setTimeout as wait } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -23,9 +24,9 @@ export function curlRequest(node, token) {
     const child = execFile('bash', ['-ec', 'source "$1"; shift; devnet_capture "$@"',
       'capture', capture, ...args, '--', node + path], { env }, (error, frame) => {
       if (error) return reject(error);
-      const parsed = /^(\d+)\n(\d{3})\n/.exec(frame);
-      if (!parsed) return reject(new Error('Invalid devnet capture frame'));
-      resolve({ exit: Number(parsed[1]), status: Number(parsed[2]), text: frame.slice(parsed[0].length) });
+      const parsed = decodeCaptureFrame(frame);
+      if (parsed.exit === null || parsed.status === null) return reject(new Error('Invalid devnet capture frame'));
+      resolve(parsed);
     });
     child.stdin.on('error', error => { if (error.code !== 'EPIPE') reject(error); });
     child.stdin.end('Authorization: Bearer ' + token + '\n');
@@ -44,9 +45,12 @@ function decode(reply) {
 
 export function subscriptionFlow({ graph, request, now = () => performance.now() / 1000,
   sleep = seconds => wait(seconds * 1000), subscribeTimeout = 150, statusTimeout = 30 }) {
-  function remaining(deadline, max) {
+  function remaining(deadline, max, catchup = false) {
     const seconds = Math.floor((deadline - now()) * 1000) / 1000;
-    if (seconds < 0.001) throw exhausted('Timed out waiting for subscription refusal');
+    if (seconds < 0.001) {
+      if (catchup) throw new Error('Timed out waiting for catch-up denial');
+      throw exhausted('Timed out waiting for subscription refusal');
+    }
     return Math.min(seconds, max);
   }
 
@@ -123,16 +127,11 @@ export function subscriptionFlow({ graph, request, now = () => performance.now()
 
   async function pollDenied(job, deadline, interval) {
     for (;;) {
-      const remaining = deadline - now();
-      if (remaining <= 0.001) break;
-      const status = refusalStatus(await poll(job, Math.min(statusTimeout, Math.floor(remaining * 1000) / 1000)));
-      if (now() > deadline) break;
+      const status = refusalStatus(await poll(job, remaining(deadline, statusTimeout, true)));
+      if (now() > deadline) throw new Error('Timed out waiting for catch-up denial');
       if (status !== 'waiting') return status === 'denied';
-      const pause = Math.min(interval, deadline - now());
-      if (pause < 0) break;
-      await sleep(pause);
+      await sleep(remaining(deadline, interval, true));
     }
-    throw new Error('Timed out waiting for catch-up denial');
   }
 
   async function initialSubscription(attempts, deadline, decide) {
@@ -179,7 +178,7 @@ export function subscriptionFlow({ graph, request, now = () => performance.now()
       if (['missing', 'partial', 'interrupted'].includes(result.kind)) {
         if (replacements >= 3) throw new Error('Approved catch-up kept failing after ' + last);
         const next = await subscribe();
-        if (next.kind === 'subscribed' && next.job) {
+        if (next.kind === 'subscribed' && (next.job || !job)) {
           job = next.job;
           replacements++;
         } else if (next.kind !== 'pending') throw new Error('Expected a replacement job');

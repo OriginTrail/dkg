@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { decodeCaptureFrame } from '../qa/capture-frame.mjs';
 import { subscriptionFlow, curlRequest } from '../qa/devnet-subscription.mjs';
 import { execFile } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -17,7 +18,9 @@ const release = { version: '10.2.2', commit: '53646b80c47a1041b10b8b773c196bc481
 const previous = { version: '10.2.1', commit: 'f36eba97989b55219a60ed1b510e6c324b56aa7b' };
 const legacy = { error: 'This node has no agent authorized to read this project. Ask the curator to invite an agent first.' };
 
-for (const [status, body, expected, build] of [
+for (const [status, body, expected, build, lookupFailure] of [
+  [403, legacy, undefined, release, 'non-200'],
+  [403, legacy, undefined, release, 'truncated'],
   [403, legacy, 'denied', release],
   [403, legacy, 'denied', previous],
   [403, legacy, undefined, { ...previous, commit: release.commit }],
@@ -43,12 +46,17 @@ for (const [status, body, expected, build] of [
   [503, []],
   [0, denied],
 ]) {
-  test(`subscription HTTP ${status} ${JSON.stringify(body)}`, async t => {
+  test(`subscription HTTP ${status} ${JSON.stringify(body)} ${lookupFailure ?? ''}`, async t => {
+    let lookups = 0;
     const server = createServer(async (request, response) => {
       if (request.url === '/api/status') {
         assert.equal(request.method, 'GET');
         assert.equal(request.headers.authorization, 'Bearer test');
-        return response.end(JSON.stringify(build));
+        lookups++;
+        const raw = JSON.stringify(build);
+        if (lookupFailure === 'non-200') response.writeHead(503);
+        if (lookupFailure === 'truncated') response.writeHead(200, { 'Content-Length': Buffer.byteLength(raw) + 1, Connection: 'close' });
+        return response.end(raw);
       }
       if (!status) return request.socket.destroy();
       assert.equal(request.method, 'POST');
@@ -63,6 +71,11 @@ for (const [status, body, expected, build] of [
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     t.after(() => server.close());
     const flow = subscriptionFlow({ graph: 'cg', request: curlRequest(`http://127.0.0.1:${server.address().port}`, 'test') });
+    if (lookupFailure) {
+      await assert.rejects(flow.expectRefusal(), /Unexpected subscription response/);
+      assert.equal(lookups, 1);
+      return;
+    }
     if (!expected) return assert.rejects(flow.subscribe());
     const result = await flow.subscribe();
     assert.equal(result.kind, expected === 'retry' ? 'pending' : expected.split(':')[0]);
@@ -151,7 +164,7 @@ test('one exhausted authority retry preserves the transient exit code', async ()
 
 const approved = 'devnet_approved_catchup "$2" cg 4 0';
 const refusal = 'devnet_expect_refusal "$2" cg 12 0';
-const rejectFlow = 'devnet_expect_refusal "$2" cg 90 1.5';
+const rejectFlow = 'devnet_expect_refusal "$2" cg 150 1.5';
 const missing = { http: 404, body: { error: 'Catch-up job "a" not found' } };
 
 for (const [name, command, sequence, expected, exit = 0] of [
@@ -189,6 +202,10 @@ for (const [name, command, sequence, expected, exit = 0] of [
     ['subscribe', 'a', 'subscribe', 'a']],
   ['partial job retries', approved, [subscribed('a'), { ...job('a', 'unreachable'), jobStatus: 'partial' },
     subscribed('b'), job('b', 'done')], ['subscribe', 'a', 'subscribe', 'b']],
+  ['jobless retry remains graph-scoped', approved,
+    [{ subscribed: 'cg' }, job('a', 'deferred'), { subscribed: 'cg' }, job('b', 'done')], ['subscribe', null, 'subscribe', null]],
+  ['pinned retry rejects a jobless replacement', approved,
+    [subscribed('a'), job('a', 'deferred'), { subscribed: 'cg' }], ['subscribe', 'a', 'subscribe'], 1],
   ['approved with no job ID', approved, [{ subscribed: 'cg' }, job('b', 'done')], ['subscribe', null]],
   ['wrong approved job', approved, [subscribed('a'), job('b', 'done')], ['subscribe', 'a'], 1],
   ['wrong approved graph', approved, [subscribed('a'), { ...job('a', 'done'), contextGraphId: 'other' }], ['subscribe', 'a'], 1],
@@ -317,3 +334,18 @@ for (const code of [undefined, 'GRAPH_UNAVAILABLE']) {
     await assert.rejects(flow.checkDenied('job-a', 10, 1), expected);
   });
 }
+
+test('refusal may arrive after 100 seconds waiting for authority', async () => {
+  let clock = 0;
+  const flow = subscriptionFlow({ graph: 'cg', now: () => clock, sleep: async seconds => { clock += seconds; },
+    request: async () => clock < 100 ? busy : refuse });
+  await flow.expectRefusal({ timeoutSeconds: 150, intervalSeconds: 1.5 });
+  assert.equal(clock, 100);
+});
+
+test('capture framing preserves transport failures and multiline bodies', () => {
+  assert.deepEqual(decodeCaptureFrame('18\n403\na\nb\n'), { exit: 18, status: 403, text: 'a\nb\n' });
+  assert.equal(decodeCaptureFrame('0\n40\nbody').status, null);
+  assert.equal(decodeCaptureFrame('invalid\n200\nbody').exit, null);
+  assert.equal(decodeCaptureFrame('0\n200').status, null);
+});
