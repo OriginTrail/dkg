@@ -164,7 +164,7 @@ test('one exhausted authority retry preserves the transient exit code', async ()
 
 const approved = 'devnet_approved_catchup "$2" cg 4 0';
 const refusal = 'devnet_expect_refusal "$2" cg 12 0';
-const rejectFlow = 'devnet_expect_refusal "$2" cg 150 1.5';
+const rejectFlow = 'devnet_reject_flow_refusal "$2" cg';
 const missing = { http: 404, body: { error: 'Catch-up job "a" not found' } };
 
 for (const [name, command, sequence, expected, exit = 0] of [
@@ -202,6 +202,12 @@ for (const [name, command, sequence, expected, exit = 0] of [
     ['subscribe', 'a', 'subscribe', 'a']],
   ['partial job retries', approved, [subscribed('a'), { ...job('a', 'unreachable'), jobStatus: 'partial' },
     subscribed('b'), job('b', 'done')], ['subscribe', 'a', 'subscribe', 'b']],
+  ['jobless catch-up may not be visible yet', approved, [{ subscribed: 'cg' },
+    { http: 404, body: { error: 'No catch-up job found' } }, job('a', 'done')], ['subscribe', null, null]],
+  ['unrelated graph 404 fails', approved, [{ subscribed: 'cg' },
+    { http: 404, body: { error: 'not found' } }], ['subscribe', null], 1],
+  ['graph 404 cannot replace a pinned job', approved, [subscribed('a'),
+    { http: 404, body: { error: 'No catch-up job found' } }], ['subscribe', 'a'], 1],
   ['jobless retry remains graph-scoped', approved,
     [{ subscribed: 'cg' }, job('a', 'deferred'), { subscribed: 'cg' }, job('b', 'done')], ['subscribe', null, 'subscribe', null]],
   ['pinned retry rejects a jobless replacement', approved,
@@ -335,12 +341,30 @@ for (const code of [undefined, 'GRAPH_UNAVAILABLE']) {
   });
 }
 
-test('refusal may arrive after 100 seconds waiting for authority', async () => {
-  let clock = 0;
-  const flow = subscriptionFlow({ graph: 'cg', now: () => clock, sleep: async seconds => { clock += seconds; },
-    request: async () => clock < 100 ? busy : refuse });
-  await flow.expectRefusal({ timeoutSeconds: 150, intervalSeconds: 1.5 });
-  assert.equal(clock, 100);
+test('reject flow observes denial at second 100 even after slow authority reads', async () => {
+  const source = readFileSync(new URL('../../devnet-test-reject-flow.sh', import.meta.url), 'utf8');
+  assert.match(source, /^devnet_reject_flow_refusal "\$N2" "\$CG_ID" \|\|/m);
+  const { stdout } = await promisify(execFile)('bash', ['-ec', `source "$1"
+    _devnet_subscription() { echo "$@"; }
+    devnet_reject_flow_refusal node cg`, 'test', helper]);
+  const [mode, node, graph, seconds, interval] = stdout.trim().split(' ');
+  assert.deepEqual([mode, node, graph], ['refusal', 'node', 'cg']);
+  for (const admitted of [false, true]) {
+    let clock = 0;
+    const polls = [];
+    const flow = subscriptionFlow({ graph, now: () => clock, sleep: async delay => { clock += delay; },
+      request: async ({ body }) => {
+        if (!body) {
+          polls.push(clock);
+          return poll(['queued', 'running', 'denied'][polls.length - 1]);
+        }
+        if (clock < 100) { clock += 2.5; return busy; }
+        assert.equal(clock, 100);
+        return admitted ? admission : refuse;
+      } });
+    await flow.expectRefusal({ timeoutSeconds: +seconds, intervalSeconds: +interval });
+    assert.deepEqual(polls, admitted ? [100, 101.5, 103] : []);
+  }
 });
 
 test('capture framing preserves transport failures and multiline bodies', () => {

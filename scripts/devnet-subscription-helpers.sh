@@ -7,4 +7,5 @@ _devnet_subscription() {
 }
 
 devnet_expect_refusal() { _devnet_subscription refusal "$1" "$2" "$3" "$4"; }
+devnet_reject_flow_refusal() { devnet_expect_refusal "$1" "$2" 150 1.5; }
 devnet_approved_catchup() { _devnet_subscription approved "$1" "$2" "${3:-90}" "${4:-3}"; }

@@ -81,7 +81,10 @@ export function subscriptionFlow({ graph, request, now = () => performance.now()
     throw new Error('Unexpected subscription response (HTTP ' + reply.status + ')' + daemonCode(data));
   }
 
-  async function poll(job, timeout) {
+  const targetFor = job => job ? { kind: 'pinned', job } : { kind: 'graph' };
+
+  async function poll(target, timeout) {
+    const job = target.kind === 'pinned' ? target.job : undefined;
     const query = new URLSearchParams({ contextGraphId: graph });
     if (job) query.set('jobId', job);
     const reply = await request({ path: '/api/sync/catchup-status?' + query, timeout });
@@ -95,6 +98,10 @@ export function subscriptionFlow({ graph, request, now = () => performance.now()
     }
     if (reply.exit) throw new Error('Catch-up transport failed');
     const data = decode(reply);
+    if (target.kind === 'graph' && reply.status === 404 && Object.keys(data).length === 1
+      && data.error === 'No catch-up job found') {
+      return { kind: 'transient', observation: 'graph catch-up not yet visible' };
+    }
     if (job && reply.status === 404 && (data.code === 'CATCHUP_JOB_NOT_FOUND'
       || (Object.keys(data).length === 1 && data.error === 'Catch-up job "' + job + '" not found'))) {
       return { kind: 'missing', observation: 'job ' + job + ' missing' };
@@ -126,60 +133,62 @@ export function subscriptionFlow({ graph, request, now = () => performance.now()
   const checkDenied = (job, timeout, interval) => pollDenied(job, now() + timeout, interval);
 
   async function pollDenied(job, deadline, interval) {
+    const target = targetFor(job);
     for (;;) {
-      const status = refusalStatus(await poll(job, remaining(deadline, statusTimeout, true)));
+      const status = refusalStatus(await poll(target, remaining(deadline, statusTimeout, true)));
       if (now() > deadline) throw new Error('Timed out waiting for catch-up denial');
       if (status !== 'waiting') return status === 'denied';
       await sleep(remaining(deadline, interval, true));
     }
   }
 
-  async function initialSubscription(attempts, deadline, decide) {
-    let reason;
+  async function admit(attempts = 30) {
     for (let attempt = 1; attempt <= attempts; attempt++) {
+      const result = await subscribe();
+      if (result.kind === 'subscribed') return result.job;
+      if (result.kind !== 'pending') throw new Error('Expected subscribed, observed ' + result.kind);
+      if (attempt < attempts) await sleep(5);
+    }
+    throw exhausted('Subscription retries exhausted after ' + attempts + ' attempts (authority unavailable)');
+  }
+
+  async function expectRefusal({ timeoutSeconds = 150, intervalSeconds = 1.5 } = {}) {
+    const deadline = now() + timeoutSeconds;
+    let reason;
+    for (let attempt = 1; attempt <= 30; attempt++) {
+      const started = now();
       const result = await subscribe(deadline);
       if (now() > deadline) throw exhausted('Timed out waiting for subscription refusal');
-      if (result.kind === 'pending') reason = 'authority unavailable';
-      else {
-        const decision = await decide(result);
-        if (decision.kind === 'accepted') return decision.value;
-        reason = decision.reason;
+      if (result.kind === 'denied') return;
+      let delay = 5;
+      if (result.kind === 'pending') {
+        // Space authority probes by their start time. A slow read is
+        // already part of the five-second wait.
+        delay = Math.max(0, started + 5 - now());
+        reason = 'authority unavailable';
+      } else {
+        if (!result.job) throw new Error('Expected denial or catch-up job');
+        if (await pollDenied(result.job, deadline, intervalSeconds)) return;
+        reason = 'catch-up deferred, failed or unreachable';
       }
-      if (attempt < attempts) await sleep(remaining(deadline, 5));
+      if (attempt < 30 && delay > 0) await sleep(remaining(deadline, delay));
     }
-    throw exhausted('Subscription retries exhausted after ' + attempts + ' attempts (' + reason + ')');
-  }
-
-  function admit(attempts = 30) {
-    return initialSubscription(attempts, Infinity, result => {
-      if (result.kind !== 'subscribed') throw new Error('Expected subscribed, observed ' + result.kind);
-      return { kind: 'accepted', value: result.job };
-    });
-  }
-
-  function expectRefusal({ timeoutSeconds = 90, intervalSeconds = 1.5 } = {}) {
-    const deadline = now() + timeoutSeconds;
-    return initialSubscription(30, deadline, async result => {
-      if (result.kind === 'denied') return { kind: 'accepted' };
-      if (!result.job) throw new Error('Expected denial or catch-up job');
-      if (await pollDenied(result.job, deadline, intervalSeconds)) return { kind: 'accepted' };
-      return { kind: 'retry', reason: 'catch-up deferred, failed or unreachable' };
-    });
+    throw exhausted('Subscription retries exhausted after 30 attempts (' + reason + ')');
   }
 
   async function approvedCatchup({ polls = 90, intervalSeconds = 3 } = {}) {
-    let job = await admit();
+    let target = targetFor(await admit());
     let replacements = 0;
     let last;
     for (let attempt = 1; attempt <= polls; attempt++) {
-      const result = await poll(job, statusTimeout);
+      const result = await poll(target, statusTimeout);
       last = result.observation;
       if (result.kind === 'done') return { ...result.data, status: result.status };
       if (['missing', 'partial', 'interrupted'].includes(result.kind)) {
         if (replacements >= 3) throw new Error('Approved catch-up kept failing after ' + last);
         const next = await subscribe();
-        if (next.kind === 'subscribed' && (next.job || !job)) {
-          job = next.job;
+        if (next.kind === 'subscribed' && (next.job || target.kind === 'graph')) {
+          target = targetFor(next.job);
           replacements++;
         } else if (next.kind !== 'pending') throw new Error('Expected a replacement job');
       } else if (!['transient', 'active'].includes(result.kind)) {
