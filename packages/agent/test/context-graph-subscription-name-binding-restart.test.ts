@@ -1,3 +1,4 @@
+import { DKGAgentBase } from '../src/dkg-agent-base.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
@@ -29,6 +30,13 @@ const GRAPH_HASH = ethers.keccak256(ethers.toUtf8Bytes(GRAPH));
 
 let agent: DKGAgent | null = null;
 
+function mockPublicAccess(edge: DKGAgent) {
+  const internal = edge as unknown as {
+    resolveLiveOnChainAccessPolicyState(): Promise<{ kind: 'available'; accessPolicy: number }>;
+  };
+  vi.spyOn(internal, 'resolveLiveOnChainAccessPolicyState').mockResolvedValue({ kind: 'available', accessPolicy: 0 });
+}
+
 afterEach(async () => {
   vi.restoreAllMocks();
   if (agent) await agent.stop().catch(() => undefined);
@@ -42,7 +50,7 @@ describe('restart with a saved row whose chain name binding cannot be read yet',
     const realLookup = chain.resolveContextGraphIdByNameHash.bind(chain);
     let lookupAnswers = false;
     const lookups: number[] = [];
-    vi.spyOn(chain, 'resolveContextGraphIdByNameHash').mockImplementation((nameHash, options) => {
+    vi.spyOn(chain, 'resolveContextGraphIdByNameHash').mockImplementation((nameHash, options?: { signal?: AbortSignal }) => {
       // Other startup probes call the adapter without the bounded resolver's
       // signal; they are not the lookups this test controls.
       if (!options?.signal) return Promise.resolve(null);
@@ -67,7 +75,7 @@ describe('restart with a saved row whose chain name binding cannot be read yet',
       syncReconcilerEnabled: false,
       vmReconcilerEnabled: false,
     });
-    vi.spyOn(agent, 'resolveLiveOnChainAccessPolicyState').mockResolvedValue({ kind: 'available', accessPolicy: 0 });
+    mockPublicAccess(agent);
     const log = (agent as unknown as { log: { info: (...args: unknown[]) => void; warn: (...args: unknown[]) => void } }).log;
     const info = vi.spyOn(log, 'info');
     const warn = vi.spyOn(log, 'warn');
@@ -146,11 +154,23 @@ it('restores only the saved Edge selection across fresh agent instances with bro
       },
       contextGraphSubscriptionRehydrationEnabled: true,
       syncReconcilerEnabled: false,
-      vmReconcilerEnabled: false,
+      vmReconcilerEnabled: true,
+      rfc64CatalogActivation: { enabled: false },
     });
-    vi.spyOn(edge, 'resolveLiveOnChainAccessPolicyState').mockResolvedValue({ kind: 'available', accessPolicy: 0 });
+    mockPublicAccess(edge);
+    const execute = vi.spyOn(edge, 'executeVmReconcileForCg').mockImplementation(async (contextGraphId, source) => ({
+      contextGraphId, source, onChainId: GRAPH_ID.toString(), status: 'current', attempted: true,
+      headOrdinal: 0, watermarkBefore: 0, watermarkAfter: 0, reconciledOrdinals: 0, unresolvedOrdinals: 0,
+    }));
     agent = edge;
-    await edge.start();
+    const startup = Object.getOwnPropertyDescriptor(DKGAgentBase, 'VM_RECONCILE_STARTUP_MAX_DELAY_MS')!;
+    Object.defineProperty(DKGAgentBase, 'VM_RECONCILE_STARTUP_MAX_DELAY_MS', { ...startup, value: 1 });
+    try {
+      await edge.start();
+      await vi.waitFor(() => expect(execute.mock.calls).toEqual([[GRAPH, 'periodic']]));
+    } finally {
+      Object.defineProperty(DKGAgentBase, 'VM_RECONCILE_STARTUP_MAX_DELAY_MS', startup);
+    }
     return edge;
   };
   const transient = 'on-demand-only';

@@ -1,32 +1,70 @@
 // SPDX-License-Identifier: Apache-2.0
 import { rememberBounded } from '../bounded-map.js';
 
-export interface Registration { readonly block?: number; matched: boolean; minimumCount?: number }
+export interface Registration { readonly block?: number; readonly revision: number; readonly minimumCount?: number }
+export interface InventoryRead { observed?: Registration }
+interface Entry { registration: Registration; owner?: string; offered: boolean }
 
-/** Events are hints, never authority. Only the VM resolver may bind a subscriber. */
+/** Unresolved observations may rotate out. Selected obligations stay with
+ * their graph until completion, removal, or a change of binding. */
 export class VmRegistrationHints {
-  private readonly hints = new Map<string, Registration>();
+  private readonly hints = new Map<string, Entry>();
+  private readonly selected = new Map<string, Entry>();
   private readonly visited = new Map<string, number>();
   private generation = 0;
+  private revision = 0;
 
   constructor(private readonly batch: number) {}
 
-  observe(id: string, block?: number): void {
-    const previous = this.hints.get(id);
-    const latest = Math.max(previous?.block ?? -1, block ?? -1);
-    rememberBounded(this.hints, id, { block: latest < 0 ? undefined : latest, matched: false, minimumCount: previous?.minimumCount }, 512);
-    this.generation++;
+  observe(id: string, block?: number, owner?: string): void {
+    const prior = this.selected.get(id) ?? this.hints.get(id);
+    const latest = Math.max(prior?.registration.block ?? -1, block ?? -1);
+    const registration = Object.freeze({
+      block: latest < 0 ? undefined : latest, revision: ++this.revision,
+      minimumCount: prior?.registration.minimumCount,
+    });
+    const entry = { registration, owner: owner ?? prior?.owner, offered: false };
+    if (entry.owner) {
+      this.hints.delete(id);
+      this.selected.set(id, entry);
+    } else {
+      rememberBounded(this.hints, id, entry, 512);
+      this.generation++;
+    }
   }
 
-  match(id: string): boolean {
-    const hint = this.hints.get(id);
-    if (!hint || hint.matched) return false;
-    hint.matched = true;
+  retain(bindings: ReadonlyMap<string, string>, live: readonly string[]): void {
+    const selected = new Set(live);
+    for (const [id, { owner }] of this.selected) {
+      if (owner && (!selected.has(owner) || (bindings.has(owner) && bindings.get(owner) !== id))) this.selected.delete(id);
+    }
+  }
+
+  match(id: string, owner?: string): boolean {
+    const entry = this.selected.get(id) ?? this.hints.get(id);
+    if (!entry) return false;
+    if (owner) {
+      this.hints.delete(id);
+      this.selected.set(id, entry);
+      entry.owner = owner;
+    }
+    if (entry.offered) return false;
+    entry.offered = true;
     return true;
   }
 
+  discoveryBlock(): number | undefined {
+    let block: number | undefined;
+    for (const hint of this.hints.values()) {
+      if (hint.offered) continue;
+      const observed = hint.registration.block;
+      if (observed !== undefined) block = Math.max(block ?? 0, observed);
+    }
+    return block;
+  }
+
   discover(keys: readonly string[]): string[] {
-    if (![...this.hints.values()].some(hint => !hint.matched)) return [];
+    if (![...this.hints.values()].some(hint => !hint.offered)) return [];
     const selected = new Set(keys);
     for (const key of this.visited.keys()) if (!selected.has(key)) this.visited.delete(key);
     // New events make earlier candidates eligible again, behind everyone
@@ -43,15 +81,30 @@ export class VmRegistrationHints {
     return next;
   }
 
-  lookup(id: bigint): Registration | undefined { return this.hints.get(String(id)); }
+  private entry(id: bigint): Entry | undefined {
+    return this.selected.get(String(id)) ?? this.hints.get(String(id));
+  }
+
+  lookup(id: bigint): Registration | undefined { return this.entry(id)?.registration; }
+
+  recordCount(id: bigint, observed: Registration | undefined, count: number): void {
+    const entry = this.entry(id);
+    if (!observed || !entry || !Number.isSafeInteger(count) || count < 0) return;
+    // A newer event still owes a pass, but cannot discard a known inventory floor.
+    const current = entry.registration;
+    entry.registration = Object.freeze({ ...current, minimumCount: Math.max(current.minimumCount ?? 0, count) });
+  }
 
   acknowledge(id: bigint, observed: Registration | undefined): void {
-    if (observed && this.lookup(id) === observed) this.hints.delete(String(id));
+    if (!observed || this.lookup(id)?.revision !== observed.revision) return;
+    this.selected.delete(String(id));
+    this.hints.delete(String(id));
   }
 
   /** The event cursor survives same-instance shutdown. Reoffer every unfinished registration. */
   restart(): void {
     this.visited.clear();
-    for (const hint of this.hints.values()) hint.matched = false;
+    for (const hint of this.hints.values()) hint.offered = false;
+    for (const entry of this.selected.values()) entry.offered = false;
   }
 }

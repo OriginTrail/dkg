@@ -114,8 +114,14 @@ export class VmReconcileDispatcher<T> {
     this.tryDispatchLive(key);
   }
 
-  remember(key: string): void {
-    if (!this.closed && this.options.retainLive?.(key)) this.stateFor(key).liveOwed = true;
+  remember(key: string, discovery?: { block?: number }): void {
+    if (this.closed || !this.options.retainLive?.(key)) return;
+    const state = this.stateFor(key);
+    // Speculation cannot downgrade a real event or pending retry.
+    if (!discovery || state.discovery || (!state.liveOwed && state.hold === 'ready' && !this.isInFlight(key))) {
+      state.discovery = discovery;
+    }
+    state.liveOwed = true;
   }
 
   ready(keys: readonly string[], due: ReadonlySet<string>): string[] {
@@ -133,12 +139,14 @@ export class VmReconcileDispatcher<T> {
 
   /** Only an admitted, idle timer retry can reopen a failed live pass. */
   protected tryDispatchLive(key: string, origin: 'event' | 'timer' | 'deferred' = 'event'): Promise<T> | undefined {
+    const existing = this.states.get(key);
+    if (existing && origin === 'event') existing.discovery = undefined;
     if (origin === 'event' ? this.states.get(key)?.hold === 'live-blocked' : this.isInFlight(key)) return undefined;
     // A deferred waiter owns the failed pass's hold even if admission is full.
     if (origin === 'deferred') this.releaseLiveHold(key);
     const outcome = this.admit(key, 'live');
     if (!('completion' in outcome)) {
-      if (outcome.kind === 'full') this.remember(key);
+      if (outcome.kind === 'full') this.remember(key, existing?.discovery);
       return undefined;
     }
     // Allow self-continuations. Keep the generation so a fresh failure reinstates the hold.
@@ -450,6 +458,7 @@ export class VmReconcileDispatcher<T> {
       if (work.sources.periodic) state.hold = 'ready';
       const releaseGeneration = state.releaseGeneration;
       const live = work.sources.live || state.liveOwed;
+      const discovery = state.discovery;
       state.liveOwed = false;
       this.active += 1;
       let failure: unknown;
@@ -460,6 +469,7 @@ export class VmReconcileDispatcher<T> {
             // Any successful full pass, including an operator-forced recovery,
             // proves the failed-live hold can be released.
             state.hold = 'ready';
+            if (state.discovery === discovery) state.discovery = undefined;
             if (live && this.options.pendingLive?.(result)) this.remember(work.key);
             work.resolve(result);
           },
@@ -467,9 +477,14 @@ export class VmReconcileDispatcher<T> {
             failure = error;
             // A hold regulates when to retry. Binding evidence can release the
             // hold before this pass fails without satisfying its obligation.
-            if (live) this.remember(work.key);
+            const ruledOut = discovery && state.discovery === discovery && error instanceof ContextGraphNameAbsentError
+              && (discovery.block === undefined || (error.throughBlock !== undefined && error.throughBlock >= discovery.block));
+            if (ruledOut) {
+              state.discovery = undefined;
+              state.hold = 'ready';
+            } else if (live) this.remember(work.key, state.discovery);
             if (work.sources.automatic) {
-              if (state.releaseGeneration === releaseGeneration) {
+              if (!ruledOut && state.releaseGeneration === releaseGeneration) {
                 state.hold = 'live-blocked';
               }
               try {
@@ -610,11 +625,16 @@ export class VmReconcileSchedulingRuntime<T> {
     if (!targets.isLifecycleCurrent()) return;
     const registrations = targets.registrations;
     if (registrations) {
+      registrations.retain(targets.liveBindings, targets.liveOnly);
       for (const [key, id] of targets.liveBindings) {
-        if (registrations.match(id)) this.dispatcher.remember(key);
+        if (registrations.match(id, key)) this.dispatcher.remember(key);
       }
       const candidates = registrations.discover(targets.discovery);
-      for (const key of candidates) this.dispatcher.remember(key);
+      const block = registrations.discoveryBlock();
+      for (const key of candidates) {
+        this.absentTargets.clear(key);
+        this.dispatcher.remember(key, { block });
+      }
     }
     this.revisitLiveOnly(targets.liveOnly, due, refreshing);
     this.scheduleSweep(targets.periodicBound, targets.periodicUnbound, targets.isLifecycleCurrent);

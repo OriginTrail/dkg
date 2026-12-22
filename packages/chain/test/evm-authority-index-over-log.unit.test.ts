@@ -894,9 +894,11 @@ describe('Context Graph authority index over the one log', () => {
         [ABSENT_NAME_HASH, NAME_HASH], bounded,
       );
       expect([...ids]).toEqual([[NAME_HASH, 7n]]);
+      const blocks: number[] = [];
       const snapshots = await reader.resolveFinalizedContextGraphAuthoritySnapshotsByNameHashes(
-        [ABSENT_NAME_HASH, NAME_HASH], bounded,
+        [ABSENT_NAME_HASH, NAME_HASH], { ...bounded, onFinalizedNameLookup: block => blocks.push(block) },
       );
+      expect(blocks).toEqual([HEAD]);
       expect([...snapshots.keys()]).toEqual([NAME_HASH]);
       expect(calls.getLogs).toBe(0);
       expect(calls.getBlock).toBe(0);

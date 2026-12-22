@@ -614,7 +614,7 @@ type VmReconcileSelectedTarget = VmReconcileTargetBase & {
 type VmReconcileTarget = VmReconcileSubscriptionTarget | VmReconcileSelectedTarget;
 type FinalizedVmReconcileBinding =
   | { kind: 'legacy-current' }
-  | { kind: 'absent' }
+  | { kind: 'absent'; throughBlock?: number }
   | { kind: 'resolved'; nameHash: string; onChainId: string; onChainCgId: bigint };
 
 function requireVmReconcileDeploymentId(value: unknown): string {
@@ -637,7 +637,7 @@ function vmReconcileDeploymentMatches(value: unknown, expected: string): boolean
 type VmReconcileExecution = {
   identityCursor: CursorState;
   persistWatermark: (localCgId: string, watermark: number) => void;
-  /** Observation only; forwarded to the engine's pass-timing hook. */
+  registration: import('./internal/vm-registration-hints.js').InventoryRead;
   observePassTimings?: ChainReconcilerDeps['observePassTimings'];
   /** Told of the chain reads that fail where the pass goes on without them. */
   refusedReads?: VmReconcileRefusedSliceReads;
@@ -3285,7 +3285,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
 
     const localCgId = targetOnChain === null ? null : this.resolveLocalCgIdByOnChainId(targetOnChain);
     if (targetOnChain !== null && (!localCgId || this.isLiveOnlyVmTarget?.(localCgId))) {
-      this.vmRegistrationHints?.observe(String(targetOnChain), blockNumber);
+      this.vmRegistrationHints?.observe(String(targetOnChain), blockNumber, localCgId ?? undefined);
     }
     if (!localCgId) {
       // Reverse candidates and unmatched registrations are scheduling hints only.
@@ -4394,7 +4394,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         ahead: new Map(target.cursor.ahead),
         scanOrdinal: target.cursor.scanOrdinal,
       };
-      const registration = this.vmRegistrationHints?.lookup(target.onChainCgId);
+      const registration: VmReconcileExecution['registration'] = {};
       let pendingWatermark: number | undefined;
       let result: VmReconcileEngineResult;
       let engineTimings: ReconcilePassTimings | undefined;
@@ -4407,7 +4407,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
             target,
             lifecycleSignal,
             {
-              identityCursor: target.cursor,
+              identityCursor: target.cursor, registration,
               persistWatermark: (_lcg, watermark) => { pendingWatermark = watermark; },
               observePassTimings: (timings) => { engineTimings = timings; },
               refusedReads,
@@ -4458,7 +4458,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       target.cursor.ahead = new Map(workingCursor.ahead);
       target.cursor.scanOrdinal = workingCursor.scanOrdinal;
       const response = this.toContextGraphReconcileResult(localCgId, source, target, result);
-      if (response.status === 'current' && !result.pending) this.vmRegistrationHints?.acknowledge(target.onChainCgId, registration);
+      if (response.status === 'current' && !result.pending) this.vmRegistrationHints?.acknowledge(target.onChainCgId, registration.observed);
       this.emitVmReconcileTelemetry(localCgId, target, result, response.status);
       observeVmRecoveryTiming(() => {
         const timings = engineTimings;
@@ -4643,7 +4643,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       );
       if (finalized.kind === 'absent') {
         if (acceptedUnregistered) throw new ContextGraphNotFoundError(localCgId);
-        throw new ContextGraphNameAbsentError(localCgId);
+        throw new ContextGraphNameAbsentError(localCgId, finalized.throughBlock);
       }
       if (finalized.kind === 'legacy-current' && acceptedUnregistered) {
         throw new ContextGraphNotFoundError(localCgId);
@@ -4765,25 +4765,21 @@ export class SwmHostModeMethods extends DKGAgentBase {
     const indexReader = this.chain.contextGraphAuthorityIndexRevisionReader;
     if (indexReader === undefined) return { kind: 'legacy-current' };
     try {
-      // Reconciliation reads the same finalized authority index as the catalog
-      // refresh pass, so it shares the one governor rather than opening a
-      // second ungoverned lane into the pool. A reconcile deferred by an open
-      // circuit is retried by the queue's own cadence, so failing closed here
-      // costs a pass, not a binding.
+      // A deferred authority read keeps the registration pending for the next turn.
       return await this.rfc64AuthorityReadCoordinatorV1.run(
         signal,
         async (readSignal, evidence) => {
+          let throughBlock: number | undefined;
           const resolution = await raceVmReconcileAbort(
             this.resolveFinalizedContextGraphAuthorityTargetsV1(
-              [localCgId],
-              evidence.agentResolverReadOptions(readSignal),
+              [localCgId], { ...evidence.agentResolverReadOptions(readSignal), onFinalizedNameLookup: block => { throughBlock = block; } },
             ),
             signal,
           );
           if (!isCurrent()) throw new VmReconcileQueueClosedError();
           if (resolution.kind === 'legacy-current') return resolution;
           const target = resolution.targets.get(localCgId);
-          if (target === undefined) return { kind: 'absent' as const };
+          if (target === undefined) return { kind: 'absent' as const, throughBlock };
           let snapshot: ContextGraphAuthoritySnapshot;
           if (target.kind === 'resolved-snapshot') {
             snapshot = target.finalizedSnapshot;
@@ -5051,11 +5047,14 @@ export class SwmHostModeMethods extends DKGAgentBase {
     );
     return {
       getKCCount: async (cg) => {
-        const head = await readVmInventoryCount(cg, this.chain, this.vmRegistrationHints?.lookup(cg));
+        const observed = this.vmRegistrationHints?.lookup(cg);
+        const head = await readVmInventoryCount(cg, this.chain, observed);
         if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
         if (!Number.isSafeInteger(head) || head < 0) {
           throw new Error(`Invalid on-chain KC count for context graph "${localCgId}": ${head}`);
         }
+        if (execution) execution.registration.observed = observed;
+        this.vmRegistrationHints?.recordCount(cg, observed, head);
         return head;
       },
       getHeadBlock: async () => {

@@ -14,9 +14,6 @@ export async function readVmInventoryCount(id: bigint, chain: Pick<ChainAdapter,
       throw new Error('VM inventory has not reached the observed registration block');
     }
   }
-  if (hint) {
-    if (count < (hint.minimumCount ?? 0)) throw new Error('VM inventory fell behind an unfinished registration');
-    if (Number.isSafeInteger(count) && count >= 0) hint.minimumCount = count;
-  }
+  if (count < (hint?.minimumCount ?? 0)) throw new Error('VM inventory fell behind an unfinished registration');
   return count;
 }

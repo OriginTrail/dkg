@@ -41,7 +41,9 @@ export class ContextGraphOnChainIdUnresolvedError extends Error {
  * periodic sweep's retries (see `internal/vm-reconcile-absent-target-backoff.ts`).
  * Callers and routes see the parent: same code, name and message.
  */
-export class ContextGraphNameAbsentError extends ContextGraphOnChainIdUnresolvedError {}
+export class ContextGraphNameAbsentError extends ContextGraphOnChainIdUnresolvedError {
+  constructor(id: string, readonly throughBlock?: number) { super(id); }
+}
 
 export class VmReconcileUnavailableError extends Error {
   readonly code = 'VmReconcileUnavailable';

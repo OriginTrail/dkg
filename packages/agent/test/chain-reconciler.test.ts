@@ -1,3 +1,4 @@
+import { VmRegistrationHints } from '../src/internal/vm-registration-hints.js';
 import { describe, it, expect, vi } from 'vitest';
 import {
   reconcileContextGraph,
@@ -1109,6 +1110,34 @@ describe('VmReconcileDispatcher scheduling', () => {
     }
     expect(sources).toEqual(['manual', 'live']);
     await runtime.close();
+  });
+
+  it('ends speculative discovery only once finalized absence covers the event', async () => {
+    let now = 0, through = 99;
+    const attempts: number[] = [];
+    const registrations = new VmRegistrationHints(1);
+    const runtime = new VmReconcileSchedulingRuntime(async key => {
+      attempts.push(now);
+      throw new ContextGraphNameAbsentError(key, through);
+    }, () => {}, { absentTargetBackoff: { baseMs: 50, now: () => now } });
+    const tick = async () => {
+      runtime.timerTick({ periodicBound: [], periodicUnbound: [], liveOnly: ['x'], liveBindings: new Map(),
+        discovery: ['x'], registrations, isLifecycleCurrent: () => true }, new Set(), () => false);
+      await runtime.waitForIdle();
+    };
+    try {
+      registrations.observe('42', 100);
+      await tick();
+      through = 100;
+      now = 50;
+      await tick();
+      now = 10_000;
+      await tick();
+      expect(attempts).toEqual([0, 50]);
+      registrations.observe('43', 101);
+      await tick();
+      expect(attempts).toEqual([0, 50, 10_000]);
+    } finally { await runtime.close(); }
   });
 
   it('backs off absent names until their deadline or a fresh binding', async () => {

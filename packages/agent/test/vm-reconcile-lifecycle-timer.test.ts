@@ -365,6 +365,7 @@ it('keeps newer registration evidence across an older pinned read and a failed p
   hints.acknowledge(42n, observed);
   await expect(count()).rejects.toThrow('tip behind');
   expect(await count()).toBe(2);
+  hints.recordCount(42n, hints.lookup(42n), 2);
   expect(pinned.mock.calls).toEqual([[42n, 103], [42n, 105], [42n, 105]]);
   pinned.mockResolvedValueOnce(1n);
   await expect(count()).rejects.toThrow('fell behind an unfinished registration');
@@ -433,6 +434,11 @@ it.each([true, false])('retains registrations through same-instance startup (alr
     try {
       await vi.waitFor(() => expect(intake).toHaveBeenCalledOnce(), { timeout: 5000 });
       expect(state.vmReconcileScheduling).toBeUndefined();
+      if (bound) {
+        for (let i = 0; i < 513; i++) {
+          await agent.handleKARegisteredNudge(String(5000 + i), 3n, createOperationContext('system'), undefined, 101);
+        }
+      }
       expect(ordinal).not.toHaveBeenCalled();
     } finally { gate.resolve(); await starting; }
     state.scheduleVmReconcileSweep();
@@ -485,3 +491,35 @@ it('restores an unfinished registration after its event has been checkpointed', 
     await agent.stop();
   }
 }, 30_000);
+
+it('keeps a newer registration received while the first inventory read is running', async () => {
+  const chain = new MockChainAdapter();
+  let head = 110;
+  const gate = Promise.withResolvers<bigint>();
+  const pinned = vi.spyOn(chain, 'getContextGraphKCCountAtBlock').mockReturnValueOnce(gate.promise).mockResolvedValue(2n);
+  Object.assign(chain, { getBlockNumber: async () => head });
+  const agent = await DKGAgent.create({ name: 'RunningRegistration', chainAdapter: chain, rfc64CatalogActivation: { enabled: false } });
+  const state = agent as unknown as TimerInternals;
+  const sub = { subscribed: true, syncMode: 'on-demand' as const, synced: false, lastReconciledOrdinal: 0, onChainId: '42' };
+  state.subscribedContextGraphs.clear();
+  state.subscribedContextGraphs.set('ui', sub);
+  vi.spyOn(agent, 'canReadContextGraph').mockResolvedValue(true);
+  const ordinal = vi.spyOn(agent, 'reconcileChainOrdinal').mockResolvedValue({ status: 'reconciled', blockNumber: 100 });
+  const runtime = agent.ensureVmReconcileScheduling();
+  try {
+    await agent.handleKARegisteredNudge('42', 17n, createOperationContext('system'), undefined, 100);
+    await vi.waitFor(() => expect(pinned).toHaveBeenCalledOnce());
+    head = 125;
+    await agent.handleKARegisteredNudge('42', 18n, createOperationContext('system'), undefined, 120);
+    gate.resolve(1n);
+    await runtime.waitForIdle();
+    state.scheduleVmReconcileSweep();
+    await runtime.waitForIdle();
+    expect(pinned.mock.calls).toEqual([[42n, 110], [42n, 125]]);
+    expect(sub.lastReconciledOrdinal).toBe(2);
+    expect(ordinal).toHaveBeenCalledTimes(2);
+    state.scheduleVmReconcileSweep();
+    await runtime.waitForIdle();
+    expect(pinned).toHaveBeenCalledTimes(2);
+  } finally { gate.resolve(1n); await runtime.close(); await agent.stop(); }
+});

@@ -26,6 +26,7 @@ export interface VmReconcileDispatchWork<T> {
 export interface VmReconcileDispatchState<T> {
   hold: VmReconcileHold;
   liveOwed?: boolean;
+  discovery?: { block?: number };
   /** Increments whenever a binding change supplies fresh live-retry evidence. */
   releaseGeneration: number;
   active?: VmReconcileDispatchWork<T>;
