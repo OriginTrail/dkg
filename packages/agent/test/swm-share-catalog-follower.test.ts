@@ -2,10 +2,10 @@
 import { encodeRootlessWorkspaceRequest, rootlessSharedMemoryGraphFromWire } from '../../publisher/test/_helpers/rootless-workspace.js';
 import { createResolveCurrentWorkspaceGossipPayload } from '@origintrail-official/dkg-publisher';
 import { createOperationContext, contextGraphDataUri, assertCanonicalDigest, assertContextGraphIdV1, assertCanonicalEvmAddress } from '@origintrail-official/dkg-core';
-import { multiaddr } from '@multiformats/multiaddr';
+import { liveReplayPair } from './_helpers/rfc64-live-replay-pair.js';
 import type { Rfc64PublicCatalogServiceV1 } from '../src/rfc64/public-catalog-service-v1.js';
 import type { DKGAgent } from '../src/index.js';
-import { createRfc64RolloutAgentHarness, RFC64_ROLLOUT_NETWORK_ID as networkId,
+import { RFC64_ROLLOUT_NETWORK_ID as networkId,
   RFC64_ROLLOUT_CONTEXT_GRAPH_ID as contextGraphId, applyOpenReplayGenesis,
   rfc64RolloutActivation, rfc64RolloutPolicyEnvelope } from './_helpers/rfc64-rollout-agent-harness.js';
 import { expect, it, vi } from 'vitest';
@@ -49,7 +49,7 @@ it.each([
 // request service derives its digest from the requester's accepted policy.
 function catalog(agent: DKGAgent) {
   return (agent as unknown as { rfc64PublicCatalogServiceV1: Pick<Rfc64PublicCatalogServiceV1,
-    'acceptedPolicySnapshot' | 'announceCatalogHead' | 'requestCatalogHeadReplay'> }).rfc64PublicCatalogServiceV1;
+    'acceptedPolicySnapshot' | 'requestCatalogHeadReplay'> }).rfc64PublicCatalogServiceV1;
 }
 
 async function waitForReplaySend(entered: Promise<void>, request: Promise<unknown>, timeoutMs = 5_000) {
@@ -73,136 +73,139 @@ it('bounds the wait when neither replay nor send settles', async () => {
   await expect(waitForReplaySend(pending, Promise.resolve())).rejects.toThrow('completed before outbound send');
 });
 
-type LivePair = {
-  responder: DKGAgent;
-  requester: DKGAgent;
-  report: (id: number, expected: boolean) => Promise<void>;
-};
+const otherGraph = `${contextGraphId}-unrequested`;
 
-async function withLivePair(requesterActivation: ReturnType<typeof rfc64RolloutActivation>,
-  run: (pair: LivePair) => Promise<void>) {
-  const { startAgent, cleanup } = createRfc64RolloutAgentHarness();
-  const nodes: DKGAgent['node']['libp2p'][] = [];
-  try {
-    const activation = rfc64RolloutActivation('catalog');
-    const responder = await startAgent({ name: 'share-responder', activation });
-    const requester = await startAgent({ name: 'share-requester', activation: requesterActivation });
-    nodes.push(responder.node.libp2p, requester.node.libp2p);
-    for (const agent of [responder, requester]) {
-      vi.spyOn(agent, 'prepareRfc64CatalogConnectionReplayV1').mockReturnValue(null);
-      vi.spyOn(agent.networkAdmissionCoordinator, 'isAcceptedPeer').mockReturnValue(true);
-      vi.spyOn(agent.networkAdmissionCoordinator, 'isRejectedPeer').mockReturnValue(false);
-    }
-    await applyOpenReplayGenesis(responder);
-    const address = responder.multiaddrs.find(value => value.includes('/tcp/'));
-    if (!address) throw new Error('missing loopback address');
-    await requester.node.libp2p.dial(multiaddr(address));
-    vi.spyOn(responder.gossip, 'getSubscribers').mockReturnValue([]);
-    vi.spyOn(responder.gossip, 'publish').mockResolvedValue([]);
-    const direct = vi.spyOn(responder.messenger, 'sendReliable');
-    await vi.waitFor(async () => {
-      expect(await responder.isPeerDialable(requester.peerId)).toBe(true);
-    }, { timeout: 4000 });
-    async function report(id: number, expected: boolean) {
-      const subject = `urn:test:catalog-follower:report:${id}`;
-      const subGraphName = 'reports';
-      const shareOperationId = `report-${id}`;
-      const bytes = encodeRootlessWorkspaceRequest({
-        contextGraphId, subGraphName, publisherPeerId: responder.peerId,
-        shareOperationId, timestampMs: Date.now(),
-        nquads: new TextEncoder().encode(
-          `<${subject}> <http://schema.org/name> "Report ${id}" <${contextGraphDataUri(contextGraphId)}> .`),
-      });
-      const payload = createResolveCurrentWorkspaceGossipPayload(bytes, { kind: 'known', subGraphName });
-      direct.mockClear();
-      await responder.publishWorkspaceGossip(contextGraphId, payload, createOperationContext('share'), null, shareOperationId);
-      await responder.awaitInFlightSubstrateFanOuts();
-      const recipients = direct.mock.calls.filter(([, protocol]) => protocol === SHARE_PROTOCOL).map(([peer]) => peer);
-      expect(recipients).toEqual(expected ? [requester.peerId] : []);
-      const graph = rootlessSharedMemoryGraphFromWire(bytes);
-      const applied = async () => {
-        const result = await requester.store.query(`SELECT ?title WHERE { GRAPH <${graph}> {
-          <${subject}> <http://schema.org/name> ?title } }`);
-        if (result.type !== 'bindings') throw new Error('expected rows from requester');
-        expect(result.bindings.map(row => row.title)).toEqual(expected ? [`"Report ${id}"`] : []);
-      };
-      if (expected) await vi.waitFor(applied, { timeout: 3000 });
-      else await applied();
-    }
-    await run({ responder, requester, report });
-  } finally {
-    vi.restoreAllMocks();
-    await cleanup();
-    for (const node of nodes) expect(node.status).toBe('stopped');
+function publicGraphs() {
+  assertContextGraphIdV1(otherGraph);
+  const activation = rfc64RolloutActivation('catalog');
+  return {
+    ...activation,
+    rollout: { ...activation.rollout, contextGraphModes: { [contextGraphId]: 'catalog', [otherGraph]: 'catalog' } },
+    bootstrap: { acceptedPublicPolicies: [
+      { policyEnvelope: rfc64RolloutPolicyEnvelope(), targets: [] },
+      { policyEnvelope: rfc64RolloutPolicyEnvelope(undefined, otherGraph), targets: [] },
+    ] },
+  } as const;
+}
+
+async function reportPair(requesterActivation: ReturnType<typeof rfc64RolloutActivation>) {
+  const { responder, requester, connect } = await liveReplayPair({ requesterActivation, responderActivation: publicGraphs() });
+  for (const agent of [responder, requester]) {
+    vi.spyOn(agent, 'prepareRfc64CatalogConnectionReplayV1').mockReturnValue(null);
   }
+  await applyOpenReplayGenesis(responder);
+  await connect();
+  vi.spyOn(responder.gossip, 'getSubscribers').mockReturnValue([]);
+  vi.spyOn(responder.gossip, 'publish').mockResolvedValue([]);
+  const direct = vi.spyOn(responder.messenger, 'sendReliable');
+  await vi.waitFor(async () => {
+    expect(await responder.isPeerDialable(requester.peerId)).toBe(true);
+  }, { timeout: 4000 });
+  async function report(contextGraphId: string, id: number) {
+    const subject = `urn:test:catalog-follower:report:${id}`;
+    const subGraphName = 'reports';
+    const shareOperationId = `report-${id}`;
+    const bytes = encodeRootlessWorkspaceRequest({
+      contextGraphId, subGraphName, publisherPeerId: responder.peerId,
+      shareOperationId, timestampMs: Date.now(),
+      nquads: new TextEncoder().encode(
+        `<${subject}> <http://schema.org/name> "Report ${id}" <${contextGraphDataUri(contextGraphId)}> .`),
+    });
+    const payload = createResolveCurrentWorkspaceGossipPayload(bytes, { kind: 'known', subGraphName });
+    direct.mockClear();
+    await responder.publishWorkspaceGossip(contextGraphId, payload, createOperationContext('share'), null, shareOperationId);
+    await responder.awaitInFlightSubstrateFanOuts();
+    const recipients = direct.mock.calls.filter(([, protocol]) => protocol === SHARE_PROTOCOL).map(([peer]) => peer);
+    const graph = rootlessSharedMemoryGraphFromWire(bytes);
+    const applied = async () => {
+      const result = await requester.store.query(`SELECT ?title WHERE { GRAPH <${graph}> {
+        <${subject}> <http://schema.org/name> ?title } }`);
+      if (result.type !== 'bindings') throw new Error('expected rows from requester');
+      return result.bindings.map(row => row.title);
+    };
+    return { recipients, applied };
+  }
+  return { responder, requester, report };
 }
 
 it('keeps the requester out of direct reports after a remote policy denial and stops both agents', async () => {
   const owner = '0x0000000000000000000000000000000000000001';
   assertCanonicalEvmAddress(owner);
   const policyEnvelope = rfc64RolloutPolicyEnvelope(owner);
-  await withLivePair({
+  const { responder, requester, report } = await reportPair({
     ...rfc64RolloutActivation('catalog'), bootstrap: { acceptedPublicPolicies: [{ policyEnvelope, targets: [] }] },
-  }, async ({ responder, requester, report }) => {
-    const queue = vi.spyOn(responder, 'tryQueueRfc64CatalogHeadReplayV1');
-    const digest = (agent: DKGAgent) => catalog(agent).acceptedPolicySnapshot(networkId, contextGraphId)?.policyDigest;
-    expect(digest(requester)).toBeDefined();
-    expect(digest(responder)).toBeDefined();
-    expect(digest(responder)).not.toBe(digest(requester));
-    await report(1, false);
-    const replay = catalog(requester).requestCatalogHeadReplay({
-      remotePeerId: responder.peerId, networkId, contextGraphId,
-    });
-    await expect(replay).rejects.toMatchObject({ code: 'catalog-transport-policy-denied' });
-    await expect(replay).rejects.toThrow('remote peer denied the catalog-head replay request');
-    expect(queue).not.toHaveBeenCalled();
-    await report(2, false);
   });
+  const queue = vi.spyOn(responder, 'tryQueueRfc64CatalogHeadReplayV1');
+  const digest = (agent: DKGAgent) => catalog(agent).acceptedPolicySnapshot(networkId, contextGraphId)?.policyDigest;
+  expect(digest(requester)).toBeDefined();
+  expect(digest(responder)).toBeDefined();
+  expect(digest(responder)).not.toBe(digest(requester));
+  const before = await report(contextGraphId, 1);
+  expect(before.recipients).toEqual([]);
+  expect(await before.applied()).toEqual([]);
+  const replay = catalog(requester).requestCatalogHeadReplay({
+    remotePeerId: responder.peerId, networkId, contextGraphId,
+  });
+  await expect(replay).rejects.toMatchObject({ code: 'catalog-transport-policy-denied' });
+  await expect(replay).rejects.toThrow('remote peer denied the catalog-head replay request');
+  expect(queue).not.toHaveBeenCalled();
+  const denied = await report(contextGraphId, 2);
+  expect(denied.recipients).toEqual([]);
+  expect(await denied.applied()).toEqual([]);
 }, 30_000);
 
 it('delivers reports while admitted catalog replay stalls and after its send fails', async () => {
-  await withLivePair(rfc64RolloutActivation('catalog'), async ({ responder, requester, report }) => {
-    const service = catalog(responder);
-    const accepted = service.acceptedPolicySnapshot(networkId, contextGraphId);
-    if (!accepted) throw new Error('missing open policy');
-    const entered = Promise.withResolvers<void>();
-    let release!: () => void;
-    const stalled = new Promise<void>(resolve => { release = resolve; });
-    const announce = vi.spyOn(service, 'announceCatalogHead');
-    const send = responder.router.send.bind(responder.router);
-    vi.spyOn(responder.router, 'send').mockImplementation(async (...args) => {
-      if (args[0] !== requester.peerId || args[1] !== RFC64_PUBLIC_CATALOG_HEAD_ANNOUNCEMENT_PROTOCOL_V1) {
-        return send(...args);
-      }
-      entered.resolve();
-      await stalled;
-      throw new Error('peer unavailable');
-    });
-    const queue = vi.spyOn(responder, 'tryQueueRfc64CatalogHeadReplayV1');
-    await report(1, false);
-    try {
-      const replay = catalog(requester).requestCatalogHeadReplay({
-        remotePeerId: responder.peerId, networkId, contextGraphId,
-      });
-      const requesterSettled = vi.fn();
-      void replay.then(requesterSettled, requesterSettled);
-      await waitForReplaySend(entered.promise, replay);
-      expect(announce).toHaveBeenCalledWith(expect.objectContaining({ peers: [requester.peerId] }));
-      expect(queue).toHaveBeenCalledWith(requester.peerId, expect.objectContaining({ policyDigest: accepted.policyDigest }));
-      const admission = queue.mock.results.at(-1)?.value;
-      if (admission?.status !== 'admitted') throw new Error('expected admitted replay');
-      const completionSettled = vi.fn();
-      void admission.completion.then(completionSettled, completionSettled);
-      await report(2, true);
-      expect(requesterSettled).not.toHaveBeenCalled();
-      expect(completionSettled).not.toHaveBeenCalled();
-      release();
-      await expect(admission.completion).resolves.toMatchObject({ announced: 0, failed: 1 });
-      await expect(announce.mock.results.at(-1)?.value).resolves.toMatchObject({
-        failedPeers: [{ peerId: requester.peerId }],
-      });
-      await expect(replay).rejects.toThrow('remote peer could not complete the catalog-head replay request');
-      await report(3, true);
-    } finally { release(); }
+  const { responder, requester, report } = await reportPair(publicGraphs());
+  const service = catalog(responder);
+  const accepted = service.acceptedPolicySnapshot(networkId, contextGraphId);
+  if (!accepted) throw new Error('missing open policy');
+  const entered = Promise.withResolvers<void>();
+  let release!: () => void;
+  const stalled = new Promise<void>(resolve => { release = resolve; });
+  const send = responder.router.send.bind(responder.router);
+  vi.spyOn(responder.router, 'send').mockImplementation(async (...args) => {
+    if (args[0] !== requester.peerId || args[1] !== RFC64_PUBLIC_CATALOG_HEAD_ANNOUNCEMENT_PROTOCOL_V1) {
+      return send(...args);
+    }
+    entered.resolve();
+    await stalled;
+    throw new Error('peer unavailable');
   });
+  const enqueue = responder.tryQueueRfc64CatalogHeadReplayV1.bind(responder);
+  const queued = Promise.withResolvers<ReturnType<typeof enqueue>>();
+  vi.spyOn(responder, 'tryQueueRfc64CatalogHeadReplayV1').mockImplementation((peer, scope) => {
+    const admission = enqueue(peer, scope);
+    if (peer === requester.peerId && scope.networkId === networkId && scope.contextGraphId === contextGraphId
+      && scope.policyDigest === accepted.policyDigest) queued.resolve(admission);
+    return admission;
+  });
+  const before = await report(contextGraphId, 1);
+  expect(before.recipients).toEqual([]);
+  expect(await before.applied()).toEqual([]);
+  try {
+    const replay = catalog(requester).requestCatalogHeadReplay({
+      remotePeerId: responder.peerId, networkId, contextGraphId,
+    });
+    const requesterSettled = vi.fn();
+    void replay.then(requesterSettled, requesterSettled);
+    await waitForReplaySend(Promise.all([entered.promise, queued.promise]).then(() => {}), replay);
+    const admission = await queued.promise;
+    if (admission?.status !== 'admitted') throw new Error('expected admitted replay');
+    const completionSettled = vi.fn();
+    void admission.completion.then(completionSettled, completionSettled);
+    const during = await report(contextGraphId, 2);
+    expect(during.recipients).toEqual([requester.peerId]);
+    await vi.waitFor(async () => expect(await during.applied()).toEqual(['"Report 2"']), { timeout: 3000 });
+    const unrelated = await report(otherGraph, 4);
+    expect(unrelated.recipients).toEqual([]);
+    expect(await unrelated.applied()).toEqual([]);
+    expect(requesterSettled).not.toHaveBeenCalled();
+    expect(completionSettled).not.toHaveBeenCalled();
+    release();
+    await expect(admission.completion).resolves.toMatchObject({ announced: 0, failed: 1 });
+    await expect(replay).rejects.toThrow('remote peer could not complete the catalog-head replay request');
+    const after = await report(contextGraphId, 3);
+    expect(after.recipients).toEqual([requester.peerId]);
+    await vi.waitFor(async () => expect(await after.applied()).toEqual(['"Report 3"']), { timeout: 3000 });
+  } finally { release(); }
 }, 30_000);

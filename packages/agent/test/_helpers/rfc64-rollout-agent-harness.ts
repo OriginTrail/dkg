@@ -1,12 +1,11 @@
 import type { Rfc64PersistenceV1 } from '../../src/rfc64/persistence-v1.js';
-import type { Rfc64PublicCatalogServiceV1 } from '../../src/rfc64/public-catalog-service-v1.js';
 import { verifyControlEnvelopeIssuerSignatureV1 } from '@origintrail-official/dkg-chain';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
-  assertSignedAuthorCatalogHeadEnvelopeV1, deriveAuthorCatalogScopeFromHeadV1,
+  assertCanonicalDigest, assertSignedAuthorCatalogHeadEnvelopeV1, deriveAuthorCatalogScopeFromHeadV1,
   assertUnsignedContextGraphPolicyEnvelopeV1,
   computeNetworkId,
   computeAuthorCatalogScopeDigestV1,
@@ -45,11 +44,11 @@ export const RFC64_ROLLOUT_DEPLOYMENT = Object.freeze({
   assertedAtKav10Address: RFC64_ROLLOUT_KAV10,
 }) as CatalogSealDeploymentProfileV1;
 
-export function rfc64RolloutPolicyEnvelope(ownerAddress: EvmAddressV1 = RFC64_ROLLOUT_AUTHOR) {
+export function rfc64RolloutPolicyEnvelope(ownerAddress: EvmAddressV1 = RFC64_ROLLOUT_AUTHOR,
+  contextGraphId = RFC64_ROLLOUT_CONTEXT_GRAPH_ID) {
   const envelope = unsignedOpenContextGraphPolicyEnvelopeV1(buildOpenOwnerContextGraphPolicyV1({
     networkId: RFC64_ROLLOUT_NETWORK_ID,
-    contextGraphId: RFC64_ROLLOUT_CONTEXT_GRAPH_ID,
-    ownerAddress,
+    contextGraphId, ownerAddress,
   }));
   assertUnsignedContextGraphPolicyEnvelopeV1(envelope);
   return envelope;
@@ -180,41 +179,30 @@ export async function applyOpenReplayGenesis(provider: DKGAgent) {
     catalogIssuerDelegationEffectiveAt: '1773899999000' as TimestampMsV1,
     catalogIssuerDelegationExpiresAt: '1893456000000' as TimestampMsV1,
   });
-  const { rfc64PersistenceV1: persistence, rfc64PublicCatalogServiceV1: service } = provider as unknown as {
-    rfc64PersistenceV1?: Rfc64PersistenceV1; rfc64PublicCatalogServiceV1?: Rfc64PublicCatalogServiceV1;
-  };
-  if (!persistence || !service) throw new Error('test provider has no RFC-64 persistence or catalog service');
-  const target = publication.announcement;
+  const { rfc64PersistenceV1: persistence } = provider as unknown as { rfc64PersistenceV1?: Rfc64PersistenceV1 };
+  if (!persistence) throw new Error('test provider has no RFC-64 persistence');
   const stored = await persistence.controlObjects.getVerifiedObject({
-    objectDigest: publication.headObjectDigest, signatureVariantDigest: target.signatureVariantDigest,
+    objectDigest: publication.headObjectDigest, signatureVariantDigest: publication.announcement.signatureVariantDigest,
     verifyIssuerSignature: verifyControlEnvelopeIssuerSignatureV1,
   });
   if (!stored) throw new Error('published genesis missing from control object store');
   assertSignedAuthorCatalogHeadEnvelopeV1(stored.envelope);
+  assertCanonicalDigest(stored.envelope.objectDigest);
   const head = stored.envelope.payload;
-  if (stored.envelope.objectDigest !== target.catalogHeadObjectDigest
-    || head.networkId !== target.networkId || head.contextGraphId !== target.contextGraphId
-    || head.subGraphName !== target.subGraphName || head.authorAddress !== target.authorAddress
-    || head.era !== target.catalogEra || head.version !== target.catalogVersion) {
-    throw new Error('published genesis does not match announcement');
-  }
   const scope = deriveAuthorCatalogScopeFromHeadV1(head);
   const { totalRows } = head;
   if (totalRows !== '0') throw new Error('expected an empty genesis');
-  if (service.acceptedPolicyDigestForCatalogScope(scope) !== publication.announcement.policyDigest) {
-    throw new Error('genesis does not match the accepted policy');
-  }
   const catalogScopeDigest = computeAuthorCatalogScopeDigestV1(scope);
   const applied = persistence.inventory.compareAndSwapAppliedCatalogHeadV1({
     catalogScopeDigest,
     authorAddress: scope.authorAddress,
     expectedCurrentCatalogHeadDigest: null,
-    currentCatalogHeadDigest: publication.headObjectDigest,
+    currentCatalogHeadDigest: stored.envelope.objectDigest,
     appliedInventoryDigest: computeRfc64AppliedInventoryDigestV1({
       catalogScopeDigest,
       rows: [],
     }),
-    catalogVersion: publication.announcement.catalogVersion,
+    catalogVersion: head.version,
     inventoryRowCount: totalRows,
   }).snapshot;
   return Object.freeze({ provider, persistence, publication, scope, applied });

@@ -6,9 +6,8 @@
  * replay now; and a peer that gives no answer to this node's own request is
  * said, with its reason, at debug.
  */
-import { multiaddr } from '@multiformats/multiaddr';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { DKGAgent } from '../src/index.js';
+import { liveReplayPair } from './_helpers/rfc64-live-replay-pair.js';
+import { describe, expect, it, vi } from 'vitest';
 import {
   answerRfc64CatalogHeadReplayRequestV1,
   rfc64CatalogReplayPeerFailureV1,
@@ -17,10 +16,8 @@ import {
 import { SharedMemoryFollowers, sharedMemoryFollowersOf } from '../src/swm/shared-memory-followers.js';
 import { Rfc64PublicCatalogTransportErrorV1 } from '../src/rfc64/public-catalog-transport-v1.js';
 import {
-  createRfc64RolloutAgentHarness,
   RFC64_ROLLOUT_CONTEXT_GRAPH_ID as CONTEXT_GRAPH_ID,
   RFC64_ROLLOUT_NETWORK_ID as NETWORK_ID,
-  rfc64RolloutActivation as activation,
 } from './_helpers/rfc64-rollout-agent-harness.js';
 
 const GRAPH = 'did:example:replay-peers';
@@ -171,34 +168,12 @@ describe('a peer that gave no answer to this node\'s replay request', () => {
  * a real replay request, and the responder's own policy check admits it.
  */
 describe('an agent answering a peer\'s replay request it cannot serve now', () => {
-  const { startAgent, stopAgent, cleanup } = createRfc64RolloutAgentHarness();
-
-  afterEach(async () => {
-    await cleanup();
-    vi.restoreAllMocks();
-  });
-
-  function tcpMultiaddr(agent: DKGAgent): string {
-    const address = agent.multiaddrs.find((candidate) => candidate.includes('/tcp/'));
-    if (address === undefined) throw new Error('agent has no TCP multiaddr');
-    return address;
-  }
-
-  function acceptEveryPeer(agent: DKGAgent): void {
-    const coordinator = (agent as any).networkAdmissionCoordinator;
-    coordinator.isAcceptedPeer = () => true;
-    coordinator.isRejectedPeer = () => false;
-  }
-
   it('answers busy and still counts the requesting peer among the graph\'s followers', async () => {
-    const responder = await startAgent({ name: 'replay-follower-responder', activation: activation('catalog') });
-    const requester = await startAgent({ name: 'replay-follower-requester', activation: activation('catalog') });
-    acceptEveryPeer(responder);
-    acceptEveryPeer(requester);
+    const { responder, requester, connect } = await liveReplayPair();
     // Every replay this responder is asked for finds its queue full.
     const queue = vi.spyOn(responder, 'tryQueueRfc64CatalogHeadReplayV1')
       .mockReturnValue(Object.freeze({ status: 'busy' }) as never);
-    await requester.node.libp2p.dial(multiaddr(tcpMultiaddr(responder)));
+    await connect();
 
     await expect((requester as any).rfc64PublicCatalogServiceV1.requestCatalogHeadReplay({
       remotePeerId: responder.peerId,
@@ -212,13 +187,10 @@ describe('an agent answering a peer\'s replay request it cannot serve now', () =
   });
 
   it('tells its change notifier of a peer the request made a follower, once', async () => {
-    const responder = await startAgent({ name: 'replay-new-follower-responder', activation: activation('catalog') });
-    const requester = await startAgent({ name: 'replay-new-follower-requester', activation: activation('catalog') });
-    acceptEveryPeer(responder);
-    acceptEveryPeer(requester);
+    const { responder, requester, connect } = await liveReplayPair();
     vi.spyOn(responder, 'tryQueueRfc64CatalogHeadReplayV1').mockReturnValue(Object.freeze({ status: 'busy' }) as never);
     const newFollower = vi.spyOn((responder as any).swmChangeNotifierV1(), 'afterNewFollower');
-    await requester.node.libp2p.dial(multiaddr(tcpMultiaddr(responder)));
+    await connect();
     const askForReplay = () => expect((requester as any).rfc64PublicCatalogServiceV1.requestCatalogHeadReplay({
       remotePeerId: responder.peerId,
       networkId: NETWORK_ID,
@@ -232,13 +204,9 @@ describe('an agent answering a peer\'s replay request it cannot serve now', () =
   });
 
   it('GH-3502: a change before the first replay after an empty owner restart triggers the real notice receiver', async () => {
-    const previous = await startAgent({ name: 'restart-old-owner', activation: activation('catalog') });
-    const requester = await startAgent({ name: 'restart-late-member', activation: activation('catalog') });
-    sharedMemoryFollowersOf(previous).note(CONTEXT_GRAPH_ID, requester.peerId);
-    await stopAgent(previous);
-    const responder = await startAgent({ name: 'restart-empty-owner', activation: activation('catalog') });
-    acceptEveryPeer(responder);
-    acceptEveryPeer(requester);
+    const { requester, responder, connect } = await liveReplayPair({
+      beforeRestart: (previous, member) => sharedMemoryFollowersOf(previous).note(CONTEXT_GRAPH_ID, member.peerId),
+    });
     // Control ownership/policy and the expensive data pull. Replay admission,
     // notifier, real loopback notice transport and receiver dispatch are real.
     vi.spyOn(responder, 'isCuratorOf').mockResolvedValue(true);
@@ -254,7 +222,7 @@ describe('an agent answering a peer\'s replay request it cannot serve now', () =
     responder.noticeSwmFollowersAfterApplyV1({ cgId: CONTEXT_GRAPH_ID, subGraphName: 'notes', shareOperationId: 'restart-write' }, 'third-member');
     await responder.swmChangeNotifierV1().settled();
     expect(pull).not.toHaveBeenCalled();
-    await requester.node.libp2p.dial(multiaddr(tcpMultiaddr(responder)));
+    await connect();
     await expect((requester as any).rfc64PublicCatalogServiceV1.requestCatalogHeadReplay({
       remotePeerId: responder.peerId, networkId: NETWORK_ID, contextGraphId: CONTEXT_GRAPH_ID,
     })).rejects.toThrow('catalog-transport-overloaded');
