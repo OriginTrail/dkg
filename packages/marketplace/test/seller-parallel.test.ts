@@ -50,6 +50,9 @@ const COST = 200n;
 let dir: string;
 let chain: MarketplaceChainAdapter;
 let domain: MarketplaceDomain;
+/** What `Date.now` says, to the chain and the seller alike: it stands still unless a test moves it. */
+let clock: number;
+/** The chain's time by it, in whole seconds. */
 let now: number;
 let seller: Seller;
 /** The calls at the backend, in the order they came: each runs until it is ended. */
@@ -107,14 +110,18 @@ const codeOf = (r: ServeResponse) => (r.ok ? 'ok' : r.code);
 /** The calls that wait for a place on their budget. */
 const waiting = () => (seller as unknown as { serving: { places: { waiting: number } } }).serving.places.waiting;
 
+// A slow machine takes a while, and a condition that never comes fails where it is waited for.
+vi.setConfig({ testTimeout: 30_000 });
 async function until(done: () => boolean): Promise<void> {
-  for (let i = 0; i < 1_000 && !done(); i++) await new Promise((resolve) => setTimeout(resolve, 5));
+  for (let i = 0; i < 2_000 && !done(); i++) await new Promise((resolve) => setTimeout(resolve, 5));
   expect(done()).toBe(true);
 }
 /** Time enough for a call that should not have started to have done so. */
 const settle = () => new Promise((resolve) => setTimeout(resolve, 40));
 
 beforeEach(async () => {
+  clock = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => clock);
   dir = await mkdtemp(join(tmpdir(), 'marketplace-seller-parallel-'));
   const mock = new MockChainAdapter('mock:31337', SELLER.address);
   mock.setMockACKSigner(SELLER);
@@ -163,10 +170,9 @@ describe('calls of one subscription at once', () => {
     ];
     await until(() => running.length === 3 && waiting() === 1);
     expect(running.map((r) => r.model).sort()).toEqual([MODEL_A, MODEL_A, MODEL_B]);
-    while (running.length) {
-      running[0]!.end();
-      await settle();
-    }
+    while (running.length) running[0]!.end();
+    await until(() => running.length === 1);
+    running[0]!.end();
     expect((await Promise.all(calls)).map(codeOf)).toEqual(['ok', 'ok', 'ok', 'ok']);
   });
 
@@ -189,13 +195,11 @@ describe('calls of one subscription at once', () => {
     const id = await fund(10n ** 6n);
     const calls = [0n, 1n, 2n].map((nonce) => serve(requestFor(id, { nonce })));
     await until(() => running.length === 1 && waiting() === 2);
-    const real = Date.now.bind(Date);
-    let later = 59_000;
-    vi.spyOn(Date, 'now').mockImplementation(() => real() + later);
+    clock += 59_000;
     running[0]!.end();
     // The second still fits. The third gets its place two seconds later, and its request has eight minutes left.
     await until(() => running.length === 1 && waiting() === 1);
-    later = 61_000;
+    clock += 2_000;
     running[0]!.end();
     expect((await Promise.all(calls)).map(codeOf)).toEqual(['ok', 'ok', 'Expired']);
     expect(ran).toBe(2);
@@ -217,10 +221,10 @@ describe('a budget that calls at once share', () => {
       await new Promise((resolve) => setTimeout(resolve, wait));
       return left;
     });
-    const calls = [0n, 1n, 2n, 3n, 4n, 5n].map((nonce) => serve(requestFor(id, { nonce })));
-    await until(() => running.length === 3 && reads === 6);
-    await settle();
-    expect(running).toHaveLength(3);
+    const refused: string[] = [];
+    const calls = [0n, 1n, 2n, 3n, 4n, 5n].map((nonce) => serve(requestFor(id, { nonce })).then((r) => { if (!r.ok) refused.push(r.code); return r; }));
+    // Every call has had its read by then: three run, and the others are refused.
+    await until(() => running.length === 3 && refused.length === 3);
     expect(seller.ledger.owed(id, 0)).toBe(3n * MOST);
     while (running.length) running[0]!.end();
     expect((await Promise.all(calls)).map(codeOf).sort()).toEqual(['BudgetExhausted', 'BudgetExhausted', 'BudgetExhausted', 'ok', 'ok', 'ok']);

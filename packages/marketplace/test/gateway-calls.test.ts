@@ -172,15 +172,19 @@ afterEach(async () => {
   await rm(dir, { recursive: true, force: true });
 });
 
+// Each call is on disk before it is sent, which takes a while on a slow one.
+vi.setConfig({ testTimeout: 30_000 });
+const until = (check: () => void) => vi.waitFor(check, { timeout: 10_000 });
+
 describe('calls waiting for their turn', () => {
   it("refuse a call at once when its budget's queue is full, and run the rest in turn", async () => {
     await setUp({ turns: { parallelCalls: 1, waitingPerBudget: 2 } });
     const other = await anotherCaller();
     const open = holdSends();
     const running = call();
-    await vi.waitFor(() => expect(sends).toBe(1));
+    await until(() => expect(sends).toBe(1));
     const waiting = [call(), gateway.chatCompletion(other, CHAT)];
-    await vi.waitFor(() => expect(waitingOf(gateway)).toBe(2));
+    await until(() => expect(waitingOf(gateway)).toBe(2));
     const refused = await gateway.chatCompletion(await anotherCaller(), CHAT);
     expect(refused).toMatchObject({ status: 429, headers: { 'Retry-After': '5' }, body: { error: { code: 'budget_busy' }, serviceId: SERVICE } });
     open();
@@ -194,7 +198,7 @@ describe('calls waiting for their turn', () => {
     const other = await anotherCaller();
     const open = holdSends();
     const running = [call(), gateway.chatCompletion(other, { ...CHAT, model: OTHER_MODEL })];
-    await vi.waitFor(() => expect(sends).toBe(2));
+    await until(() => expect(sends).toBe(2));
     expect(await gateway.chatCompletion(await anotherCaller(), CHAT)).toMatchObject({ status: 503, headers: { 'Retry-After': '5' }, body: { error: { code: 'gateway_busy' } } });
     open();
     expect((await Promise.all(running)).map((a) => a.status)).toEqual([200, 200]);
@@ -204,11 +208,11 @@ describe('calls waiting for their turn', () => {
     await setUp({ turns: { parallelCalls: 1 } });
     const open = holdSends();
     const running = call();
-    await vi.waitFor(() => expect(sends).toBe(1));
+    await until(() => expect(sends).toBe(1));
     const client = new AbortController();
     const leaving = call(CHAT, client.signal);
     const after = call();
-    await vi.waitFor(() => expect(waitingOf(gateway)).toBe(2));
+    await until(() => expect(waitingOf(gateway)).toBe(2));
     client.abort();
     expect(await leaving).toMatchObject({ status: 499, body: { error: { code: 'client_gone' } } });
     expect(turnsOf(gateway)).toBe(2);
@@ -270,10 +274,10 @@ describe('the end of the epoch', () => {
     const times = await chain.getEpochTimes();
     const open = holdSends();
     const running = call();
-    await vi.waitFor(() => expect(sends).toBe(1));
+    await until(() => expect(sends).toBe(1));
     const waiting = call();
     // Queued: it read the chain's time before it waited.
-    await vi.waitFor(() => expect(waitingOf(gateway)).toBe(1));
+    await until(() => expect(waitingOf(gateway)).toBe(1));
     // By the time its turn comes, the chain's time has passed the last moment a call may be sent.
     ms = (times.endsAt - DEFAULT_STOP_SERVING_SECONDS - MIN_REQUEST_SECONDS - times.now + 1) * 1_000;
     open();
@@ -372,7 +376,7 @@ describe("a key's budget", () => {
     await setUp({ models: [MODEL, OTHER_MODEL], keyBudget: 1_000n });
     const open = holdSends();
     const both = [call(), call({ ...CHAT, model: OTHER_MODEL })];
-    await vi.waitFor(() => expect(sends).toBe(1));
+    await until(() => expect(sends).toBe(1));
     await new Promise((resolve) => setTimeout(resolve, 50));
     // The second waits: only what the first holds, not what it will cost, leaves too little for it.
     expect([sends, keys.reservedOf(caller.key.keyId)]).toEqual([1, MOST]);
@@ -420,7 +424,7 @@ describe('calls that hold their bound (re-review)', () => {
     // A restarted node, with a router of its own, leaves the seller out too.
     await restart(true);
     expect(await call()).toMatchObject({ status: 503, body: { error: { code: 'no_seller' } } });
-  }, 30_000);
+  });
 
   it('takes a place in the gateway before reading the chain, so a slow chain holds no more calls than it takes', async () => {
     await setUp({ turns: { calls: 1 } });
@@ -432,7 +436,7 @@ describe('calls that hold their bound (re-review)', () => {
       return read(id);
     });
     const first = call();
-    await vi.waitFor(() => expect(reads).toHaveBeenCalledTimes(1));
+    await until(() => expect(reads).toHaveBeenCalledTimes(1));
     const epochReads = vi.spyOn(chain, 'getEpochTimes');
     expect(await call()).toMatchObject({ status: 503, body: { error: { code: 'gateway_busy' } } });
     expect(epochReads).not.toHaveBeenCalled();
@@ -502,7 +506,7 @@ describe('an answer that is not one', () => {
     expect(await call()).toMatchObject({ status: 503, body: { error: { code: 'no_seller' } } });
     expect(gateway.heldValue(subscriptionIdOf(NODE.address, epoch), 0)).toBe(BigInt(MAX_UNSETTLED_PER_SELLER) * MOST);
     expect((await gateway.activity()).calls[0]).toMatchObject({ state: 'held', problem: 'unanswered', value: String(MOST) });
-  }, 30_000);
+  });
 
   it('with a receipt that does not read as one is refused, and stays refused at its most value through a restart', async () => {
     await setUp();

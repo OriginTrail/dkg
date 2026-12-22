@@ -63,6 +63,8 @@ function request(body: unknown) {
 
 const turnsOf = () => (gateway as unknown as { turns: { size: number } }).turns.size;
 const waitingOf = () => (gateway as unknown as { turns: { waiting: number } }).turns.waiting;
+/** Each call is on disk before it is sent, which takes a while on a slow one. */
+const until = (check: () => void) => vi.waitFor(check, { timeout: 10_000 });
 
 async function setUp(turns?: { parallelCalls: number; waitingPerBudget?: number }): Promise<void> {
   const mock = new MockChainAdapter('mock:31337', NODE.address);
@@ -156,9 +158,9 @@ describe('the chat route while its budget is busy', () => {
     let open!: () => void;
     gate = new Promise<void>((resolve) => { open = resolve; });
     const running = request(CHAT);
-    await vi.waitFor(() => expect(sends).toBe(1));
+    await until(() => expect(sends).toBe(1));
     const leaving = request(CHAT);
-    await vi.waitFor(() => expect(waitingOf()).toBe(1));
+    await until(() => expect(waitingOf()).toBe(1));
     leaving.close();
     await leaving.done;
     expect(leaving.res).toMatchObject({ statusCode: 0, writableEnded: false });
@@ -176,7 +178,7 @@ describe('the chat route while its budget is busy', () => {
     let open!: () => void;
     gate = new Promise<void>((resolve) => { open = resolve; });
     const running = request(CHAT);
-    await vi.waitFor(() => expect(sends).toBe(1));
+    await until(() => expect(sends).toBe(1));
     const refused = request({ ...CHAT, stream });
     await refused.done;
     expect(refused.res).toMatchObject({ statusCode: 429, headers: expect.objectContaining({ 'Retry-After': '5' }) });
