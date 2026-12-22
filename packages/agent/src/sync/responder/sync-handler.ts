@@ -57,7 +57,7 @@ import {
 import { resolveSyncResponderRequestProfile } from './page-framing-policy.js';
 import { createBoundedExactAssetExportCache, type ExactAssetExportLease, type ExactAssetExportCache } from './exact-asset-export-cache.js';
 import { createResponderDurableMetaPlanMemo } from './durable-meta-plan.js';
-import { encodeSyncRefusal } from '../not-servable.js';
+import { encodeSyncRefusal, formatSyncNotServable } from '../not-servable.js';
 import { createSyncResponderCooling, SyncCoolingFailure } from './serve-cooling.js';
 import { raceAgainstAbort, throwIfAborted } from './responder-row-page.js';
 import { encodeResolvedExactSyncResponse } from '../wire-compression.js';
@@ -505,7 +505,6 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): { closeA
   const swmAdmissionMemo = createResponderSwmAdmissionMemo(store);
   const limiter = createSyncResponderLimiter();
   const cooling = createSyncResponderCooling({
-    busyError: (message) => new SyncResponderBusyError(message),
     logWarn: (message) => logWarn(createOperationContext('sync'), message),
   });
   // Preserve the original one-admission auth+serve path unless an operator
@@ -1036,15 +1035,16 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): { closeA
       getMetrics().syncResponseTotal.add(1, { outcome: 'ok' });
       return guarded;
     }).catch((failure) => {
-      const err = failure instanceof SyncCoolingFailure ? failure.cause : failure;
-      // Count and log the cause once. Wire negotiation changes only delivery.
-      const outcome = failure instanceof SyncCoolingFailure && failure.kind === 'cooling'
-        || err instanceof SyncResponderBusyError ? 'busy'
+      const cooling = failure instanceof SyncCoolingFailure ? failure : undefined;
+      const err = cooling?.kind === 'cooling'
+        ? new SyncResponderBusyError(formatSyncNotServable(cooling.refusal.reason, cooling.refusal.retryAfterMs!))
+        : cooling ? cooling.cause : failure;
+      const outcome = err instanceof SyncResponderBusyError ? 'busy'
         : err instanceof SyncRowSnapshotLimitError || err instanceof SyncRowSnapshotBudgetError ? 'limit' : 'error';
       getMetrics().syncResponseTotal.add(1, { outcome });
       span.setAttribute('dkg.sync_response_outcome', outcome);
       const deliver = (legacy: unknown): Uint8Array => {
-        if (request.refusalV1 === true && failure instanceof SyncCoolingFailure) return encodeSyncRefusal(failure.refusal);
+        if (request.refusalV1 === true && cooling) return encodeSyncRefusal(cooling.refusal);
         throw legacy;
       };
       if (err instanceof SyncResponderBusyError) {

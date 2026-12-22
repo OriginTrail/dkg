@@ -213,7 +213,7 @@ export function isSyncTargetSupersededError(error: unknown): error is SyncTarget
 }
 
 export function isSyncBackoffWorthyError(error: unknown): boolean {
-  if (error instanceof SyncRefusalResponse) return true;
+  if (error instanceof SyncRefusalResponse) return false;
   if (
     isSyncTransportFailure(error)
     || isChainRpcTransportError(error)

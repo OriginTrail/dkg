@@ -4,6 +4,7 @@ import { challengeAssetConsumer, materializedAssetConsumer, type DurableAssetCon
 import { prepareDurableMetaPhase, type PreparedDurableMeta } from './durable-meta-phase.js';
 import { settleDurableVerifiedPage, type DurablePhaseSettlementOptions } from './durable-page-settlement.js';
 import { DurableGraphSettlementGuard } from './durable-prefix-proof.js';
+import { readSyncNotServableReply } from '../not-servable.js';
 import type { HeldAssetContentSource } from './held-assets-contracts.js';
 import type { DurableMetaContinuation } from './durable-meta-continuation.js';
 import type { GraphOwnedRecoveryContext } from './graph-owned-recovery.js';
@@ -75,7 +76,6 @@ import {
   type ExactAssetCommitment,
   type UalOnlyExactAssetSelection,
 } from '../exact-assets.js';
-
 export {
   createContextGraphSyncDeadline,
   createDurableMetaPhaseFetchDeadline,
@@ -837,7 +837,7 @@ async function executeDurableGraph(
       // on every retry until that seam is wired.
       logWarn(ctx, `PERMANENT ingest rejection for "${pid}" reached the sync catch — an insert seam is missing the oversize guard (sync/oversize-filter.ts): ${pidErr instanceof Error ? pidErr.message : String(pidErr)}`);
     }
-    const backoffWorthy = isSyncBackoffWorthyError(pidErr);
+    const backoffWorthy = !readSyncNotServableReply(pidErr) && isSyncBackoffWorthyError(pidErr);
     if (backoffWorthy) {
       recordDurableSyncDiagnostics(accumulator, { backoffWorthyFailures: 1 });
     }

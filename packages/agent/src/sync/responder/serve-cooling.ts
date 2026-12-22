@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { isStoreOperationTimeoutError } from '@origintrail-official/dkg-storage';
-import { formatSyncNotServable, type SyncNotServable, type SyncNotServableReason } from '../not-servable.js';
+import { type SyncNotServable, type SyncNotServableReason } from '../not-servable.js';
 import { isSyncRowSnapshotPagingRequiredError } from './snapshot-cache.js';
 
 /** First cooling period after a request shape could not be served. */
@@ -33,8 +33,6 @@ export interface SyncResponderRequestShape {
 }
 
 export interface SyncResponderCoolingOptions {
-  /** The handler's busy error: it owns how a refusal is counted, logged and sent. */
-  readonly busyError: (message: string) => Error;
   readonly logWarn: (message: string) => void;
   readonly now?: () => number;
   readonly baseMs?: number;
@@ -153,8 +151,7 @@ export function createSyncResponderCooling(options: SyncResponderCoolingOptions)
       const cooling = entries.get(key);
       if (cooling && startedAt < cooling.until) {
         const retryAfterMs = cooling.until - startedAt;
-        throw new SyncCoolingFailure('cooling', { reason: cooling.reason, retryAfterMs },
-          options.busyError(formatSyncNotServable(cooling.reason, retryAfterMs)));
+        throw new SyncCoolingFailure('cooling', { reason: cooling.reason, retryAfterMs });
       }
       const startedTick = (tick += 1);
       try {
@@ -183,7 +180,7 @@ export function createSyncResponderCooling(options: SyncResponderCoolingOptions)
 export type SyncResponderCooling = ReturnType<typeof createSyncResponderCooling>;
 
 export class SyncCoolingFailure extends Error {
-  constructor(readonly kind: 'failed' | 'cooling', readonly refusal: SyncNotServable, cause: unknown) {
-    super(cause instanceof Error ? cause.message : String(cause), { cause });
+  constructor(readonly kind: 'failed' | 'cooling', readonly refusal: SyncNotServable, cause?: unknown) {
+    super(cause instanceof Error ? cause.message : refusal.reason, { cause });
   }
 }

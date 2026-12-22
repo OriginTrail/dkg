@@ -691,7 +691,8 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
   // Apply the final binding exactly once. A proposed source never becomes an
   // intermediate persisted checkpoint, and cannot carry another peer's token.
   // A held first page must leave the old checkpoint and token byte-for-byte intact.
-  let firstAdmission = params.pageHold?.(plan.resume.kind === 'prime' ? 0 : plan.resume.rawOffset);
+  const admit = (offset: number) => ({ offset, hold: params.pageHold?.(offset) });
+  const firstPage = admit(plan.resume.kind === 'prime' ? 0 : plan.resume.rawOffset);
   if (plan.checkpointAction === 'reset' || plan.checkpointAction === 'replace') {
     deleteSyncPageCheckpoint(checkpointStore, checkpointKey);
   }
@@ -854,9 +855,13 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     selectPageSize: () => number,
     onRetry: (attempt: number, delay: number, error: unknown) => void,
   ) => {
+    const page = responsePages === 0 ? firstPage : admit(requestOffset);
+    if (page.offset !== requestOffset) throw new Error('Sync page admission offset mismatch');
+    const admission = page.hold;
     let sentAt = Date.now();
     let decodedBody: string | undefined;
     const sendPage = () => sendSyncRequest({
+      assertPageAvailable: admission?.assertAvailable,
       remotePeerId,
       // Leave part of this round for a fresh request after a stalled attempt.
       // Recompute after authentication on every retry; transport admission then
@@ -904,8 +909,6 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
       },
       onRetry,
     });
-    const admission = firstAdmission ?? params.pageHold?.(requestOffset);
-    firstAdmission = undefined;
     const bytes = await sendPage().catch(error => {
       admission?.failed(error, probeUntil());
       throw error;
@@ -919,7 +922,13 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
       const base = sinceBatchId !== undefined && phase === 'data' ? sentAt : Date.now();
       responderSession.expiresAt = base + DURABLE_DATA_SYNC_SESSION_TTL_MS;
     }
-    return { bytes, body: decodedBody, admission };
+    return {
+      bytes, body: decodedBody,
+      accepted: (rows: number | 'eof') => {
+        if (admission && rows === 0) throw toSyncPeerRespondedError(new Error('Invalid DATA probe with no parsed rows'));
+        admission?.served();
+      },
+    };
   };
 
   try {
@@ -980,7 +989,11 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
           `Durable sync session returned an empty generation-prime page for nonzero offset ${resumedFromOffset}`,
         );
       }
-      primePage.admission?.served();
+      if (params.pageHold) {
+        const prime = await parseAndFilter(primeBody, graphUri, contextGraphId).catch(error => { throw toSyncPeerRespondedError(error); });
+        throwIfAborted(signal);
+        primePage.accepted(prime.totalQuads);
+      }
       bytesReceived = nextBytesReceived;
       responsePages += 1;
       phaseTelemetry.recordPage();
@@ -1043,7 +1056,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
           (error as Error & { syncDenied?: boolean }).syncDenied = true;
           throw error;
         }
-        if (!nquadsText) { responsePage.admission?.served(); break; }
+        if (!nquadsText) { responsePage.accepted('eof'); break; }
 
         const parseStartedAt = Date.now();
         parsed = await parseAndFilter(nquadsText, graphUri, contextGraphId);
@@ -1104,7 +1117,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
         );
       }
 
-      responsePage.admission?.served();
+      responsePage.accepted(parsed.totalQuads);
       if (parsed.totalQuads === 0) {
         if (parsed.quads.length > 0) {
           appendInPlace(allQuads, parsed.quads);
@@ -1154,12 +1167,13 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
       err.responderSessionStartedFresh = responderSessionStartedFresh;
     }
     const denied = (err as Error & { syncDenied?: boolean }).syncDenied === true;
+    const held = err instanceof SyncPeerGraphHeldError || readSyncNotServableReply(err) !== null;
     const action = resolveFailedPageSession({
-      session: usesPageSession, limitExceeded: err instanceof SyncPageAccumulationLimitError,
-      invalidToken: isSyncResponderSessionInvalidError(err),
-      retainable: Boolean(responderSession && !recovery && !denied),
-      firstResume: resumedFromOffset > 0 && responsePages === 0, priming: responderSessionNeedsPriming,
-      refused: err instanceof SyncPeerGraphHeldError || readSyncNotServableReply(err) !== null,
+      session: usesPageSession, resume: responderResumeDecision, observedPage: responsePages > 0,
+      failure: err instanceof SyncPageAccumulationLimitError ? 'limit'
+        : isSyncResponderSessionInvalidError(err) ? 'invalid-token'
+        : denied ? 'denied' : held ? 'held' : 'other',
+      retainable: Boolean(responderSession && !recovery),
       loss: responderSessionLossCleanup,
     });
     if (action === 'retain') retainResponderSession();
@@ -1192,13 +1206,12 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
       && responsePages > 0
       && allQuads.length > 0
       && signal?.aborted !== true
-      && (isSyncBackoffWorthyError(err) || err instanceof SyncPeerGraphHeldError)
+      && (held || isSyncBackoffWorthyError(err))
     ) {
       logWarn(
         ctx,
         `Durable data transport interrupted after ${allQuads.length} accepted triples for "${contextGraphId}"; returning a verifiable prefix at raw offset ${offset}`,
       );
-      const held = err instanceof SyncPeerGraphHeldError;
       phaseTelemetry.finish(held ? 'local_yield' : 'timed_out', allQuads.length);
       return prefix(held ? 'held' : 'timed-out', 0);
     }

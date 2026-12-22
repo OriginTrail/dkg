@@ -144,7 +144,7 @@ describe('a graph a peer cannot serve is held for that peer', () => {
     const first = await runRound(agent, ['big', 'small']);
     expect(askedFor()).toEqual(['big', 'small']);
     expect(first.complete).toBe(false);
-    expect(first.backoffWorthyFailures).toBe(1);
+    expect(first.backoffWorthyFailures).toBe(0);
     const reports = holdReports(warnings);
     expect(reports).toHaveLength(1);
     // The hold is the base period, lengthened by up to a fifth.

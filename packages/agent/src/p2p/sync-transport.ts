@@ -16,6 +16,7 @@ import {
   type SyncAttemptPhase,
   type SyncAttemptPlane,
 } from '../sync/attempt-telemetry.js';
+import { SyncPeerGraphHeldError } from '../sync/requester/peer-graph-holds.js';
 import { readSyncNotServableReply } from '../sync/not-servable.js';
 import type { Messenger } from './messenger.js';
 
@@ -100,6 +101,8 @@ export function createSingleUseSyncSender(
  * cached stale denial from replaying onto a later attempt.
  */
 interface SyncSendParams {
+  /** Check graph admission after authentication and before each physical attempt. */
+  assertPageAvailable?: () => void;
   /** Legacy callers of this published helper may omit scoped work admission. */
   readonly workAdmission?: SyncWorkAdmission;
   remotePeerId: string;
@@ -165,6 +168,7 @@ export async function sendSyncRequest(params: SyncSendParams): Promise<Uint8Arra
           catch (error) { throw toSyncLocalRequestFailureError(error); }
         },
         admit: (requestBytes) => {
+          params.assertPageAvailable?.();
           const requestedTimeoutMs = params.attemptTimeoutMs?.(attempt)
             ?? (typeof params.timeoutMs === 'function' ? params.timeoutMs(attempt.remainingAttempts) : params.timeoutMs);
           const timeoutMs = workAdmission.admitTimeout(requestedTimeoutMs);
@@ -183,6 +187,7 @@ export async function sendSyncRequest(params: SyncSendParams): Promise<Uint8Arra
       // the same request is not sent a second time within this fetch.
       isRetryable: (error) => params.signal?.aborted !== true
         && !(error instanceof SyncWorkAdmissionExhaustedError)
+        && !(error instanceof SyncPeerGraphHeldError)
         && readSyncNotServableReply(error) === null
         && workAdmission.canAdmitWork(),
       onRetry: params.onRetry,

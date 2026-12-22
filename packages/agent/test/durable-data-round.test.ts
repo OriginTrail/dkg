@@ -560,7 +560,7 @@ describe('full-graph durable data round boundary', () => {
           send: (peer, protocol, data) => router.send(peer, protocol, data, { payloadReuse: 'single-use' }),
         }));
 
-        expect(await pending).toMatchObject({ completed: false, nextOffset: 5 });
+        expect(await pending).toMatchObject({ completed: false, nextOffset: 5, timedOut: !refused });
         expect(holds.snapshot()).toHaveLength(refused ? 1 : 0);
         expect(offsets).toEqual(refused ? [0, 5] : [0, 5, 5, 5]);
       }
@@ -590,7 +590,7 @@ describe('full-graph durable data round boundary', () => {
           return responder.buildSyncRequest(cg, offset, limit);
         },
       };
-      const cooling = createSyncResponderCooling({ busyError: message => new Error(message), logWarn: () => {} });
+      const cooling = createSyncResponderCooling({ logWarn: () => {} });
       const key = getSyncCheckpointKey(remotePeerId, CG_ID, false, 'data', undefined, '5');
       const holds = new SyncPeerGraphHolds();
       params.pageHold = trackSyncWalk(holds, remotePeerId, CG_ID, { phase: 'data', includeSharedMemory: false, sinceBatchId: '5' }).page;
@@ -633,6 +633,41 @@ describe('full-graph durable data round boundary', () => {
     }
   });
 
+  it('rechecks graph holds between physical attempts', async () => {
+    const responder = syntheticResponder(syntheticManifest(6, 5));
+    const holds = new SyncPeerGraphHolds();
+    const remotePeerId = PEER + '-retry';
+    const pageHold = trackSyncWalk(holds, remotePeerId, CG_ID, { phase: 'data', includeSharedMemory: false }).page;
+    let sent = 0;
+    const result = await fetchSyncPages(dataFetchParams(responder, {
+      remotePeerId, pageHold, syncPageSize: 5, syncPageRetryAttempts: 3,
+      send: async (peer, protocol, bytes) => {
+        if (++sent === 1) return responder.send(peer, protocol, bytes);
+        holds.refused({ peerId: remotePeerId, contextGraphId: CG_ID, phase: 'data', selection: 'full', stage: 'continuation' }, { reason: 'store-deadline' });
+        throw new Error('stream reset');
+      },
+    }));
+    expect(result).toMatchObject({ completed: false, timedOut: false, heldContinuation: true, nextOffset: 5 });
+    expect(sent).toBe(2);
+  });
+
+  it.each(['refusal', 'transport'])('accounts for a first-page %s across graphs', async mode => {
+    const responder = syntheticResponder(syntheticManifest(6, 5));
+    const holds = new SyncPeerGraphHolds();
+    const remotePeerId = PEER + '-initial-' + mode;
+    const pageHold = trackSyncWalk(holds, remotePeerId, CG_ID, { phase: 'data', includeSharedMemory: false, sinceBatchId: '5' }).page;
+    const visited: string[] = [];
+    const round = await settleDelta(dataFetchParams(responder, {
+      remotePeerId, pageHold, sinceBatchId: '5', syncPageRetryAttempts: 1,
+      send: async () => {
+        if (mode === 'transport') throw new Error('stream reset');
+        return encodeSyncRefusal({ reason: 'store-deadline' });
+      },
+    }), [CG_ID, 'another-graph'], visited);
+    expect(round.backoffWorthyFailures).toBe(mode === 'transport' ? 1 : 0);
+    if (mode === 'refusal') expect(visited).toEqual([CG_ID, 'another-graph']);
+  });
+
   it('a continuation hold accepts offset zero and prevents the next send', async () => {
     const responder = syntheticResponder(syntheticManifest(6, 5));
     const holds = new SyncPeerGraphHolds();
@@ -644,13 +679,16 @@ describe('full-graph durable data round boundary', () => {
     expect(responder.requests.map(request => request.offset)).toEqual([0]);
   });
 
-  it('settles a locally held continuation and continues to the next graph without peer backoff', async () => {
+  it.each(['local', 'wire'])('settles a %s held continuation and continues to the next graph without peer backoff', async mode => {
     const responder = syntheticResponder(syntheticManifest(6, 5));
     const holds = new SyncPeerGraphHolds();
     const remotePeerId = PEER + '-held-delta';
-    holds.refused({ peerId: remotePeerId, contextGraphId: CG_ID, phase: 'data', selection: 'batch', stage: 'continuation' }, { reason: 'store-deadline' });
+    if (mode === 'local') holds.refused({ peerId: remotePeerId, contextGraphId: CG_ID, phase: 'data', selection: 'batch', stage: 'continuation' }, { reason: 'store-deadline' });
     const pageHold = trackSyncWalk(holds, remotePeerId, CG_ID, { phase: 'data', includeSharedMemory: false, sinceBatchId: '5' }).page;
-    const params = dataFetchParams(responder, { remotePeerId, pageHold, syncPageSize: 5, sinceBatchId: '5' });
+    const params = dataFetchParams(responder, { remotePeerId, pageHold, syncPageSize: 5, sinceBatchId: '5',
+      send: async (peer, protocol, bytes) => responder.requests.length
+        ? encodeSyncRefusal({ reason: 'store-deadline' }) : responder.send(peer, protocol, bytes),
+    });
     const visited: string[] = [];
     const stored: Quad[] = [];
     const save = params.checkpointStore.set.bind(params.checkpointStore);
@@ -737,9 +775,9 @@ describe('full-graph durable data round boundary', () => {
     const responder = syntheticResponder(syntheticManifest(1, 5));
     const attempt = fetchSyncPages(dataFetchParams(responder, {
       remotePeerId, pageHold: trackSyncWalk(holds, remotePeerId, CG_ID, { phase: 'data', includeSharedMemory: false }).page,
-      send: mode === 'denied' || mode === 'empty'
+      send: mode === 'malformed' ? async () => new TextEncoder().encode('garbage') : mode === 'denied' || mode === 'empty'
         ? async () => new TextEncoder().encode(mode === 'denied' ? '#DENIED' : '') : responder.send,
-      parseAndFilter: mode === 'malformed' ? async () => { throw new Error('invalid page'); } : responder.parseAndFilter,
+      parseAndFilter: mode === 'malformed' ? async (...args) => parseAndFilterNQuads(...args) : responder.parseAndFilter,
     }));
     const failed = mode === 'denied' || mode === 'malformed';
     if (failed) await expect(attempt).rejects.toThrow();
@@ -791,15 +829,37 @@ describe('full-graph durable data round boundary', () => {
     expect(checkpointStore.get(checkpointKey)?.offset).toBe(15);
     expect(checkpointStore.get(checkpointKey)?.responderSessionId).toBeUndefined();
     now += 10;
+    const sessions: [number, string | undefined][] = [];
+    const capture: Parameters<typeof fetchSyncPages>[0]['buildSyncRequest'] = async (cg, offset, limit, _shared, _peer, _phase, _ref, _batch, session) => {
+      sessions.push([offset, session]);
+      return responder.buildSyncRequest(cg, offset, limit);
+    };
+    for (const mode of ['malformed', 'refused']) {
+      await expect(fetchSyncPages(dataFetchParams(responder, {
+        remotePeerId, pageHold, checkpointStore, manifestDigest: DIGEST, buildSyncRequest: capture,
+        manifestPrefixDigestAtOffset: offset => offset === 15 ? PREFIX : undefined,
+        send: async () => mode === 'malformed' ? new TextEncoder().encode('garbage') : encodeSyncRefusal({ reason: 'store-deadline' }),
+        parseAndFilter: async (...args) => parseAndFilterNQuads(...args),
+      }))).rejects.toThrow();
+      expect(checkpointStore.get(checkpointKey)?.offset).toBe(15);
+      expect(checkpointStore.get(checkpointKey)?.responderSessionId).toBeUndefined();
+    }
+    expect(holds.snapshot()[0]?.refusals).toBe(2);
+    now += 20;
 
     const result = await fetchSyncPages(dataFetchParams(responder, {
-      remotePeerId, pageHold,
+      remotePeerId, pageHold, buildSyncRequest: capture,
       checkpointStore,
       manifestDigest: DIGEST,
       manifestPrefixDigestAtOffset: (offset) => (offset === 15 ? PREFIX : undefined),
       logInfo: (_ctx, message) => { info.push(message); },
     }));
 
+    expect(sessions.slice(0, 4).map(([offset]) => offset)).toEqual([0, 0, 0, 15]);
+    expect(sessions[2]![1]).toBeTruthy();
+    expect(sessions[2]![1]).not.toBe(sessions[1]![1]);
+    expect(sessions[3]![1]).toBe(sessions[2]![1]);
+    expect(holds.snapshot()).toHaveLength(0);
     // One discarded prime page at zero, then the verified boundary onward.
     expect(responder.requests[0]!.offset).toBe(0);
     expect(responder.requests.slice(1).map(({ offset }) => offset)[0]).toBe(15);

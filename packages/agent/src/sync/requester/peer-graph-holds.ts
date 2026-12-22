@@ -127,6 +127,10 @@ export class SyncPeerGraphHolds {
     const previous = this.entries.get(key);
     return {
       held: previous && previous.heldUntil > this.now() ? new SyncPeerGraphHeldError(previous, this.now()) : undefined,
+      assertAvailable: () => {
+        const held = this.current(operation);
+        if (held) throw new SyncPeerGraphHeldError(held, this.now());
+      },
       served: () => { if (previous && this.entries.get(key) === previous) this.entries.delete(key); },
       failed: (error: unknown, probeUntil?: number) => {
         const reply = readSyncNotServableReply(error);
