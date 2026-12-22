@@ -315,8 +315,11 @@ describe('a supervisor pass over a parked backlog', () => {
         acceptedPolicySnapshot: () => ({ policy: { ...scopeBaseV1(BACKLOG_GRAPH), accessPolicy: 1, source: { kind: 'finalized-chain' } } }),
         deactivateReceiverContextGraph() {},
       } });
-      const resolveLane = () => Rfc64SwmCatalogProjectionMethods.prototype['resolveRfc64CatalogAuthoringLaneDecisionV1']
-        .call(host, BACKLOG_GRAPH, null);
+      const projection = Rfc64SwmCatalogProjectionMethods.prototype;
+      Object.assign(host, { resolveRfc64CatalogAuthoringLaneDecisionV1: projection['resolveRfc64CatalogAuthoringLaneDecisionV1'] });
+      const resolveLane = () => projection['resolveRfc64FinalizedPlacementAuthorityV1'].call(host, BACKLOG_GRAPH);
+      expect(projection['resolveRfc64CatalogAuthoringLaneV1'].call(host, BACKLOG_GRAPH, null)).toBeNull();
+      expect(resolveLane().status).toBe('unavailable');
       n.calls.authority.mockImplementation(resolveLane);
       expect(authority()).toMatchObject({ suspensionReason: 'authority-refresh' });
       await n.pass();

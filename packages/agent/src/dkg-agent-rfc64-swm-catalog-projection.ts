@@ -305,7 +305,7 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
 
   /** Current authority, action and scope shared by repair admission and execution. */
   protected resolveRfc64FinalizedPlacementAuthorityV1(this: DKGAgent, contextGraphId: string) {
-    return this.resolveRfc64CatalogAuthoringLaneDecisionV1(contextGraphId, null);
+    return this.resolveRfc64CatalogAuthoringLaneDecisionV1(contextGraphId, null, 'finalized-placement');
   }
 
   protected resolveRfc64FinalizedPlacementDecisionV1(this: DKGAgent, repair: Readonly<Rfc64FinalizedPrivatePlacementRepairV1>) {
@@ -595,12 +595,16 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
     this: DKGAgent,
     contextGraphId: string,
     subGraphName: string | null | undefined,
+    purpose: 'inventory' | 'finalized-placement' = 'inventory',
   ): Rfc64CatalogAuthoringLaneDecisionV1 {
     const applicability = catalogAuthoringApplicability({ authority: this.resolveRfc64CatalogReceiverAuthorityV1(contextGraphId),
       config: this.config, service: this.rfc64PublicCatalogServiceV1 }, contextGraphId, subGraphName);
     if (applicability.status === 'excluded') return Object.freeze({ status: 'inactive' });
     if (applicability.status === 'unavailable') return applicability;
-    if ('suspensionReason' in applicability.authority && applicability.authority.suspensionReason === 'authority-refresh') {
+    // Keep placement repair parked across a refresh. An owed share instead
+    // stays dormant until authority acceptance wakes its inventory observer.
+    if (purpose === 'finalized-placement' && 'suspensionReason' in applicability.authority
+      && applicability.authority.suspensionReason === 'authority-refresh') {
       return Object.freeze({ status: 'unavailable', error: new SwmCatalogAuthorityNotReady('authority-inactive') });
     }
     if (!applicability.authority.authoringAllowed) return Object.freeze({ status: 'inactive' });
