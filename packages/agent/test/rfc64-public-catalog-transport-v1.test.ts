@@ -176,12 +176,14 @@ function replayRequest(): Rfc64PublicCatalogHeadReplayRequestV1 {
 
 type OutboundPolicy = NonNullable<Rfc64PublicCatalogTransportOptionsV1['authorizeCatalogOperation']>;
 
-function scriptedRouter(send: ProtocolRouter['send']): ProtocolRouter {
-  return { register: () => {}, unregister: () => {}, send } as unknown as ProtocolRouter;
+type CatalogRouter = ConstructorParameters<typeof Rfc64PublicCatalogTransportV1>[0];
+
+function scriptedRouter(send: CatalogRouter['send']): CatalogRouter {
+  return { register: () => {}, unregister: () => {}, send };
 }
 
 function outboundTransport(
-  router: ProtocolRouter, authorizeCatalogOperation: OutboundPolicy,
+  router: CatalogRouter, authorizeCatalogOperation: OutboundPolicy,
   replayOverloadRetry?: Rfc64PublicCatalogReplayOverloadRetryV1,
 ): Rfc64PublicCatalogTransportV1 {
   const transport = new Rfc64PublicCatalogTransportV1(router, {
@@ -207,32 +209,25 @@ function requesterTransportForReplay(
 describe('RFC-64 author catalog transport v1', () => {
   it('awaits a second outbound policy decision after a valid announcement acknowledgement', async () => {
     const announcement = await stageOpenCatalogHead(await openPersistence('author'));
-    const checking = Promise.withResolvers<void>();
-    const decision = Promise.withResolvers<null>();
-    const sent = Promise.withResolvers<void>();
     const response = Promise.withResolvers<Uint8Array>();
-    const acknowledge = vi.fn(() => { sent.resolve(); return response.promise; });
-    const operations: string[] = [];
-    const transport = outboundTransport(scriptedRouter(acknowledge), async input => {
-      operations.push(input.operation);
-      if (operations.length === 1) return OPEN_POLICY();
-      checking.resolve();
-      return decision.promise;
-    });
+    const decision = Promise.withResolvers<null>();
+    const acknowledge = vi.fn(() => response.promise);
+    const authorize = vi.fn<OutboundPolicy>().mockImplementationOnce(OPEN_POLICY).mockImplementation(() => decision.promise);
+    const transport = outboundTransport(scriptedRouter(acknowledge), authorize);
+    const expected = {
+      operation: 'announce-outbound', remotePeerId: 'member', networkId: announcement.networkId,
+      contextGraphId: announcement.contextGraphId, policyDigest: announcement.policyDigest,
+    };
     const pending = transport.announceCatalogHead('member', announcement);
     const settled = vi.fn();
     void pending.then(settled, settled);
     try {
-      await Promise.race([sent.promise, checking.promise, pending]);
-      await new Promise<void>(resolve => setImmediate(resolve));
-      expect(acknowledge).toHaveBeenCalledOnce();
-      expect(operations).toEqual(['announce-outbound']);
+      await vi.waitFor(() => expect(acknowledge).toHaveBeenCalledOnce());
+      expect(authorize.mock.calls).toEqual([[expected]]);
       expect(settled).not.toHaveBeenCalled();
       response.resolve(Uint8Array.of(1));
-      await Promise.race([checking.promise, pending]);
-      await new Promise<void>(resolve => setImmediate(resolve));
-      expect(acknowledge).toHaveBeenCalledOnce();
-      expect(operations).toEqual(['announce-outbound', 'announce-outbound']);
+      await vi.waitFor(() => expect(authorize).toHaveBeenCalledTimes(2));
+      expect(authorize.mock.calls).toEqual([[expected], [expected]]);
       expect(settled).not.toHaveBeenCalled();
     } finally {
       response.resolve(Uint8Array.of(1));

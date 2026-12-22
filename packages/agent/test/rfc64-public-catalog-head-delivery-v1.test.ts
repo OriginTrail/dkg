@@ -692,10 +692,13 @@ describe('RFC-64 catalog head delivery: one budget, bounded waves', () => {
 
   it.each(['reject', 'fulfill'])('reuses exactly one abandoned slot after a late %s', async outcome => {
     vi.useFakeTimers();
-    const gates = new Map<string, PromiseWithResolvers<void>>();
+    const gates = {
+      a: Promise.withResolvers<void>(), b: Promise.withResolvers<void>(), c: Promise.withResolvers<void>(),
+      d: Promise.withResolvers<void>(), e: Promise.withResolvers<void>(),
+    };
     const { delivery, outcomes, send } = harness({
       maxAbandonedSends: 2,
-      send: peer => gates.get(peer)?.promise ?? Promise.resolve(),
+      send: peer => peer === 'member' ? Promise.resolve() : gates[peer as keyof typeof gates].promise,
     });
     // Each fan-out uses an independent author scope on one delivery instance.
     let scope = 0;
@@ -704,13 +707,8 @@ describe('RFC-64 catalog head delivery: one budget, bounded waves', () => {
       delivery.deliver({ announcement, peers });
       return announcement;
     }
-    async function timeout(...peers: string[]) {
+    async function timeout(...peers: (keyof typeof gates)[]) {
       const before = send.mock.calls.length;
-      const pending = peers.map(peer => {
-        const gate = Promise.withResolvers<void>();
-        gates.set(peer, gate);
-        return gate;
-      });
       const announcement = submit(peers);
       await settle();
       expect(send.mock.calls.slice(before).map(([peer]) => peer)).toEqual(peers);
@@ -722,7 +720,6 @@ describe('RFC-64 catalog head delivery: one budget, bounded waves', () => {
           peerId, error: `RFC-64 catalog head fan-out exceeded its ${BUDGET_MS} ms budget`,
         })),
       });
-      return pending;
     }
     async function saturated() {
       const before = send.mock.calls.length;
@@ -737,28 +734,28 @@ describe('RFC-64 catalog head delivery: one budget, bounded waves', () => {
       });
     }
     try {
-      const [first, second] = await timeout('a', 'b');
+      await timeout('a', 'b');
       await saturated();
-      if (outcome === 'reject') first!.reject(new Error('late failure'));
-      else first!.resolve();
+      if (outcome === 'reject') gates.a.reject(new Error('late failure'));
+      else gates.a.resolve();
       await settle();
-      const [replacement] = await timeout('c');
+      await timeout('c');
       await saturated();
-      second!.resolve();
-      replacement!.resolve();
+      gates.b.resolve();
+      gates.c.resolve();
       await settle();
-      const [next] = await timeout('d');
-      const [last] = await timeout('e');
+      await timeout('d');
+      await timeout('e');
       await saturated();
-      next!.resolve();
-      last!.resolve();
+      gates.d.resolve();
+      gates.e.resolve();
       await settle();
       const announcement = submit(['member']);
       await delivery.whenIdle();
       expect(send.mock.calls.map(([peer]) => peer)).toEqual(['a', 'b', 'c', 'd', 'e', 'member']);
       expect(outcomes.at(-1)).toMatchObject({ announcement, announcedPeers: ['member'], failedPeers: [] });
     } finally {
-      for (const gate of gates.values()) gate.resolve();
+      for (const gate of Object.values(gates)) gate.resolve();
       await settle();
     }
   });
