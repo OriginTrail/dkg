@@ -378,8 +378,11 @@ describe("DkgNodePlugin", () => {
           logger: { info: () => {}, warn: () => {}, debug: () => {} },
         } as unknown as OpenClawPluginApi);
 
-        // Drain the register-time refresh.
-        for (let i = 0; i < 50; i++) await Promise.resolve();
+        // Observe the exact refresh started by registration. Calling the resolver
+        // before it finishes can trigger another refresh on an empty cache.
+        const refresh = (plugin as any).refreshStateInFlight;
+        expect(refresh).toBeInstanceOf(Promise);
+        await refresh;
 
         const resolver = (plugin as any).memorySessionResolver;
         const cached = resolver.listAvailableContextGraphs();
