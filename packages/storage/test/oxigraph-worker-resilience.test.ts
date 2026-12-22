@@ -240,8 +240,8 @@ describe('OxigraphWorkerStore resilience', { timeout: 60_000 }, () => {
     try {
       const caller = Promise.withResolvers<unknown>();
       let retired = false;
-      const read = withWorkerReadDrain(async () => {
-        await store.query(BUSY_QUERY, { signal: controller.signal }).then(caller.reject, caller.resolve);
+      const read = withWorkerReadDrain(async options => {
+        await store.query(BUSY_QUERY, { ...options, signal: controller.signal }).then(caller.reject, caller.resolve);
       }).finally(() => { retired = true; });
       const message = await posted.promise;
       capture.mockRestore();
@@ -293,9 +293,14 @@ describe('OxigraphWorkerStore resilience', { timeout: 60_000 }, () => {
   it('rejects when the caller aborts while registering the abort listener', async () => {
     const store = makeStore({ operationTimeoutMs: 60_000 });
     try {
-      await expect(
-        store.query(BUSY_QUERY, { signal: abortDuringListenerRegistration('listener registration aborted') }),
-      ).rejects.toThrow(/listener registration aborted/);
+      const worker: Worker = Reflect.get(store, 'worker');
+      const post = vi.spyOn(worker, 'postMessage');
+      await expect(withWorkerReadDrain(options => store.query(BUSY_QUERY, {
+        ...options, signal: abortDuringListenerRegistration('listener registration aborted'),
+      }))).rejects.toThrow(/listener registration aborted/);
+      expect(post).not.toHaveBeenCalled();
+      expect(Reflect.get(store, 'pending').size).toBe(0);
+      post.mockRestore();
     } finally {
       await closeQuietly(store);
     }

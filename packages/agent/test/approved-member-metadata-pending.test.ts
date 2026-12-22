@@ -341,6 +341,28 @@ describe('a join approval whose member list is pending (#3421)', () => {
       expect(reads).toHaveBeenCalledOnce();
     });
 
+    it('keeps a skipped waiter uncacheable even when its wallet returns', async () => {
+      const { member, address } = await approvedMember();
+      const gate = Promise.withResolvers<void>();
+      const active = new Map([[CONTEXT_GRAPH, address]]);
+      const queued = new Map(active);
+      const row = { id: CONTEXT_GRAPH, callerInvolved: false };
+      const reads = vi.spyOn(member, 'readRequesterJoinRequestState').mockImplementation(async () => {
+        await gate.promise;
+        return null;
+      });
+      const run = (approvals: Map<string, string>) => readCallerJoinState(member, approvals, row, address, { concurrency: 1, ms: 500 });
+      const first = run(active);
+      await vi.waitFor(() => expect(reads).toHaveBeenCalledOnce());
+      vi.spyOn(queued, 'get').mockReturnValueOnce(address).mockReturnValueOnce(CURATOR_AGENT);
+      const waiting = run(queued);
+      gate.resolve();
+      await first;
+      expect(await waiting).toEqual({ row, available: false });
+      expect(queued.get(CONTEXT_GRAPH)).toBe(address);
+      expect(reads).toHaveBeenCalledOnce();
+    });
+
     it('rejects overflow immediately and reuses the place of a timed-out waiter', async () => {
       const { member, address } = await approvedMember();
       vi.useFakeTimers();

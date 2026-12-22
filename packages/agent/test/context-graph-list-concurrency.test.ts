@@ -106,8 +106,8 @@ describe('context graph list row concurrency', () => {
     const cap = DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_CONCURRENCY;
     const ids = IDS.slice(0, cap);
     const errors: unknown[] = [];
-    const read = vi.fn(async (id: string) => {
-      await store.query('ASK { GRAPH <urn:test:g> { <urn:test:s> ?p ?o } }').catch(error => {
+    const read = vi.fn(async (id: string, options: import('@origintrail-official/dkg-storage').WorkerReadOptions) => {
+      await store.query('ASK { GRAPH <urn:test:g> { <urn:test:s> ?p ?o } }', options).catch(error => {
         errors.push(error);
         throw error;
       });
@@ -208,8 +208,14 @@ describe('context graph list row concurrency', () => {
     }
   });
 
-  it('bounds every legacy per-row enrichment wave', async () => {
+  it.each([false, true])('shares a legacy join deadline after membership checks (stalled %s)', async stalled => {
+    vi.useFakeTimers();
     const probe = concurrencyProbe();
+    const gate = Promise.withResolvers<void>();
+    const read = vi.fn(async () => {
+      if (stalled) await gate.promise;
+      return { status: 'approved', requestGeneration: '1' };
+    });
     const fakeAgent = {
       subscribedContextGraphs: new Map(),
       wireIdToLocalCgId: new Map(),
@@ -233,14 +239,26 @@ describe('context graph list row concurrency', () => {
       getContextGraphCurator: async () => probe.run(undefined),
       isPrivateContextGraph: async () => probe.run(false),
       curatorDidMatchesChecksumAgent: () => false,
-      localApprovedAgentByCG: new Map<string, string>(),
-      callerIsAllowlistedAgentParticipant: async () => probe.run(false),
+      localApprovedAgentByCG: new Map(IDS.map(id => [id, CALLER_ADDRESS])),
+      callerIsAllowlistedAgentParticipant: async () => {
+        await new Promise(resolve => setTimeout(resolve, DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_BUDGET_MS + 5));
+        return false;
+      },
+      readRequesterJoinRequestState: read,
+      getOwnCgMetaFacts: async (id: string) => projectedMeta(id),
     };
-
-    const result = await (ContextGraphResolveMethods.prototype as any)
-      .listContextGraphsUncached.call(fakeAgent, CALLER_ADDRESS, true);
-
-    expect(result.rows).toHaveLength(IDS.length);
+    try {
+      const list = (ContextGraphResolveMethods.prototype as any).listContextGraphsUncached.call(fakeAgent, CALLER_ADDRESS, true);
+      await vi.runAllTimersAsync();
+      const result = await list;
+      expect(result.rows).toHaveLength(IDS.length);
+      expect(read).toHaveBeenCalledTimes(stalled ? DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_CONCURRENCY : IDS.length);
+      expect(result.rows.filter((row: { joinState?: string }) => row.joinState)).toHaveLength(stalled ? 0 : IDS.length);
+      if (stalled) expect(result.cacheable).toBe(false);
+    } finally {
+      gate.resolve();
+      vi.useRealTimers();
+    }
     expect(probe.peak()).toBeGreaterThan(1);
     expect(probe.peak()).toBeLessThanOrEqual(DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_CONCURRENCY);
   });
