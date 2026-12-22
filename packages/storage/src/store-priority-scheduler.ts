@@ -4,6 +4,7 @@ import { AsyncLocalStorage, AsyncResource } from 'node:async_hooks';
 import { performance } from 'node:perf_hooks';
 import { availableParallelism } from 'node:os';
 import {
+  MAX_NODE_TIMER_DELAY_MS,
   resolveNodeTimerDelayMs,
   backpressureRegistry,
   currentAsyncAdmissionDiagnosticContext,
@@ -415,7 +416,11 @@ export class StorePriorityScheduler extends ObservableScheduler {
       );
     // Node converts overflowing timers to 1 ms. All lanes and their consumers
     // must see the same usable wait, including the VM admission lock.
-    const resolvedQueueWaitTimeoutMs = resolveNodeTimerDelayMs(waitMs, DEFAULT_STORE_QUEUE_WAIT_TIMEOUT_MS);
+    // Node truncates in-range fractions. Check the original upper bound
+    // first so MAX_NODE_TIMER_DELAY_MS + 0.5 still takes the safe fallback.
+    const delay = Number.isFinite(waitMs) && waitMs >= 1 && waitMs <= MAX_NODE_TIMER_DELAY_MS
+      ? Math.trunc(waitMs) : waitMs;
+    const resolvedQueueWaitTimeoutMs = resolveNodeTimerDelayMs(delay, DEFAULT_STORE_QUEUE_WAIT_TIMEOUT_MS);
     const queues: Record<StoreWorkPriority, Array<QueueEntry<unknown>>> = { ack: [], health: [], normal: [], background: [] };
     const stats = new StoreSchedulerObserver(options.controlId === undefined ? Object.keys(queues) : ['control']);
     super({

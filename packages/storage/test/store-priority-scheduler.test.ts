@@ -214,13 +214,18 @@ describe('StorePriorityScheduler', () => {
     });
   }
 
-  it('uses the configured overflow fallback for a queued operation', async () => {
+  it.each([
+    { configured: undefined, expected: 10_000 },
+    { configured: 25.5, expected: 25 },
+    { configured: 2_147_483_647.5, expected: 10_000 },
+  ])('waits $expected ms on a full queue (constructor timeout $configured)', async ({ configured, expected }) => {
     vi.useFakeTimers();
-    vi.stubEnv('DKG_STORE_QUEUE_WAIT_TIMEOUT_MS', '2147483648');
+    if (configured === undefined) vi.stubEnv('DKG_STORE_QUEUE_WAIT_TIMEOUT_MS', '2147483648');
     try {
       const scheduler = new StorePriorityScheduler({
-        maxConcurrent: 1, ackReservedSlots: 0, healthReservedSlots: 0, backgroundReservedSlots: 0,
+        queueWaitTimeoutMs: configured, maxConcurrent: 1, ackReservedSlots: 0, healthReservedSlots: 0, backgroundReservedSlots: 0,
       });
+      expect(scheduler.snapshot.queueWaitTimeoutMs).toBe(expected);
       let release!: () => void;
       const owner = scheduler.run('normal', 'normal.blocker', async () => {
         await new Promise<void>((resolve) => { release = resolve; });
@@ -228,7 +233,7 @@ describe('StorePriorityScheduler', () => {
       const work = vi.fn(async () => {});
       const refused = expect(scheduler.run('normal', 'normal.waiter', work))
         .rejects.toMatchObject({ reason: 'queue_wait_timeout' });
-      await vi.advanceTimersByTimeAsync(9_999);
+      await vi.advanceTimersByTimeAsync(expected - 1);
       expect(scheduler.snapshot.normalQueued).toBe(1);
       await vi.advanceTimersByTimeAsync(1);
       await refused;
