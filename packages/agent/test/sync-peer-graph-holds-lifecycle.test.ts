@@ -212,12 +212,12 @@ describe('a graph a peer cannot serve is held for that peer', () => {
   it('lets a new watermark start while holding continuations of the same graph', async () => {
     const { agent } = lifecycleAgent();
     const sent: string[] = [];
-    fetchSyncPagesMock.mockImplementation(async ({ contextGraphId, phase, sinceBatchId, beforePage }) => {
-      beforePage?.(sinceBatchId === '5' ? 5 : 0);
+    fetchSyncPagesMock.mockImplementation(async ({ contextGraphId, phase, sinceBatchId, pageHold }) =>
+      pageHold(sinceBatchId === '5' ? 5 : 0, undefined, async () => {
       sent.push(sinceBatchId);
       if (sinceBatchId === '5') throw toSyncTransportFailureError(new Error(formatSyncNotServable('store-deadline', 60_000)));
       return page(contextGraphId, phase);
-    });
+    }));
     const walk = (sinceBatchId: string) => fetchPages(agent, 'data', false, { sinceBatchId });
     await expect(walk('5')).rejects.toThrow(/store-deadline/);
     await expect(walk('10')).resolves.toMatchObject({ completed: true });

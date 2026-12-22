@@ -220,10 +220,9 @@ describe('page fetch outcomes feed the holds', () => {
   it('probes only a live delta prefix once and backs off on another refusal', async () => {
     const { ledger, advance, now } = holds();
     const scope = 'data from a batch id';
-    const observe = (walk: string, remaining: number, hint: number | null = 60_000) => observeSyncPageFetch(
-      ledger, { ...wholeGraph, scope: walk, batchData: walk === scope },
-      Promise.resolve({ completed: false as const, timedOut: true as const, resumeUntil: now() + remaining,
-        refusal: { reason: 'store-deadline' as const, ...(hint !== null && { retryAfterMs: hint }) } }), () => {},
+    const observe = (walk: string, remaining: number, hint: number | null = 60_000) => ledger.refused(
+      PEER, 'big', walk, { reason: 'store-deadline', ...(hint !== null && { retryAfterMs: hint }) },
+      true, walk === scope, now() + remaining,
     );
     await observe('data', 600_000);
     expect(ledger.current(PEER, 'big', 'data')?.heldUntil).toBe(now() + 600_000);

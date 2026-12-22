@@ -4,6 +4,14 @@ import {
 } from '@origintrail-official/dkg-core';
 import { isChainRpcTransportError } from '@origintrail-official/dkg-chain';
 
+import type { SyncNotServable } from './not-servable.js';
+
+export class SyncRefusalResponse extends Error {
+  constructor(readonly details: SyncNotServable) {
+    super(`Sync request refused: ${details.reason}`);
+  }
+}
+
 type SyncErrorTag =
   | 'syncPeerResponded'
   | 'syncFailedAfterAnswer'
@@ -205,6 +213,7 @@ export function isSyncTargetSupersededError(error: unknown): error is SyncTarget
 }
 
 export function isSyncBackoffWorthyError(error: unknown): boolean {
+  if (error instanceof SyncRefusalResponse) return true;
   if (
     isSyncTransportFailure(error)
     || isChainRpcTransportError(error)

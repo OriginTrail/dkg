@@ -57,8 +57,8 @@ import {
 import { resolveSyncResponderRequestProfile } from './page-framing-policy.js';
 import { createBoundedExactAssetExportCache, type ExactAssetExportLease, type ExactAssetExportCache } from './exact-asset-export-cache.js';
 import { createResponderDurableMetaPlanMemo } from './durable-meta-plan.js';
-import { encodeSyncRefusal, readSyncNotServable } from '../not-servable.js';
-import { createSyncResponderCooling, syncNotServableReasonOf } from './serve-cooling.js';
+import { encodeSyncRefusal, type SyncNotServable } from '../not-servable.js';
+import { createSyncResponderCooling } from './serve-cooling.js';
 import { raceAgainstAbort, throwIfAborted } from './responder-row-page.js';
 import { encodeResolvedExactSyncResponse } from '../wire-compression.js';
 
@@ -974,11 +974,12 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): { closeA
     };
 
     const plane: SyncResponderPlane = isWorkspace ? 'shared-memory' : 'durable';
+    let refusal: SyncNotServable | undefined;
     const serveCooled = (authDurationMs: number) => cooling.run({
       contextGraphId, plane, phase,
       selection: assetUals !== undefined ? `exact:${assetSelectionKey}` : sinceBatchId == null ? 'full' : 'delta',
       stage: offset > 0 && request.syncSessionId ? 'continuation' : 'start',
-    }, (reportDetachedFailure) => serveAuthorizedStage(authDurationMs, reportDetachedFailure));
+    }, (reportDetachedFailure) => serveAuthorizedStage(authDurationMs, reportDetachedFailure), reply => { refusal = reply; });
     const preAuthorizationScheduling: SyncResponderScheduling = {
       plane,
       lane: 'pre_authorization',
@@ -1036,17 +1037,16 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): { closeA
       getMetrics().syncResponseTotal.add(1, { outcome: 'ok' });
       return guarded;
     }).catch((err) => {
-      const reason = request.refusalV1 === true && syncNotServableReasonOf(err);
-      if (reason) {
-        getMetrics().syncResponseTotal.add(1, { outcome: 'error' });
-        return encodeSyncRefusal({ reason });
+      if (request.refusalV1 === true && refusal) {
+        const outcome = err instanceof SyncResponderBusyError ? 'busy' : 'error';
+        getMetrics().syncResponseTotal.add(1, { outcome });
+        span.setAttribute('dkg.sync_response_outcome', outcome);
+        return encodeSyncRefusal(refusal);
       }
       if (err instanceof SyncResponderBusyError) {
         getMetrics().syncResponseTotal.add(1, { outcome: 'busy' });
         span.setAttribute('dkg.sync_response_outcome', 'busy');
         logDebug(createOperationContext('sync'), `Sync responder busy for "${contextGraphId}" from peer ${peerId} (phase=${phase}): ${err.message}`);
-        const refusal = request.refusalV1 === true && readSyncNotServable(err);
-        if (refusal) return encodeSyncRefusal(refusal);
         throw new QuietRetryableHandlerError(err.message);
       }
       if (err instanceof SyncRowSnapshotLimitError) {

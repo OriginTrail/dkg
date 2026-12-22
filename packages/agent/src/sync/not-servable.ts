@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { isSyncTransportFailure } from './error-tags.js';
+import { SyncRefusalResponse, isSyncTransportFailure } from './error-tags.js';
 
 /**
  * "This request cannot be served here right now": the reply of a sync responder
@@ -66,12 +66,6 @@ export function readSyncNotServableReply(error: unknown): SyncNotServable | null
 const PREFIX = '__DKG_SYNC_REFUSAL_V1__';
 export function encodeSyncRefusal(reply: SyncNotServable): Uint8Array {
   return new TextEncoder().encode(`${PREFIX}${reply.reason}:${reply.retryAfterMs ?? ''}`);
-}
-
-class SyncRefusalResponse extends Error {
-  constructor(readonly details: SyncNotServable) {
-    super(formatSyncNotServable(details.reason, details.retryAfterMs ?? 0));
-  }
 }
 
 export function checkSyncRefusal(body: string): void {

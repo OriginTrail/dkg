@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { isStoreOperationTimeoutError } from '@origintrail-official/dkg-storage';
-import { formatSyncNotServable, type SyncNotServableReason } from '../not-servable.js';
+import { formatSyncNotServable, type SyncNotServable, type SyncNotServableReason } from '../not-servable.js';
 import { isSyncRowSnapshotPagingRequiredError } from './snapshot-cache.js';
 
 /** First cooling period after a request shape could not be served. */
@@ -118,7 +118,11 @@ export function createSyncResponderCooling(options: SyncResponderCoolingOptions)
     // evidence, not a further failure: it extends nothing.
     if (reason === undefined || (recorded && startedTick <= recorded.recordedTick)) return;
     const failures = (recorded?.failures ?? 0) + 1;
-    const period = Math.min(baseMs * 2 ** Math.min(failures - 1, 30), maxMs);
+    // A delta cannot re-prime its accepted offset. Leave time within the
+    // ten-minute session for one retry, then use ordinary backoff.
+    const probe = shape.stage === 'continuation' && shape.phase === 'data'
+      && shape.plane === 'durable' && shape.selection === 'delta' && failures === 1;
+    const period = probe ? Math.min(60_000, baseMs, maxMs) : Math.min(baseMs * 2 ** Math.min(failures - 1, 30), maxMs);
     entries.delete(key);
     entries.set(key, { failures, reason, recordedTick: (tick += 1), until: failedAt + period });
     prune(failedAt);
@@ -139,11 +143,13 @@ export function createSyncResponderCooling(options: SyncResponderCoolingOptions)
     async run<T>(
       shape: SyncResponderRequestShape,
       work: (reportFailure: (error: unknown) => void) => Promise<T>,
+      onRefusal?: (reply: SyncNotServable) => void,
     ): Promise<T> {
       const key = keyOf(shape);
       const startedAt = now();
       const cooling = entries.get(key);
       if (cooling && startedAt < cooling.until) {
+        onRefusal?.({ reason: cooling.reason, retryAfterMs: cooling.until - startedAt });
         throw options.busyError(formatSyncNotServable(cooling.reason, cooling.until - startedAt));
       }
       const startedTick = (tick += 1);
@@ -157,6 +163,9 @@ export function createSyncResponderCooling(options: SyncResponderCoolingOptions)
         return result;
       } catch (error) {
         record(shape, key, startedTick, error);
+        const reason = syncNotServableReasonOf(error);
+        const held = entries.get(key);
+        if (reason && held) onRefusal?.({ reason, retryAfterMs: Math.max(0, held.until - now()) });
         throw error;
       }
     },

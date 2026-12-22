@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-import type { SyncFetchHoldOutcome } from './page-outcome.js';
 import { readSyncNotServableReply, type SyncNotServable, type SyncNotServableReason } from '../not-servable.js';
 
 /** First hold after a peer could not serve a whole-graph sync of a graph. */
@@ -122,6 +121,14 @@ export class SyncPeerGraphHolds {
     return hold;
   }
 
+  /** Only clear the history that this particular page was admitted against. */
+  admit(peer: string, id: string, scope: string, continuation: boolean) {
+    const key = this.key(peer, id, scope, continuation);
+    const previous = this.entries.get(key);
+    if (previous && previous.heldUntil > this.now()) throw new SyncPeerGraphHeldError(previous, this.now());
+    return () => { if (previous && this.entries.get(key) === previous) this.entries.delete(key); };
+  }
+
   /** The fetch completed from the peer: nothing is remembered against it. */
   served(peerId: string, contextGraphId: string, scope: string, continuation?: boolean): void {
     if (continuation !== true) this.entries.delete(this.key(peerId, contextGraphId, scope));
@@ -188,17 +195,26 @@ export class SyncPeerGraphHeldError extends Error {
 export function trackSyncWalk(
   holds: SyncPeerGraphHolds, peerId: string, contextGraphId: string,
   fetch: Parameters<typeof syncPeerGraphHoldScope>[0],
+  onHold?: (hold: SyncPeerGraphHold) => void,
 ) {
   const scope = syncPeerGraphHoldScope(fetch);
-  let continuation = false;
+  const data = fetch.phase === 'data';
   return {
-    peerId, contextGraphId, scope: scope?.label, batchData: scope?.batchData,
-    get continuation() { return continuation; },
-    heldAtStart: scope && fetch.phase !== 'data' && holds.current(peerId, contextGraphId, scope.label),
-    beforePage(offset: number) {
-      continuation = fetch.phase === 'data' && offset > 0;
-      const active = scope && holds.current(peerId, contextGraphId, scope.label, continuation);
-      if (active) throw new SyncPeerGraphHeldError(active);
+    peerId, contextGraphId, scope: data ? undefined : scope?.label,
+    heldAtStart: scope && !data && holds.current(peerId, contextGraphId, scope.label),
+    page: !data || !scope ? undefined : async <T>(offset: number, resumeUntil: number | undefined, send: () => Promise<T>) => {
+      const continuation = offset > 0;
+      const served = holds.admit(peerId, contextGraphId, scope.label, continuation);
+      try {
+        const result = await send();
+        served();
+        return result;
+      } catch (error) {
+        const reply = readSyncNotServableReply(error);
+        const hold = reply && holds.refused(peerId, contextGraphId, scope.label, reply, continuation, scope.batchData, resumeUntil);
+        if (hold) onHold?.(hold);
+        throw error;
+      }
     },
   };
 }
@@ -216,24 +232,19 @@ export function observeSyncPageFetch(
     readonly contextGraphId: string;
     /** From {@link syncPeerGraphHoldScope}; `undefined` for a fetch holds do not apply to. */
     readonly scope: string | undefined;
-    readonly batchData?: boolean;
-    readonly continuation?: boolean;
   },
-  outcome: Promise<SyncFetchHoldOutcome>,
+  outcome: Promise<{ completed: boolean }>,
   onHold: (hold: SyncPeerGraphHold) => void,
 ): Promise<void> {
   const { scope } = fetch;
   if (scope === undefined) return outcome.then(() => {}, () => {});
-  const refused = (reply: SyncNotServable | null | undefined, continuation: boolean, resumeUntil?: number) => {
-    const hold = reply && holds.refused(fetch.peerId, fetch.contextGraphId, scope, reply, continuation, fetch.batchData, resumeUntil);
-    if (hold) onHold(hold);
-  };
   return outcome.then(
-    (result) => {
-      if (result.completed) holds.served(fetch.peerId, fetch.contextGraphId, scope, fetch.continuation);
-      else refused(result.refusal, true, result.resumeUntil);
+    result => { if (result.completed) holds.served(fetch.peerId, fetch.contextGraphId, scope); },
+    (error: unknown) => {
+      const reply = readSyncNotServableReply(error);
+      const hold = reply && holds.refused(fetch.peerId, fetch.contextGraphId, scope, reply);
+      if (hold) onHold(hold);
     },
-    (error: unknown) => refused(readSyncNotServableReply(error), fetch.continuation ?? false),
   ).catch(() => {
     // Reporting a hold must not turn an observed fetch into an unhandled rejection.
   });

@@ -1,6 +1,5 @@
-import { SyncPeerGraphHeldError } from './peer-graph-holds.js';
-import type { SyncFetchHoldOutcome } from './page-outcome.js';
-import { checkSyncRefusal, readSyncNotServableReply, type SyncNotServable } from '../not-servable.js';
+import { SyncPeerGraphHeldError, type trackSyncWalk } from './peer-graph-holds.js';
+import { checkSyncRefusal, readSyncNotServableReply } from '../not-servable.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 export type { SyncPageFetchOptions } from './sync-page-fetch-options.js';
 import { eligibleDurableBoundarySource, type VerifiedDurableBoundary } from '../durable-recovery-boundary-seed.js';
@@ -215,7 +214,7 @@ interface SyncPageResultFields {
  * Page completion prevents a local scheduler yield from being paired with a
  * contradictory successful completion at construction time.
  */
-export type SyncPageResult = SyncPageResultFields & SharedMemoryCompletionFields & SyncFetchHoldOutcome;
+export type SyncPageResult = SyncPageResultFields & SharedMemoryCompletionFields;
 
 export interface SyncPageProgress {
   readonly resumedFromOffset: number;
@@ -225,7 +224,7 @@ export interface SyncPageProgress {
 }
 
 function acceptedIncompletePrefixResult(
-  result: SyncPageResultFields & ({ refusal: SyncNotServable; resumeUntil?: number } | { refusal?: never; resumeUntil?: never }),
+  result: SyncPageResultFields,
 ): SyncPageResult {
   return {
     ...result, completed: false, timedOut: true,
@@ -507,7 +506,7 @@ interface FetchSyncPagesParams {
   maxAcceptedHeapBytesEstimate?: number;
   /** Soft, progress-only page boundary; never interrupts an in-flight request. */
   shouldStopAfterPage?: (progress: SyncPageProgress) => boolean;
-  beforePage?: (offset: number) => void;
+  pageHold?: ReturnType<typeof trackSyncWalk>['page'];
   onRowsAccepted?: (rows: number) => void;
   /**
    * Told as the transport writes each attempt of a page request to a stream
@@ -842,10 +841,9 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     selectPageSize: () => number,
     onRetry: (attempt: number, delay: number, error: unknown) => void,
   ): Promise<{ bytes: Uint8Array; body: string }> => {
-    params.beforePage?.(requestOffset);
     let sentAt = Date.now();
     let decodedBody: string | undefined;
-    const bytes = await sendSyncRequest({
+    const sendPage = () => sendSyncRequest({
       remotePeerId,
       // Leave part of this round for a fresh request after a stalled attempt.
       // Recompute after authentication on every retry; transport admission then
@@ -893,6 +891,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
       },
       onRetry,
     });
+    const bytes = await (params.pageHold ? params.pageHold(requestOffset, probeUntil, sendPage) : sendPage());
     if (decodedBody === undefined) {
       throw new Error('Sync response validator did not decode the accepted page');
     }
@@ -1158,7 +1157,8 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
         checkpointStore.delete(checkpointKey);
       }
     } else if (usesPageSession && responderSession && !recovery && !denied) {
-      if (resumedFromOffset > 0 && responsePages === 0 && !(err instanceof SyncPeerGraphHeldError) && !readSyncNotServableReply(err)) {
+      if (resumedFromOffset > 0 && responsePages === 0
+        && (responderSessionNeedsPriming || (!(err instanceof SyncPeerGraphHeldError) && !readSyncNotServableReply(err)))) {
         // R1 fix (2026-07-07 sync storm). This round RESUMED a saved session at
         // offset>0 and then aborted. The responder supersedes any resume whose
         // session token it no longer holds (a concurrent flow to the same
@@ -1233,9 +1233,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
         `Durable data transport interrupted after ${allQuads.length} accepted triples for "${contextGraphId}"; returning a verifiable prefix at raw offset ${offset}`,
       );
       phaseTelemetry.finish('timed_out', allQuads.length);
-      const refusal = readSyncNotServableReply(err);
       return acceptedIncompletePrefixResult({
-        ...(refusal ? { refusal, resumeUntil: probeUntil } : { refusal: undefined, resumeUntil: undefined }),
         quads: allQuads,
         ...(hasCompleteQuadRawOffsetMapping
           ? { quadRawOffsets: allQuadRawOffsets }

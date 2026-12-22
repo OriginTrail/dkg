@@ -15,10 +15,6 @@ import type { SyncRequestSigner } from './request-signing.js';
 // narrows results, so old responders ignore it and new ones honor it.
 export type SyncPhase = 'data' | 'meta' | 'snapshot' | 'catalog';
 
-// NOTE: a structurally-identical `SyncRequestEnvelope` is also declared in
-// `dkg-agent-types.ts` (used by `parseSyncRequest`'s return type and the agent
-// modules). The two MUST be kept in lockstep — adding a field here without
-// mirroring it there silently drops it on the parse/responder path.
 export interface SyncRequestEnvelope {
   contextGraphId: string;
   offset: number;
