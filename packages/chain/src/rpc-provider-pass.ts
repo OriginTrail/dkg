@@ -5,6 +5,7 @@ import { classifyRpcRetryDisposition } from './evm-adapter-rpc.js';
 export interface RpcProviderPassOptions<P, T> {
   readonly isRetryable: (error: unknown) => boolean;
   readonly isEmptyResult?: (value: T) => boolean;
+  readonly collectEmptyResults?: boolean;
   readonly onAttempt?: (attempt: P, index: number) => void;
   readonly onServed?: (attempt: P, value: T, index: number) => void;
   readonly onFailure?: (attempt: P, error: unknown, index: number) => void;
@@ -17,6 +18,7 @@ export type RpcProviderPassResult<T> =
       readonly lastError?: unknown;
       readonly empty: { readonly value: T } | null;
       readonly stopped: boolean;
+      readonly observations?: readonly T[];
     };
 
 /**
@@ -34,6 +36,7 @@ export async function runRpcProviderPass<P, T>(
   let lastError: unknown;
   let empty: { value: T } | null = null;
   let stopped = false;
+  const observations = options.collectEmptyResults ? [] as T[] : undefined;
   for (let index = 0; index < attempts.length; index += 1) {
     const attempt = attempts[index];
     const runAttempt = prepareAttempt(attempt, index);
@@ -45,6 +48,7 @@ export async function runRpcProviderPass<P, T>(
       options.onAttempt?.(attempt, index);
       const value = await runAttempt();
       if (options.isEmptyResult?.(value)) {
+        observations?.push(value);
         empty = { value };
         continue;
       }
@@ -61,6 +65,6 @@ export async function runRpcProviderPass<P, T>(
     status: 'exhausted',
     ...(lastError === undefined ? {} : { lastError }),
     empty,
-    stopped,
+    stopped, ...(observations ? { observations } : {}),
   };
 }

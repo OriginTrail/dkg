@@ -882,3 +882,86 @@ it('keeps a newer registration received while the first inventory read is runnin
     expect(pinned).toHaveBeenCalledTimes(2);
   } finally { gate.resolve(1n); await runtime.close(); await agent.stop(); }
 });
+
+it.each(['lag', 'append', 'flush', 'host'] as const)('keeps live registration progress safe through %s', async scenario => {
+  const chain = new MockChainAdapter();
+  let head = scenario === 'lag' ? 95 : scenario === 'append' ? 100 : 110;
+  Object.assign(chain, {
+    getBlockNumber: async () => head,
+    getContextGraphKCCountAtBlock: async (_id: bigint, height: number) =>
+      scenario === 'append' ? BigInt(1 + Math.floor((height - 100) / 4)) : 1n,
+  });
+  const agent = await DKGAgent.create({ name: 'LiveInventory', chainAdapter: chain, rfc64CatalogActivation: { enabled: false } });
+  const state = agent as unknown as TimerInternals;
+  const sub = { subscribed: true, syncMode: 'on-demand' as const, synced: false, lastReconciledOrdinal: 0 };
+  state.subscribedContextGraphs.clear();
+  state.subscribedContextGraphs.set('ui', sub);
+  if (scenario === 'host') {
+    state.subscribedContextGraphs.set('42', { subscribed: false, coreHosted: true, onChainId: '42', lastReconciledOrdinal: 0 });
+    vi.spyOn(agent, 'resolveCurrentNameHashContextGraphBinding').mockResolvedValue({
+      provenance: 'reverse-name-hash', onChainId: '42', nameHash: agent.contextGraphNameCommitment('ui'),
+    });
+    agent.bindSubscriptionReverseNameHashOnChainId('ui', sub, '42', agent.contextGraphNameCommitment('ui'));
+  } else Object.assign(sub, { onChainId: '42' });
+  vi.spyOn(agent, 'canReadContextGraph').mockResolvedValue(true);
+  const ordinals: string[] = [];
+  vi.spyOn(agent, 'reconcileChainOrdinal').mockImplementation(async (local, _id, ordinal, block) => {
+    ordinals.push(local + '/' + ordinal);
+    return { status: 'reconciled', blockNumber: scenario === 'flush' || scenario === 'host' ? 100 : block! };
+  });
+  const runtime = agent.ensureVmReconcileScheduling();
+  const nudge = (height: number, hash: string) => agent.handleKARegisteredNudge(
+    '42', BigInt(height), createOperationContext('system'), undefined, height, hash);
+  const tick = async () => { state.scheduleVmReconcileSweep(); await runtime.waitForIdle(); };
+  const gate = Promise.withResolvers<void>();
+  try {
+    if (scenario === 'flush') {
+      const store = (agent as unknown as { store: { flush?: (options?: { source?: string }) => Promise<void> } }).store;
+      const original = store.flush?.bind(store);
+      const started = Promise.withResolvers<void>();
+      let held = true;
+      store.flush = async options => {
+        if (held && options?.source === 'agent.vmReconcile.materialization.flush') {
+          started.resolve();
+          await gate.promise;
+          held = false;
+        }
+        await original?.(options);
+      };
+      await nudge(100, '0xaaa');
+      await started.promise;
+      const hints = (agent as unknown as { vmRegistrationHints: VmRegistrationHints }).vmRegistrationHints;
+      hints.observe('42', 100, 'ui', { kaId: 101n, blockHash: '0xbbb' });
+      gate.resolve();
+      await runtime.waitForIdle();
+      expect(sub.lastReconciledOrdinal).toBe(0);
+      expect(ordinals).toEqual(['ui/0']);
+      await tick();
+      expect(ordinals).toEqual(['ui/0', 'ui/0']);
+      expect(sub.lastReconciledOrdinal).toBe(1);
+      return;
+    }
+    await nudge(100, '0xaaa');
+    await runtime.waitForIdle();
+    if (scenario === 'host') {
+      expect(new Set(ordinals)).toEqual(new Set(['ui/0', '42/0']));
+      return;
+    }
+    expect(sub.lastReconciledOrdinal).toBe(0);
+    if (scenario === 'lag') {
+      head = 100;
+      await tick();
+      expect(sub.lastReconciledOrdinal).toBe(0);
+      head = 105;
+      await tick();
+      expect(ordinals).toEqual(['ui/0']);
+    } else {
+      for (head of [104, 108]) {
+        await nudge(head, '0x' + head);
+        await runtime.waitForIdle();
+      }
+      expect(ordinals).toEqual(['ui/0', 'ui/1', 'ui/2']);
+    }
+    expect(sub.lastReconciledOrdinal).toBe(1);
+  } finally { gate.resolve(); vi.restoreAllMocks(); await runtime.close(); await agent.stop(); }
+});

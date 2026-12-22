@@ -6,6 +6,8 @@ export type VmSweepTarget =
   | { id: string; mode: 'live'; kind: 'authoritative' | 'reverse'; onChainId: string }
   | { id: string; mode: 'live'; kind: 'unbound' };
 
+/** Rotation buckets only determine visitation order. A reverse target
+ * still requires binding verification when an explicit sweep dispatches it. */
 export function vmRotation(selected: readonly VmSweepTarget[]) {
   const bound: string[] = [], unbound: string[] = [];
   for (const { id, kind } of selected) (kind === 'unbound' ? unbound : bound).push(id);
@@ -17,17 +19,9 @@ export function vmTimerAdmission({ selected, registrations, isLifecycleCurrent }
   registrations?: import('./vm-registration-hints.js').VmRegistrationHints;
   isLifecycleCurrent: () => boolean;
 }) {
-  const liveOnly: string[] = [], discovery: string[] = [];
-  const candidates = new Map<string, string>();
-  const liveBindings = new Map<string, string>();
-  const periodic: VmSweepTarget[] = [];
-  for (const target of selected) {
-    if (target.mode === 'periodic') { periodic.push(target); continue; }
-    liveOnly.push(target.id);
-    if (target.kind === 'authoritative') liveBindings.set(target.id, target.onChainId);
-    if (target.kind === 'reverse') candidates.set(target.id, target.onChainId);
-    if (target.kind === 'unbound') discovery.push(target.id);
-  }
-  const requests = registrations?.offer({ liveOnly, discovery, liveBindings, candidates }) ?? [];
+  const live = selected.filter(target => target.mode === 'live');
+  const liveOnly = live.map(target => target.id);
+  const periodic = selected.filter(target => target.mode === 'periodic');
+  const requests = registrations?.offer(live) ?? [];
   return { ...vmRotation(periodic), liveOnly, requests, isLifecycleCurrent };
 }

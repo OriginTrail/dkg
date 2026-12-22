@@ -33,6 +33,8 @@
  */
 
 export interface CursorState {
+  /** Registration evidence belongs to the provisional completions, never the durable watermark. */
+  registration?: Readonly<{ revision: number; count: number; block?: number; hash?: string }>;
   /**
    * Contiguous watermark: ordinals `[0, watermark)` are durably promoted to
    * VM. Persisted (survives restarts) — this is `ContextGraphSub.lastReconciledOrdinal`.

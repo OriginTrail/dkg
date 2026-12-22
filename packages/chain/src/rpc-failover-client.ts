@@ -118,6 +118,7 @@ interface ProviderPassOptions<T> {
   attemptTimeoutMs: (providerCount: number) => number | undefined;
   deadlineMs?: number;
   isEmptyResult?: (value: T) => boolean;
+  validateEmptyResults?: (values: readonly T[]) => void;
   emptyResultPolicy?: 'all-empty' | 'any-empty';
   onAttempt?: (attempt: number) => void;
   onServed: (endpoint: RpcEndpoint, value: T) => void;
@@ -329,7 +330,7 @@ export class RpcFailoverClient {
         intent: skipPreferred ? 'transparentRead' : 'stickyRead',
         attemptTimeoutMs: providerCount => resolveCapMs(policy, providerCount),
         ...(opts?.deadlineMs === undefined ? {} : { deadlineMs: opts.deadlineMs }),
-        isEmptyResult: opts?.isEmptyResult as ((value: T) => boolean) | undefined,
+        isEmptyResult: opts?.isEmptyResult, validateEmptyResults: opts?.validateEmptyResults,
         onServed: endpoint => noteRpcServed(label, endpoint.rpcUrl, {
           mode: 'read',
           key: this.servedReadBucketKey(policy, skipPreferred),
@@ -840,6 +841,7 @@ export class RpcFailoverClient {
     }, {
       isRetryable: error => options.isRetryable(error),
       onAttempt: (_attempt, index) => options.onAttempt?.(index + 1),
+      collectEmptyResults: !!options.validateEmptyResults,
       isEmptyResult: (value) => {
         const empty = options.isEmptyResult?.(value) ?? false;
         // Benign emptiness neither de-prefers a backend nor emits failover.
@@ -896,7 +898,10 @@ export class RpcFailoverClient {
     }
     // Either every endpoint returned empty with no errors, or the caller's
     // `any-empty` policy accepted at least one empty response.
-    if (result.empty !== null) return result.empty.value;
+    if (result.empty !== null) {
+      if (result.observations) options.validateEmptyResults?.(result.observations);
+      return result.empty.value;
+    }
     if (result.stopped) {
       throw createRpcTimeoutError(`${label} exceeded its operation deadline`);
     }

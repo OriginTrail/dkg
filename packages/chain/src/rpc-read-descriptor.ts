@@ -47,7 +47,7 @@ export type RpcReadDescriptorInput = string | RpcReadDescriptor;
  *  hatch for callers that have not migrated to {@link RpcReadDescriptor} yet.
  *  New code should put the consumer owner beside the human label in a
  *  descriptor. `null` deliberately suppresses raw-read attribution. */
-export interface ReadOpts {
+export interface ReadOpts<T = unknown> {
   policy?: ReadPolicy;
   isRetryable?: (err: unknown) => boolean;
   /** @deprecated Use `RpcReadDescriptor.consumer`; retained for compatibility. */
@@ -73,7 +73,9 @@ export interface ReadOpts {
    * (receipt/tx/block lookups) failing over on a lagging endpoint without a thrown
    * sentinel polluting stickiness or telemetry.
    */
-  isEmptyResult?: (value: unknown) => boolean;
+  isEmptyResult?(value: T): boolean;
+  /** Validate provisional observations only if no definitive answer was available. */
+  validateEmptyResults?(values: readonly T[]): void;
   /** Retry a complete endpoint pass only when every failure was a throttle. */
   endpointSetRetry?: 'all-throttled';
   /** Cancels the active raw ethers FetchRequest for this read. */

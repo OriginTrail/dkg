@@ -3,12 +3,8 @@ import type { ContextGraphSub } from '../dkg-agent-types.js';
 import { isContextGraphSubscriptionStoredAgain } from '../context-graph-subscription-policy.js';
 import type { ContextGraphBindingState } from '../context-graph-binding-state.js';
 
-interface LiveTargets {
-  liveOnly: readonly string[];
-  liveBindings: ReadonlyMap<string, string>;
-  candidates: ReadonlyMap<string, string>;
-  discovery: readonly string[];
-}
+import type { VmSweepTarget } from './vm-reconcile-targets.js';
+type LiveTarget = Extract<VmSweepTarget, { mode: 'live' }>;
 export interface Request { key: string; discovery?: { block?: number } }
 type TargetKind = 'bound' | 'reverse';
 type Delivery = { source: 'timer' } | { source: 'event'; block?: number };
@@ -98,17 +94,22 @@ export class VmRegistrationHints {
     }
   }
 
-  offer(targets: LiveTargets): Request[] {
-    this.retain(targets.liveBindings, targets.liveOnly);
+  offer(targets: readonly LiveTarget[]): Request[] {
+    const owners = new Map<string, string>();
+    for (const target of targets) if (target.kind === 'authoritative') owners.set(target.id, target.onChainId);
+    this.retain(owners, targets.map(target => target.id));
     const work: Request[] = [];
-    for (const [kind, entries] of [['bound', targets.liveBindings], ['reverse', targets.candidates]] as const) {
-      for (const [key, id] of entries) {
-        const request = handoffRegistration(this, kind, key, id, { source: 'timer' });
+    for (const kind of ['authoritative', 'reverse'] as const) {
+      for (const target of targets) {
+        if (target.kind !== kind) continue;
+        const request = handoffRegistration(this, kind === 'authoritative' ? 'bound' : 'reverse',
+          target.id, target.onChainId, { source: 'timer' });
         if (request) work.push(request);
       }
     }
     const block = this.discoveryBlock();
-    for (const key of this.discover(targets.discovery)) work.push({ key, discovery: { block } });
+    const discovery = targets.filter(target => target.kind === 'unbound').map(target => target.id);
+    for (const key of this.discover(discovery)) work.push({ key, discovery: { block } });
     return work;
   }
 

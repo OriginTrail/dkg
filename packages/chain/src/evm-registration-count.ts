@@ -11,14 +11,13 @@ import type { RegistrationCountPolicy } from './registration-count-policy.js';
 
 type Evidence = { seen: string; covered: boolean; tip?: string };
 type Attempt = Evidence & { count: bigint };
-type Reader = (label: string, fn: (provider: JsonRpcProvider) => Promise<Attempt>, opts: ReadOpts) => Promise<Attempt>;
+type Reader = (label: string, fn: (provider: JsonRpcProvider) => Promise<Attempt>, opts: ReadOpts<Attempt>) => Promise<Attempt>;
 
 /** Prefer any provider that can verify the observed fork. Once the original
  * height has confirmation depth, an all-empty pass may instead certify a
  * replacement. A missing block, transport error or inconsistent fork cannot. */
 export async function readRegistrationCount(read: Reader, storage: Contract, id: bigint,
   blockTag: number, registration: RegistrationCountPolicy): Promise<bigint> {
-  const replacements: Attempt[] = [];
   const result = await read('getContextGraphKCCountAtBlock', async provider => {
     const header = async (height: number) => {
       const block = await provider.send('eth_getBlockByNumber', ['0x' + height.toString(16), false]);
@@ -55,16 +54,14 @@ export async function readRegistrationCount(read: Reader, storage: Contract, id:
     }
     return { ...before, count };
   }, {
-    isEmptyResult: value => {
-      const attempt = value as Attempt;
-      if (attempt.covered) return false;
-      replacements.push(attempt);
-      return true;
+    isEmptyResult: value => !value.covered,
+    validateEmptyResults: attempts => {
+      const first = attempts[0];
+      if (!first || attempts.some(v => v.seen !== first.seen || v.tip !== first.tip || v.count !== first.count)) {
+        throw new RegistrationBlockMismatch();
+      }
     },
     isRetryable: error => error instanceof RegistrationBlockMismatch || isRpcEndpointFailoverEligible(error),
   });
-  if (result.covered) return result.count;
-  if (!replacements.length || replacements.some(v =>
-    v.seen !== result.seen || v.tip !== result.tip || v.count !== result.count)) throw new RegistrationBlockMismatch();
   return result.count;
 }

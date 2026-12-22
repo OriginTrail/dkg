@@ -82,12 +82,15 @@ describe('adapter views in the background request class', () => {
     await expect(read()).resolves.toBe(2n);
   });
 
-  it('retries a disputed lower count on one canonical provider when both agree on the registration', async () => {
+  it.each(['lower', 'fork'])('retries both counts on one provider after a %s comparison', async cause => {
     const { adapter } = makeAdapter();
     Reflect.deleteProperty(adapter, 'readProvider');
     const rpc = (tip: string) => ({ send: async (_method: string, [height]: string[]) =>
       ({ hash: height === '0x64' ? '0xa' : tip }) });
-    const primary = rpc('0xb');
+    let tipReads = 0;
+    const primary = { send: async (_method: string, [height]: string[]) => ({
+      hash: height === '0x64' ? '0xa' : cause === 'fork' && ++tipReads > 1 ? '0xd' : '0xb',
+    }) };
     const backup = rpc('0xc');
     const calls: string[] = [];
     Object.assign(adapter, {
@@ -95,7 +98,7 @@ describe('adapter views in the background request class', () => {
       requireContextGraphStorage: () => ({ connect: (p: unknown) => ({
         async getContextGraphKaCount(_id: bigint, { blockTag }: { blockTag: number }) {
           calls.push((p === primary ? 'old-' : 'new-') + blockTag);
-          return p === primary && blockTag === 101 ? 2n : 1n;
+          return cause === 'lower' && p === primary && blockTag === 101 ? 2n : 1n;
         },
       }) }),
     });

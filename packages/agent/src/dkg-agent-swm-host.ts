@@ -557,7 +557,7 @@ import type { CuratorPeerIdsResolution } from './dkg-agent-lifecycle.js';
 import type {
   ContextGraphBindingTarget,
 } from './context-graph-binding-state.js';
-import { VmInventoryPass } from './internal/vm-registration-inventory.js';
+import { VmInventoryPass, snapshotVmCursor, publishVmCursor } from './internal/vm-registration-inventory.js';
 import { resolveExactBatchStreamEnabled, resolveVmReconcilerEnabled } from './sync/backpressure.js';
 import { mapWithConcurrencyDrained } from './map-with-concurrency.js';
 import { VM_RECOVERY_SYNC_PRIORITY } from './sync/catchup-policy.js';
@@ -3285,8 +3285,15 @@ export class SwmHostModeMethods extends DKGAgentBase {
     try { targetOnChain = BigInt(onChainId); } catch { targetOnChain = null; }
 
     const localCgId = targetOnChain === null ? null : this.resolveLocalCgIdByOnChainId(targetOnChain);
-    if (targetOnChain !== null && (!localCgId || this.isLiveOnlyVmTarget?.(localCgId))) {
-      this.vmRegistrationHints?.observe(String(targetOnChain), blockNumber, localCgId ?? undefined, { kaId, blockHash });
+    const reverse: string[] = [];
+    if (targetOnChain !== null) {
+      for (const [id, row] of this.subscribedContextGraphs) {
+        if (id !== localCgId && row.subscribed
+          && this.contextGraphBindingState.matchesReverseCandidate(id, row, String(targetOnChain))) reverse.push(id);
+      }
+      const live = localCgId && this.isLiveOnlyVmTarget?.(localCgId);
+      if (!localCgId || live || reverse.length) this.vmRegistrationHints?.observe(
+        String(targetOnChain), blockNumber, live ? localCgId : undefined, { kaId, blockHash });
     }
     const nudge = (kind: 'bound' | 'reverse', key: string) => {
       if (!this.vmReconcileScheduling || !isLifecycleCurrent()) return;
@@ -3296,34 +3303,10 @@ export class SwmHostModeMethods extends DKGAgentBase {
       if (request.discovery) this.vmReconcileScheduling.triggerLive(key, request.discovery);
       else this.vmReconcileScheduling.triggerLive(key);
     };
-    if (!localCgId) {
-      // Reverse candidates and unmatched registrations are scheduling hints only.
-      if (targetOnChain !== null) {
-        for (const [lcg, sub] of this.subscribedContextGraphs) {
-          if (!isLifecycleCurrent()) return null;
-          if (
-            sub.subscribed
-            && this.contextGraphBindingState.matchesReverseCandidate(
-              lcg,
-              sub,
-              targetOnChain.toString(),
-            )
-          ) {
-            // Candidate equality is only a scheduling hint. The dispatched VM
-            // target resolver re-enumerates the name hash before any chain/store
-            // use, so an appended duplicate still fails closed.
-            this.log.info(
-              ctx,
-              `Phase B: KACG nudge cg=${onChainId} ka=${kaId} -> schedule reverse-candidate revalidation for "${lcg}"`,
-            );
-            nudge('reverse', lcg);
-            return lcg;
-          }
-
-        }
-      }
-      return null;
-    }
+    // Candidate equality only schedules revalidation. Hosted namespaces cannot
+    // consume an on-demand subscription's independent retry.
+    for (const id of reverse) nudge('reverse', id);
+    if (!localCgId) return reverse[0] ?? null;
 
     const sub = this.subscribedContextGraphs.get(localCgId);
     // Populate VM for CGs we member-subscribe to OR (Phase D) public CGs this
@@ -3332,13 +3315,14 @@ export class SwmHostModeMethods extends DKGAgentBase {
     this.log.info(ctx, `Phase B: KACG nudge cg=${onChainId} ka=${kaId} -> reconcile "${localCgId}"`);
     if (this.vmReconcileScheduling && isLifecycleCurrent()) {
       signal?.throwIfAborted();
-      nudge('bound', localCgId);
+      if (reverse.length && !this.isLiveOnlyVmTarget?.(localCgId)) this.vmReconcileScheduling.triggerLive(localCgId);
+      else nudge('bound', localCgId);
       // Core-hosted rows are keyed by the SWM namespace of their ACK copies,
       // so one on-chain graph can have several; each promotes its own copies.
       for (const [otherCgId, other] of this.subscribedContextGraphs) {
         if (otherCgId === localCgId || other.coreHosted !== true) continue;
         if (other.onChainId !== targetOnChain?.toString()) continue;
-        nudge('bound', otherCgId);
+        this.vmReconcileScheduling.triggerLive(otherCgId);
       }
     }
     return localCgId;
@@ -4402,17 +4386,13 @@ export class SwmHostModeMethods extends DKGAgentBase {
       // Reconcile on a private cursor snapshot. The caller-facing abort race may
       // finish before an adapter physically settles; a stale continuation must
       // never mutate the live cursor or persist a watermark into a new binding.
-      const workingCursor: CursorState = {
-        watermark: target.cursor.watermark,
-        ahead: new Map(target.cursor.ahead),
-        scanOrdinal: target.cursor.scanOrdinal,
-      };
+      const workingCursor = snapshotVmCursor(target.cursor);
       let pendingWatermark: number | undefined;
       let result: VmReconcileEngineResult;
       let engineTimings: ReconcilePassTimings | undefined;
       const refusedReads = new VmReconcileRefusedSliceReads();
       const inventory = new VmInventoryPass({
-        live: target.cursor, working: workingCursor,
+        working: workingCursor,
         id: target.onChainCgId, localId: localCgId, chain: this.chain, hints: this.vmRegistrationHints,
         depth: DKGAgentBase.VM_RECONCILE_CONFIRMATION_DEPTH,
         fence: () => { if (!isTargetCurrent()) throw new VmReconcileQueueClosedError(); },
@@ -4442,12 +4422,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
         // the retry neither re-verifies settled ordinals nor restarts the
         // slice. The watermark and its persistence stay with a successful pass.
         if (isTargetCurrent()) {
-          for (const [heldOrdinal, observedBlock] of workingCursor.ahead) {
-            if (heldOrdinal >= target.cursor.watermark && !target.cursor.ahead.has(heldOrdinal)) {
-              target.cursor.ahead.set(heldOrdinal, observedBlock);
-            }
-          }
-          target.cursor.scanOrdinal = Math.max(target.cursor.watermark, workingCursor.scanOrdinal);
+          inventory.assertCurrent();
+          publishVmCursor(target.cursor, workingCursor, false);
         }
         throw err;
       }
@@ -4474,9 +4450,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
         watermarkMs = performance.now() - watermarkStartedAt;
         if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
       }
-      target.cursor.watermark = workingCursor.watermark;
-      target.cursor.ahead = new Map(workingCursor.ahead);
-      target.cursor.scanOrdinal = workingCursor.scanOrdinal;
+      inventory.assertCurrent();
+      publishVmCursor(target.cursor, workingCursor, true);
       const response = this.toContextGraphReconcileResult(localCgId, source, target, result);
       inventory.committed(response.status === 'current' && !result.pending);
       this.emitVmReconcileTelemetry(localCgId, target, result, response.status);
@@ -5066,6 +5041,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     );
     return {
       getKCCount: cg => execution.inventory.read(cg),
+      completionBlock: block => execution.inventory.completionBlock(block),
       getHeadBlock: async () => {
         const head = await execution.inventory.head();
         if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();

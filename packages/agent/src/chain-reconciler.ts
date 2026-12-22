@@ -129,6 +129,7 @@ export interface ChainReconcilerDeps {
    * completed ordinals are absorbed as soon as they're contiguous.
    */
   getHeadBlock: () => Promise<number | undefined>;
+  completionBlock?: (observed: number) => number;
   /**
    * Reconcile one ordinal (chain reads + active fetch + locked promotion).
    * `headBlock` is the chain head this sweep observed (or `undefined` with no
@@ -570,7 +571,7 @@ export async function reconcileContextGraph(
         // block as a self-consistent head.
         recordCompletion(
           state,
-          { ordinal, blockNumber: outcome.blockNumber },
+          { ordinal, blockNumber: deps.completionBlock?.(outcome.blockNumber) ?? outcome.blockNumber },
           headBlock ?? outcome.blockNumber,
           headBlock !== undefined ? deps.confirmationDepth : 0,
         );

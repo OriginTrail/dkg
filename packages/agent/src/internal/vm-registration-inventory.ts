@@ -67,10 +67,21 @@ export async function registrationCovered(
   return false;
 }
 
-// The in-memory completions belong to a specific registration revision.
-const heldRevision = new WeakMap<CursorState, number>();
+export function snapshotVmCursor(cursor: CursorState): CursorState {
+  return { ...cursor, ahead: new Map(cursor.ahead) };
+}
+
+export function publishVmCursor(live: CursorState, working: CursorState, committed: boolean): void {
+  if (committed) live.watermark = working.watermark;
+  // Never reintroduce provisional rows discarded by a replacement, even
+  // on rejection. Uncommitted watermark advances must be revisited instead.
+  live.ahead = new Map(working.ahead);
+  live.scanOrdinal = !committed && working.watermark > live.watermark
+    ? live.watermark : Math.max(live.watermark, working.scanOrdinal);
+  live.registration = working.registration;
+}
+
 interface InventoryContext {
-  live?: CursorState;
   working?: CursorState;
   id: bigint;
   localId: string;
@@ -86,6 +97,10 @@ interface InventoryContext {
 export class VmInventoryPass {
   private observed?: { hint: Registration; covered: boolean };
   private sampled?: number;
+  private observedAt?: number;
+
+  /** The confirmation head and the minimum date of a new completion are distinct. */
+  completionBlock(block: number): number { return Math.max(block, this.observedAt ?? 0); }
 
   constructor(private readonly context: InventoryContext) {}
 
@@ -115,12 +130,31 @@ export class VmInventoryPass {
     fence();
     this.observed = hint && hints ? { hint, covered } : undefined;
     this.assertCurrent();
-    const { live, working } = this.context;
-    if (hint && live && working && working.ahead.size && heldRevision.get(live) !== hint.revision) {
-      // A same-count reorg may replace the KA at any uncommitted ordinal.
-      // Retry only uncommitted slots and keep the durable watermark intact.
-      working.ahead.clear();
-      working.scanOrdinal = working.watermark;
+    const { working } = this.context;
+    this.observedAt = hint?.block;
+    if (hint && working) {
+      const prior = working.registration;
+      if (working.ahead.size && prior?.revision !== hint.revision) {
+        // An append can retain old confirmations only if the previous
+        // inventory is still on the canonical chain at its observed hash.
+        let append = false;
+        if (prior?.block !== undefined && prior.hash && count > prior.count && block !== undefined
+          && block > prior.block && chain.getContextGraphKCCountAtBlock) {
+          try {
+            const old = await chain.getContextGraphKCCountAtBlock(id, prior.block,
+              { mode: 'match', height: prior.block, hash: prior.hash });
+            append = old === BigInt(prior.count);
+          } catch { /* Without continuity proof, recheck uncommitted ordinals. */ }
+          fence();
+          this.assertCurrent();
+        }
+        if (!append) {
+          working.ahead.clear();
+          working.scanOrdinal = working.watermark;
+        }
+      }
+      working.registration = { revision: hint.revision, count, block,
+        hash: block === hint.block ? hint.blockHash : undefined };
     }
     hints?.recordCount(id, hint, count, block);
     return count;
@@ -137,7 +171,6 @@ export class VmInventoryPass {
     if (!this.observed) return;
     const { hints, id } = this.context;
     const { hint, covered } = this.observed;
-    if (this.context.live) heldRevision.set(this.context.live, hint.revision);
     if (current && covered) hints?.acknowledge(id, hint);
     else hints?.reoffer(id, hint, this.context.localId);
   }
