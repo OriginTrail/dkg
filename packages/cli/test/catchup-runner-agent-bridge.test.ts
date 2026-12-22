@@ -517,7 +517,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
     expect(privateMember).toHaveBeenCalledWith('cg-catalog-only');
   });
 
-  it('waits for a selected lane that becomes active a moment after the walk of a first subscribe starts', async () => {
+  it.each([false, true])('waits for activation across the first subscribe (authority briefly active=%s)', async transient => {
     // A first subscribe: the graph's public policy is accepted and its
     // definition is in, the selection that activates the lane is committed in
     // the background a moment later, and the job asks all its peers in
@@ -528,7 +528,14 @@ describe('WorkerCatchupRunner agent bridge', () => {
       lane: 'selected-public',
       active: false,
     };
+    const permission = vi.fn(() => {
+      // Return selected from the admission helper, then revoke before the bridge resumes.
+      authority.active = true;
+      queueMicrotask(() => queueMicrotask(() => { authority.active = false; }));
+      return Promise.resolve(false);
+    });
     const { agent, calls } = bridgeAgent({
+      ...(transient ? { canUseLegacySharedMemorySyncForContextGraphV1: permission } : {}),
       resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => authority,
       log: { info: vi.fn(), debug: vi.fn() },
     });
@@ -553,7 +560,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
 
     post(1, 'prepareCatchup', ['cg-first-subscribe', true]);
     expect((await answered(1)).get(1)?.error).toBeUndefined();
-    const peers = ['peer-a', 'peer-b', 'peer-c', 'peer-d'];
+    const peers = transient ? ['peer-a'] : ['peer-a', 'peer-b', 'peer-c', 'peer-d'];
     for (const [index, peerId] of peers.entries()) {
       post(10 + index, 'syncSharedMemory', [
         peerId, 'cg-first-subscribe', 2000, 'catchup-foreground', true,
@@ -562,6 +569,8 @@ describe('WorkerCatchupRunner agent bridge', () => {
     // The whole walk is under way before the authority is there. No call has
     // answered, and no peer has been asked.
     await new Promise((resolve) => setTimeout(resolve, 150));
+    if (transient) expect(permission).toHaveBeenCalledWith('cg-first-subscribe');
+    expect(calls.shared).toEqual([]);
     expect(answers().size).toBe(1);
     expect(calls.selectedShared).toHaveLength(0);
 
@@ -648,10 +657,8 @@ describe('WorkerCatchupRunner agent bridge', () => {
     let active = false;
     let resolve!: (ok: boolean) => void;
     const permission = new Promise<boolean>((done) => { resolve = done; });
-    const states: boolean[] = [];
     const { agent, calls } = bridgeAgent({
       resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => {
-        states.push(active);
         return { lane: active ? 'selected-public' : null, active };
       },
       canUseLegacySharedMemorySyncForContextGraphV1: () => {
@@ -665,16 +672,22 @@ describe('WorkerCatchupRunner agent bridge', () => {
       agent, 'syncSharedMemory', ['peer-a', 'cg-race', 2000, 'catchup-foreground', true],
     );
     expect(posted.error).toBeUndefined();
-    expect(states.slice(0, 3)).toEqual([false, false, true]);
+    expect(posted.result).toMatchObject({ kind: 'selected-shared-memory', scopeComplete: true });
     expect(calls.selectedShared).toHaveLength(1);
     expect(calls.shared).toEqual([]);
   });
 
-  it('does not enter legacy sync if authority returns during a refused lease fallback', async () => {
+  it.each([false, true])('rejects stale fallback after lease refusal (commit at dispatch=%s)', async dispatch => {
     let active = true;
     let release!: (ok: boolean) => void;
     const permission = new Promise<boolean>((done) => { release = done; });
-    const check = vi.fn(() => permission);
+    const check = vi.fn(() => {
+      if (dispatch) {
+        release(true);
+        queueMicrotask(() => queueMicrotask(() => { active = true; }));
+      }
+      return permission;
+    });
     const { agent, calls } = bridgeAgent({
       resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => ({ lane: active ? 'selected-public' : null, active }),
       canUseLegacySharedMemorySyncForContextGraphV1: check,
@@ -688,8 +701,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
       agent, 'syncSharedMemory', ['peer-a', 'cg-transition', 2000, 'catchup-foreground', true],
     );
     await vi.waitFor(() => expect(check).toHaveBeenCalledOnce());
-    active = true;
-    release(true);
+    if (!dispatch) { active = true; release(true); }
     expect((await result).result).toEqual({ kind: 'catchup-plane-not-attempted', reason: 'selected-lane-refused' });
     expect(calls.selectedShared).toHaveLength(1);
     expect(calls.shared).toEqual([]);
@@ -724,7 +736,6 @@ describe('WorkerCatchupRunner agent bridge', () => {
     expect(posted.result).toEqual({ kind: 'legacy-shared-memory-fallback', shared: {} });
     expect(calls.selectedShared).toHaveLength(1);
     expect(calls.shared).toHaveLength(1);
-    expect(selectedAuthority).toHaveBeenCalledTimes(4);
     expect(legacyAdmission).toHaveBeenCalledWith('cg-transition');
   });
 
@@ -754,7 +765,6 @@ describe('WorkerCatchupRunner agent bridge', () => {
     });
     expect(calls.selectedShared).toHaveLength(1);
     expect(calls.shared).toEqual([]);
-    expect(selectedAuthority).toHaveBeenCalledTimes(2);
     expect(legacyAdmission).not.toHaveBeenCalled();
   });
 

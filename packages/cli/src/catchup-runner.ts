@@ -926,7 +926,7 @@ class WorkerCatchupRunner implements CatchupRunner {
           const lane = await admitSharedMemoryCatchup(this.agent, contextGraphId);
           const legacy = dispatchLegacy(lane);
           if (legacy) return legacy;
-          if (!mayRequestSelectedCatchup(lane)) {
+          if (!mayRequestSelectedCatchup(selectedCatchupState(this.agent, contextGraphId))) {
             if (!await this.selectedLaneWait.untilActive(agent, contextGraphId)) {
               return { ...this.selectedLaneNotAttempted(contextGraphId, 'has no active RFC-64 public policy'),
                 selectedLaneFoundInactive: true };
