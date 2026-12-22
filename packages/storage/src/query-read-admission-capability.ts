@@ -10,40 +10,47 @@ export function asQueryReadAdmissionCapability(store: unknown): QueryReadAdmissi
       && typeof (candidate as Partial<QueryReadAdmissionCapability>).withQueryReadAdmission === 'function');
 }
 
-// A read plan can own its external concurrency slot beyond logical cancellation.
-// Only requests launched in this plan participate. Ordinary queries keep their
-// existing cancellation and store scheduling behavior.
-export const queryRetirementOwner = Symbol('queryRetirementOwner');
-type Lifetime = { readonly [queryRetirementOwner]: object };
-const plans = new AsyncLocalStorage<{ owner?: object; open: boolean; draining: Set<Promise<unknown>> }>();
+// A backend either admits the whole read with its scheduler or retains
+// only its own physical requests while the caller releases its slot.
+export const retainedReads = Symbol('retainedReads');
+type Backend = { readonly [retainedReads]: RetainedReads };
+type Scope = { open: boolean; draining: Set<Promise<unknown>> };
 
-export function retainingQueryReads(owner: object): boolean {
-  const plan = plans.getStore();
-  return plan?.open === true && plan.owner === owner;
-}
+export class RetainedReads {
+  private readonly scopes = new AsyncLocalStorage<Scope>();
 
-export function retainDetachedQuery(owner: object, request: Promise<unknown>): void {
-  const plan = plans.getStore();
-  if (!plan?.open || plan.owner !== owner) return;
-  plan.draining.add(request);
-  const done = () => { plan.draining.delete(request); };
-  void request.then(done, done);
+  /** Capture registration at dispatch. A callback escaping its plan cannot extend it. */
+  current(): ((request: Promise<unknown>) => void) | undefined {
+    const plan = this.scopes.getStore();
+    if (!plan?.open) return;
+    return request => {
+      if (!plan.open) return;
+      plan.draining.add(request);
+      const done = () => { plan.draining.delete(request); };
+      void request.then(done, done);
+    };
+  }
+
+  run<T>(work: () => Promise<T>): Promise<T> {
+    const plan = { open: true, draining: new Set<Promise<unknown>>() };
+    return this.scopes.run(plan, async () => {
+      try { return await work(); }
+      finally {
+        plan.open = false;
+        if (plan.draining.size) await Promise.allSettled(plan.draining);
+      }
+    });
+  }
 }
 
 export async function withRetainedQueryReads<T>(
   store: unknown, work: () => Promise<T>, options?: QueryOptions,
 ): Promise<T> {
-  const owner = asQueryReadAdmissionCapability(store);
-  const retirement = findTripleStoreCapability(store, (candidate): candidate is Lifetime =>
-    typeof candidate === 'object' && candidate !== null && queryRetirementOwner in candidate);
-  const plan = { owner: retirement?.[queryRetirementOwner], open: true, draining: new Set<Promise<unknown>>() };
-  return plans.run(plan, async () => {
-    try {
-      options?.signal?.throwIfAborted();
-      return await (owner ? owner.withQueryReadAdmission(work, options) : work());
-    } finally {
-      plan.open = false;
-      if (plan.draining.size) await Promise.allSettled(plan.draining);
-    }
-  });
+  options?.signal?.throwIfAborted();
+  const backend = findTripleStoreCapability(store, (x): x is Backend | QueryReadAdmissionCapability =>
+    typeof x === 'object' && x !== null && (retainedReads in x ||
+      typeof (x as Partial<QueryReadAdmissionCapability>).withQueryReadAdmission === 'function'));
+  if (!backend) return work();
+  return retainedReads in backend ? backend[retainedReads].run(work)
+    : backend.withQueryReadAdmission(work, options);
 }

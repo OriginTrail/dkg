@@ -511,7 +511,7 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
       filter,
     );
     return annotateContextGraphListRows(
-      await applyContextGraphListPrivacy(this, local, contextGraphListFilterCacheKey(filter), listingJoinStateOf(this), opts),
+      await applyContextGraphListPrivacy(this, local, contextGraphListFilterCacheKey(filter), listingJoinStateOf(this, id => this.localApprovedAgentByCG?.get(id)), opts),
       wireOnly,
       chainState,
       filter,
@@ -2545,7 +2545,7 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
       };
     }
 
-    const { annotated, complete, membershipCacheable } = await scopedCallerRows(this, listingJoinStateOf(this), contextGraphListFilterCacheKey(filter), rows, checksum, rowPrivacy, async id => {
+    const { annotated, complete, membershipCacheable } = await scopedCallerRows(this, listingJoinStateOf(this, id => this.localApprovedAgentByCG?.get(id)), contextGraphListFilterCacheKey(filter), rows, checksum, rowPrivacy, async id => {
       let usedLiveChainAuth = false;
       const read = await withBudget(
         signal => this.callerIsAllowlistedAgentParticipant(id, checksum, {

@@ -3,7 +3,7 @@ import { serializableQueryOptions } from './serializable-query-options.js';
 import { registerStoreRecoveryGeneration, storeWorkerExecutionFailure } from '../store-recovery-generation.js';
 import { runTrackedStoreWrite } from '../tracked-store-write.js';
 import { assertSubjectAndInsertPayload } from '../atomic-subject-insert.js';
-import { queryRetirementOwner, retainDetachedQuery, retainingQueryReads } from '../query-read-admission-capability.js';
+import { retainedReads, RetainedReads } from '../query-read-admission-capability.js';
 import { Worker } from 'node:worker_threads';
 import { existsSync } from 'node:fs';
 import { sep } from 'node:path';
@@ -164,7 +164,7 @@ type WorkerLifecycle =
 const TERMINAL: ReadonlySet<WorkerLifecycle> = new Set<WorkerLifecycle>(['closed', 'gave_up', 'in_memory_lost']);
 
 export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter {
-  readonly [queryRetirementOwner] = this;
+  readonly [retainedReads] = new RetainedReads();
   readonly atomicSparqlModify = true as const;
   readonly readGraphCapabilities = OXIGRAPH_WORKER_READ_GRAPH_CAPABILITIES;
   readonly graphEnumerationVisibility = storeGraphEnumerationVisibility;
@@ -570,16 +570,8 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
     return this.callWithTimeout<T>(timeoutMs, undefined, method, ...args);
   }
 
-  /**
-   * Post one op to the (live) worker and await its reply, bounding the caller's
-   * wait by `timeoutMs` (0 = wait indefinitely). The bound is per-CALLER: on
-   * timeout only a scoped admission drain may still need the late reply.
-   * Only read-only ops are ever given a non-zero
-   * timeout (see `call`), so a fired timeout is always a determinate,
-   * side-effect-free failure. If a crashed worker is being replaced, the op
-   * first parks on the respawn. The same timeout covers both recovery wait and
-   * posted work, so a backoff cannot extend the caller-visible read bound.
-   */
+  // A single deadline covers respawn and dispatch. Cancellation releases the
+  // read caller while the posted operation stays owned until reply or exit.
   private callWithTimeout<T>(
     timeoutMs: number,
     signal: AbortSignal | undefined,
@@ -684,9 +676,7 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
       // A retained plan waits for the reply or worker exit. The query
       // itself still reports its first timeout or cancellation promptly.
       let release: (() => void) | undefined;
-      if (method === 'query' && retainingQueryReads(this)) {
-        retainDetachedQuery(this, new Promise<void>(done => { release = done; }));
-      }
+      if (method === 'query') this[retainedReads].current()?.(new Promise<void>(done => { release = done; }));
       const retire = () => { this.pending.delete(id); cleanup(); release?.(); };
       const fail = (error: Error) => { retire(); reject(error); };
       const detach = (error: Error) => {

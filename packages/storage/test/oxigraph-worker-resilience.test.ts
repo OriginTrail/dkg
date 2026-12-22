@@ -1,7 +1,7 @@
-import { withRetainedQueryReads } from '../src/index.js';
-import type { Worker } from 'node:worker_threads';
 import { describe, it, expect, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { withRetainedQueryReads } from '../src/index.js';
+import type { Worker } from 'node:worker_threads';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { OxigraphWorkerStore, createTripleStore, type Quad } from '../src/index.js';

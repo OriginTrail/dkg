@@ -96,7 +96,7 @@ async function readCallerJoinState(
   owner: Parameters<typeof listingJoinStateOf>[0], approvals: Map<string, string>,
   row: { id: string; callerInvolved: boolean }, caller: string, budget: { ms: number },
 ) {
-  const listing = listingJoinStateOf(Object.assign(owner, { localApprovedAgentByCG: approvals }));
+  const listing = listingJoinStateOf(owner, id => approvals.get(id));
   const result = await listing.enrich([row], caller, budget.ms);
   return { row: result.annotated[0]!, available: result.complete };
 }
@@ -282,6 +282,27 @@ describe('a join approval whose member list is pending (#3421)', () => {
       arrange(member);
 
       await expect(answerJoinFromHeldApproval(member, CONTEXT_GRAPH, address, curator)).resolves.toBeUndefined();
+      expect(recover).not.toHaveBeenCalled();
+    });
+
+    it('forwards the request when the approved wallet changes during the metadata read', async () => {
+      const { member, address, recover } = await approvedMember();
+      const entered = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      const facts = member.getOwnCgMetaFacts.bind(member);
+      vi.spyOn(member, 'getOwnCgMetaFacts').mockImplementationOnce(async (...args) => {
+        entered.resolve();
+        await resume.promise;
+        return facts(...args);
+      });
+      const send = vi.spyOn(member, 'forwardJoinRequestOnce').mockResolvedValue({ delivered: 1, errors: [] });
+      const delegation = { agentAddress: address } as never;
+      const answer = member.forwardJoinRequest(CONTEXT_GRAPH, delegation, undefined, CURATOR_PEER);
+      await entered.promise;
+      internalsOf(member).localApprovedAgentByCG.set(CONTEXT_GRAPH, CURATOR_AGENT);
+      resume.resolve();
+      await expect(answer).resolves.toEqual({ delivered: 1, errors: [] });
+      expect(send).toHaveBeenCalledWith(CONTEXT_GRAPH, delegation, undefined, CURATOR_PEER);
       expect(recover).not.toHaveBeenCalled();
     });
 

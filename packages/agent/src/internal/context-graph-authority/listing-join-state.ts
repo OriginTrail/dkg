@@ -2,21 +2,58 @@
 
 import { StorePriorityScheduler, withRetainedQueryReads } from '@origintrail-official/dkg-storage';
 import { runBoundedOperation } from '../../bounded-operation.js';
-import { approvalCandidate, readCandidate, APPROVED_METADATA_PENDING_JOIN_STATE, joinReads, type JoinQueries, type JoinReads } from './approved-member-metadata-pending.js';
+import { approvalCandidate, readCandidate, APPROVED_METADATA_PENDING_JOIN_STATE, approvalReads, type JoinQueries, type JoinReads } from './approved-member-metadata-pending.js';
 
 type ListingRow = { readonly id: string; readonly callerInvolved?: boolean };
 type Enriched<Row> = Row & { joinState?: typeof APPROVED_METADATA_PENDING_JOIN_STATE };
 
-export class ListingJoinState {
-  private readonly slots: StorePriorityScheduler;
-  private readonly progress = new Map<string, { next: string; late?: string }>();
+type Cursor = { next: string; late?: string };
+class ListingRotation {
+  private readonly progress = new Map<string, Cursor>();
 
-  constructor(private readonly limit: number) {
+  begin<T extends { row: ListingRow }>(key: string, items: T[], queued: boolean) {
+    const prior = this.progress.get(key);
+    const start = Math.max(0, items.findIndex(({ row }) => row.id === prior?.next));
+    const work = items.slice(start).concat(items.slice(0, start));
+    this.progress.delete(key);
+    if (this.progress.size >= 64) this.progress.delete(this.progress.keys().next().value!);
+    const cursor: Cursor = { next: work[0]!.row.id, late: prior?.late };
+    this.progress.set(key, cursor);
+    let firstWave = true;
+    let admitted = 0;
+    const transition = (event: 'admit' | 'settle' | 'complete', item?: T) => {
+      if (this.progress.get(key) !== cursor) return;
+      if (event === 'complete') this.progress.delete(key);
+      else if (event === 'settle') firstWave = false;
+      else if (firstWave && item) {
+        // Give a late first start one full turn, then yield to the next row.
+        admitted++;
+        if (queued && admitted === 1 && cursor.late !== item.row.id) cursor.late = item.row.id;
+        else {
+          cursor.next = work[admitted % work.length]!.row.id;
+          cursor.late = undefined;
+        }
+      }
+    };
+    return { work, transition };
+  }
+}
+
+class ListingAdmissions {
+  readonly slots: StorePriorityScheduler;
+  readonly rotation = new ListingRotation();
+
+  constructor(readonly limit: number) {
     this.slots = new StorePriorityScheduler({
       controlId: 'listing.join-reads', maxConcurrent: limit, queueLimits: limit,
       ackReservedSlots: 0, healthReservedSlots: 0, normalReservedSlots: 0, backgroundReservedSlots: 0,
     });
   }
+
+}
+
+export class ListingJoinState {
+  constructor(limit: number, private readonly owner: JoinReads, private readonly admissions = new ListingAdmissions(limit)) {}
 
   private async process<T>(items: readonly T[], signal: AbortSignal, expired: () => boolean, read: (item: T) => Promise<void>) {
     let next = 0;
@@ -24,21 +61,17 @@ export class ListingJoinState {
       while (next < items.length && !expired()) {
         const item = items[next++]!;
         try {
-          await this.slots.run('normal', 'join-state', () => expired() ? Promise.resolve() : read(item), signal);
+          await this.admissions.slots.run('normal', 'join-state', () => expired() ? Promise.resolve() : read(item), signal);
         } catch { return; }
       }
     };
-    await Promise.all(Array.from({ length: Math.min(items.length, this.limit) }, consume));
+    await Promise.all(Array.from({ length: Math.min(items.length, this.admissions.limit) }, consume));
   }
 
-  bind(owner: JoinReads) {
-    return { enrich: <Row extends ListingRow>(rows: readonly Row[], caller: string, ms: number, scope?: string) =>
-      this.enrich(owner, rows, caller, ms, scope) };
-  }
-
-  private async enrich<Row extends ListingRow>(
-    owner: JoinReads, rows: readonly Row[], caller: string, ms: number, scope = '',
+  async enrich<Row extends ListingRow>(
+    rows: readonly Row[], caller: string, ms: number, scope = '',
   ) {
+    const { owner } = this;
     const annotated: Enriched<Row>[] = rows.slice();
     const candidates = rows.flatMap((row, index) => {
       const approved = row.callerInvolved === false && approvalCandidate(owner, row.id, caller);
@@ -48,22 +81,8 @@ export class ListingJoinState {
 
     // Rotate admission after an incomplete listing. Keep the output in input order.
     const key = caller.toLowerCase() + scope;
-    const previous = this.progress.get(key);
-    const next = previous?.next;
-    const start = Math.max(0, candidates.findIndex(({ row }) => row.id === next));
-    const work = candidates.slice(start).concat(candidates.slice(0, start));
-    // Install the owner once. A late admission from an older listing cannot reclaim this cursor.
-    this.progress.delete(key);
-    if (this.progress.size >= 64) this.progress.delete(this.progress.keys().next().value!);
-    const cursor = { next: work[0]!.row.id, late: previous?.late };
-    this.progress.set(key, cursor);
+    const { work, transition } = this.admissions.rotation.begin(key, candidates, this.admissions.slots.snapshot.normalInflight >= this.admissions.limit);
     const deadline = performance.now() + ms;
-    // Only advance for rows that actually enter the store, in the first
-    // concurrent group. One late start may keep its place for a full turn,
-    // but it must then yield to the next row even if the queue stays busy.
-    let firstWave = true;
-    let admitted = 0;
-    const queued = this.slots.snapshot.normalInflight >= this.limit;
     try {
       await runBoundedOperation(signal => {
         const expired = () => signal.aborted || performance.now() >= deadline;
@@ -72,16 +91,9 @@ export class ListingJoinState {
           try {
             const pending = await withRetainedQueryReads(owner.store, async () => {
               checkTime();
-              if (firstWave) {
-                admitted++;
-                if (queued && admitted === 1 && cursor.late !== item.row.id) cursor.late = item.row.id;
-                else {
-                  cursor.next = work[admitted % work.length]!.row.id;
-                  cursor.late = undefined;
-                }
-              }
+              transition('admit', item);
               try { return await readCandidate(owner, item.row.id, item.approved, signal, checkTime); }
-              finally { firstWave = false; }
+              finally { transition('settle'); }
             }, { signal });
             if (!expired()) item.pending = !!pending;
           } catch { /* Preserve other completed rows. */ }
@@ -94,19 +106,19 @@ export class ListingJoinState {
       if (item.pending) annotated[item.index] = { ...item.row, joinState: APPROVED_METADATA_PENDING_JOIN_STATE };
     }
     const complete = candidates.every(item => item.pending !== undefined);
-    if (complete && this.progress.get(key) === cursor) this.progress.delete(key);
+    if (complete) transition('complete');
     return { annotated, complete };
   }
 }
 
 export function listingJoinStates(limit: number) {
-  const listings = new WeakMap<JoinQueries, ReturnType<ListingJoinState['bind']>>();
-  return (owner: JoinQueries) => {
+  const listings = new WeakMap<JoinQueries, ListingAdmissions>();
+  return (owner: JoinQueries, approved: JoinReads['getApprovedAgent']) => {
     let listing = listings.get(owner);
     if (!listing) {
-      listing = new ListingJoinState(limit).bind(joinReads(owner));
+      listing = new ListingAdmissions(limit);
       listings.set(owner, listing);
     }
-    return listing;
+    return new ListingJoinState(limit, approvalReads(owner, approved), listing);
   };
 }

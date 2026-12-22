@@ -1,4 +1,4 @@
-import { queryRetirementOwner, retainDetachedQuery, retainingQueryReads } from '../query-read-admission-capability.js';
+import { retainedReads, RetainedReads } from '../query-read-admission-capability.js';
 import { graphCatalogFlightKey } from '../graph-catalog-flight-key.js';
 import { registerStoreRecoveryGeneration } from '../store-recovery-generation.js';
 import { isReadOnlyStoreOperation } from '../store-operation-outcome.js';
@@ -223,7 +223,7 @@ export interface SparqlHttpStoreOptions {
 }
 
 export class SparqlHttpStore implements TripleStore, BoundedQueryResponseCapability, ReadGraphCapableAdapter {
-  readonly [queryRetirementOwner] = this;
+  readonly [retainedReads] = new RetainedReads();
   readonly queryResponseLimitMode = 'pre-materialization' as const;
   readonly writeRevisionCoverage = 'process-local' as const;
   readonly graphEnumerationVisibility = storeGraphEnumerationVisibility;
@@ -564,10 +564,11 @@ export class SparqlHttpStore implements TripleStore, BoundedQueryResponseCapabil
     // read and thrown away up to a small budget (a short answer shows the server
     // finished; a long one is streaming, so it is cancelled and its recovery
     // stays retained), see `relayAnswer`.
+    const retain = this[retainedReads].current();
     const detach = policy.kind === 'detach-on-caller-abort'
       // A retained listing also owns generic requests through the HTTP
       // answer or transport deadline. Only managed stores can be restarted.
-      && (recoveryToken !== null || retainingQueryReads(this))
+      && (recoveryToken !== null || retain)
       && policy.work.callerSignal !== undefined
       ? { work: policy.work, callerSignal: policy.work.callerSignal }
       : undefined;
@@ -633,7 +634,7 @@ export class SparqlHttpStore implements TripleStore, BoundedQueryResponseCapabil
       // physical settlement, including the response drain. Ordinary reads
       // continue to return promptly on cancellation.
       detachedRequest = detach.work.runDetached(request);
-      retainDetachedQuery(this, detachedRequest);
+      retain?.(detachedRequest);
       return await raceCallerAbandon(
         detachedRequest,
         detach.callerSignal,
