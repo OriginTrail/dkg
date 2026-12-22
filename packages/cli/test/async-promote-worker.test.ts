@@ -1860,6 +1860,29 @@ describe('createPromoteWorkerSupervisor', () => {
       }
     }
 
+    it('reports a queued record excluded by a conflicting index without claiming it', async () => {
+      const id = await queue.enqueue(makeRequest('disputed-queued'));
+      const subject = jobSubject(id);
+      const graph = DEFAULT_PROMOTE_CONTROL_GRAPH_URI;
+      await store.insert([{ subject, graph, predicate: PROMOTE_STATE, object: '"failed"' }]);
+      const states = async () => expectBindings(await store.query(`SELECT ?state WHERE { GRAPH <${graph}> {
+        <${subject}> <${PROMOTE_STATE}> ?state } } ORDER BY ?state`));
+      const before = await states();
+      expect(before).toHaveLength(2);
+      const sup = createPromoteWorkerSupervisor({
+        agent: makeAgentStub(async () => ({ promotedCount: 0 })),
+        workerConcurrency: 1, pollIntervalMs: 20, postCommitRecoveryIntervalMs: 0,
+        heartbeatIntervalMs: 0, log: message => logs.push(message), workerIdPrefix: 'test',
+      });
+      try {
+        await sup.start();
+        await waitFor(() => logs.some(m => m.includes('claimNext: manual inspection required')
+          && m.includes(subject) && m.includes('conflicting-states')), 'disputed queued job');
+        expect(await states()).toEqual(before);
+        expect(await queue.getStatus(id)).toMatchObject({ state: 'queued' });
+      } finally { await sup.stop(); }
+    });
+
     it('reports an untouched disputed record at startup and skips it during periodic recovery', async () => {
       const disputed = await seedPostCommitFailure('disputed');
       const subject = jobSubject(disputed);

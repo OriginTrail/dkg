@@ -47,7 +47,7 @@ import {
   type PromoteListFilter,
   type PromoteListPageRequest,
   type PromotePostCommitRecoveryEvent,
-  type PromoteRecoverySummary,
+  type PromoteRecoverySummary, type PromoteWorkScheduler,
   type PromoteRequest,
   type PromoteResult,
   type PromoteSelector,
@@ -101,9 +101,8 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
   private readonly idGenerator: () => string;
   private readonly claimTokenGenerator: () => string;
   private readonly backoff: (attemptCount: number) => number;
-  private workScheduler?: { onWorkAvailable(): void };
+  private workScheduler?: PromoteWorkScheduler;
   private paused = false;
-  private nextIdleClaimAt = 0;
   private graphEnsured = false;
   private readonly leases: PromoteLeaseSchedule;
   private readonly admissions: PromoteAdmissionCoordinator;
@@ -334,8 +333,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
       if (this.paused) return null;
 
       const now = this.now();
-      const idle = !!this.workScheduler && now < this.nextIdleClaimAt;
-      const snapshot = await this.leases.claimSnapshot(now, this.recovery, idle);
+      const snapshot = await this.leases.claimSnapshot(now, this.recovery, this.workScheduler);
       if (!snapshot) return null;
       const { jobs, holders } = snapshot;
       const candidates = jobs.filter((j) => {
@@ -355,10 +353,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
         !holders.some((active) => active.jobId !== candidate.jobId && this.jobsShareClaimLane(active, candidate)),
       );
       if (eligible.length === 0) {
-        // A hint only: bounded polling discovers out-of-process writes, while
-        // local writes clear it. Never sleep past a known retry or lease expiry.
-        this.nextIdleClaimAt = jobs.reduce((deadline, { attempt: { nextRetryAt } }) =>
-          nextRetryAt !== undefined && nextRetryAt > now ? Math.min(deadline, nextRetryAt) : deadline, now + 1_000);
+        this.leases.noteIdle(now, jobs);
         return null;
       }
 
@@ -537,8 +532,8 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
   }
 
   readonly workScheduling = {
-    attachScheduler: (scheduler: { onWorkAvailable(): void }): (() => void) => {
-      this.nextIdleClaimAt = 0;
+    attachScheduler: (scheduler: PromoteWorkScheduler): (() => void) => {
+      this.leases.wake();
       this.workScheduler = scheduler;
       return () => {
         if (this.workScheduler === scheduler) this.workScheduler = undefined;
@@ -553,7 +548,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
   // Internals
 
   private notifyWorkAvailable(): void {
-    this.nextIdleClaimAt = 0;
+    this.leases.wake();
     try {
       // Detached worker wakes inherit neither caller priority nor HTTP diagnostic context.
       withoutShareStoreHold(() =>
@@ -645,8 +640,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
   }
 
   private async writeJobWithEvidence(job: PromoteJob, durability: PromoteJobWriteDurability = 'flush'): Promise<PromotePersistenceResult> {
-    this.nextIdleClaimAt = 0;
-    this.leases.invalidate();
+    this.leases.wake();
     this.admissions.invalidate(job.jobId);
     const result = await persistPromoteJobWithEvidence(this.store, this.graphUri, job, durability);
     if (result.ok) this.admissions.observe(job);

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { jobSubject, literal, parseJobPayload } from './async-promote-queue-utils.js';
+import { jobSubject, literal, classifyJobPayload, knownPromoteJob } from './async-promote-queue-utils.js';
 import type { PromoteJob, PromoteRecordInspection } from './async-promote-queue-types.js';
 
 interface RecordTerms { states: Set<string>; payloads: Set<string> }
@@ -18,25 +18,31 @@ export function promoteRecordTerms(rows: readonly Record<string, string>[], scop
   return subjects;
 }
 
-/** Both policies require a single payload owned by this subject and a matching singleton index. */
-export function recordMatches(record: RecordTerms, subject: string, job: { jobId: string; state: string },
-  matches: (term: string, state: string) => boolean): boolean {
-  return record.payloads.size === 1 && subject === jobSubject(job.jobId)
-    && record.states.size === 1 && matches([...record.states][0]!, job.state);
+function stateMatches(term: string | undefined, state: string, policy: 'worker' | 'retention') {
+  if (policy === 'worker') return term === state || term === literal(state);
+  if (!term) return false;
+  try { return JSON.parse(term) === state; } catch { return false; }
 }
 
-export function workerRecord(subject: string, record: RecordTerms) {
-  const parsed = [...record.payloads].map(parseJobPayload).filter((job): job is PromoteJob => !!job);
+// Preserve unrecognized state strings for retention. Only known jobs may
+// reserve a worker lane or be replayed. No consumer chooses a sibling payload.
+export function assessPromoteRecord(subject: string, record: RecordTerms, policy: 'worker' | 'retention') {
+  const payloads = [...record.payloads].map(classifyJobPayload);
+  const single = payloads.length === 1 && payloads[0]?.kind === 'job' ? payloads[0].job : undefined;
+  const term = record.states.size === 1 ? [...record.states][0] : undefined;
+  const matches = !!single && subject === jobSubject(single.jobId) &&
+    stateMatches(term, single.state, policy);
+  const parsed = payloads.map(knownPromoteJob).filter((job): job is PromoteJob => !!job);
   const job = parsed[0];
   const running = record.states.has('running') || record.states.has(literal('running'))
     || parsed.some(item => item.state === 'running');
   const holders = running ? parsed : [];
-  if (job && recordMatches(record, subject, job, (term, state) => term === state || term === literal(state))) {
-    return { holders, job };
+  if (job && matches) {
+    return { holders, job, single, matches };
   }
   const reason: PromoteRecordInspection['reason'] = record.states.size > 1 ? 'conflicting-states'
     : record.payloads.size > 1 ? 'conflicting-payloads'
     : !job ? 'unreadable-payload'
     : subject !== jobSubject(job.jobId) ? 'subject-mismatch' : 'state-mismatch';
-  return { holders, inspection: running ? { subject, reason } : undefined };
+  return { holders, single, matches, inspection: { subject, reason } };
 }

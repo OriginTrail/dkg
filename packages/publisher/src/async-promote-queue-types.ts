@@ -255,6 +255,11 @@ export interface PromoteRecordInspection {
   reason: 'conflicting-states' | 'conflicting-payloads' | 'unreadable-payload' | 'subject-mismatch' | 'state-mismatch';
 }
 
+export interface PromoteWorkScheduler {
+  onWorkAvailable(): void;
+  onInspectionRequired?(record: PromoteRecordInspection): void;
+}
+
 export interface PromoteRecoverySummary {
   inspection?: PromoteRecordInspection[];
   reclaimed: number;
@@ -346,7 +351,7 @@ export interface AsyncPromoteQueue {
    * cross-process writes and retry deadlines.
    */
   readonly workScheduling?: {
-    attachScheduler(scheduler: { onWorkAvailable(): void }): () => void;
+    attachScheduler(scheduler: PromoteWorkScheduler): () => void;
   };
 }
 

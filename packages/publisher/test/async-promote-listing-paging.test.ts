@@ -23,7 +23,7 @@ import {
   PromoteJobConflictError, type AsyncPromoteQueueConfig, type PromoteJob, type PromoteJobPage, type PromoteJobState, type PromoteListFilter,
 } from '../src/async-promote-queue-types.js';
 import {
-  DEFAULT_PROMOTE_CONTROL_GRAPH_URI, PROMOTE_ENQUEUED_AT, PROMOTE_STATE, comparePromoteJobs, integer, jobSubject, serializeJobRecord, uniquenessLookupKeys,
+  DEFAULT_PROMOTE_CONTROL_GRAPH_URI, PROMOTE_ENQUEUED_AT, PROMOTE_STATE, PROMOTE_PAYLOAD, expectBindings, comparePromoteJobs, integer, jobSubject, serializeJobRecord, uniquenessLookupKeys,
 } from '../src/async-promote-queue-utils.js';
 import { isAutomaticallyRecoverablePostCommitFailure, promoteFailureTransition } from '../src/async-promote-recovery-policy.js';
 import { POST_COMMIT_MARKERS } from '../src/promote-post-commit-sweep.js';
@@ -950,6 +950,27 @@ describe('the post-commit sweep reads only its candidates and decides them as be
       expect(await queue.recoverPostCommitFailures()).toEqual([{ jobId: 'Y', action: 'requeued', attempt: 1, maxAttempts: 3, nextRetryAt: now + 1_000 }]);
       expect(await storedAs(store, 'X')).toEqual(shareRow(specs[0]!));
       expect(await storedAs(store, 'Y')).toMatchObject({ state: 'failed_retrying' });
+    });
+
+    it('skips a second payload inserted between discovery and replay without rewriting either binding', async () => {
+      const raw = openStore();
+      const graph = DEFAULT_PROMOTE_CONTROL_GRAPH_URI;
+      const subject = jobSubject('disputed');
+      const bindings = async () => expectBindings(await raw.query(`SELECT ?p ?o WHERE { GRAPH <${graph}> {
+        <${subject}> ?p ?o } } ORDER BY ?p ?o`));
+      let before: Awaited<ReturnType<typeof bindings>> = [];
+      const tapped = tapStore(raw, { before: async call => {
+        if (call.source !== 'publisher.asyncPromote.recoverPostCommit.payloads' || before.length) return;
+        const other = shareRow(failed('disputed', 3, { name: 'alternate' }));
+        await raw.insert(serializeJobRecord(other, graph).jobQuads.filter(q => q.predicate === PROMOTE_PAYLOAD));
+        before = await bindings();
+      } });
+      await seedShareRows(tapped.store, [failed('disputed', 1, { name: 'original' }), failed('valid', 2)]);
+      const { queue, setNow } = queueOver(tapped.store);
+      setNow(NOW + 5_000);
+      expect((await queue.recoverPostCommitFailures()).map(event => event.jobId)).toEqual(['valid']);
+      expect(before.filter(row => row.p === PROMOTE_PAYLOAD)).toHaveLength(2);
+      expect(await bindings()).toEqual(before);
     });
 
     it('judges a candidate on the row as it is when its turn comes: one that left the failed state since it was found is not touched', async () => {

@@ -786,6 +786,7 @@ export function createPromoteWorkerSupervisor(config: PromoteWorkerConfig): Prom
         if (supportsWorkWake) {
           detachWorkScheduler = config.agent.promoteQueue.workScheduling!.attachScheduler({
             onWorkAvailable: requestWake,
+            onInspectionRequired: record => log(`claimNext: manual inspection required ${JSON.stringify(record)}`),
           });
         }
         pollTimer = setInterval(requestWake, pollIntervalMs);

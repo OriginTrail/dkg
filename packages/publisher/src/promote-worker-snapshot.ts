@@ -1,5 +1,5 @@
 import { controlStoreOptions, type TripleStore } from '@origintrail-official/dkg-storage';
-import { promoteRecordTerms, workerRecord } from './promote-records.js';
+import { promoteRecordTerms, assessPromoteRecord } from './promote-records.js';
 import type { PromoteJob, PromoteRecordInspection } from './async-promote-queue-types.js';
 import { ACTIVE_PROMOTE_STATES, PROMOTE_PAYLOAD, PROMOTE_STATE, comparePromoteJobs,
   expectBindings, literal, jobSubject } from './async-promote-queue-utils.js';
@@ -22,7 +22,7 @@ export async function readWorkerSnapshot(store: TripleStore, graphUri: string, s
   const holders: PromoteJob[] = [];
   const recoverable: PromoteJob[] = [];
   for (const [subject, record] of subjects) {
-    const assessed = workerRecord(subject, record);
+    const assessed = assessPromoteRecord(subject, record, 'worker');
     holders.push(...assessed.holders);
     if (assessed.inspection) inspection.push(assessed.inspection);
     if (!assessed.job) continue;
@@ -46,7 +46,7 @@ export async function readConsistentFailures(store: TripleStore, graph: string, 
   const jobs: PromoteJob[] = [];
   for (const subject of subjects) {
     const record = records.get(subject);
-    const job = record && workerRecord(subject, record).job;
+    const job = record && assessPromoteRecord(subject, record, 'worker').job;
     if (job?.state === 'failed') jobs.push(job);
   }
   return jobs;

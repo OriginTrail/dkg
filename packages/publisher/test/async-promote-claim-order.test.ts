@@ -312,6 +312,40 @@ describe('claimNext store sequence', () => {
     ]);
   });
 
+  it('does not let a second store replace the first store’s idle lease deadline at the same revision', async () => {
+    const early = await seeded([{ id: 'first', state: 'running', leaseExpiresAt: NOW + 50 }]);
+    const late = await seeded([{ id: 'second', state: 'running', leaseExpiresAt: NOW + 900 }]);
+    for (const { queue } of [early, late]) {
+      queue.workScheduling.attachScheduler({ onWorkAvailable() {} });
+      expect(await queue.claimNext('watcher')).toBeNull();
+    }
+    const revision = early.inner.getWriteRevision(DEFAULT_PROMOTE_CONTROL_GRAPH_URI);
+    expect(revision.stable).toBe(true);
+    expect(late.inner.getWriteRevision(DEFAULT_PROMOTE_CONTROL_GRAPH_URI)).toEqual(revision);
+    early.setNow(NOW + 50);
+    expect(await early.queue.claimNext('first-worker')).toMatchObject({
+      jobId: 'first', state: 'running', lease: { workerId: 'first-worker' },
+    });
+    late.setNow(NOW + 50);
+    expect(await late.queue.claimNext('late-worker')).toBeNull();
+  });
+
+  it.each([false, true])('bounds idle process-local queries and respects lease deadlines, lease=%s', async lease => {
+    const { inner, recorder } = await seeded(lease ? [{ id: 'early', state: 'running', leaseExpiresAt: NOW + 500 }] : []);
+    Object.defineProperty(inner, 'writeRevisionCoverage', { value: 'process-local' });
+    let now = NOW;
+    const reader = new TripleStoreAsyncPromoteQueue(recorder.store, { now: () => now });
+    reader.workScheduling.attachScheduler({ onWorkAvailable() {} });
+    await reader.claimNext('worker');
+    const before = recorder.calls.length;
+    const deadline = NOW + (lease ? 500 : 1000);
+    for (now += 100; now < deadline; now += 100) expect(await reader.claimNext('worker')).toBeNull();
+    expect(recorder.calls).toHaveLength(before);
+    const claimed = await recorder.mark('claim', () => reader.claimNext('worker'));
+    expect(claimed?.jobId).toBe(lease ? 'early' : undefined);
+    expect(recorder.calls[before]?.source).toBe('publisher.asyncPromote.recoverExpired');
+  });
+
   it('keeps independent stores warm for the same control graph', async () => {
     const stores = [await seeded([]), await seeded([])];
     for (const { queue } of stores) await queue.claimNext('worker');

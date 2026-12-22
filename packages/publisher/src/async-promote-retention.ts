@@ -1,4 +1,4 @@
-import { promoteRecordTerms, recordMatches } from './promote-records.js';
+import { promoteRecordTerms, assessPromoteRecord } from './promote-records.js';
 /**
  * Retention of terminal async-promote (share) jobs: the core (OT-RFC-73 P10a, D-6, AC7).
  *
@@ -41,7 +41,7 @@ import { controlStoreOptions, deleteByPatternWithoutCount, type TripleStore } fr
 import type { PromoteAdmissionCoordinator } from './promote-admission.js';
 import { withPromoteControlLock } from './promote-control-lock.js';
 import { isSafeJobId } from './job-id.js';
-import { DEFAULT_PROMOTE_CONTROL_GRAPH_URI, classifyJobPayload, expectBindings, jobSubject } from './async-promote-queue-utils.js';
+import { DEFAULT_PROMOTE_CONTROL_GRAPH_URI, expectBindings, jobSubject } from './async-promote-queue-utils.js';
 import {
   keepPromoteRetention, type KeptPromoteRetentionDecision, SHARE_RETENTION_MODES, SHARE_RETENTION_WINDOW_MS, decidePromoteRetention, emptyClassCounts, emptyKeptCounts,
   type PromoteRetentionJobClass, type PromoteRetentionKeepReason, type PromoteRetentionPolicy, type ShareRetentionMode,
@@ -214,7 +214,6 @@ function resolveConfig(config: ShareRetentionConfig): ResolvedConfig {
 
 const logger = lazyRetentionLogger('AsyncPromoteRetention');
 
-const termString = (term: string | undefined): string | undefined => { try { const v: unknown = JSON.parse(String(term)); return typeof v === 'string' ? v : undefined; } catch { return undefined; } };
 
 interface PassTally {
   /**
@@ -378,17 +377,17 @@ class ShareRetentionImpl implements ShareRetention {
         for (const c of slice) {
           const record = records.get(c.iri);
           if (!record?.payloads.size) { this.keep(b, c, keepPromoteRetention('vanished')); continue; }
-          const parsed = record.payloads.size === 1 ? classifyJobPayload([...record.payloads][0]!) : undefined;
-          if (parsed?.kind !== 'job' || parsed.job.jobId !== c.jobId || !Number.isFinite(parsed.job.updatedAt)) { this.keep(b, c, keepPromoteRetention('unreadable')); continue; }
-          if (!recordMatches(record, c.iri, parsed.job, (term, state) => termString(term) === state)) { this.keep(b, c, keepPromoteRetention('index_mismatch')); continue; }
+          const { single: job, matches } = assessPromoteRecord(c.iri, record, 'retention');
+          if (!job || job.jobId !== c.jobId || !Number.isFinite(job.updatedAt)) { this.keep(b, c, keepPromoteRetention('unreadable')); continue; }
+          if (!matches) { this.keep(b, c, keepPromoteRetention('index_mismatch')); continue; }
           let decision;
-          try { decision = decidePromoteRetention(parsed.job, now, this.cfg.policy, id => admissions.hasPendingJob(id)); }
+          try { decision = decidePromoteRetention(job, now, this.cfg.policy, id => admissions.hasPendingJob(id)); }
           catch { this.keep(b, c, keepPromoteRetention('unreadable')); continue; }
           if (!decision.delete) {
             this.keep(b, c, decision);
             continue;
           }
-          doomed.push({ row: c, entry: { jobId: c.jobId, jobClass: decision.jobClass, state: parsed.job.state, updatedAt: parsed.job.updatedAt, ageMs: now - parsed.job.updatedAt } });
+          doomed.push({ row: c, entry: { jobId: c.jobId, jobClass: decision.jobClass, state: job.state, updatedAt: job.updatedAt, ageMs: now - job.updatedAt } });
         }
 
         if (this.mode !== 'delete') {

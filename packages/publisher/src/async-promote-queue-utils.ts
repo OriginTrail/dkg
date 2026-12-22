@@ -360,7 +360,10 @@ export function classifyJobPayload(binding: string | undefined): PromoteJobParse
  * skip such rows rather than crashing.
  */
 export function parseJobPayload(binding: string | undefined): PromoteJob | null {
-  const result = classifyJobPayload(binding);
+  return knownPromoteJob(classifyJobPayload(binding));
+}
+
+export function knownPromoteJob(result: PromoteJobParseResult): PromoteJob | null {
   if (result.kind !== 'job') return null;
   // Re-apply the enum drop classifyJobPayload defers: a well-formed job whose state string is
   // not a recognized value is skipped by the list/read/conflict paths. The cast is honest only
