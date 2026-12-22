@@ -70,6 +70,15 @@ const STREAM_KEEP_ALIVE_MS = 1_000;
  * about 410 bytes of heap a row. Past it the read waits for the copy.
  */
 const STREAM_KEEP_ALIVE_ROWS = 180_000;
+/**
+ * The most heap the rows a streamed read holds may take while it reads ahead of the copy, as {@link tripleHeapBytes}
+ * estimates it: the next window it reads before the copy asks, and the keep-alive's batches. Past it the read waits for
+ * the copy, which still reads the window it asks for whole. Rows of a few hundred characters reach
+ * {@link STREAM_KEEP_ALIVE_ROWS} first; wider rows reach this, so the read waits sooner.
+ */
+const STREAM_AHEAD_BYTES = 128 * 1024 * 1024;
+/** The heap a triple the read holds takes besides its characters: the array, and the headers of its three strings. */
+const TRIPLE_HEAP_OVERHEAD = 200;
 
 /** What a copy in windows works with: the job's store and read graph, and how it sends a copy. */
 export interface MemberWindowCopyContext {
@@ -301,9 +310,11 @@ export class MemberWindowCopy extends WindowKeysCopy {
  * copy works on a window, or waits for the lock between two, the read goes on
  * taking a batch of rows every {@link STREAM_KEEP_ALIVE_MS}, which reads the
  * answer on so the store sends again, until it holds
- * {@link STREAM_KEEP_ALIVE_ROWS} rows beyond a window ({@link StreamWindows}).
- * A copy that waits longer than those reads last, about three minutes, can
- * still lose its read. The copy then reads the graph again, and leaves out
+ * {@link STREAM_KEEP_ALIVE_ROWS} rows beyond a window, or rows of
+ * {@link STREAM_AHEAD_BYTES} of heap ({@link StreamWindows}). A copy that
+ * waits longer than those reads last, at most about three minutes and less
+ * for wide rows or once earlier waits have filled that room, can still lose
+ * its read. The copy then reads the graph again, and leaves out
  * each part of a window whose triples the read graph holds already, until it
  * reaches triples it has not copied. After {@link STREAM_BREAKS} breaks with
  * no copy sent between, the job fails.
@@ -414,11 +425,13 @@ class StreamBrokeOff extends Error {
 
 /**
  * How a streamed read held back for the copy goes on reading: one more batch every `intervalMs`, while it holds fewer
- * than `rows` rows beyond a window. `rows: 0` turns it off.
+ * than `rows` rows beyond a window and rows of less than `bytes` of heap in all ({@link STREAM_AHEAD_BYTES} where it is
+ * left out). `rows: 0` turns it off.
  */
 export interface StreamKeepAlive {
   readonly intervalMs: number;
   readonly rows: number;
+  readonly bytes?: number;
 }
 
 /**
@@ -435,10 +448,21 @@ export interface StreamKeepAlive {
  * (`../sparql-json-select-stream.ts`), so the batches the read takes pull the
  * answer on through the connection, and the store can send again.
  *
+ * What the read takes before the copy asks for it, the next window included,
+ * also stops at `keepAlive.bytes` of heap, by default 128 MiB as
+ * {@link tripleHeapBytes} estimates it: rows with wide literals reach it long
+ * before the row cap. A take that waits for its window reads on past it until
+ * the window is whole. Room ahead comes back only as the copy takes windows:
+ * a copy that takes rows more slowly than the keep-alive reads them, over many
+ * windows, fills the room, and the read then waits, and can lose its
+ * connection, as without the keep-alive.
+ *
  * @internal Exported for tests; not part of the package's supported API.
  */
 export class StreamWindows {
   private readonly waiting: MemberTriple[] = [];
+  /** The heap the rows in {@link waiting} take, as {@link tripleHeapBytes} estimates it. */
+  private waitingBytes = 0;
   /** The triples handed out in windows so far. */
   private handed = 0;
   private ended = false;
@@ -475,6 +499,7 @@ export class StreamWindows {
     }
     if (this.failure !== undefined) throw new StreamBrokeOff(this.failure.error);
     const triples = this.waiting.splice(0, this.size);
+    for (const triple of triples) this.waitingBytes -= tripleHeapBytes(triple);
     const from = this.handed;
     this.handed += triples.length;
     // A read held back at the cap goes on once the copy has taken rows.
@@ -489,19 +514,29 @@ export class StreamWindows {
   }
 
   private receive(rows: ReadonlyArray<Record<string, string>>): Promise<void> {
-    for (const row of rows) this.waiting.push(tripleOf(row));
+    for (const row of rows) {
+      const triple = tripleOf(row);
+      this.waiting.push(triple);
+      this.waitingBytes += tripleHeapBytes(triple);
+    }
+    // A take that waits reads its window whole; ahead of the copy, the read stays within the bytes.
+    const asked = this.wakeTaker !== undefined;
     this.wakeTaker?.();
-    if (this.waiting.length <= this.size) return Promise.resolve();
+    if (this.waiting.length <= this.size && (asked || this.waitingBytes < this.aheadBytes)) return Promise.resolve();
     return new Promise((resolve) => {
       this.wakeReader = resolve;
       this.keepReading();
     });
   }
 
-  /** Where the read is held back, below the cap, and no wait is set: let it take one more batch after the interval. */
+  private get aheadBytes(): number {
+    return this.keepAlive.bytes ?? STREAM_AHEAD_BYTES;
+  }
+
+  /** Where the read is held back, below both caps, and no wait is set: let it take one more batch after the interval. */
   private keepReading(): void {
     if (this.wakeReader === undefined || this.keepingAlive !== undefined || this.ended || this.cancelled) return;
-    if (Math.max(0, this.waiting.length - this.size) >= this.keepAlive.rows) return;
+    if (Math.max(0, this.waiting.length - this.size) >= this.keepAlive.rows || this.waitingBytes >= this.aheadBytes) return;
     this.keepingAlive = setTimeout(() => {
       this.keepingAlive = undefined;
       this.resumeReader();
@@ -545,6 +580,16 @@ function tripleOf(row: Readonly<Record<string, string>>): MemberTriple {
   const { s, p, o } = row;
   if (s === undefined || p === undefined || o === undefined) throw new Error('A read-graph copy read a triple without a term');
   return [s, p, o] as const;
+}
+
+/**
+ * The heap a triple takes as a streamed read holds it, estimated from above: two bytes a character, as a string with a
+ * character past Latin-1 takes, where most text takes one.
+ *
+ * @internal Exported for tests; not part of the package's supported API.
+ */
+export function tripleHeapBytes([s, p, o]: MemberTriple): number {
+  return TRIPLE_HEAP_OVERHEAD + 2 * (s.length + p.length + o.length);
 }
 
 /** Take out of `done` each key after its first `size`, in the order they went in. */

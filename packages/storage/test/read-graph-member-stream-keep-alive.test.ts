@@ -5,13 +5,14 @@ import { MemoryLayer, readGraphIri, readScope } from '@origintrail-official/dkg-
 import { openBlazegraphSelectStream } from '../src/adapters/blazegraph-select-stream.js';
 import type { ReadGraphStreamingAdapter, SelectRowStream } from '../src/read-graph/adapter-contract.js';
 import { ReadGraphBuildTrace } from '../src/read-graph/build-trace.js';
-import { MemberStreamCopy, StreamWindows, type MemberWindowCopyContext, type StreamKeepAlive } from '../src/read-graph/member-window-copy.js';
+import { MemberStreamCopy, StreamWindows, tripleHeapBytes, type MemberWindowCopyContext, type StreamKeepAlive } from '../src/read-graph/member-window-copy.js';
 import type { MemberTriple } from '../src/read-graph/member-windows.js';
 import type { QueryResult, TripleStore } from '../src/triple-store.js';
 
 type StreamWindow = Awaited<ReturnType<StreamWindows['take']>>;
 
-const row = (i: number) => ({ s: `urn:s${i}`, p: 'urn:p', o: `"${i}"` });
+/** A row; with a `filler`, a wide literal, distinct in each row. */
+const row = (i: number, filler = '') => ({ s: `urn:s${i}`, p: 'urn:p', o: filler === '' ? `"${i}"` : `"${i}-${filler}"` });
 const triple = (i: number): MemberTriple => [`urn:s${i}`, 'urn:p', `"${i}"`];
 const triples = (from: number, to: number) => Array.from({ length: to - from }, (_, i) => triple(from + i));
 /** A batch every 5 s, as by default, with a cap the tests reach; and no keep-alive. */
@@ -30,17 +31,19 @@ async function waits(count: number, ms = 5_000): Promise<void> {
 
 /**
  * A streamed read of `total` rows in the store's order, handed over in batches of the size asked, or of `batch`, as the
- * consumer takes them. With `breakAt` it breaks off there, as a store that closed the connection.
+ * consumer takes them. With `breakAt` it breaks off there, as a store that closed the connection; with `width`, each
+ * literal is that many characters wider.
  */
-function fakeRead(total: number, { batch, breakAt }: { batch?: number; breakAt?: number } = {}) {
+function fakeRead(total: number, { batch, breakAt, width = 0 }: { batch?: number; breakAt?: number; width?: number } = {}) {
   const seen = { rows: 0, batches: 0, cancelled: false, ended: false };
+  const filler = 'x'.repeat(width);
   const stream: SelectRowStream = {
     async read(size, consume) {
       try {
         const step = batch ?? size;
         for (let at = 0; at < total && !seen.cancelled; at += step) {
           if (breakAt !== undefined && at >= breakAt) throw new TypeError('terminated', { cause: new Error('other side closed') });
-          const rows = Array.from({ length: Math.min(step, total - at) }, (_, i) => row(at + i));
+          const rows = Array.from({ length: Math.min(step, total - at) }, (_, i) => row(at + i, filler));
           seen.rows += rows.length;
           seen.batches += 1;
           await consume(rows);
@@ -265,7 +268,109 @@ describe('read-graph member stream keep-alive', () => {
     expect(vi.getTimerCount()).toBe(0);
     await windows.cancel();
   });
+
+  it('stops reading ahead at its bytes for wide literals, also before the next window is whole, and reads on once the copy takes rows', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    // Literals of 1,000 characters, each distinct: about 2.2 kB a row as estimated, so 3 MB holds about 1,340 rows.
+    const { stream, seen } = fakeRead(20_000, { width: 1_000 });
+    const windows = new StreamWindows(stream, 2_500, { ...KEEP, bytes: 3_000_000 });
+    const held = (from: number) => wideBytes(from, seen.rows);
+    // The copy asks for its first window: the read takes it whole, over the bytes, and one batch more.
+    expect(shape(await windows.take())).toMatchObject({ from: 0, size: 2_500 });
+    await settle();
+    expect(seen.rows).toBe(3_000);
+    expect(vi.getTimerCount()).toBe(1);
+    // Ahead of the copy the read stops at the bytes, after one batch: not at a window and a batch, as narrow rows do.
+    await waits(1);
+    expect(seen.rows).toBe(4_000);
+    expect(held(2_500)).toBeGreaterThanOrEqual(3_000_000);
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await settle();
+    expect(seen.rows).toBe(4_000);
+    // The copy asks for the next window: the read takes it whole, past the bytes, then reads ahead within them again.
+    expect(shape(await windows.take())).toMatchObject({ from: 2_500, size: 2_500 });
+    await settle();
+    expect(seen.rows).toBe(6_000);
+    expect(vi.getTimerCount()).toBe(1);
+    await waits(1);
+    expect(seen.rows).toBe(7_000);
+    expect(vi.getTimerCount()).toBe(0);
+    // Every row comes through in order.
+    const rest: StreamWindow[] = [];
+    for (let window = await windows.take(); ; window = await windows.take()) {
+      rest.push(window);
+      if (window.next === undefined) break;
+    }
+    expect(rest.map(({ from }) => from)).toEqual([5_000, 7_500, 10_000, 12_500, 15_000, 17_500]);
+    expect(rest.flatMap(({ triples: taken }) => taken.map(([s]) => s))).toEqual(Array.from({ length: 15_000 }, (_, i) => `urn:s${5_000 + i}`));
+  });
+
+  it('keeps a read of wide literals within 128 MiB with its defaults: 10,000 rows past the next window, not 180,000', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const { stream, seen } = fakeRead(400_000, { width: 1_000 });
+    const windows = new StreamWindows(stream, 50_000);
+    await windows.take();
+    await settle();
+    expect(seen.rows).toBe(51_000);
+    const read: number[] = [];
+    for (let wait = 0; wait < 30; wait += 1) {
+      await waits(1, 1_000);
+      read.push(seen.rows);
+    }
+    // The first wait reads the next window; then a batch every wait until the rows held take 128 MiB, not 180,000 rows on.
+    expect(read[0]).toBe(101_000);
+    const stopped = read.at(-1)!;
+    expect(stopped).toBe(110_000);
+    expect(read.indexOf(stopped)).toBe(9);
+    expect(wideBytes(50_000, stopped)).toBeGreaterThanOrEqual(128 * 1024 * 1024);
+    expect(wideBytes(50_000, stopped - 1_000)).toBeLessThan(128 * 1024 * 1024);
+    expect(vi.getTimerCount()).toBe(0);
+    await windows.cancel();
+  });
+
+  it('runs out of room ahead under repeated pauses: a window taken every two minutes stops the read 290 s in', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    // With the defaults, the copy takes a window of 50,000 rows every 120 s; the keep-alive reads 1,000 rows a second.
+    const { stream, seen } = fakeRead(1_000_000);
+    const windows = new StreamWindows(stream, 50_000);
+    await windows.take();
+    await settle();
+    let taken = 50_000;
+    const read: number[] = [];
+    for (let second = 1; second <= 400; second += 1) {
+      await waits(1, 1_000);
+      if (second % 120 === 0) {
+        taken += (await windows.take()).triples.length;
+        await settle();
+      }
+      read.push(seen.rows);
+    }
+    // Each take makes room for only 50,000 more rows: 50 s of reading. The last read before the third take is at 290 s,
+    // with a window and 180,000 rows held; a store that closes a connection after 30 idle seconds closes it at 320 s,
+    // before that take at 360 s. The copy then reads the graph again (the reopen test above).
+    let last = 0;
+    for (let second = 2; second < 360; second += 1) if (read[second - 1] !== read[second - 2]) last = second;
+    expect(last).toBe(290);
+    expect(read[last - 1]! - 150_000).toBe(230_000);
+    expect(read.slice(last - 1, 359).every((rows) => rows === read[last - 1])).toBe(true);
+    // After the take at 360 s, the read goes on again.
+    expect(taken).toBe(200_000);
+    expect(read[399]).toBeGreaterThan(read[358]!);
+    await windows.cancel();
+  });
 });
+
+/** The heap the wide rows `from` up to `to` take, as the read estimates it. */
+function wideBytes(from: number, to: number): number {
+  const filler = 'x'.repeat(1_000);
+  let bytes = 0;
+  for (let i = from; i < to; i += 1) {
+    const { s, p, o } = row(i, filler);
+    bytes += tripleHeapBytes([s, p, o]);
+  }
+  return bytes;
+}
 
 /** A Blazegraph-like answer: SPARQL JSON, about 300 bytes a row, written in parts of 16 KB. */
 function* sparqlJson(rows: number): Generator<string> {
