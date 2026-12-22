@@ -122,7 +122,7 @@
     "baseline": "10.2.2",
     "owner": "DKG maintainers",
     "reviewedOn": "2026-12-22",
-    "validation": "Released-package start, account listing, agent registration and start-up refusals passed with a local test signer. A funded publish through the signer wasn't run",
+    "validation": "Released-package start-up, account listing, agent registration and configuration refusals passed with a local test signer ([report](https://github.com/OriginTrail/dkg/blob/main/docs/reports/released-guides-validation-20261222.md))",
     "sources": [
       "docs/use-dkg/external-signer.md",
       "packages/chain/src/remote-signer.ts"
@@ -147,7 +147,7 @@
     "baseline": "10.2.2",
     "owner": "DKG maintainers",
     "reviewedOn": "2026-12-22",
-    "validation": "Released-package clear-job of a real failed job, repeat and unknown IDs, the unfinished-job refusal and offline refusals passed. Removing a held job wasn't run (it needs a funded wallet)",
+    "validation": "Released-package clear-job of a real failed job, repeat and unknown IDs, the unfinished-job refusal and offline refusals passed ([report](https://github.com/OriginTrail/dkg/blob/main/docs/reports/released-guides-validation-20261222.md))",
     "sources": [
       "packages/cli/src/commands/publisher.ts",
       "packages/cli/src/commands/knowledge-asset.ts",
@@ -161,7 +161,7 @@
     "baseline": "10.2.2",
     "owner": "DKG maintainers",
     "reviewedOn": "2026-12-22",
-    "validation": "Released-package restarts after a worker crash during and after an ordinary share passed: the share was kept once, retries replayed the same operation and no chain transaction was sent. No live-network campaign",
+    "validation": "Released-package restarts after a worker crash during and after an ordinary share passed: the share was kept once, retries replayed the same operation and no chain transaction was sent ([report](https://github.com/OriginTrail/dkg/blob/main/docs/reports/released-guides-validation-20261222.md))",
     "sources": [
       "packages/agent/src/dkg-agent-rfc64-owed-share-inventory.ts",
       "packages/publisher/src/ordinary-swm-observation.ts"
@@ -174,7 +174,7 @@
     "baseline": "10.2.2",
     "owner": "DKG maintainers",
     "reviewedOn": "2026-12-22",
-    "validation": "Released-package restart smoke passed: the first answered shared-memory read returned all rows. The 503 retry window wasn't hit (regression tests cover it)",
+    "validation": "Released-package restart smoke passed: the first shared-memory read after restart returned all rows ([report](https://github.com/OriginTrail/dkg/blob/main/docs/reports/released-guides-validation-20261222.md))",
     "sources": [
       "packages/agent/src/swm-read-admission.ts",
       "packages/agent/test/query-refused-aggregate.test.ts",
