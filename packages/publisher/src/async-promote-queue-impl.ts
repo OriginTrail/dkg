@@ -18,6 +18,8 @@ import type { PromoteListingHost } from './promote-job-page.js';
 import { sweepPostCommitFailures } from './promote-post-commit-sweep.js';
 import { isBoundPromoteJob, snapshotPromoteRequest, claimPromoteJob } from './bound-promote-job.js';
 import { DEFAULT_PROMOTE_RETRY_TUNING } from './promote-retry-policy.js';
+import { readWorkerSnapshot } from './promote-worker-snapshot.js';
+import { PromoteLeaseSchedule } from './promote-lease-schedule.js';
 import { countLeaseRecovery, isAutomaticallyRecoverablePostCommitFailure, missingStorageLaneForAuthorOnlyJob, promoteFailureTransition, requiresManualInspection } from './async-promote-recovery-policy.js';
 /** RDF queue: immutable bound replay or conservative legacy recovery; one owner per assertion. */
 
@@ -55,16 +57,12 @@ import {
 import {
   ACTIVE_PROMOTE_STATES,
   DEFAULT_PROMOTE_CONTROL_GRAPH_URI,
-  PROMOTE_CONTEXT_GRAPH_ID,
   PROMOTE_PAYLOAD,
-  PROMOTE_STATE,
   classifyJobPayload,
-  comparePromoteJobs,
   createDefaultPromoteBackoff,
   expectBindings,
   isTerminalPromoteJobState,
   jobSubject,
-  literal,
   normalizePromoteAgentLane,
   parseJobPayload,
   promoteLaneConflictScope,
@@ -108,6 +106,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
   private paused = false;
   private nextIdleClaimAt = 0;
   private graphEnsured = false;
+  private readonly leases: PromoteLeaseSchedule;
   private readonly admissions: PromoteAdmissionCoordinator;
   private readonly admissionTimeoutMs: number;
   private readonly listing: PromoteListingHost;
@@ -127,6 +126,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
     config: AsyncPromoteQueueConfig = {},
   ) {
     this.graphUri = config.graphUri ?? DEFAULT_PROMOTE_CONTROL_GRAPH_URI;
+    this.leases = PromoteLeaseSchedule.for(store, this.graphUri);
     this.admissions = PromoteAdmissionCoordinator.for(store, this.graphUri);
     this.admissionTimeoutMs = config.admissionTimeoutMs ?? 10_000;
     if (!Number.isFinite(this.admissionTimeoutMs) || this.admissionTimeoutMs <= 0) {
@@ -244,25 +244,10 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
     return reconcileRetainedShare(this.store, input, this.graphUri, read => this.withMutationLock('reconcileShare', read));
   }
 
-  private async listUnlocked(filter: PromoteListFilter, source: string): Promise<PromoteJob[]> {
-    const filters: string[] = [];
-    if (filter.state?.length) {
-      const literals = [...new Set(filter.state)].map((s) => literal(s)).join(' ');
-      filters.push(`VALUES ?state { ${literals} }`);
-    }
-    if (filter.contextGraphId) filters.push(`?job <${PROMOTE_CONTEXT_GRAPH_ID}> ${literal(filter.contextGraphId)} .`);
-    const result = await this.store.query(
-      `SELECT ?state ?payload WHERE { GRAPH <${this.graphUri}> { ?job <${PROMOTE_STATE}> ?state ; <${PROMOTE_PAYLOAD}> ?payload . ${filters.join(' ')} } }`,
-      controlStoreOptions('share', source),
-    );
-    const sorted = expectBindings(result)
-      .flatMap(row => {
-        const job = parseJobPayload(row['payload']);
-        return job && (row['state'] === literal(job.state) || row['state'] === job.state) ? [job] : [];
-      })
-      .sort(comparePromoteJobs);
-    for (const job of sorted) this.admissions.observe(job);
-    return filter.limit && filter.limit > 0 ? sorted.slice(0, Math.floor(filter.limit)) : sorted;
+  private async workerSnapshot(scope: 'active' | 'running') {
+    const snapshot = await readWorkerSnapshot(this.store, this.graphUri, scope);
+    for (const job of snapshot.jobs) this.admissions.observe(job);
+    return snapshot;
   }
 
   async retireFailedJob(jobId: string, approval?: PromoteRetirementApproval) {
@@ -351,8 +336,8 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
       if (this.paused) return null;
 
       const now = this.now();
-      if (this.workScheduler && now < this.nextIdleClaimAt && !this.admissions.leases.due(now)) return null;
-      const jobs = await this.claimSnapshot(now);
+      if (this.workScheduler && now < this.nextIdleClaimAt && !this.leases.due(now)) return null;
+      const { jobs, disputed } = await this.claimSnapshot(now);
       const candidates = jobs.filter((j) => {
         if (!isSupportedPromoteFormat(j.formatVersion)) return false;
         if (j.state === 'queued') return true;
@@ -366,7 +351,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
       }
 
       // The mutation lock keeps the active snapshot valid until a recovery write.
-      const running = jobs.filter((job) => job.state === 'running');
+      const running = jobs.filter((job) => job.state === 'running').concat(disputed);
       const eligible = claimableCandidates.filter((candidate) =>
         !running.some((active) => active.jobId !== candidate.jobId && this.jobsShareClaimLane(active, candidate)),
       );
@@ -378,7 +363,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
         return null;
       }
 
-      // listUnlocked sorted once; filtering preserves the claim order.
+      // workerSnapshot sorted once; filtering preserves the claim order.
       const next = eligible[0]!;
       const claimed = claimPromoteJob(next, workerId, this.now(), this.effectiveLeaseMs, this.claimTokenGenerator());
       await this.writeJob(claimed);
@@ -469,19 +454,19 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
     });
   }
 
-  private async claimSnapshot(now: number): Promise<PromoteJob[]> {
-    if (this.admissions.leases.due(now)) await this.recoverRunning(now);
-    const active = () => this.listUnlocked({ state: [...ACTIVE_PROMOTE_STATES] }, 'publisher.asyncPromote.claimNext.candidates');
-    return this.admissions.leases.scan(async () => {
-      const jobs = await active();
-      const { next, summary } = await this.reconcileExpiredRunning(now, jobs.filter(job => job.state === 'running'));
-      return { next, result: summary.reclaimed || summary.abandoned ? await active() : jobs };
+  private async claimSnapshot(now: number) {
+    if (this.leases.due(now)) await this.recoverRunning(now);
+    const active = () => this.workerSnapshot('active');
+    return this.leases.scan(async () => {
+      const snapshot = await active();
+      const { next, changed } = await this.reconcileExpiredRunning(now, snapshot.jobs.filter(job => job.state === 'running'));
+      return { next, result: changed ? await active() : snapshot };
     });
   }
 
   private recoverRunning(now: number): Promise<PromoteRecoverySummary> {
-    return this.admissions.leases.scan(async () => {
-      const running = await this.listUnlocked({ state: ['running'] }, 'publisher.asyncPromote.recoverExpired');
+    return this.leases.scan(async () => {
+      const { jobs: running } = await this.workerSnapshot('running');
       const { next, summary } = await this.reconcileExpiredRunning(now, running);
       return { next, result: summary };
     });
@@ -490,82 +475,85 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
   private async reconcileExpiredRunning(now: number, running: PromoteJob[]) {
     const summary: PromoteRecoverySummary = { reclaimed: 0, abandoned: 0 };
 
-    let nextCheck = Infinity;
+    let next = Infinity;
+    let changed = false;
     for (const job of running) {
       const expiresAt = job.lease?.expiresAt ?? 0;
-      if (expiresAt > now) { nextCheck = Math.min(nextCheck, expiresAt); continue; }
+      if (expiresAt > now) { next = Math.min(next, expiresAt); continue; }
+      const result = await this.recoverExpiredJob(job, now);
+      if (result === 'pending') { next = 0; continue; }
+      countLeaseRecovery(summary, result);
+      changed = true;
+    }
+    return { next, summary, changed };
+  }
 
-      if (await this.abandonIfMissingStorageLane(job, now)) {
-        countLeaseRecovery(summary, 'abandoned');
-        continue;
-      }
+  private async recoverExpiredJob(job: PromoteJob, now: number): Promise<keyof PromoteRecoverySummary | 'pending'> {
+    if (await this.abandonIfMissingStorageLane(job, now)) {
+      return 'abandoned';
+    }
 
-      const conflicting = await this.findActiveConflict(this.conflictLookupForStoredJob(job), job.jobId);
-      if (conflicting?.kind === 'pending') { nextCheck = 0; continue; }
-      if (conflicting) {
-        await this.abandonForManualInspection(
-          job,
-          now,
-          `recovery conflict: active promote job ${conflicting.job.jobId} already owns this assertion`,
-          `Startup recovery found active promote job ${conflicting.job.jobId} for the same assertion`,
-        );
-        countLeaseRecovery(summary, 'abandoned');
-        continue;
-      }
-
-      const promoteStarted = job.commitMarker?.promoteStarted;
-      const swmInserted = job.commitMarker?.swmInserted;
-      // Pre-v2 workers could enter promotion without recording a marker.
-      // Never infer absence of effects from a missing legacy marker.
-      const formatVersion = job.formatVersion ?? 0;
-      const hasRecoverableCommitMarker = hasPromoteCommitMarkerFormat(job.formatVersion);
-      if (isBoundPromoteJob(job) || (hasRecoverableCommitMarker && swmInserted === false && promoteStarted !== true)) {
-        const reclaimedJob: PromoteJob = {
-          ...recordUnstartedPromoteAttempt(job),
-          request: this.snapshotRequest(job.request),
-          state: 'queued',
-          updatedAt: now,
-          reason: undefined,
-          lease: undefined,
-          attempt: {
-            ...job.attempt,
-            nextRetryAt: undefined,
-          },
-          commitMarker: undefined,
-          formatVersion: ASYNC_PROMOTE_QUEUE_FORMAT_VERSION,
-        };
-        await this.writeJob(reclaimedJob);
-        countLeaseRecovery(summary, 'reclaimed');
-        continue;
-      }
-
-      // RFC §4.4 partial-promote ambiguity. Once the worker has entered
-      // assertionPromote(), a crash may have happened after the internal SWM
-      // write but before our outer swmInserted marker. Without a stronger
-      // store-side proof, expired running jobs past promoteStarted are not
-      // safe to re-run automatically.
-      const legacyReason = isPreCommitMarkerPromoteFormat(job.formatVersion)
-        ? `legacy promote job (formatVersion=${formatVersion}); needs operator inspection — recovery refuses to reclaim pre-v${ASYNC_PROMOTE_QUEUE_MIN_AUTO_RECOVERABLE_FORMAT_VERSION} rows that may have started promote without writing a marker`
-        : null;
-      const legacyMessage = isPreCommitMarkerPromoteFormat(job.formatVersion)
-        ? `Legacy promote job (formatVersion=${formatVersion}) found in recovery; daemon refuses automatic reclaim because pre-v${ASYNC_PROMOTE_QUEUE_MIN_AUTO_RECOVERABLE_FORMAT_VERSION} workers may have entered assertionPromote without recording promoteStarted`
-        : null;
+    const conflicting = await this.findActiveConflict(this.conflictLookupForStoredJob(job), job.jobId);
+    if (conflicting?.kind === 'pending') return 'pending';
+    if (conflicting) {
       await this.abandonForManualInspection(
         job,
         now,
-        legacyReason
-          ?? (swmInserted
-            ? 'partial promote ambiguity: lease expired after SWM insert; needs operator inspection'
-            : 'partial promote ambiguity: lease expired while job was running; needs operator inspection'),
-        legacyMessage
-          ?? (swmInserted
-            ? 'Worker crashed after SWM insert; recovery aborted to prevent duplicate gossip'
-            : 'Worker lease expired during promote; recovery aborted to prevent duplicate SWM/gossip'),
+        `recovery conflict: active promote job ${conflicting.job.jobId} already owns this assertion`,
+        `Startup recovery found active promote job ${conflicting.job.jobId} for the same assertion`,
       );
-      countLeaseRecovery(summary, 'abandoned');
+      return 'abandoned';
     }
 
-    return { next: nextCheck, summary };
+    const promoteStarted = job.commitMarker?.promoteStarted;
+    const swmInserted = job.commitMarker?.swmInserted;
+    // Pre-v2 workers could enter promotion without recording a marker.
+    // Never infer absence of effects from a missing legacy marker.
+    const formatVersion = job.formatVersion ?? 0;
+    const hasRecoverableCommitMarker = hasPromoteCommitMarkerFormat(job.formatVersion);
+    if (isBoundPromoteJob(job) || (hasRecoverableCommitMarker && swmInserted === false && promoteStarted !== true)) {
+      const reclaimedJob: PromoteJob = {
+        ...recordUnstartedPromoteAttempt(job),
+        request: this.snapshotRequest(job.request),
+        state: 'queued',
+        updatedAt: now,
+        reason: undefined,
+        lease: undefined,
+        attempt: {
+          ...job.attempt,
+          nextRetryAt: undefined,
+        },
+        commitMarker: undefined,
+        formatVersion: ASYNC_PROMOTE_QUEUE_FORMAT_VERSION,
+      };
+      await this.writeJob(reclaimedJob);
+      return 'reclaimed';
+    }
+
+    // RFC §4.4 partial-promote ambiguity. Once the worker has entered
+    // assertionPromote(), a crash may have happened after the internal SWM
+    // write but before our outer swmInserted marker. Without a stronger
+    // store-side proof, expired running jobs past promoteStarted are not
+    // safe to re-run automatically.
+    const legacyReason = isPreCommitMarkerPromoteFormat(job.formatVersion)
+      ? `legacy promote job (formatVersion=${formatVersion}); needs operator inspection — recovery refuses to reclaim pre-v${ASYNC_PROMOTE_QUEUE_MIN_AUTO_RECOVERABLE_FORMAT_VERSION} rows that may have started promote without writing a marker`
+      : null;
+    const legacyMessage = isPreCommitMarkerPromoteFormat(job.formatVersion)
+      ? `Legacy promote job (formatVersion=${formatVersion}) found in recovery; daemon refuses automatic reclaim because pre-v${ASYNC_PROMOTE_QUEUE_MIN_AUTO_RECOVERABLE_FORMAT_VERSION} workers may have entered assertionPromote without recording promoteStarted`
+      : null;
+    await this.abandonForManualInspection(
+      job,
+      now,
+      legacyReason
+        ?? (swmInserted
+          ? 'partial promote ambiguity: lease expired after SWM insert; needs operator inspection'
+          : 'partial promote ambiguity: lease expired while job was running; needs operator inspection'),
+      legacyMessage
+        ?? (swmInserted
+          ? 'Worker crashed after SWM insert; recovery aborted to prevent duplicate gossip'
+          : 'Worker lease expired during promote; recovery aborted to prevent duplicate SWM/gossip'),
+    );
+    return 'abandoned';
   }
 
   /** Requeue terminal post-commit failures for the publisher's idempotent replay (promote-post-commit-sweep.ts). */
@@ -693,11 +681,11 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
 
   private async writeJobWithEvidence(job: PromoteJob, durability: PromoteJobWriteDurability = 'flush'): Promise<PromotePersistenceResult> {
     this.nextIdleClaimAt = 0;
-    this.admissions.leases.include(job);
+    this.leases.include(job);
     this.admissions.invalidate(job.jobId);
     const result = await persistPromoteJobWithEvidence(this.store, this.graphUri, job, durability);
     if (result.ok) this.admissions.observe(job);
-    else this.admissions.leases.invalidate();
+    else this.leases.invalidate();
     return result;
   }
 

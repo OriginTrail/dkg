@@ -11,7 +11,7 @@ import { describe, expect, it } from 'vitest';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { TripleStoreAsyncPromoteQueue } from '../src/async-promote-queue-impl.js';
 import { ASYNC_PROMOTE_QUEUE_FORMAT_VERSION, type PromoteJob, type PromoteJobState } from '../src/async-promote-queue-types.js';
-import { DEFAULT_PROMOTE_CONTROL_GRAPH_URI, PROMOTE_STATE, serializeJobRecord } from '../src/async-promote-queue-utils.js';
+import { DEFAULT_PROMOTE_CONTROL_GRAPH_URI, PROMOTE_STATE, PROMOTE_PAYLOAD, expectBindings, parseJobPayload, serializeJobRecord } from '../src/async-promote-queue-utils.js';
 import { recordShareStore } from './_helpers/share-control-recorder.js';
 
 const AGENT = '0x1111111111111111111111111111111111111111';
@@ -153,6 +153,7 @@ describe('claimNext store sequence', () => {
 
   it.each([false, true])('recovers another queue’s lease before a warm candidate read (timeout=%s)', async timeout => {
     const { queue, recorder, inner, now, setNow } = await seeded([]);
+    queue.workScheduling.attachScheduler({ onWorkAvailable() {} });
     expect(await queue.claimNext('watcher')).toBeNull();
     const other = new TripleStoreAsyncPromoteQueue(recorder.store, { now, leaseMs: 50 });
     await inner.insert(serializeJobRecord(row({ id: 'short', state: 'queued' }), DEFAULT_PROMOTE_CONTROL_GRAPH_URI).jobQuads);
@@ -160,8 +161,16 @@ describe('claimNext store sequence', () => {
     expect(claimed?.lease?.expiresAt).toBe(NOW + 50);
     setNow(NOW + 51);
     const read = inner.query.bind(inner);
-    if (timeout) inner.query = async (query, options) => {
-      if (/VALUES \?state[^}]*queued/.test(query)) throw new Error('candidate timeout');
+    let broadReads = 0;
+    inner.query = async (query, options) => {
+      if (/VALUES \?state[^}]*queued/.test(query) && ++broadReads === 1) {
+        const rows = expectBindings(await read(`SELECT ?payload WHERE { GRAPH <${DEFAULT_PROMOTE_CONTROL_GRAPH_URI}> {
+          ?job <${PROMOTE_PAYLOAD}> ?payload } }`));
+        const current = parseJobPayload(rows[0]?.['payload']);
+        expect(current).toMatchObject({ jobId: 'short', state: 'queued' });
+        expect(current?.lease).toBeUndefined();
+        if (timeout) throw new Error('candidate timeout');
+      }
       return read(query, options);
     };
     const next = queue.claimNext('watcher');
@@ -172,7 +181,20 @@ describe('claimNext store sequence', () => {
     }
     const fresh = await (timeout ? queue.claimNext('watcher') : next);
     expect(fresh).toMatchObject({ jobId: 'short', lease: { workerId: 'watcher', acquiredAt: NOW + 51 } });
+    expect(broadReads).toBe(1);
     expect(fresh?.lease?.claimToken).not.toBe(claimed?.lease?.claimToken);
+  });
+
+  it('reserves a live mismatched holder’s lane while permitting unrelated work', async () => {
+    const { queue, inner } = await seeded([
+      { id: 'blocked', name: 'shared', state: 'queued' }, { id: 'other', state: 'queued' },
+    ]);
+    const holder = row({ id: 'holder', name: 'shared', state: 'running' });
+    const { jobQuads } = serializeJobRecord(holder, DEFAULT_PROMOTE_CONTROL_GRAPH_URI);
+    await inner.insert(jobQuads.map(q => q.predicate === PROMOTE_STATE ? { ...q, object: '"queued"' } : q));
+    expect(await drain(queue)).toEqual(['other']);
+    expect(await queue.getStatus('holder')).toMatchObject({ state: 'running', lease: holder.lease });
+    expect(await queue.getStatus('blocked')).toMatchObject({ state: 'queued' });
   });
 
   it('leaves a mismatched state index untouched while recovering a consistent expired row', async () => {
