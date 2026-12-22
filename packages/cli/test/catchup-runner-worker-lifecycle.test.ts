@@ -11,11 +11,11 @@
 // handler wiring, not Node's (documented) 'exit'-on-terminate behaviour.
 import { describe, expect, it, vi } from 'vitest';
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
-import { FakeWorker, withWorker } from './_helpers/catchup-worker.js';
+import { FakeWorker, WorkerMock, withWorker } from './_helpers/catchup-worker.js';
 
 vi.mock('node:worker_threads', async (importOriginal) => ({
   ...(await importOriginal<typeof import('node:worker_threads')>()),
-  Worker: FakeWorker,
+  Worker: WorkerMock,
 }));
 
 const { createCatchupRunner } = await import('../src/catchup-runner.js');

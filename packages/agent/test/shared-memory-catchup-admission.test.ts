@@ -24,7 +24,7 @@ it('distinguishes a missing resolver from an inactive graph', async () => {
   const legacy = vi.fn(async () => true);
   const agent = { canUseLegacySharedMemorySyncForContextGraphV1: legacy };
   expect(selectedCatchupState(agent, 'cg')).toBe('selected');
-  expect(await tryDispatchLegacyCatchup(agent, 'cg', async () => 'legacy')).toEqual({ kind: 'skipped' });
+  expect(await tryDispatchLegacyCatchup(agent, 'cg', async () => 'legacy')).toEqual({ kind: 'preempted' });
   expect(legacy).not.toHaveBeenCalled();
   expect(selectedCatchupState({
     resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => undefined,
@@ -44,7 +44,7 @@ it('uses the active selected lane if activation occurs during the membership pro
   expect(permission).toHaveBeenCalledWith('cg');
   active = true;
   release(true);
-  await expect(result).resolves.toEqual({ kind: 'skipped' });
+  await expect(result).resolves.toEqual({ kind: 'preempted' });
   expect(start).not.toHaveBeenCalled();
 });
 

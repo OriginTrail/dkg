@@ -1,7 +1,7 @@
 // The wait of a catch-up job for the selected SWM lane of its graph, on its
 // own: an authority double, fake timers and the window. What the wait does to
 // a whole job is covered where the job runs: through the bridge in
-// `catchup-runner-worker-lifecycle.test.ts`, and through the bridge and the
+// `catchup-runner-agent-bridge.test.ts`, and through the bridge and the
 // worker in `context-graph-catchup-readiness.test.ts`.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -49,7 +49,7 @@ describe('SelectedLaneActivationWait', () => {
   it('answers at once when no job has opened a window for the graph', async () => {
     const { agent, info, wait } = waitingNode();
 
-    expect(wait.untilActive(agent, 'cg')).toBe(false);
+    expect(await wait.startWhenActive(agent, 'cg', async () => true).then(Boolean)).toBe(false);
     expect(info).not.toHaveBeenCalled();
   });
 
@@ -58,7 +58,7 @@ describe('SelectedLaneActivationWait', () => {
     const { agent, info, wait } = waitingNode();
 
     wait.begin('cg');
-    const walk = [0, 1, 2].map(() => outcome(wait.untilActive(agent, 'cg')));
+    const walk = [0, 1, 2].map(() => outcome(wait.startWhenActive(agent, 'cg', async () => true).then(Boolean)));
     await vi.advanceTimersByTimeAsync(999);
     expect(walk.map((call) => call.value)).toEqual([undefined, undefined, undefined]);
     await vi.advanceTimersByTimeAsync(2);
@@ -69,7 +69,7 @@ describe('SelectedLaneActivationWait', () => {
     );
 
     // Later peers of the same job, and its later passes, do not wait again.
-    expect(wait.untilActive(agent, 'cg')).toBe(false);
+    expect(await wait.startWhenActive(agent, 'cg', async () => true).then(Boolean)).toBe(false);
     expect(info).toHaveBeenCalledTimes(1);
   });
 
@@ -77,7 +77,7 @@ describe('SelectedLaneActivationWait', () => {
     const { agent, info, wait, becomes } = waitingNode();
 
     wait.begin('cg');
-    const call = outcome(wait.untilActive(agent, 'cg'));
+    const call = outcome(wait.startWhenActive(agent, 'cg', async () => true).then(Boolean));
     await vi.advanceTimersByTimeAsync(120);
     expect(call.value).toBeUndefined();
     becomes(ACTIVE);
@@ -89,8 +89,8 @@ describe('SelectedLaneActivationWait', () => {
     );
 
     // An active lane never waits, inside a window or outside one.
-    expect(wait.untilActive(agent, 'cg')).toBe(true);
-    expect(wait.untilActive(agent, 'cg-other')).toBe(true);
+    expect(await wait.startWhenActive(agent, 'cg', async () => true).then(Boolean)).toBe(true);
+    expect(await wait.startWhenActive(agent, 'cg-other', async () => true).then(Boolean)).toBe(true);
     expect(info).toHaveBeenCalledTimes(1);
   });
 
@@ -98,7 +98,7 @@ describe('SelectedLaneActivationWait', () => {
     const { agent, wait, becomes } = waitingNode();
 
     wait.begin('cg');
-    const first = outcome(wait.untilActive(agent, 'cg'));
+    const first = outcome(wait.startWhenActive(agent, 'cg', async () => true).then(Boolean));
     await vi.advanceTimersByTimeAsync(1_001);
     expect(first.value).toBe(false);
 
@@ -106,8 +106,8 @@ describe('SelectedLaneActivationWait', () => {
     // graph while the first window is long over.
     wait.begin('cg');
     wait.begin('cg-other');
-    const second = outcome(wait.untilActive(agent, 'cg'));
-    const other = outcome(wait.untilActive(agent, 'cg-other'));
+    const second = outcome(wait.startWhenActive(agent, 'cg', async () => true).then(Boolean));
+    const other = outcome(wait.startWhenActive(agent, 'cg-other', async () => true).then(Boolean));
     await vi.advanceTimersByTimeAsync(500);
     expect([second.value, other.value]).toEqual([undefined, undefined]);
     becomes(ACTIVE);
@@ -119,12 +119,12 @@ describe('SelectedLaneActivationWait', () => {
     const { agent, info, wait, becomes } = waitingNode(NONE);
 
     wait.begin('cg-outsider');
-    expect(wait.untilActive(agent, 'cg-outsider')).toBe(false);
+    expect(await wait.startWhenActive(agent, 'cg-outsider', async () => true).then(Boolean)).toBe(false);
     expect(info).not.toHaveBeenCalled();
 
     // A policy that goes away ends a wait that was under way.
     becomes(PENDING);
-    const call = outcome(wait.untilActive(agent, 'cg-outsider'));
+    const call = outcome(wait.startWhenActive(agent, 'cg-outsider', async () => true).then(Boolean));
     await vi.advanceTimersByTimeAsync(60);
     expect(call.value).toBeUndefined();
     becomes(NONE);
@@ -136,7 +136,7 @@ describe('SelectedLaneActivationWait', () => {
     const { agent, wait } = waitingNode();
 
     wait.begin('cg-closing');
-    const call = outcome(wait.untilActive(agent, 'cg-closing'));
+    const call = outcome(wait.startWhenActive(agent, 'cg-closing', async () => true).then(Boolean));
     await vi.advanceTimersByTimeAsync(60);
     expect(call.value).toBeUndefined();
     wait.close();

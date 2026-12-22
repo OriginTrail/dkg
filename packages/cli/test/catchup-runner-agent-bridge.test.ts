@@ -2,11 +2,11 @@ import { describe, expect, it, vi } from 'vitest';
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
 import { PROTOCOL_NETWORK_IDENTITY, PROTOCOL_SYNC_POOLED } from '@origintrail-official/dkg-core';
 
-import { deferred, FakeWorker, withWorker } from './_helpers/catchup-worker.js';
+import { deferred, WorkerMock, withWorker } from './_helpers/catchup-worker.js';
 
 vi.mock('node:worker_threads', async (importOriginal) => ({
   ...(await importOriginal<typeof import('node:worker_threads')>()),
-  Worker: FakeWorker,
+  Worker: WorkerMock,
 }));
 
 const { createCatchupRunner } = await import('../src/catchup-runner.js');
@@ -523,7 +523,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
       lane: 'selected-public',
       active: false,
     };
-    const permission = vi.fn(async () => true);
+    const permission = vi.fn(async () => false).mockResolvedValueOnce(true);
     let transientRead = transient;
     const { agent, calls } = bridgeAgent({
       ...(transient ? { canUseLegacySharedMemorySyncForContextGraphV1: permission } : {}),
@@ -571,6 +571,66 @@ describe('WorkerCatchupRunner agent bridge', () => {
     expect(info.mock.calls[0]![1]).toMatch(
       /^Catch-up for "cg-first-subscribe": the selected SWM lane became active after \d+ ms$/,
     );
+  });
+
+  it('rechecks a permitted legacy lane once after a brief selected preemption', async () => {
+    const permission = vi.fn(async () => true);
+    let flash = true;
+    const { agent, calls } = bridgeAgent({
+      canUseLegacySharedMemorySyncForContextGraphV1: permission,
+      resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => {
+        if (flash && permission.mock.calls.length) {
+          flash = false;
+          return { lane: 'selected-public', active: true };
+        }
+        return { lane: null, active: false };
+      },
+    });
+    const reply = await invokeThroughBridge(agent, 'syncSharedMemory', ['peer', 'cg', undefined, undefined, true]);
+    expect(reply.result).toMatchObject({ kind: 'legacy-shared-memory-fallback' });
+    expect(permission).toHaveBeenCalledTimes(2);
+    expect(calls.shared).toHaveLength(1);
+    expect(calls.selectedShared).toHaveLength(0);
+  });
+
+  it.each(['stable', 'withdrawn', 'renewed'])('checks current authority after the activation poll (%s)', async mode => {
+    vi.useFakeTimers();
+    let active = false, observed = false;
+    const selected = vi.fn(async () => {
+      if (!active) throw new Error('expired activation');
+      return { kind: 'selected-shared-memory', shared: {}, scopeComplete: true };
+    });
+    try {
+      const { agent, calls } = bridgeAgent({
+        resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => {
+          if (active && !observed) {
+            observed = true;
+            queueMicrotask(() => {
+              if (mode !== 'stable') active = false;
+              if (mode === 'renewed') active = true;
+            });
+          }
+          return { lane: 'selected-public', active };
+        },
+        syncSelectedSharedMemoryFromPeerDetailed: selected,
+      });
+      const { worker } = withWorker(() => createCatchupRunner(agent));
+      const prepared = await worker.invoke(1, 'prepareCatchup', ['cg', true]);
+      expect(prepared.error).toBeUndefined();
+      const result = worker.invoke(2, 'syncSharedMemory', ['peer', 'cg', undefined, undefined, true]);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(selected).not.toHaveBeenCalled();
+      active = true;
+      await vi.advanceTimersByTimeAsync(50);
+      expect(observed).toBe(true);
+      const answer = await result;
+      expect(answer.error).toBeUndefined();
+      expect(calls.shared).toHaveLength(0);
+      expect(selected).toHaveBeenCalledTimes(mode === 'withdrawn' ? 0 : 1);
+      expect(answer.result).toMatchObject(mode === 'withdrawn'
+        ? { kind: 'catchup-plane-not-attempted', selectedLaneFoundInactive: true }
+        : { kind: 'selected-shared-memory', scopeComplete: true });
+    } finally { vi.useRealTimers(); }
   });
 
   it('decides the selected SWM lane on every call, not once per job', async () => {

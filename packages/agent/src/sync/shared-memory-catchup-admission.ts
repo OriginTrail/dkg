@@ -23,18 +23,14 @@ export function selectedCatchupState(
   return authority.active === true ? 'selected' : 'pending';
 }
 
-async function legacyPermission(agent: SharedMemoryCatchupAuthority, id: string): Promise<boolean> {
-  if (selectedCatchupState(agent, id) === 'selected') return false;
-  return typeof agent.canUseLegacySharedMemorySyncForContextGraphV1 === 'function'
-    && await agent.canUseLegacySharedMemorySyncForContextGraphV1(id) === true;
-}
-
 /** Permission is provisional. Start the legacy request synchronously after
  * checking current authority, including on fallback from a refused lease. */
 export async function tryDispatchLegacyCatchup<T>(
   agent: SharedMemoryCatchupAuthority, id: string, dispatch: () => Promise<T>,
-): Promise<{ kind: 'dispatched'; value: T } | { kind: 'skipped' }> {
-  if (!await legacyPermission(agent, id)) return { kind: 'skipped' };
-  if (selectedCatchupState(agent, id) === 'selected') return { kind: 'skipped' };
+): Promise<{ kind: 'dispatched'; value: T } | { kind: 'skipped' | 'preempted' }> {
+  if (selectedCatchupState(agent, id) === 'selected') return { kind: 'preempted' };
+  if (typeof agent.canUseLegacySharedMemorySyncForContextGraphV1 !== 'function'
+    || !await agent.canUseLegacySharedMemorySyncForContextGraphV1(id)) return { kind: 'skipped' };
+  if (selectedCatchupState(agent, id) === 'selected') return { kind: 'preempted' };
   return { kind: 'dispatched', value: await dispatch() };
 }

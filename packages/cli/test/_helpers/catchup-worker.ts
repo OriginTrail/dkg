@@ -8,20 +8,16 @@ export function deferred<T>() {
   return { promise, resolve };
 }
 
-// Capture only the synchronous construction. Event delivery and replies stay
-// on the instance, even when another runner starts before a reply arrives.
-let capture: ((worker: FakeWorker) => void) | undefined;
+import { vi } from 'vitest';
+
 export function withWorker<T>(create: () => T) {
-  const previous = capture;
-  let worker: FakeWorker | undefined;
-  capture = instance => { worker = instance; };
-  try {
-    const runner = create();
-    if (!worker) throw new Error('Runner did not construct a worker');
-    return { runner, worker: worker as FakeWorker };
-  } finally {
-    capture = previous;
-  }
+  const before = WorkerMock.mock.results.length;
+  const runner = create();
+  const constructed = WorkerMock.mock.results.slice(before);
+  if (constructed.length !== 1) throw new Error(`Expected one catch-up worker, got ${constructed.length}`);
+  const result = constructed[0]!;
+  if (result.type !== 'return') throw new Error('Worker construction did not finish');
+  return { runner, worker: result.value };
 }
 
 export class FakeWorker {
@@ -30,9 +26,7 @@ export class FakeWorker {
   readonly posted: unknown[] = [];
   terminated = false;
 
-  constructor(_path: string, readonly options?: { env?: NodeJS.ProcessEnv }) {
-    capture?.(this);
-  }
+  constructor(_path: string, readonly options?: { env?: NodeJS.ProcessEnv }) {}
 
   on(event: string, listener: Listener) {
     const existing = this.listeners.get(event) ?? [];
@@ -67,3 +61,7 @@ export class FakeWorker {
     });
   }
 }
+
+export const WorkerMock = vi.fn(function Worker(...args: ConstructorParameters<typeof FakeWorker>) {
+  return new FakeWorker(...args);
+});

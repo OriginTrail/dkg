@@ -898,22 +898,20 @@ class WorkerCatchupRunner implements CatchupRunner {
             typeof source === 'string' ? source : undefined,
           ),
         };
-        const legacy = () => this.agent.syncSharedMemoryFromPeerDetailed(peerId, [contextGraphId], admission);
-        // Only literal true on the worker boundary selects the RFC-64 lane.
-        if (selected !== true) return legacy();
-        return dispatchSelectedCatchup({
-          graph: contextGraphId, agent, activation: this.selectedLaneWait, coverage: this.selectedLaneCoverage,
-          legacy, skipped: reason => this.selectedLaneNotAttempted(contextGraphId, reason),
-          selected: () => this.agent.syncSelectedSharedMemoryFromPeerDetailed(peerId, [contextGraphId], {
-            ...admission,
-            selectedSwmPriority: true,
-            requestedScope: {
-              kind: 'selected-public',
-              targets: [{ contextGraphId, lane: 'selected-public' }],
-            },
-            coveredElsewhere: id => this.selectedLaneCoverage.covered(id),
-          }),
+        if (selected !== true) return this.agent.syncSharedMemoryFromPeerDetailed(peerId, [contextGraphId], admission);
+        const outcome = await dispatchSelectedCatchup({
+          graph: contextGraphId, agent, peerId, admission,
+          activation: this.selectedLaneWait, coverage: this.selectedLaneCoverage,
         });
+        switch (outcome.kind) {
+          case 'selected': return outcome.result;
+          case 'legacy': return { kind: 'legacy-shared-memory-fallback', shared: outcome.shared };
+          case 'inactive': return {
+            ...this.selectedLaneNotAttempted(contextGraphId, 'has no active RFC-64 public policy'),
+            selectedLaneFoundInactive: true,
+          };
+          case 'revoked': return this.selectedLaneNotAttempted(contextGraphId, 'refused by its RFC-64 recovery lease');
+        }
       }
       case 'logCatchupPass': {
         // The pass loop runs inside the Worker, which has no logger of its own,
