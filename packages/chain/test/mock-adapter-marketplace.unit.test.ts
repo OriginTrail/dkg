@@ -9,6 +9,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { MockChainAdapter } from '../src/mock-adapter.js';
 import {
+  SettlementChanged, withSettlementSnapshot,
   SERVICE_CLASS_INFERENCE,
   SERVICE_CLASS_QUERY,
   hashBuyerGrant,
@@ -53,6 +54,41 @@ it('returns the mock profile name for a seller and an empty name for identity ze
   expect(await chain.getNodeName(42n)).toBe('Node 42');
   const largest = (1n << 72n) - 1n;
   expect(await chain.getNodeName(largest)).toBe(`Node ${largest}`);
+});
+
+describe('settlement snapshot selection', () => {
+  it('discards a balance invalidated by a top-up and reads the new spend and balance together', async () => {
+    const { epoch } = await chain.getEpochTimes();
+    await chain.approveServiceSubscriptionsWallet(120n * TRAC);
+    const { subscriptionId } = await chain.fundFromWallet({
+      epoch, sessionKey: SESSION.address, planDigest: PLAN, budgets: [budget(SERVICE_A, 100n * TRAC)],
+    });
+    const modes: string[] = [];
+    const balance = await withSettlementSnapshot(chain, false, async (view, evidence) => {
+      modes.push(evidence);
+      const left = await view.budgetLeft(subscriptionId, 0);
+      if (evidence === 'all') await chain.topUpFromWallet(subscriptionId, [budget(SERVICE_A, 20n * TRAC)], PLAN);
+      await view.verifyCanonical!();
+      return [left, await view.budgetUsed!(subscriptionId, 0)];
+    });
+    expect(modes).toEqual(['all', 'released']);
+    expect(balance).toEqual([120n * TRAC, 0n]);
+  });
+
+  it('only retries an unsupported hash read when released evidence is allowed', async () => {
+    vi.spyOn(chain, 'settlementSnapshot').mockRejectedValue(new Error('hash reads unsupported'));
+    const read = vi.fn(async (_view: unknown, evidence: string) => evidence);
+    expect(await withSettlementSnapshot(chain, false, read)).toBeUndefined();
+    expect(read).not.toHaveBeenCalled();
+    expect(await withSettlementSnapshot(chain, true, read)).toBe('released');
+    expect(read).toHaveBeenCalledOnce();
+  });
+
+  it('rejects invalidation of both views instead of returning unpinned evidence', async () => {
+    const read = vi.fn(async () => { throw new SettlementChanged('invalidated'); });
+    await expect(withSettlementSnapshot(chain, true, read)).rejects.toThrow(SettlementChanged);
+    expect(read).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe('mock marketplace: wallet subscriptions', () => {
