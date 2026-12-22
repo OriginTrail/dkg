@@ -4,11 +4,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OxigraphStore, type TripleStore } from '@origintrail-official/dkg-storage';
 import { TripleStoreAsyncPromoteQueue } from '../src/async-promote-queue-impl.js';
 import { type AsyncPromoteQueueConfig } from '../src/async-promote-queue-types.js';
-import { DEFAULT_PROMOTE_CONTROL_GRAPH_URI, PROMOTE_ENQUEUED_AT, PROMOTE_STATE, PROMOTE_PAYLOAD, expectBindings, comparePromoteJobs, integer, jobSubject, serializeJobRecord } from '../src/async-promote-queue-utils.js';
+import { DEFAULT_PROMOTE_CONTROL_GRAPH_URI, PROMOTE_ENQUEUED_AT, PROMOTE_STATE, PROMOTE_PAYLOAD, expectBindings, integer, jobSubject, serializeJobRecord } from '../src/async-promote-queue-utils.js';
 import { isAutomaticallyRecoverablePostCommitFailure } from '../src/async-promote-recovery-policy.js';
 import { POST_COMMIT_MARKERS } from '../src/promote-replay-reader.js';
 import { PROMOTE_POST_COMMIT_FAILURE_MESSAGE } from '../src/promote-replay-safety.js';
-import { POST_COMMIT_ERRORS, expectedSweep, failedPopulation, population, tiedContenders } from './_helpers/share-listing-models.js';
+import { POST_COMMIT_ERRORS, expectedSweep, failedPopulation, tiedContenders } from './_helpers/share-listing-models.js';
 import { ROW_NOW as NOW, deleteShareRow, mulberry32, putShareRow, readEveryShareJob, seedShareRows, shareRow, type ShareRowSpec } from './_helpers/share-job-rows.js';
 import { tapStore } from './_helpers/store-tap.js';
 

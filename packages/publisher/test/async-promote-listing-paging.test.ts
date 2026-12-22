@@ -21,7 +21,7 @@ import { PromoteListRequestError, PromoteListStoredRowError } from '../src/promo
 import {
   PromoteJobConflictError, type AsyncPromoteQueueConfig, type PromoteJob, type PromoteJobPage, type PromoteJobState, type PromoteListFilter,
 } from '../src/async-promote-queue-types.js';
-import { DEFAULT_PROMOTE_CONTROL_GRAPH_URI, PROMOTE_STATE, comparePromoteJobs, integer, jobSubject, serializeJobRecord, uniquenessLookupKeys } from '../src/async-promote-queue-utils.js';
+import { DEFAULT_PROMOTE_CONTROL_GRAPH_URI, PROMOTE_STATE, comparePromoteJobs, jobSubject, serializeJobRecord, uniquenessLookupKeys } from '../src/async-promote-queue-utils.js';
 import { promoteFailureTransition } from '../src/async-promote-recovery-policy.js';
 import { LANES, SPELLINGS, STATES, population, respell, selectorPopulation, walkPages } from './_helpers/share-listing-models.js';
 import {
