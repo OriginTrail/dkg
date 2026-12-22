@@ -1,0 +1,12 @@
+diff --git a/build/matcher.js b/build/matcher.js
+--- a/build/matcher.js
++++ b/build/matcher.js
+@@ -9,6 +9,7 @@
+ function getMatchedPackagesSpec(pkgName, packages) {
+   for (const i in packages) {
+-    if (_minimatch.minimatch.makeRe(i).exec(pkgName)) {
++    // The workspace pins minimatch 11, which removed the makeRe property.
++    if (_minimatch.minimatch(pkgName, i)) {
+       return packages[i];
+     }
+   }

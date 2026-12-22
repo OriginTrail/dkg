@@ -67,9 +67,6 @@ fail() { echo "[edge-update] FAIL: $*" >&2; exit 1; }
 # ---------------------------------------------------------------------------
 
 source "$REPO_ROOT/scripts/lib/edge-update-registry.sh"
-VERDACCIO_VERSION="${VERDACCIO_VERSION:-$(edge_registry_version)}"
-EDGE_REGISTRY_BIND="$(edge_registry_bind "${VERDACCIO_PORT:-4873}")"
-EDGE_REGISTRY_URL="http://$EDGE_REGISTRY_BIND/"
 # Allow the operator to pre-create a scratch root (useful for debugging
 # state between runs); otherwise mktemp.
 SCRATCH_ROOT="${EDGE_UPDATE_SCRATCH:-$(mktemp -d -t dkg-edge-update.XXXXXX)}"
@@ -85,7 +82,7 @@ mkdir -p "$NPM_PREFIX" "$DKG_HOME_DIR" "$TARBALL_DIR"
 log "scratch root: $SCRATCH_ROOT"
 log "npm prefix:   $NPM_PREFIX"
 log "DKG_HOME:     $DKG_HOME_DIR"
-log "verdaccio:    $EDGE_REGISTRY_URL (log: $VERDACCIO_LOG)"
+
 
 # ---------------------------------------------------------------------------
 # Cleanup trap.
@@ -127,29 +124,8 @@ trap cleanup EXIT
 # the publish ACL.
 # ---------------------------------------------------------------------------
 
-VERDACCIO_CONFIG="$SCRATCH_ROOT/verdaccio-config.yaml"
-NPMRC="$SCRATCH_ROOT/.npmrc"
-render_edge_registry "$SCRATCH_ROOT" "$EDGE_REGISTRY_BIND" "$VERDACCIO_CONFIG" "$NPMRC" "${EDGE_REGISTRY_UPLINK:-}"
-
-# PUBLIC_REGISTRY is the upstream we fetch verdaccio's own package
-# from. Required because once `NPM_CONFIG_REGISTRY` flips to the
-# scratch verdaccio (below, after it's up), a cold `npx -y
-# verdaccio@<pin>` would chicken-and-egg itself — npx would try to
-# fetch verdaccio's tarball from `${EDGE_REGISTRY_URL}`
-# and get ECONNREFUSED before the registry has been launched.
-PUBLIC_REGISTRY="https://registry.npmjs.org/"
-
-# Verdaccio version is pinned to keep this gate reproducible — an
-# unpinned `@latest` would let an upstream Verdaccio release break
-# CI without any change in this repo. Bump deliberately by editing
-# this constant; verify the new version against the manual runbook
-# in docs/devnet/EDGE_UPDATE_VALIDATION.md before merging.
-# The default version is shared with the cold-install test in the registry helper.
-
-# DKG_HOME, NPM_CONFIG_PREFIX, NPM_CONFIG_USERCONFIG can be exported
-# unconditionally — they don't affect the `npx verdaccio` fetch
-# (npx's own cache lives outside our scratch prefix). NPM_CONFIG_REGISTRY
-# is the dangerous one and is applied AFTER verdaccio is up.
+render_edge_registry "$SCRATCH_ROOT" "${VERDACCIO_PORT:-4873}" "${EDGE_REGISTRY_UPLINK:-}"
+log "verdaccio:    $EDGE_REGISTRY_URL (log: $VERDACCIO_LOG)"
 export NPM_CONFIG_USERCONFIG="$NPMRC"
 export NPM_CONFIG_PREFIX="$NPM_PREFIX"
 # `dkg init` and `dkg rollback` read DKG_HOME for state. Without this
@@ -160,12 +136,8 @@ export DKG_HOME="$DKG_HOME_DIR"
 # `@origintrail-official/dkg` the operator might already have.
 export PATH="$NPM_PREFIX/bin:$PATH"
 
-log "stage 1: launching verdaccio@$VERDACCIO_VERSION (npx fetch via $PUBLIC_REGISTRY)"
-registry_bin="${EDGE_VERDACCIO_BIN:-}"
-if [ -z "$registry_bin" ]; then
-  registry_bin="$(NPM_CONFIG_REGISTRY="$PUBLIC_REGISTRY" npx -y --package "verdaccio@$VERDACCIO_VERSION" -c 'command -v verdaccio')"
-fi
-launch_edge_registry "$registry_bin" "$EDGE_REGISTRY_BIND" "$VERDACCIO_CONFIG" >"$VERDACCIO_LOG" 2>&1 &
+log "stage 1: launching verdaccio"
+launch_edge_registry "$SCRATCH_ROOT" "$EDGE_REGISTRY_BIND" "$VERDACCIO_CONFIG" >"$VERDACCIO_LOG" 2>&1 &
 VERDACCIO_PID=$!
 
 # Wait for verdaccio to be ready.
