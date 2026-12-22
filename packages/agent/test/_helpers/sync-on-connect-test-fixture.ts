@@ -40,7 +40,11 @@ interface SyncOnConnectPrivateSeam {
   rfc64SwmRecoveryCoordinatorV1: Rfc64CoordinatorTestPort;
 }
 
-type PublicDKGAgent = Pick<DKGAgent, keyof DKGAgent>;
+// The fixture is the real agent with selected private collaborators exposed.
+type PublicDKGAgent = {
+  [K in keyof DKGAgent]: K extends 'queueSyncFromPeerOnConnect' | 'getSyncOnConnectPeerScheduler' | 'trySyncFromPeer'
+    ? OmitThisParameter<DKGAgent[K]> : DKGAgent[K];
+};
 
 export type SyncOnConnectTestAgent = Omit<
   PublicDKGAgent,

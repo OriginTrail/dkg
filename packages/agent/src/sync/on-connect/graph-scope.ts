@@ -48,9 +48,11 @@ export function graphScopedSyncOnConnectPeerOutcome(
  * the oldest accepted graph waits at most two windows during continuous discovery.
  */
 export class AuthorityAcceptedCatchupBatch {
-  private timer: ReturnType<typeof setTimeout> | null = null;
-  private contextGraphIds = new Set<string>();
-  private deadline: ReturnType<typeof setTimeout> | null = null;
+  private active: {
+    graphs: Set<string>;
+    quiet: ReturnType<typeof setTimeout>;
+    deadline: ReturnType<typeof setTimeout>;
+  } | null = null;
 
   constructor(
     private readonly delayMs: number,
@@ -58,23 +60,25 @@ export class AuthorityAcceptedCatchupBatch {
   ) {}
 
   add(contextGraphId: string): void {
-    if (this.contextGraphIds.has(contextGraphId)) return;
-    this.contextGraphIds.add(contextGraphId);
-    if (this.deadline === null) {
-      this.deadline = setTimeout(this.flush, 2 * this.delayMs);
-      this.deadline.unref?.();
+    if (this.active) {
+      if (this.active.graphs.has(contextGraphId)) return;
+      this.active.graphs.add(contextGraphId);
+      this.active.quiet.refresh();
+      return;
     }
-    if (this.timer !== null) clearTimeout(this.timer);
-    this.timer = setTimeout(this.flush, this.delayMs);
-    this.timer.unref?.();
+    const quiet = setTimeout(this.flush, this.delayMs);
+    const deadline = setTimeout(this.flush, 2 * this.delayMs);
+    quiet.unref?.();
+    deadline.unref?.();
+    this.active = { graphs: new Set([contextGraphId]), quiet, deadline };
   }
 
   private readonly flush = (): void => {
-    if (this.timer !== null) clearTimeout(this.timer);
-    if (this.deadline !== null) clearTimeout(this.deadline);
-    this.timer = this.deadline = null;
-    const contextGraphIds = this.contextGraphIds;
-    this.contextGraphIds = new Set();
-    this.run(contextGraphIds);
+    const batch = this.active;
+    if (!batch) return;
+    this.active = null;
+    clearTimeout(batch.quiet);
+    clearTimeout(batch.deadline);
+    this.run(batch.graphs);
   };
 }

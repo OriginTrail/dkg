@@ -20,10 +20,14 @@ function createScheduler(callbacks: Readonly<{
 }>): SyncOnConnectPeerScheduler<string> {
   return new SyncOnConnectPeerScheduler<string>({
     createJob: () => ({
-      runAutomaticSelectedThenOrdinary: async (contextGraphIds) => (
-        callbacks.runOrdinary(contextGraphIds)
-      ),
-      runSelected: async (plan) => callbacks.runSelected(plan),
+      runAutomaticSelectedThenOrdinary: async contextGraphIds => {
+        await callbacks.runOrdinary(contextGraphIds);
+        return 'synced';
+      },
+      runSelected: async plan => {
+        await callbacks.runSelected(plan);
+        return 'synced';
+      },
       cancel: callbacks.cancel ?? (() => undefined),
       finish: callbacks.finish ?? (() => undefined),
     }),
@@ -89,8 +93,8 @@ describe('sync-on-connect per-peer scheduler', () => {
   it('does not allocate a peer-job runner when cleared before the timer drains', () => {
     const finish = vi.fn();
     const createJob = vi.fn(() => ({
-      runAutomaticSelectedThenOrdinary: async () => undefined,
-      runSelected: async () => undefined,
+      runAutomaticSelectedThenOrdinary: async () => 'synced' as const,
+      runSelected: async () => 'synced' as const,
       cancel: () => undefined,
       finish,
     }));
@@ -111,7 +115,7 @@ describe('sync-on-connect per-peer scheduler', () => {
     const constructionFailure = new Error('runner construction failed');
     const ordinaryError = vi.fn();
     const selectedError = vi.fn();
-    const runOrdinary = vi.fn(async () => undefined);
+    const runOrdinary = vi.fn(async () => 'synced' as const);
     let createAttempts = 0;
     const scheduler = new SyncOnConnectPeerScheduler<string>({
       createJob: () => {
@@ -119,7 +123,7 @@ describe('sync-on-connect per-peer scheduler', () => {
         if (createAttempts === 1) throw constructionFailure;
         return {
           runAutomaticSelectedThenOrdinary: runOrdinary,
-          runSelected: async () => undefined,
+          runSelected: async () => 'synced' as const,
           cancel: () => undefined,
           finish: () => undefined,
         };
@@ -459,7 +463,7 @@ describe('sync-on-connect per-peer scheduler', () => {
     });
     const onError = () => undefined;
     const batch = new AuthorityAcceptedCatchupBatch(3000, ids => {
-      expect(scheduler.enqueueOrdinary(PEER, onError, 0, ids, true)).toBe(true);
+      expect(scheduler.enqueueOrdinary(PEER, onError, 0, ids, 'pending-only')).toBe(true);
     });
     try {
       scheduler.enqueueOrdinary(PEER, onError, 0);
@@ -548,13 +552,13 @@ describe('sync-on-connect per-peer scheduler', () => {
 
     expect(scheduler.enqueueOrdinary(
       PEER,
-      (_peer, error) => firstErrors.push(error),
+      (_peer, error) => { firstErrors.push(error); },
       0,
     )).toBe(true);
     await ordinaryStarted.promise;
     expect(scheduler.enqueueSelected(
       PEER,
-      (_peer, error) => lateErrors.push(error),
+      (_peer, error) => { lateErrors.push(error); },
       0,
       'late-plan',
     )).toBe(true);

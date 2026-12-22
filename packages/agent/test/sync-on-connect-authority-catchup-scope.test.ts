@@ -131,6 +131,40 @@ describe('graph-scoped authority catch-up', () => {
     expect(syncErrors).toEqual([]);
   });
 
+  it('queues newly accepted authority behind a running whole-peer plan', async () => {
+    const target = await createTarget('AuthorityChangedDuringPass');
+    target.config.syncContextGraphs = [CHANGED_GRAPH, UNCHANGED_GRAPH];
+    const errors: unknown[] = [];
+    const onError = (_peer: string, error: unknown) => { errors.push(error); };
+    const durableGraphs = recorder(async (_id: string) => ({
+      result: { ...emptyDetailedSync({ completedPhases: 1 }), complete: true },
+    }));
+    (target as unknown as { syncDurableRecoveryContextGraph: unknown })
+      .syncDurableRecoveryContextGraph = durableGraphs;
+    let entered!: () => void, resume!: () => void;
+    const planned = new Promise<void>(resolve => { entered = resolve; });
+    const release = new Promise<void>(resolve => { resume = resolve; });
+    const scopes: string[][] = [];
+    target.planSharedMemorySyncContextGraphs = async (_peer, ids) => {
+      scopes.push([...ids]);
+      entered();
+      await release;
+      return { targets: [] };
+    };
+    try {
+      expect(target.queueSyncFromPeerOnConnect(REMOTE_PEER, onError, 0)).toBe(true);
+      await planned;
+      expect(target.queueSyncFromPeerOnConnect(REMOTE_PEER, onError, 0)).toBe(false);
+      expect(target.queueSyncFromPeerOnConnect(REMOTE_PEER, onError, 0, {
+        authorityCatchup: { contextGraphIds: new Set([CHANGED_GRAPH]) },
+      })).toBe(true);
+    } finally { resume(); }
+    await whenPeerJobDone(target);
+    expect(errors).toEqual([]);
+    expect(scopes).toEqual([[CHANGED_GRAPH, UNCHANGED_GRAPH], [CHANGED_GRAPH]]);
+    expect(durableGraphs.calls.map(([id]) => id)).toEqual([CHANGED_GRAPH, UNCHANGED_GRAPH, CHANGED_GRAPH]);
+  });
+
   it('keeps a graph-scoped pass to its graphs even when one is listed by its wire id', async () => {
     const target = await createTarget('AuthorityCatchupWireId');
     const wireId = `0x${'ab'.repeat(32)}`;

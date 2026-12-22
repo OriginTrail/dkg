@@ -107,7 +107,7 @@ export class SyncOnConnectPeerScheduler<SelectedPlan> {
     handleSyncError: SyncOnConnectErrorHandler,
     delayMs: number,
     contextGraphIds: SyncOnConnectGraphScope = null,
-    authorityScopeChanged = false,
+    coverage: 'pending-only' | 'running-or-pending' = 'running-or-pending',
   ): boolean {
     if (this.closed) return false;
     const existing = this.jobs.get(remotePeer);
@@ -132,7 +132,7 @@ export class SyncOnConnectPeerScheduler<SelectedPlan> {
       return true;
     }
     // A running plan predates this acceptance. Only a pending lane can cover it.
-    if (!authorityScopeChanged && syncOnConnectGraphScopeCovers(existing.startedOrdinaryScope, contextGraphIds)) return false;
+    if (coverage === 'running-or-pending' && syncOnConnectGraphScopeCovers(existing.startedOrdinaryScope, contextGraphIds)) return false;
     existing.pendingOrdinary = {
       kind: 'ordinary',
       handleSyncError,

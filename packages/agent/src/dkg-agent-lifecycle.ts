@@ -3886,6 +3886,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       return false;
     }
     const authorityScopeChanged = options.authorityCatchup !== undefined;
+    const coverage = authorityScopeChanged ? 'pending-only' : 'running-or-pending';
     const ordinaryScope: SyncOnConnectGraphScope = options.authorityCatchup?.contextGraphIds ?? null;
     if (authorityScopeChanged) this.peerSyncSession.clearBackoff(remotePeer);
     const now = Date.now();
@@ -3925,7 +3926,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       }
       return selectedSwmRetryRequired
         ? false
-        : scheduler.enqueueOrdinary(remotePeer, handleSyncError, delayMs, ordinaryScope, authorityScopeChanged);
+        : scheduler.enqueueOrdinary(remotePeer, handleSyncError, delayMs, ordinaryScope, coverage);
     }
 
     const { lastQueued, backoff } = admissionState;
@@ -3952,7 +3953,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         delayMs,
         exactRecoveryPlan,
       )
-      : scheduler.enqueueOrdinary(remotePeer, handleSyncError, delayMs, ordinaryScope, authorityScopeChanged);
+      : scheduler.enqueueOrdinary(remotePeer, handleSyncError, delayMs, ordinaryScope, coverage);
   }
 
   async attemptSyncFromPeerWithReconcilerAccounting(
