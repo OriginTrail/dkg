@@ -1,7 +1,7 @@
 // First: it mocks `node:worker_threads` for the bridge + worker round trip at
 // the end of this file, before `catchup-runner.ts` is loaded below.
 import { runCatchupThroughBridge } from './helpers/catchup-runner-worker-test-harness.js';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   emptySharedMemorySyncResult,
   sharedMemoryPeerDeliveriesFor,
@@ -1232,14 +1232,19 @@ describe('catch-up terminal status through the bridge and worker', () => {
     })
   );
 
-  it('counts no answer or completion for graph-owned durable recovery with sync disabled', async () => {
-    const { agent, calls } = nodeAgent({
+  it.each(['graph', 'peer'])('counts no answer or completion with disabled %s recovery', async owner => {
+    const disabled = vi.fn(async () => ({ ...createIncompleteDurableSyncResult(), notAttempted: true }));
+    const { agent } = nodeAgent({
       isPrivate: false, legacySyncAllowed: true, selectedLane: { lane: null, active: false },
-      durable: async () => ({ ...createIncompleteDurableSyncResult(), notAttempted: true }),
+      durable: disabled,
     });
+    if (owner === 'peer') {
+      Object.assign(agent, { syncDurableRecoveryContextGraph: undefined, syncFromPeerDetailed: disabled });
+    }
     const result = await runCatchupThroughBridge(agent, { contextGraphId: CG, includeSharedMemory: false });
-    expect(calls.durable).toBe(1); // One graph owner serves the whole peer walk.
-    expect(result).toMatchObject({ peersTried: 1, peersResponded: 0, peersSucceeded: 0 });
+    const attempts = owner === 'graph' ? 1 : PEERS.length;
+    expect(disabled).toHaveBeenCalledTimes(attempts);
+    expect(result).toMatchObject({ peersTried: attempts, peersResponded: 0, peersSucceeded: 0 });
     expect(result.planesNotAttempted).toBeUndefined();
     expect(result.cleanPlaneCompletions?.durable).toMatchObject({ verifiedDataPeers: 0, emptyPeers: 0 });
     expect(result.diagnostics?.durable.completedPhases).toBe(0);
