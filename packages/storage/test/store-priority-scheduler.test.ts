@@ -214,6 +214,33 @@ describe('StorePriorityScheduler', () => {
     });
   }
 
+  it('uses the configured overflow fallback for a queued operation', async () => {
+    vi.useFakeTimers();
+    vi.stubEnv('DKG_STORE_QUEUE_WAIT_TIMEOUT_MS', '2147483648');
+    try {
+      const scheduler = new StorePriorityScheduler({
+        maxConcurrent: 1, ackReservedSlots: 0, healthReservedSlots: 0, backgroundReservedSlots: 0,
+      });
+      let release!: () => void;
+      const owner = scheduler.run('normal', 'normal.blocker', async () => {
+        await new Promise<void>((resolve) => { release = resolve; });
+      });
+      const work = vi.fn(async () => {});
+      const refused = expect(scheduler.run('normal', 'normal.waiter', work))
+        .rejects.toMatchObject({ reason: 'queue_wait_timeout' });
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(scheduler.snapshot.normalQueued).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      await refused;
+      release();
+      await owner;
+      expect(work).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+      vi.useRealTimers();
+    }
+  });
+
   it('removes a cancelled queued entry and releases its abort listener and wait timer', async () => {
     vi.useFakeTimers();
     try {

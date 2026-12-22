@@ -391,6 +391,33 @@ describe('bounded admission wait', () => {
     }
   });
 
+  it.each([false, true])('rechecks expiry after scanning for a bypass (claims %s)', async (claims) => {
+    const queues = new Map<string, ClaimLockQueue>();
+    const release = deferred();
+    const owner = withClaimDomainLock(queues, 'graph', 'admin', () => release.promise);
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+    const order: string[] = [];
+    const refusal = new Error('withdrawn');
+    const run = (name: string, timeoutMs?: number) => withClaimDomainLock(
+      queues, 'graph', timeoutMs ? 'admission' : 'claim', async () => { order.push(name); },
+      undefined, timeoutMs ? { timeoutMs, refusal } : undefined,
+    );
+    try {
+      const withdrawn = expect(run('expired', 40)).rejects.toBe(refusal);
+      const live = run('live', 100);
+      const followers = claims ? [run('first'), run('second')] : [];
+      clock.mockReturnValueOnce(39.99).mockReturnValue(40.01);
+      release.resolve();
+      await Promise.all([owner, withdrawn, live, ...followers]);
+      expect(order).toEqual(claims ? ['first', 'live', 'second'] : ['live']);
+      expect(queues.size).toBe(0);
+    } finally {
+      clock.mockRestore();
+      release.resolve();
+      await owner;
+    }
+  });
+
   it('withdraws only the waiting admission and keeps the other waiters ordered', async () => {
     const queues = new Map<string, ClaimLockQueue>();
     const release = deferred();

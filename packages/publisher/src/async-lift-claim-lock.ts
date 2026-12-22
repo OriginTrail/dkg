@@ -100,21 +100,26 @@ export async function withClaimDomainLock<T>(
 }
 
 function selectNext(waiting: ClaimWaiter[]): ClaimWaiter | undefined {
-  // The owner may release in a microtask before an overdue timer runs.
-  // Skip expired heads before deciding whether a claim may bypass one.
-  while (waiting[0]?.withdrawIfExpired?.()) { /* removed synchronously */ }
-  const head = waiting[0];
-  if (head?.kind === 'admission' && !head.bypassed) {
-    for (let index = 1; index < waiting.length; index += 1) {
-      const candidate = waiting[index]!;
-      if (candidate.kind === 'claim') {
-        head.bypassed = true;
-        return waiting.splice(index, 1)[0];
+  while (waiting.length) {
+    const head = waiting[0]!;
+    if (head.kind !== 'admission') return waiting.shift();
+    if (head.withdrawIfExpired?.()) continue;
+    let bypass = 0;
+    if (!head.bypassed) {
+      for (let index = 1; index < waiting.length; index += 1) {
+        const kind = waiting[index]!.kind;
+        if (kind === 'claim') bypass = index;
+        if (kind !== 'admission') break;
       }
-      if (candidate.kind !== 'admission') break;
     }
+    // The scan can cross the deadline before a delayed timer runs. Commit
+    // neither the grant nor the bypass against a withdrawn head.
+    if (head.withdrawIfExpired?.()) continue;
+    if (!bypass) return waiting.shift();
+    head.bypassed = true;
+    return waiting.splice(bypass, 1)[0];
   }
-  return waiting.shift();
+  return undefined;
 }
 
 function observe(observation: ClaimLockObservation | undefined, phase: keyof ClaimLockObservation): void {
