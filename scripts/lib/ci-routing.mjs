@@ -517,8 +517,8 @@ export const PATH_TRIGGERS = Object.freeze([
   {
     // packages/publisher/test/async-lift-queue-graph-coverage.test.ts scans every package's src for the publisher
     // queue's graphs and labels, and reads the storage routing test (which the storage rule already routes to
-    // this lane) to keep its list of routing-covered store methods in step. This names the one file outside the
-    // publisher's own closure that names a queue graph: the chain-reset wipe in cli.
+    // this lane) to keep its list of routing-covered store methods in step. This names the files outside the
+    // publisher's own closure that name publisher graphs: reset in cli and deferred retirement in agent.
     //
     // It is deliberately NOT widened to packages/agent/src and packages/cli/src. That would send the publisher
     // lane (4 shards and the Hardhat artifacts) to every agent-only or cli-only PR (about a third of the PRs
@@ -528,11 +528,12 @@ export const PATH_TRIGGERS = Object.freeze([
     // build job runs it on every PR that changes code. A new reference anywhere fails that PR until its file is
     // listed here, and listing it makes the coverage test run.
     patterns: [
+      /^packages\/agent\/src\/internal\/staged-update-retirement\.ts$/,
       /^packages\/cli\/src\/daemon\/chain-reset-wipe\.ts$/,
     ],
     lanes: ['tornado_publisher'],
     evmScopes: [],
-    reason: 'the publisher queue graph coverage test asserts the chain-reset wipe reference',
+    reason: 'the publisher queue graph coverage test tracks the reset and deferred retirement graph references',
   },
 ]);
 

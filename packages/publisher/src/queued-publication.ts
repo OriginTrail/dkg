@@ -59,7 +59,27 @@ export function publishedShareState(
   return { preserve: false, alias: claimedId };
 }
 
-export function queuedStamp(
+// A missing decision is not proof that we may forget the obligation.
+// The caller acknowledges this plan only once all locked work succeeds.
+export function planQueuedStamp(
+  target: QueuedPublicationTarget, current: Parameters<typeof queuedStamp>[1],
+  bindings: readonly { p?: string; o?: string }[], decode: (value?: string) => string | undefined,
+  retirementOnly: boolean,
+) {
+  const read = (predicate: string) => {
+    const values = bindings.filter(row => row.p === predicate);
+    if (values.length > 1) throw new Error(`Ambiguous lifecycle pointer for ${target.name}: ${predicate}`);
+    return decode(values[0]?.o);
+  };
+  const decision = queuedStamp(target, current, read, retirementOnly);
+  const obsolete = !decision && retirementOnly && current.newerRoot
+    && read(VM_CURRENT_ASSERTION_PRED)?.replace(/^0x/i, '').toLowerCase() === current.newerRoot
+    && read('http://dkg.io/ontology/shareOperationId') !== target.shareOperationId;
+  const outcome = decision ? 'completed' as const : obsolete ? 'obsolete' as const : undefined;
+  return { decision, outcome };
+}
+
+function queuedStamp(
   target: QueuedPublicationTarget,
   current: { root: string; prior?: string; newerRoot?: string; newerVersion?: bigint; newerShare: boolean; headVersion?: string },
   value: (predicate: string) => string | undefined, retirementOnly = false,
@@ -95,14 +115,14 @@ export function queuedStamp(
   }
   // An update can restore an old root. A pointer alone also cannot prove
   // retirement finished if the last clear failed after the pointer write.
-  const pending = layer === MemoryLayer.SharedWorkingMemory && wm === bare(root);
+  const pending = layer === MemoryLayer.SharedWorkingMemory && (wm ?? vm) === bare(root);
   // Interrupted retirement can leave the old seal after the pointers have
   // converged. Still require the exact operation, workspace head and seal.
   const retry = layer === MemoryLayer.VerifiableMemory && vm === newerRoot
     && (wm === undefined || wm === bare(root));
   const direct = (pending || retry) && headVersion !== undefined && BigInt(headVersion) === newerVersion
     && value('http://dkg.io/ontology/shareOperationId') === target.shareOperationId
-    && (swm === bare(root) || (retry && swm === undefined && wm === undefined));
+    && ((swm ?? vm) === bare(root) || (retry && swm === undefined && wm === undefined));
   if (retirementOnly && (!direct || (!reserved && !published))) {
     // A working draft excludes seal retirement. A newer durable confirmation
     // still owns VM for this exact name, even if the old tail never stamped it.

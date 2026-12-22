@@ -5,7 +5,7 @@ import type { TripleStore } from '@origintrail-official/dkg-storage';
 // Catalog signing holds the VM writer lock to keep the confirmed content
 // stable. Recovery can use that same read interval for its named lifecycle
 // stamp, which only changes the name's metadata. Never join a VM mutation.
-type Readers = Set<Promise<void>>;
+type Readers = Set<Promise<unknown>>;
 const windows = new WeakMap<TripleStore, Map<string, Readers>>();
 const key = (graph: string, ual: string) => JSON.stringify([graph, ual]);
 
@@ -35,10 +35,23 @@ export async function withRecoveryVmRead(
 ): Promise<void> {
   const readers = windows.get(store)?.get(key(graph, ual));
   if (!readers) return withMaterializationLock(graph, ual, stamp, options);
-  const work = Promise.resolve().then(() => {
+  return joinRead(readers, async () => {
     options.signal?.throwIfAborted();
     return stamp();
   });
+}
+
+async function joinRead<T>(readers: Readers, read: () => Promise<T>): Promise<T> {
+  const work = Promise.resolve().then(read);
   readers.add(work);
-  try { await work; } finally { readers.delete(work); }
+  try { return await work; } finally { readers.delete(work); }
+}
+
+// Check an already-materialized version without waiting for a catalog signature.
+// A missing or older version must still be rechecked under the writer lock.
+export async function alreadyCurrentDuringSigning(
+  store: TripleStore, graph: string, ual: string, check: () => Promise<boolean>,
+): Promise<boolean> {
+  const readers = windows.get(store)?.get(key(graph, ual));
+  return readers ? joinRead(readers, check) : false;
 }

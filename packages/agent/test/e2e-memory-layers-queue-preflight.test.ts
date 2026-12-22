@@ -13,7 +13,7 @@ import { makeSwmSyncHarness } from './_helpers/swm-sync-harness.js';
 import { createAgent, CG_ID, ENTITY_BASE, registerGraph, writeDraft, shareReady } from './_helpers/memory-layers.js';
 
 describe('rootless graph-scoped KA lifecycle', () => {
-  it.each([undefined, 'urn:test:other-metadata'])('async VM publish no-ops when the queued seal is already current in VM (%s)', async targetMetaGraphUri => {
+  it.each([undefined, 'urn:test:other-metadata', 'urn:test:empty-destination'])('async VM publish no-ops when the queued seal is already current in VM (%s)', async targetMetaGraphUri => {
     const agent = await createAgent('QueuedAsyncVmAlreadyPublishedBot');
     await registerGraph(agent, 'Queued Async VM Already Published E2E');
 
@@ -37,7 +37,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
     });
     const jobId = await asyncPublisher.enqueueKnowledgeAssetVmPublish(intent);
 
-    const syncPublish = targetMetaGraphUri ? await agent.publishQueuedKnowledgeAssetVmPublish(intent, {
+    const syncPublish = targetMetaGraphUri === 'urn:test:other-metadata' ? await agent.publishQueuedKnowledgeAssetVmPublish(intent, {
       quads: [{ subject: root, predicate: 'http://schema.org/name', object: '"Already Published"', graph: '' }],
       publisherPeerId: 'custom-metadata', targetMetaGraphUri,
     }) : await agent.publishFromFinalizedAssertion(CG_ID, name);

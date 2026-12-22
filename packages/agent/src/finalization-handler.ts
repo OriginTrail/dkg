@@ -1,3 +1,4 @@
+import { alreadyCurrentDuringSigning } from './internal/catalog-vm-read.js';
 import {
   decodeFinalizationMessage,
   contextGraphMetaUri,
@@ -2348,6 +2349,10 @@ export class FinalizationHandler {
     materializedVersion: MaterializedVersion;
   }): Promise<void> {
     const metaGraph = contextGraphMetaUri(input.contextGraphId);
+    if (await alreadyCurrentDuringSigning(this.store, metaGraph, input.scope.ual, async () => {
+      const current = await readMaterializedVersion(this.store, metaGraph, input.scope.ual);
+      return !!current && compareMaterializedVersion(input.materializedVersion, current) <= 0;
+    })) return;
     await withMaterializationLock(metaGraph, input.scope.ual, async () => {
       const current = await readMaterializedVersion(
         this.store,

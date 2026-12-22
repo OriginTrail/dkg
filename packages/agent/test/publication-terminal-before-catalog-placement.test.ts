@@ -125,7 +125,7 @@ describe('a confirmed publication and its catalog placement', () => {
     const fixture = await startPlacementAgentV1({ name: 'terminal-before-placement' });
     const { agent, clock } = fixture;
     const asset = await seedPlacementAssetV1(agent, 'held', 91n);
-    const path = createPublicationPathV1(fixture);
+    const path = createPublicationPathV1(fixture, {}, true);
     const parked = fixture.holdPlacements();
     const seeded = fixture.counts();
     try {
@@ -165,7 +165,7 @@ describe('a confirmed publication and its catalog placement', () => {
         'placement-requested:repair-held:accepted',
         'executor-settled:repair-held',
         'finality-observed:repair-held',
-        'vm-materialization:promoted',
+        'vm-materialization:already-confirmed',
         'marker-stored:repair-held',
         'placement-requested:repair-held:accepted',
         'recovery-finalized:repair-held',

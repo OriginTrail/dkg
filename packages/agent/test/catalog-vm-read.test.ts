@@ -2,7 +2,7 @@
 import { expect, it, vi } from 'vitest';
 import { withMaterializationLock } from '@origintrail-official/dkg-publisher';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
-import { withCatalogVmRead, withRecoveryVmRead } from '../src/internal/catalog-vm-read.js';
+import { alreadyCurrentDuringSigning, withCatalogVmRead, withRecoveryVmRead } from '../src/internal/catalog-vm-read.js';
 
 function gate() {
   let open!: () => void;
@@ -55,4 +55,16 @@ it('refuses an active VM writer and releases the read interval after an aborted 
   expect(stamp).not.toHaveBeenCalled();
   await withRecoveryVmRead(store, 'graph', 'asset', stamp, busy);
   expect(stamp).toHaveBeenCalledOnce();
+});
+
+it('only skips exclusive repair for an up-to-date version in the matching catalog read', async () => {
+  const store = {} as TripleStore;
+  const current = vi.fn(async () => true);
+  await withCatalogVmRead(store, 'graph', 'asset', async () => {
+    expect(await alreadyCurrentDuringSigning(store, 'graph', 'other', current)).toBe(false);
+    expect(await alreadyCurrentDuringSigning(store, 'graph', 'asset', async () => false)).toBe(false);
+    expect(await alreadyCurrentDuringSigning(store, 'graph', 'asset', current)).toBe(true);
+  });
+  expect(await alreadyCurrentDuringSigning(store, 'graph', 'asset', current)).toBe(false);
+  expect(current).toHaveBeenCalledOnce();
 });

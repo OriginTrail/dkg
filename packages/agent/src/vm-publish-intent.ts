@@ -327,10 +327,15 @@ export class VmPublishIntentMethods extends DKGAgentBase {
 
     if (liveVmBare === queuedSealBare) {
       // A policy-only update can reuse its predecessor's content root.
-      const current = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(this.store, {
+      let current = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(this.store, {
         contextGraphId: request.contextGraphId, ual: queuedScope.ual,
         targetMetaGraphUri: request.vmCurrentAssertion ? undefined : opts?.targetMetaGraphUri,
       });
+      if (current.state === 'absent' && !request.vmCurrentAssertion && opts?.targetMetaGraphUri) {
+        current = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(this.store, {
+          contextGraphId: request.contextGraphId, ual: queuedScope.ual,
+        });
+      }
       if (current.state !== 'confirmed' || current.envelope.subGraphName !== request.subGraphName
         || bareRoot(ethers.hexlify(current.envelope.merkleRoot)) !== queuedSealBare) {
         throw stale('Cannot verify the confirmed version of the queued assertion.');

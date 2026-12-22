@@ -46,7 +46,7 @@ import {
   TripleStoreAsyncLiftPublisher,
   generateAssertionCreatedMetadata,
   generateAssertionPromotedMetadata,
-  generateGraphKnowledgeAssetMetadata,
+  generateGraphKnowledgeAssetMetadata, materializedVersionQuad,
   type AsyncKnowledgeAssetVmPublishRecoveryEvidence,
   type AsyncLiftPublisherConfig,
   type KnowledgeAssetVmPublishRequest,
@@ -695,6 +695,7 @@ export interface PublicationPathV1 {
 export function createPublicationPathV1(
   fixture: PlacementAgentV1,
   config: Partial<AsyncLiftPublisherConfig> = {},
+  realReconciliation = false,
 ): PublicationPathV1 {
   const { agent, clock } = fixture;
   let ids = 0;
@@ -708,9 +709,15 @@ export function createPublicationPathV1(
   vi.spyOn(agent, 'getContextGraphOnChainId').mockResolvedValue('1');
   // Recovery re-reads the confirmed version under the materialization lock.
   // Simulate the durable result of promotion, leaving pending outcomes untouched.
-  vi.spyOn(agent.getOrCreateFinalizationHandler(), 'handleChainReconciledKC').mockImplementation(async input => {
+  const handler = agent.getOrCreateFinalizationHandler();
+  const reconcile = handler.handleChainReconciledKC.bind(handler);
+  vi.spyOn(handler, 'handleChainReconciledKC').mockImplementation(async (input, ctx) => {
+    if (realReconciliation) {
+      const checked = await reconcile(input, ctx);
+      fixture.record(`vm-materialization:${checked}`);
+      return checked;
+    }
     const outcome = path.materialization;
-    fixture.record(`vm-materialization:${outcome}`);
     if (outcome === 'promoted') {
       const { contextGraphId, ual, batchId, merkleRoot } = input;
       const entry = [...queued.values()].find(({ asset }) => asset.seal.kaUal === ual);
@@ -726,6 +733,7 @@ export function createPublicationPathV1(
         batchId, materializedVersion: { blockNumber: input.versionBlock, txIndex: 4 },
       } } }));
     }
+    fixture.record(`vm-materialization:${outcome}`);
     return outcome;
   });
 
@@ -757,6 +765,26 @@ export function createPublicationPathV1(
         // The last thing the agent's queued executor does once the publisher reports `confirmed`,
         // with the seal it rebuilds from the queued request.
         const seal = assertionSealFromQueuedKnowledgeAssetVmPublishRequest(request);
+        if (realReconciliation) {
+          // The executor materialized VM before catalog placement started.
+          const ual = request.kaUal!;
+          const scope = createGraphKnowledgeAssetScope(ual, request.assertionVersion!);
+          const graph = knowledgeAssetLayerGraphUri(CONTEXT_GRAPH_ID, MemoryLayer.VerifiableMemory, scope);
+          await agent.store.insert([
+            ...PROJECTION_QUADS.map(q => ({ ...q, graph })),
+            ...generateGraphKnowledgeAssetMetadata({
+              contextGraphId: CONTEXT_GRAPH_ID, ual, assertionVersion: scope.assertionVersion, merkleRoot: seal.merkleRoot,
+              assertionGraph: graph, publicTripleCount: Number(seal.publicTripleCount), privateTripleCount: 0,
+              publisherPeerId: agent.peerId, timestamp: new Date(), authorAddress: request.seal.authorAddress,
+              accessPolicy: request.accessPolicy ?? 'ownerOnly', allowedPeers: [...(request.allowedPeers ?? [])],
+            }, { status: 'confirmed', confirmation: { kind: 'transaction', provenance: {
+              batchId: BigInt(request.seal.reservedKaId!), txHash: asset.txHash, blockNumber: 77,
+              blockTimestamp: 1, chainId: 'mock', publisherAddress: AUTHOR,
+            } } }),
+            materializedVersionQuad(contextGraphMetaUri(CONTEXT_GRAPH_ID), ual, { blockNumber: 77, txIndex: 4 }),
+          ]);
+          vi.spyOn(handler as any, 'verifyChainCgBinding').mockResolvedValue(true);
+        }
         try {
           await afterConfirmedGraphScopedVmPublishV1(agent, {
             status: 'confirmed',

@@ -112,7 +112,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
     await expectSharedNames(agent, retainedRoot, 1);
   }, 60_000);
 
-  it.each(['initial', 'update', 'restore', 'replay', 'partial', 'signature', 'staged', 'restart', 'archive-failure', 'rejected', 'early-rejection', 'settled', 'settled-missing', 'draft-recovery', 'draft-recovery-ordered', 'lagging', 'lagging-draft', 'duplicate'])('publishes the next named update after direct confirmation overtakes %s', async mode => {
+  it.each(['initial', 'update', 'policy-only', 'restore', 'replay', 'partial', 'signature', 'staged', 'restart', 'archive-failure', 'rejected', 'early-rejection', 'settled', 'settled-missing', 'draft-recovery', 'draft-recovery-ordered', 'lagging', 'lagging-draft', 'duplicate'])('publishes the next named update after direct confirmation overtakes %s', async mode => {
     const agent = await createAgent('DirectOvertake');
     await registerGraph(agent, 'Overtaken creation');
     const name = 'direct-after-initial';
@@ -121,19 +121,22 @@ describe('rootless graph-scoped KA lifecycle', () => {
     await shareReady(agent, name);
     let intent = await agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, name);
     const queue = new TripleStoreAsyncLiftPublisher(agent.store, {
+      resolvedSliceOverrides: mode === 'restart' ? { targetMetaGraphUri: 'urn:test:alternate-create' } : undefined,
       knowledgeAssetVmPublishHandler: {
         execute: ({ request, publishOptions }) => agent.publishQueuedKnowledgeAssetVmPublish(request, publishOptions),
       },
     });
     const lagging = mode === 'lagging' || mode === 'lagging-draft';
-    const isUpdate = mode === 'update' || mode === 'restore' || mode.startsWith('draft-recovery');
+    const isUpdate = mode === 'policy-only' || mode === 'update' || mode === 'restore' || mode.startsWith('draft-recovery');
     const initialRoot = intent.sealMerkleRoot.replace(/^0x/, '');
     if (isUpdate) {
       expect((await processIntent(queue, intent)).processed?.status).toBe('finalized');
       await agent.assertion.pullFrom(CG_ID, name, 'vm', { onConflict: 'replace' });
-      await agent.assertion.write(CG_ID, name, [{ ...quad, object: '"queued"' }]);
+      await agent.assertion.write(CG_ID, name, [{ ...quad, object: mode === 'policy-only' ? quad.object : '"queued"' }]);
       await agent.assertion.finalize(CG_ID, name);
-      await shareReady(agent, name);
+      if (mode === 'policy-only') {
+        expect((await agent.assertion.promote(CG_ID, name, { accessPolicy: 'public' })).publishReady).toBe(true);
+      } else await shareReady(agent, name);
       intent = await agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, name);
       expect(intent.assertionVersion).toBe('2');
       expect(intent.vmCurrentAssertion?.replace(/^0x/, '')).toBe(initialRoot);
@@ -207,6 +210,22 @@ describe('rootless graph-scoped KA lifecycle', () => {
       : undefined;
     try {
       await vi.waitFor(() => expect(release).toBeDefined(), { timeout: 15000 });
+      if (mode === 'restart') {
+        // A direct update requires local materialization. Simulate sync of
+        // v1 into canonical VM while its queued create still targets the
+        // alternate graph. Only canonical VM will receive v2.
+        const confirmed = await agent.store.query(
+          `CONSTRUCT { <${intent.kaUal}> ?p ?o } WHERE { GRAPH <urn:test:alternate-create> { <${intent.kaUal}> ?p ?o } }`);
+        if (confirmed.type !== 'quads' || !confirmed.quads.length) throw new Error('Expected alternate v1');
+        await agent.store.insert(confirmed.quads.map(row => ({ ...row, graph: contextGraphMetaUri(CG_ID) })));
+      }
+      if (mode === 'policy-only') {
+        expect(intent.sealMerkleRoot.replace(/^0x/, '')).toBe(initialRoot);
+        for (const pointer of ['wmCurrentAssertion', 'swmCurrentAssertion']) {
+          await agent.store.deleteByPattern({ graph: contextGraphMetaUri(CG_ID),
+            subject: assertionLifecycleUri(CG_ID, owner, name), predicate: 'http://dkg.io/ontology/' + pointer });
+        }
+      }
       if (mode === 'settled' || skipStamp || lagging) {
         // In the second case the draft opens during the paused confirmation,
         // then the queued tail stops before writing its named VM pointer.
@@ -230,6 +249,20 @@ describe('rootless graph-scoped KA lifecycle', () => {
           await expect(agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, name)).rejects.toMatchObject(pendingConfirmation);
           await expect(agent.publishFromFinalizedAssertion(CG_ID, name)).rejects.toMatchObject(pendingConfirmation);
           const graph = contextGraphMetaUri(CG_ID);
+          // An independent worker with its own queue and the same VM.
+          const worker = new TripleStoreAsyncLiftPublisher(agent.store, {
+            graphUri: 'urn:test:duplicate-publication-jobs',
+            knowledgeAssetVmPublishHandler: {
+              preflight: ({ request, targetMetaGraphUri }) =>
+                agent.preflightQueuedKnowledgeAssetVmPublishExecution(request, { targetMetaGraphUri }),
+              execute: ({ request, publishOptions }) => agent.publishQueuedKnowledgeAssetVmPublish(request, publishOptions),
+            },
+          });
+          const jobId = await worker.enqueueKnowledgeAssetVmPublish(intent);
+          expect(await worker.processNext('wallet-2')).toMatchObject({ jobId, status: 'failed' });
+          const failed = await worker.getStatus(jobId);
+          expect(failed?.failure).toMatchObject({ code: 'workspace_unavailable', retryable: true });
+          expect(failed?.broadcast).toBeUndefined();
           const targetMetaGraphUri = 'urn:test:queued-confirmation';
           const rows = await agent.store.query(
             `CONSTRUCT { <${intent.kaUal}> ?p ?o } WHERE { GRAPH <${graph}> { <${intent.kaUal}> ?p ?o } }`);
@@ -245,6 +278,12 @@ describe('rootless graph-scoped KA lifecycle', () => {
             await agent.store.insert(rows.quads.map(row => ({ ...row, graph })));
             await agent.store.deleteByPattern({ graph: targetMetaGraphUri });
           }
+          expect(create).not.toHaveBeenCalled();
+          release?.();
+          expect((await pending).processed?.status).toBe('finalized');
+          expect(await worker.retryDetailed()).toMatchObject({ retried: 1 });
+          expect(await worker.processNext('wallet-2')).toMatchObject({ jobId, status: 'finalized', finalization: { mode: 'noop' } });
+          expect((await worker.getStatus(jobId))?.broadcast).toBeUndefined();
           expect(create).not.toHaveBeenCalled();
         } finally {
           create.mockRestore();
@@ -403,6 +442,19 @@ describe('rootless graph-scoped KA lifecycle', () => {
       expect(failedArchive).toBe(true);
       expect(await marker()).toMatchObject({ value: true });
       expect(await hasSeal(contextGraphMetaUri(CG_ID), subject)).toMatchObject({ value: true });
+      // Direct v3 is staged, but v2 is still the confirmed version. A
+      // rejected v3 can roll the workspace back, so v1 still needs repair.
+      const publisher = agent.publisher as any;
+      const readState = publisher.withPublishedShareState.bind(publisher);
+      const stagedHead = vi.spyOn(publisher, 'withPublishedShareState').mockImplementationOnce(
+        (target, run: any, recovery) => readState(target, (preserve: boolean, corrupt: unknown, alias?: string) =>
+          run(preserve, corrupt, alias, '3'), recovery));
+      try {
+        await recoverPending();
+        expect(stagedHead).toHaveBeenCalledOnce();
+        expect(await marker()).toMatchObject({ value: true });
+        expect(await hasSeal(contextGraphMetaUri(CG_ID), subject)).toMatchObject({ value: true });
+      } finally { stagedHead.mockRestore(); }
       await recoverPending();
       await recoverPending();
     }
@@ -413,7 +465,11 @@ describe('rootless graph-scoped KA lifecycle', () => {
       expect.soft(await agent.publisher.hasSwmShareComplete(CG_ID, name, owner)).toBe(false);
     }
     expect(history.vmCurrentAssertion).toBe(liveRoot);
-    if (mode === 'initial' || mode === 'update') {
+    if (mode === 'policy-only') {
+      expect(await hasSeal(contextGraphMetaUri(CG_ID), subject)).toMatchObject({ value: false });
+      expect(await agent.publisher.hasSwmShareComplete(CG_ID, name, owner)).toBe(false);
+    }
+    if (mode === 'initial' || mode === 'update' || mode === 'policy-only') {
       expect.soft(history.wmCurrentAssertion).toBe(liveRoot);
       expect.soft(history.swmCurrentAssertion).toBe(liveRoot);
     }
