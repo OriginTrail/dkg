@@ -32,6 +32,7 @@ interface BindingInternals {
   enqueueContextGraphSubscriptionPersistWrite(id: string, write: () => Promise<void>): Promise<void>;
   scheduleRfc64CatalogResponsibilityReconciliationV1(id: string): boolean;
   reconcileSwmHostModeSubscription(...args: unknown[]): Promise<void>;
+  ensureStorageAckVmPromotion(request: { contextGraphId: string; swmGraphId: string; operation: 'publish' }): Promise<{ ok: boolean }>;
   recordCoreHostedPublicCg(id: string, localId: string, options?: { nudge?: boolean }): Promise<string>;
   contextGraphBindingState: ContextGraphBindingState;
   subscribedContextGraphs: Map<string, ContextGraphSub>;
@@ -280,6 +281,32 @@ describe('duplicate Context Graph name hash observations', () => {
       }
     },
   );
+
+  it('uses the verified target commitment when the retired host repairs its hash during the ACK', async () => {
+    const f = await fixture(true);
+    const local = NAME_HASH;
+    const targetHash = ethers.keccak256(ethers.toUtf8Bytes(local));
+    const target = await f.chain.createOnChainContextGraph({ accessPolicy: 0, publishPolicy: 1, nameHash: targetHash });
+    const id = target.contextGraphId.toString();
+    f.internals.subscribedContextGraphs.delete(LOCAL_ID);
+    const oldRow = f.internals.setContextGraphSubscription(local, {
+      ...f.subscription, onChainHash: undefined,
+    }, { persist: false });
+    const retirement = Promise.withResolvers<boolean>();
+    const active = vi.spyOn(f.chain, 'isContextGraphActiveOnChain').mockImplementation(async value =>
+      value === BigInt(OWNED_ID) ? retirement.promise : true);
+    const ack = f.internals.ensureStorageAckVmPromotion({ contextGraphId: id, swmGraphId: local, operation: 'publish' });
+    try {
+      await vi.waitFor(() => expect(active).toHaveBeenCalledWith(BigInt(OWNED_ID)));
+      f.internals.setContextGraphSubscription(local, { ...oldRow, name: 'Repaired', onChainHash: NAME_HASH });
+    } finally { retirement.resolve(false); }
+    await expect(ack).resolves.toEqual({ ok: true });
+    await f.drainPersistence();
+    const expected = { name: 'Repaired', onChainId: id, onChainHash: targetHash };
+    expect(f.internals.subscribedContextGraphs.get(local)).toMatchObject(expected);
+    expect(f.save).toHaveBeenLastCalledWith(expect.objectContaining(expected));
+    expect(f.internals.wireIdToLocalCgId.get(targetHash)).toBe(local);
+  });
 
   it('allows the native verified retired-host rebind and resets old progress', async () => {
     const f = await fixture(true);

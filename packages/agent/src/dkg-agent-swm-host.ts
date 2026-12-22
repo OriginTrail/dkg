@@ -17,7 +17,7 @@ import { vmReconcilePausesFor } from './internal/vm-reconcile-pauses.js';
 import {
   isCanonicalAuthoritativeContextGraphId, localContextGraphIdMatchesCommittedNameHash,
 } from './context-graph-binding-state.js';
-import { isAdmittedContextGraphSubscription, isContextGraphSubscriptionStoredAgain } from './context-graph-subscription-policy.js';
+import { isAdmittedContextGraphSubscription } from './context-graph-subscription-policy.js';
 import { normalizeContextGraphNameHash } from './context-graph-name-candidate.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { createSwmHostModeHandler } from './internal/gossip/host-mode-handler.js';
@@ -156,7 +156,7 @@ import {
 } from '@origintrail-official/dkg-query';
 import { DKGAgentWallet, type AgentWallet } from './agent-wallet.js';
 import {
-  classifyCoreHosting, isCoreHostedPublicCgRecorded,
+  inspectCoreHosting, type CoreHostingRetirement, isCoreHostedPublicCgRecorded,
   resolveCoreHostedPublicCgLocalId,
   type CoreHostedPublicCgRecordOutcome,
 } from './core-hosted-public-cg-record-decision.js';
@@ -2888,8 +2888,9 @@ export class SwmHostModeMethods extends DKGAgentBase {
     const alreadyRecorded = () => options.durable === true
       ? this.persistCoreHostedPublicCgStrict(localCgId, numericStr, recordingGeneration)
       : Promise.resolve('already-recorded' as const);
-    const check = (row: ContextGraphSub | undefined) => {
-      const outcome = classifyCoreHosting(row, numericStr, {
+    const inspect = (retirement?: CoreHostingRetirement) =>
+      inspectCoreHosting(this.subscribedContextGraphs.get(localCgId), numericStr, {
+        generation: this.contextGraphBindingState.capture(localCgId),
         installing: this.contextGraphSubscriptionActivations.isInstalling(localCgId),
         dormant: this.contextGraphSubscriptionDormancyById.has(localCgId),
         verified: options.namespaceVerified === true || localCgId === numericStr,
@@ -2899,11 +2900,9 @@ export class SwmHostModeMethods extends DKGAgentBase {
           const committed = mapped === null ? undefined : this.subscribedContextGraphs.get(mapped)?.onChainHash;
           return committed !== undefined && this.contextGraphWireId(committed) !== this.contextGraphNameCommitment(localCgId);
         },
-      });
-      return outcome === 'already-recorded' ? alreadyRecorded() : outcome;
-    };
-    const before = check(this.subscribedContextGraphs.get(localCgId));
-    if (before !== undefined) return before;
+      }, retirement);
+    const before = inspect();
+    if (typeof before === 'string') return before === 'already-recorded' ? alreadyRecorded() : before;
 
     // Existence-gated read when the adapter exposes liveness; otherwise use
     // the ACK-backed compatibility path because signing a StorageACK proves
@@ -2915,25 +2914,30 @@ export class SwmHostModeMethods extends DKGAgentBase {
 
     // Re-checked after the await: a concurrent first ACK may have recorded it,
     // or rehydration may have activated the namespace's persisted row.
-    let existing = this.subscribedContextGraphs.get(localCgId);
-    const blockedAfterRead = check(existing);
-    if (blockedAfterRead !== undefined) return blockedAfterRead;
-    if (existing?.onChainId !== undefined && existing.onChainId !== numericStr) {
-      // A host-only binding can only be replaced once its graph is retired.
-      const checked = existing, checkedId = existing.onChainId;
-      const generation = this.contextGraphBindingState.capture(localCgId);
-      const previousLive = await this.isCoreHostedGraphStillLive(checkedId);
+    let decision = inspect();
+    if (typeof decision === 'string') return decision === 'already-recorded' ? alreadyRecorded() : decision;
+    if (decision.kind === 'retirement') {
+      const { binding } = decision;
+      const previousLive = await this.isCoreHostedGraphStillLive(binding.id);
       if (this.coreHostRecordingGeneration !== recordingGeneration) return 'closed';
-      existing = this.subscribedContextGraphs.get(localCgId);
-      const conflict = check(existing);
-      if (conflict !== undefined) return conflict;
-      if (existing?.onChainId !== checkedId || !isContextGraphSubscriptionStoredAgain(checked, existing)
-        || !this.contextGraphBindingState.isGenerationCurrent(localCgId, generation)) return 'binding-pending';
+      decision = inspect(binding);
+      if (typeof decision === 'string') return decision === 'already-recorded' ? alreadyRecorded() : decision;
       if (previousLive) return 'namespace-conflict';
+      if (decision.kind !== 'ready') return 'binding-pending';
     }
+    const existing = decision.row;
     const hosted: ContextGraphSub = existing ? { ...existing, coreHosted: true } : {
       syncMode: 'always-on', subscribed: false, synced: false, coreHosted: true, onChainId: numericStr,
     };
+    // The retired row's display metadata can follow the namespace, its wire ID cannot.
+    if (existing?.onChainId !== undefined && existing.onChainId !== numericStr) {
+      if (localCgId === numericStr) delete hosted.onChainHash;
+      else {
+        const target = this.contextGraphNameCommitment(localCgId);
+        if (options.namespaceVerified) hosted.onChainHash = target;
+        else if (hosted.onChainHash && this.contextGraphWireId(hosted.onChainHash) !== target) return 'binding-pending';
+      }
+    }
     if (existing) this.bindSubscriptionOnChainId(localCgId, hosted, numericStr);
     this.setContextGraphSubscription(localCgId, hosted);
     this.log.info(

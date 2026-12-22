@@ -656,9 +656,9 @@ export class VmPromotionMethods extends DKGAgentBase {
       if (this.vmPromotionBackfillSettled.has(namespace)) continue;
       const sub = this.subscribedContextGraphs.get(namespace);
       if (
-        (sub?.coreHosted === true && sub.onChainId !== undefined)
-        || (sub?.subscribed === true
-          && this.contextGraphBindingState.hasBindingCandidate(namespace, sub))
+        !this.contextGraphSubscriptionActivations.isInstalling(namespace)
+        && ((sub?.coreHosted === true && sub.onChainId !== undefined)
+          || (sub?.subscribed === true && this.contextGraphBindingState.hasBindingCandidate(namespace, sub)))
       ) {
         this.vmPromotionBackfillSettled.add(namespace);
         continue;

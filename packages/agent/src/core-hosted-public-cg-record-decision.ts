@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { isAdmittedContextGraphSubscription } from './context-graph-subscription-policy.js';
+import { isAdmittedContextGraphSubscription, isContextGraphSubscriptionStoredAgain } from './context-graph-subscription-policy.js';
 import type { ContextGraphSub } from './dkg-agent-types.js';
 
 /**
@@ -84,16 +84,32 @@ export function isCoreHostedPublicCgRecorded(
   return existing?.coreHosted === true && existing.onChainId === onChainId;
 }
 
-/** Check the same live row before each chain read and before committing. */
-export function classifyCoreHosting(
+export type CoreHostingRetirement = Readonly<{
+  id: string; row: ContextGraphSub; generation: number;
+}>;
+type Inspection = 'already-recorded' | 'namespace-conflict' | 'binding-pending' | 'dormant' | 'activating'
+  | { kind: 'retirement'; binding: CoreHostingRetirement }
+  | { kind: 'ready'; row: ContextGraphSub | undefined };
+
+/** Synchronous inspection only. Persistence is owned by the recorder. */
+export function inspectCoreHosting(
   existing: ContextGraphSub | undefined, id: string,
-  facts: { installing: boolean; dormant: boolean; verified: boolean; nameConflict(): boolean },
-): 'already-recorded' | 'namespace-conflict' | 'binding-pending' | 'dormant' | 'activating' | undefined {
+  facts: { installing: boolean; dormant: boolean; verified: boolean; nameConflict(): boolean; generation: number },
+  retirement?: CoreHostingRetirement,
+): Inspection {
   if (facts.installing) return 'activating';
   if (isCoreHostedPublicCgRecorded(existing, id)) return 'already-recorded';
   if (facts.nameConflict()) return 'namespace-conflict';
   if (facts.dormant && !isAdmittedContextGraphSubscription(existing)) return 'dormant';
-  if (!existing?.subscribed) return undefined;
-  if (existing.onChainId === undefined) return facts.verified ? undefined : 'binding-pending';
-  return existing.onChainId === id ? undefined : 'namespace-conflict';
+  if (existing?.subscribed) {
+    if (existing.onChainId === undefined && !facts.verified) return 'binding-pending';
+    if (existing.onChainId !== undefined && existing.onChainId !== id) return 'namespace-conflict';
+  }
+  if (retirement) {
+    if (existing?.onChainId !== retirement.id || retirement.generation !== facts.generation
+      || !isContextGraphSubscriptionStoredAgain(retirement.row, existing)) return 'binding-pending';
+  } else if (existing?.onChainId !== undefined && existing.onChainId !== id) {
+    return { kind: 'retirement', binding: { row: existing, id: existing.onChainId, generation: facts.generation } };
+  }
+  return { kind: 'ready', row: existing };
 }

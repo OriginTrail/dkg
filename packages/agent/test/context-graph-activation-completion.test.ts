@@ -130,7 +130,8 @@ it('defers StorageACK hosting until the persisted activation releases its row', 
   expect(committed.coreHosted).not.toBe(true);
 });
 
-it.each([true, false])('defers an ACK across installation even after dormancy expiry (policy started first: %s)', async inFlight => {
+it.each(['in-flight', 'hosted', 'rollback', 'fresh'])('defers an ACK during installation after dormancy expiry (%s)', async mode => {
+  const inFlight = mode === 'in-flight';
   const { a, row, id } = await fixture();
   vi.spyOn(a, 'vmReconcileEnabled').mockReturnValue(true);
   vi.spyOn(a, 'checkStorageAckNamespaceBinding').mockResolvedValue(undefined);
@@ -141,6 +142,7 @@ it.each([true, false])('defers an ACK across installation even after dormancy ex
     return policy.promise;
   });
   const ack = () => a.ensureStorageAckVmPromotion({ contextGraphId: '7', swmGraphId: id, operation: 'publish' });
+  if (mode === 'hosted') Object.assign(row, { coreHosted: true, subscribed: false });
   a.storageAckDormantSince.set(id, 1);
   if (inFlight) a.contextGraphSubscriptionDormancyById.delete(id);
   const pending = inFlight ? ack() : undefined;
@@ -155,14 +157,48 @@ it.each([true, false])('defers an ACK across installation even after dormancy ex
       ok: false, code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_UNAVAILABLE,
     });
     expect(a.subscribedContextGraphs.get(id)).toBe(provisional);
-    expect(provisional.coreHosted).not.toBe(true);
+    expect(provisional.coreHosted === true).toBe(mode === 'hosted');
     expect(save).not.toHaveBeenCalled();
   } finally {
-    gate.resolve();
-    await activation;
+    if (mode === 'rollback') {
+      gate.reject(new Error('preparation failed'));
+      await expect(activation).rejects.toThrow('preparation failed');
+    } else {
+      gate.resolve();
+      await activation;
+    }
+  }
+  if (mode === 'rollback') {
+    await expect(ack()).resolves.toMatchObject({
+      ok: false, code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_DISABLED, message: expect.stringContaining('dormant'),
+    });
+    expect(save).not.toHaveBeenCalled();
+    return;
   }
   await expect(ack()).resolves.toEqual({ ok: true });
   expect(save).toHaveBeenCalledOnce();
+});
+
+it('backs off a ledger namespace that starts installing after backfill selection', async () => {
+  const { a, row, id } = await fixture();
+  vi.spyOn(a, 'vmReconcileEnabled').mockReturnValue(true);
+  vi.spyOn(a, 'queryStorageAckLedgerNamespaces').mockResolvedValue({ namespaces: [id] });
+  const gate = Promise.withResolvers<void>();
+  let activation: Promise<unknown> | undefined;
+  vi.spyOn(a, 'resolveStorageAckNamespaceTargets').mockImplementation(async (ids: string[]) => {
+    if (ids.length) {
+      activation = a.activatePersistedContextGraphSubscriptionRecord(row, { prepare: () => gate.promise });
+    }
+    return new Map([[id, '7']]);
+  });
+  const record = vi.spyOn(a, 'recordCoreHostedPublicCg');
+  try {
+    const pass = (now: number) => a.backfillCoreHostedStorageAckGraphs(now, () => true);
+    await expect(pass(1000)).resolves.toMatchObject({ recorded: 0, unresolved: 1, pending: 1 });
+    await expect(pass(1001)).resolves.toMatchObject({ recorded: 0, unresolved: 1, pending: 0 });
+    expect(record).toHaveBeenCalledOnce();
+    expect(a.vmPromotionBackfillSettled.has(id)).toBe(false);
+  } finally { gate.resolve(); await activation; }
 });
 
 it('preserves an installing activation across an ordinary no-op persistence acknowledgement', async () => {
