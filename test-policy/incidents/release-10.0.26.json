@@ -45,7 +45,7 @@
     "status": "detector-proven",
     "proof": {
       "file": "test-policy/incidents/evidence/GH-3475/receipt.json",
-      "sha256": "54c0c6d4c33d138ff0806f48bcb900c8dfb31aed5c380a8776a9248c92fb24aa"
+      "sha256": "97b6fd4c7018a57b7b36989172d3883078dc7f1e2d3196c8bc8bb7605c6ee61f"
     },
     "owner": "packages/agent maintainers",
     "links": [
