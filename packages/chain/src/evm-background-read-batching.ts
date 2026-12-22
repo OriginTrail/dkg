@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { activePhysicalOwner } from '@origintrail-official/dkg-core';
 import { captureRpcActivityObserver, notifyRpcActivity } from './rpc-activity-observer.js';
 /**
  * Background contract views through Multicall3.
@@ -263,7 +262,6 @@ export class BackgroundContractReadBatching {
       // A fallback runs under its caller's own request policy and attribution.
       direct: bindActiveRpcRequestScope(read.direct),
       signals: [request.signal, read.opts?.signal],
-      trackPhysical: activePhysicalOwner(),
       onBatched: () => {
         notifyRpcActivity(observer, request.signal);
       },

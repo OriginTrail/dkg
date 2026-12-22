@@ -25,7 +25,7 @@
  * waiting, and the ones that arrive, go out directly until one comes back.
  */
 
-import { withPhysicalWork } from '@origintrail-official/dkg-core';
+import { activePhysicalOwner, trackPhysical, withPhysicalWork } from '@origintrail-official/dkg-core';
 import { AsyncResource } from 'node:async_hooks';
 
 import { rpcRequestAbortReason } from './rpc-request-abort.js';
@@ -51,7 +51,6 @@ export interface BatchableContractRead<T> {
   readonly direct: () => Promise<T>;
   /** Any of these ends this caller's wait. The shared request is not cancelled. */
   readonly signals?: readonly (AbortSignal | undefined)[];
-  readonly trackPhysical?: (operation: Promise<unknown>) => void;
   /** Called once when the read was answered from a batch, not by `direct`. */
   readonly onBatched?: () => void;
 }
@@ -93,6 +92,7 @@ export const DEFAULT_CONTRACT_READ_BATCH_STALL_MS = 5_000;
 export const DEFAULT_CONTRACT_READ_BATCH_MAX_IN_FLIGHT = 4;
 
 interface PendingRead {
+  readonly owner: ReturnType<typeof activePhysicalOwner>;
   readonly read: BatchableContractRead<unknown>;
   readonly resolve: (value: unknown) => void;
   readonly reject: (error: unknown) => void;
@@ -156,7 +156,7 @@ export class ContractReadBatcher {
   }
 
   read<T>(read: BatchableContractRead<T>): Promise<T> {
-    if (!this.accepting) return read.direct();
+    if (!this.accepting) return trackPhysical(read.direct());
     const signals = (read.signals ?? []).filter(
       (signal): signal is AbortSignal => signal !== undefined,
     );
@@ -169,6 +169,7 @@ export class ContractReadBatcher {
         return () => signal.removeEventListener('abort', onAbort);
       });
       const pending: PendingRead = {
+        owner: activePhysicalOwner(),
         read: read as BatchableContractRead<unknown>,
         resolve: resolve as (value: unknown) => void,
         reject,
@@ -275,7 +276,7 @@ export class ContractReadBatcher {
     let results: readonly BatchedContractCallResult[];
     try {
       const owners = new Set(batch.entries.flatMap(({ pending }) =>
-        pending.read.trackPhysical ? [pending.read.trackPhysical] : []));
+        pending.owner ? [pending.owner] : []));
       const track = (operation: Promise<unknown>) => { for (const owner of owners) owner(operation); };
       const operation = withPhysicalWork(owners.size ? track : undefined, () => this.#options.aggregate(batch.calls));
       track(operation);
@@ -345,11 +346,11 @@ export class ContractReadBatcher {
     if (pending.settled) return false;
     let direct: Promise<unknown>;
     try {
-      direct = Promise.resolve(withPhysicalWork(pending.read.trackPhysical, pending.read.direct));
+      direct = Promise.resolve(withPhysicalWork(pending.owner, pending.read.direct));
     } catch (error) {
       direct = Promise.reject(error);
     }
-    pending.read.trackPhysical?.(direct);
+    pending.owner?.(direct);
     direct.then(
       (value) => this.#settle(pending, () => pending.resolve(value)),
       (error) => this.#settle(pending, () => pending.reject(error)),

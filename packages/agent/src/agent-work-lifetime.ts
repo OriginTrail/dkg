@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { activePhysicalOwner, withPhysicalWork } from '@origintrail-official/dkg-core';
-import { PhysicalWork } from './physical-work.js';
+import { PhysicalWork, activePhysicalOwner, withPhysicalWork } from '@origintrail-official/dkg-core';
 
 /** One node lifetime for asynchronous work shared across agent subsystems.
  * Cancellation fences callers; physical ownership remains until dependencies settle.

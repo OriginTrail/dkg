@@ -6,7 +6,7 @@ import { countingReads } from './support/counting-vm-reads.js';
 import { describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { DKGAgent } from '../src/index.js';
-import { MessageStreamPool } from '@origintrail-official/dkg-core';
+import { MessageStreamPool, resolveWithinAbort } from '@origintrail-official/dkg-core';
 import { MockChainAdapter, activeRpcRequestAbortSignal, withRpcRequestTimeout } from '@origintrail-official/dkg-chain';
 
 import {
@@ -187,7 +187,16 @@ describe('VM refresh physical retirement', () => {
     const { internals, kas, chain, view, updateOnChain } = await bootMember({ kaNumbers: [7n, 8n, 9n] });
     const snapshot = stall<never>();
     const root = stall<Uint8Array>();
-    const proof = vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot').mockImplementationOnce(() => snapshot.promise);
+    const settled: string[] = [];
+    const read = async <T>(label: string, provider: Promise<T>): Promise<T> => {
+      const signal = activeRpcRequestAbortSignal()!;
+      try {
+        const value = await resolveWithinAbort(() => provider, signal);
+        signal.throwIfAborted();
+        return value!;
+      } finally { settled.push(label); }
+    };
+    const proof = vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot').mockImplementationOnce(() => read('snapshot', snapshot.promise));
     const publish = async (index: number, version = 2n) => {
       const ka = kas[index]!;
       const next = updateOnChain(ka.kaNumber, { label: 'B' + version, assertionVersion: version });
@@ -199,9 +208,11 @@ describe('VM refresh physical retirement', () => {
       await publish(0);
       expect(proof).toHaveBeenCalledOnce();
       view.laggingRoot = false;
-      const latest = vi.spyOn(chain, 'getLatestMerkleRoot').mockImplementationOnce(() => root.promise);
+      const latest = vi.spyOn(chain, 'getLatestMerkleRoot').mockImplementationOnce(() => read('root', root.promise));
       await publish(1);
       expect(latest).toHaveBeenCalledOnce();
+      await new Promise(resolve => setImmediate(resolve));
+      expect(settled).toEqual(['snapshot', 'root']);
       const settle = vi.spyOn(internals.vmRefreshQueue, 'settle');
       await publish(2);
       expect(latest).toHaveBeenCalledOnce();
@@ -348,6 +359,42 @@ describe('VM refresh physical retirement', () => {
     await operation;
     expect(lifetime.physicalRuns.size).toBe(0);
   });
+
+  it('cancels real peer preparation but keeps a directory query charged through agent shutdown', async () => {
+    const { registerAgent, stall } = refreshFixture();
+    const agent = registerAgent(await DKGAgent.create({
+      name: 'DirectoryRetirement', listenHost: '127.0.0.1', chainAdapter: new MockChainAdapter(),
+    }));
+    await agent.start();
+    const peer = 'directory-retirement-probe';
+    const gate = stall<never>(), entered = stall<void>();
+    const engine = Reflect.get(agent.discovery, 'engine') as import('@origintrail-official/dkg-query').QueryEngine;
+    const original = engine.query.bind(engine);
+    const query = vi.spyOn(engine, 'query').mockImplementation((text, options) => {
+      if (!text.includes(peer)) return original(text, options);
+      entered.resolve();
+      return gate.promise;
+    });
+    const attempts = Reflect.get(agent, 'vmRefreshAttempts') as import('../src/vm-refresh-work.js').VmRefreshWork;
+    const controller = new AbortController();
+    const prepare = attempts.run('asset', 'directory preparation', controller.signal, signal =>
+      agent.peerResolver.resolve(peer, { skipDht: true, signal }));
+    const stopped = vi.fn();
+    try {
+      await entered.promise;
+      controller.abort(new Error('stop preparing'));
+      await expect(prepare).rejects.toThrow();
+      await new Promise(resolve => setImmediate(resolve));
+      await expect(attempts.run('asset', 'next refresh', undefined, async () => 1)).rejects.toThrow(/capacity/);
+      const closing = agent.stop().then(stopped);
+      await vi.waitFor(() => expect(Reflect.get(agent, 'workLifetime').signal.aborted).toBe(true));
+      await new Promise(resolve => setImmediate(resolve));
+      expect(stopped).not.toHaveBeenCalled();
+      gate.reject(new Error('directory finished'));
+      await closing;
+      expect(stopped).toHaveBeenCalledOnce();
+    } finally { gate.reject(new Error('cleanup')); query.mockRestore(); }
+  }, 10_000);
 
   it('cancels a pending fallback negotiation before the agent drains pooled sends', async () => {
     const { registerAgent, stall } = refreshFixture();

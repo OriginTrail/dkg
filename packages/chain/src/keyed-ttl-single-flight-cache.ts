@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { PhysicalWork } from '@origintrail-official/dkg-core';
 
 import { abortError, waitForSignal } from './wait-for-signal.js';
 
@@ -274,11 +275,9 @@ class AbortableKeyedFlightCore<K, V> {
     });
     // Waiters share one retirement even when invalidation permits a new
     // flight while a provider from this generation is still running.
-    const retained: Promise<void>[] = [];
-    const retain = (work: Promise<unknown>) => { retained.push(work.then(() => {}, () => {})); };
-    const retire = async () => { await Promise.all(retained); };
+    const scope = new PhysicalWork();
     const state: AbortableKeyedFlightState<V> = {
-      retirement: outcome.then(retire, retire),
+      retirement: scope.operation(outcome).retirement,
       controller,
       outcome,
       abandonmentMessage,
@@ -316,7 +315,7 @@ class AbortableKeyedFlightCore<K, V> {
         // Invoke synchronously inside the scheduled dispatch. Callers that
         // wait one microtask before invalidating must know the loader has
         // already subscribed to the physical signal.
-        loaded = load(controller.signal, retain);
+        loaded = load(controller.signal, scope.track);
       } catch (error) {
         complete(() => rejectOutcome(error));
         return;

@@ -1,4 +1,5 @@
 import { getEventListeners } from 'node:events';
+import { trackPhysical, withPhysicalWork } from '../src/physical-work.js';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
   MessageStreamPool,
@@ -193,6 +194,96 @@ describe('MessageStreamPool', () => {
 
   beforeEach(() => {
     vi.useRealTimers();
+  });
+
+  it('releases a stalled negotiation at the pool deadline after just one caller aborts', async () => {
+    vi.useFakeTimers();
+    let finish!: (stream: FakeStream) => void;
+    let dials = 0;
+    let signal!: AbortSignal;
+    const node = makeFakeNode({ onDial: async () => ++dials === 1
+      ? new Promise<FakeStream>(resolve => { finish = resolve; }) : new FakeStream() });
+    const pool = new MessageStreamPool(node, { peerIdFromString: stubPeerIdFromString, openTimeoutMs: 50,
+      primePeer: async (_key, opts) => { signal = opts!.signal!; }, idleTimeoutMs: 0, keepaliveIntervalMs: 0 });
+    try {
+      const first = new AbortController();
+      const left = pool.send(PEER_A, new Uint8Array([1]), { signal: first.signal });
+      const stayed = pool.send(PEER_A, new Uint8Array([2]));
+      await flush();
+      first.abort();
+      await expect(left).rejects.toThrow(/aborted/);
+      await vi.advanceTimersByTimeAsync(49);
+      expect(signal.aborted).toBe(false);
+      const timedOut = expect(stayed).rejects.toThrow(/timed out/);
+      await vi.advanceTimersByTimeAsync(1);
+      await timedOut;
+      expect(signal.aborted).toBe(true);
+      const retry = pool.send(PEER_A, new Uint8Array([3]));
+      await flush();
+      expect(dials).toBe(2);
+      const fresh = node.state.streams.get(PEER_A)!;
+      const late = new FakeStream();
+      finish(late);
+      await flush();
+      expect(late.abortReason).not.toBeNull();
+      fresh.feed(encodeFrame(FrameType.RESPONSE, new Uint8Array([7])));
+      await expect(retry).resolves.toEqual(new Uint8Array([7]));
+    } finally { await pool.close(); vi.useRealTimers(); }
+  });
+
+  it('keeps established peers writable after closing negotiation admission', async () => {
+    const node = makeFakeNode();
+    const pool = new MessageStreamPool(node, { peerIdFromString: stubPeerIdFromString,
+      idleTimeoutMs: 0, keepaliveIntervalMs: 0 });
+    try {
+      const sending = pool.send(PEER_A, new Uint8Array([1]));
+      await flush();
+      const stream = node.state.streams.get(PEER_A)!;
+      pool.stopOpening();
+      const queued = pool.send(PEER_A, new Uint8Array([2]));
+      await expect(pool.send(PEER_B, new Uint8Array([3]))).rejects.toBeInstanceOf(PooledStreamResetError);
+      stream.feed(encodeFrame(FrameType.RESPONSE, new Uint8Array([4])));
+      await expect(sending).resolves.toEqual(new Uint8Array([4]));
+      await flush();
+      stream.feed(encodeFrame(FrameType.RESPONSE, new Uint8Array([5])));
+      await expect(queued).resolves.toEqual(new Uint8Array([5]));
+      expect(node.state.dials.size).toBe(1);
+      expect(node.state.dials.get(PEER_A)).toBe(1);
+    } finally { await pool.close(); }
+  });
+
+  it.each([true, false])('shares physical lookup retirement across pooled waiters (refresh first %s)', async first => {
+    let finish!: () => void, release!: () => void;
+    const lookup = new Promise<void>(r => { finish = r; });
+    const priming = new Promise<void>(r => { release = r; });
+    const node = makeFakeNode();
+    const pool = new MessageStreamPool(node, { peerIdFromString: stubPeerIdFromString,
+      idleTimeoutMs: 0, keepaliveIntervalMs: 0, primePeer: async () => { trackPhysical(lookup); await priming; } });
+    const cancel = new AbortController();
+    const tracked: Promise<unknown>[] = [];
+    const refresh = () => withPhysicalWork(work => tracked.push(work),
+      () => pool.send(PEER_A, new Uint8Array([1]), { signal: first ? cancel.signal : undefined }));
+    const normal = () => pool.send(PEER_A, new Uint8Array([2]), { signal: first ? undefined : cancel.signal });
+    try {
+      const left = first ? refresh() : normal();
+      await flush();
+      const stayed = first ? normal() : refresh();
+      await flush();
+      cancel.abort();
+      await expect(left).rejects.toThrow(/aborted/);
+      release();
+      await flush();
+      node.state.streams.get(PEER_A)!.feed(encodeFrame(FrameType.RESPONSE, new Uint8Array([3])));
+      await expect(stayed).resolves.toEqual(new Uint8Array([3]));
+      expect(node.state.dials.get(PEER_A)).toBe(1);
+      const retired = vi.fn();
+      const done = Promise.all(tracked).then(retired);
+      await flush();
+      expect(retired).not.toHaveBeenCalled();
+      finish();
+      await done;
+      expect(retired).toHaveBeenCalledOnce();
+    } finally { finish(); release(); await pool.close(); }
   });
 
   it('opens one stream per peer and reuses it across sends', async () => {

@@ -8,6 +8,7 @@ let ownership: AsyncLocalStorage<PhysicalOwner | undefined> | undefined;
 
 export function withPhysicalWork<T>(owner: PhysicalOwner | undefined, run: () => T): T {
   if (!ownership) {
+    if (typeof process === 'undefined' || !process.getBuiltinModule) return run();
     const { AsyncLocalStorage } = process.getBuiltinModule('node:async_hooks');
     ownership = new AsyncLocalStorage<PhysicalOwner | undefined>();
   }
@@ -19,4 +20,28 @@ export function activePhysicalOwner(): PhysicalOwner | undefined { return owners
 export function trackPhysical<T>(work: Promise<T>): Promise<T> {
   activePhysicalOwner()?.(work);
   return work;
+}
+
+export interface TrackedOperation<T> {
+  readonly result: Promise<T>;
+  readonly retirement: Promise<void>;
+}
+
+/** A waiter can be cancelled before a send, dependent lookup or RPC retires. */
+export class PhysicalWork {
+  private readonly pending = new Set<Promise<unknown>>();
+  get runs(): ReadonlySet<Promise<unknown>> { return this.pending; }
+  readonly track = <T>(operation: Promise<T>): Promise<T> => {
+    this.pending.add(operation);
+    const done = () => this.pending.delete(operation);
+    void operation.then(done, done);
+    return operation;
+  };
+  operation<T>(result: Promise<T>): TrackedOperation<T> {
+    const drain = () => this.drain();
+    return { result, retirement: result.then(drain, drain) };
+  }
+  async drain(): Promise<void> {
+    while (this.pending.size) await Promise.allSettled(this.pending);
+  }
 }
