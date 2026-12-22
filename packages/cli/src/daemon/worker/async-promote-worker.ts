@@ -554,7 +554,8 @@ export function createPromoteWorkerSupervisor(config: PromoteWorkerConfig): Prom
     const run = (async () => {
       if (shuttingDown) return;
       try {
-        const events = await config.agent.promoteQueue.recoverPostCommitFailures();
+        const events = await config.agent.promoteQueue.recoverPostCommitFailures(
+          record => log(`recoverPostCommitFailures: manual inspection required ${JSON.stringify(record)}`));
         for (const event of events) {
           if (event.action === 'requeued') counters.postCommitRequeued += 1;
           else counters.postCommitExhausted += 1;

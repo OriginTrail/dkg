@@ -339,7 +339,7 @@ export interface AsyncPromoteQueue {
    * operator must inspect (partial-promote ambiguity, legacy formats, missing
    * storage lanes, cancellations) are never touched.
    */
-  recoverPostCommitFailures(): Promise<PromotePostCommitRecoveryEvent[]>;
+  recoverPostCommitFailures(onInspection?: PromoteWorkScheduler['onInspectionRequired']): Promise<PromotePostCommitRecoveryEvent[]>;
   pause(): Promise<void>;
   resume(): Promise<void>;
   getStats(): Promise<PromoteStats>;

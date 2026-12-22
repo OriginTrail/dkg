@@ -1,4 +1,4 @@
-import type { PromoteJob, PromoteListFilter, PromotePostCommitRecoveryEvent } from './async-promote-queue-types.js';
+import type { PromoteRecordInspection, PromoteJob, PromoteListFilter, PromotePostCommitRecoveryEvent } from './async-promote-queue-types.js';
 import { comparePromoteJobs, postCommitRecoveryExhaustedReason, type PromoteReadyOrder } from './async-promote-queue-utils.js';
 import { isAutomaticallyRecoverablePostCommitFailure } from './async-promote-recovery-policy.js';
 import { readConsistentFailures } from './promote-worker-snapshot.js';
@@ -41,6 +41,7 @@ const SWEEP_SOURCES = { keys: 'publisher.asyncPromote.recoverPostCommit' } as co
 const FAILED: Pick<PromoteListFilter, 'state'> = { state: ['failed'] };
 
 export interface PostCommitSweepOps {
+  readonly inspection?: PromoteRecordInspection[];
   readonly backoff: (attemptCount: number) => number;
   /** Whether another active job owns the failed job's assertion (the in-hold conflict lookup). */
   ownedElsewhere(job: PromoteJob): Promise<boolean>;
@@ -71,7 +72,9 @@ export async function sweepPostCommitFailures(host: PromoteListingHost, ops: Pos
     const turn = candidates.slice(at, at + pageSize);
     await host.locked('sweepDecisions', async () => {
       const now = host.now();
-      for (const job of await readConsistentFailures(host.store, host.graphUri, turn.map(row => row.jobId))) {
+      const { jobs, inspection } = await readConsistentFailures(host.store, host.graphUri, turn.map(row => row.jobId));
+      ops.inspection?.push(...inspection);
+      for (const job of jobs) {
         host.observe(job);
         if (!isAutomaticallyRecoverablePostCommitFailure(job)) continue;
         const attemptCount = Math.max(1, job.attempt.count);

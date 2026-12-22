@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { jobSubject, literal, classifyJobPayload, knownPromoteJob } from './async-promote-queue-utils.js';
-import type { PromoteJob, PromoteRecordInspection } from './async-promote-queue-types.js';
+import { jobSubject, literal, classifyJobPayload } from './async-promote-queue-utils.js';
 
 interface RecordTerms { states: Set<string>; payloads: Set<string> }
 
@@ -24,25 +23,12 @@ function stateMatches(term: string | undefined, state: string, policy: 'worker' 
   try { return JSON.parse(term) === state; } catch { return false; }
 }
 
-// Preserve unrecognized state strings for retention. Only known jobs may
-// reserve a worker lane or be replayed. No consumer chooses a sibling payload.
+// Validate the stored terms independently of worker policy. Retention must
+// still see structurally valid payloads written by a future version.
 export function assessPromoteRecord(subject: string, record: RecordTerms, policy: 'worker' | 'retention') {
   const payloads = [...record.payloads].map(classifyJobPayload);
   const single = payloads.length === 1 && payloads[0]?.kind === 'job' ? payloads[0].job : undefined;
   const term = record.states.size === 1 ? [...record.states][0] : undefined;
-  const matches = !!single && subject === jobSubject(single.jobId) &&
-    stateMatches(term, single.state, policy);
-  const parsed = payloads.map(knownPromoteJob).filter((job): job is PromoteJob => !!job);
-  const job = parsed[0];
-  const running = record.states.has('running') || record.states.has(literal('running'))
-    || parsed.some(item => item.state === 'running');
-  const holders = running ? parsed : [];
-  if (job && matches) {
-    return { holders, job, single, matches };
-  }
-  const reason: PromoteRecordInspection['reason'] = record.states.size > 1 ? 'conflicting-states'
-    : record.payloads.size > 1 ? 'conflicting-payloads'
-    : !job ? 'unreadable-payload'
-    : subject !== jobSubject(job.jobId) ? 'subject-mismatch' : 'state-mismatch';
-  return { holders, single, matches, inspection: { subject, reason } };
+  const matches = !!single && subject === jobSubject(single.jobId) && stateMatches(term, single.state, policy);
+  return { single, matches, payloads };
 }

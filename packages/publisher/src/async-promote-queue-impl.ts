@@ -47,7 +47,7 @@ import {
   type PromoteListFilter,
   type PromoteListPageRequest,
   type PromotePostCommitRecoveryEvent,
-  type PromoteRecoverySummary, type PromoteWorkScheduler,
+  type PromoteRecoverySummary, type PromoteWorkScheduler, type PromoteRecordInspection,
   type PromoteRequest,
   type PromoteResult,
   type PromoteSelector,
@@ -102,6 +102,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
   private readonly claimTokenGenerator: () => string;
   private readonly backoff: (attemptCount: number) => number;
   private workScheduler?: PromoteWorkScheduler;
+  private readonly reported = { claim: new Map<string, string>(), replay: new Map<string, string>() };
   private paused = false;
   private graphEnsured = false;
   private readonly leases: PromoteLeaseSchedule;
@@ -328,13 +329,15 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
     if (!workerId || typeof workerId !== 'string') {
       throw new Error('workerId is required');
     }
-    return this.withMutationLock('claimNext', async () => {
+    let inspection: PromoteRecordInspection[] | undefined;
+    const claimed = await this.withMutationLock('claimNext', async () => {
       await this.ensureGraph();
       if (this.paused) return null;
 
       const now = this.now();
-      const snapshot = await this.leases.claimSnapshot(now, this.recovery, this.workScheduler);
+      const snapshot = await this.leases.claimSnapshot(now, this.recovery, !!this.workScheduler);
       if (!snapshot) return null;
+      inspection = snapshot.inspection;
       const { jobs, holders } = snapshot;
       const candidates = jobs.filter((j) => {
         if (!isSupportedPromoteFormat(j.formatVersion)) return false;
@@ -363,6 +366,8 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
       await this.writeJob(claimed);
       return claimed;
     });
+    if (inspection) this.reportInspection('claim', inspection);
+    return claimed;
   }
 
   async heartbeat(jobId: string, claimToken: string): Promise<void> {
@@ -517,9 +522,26 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
   }
 
   /** Requeue terminal post-commit failures for the publisher's idempotent replay (promote-post-commit-sweep.ts). */
-  async recoverPostCommitFailures(): Promise<PromotePostCommitRecoveryEvent[]> {
-    return sweepPostCommitFailures(this.listing, { backoff: this.backoff, write: job => this.writeJob(job),
+  async recoverPostCommitFailures(onInspection?: PromoteWorkScheduler['onInspectionRequired']): Promise<PromotePostCommitRecoveryEvent[]> {
+    const inspection: PromoteRecordInspection[] = [];
+    const events = await sweepPostCommitFailures(this.listing, { inspection, backoff: this.backoff, write: job => this.writeJob(job),
       ownedElsewhere: async job => (await this.findActiveConflict(this.conflictLookupForStoredJob(job), job.jobId)) !== null });
+    this.reportInspection('replay', inspection, onInspection);
+    return events;
+  }
+
+  // Call observers only after the control lock has been released. Delivery is
+  // best effort, including async callbacks supplied through the void interface.
+  private reportInspection(lane: 'claim' | 'replay', records: PromoteRecordInspection[],
+    notify = this.workScheduler?.onInspectionRequired?.bind(this.workScheduler)): void {
+    if (!notify) return;
+    const previous = this.reported[lane];
+    this.reported[lane] = new Map(records.map(record => [record.subject, record.reason]));
+    for (const record of records) {
+      if (previous.get(record.subject) === record.reason) continue;
+      try { void Promise.resolve(notify(record)).catch(() => {}); }
+      catch { /* Diagnostic delivery cannot undo a committed job. */ }
+    }
   }
 
   async pause(): Promise<void> {
@@ -534,6 +556,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
   readonly workScheduling = {
     attachScheduler: (scheduler: PromoteWorkScheduler): (() => void) => {
       this.leases.wake();
+      this.reported.claim.clear();
       this.workScheduler = scheduler;
       return () => {
         if (this.workScheduler === scheduler) this.workScheduler = undefined;

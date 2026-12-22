@@ -217,6 +217,36 @@ describe('claimNext store sequence', () => {
     expect(fresh?.lease?.claimToken).not.toBe(claimed?.lease?.claimToken);
   });
 
+  it.each(['throw', 'reject'] as const)('isolates a scheduler diagnostic that can %s and reserves both disputed lanes', async mode => {
+    const { queue, inner, setNow } = await seeded([
+      { id: 'a', state: 'queued', name: 'left' }, { id: 'b', state: 'queued', name: 'right' },
+      { id: 'other', state: 'queued' },
+    ]);
+    for (const name of ['left', 'right']) {
+      const disputed = row({ id: 'conflict', name, state: 'running' });
+      await inner.insert(serializeJobRecord(disputed, DEFAULT_PROMOTE_CONTROL_GRAPH_URI).jobQuads);
+    }
+    const before = await retained(inner, 'conflict');
+    expect(before).toHaveLength(2);
+    const seen: unknown[] = [];
+    queue.workScheduling.attachScheduler({
+      onWorkAvailable() {},
+      onInspectionRequired(record) {
+        seen.push(record);
+        if (mode === 'throw') throw new Error('broken observer');
+        return Promise.reject(new Error('rejected observer'));
+      },
+    });
+    expect((await queue.claimNext('worker'))?.jobId).toBe('other');
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(await queue.claimNext('worker')).toBeNull();
+    setNow(NOW + 1_001);
+    expect(await queue.claimNext('worker')).toBeNull();
+    expect(seen).toEqual([{ subject: jobSubject('conflict'), reason: 'conflicting-payloads' }]);
+    expect(await retained(inner, 'conflict')).toEqual(before);
+    for (const id of ['a', 'b']) expect((await queue.getStatus(id))?.state).toBe('queued');
+  });
+
   it('reserves a live mismatched holder’s lane while permitting unrelated work', async () => {
     const { queue, inner } = await seeded([
       { id: 'blocked', name: 'shared', state: 'queued' }, { id: 'other', state: 'queued' },
@@ -378,6 +408,25 @@ describe('claimNext store sequence', () => {
     setNow(NOW + 50);
     expect((await queue.claimNext('watcher'))?.jobId).toBe('short');
     expect(checked).toBe(1);
+  });
+
+  it('invalidates idle coverage if a lease is written after SELECT captured the active rows', async () => {
+    const { queue, inner } = await seeded([]);
+    queue.workScheduling.attachScheduler({ onWorkAvailable() {} });
+    const read = inner.query.bind(inner);
+    let injected = false;
+    inner.query = async (query, options) => {
+      const result = await read(query, options);
+      if (!injected && options?.source === 'publisher.asyncPromote.claimNext.candidates') {
+        injected = true;
+        const lease = row({ id: 'late', state: 'running', leaseExpiresAt: NOW });
+        await inner.insert(serializeJobRecord(lease, DEFAULT_PROMOTE_CONTROL_GRAPH_URI).jobQuads);
+      }
+      return result;
+    };
+    expect(await queue.claimNext('worker')).toBeNull();
+    expect(injected).toBe(true);
+    expect((await queue.claimNext('worker'))?.jobId).toBe('late');
   });
 
   it('refreshes the active snapshot when a newly visible lease is recovered', async () => {

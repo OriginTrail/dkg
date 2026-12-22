@@ -2,7 +2,19 @@ import { controlStoreOptions, type TripleStore } from '@origintrail-official/dkg
 import { promoteRecordTerms, assessPromoteRecord } from './promote-records.js';
 import type { PromoteJob, PromoteRecordInspection } from './async-promote-queue-types.js';
 import { ACTIVE_PROMOTE_STATES, PROMOTE_PAYLOAD, PROMOTE_STATE, comparePromoteJobs,
-  expectBindings, literal, jobSubject } from './async-promote-queue-utils.js';
+  expectBindings, literal, jobSubject, knownPromoteJob } from './async-promote-queue-utils.js';
+
+function workerRecord(subject: string, record: Parameters<typeof assessPromoteRecord>[1]) {
+  const { matches, payloads } = assessPromoteRecord(subject, record, 'worker');
+  const readable = payloads.map(knownPromoteJob).filter((job): job is PromoteJob => job !== null);
+  const job = readable[0];
+  if (matches && job) return { job, readable };
+  const reason: PromoteRecordInspection['reason'] = record.states.size > 1 ? 'conflicting-states'
+    : record.payloads.size > 1 ? 'conflicting-payloads'
+    : !job ? 'unreadable-payload'
+    : subject !== jobSubject(job.jobId) ? 'subject-mismatch' : 'state-mismatch';
+  return { inspection: { subject, reason }, readable };
+}
 
 export async function readWorkerSnapshot(store: TripleStore, graphUri: string, scope: 'active' | 'running') {
   const states = scope === 'active' ? [...ACTIVE_PROMOTE_STATES] : ['running'];
@@ -22,8 +34,9 @@ export async function readWorkerSnapshot(store: TripleStore, graphUri: string, s
   const holders: PromoteJob[] = [];
   const recoverable: PromoteJob[] = [];
   for (const [subject, record] of subjects) {
-    const assessed = assessPromoteRecord(subject, record, 'worker');
-    holders.push(...assessed.holders);
+    const assessed = workerRecord(subject, record);
+    if (record.states.has('running') || record.states.has(literal('running'))
+      || assessed.readable.some(job => job.state === 'running')) holders.push(...assessed.readable);
     if (assessed.inspection) inspection.push(assessed.inspection);
     if (!assessed.job) continue;
     jobs.push(assessed.job);
@@ -44,10 +57,13 @@ export async function readConsistentFailures(store: TripleStore, graph: string, 
   );
   const records = promoteRecordTerms(expectBindings(result), 'worker');
   const jobs: PromoteJob[] = [];
+  const inspection: PromoteRecordInspection[] = [];
   for (const subject of subjects) {
     const record = records.get(subject);
-    const job = record && assessPromoteRecord(subject, record, 'worker').job;
+    if (!record) continue;
+    const { job, inspection: problem } = workerRecord(subject, record);
+    if (problem) inspection.push(problem);
     if (job?.state === 'failed') jobs.push(job);
   }
-  return jobs;
+  return { jobs, inspection };
 }
