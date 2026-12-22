@@ -151,6 +151,18 @@ it.each(['before', 'during'])('defers a verified rebind when wire activation sta
   } finally { gate.resolve(); }
   expect(await activation).toBe(a.subscribedContextGraphs.get(wire));
   expect(a.wireIdToLocalCgId.get(wire)).toBe(wire);
+  await expect(ack()).resolves.toMatchObject({ ok: true });
+  expect(a.wireIdToLocalCgId.get(wire)).toBe(local);
+  expect(a.subscribedContextGraphs.get(local).onChainId).toBe('7');
+});
+
+it('keeps the public ACK binding check empty on success and explicit on refusal', async () => {
+  await fixture();
+  const request = { contextGraphId: '7', operation: 'publish' as const };
+  await expect(agent!.checkStorageAckNamespaceBinding({ ...request, swmGraphId: '7' })).resolves.toBeUndefined();
+  await expect(agent!.checkStorageAckNamespaceBinding({ ...request, swmGraphId: '8' })).resolves.toMatchObject({
+    ok: false, code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_DISABLED,
+  });
 });
 
 it('defers StorageACK hosting until the persisted activation releases its row', async () => {
@@ -178,7 +190,9 @@ it.each(['in-flight', 'hosted', 'rollback', 'fresh'])('defers an ACK during inst
   const inFlight = mode === 'in-flight';
   const { a, row, id } = await fixture();
   vi.spyOn(a, 'vmReconcileEnabled').mockReturnValue(true);
-  vi.spyOn(a, 'checkStorageAckNamespaceBinding').mockResolvedValue({ contextGraphId: '7', localCgId: id, source: 'local' });
+  vi.spyOn(a, 'resolveStorageAckRecording').mockResolvedValue({
+    contextGraphId: '7', localCgId: id, durable: true, nudge: true, evidence: { source: 'local' },
+  });
   const save = vi.spyOn(a, 'persistCoreHostedPublicCgStrict').mockResolvedValue('already-recorded');
   const entered = Promise.withResolvers<void>(), policy = Promise.withResolvers<number>();
   vi.spyOn(a, 'readCoreHostedPublicCgAccessPolicy').mockImplementation(() => {
@@ -229,7 +243,7 @@ it('backs off a ledger namespace that starts installing after backfill selection
   vi.spyOn(a, 'queryStorageAckLedgerNamespaces').mockResolvedValue({ namespaces: [id] });
   const gate = Promise.withResolvers<void>();
   let activation: Promise<unknown> | undefined;
-  vi.spyOn(a, 'resolveStorageAckNamespaceTargets').mockImplementation(async (ids: string[]) => {
+  vi.spyOn(agent!, 'resolveStorageAckNamespaceTargets').mockImplementation(async ids => {
     if (ids.length) {
       activation = a.activatePersistedContextGraphSubscriptionRecord(row, { prepare: () => gate.promise });
     }

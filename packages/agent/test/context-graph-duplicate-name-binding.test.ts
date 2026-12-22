@@ -408,6 +408,25 @@ describe('duplicate Context Graph name hash observations', () => {
     }
   });
 
+  it('keeps a different admitted graph’s wire route on numeric rebind', async () => {
+    const f = await fixture(true);
+    const fallback = ethers.id(FOREIGN_ID);
+    const stale = '0x' + '97'.repeat(32);
+    f.internals.setContextGraphSubscription(FOREIGN_ID, { ...f.subscription, onChainHash: stale }, { persist: false });
+    f.internals.setContextGraphSubscription('already-live', {
+      ...f.subscription, onChainId: '111', onChainHash: fallback, subscribed: true,
+    }, { persist: false });
+    expect(f.internals.wireIdToLocalCgId.get(fallback)).toBe('already-live');
+    vi.spyOn(f.chain, 'isContextGraphActiveOnChain').mockImplementation(async id => id !== BigInt(OWNED_ID));
+    vi.spyOn(f.chain, 'getContextGraphAccessPolicy').mockResolvedValue(0);
+    await expect(f.internals.ensureStorageAckVmPromotion({
+      contextGraphId: FOREIGN_ID, swmGraphId: FOREIGN_ID, operation: 'publish',
+    })).resolves.toMatchObject({ ok: true });
+    expect(f.internals.subscribedContextGraphs.get(FOREIGN_ID)?.onChainId).toBe(FOREIGN_ID);
+    expect(f.internals.wireIdToLocalCgId.get(fallback)).toBe('already-live');
+    expect(f.internals.wireIdToLocalCgId.has(stale)).toBe(false);
+  });
+
   it('uses the verified target commitment when the retired host repairs its hash during the ACK', async () => {
     const f = await fixture(true);
     const local = NAME_HASH;

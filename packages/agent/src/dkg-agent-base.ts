@@ -1289,7 +1289,7 @@ export class DKGAgentBase {
    */
   protected readonly coreHostedDurableRecords = new Set<string>();
   /** One in-flight finality-gate recording shared by ACKs with equivalent namespace evidence. */
-  protected readonly storageAckVmPromotionFlights = new Map<string, Promise<unknown>>();
+  protected readonly storageAckVmPromotionFlights = new Map<string, Promise<import('./core-hosted-public-cg-record-decision.js').CoreHostedPublicCgRecordOutcome>>();
   /** Per-asset promotions requested by declined update ACKs, one per asset. */
   protected readonly storageAckPriorVersionFlights = new Map<string, Promise<unknown>>();
   /** Such promotions waiting for a slot. */
