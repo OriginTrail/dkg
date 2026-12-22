@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { execFile, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { promisify } from 'node:util';
@@ -115,7 +114,9 @@ for (const [initial, expected, status, data, shared, calls, failure, graph = 'cg
         [[ " $* " == *" --data-urlencode jobId=job-a "* ]] || return 4
         [[ " $* " =~ " --max-time "[1-9][0-9]*" " ]] || return 5
         echo catchup >&2
-        echo "$BODY"
+        while [ "$1" != -o ]; do shift; done
+        printf '%s' "$BODY" > "$2"
+        printf '200'
       }
       sleep() { echo sleep >&2; if [ "$probe" != always ]; then probe="$WANTED"; fi; }
       WANTED="$3"
@@ -124,7 +125,7 @@ for (const [initial, expected, status, data, shared, calls, failure, graph = 'cg
     `, 'test', helper, initial, expected], { encoding: 'utf8',
       env: { PATH: process.env.PATH, BODY: JSON.stringify({ status, contextGraphId: graph, jobId: job,
         result: { dataSynced: data, sharedMemorySynced: shared } }) } });
-    assert.equal(result.status === 0, !failure, result.stderr);
+    assert.equal(result.status, initial === 'always' ? 2 : failure ? 1 : 0, result.stderr);
     if (failure) assert.match(result.stderr, failure);
     assert.equal(result.stderr.split('\n').filter(x => /^(probe|catchup|sleep)$/.test(x)).join(' '), calls);
   });
@@ -151,33 +152,65 @@ test('a matching unreachable result is distinct from denial and from partial tra
   assert.match(classify(1).stderr, /dataSynced=1/);
 });
 
-test('the approved-member invite step polls the new job after a deferred first catch-up', () => {
-  const invite = readFileSync(new URL('../../devnet-test-invite-flow.sh', import.meta.url), 'utf8');
-  const section = invite.slice(invite.indexOf('catchup_job=$(devnet_expect_subscription'), invite.indexOf('\nwidget_member_count='));
-  assert.ok(section.includes('next_job='));
+test('one exhausted authority retry preserves the transient exit code', () => {
   const result = spawnSync('bash', ['-c', `
-    set -euo pipefail
     source "$1"
-    N2=node CG_ID=cg TOKEN=test
-    ok() { :; }
-    note() { :; }
-    fail() { echo "$*" >&2; exit 1; }
-    sleep() { :; }
-    ${invite.match(/jq_field\(\) \{[\s\S]*?\n\}/)[0]}
-    devnet_capture() {
-      if [ "\${catchup_retries:-0}" -gt 0 ]; then job=b; else job=a; fi
-      printf '0\\n200\\n{"subscribed":"cg","catchup":{"jobId":"%s"}}' "$job"
-    }
-    api() {
-      echo "$3" >&2
-      case "$3" in
-        *jobId=a) echo '{"contextGraphId":"cg","jobId":"a","status":"deferred"}' ;;
-        *jobId=b) echo '{"contextGraphId":"cg","jobId":"b","status":"done","result":{"dataSynced":1,"sharedMemorySynced":1}}' ;;
-        *) return 1 ;;
-      esac
-    }
-    ${section}
-  `, 'test', helper], { encoding: 'utf8', timeout: 10_000 });
-  assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(result.stderr.match(/jobId=[ab]/g), ['jobId=a', 'jobId=b']);
+    devnet_subscription_outcome() { echo retry; }
+    devnet_expect_subscription node cg 1
+  `, 'test', helper], { encoding: 'utf8' });
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /after 1 attempts/);
 });
+
+const job = (jobId, status) => ({ contextGraphId: 'cg', jobId, status,
+  result: { dataSynced: 0, sharedMemorySynced: 0 } });
+const subscribed = jobId => ({ subscribed: 'cg', catchup: { jobId } });
+const approved = 'id=$(devnet_expect_subscription "$2" cg) && devnet_approved_catchup "$2" cg "$id" 4 0';
+const refusal = 'devnet_check_catchup_denied "$2" cg a 5 0';
+
+for (const [name, command, sequence, expected, exit = 0] of [
+  ['approved replacement', approved, [subscribed('a'), job('a', 'deferred'), subscribed('b'), job('b', 'done')],
+    ['subscribe', 'a', 'subscribe', 'b']],
+  ['authority unavailable on replacement', approved, [subscribed('a'), job('a', 'deferred'), 503, job('a', 'done')],
+    ['subscribe', 'a', 'subscribe', 'a']],
+  ['partial job retries', approved, [subscribed('a'), { ...job('a', 'unreachable'), jobStatus: 'partial' },
+    subscribed('b'), job('b', 'done')], ['subscribe', 'a', 'subscribe', 'b']],
+  ['approved with no job ID', approved, [{ subscribed: 'cg' }, job('b', 'done')], ['subscribe', null]],
+  ['wrong approved job', approved, [subscribed('a'), job('b', 'done')], ['subscribe', 'a'], 1],
+  ['wrong approved graph', approved, [subscribed('a'), { ...job('a', 'done'), contextGraphId: 'other' }], ['subscribe', 'a'], 1],
+  ['wrong graph fallback', approved, [{ subscribed: 'cg' }, { ...job('b', 'done'), contextGraphId: 'other' }], ['subscribe', null], 1],
+  ['approved denied', approved, [subscribed('a'), job('a', 'denied')], ['subscribe', 'a'], 1],
+  ['approved status timeout', approved, [subscribed('a'), 503, 503, 503, 503], ['subscribe', 'a', 'a', 'a', 'a'], 1],
+  ...[503, 'reset'].flatMap(failure => [
+    [`approved status after ${failure}`, approved, [subscribed('a'), failure, job('a', 'done')], ['subscribe', 'a', 'a']],
+    [`refusal status after ${failure}`, refusal, [failure, job('a', 'denied')], ['a', 'a']],
+  ]),
+]) {
+  test(name, async t => {
+    const calls = [];
+    const server = createServer((request, response) => {
+      const url = new URL(request.url, 'http://localhost');
+      const post = request.method === 'POST';
+      assert.equal(url.pathname, post ? '/api/context-graph/subscribe' : '/api/sync/catchup-status');
+      assert.equal(request.headers.authorization, 'Bearer test');
+      if (!post) assert.equal(url.searchParams.get('contextGraphId'), 'cg');
+      const reply = sequence[calls.length];
+      calls.push(post ? 'subscribe' : url.searchParams.get('jobId'));
+      if (reply === 'reset') return request.socket.destroy();
+      response.writeHead(reply === 503 ? 503 : 200);
+      response.end(JSON.stringify(reply === 503 ? pending : reply));
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => server.close());
+    const result = await promisify(execFile)('bash', ['-c', `
+      set -euo pipefail
+      source "$1"
+      TOKEN=test
+      ${command}
+    `, 'test', helper, `http://127.0.0.1:${server.address().port}`], { timeout: 10000 })
+      .then(output => ({ code: 0, ...output }), error => error);
+    assert.equal(result.code, exit, result.stderr);
+    assert.deepEqual(calls, expected);
+    if (exit === 0 && command === approved) assert.equal(JSON.parse(result.stdout).status, 'done');
+  });
+}

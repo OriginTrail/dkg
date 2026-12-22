@@ -479,76 +479,43 @@ catchup_job=$(devnet_expect_subscription "$N2" "$CG_ID") ||
   fail "N2 did not subscribe after approval"
 ok "N2 subscribed to the registered graph"
 
-catchup_done=no
-catchup_retries=0
-for attempt in $(seq 1 90); do
-  catchup_path="/api/sync/catchup-status?contextGraphId=$CG_ID"
-  if [ -n "$catchup_job" ]; then
-    encoded_job=$(python3 -c 'from urllib.parse import quote; import sys; print(quote(sys.argv[1],safe=""))' "$catchup_job") || fail "invalid catch-up job"
-    catchup_path="$catchup_path&jobId=$encoded_job"
-  fi
-  catchup_resp=$(api "$N2" GET "$catchup_path") || fail "approved catch-up poll failed"
-  if [ -n "$catchup_job" ]; then
-    [ "$(echo "$catchup_resp" | jq_field jobId)" = "$catchup_job" ] &&
-      [ "$(echo "$catchup_resp" | jq_field contextGraphId)" = "$CG_ID" ] ||
-      fail "approved catch-up did not match the requested graph and job"
-  fi
-  catchup_status=$(echo "$catchup_resp" | jq_field status)
-  case "$catchup_status" in
-    done)
-      historical_synced=$(echo "$catchup_resp" | jq_field result.sharedMemorySynced)
-      if ! [[ "$historical_synced" =~ ^[1-9][0-9]*$ ]]; then
-        # The on-connect lane can deliver SWM independently of this foreground
-        # job. Its zero delta is acceptable only after the exact pre-join
-        # subject appears below the API read-authority gate.
-        swm_background_count=0
-        for settle in $(seq 1 30); do
-          swm_background_count=$(store_subject_count 2 "$PRE_SUBJECT") ||
-            fail "cannot inspect N2's post-approval SWM store"
-          [ "$swm_background_count" -ge 1 ] && break
-          sleep 3
-        done
-        [ "$swm_background_count" -ge 1 ] ||
-          fail "catch-up completed without the historical SWM asset: $catchup_resp"
-        note "historical SWM arrived outside the foreground catch-up"
-      fi
-      durable_synced=$(echo "$catchup_resp" | jq_field result.dataSynced)
-      if ! [[ "$durable_synced" =~ ^[1-9][0-9]*$ ]]; then
-        # A concurrent graph-level sync can deliver VM outside this foreground
-        # catch-up, leaving its own delta count at zero. The asset was
-        # absent before approval; require it in this run's backing-store graph.
-        # Chain reconciliation may commit it shortly after the foreground job
-        # completes, so give that independent path a bounded settling window.
-        widget_background_count=0
-        for settle in $(seq 1 30); do
-          widget_background_count=$(store_subject_count 2 "did:example:widget" \
-            "http://www.w3.org/2000/01/rdf-schema#label") ||
-            fail "cannot inspect N2's post-approval VM store"
-          [ "$widget_background_count" -ge 1 ] && break
-          sleep 3
-        done
-        [ "$widget_background_count" -ge 1 ] ||
-          fail "catch-up completed without the historical VM asset: $catchup_resp"
-        note "historical VM arrived through graph-level sync before the foreground catch-up"
-      fi
-      catchup_done=yes
-      break
-      ;;
-    denied) fail "approved member's catch-up was denied: $catchup_resp" ;;
-    failed|unreachable|deferred)
-      [ "$catchup_retries" -lt 3 ] || fail "approved member's catch-up kept failing: $catchup_resp"
-      catchup_retries=$((catchup_retries + 1))
-      if next_job=$(devnet_expect_subscription "$N2" "$CG_ID" 1); then
-        catchup_job="$next_job"
-      else
-        [ "$?" -eq 2 ] || fail "approved member's catch-up retry was refused"
-      fi
-      note "catch-up retry $catchup_retries after $catchup_status"
-      ;;
-  esac
-  sleep 3
-done
-[ "$catchup_done" = yes ] || fail "approved member's historical catch-up never completed: $catchup_resp"
+catchup_resp=$(devnet_approved_catchup "$N2" "$CG_ID" "$catchup_job") ||
+  fail "approved member's historical catch-up did not complete"
+historical_synced=$(echo "$catchup_resp" | jq_field result.sharedMemorySynced)
+if ! [[ "$historical_synced" =~ ^[1-9][0-9]*$ ]]; then
+  # The on-connect lane can deliver SWM independently of this foreground
+  # job. Its zero delta is acceptable only after the exact pre-join
+  # subject appears below the API read-authority gate.
+  swm_background_count=0
+  for settle in $(seq 1 30); do
+    swm_background_count=$(store_subject_count 2 "$PRE_SUBJECT") ||
+      fail "cannot inspect N2's post-approval SWM store"
+    [ "$swm_background_count" -ge 1 ] && break
+    sleep 3
+  done
+  [ "$swm_background_count" -ge 1 ] ||
+    fail "catch-up completed without the historical SWM asset: $catchup_resp"
+  note "historical SWM arrived outside the foreground catch-up"
+fi
+durable_synced=$(echo "$catchup_resp" | jq_field result.dataSynced)
+if ! [[ "$durable_synced" =~ ^[1-9][0-9]*$ ]]; then
+  # A concurrent graph-level sync can deliver VM outside this foreground
+  # catch-up, leaving its own delta count at zero. The asset was
+  # absent before approval; require it in this run's backing-store graph.
+  # Chain reconciliation may commit it shortly after the foreground job
+  # completes, so give that independent path a bounded settling window.
+  widget_background_count=0
+  for settle in $(seq 1 30); do
+    widget_background_count=$(store_subject_count 2 "did:example:widget" \
+      "http://www.w3.org/2000/01/rdf-schema#label") ||
+      fail "cannot inspect N2's post-approval VM store"
+    [ "$widget_background_count" -ge 1 ] && break
+    sleep 3
+  done
+  [ "$widget_background_count" -ge 1 ] ||
+    fail "catch-up completed without the historical VM asset: $catchup_resp"
+  note "historical VM arrived through graph-level sync before the foreground catch-up"
+fi
 ok "N2 received historical VM and SWM after approval"
 
 widget_member_count=$(store_subject_count 2 "did:example:widget" \
