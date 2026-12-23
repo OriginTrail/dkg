@@ -209,6 +209,15 @@ describe.each(WAYS)('a budget read %s', (way) => {
     await served(CHAT);
   });
 
+  it('is read again, and no other try asked for, when the chain does not answer and the seller is to quote anew by then', async () => {
+    next = [() => {
+      fixture.router.requote(fixture.seller.gate.identityId);
+      return noAnswer();
+    }];
+    await served(CHAT);
+    expect(reads).toBe(2);
+  });
+
   it('has a call wait for one that runs, though the chain does not answer which calls landed', async () => {
     await served(CHAT);
     await land();

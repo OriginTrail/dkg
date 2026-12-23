@@ -33,14 +33,16 @@ export class Room {
 
   /**
    * Whether there is room under `name`: `lacking` answers how much a call lacks now, 0 or less when it fits. Waits, and
-   * asks it again, while calls running hold as much; rejects with `CallerGone` when `signal` aborts meanwhile.
+   * asks it again, while calls running hold as much; rejects with `CallerGone` when `signal` aborts meanwhile. When it
+   * answers `null`, the call wants no room any more, and so does this.
    */
-  async has(name: string, signal: AbortSignal | undefined, lacking: () => Promise<bigint>): Promise<boolean> {
+  async has(name: string, signal: AbortSignal | undefined, lacking: () => Promise<bigint | null>): Promise<boolean | null> {
     for (;;) {
       // Read before `lacking` is: a call that ends while it looks may count in what is lacking still.
       const held = this.names.get(name);
       const { value, ended } = held ?? { value: 0n, ended: 0 };
       const lacks = await lacking();
+      if (lacks === null) return null;
       if (lacks <= 0n) return true;
       if (!held || lacks > value) return false;
       if (held.ended === ended) await nextEnd(held, signal);

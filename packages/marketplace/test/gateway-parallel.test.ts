@@ -17,7 +17,8 @@
  *   - a seller whose quote does not say how many it runs gets one at a time,
  *     over every service, also while its quote for another service does; and a
  *     call whose seller changes while it waits is not sent to it as it was, nor
- *     by an older quote's word on how many it runs.
+ *     by an older quote's word on how many it runs, nor refused for what it
+ *     lacked at an older price.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { subscriptionIdOf, type SettlementView } from '@origintrail-official/dkg-chain';
@@ -69,10 +70,16 @@ function holdCalls(): void {
 /** Time for a call that should not be sent to be sent all the same. */
 const settle = () => new Promise((resolve) => setTimeout(resolve, 40));
 const onWire = (n: number) => until(() => expect(wire).toHaveLength(n));
-/** So many calls wait for a place on their budget, and so many for one at their seller. */
-const waiting = (onBudget: number, atSeller: number) => until(() => {
-  const { budgets, sellers } = (fixture.gateway as unknown as { turns: Record<'budgets' | 'sellers', Places> }).turns;
-  expect([budgets.waiting, sellers.waiting]).toEqual([onBudget, atSeller]);
+/**
+ * So many calls wait for a place on their budget, and so many for one at their seller; so many for money that calls
+ * running hold, of a budget or a key's, and so many in line behind such a call.
+ */
+const waiting = (onBudget: number, atSeller: number, forMoney = 0, inLine = 0) => until(() => {
+  const { turns: { budgets, sellers }, admission: { room } } = fixture.gateway as unknown as {
+    turns: Record<'budgets' | 'sellers', Places>; admission: { room: { lines: Places; names: Map<string, { waiting: Set<unknown> }> } };
+  };
+  const short = [...room.names.values()].reduce((calls, held) => calls + held.waiting.size, 0);
+  expect([budgets.waiting, sellers.waiting, short, room.lines.waiting]).toEqual([onBudget, atSeller, forMoney, inLine]);
 });
 /** The key has set aside the most that so many of its calls may cost. */
 const reserved = (calls: bigint) => until(() => expect(fixture.keys.reservedOf(fixture.caller.key.keyId)).toBe(calls * MOST));
@@ -729,5 +736,112 @@ describe('a seller that changes, or that says less', () => {
     expect(answers[0]).toMatchObject({ status: 502, body: { sellerCode: 'WrongPrice' } });
     expect(answers[1]!.status).toBe(200);
     expect(sent).toHaveLength(2);
+  });
+
+  describe('is asked for its price again, once that no longer holds, by a call that waits', () => {
+    // Its quotes say 20 and it takes 10: a call may cost 1,240 until it refuses one for that, and 620 after.
+    const wrongPrice = { status: 502, body: { sellerCode: 'WrongPrice' } };
+    const prices = (...of: string[]) => until(() => expect(wire.map((c) => c.pricePerUnit)).toEqual(of));
+    const MONEY = ["the budget's", "its key's"] as const;
+    /** A caller with room for so much: of the service's budget, under its ceiling, or of its key's. */
+    const WHOSE = {
+      "the budget's": async (room: bigint) => {
+        await fixture.setUp((room * 100n) / 95n);
+        return fixture.caller;
+      },
+      "its key's": async (room: bigint) => {
+        await fixture.setUp();
+        return fixture.callerWith(room);
+      },
+    };
+    beforeEach(() => {
+      fixture.behavior.quoted = (quote) => ({ ...quote, offers: quote.offers.map((o) => ({ ...o, pricePerUnit: '20' })) });
+      holdCalls();
+    });
+
+    it.each(MONEY)('for %s money, before it is refused for what it lacked at the old one', async (whose) => {
+      const caller = await WHOSE[whose](1_900n);
+      const calls = [fixture.gateway.chatCompletion(caller, CHAT)];
+      await prices('20');
+      calls.push(fixture.gateway.chatCompletion(caller, CHAT));
+      await waiting(0, 0, 1);
+      fixture.behavior.quoted = undefined;
+      // Refused, it keeps its 1,240: of the 660 left the other needs 620 by now.
+      wire[0]!.go();
+      expect(await calls[0]).toMatchObject(wrongPrice);
+      await prices('10');
+      expect(statuses(await letAllGo(calls))).toEqual([200, 502]);
+      expect(sent).toHaveLength(2);
+    });
+
+    it.each(MONEY)('for %s money, though calls running still hold what it lacked at the old one', async (whose) => {
+      const caller = await WHOSE[whose](3_230n);
+      const calls = [1, 2].map(() => fixture.gateway.chatCompletion(caller, CHAT));
+      await prices('20', '20');
+      const waits = fixture.gateway.chatCompletion(caller, CHAT);
+      await waiting(0, 0, 1);
+      fixture.behavior.quoted = undefined;
+      // Of the 750 left the third needs 620 by now, whatever the second gives back.
+      wire[0]!.go();
+      await prices('20', '10');
+      wire[1]!.go();
+      expect((await waits).status).toBe(200);
+      expect(await letAllGo(calls)).toMatchObject([wrongPrice, wrongPrice]);
+      expect(sent).toHaveLength(3);
+    });
+
+    it.each(MONEY)('for %s money, also when it went while the call looked for that', async (whose) => {
+      const caller = await WHOSE[whose](700n);
+      const { gatewayChain: chain, keys, router, seller } = fixture;
+      const quotesAnew = () => {
+        fixture.behavior.quoted = undefined;
+        router.requote(seller.gate.identityId);
+      };
+      const [lacking, balance] = [keys.reserveOrLack.bind(keys), chain.settlementSnapshot!.bind(chain)];
+      if (whose === "its key's") {
+        vi.spyOn(keys, 'reserveOrLack').mockImplementationOnce(async (...of) => {
+          const lacks = await lacking(...of);
+          quotesAnew();
+          return lacks;
+        });
+      } else {
+        vi.spyOn(chain, 'settlementSnapshot').mockImplementationOnce(async (...of) => {
+          quotesAnew();
+          return balance(...of);
+        });
+      }
+      expect(statuses(await letAllGo([fixture.gateway.chatCompletion(caller, CHAT)]))).toEqual([200]);
+      expect(sent).toHaveLength(1);
+    });
+
+    it.each(MONEY)('for %s money, though the seller has quoted anew the moment after', async (whose) => {
+      const caller = await WHOSE[whose](700n);
+      fixture.behavior.quoted = undefined;
+      const { sellers } = (fixture.gateway as unknown as { turns: Record<'sellers', Places> }).turns;
+      const placesAt = fixture.router.placesAt.bind(fixture.router);
+      let goes = 0;
+      // It looks for its key's money first, and for the budget's once it has its place at the seller.
+      vi.spyOn(fixture.router, 'placesAt').mockImplementation((...of) => {
+        if (!goes || (whose === "the budget's" && sellers.running === 0)) return placesAt(...of);
+        goes--;
+        return null;
+      });
+      // The first leaves 580 of the 700: the second looks for its money too, and is not sent.
+      for (const status of [200, 402]) {
+        goes = 1;
+        expect(statuses(await letAllGo([fixture.gateway.chatCompletion(caller, CHAT)]))).toEqual([status]);
+        expect([goes, sent.length]).toEqual([0, 1]);
+      }
+    });
+
+    it.each(MONEY)('for %s money, and it is told to top up when the new one is no less', async (whose) => {
+      const caller = await WHOSE[whose](1_900n);
+      const calls = [1, 2].map(() => fixture.gateway.chatCompletion(caller, CHAT));
+      await prices('20');
+      await waiting(0, 0, 1);
+      wire[0]!.go();
+      expect(codes(await Promise.all(calls))).toEqual(['seller_refused', whose === "its key's" ? 'key_budget' : 'soft_ceiling'].sort());
+      expect(sent).toHaveLength(1);
+    });
   });
 });

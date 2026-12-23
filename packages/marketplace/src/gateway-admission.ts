@@ -20,7 +20,8 @@
  * A key short of money waits in its own line and has no place yet, so it is in
  * no other key's way. A call whose seller went out, or quoted something else,
  * while it waited starts again with another, as long as the ledger does not have
- * it (`Router.placesAt`).
+ * it (`Router.placesAt`). So none is refused for what it lacked at a price that
+ * no longer holds.
  *
  * Nothing waits for a call at an earlier step than its own, so no two calls
  * wait for each other: each waits for calls further on, and those sent end
@@ -144,7 +145,10 @@ export class Admission {
     const { keys, turns } = this.deps;
     const maxValueWei = c.shape.maxUnits * route.pricePerUnit;
     const keyEnds = await this.room.alone(c.keyId, c.signal, async () =>
-      (await this.room.has(c.keyId, c.signal, () => keys.reserveOrLack(c.keyId, maxValueWei, c.times.epoch))) ? this.room.hold(c.keyId, maxValueWei) : null);
+      (await this.room.has(c.keyId, c.signal, async () => (this.stands(c, route) ? keys.reserveOrLack(c.keyId, maxValueWei, c.times.epoch) : null)))
+        && this.room.hold(c.keyId, maxValueWei));
+    // What it lacked was at a price that no longer holds: it starts again, as a call that comes now does.
+    if (keyEnds === null || (!keyEnds && !this.stands(c, route))) return null;
     if (!keyEnds) return fail(402, 'key_budget', "the call could cost more than the access key's budget has left");
     // The reservation goes unless the call is sent: a sent call settles it, or keeps it while its cost is not known.
     let sent = false;
@@ -175,12 +179,13 @@ export class Admission {
     const { ledger } = this.deps;
     let leftNow = () => 0n;
     let left = 0n;
-    let fits = false;
+    let fits: boolean | null = false;
     let problem: unknown;
     // Kept while the call is in line: what it reads after a wait may be of an older block than what it read before.
     const known = new Known(c.budget.value);
     try {
       fits = await this.room.has(budgetOf(c), c.signal, async () => {
+        if (!this.stands(c, route)) return null;
         // No call is added while this one is in line. A call settled during the read counts there at its most value, so
         // what fits by that read fits.
         const read = await availableForCall(this.deps.chain, ledger, c.times.epoch, c.subscriptionId, { index: c.budgetIndex, value: c.budget.value },
@@ -193,6 +198,8 @@ export class Admission {
       if (err instanceof CallerGone) throw err;
       problem = err;
     }
+    // As for its key's money, and also where the chain did not answer.
+    if (fits === null || (!fits && !this.stands(c, route))) return null;
     // There may be more left than the read tells: no reason to refuse the call for good, nor to have the budget topped up.
     if (!fits && problem !== undefined) {
       this.deps.log?.(`[marketplace] could not read what a budget has left: ${problem instanceof Error ? problem.message : String(problem)}`);
@@ -245,6 +252,11 @@ export class Admission {
         ends();
       },
     };
+  }
+
+  /** Whether a call can still go to the seller picked for it, at the price it had then. */
+  private stands(c: BudgetCall<unknown>, route: Route): boolean {
+    return this.deps.turns.placesAt(this.askOf(c, route)) !== null;
   }
 
   private askOf(c: BudgetCall<unknown>, route: Route): SellerAsk {

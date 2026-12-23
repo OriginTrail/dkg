@@ -93,6 +93,20 @@ describe('room for a call', () => {
     expect([found, looks]).toEqual([true, 2]);
   });
 
+  it('is no longer waited for, once a call ends, by one that wants none any more', async () => {
+    const { room, take, lacking, state } = budget(100n);
+    const [first, second] = [take(50n), take(50n)];
+    let wants = true;
+    const waiting = room.has('budget', undefined, async () => (wants ? lacking(60n)() : null));
+    await soon();
+    await soon();
+    wants = false;
+    // 40 more is lacking, which the second may still give back.
+    first(30n);
+    expect([await waiting, state.looks]).toEqual([null, 1]);
+    second(0n);
+  });
+
   it('is no longer waited for once the call\'s client goes away', async () => {
     const { has, take } = budget(100n);
     const end = take(100n);
