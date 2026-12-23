@@ -32,8 +32,12 @@ const NEXT_MEMBER_HERE = /[}\]]{0,32},[{[]{0,32}(\\{0,15})"[\w.$-]{1,64}(\\{0,15
 /** JSON inside JSON escapes its quotes. Deeper than this we don't look for a closing quote. */
 const MAX_QUOTE_ESCAPES = 15;
 
-/** `text` with every http(s) address in it replaced by what `replacement` returns for it. */
-export function replaceWebAddresses(text: string, replacement: (address: string) => string): string {
+/**
+ * A chain error message for an HTTP response body, with `[rpc]` in place of every
+ * address. The message can list all configured RPC addresses.
+ */
+export function sanitizeRpcMessage(message: string): string {
+  const text = typeof message === 'string' ? message : String(message ?? '');
   let result = '';
   let cursor = 0;
   let start = nextAddress(text, 0);
@@ -42,21 +46,12 @@ export function replaceWebAddresses(text: string, replacement: (address: string)
     const end = addressEnd(text, start, body);
     // A scheme named on its own, as in `"https://"`, is not an address.
     if (end > body) {
-      result += text.slice(cursor, start) + replacement(text.slice(start, end));
+      result += `${text.slice(cursor, start)}[rpc]`;
       cursor = end;
     }
     start = nextAddress(text, end);
   }
   return result + text.slice(cursor);
-}
-
-/**
- * A chain error message for an HTTP response body, with `[rpc]` in place of every
- * address. The message can list all configured RPC addresses.
- */
-export function sanitizeRpcMessage(message: string): string {
-  const text = typeof message === 'string' ? message : String(message ?? '');
-  return replaceWebAddresses(text, () => '[rpc]');
 }
 
 function nextAddress(text: string, from: number): number {

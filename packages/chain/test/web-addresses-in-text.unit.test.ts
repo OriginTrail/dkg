@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { describe, expect, it } from 'vitest';
-import { replaceWebAddresses, sanitizeRpcMessage } from '../src/web-addresses-in-text.js';
+import { sanitizeRpcMessage } from '../src/web-addresses-in-text.js';
 
 describe('sanitizeRpcMessage', () => {
   it.each([
@@ -21,6 +21,7 @@ describe('sanitizeRpcMessage', () => {
     ['https://a.example,https://user:p,w@b.example, https://c.example', '[rpc],[rpc], [rpc]'],
     ['["https://a.example/k1","https://b.example/k2"]', '["[rpc]","[rpc]"]'],
     ['https://proxy.example/?to=https://rpc.example/k failed', '[rpc] failed'],
+    ['tried "https://user:p,w@a.example/k1", (http://b.example:8545/k2) and gave up', 'tried "[rpc]", ([rpc]) and gave up'],
     // An address later in the same run of text, after one that a quote closed.
     [
       'failed {"a":"https://rpc.example/?key=k1","b":"see=http://rpc.example/v2/k2"} after 3 tries',
@@ -146,22 +147,5 @@ describe('sanitizeRpcMessage', () => {
     const result = sanitizeRpcMessage(`${text} after 3 tries`);
     expect(performance.now() - startedAt).toBeLessThan(1_000);
     expect(result === `${expected} after 3 tries`).toBe(true);
-  });
-});
-
-describe('replaceWebAddresses', () => {
-  it('passes each whole address to the caller and puts the answer in its place', () => {
-    const seen: string[] = [];
-    const result = replaceWebAddresses(
-      'tried "https://user:p,w@a.example/k1", (http://b.example:8545/k2) and gave up',
-      (address) => `<${seen.push(address)}>`,
-    );
-    expect(seen).toEqual(['https://user:p,w@a.example/k1', 'http://b.example:8545/k2']);
-    expect(result).toBe('tried "<1>", (<2>) and gave up');
-  });
-
-  it('lets the caller replace addresses while it answers', () => {
-    const result = replaceWebAddresses('https://a.example/k1 https://b.example/k2', () => sanitizeRpcMessage('via https://c.example/k3'));
-    expect(result).toBe('via [rpc] via [rpc]');
   });
 });
