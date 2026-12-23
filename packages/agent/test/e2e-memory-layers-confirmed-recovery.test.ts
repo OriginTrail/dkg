@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
+import { ethers } from 'ethers';
 import { buildKnowledgeAssetUal } from '@origintrail-official/dkg-chain';
 import { StoreSchedulerBusyError } from '@origintrail-official/dkg-storage';
 import {
@@ -11,7 +12,18 @@ import {
   createGraphKnowledgeAssetScope,
   MemoryLayer,
 } from '@origintrail-official/dkg-core';
-import { createAgent, CG_ID, ENTITY_BASE, registerGraph, writeDraft, shareReady } from './_helpers/memory-layers.js';
+import { type DKGAgent, createAgent, CG_ID, ENTITY_BASE, registerGraph, sleep, writeDraft, shareReady } from './_helpers/memory-layers.js';
+
+const bareRoot = (sealed: { merkleRoot: Uint8Array }) => ethers.hexlify(sealed.merkleRoot).slice(2);
+
+/** Reopens a published asset, changes it and seals the new version. Returns the root of that version. */
+async function sealNextVersion(agent: DKGAgent, name: string, root: string, value: string): Promise<string> {
+  await agent.assertion.pullFrom(CG_ID, name, 'vm', { onConflict: 'replace' });
+  await agent.assertion.write(CG_ID, name, [
+    { subject: root, predicate: 'http://schema.org/name', object: `"${value}"` },
+  ]);
+  return bareRoot(await agent.assertion.finalize(CG_ID, name));
+}
 
 describe('rootless graph-scoped KA lifecycle', () => {
   it('repairs a named lifecycle after its async publish transaction confirmed during downtime', async () => {
@@ -501,15 +513,75 @@ describe('rootless graph-scoped KA lifecycle', () => {
     });
     expect(stamp).toHaveBeenCalledTimes(3);
 
-    // The next version needs that record: it is published as an update of the same asset.
-    await agent.assertion.pullFrom(CG_ID, name, 'vm', { onConflict: 'replace' });
-    await agent.assertion.write(CG_ID, name, [
-      { subject: root, predicate: 'http://schema.org/name', object: '"v2"' },
-    ]);
-    await agent.assertion.finalize(CG_ID, name);
+    // The next version needs that record: it is published as an update of the same asset. Its own
+    // record is refused once too, and must then name the new version and the one it revises.
+    const v1 = bareRoot(published);
+    const v2 = await sealNextVersion(agent, name, root, 'v2');
     await shareReady(agent, name);
+    stamp.mockRejectedValueOnce(busy);
     await expect(agent.publishFromFinalizedAssertion(CG_ID, name)).resolves.toMatchObject({
       status: 'confirmed', ual: published.ual,
+    });
+    expect(stamp).toHaveBeenCalledTimes(5);
+    await expect(agent.assertion.history(CG_ID, name)).resolves.toMatchObject({
+      state: 'published', memoryLayer: MemoryLayer.VerifiableMemory, vmCurrentAssertion: v2,
+    });
+    const lifecycle = assertionLifecycleUri(CG_ID, agent.defaultAgentAddress!, name);
+    expect(await (agent as any).store.query(`ASK { GRAPH <${contextGraphMetaUri(CG_ID)}> {
+      <${lifecycle}> <http://www.w3.org/ns/prov#wasRevisionOf> <${lifecycle}#assertion-${v1}> .
+      <${lifecycle}#assertion-${v1}> <http://dkg.io/ontology/vmCurrentAssertion> "${v1}" .
+    } }`)).toMatchObject({ value: true });
+  }, 60_000);
+
+  // Until a confirmed publish is recorded, the node refuses to reopen the asset and asks for the share to be run again.
+  // If the store kept the shared copy too, that works, and a late record would then remove the pointer of the version
+  // that the other caller sealed.
+  it.each([
+    { copy: 'gone', copyLeft: false },
+    { copy: 'left', copyLeft: true },
+  ])('holds another caller back until the refused record is written (shared copy $copy)', async ({ copy, copyLeft }) => {
+    const agent = await createAgent(`BusyRecordStampReopenBot-${copy}`);
+    await registerGraph(agent, 'Busy record stamp reopen E2E');
+    const name = `busy-record-stamp-reopen-${copy}`;
+    const root = `${ENTITY_BASE}:${name}`;
+    await writeDraft(agent, name, [
+      { subject: root, predicate: 'http://schema.org/name', object: '"v1"' },
+    ]);
+    await shareReady(agent, name);
+    await agent.publishFromFinalizedAssertion(CG_ID, name);
+    const v2 = await sealNextVersion(agent, name, root, 'v2');
+    await shareReady(agent, name);
+    const busy = new StoreSchedulerBusyError('queue_wait_timeout', 'normal', 'agent.publish.namedKaVmLifecycle');
+    if (copyLeft) vi.spyOn((agent as any).publisher, 'clearPublishedKnowledgeAssetSwm').mockRejectedValueOnce(busy);
+
+    // The store refuses the record of v2 once, and another caller seals and shares v3 right then. The second
+    // attempt gives that caller time to finish first, which it can only do if nothing holds it back.
+    const writeRecord = (agent as any).publishedNamedKaVmLifecycleWriter;
+    const shareNextVersion = async () => {
+      if (copyLeft) await agent.assertion.promote(CG_ID, name);
+      const sealed = await sealNextVersion(agent, name, root, 'v3');
+      await shareReady(agent, name);
+      return sealed;
+    };
+    let nextVersion: Promise<string> | undefined;
+    vi.spyOn(agent as any, 'publishedNamedKaVmLifecycleWriter')
+      .mockImplementationOnce(async () => {
+        nextVersion = shareNextVersion();
+        throw busy;
+      })
+      .mockImplementationOnce(async input => {
+        await Promise.race([nextVersion, sleep(2_000)]);
+        await writeRecord(input);
+      });
+
+    await expect(agent.publishFromFinalizedAssertion(CG_ID, name)).resolves.toMatchObject({ status: 'confirmed' });
+    const v3 = await nextVersion;
+    await expect(agent.assertion.history(CG_ID, name)).resolves.toMatchObject({
+      state: 'promoted', vmCurrentAssertion: v2, wmCurrentAssertion: v3, swmCurrentAssertion: v3,
+    });
+    await expect(agent.publishFromFinalizedAssertion(CG_ID, name)).resolves.toMatchObject({ status: 'confirmed' });
+    await expect(agent.assertion.history(CG_ID, name)).resolves.toMatchObject({
+      state: 'published', vmCurrentAssertion: v3,
     });
   }, 60_000);
 });

@@ -82,7 +82,7 @@ describe('shared named KA VM publication', () => {
     const update = vi.fn(async () => result);
     const buildAttestation = vi.fn(async () => attestation);
     const host = Object.setPrototypeOf({
-      store, chain: {}, peerId: 'peer', defaultAgentAddress: author,
+      store, chain: {}, peerId: 'peer', defaultAgentAddress: author, writeLocks: new Map(),
       config: confirmedPublicationCatalogConfigV1(false),
       log: { warn: vi.fn(), info: vi.fn() }, gossip: { publish: vi.fn(async () => {}) },
       publisher: { hasSwmShareComplete: async () => true, clearPublishedKnowledgeAssetSwm: clear,
