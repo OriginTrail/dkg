@@ -248,11 +248,12 @@ describe('a share into a public graph that no recipient holds for others', () =>
   // The Core reports that in its answer, or, when the send was queued and went
   // out later, in its acknowledgement alone.
   describe('taken by its only Core on a later send', () => {
-    async function answeredLater(first: ShareAnswer) {
+    async function answeredLater(first: ShareAnswer, options: { running?: boolean } = {}) {
       let answer = first;
       let now = 5_000_000;
       const target = await withCores({ cores: ['core-1'], answer: () => answer });
       shareHolderRefusalsOf(target.agent, () => now);
+      target.coreHost.started = options.running === true;
       expect(await target.share('reports')).toEqual(['core-1']);
       return {
         ...target,
@@ -292,20 +293,47 @@ describe('a share into a public graph that no recipient holds for others', () =>
       expect(await target.share('drafts')).toEqual([]);
     });
 
-    it('counts one accept of a share, from its first report', async () => {
-      const target = await answeredLater(RETRY_LATER);
-      const noteAccepted = vi.spyOn(shareHolderRefusalsOf(target.agent), 'noteAccepted');
-      target.answerWith(DELIVERED);
-      await target.topUp();
-      target.advance(SHARE_HOLDER_ACCEPT_TTL_MS - 1);
-      await target.acknowledge('core-1');
-      await target.topUp();
-      expect(noteAccepted.mock.calls).toEqual([[GRAPH, 'reports', 'core-1']]);
-      target.advance(1);
-      target.answerWith(REFUSED);
-      expect(await target.share('reports')).toEqual(['core-1']);
-      expect(await target.share('drafts'), 'the accept is ten minutes old').toEqual([]);
+    // The share is kept as well, as no Core confirmed its first send: the
+    // watchdog and a pass of the kept shares each send it, and each hears that
+    // the Core applied it.
+    it('counts one accept of a share, from its first report, when a pass of the kept shares reports it again', async () => {
+      const target = await answeredLater(RETRY_LATER, { running: true });
+      const again: string[] = [];
+      (target.host.messenger as { sendRequestOwned?: (peerId: string) => Promise<unknown> })
+        .sendRequestOwned = async (peerId) => { again.push(peerId); return DELIVERED; };
+      try {
+        const owed = peekOwedPublicShares(target.agent)!;
+        target.answerWith(DELIVERED);
+        await target.topUp();
+        expect(owed.snapshot(), 'the top-up leaves the kept share').toMatchObject([{ shareOperationId: 'share-1', holder: true }]);
+        target.advance(SHARE_HOLDER_ACCEPT_TTL_MS - 1);
+        await owed.tick();
+        expect(again).toEqual(['core-1']);
+        expect(owed.size, 'the pass heard that the Core took it').toBe(0);
+        target.advance(1);
+        target.answerWith(REFUSED);
+        expect(await target.share('reports')).toEqual(['core-1']);
+        expect(await target.share('drafts'), 'the first accept is ten minutes old').toEqual([]);
+      } finally {
+        target.agent.stopOwedPublicSharesV1();
+        target.coreHost.started = false;
+      }
     });
+  });
+
+  it('keeps each of the Cores that took one share on a later send after they refuse the next', async () => {
+    let answer: ShareAnswer = RETRY_LATER;
+    const cores = ['core-1', 'core-2'];
+    const target = await withCores({ cores, answer: () => answer });
+    expect(await target.share('reports')).toEqual(cores);
+    answer = DELIVERED;
+    await target.agent.invokeSwmSubstrateTopUpForTests({
+      shareOperationId: 'share-1', cgId: GRAPH, payload: new Uint8Array([1, 2, 3, 1]), missingPeers: cores,
+    });
+    answer = REFUSED;
+    expect(await target.share('reports')).toEqual(cores);
+    answer = DELIVERED;
+    expect(await target.share('drafts')).toEqual(cores);
   });
 
   it('notes no accept of a follower that takes the share on a later send', async () => {

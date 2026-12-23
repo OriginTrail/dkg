@@ -117,7 +117,7 @@ export interface OwedPublicShareInput<S> {
   readonly holder: boolean;
   /** The graph's owner, on another node, did not get the share. */
   readonly owner: boolean;
-  /** Called with each Core that took the share in a pass as its holder; not with an owner's peer. Must not throw. */
+  /** Called with each Core that took the share in a pass as its holder; not with an owner's peer. Best-effort: a throw is ignored. */
   readonly onHolderAccepted?: (peerId: string) => void;
 }
 
@@ -434,7 +434,7 @@ export class OwedPublicShares<S> {
       const outcomes = await Promise.all(holders.map((peerId) => this.#send(peerId, share)));
       if (!this.#open(generation)) return true;
       holders.forEach((peerId, index) => {
-        if (outcomes[index] === 'delivered') share.onHolderAccepted?.(peerId);
+        if (outcomes[index] === 'delivered') reportHolderAccepted(share, peerId);
         if (outcomes[index] === 'rejected') share.refusedBy.set(peerId, this.#now());
       });
       // A Core that does not host the graph refuses as well, so refusals only leave those Cores out of this
@@ -494,6 +494,15 @@ export class OwedPublicShares<S> {
 
   #send(peerId: string, share: OwedRecord<S>): Promise<OwedShareSendOutcome> {
     return settled<OwedShareSendOutcome>(() => this.#ports.send(peerId, share), 'failed');
+  }
+}
+
+/** Report a Core that took `share`; a caller that throws must not end the pass, nor hide the other Cores' answers from it. */
+function reportHolderAccepted(share: OwedPublicShareInput<unknown>, peerId: string): void {
+  try {
+    share.onHolderAccepted?.(peerId);
+  } catch {
+    // Best-effort, as in `ack-quorum.ts`.
   }
 }
 
