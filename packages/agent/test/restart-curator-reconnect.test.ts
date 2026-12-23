@@ -1,89 +1,187 @@
 // SPDX-License-Identifier: Apache-2.0
-import { expect, it, vi } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { PeerResolver } from '@origintrail-official/dkg-core';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
+import { reconnectRestoredCurators } from '../src/curator-peer-connection.js';
 import { DKGAgent } from '../src/index.js';
+import { runJoinApprovalMetadataRecovery } from '../src/join-approval-metadata-refetch.js';
 import { linkConnections, RelayOnlyNetwork } from './_helpers/relay-only-network.js';
 
-it('starts without waiting for the restored curator, then reconnects over the persisted circuit', async () => {
-  const net = await RelayOnlyNetwork.start();
-  const agents: DKGAgent[] = [];
-  const base = {
-    listenHost: '127.0.0.1', listenPort: 0, nodeRole: 'edge' as const, bootstrapPeers: [],
-    vmReconcilerEnabled: false, syncReconcilerEnabled: false, syncOnConnectEnabled: false,
-    durableSyncEnabled: false, agentProfileHeartbeatMs: 0, publicAddressesOnly: true,
+// The reconnect and the metadata recovery are the real ones. The mocks only
+// show what a start hands to them and shorten the pauses of the reconnect.
+vi.mock('../src/curator-peer-connection.js', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../src/curator-peer-connection.js')>();
+  return { ...original, reconnectRestoredCurators: vi.fn(original.reconnectRestoredCurators) };
+});
+vi.mock('../src/join-approval-metadata-refetch.js', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../src/join-approval-metadata-refetch.js')>();
+  return { ...original, runJoinApprovalMetadataRecovery: vi.fn(original.runJoinApprovalMetadataRecovery) };
+});
+vi.mock('../src/vm-recovery-pass-authority.js', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../src/vm-recovery-pass-authority.js')>();
+  return {
+    ...original,
+    vmRecoveryRetryDelay: (ms: number, signal?: AbortSignal) => original.vmRecoveryRetryDelay(Math.min(ms, 50), signal),
   };
-  try {
-    const curator = await DKGAgent.create({
-      ...base, name: 'Curator', chainAdapter: new MockChainAdapter(), ...await net.addressing(),
+});
+
+/** Curators that no node in these tests runs as. */
+const ABSENT_CURATORS = [
+  '12D3KooWSmU3owJvB9sFw8uApDgKrv2VBMecsGGvgAc4Gq6hB57M',
+  '12D3KooWR5C8ajtPigVGnBwDGTZ4XAtCepRs2WCgfPuBPrgGqcNK',
+];
+
+/** A graph the member has on disk. Unless told otherwise, the running curator owns it and it passes both checks. */
+interface SavedGraph {
+  readonly id: string;
+  readonly curatorPeerId?: string;
+  readonly allowlisted?: boolean;
+  readonly authority?: 'allowed' | 'unavailable';
+  readonly saveFails?: boolean;
+}
+
+const cleanups: Array<() => Promise<void>> = [];
+afterEach(async () => {
+  vi.restoreAllMocks();
+  vi.clearAllMocks();
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+});
+
+/** A running curator and a member that is about to start with these graphs. They can only meet through the relay. */
+async function memberBeforeRestart(graphs: readonly SavedGraph[]) {
+  const net = await RelayOnlyNetwork.start();
+  cleanups.push(() => net.stop());
+  const create = async (options: Partial<Parameters<typeof DKGAgent.create>[0]> & { name: string }) => {
+    const agent = await DKGAgent.create({
+      listenHost: '127.0.0.1', listenPort: 0, nodeRole: 'edge', bootstrapPeers: [],
+      vmReconcilerEnabled: false, syncReconcilerEnabled: false, syncOnConnectEnabled: false,
+      durableSyncEnabled: false, agentProfileHeartbeatMs: 0, publicAddressesOnly: true,
+      chainAdapter: new MockChainAdapter(), ...await net.addressing(), ...options,
     });
-    agents.push(curator);
-    await curator.start();
-    const hint = net.circuitAddressOf(curator);
-    const ids = ['restored-member-a', 'restored-member-b'];
-    let principalId = '';
-    const member = await DKGAgent.create({
-      ...base, name: 'Member', chainAdapter: new MockChainAdapter(), ...await net.addressing(),
-      contextGraphSubscriptionRehydrationEnabled: true,
-      contextGraphSubscriptionStore: {
-        loadAll: async () => ids.map(id => ({
-          id, subscribed: true, synced: true, sharedMemorySynced: true, metaSynced: true, syncScoped: true,
-        })),
-        save: async () => {}, delete: async () => {},
-      },
-      contextGraphMembershipStore: {
-        loadAll: async () => ids.map(contextGraphId => ({
-          contextGraphId, principalId, principalType: 'agent' as const, role: 'participant',
-          status: 'active' as const, source: 'join-approved', updatedAt: 1,
-          metadata: { curatorPeerId: curator.peerId, curatorDialAddress: hint },
-        })),
-        upsert: async () => {}, delete: async () => {},
-      },
-    });
-    agents.push(member);
-    principalId = (await member.registerAgent('Restored member')).agentAddress;
-    await member.markDefaultAgent(principalId);
-    // Stub only the graph proofs. Startup, the persisted projections, dial
-    // recovery and the relay are real. No member-to-curator dial in the test.
-    vi.spyOn(member as any, 'hasConfirmedMetaState').mockResolvedValue(true);
-    vi.spyOn(member, 'getContextGraphAllowedAgents').mockResolvedValue([principalId]);
-    vi.spyOn(member, 'resolveContextGraphSubscriptionBootstrapAuthority').mockResolvedValue({
-      outcome: 'allowed', source: 'registered-chain', onChainId: 1n,
-    } as never);
-    const original = PeerResolver.prototype.connect;
-    const release = Promise.withResolvers<void>();
-    let held = false;
-    const connect = vi.spyOn(PeerResolver.prototype, 'connect').mockImplementation(async function (
-      this: PeerResolver, peer, options,
-    ) {
-      if (peer === curator.peerId && options?.recovery?.verifiedInitialAddress === hint) {
-        held = true;
-        await release.promise;
-      }
-      return original.call(this, peer, options);
-    });
-    let started = false;
-    const startup = member.start().then(() => { started = true; });
-    try {
-      // If startup awaits the resolver, these cannot both be true before release.
-      await vi.waitFor(() => expect({ held, started }).toEqual({ held: true, started: true }), { timeout: 10_000 });
-      expect(linkConnections(net, member, curator)).toHaveLength(0);
-    } finally {
-      release.resolve();
-      await startup;
-    }
-    await vi.waitFor(() => expect(linkConnections(net, member, curator)).toContainEqual(
-      expect.objectContaining({ relayed: true, direction: 'outbound' }),
-    ), { timeout: 15_000 });
-    const recovered = connect.mock.calls.filter(([peer, opts]) =>
-      peer === curator.peerId && opts?.recovery?.verifiedInitialAddress === hint);
-    expect(recovered).toHaveLength(1);
-  } finally {
-    vi.restoreAllMocks();
-    for (const agent of agents.reverse()) {
+    cleanups.push(async () => {
       await agent.stop();
       await agent.store.close();
+    });
+    return agent;
+  };
+  const curator = await create({ name: 'Curator' });
+  await curator.start();
+  const hint = net.circuitAddressOf(curator);
+  const saved = (id: string) => graphs.find(graph => graph.id === id)!;
+  let principalId = '';
+  const member = await create({
+    name: 'Member',
+    contextGraphSubscriptionRehydrationEnabled: true,
+    contextGraphSubscriptionStore: {
+      loadAll: async () => graphs.map(({ id }) => ({
+        id, subscribed: true, synced: true, sharedMemorySynced: true, metaSynced: true, syncScoped: true,
+      })),
+      save: async ({ id }) => { if (saved(id)?.saveFails) throw new Error('disk is full'); },
+      delete: async () => {},
+    },
+    contextGraphMembershipStore: {
+      loadAll: async () => graphs.map(({ id, curatorPeerId = curator.peerId }) => ({
+        contextGraphId: id, principalId, principalType: 'agent' as const, role: 'participant',
+        status: 'active' as const, source: 'join-approved', updatedAt: 1,
+        metadata: { curatorPeerId, curatorDialAddress: hint.replace(curator.peerId, curatorPeerId) },
+      })),
+      upsert: async () => {}, delete: async () => {},
+    },
+  });
+  principalId = (await member.registerAgent('Restored member')).agentAddress;
+  await member.markDefaultAgent(principalId);
+  // Stub only the graph proofs. Startup, the persisted projections, dial
+  // recovery and the relay are real. No member-to-curator dial in the test.
+  vi.spyOn(member as any, 'hasConfirmedMetaState').mockResolvedValue(true);
+  vi.spyOn(member, 'getContextGraphAllowedAgents')
+    .mockImplementation(async id => saved(id)?.allowlisted === false ? [] : [principalId]);
+  vi.spyOn(member, 'resolveContextGraphSubscriptionBootstrapAuthority').mockImplementation(async id => ({
+    outcome: saved(id)?.authority ?? 'allowed', source: 'registered-chain', metadataBootstrap: 'eligible', onChainId: 1n,
+  }) as never);
+  const reconnected = () => vi.waitFor(() => expect(linkConnections(net, member, curator)).toContainEqual(
+    expect.objectContaining({ relayed: true, direction: 'outbound' }),
+  ), { timeout: 15_000 });
+  return { net, curator, member, hint, reconnected };
+}
+
+/** What each restore handed to the reconnect. */
+const handedOver = () => vi.mocked(reconnectRestoredCurators).mock.calls.map(([, curators]) => [...curators]);
+
+it('starts without waiting for the restored curator, then reconnects over the persisted circuit', async () => {
+  const { net, curator, member, hint, reconnected } = await memberBeforeRestart([
+    { id: 'restored-member-a' }, { id: 'restored-member-b' },
+  ]);
+  const original = PeerResolver.prototype.connect;
+  const release = Promise.withResolvers<void>();
+  let held = false;
+  const connect = vi.spyOn(PeerResolver.prototype, 'connect').mockImplementation(async function (
+    this: PeerResolver, peer, options,
+  ) {
+    if (peer === curator.peerId && options?.recovery?.verifiedInitialAddress === hint) {
+      held = true;
+      await release.promise;
     }
-    await net.stop();
+    return original.call(this, peer, options);
+  });
+  let started = false;
+  const startup = member.start().then(() => { started = true; });
+  try {
+    // If startup awaits the resolver, these cannot both be true before release.
+    await vi.waitFor(() => expect({ held, started }).toEqual({ held: true, started: true }), { timeout: 10_000 });
+    expect(linkConnections(net, member, curator)).toHaveLength(0);
+  } finally {
+    release.resolve();
+    await startup;
   }
+  await reconnected();
+  const recovered = connect.mock.calls.filter(([peer, opts]) =>
+    peer === curator.peerId && opts?.recovery?.verifiedInitialAddress === hint);
+  expect(recovered).toHaveLength(1);
+}, 45_000);
+
+it('reaches a curator that missed the first dial with the next one, a single dial for all its graphs', async () => {
+  const { curator, member, hint, reconnected } = await memberBeforeRestart([
+    { id: 'restored-member-a' }, { id: 'restored-member-b' },
+  ]);
+  const original = PeerResolver.prototype.connect;
+  const dials: Array<string | undefined> = [];
+  vi.spyOn(PeerResolver.prototype, 'connect').mockImplementation(async function (this: PeerResolver, peer, options) {
+    if (peer === curator.peerId && dials.push(options?.recovery?.verifiedInitialAddress) === 1) {
+      throw new Error('curator is down');
+    }
+    return original.call(this, peer, options);
+  });
+  await member.start();
+  await reconnected();
+  expect(dials).toEqual([hint, hint]);
+  // Restored once more on the running node: the connected curator is left alone.
+  await member.rehydrateContextGraphSubscriptions();
+  expect(dials).toHaveLength(2);
+  // Every restore belongs to the same run of the node, and only the node's stop ends the tries.
+  const { stopSignal } = member.node;
+  expect(vi.mocked(reconnectRestoredCurators).mock.calls.map(([, , signal]) => signal)).toEqual([stopSignal, stopSignal]);
+}, 45_000);
+
+it('reconnects the curators of the graphs that were restored before one failed', async () => {
+  const { curator, member, hint, reconnected } = await memberBeforeRestart([
+    { id: 'restored-member-a' },
+    { id: 'restored-member-b', curatorPeerId: ABSENT_CURATORS[0], saveFails: true },
+  ]);
+  await member.start();
+  await reconnected();
+  expect(handedOver()).toEqual([[[curator.peerId, hint]]]);
+}, 45_000);
+
+it('leaves the curators of graphs that fail either check to the metadata recovery', async () => {
+  const { curator, member, hint } = await memberBeforeRestart([
+    { id: 'approved-member' },
+    { id: 'no-longer-on-the-list', curatorPeerId: ABSENT_CURATORS[0], allowlisted: false },
+    { id: 'authority-not-answering', curatorPeerId: ABSENT_CURATORS[1], authority: 'unavailable' },
+  ]);
+  await member.start();
+  expect(handedOver()).toEqual([[[curator.peerId, hint]]]);
+  const recovered = vi.mocked(runJoinApprovalMetadataRecovery).mock.calls.map(([, id, curatorPeerId]) => [id, curatorPeerId]);
+  expect(recovered).toEqual([
+    ['authority-not-answering', ABSENT_CURATORS[1]], ['no-longer-on-the-list', ABSENT_CURATORS[0]],
+  ]);
 }, 45_000);

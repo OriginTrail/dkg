@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { OperationContext } from '@origintrail-official/dkg-core';
+import type { ConnectOpts, OperationContext } from '@origintrail-official/dkg-core';
 import { ensureCuratorConnected, reconnectRestoredCurators } from '../src/curator-peer-connection.js';
 
 const CURATOR_PEER_ID = '12D3KooWSmU3owJvB9sFw8uApDgKrv2VBMecsGGvgAc4Gq6hB57M';
@@ -127,6 +127,7 @@ it('starts the next curator with a fresh deadline after an offline curator times
     first.abort(new DOMException('Deadline reached', 'TimeoutError'));
     await vi.waitFor(() => expect(connected).toEqual([OTHER_PEER_ID]));
     expect(timeout).toHaveBeenCalledTimes(2);
+    expect(agent.log.warn).toHaveBeenCalledExactlyOnceWith(CONTEXT, expect.stringContaining('Deadline reached'));
     expect(node.signal.aborted).toBe(false);
     // The first curator is due again after a pause, which ends with the node.
     node.abort();
@@ -140,14 +141,15 @@ describe('curators that are offline when the node starts', () => {
   const MINUTE = 60_000;
   const routes = (...peers: string[]) => new Map(peers.map(id => [id, `/ip4/127.0.0.1/tcp/9090/p2p/${id}`]));
 
-  /** An agent whose curators are down until `connects` says otherwise. Notes when each was dialled, in minutes. */
-  function makeOfflineAgent(connects: (peer: string) => boolean = () => false) {
+  /** An agent whose curators are down until `connects` says otherwise. Notes when each was dialled, in minutes, and where. */
+  function makeOfflineAgent(connects: (peer: string, address?: string) => boolean = () => false) {
     const agent = makeAgent();
     const startedAt = Date.now();
-    const dials: Array<[peer: string, minute: number]> = [];
-    const connect = vi.fn(async (peer: string) => {
-      dials.push([peer, (Date.now() - startedAt) / MINUTE]);
-      if (!connects(peer)) throw new Error('curator is down');
+    const dials: Array<[peer: string, minute: number, address?: string]> = [];
+    const connect = vi.fn(async (peer: string, options?: ConnectOpts) => {
+      const address = options?.recovery?.verifiedInitialAddress;
+      dials.push([peer, (Date.now() - startedAt) / MINUTE, address]);
+      if (!connects(peer, address)) throw new Error('curator is down');
       return { status: 'connected' as const, resolvedAddresses: [] };
     });
     return { ...agent, peerResolver: { connect }, dials };
@@ -193,6 +195,41 @@ describe('curators that are offline when the node starts', () => {
     await vi.advanceTimersByTimeAsync(10 * MINUTE);
     await done;
     expect([dialsOf(CURATOR_PEER_ID), dialsOf(OTHER_PEER_ID)]).toEqual([1, 5]);
+  });
+
+  it('are tried at each address their graphs saved for them, in turn', async () => {
+    const [stale, working] = [9090, 9091].map(port => `/ip4/127.0.0.1/tcp/${port}/p2p/${CURATOR_PEER_ID}`);
+    const agent = makeOfflineAgent((_peer, address) => address === working);
+    const saved = [stale, stale, working, stale].map(address => [CURATOR_PEER_ID, address] as const);
+    const done = reconnectRestoredCurators(agent, saved, new AbortController().signal, CONTEXT);
+    await vi.advanceTimersByTimeAsync(24 * 60 * MINUTE);
+    expect(agent.dials).toEqual([[CURATOR_PEER_ID, 0, stale], [CURATOR_PEER_ID, 1, working]]);
+    await done;
+  });
+
+  it('share one loop per node, however often its graphs are restored', async () => {
+    let up = false;
+    const agent = makeOfflineAgent(() => up);
+    const node = new AbortController();
+    const minutesOf = (peer: string) => agent.dials.filter(([dialled]) => dialled === peer).map(([, minute]) => minute);
+    const restore = (...peers: string[]) => reconnectRestoredCurators(agent, routes(...peers), node.signal, CONTEXT);
+    const loop = restore(CURATOR_PEER_ID);
+    await vi.advanceTimersByTimeAsync(MINUTE / 2);
+
+    // Restored again while the loop waits: it takes the new curator along and dials nobody twice.
+    const added = restore(CURATOR_PEER_ID, OTHER_PEER_ID);
+    await vi.advanceTimersByTimeAsync(10 * MINUTE);
+    expect([minutesOf(CURATOR_PEER_ID), minutesOf(OTHER_PEER_ID)]).toEqual([[0, 1, 3, 8], [1, 3, 8]]);
+    expect(agent.log.warn).toHaveBeenCalledTimes(2);
+
+    up = true;
+    await vi.advanceTimersByTimeAsync(10 * MINUTE);
+    await Promise.all([loop, added]);
+    expect([minutesOf(CURATOR_PEER_ID), minutesOf(OTHER_PEER_ID)]).toEqual([[0, 1, 3, 8, 18], [1, 3, 8, 18]]);
+
+    // That loop is over, so the next restore gets one of its own.
+    await restore(OTHER_PEER_ID);
+    expect(minutesOf(OTHER_PEER_ID)).toEqual([1, 3, 8, 18, 20.5]);
   });
 
   it('are given up at once when the node stops during a pause', async () => {

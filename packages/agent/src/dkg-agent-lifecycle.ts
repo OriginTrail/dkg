@@ -8792,6 +8792,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     if (!store) return;
     const ctx = createOperationContext('init');
     let authorityBudget: RehydrationAuthorityBudget | undefined;
+    const restoredCurators: Array<readonly [curatorPeerId: string, address: string]> = [];
+    const stopSignal = this.node.stopSignal;
     const startupPlan = this.gossipSession.beginDurableStartupPlan(
       this.contextGraphSubscriptionRehydrationAccountedIds,
     );
@@ -8885,8 +8887,6 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       // snapshot already read by the provenance phase. Load every persisted
       // row (not just rows under the activation cap) so a dormant subscription
       // still has the right signer when an operator activates it explicitly.
-      const restoredCurators = new Map<string, string>();
-      const stopSignal = this.node.stopSignal;
       const newestApprovalByContextGraph = persistedMembershipRows === null
         ? null
         : projectPersistedJoinApprovals(
@@ -9111,7 +9111,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         if (approvedAgentAuthorized && readAuthority.outcome === 'allowed') {
           const approval = newestApprovalByContextGraph?.get(row.id);
           if (approval?.curatorPeerId && approval.curatorDialAddress && approval.curatorPeerId !== this.peerId) {
-            restoredCurators.set(approval.curatorPeerId, approval.curatorDialAddress);
+            restoredCurators.push([approval.curatorPeerId, approval.curatorDialAddress]);
           }
         }
         // Upgrade/self-heal path for late private-CG members whose payload and
@@ -9133,10 +9133,6 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           await new Promise<void>((resolve) => setTimeout(resolve, 0));
         }
       }
-      // Do not block daemon startup on offline curators or fan out once per graph.
-      if (stopSignal && restoredCurators.size) void reconnectRestoredCurators(
-        { node: this.node, peerResolver: this.peerResolver, log: this.log }, restoredCurators, stopSignal, ctx,
-      );
       const skipped = dormancyById.size;
       const status = this.contextGraphSubscriptionActivations.completeRehydration();
       const dormancy = projectContextGraphDormancy(dormancyById);
@@ -9190,6 +9186,11 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       }
       authorityBudget?.dispose();
       startupPlan.finish();
+      // Also for the graphs restored before one failed. Do not block daemon
+      // startup on offline curators or fan out once per graph.
+      if (stopSignal && restoredCurators.length > 0) void reconnectRestoredCurators(
+        { node: this.node, peerResolver: this.peerResolver, log: this.log }, restoredCurators, stopSignal, ctx,
+      );
     }
   }
 
