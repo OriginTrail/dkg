@@ -131,6 +131,7 @@ import type { WorkspacePublicSnapshotStore } from './workspace-snapshot-store.js
 import { verifyPullRecoverySeal, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
 import { snapshotAssertionPullOptions, verifyExactAssertionDraft, draftRecoveryError, rethrowDraftSourceFailure, rethrowDraftVerificationFailure, type AssertionPullFromOptions, type AssertionPullFromResult } from './assertion-draft-recovery.js';
 import { resolveAssertionPullSource, type AssertionPromoteState } from './assertion-pull-source.js';
+import { promoteTailRecoveryReason, unfinishedPromoteError, type PromoteRecoveryReason } from './promote-recovery-reason.js';
 import type { DurableRootAtomicCompanionResolver, DurableRootCompanionAdmissionWait } from
   './durable-root-atomic-companion.js';
 import { ethers } from 'ethers';
@@ -6737,12 +6738,7 @@ export class DKGPublisher implements Publisher {
     subGraphName?: string,
   ): Promise<AssertionPromoteState> {
     await assertNoUnfinishedBoundShare(this.promoteOwnershipReader, contextGraphId, name, agentAddress, subGraphName);
-    const recoveryError = Object.assign(
-      new Error(
-        `Assertion "${name}" has an unfinished promote; retry assertionPromote before mutating its draft`,
-      ),
-      { code: 'KA_PROMOTE_RECOVERY_REQUIRED' },
-    );
+    let reason: PromoteRecoveryReason = 'share-not-recorded';
     const lifecycle = assertionLifecycleUri(contextGraphId, agentAddress, name, subGraphName);
     const metaGraph = contextGraphMetaUri(contextGraphId);
     const [operationIdResult, intentResult, layerResult] = await Promise.all([
@@ -6809,7 +6805,7 @@ export class DKGPublisher implements Publisher {
       } catch (error) {
         return unavailableSeal(error);
       }
-      if (!seal) return unavailableSeal(recoveryError);
+      if (!seal) return unavailableSeal(unfinishedPromoteError(name, 'active-seal-missing'));
       // A completed promote consumes its provisional lifecycle pointer. The
       // monotonic SWM head is then the authoritative recovery pointer. Resolve
       // it only for the clean completed shape; an intent without its matching
@@ -6830,24 +6826,27 @@ export class DKGPublisher implements Publisher {
         });
         operationId = head?.shareOperationId;
       }
-      if (
-        operationId
-        && seal?.contentScopeVersion === GRAPH_KA_CONTENT_SCOPE_VERSION
-        && seal.kaUal
-        && seal.assertionVersion
-        && await this.hasSwmShareComplete(contextGraphId, name, agentAddress, subGraphName)
-        && await this.hasDurableAssertionPromoteTail(
-          contextGraphId,
-          operationId,
-          seal.kaUal,
-          seal.assertionVersion,
-          subGraphName,
-        )
-      ) {
+      if (seal.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION || !seal.kaUal || !seal.assertionVersion) {
+        reason = 'active-seal-legacy';
+      } else if (!operationId) {
+        reason = hasOperationId || hasIntent ? 'share-operation-id-invalid' : 'swm-head-missing';
+      } else if (!await this.hasSwmShareComplete(contextGraphId, name, agentAddress, subGraphName)) {
+        reason = 'completion-marker-missing';
+      } else if (!await this.hasDurableAssertionPromoteTail(
+        contextGraphId,
+        operationId,
+        seal.kaUal,
+        seal.assertionVersion,
+        subGraphName,
+      )) {
+        reason = await promoteTailRecoveryReason(
+          this.store, this.graphManager.sharedMemoryMetaUri(contextGraphId, subGraphName), seal.kaUal, operationId,
+        );
+      } else {
         return { kind: 'mutable' };
       }
     }
-    return { kind: 'blocked', error: recoveryError };
+    return { kind: 'blocked', error: unfinishedPromoteError(name, reason) };
   }
 
   /** Only pull-from may use this proof; ordinary draft mutations stay frozen. */

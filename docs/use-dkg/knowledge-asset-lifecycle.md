@@ -114,6 +114,26 @@ Deliberate legacy, named-subgraph and kill-switch lanes carry no catalog obligat
 
 Durable synchronous sharing requires an available share worker and a store supporting atomic subject replacement for every queue transition. Unsupported admission fails before sharing. Disabling the worker suspends recovery; re-enable it and retain the home/store. Downgrading to a daemon that predates version-4 recovery bindings while unfinished bound jobs exist is unsupported: older daemons cannot safely interpret those obligations. Legacy queue records keep their prior recovery and ambiguity rules. A stale concurrent preparation returns `409 SHARE_ADMISSION_STALE`, with the winning recovery job/status when it can be observed. A fully completed pre-intent SWM share retains its existing read-only no-op response after the original seal, empty WM, exact SWM/private payload, completion marker and durable operation tail are verified. It is not admitted as a replay job. An unfinished bound owner prevents this legacy shortcut: a missing intent revokes stale completion evidence and requires inspection of the original owner. Incomplete pre-intent operations still require inspection; the node never invents their missing original intent.
 
+### Refused draft changes: `recoveryReason`
+
+`409 KA_PROMOTE_RECOVERY_REQUIRED` means that the node will not change the asset's draft because it cannot confirm that an earlier share finished. `recoveryReason` in the response, and in the daemon log event `knowledge_asset_recovery_required`, names the first check that failed. It is a diagnostic: `retryAction` and `retryPhase` are the same for every reason.
+
+| `recoveryReason` | What the node found |
+|---|---|
+| `share-job-unfinished` | A share job still owns the asset. Find it with `dkg ka share-jobs` and wait for it. |
+| `share-job-unreadable` | A stored share job that may own the asset cannot be read. |
+| `share-intent-missing` | A share job owns the asset, but the immutable intent of its operation is gone. |
+| `share-not-recorded` | A share operation was started, but the asset's lifecycle record does not say that it reached Shared Working Memory. |
+| `share-operation-id-invalid` | The recorded share operation ID is duplicated or unreadable, or is missing although its intent is present. |
+| `active-seal-missing` | The asset is recorded as shared, but has no active seal, for example after an interrupted `wm/pull-from`. |
+| `active-seal-legacy` | The active seal predates graph-scoped Knowledge Assets. |
+| `completion-marker-missing` | The share did not write its completion marker, or the marker was cleared. |
+| `swm-head-missing` | Shared Working Memory has no current head for the asset. |
+| `swm-head-mismatch` | The current head belongs to a different share operation. |
+| `share-tail-mismatch` | The stored share operation and the current head do not match the sealed version, or could not be read to tell which part is wrong. |
+
+The field is absent when the node has no reason to report. Do not edit or clear lifecycle metadata to get past the refusal.
+
 ## Command Reference
 
 | Command | Purpose |

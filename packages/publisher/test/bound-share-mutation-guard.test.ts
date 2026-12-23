@@ -2,7 +2,8 @@ import { bindUnstartedPromoteJob, classifyQueuedSharePreparation } from '../src/
 import { literal, uniquenessKey, PROMOTE_UNIQUENESS_KEY, PROMOTE_STATE, PROMOTE_PAYLOAD } from '../src/async-promote-queue-utils.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
-import { TypedEventBus, generateEd25519Keypair, assertionLifecycleUri, contextGraphMetaUri, SwmGossipPayloadTooLargeError } from '@origintrail-official/dkg-core';
+import { TypedEventBus, generateEd25519Keypair, assertionLifecycleUri, contextGraphAssertionUri, contextGraphMetaUri, contextGraphSharedMemoryMetaUri,
+  ASSERTION_SEAL_PREDICATES, SwmGossipPayloadTooLargeError } from '@origintrail-official/dkg-core';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { DKGPublisher, TripleStoreAsyncPromoteQueue, getPromoteFailureDisposition } from '../src/index.js';
 import { finalizeRootlessAssertionForTest } from './_helpers/rootless-lifecycle.js';
@@ -289,5 +290,111 @@ describe('bound ownership extends the publisher lifecycle mutation fence', () =>
     const {recoveryBinding:_,...ordinary}=request;
     await queue.enqueue(ordinary);
     expect(await publisher.assertionPullFrom(CG,NAME,AUTHOR,'swm')).toMatchObject({seeded:1});
+  });
+});
+
+describe('a refused draft change names the recovery check that failed (#2902)', () => {
+  const DKG = 'http://dkg.io/ontology/';
+  const meta = contextGraphMetaUri(CG), swmMeta = contextGraphSharedMemoryMetaUri(CG);
+  const lifecycle = assertionLifecycleUri(CG, AUTHOR, NAME), activeSeal = contextGraphAssertionUri(CG, AUTHOR, NAME);
+  type Shared = Awaited<ReturnType<typeof setup>> & { head: string; operationId: string; record: string };
+  const everything = (store: OxigraphStore) => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
+  const drop = (store: OxigraphStore, graph: string, subject: string, predicate?: string) =>
+    store.deleteByPattern({ graph, subject, ...(predicate ? { predicate } : {}) });
+  async function replace(store: OxigraphStore, graph: string, subject: string, predicate: string, object: string) {
+    await drop(store, graph, subject, predicate);
+    await store.insert([{ graph, subject, predicate, object }]);
+  }
+  /** A share that completed, whose job no longer owns the asset. */
+  async function shared(): Promise<Shared> {
+    const fixture = await setup();
+    const { shareOperationId } = await fixture.publisher.assertionPromote(CG, NAME, AUTHOR, { recoveryBinding: fixture.request.recoveryBinding });
+    return { ...fixture, operationId: shareOperationId!, head: `${fixture.seal.kaUal}#dkg-swm-head`, record: `urn:dkg:share:${CG}:${shareOperationId}` };
+  }
+  const consumePointer = async ({ store }: Shared) => {
+    await drop(store, meta, lifecycle, `${DKG}shareOperationId`);
+    await drop(store, meta, lifecycle, `${DKG}promoteOperationIntent`);
+  };
+
+  it.each<[string, string, (f: Shared) => Promise<unknown>]>([
+    ['the lifecycle does not say SWM', 'share-not-recorded', f => replace(f.store, meta, lifecycle, `${DKG}memoryLayer`, '"WM"')],
+    ['an intent has lost its operation id', 'share-operation-id-invalid', f => drop(f.store, meta, lifecycle, `${DKG}shareOperationId`)],
+    ['two operation ids are recorded', 'share-operation-id-invalid', f => f.store.insert([
+      { graph: meta, subject: lifecycle, predicate: `${DKG}shareOperationId`, object: '"another-share"' }])],
+    ['the active seal is gone', 'active-seal-missing', f => drop(f.store, meta, activeSeal, ASSERTION_SEAL_PREDICATES.ASSERTION_MERKLE_ROOT)],
+    ['the active seal has the legacy scope', 'active-seal-legacy', async f => {
+      await drop(f.store, meta, activeSeal, ASSERTION_SEAL_PREDICATES.CONTENT_SCOPE_VERSION);
+      await f.store.insert([{ graph: meta, subject: activeSeal, predicate: ASSERTION_SEAL_PREDICATES.ASSERTION_ROOT_ENTITY, object: 'urn:asset' }]);
+    }],
+    ['the completion marker is missing', 'completion-marker-missing', f => f.publisher.clearSwmShareComplete(CG, NAME, AUTHOR)],
+    ['the SWM head is missing', 'swm-head-missing', f => drop(f.store, swmMeta, f.head)],
+    ['the operation id was consumed and the SWM head is missing', 'swm-head-missing', async f => {
+      await consumePointer(f);
+      await drop(f.store, swmMeta, f.head);
+    }],
+    ['the SWM head names a different share', 'swm-head-mismatch', f => replace(f.store, swmMeta, f.head, `${DKG}shareOperationId`, '"another-share"')],
+    ['the SWM head names a different version', 'share-tail-mismatch',
+      f => replace(f.store, swmMeta, f.head, `${DKG}assertionVersion`, '"2"^^<http://www.w3.org/2001/XMLSchema#integer>')],
+    ['the operation record lost its digest', 'share-tail-mismatch', f => drop(f.store, swmMeta, f.record, `${DKG}publicQuadsDigest`)],
+  ])('when %s: %s', async (_case, recoveryReason, damage) => {
+    const f = await shared();
+    await damage(f);
+    const before = await everything(f.store);
+    for (const change of [
+      () => f.publisher.assertionDiscard(CG, NAME, AUTHOR),
+      () => f.publisher.assertionPullFrom(CG, NAME, AUTHOR, 'swm'),
+    ]) {
+      const error = await change().catch(e => e);
+      expect(error).toMatchObject({ code: 'KA_PROMOTE_RECOVERY_REQUIRED', recoveryReason });
+      expect(error.message).toBe(`Assertion "${NAME}" has an unfinished promote; retry assertionPromote before mutating its draft`
+        + ` (recovery reason: ${recoveryReason})`);
+    }
+    expect(await everything(f.store)).toEqual(before);
+  });
+
+  it('still refuses with the recovery code when the store cannot be read for the reason', async () => {
+    const f = await shared();
+    await drop(f.store, swmMeta, f.head);
+    const query = f.store.query.bind(f.store);
+    let failed = 0;
+    vi.spyOn(f.store, 'query').mockImplementation(async (sparql, options) => {
+      if (options?.source === 'publisher.promoteRecoveryReason') { failed += 1; throw new Error('store unavailable'); }
+      return query(sparql, options);
+    });
+    await expect(f.publisher.assertionDiscard(CG, NAME, AUTHOR))
+      .rejects.toMatchObject({ code: 'KA_PROMOTE_RECOVERY_REQUIRED', recoveryReason: 'share-tail-mismatch' });
+    expect(failed).toBe(1);
+  });
+
+  it.each(['recorded', 'consumed'])('permits the next change of a complete share without reading for a reason (operation id %s)', async pointer => {
+    const f = await shared();
+    if (pointer === 'consumed') await consumePointer(f);
+    const query = vi.spyOn(f.store, 'query');
+    await expect(f.publisher.assertionPullFrom(CG, NAME, AUTHOR, 'swm')).resolves.toMatchObject({ seeded: 1 });
+    expect(query.mock.calls.filter(([, options]) => options?.source === 'publisher.promoteRecoveryReason')).toEqual([]);
+  });
+
+  it('names a share job that still owns the asset, or cannot be read', async () => {
+    const { publisher, queue, request, store } = await setup();
+    const job = await queue.enqueueAndClaim(request, 'owner');
+    await publisher.assertionPromote(CG, NAME, AUTHOR, { recoveryBinding: request.recoveryBinding });
+    await expect(publisher.assertionDiscard(CG, NAME, AUTHOR)).rejects.toMatchObject({
+      code: 'KA_PROMOTE_RECOVERY_REQUIRED', recoveryReason: 'share-job-unfinished', recoveryJobId: job.jobId });
+    await store.insert([
+      { subject: 'urn:damaged', predicate: PROMOTE_UNIQUENESS_KEY, object: literal(uniquenessKey(request)), graph: 'urn:test:bound-control' },
+      { subject: 'urn:damaged', predicate: PROMOTE_STATE, object: '"queued"', graph: 'urn:test:bound-control' },
+      { subject: 'urn:damaged', predicate: PROMOTE_PAYLOAD, object: literal('{}'), graph: 'urn:test:bound-control' },
+    ]);
+    await expect(publisher.assertionDiscard(CG, NAME, AUTHOR)).rejects.toMatchObject({
+      code: 'KA_PROMOTE_RECOVERY_REQUIRED', recoveryReason: 'share-job-unreadable' });
+  });
+
+  it('names an admitted share that lost its immutable intent', async () => {
+    const { publisher, queue, request, store } = await setup();
+    const job = await queue.enqueueAndClaim(request, 'owner');
+    await publisher.assertionPromote(CG, NAME, AUTHOR, { recoveryBinding: request.recoveryBinding });
+    await drop(store, meta, lifecycle, `${DKG}promoteOperationIntent`);
+    await expect(publisher.prepareAssertionPromoteRecovery(CG, NAME, AUTHOR, undefined, true)).rejects.toMatchObject({
+      code: 'KA_PROMOTE_RECOVERY_REQUIRED', recoveryReason: 'share-intent-missing', recoveryJobId: job.jobId });
   });
 });
