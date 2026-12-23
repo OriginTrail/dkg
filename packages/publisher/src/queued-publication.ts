@@ -4,7 +4,7 @@ import { tryWithKeyedLocks, withKeyedLocks, swmKaWriteLockKey } from './keyed-lo
 import { assertionLifecycleWriteLockKey } from './store-write-locks.js';
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import { VM_CURRENT_ASSERTION_PRED, WM_CURRENT_ASSERTION_PRED, SWM_CURRENT_ASSERTION_PRED, RESERVED_UAL_PRED, readGraphKnowledgeAssetMetadataEnvelope, toHex } from './metadata.js';
-import { withMaterializationLocks } from './materialization-lock-group.js';
+import { withStableVmRead } from './catalog-vm-read.js';
 import { SWM_SHARE_COMPLETE_PRED } from './shared-memory-author-seal.js';
 import { workspaceHeadIncludesShareOperationId } from './workspace-operation-equivalence.js';
 import type { KnowledgeAssetWorkspaceHead } from './workspace-resolution.js';
@@ -23,7 +23,6 @@ export interface SupersededRecovery {
   readonly signal?: AbortSignal;
   readonly onBusy: () => never;
   readonly checkDeadline: () => void;
-  readonly withStableRead?: (graph: string, ual: string, read: () => Promise<void>, onBusy: () => never) => Promise<void>;
 }
 
 /** Recovery owns the queue claim. It cannot enqueue behind either writer. */
@@ -105,9 +104,8 @@ function queuedStamp(
   const layer = value('http://dkg.io/ontology/memoryLayer');
   const preserve = newerShare || layer === MemoryLayer.WorkingMemory || (wm !== undefined && wm !== bare(root));
   const swm = bare(value(SWM_CURRENT_ASSERTION_PRED));
-  // A promotion with a different WM root still has to write its SWM pointer.
-  // Only pin the previous VM root for a draft that actually inherited it.
-  const inherited = preserve && vm && vm !== bare(newerRoot ?? root) && (!wm || (wm === vm && !swm))
+  // Each absent pointer inherits VM independently, including SWM beneath a sealed WM draft.
+  const inherited = preserve && vm && vm !== bare(newerRoot ?? root) && (!wm || !swm)
     ? { wm: wm ? undefined : vm, swm: swm ? undefined : vm } : undefined;
   const reserved = value(RESERVED_UAL_PRED);
   const published = value('http://dkg.io/ontology/publishedUal');
@@ -208,11 +206,12 @@ export function withCurrentConfirmation(
     }
     await write();
   };
-  if (recovery?.withStableRead && destination === canonical) {
-    return recovery.withStableRead(canonical, ual, check, recovery.onBusy);
-  }
-  return withMaterializationLocks([{ metaGraph: destination, ual }, { metaGraph: canonical, ual }], check,
-    { onBusy: recovery?.onBusy });
+  // Read-only with respect to VM. Keep the same lock order as VM writers and
+  // hold both confirmations stable until the separate named lifecycle write settles.
+  const graphs = [...new Set([destination, canonical])].sort();
+  const acquire = (index: number): Promise<void> => index === graphs.length ? check()
+    : withStableVmRead(store, graphs[index]!, ual, () => acquire(index + 1), { onBusy: recovery?.onBusy });
+  return acquire(0);
 }
 
 /** Bound read-only preflight. Never abandon a write which has already started. */

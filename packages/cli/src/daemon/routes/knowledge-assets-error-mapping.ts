@@ -169,6 +169,7 @@ export function classifyAssertionError(e: any, context?: PromoteRecoveryContext)
 }
 
 function classifyAssertionErrorBody(e: any): AssertionFailureResponse {
+  if (e?.code === 'KA_VM_CONFIRMATION_PENDING') return pendingVmConfirmation();
   const admission = classifyPromoteAdmissionError(e);
   if (admission) return admission;
   if (e?.code === "OVERSIZED_RDF_LITERAL") return { status: 400, body: oversizedRdfLiteralResponseBody(e) };
@@ -211,11 +212,16 @@ export function respondCatalogPublicationAdmissionError(res: RequestContext['res
   return true;
 }
 
-function respondPendingVmConfirmation(res: RequestContext['res'], noJob = {}) {
-  return jsonResponse(res, 503, {
+function pendingVmConfirmation(noJob = {}): AssertionFailureResponse {
+  return { status: 503, headers: { 'Retry-After': '1' }, body: {
     code: 'KA_VM_CONFIRMATION_PENDING', retryable: true, ...noJob,
     error: 'The previous publication is still being recorded. Retry shortly.',
-  }, undefined, { 'Retry-After': '1' });
+  } };
+}
+
+function respondPendingVmConfirmation(res: RequestContext['res'], noJob = {}) {
+  const failure = pendingVmConfirmation(noJob);
+  return jsonResponse(res, failure.status, failure.body, undefined, failure.headers);
 }
 
 /** Only pre-enqueue failures can attest that this request created no job. */

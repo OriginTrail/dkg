@@ -12,7 +12,7 @@ import { afterConfirmedGraphScopedVmPublishV1 } from './internal/confirmed-publi
 import { repairPublishedDescriptor, type PublishedDescriptorRepairInput } from './published-descriptor-repair.js';
 import { resolveWithinAbort } from '@origintrail-official/dkg-core';
 import { incompleteNamedKaLifecycleOwner } from './incomplete-named-ka-lifecycle.js';
-import { tryWithKeyedLocks, readConfirmedGraphKnowledgeAssetMetadataEnvelope, assertionLifecycleWriteLockKey, type PromoteExecutionAuthority } from '@origintrail-official/dkg-publisher';
+import { withKeyedLocks, tryWithKeyedLocks, readConfirmedGraphKnowledgeAssetMetadataEnvelope, assertionLifecycleWriteLockKey, type PromoteExecutionAuthority } from '@origintrail-official/dkg-publisher';
 
 import { createPromoteRetryableFailure, rejectUserAuthoredProtocolMetadata } from '@origintrail-official/dkg-publisher';
 import { isTransientInventorySignerFailure } from './internal/promote/share-inventory-signing-capability.js';
@@ -4310,7 +4310,7 @@ export class PublishMethods extends DKGAgentBase {
       // pointer, and only for a name still bound to this exact asset.
       if (!request.kaUal || history.reservedUal !== request.kaUal || history.agentAddress !== agentAddress) return false;
       return { author: history.agentAddress, incomplete: false, vmRoot: liveVm, preserveDraft: true,
-        inheritedRoots: liveWm === liveVm ? { wm: liveVm, swm: liveSwm === liveVm ? liveVm : undefined } : undefined };
+        inheritedRoots: { wm: liveWm === liveVm ? liveVm : undefined, swm: liveSwm === liveVm ? liveVm : undefined } };
     }
 
     // Normal post-publish cleanup removes the mutable lifecycle share pointer,
@@ -4521,7 +4521,6 @@ export class PublishMethods extends DKGAgentBase {
         });
       }, {
         signal, checkDeadline: () => throwIfRecoveryDeadlineReached(signal),
-        withStableRead: (graph, ual, read, onBusy) => withRecoveryVmRead(this.store, graph, ual, read, { signal, onBusy }),
         onBusy: () => { throw Object.assign(new Error('Queued publication writer is busy; recovery will retry'),
           { code: KA_VM_RECOVERY_INCONSISTENT_CODE }); },
       });
@@ -4798,30 +4797,35 @@ export class PublishMethods extends DKGAgentBase {
     agentAddress: string,
     subGraphName?: string,
   ): Promise<void> {
-    try {
-      const metaGraph = contextGraphMetaUri(contextGraphId);
-      const assertionUri = contextGraphAssertionUri(contextGraphId, agentAddress, name, subGraphName);
-      const lifecycleUri = assertionLifecycleUri(contextGraphId, agentAddress, name, subGraphName);
-      const metaResult = await this.store.query(
-        `CONSTRUCT { <${assertionUri}> ?p ?o } WHERE { GRAPH <${metaGraph}> { <${assertionUri}> ?p ?o } }`,
-        { source: 'agent.publish.swmPointerSeal' },
-      );
-      const metaQuads = metaResult.type === 'quads' ? metaResult.quads : [];
-      const seal = parseAssertionSealQuads(metaQuads, assertionUri);
-      if (!seal) return; // not finalized — nothing to point at
-      const merkleHexBare = ethers.hexlify(seal.merkleRoot).slice(2);
-      // RFC ka-metadata-trim Phase 2: divergence-only — a re-promote of
-      // already-published content (swm == vm) materialises no row; readers
-      // COALESCE a missing swm pointer to vm.
-      await this._stampPointerIfDivergedFromVm(lifecycleUri, SWM_CURRENT_ASSERTION_PRED, merkleHexBare, metaGraph);
-    } catch (err) {
-      this.log.warn(
-        createOperationContext('share'),
-        `Failed to stamp swmCurrentAssertion for "${name}" in "${contextGraphId}": ` +
-          (err instanceof Error ? err.message : String(err)),
-      );
-      throw err;
-    }
+    // Promotion commits before this hook. Serialize the pointer write with any
+    // older confirmation pinning the effective SWM root during that gap.
+    const key = assertionLifecycleWriteLockKey(contextGraphId, name, agentAddress, subGraphName);
+    return withKeyedLocks(this.writeLocks, [key], async () => {
+      try {
+        const metaGraph = contextGraphMetaUri(contextGraphId);
+        const assertionUri = contextGraphAssertionUri(contextGraphId, agentAddress, name, subGraphName);
+        const lifecycleUri = assertionLifecycleUri(contextGraphId, agentAddress, name, subGraphName);
+        const metaResult = await this.store.query(
+          `CONSTRUCT { <${assertionUri}> ?p ?o } WHERE { GRAPH <${metaGraph}> { <${assertionUri}> ?p ?o } }`,
+          { source: 'agent.publish.swmPointerSeal' },
+        );
+        const metaQuads = metaResult.type === 'quads' ? metaResult.quads : [];
+        const seal = parseAssertionSealQuads(metaQuads, assertionUri);
+        if (!seal) return; // not finalized — nothing to point at
+        const merkleHexBare = ethers.hexlify(seal.merkleRoot).slice(2);
+        // RFC ka-metadata-trim Phase 2: divergence-only — a re-promote of
+        // already-published content (swm == vm) materialises no row; readers
+        // COALESCE a missing swm pointer to vm.
+        await this._stampPointerIfDivergedFromVm(lifecycleUri, SWM_CURRENT_ASSERTION_PRED, merkleHexBare, metaGraph);
+      } catch (err) {
+        this.log.warn(
+          createOperationContext('share'),
+          `Failed to stamp swmCurrentAssertion for "${name}" in "${contextGraphId}": ` +
+            (err instanceof Error ? err.message : String(err)),
+        );
+        throw err;
+      }
+    });
   }
 
   /**

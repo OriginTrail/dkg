@@ -1,3 +1,4 @@
+import { withCatalogVmRead } from '../src/internal/catalog-vm-read.js';
 import { GraphManager, OxigraphStore, PrivateContentStore } from '@origintrail-official/dkg-storage';
 import { HARDHAT_KEYS } from '../../chain/test/evm-test-context.js';
 import { computeFlatKCRootV10, swmKaWriteLockKey, withKeyedLocks, withMaterializationLock } from '@origintrail-official/dkg-publisher';
@@ -104,7 +105,29 @@ describe('rootless graph-scoped KA lifecycle', () => {
           agent.publishQueuedKnowledgeAssetVmPublish(request, publishOptions),
       },
     });
-    const { processed } = await processIntent(asyncPublisher, intent);
+    // Park catalog placement after VM confirmation, before the live executor stamps the name.
+    let release!: () => void;
+    const signing = new Promise<void>(resolve => { release = resolve; });
+    let catalog: Promise<void> | undefined;
+    const stamp = agent.publisher.stampQueuedPublication.bind(agent.publisher);
+    const spy = vi.spyOn(agent.publisher, 'stampQueuedPublication').mockImplementationOnce((...args) => {
+      catalog = withCatalogVmRead(agent.store, contextGraphMetaUri(CG_ID), intent.kaUal!, () => signing);
+      return stamp(...args);
+    });
+    const job = processIntent(asyncPublisher, intent);
+    let settled = false;
+    try {
+      await vi.waitFor(() => expect(spy).toHaveBeenCalledOnce(), { timeout: 10_000 });
+      const completed = job.then(() => { settled = true; });
+      await vi.waitFor(() => expect(settled).toBe(true), { timeout: 3_000 });
+      await completed;
+      expect((await agent.assertion.history(CG_ID, publishedName)).state).toBe('published');
+    } finally {
+      release();
+      await Promise.all([catalog, job]);
+      spy.mockRestore();
+    }
+    const { processed } = await job;
     expect(processed?.status).toBe('finalized');
 
     await expectSharedNames(agent, publishedRoot, 0);
@@ -393,6 +416,10 @@ describe('rootless graph-scoped KA lifecycle', () => {
             await agent.store.deleteByPattern({ graph: contextGraphMetaUri(CG_ID), subject: lifecycle,
               predicate: 'http://dkg.io/ontology/' + pointer });
           }
+          if (mode === 'draft-recovery') {
+            await agent.store.insert([{ graph: contextGraphMetaUri(CG_ID), subject: lifecycle,
+              predicate: 'http://dkg.io/ontology/wmCurrentAssertion', object: JSON.stringify('cb'.repeat(32)) }]);
+          }
           if (mode === 'draft-recovery-ordered') {
             (agent as any).publishedNamedKaVmLifecycleWriter = (input: PublishedNamedKaVmLifecycleInput) =>
               applyPublishedNamedKaVmLifecycle(agent.store, input);
@@ -423,7 +450,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
         await replayConfirmed(agent, intent, processed);
         const after = await agent.assertion.history(CG_ID, name);
         if (isUpdate) {
-          expect(after.wmCurrentAssertion).toBe(initialRoot);
+          expect(after.wmCurrentAssertion).toBe(mode === 'draft-recovery' ? 'cb'.repeat(32) : initialRoot);
           expect(after.swmCurrentAssertion).toBe(initialRoot);
           await agent.assertion.write(CG_ID, name, [{ ...quad, object: '"still editable"' }]);
         }

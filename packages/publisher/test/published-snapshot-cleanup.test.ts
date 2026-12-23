@@ -1042,7 +1042,7 @@ describe('published snapshot cleanup: bounded by the version a publication confi
     expect(stamp).toHaveBeenCalledWith(true);
   });
 
-  it('repairs only VM from the latest confirmation while a working draft owns the name', async () => {
+  it.each([false, true])('pins SWM independently when advancing VM (explicit WM %s)', async explicit => {
     const f = await fixture();
     const graph = contextGraphMetaUri(CG);
     const subject = assertionLifecycleUri(CG, AUTHOR, 'asset');
@@ -1051,13 +1051,14 @@ describe('published snapshot cleanup: bounded by the version a publication confi
       graphScope: createGraphKnowledgeAssetScope(UAL, 2), shareOperationId: 'share-v2' };
     await f.store.insert(Object.entries({
       reservedUal: UAL, memoryLayer: MemoryLayer.WorkingMemory, vmCurrentAssertion: previous,
+      ...(explicit ? { wmCurrentAssertion: 'cb'.repeat(32) } : {}),
     }).map(([p, o]) => ({ graph, subject, predicate: DKG + p, object: JSON.stringify(o) })));
     await recordConfirmed(f, 3);
     const stamp = vi.fn(async () => {});
     await f.publisher.stampQueuedPublication(target, 'c3'.repeat(32), previous, stamp, {
       checkDeadline: () => {}, onBusy: () => { throw new Error('busy'); },
     });
-    expect(stamp).toHaveBeenCalledExactlyOnceWith(true, confirmedRoot, { wm: previous, swm: previous });
+    expect(stamp).toHaveBeenCalledExactlyOnceWith(true, confirmedRoot, { wm: explicit ? undefined : previous, swm: previous });
   });
 
   it('rechecks the working layer, prior VM pointer and conflicting lifecycle values before stamping', async () => {
