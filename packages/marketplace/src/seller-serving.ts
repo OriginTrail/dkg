@@ -19,8 +19,8 @@
  *   block, with which receipts it has there, and the others count.
  */
 import { readAtSettlement, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
-import { usedCalls } from './gateway-settlement.js';
 import type { SellerLedger } from './ledger.js';
+import { usedCalls } from './nonce-words.js';
 import { DEFAULT_PARALLEL_CALLS, Places, shareOf, type PlaceAsk } from './places.js';
 
 /** What of a service says how many of its calls run at once. */

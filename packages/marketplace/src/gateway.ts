@@ -84,10 +84,11 @@ import { RETRY_SHORTLY, epochEnding, fail, gone, type GatewayAnswer, type PaidAn
 import { migrateReceipts } from './gateway-receipt-domains.js';
 import { NO_FX, type Fx } from './config.js';
 import type { BuyerLedger } from './buyer-ledger.js';
-import { availableAtSettlement, lookForLanded, usedCalls } from './gateway-settlement.js';
+import { availableAtSettlement, lookForLanded } from './gateway-settlement.js';
 import { callOutcome, exposureOf, isKept, type HeldReceipt, type CallOutcome, type UnresolvedReceipt } from './gateway-book.js';
 import { Turns, TurnsFull, type TurnLimits } from './gateway-turns.js';
 import type { AccessKey, AccessKeys } from './keys.js';
+import { usedCalls } from './nonce-words.js';
 import { serviceIdOf } from './offers.js';
 import { CallerGone } from './places.js';
 import { chatShape, type GatewayChatAnswer } from './gateway-chat.js';

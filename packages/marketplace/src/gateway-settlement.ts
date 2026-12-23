@@ -4,37 +4,7 @@ import {
 } from '@origintrail-official/dkg-chain';
 import type { BuyerLedger } from './buyer-ledger.js';
 import { budgetOf, isKept, type FoundLanded, type HeldReceipt, type LandedAt } from './gateway-book.js';
-
-/** How many nonce words a scan reads at once. */
-const WORDS_AT_ONCE = 4;
-/** What a call's nonce is looked up by: a buyer's call, or a seller's. */
-type NoncedCall = Pick<HeldReceipt, 'callId' | 'subscriptionId' | 'seller'> & { request: Pick<HeldReceipt['request'], 'nonce'> };
-/** The nonce word a call's nonce is in. */
-const wordOf = (r: NoncedCall): string => `${r.subscriptionId}:${r.seller}:${BigInt(r.request.nonce) >> 8n}`;
-
-/** Deduplicate by seller and word, with at most `WORDS_AT_ONCE` reads in flight per scan. */
-export async function usedCalls(
-  reader: Pick<MarketplaceChainAdapter, 'nonceWord'>,
-  receipts: readonly NoncedCall[],
-): Promise<Set<string>> {
-  const used = new Set<string>();
-  const grouped = new Map<string, NoncedCall[]>();
-  for (const r of receipts) {
-    const key = wordOf(r);
-    const group = grouped.get(key) ?? [];
-    group.push(r);
-    grouped.set(key, group);
-  }
-  const groups = [...grouped.values()];
-  for (let i = 0; i < groups.length; i += WORDS_AT_ONCE) {
-    await Promise.all(groups.slice(i, i + WORDS_AT_ONCE).map(async group => {
-      const r = group[0]!;
-      const bits = await reader.nonceWord(r.subscriptionId, BigInt(r.seller), BigInt(r.request.nonce) >> 8n);
-      for (const call of group) if ((bits >> (BigInt(call.request.nonce) & 255n)) & 1n) used.add(call.callId);
-    }));
-  }
-  return used;
-}
+import { WORDS_AT_ONCE, usedCalls, wordOf } from './nonce-words.js';
 
 /** Look which of an epoch's calls landed by now, or of those on one budget, by its key: they leave what its calls may still cost. */
 export async function lookForLanded(chain: MarketplaceChainAdapter, ledger: BuyerLedger, epoch: number, budget?: string): Promise<void> {
