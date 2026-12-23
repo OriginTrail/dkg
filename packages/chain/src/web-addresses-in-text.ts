@@ -10,7 +10,8 @@
  *  - a separator directly followed by another http(s) address,
  *  - the closing quote, if a double quote opened directly before the address and the
  *    next JSON member follows: `{"requestUrl":"https://h/k","code":429}`.
- * Marks at its very end belong to the text around it and stay.
+ * At such a closing quote the address ends exactly there. Otherwise marks at its very
+ * end belong to the text around it and stay.
  *
  * This runs inside error handlers. It reads the text once from start to end, and no
  * pattern repeats without a limit, so a very long text takes linear time and can't throw.
@@ -20,8 +21,6 @@
 const OUTER_MARKS = charCodes(',.:;!?()[]{}<>"\'`|\\');
 const SEPARATORS = charCodes(',;()[]{}<>"\'`|');
 const DOUBLE_QUOTE = 0x22;
-const AT_SIGN = 0x40;
-const HOST_ENDS = charCodes('/?#');
 
 const SCHEME = /https?:\/\//gi;
 const SCHEME_HERE = /https?:\/\//iy;
@@ -66,7 +65,6 @@ function nextAddress(text: string, from: number): number {
 /** Where the address ends whose scheme starts at `start`. It equals `body` if only the scheme is there. */
 function addressEnd(text: string, start: number, body: number): number {
   const quote = openingQuote(text, start);
-  const login = quote === '' ? body : loginEnd(text, body);
   // The closing bracket of an IPv6 host is part of the address, also at its very end.
   let end = matchesAt(IPV6_HOST_HERE, text, body) ? IPV6_HOST_HERE.lastIndex : body;
   for (let at = end; at < text.length; at++) {
@@ -77,7 +75,7 @@ function addressEnd(text: string, start: number, body: number): number {
       continue;
     }
     if (SEPARATORS.has(code) && matchesAt(SCHEME_HERE, text, at + 1)) break;
-    if (code === DOUBLE_QUOTE && quote !== '' && at >= login && closesJsonString(text, at, quote)) break;
+    if (code === DOUBLE_QUOTE && quote !== '' && closesJsonString(text, at, quote)) return at + 1 - quote.length;
   }
   return end;
 }
@@ -91,17 +89,6 @@ function openingQuote(text: string, start: number): string {
     if (start - 1 - from > MAX_QUOTE_ESCAPES) return '';
   }
   return text.slice(from, start);
-}
-
-/** Where the login (`user:password@`) ends. Whatever it holds belongs to the address. */
-function loginEnd(text: string, body: number): number {
-  let end = body;
-  for (let at = body; at < text.length; at++) {
-    const code = text.charCodeAt(at);
-    if (HOST_ENDS.has(code) || isWhitespace(code)) break;
-    if (code === AT_SIGN) end = at + 1;
-  }
-  return end;
 }
 
 /** Whether the quote at `at` closes the string that `quote` opened and the next JSON member follows. */

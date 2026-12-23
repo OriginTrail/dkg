@@ -54,6 +54,14 @@ describe('sanitizeRpcMessage', () => {
     ['[{"url":"https://a.example/k"},{"code":429}]', '[{"url":"[rpc]"},{"code":429}]'],
     ['{"code":429,"url":"https://a.example/k"}', '{"code":429,"url":"[rpc]"}'],
     [String.raw`{\"requestUrl\":\"https://a.example/k\",\"code\":429}`, String.raw`{\"requestUrl\":\"[rpc]\",\"code\":429}`],
+    // Marks before the closing quote are part of the address.
+    ['{"requestUrl":"https://rpc.example/?apiKey=!!::!!","code":429}', '{"requestUrl":"[rpc]","code":429}'],
+    [String.raw`{\"requestUrl\":\"https://rpc.example/?apiKey=!!::!!\",\"code\":429}`, String.raw`{\"requestUrl\":\"[rpc]\",\"code\":429}`],
+    // An @ in a later member doesn't belong to the address.
+    [
+      '{"requestUrl":"https://rpc.example","code":429,"responseBody":"account@example.com"}',
+      '{"requestUrl":"[rpc]","code":429,"responseBody":"account@example.com"}',
+    ],
     [
       'info={ "requestUrl": "https://a.example/k", "responseStatus": "429 Too Many Requests" }, code=SERVER_ERROR',
       'info={ "requestUrl": "[rpc]", "responseStatus": "429 Too Many Requests" }, code=SERVER_ERROR',
@@ -72,7 +80,7 @@ describe('sanitizeRpcMessage', () => {
     ['failed at "https://rpc.example/v2/ab")SECRET" after 3 tries', 'failed at "[rpc]" after 3 tries'],
     ['failed at "https://rpc.example/?key=ab"}SECRET" after 3 tries', 'failed at "[rpc]" after 3 tries'],
     ['failed at "https://rpc.example/?key=ab","SECRET" after 3 tries', 'failed at "[rpc]" after 3 tries'],
-    ['failed at "https://user:ab","SECRET":x@rpc.example/v2" after 3 tries', 'failed at "[rpc]" after 3 tries'],
+    ['failed at "https://user:ab","SECRET@rpc.example/v2" after 3 tries', 'failed at "[rpc]" after 3 tries'],
     // Escaped and plain quotes don't close each other.
     [String.raw`{"url":"https://rpc.example/v2/ab\",\"SECRET\":1","code":429}`, '{"url":"[rpc]","code":429}'],
   ])('hides more where a quote inside an address looks like its end: %s', (text, expected) => {
