@@ -245,6 +245,11 @@ export function PanelRight() {
   }, [loadSessions, refreshPeers]);
   useVisibilityPolling(refreshChatPanelLive, 15_000, { runImmediately: false });
 
+  // Connect announces that the chat comes online by itself. That no longer holds once the agent is offline.
+  useEffect(() => {
+    if (selectedIntegration?.status === 'bridge_offline') setConnectNotice(null);
+  }, [selectedIntegration?.status]);
+
   const localIntegrationRefreshMs = integrations.some((integration) =>
     integration.persistentChat && (!integration.chatReady || integration.status === 'connecting'),
   )

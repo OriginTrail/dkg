@@ -1496,4 +1496,41 @@ describe('PanelRight component', () => {
       container.remove();
     }
   });
+
+  it('says why OpenClaw is missing once the node has stopped waiting, and no longer promises that the chat goes live', async () => {
+    const [connected] = (await fetchLocalAgentIntegrationsMock()).integrations;
+    const waiting = { ...connected, chatReady: false, bridgeOnline: false, status: 'connecting', statusLabel: 'Connecting' };
+    const listed = (integration: unknown) => fetchLocalAgentIntegrationsMock.mockResolvedValue({ integrations: [integration] });
+    listed({ ...waiting, configured: false, persistentChat: false, status: 'available', statusLabel: 'Ready to connect' });
+    connectLocalAgentIntegrationMock.mockImplementation(async () => {
+      listed(waiting);
+      return { integration: waiting, notice: 'OpenClaw attach started. This chat tab will come online automatically.' };
+    });
+    // The panel asks the node again every three seconds.
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const { PanelRight } = await import('../src/ui/components/Shell/PanelRight.js');
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => root.render(inRouter(React.createElement(PanelRight))));
+      const connect = () => Array.from(container.querySelectorAll('button')).find((b) => b.textContent === 'Connect OpenClaw');
+      await waitForAssertion(() => expect(connect()).toBeTruthy());
+      await act(async () => connect()!.click());
+      await waitForAssertion(() => expect(container.textContent).toContain('will come online automatically'));
+      expect(container.textContent).toContain('OpenClaw is still finishing setup.');
+
+      listed({ ...waiting, status: 'bridge_offline', statusLabel: 'Bridge offline', error: 'fetch failed' });
+      await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+      expect(container.textContent).toContain(
+        "The node can't reach OpenClaw: fetch failed. Restart OpenClaw, then choose Refresh in this tab's menu.",
+      );
+      expect(container.textContent).not.toContain('automatically');
+      expect(container.textContent).toContain('Conversation history stays here until OpenClaw is back.');
+    } finally {
+      vi.useRealTimers();
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  });
 });
