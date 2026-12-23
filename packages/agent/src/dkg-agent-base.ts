@@ -333,6 +333,7 @@ import { reconcileWarmCoreConnections, type WarmCoreAgent } from './p2p/warm-cor
 import { fetchSyncPages, type SyncPageResult } from './sync/requester/page-fetch.js';
 import { insertWithOversizeGuard } from './sync/oversize-filter.js';
 import { storeAgentProfileQuads } from './agent-profile-updates.js';
+import { admitPeerMetadata, type PeerMetadataHost } from './private-graph-member-proof.js';
 import { compactSyncedPrivateRosterGenerations } from './private-roster-version.js';
 import { OversizeTombstoneLog } from './sync/oversize-tombstones.js';
 import { getSyncCheckpointKey, MemorySyncCheckpointStore, MemoryChangelogCursorStore } from './sync/checkpoint/state.js';
@@ -643,9 +644,8 @@ export class DKGAgentBase {
         processBatch: (...args) => agent.processDurableBatchInWorker(...args),
         parseAndFilter: (...args) => agent.getOrCreateSyncVerifyWorker().parseAndFilter(...args),
       },
-      storeInsert: ({ quads, signal }) => agent.insertSyncedQuadsAndInvalidateListCache(quads, {
-        priority: 'background', source: 'agent.durableSync.storeInsert', signal,
-      }),
+      storeInsert: ({ quads, signal, fromPeerId }) => agent.insertSyncedQuadsAndInvalidateListCache(quads,
+        { priority: 'background', source: 'agent.durableSync.storeInsert', signal, fromPeerId }),
       heldStore,
       materialization: scope => materialization.forOperation(scope),
       checkpoints: {
@@ -1597,17 +1597,17 @@ export class DKGAgentBase {
    * size invariant are dropped + tombstoned BEFORE the insert, so the sync
    * offset cursor can pass poison-literal pages without an endless retry.
    */
-  protected async insertSyncedQuadsAndInvalidateListCache(quads: Quad[], options?: QueryOptions): Promise<void> {
-    const inserted = await storeAgentProfileQuads(this.store, quads, (writes) => insertWithOversizeGuard(
+  protected async insertSyncedQuadsAndInvalidateListCache(quads: Quad[], { fromPeerId, ...options }: QueryOptions & { fromPeerId?: string } = {}): Promise<void> {
+    const admitted = await admitPeerMetadata(this as unknown as PeerMetadataHost, quads, fromPeerId);
+    const inserted = await storeAgentProfileQuads(this.store, admitted.quads, (writes) => insertWithOversizeGuard(
       (kept) => this.store.insert(kept, options),
-      writes,
-      { recordDrops: (drops, seam) => this.oversizeTombstoneLog.record(drops, seam) },
-      'durable-sync',
+      writes, { recordDrops: (drops, seam) => this.oversizeTombstoneLog.record(drops, seam) }, 'durable-sync',
     ), { ...options, syncPage: true });
     if (inserted.length > 0) {
       try { await compactSyncedPrivateRosterGenerations(this.store, inserted, options); }
       finally { this.invalidateListContextGraphsCache(); }
     }
+    for (const id of admitted.askCurator) void (this as unknown as PeerMetadataHost).refreshMetaFromCurator(id).catch(() => {});
   }
   protected get gossipRegistered() { return this.gossipSession.gossipRegistered; }
   protected get sharedMemoryGossipRegistered() { return this.gossipSession.sharedMemoryGossipRegistered; }
