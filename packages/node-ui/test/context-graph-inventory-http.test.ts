@@ -195,3 +195,64 @@ it.each(['list', 'identity'])('composed inventory reports %s failure and recover
   expect(inventory.contextGraphs).toEqual(rows('recovered').contextGraphs);
   expect(inventory.identity.data?.peerId).toBe('recovered-peer');
 });
+
+it('reloads the page once when the list answers 401, then says what to do; another failure keeps its text', async () => {
+  const reload = vi.spyOn(window.location, 'reload').mockImplementation(() => {});
+  const { useContextGraphInventory, refreshContextGraphInventory } = await import('../src/ui/hooks/useContextGraphInventory.js');
+  let inventory!: ReturnType<typeof useContextGraphInventory>;
+  function Probe() { inventory = useContextGraphInventory(); return null; }
+  try {
+    // A 401 without a body: only its status says what it is.
+    list = async () => new Response(null, { status: 401 });
+    await act(async () => { root!.render(React.createElement(Probe)); });
+    expect(reload).toHaveBeenCalledTimes(1);
+    await act(async () => { await refreshContextGraphInventory(true); });
+    expect(inventory.error).toBe('Authentication expired: refresh the page.');
+    list = async () => new Response(null, { status: 503 });
+    await act(async () => { await refreshContextGraphInventory(true); });
+    expect(inventory.error).toBe('HTTP 503');
+    expect(reload).toHaveBeenCalledTimes(1);
+  } finally {
+    reload.mockRestore();
+    window.sessionStorage.removeItem('__dkg_401_reloaded');
+  }
+});
+
+it('after a token change shows none of the former graphs', async () => {
+  const { useContextGraphInventory, refreshContextGraphInventory } = await import('../src/ui/hooks/useContextGraphInventory.js');
+  const seen: Array<{ ids: string[]; loading: boolean }> = [];
+  function Probe() {
+    const { contextGraphs, loading } = useContextGraphInventory();
+    seen.push({ ids: contextGraphs.map(cg => cg.id), loading });
+    return null;
+  }
+  const show = (id: string) => act(async () => { root!.render(React.createElement(Probe, { key: id })); });
+  await show('first');
+  expect(seen.at(-1)).toEqual({ ids: ['healthy'], loading: false });
+  const pending: Array<(value: Response) => void> = [];
+  list = () => new Promise(resolve => { pending.push(resolve); });
+  await act(async () => { void refreshContextGraphInventory(true); });
+  window.__DKG_TOKEN__ = 'next-session';
+  seen.length = 0;
+  await show('second');
+  expect(seen[0]).toEqual({ ids: [], loading: true });
+  await act(async () => { pending[0]!(json(rows('former'))); });
+  await act(async () => { pending[1]!(json(rows('next'))); });
+  expect(seen.at(-1)).toEqual({ ids: ['next'], loading: false });
+  expect(seen.flatMap(({ ids }) => ids)).not.toContain('healthy');
+});
+
+it('does not reload the page for a list read that a token change overtook', async () => {
+  const reload = vi.spyOn(window.location, 'reload').mockImplementation(() => {});
+  const { refreshContextGraphInventory } = await import('../src/ui/hooks/useContextGraphInventory.js');
+  let answer!: (value: Response) => void;
+  list = () => new Promise(resolve => { answer = resolve; });
+  try {
+    let read!: ReturnType<typeof refreshContextGraphInventory>;
+    await act(async () => { read = refreshContextGraphInventory(true); });
+    window.__DKG_TOKEN__ = 'next-session';
+    await act(async () => { answer(json(rows('former'))); });
+    expect(await read).toMatchObject({ ok: false });
+    expect(reload).not.toHaveBeenCalled();
+  } finally { reload.mockRestore(); }
+});

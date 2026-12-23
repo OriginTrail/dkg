@@ -150,7 +150,7 @@ export interface ProjectProfile {
   filterChips: FilterChip[];
   queryCatalogs: QueryCatalog[];
   savedQueries: SavedQuery[];
-  /** Absent until the selected graph's metadata has been read. */
+  /** Absent until the query for the selected graph's profile has answered, and when it failed. */
   hasProfileRoot?: boolean;
   loading: boolean;
   error?: string;
@@ -488,7 +488,7 @@ export function useProjectProfile(contextGraphId: string | undefined): ProjectPr
       setLoading(true);
       try {
         const [rootRows, sgRows, typeRows, viewRows, chipRows, queryCatalogOutcome] = await Promise.all([
-          runProjectQuery(buildProfileRootQuery(contextGraphId), contextGraphId).catch(() => []),
+          runProjectQuery(buildProfileRootQuery(contextGraphId), contextGraphId).catch(() => undefined),
           runProjectQuery(buildSubGraphBindingsQuery(contextGraphId), contextGraphId).catch(() => []),
           runProjectQuery(buildTypeBindingsQuery(contextGraphId), contextGraphId).catch(() => []),
           runProjectQuery(buildViewConfigsQuery(contextGraphId), contextGraphId).catch(() => []),
@@ -510,8 +510,8 @@ export function useProjectProfile(contextGraphId: string | undefined): ProjectPr
         // profile root (or a partial one) would leak the previous project's
         // display name / description / colors into the header.
         const defaultName = contextGraphId;
-        setHasProfileRoot(!!rootRows[0]);
-        if (rootRows[0]) {
+        setHasProfileRoot(rootRows && rootRows.length > 0);
+        if (rootRows?.[0]) {
           const r = rootRows[0];
           setDisplayName(stripLiteral(r.name) || defaultName);
           setDescription(stripLiteral(r.description) || undefined);

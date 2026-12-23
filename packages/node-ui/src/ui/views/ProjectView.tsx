@@ -100,13 +100,15 @@ function scrollElementFor(key: string, fallback: HTMLElement | null): HTMLElemen
 }
 
 export function ProjectView({ contextGraphId }: ProjectViewProps) {
+  // Revalidate on entry even when the sidebar has a warm list. Join a pending
+  // inventory request without cancelling it or hiding the last good snapshot.
+  // This comes before the inventory hook: its first read may be a cached one,
+  // and whichever effect runs first starts the request that the other joins.
+  useEffect(() => { void refreshContextGraphInventory(false, { revalidate: true }); }, [contextGraphId]);
   // Reuse the sidebar's inventory. An already listed graph can open immediately
   // while metadata and subsequent refreshes are still in flight.
   const { contextGraphs, loading: cgLoading, error: cgError } = useContextGraphInventory();
   const refreshContextGraphs = () => refreshContextGraphInventory(true);
-  // Revalidate on entry even when the sidebar has a warm list. Join a pending
-  // inventory request without cancelling it or hiding the last good snapshot.
-  useEffect(() => { void refreshContextGraphInventory(false, { revalidate: true }); }, [contextGraphId]);
   // One receipt load per graph, shared by the VM header facts and graph anchors.
   const vmReceipts = useVmReceiptsResource(contextGraphId);
   const [showImport, setShowImport] = useState(false);
@@ -781,12 +783,6 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
           )}
         </div>
       )}
-      {activeLayer === 'overview' && profile.hasProfileRoot === false && !profile.error
-        && memoryReady && rawMemory.counts.total > 0 && (
-        <p className="v10-project-note" role="status">
-          No project profile found. Select a memory layer below to explore this context graph.
-        </p>
-      )}
       {/* Persistent project chrome — always visible so the user never
           loses "which project am I in" context when drilling into a
           sub-graph, a layer, or an entity detail. */}
@@ -884,6 +880,7 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
           <ProjectOverviewCard
             cg={cg}
             memory={rawMemory}
+            noProfile={profile.hasProfileRoot === false && !profile.error && memoryReady && rawMemory.counts.total > 0}
             subGraphCount={subGraphCount}
             subGraphFetchFailed={subGraphFetchFailed}
             participants={participantsForCurrentGraph}

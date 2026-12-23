@@ -1,5 +1,6 @@
 import { useEffect } from 'react';
 import { api } from '../api-wrapper.js';
+import { recoverFrom401 } from '../hooks.js';
 import { currentApiToken } from '../lib/apiToken.js';
 import { useProjectsStore, type ContextGraph } from '../stores/projects.js';
 import { subscribeNodeEvents } from './useNodeEvents.js';
@@ -44,7 +45,15 @@ export function refreshContextGraphInventory(force = false, options?: { revalida
       if (!Array.isArray(contextGraphs)) throw new Error('Invalid context graph list response');
       return { ok: true, contextGraphs };
     })
-    .catch((error): InventoryResult => ({ ok: false, error: error instanceof Error ? error.message : String(error) }));
+    .catch((error): InventoryResult => {
+      // A read that a token change overtook fails as a 401 too: that one says nothing about the current token.
+      const rejected = error?.status === 401 && active === request && token === currentApiToken() ? recoverFrom401() : null;
+      return { ok: false, error: rejected ?? (error instanceof Error ? error.message : String(error)) };
+    });
+  // The graphs are shown as soon as they are there; loading ends, and awaiters hear, once the identity settled too.
+  void list.then(result => {
+    if (result.ok && active === request && token === currentApiToken()) useProjectsStore.setState({ contextGraphs: result.contextGraphs });
+  });
   void Promise.all([list, identity]).then(([result]) => {
     if (active !== request) return;
     active = null;

@@ -289,8 +289,8 @@ vi.mock('../src/ui/components/SubGraphBar.js', () => ({
 }));
 
 vi.mock('../src/ui/views/project/components.js', () => ({
-  ProjectHeaderStrip: ({ activeSubGraph }: { activeSubGraph: any }) =>
-    React.createElement('div', { 'data-testid': 'active-subgraph' }, activeSubGraph?.slug ?? 'none'),
+  ProjectHeaderStrip: ({ cg, activeSubGraph }: { cg: any; activeSubGraph: any }) =>
+    React.createElement('div', { 'data-testid': 'active-subgraph', 'data-graph-name': cg.name }, activeSubGraph?.slug ?? 'none'),
   LayerSwitcher: ({ active, onSwitch }: { active: string; onSwitch: (layer: string) => void }) =>
     React.createElement('div', { 'data-testid': 'active-layer', 'data-layer': active },
       React.createElement('button', { 'data-testid': 'switch-wm', onClick: () => onSwitch('wm') }, 'WM'),
@@ -388,7 +388,8 @@ vi.mock('../src/ui/views/project/components.js', () => ({
       React.createElement('div', { 'data-testid': 'subgraph-scroll', 'data-cg-scroll-key': `subgraph:${slug}:${activeTab}` },
         React.createElement('button', { 'data-testid': 'open-subgraph-entity', onClick: () => onSelectEntity('urn:entity:demo') }, 'Open demo entity')));
   },
-  ProjectOverviewCard: ({ onOpenPrimer, participants, participantsStatus, subGraphCount, subGraphFetchFailed }: {
+  ProjectOverviewCard: ({ noProfile, onOpenPrimer, participants, participantsStatus, subGraphCount, subGraphFetchFailed }: {
+    noProfile: boolean;
     onOpenPrimer: () => void;
     participants: string[];
     participantsStatus: string;
@@ -397,6 +398,7 @@ vi.mock('../src/ui/views/project/components.js', () => ({
   }) =>
     React.createElement('div', {
       'data-testid': 'overview-card',
+      'data-no-profile': String(noProfile),
       'data-participants': participants.join(','),
       'data-participants-status': participantsStatus,
       'data-sub-graph-count': subGraphCount == null ? '' : String(subGraphCount),
@@ -433,6 +435,7 @@ vi.mock('../src/ui/views/project/components.js', () => ({
 }));
 
 const { ProjectView } = await import('../src/ui/views/ProjectView.js');
+const { useContextGraphInventory } = await import('../src/ui/hooks/useContextGraphInventory.js');
 
 function query(testId: string): HTMLElement {
   const el = document.querySelector<HTMLElement>(`[data-testid="${testId}"]`);
@@ -558,14 +561,65 @@ describe('ProjectView entity detail navigation', () => {
     expect(document.body.textContent).not.toContain('Resource details unavailable');
   });
 
-  it('opens a listed raw graph while the next inventory read is still pending', async () => {
+  it('opens a listed raw graph while the sidebar reads the list, and shows what that read brings', async () => {
     await act(async () => root.unmount());
-    apiWrapperMock.fetchContextGraphs.mockImplementationOnce(() => new Promise(() => {}));
+    root = createRoot(document.getElementById('root')!);
+    const Sidebar = () => { useContextGraphInventory(); return null; };
+    const show = (project: boolean) => act(async () => root.render(React.createElement(React.Fragment, {},
+      React.createElement(Sidebar), project && React.createElement(ProjectView, { contextGraphId: 'cg-test' }))));
+    await show(false);
+    await flush();
+    let answer!: (list: unknown) => void;
+    apiWrapperMock.fetchContextGraphs.mockClear();
+    apiWrapperMock.fetchContextGraphs.mockImplementationOnce(() => new Promise(resolve => { answer = resolve; }));
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+    await show(true);
+    await flush();
+    expect(query('overview-card')).toBeTruthy();
+    expect(query('overview-card').dataset.noProfile).toBe('true');
+    expect(document.body.textContent).not.toContain('Loading context graph');
+    expect(query('active-subgraph').dataset.graphName).toBe('Context graph Test');
+    await act(async () => answer({ contextGraphs: [{ id: 'cg-test', name: 'Renamed graph' }] }));
+    await flush();
+    expect(query('active-subgraph').dataset.graphName).toBe('Renamed graph');
+    expect(apiWrapperMock.fetchContextGraphs).toHaveBeenCalledTimes(1);
+  });
+
+  it('reads a fresh list when nothing else keeps it, not a cached one', async () => {
+    await act(async () => root.unmount());
+    apiWrapperMock.fetchContextGraphs.mockClear();
     root = createRoot(document.getElementById('root')!);
     await act(async () => root.render(React.createElement(ProjectView, { contextGraphId: 'cg-test' })));
+    await flush();
+    expect(apiWrapperMock.fetchContextGraphs.mock.calls).toEqual([[{ fresh: true }]]);
+  });
+
+  it('opens a graph as soon as the list has it, while the agent identity is still being read', async () => {
+    await act(async () => root.unmount());
+    useProjectsStore.setState({ contextGraphs: [], inventoryLoaded: false, inventoryError: null });
+    apiWrapperMock.fetchCurrentAgent.mockImplementation(() => new Promise(() => {}));
+    root = createRoot(document.getElementById('root')!);
+    await act(async () => root.render(React.createElement(ProjectView, { contextGraphId: 'cg-test' })));
+    await flush();
     expect(query('overview-card')).toBeTruthy();
-    expect(document.body.textContent).toContain('No project profile found');
-    expect(document.body.textContent).not.toContain('Loading context graph');
+  });
+
+  it('asks for a page refresh, not for a retry, when the list answers 401', async () => {
+    window.__DKG_TOKEN__ = 'rejected';
+    window.sessionStorage.setItem('__dkg_401_reloaded', '1');
+    try {
+      apiWrapperMock.fetchContextGraphs.mockRejectedValue(Object.assign(new Error('HTTP 401'), { status: 401 }));
+      await act(async () => root.unmount());
+      root = createRoot(document.getElementById('root')!);
+      await act(async () => root.render(React.createElement(ProjectView, { contextGraphId: 'cg-test' })));
+      await flush();
+      const shown = document.querySelector('.v10-view-placeholder')!;
+      expect(shown.querySelector('p')!.textContent).toBe('Authentication expired: refresh the page.');
+      expect([...shown.querySelectorAll('button')].map(b => b.textContent)).toEqual(['Refresh page']);
+    } finally {
+      delete window.__DKG_TOKEN__;
+      window.sessionStorage.removeItem('__dkg_401_reloaded');
+    }
   });
 
   it('leaves loading after a successful empty inventory refresh', async () => {

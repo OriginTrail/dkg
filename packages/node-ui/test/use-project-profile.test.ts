@@ -320,6 +320,29 @@ describe('useProjectProfile — forSubGraph Root binding (S3, Codex Bug E)', () 
     expect(captured!.savedQueries).toEqual([]);
   });
 
+  it('says whether a graph has a profile only once the query for it has answered', async () => {
+    let profileRows: () => Promise<Array<Record<string, unknown>>> = async () => [];
+    vi.mocked(executeQuery).mockImplementation(async (sparql: string) => (
+      { result: { bindings: sparql.includes('a prof:Profile') ? await profileRows() : [] } }) as never);
+    const show = (contextGraphId: string) => act(async () => { root.render(React.createElement(Probe, { contextGraphId })); });
+    try {
+      await show('without-profile');
+      expect(captured!.hasProfileRoot).toBe(false);
+
+      let answer!: (rows: Array<Record<string, unknown>>) => void;
+      profileRows = () => new Promise(resolve => { answer = resolve; });
+      await show('with-profile');
+      expect(captured!.hasProfileRoot).toBeUndefined();
+      await act(async () => answer([{ name: 'Named project' }]));
+      expect(captured).toMatchObject({ hasProfileRoot: true, displayName: 'Named project' });
+
+      profileRows = async () => { throw new Error('query timed out'); };
+      await show('unanswered');
+      expect(captured!.hasProfileRoot).toBeUndefined();
+      expect(captured).toMatchObject({ loading: false, displayName: 'unanswered' });
+    } finally { vi.mocked(executeQuery).mockImplementation(async () => ({ result: { bindings: [] } }) as never); }
+  });
+
   it('clears project A state and indexes when project B catalog loading fails', async () => {
     vi.mocked(readProfileQueryCatalog).mockResolvedValueOnce(queryCatalogResponse([{
           q: 'urn:dkg:profile:project-a:query:trace',
