@@ -8,7 +8,8 @@
  * records the args its dependencies were called with, the same pattern used by
  * `dkg-agent-on-chain-policy.test.ts` / `encrypt-inline-policy.test.ts`.
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { DKGAgent } from '../src/dkg-agent.js';
 
 type Stub = Record<string, any>;
@@ -135,5 +136,47 @@ describe('DKGAgent.ensureRegisteredForPublish', () => {
       },
     });
     await expect(callEnsure(stub, 'cg-fail')).rejects.toThrow(/insufficient TRAC/i);
+  });
+});
+
+/**
+ * Two nodes of one owner can both create a graph locally under the same name.
+ * The contract does not refuse a second registration of a name, and it cannot
+ * be undone, so the first publish has to look the name up on chain.
+ */
+describe('first publish into a graph another node of the same owner registered', () => {
+  let created = 0;
+
+  async function nodeWithGraph(chain: MockChainAdapter, id: string, accessPolicy: 0 | 1): Promise<any> {
+    created += 1;
+    const agent = await DKGAgent.create({ name: `first-publish-${created}`, chainAdapter: chain }) as any;
+    agent.node = { peerId: `12D3KooWFirstPublish${created}`, libp2p: { getPeers: () => [] } };
+    agent.gossip = { subscribe: vi.fn(), onMessage: vi.fn(), publish: vi.fn(async () => undefined) };
+    await agent.createContextGraph({ id, name: id, callerAgentAddress: chain.signerAddress, accessPolicy });
+    return agent;
+  }
+
+  it.each([['public', 0], ['private', 1]] as const)('uses its number and registers nothing (%s)', async (kind, accessPolicy) => {
+    const chain = new MockChainAdapter();
+    const owner = chain.signerAddress;
+    const id = `${owner}/notes-${kind}`;
+    const here = await nodeWithGraph(chain, id, accessPolicy);
+    const elsewhere = await nodeWithGraph(chain, id, accessPolicy);
+    const registrations = vi.spyOn(chain, 'createOnChainContextGraph');
+    await elsewhere.registerContextGraph(id, { callerAgentAddress: owner });
+    const registeredId = await elsewhere.getContextGraphOnChainId(id);
+    expect(registeredId).toBeTruthy();
+    expect(registrations).toHaveBeenCalledTimes(1);
+
+    // A lookup without an answer is no proof that the name is free.
+    const lookup = vi.spyOn(chain, 'resolveContextGraphIdByNameHash')
+      .mockRejectedValueOnce(new Error('no answer from the chain'));
+    await expect(here.ensureRegisteredForPublish(id, { callerAgentAddress: owner })).rejects.toThrow('no answer from the chain');
+    expect(registrations).toHaveBeenCalledTimes(1);
+
+    await here.ensureRegisteredForPublish(id, { callerAgentAddress: owner });
+    expect(lookup).toHaveBeenCalledTimes(2);
+    expect(registrations).toHaveBeenCalledTimes(1);
+    await expect(here.getContextGraphOnChainId(id)).resolves.toBe(registeredId);
   });
 });
