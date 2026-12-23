@@ -304,7 +304,7 @@ function refreshAccountIds(buyer: Buyer): { refresh: AccountListRefresh; running
     return null;
   });
   owner.running = running;
-  void Promise.allSettled(reads).then(() => { owner.running = undefined; });
+  void Promise.allSettled([running, ...reads]).then(() => { owner.running = undefined; });
   return { refresh: owner, running };
 }
 
@@ -337,8 +337,17 @@ async function accountIdsOf(buyer: Buyer, waitMs: number): Promise<{ ids: bigint
  */
 export async function accountsView(buyer: Buyer, waitMs = ACCOUNT_LIST_WAIT_MS) {
   const { ids, pending, failure } = await accountIdsOf(buyer, waitMs);
+  const accounts = await Promise.all(ids.map(async (id) => {
+    try {
+      return await accountView(buyer, id);
+    } catch (err) {
+      // The list read last can name an account that a chain reorganisation has removed since.
+      if (pending && err instanceof MarketplaceRefusal && err.code === 'ERC721NonexistentToken') return null;
+      throw err;
+    }
+  }));
   return {
-    accounts: await Promise.all(ids.map((id) => accountView(buyer, id))),
+    accounts: accounts.filter((account) => account !== null),
     accountsPending: pending,
     ...(failure !== undefined ? { accountsError: accountListFailureOf(failure) } : {}),
   };
