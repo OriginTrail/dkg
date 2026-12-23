@@ -4,6 +4,7 @@
 
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
+import { vmReconcilePausesFor } from './internal/vm-reconcile-pauses.js';
 import { SYSTEM_CONTEXT_GRAPHS, createOperationContext } from '@origintrail-official/dkg-core';
 
 const VM_RECONCILE_SYSTEM_CONTEXT_GRAPH_IDS = new Set<string>(
@@ -124,7 +125,8 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
    * pass of a graph with a due target fails, as it may have started no worker.
    * Never throws: the queue asks from a timer. A graph whose pass is not granted
    * (its last one failed, or the queue is full) is left to the sweep, and the
-   * next due graph is asked for instead.
+   * next due graph is asked for instead. A graph whose passes a snapshot has
+   * paused takes no turn either: its pass runs once the snapshot ends.
    */
   triggerDueVmRefreshPasses(this: DKGAgent): void {
     if (this.vmReconcileRotationClosed) return;
@@ -142,7 +144,8 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
           this.vmRefreshQueue.clearContextGraph(localCgId);
           continue;
         }
-        if (this.vmReconcileScheduling?.triggerLive(localCgId)) free -= 1;
+        if (this.vmReconcileScheduling?.triggerLive(localCgId)
+          && !vmReconcilePausesFor(this).isPaused(localCgId)) free -= 1;
       }
     } catch (err) {
       this.log.warn(
