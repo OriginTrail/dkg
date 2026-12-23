@@ -502,9 +502,12 @@ describe(`correlated EXISTS on ${endpoint ? 'Blazegraph' : 'Oxigraph'}`, () => {
   const root = `did:dkg:context-graph:${contextGraphId}`;
   const members = [`${root}/_verifiable_memory/a/1`, `${root}/_verifiable_memory/b/2`];
   const outside = `urn:outside:${contextGraphId}`;
+  // A turn with one session in each member: only a comparison across the members would find two.
+  const split = ['one', 'two'].map(name => ({ turn: 'urn:turn:split', session: `urn:session:${name}` }));
   let store: TripleStore;
   beforeAll(async () => {
     store = endpoint ? new BlazegraphStore(endpoint, { timeout: 20_000 }) : new OxigraphStore();
+    await store.insert(split.map(({ turn, session }, member) => quad(turn, 'urn:partOf', session, members[member])));
     await store.insert(members.flatMap(graph => [
       quad('urn:turn:single', 'urn:partOf', 'urn:session:one', graph),
       quad('urn:turn:ambiguous', 'urn:partOf', 'urn:session:one', graph),
@@ -531,7 +534,27 @@ describe(`correlated EXISTS on ${endpoint ? 'Blazegraph' : 'Oxigraph'}`, () => {
       for (const projection of ['?turn ?session', '*']) {
         const result = await engine.query(`SELECT ${projection} WHERE { ${pattern} }`,
           { contextGraphId, view: 'verifiable-memory' });
-        expect(bag(result.bindings)).toEqual(bag([...perGraph, ...perGraph]));
+        expect(bag(result.bindings)).toEqual(bag([...perGraph, ...perGraph, ...(operator === 'EXISTS' ? [] : split)]));
+      }
+    }
+  });
+
+  it.each(['EXISTS', 'NOT EXISTS'] as const)('compares inside %s only with what is bound where it is tested', async operator => {
+    const engine = new DKGQueryEngine(store);
+    const seed = '<urn:exists:seed> <urn:exists:value> ?v', turn = '<urn:turn:single> <urn:partOf>';
+    const compared = `${turn} ?any FILTER(?v > 0)`, inMember = (pattern: string) => `GRAPH <${members[0]}> { ${pattern} }`;
+    for (const [holds, pattern] of [
+      [true, `${seed} FILTER ${operator} { { ${compared} } }`],
+      [true, `${inMember(seed)} FILTER ${operator} { ${inMember(compared)} }`],
+      [true, `${turn} ?session OPTIONAL { ${seed} } FILTER ${operator} { ${compared} }`],
+      [false, `FILTER ${operator} { ${seed} { ${compared} } }`],
+      [false, `${turn} ?session FILTER ${operator} { ${seed} { ${compared} } }`],
+      [false, `${turn} ?session FILTER ${operator} { ${inMember(seed)} ${inMember(compared)} }`],
+      [false, `${seed} { ${turn} ?session FILTER ${operator} { ${compared} } }`],
+    ] as const) {
+      for (const query of [`ASK { ${pattern} }`, `ASK { { SELECT ?v WHERE { ${pattern} } } }`]) {
+        const { bindings } = await engine.query(query, { contextGraphId, view: 'verifiable-memory' });
+        expect(bindings, query).toEqual([{ result: String(holds === (operator === 'EXISTS')) }]);
       }
     }
   });
@@ -565,14 +588,14 @@ describe(`correlated EXISTS on ${endpoint ? 'Blazegraph' : 'Oxigraph'}`, () => {
       FILTER NOT EXISTS { ?turn <urn:absent> ?absent FILTER(?absent != ?session) }
     }`;
     const selected = await engine.query(`SELECT ?turn ?session WHERE { { SELECT ?turn ?session WHERE { ${body} } } }`, options);
-    expect(bag(selected.bindings)).toEqual(bag(members.flatMap(() => [
+    expect(bag(selected.bindings)).toEqual(bag([...split, ...members.flatMap(() => [
       { turn: 'urn:turn:single', session: 'urn:session:one' },
       { turn: 'urn:turn:ambiguous', session: 'urn:session:two' },
-    ])));
+    ])]));
     const unbound = await engine.query(`SELECT ?turn ?session WHERE { { SELECT ?turn ?session WHERE {
       ?turn <urn:partOf> ?session FILTER NOT EXISTS { ?turn <urn:partOf> ?other FILTER(?other != ?missing) }
     } } }`, options);
-    expect(unbound.bindings).toHaveLength(6);
+    expect(unbound.bindings).toHaveLength(8);
     const optional = await engine.query(`SELECT ?x ?turn WHERE { VALUES ?x { <urn:kept> } OPTIONAL {
       { SELECT ?turn WHERE { ${body} FILTER(?session = <urn:missing-session>) } }
     } }`, options);

@@ -86,10 +86,16 @@ VALUES declaration to each such EXISTS group just before it sends a caller's
 query. This keeps the bindings without copying triples, reading more graphs or
 adding result variables.
 
-Every other store gets the query as it is. Oxigraph does not need the
-declaration, and there it can change the answer. The engine does not know what
-runs behind a SPARQL endpoint configured as `sparql-http`, so it leaves those
-queries alone too. A Blazegraph configured that way does not get the fix.
+Only a variable that is bound where the `EXISTS` is tested gets a declaration.
+A comparison with any other variable has to fail, and a declaration could make
+it match a value from another group. When the engine can't tell, or when the
+comparison is in a `MINUS` or a subquery inside the `EXISTS`, it adds none and
+Blazegraph answers as it does without this step.
+
+Every other store gets the query as it is, because only Blazegraph needs the
+declarations. The engine does not know what runs behind a SPARQL endpoint
+configured as `sparql-http`, so it leaves those queries alone too. A Blazegraph
+configured that way does not get the fix.
 
 The live Blazegraph CI lane covers both generated and caller subqueries,
 including ambiguous relationships, nested negation, unbound comparisons and

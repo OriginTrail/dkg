@@ -14,16 +14,66 @@ function prepared(source: string) {
 }
 
 describe('correlated EXISTS binding declarations', () => {
-  it('declares logical variables in each group, including nested EXISTS, without values', () => {
+  it('declares the logical variables each group reads from outside, including nested EXISTS, without values', () => {
     const scope = prepared(String.raw`SELECT * WHERE { ?s <urn:p> ?outside FILTER NOT EXISTS {
       ?s <urn:q> $inner FILTER($inner != ?out\u0073ide)
       FILTER EXISTS { ?s <urn:r> ?deep FILTER(?deep != $inner) }
     } }`);
     const fixed = preserveExistsBindings(scope);
-    expect(fixed.source).toContain('VALUES (?inner ?outside) { (UNDEF UNDEF) }');
-    expect(fixed.source).toContain('VALUES (?deep ?inner) { (UNDEF UNDEF) }');
+    expect(fixed.source).toContain('VALUES (?outside) { (UNDEF) }');
+    expect(fixed.source).toContain('VALUES (?inner) { (UNDEF) }');
     expect(fixed.queryVariables.map(variable => variable.logicalName).sort())
       .toEqual(scope.queryVariables.map(variable => variable.logicalName).sort());
+  });
+
+  const OUTER = '<urn:s> <urn:p> ?v', INNER = '{ ?a ?b ?c FILTER(?v > 0) }';
+  it.each([
+    `${OUTER} FILTER EXISTS { ${INNER} }`,
+    `FILTER NOT EXISTS { ${INNER} } ${OUTER}`,
+    `GRAPH ?v { ?s ?p ?o } FILTER EXISTS { ${INNER} }`,
+    `GRAPH ?v { ?s ?p ?o FILTER EXISTS { ${INNER} } }`,
+    `BIND(1 AS ?v) FILTER EXISTS { ${INNER} }`,
+    `VALUES ?v { 1 } FILTER EXISTS { ${INNER} }`,
+    `VALUES (?u ?v) { (1 2) } FILTER EXISTS { ${INNER} }`,
+    `{ SELECT (?u AS ?v) WHERE { ?s ?p ?u } } FILTER EXISTS { ${INNER} }`,
+    `OPTIONAL { ${OUTER} } FILTER EXISTS { ${INNER} }`,
+    `{ SELECT ?v WHERE { OPTIONAL { ${OUTER} } FILTER EXISTS { ${INNER} } } ORDER BY ?v }`,
+    `${OUTER} OPTIONAL { ?s ?p ?o FILTER EXISTS { ${INNER} } }`,
+    `${OUTER} BIND(EXISTS { ${INNER} } AS ?h)`,
+    `${OUTER} FILTER EXISTS { ?v ?p ?o FILTER EXISTS { ${INNER} } }`,
+    `${OUTER} FILTER EXISTS { ?z <urn:p> ?v ${INNER} }`,
+    `GRAPH <urn:g> { ${OUTER} } FILTER EXISTS { ?z <urn:p> ?v ${INNER} }`,
+  ])('declares a name that is bound where the EXISTS is tested: %s', body => {
+    expect(preserveExistsBindings(prepared(`ASK { ${body} }`)).source.match(/VALUES \([^)]*\) \{ \(UNDEF\) \}/g))
+      .toEqual(['VALUES (?v) { (UNDEF) }']);
+  });
+
+  it.each([
+    // Bound only inside the EXISTS, or around the group that tests it.
+    `FILTER EXISTS { ${OUTER} ${INNER} }`,
+    `{ SELECT ?s WHERE { ?s ?p ?o FILTER NOT EXISTS { GRAPH <urn:g> { ${OUTER} } ${INNER} } } }`,
+    `FILTER EXISTS { GRAPH ?v { ?s ?p ?o ${INNER} } }`,
+    `${OUTER} { ?s ?p ?o FILTER EXISTS { ${INNER} } }`,
+    `${OUTER} OPTIONAL { { ?s ?p ?o FILTER EXISTS { ${INNER} } } }`,
+    `${OUTER} MINUS { ?s ?p ?o FILTER EXISTS { ${INNER} } }`,
+    // Only read there, bound in a sibling EXISTS or MINUS, or bound after the BIND.
+    `?s ?p ?o FILTER(?v > 0) FILTER EXISTS { ${INNER} }`,
+    `?s ?p ?o BIND(?v AS ?w) FILTER EXISTS { ${INNER} }`,
+    `?s ?p ?o FILTER EXISTS { ${OUTER} } MINUS { ${OUTER} } FILTER EXISTS { ${INNER} }`,
+    `?s ?p ?o BIND(EXISTS { ${INNER} } AS ?h) ${OUTER}`,
+    // A solution can lack it, and the FILTER would read another group's value.
+    `OPTIONAL { ${OUTER} } FILTER EXISTS { ?z <urn:p> ?v ${INNER} }`,
+    `VALUES ?v { UNDEF } FILTER EXISTS { ?z <urn:p> ?v ${INNER} }`,
+    `${OUTER} { OPTIONAL { ${OUTER} } FILTER EXISTS { ${INNER} } }`,
+    `{ OPTIONAL { ${OUTER} } FILTER EXISTS { ${INNER} } } ${OUTER}`,
+    // The group binds it itself, or keeps its names apart.
+    `${OUTER} FILTER EXISTS { ?z <urn:p> ?v FILTER(?v > 0) }`,
+    `${OUTER} FILTER EXISTS { ?a ?b ?c MINUS ${INNER} }`,
+    `${OUTER} FILTER EXISTS { { SELECT ?a WHERE ${INNER} } }`,
+    `${OUTER} FILTER EXISTS { ?v ?p ?o { SELECT ?z WHERE { ?z ?p ?o FILTER EXISTS { ?z <urn:p> ?v ${INNER} } } } }`,
+  ])('leaves every other name as it is: %s', body => {
+    const scope = prepared(`ASK { ${body} }`);
+    expect(preserveExistsBindings(scope)).toBe(scope);
   });
 
   it.each([
@@ -47,22 +97,25 @@ describe('correlated EXISTS binding declarations', () => {
     expect(rewritten).not.toContain('VALUES (?v');
   });
 
-  it.each(['empty', 'filter-bearing'])('processes 20,000 %s nested groups with linear assignment work', variant => {
+  it.each([
+    ['empty', '{', '}'],
+    ['filter-bearing', '{ FILTER(?owner = 1)', '}'],
+    ['EXISTS-bearing', '{ FILTER EXISTS { FILTER(?owner = 1)', '} }'],
+  ])('processes 20,000 %s nested groups with linear work', (_kind, opening, closing) => {
     const depth = 20_000;
-    const opening = variant === 'empty' ? '{' : '{ FILTER(?owner = 1)';
-    const scope = prepared(`ASK WHERE { FILTER EXISTS { ${opening.repeat(depth)}${'}'.repeat(depth)} BIND(1 AS ?owner) } }`);
-    // Count ownership-set visits instead of asserting wall time. Stop a
+    const scope = prepared(`ASK WHERE { ?s ?p ?owner FILTER EXISTS { ${opening.repeat(depth)}${closing.repeat(depth)} BIND(1 AS ?owner) } }`);
+    // Count walks over names instead of asserting wall time. Stop a
     // quadratic regression early rather than blocking the test runner.
-    const iterate = Set.prototype[Symbol.iterator];
+    const [set, map] = [Set.prototype[Symbol.iterator], Map.prototype[Symbol.iterator]];
     let visits = 0;
-    Set.prototype[Symbol.iterator] = function () {
-      if (++visits > depth * 8) throw new Error('Assignment traversal exceeded its linear work budget');
-      return iterate.call(this);
-    };
+    const visit = () => { if (++visits > depth * 8) throw new Error('Name traversal exceeded its linear work budget'); };
+    Set.prototype[Symbol.iterator] = function () { visit(); return set.call(this); };
+    Map.prototype[Symbol.iterator] = function () { visit(); return map.call(this); };
     try {
       expect(preserveExistsBindings(scope)).toBe(scope);
     } finally {
-      Set.prototype[Symbol.iterator] = iterate;
+      Set.prototype[Symbol.iterator] = set;
+      Map.prototype[Symbol.iterator] = map;
     }
   });
 
@@ -71,31 +124,18 @@ describe('correlated EXISTS binding declarations', () => {
     'SELECT (1 AS ?v) WHERE { FILTER(!BOUND(?v)) }',
     'SELECT (1 AS ?v) WHERE { { FILTER(!BOUND(?v)) } }',
     '{ OPTIONAL { FILTER(!BOUND(?v)) } } BIND(1 AS ?v)',
-  ])('preserves enclosing assignment ownership: %s', async inner => {
-    const store = new OxigraphStore();
-    const source = `ASK WHERE { FILTER EXISTS { ${inner} } }`;
-    try {
-      const expected = await store.query(source);
-      expect(expected).toEqual({ type: 'boolean', value: true });
-      expect(await store.query(materializePreparedSparql(preserveExistsBindings(prepared(source)).prepared)))
-        .toEqual(expected);
-    } finally { await store.close(); }
+  ])('preserves enclosing assignment ownership: %s', inner => {
+    const scope = prepared(`ASK WHERE { ${OUTER} FILTER EXISTS { ${inner} } }`);
+    expect(preserveExistsBindings(scope)).toBe(scope);
   });
 
   it.each([
     '{ SELECT * WHERE { VALUES ?seed { 1 } FILTER(!BOUND(?v)) } } BIND(1 AS ?v)',
     '{ SELECT DISTINCT * WHERE { VALUES ?seed { 1 } OPTIONAL { FILTER(!BOUND(?v)) } } } BIND(1 AS ?v)',
     'SELECT (1 AS ?v) WHERE { { SELECT REDUCED * WHERE { VALUES ?seed { 1 } FILTER(!BOUND(?v)) } } }',
-  ])('does not export FILTER-only variables from a wildcard subquery: %s', async inner => {
-    const store = new OxigraphStore();
-    const source = `ASK WHERE { FILTER EXISTS { ${inner} } }`;
-    try {
-      const expected = { type: 'boolean', value: true };
-      expect(await store.query(source)).toEqual(expected);
-      const fixed = preserveExistsBindings(prepared(source));
-      expect(await store.query(materializePreparedSparql(fixed.prepared))).toEqual(expected);
-      expect(fixed.source).toBe(source);
-    } finally { await store.close(); }
+  ])('does not export FILTER-only variables from a wildcard subquery: %s', inner => {
+    const scope = prepared(`ASK WHERE { ${OUTER} FILTER EXISTS { ${inner} } }`);
+    expect(preserveExistsBindings(scope)).toBe(scope);
   });
 
   it('declares a GRAPH group last, so the group still begins with its triple pattern', () => {
@@ -105,12 +145,12 @@ describe('correlated EXISTS binding declarations', () => {
     const hidden = hideReadGraphPartitions(prepared(`SELECT ?x WHERE { GRAPH ?g { ?x <urn:val> ?v } FILTER NOT EXISTS {
       GRAPH ?h { <urn:s> <urn:p> ?o FILTER(?o = ?v) OPTIONAL { ?o <urn:q> ?w FILTER(?w != ?v) } } } }`), union);
     const fixed = preserveExistsBindings(hidden);
-    expect(fixed.source).toContain('GRAPH ?h { <urn:s> <urn:p> ?o FILTER(?o = ?v) OPTIONAL { VALUES (?w ?v) { (UNDEF UNDEF) }');
-    expect(fixed.source).toMatch(/FILTER\(\?w != \?v\) \}\s+VALUES \(\?o \?v\) \{ \(UNDEF UNDEF\) \}\s+\} FILTER\(!isIRI\(\?h\)/);
+    expect(fixed.source).toContain('GRAPH ?h { <urn:s> <urn:p> ?o FILTER(?o = ?v) OPTIONAL { VALUES (?v) { (UNDEF) }');
+    expect(fixed.source).toMatch(/FILTER\(\?w != \?v\) \}\s+VALUES \(\?v\) \{ \(UNDEF\) \}\s+\} FILTER\(!isIRI\(\?h\)/);
     expect(() => hideReadGraphPartitions(fixed, union)).not.toThrow();
     const constant = preserveExistsBindings(prepared(
       'ASK { ?x <urn:val> ?v FILTER EXISTS { GRAPH <urn:g> { <urn:s> <urn:p> ?o FILTER(?o = ?v) } } }')).source;
-    expect(constant).toContain('GRAPH <urn:g> { <urn:s> <urn:p> ?o FILTER(?o = ?v)  VALUES (?o ?v) { (UNDEF UNDEF) } }');
+    expect(constant).toContain('GRAPH <urn:g> { <urn:s> <urn:p> ?o FILTER(?o = ?v)  VALUES (?v) { (UNDEF) } }');
   });
 
   it('keeps GRAPH-group answers unchanged on the reference engine', async () => {
@@ -190,8 +230,7 @@ describe('correlated EXISTS binding declarations', () => {
 });
 
 describe('the stores whose queries get the declarations', () => {
-  // GRAPH binds ?g for its whole group. Declared again in the inner group, ?g is unbound there.
-  const query = 'ASK WHERE { FILTER EXISTS { GRAPH ?g { ?s ?p ?o { FILTER(?g = <urn:g>) } } } }';
+  const query = 'ASK WHERE { GRAPH ?g { ?s ?p ?o FILTER EXISTS { ?s ?p ?o { FILTER(?g = <urn:g>) } } } }';
 
   async function ask(open: (endpoint: OxigraphSparqlEndpoint) => TripleStore) {
     const endpoint = await startOxigraphSparqlEndpoint();
@@ -204,8 +243,11 @@ describe('the stores whose queries get the declarations', () => {
     } finally { await store.close(); await endpoint.close(); }
   }
 
-  it('a SPARQL endpoint of an unknown engine gets the query as it is and keeps its answer', async () => {
-    expect(await ask(endpoint => new SparqlHttpStore(endpoint))).toEqual({ bindings: [{ result: 'true' }], sent: [query] });
+  it.each<[string, (endpoint: OxigraphSparqlEndpoint) => TripleStore]>([
+    ['a SPARQL endpoint of an unknown engine', endpoint => new SparqlHttpStore(endpoint)],
+    ['a store that says it is Oxigraph', () => new OxigraphStore()],
+  ])('%s gets the query as it is', async (_store, open) => {
+    expect(await ask(open)).toEqual({ bindings: [{ result: 'true' }], sent: [query] });
   });
 
   it('a store that says it is Blazegraph gets the rewritten query', async () => {

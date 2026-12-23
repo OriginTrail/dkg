@@ -949,7 +949,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
    */
   private async execCallerQuery(scope: PreparedGraphScope, reads: StoreReadLane) {
     // Every other store gets the query as it is, also one whose engine we do not know:
-    // there the declarations can change the answer.
+    // only Blazegraph needs the declarations.
     const sent = this.sparqlEngine === 'blazegraph' ? preserveExistsBindings(scope) : scope;
     const sparql = materializePreparedSparql(sent.prepared);
     const endRead = startRoutedRead();

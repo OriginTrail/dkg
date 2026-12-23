@@ -1,81 +1,113 @@
 // SPDX-License-Identifier: Apache-2.0
 import { isSparqlKeyword, type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
-import { readBindAssignment, readFilterExpressionEnd, readSparqlAssignment } from './sparql-expression-readers.js';
+import { readBindAssignment, readFilterExpressionEnd } from './sparql-expression-readers.js';
 import { isSubqueryGroup } from './sparql-graph-block.js';
 import { transitionGraphScope } from './sparql-query-transition.js';
+
+/** The tokens that bind a name first and last. Outside the group that opens at `maybe`, a solution can lack the last one. */
+type Binding = { first: number; last: number; maybe: number };
+const ONLY_READ: Binding = { first: Infinity, last: -1, maybe: -1 };
+
+/** An EXISTS, a MINUS or the outermost group. An EXISTS gets the names in `outer` from around it, `true` if in every solution. */
+type Scope = { names: Map<string, Binding>; assigned: Set<string>; outer: Map<string, boolean> };
+
+type Group = {
+  opening: number; end: number; offset: number; scope: Scope; subquery: boolean; maybe: number;
+  /** The group that tests this EXISTS, and the token after which a FILTER of this group sees bindings. */
+  holder: Group | undefined; from: number;
+  filterEnd: number; bindEnd: number; valuesEnd: number; reads: Set<string>; tests: Group[];
+};
 
 /**
  * Blazegraph's bottom-up optimizer can rename FILTER-only correlated variables
  * in an EXISTS inside a subquery. A one-row UNDEF table declares those variables
- * without binding them. Assignment targets already have a local owner, and a
- * direct SELECT owns its own scope; neither may be preceded by declarations.
+ * without binding them. Only a name that is bound where the EXISTS is tested gets
+ * one: any other would take a value from a sibling group in the EXISTS, or from
+ * around the group that tests it, and pass a FILTER that has to fail.
+ * Assignment targets already have a local owner, and a subquery or a MINUS owns
+ * its own scope; none of them may be preceded by declarations.
  * A GRAPH clause's group gets its declaration last: unscoped reads that hide
  * read-graph partitions require such a group to begin with a triple pattern,
  * and Blazegraph only keeps the correlation when the declaration is inside it.
- * For Blazegraph alone: Oxigraph lets the groups inside `GRAPH ?g { … }` read
- * ?g, and a declaration in such a group hides that value.
+ * For Blazegraph alone: other stores read these names without a declaration.
  */
 export function preserveExistsBindings(scope: PreparedSparqlQuery): PreparedSparqlQuery {
   const { tokens } = scope.prepared;
-  const graphGroups = new Set(scope.graphTargets.map(target => target.targetTokenIndex + 1));
-  type Group = { end: number; filterEnd: number; opening: number; offset: number; directSelect: boolean; wildcardScope: boolean;
-    variables: Set<string>; assigned: Set<string>; boundary: boolean };
-  const groups: Group[] = [], active: Group[] = [];
+  const { braces, parentheses } = scope.structure;
   const symbol = (index: number, value: string) => tokens[index]?.kind === 'symbol' && tokens[index].logicalValue === value;
+  const word = (index: number, value: string) => isSparqlKeyword(tokens, index, value);
+  if (!tokens.some((_, index) => word(index, 'EXISTS'))) return scope;
+  const graphTargets = new Map(scope.graphTargets.map(target => [target.targetTokenIndex + 1, target]));
+  const groups: Group[] = [], active: Group[] = [];
+
+  const bind = ({ scope: { names } }: Group, name: string, index: number, maybe: number) =>
+    names.set(name, { first: Math.min(index, names.get(name)?.first ?? index), last: index, maybe });
+  /** Give an EXISTS the names that its holder has bound since `from`. */
+  const correlate = ({ holder, scope: { names, outer } }: Group, from: number) => {
+    for (const name of names.keys()) {
+      const { first, last, maybe } = holder!.scope.names.get(name) ?? ONLY_READ;
+      const always = maybe <= from || maybe === holder!.opening;
+      if (last > from && (always || first > from)) outer.set(name, always);
+    }
+  };
+
   for (let index = 0; index < tokens.length; index++) {
-    while (active.length && active.at(-1)!.end < index) active.pop();
-    if (symbol(index, '{') && (active.length || isSparqlKeyword(tokens, index - 1, 'EXISTS'))) {
-      const end = scope.structure.braces.matchingTokenIndexes[index];
-      if (end !== undefined && end > index) {
-        const directSelect = isSubqueryGroup(scope, index);
-        const boundary = directSelect || isSparqlKeyword(tokens, index - 1, 'EXISTS') || isSparqlKeyword(tokens, index - 1, 'MINUS');
-        // A new VALUES variable under SELECT * becomes an exported binding
-        // even when its value is UNDEF. Ordinary child patterns contribute
-        // to that projection, while a nested EXISTS starts a private scope.
-        const wildcardScope = directSelect
-          ? symbol(index + (isSparqlKeyword(tokens, index + 2, 'DISTINCT')
-            || isSparqlKeyword(tokens, index + 2, 'REDUCED') ? 3 : 2), '*')
-          : !boundary && active.at(-1)?.wildcardScope === true;
-        const group: Group = { end, filterEnd: -1, opening: index,
-          offset: graphGroups.has(index) ? tokens[end].start : tokens[index].end,
-          directSelect, wildcardScope, variables: new Set(), assigned: new Set(), boundary };
-        groups.push(group); active.push(group);
-      }
+    if (symbol(index, '{')) {
+      const parent = active.at(-1), end = braces.matchingTokenIndexes[index], target = graphTargets.get(index);
+      const exists = word(index - 1, 'EXISTS'), optional = word(index - 1, 'OPTIONAL'), select = isSubqueryGroup(scope, index);
+      const joined = exists || word(index - 1, 'MINUS') ? undefined : parent;
+      const group: Group = {
+        opening: index, end, offset: target ? tokens[end].start : tokens[index].end,
+        scope: joined?.scope ?? { names: new Map(), assigned: new Set(), outer: new Map() },
+        subquery: select || joined?.subquery === true,
+        maybe: optional || select || word(index - 1, 'UNION') || word(end + 1, 'UNION') ? index : joined?.maybe ?? -1,
+        holder: exists ? parent : undefined, from: optional && parent ? parent.opening : index,
+        filterEnd: -1, bindEnd: -1, valuesEnd: -1, reads: new Set(), tests: [],
+      };
+      if (target?.kind === 'variable') bind(group, target.variable.logicalName, index + 1, group.maybe);
+      groups.push(group); active.push(group);
     }
     const group = active.at(-1);
     if (!group) continue;
-    if (scope.structure.braces.depthBefore[index] === scope.structure.braces.depthBefore[group.opening] + 1) {
-      const assignment = group.directSelect ? readSparqlAssignment(scope, index) : readBindAssignment(scope, index);
-      if (assignment && assignment.closing < group.end) group.assigned.add(assignment.name);
+    const { names, assigned } = group.scope;
+    if (index === group.end) {
+      active.pop();
+      // A FILTER sees its whole group (in an OPTIONAL also what comes before that), a BIND only what comes before it.
+      for (const exists of group.tests) correlate(exists, group.from);
+      if (group.holder && index < group.holder.bindEnd) correlate(group, group.holder.opening);
+      else group.holder?.tests.push(group);
+      // Blazegraph finds what the group binds itself.
+      for (const name of group.reads) if (names.get(name)!.last > group.opening) group.reads.delete(name);
+      continue;
     }
-    if (group.directSelect || group.wildcardScope) continue;
-    const end = readFilterExpressionEnd(scope, index);
-    if (end > index && end < group.end) group.filterEnd = end;
+    const assignment = readBindAssignment(scope, index);
+    if (assignment) { group.bindEnd = assignment.closing; assigned.add(assignment.name); }
+    if (word(index, 'VALUES')) group.valuesEnd = Math.max(index + 1, parentheses.matchingTokenIndexes[index + 1]);
+    group.filterEnd = Math.max(group.filterEnd, readFilterExpressionEnd(scope, index));
     const token = tokens[index];
-    if (token.kind === 'variable' && index <= group.filterEnd) group.variables.add(token.logicalValue.slice(1));
-  }
-  const declarations: Array<{ offset: number; text: string }> = [];
-  const owners: Array<{ group: Group; counts: Map<string, number> }> = [];
-  for (const group of groups) {
-    // VALUES in a nested pattern contributes scope to enclosing BINDs and to
-    // its SELECT projection. EXISTS/MINUS and subqueries stop that propagation.
-    // Enter/leave each owner once, sharing counts within a scope instead of
-    // walking or copying every ancestor for every nested group.
-    while (owners.length && owners.at(-1)!.group.end < group.opening) {
-      const owner = owners.pop()!;
-      for (const name of owner.group.assigned) {
-        const count = owner.counts.get(name)! - 1;
-        if (count === 0) owner.counts.delete(name);
-        else owner.counts.set(name, count);
-      }
+    if (token.kind !== 'variable') continue;
+    const name = token.logicalValue.slice(1), target = word(index - 1, 'AS');
+    if (index <= group.filterEnd) {
+      if (!names.has(name)) names.set(name, ONLY_READ);
+      if (!group.subquery) group.reads.add(name);
+    } else if (target || (index > group.bindEnd && !word(group.opening + 1, 'SELECT'))) {
+      bind(group, name, index, target || index <= group.valuesEnd ? index : group.maybe);
     }
-    const counts = group.boundary ? new Map<string, number>() : owners.at(-1)!.counts;
-    for (const name of group.assigned) counts.set(name, (counts.get(name) ?? 0) + 1);
-    owners.push({ group, counts });
-    if (!group.variables.size) continue;
-    const variables = [...group.variables].filter(name => !counts.has(name));
+  }
+
+  const declarations: Array<{ offset: number; text: string }> = [];
+  for (const { holder, reads, offset, scope: { names, assigned, outer } } of groups) {
+    if (holder) for (const [name, { last }] of names) {
+      // An EXISTS in an EXISTS also gets what the outer one gets and mentions, but not through a subquery.
+      const here = outer.get(name), above = holder.subquery ? undefined : holder.scope.outer.get(name);
+      const always = here || above || false;
+      // A name that a solution can lack must not find another value in the EXISTS or after its holder.
+      const alone = last === -1 && (above !== undefined || (here !== undefined && holder.scope.names.get(name)!.last < holder.end));
+      if (always ? !assigned.has(name) : alone) outer.set(name, always); else outer.delete(name);
+    }
+    const variables = [...reads].filter(name => outer.has(name));
     if (!variables.length) continue;
-    declarations.push({ offset: group.offset,
+    declarations.push({ offset,
       text: ` VALUES (${variables.map(name => `?${name}`).join(' ')}) { (${variables.map(() => 'UNDEF').join(' ')}) } ` });
   }
   if (!declarations.length) return scope;
