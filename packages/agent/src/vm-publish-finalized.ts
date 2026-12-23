@@ -1,4 +1,4 @@
-import { INTERNAL_QUEUED_UPDATE_OPERATION } from './internal/vm-update-markers.js';
+import { INTERNAL_QUEUED_UPDATE_OPERATION, INTERNAL_MINT_ACK_HEAD } from './internal/vm-update-markers.js';
 import { rememberQueuedPredecessor } from './internal/staged-update-retirement.js';
 import { afterConfirmedGraphScopedVmPublishV1 } from './internal/confirmed-publish-tail.js';
 import { PUBLISH_NOT_FULL_SHARE_CODE } from '@origintrail-official/dkg-core';
@@ -300,6 +300,17 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
             // where it is never submitted.
             reservedKaId: recoveredReservedKaId ?? 0n,
           },
+          ...(rfc64WorkspaceHead ? {
+            [INTERNAL_MINT_ACK_HEAD]: {
+              shareOperationId: rfc64WorkspaceHead.shareOperationId,
+              publisherPeerId: rfc64WorkspaceHead.publisherPeerId,
+              kaUal: graphScope.ual,
+              assertionVersion: String(graphScope.assertionVersion),
+              expectedAccessKind: rfc64WorkspaceHead.access.kind,
+              accessPolicy: rfc64WorkspaceHead.access.accessPolicy,
+              allowedPeers: [...rfc64WorkspaceHead.access.allowedPeers],
+            },
+          } : {}),
           publisherOverride: publisher,
         },
       );

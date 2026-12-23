@@ -2,7 +2,7 @@ import { KA_VM_RECOVERY_INCONSISTENT_CODE } from '@origintrail-official/dkg-core
 import type { PublishedNamedKaVmLifecycleInput } from './named-ka-vm-lifecycle.js';
 // SPDX-License-Identifier: Apache-2.0
 import { updateAttestationNotCustodialError, versionGapError, normalizeOptionalContextGraphId, resolveCuratedV2CatalogCapability } from './vm-publish-workflow-helpers.js';
-import { INTERNAL_ROOTLESS_UPDATE_ORIGIN, INTERNAL_QUEUED_UPDATE_OPERATION } from './internal/vm-update-markers.js';
+import { INTERNAL_ROOTLESS_UPDATE_ORIGIN, INTERNAL_QUEUED_UPDATE_OPERATION, INTERNAL_MINT_ACK_HEAD } from './internal/vm-update-markers.js';
 export { resolveCuratedV2CatalogCapability, prepareQueuedKnowledgeAssetVmPublishOptions, queuedKnowledgeAssetAccessEnvelope } from './vm-publish-workflow-helpers.js';
 import { readFinalizeLifecycle, readFinalizeKaNumber } from './assertion-finalize-lifecycle.js';
 import type { AssertionFinalizeResult, InternalFinalizeOptions, WithFinalizeGuard, WithFinalizeOutcome } from './assertion-finalize-types.js';
@@ -4856,6 +4856,7 @@ export class PublishMethods extends DKGAgentBase {
     contextGraphId: string,
     selection: 'all' | { rootEntities: string[] },
     options?: {
+      [INTERNAL_MINT_ACK_HEAD]?: import('@origintrail-official/dkg-publisher').LocalStorageAckHeadExpectation;
       clearSharedMemoryAfter?: boolean;
       operationCtx?: OperationContext;
       onPhase?: PhaseCallback;
@@ -4967,7 +4968,7 @@ export class PublishMethods extends DKGAgentBase {
 
     const onChainId = ctxGraphIdStr ?? (await this.getContextGraphOnChainId(contextGraphId)) ?? undefined;
 
-    const v10ACKProvider = this.createV10ACKProvider(contextGraphId);
+    const v10ACKProvider = this.createV10ACKProvider(contextGraphId, options?.[INTERNAL_MINT_ACK_HEAD]);
 
     // RFC-001 §9.x — selection-based publish bridge. If the caller
     // already sealed the content (named-assertion lifecycle) they
