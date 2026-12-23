@@ -6,13 +6,14 @@ import {
   CONTROL_HAS_REQUEST,
   CONTROL_PAYLOAD,
   CONTROL_STATUS,
+  iri,
   jobSubject,
   literal,
   requestSubject,
 } from '../src/async-lift-control-plane.js';
 import { TripleStoreAsyncLiftPublisher } from '../src/async-lift-publisher-impl.js';
 import { publisherJobReadScope, readPublisherJournalWithScope } from '../src/async-lift-publisher-utils.js';
-import { GRAPH, STATUSES, createJobTemplates, seedJobs, type JobSpec } from './_helpers/lift-job-inventory.js';
+import { GRAPH, STATUSES, createJobTemplates, jobQuads, seedJobs, type JobSpec } from './_helpers/lift-job-inventory.js';
 import { createMixedPublisherInventory } from './_helpers/publisher-inventory.js';
 
 afterEach(() => vi.restoreAllMocks());
@@ -100,6 +101,27 @@ describe('canonical publisher graph inventory', () => {
           }));
         }
       }
+    } finally { await store.close(); }
+  });
+
+  it('lists a job once per stored status and payload, however many request links lead to its graph', async () => {
+    const store = new OxigraphStore();
+    try {
+      const templates = await createJobTemplates();
+      const spec = (id: string, acceptedAt: number): JobSpec => ({ id, kind: 'vm', state: 'accepted', contextGraphId: 'target', acceptedAt });
+      await seedJobs(store, templates, [spec('two-links', 1), spec('two-statuses', 2), spec('copied', 3)]);
+      const payload = jobQuads(templates, spec('copied', 3)).find((quad) => quad.predicate === CONTROL_PAYLOAD)!.object;
+      await store.insert([
+        { subject: jobSubject('two-links'), predicate: CONTROL_HAS_REQUEST, object: iri(requestSubject('copied')), graph: GRAPH },
+        { subject: jobSubject('two-statuses'), predicate: CONTROL_STATUS, object: literal('failed'), graph: GRAPH },
+        // A second subject with the very same status and payload.
+        { subject: jobSubject('copy'), predicate: CONTROL_STATUS, object: literal('accepted'), graph: GRAPH },
+        { subject: jobSubject('copy'), predicate: CONTROL_PAYLOAD, object: payload, graph: GRAPH },
+      ]);
+      const publisher = new TripleStoreAsyncLiftPublisher(store);
+      const ids = async (contextGraphId?: string) => (await publisher.list({ contextGraphId })).map((job) => job.jobId);
+      expect(await ids()).toEqual(['two-links', 'two-statuses', 'two-statuses', 'copied', 'copied']);
+      expect(await ids('target')).toEqual(await ids());
     } finally { await store.close(); }
   });
 });

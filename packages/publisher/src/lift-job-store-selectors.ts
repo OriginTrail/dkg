@@ -96,7 +96,8 @@ export class LiftJobStoreSelectors {
    * graphs never transfer; `projectInventory` still decides on the decoded payload. The second branch keeps a job whose
    * request triples name no graph, because only its payload can tell. A request that names another graph than its payload
    * is not found; no writer stores one. The second branch is an OPTIONAL because Oxigraph compares every pair of jobs for
-   * a NOT EXISTS over two patterns.
+   * a NOT EXISTS over two patterns. DISTINCT keeps one row per job, payload and status, as without a graph filter, when a
+   * job has several request links to the graph.
    */
   async list(
     filter: { status?: LiftJobState; contextGraphId?: string } = {},
@@ -110,7 +111,7 @@ export class LiftJobStoreSelectors {
           ${jobs} OPTIONAL { ?job <${CONTROL_HAS_REQUEST}> ?anyRequest . ?anyRequest <${CONTROL_CONTEXT_GRAPH_ID}> ?anyGraph } FILTER (!BOUND(?anyGraph))
         }`;
     const result = await this.store.query(
-      `SELECT ?payload ?status WHERE { GRAPH <${this.graphUri}> { ${selected} } }`,
+      `SELECT ${filter.contextGraphId === undefined ? '' : 'DISTINCT ?job '}?payload ?status WHERE { GRAPH <${this.graphUri}> { ${selected} } }`,
       options,
     );
     return this.projectInventory(result, filter.contextGraphId);
