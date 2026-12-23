@@ -95,6 +95,15 @@ export const CG_REGISTRY_MAX_SCAN_PAGES = Math.ceil(
 );
 
 /**
+ * Most blocks one pass of the chain index climbs while it is behind and few
+ * logs come in: the page the event lanes already ask the same endpoints for. A
+ * pass also reads the head and two block hashes, so a narrower one would spend
+ * most of its requests on those. The reader fits the range to each provider's
+ * span cap.
+ */
+export const CHAIN_INDEX_CATCH_UP_BLOCKS = 9_000;
+
+/**
  * TTL (ms) for the `RpcFailoverClient` endpoint-stickiness "primary re-probe"
  * cadence (Mechanism B, #1340 retry residual + #1337 policy-read fail-close).
  * Once a read/write has failed over to a backup, the client prefers that
