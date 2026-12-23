@@ -3532,7 +3532,9 @@ export class EVMChainAdapterBase {
    * This keeps FallbackProvider-style resilience for the scan while never asking a
    * backend for blocks above its own tip (which some nodes reject and others
    * silently truncate). The freshest backend always covers the page (`hi <= head`
-   * = its tip), so there is always at least one candidate.
+   * = its tip), so there is always at least one candidate. When all of them fail,
+   * the backends whose tip was below `hi` are asked for it again, and serve the
+   * page if they have caught up with it.
    *
    * Each attempt is bounded by `KA_HIGH_WATER_PAGE_TIMEOUT_MS` so a hung backend
    * fails over after a bounded wait instead of stalling the whole scan; the
@@ -3576,9 +3578,8 @@ export class EVMChainAdapterBase {
       async (span) => {
         const metrics = getMetrics();
         const startedAt = Date.now();
-        // Eligible backends (tip covers the page), with the sticky preferred one moved
-        // to the front when it still qualifies; the remainder keep their freshest-first
-        // order from `scanProviders`.
+        // Eligible backends (tip covers the page): the sticky preferred one first when it
+        // still qualifies, the others freshest-first as in `scanProviders`.
         const eligible = scanProviders.filter(({ backendHead }) => backendHead >= hi);
         const ordered =
           preferred && eligible.some(({ provider }) => provider === preferred)
@@ -3587,27 +3588,38 @@ export class EVMChainAdapterBase {
                 ...eligible.filter(({ provider }) => provider !== preferred),
               ]
             : eligible;
+        // The others were short of this page when the scan read their heads, often by a
+        // block or two on a fast chain. Once the eligible ones refuse, they may have it.
+        const behind = scanProviders.filter(({ backendHead }) => backendHead < hi);
         let pageError: unknown;
-        for (const { provider: candidate } of ordered) {
+        for (const { provider: candidate, backendHead } of [...ordered, ...behind]) {
+          let hasPage = backendHead >= hi;
           try {
             const provider = await withRpcRequestTimeout(
               CONFIGURED_CHAIN_ID_VALIDATION_TIMEOUT_MS,
               `${label} chainId validation`,
               () => this.validatedRpcEndpoint(candidate).providerForRequest(),
             );
+            if (!hasPage) {
+              const currentHead = await withRpcRequestTimeout(
+                RPC_READ_STALL_TIMEOUT_MS,
+                `${label} backend head probe`,
+                () => provider.getBlockNumber(),
+              );
+              if (currentHead < hi) continue;
+              hasPage = true;
+            }
             let contract = connected.get(provider);
             if (!contract) {
               contract = baseContract.connect(provider) as Contract;
               connected.set(provider, contract);
             }
-            // This scan bypasses RpcFailoverClient intentionally because it
-            // owns a page-aware provider order and timeout. Establish the same
-            // bounded consumer scope explicitly so a large historical crawl
-            // (notably the pre-10.0.4 KA high-water fallback) cannot collapse
-            // into `consumer=unattributed` in raw eth_getLogs telemetry.
-            // The page is fitted to this provider's eth_getLogs span cap; a
-            // history/plan refusal is not split and falls through to the next
-            // eligible backend like any other page error.
+            // This scan bypasses RpcFailoverClient because it owns a page-aware
+            // provider order and timeout. It sets the bounded consumer scope itself,
+            // so a large historical crawl (notably the pre-10.0.4 KA high-water
+            // fallback) isn't `consumer=unattributed` in eth_getLogs telemetry.
+            // The page is fitted to this provider's span cap; a history/plan refusal
+            // is not split and falls through to the next backend like any other error.
             const pageContract = contract;
             const logs = await withRpcUsageConsumer(rpcUsageConsumer, () => readAdaptiveEvmLogRange({
               provider,
@@ -3630,7 +3642,9 @@ export class EVMChainAdapterBase {
             // Local governor saturation is process-wide; trying another URL
             // cannot create capacity and would violate the retry-later contract.
             if (classifyRpcRetryDisposition(err) === 'retry-later') throw err;
-            pageError = err; // hung or errored — fail over to the next eligible backend
+            // Fail over to the next backend. One that isn't known to have the page
+            // never hides why one that has it refused.
+            if (hasPage || pageError === undefined) pageError = err;
           }
         }
         // Every eligible backend failed for this page → one error/timeout outcome.

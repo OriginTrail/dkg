@@ -10,7 +10,13 @@ import {
 import { record } from './authority-index-snapshot-wire.js';
 
 export const AUTHORITY_INDEX_SNAPSHOT_MAX_TRUSTED_PEERS = CONTEXT_GRAPH_AUTHORITY_INDEX_SNAPSHOT_MAX_TRUSTED_PEERS;
-export const AUTHORITY_INDEX_SNAPSHOT_DEFAULT_MAX_TAIL_BLOCKS = 2_000;
+/**
+ * How far the index may be behind before an edge asks a core for a newer snapshot
+ * instead of reading the rest itself. 10,000 blocks, the most a core accepts, are
+ * 33 minutes on Base, where 2,000 were less than seven. On Gnosis they are 14
+ * hours, but with only a handful of events to replay.
+ */
+export const AUTHORITY_INDEX_SNAPSHOT_DEFAULT_MAX_TAIL_BLOCKS = 10_000;
 
 export interface AuthorityIndexSnapshotConfig {
   readonly trustedCorePeers: readonly string[];
