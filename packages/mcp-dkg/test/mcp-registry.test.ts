@@ -13,6 +13,7 @@ import {
   assertRenderedFor,
   releaseTarget,
   renderServerJson,
+  smokeTarget,
   type Listing,
 } from '../scripts/mcp-registry/manifest.mjs';
 
@@ -62,11 +63,10 @@ describe('remote node setup in server.json', () => {
 });
 
 describe('listing render', () => {
-  it('writes the release into the listing and every package version', () => {
+  it('writes the release into the listing and its npm entry, and changes nothing else', () => {
     const { listing } = renderServerJson(serverJson, '99.1.2');
-    expect(listing.version).toBe('99.1.2');
-    expect(listing.packages.length).toBeGreaterThan(0);
-    for (const p of listing.packages) expect(p.version).toBe('99.1.2');
+    const [npm] = serverJson.packages ?? [];
+    expect(listing).toEqual({ ...serverJson, version: '99.1.2', packages: [{ ...npm, version: '99.1.2' }] });
   });
 
   it.each([
@@ -92,9 +92,11 @@ describe('listing render', () => {
     expect(renderServerJson(renamed, '1.0.0').target).toEqual({ identifier: '@example/other-server', version: '1.0.0', spec: '@example/other-server@1.0.0' });
   });
 
-  it.each(['pkg & calc', '--call', '../local', 'git+https://example.com/x', '@scope', 'a/b'])('refuses %s as an npm package name', (identifier) => {
-    const packages = (serverJson.packages ?? []).map((p) => ({ ...p, identifier }));
-    expect(() => renderServerJson({ ...serverJson, packages }, '1.0.0')).toThrow(/not an npm package name/);
+  it.each(['pkg & calc', '--call', '../local', 'git+https://example.com/x', '@scope', 'a/b', undefined, null])('refuses %s as an npm package name', (identifier) => {
+    const packages = (serverJson.packages ?? []).map((p) => ({ ...p, identifier: identifier as string, version: '1.0.0' }));
+    const listing = { ...serverJson, version: '1.0.0', packages };
+    expect(() => renderServerJson(listing, '1.0.0')).toThrow(/not an npm package name/);
+    expect(() => smokeTarget(listing)).toThrow(/not an npm package name/);
   });
 
   it('refuses a release target from a listing that is not rendered', () => {

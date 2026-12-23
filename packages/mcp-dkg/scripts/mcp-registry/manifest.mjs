@@ -15,7 +15,7 @@ import { readFileSync } from 'node:fs';
  * @typedef {{ registryType: string, identifier: string, version?: string, [key: string]: unknown } & LaunchFields} ListingPackage
  * @typedef {{ name: string, version?: string, packages?: ListingPackage[], remotes?: unknown[], [key: string]: unknown }} Listing
  * @typedef {ListingPackage & { version: string }} RenderedPackage
- * @typedef {{ name: string, version: string, packages: RenderedPackage[], [key: string]: unknown }} RenderedListing
+ * @typedef {{ name: string, version: string, packages: [RenderedPackage], [key: string]: unknown }} RenderedListing
  * @typedef {{ identifier: string, version: string, spec: string }} ReleaseTarget
  */
 
@@ -25,8 +25,7 @@ const EXACT_VERSION = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/;
 const NPM_NAME = /^(?:@[a-z0-9~][a-z0-9._~-]*\/)?[a-z0-9~][a-z0-9._~-]*$/;
 
 /**
- * Writes one exact release version into the listing version and every
- * package version, so the listing can't advertise one release and install
+ * Writes one exact release version into the listing and its npm entry, so the listing can't advertise one release and install
  * another. Throws before returning anything if the version is not exact, the
  * listing has no single npm entry, or the start-up check can't cover it.
  * @param {Listing} server
@@ -37,9 +36,8 @@ export function renderServerJson(server, version) {
   if (!EXACT_VERSION.test(version)) {
     throw new Error(`version must be an exact release such as 10.2.3, not a tag or range: ${version}`);
   }
-  /** @type {RenderedListing} */
-  const listing = { ...server, version, packages: (server.packages ?? []).map((p) => ({ ...p, version })) };
-  return { listing, target: smokeTarget(listing) };
+  const npm = { ...supportedPackage(server), version };
+  return { listing: { ...server, version, packages: [npm] }, target: targetOf(npm) };
 }
 
 /**
@@ -66,7 +64,7 @@ function npmPackage(listing) {
  * @returns {ReleaseTarget}
  */
 function targetOf({ identifier, version }) {
-  if (!NPM_NAME.test(identifier)) throw new Error(`not an npm package name: ${JSON.stringify(identifier)}`);
+  if (typeof identifier !== 'string' || !NPM_NAME.test(identifier)) throw new Error(`not an npm package name: ${JSON.stringify(identifier)}`);
   if (typeof version !== 'string' || !EXACT_VERSION.test(version)) {
     throw new Error(`the npm entry for ${identifier} has no exact version: render the listing first`);
   }
@@ -84,30 +82,38 @@ export function releaseTarget(listing) {
 }
 
 /**
- * The release target of a listing that the start-up check covers. smoke.mjs
- * runs `npx --yes <spec>` over stdio, so a listing that offers anything else,
- * or would start any other way, is refused: it would be published untested.
+ * The npm entry of a listing that the start-up check covers. smoke.mjs runs
+ * `npx --yes <spec>` over stdio, so a listing that offers anything else, or
+ * would start any other way, is refused: it would be published untested.
  * Settings that only describe what a user can configure are fine.
  * @param {Listing} listing
- * @returns {ReleaseTarget}
+ * @returns {ListingPackage}
  */
-export function smokeTarget(listing) {
+function supportedPackage(listing) {
   const npm = npmPackage(listing);
-  const target = targetOf(npm);
   // Clients can pick any package or remote endpoint a listing offers.
   if (listing.packages?.length !== 1 || listing.remotes?.length) {
-    throw new Error(`the listing offers more than ${target.spec}, which the start-up check does not cover`);
+    throw new Error(`the listing offers more than ${npm.identifier}, which the start-up check does not cover`);
   }
   const { transport, runtimeHint, runtimeArguments = [], packageArguments = [], environmentVariables = [] } = npm;
   /** @param {string} what */
-  const refuse = (what) => new Error(`the npm entry for ${target.spec} sets ${what}, which the start-up check does not cover`);
+  const refuse = (what) => new Error(`the npm entry for ${npm.identifier} sets ${what}, which the start-up check does not cover`);
   if (transport?.type !== 'stdio') throw refuse(`transport ${transport?.type ?? '(none)'}`);
   if (runtimeHint !== undefined && runtimeHint !== 'npx') throw refuse(`runtimeHint ${runtimeHint}`);
   if (runtimeArguments.length) throw refuse('runtimeArguments');
   if (packageArguments.length) throw refuse('packageArguments');
   const fixed = environmentVariables.find((v) => v.value !== undefined || v.default !== undefined);
   if (fixed) throw refuse(`environmentVariables ${fixed.name} to a value`);
-  return target;
+  return npm;
+}
+
+/**
+ * The release target of a rendered listing that the start-up check covers.
+ * @param {Listing} listing
+ * @returns {ReleaseTarget}
+ */
+export function smokeTarget(listing) {
+  return targetOf(supportedPackage(listing));
 }
 
 /**

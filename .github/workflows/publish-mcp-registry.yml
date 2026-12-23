@@ -20,7 +20,8 @@
 #   attempt and handles existing listings as the release needs, against a
 #   stub registry.
 # - rehearse (pull requests): receives the artifact by ID and checks it is
-#   the validated file, as smoke and publish do on a release run.
+#   the validated file, as smoke and publish do on a release run. Then runs
+#   smoke's npm checks with a small stand-in package from a stub registry.
 # - smoke (release runs): receives the artifact the same way, requires the
 #   version on npm "latest", waits for it on npm and starts the npm package
 #   the listing names with `npx`, as MCP clients do, requiring a clean MCP
@@ -40,7 +41,7 @@ on:
       - 'scripts/testing/owned-process.mjs'
       - '.github/actions/setup-mcp-publisher/**'
       - '.github/actions/receive-mcp-listing/**'
-      - '.github/actions/smoke-mcp-listing/**'
+      - 'packages/mcp-dkg/test/fixtures/mcp-registry/raw-reply.mjs'
       - '.github/workflows/publish-mcp-registry.yml'
   workflow_dispatch:
     inputs:
@@ -142,7 +143,7 @@ jobs:
     needs: validate
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -162,10 +163,17 @@ jobs:
           version: ${{ env.RELEASE_VERSION }}
           directory: ${{ env.LISTING_DIR }}
 
-      - name: Check the listing path that smoke and publish use
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+
+      # The check uses the MCP SDK that dkg-mcp depends on, from the
+      # workspace lockfile.
+      - name: Install the dkg-mcp dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts --filter @origintrail-official/dkg-mcp
+
+      - name: Rehearse the npm checks with a stand-in package
         env:
           LISTING: ${{ steps.received.outputs.listing-path }}
-        run: test -f "$LISTING"
+        run: node packages/mcp-dkg/scripts/mcp-registry/smoke-rehearsal.mjs "$LISTING"
 
   smoke:
     needs: validate
@@ -195,9 +203,29 @@ jobs:
         with:
           version: ${{ env.MCP_PUBLISHER_VERSION }}
 
-      - uses: ./.github/actions/smoke-mcp-listing
-        with:
-          listing: ${{ steps.received.outputs.listing-path }}
+      # A canary-only version must not be listed before promotion.
+      - name: Check the release is on npm "latest"
+        env:
+          LISTING: ${{ steps.received.outputs.listing-path }}
+        run: node packages/mcp-dkg/scripts/mcp-registry/promotion.mjs check "$LISTING"
+
+      # Exact versions only (no dist-tags or ranges).
+      - name: Wait for the release on npm
+        env:
+          LISTING: ${{ steps.received.outputs.listing-path }}
+        run: ./mcp-publisher wait-for-npm --timeout 5m "$LISTING"
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+
+      # The check uses the MCP SDK that dkg-mcp depends on, from the
+      # workspace lockfile.
+      - name: Install the dkg-mcp dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts --filter @origintrail-official/dkg-mcp
+
+      - name: Check that npx starts the listed package
+        env:
+          LISTING: ${{ steps.received.outputs.listing-path }}
+        run: node packages/mcp-dkg/scripts/mcp-registry/smoke.mjs "$LISTING"
 
   publish:
     needs: [validate, smoke]

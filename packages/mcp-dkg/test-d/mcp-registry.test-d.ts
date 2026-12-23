@@ -16,11 +16,12 @@ void checkInitialize({ command: 'npx' }).then((info) => {
   void name;
 });
 
-// A rendered listing has its versions and packages filled in.
+// A rendered listing has its versions filled in and exactly one package.
 const { listing, target } = renderServerJson({ name: 'io.github.example/x', packages: [] }, '1.0.0');
 const listingVersion: string = listing.version;
-const packageVersions: string[] = listing.packages.map((p) => p.version);
-void [listingVersion, packageVersions];
+const packageVersion: string = listing.packages[0].version;
+const packageCount: 1 = listing.packages.length;
+void [listingVersion, packageVersion, packageCount];
 
 // Every release step gets the same target, with a required version.
 const fields: [string, string, string] = [target.identifier, target.version, target.spec];
