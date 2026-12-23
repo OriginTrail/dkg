@@ -358,6 +358,33 @@ describe('marketplace Plans › Funding', () => {
     }
   });
 
+  it('says that no other node may pay once the node has read an empty list, not while it still reads', async () => {
+    let reads = 0;
+    editedNode('active', (method, url, body) => {
+      if (method !== 'GET' || url !== '/api/marketplace/accounts') return;
+      reads += 1;
+      Object.assign(body, { accounts: [], accountsPending: reads === 1 });
+    });
+    useSubpages.setState({ plans: 'funding' });
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      const c = await render(plans());
+      const shows = (key: string) => !!byTestId(c, 'mkt-grants-given')?.querySelector(`[data-copy="${key}"]`);
+      await waitUntil(() => shows('treasury.accounts.pending'), 'the look-up that still runs');
+      expect(shows('grants.given.none')).toBe(false);
+
+      await act(async () => { vi.advanceTimersByTime(10_000); });
+      await waitUntil(() => shows('grants.given.none'), 'the empty list');
+      expect(shows('treasury.accounts.pending')).toBe(false);
+
+      await act(async () => { vi.advanceTimersByTime(60_000); });
+      await flush();
+      expect(reads).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('adds no buyer from a request that is not a signed one, is for an account this node does not own, or has expired', async () => {
     const node = useNode('active');
     useSubpages.setState({ plans: 'funding' });
