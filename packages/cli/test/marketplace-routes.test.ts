@@ -207,7 +207,6 @@ describe('the catalog routes', () => {
       budgets: [{ serviceId: A, serviceClass: 1, value: 10n ** 6n, maxPricePerUnit: 100n }],
     });
     const failure = new ChainRpcTransportError('RPC_ENDPOINTS_EXHAUSTED', 'header unavailable');
-    vi.spyOn(chain, 'budgetLeft').mockResolvedValueOnce(2n * 10n ** 6n);
     const snapshot = await chain.settlementSnapshot!();
     const verifyCanonical = vi.fn().mockRejectedValue(failure);
     const open = vi.spyOn(chain, 'settlementSnapshot').mockResolvedValueOnce({ ...snapshot, verifyCanonical })
