@@ -234,3 +234,48 @@ it('rejects stale synchronous admission before mint when the lifecycle has chang
     .rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE' });
   expect(submit).not.toHaveBeenCalled();
 });
+
+it.each(['missing', 'corrupt'])('validates an equivalent update when the preferred snapshot is %s', async mode => {
+  const agent = await createAgent('AliasUpdateBot');
+  await registerGraph(agent, 'Equivalent update');
+  const name = 'alias-update';
+  const quad = (object: string) => [{ subject: ENTITY_BASE + ':alias-update', predicate: 'http://schema.org/name', object }];
+  await writeDraft(agent, name, quad('"first"'));
+  await shareReady(agent, name);
+  expect((await agent.publishFromFinalizedAssertion(CG_ID, name)).status).toBe('confirmed');
+  await agent.assertion.pullFrom(CG_ID, name, 'vm', { onConflict: 'replace' });
+  await agent.assertion.write(CG_ID, name, quad('"second"'));
+  await agent.assertion.finalize(CG_ID, name);
+  await shareReady(agent, name);
+  const intent = await agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, name);
+  const graphManager = new GraphManager(agent.store);
+  const base = { store: agent.store, graphManager, contextGraphId: CG_ID, kaUal: intent.kaUal! };
+  const head = (await resolveKnowledgeAssetWorkspaceHead(base))!;
+  const { quads } = await resolveKnowledgeAssetWorkspaceHeadPublicQuads({ ...base, head });
+  const alias = 'zz-update-ack-alias';
+  await storeKnowledgeAssetOperationPublicQuads({
+    ...base, shareOperationId: alias, assertionVersion: 2, quads, privateTripleCount: 0,
+    publisherPeerId: head.publisherPeerId, accessPolicy: head.accessPolicy, allowedPeers: head.allowedPeers,
+    agentAddress: intent.agentAddress!, timestamp: new Date(Date.now() + 1000),
+  });
+  await agent.store.insert([{
+    subject: intent.kaUal!.toLowerCase() + '#dkg-swm-head',
+    predicate: 'http://dkg.io/ontology/shareOperationId', object: JSON.stringify(alias),
+    graph: graphManager.sharedMemoryMetaUri(CG_ID),
+  }]);
+  expect((await resolveKnowledgeAssetWorkspaceHead(base))?.shareOperationId).toBe(alias);
+  const preferred = (await resolveKnowledgeAssetWorkspaceHead(base))!.operationAliases[0].snapshotLocator;
+  if (preferred.kind !== 'graph') throw new Error('Expected graph fixture');
+  await agent.store.deleteByPattern({ graph: preferred.graph });
+  if (mode === 'corrupt') {
+    await agent.store.insert([{ ...quads[0]!, object: '"different"', graph: preferred.graph }]);
+    await expect(agent.publishFromFinalizedAssertion(CG_ID, name)).rejects.toThrow(/snapshot/i);
+    expect(await agent.publisher.hasSwmShareComplete(CG_ID, name, intent.agentAddress!)).toBe(true);
+    return;
+  }
+  const stage = vi.spyOn(agent.publisher, 'stageKnowledgeAssetSharedWorkingMemoryV1');
+  const result = await agent.publishFromFinalizedAssertion(CG_ID, name);
+  expect(result.status).toBe('confirmed');
+  expect((await stage.mock.results[0]!.value).shareOperationId).toBe(intent.shareOperationId);
+  expect(await agent.publisher.hasSwmShareComplete(CG_ID, name, intent.agentAddress!)).toBe(false);
+});

@@ -2177,6 +2177,7 @@ export class PublishMethods extends DKGAgentBase {
       timestamp: new Date(),
       ...(queuedOperation ? {
         reuseExistingOperation: true,
+        ...(queuedOperation.workspaceAccess ? { allowEquivalentSnapshot: true as const } : {}),
         expectedAccessKind: queuedOperation.workspaceAccess?.kind,
         accessPolicy: workspaceAccess?.accessPolicy,
         allowedPeers: workspaceAccess?.allowedPeers,
@@ -2213,7 +2214,7 @@ export class PublishMethods extends DKGAgentBase {
       const v10UpdateACKProvider = this.createV10UpdateACKProvider(
         updateOnChainId ?? contextGraphId,
         queuedOperation ? {
-          shareOperationId: queuedOperation.shareOperationId,
+          shareOperationId: stagedOperation.shareOperationId,
           publisherPeerId: queuedOperation.publisherPeerId,
           kaUal: updateScope.ual,
           assertionVersion: updateScope.assertionVersion,
