@@ -2,7 +2,6 @@
 import { lstat, readdir, readFile, open } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { normalizePublicSnapshotSyncOptions, type PublicCheckpointSourceOptions } from '@origintrail-official/dkg-agent';
-import { STOP_REQUEST_FILE } from './stop-request.js';
 
 export interface DaemonPublicCheckpointConfig {
   version: 1;
@@ -42,7 +41,7 @@ export async function checkDaemonCheckpointEligibility(home: string, config: {
     return 'resume';
   }
   // These are configuration/credentials and daemon-launch bookkeeping, never graph data.
-  const initialFiles = new Set(['config.json', 'auth.token', 'daemon.pid', 'daemon.log', 'api.port', 'shutdown-policy.json', STOP_REQUEST_FILE,
+  const initialFiles = new Set(['config.json', 'auth.token', 'daemon.pid', 'daemon.log', 'api.port', 'shutdown-policy.json', 'stop-request',
     'blackbox-process-limits.json', 'identity.key', 'public-bootstrap-plan.json', 'wallets.json', 'agent-key.bin', 'private-key.bin', 'node-key.bin', 'keypair.bin']);
   for (const name of children) {
     if (!initialFiles.has(name) || !(await lstat(join(home, name))).isFile())

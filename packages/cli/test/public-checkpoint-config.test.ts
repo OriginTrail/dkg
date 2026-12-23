@@ -1,5 +1,6 @@
 import { daemonRuntimeState } from '../src/daemon/shutdown-wait.js';
 import { startCheckpointStartupStatus } from '../src/daemon/public-checkpoint-status.js';
+import { STOP_REQUEST_FILE } from '../src/daemon/stop-request.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -19,7 +20,7 @@ describe('daemon native bootstrap eligibility', () => {
     await daemonRuntimeState.claim(process.pid, { hardTimeoutMs: 180000 });
     expect(await checkDaemonCheckpointEligibility(dir, { nodeRole: 'edge' })).toBeUndefined();
     // A stop whose supervisor was already gone leaves this behind; the next start is still a fresh one.
-    await writeFile(join(dir, 'stop-request'), '42');
+    await writeFile(join(dir, STOP_REQUEST_FILE), '42');
     expect(await checkDaemonCheckpointEligibility(dir, { nodeRole: 'edge', publicSnapshotBootstrap: spec })).toBe('fresh');
     await writeFile(join(dir, 'community.db'), 'preserved');
     await expect(checkDaemonCheckpointEligibility(dir, { nodeRole: 'edge', publicSnapshotBootstrap: spec })).rejects.toThrow('initialized');
