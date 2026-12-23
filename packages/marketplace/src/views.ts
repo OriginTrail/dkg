@@ -264,7 +264,7 @@ export const ACCOUNT_LIST_WAIT_MS = 5_000;
 interface AccountListRefresh {
   last?: bigint[];
   failure?: unknown;
-  running?: Promise<bigint[]>;
+  running?: Promise<bigint[] | null>;
 }
 
 /** How a failed account-list read reads in a view's `accountsError`. */
@@ -277,9 +277,9 @@ const accountListRefreshes = new WeakMap<Buyer, AccountListRefresh>();
 
 /**
  * The buyer's refresh, with a read of the account ids in flight: the one already running, or a new one. A read that
- * settles, whether it read the list or failed, lets the next view start another.
+ * fails answers `null`, with the reason in `failure`; one that succeeds clears it. After either, the next view starts another.
  */
-function refreshAccountIds(buyer: Buyer): { refresh: AccountListRefresh; running: Promise<bigint[]> } {
+function refreshAccountIds(buyer: Buyer): { refresh: AccountListRefresh; running: Promise<bigint[] | null> } {
   let refresh = accountListRefreshes.get(buyer);
   if (!refresh) {
     refresh = {};
@@ -295,14 +295,13 @@ function refreshAccountIds(buyer: Buyer): { refresh: AccountListRefresh; running
     const owned = related.filter((a) => a.relation !== 'agent').map((a) => a.accountId);
     const ids = [...new Set([...owned, ...granted])].sort((a, b) => (a < b ? -1 : 1));
     owner.last = ids;
+    owner.failure = undefined;
     return ids;
-  });
+  }).catch((err: unknown) => {
+    owner.failure = err;
+    return null;
+  }).finally(() => { owner.running = undefined; });
   owner.running = running;
-  const settle = (): void => {
-    if (owner.running === running) owner.running = undefined;
-  };
-  // Why a read failed is kept, so the views can say so; a read that succeeds clears it.
-  running.then(() => { owner.failure = undefined; settle(); }, (err: unknown) => { owner.failure = err; settle(); });
   return { refresh: owner, running };
 }
 
@@ -318,10 +317,9 @@ async function accountIdsOf(buyer: Buyer, waitMs: number): Promise<{ ids: bigint
     (timer as { unref?: () => void }).unref?.();
   });
   try {
-    // A read that fails has left its reason in the refresh by now (see `refreshAccountIds`).
-    const ids = await Promise.race([running.catch(() => null), waited]);
+    const ids = await Promise.race([running, waited]);
     if (ids !== null) return { ids, pending: false };
-    // A read still running keeps what it reads, so a later view answers from it. After one that failed, the next view starts another.
+    // A read still running keeps what it reads, so a later view answers from it.
     return { ids: refresh.last ?? [], pending: true, ...(refresh.failure !== undefined ? { failure: refresh.failure } : {}) };
   } finally {
     clearTimeout(timer);
