@@ -1,6 +1,6 @@
 import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -58,7 +58,7 @@ describe('listing render', () => {
 
   it("takes the release target from the listing's npm entry", () => {
     const renamed = { ...serverJson, packages: (serverJson.packages ?? []).map((p) => ({ ...p, identifier: '@example/other-server' })) };
-    expect(renderServerJson(renamed, '1.0.0').target).toEqual({ identifier: '@example/other-server', version: '1.0.0', spec: '@example/other-server@1.0.0' });
+    expect(renderServerJson(renamed, '1.0.0').target).toEqual({ identifier: '@example/other-server', version: '1.0.0', spec: '@example/other-server@1.0.0', launch: { command: 'npx', args: ['--yes', '@example/other-server@1.0.0'] } });
   });
 
   it('refuses a release target from a listing that is not rendered', () => {
@@ -72,6 +72,8 @@ describe('launch options', () => {
     ['packageArguments', [{ type: 'positional', value: 'help' }]],
     ['runtimeArguments', [{ type: 'named', name: '--quiet' }]],
     ['runtimeHint', 'bunx'],
+    ['transport', { type: 'streamable-http', url: 'https://example.com/mcp' }],
+    ['transport', undefined],
   ])('refuses to render a listing with %s, which the smoke check does not cover', (field, value) => {
     const packages = (serverJson.packages ?? []).map((p) => ({ ...p, [field]: value }));
     expect(() => renderServerJson({ ...serverJson, packages }, '1.0.0')).toThrow(new RegExp(`sets ${field}`));
@@ -82,7 +84,7 @@ describe('publish preflight', () => {
   it('accepts a listing rendered for the release and leaves it untouched', () => {
     const { listing } = renderServerJson(serverJson, '99.1.2');
     const before = JSON.stringify(listing);
-    expect(assertRenderedFor(listing, '99.1.2')).toEqual({ identifier: packageJson.name, version: '99.1.2', spec: `${packageJson.name}@99.1.2` });
+    expect(assertRenderedFor(listing, '99.1.2')).toMatchObject({ identifier: packageJson.name, version: '99.1.2', spec: `${packageJson.name}@99.1.2` });
     expect(JSON.stringify(listing)).toBe(before);
   });
 
@@ -106,7 +108,6 @@ describe('publish preflight', () => {
 
 const RECEIVE_CHECK = fileURLToPath(new URL('../scripts/mcp-registry/receive-check.mjs', import.meta.url));
 const PROMOTION = fileURLToPath(new URL('../scripts/mcp-registry/promotion.mjs', import.meta.url));
-const RECORDING_PUBLISHER = fileURLToPath(new URL('./fixtures/mcp-registry/recording-publisher.mjs', import.meta.url));
 const scratch = mkdtempSync(join(tmpdir(), 'dkg-mcp-registry-'));
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 const writeListing = (name: string, listing: object) => {
@@ -181,11 +182,17 @@ describe('promotion.mjs', () => {
   };
   const promoted = async (distTags: Record<string, string>) =>
     finished(spawn(process.execPath, [PROMOTION, 'check', listingFile], { env: await serve(distTags) }));
-  // Runs `publish` with a stand-in publisher and returns the calls it got.
+  // Runs `publish` with Node as the publisher: Node runs the script called
+  // `publish` in the working directory with the rest of the arguments, which
+  // records them.
+  const publisherDir = join(scratch, 'publisher');
+  mkdirSync(publisherDir);
+  writeFileSync(join(publisherDir, 'publish'), "require('fs').appendFileSync(process.env.CALLS, JSON.stringify(process.argv.slice(2)) + '\\n'); process.exitCode = Number(process.env.EXIT_CODE);\n");
   const publish = async (distTags: Record<string, string>, exitCode = 0) => {
     const calls = join(scratch, 'publisher-calls.jsonl');
     writeFileSync(calls, '');
-    const run = await finished(spawn(process.execPath, [PROMOTION, 'publish', listingFile, process.execPath, RECORDING_PUBLISHER], {
+    const run = await finished(spawn(process.execPath, [PROMOTION, 'publish', listingFile, process.execPath], {
+      cwd: publisherDir,
       env: { ...(await serve(distTags)), CALLS: calls, EXIT_CODE: String(exitCode) },
     }));
     const lines = readFileSync(calls, 'utf8').split('\n').filter(Boolean);
@@ -215,7 +222,7 @@ describe('promotion.mjs', () => {
   });
 
   it('refuses a publisher in check mode', async () => {
-    const run = await finished(spawn(process.execPath, [PROMOTION, 'check', listingFile, process.execPath, RECORDING_PUBLISHER]));
+    const run = await finished(spawn(process.execPath, [PROMOTION, 'check', listingFile, process.execPath]));
     expect(run.status).toBe(2);
     expect(run.stderr).toMatch(/^usage:/);
   });
@@ -224,7 +231,7 @@ describe('promotion.mjs', () => {
     const run = await publish({ latest: '10.2.4' });
     expect(run.stderr).toBe('');
     expect(run.status).toBe(0);
-    expect(run.calls).toEqual([['publish', '--skip-existing', '--retry-timeout=0', listingFile]]);
+    expect(run.calls).toEqual([['--skip-existing', '--retry-timeout=0', listingFile]]);
   });
 
   it('never starts the publisher when "latest" has moved', async () => {
@@ -335,6 +342,10 @@ describe('start-up check', { timeout: 20_000 }, () => {
 
   it('fails when the server writes plain text to stdout on the initialized notification', async () => {
     await expect(raw('noise-on-initialized')).rejects.toThrow(/JSON|Unexpected token/);
+  });
+
+  it('fails when the server exits with an error right after a valid ping reply', async () => {
+    await expect(raw('exit-after-ping')).rejects.toThrow(/exited with code 1/);
   });
 
   it('fails when text without a newline follows a valid ping reply', async () => {

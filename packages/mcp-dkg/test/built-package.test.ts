@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,8 +7,8 @@ import { afterAll, expect, it } from 'vitest';
 import { checkInitialize } from '../scripts/mcp-registry/initialize-check.mjs';
 
 // Checks the built package the way it is used: imported by name, as
-// `dkg mcp serve` does, and launched through the bin that package.json maps,
-// via a symlink as npm installs it on Linux and macOS. Needs a build: CI test
+// `dkg mcp serve` does, and packed and launched through the bin that
+// package.json maps, via a symlink as npm installs it on Linux and macOS. Needs a build: CI test
 // jobs restore every package's dist/, and `pnpm test` builds first. Loading the
 // package's dependencies can take tens of seconds on a cold Windows machine,
 // hence the long limits.
@@ -44,9 +44,25 @@ it('importing the package root by name starts nothing', () => {
   expect(result.main).toBe('function');
 }, LOAD_MS + 10_000);
 
-it('the dkg-mcp bin starts the server when launched through a symlink', async () => {
+it('the packed dkg-mcp starts the server when launched through a symlink', async () => {
   expect(built, needsBuild).toBe(true);
-  const bin = resolve(packageDir, packageJson.bin['dkg-mcp']);
+  // Lay the package out as an npm install does: the files npm packs, beside
+  // the dependencies package.json declares (linked from the workspace).
+  const modules = join(scratch, 'node_modules');
+  const installed = join(modules, packageJson.name);
+  mkdirSync(installed, { recursive: true });
+  const pack = spawnSync('npm pack --json --ignore-scripts', {
+    cwd: packageDir, shell: true, encoding: 'utf8', timeout: LOAD_MS, env: { ...process.env, npm_config_pack_destination: scratch },
+  });
+  expect(pack.status, pack.stderr).toBe(0);
+  const tarball = JSON.parse(pack.stdout)[0].filename.replace(/^@/, '').replace('/', '-');
+  const untar = spawnSync('tar', ['-xzf', tarball, '-C', `node_modules/${packageJson.name}`, '--strip-components=1'], { cwd: scratch, encoding: 'utf8' });
+  expect(untar.status, untar.stderr).toBe(0);
+  for (const name of Object.keys(packageJson.dependencies)) {
+    mkdirSync(dirname(join(modules, name)), { recursive: true });
+    symlinkSync(realpathSync(join(packageDir, 'node_modules', name)), join(modules, name), 'junction');
+  }
+  const bin = resolve(installed, packageJson.bin['dkg-mcp']);
   // On Linux and macOS, link the bin file itself, as npm does. Windows needs
   // extra rights for file symlinks, so there the test links the bin's
   // directory with a junction, which Node resolves the same way.
@@ -67,4 +83,4 @@ it('the dkg-mcp bin starts the server when launched through a symlink', async ()
     timeoutMs: LOAD_MS,
   });
   expect(info.name).toBeTruthy();
-}, LOAD_MS + 10_000);
+}, 2 * LOAD_MS + 10_000);

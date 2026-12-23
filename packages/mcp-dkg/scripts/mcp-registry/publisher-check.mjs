@@ -1,8 +1,9 @@
 // Usage: node publisher-check.mjs <server.json> <mcp-publisher> [leading args...]
-// Runs `promotion.mjs publish` with the real mcp-publisher against a stub npm
+// Runs the release's publish operation (publish-listing.mjs) with the real mcp-publisher against a stub npm
 // and MCP Registry on localhost, to check what the release depends on:
 //   - a retryable failure gets one publish request
-//   - an identical existing listing succeeds
+//   - an identical existing listing succeeds, after a lookup of exactly the
+//     listed name and version
 //   - an existing listing with different content fails
 // The publisher reads a placeholder token from a temporary home, so nothing
 // is signed in and nothing leaves this machine.
@@ -12,21 +13,23 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { readReleaseTarget } from './manifest.mjs';
+import { publishListing } from './publish-listing.mjs';
 
 const [file, publisher, ...leadingArgs] = process.argv.slice(2);
 if (!file || !publisher) {
   console.error('usage: node publisher-check.mjs <server.json> <mcp-publisher> [leading args...]');
   process.exit(2);
 }
-const PROMOTION = fileURLToPath(new URL('./promotion.mjs', import.meta.url));
 const listing = JSON.parse(readFileSync(file, 'utf8'));
 const { version } = readReleaseTarget(file);
 
 /** @type {{ failure: object, existing?: object }} */
 let scenario = { failure: {} };
 let publishRequests = 0;
+/** @type {string[]} */
+let lookups = [];
+const listedPath = `/v0/servers/${encodeURIComponent(listing.name)}/versions/${encodeURIComponent(version)}`;
 const stub = createServer((req, res) => {
   /** @param {number} status @param {object} body */
   const reply = (status, body) => {
@@ -40,7 +43,8 @@ const stub = createServer((req, res) => {
       publishRequests += 1;
       return reply(400, { status: 400, detail: 'stub rejection', ...scenario.failure });
     }
-    if (req.method === 'GET' && req.url?.startsWith('/v0/servers/') && scenario.existing) {
+    if (req.method === 'GET' && req.url?.startsWith('/v0/servers/')) lookups.push(req.url);
+    if (req.method === 'GET' && req.url === listedPath && scenario.existing) {
       const now = new Date().toISOString();
       return reply(200, {
         server: scenario.existing,
@@ -57,11 +61,12 @@ const home = mkdtempSync(join(tmpdir(), 'mcp-publisher-home-'));
 mkdirSync(join(home, '.config', 'mcp-publisher'), { recursive: true });
 writeFileSync(join(home, '.config', 'mcp-publisher', 'token.json'), JSON.stringify({ token: 'placeholder', method: 'none', registry: url }));
 
-/** @param {string} command @param {string[]} args */
-const run = (command, args) => {
+/** @param {string[]} args @returns {Promise<{ status: number | null, output: string, requests: number }>} */
+const runPublisher = (args) => {
   publishRequests = 0;
+  lookups = [];
   return new Promise((done, fail) => {
-    const child = spawn(command, args, { env: { ...process.env, HOME: home, USERPROFILE: home, npm_config_registry: url }, timeout: 60_000 });
+    const child = spawn(publisher, [...leadingArgs, ...args], { env: { ...process.env, HOME: home, USERPROFILE: home }, timeout: 60_000 });
     let output = '';
     child.stdout.on('data', (chunk) => (output += chunk));
     child.stderr.on('data', (chunk) => (output += chunk));
@@ -72,7 +77,7 @@ const run = (command, args) => {
     });
   });
 };
-const publish = () => run(process.execPath, [PROMOTION, 'publish', file, publisher, ...leadingArgs]);
+const publish = () => publishListing(file, runPublisher, url);
 
 try {
   scenario = { failure: { code: 'package_version_not_found', retryable: true } };
@@ -81,18 +86,20 @@ try {
   assert.match(once.output, /stub rejection/);
   assert.equal(once.requests, 1, 'a retryable failure must get one publish request');
   // Control: the same failure is retried when retries are on (after 10 seconds).
-  const retried = await run(publisher, [...leadingArgs, 'publish', '--retry-timeout=15s', file]);
+  const retried = await runPublisher(['publish', '--retry-timeout=15s', file]);
   assert.equal(retried.requests, 2, 'control: the stub failure must be one the publisher retries');
 
   scenario = { failure: { code: 'version_already_exists' }, existing: listing };
   const same = await publish();
   assert.equal(same.status, 0, 'an identical existing listing must succeed');
   assert.equal(same.requests, 1);
+  assert.deepEqual(lookups, [listedPath], 'the publisher must look up exactly the listed name and version');
 
   scenario = { failure: { code: 'version_already_exists' }, existing: { ...listing, title: 'Different title' } };
   const different = await publish();
   assert.notEqual(different.status, 0, 'an existing listing with different content must fail');
   assert.match(different.output, /different content/);
+  assert.deepEqual(lookups, [listedPath]);
   console.log('OK the publisher makes one attempt and handles existing listings as the release expects');
 } finally {
   stub.close();
