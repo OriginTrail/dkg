@@ -18,10 +18,10 @@
  * the transaction and the asset's author, who need not be the publisher, and
  * `dkg:publishedAt` is each node's own clock when it stored the asset.
  */
-import { assertionLifecycleUri, contextGraphMetaUri } from '@origintrail-official/dkg-core/dist/constants.js';
+import { contextGraphMetaUri, parseContextGraphAssertionStorageUri } from '@origintrail-official/dkg-core/dist/constants.js';
 import { ASSERTION_NAMED_GRAPH_PREFIX } from '@origintrail-official/dkg-core/dist/assertion-scoped-graphs.js';
-import { MemoryLayer } from '@origintrail-official/dkg-core/dist/memory-model.js';
-import { isSafeIri, sparqlIri, sparqlString } from '@origintrail-official/dkg-core/sparql-safe';
+import { MemoryLayer, memoryLayerSlug } from '@origintrail-official/dkg-core/dist/memory-model.js';
+import { isSafeIri, sparqlIri } from '@origintrail-official/dkg-core/sparql-safe';
 import { executeQuery, type QueryExecutionOptions } from '../api.js';
 import { useFetch } from '../hooks.js';
 import { bindingLexicalValue } from '../query-bindings.js';
@@ -36,7 +36,7 @@ export type ProvenanceRecord = Partial<Record<'created' | 'promoted' | 'publishe
 
 const NO_RECORD: ProvenanceRecord = {};
 const LAYER_KEY = { working: 'wm', shared: 'swm', verified: 'vm' } as const;
-const LAYERS: readonly string[] = [MemoryLayer.WorkingMemory, MemoryLayer.SharedWorkingMemory, MemoryLayer.VerifiableMemory];
+const LAYERS = [MemoryLayer.WorkingMemory, MemoryLayer.SharedWorkingMemory, MemoryLayer.VerifiableMemory];
 const TRUST_ORDER: readonly TrustLevel[] = ['working', 'shared', 'verified'];
 const STEP_OF = new Map<string, 'created' | 'promoted'>([[`${DKG}AssertionCreated`, 'created'], [`${DKG}AssertionPromoted`, 'promoted']]);
 /** Enough to see that an entity is in more than one asset. */
@@ -47,24 +47,15 @@ const term = (value: unknown): string => bindingLexicalValue(value) ?? '';
 const read = async (sparql: string, options: QueryExecutionOptions): Promise<Array<Record<string, unknown>>> =>
   (await executeQuery(sparql, options)).result?.bindings ?? [];
 
-/** An asset's graph below its context graph: `[{sub}/]{layer}/{address}/{number}`,
- *  or `[{sub}/]assertion/{address}/{name}` for a draft that has no number yet. */
-const ASSET_GRAPH = /^(?:([^/]+)\/)?(?:_(?:working|shared|verifiable)_memory\/([^/]+)\/(\d+)|assertion\/([^/]+)\/([^/]+))$/;
+const LAYER_SLUGS = LAYERS.map(memoryLayerSlug);
+/** The layer in an asset's graph, `…/{layer}/{address}/{number}`. */
+const ASSET_LAYER = new RegExp(`/(?:${LAYER_SLUGS.join('|')})(?=/[^/]+/\\d+$)`);
 
-/** The pattern that binds `?life` to the lifecycle record of the asset stored in `graph`. */
-function lifecyclePattern(contextGraphId: string, graph: string): string | undefined {
-  const root = `did:dkg:context-graph:${contextGraphId}/`;
-  const match = graph.startsWith(root) ? ASSET_GRAPH.exec(graph.slice(root.length)) : null;
-  if (!match) return undefined;
-  const [, subGraph, author, number, draftAuthor, name] = match;
-  if (number === undefined) {
-    const addresses = [...new Set([draftAuthor, draftAuthor.toLowerCase()])];
-    return `VALUES ?life { ${addresses.map(address => sparqlIri(assertionLifecycleUri(contextGraphId, address, name, subGraph))).join(' ')} }`;
-  }
-  // A number is unique per author. The graph has the author's address in lower
-  // case; the record keeps the case it was created with.
-  const owner = assertionLifecycleUri(contextGraphId, author, '', subGraph).toLowerCase();
-  return `?life dkg:kaId ${BigInt(number)} . FILTER(STRSTARTS(LCASE(STR(?life)), ${sparqlString(owner)}))`;
+/** The graphs that the asset stored in `graph` has in the three layers. A draft without a number has
+ *  only its own, `…/assertion/{address}/{name}`. None when `graph` isn't a single asset's. */
+function assetGraphs(graph: string): string[] {
+  if (parseContextGraphAssertionStorageUri(graph)) return [graph];
+  return ASSET_LAYER.test(graph) ? LAYER_SLUGS.map(slug => graph.replace(ASSET_LAYER, `/${slug}`)) : [];
 }
 
 export async function fetchProvenanceRecord(
@@ -77,24 +68,27 @@ export async function fetchProvenanceRecord(
   );
   const graphs = new Set(holders.map(row => term(row.g).split(ASSERTION_NAMED_GRAPH_PREFIX)[0]));
   if (graphs.size !== 1 || holders.length === GRAPH_LIMIT) return NO_RECORD;
-  const lifecycle = lifecyclePattern(contextGraphId, [...graphs][0]);
-  if (!lifecycle) return NO_RECORD;
+  const own = assetGraphs([...graphs][0]);
+  if (own.length === 0) return NO_RECORD;
 
+  // The record is found by the graph it points to, which says exactly whose asset it is. Its URN
+  // doesn't: a sub-graph may be named like an address, and a name may contain the separator.
   // Newer events name no agent of their own: it is the one the asset is attributed to.
   const events = await read(`PREFIX dkg: <${DKG}>
 PREFIX prov: <http://www.w3.org/ns/prov#>
-SELECT ?life ?layer ?type ?at ?actor ?owner WHERE {
+SELECT ?life ?name ?layer ?type ?at ?actor ?owner WHERE {
   GRAPH ${sparqlIri(contextGraphMetaUri(contextGraphId))} {
-    ${lifecycle}
-    ?life dkg:memoryLayer ?layer .
+    VALUES ?graph { ${own.map(sparqlIri).join(' ')} }
+    ?life dkg:assertionGraph ?graph ; dkg:assertionName ?name ; dkg:memoryLayer ?layer .
     ?event prov:generated|prov:used ?life ; a ?type ; prov:startedAtTime ?at .
     FILTER(?type IN (dkg:AssertionCreated, dkg:AssertionPromoted))
     OPTIONAL { ?event prov:wasAssociatedWith ?actor }
     OPTIONAL { ?life prov:wasAttributedTo ?owner }
   }
 } ORDER BY DESC(?at) LIMIT ${EVENT_LIMIT}`, { contextGraphId });
-  if (new Set(events.map(row => term(row.life))).size !== 1) return NO_RECORD;
-  if (events.some(row => LAYERS.indexOf(term(row.layer)) < TRUST_ORDER.indexOf(trustLevel))) return NO_RECORD;
+  // Two names on one record are two assets with the same URN, and their events can't be told apart.
+  if (new Set(events.map(row => `${term(row.life)} ${term(row.name)}`)).size !== 1) return NO_RECORD;
+  if (events.some(row => LAYERS.indexOf(term(row.layer) as MemoryLayer) < TRUST_ORDER.indexOf(trustLevel))) return NO_RECORD;
 
   // Newest first, so an asset shared more than once shows its latest promotion.
   const record: ProvenanceRecord = {};
@@ -107,12 +101,12 @@ SELECT ?life ?layer ?type ?at ?actor ?owner WHERE {
   return record;
 }
 
-/** The recorded steps of the asset `entity` is in; empty while loading, and when they can't be read.
+/** The recorded steps of the asset `entity` is in; empty until they are read, and when the last read failed.
  *  Reads again whenever the entity was reloaded, which a change to the graph's memory does. */
 export function useProvenanceRecord(contextGraphId: string, entity: MemoryEntity): ProvenanceRecord {
   const uri = canonicalEntityUri(entity.uri);
-  const { data } = useFetch(() => fetchProvenanceRecord(contextGraphId, uri, entity.trustLevel), [entity], 0, {
+  const { data, error } = useFetch(() => fetchProvenanceRecord(contextGraphId, uri, entity.trustLevel), [entity], 0, {
     scope: JSON.stringify([contextGraphId, uri, entity.trustLevel]), retention: 'scope', enabled: isSafeIri(uri),
   });
-  return data ?? NO_RECORD;
+  return data && !error ? data : NO_RECORD;
 }

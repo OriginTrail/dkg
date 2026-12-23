@@ -10,6 +10,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import {
   MemoryLayer,
   assertionLifecycleUri,
+  assertionScopedGraphUri,
   buildAssertionPublishReceiptQuads,
   contextGraphAssertionUri,
   contextGraphLayerUri,
@@ -204,6 +205,14 @@ describe('ProvenanceTrail', () => {
     expect(await trail(entityIn('verified'))).toEqual([PUBLISHED_STEP, PROMOTED_STEP, CREATED_STEP]);
   });
 
+  it('still shows the steps of a shared copy after its asset was published', async () => {
+    await create();
+    await promote();
+    await publish();
+    await store.insert(content(layerGraph({}, MemoryLayer.SharedWorkingMemory)));
+    expect(await trail(entityIn('shared'))).toEqual([PROMOTED_STEP, CREATED_STEP]);
+  });
+
   it('names nobody for a step without an event, not even the author the content credits', async () => {
     await create({ events: false });
     await promote({ events: false });
@@ -228,6 +237,7 @@ describe('ProvenanceTrail', () => {
       { ...PROMOTED_STEP, at: null, by: 'Seeded' },
       CREATED_STEP,
     ]);
+    expect(await trail(entityIn('verified', seeded({ promotedAt: at })))).toEqual([PUBLISHED_STEP, { ...PROMOTED_STEP, at, by: null }, CREATED_STEP]);
   });
 
   it('prefers the agent an older event names over the asset’s', async () => {
@@ -266,6 +276,29 @@ describe('ProvenanceTrail', () => {
     expect(await trail(entityIn('working'))).toEqual([CREATED_STEP]);
   });
 
+  it('does not take a sub-graph named like the author’s address for that author', async () => {
+    await store.insert(generateSubGraphRegistration({ contextGraphId: CG, subGraphName: KEEPER, createdBy: OTHER, timestamp: new Date(CREATED) }));
+    await create({ events: false });
+    await create({ sub: KEEPER, author: OTHER }, REOPENED, 'urn:note:other');
+    expect(await trail(entityIn('working'))).toEqual([bare(CREATED_STEP.title)]);
+    expect(await trail(entityIn('working', { uri: 'urn:note:other' }))).toEqual([{ ...CREATED_STEP, at: REOPENED, by: 'Other' }]);
+  });
+
+  it('reads nothing from a lifecycle record that two assets share', async () => {
+    // The record's URN joins sub-graph, author and name with colons, so these two assets get the same one.
+    await create({ name: `${OTHER}:note` });
+    await create({ sub: KEEPER, author: OTHER }, REOPENED, 'urn:note:other');
+    expect(await trail(entityIn('working'))).toEqual([bare(CREATED_STEP.title)]);
+  });
+
+  it('reads one asset whose content is split over named graphs', async () => {
+    await create();
+    for (const name of ['urn:graph:a', 'urn:graph:b']) {
+      await store.insert(content(assertionScopedGraphUri(layerGraph({}, MemoryLayer.WorkingMemory), name)));
+    }
+    expect(await trail(entityIn('working'))).toEqual([CREATED_STEP]);
+  });
+
   it('reads a context graph whose id contains a slash, and a mixed-case author', async () => {
     const cg = `${OTHER}/project`;
     const author = '0x' + 'aA'.repeat(20);
@@ -298,15 +331,29 @@ describe('ProvenanceTrail', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('never shows one entity the times of another while its own are loading', async () => {
+  it('drops the times it showed when reading them again fails', async () => {
     await create();
-    await create({ name: 'second', number: 2n }, REOPENED, 'urn:note:2');
+    expect(await trail(entityIn('working'))).toEqual([CREATED_STEP]);
+    await reopen();
+    const respond = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async () => new Response('boom', { status: 500 }));
+    expect(await trail(entityIn('working'))).toEqual([bare(CREATED_STEP.title)]);
+    fetchMock.mockImplementation(respond);
+    expect(await trail(entityIn('working'))).toEqual([{ ...CREATED_STEP, at: REOPENED }]);
+  });
+
+  it.each([
+    ['another entity', CG, 'urn:note:2'],
+    ['the same entity in another context graph', `${CG}-2`, ENTITY],
+  ])('shows no times of the previous page while those of %s are loading', async (_case, cg, uri) => {
+    await create();
+    await create({ cg, name: 'second', number: 2n }, REOPENED, uri);
     expect(await trail(entityIn('working'))).toEqual([CREATED_STEP]);
     let answer!: () => void;
     const held = new Promise<void>(resolve => { answer = resolve; });
     const respond = fetchMock.getMockImplementation()!;
     fetchMock.mockImplementation(async (...args) => { await held; return respond(...args); });
-    expect(await trail(entityIn('working', { uri: 'urn:note:2' }))).toEqual([bare(CREATED_STEP.title)]);
+    expect(await trail(entityIn('working', { uri }), cg)).toEqual([bare(CREATED_STEP.title)]);
     answer();
     await settle();
     expect(steps()).toEqual([{ ...CREATED_STEP, at: REOPENED }]);
