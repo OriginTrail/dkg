@@ -46,7 +46,7 @@ function chain(graphs: number, { endpointCount = 3, code = MULTICALL3_RUNTIME_CO
   const adapter: any = new EVMChainAdapter(minimalConfig());
   adapter.initialized = true;
   adapter.init = vi.fn(async () => {});
-  const state = { latestId: BigInt(graphs), anchorHash: `0x${'11'.repeat(32)}`, code };
+  const state = { latestId: BigInt(graphs), head: 100, anchorLatestId: undefined as bigint | undefined, anchorHash: `0x${'11'.repeat(32)}`, code };
   const names = new Map<bigint, string>();
   const endpoints: Endpoint[] = Array.from({ length: endpointCount }, (_, index) => ({
     name: `endpoint-${index}`, names: new Map(), reverts: new Set(),
@@ -63,7 +63,7 @@ function chain(graphs: number, { endpointCount = 3, code = MULTICALL3_RUNTIME_CO
   adapter.rpcUrls = endpoints.map(({ name }) => `http://${name}.invalid`);
   adapter.validatedRpcEndpoint = (provider: unknown) => ({ providerForRequest: async () => provider });
   adapter.contracts = { contextGraphStorage: { getAddress: async () => STORAGE, interface: storageInterface } };
-  adapter.readTipProvider = vi.fn(async () => { requests.block += 1; return { number: 100, hash: state.anchorHash }; });
+  adapter.readTipProvider = vi.fn(async () => { requests.block += 1; return { number: state.head, hash: state.anchorHash }; });
   adapter.readProviderRetryingNull = vi.fn(async () => { requests.block += 1; return state.anchorHash; });
   adapter.readProvider = vi.fn(async () => {
     requests.code += 1;
@@ -100,10 +100,10 @@ function chain(graphs: number, { endpointCount = 3, code = MULTICALL3_RUNTIME_CO
     : {
         getLatestContextGraphId: async (at?: { blockTag: number }) => {
           if (at !== undefined) {
-            expect(at.blockTag).toBe(100);
+            expect(at.blockTag).toBe(state.head);
             requests.anchorCounter += 1;
             if (endpoint.failingAnchorCounter) throw timeout();
-            return endpoint.highWater ?? state.latestId;
+            return state.anchorLatestId ?? endpoint.highWater ?? state.latestId;
           }
           requests.counter += 1;
           if (endpoint.failingCounterReads) { endpoint.failingCounterReads -= 1; throw timeout(); }
@@ -140,8 +140,8 @@ describe('Context Graph names read in one request', () => {
     // The counter travels with the names.
     expect(c.requests.together.map(({ counters }) => counters)).toEqual([1, 1, 1]);
     expect(c.requests.single).toEqual([]);
-    // Two counter reads per endpoint, the anchor and its check, the bytecode check, the names, the counter at the anchor.
-    expect(c.total()).toBe(6 + 2 + 1 + 3 + 3);
+    // Two counter reads per endpoint, the anchor and its two checks, the bytecode check, the names, the counter at the anchor.
+    expect(c.total()).toBe(6 + 3 + 1 + 3 + 3);
 
     await expect(c.adapter.resolveContextGraphIdByNameHash(nameOf(75))).resolves.toBe(75n);
     // The live check of the one name that was found.
@@ -442,34 +442,77 @@ describe('Context Graph names read in one request', () => {
     expect(c.fence.currentSlotRevision).toBe(0);
   });
 
-  it.each([[0, 1], [74, 75]])('keeps no name from a block after the anchor (%i graphs kept before)', async (kept, firstId) => {
+  it.each([
+    ['one endpoint already has', 0, 1],
+    ['one endpoint already has', 74, 75],
+    ['all endpoints already have', 0, 1],
+    ['all endpoints already have', 74, 75],
+  ])('keeps no name from a graph that %s but the anchor block has not (%i graphs kept before)', async (who, kept, firstId) => {
     const c = chain(74);
     if (kept > 0) await c.adapter.resolveContextGraphIdByNameHash(NAME_HASH);
-    const revision = c.fence.currentSlotRevision;
-    // One endpoint already has graph 75. The others, also at the anchor block, do not.
-    c.endpoints[0]!.highWater = 75n;
+    if (who.startsWith('one')) c.endpoints[0]!.highWater = 75n;
+    else Object.assign(c.state, { latestId: 75n, anchorLatestId: 74n });
     await expect(c.adapter.resolveContextGraphIdByNameHash(nameOf(75))).resolves.toBe(75n);
-    expect(c.fence.currentSlotRevision).toBe(revision);
 
-    // The newer block is replaced: same anchor block, same counter, another name.
-    c.state.latestId = 75n;
+    // The newer block is replaced: same old anchor block, same counter, another name.
+    Object.assign(c.state, { latestId: 75n, anchorLatestId: undefined, head: 101 });
     c.endpoints[0]!.highWater = undefined;
     c.names.set(75n, NAME_HASH);
     c.requests.together.length = 0;
     await expect(c.adapter.resolveContextGraphIdsByNameHashes([NAME_HASH])).resolves.toEqual(new Map([[NAME_HASH, 75n]]));
     expect(c.requests.together[0]!.ids).toEqual(range(firstId, 75));
-    expect(c.fence.currentSlotRevision).toBe(revision + 1);
+
+    // Now the anchor block has it.
+    c.requests.together.length = 0;
+    await expect(c.adapter.resolveContextGraphIdByNameHash(nameOf(500))).resolves.toBeNull();
+    expect(c.requests.together).toEqual([]);
   });
 
-  it.each([[1, 1], [3, 0]])('answers when the counter at the anchor cannot be read from %i of three endpoints', async (failing, revision) => {
+  it('ends an older cached miss when it sees the new graph, also when it cannot keep it', async () => {
+    const c = chain(36);
+    await expect(c.adapter.resolveContextGraphIdByNameHash(NAME_HASH)).resolves.toBeNull();
+    Object.assign(c.state, { latestId: 37n, anchorLatestId: 36n });
+    c.names.set(37n, NAME_HASH);
+
+    await expect(c.adapter.resolveContextGraphIdByNameHash(nameOf(500))).resolves.toBeNull();
+    await expect(c.adapter.resolveContextGraphIdByNameHash(NAME_HASH)).resolves.toBe(37n);
+  });
+
+  it('fails when the anchor block has more graphs than the lookup read', async () => {
+    const c = chain(75);
+    c.state.anchorLatestId = 76n;
+    await expect(c.adapter.resolveContextGraphIdByNameHash(nameOf(76))).rejects.toThrow(/registry advanced from 75 to 76/);
+    expect(c.fence.currentSlotRevision).toBe(0);
+
+    Object.assign(c.state, { latestId: 76n, anchorLatestId: undefined });
+    await expect(c.adapter.resolveContextGraphIdByNameHash(nameOf(76))).resolves.toBe(76n);
+  });
+
+  it.each(['verifyCurrentBindings', 'anchorHasAllGraphs'])('fails when the anchor block is replaced during %s', async (step) => {
+    const c = chain(75);
+    c.names.set(3n, NAME_HASH);
+    const run = c.fence[step].bind(c.fence);
+    c.fence[step] = async (...args: unknown[]) => {
+      const result = await run(...args);
+      // Graph 75 is another one now, with the same name. The counter stays the same.
+      c.state.anchorHash = `0x${'22'.repeat(32)}`;
+      c.names.set(75n, NAME_HASH);
+      return result;
+    };
+
+    await expect(c.adapter.resolveContextGraphIdByNameHash(NAME_HASH)).rejects.toThrow(/canonical chain anchor changed/);
+    expect(c.fence.currentSlotRevision).toBe(0);
+  });
+
+  it.each([[1, 3], [3, 6]])('answers when the counter at the anchor cannot be read from %i of three endpoints', async (failing, nextRequests) => {
     const c = chain(75);
     for (const endpoint of c.endpoints.slice(0, failing)) endpoint.failingAnchorCounter = true;
 
     await expect(c.adapter.resolveContextGraphIdByNameHash(nameOf(75))).resolves.toBe(75n);
-    expect(c.fence.currentSlotRevision).toBe(revision);
     c.requests.together.length = 0;
     await expect(c.adapter.resolveContextGraphIdByNameHash(nameOf(74))).resolves.toBe(74n);
-    expect(c.requests.together.length).toBe(revision === 1 ? 3 : 6);
+    // Kept: only the found name is checked. Not kept: all names are read first.
+    expect(c.requests.together).toHaveLength(nextRequests);
   });
 
   it('ends as cancelled while the counter at the anchor is read', async () => {
@@ -565,6 +608,8 @@ describe('Context Graph names read in one request', () => {
     await expect(small.adapter.resolveContextGraphIdByNameHash(nameOf(64))).resolves.toBe(64n);
     expect(small.requests.single).toHaveLength(65 * 3);
     expect(small.requests.anchorCounter).toBe(0);
+    // The anchor and one check of it, as without shared requests.
+    expect(small.requests.block).toBe(2);
     expect(small.scan).not.toHaveBeenCalled();
 
     const large = chain(65, { code });

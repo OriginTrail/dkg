@@ -159,7 +159,7 @@ export interface ContextGraphNameHashHistoricalScan {
 
 /** High-level chain source; temporal fencing remains an implementation detail. */
 export interface EvmContextGraphNameHashSource {
-  /** Monotonic generation of committed current-slot snapshots. */
+  /** Moves with every refresh that read new names, also when they are not kept. */
   readonly currentSlotRevision: number;
   resolve(normalizedNameHash: string): Promise<bigint | null>;
   resolveMany(normalizedNameHashes: readonly string[]): Promise<ReadonlyMap<string, bigint | null>>;
@@ -367,12 +367,17 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
       throw contextGraphRegistryAdvancedError(latestId, verification.latestId);
     }
     const counterRead = await this.verifyCurrentBindings(bindings, verification, multicall3);
+    const keep = multicall3 === undefined || nextState === undefined
+      || await this.anchorHasAllGraphs(nextAnchor, highWaterSnapshot);
     if (verifyFinalBoundary || (multicall3 !== undefined && !counterRead)) {
       const finalBoundary = await this.loadProviderHighWaters();
       this.assertCompleteProviderHighWaterBoundary(finalBoundary, 'current-slot resolution');
       if (finalBoundary.latestId !== latestId) {
         throw contextGraphRegistryAdvancedError(latestId, finalBoundary.latestId);
       }
+    }
+    // The last read of all, so that it covers the ones before it.
+    if (verifyFinalBoundary || multicall3 !== undefined) {
       if ((await this.loadAnchorHash(nextAnchor.blockNumber))?.toLowerCase() !== nextAnchor.blockHash) {
         throw new Error(
           'resolveContextGraphIdByNameHash: canonical chain anchor changed during verification',
@@ -380,13 +385,10 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
       }
     }
 
-    const keep = nextState !== undefined && (multicall3 === undefined
-      || await this.anchorHasAllGraphs(nextAnchor, highWaterSnapshot));
-
     await this.assertScopeCurrent(requestScope, 'current-slot resolution');
     activeRpcRequestAbortSignal()?.throwIfAborted();
-    if (keep) {
-      this.currentSlotState = nextState;
+    if (nextState !== undefined) {
+      if (keep) this.currentSlotState = nextState;
       this.currentSlotGeneration += 1;
     }
     return { mode: 'current', bindings, highWater: latestId };
@@ -404,6 +406,8 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     const reads = await Promise.allSettled([...providerHighWaters.keys()].map((provider) =>
       this.loadProviderHighWater(storage, provider, 'current', blockNumber)));
     const counters = reads.flatMap((read) => read.status === 'fulfilled' ? [read.value] : []);
+    const ahead = counters.find((counter) => counter > latestId);
+    if (ahead !== undefined) throw contextGraphRegistryAdvancedError(latestId, ahead);
     return counters.length > 0 && counters.every((counter) => counter >= latestId);
   }
 
