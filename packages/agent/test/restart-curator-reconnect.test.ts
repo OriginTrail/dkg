@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { afterEach, expect, it, vi } from 'vitest';
+import { multiaddr } from '@multiformats/multiaddr';
 import { PeerResolver } from '@origintrail-official/dkg-core';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { reconnectRestoredCurators } from '../src/curator-peer-connection.js';
@@ -35,6 +36,8 @@ const ABSENT_CURATORS = [
 interface SavedGraph {
   readonly id: string;
   readonly curatorPeerId?: string;
+  /** What the approval saved in place of the curator's working address. */
+  readonly address?: 'stale' | 'none';
   readonly allowlisted?: boolean;
   readonly authority?: 'allowed' | 'unavailable';
   readonly saveFails?: boolean;
@@ -67,6 +70,8 @@ async function memberBeforeRestart(graphs: readonly SavedGraph[]) {
   const curator = await create({ name: 'Curator' });
   await curator.start();
   const hint = net.circuitAddressOf(curator);
+  // Through a relay that is gone.
+  const stale = `/ip4/127.0.0.1/tcp/1/p2p/${ABSENT_CURATORS[0]}/p2p-circuit/p2p/${curator.peerId}`;
   const saved = (id: string) => graphs.find(graph => graph.id === id)!;
   let principalId = '';
   const member = await create({
@@ -80,10 +85,13 @@ async function memberBeforeRestart(graphs: readonly SavedGraph[]) {
       delete: async () => {},
     },
     contextGraphMembershipStore: {
-      loadAll: async () => graphs.map(({ id, curatorPeerId = curator.peerId }) => ({
+      loadAll: async () => graphs.map(({ id, curatorPeerId = curator.peerId, address }) => ({
         contextGraphId: id, principalId, principalType: 'agent' as const, role: 'participant',
         status: 'active' as const, source: 'join-approved', updatedAt: 1,
-        metadata: { curatorPeerId, curatorDialAddress: hint.replace(curator.peerId, curatorPeerId) },
+        metadata: {
+          curatorPeerId,
+          ...(address === 'none' ? {} : { curatorDialAddress: (address === 'stale' ? stale : hint).replace(curator.peerId, curatorPeerId) }),
+        },
       })),
       upsert: async () => {}, delete: async () => {},
     },
@@ -98,10 +106,21 @@ async function memberBeforeRestart(graphs: readonly SavedGraph[]) {
   vi.spyOn(member, 'resolveContextGraphSubscriptionBootstrapAuthority').mockImplementation(async id => ({
     outcome: saved(id)?.authority ?? 'allowed', source: 'registered-chain', metadataBootstrap: 'eligible', onChainId: 1n,
   }) as never);
+  // On a public network, Cores answer the lookup by peer id. Here only this map does, and at once.
+  const lookup = new Map<string, string>();
+  const startNode = member.node.start.bind(member.node);
+  vi.spyOn(member.node, 'start').mockImplementation(async () => {
+    await startNode();
+    vi.spyOn(member.node.libp2p.peerRouting, 'findPeer').mockImplementation(async peer => {
+      const address = lookup.get(peer.toString());
+      if (address === undefined) throw new Error('peer not found');
+      return { id: peer, multiaddrs: [multiaddr(address)] };
+    });
+  });
   const reconnected = () => vi.waitFor(() => expect(linkConnections(net, member, curator)).toContainEqual(
     expect.objectContaining({ relayed: true, direction: 'outbound' }),
   ), { timeout: 15_000 });
-  return { net, curator, member, hint, reconnected };
+  return { net, curator, member, hint, stale, lookup, reconnected };
 }
 
 /** What each restore handed to the reconnect. */
@@ -139,27 +158,32 @@ it('starts without waiting for the restored curator, then reconnects over the pe
   expect(recovered).toHaveLength(1);
 }, 45_000);
 
-it('reaches a curator that missed the first dial with the next one, a single dial for all its graphs', async () => {
-  const { curator, member, hint, reconnected } = await memberBeforeRestart([
-    { id: 'restored-member-a' }, { id: 'restored-member-b' },
+it('reaches a curator that missed the first dial with the next one, at the address another graph saved', async () => {
+  const { curator, member, hint, stale, reconnected } = await memberBeforeRestart([
+    { id: 'restored-member-a', address: 'stale' }, { id: 'restored-member-b' },
   ]);
-  const original = PeerResolver.prototype.connect;
-  const dials: Array<string | undefined> = [];
-  vi.spyOn(PeerResolver.prototype, 'connect').mockImplementation(async function (this: PeerResolver, peer, options) {
-    if (peer === curator.peerId && dials.push(options?.recovery?.verifiedInitialAddress) === 1) {
-      throw new Error('curator is down');
-    }
-    return original.call(this, peer, options);
-  });
+  const connect = vi.spyOn(PeerResolver.prototype, 'connect');
+  const dials = () => connect.mock.calls.filter(([peer]) => peer === curator.peerId)
+    .map(([, options]) => options?.recovery?.verifiedInitialAddress);
   await member.start();
   await reconnected();
-  expect(dials).toEqual([hint, hint]);
+  expect(dials()).toEqual([stale, hint]);
   // Restored once more on the running node: the connected curator is left alone.
   await member.rehydrateContextGraphSubscriptions();
-  expect(dials).toHaveLength(2);
+  expect(dials()).toHaveLength(2);
   // Every restore belongs to the same run of the node, and only the node's stop ends the tries.
   const { stopSignal } = member.node;
   expect(vi.mocked(reconnectRestoredCurators).mock.calls.map(([, , signal]) => signal)).toEqual([stopSignal, stopSignal]);
+}, 45_000);
+
+it('looks up a curator by its peer id when the approval saved no address', async () => {
+  const { curator, member, hint, lookup, reconnected } = await memberBeforeRestart([{ id: 'approved-long-ago', address: 'none' }]);
+  lookup.set(curator.peerId, hint);
+  await member.start();
+  await reconnected();
+  expect(handedOver()).toEqual([[
+    { contextGraphId: 'approved-long-ago', curatorPeerId: curator.peerId, address: undefined },
+  ]]);
 }, 45_000);
 
 it('reconnects the curators of the graphs that were restored before one failed', async () => {
@@ -169,7 +193,9 @@ it('reconnects the curators of the graphs that were restored before one failed',
   ]);
   await member.start();
   await reconnected();
-  expect(handedOver()).toEqual([[[curator.peerId, hint]]]);
+  expect(handedOver()).toEqual([[
+    { contextGraphId: 'restored-member-a', curatorPeerId: curator.peerId, address: hint },
+  ]]);
 }, 45_000);
 
 it('leaves the curators of graphs that fail either check to the metadata recovery', async () => {
@@ -179,7 +205,9 @@ it('leaves the curators of graphs that fail either check to the metadata recover
     { id: 'authority-not-answering', curatorPeerId: ABSENT_CURATORS[1], authority: 'unavailable' },
   ]);
   await member.start();
-  expect(handedOver()).toEqual([[[curator.peerId, hint]]]);
+  expect(handedOver()).toEqual([[
+    { contextGraphId: 'approved-member', curatorPeerId: curator.peerId, address: hint },
+  ]]);
   const recovered = vi.mocked(runJoinApprovalMetadataRecovery).mock.calls.map(([, id, curatorPeerId]) => [id, curatorPeerId]);
   expect(recovered).toEqual([
     ['authority-not-answering', ABSENT_CURATORS[1]], ['no-longer-on-the-list', ABSENT_CURATORS[0]],

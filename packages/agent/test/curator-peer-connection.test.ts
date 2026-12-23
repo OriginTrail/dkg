@@ -1,10 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ConnectOpts, OperationContext } from '@origintrail-official/dkg-core';
+import type { ConnectOpts, OperationContext, PeerConnectionOutcome } from '@origintrail-official/dkg-core';
 import { ensureCuratorConnected, reconnectRestoredCurators } from '../src/curator-peer-connection.js';
 
 const CURATOR_PEER_ID = '12D3KooWSmU3owJvB9sFw8uApDgKrv2VBMecsGGvgAc4Gq6hB57M';
 const OTHER_PEER_ID = '12D3KooWR5C8ajtPigVGnBwDGTZ4XAtCepRs2WCgfPuBPrgGqcNK';
 const CONTEXT = { kind: 'sync', id: 'curator-connection-test', startedAt: 0 } as OperationContext;
+const GRAPHS = ['graph-1', 'graph-2', 'graph-3', 'graph-4'];
+
+/** What a start hands over: a graph for each of these curators, with the address it saved, if any. */
+const restored = (...curators: Array<readonly [curatorPeerId: string, address?: string]>) =>
+  curators.map(([curatorPeerId, address], index) => ({ contextGraphId: GRAPHS[index]!, curatorPeerId, address }));
+/** The same for curators that all have a saved address. */
+const routes = (...peers: string[]) =>
+  restored(...peers.map(id => [id, `/ip4/127.0.0.1/tcp/9090/p2p/${id}`] as const));
 
 function makeAgent(
   outcome: { status: 'connected'; resolvedAddresses: string[] }
@@ -20,6 +28,7 @@ function makeAgent(
       : [] } },
     peerResolver: { connect },
     log: { warn: vi.fn(), debug: vi.fn() },
+    subscribedContextGraphs: new Map(GRAPHS.map(id => [id, { subscribed: true }])),
     markConnected: () => { connected = true; },
   };
 }
@@ -89,8 +98,8 @@ it('cancels the active reconnect on stop without starting the next curator', asy
     new Promise<never>((_, reject) => {
       signal!.addEventListener('abort', () => reject(signal!.reason), { once: true });
     }));
-  const routes = new Map([CURATOR_PEER_ID, OTHER_PEER_ID].map(id => [id, `/ip4/127.0.0.1/tcp/9090/p2p/${id}`]));
-  const done = reconnectRestoredCurators({ ...makeAgent(), peerResolver: { connect } }, routes, stop.signal, CONTEXT);
+  const agent = { ...makeAgent(), peerResolver: { connect } };
+  const done = reconnectRestoredCurators(agent, routes(CURATOR_PEER_ID, OTHER_PEER_ID), stop.signal, CONTEXT);
   expect(connect).toHaveBeenCalledOnce();
   const [peer, options] = connect.mock.calls[0]!;
   expect(peer).toBe(CURATOR_PEER_ID);
@@ -103,7 +112,6 @@ it('cancels the active reconnect on stop without starting the next curator', asy
 }, 2_000);
 
 it('starts the next curator with a fresh deadline after an offline curator times out', async () => {
-  const agent = makeAgent();
   const node = new AbortController();
   const first = new AbortController(), second = new AbortController();
   const timeout = vi.spyOn(AbortSignal, 'timeout')
@@ -120,8 +128,8 @@ it('starts the next curator with a fresh deadline after an offline curator times
     return { status: 'connected' as const, resolvedAddresses: [] };
   });
   try {
-    const routes = new Map([CURATOR_PEER_ID, OTHER_PEER_ID].map(id => [id, `/ip4/127.0.0.1/tcp/9090/p2p/${id}`]));
-    const done = reconnectRestoredCurators({ ...agent, peerResolver: { connect } }, routes, node.signal, CONTEXT);
+    const agent = { ...makeAgent(), peerResolver: { connect } };
+    const done = reconnectRestoredCurators(agent, routes(CURATOR_PEER_ID, OTHER_PEER_ID), node.signal, CONTEXT);
     expect(timeout).toHaveBeenCalledWith(25_000);
     expect(connect).toHaveBeenCalledOnce();
     first.abort(new DOMException('Deadline reached', 'TimeoutError'));
@@ -139,18 +147,19 @@ it('starts the next curator with a fresh deadline after an offline curator times
 
 describe('curators that are offline when the node starts', () => {
   const MINUTE = 60_000;
-  const routes = (...peers: string[]) => new Map(peers.map(id => [id, `/ip4/127.0.0.1/tcp/9090/p2p/${id}`]));
 
-  /** An agent whose curators are down until `connects` says otherwise. Notes when each was dialled, in minutes, and where. */
+  /** An agent whose curators are down until `connects` says otherwise: the resolver finds no route or throws, by turns.
+   * Notes when each was dialled, in minutes, and where. */
   function makeOfflineAgent(connects: (peer: string, address?: string) => boolean = () => false) {
     const agent = makeAgent();
     const startedAt = Date.now();
     const dials: Array<[peer: string, minute: number, address?: string]> = [];
-    const connect = vi.fn(async (peer: string, options?: ConnectOpts) => {
+    const connect = vi.fn(async (peer: string, options?: ConnectOpts): Promise<PeerConnectionOutcome> => {
       const address = options?.recovery?.verifiedInitialAddress;
-      dials.push([peer, (Date.now() - startedAt) / MINUTE, address]);
-      if (!connects(peer, address)) throw new Error('curator is down');
-      return { status: 'connected' as const, resolvedAddresses: [] };
+      const count = dials.push([peer, (Date.now() - startedAt) / MINUTE, address]);
+      if (connects(peer, address)) return { status: 'connected', resolvedAddresses: [] };
+      if (count % 2 === 0) throw new Error('curator is down');
+      return { status: 'unresolved', resolvedAddresses: [] };
     });
     return { ...agent, peerResolver: { connect }, dials };
   }
@@ -200,10 +209,32 @@ describe('curators that are offline when the node starts', () => {
   it('are tried at each address their graphs saved for them, in turn', async () => {
     const [stale, working] = [9090, 9091].map(port => `/ip4/127.0.0.1/tcp/${port}/p2p/${CURATOR_PEER_ID}`);
     const agent = makeOfflineAgent((_peer, address) => address === working);
-    const saved = [stale, stale, working, stale].map(address => [CURATOR_PEER_ID, address] as const);
+    const saved = restored(...[stale, undefined, stale, working].map(address => [CURATOR_PEER_ID, address] as const));
     const done = reconnectRestoredCurators(agent, saved, new AbortController().signal, CONTEXT);
     await vi.advanceTimersByTimeAsync(24 * 60 * MINUTE);
     expect(agent.dials).toEqual([[CURATOR_PEER_ID, 0, stale], [CURATOR_PEER_ID, 1, working]]);
+    await done;
+  });
+
+  it('are looked up by their peer id when no graph saved an address', async () => {
+    const agent = makeOfflineAgent(() => agent.dials.length === 2);
+    const done = reconnectRestoredCurators(agent, restored([CURATOR_PEER_ID]), new AbortController().signal, CONTEXT);
+    await vi.advanceTimersByTimeAsync(24 * 60 * MINUTE);
+    expect(agent.dials).toEqual([[CURATOR_PEER_ID, 0, undefined], [CURATOR_PEER_ID, 1, undefined]]);
+    await done;
+  });
+
+  it('are given up once the node has left all their graphs', async () => {
+    const agent = makeOfflineAgent();
+    const curatorOfTwoGraphs = routes(CURATOR_PEER_ID, CURATOR_PEER_ID);
+    const done = reconnectRestoredCurators(agent, curatorOfTwoGraphs, new AbortController().signal, CONTEXT);
+    await vi.advanceTimersByTimeAsync(MINUTE / 2);
+    agent.subscribedContextGraphs.set(GRAPHS[0]!, { subscribed: false });
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(agent.dials).toHaveLength(2);
+    agent.subscribedContextGraphs.delete(GRAPHS[1]!);
+    await vi.advanceTimersByTimeAsync(24 * 60 * MINUTE);
+    expect(agent.dials).toHaveLength(2);
     await done;
   });
 

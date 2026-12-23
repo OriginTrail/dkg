@@ -99,8 +99,20 @@ export async function recoverCuratorConnectionBeforeQueueing(
 /** Pauses before the curators that did not answer are tried again; the last one repeats. */
 const RECONNECT_PAUSES_MS = [1, 2, 5, 10, 20].map((minutes) => minutes * 60_000);
 
-/** A curator to reach again: where its graphs last saw it, and how often it was tried. */
+/** The curator of a restored graph, with its address if the approval saved one. */
+export interface RestoredCurator {
+  readonly contextGraphId: string;
+  readonly curatorPeerId: string;
+  readonly address: string | undefined;
+}
+
+interface RestoredMemberAgent extends CuratorPeerConnectionAgent {
+  readonly subscribedContextGraphs: ReadonlyMap<string, { readonly subscribed?: boolean }>;
+}
+
+/** A curator to reach again: for which graphs, where they last saw it, and how often it was tried. */
 interface OfflineCurator {
+  readonly graphs: Set<string>;
   readonly addresses: Set<string>;
   tries: number;
 }
@@ -112,23 +124,26 @@ const offlineCurators = new WeakMap<AbortSignal, Map<string, OfflineCurator>>();
  * normally uses its curator's address. Recover the transport only, one
  * curator at a time. The caller has already checked membership and authority.
  * A curator can be down just then, for example while both nodes update, so
- * the ones not reached are tried again until each has been connected or the
- * node stops. Graphs of one curator can have saved different addresses, and
- * only some may still work, so each try starts with the next one.
+ * the ones not reached are tried again until each has been connected, the
+ * node no longer takes part in any of its graphs, or the node stops. Graphs of
+ * one curator can have saved different addresses, and only some may still
+ * work, so each try starts with the next one. If none was saved, the lookup by
+ * peer id has to find the curator.
  * A node has one such loop: while it runs, further calls only add to it.
  * Only a curator's first failure is logged as a warning. */
 export async function reconnectRestoredCurators(
-  agent: CuratorPeerConnectionAgent,
-  restored: Iterable<readonly [curatorPeerId: string, address: string]>,
+  agent: RestoredMemberAgent,
+  restored: Iterable<RestoredCurator>,
   stopped: AbortSignal,
   ctx: OperationContext,
 ): Promise<void> {
   const running = offlineCurators.get(stopped);
   const offline = running ?? new Map<string, OfflineCurator>();
-  for (const [peer, address] of restored) {
-    const curator = offline.get(peer);
-    if (curator) curator.addresses.add(address);
-    else offline.set(peer, { addresses: new Set([address]), tries: 0 });
+  for (const { contextGraphId, curatorPeerId, address } of restored) {
+    const curator: OfflineCurator = offline.get(curatorPeerId) ?? { graphs: new Set(), addresses: new Set(), tries: 0 };
+    curator.graphs.add(contextGraphId);
+    if (address) curator.addresses.add(address);
+    offline.set(curatorPeerId, curator);
   }
   if (running) return;
   offlineCurators.set(stopped, offline);
@@ -136,7 +151,9 @@ export async function reconnectRestoredCurators(
     for (let round = 0; ; round += 1) {
       for (const [peer, curator] of offline) {
         if (stopped.aborted) return;
-        if (await tryCurator(agent, peer, curator, stopped, ctx)) offline.delete(peer);
+        // Its graphs may have been left since the start.
+        const needed = [...curator.graphs].some((id) => agent.subscribedContextGraphs.get(id)?.subscribed);
+        if (!needed || await tryCurator(agent, peer, curator, stopped, ctx)) offline.delete(peer);
       }
       if (offline.size === 0) return;
       // Ends at once when the node stops, and does not keep the process alive.
@@ -155,9 +172,10 @@ async function tryCurator(
   stopped: AbortSignal,
   ctx: OperationContext,
 ): Promise<boolean> {
-  const address = [...curator.addresses][curator.tries % curator.addresses.size];
+  // Undefined if none was saved.
+  const address: string | undefined = [...curator.addresses][curator.tries % curator.addresses.size];
   curator.tries += 1;
-  let failure: unknown = 'no address answered';
+  let failure: unknown = 'no working address found';
   try {
     if (isCuratorConnected(agent, peer)) return true;
     const signal = AbortSignal.any([stopped, AbortSignal.timeout(25_000)]);
