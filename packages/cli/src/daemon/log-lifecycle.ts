@@ -157,10 +157,26 @@ export function startDaemonLogController(opts: {
   };
 }
 
+/** An error's message, followed by those of the errors that caused it. */
+function describeWithCauses(error: unknown): string {
+  const messages: string[] = [];
+  const seen = new Set<unknown>();
+  let current = error;
+  do {
+    seen.add(current);
+    // Node leaves the message of some errors empty (a refused connection to several addresses) and sets only the code.
+    messages.push(current instanceof Error
+      ? current.message || (current as NodeJS.ErrnoException).code || current.name
+      : String(current));
+    current = current instanceof Error ? current.cause : undefined;
+  } while (current !== undefined && !seen.has(current));
+  return messages.join('; caused by: ');
+}
+
 /** Preserve a startup failure in the log before cleanup detaches its writer. */
 export function startupFailureCleanup(log: (message: string) => void, cleanup: () => Promise<void>) {
   return async (error: unknown): Promise<void> => {
-    log(`[startup] Failed: ${error instanceof Error ? error.message : String(error)}`);
+    log(`[startup] Failed: ${describeWithCauses(error)}`);
     await cleanup();
   };
 }

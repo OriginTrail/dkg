@@ -6,6 +6,7 @@ import { Logger } from '@origintrail-official/dkg-core';
 import {
   exitAfterFatalLogDrain,
   startDaemonLogController,
+  startupFailureCleanup,
 } from '../src/daemon/log-lifecycle.js';
 import {
   startDaemonLogFileWriter,
@@ -21,6 +22,41 @@ const noRotation = async () => ({
   previousBytes: 0,
   removedFiles: 0,
   newestCutTo: null,
+});
+
+describe('startupFailureCleanup', () => {
+  async function startupFailureLine(error: unknown): Promise<string> {
+    const events: string[] = [];
+    await startupFailureCleanup((line) => events.push(line), async () => { events.push('cleanup'); })(error);
+    expect(events).toHaveLength(2);
+    expect(events[1]).toBe('cleanup');
+    return events[0];
+  }
+
+  it('logs what caused a startup failure, not only its outer message', async () => {
+    const denied = Object.assign(new Error('EPERM: operation not permitted, chmod'), { code: 'EPERM' });
+    const io = new Error('failed to set secure permissions', { cause: denied });
+
+    await expect(startupFailureLine(new Error('could not open the inventory', { cause: io }))).resolves.toBe(
+      '[startup] Failed: could not open the inventory; caused by: failed to set secure permissions; '
+        + 'caused by: EPERM: operation not permitted, chmod',
+    );
+    // Node reports a refused connection to a name with several addresses with an empty message.
+    const refused = Object.assign(new AggregateError([], ''), { code: 'ECONNREFUSED' });
+    await expect(startupFailureLine(new TypeError('fetch failed', { cause: refused })))
+      .resolves.toBe('[startup] Failed: fetch failed; caused by: ECONNREFUSED');
+    await expect(startupFailureLine(new Error('no route', { cause: 'EHOSTUNREACH' })))
+      .resolves.toBe('[startup] Failed: no route; caused by: EHOSTUNREACH');
+  });
+
+  it('keeps a failure without a cause as it was, and ends on a cause that points back', async () => {
+    await expect(startupFailureLine(new Error('no network config'))).resolves.toBe('[startup] Failed: no network config');
+    await expect(startupFailureLine('plain text')).resolves.toBe('[startup] Failed: plain text');
+    await expect(startupFailureLine(undefined)).resolves.toBe('[startup] Failed: undefined');
+    const outer = new Error('outer');
+    outer.cause = new Error('inner', { cause: outer });
+    await expect(startupFailureLine(outer)).resolves.toBe('[startup] Failed: outer; caused by: inner');
+  });
 });
 
 describe('startDaemonLogController', () => {
