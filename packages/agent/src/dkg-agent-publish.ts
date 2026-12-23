@@ -2,7 +2,7 @@ import { KA_VM_RECOVERY_INCONSISTENT_CODE } from '@origintrail-official/dkg-core
 import type { PublishedNamedKaVmLifecycleInput } from './named-ka-vm-lifecycle.js';
 // SPDX-License-Identifier: Apache-2.0
 import { updateAttestationNotCustodialError, versionGapError, normalizeOptionalContextGraphId, resolveCuratedV2CatalogCapability } from './vm-publish-workflow-helpers.js';
-import { INTERNAL_ROOTLESS_UPDATE_ORIGIN, INTERNAL_QUEUED_UPDATE_OPERATION } from './internal/vm-update-markers.js';
+import { INTERNAL_ROOTLESS_UPDATE_ORIGIN, INTERNAL_QUEUED_UPDATE_OPERATION, INTERNAL_MINT_ACK_HEAD } from './internal/vm-update-markers.js';
 export { resolveCuratedV2CatalogCapability, prepareQueuedKnowledgeAssetVmPublishOptions, queuedKnowledgeAssetAccessEnvelope } from './vm-publish-workflow-helpers.js';
 import { readFinalizeLifecycle, readFinalizeKaNumber } from './assertion-finalize-lifecycle.js';
 import type { AssertionFinalizeResult, InternalFinalizeOptions, WithFinalizeGuard, WithFinalizeOutcome } from './assertion-finalize-types.js';
@@ -11,8 +11,8 @@ import { admitQueuedCatalogPublicationV1 } from './internal/queued-catalog-publi
 import { afterConfirmedGraphScopedVmPublishV1 } from './internal/confirmed-publish-tail.js';
 import { repairPublishedDescriptor, type PublishedDescriptorRepairInput } from './published-descriptor-repair.js';
 import { resolveWithinAbort } from '@origintrail-official/dkg-core';
-import { incompleteNamedKaLifecycleOwner } from './incomplete-named-ka-lifecycle.js';
-import { tryWithKeyedLocks, readConfirmedGraphKnowledgeAssetMetadataEnvelope, assertionLifecycleWriteLockKey, type PromoteExecutionAuthority } from '@origintrail-official/dkg-publisher';
+import { incompleteNamedKaLifecycleOwner, ownsUnstampedShare } from './incomplete-named-ka-lifecycle.js';
+import { readAssertionPromoteEvidence, withKeyedLocks, tryWithKeyedLocks, readConfirmedGraphKnowledgeAssetMetadataEnvelope, assertionLifecycleWriteLockKey, type PromoteExecutionAuthority } from '@origintrail-official/dkg-publisher';
 
 import { createPromoteRetryableFailure, rejectUserAuthoredProtocolMetadata } from '@origintrail-official/dkg-publisher';
 import { isTransientInventorySignerFailure } from './internal/promote/share-inventory-signing-capability.js';
@@ -1620,6 +1620,7 @@ export class PublishMethods extends DKGAgentBase {
         assertionCoordinate: assertionName,
         lifecycleAgentAddress,
         shareOperationId: promoted.shareOperationId,
+        committedRoot: promoted.shareEvidence?.seal.assertionMerkleRoot,
         swmObservationOwner: promoted.swmObservationOwner,
         ctx,
       });
@@ -2009,6 +2010,7 @@ export class PublishMethods extends DKGAgentBase {
       [INTERNAL_QUEUED_UPDATE_OPERATION]?: Readonly<{
         shareOperationId: string;
         publisherPeerId: string;
+        workspaceAccess?: import('@origintrail-official/dkg-publisher').WorkspaceOperationAccessEnvelope;
       }>;
       accessPolicy?: PublishOptions['accessPolicy'];
       allowedPeers?: PublishOptions['allowedPeers'];
@@ -2138,6 +2140,9 @@ export class PublishMethods extends DKGAgentBase {
     // without rewriting either private content or the operation/head metadata
     // that same-job retry validates. Direct updates still stage fresh content.
     const queuedOperation = opts?.[INTERNAL_QUEUED_UPDATE_OPERATION];
+    // The workspace policy authenticates staging and storage ACKs. Only explicit
+    // VM options can replace an existing policy on the published asset.
+    const workspaceAccess = queuedOperation?.workspaceAccess ?? opts;
     if (!queuedOperation) {
       const graphManager = new GraphManager(this.store);
       const updatePrivateStore = new PrivateContentStore(this.store, graphManager);
@@ -2172,8 +2177,10 @@ export class PublishMethods extends DKGAgentBase {
       timestamp: new Date(),
       ...(queuedOperation ? {
         reuseExistingOperation: true,
-        accessPolicy: opts?.accessPolicy,
-        allowedPeers: opts?.allowedPeers,
+        ...(queuedOperation.workspaceAccess ? { allowEquivalentSnapshot: true as const } : {}),
+        expectedAccessKind: queuedOperation.workspaceAccess?.kind,
+        accessPolicy: workspaceAccess?.accessPolicy,
+        allowedPeers: workspaceAccess?.allowedPeers,
       } : {}),
     });
       // GH #842: thread the on-chain cgId so the publisher can promote the update
@@ -2207,12 +2214,13 @@ export class PublishMethods extends DKGAgentBase {
       const v10UpdateACKProvider = this.createV10UpdateACKProvider(
         updateOnChainId ?? contextGraphId,
         queuedOperation ? {
-          shareOperationId: queuedOperation.shareOperationId,
+          shareOperationId: stagedOperation.shareOperationId,
           publisherPeerId: queuedOperation.publisherPeerId,
           kaUal: updateScope.ual,
           assertionVersion: updateScope.assertionVersion,
-          accessPolicy: opts?.accessPolicy ?? 'ownerOnly',
-          allowedPeers: opts?.allowedPeers ?? [],
+          expectedAccessKind: queuedOperation.workspaceAccess?.kind,
+          accessPolicy: workspaceAccess?.accessPolicy ?? 'ownerOnly',
+          allowedPeers: [...(workspaceAccess?.allowedPeers ?? [])],
         } : undefined,
       );
 
@@ -4228,7 +4236,7 @@ export class PublishMethods extends DKGAgentBase {
     this: DKGAgent,
     request: KnowledgeAssetVmPublishRequest,
     publishedUal: string,
-    options: Pick<PublishedNamedKaVmLifecycleInput, 'packedKaId' | 'priorAssertion' | 'preserveVerifiedVmProof' | 'preserveDraft' | 'inheritedRoots' | 'retireOvertakenShare'>
+    options: Pick<PublishedNamedKaVmLifecycleInput, 'packedKaId' | 'priorAssertion' | 'preserveVerifiedVmProof' | 'preserveDraft' | 'inheritedRoots' | 'retireOvertakenShare' | 'consumeSwmPointer'>
       & Partial<Pick<PublishedNamedKaVmLifecycleInput, 'merkleRoot'>> = {},
   ): Promise<void> {
     const agentAddress = request.agentAddress ?? this.defaultAgentAddress ?? this.peerId;
@@ -4303,14 +4311,18 @@ export class PublishMethods extends DKGAgentBase {
     if (history.kaNumber && request.kaNumber && history.kaNumber !== request.kaNumber) return false;
     if (history.reservedUal && request.reservedUal && history.reservedUal !== request.reservedUal) return false;
     const liveShare = history.currentShareOperationId?.trim();
+    const unstamped = !onlyReplacement && liveSwm && liveSwm === liveVm && liveSwm !== queuedSeal
+      && history.memoryLayer === MemoryLayer.SharedWorkingMemory && history.agentAddress === agentAddress
+      && liveWm === queuedSeal && liveShare === request.shareOperationId
+      && await ownsUnstampedShare(this.store, request, agentAddress);
     if (history.memoryLayer === MemoryLayer.WorkingMemory
-      || (liveSwm && liveSwm !== queuedSeal) || (liveWm && queuedWm && liveWm !== queuedWm)
+      || (liveSwm && liveSwm !== queuedSeal && !unstamped) || (liveWm && queuedWm && liveWm !== queuedWm)
       || (liveShare && liveShare !== request.shareOperationId.trim())) {
       // A replacement owns the mutable layers. Only repair the confirmed VM
       // pointer, and only for a name still bound to this exact asset.
       if (!request.kaUal || history.reservedUal !== request.kaUal || history.agentAddress !== agentAddress) return false;
       return { author: history.agentAddress, incomplete: false, vmRoot: liveVm, preserveDraft: true,
-        inheritedRoots: liveWm === liveVm ? { wm: liveVm, swm: liveSwm === liveVm ? liveVm : undefined } : undefined };
+        inheritedRoots: { wm: liveWm === liveVm ? liveVm : undefined, swm: liveSwm === liveVm ? liveVm : undefined } };
     }
 
     // Normal post-publish cleanup removes the mutable lifecycle share pointer,
@@ -4521,7 +4533,6 @@ export class PublishMethods extends DKGAgentBase {
         });
       }, {
         signal, checkDeadline: () => throwIfRecoveryDeadlineReached(signal),
-        withStableRead: (graph, ual, read, onBusy) => withRecoveryVmRead(this.store, graph, ual, read, { signal, onBusy }),
         onBusy: () => { throw Object.assign(new Error('Queued publication writer is busy; recovery will retry'),
           { code: KA_VM_RECOVERY_INCONSISTENT_CODE }); },
       });
@@ -4797,31 +4808,34 @@ export class PublishMethods extends DKGAgentBase {
     name: string,
     agentAddress: string,
     subGraphName?: string,
+    committed?: { operation: string | null; root?: string; authority?: PromoteExecutionAuthority },
   ): Promise<void> {
-    try {
-      const metaGraph = contextGraphMetaUri(contextGraphId);
-      const assertionUri = contextGraphAssertionUri(contextGraphId, agentAddress, name, subGraphName);
-      const lifecycleUri = assertionLifecycleUri(contextGraphId, agentAddress, name, subGraphName);
-      const metaResult = await this.store.query(
-        `CONSTRUCT { <${assertionUri}> ?p ?o } WHERE { GRAPH <${metaGraph}> { <${assertionUri}> ?p ?o } }`,
-        { source: 'agent.publish.swmPointerSeal' },
-      );
-      const metaQuads = metaResult.type === 'quads' ? metaResult.quads : [];
-      const seal = parseAssertionSealQuads(metaQuads, assertionUri);
-      if (!seal) return; // not finalized — nothing to point at
-      const merkleHexBare = ethers.hexlify(seal.merkleRoot).slice(2);
-      // RFC ka-metadata-trim Phase 2: divergence-only — a re-promote of
-      // already-published content (swm == vm) materialises no row; readers
-      // COALESCE a missing swm pointer to vm.
-      await this._stampPointerIfDivergedFromVm(lifecycleUri, SWM_CURRENT_ASSERTION_PRED, merkleHexBare, metaGraph);
-    } catch (err) {
-      this.log.warn(
-        createOperationContext('share'),
-        `Failed to stamp swmCurrentAssertion for "${name}" in "${contextGraphId}": ` +
-          (err instanceof Error ? err.message : String(err)),
-      );
-      throw err;
-    }
+    // Serialize the post-commit stamp with confirmation and recheck ownership inside the lock.
+    const key = assertionLifecycleWriteLockKey(contextGraphId, name, agentAddress, subGraphName);
+    return withKeyedLocks(this.publisher.writeLocks, [key], async () => {
+      try {
+        await committed?.authority?.assertCurrent();
+        const metaGraph = contextGraphMetaUri(contextGraphId);
+        const lifecycleUri = assertionLifecycleUri(contextGraphId, agentAddress, name, subGraphName);
+        const evidence = await readAssertionPromoteEvidence(this.store, contextGraphId, name,
+          agentAddress, subGraphName, 'complete', { source: 'agent.publish.swmPointerSeal' });
+        if (committed && (evidence.readLayer() !== MemoryLayer.SharedWorkingMemory
+          || evidence.readShareId() !== committed.operation)) return;
+        const { seal } = evidence;
+        if (!seal) return;
+        const merkleHexBare = ethers.hexlify(seal.merkleRoot).slice(2);
+        if (committed?.root && merkleHexBare !== committed.root.replace(/^0x/i, '').toLowerCase()) return;
+        // SWM inherits VM when the values coincide.
+        await this._stampPointerIfDivergedFromVm(lifecycleUri, SWM_CURRENT_ASSERTION_PRED, merkleHexBare, metaGraph, committed?.authority);
+      } catch (err) {
+        this.log.warn(
+          createOperationContext('share'),
+          `Failed to stamp swmCurrentAssertion for "${name}" in "${contextGraphId}": ` +
+            (err instanceof Error ? err.message : String(err)),
+        );
+        throw err;
+      }
+    });
   }
 
   /**
@@ -4846,6 +4860,7 @@ export class PublishMethods extends DKGAgentBase {
     contextGraphId: string,
     selection: 'all' | { rootEntities: string[] },
     options?: {
+      [INTERNAL_MINT_ACK_HEAD]?: import('@origintrail-official/dkg-publisher').LocalStorageAckHeadExpectation;
       clearSharedMemoryAfter?: boolean;
       operationCtx?: OperationContext;
       onPhase?: PhaseCallback;
@@ -4957,7 +4972,7 @@ export class PublishMethods extends DKGAgentBase {
 
     const onChainId = ctxGraphIdStr ?? (await this.getContextGraphOnChainId(contextGraphId)) ?? undefined;
 
-    const v10ACKProvider = this.createV10ACKProvider(contextGraphId);
+    const v10ACKProvider = this.createV10ACKProvider(contextGraphId, options?.[INTERNAL_MINT_ACK_HEAD]);
 
     // RFC-001 §9.x — selection-based publish bridge. If the caller
     // already sealed the content (named-assertion lifecycle) they

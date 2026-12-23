@@ -9,7 +9,7 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 vi.mock('@origintrail-official/dkg-publisher', () => import('../../publisher/src/index.js'));
-import { getPromoteFailureDisposition } from '@origintrail-official/dkg-publisher';
+import { assertionLifecycleWriteLockKey, withKeyedLocks, getPromoteFailureDisposition } from '@origintrail-official/dkg-publisher';
 import {
   ASSERTION_SEAL_PREDICATES,
   assertionLifecycleUri,
@@ -159,6 +159,75 @@ describe('GH#2901 — SWM pointer maintenance after a durable SWM commit', () =>
       expect(await f.swmTripleCount()).toBe(TRIPLES.length);
     },
   );
+
+  it('carries the committed SWM root into a draft opened while gossip is pending', async () => {
+    const f = await createFixture();
+    await f.store.insert([{ graph: f.metaGraph, subject: f.lifecycleUri, predicate: VM_PRED, object: `"${STALE_ROOT}"` }]);
+    let release!: () => void, resume!: () => void, pulling!: () => void, committed!: () => void;
+    const gossip = new Promise<void>(resolve => { resume = resolve; });
+    const waiting = new Promise<void>(resolve => { committed = resolve; });
+    const archive = new Promise<void>(resolve => { release = resolve; });
+    const locked = new Promise<void>(resolve => { pulling = resolve; });
+    f.agent.publishWorkspaceGossip.mockImplementationOnce(async () => { committed(); await gossip; });
+    const publisher = f.publisher as unknown as { archiveAssertionSeal(...args: unknown[]): Promise<unknown> };
+    const save = publisher.archiveAssertionSeal.bind(publisher);
+    vi.spyOn(publisher, 'archiveAssertionSeal').mockImplementationOnce(async (...args) => {
+      pulling(); await archive; return save(...args);
+    });
+    const stamp = vi.spyOn(f.agent, '_stampSwmPointer');
+    const promotion = f.promote();
+    await Promise.race([waiting, promotion.then(() => { throw Error('missing gossip'); })]);
+    const pull = f.publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
+    try {
+      await Promise.race([locked, pull.then(() => { throw Error('missing archive'); })]);
+      resume();
+      await vi.waitFor(() => expect(stamp).toHaveBeenCalledOnce());
+    } finally { release(); resume(); }
+    await Promise.all([pull, promotion]);
+    expect(await f.describeKa()).toMatchObject({ memoryLayer: 'WM', swmCurrentAssertion: f.sealedRoot });
+    expect(await f.readPointer(VM_PRED)).toBe(STALE_ROOT);
+  });
+
+  it.each(['operation', 'root', 'layer', 'lease', 'escaped'])('rechecks %s after waiting behind a lifecycle writer', async (mode) => {
+    const f = await createFixture();
+    const { shareOperationId: operation } = await f.promote();
+    expect(operation).toBeTruthy();
+    await f.store.deleteByPattern({ graph: f.metaGraph, subject: f.lifecycleUri, predicate: SWM_PRED });
+    const key = assertionLifecycleWriteLockKey(CG, NAME, AGENT);
+    let pending!: Promise<void>;
+    let leased = true;
+    const query = f.store.query.bind(f.store);
+    const sealRead = vi.fn();
+    vi.spyOn(f.store, 'query').mockImplementation(async (sparql, options) => {
+      if (options?.source === 'agent.publish.swmPointerSeal') sealRead();
+      const result = await query(sparql, options);
+      if (mode !== 'escaped' || result.type !== 'quads') return result;
+      return { ...result, quads: result.quads.map(q => q.predicate === DKG + 'memoryLayer'
+        ? { ...q, object: '"S\\u0057M"' } : q) };
+    });
+    const write = vi.spyOn(f.agent, '_stampPointerIfDivergedFromVm');
+    const authority = { assertCurrent: async () => { if (!leased) throw new Error('lost lease'); } };
+    await withKeyedLocks(f.publisher.writeLocks, [key], async () => {
+      pending = f.agent._stampSwmPointer(CG, NAME, AGENT, undefined, {
+        operation: mode === 'operation' ? 'older-operation' : operation,
+        root: mode === 'root' ? STALE_ROOT : f.sealedRoot, authority,
+      });
+      await new Promise(resolve => setImmediate(resolve));
+      expect(sealRead).not.toHaveBeenCalled();
+      expect(write).not.toHaveBeenCalled();
+      if (mode === 'lease') leased = false;
+      if (mode === 'layer') {
+        const row = { graph: f.metaGraph, subject: f.lifecycleUri, predicate: DKG + 'memoryLayer' };
+        await f.store.deleteByPattern(row);
+        await f.store.insert([{ ...row, object: '"WM"' }]);
+      }
+    });
+    if (mode === 'lease') await expect(pending).rejects.toThrow('lost lease');
+    else await pending;
+    expect(sealRead).toHaveBeenCalledTimes(mode === 'lease' ? 0 : 1);
+    expect(write).toHaveBeenCalledTimes(mode === 'escaped' ? 1 : 0);
+    expect(await f.readPointer(SWM_PRED)).toBe(mode === 'escaped' ? f.sealedRoot : undefined);
+  });
 
   it('does not leave an older pointer behind when the delete lands and the insert fails', async () => {
     const f = await createFixture();

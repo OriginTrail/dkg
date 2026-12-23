@@ -1157,31 +1157,33 @@ export async function resolveKnowledgeAssetWorkspaceHeadPublicQuads(params: {
   readonly subGraphName?: string;
   readonly publicSnapshotStore?: WorkspacePublicSnapshotStore;
 }): Promise<KnowledgeAssetOperationPublicSnapshot> {
+  return (await resolveWorkspaceSnapshotWithOperation(params)).snapshot;
+}
+
+/** Preserve the verified locator identity for staging and local storage ACKs. */
+export async function resolveWorkspaceSnapshotWithOperation(
+  { head, ...source }: Parameters<typeof resolveKnowledgeAssetWorkspaceHeadPublicQuads>[0],
+): Promise<{ shareOperationId: string; snapshot: KnowledgeAssetOperationPublicSnapshot }> {
   let lastMissing: KnowledgeAssetOperationPublicSnapshotNotFoundError | undefined;
-  for (const alias of params.head.operationAliases) {
-    if (alias.snapshotLocator.kind === 'store' && params.publicSnapshotStore === undefined) {
+  for (const alias of head.operationAliases) {
+    if (alias.snapshotLocator.kind === 'store' && source.publicSnapshotStore === undefined) {
       continue;
     }
     try {
-      return await resolveKnowledgeAssetOperationPublicQuads({
-        store: params.store,
-        graphManager: params.graphManager,
-        contextGraphId: params.contextGraphId,
+      const snapshot = await resolveKnowledgeAssetOperationPublicQuads({
+        ...source,
         shareOperationId: alias.shareOperationId,
-        kaUal: params.head.kaUal,
-        assertionVersion: params.head.assertionVersion,
-        ...(params.subGraphName === undefined ? {} : { subGraphName: params.subGraphName }),
-        ...(params.publicSnapshotStore === undefined
-          ? {}
-          : { publicSnapshotStore: params.publicSnapshotStore }),
+        kaUal: head.kaUal,
+        assertionVersion: head.assertionVersion,
       });
+      return { shareOperationId: alias.shareOperationId, snapshot };
     } catch (error) {
       if (!(error instanceof KnowledgeAssetOperationPublicSnapshotNotFoundError)) throw error;
       lastMissing = error;
     }
   }
   throw lastMissing ?? new KnowledgeAssetOperationPublicSnapshotNotFoundError(
-    `No usable graph-scoped public snapshot locator for ${params.head.kaUal}`,
+    `No usable graph-scoped public snapshot locator for ${head.kaUal}`,
   );
 }
 

@@ -151,6 +151,8 @@ export async function promoteAssertion(agent: DKGAgent, contextGraphId: string, 
         assertionCoordinate: name,
         lifecycleAgentAddress: promoteAgentAddress,
         ctx: createOperationContext('share'),
+        committedRoot: shareEvidence?.seal.assertionMerkleRoot,
+        authority: execution.kind === 'bound' ? execution.authority : undefined,
         ...(execution.kind === 'bound' ? { recoveryBinding: execution.binding }
           : { shareOperationId: shareOperationId ?? null, swmObservationOwner }),
       });

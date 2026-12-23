@@ -13,7 +13,7 @@ export interface SealedVmUpdateOptions extends PublishLifecycleHooks {
   subGraphName?: string;
   accessPolicy?: PublishOptions['accessPolicy'];
   allowedPeers?: PublishOptions['allowedPeers'];
-  [INTERNAL_QUEUED_UPDATE_OPERATION]?: Readonly<{ shareOperationId: string; publisherPeerId: string }>;
+  [INTERNAL_QUEUED_UPDATE_OPERATION]?: Readonly<{ shareOperationId: string; publisherPeerId: string; workspaceAccess?: import('@origintrail-official/dkg-publisher').WorkspaceOperationAccessEnvelope }>;
 }
 
 /** The update workflow retains the original receiver while requiring only its two capabilities. */

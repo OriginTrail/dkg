@@ -9,7 +9,7 @@ import { validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } f
 import { draftRecoveryError, type ExactPullSource } from './assertion-draft-recovery.js';
 
 /** Read-only lifecycle inspection; caller policy decides whether recovery is allowed. */
-export type AssertionPromoteState = { kind: 'mutable' } | {
+export type AssertionPromoteState = { kind: 'mutable'; committedSwmRoot?: string } | {
   kind: 'blocked';
   error: unknown;
 } | { kind: 'swm-seal-unavailable'; error: unknown; operationId: string | undefined };

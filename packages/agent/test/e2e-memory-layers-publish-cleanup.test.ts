@@ -1,3 +1,4 @@
+import { withCatalogVmRead } from '../src/internal/catalog-vm-read.js';
 import { GraphManager, OxigraphStore, PrivateContentStore } from '@origintrail-official/dkg-storage';
 import { HARDHAT_KEYS } from '../../chain/test/evm-test-context.js';
 import { computeFlatKCRootV10, swmKaWriteLockKey, withKeyedLocks, withMaterializationLock } from '@origintrail-official/dkg-publisher';
@@ -77,6 +78,64 @@ async function replayConfirmed(
 }
 
 describe('rootless graph-scoped KA lifecycle', () => {
+  it.each(['draft', 'consumed'])('reconciles inherited SWM during current-confirmation recovery (%s)', async mode => {
+    const agent = await createAgent('CurrentConfirmationInheritanceBot');
+    await registerGraph(agent, 'Current confirmation SWM inheritance');
+    const name = 'current-inheritance';
+    const quad = { subject: `${ENTITY_BASE}:current`, predicate: 'http://schema.org/name', object: '"v1"' };
+    await writeDraft(agent, name, [quad]);
+    await shareReady(agent, name);
+    const queue = new TripleStoreAsyncLiftPublisher(agent.store, {
+      knowledgeAssetVmPublishHandler: {
+        execute: ({ request, publishOptions }) => agent.publishQueuedKnowledgeAssetVmPublish(request, publishOptions),
+      },
+    });
+    const first = await agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, name);
+    expect((await processIntent(queue, first)).processed?.status).toBe('finalized');
+    await agent.assertion.pullFrom(CG_ID, name, 'vm', { onConflict: 'replace' });
+    await agent.assertion.write(CG_ID, name, [{ ...quad, object: '"v2"' }]);
+    await shareReady(agent, name);
+    const second = await agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, name);
+    const skip = vi.spyOn(agent.publisher, 'stampQueuedPublication').mockResolvedValueOnce(undefined);
+    const { processed } = await processIntent(queue, second);
+    expect(skip).toHaveBeenCalledOnce();
+    skip.mockRestore();
+    // Model the crash snapshot directly. A public pull refuses an incomplete
+    // lifecycle until the named confirmation has been repaired.
+    const owner = second.agentAddress ?? agent.defaultAgentAddress ?? agent.peerId;
+    const row = { graph: contextGraphMetaUri(CG_ID), subject: assertionLifecycleUri(CG_ID, owner, name) };
+    const draft = 'cb'.repeat(32);
+    const pred = 'http://dkg.io/ontology/';
+    if (mode === 'consumed') {
+      // The named share was committed, but gossip never stamped its SWM pointer.
+      await agent.store.deleteByPattern({ ...row, predicate: pred + 'swmCurrentAssertion' });
+      expect(await agent.assertion.history(CG_ID, name)).toMatchObject({
+        memoryLayer: MemoryLayer.SharedWorkingMemory, currentShareOperationId: second.shareOperationId,
+        wmCurrentAssertion: second.sealMerkleRoot.slice(2), swmCurrentAssertion: first.sealMerkleRoot.slice(2),
+      });
+      await replayConfirmed(agent, second, processed);
+      const current = second.sealMerkleRoot.slice(2);
+      expect(await agent.assertion.history(CG_ID, name)).toMatchObject({
+        memoryLayer: MemoryLayer.VerifiableMemory, wmCurrentAssertion: current, swmCurrentAssertion: current,
+        vmCurrentAssertion: current,
+      });
+      return;
+    }
+    for (const key of ['wmCurrentAssertion', 'swmCurrentAssertion', 'memoryLayer']) {
+      await agent.store.deleteByPattern({ ...row, predicate: pred + key });
+    }
+    await agent.store.insert([
+      { ...row, predicate: pred + 'wmCurrentAssertion', object: JSON.stringify(draft) },
+      { ...row, predicate: pred + 'memoryLayer', object: '"WM"' },
+    ]);
+    expect((await agent.assertion.history(CG_ID, name)).swmCurrentAssertion).toBe(first.sealMerkleRoot.slice(2));
+    await replayConfirmed(agent, second, processed);
+    expect(await agent.assertion.history(CG_ID, name)).toMatchObject({
+      wmCurrentAssertion: draft, swmCurrentAssertion: first.sealMerkleRoot.slice(2),
+      vmCurrentAssertion: second.sealMerkleRoot.slice(2), memoryLayer: MemoryLayer.WorkingMemory,
+    });
+  });
+
   it('async VM publish with clearAfter false clears published roots but leaves unrelated SWM content', async () => {
     const agent = await createAgent('QueuedAsyncVmPublishCleanupBot');
     await registerGraph(agent, 'Queued Async VM Cleanup E2E');
@@ -104,13 +163,112 @@ describe('rootless graph-scoped KA lifecycle', () => {
           agent.publishQueuedKnowledgeAssetVmPublish(request, publishOptions),
       },
     });
-    const { processed } = await processIntent(asyncPublisher, intent);
+    // Park catalog placement after VM confirmation, before the live executor stamps the name.
+    let release!: () => void;
+    const signing = new Promise<void>(resolve => { release = resolve; });
+    let catalog: Promise<void> | undefined;
+    const stamp = agent.publisher.stampQueuedPublication.bind(agent.publisher);
+    const spy = vi.spyOn(agent.publisher, 'stampQueuedPublication').mockImplementationOnce((...args) => {
+      catalog = withCatalogVmRead(agent.store, contextGraphMetaUri(CG_ID), intent.kaUal!, () => signing);
+      return stamp(...args);
+    });
+    const job = processIntent(asyncPublisher, intent);
+    let settled = false;
+    try {
+      await vi.waitFor(() => expect(spy).toHaveBeenCalledOnce(), { timeout: 10_000 });
+      const completed = job.then(() => { settled = true; });
+      await vi.waitFor(() => expect(settled).toBe(true), { timeout: 3_000 });
+      await completed;
+      expect((await agent.assertion.history(CG_ID, publishedName)).state).toBe('published');
+    } finally {
+      release();
+      await Promise.all([catalog, job]);
+      spy.mockRestore();
+    }
+    const { processed } = await job;
     expect(processed?.status).toBe('finalized');
 
     await expectSharedNames(agent, publishedRoot, 0);
 
     await expectSharedNames(agent, retainedRoot, 1);
   }, 60_000);
+
+  it.each(['confirmed', 'rejected', 'retry', 'pending gossip', 'confirmed during pending gossip'])('keeps the live named root when a direct update overtakes synchronous confirmation (%s)', async mode => {
+    const agent = await createAgent('DirectOvertake');
+    await registerGraph(agent, 'Overtaken creation');
+    const name = 'direct-after-initial';
+    const quad = { subject: `${ENTITY_BASE}:direct`, predicate: 'http://schema.org/name', object: '"initial"' };
+    await writeDraft(agent, name, [quad]);
+    let release!: () => void, entered!: () => void;
+    const gossip = new Promise<void>(resolve => { release = resolve; });
+    const blocked = new Promise<void>(resolve => { entered = resolve; });
+    const confirmed = mode.startsWith('confirmed');
+    const delayed = mode.endsWith('pending gossip');
+    if (delayed) {
+      vi.spyOn(agent as any, 'publishWorkspaceGossip').mockImplementationOnce(async () => { entered(); await gossip; });
+    }
+    const promotion = shareReady(agent, name);
+    try {
+      if (delayed) {
+        await Promise.race([blocked, promotion.then(() => { throw Error('missing gossip'); })]);
+      } else await promotion;
+      const intent = await agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, name);
+      const payload = [{ ...quad, object: '"direct"', graph: '' }];
+      const expectedNewMerkleRoot = computeFlatKCRootV10(payload, []);
+      const liveRoot = ethers.hexlify(expectedNewMerkleRoot).slice(2);
+      const scope = createGraphKnowledgeAssetScope(intent.kaUal!, 1);
+      const kaId = (BigInt(scope.agentAddress) << 96n) | BigInt(scope.kaNumber);
+      const signer = new ethers.Wallet(HARDHAT_KEYS.CORE_OP);
+      const chain = (agent as any).chain;
+      const typed = buildUpdateAuthorAttestationTypedData({
+        chainId: await chain.getEvmChainId(), kav10Address: await chain.getKnowledgeAssetsLifecycleAddress(),
+        kaId, newMerkleRoot: expectedNewMerkleRoot, authorAddress: signer.address, schemeVersion: AUTHOR_SCHEME_VERSION_V1,
+      });
+      const sig = ethers.Signature.from(await signer.signTypedData(typed.domain, typed.types, typed.message));
+      const attempt = () => agent.update(kaId, CG_ID, payload, undefined, {
+        precomputedUpdateAttestation: {
+          expectedNewMerkleRoot, authorAddress: signer.address, schemeVersion: AUTHOR_SCHEME_VERSION_V1,
+          signature: { r: ethers.getBytes(sig.r), vs: ethers.getBytes(sig.yParityAndS) },
+        },
+      });
+
+      const stamp = agent.publisher.stampQueuedPublication.bind(agent.publisher);
+      const barrier = vi.spyOn(agent.publisher, 'stampQueuedPublication').mockImplementationOnce(async (...args) => {
+        if (confirmed) expect((await attempt()).status).toBe('confirmed');
+        else {
+          vi.spyOn(agent.publisher, 'updateKnowledgeAssetFromStagedSharedWorkingMemoryV1')
+            .mockRejectedValueOnce(new Error('direct update rejected before broadcast'));
+          await expect(attempt()).rejects.toThrow('direct update rejected before broadcast');
+        }
+        return stamp(...args);
+      });
+      const first = await agent.publishFromFinalizedAssertion(CG_ID, name);
+      expect(first.status).toBe('confirmed');
+      expect(barrier).toHaveBeenCalledOnce();
+      await expect(barrier.mock.results[0]!.value).resolves.toBeUndefined();
+      if (confirmed && delayed) {
+        expect((await agent.assertion.history(CG_ID, name)).memoryLayer).toBe(MemoryLayer.VerifiableMemory);
+        expect(await agent.publisher.hasSwmShareComplete(CG_ID, name, agent.defaultAgentAddress ?? agent.peerId)).toBe(false);
+        release();
+        await promotion;
+      }
+      if (!confirmed) {
+        expect((await agent.assertion.history(CG_ID, name)).vmCurrentAssertion).toBe(ethers.hexlify(first.seal.merkleRoot).slice(2));
+        expect(await agent.store.query('ASK { GRAPH <urn:dkg:publisher:pending-retirement> { ?s ?p ?o } }')).toMatchObject({ value: true });
+        if (mode !== 'retry') {
+          await agent.assertion.pullFrom(CG_ID, name, 'vm', { onConflict: 'replace' });
+          expect((await agent.assertion.history(CG_ID, name)).memoryLayer).toBe(MemoryLayer.WorkingMemory);
+          return;
+        }
+        expect((await attempt()).status).toBe('confirmed');
+      }
+      expect(await agent.assertion.history(CG_ID, name)).toMatchObject({
+        memoryLayer: MemoryLayer.VerifiableMemory, publishedUal: intent.kaUal,
+        vmCurrentAssertion: liveRoot, wmCurrentAssertion: liveRoot, swmCurrentAssertion: liveRoot,
+      });
+      expect(await agent.publisher.hasSwmShareComplete(CG_ID, name, agent.defaultAgentAddress ?? agent.peerId)).toBe(false);
+    } finally { release(); await promotion; }
+  });
 
   it.each(['initial', 'alternate-private', 'settled-update', 'alternate-live', 'update', 'policy-only', 'restore', 'replay', 'missing-layer', 'partial', 'signature', 'staged', 'restart', 'restart-torn', 'restart-ack', 'restart-drained', 'restart-ambiguous', 'archive-failure', 'rejected', 'early-rejection', 'settled', 'settled-missing', 'draft-recovery', 'draft-recovery-ordered', 'lagging', 'lagging-draft', 'duplicate'])('publishes the next named update after direct confirmation overtakes %s', async mode => {
     const agent = await createAgent('DirectOvertake');
@@ -393,6 +551,10 @@ describe('rootless graph-scoped KA lifecycle', () => {
             await agent.store.deleteByPattern({ graph: contextGraphMetaUri(CG_ID), subject: lifecycle,
               predicate: 'http://dkg.io/ontology/' + pointer });
           }
+          if (mode === 'draft-recovery') {
+            await agent.store.insert([{ graph: contextGraphMetaUri(CG_ID), subject: lifecycle,
+              predicate: 'http://dkg.io/ontology/wmCurrentAssertion', object: JSON.stringify('cb'.repeat(32)) }]);
+          }
           if (mode === 'draft-recovery-ordered') {
             (agent as any).publishedNamedKaVmLifecycleWriter = (input: PublishedNamedKaVmLifecycleInput) =>
               applyPublishedNamedKaVmLifecycle(agent.store, input);
@@ -423,7 +585,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
         await replayConfirmed(agent, intent, processed);
         const after = await agent.assertion.history(CG_ID, name);
         if (isUpdate) {
-          expect(after.wmCurrentAssertion).toBe(initialRoot);
+          expect(after.wmCurrentAssertion).toBe(mode === 'draft-recovery' ? 'cb'.repeat(32) : initialRoot);
           expect(after.swmCurrentAssertion).toBe(initialRoot);
           await agent.assertion.write(CG_ID, name, [{ ...quad, object: '"still editable"' }]);
         }

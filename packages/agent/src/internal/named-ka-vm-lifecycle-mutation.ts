@@ -36,6 +36,8 @@ export interface PublishedNamedKaVmLifecycleInput {
   readonly preserveDraft?: boolean;
   /** The locked retirement proved both mutable pointers belong to the older seal. */
   readonly retireOvertakenShare?: boolean;
+  /** Confirmed exact current share only, under the lifecycle and VM locks. */
+  readonly consumeSwmPointer?: boolean;
   readonly inheritedRoots?: { wm?: string; swm?: string };
 }
 
@@ -130,7 +132,7 @@ export function buildNamedKaVmLifecycleMutation(input: PublishedNamedKaVmLifecyc
   if (input.retireOvertakenShare || (input.priorAssertion !== undefined && !input.preserveDraft)) {
     deletions.push({ graph: metaGraph, subject: lifecycleUri, predicate: WM_CURRENT_ASSERTION_PRED });
   }
-  if (input.retireOvertakenShare) {
+  if (input.retireOvertakenShare || (input.consumeSwmPointer && !input.preserveDraft && !input.preserveVerifiedVmProof)) {
     deletions.push({ graph: metaGraph, subject: lifecycleUri, predicate: SWM_CURRENT_ASSERTION_PRED });
   }
   const renderTriple = ({ subject, predicate, object }: Quad) =>

@@ -1,3 +1,4 @@
+import { withCatalogVmRead } from '../src/catalog-vm-read.js';
 import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -946,7 +947,7 @@ describe('published snapshot cleanup: bounded by the version a publication confi
     }
   });
 
-  it.each(['canonical', 'selected'])('excludes a %s writer until a custom-graph lifecycle write finishes', async graph => {
+  it.each(['canonical', 'selected'])('joins canonical signing and excludes a %s writer through the custom stamp', async graph => {
     const f = await fixture();
     const meta = 'urn:test:locked-metadata';
     const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: scope,
@@ -956,18 +957,29 @@ describe('published snapshot cleanup: bounded by the version a publication confi
     const gate = new Promise<void>(resolve => { release = resolve; });
     const locked = new Promise<void>(resolve => { entered = resolve; });
     const writer = vi.fn(async () => {});
+    let finish!: () => void, started!: () => void;
+    const signing = new Promise<void>(resolve => { finish = resolve; });
+    const active = new Promise<void>(resolve => { started = resolve; });
+    const reader = withCatalogVmRead(f.store, contextGraphMetaUri(CG), UAL, async () => { started(); await signing; });
+    await active;
     const stamp = f.publisher.stampQueuedPublication(target, confirmedRoot, undefined, async () => {
       entered();
       await gate;
     });
-    await Promise.race([stamp, locked]);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([stamp, locked, new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(Error('stamp waited on signing')), 3000);
+      })]);
+    } catch (error) { release(); throw error; }
+    finally { clearTimeout(timer); finish(); }
     const next = withMaterializationLock(graph === 'canonical' ? contextGraphMetaUri(CG) : meta, UAL, writer);
     try {
       await new Promise(resolve => setImmediate(resolve));
       expect(writer).not.toHaveBeenCalled();
     } finally {
       release();
-      await Promise.all([stamp, next]);
+      await Promise.all([stamp, next, reader]);
     }
     expect(writer).toHaveBeenCalledOnce();
   });
@@ -1042,7 +1054,7 @@ describe('published snapshot cleanup: bounded by the version a publication confi
     expect(stamp).toHaveBeenCalledWith(true);
   });
 
-  it('repairs only VM from the latest confirmation while a working draft owns the name', async () => {
+  it.each([false, true])('pins SWM independently when advancing VM (explicit WM %s)', async explicit => {
     const f = await fixture();
     const graph = contextGraphMetaUri(CG);
     const subject = assertionLifecycleUri(CG, AUTHOR, 'asset');
@@ -1051,13 +1063,17 @@ describe('published snapshot cleanup: bounded by the version a publication confi
       graphScope: createGraphKnowledgeAssetScope(UAL, 2), shareOperationId: 'share-v2' };
     await f.store.insert(Object.entries({
       reservedUal: UAL, memoryLayer: MemoryLayer.WorkingMemory, vmCurrentAssertion: previous,
+      ...(explicit ? { wmCurrentAssertion: 'cb'.repeat(32) } : {}),
     }).map(([p, o]) => ({ graph, subject, predicate: DKG + p, object: JSON.stringify(o) })));
     await recordConfirmed(f, 3);
     const stamp = vi.fn(async () => {});
+    const stable = vi.fn(async (_graph: string, _ual: string, read: () => Promise<void>) => read());
     await f.publisher.stampQueuedPublication(target, 'c3'.repeat(32), previous, stamp, {
       checkDeadline: () => {}, onBusy: () => { throw new Error('busy'); },
+      ...(explicit ? { withStableRead: stable } : {}),
     });
-    expect(stamp).toHaveBeenCalledExactlyOnceWith(true, confirmedRoot, { wm: previous, swm: previous });
+    if (explicit) expect(stable).toHaveBeenCalledExactlyOnceWith(graph, UAL, expect.any(Function), expect.any(Function));
+    expect(stamp).toHaveBeenCalledExactlyOnceWith(true, confirmedRoot, { wm: explicit ? undefined : previous, swm: previous });
   });
 
   it('rechecks the working layer, prior VM pointer and conflicting lifecycle values before stamping', async () => {

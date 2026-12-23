@@ -21,6 +21,7 @@ import { toHex } from './metadata.js';
 import {
   resolveKnowledgeAssetOperationPublicQuads,
   resolveKnowledgeAssetWorkspaceHead,
+  resolveWorkspaceSnapshotWithOperation,
   storeKnowledgeAssetOperationPublicQuads,
   storeKnowledgeAssetWorkspaceHead,
 } from './workspace-resolution.js';
@@ -44,6 +45,10 @@ export interface StageKnowledgeAssetSharedWorkingMemoryInputV1 {
   readonly timestamp?: Date;
   /** Validate and reuse an already-promoted queued intent without restaging it. */
   readonly reuseExistingOperation?: true;
+  /** Only synchronous publication can choose a verified equivalent snapshot. */
+  readonly allowEquivalentSnapshot?: true;
+  /** Pin the captured source of the policy. A queued request always requires a persisted policy. */
+  readonly expectedAccessKind?: 'persisted' | 'legacy-default';
 }
 
 export interface StagedKnowledgeAssetSharedWorkingMemoryV1 {
@@ -127,7 +132,7 @@ export async function stageKnowledgeAssetSharedWorkingMemoryStorageV1(
         || head.privateMerkleRoot?.toLowerCase() !== privateMerkleRoot
         || head.publisherPeerId !== input.publisherPeerId?.trim()
         || input.accessPolicy === undefined
-        || head.access.kind !== 'persisted'
+        || head.access.kind !== (input.expectedAccessKind ?? 'persisted')
         || head.access.accessPolicy !== input.accessPolicy
         || normalizePeers(head.access.allowedPeers) !== normalizePeers(input.allowedPeers)
       ) {
@@ -135,16 +140,19 @@ export async function stageKnowledgeAssetSharedWorkingMemoryStorageV1(
       }
       // The resolver checks stored bytes against their recorded digest/count.
       // Let operational read failures propagate; they are not evidence of drift.
-      const snapshot = await resolveKnowledgeAssetOperationPublicQuads({
-        store: input.store,
-        graphManager,
-        contextGraphId: input.contextGraphId,
-        shareOperationId: input.shareOperationId,
-        kaUal: scope.ual,
-        assertionVersion: scope.assertionVersion,
-        subGraphName: input.subGraphName,
-        publicSnapshotStore: input.publicSnapshotStore,
-      });
+      const source = {
+        store: input.store, graphManager, contextGraphId: input.contextGraphId,
+        subGraphName: input.subGraphName, publicSnapshotStore: input.publicSnapshotStore,
+      };
+      const { snapshot, shareOperationId } = input.allowEquivalentSnapshot
+        ? await resolveWorkspaceSnapshotWithOperation({ ...source, head })
+        : {
+            shareOperationId: input.shareOperationId,
+            snapshot: await resolveKnowledgeAssetOperationPublicQuads({
+              ...source, shareOperationId: input.shareOperationId,
+              kaUal: scope.ual, assertionVersion: scope.assertionVersion,
+            }),
+          };
       if (
         snapshot.publicQuadsDigest !== publicQuadsDigest
         || snapshot.quads.length !== publicQuads.length
@@ -162,7 +170,7 @@ export async function stageKnowledgeAssetSharedWorkingMemoryStorageV1(
             contextGraphId: input.contextGraphId,
             kaUal: scope.ual,
             assertionVersion: scope.assertionVersion,
-            shareOperationId: input.shareOperationId,
+            shareOperationId,
           }))
         : undefined;
       if (companion !== undefined) {
@@ -184,7 +192,7 @@ export async function stageKnowledgeAssetSharedWorkingMemoryStorageV1(
       }
       return Object.freeze({
         contextGraphId: input.contextGraphId,
-        shareOperationId: input.shareOperationId,
+        shareOperationId,
         kaUal: scope.ual,
         assertionVersion: scope.assertionVersion,
         ...(input.subGraphName === undefined ? {} : { subGraphName: input.subGraphName }),

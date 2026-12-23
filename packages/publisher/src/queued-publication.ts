@@ -4,7 +4,8 @@ import { tryWithKeyedLocks, withKeyedLocks, swmKaWriteLockKey } from './keyed-lo
 import { assertionLifecycleWriteLockKey } from './store-write-locks.js';
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import { VM_CURRENT_ASSERTION_PRED, WM_CURRENT_ASSERTION_PRED, SWM_CURRENT_ASSERTION_PRED, RESERVED_UAL_PRED, readGraphKnowledgeAssetMetadataEnvelope, toHex } from './metadata.js';
-import { withMaterializationLocks } from './materialization-lock-group.js';
+import { withOrderedAssets } from './materialization-lock-group.js';
+import { withStableVmRead } from './catalog-vm-read.js';
 import { SWM_SHARE_COMPLETE_PRED } from './shared-memory-author-seal.js';
 import { workspaceHeadIncludesShareOperationId } from './workspace-operation-equivalence.js';
 import type { KnowledgeAssetWorkspaceHead } from './workspace-resolution.js';
@@ -105,12 +106,18 @@ function queuedStamp(
   const layer = value('http://dkg.io/ontology/memoryLayer');
   const preserve = newerShare || layer === MemoryLayer.WorkingMemory || (wm !== undefined && wm !== bare(root));
   const swm = bare(value(SWM_CURRENT_ASSERTION_PRED));
-  // A promotion with a different WM root still has to write its SWM pointer.
-  // Only pin the previous VM root for a draft that actually inherited it.
-  const inherited = preserve && vm && vm !== bare(newerRoot ?? root) && (!wm || (wm === vm && !swm))
+  // Each absent pointer inherits VM independently, including SWM beneath a sealed WM draft.
+  const inherited = preserve && vm && vm !== bare(newerRoot ?? root) && (!wm || !swm)
     ? { wm: wm ? undefined : vm, swm: swm ? undefined : vm } : undefined;
   const reserved = value(RESERVED_UAL_PRED);
   const published = value('http://dkg.io/ontology/publishedUal');
+  const ownsClaim = value('http://dkg.io/ontology/shareOperationId') === target.shareOperationId;
+  const nextVersion = BigInt(target.graphScope.assertionVersion) + 1n;
+  // A direct update can stage or confirm before the share's gossip callback
+  // writes SWM. Both routes still verify the active predecessor seal under lock.
+  const namedPredecessor = ownsClaim && layer === MemoryLayer.SharedWorkingMemory
+    && reserved === target.graphScope.ual && (!published || published === reserved)
+    && (wm === undefined || wm === bare(root)) && (swm === undefined || swm === bare(root) || swm === vm);
   if (!newerRoot) {
     // The exact version and root were verified under the materialization
     // lock. Direct predecessors can leave the name one version behind.
@@ -118,9 +125,8 @@ function queuedStamp(
       && (!prior || reserved !== target.graphScope.ual || (published && published !== reserved))) return;
     // A staged direct update can already have failed by the time this tail
     // runs. The next graph and the unchanged named claim are the evidence.
-    const stagedSuccessor = preserve && headVersion !== undefined
-      && BigInt(headVersion) === BigInt(target.graphScope.assertionVersion) + 1n
-      && value('http://dkg.io/ontology/shareOperationId') === target.shareOperationId;
+    const stagedSuccessor = preserve && ownsClaim && headVersion !== undefined && BigInt(headVersion) === nextVersion;
+    if (stagedSuccessor && namedPredecessor) return { preserve: false, stagedSuccessor, inherited };
     return { preserve, inherited, stagedSuccessor };
   }
   if ((reserved && reserved !== target.graphScope.ual) || (published && published !== target.graphScope.ual)) {
@@ -129,7 +135,12 @@ function queuedStamp(
   }
   // An update can restore an old root. A pointer alone also cannot prove
   // retirement finished if the last clear failed after the pointer write.
-  const pending = layer === MemoryLayer.SharedWorkingMemory && (wm ?? vm) === bare(root);
+  // A deferred predecessor may already be editable in VM. Only its exact
+  // successor can finish retirement, with the original claim and seal below.
+  const deferred = retirementOnly && layer === MemoryLayer.VerifiableMemory && vm === bare(root)
+    && reserved === target.graphScope.ual && published === reserved
+    && newerVersion === nextVersion;
+  const pending = (layer === MemoryLayer.SharedWorkingMemory || deferred) && (wm ?? vm) === bare(root);
   // Interrupted retirement can leave the old seal after the pointers have
   // converged. Still require the exact operation, workspace head and seal.
   // The ordered writer replaces VM before deleting and reinserting the
@@ -138,9 +149,10 @@ function queuedStamp(
     && reserved === target.graphScope.ual && wm === bare(root) && swm === bare(root);
   const retry = (layer === MemoryLayer.VerifiableMemory || interrupted) && vm === newerRoot
     && (wm === undefined || wm === bare(root));
-  const direct = (pending || retry) && headVersion !== undefined && BigInt(headVersion) === newerVersion
-    && value('http://dkg.io/ontology/shareOperationId') === target.shareOperationId
+  const matchesPointers = (pending || retry)
     && ((swm ?? vm) === bare(root) || (retry && swm === undefined && wm === undefined));
+  const direct = ownsClaim && headVersion !== undefined && BigInt(headVersion) === newerVersion
+    && (matchesPointers || (namedPredecessor && newerVersion === nextVersion));
   if (direct && interrupted) return { preserve: false, archive: true, requireArchive: true };
   if (retirementOnly && (!direct || (!reserved && !published))) {
     // A working draft excludes seal retirement. A newer durable confirmation
@@ -208,11 +220,13 @@ export function withCurrentConfirmation(
     }
     await write();
   };
+  // Read-only with respect to VM. Keep the same lock order as VM writers and
+  // hold both confirmations stable until the separate named lifecycle write settles.
   if (recovery?.withStableRead && destination === canonical) {
     return recovery.withStableRead(canonical, ual, check, recovery.onBusy);
   }
-  return withMaterializationLocks([{ metaGraph: destination, ual }, { metaGraph: canonical, ual }], check,
-    { onBusy: recovery?.onBusy });
+  return withOrderedAssets([{ metaGraph: destination, ual }, { metaGraph: canonical, ual }], check,
+    (graph, id, next) => withStableVmRead(store, graph, id, next, { onBusy: recovery?.onBusy }));
 }
 
 /** Bound read-only preflight. Never abandon a write which has already started. */

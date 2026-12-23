@@ -382,6 +382,42 @@ describe('durable synchronous share: execution-fencing', () => {
     await store.close();
   });
 
+  it('fences a claim that expires after commit while waiting to stamp SWM', async () => {
+    const { store, agent, publisher } = await setup();
+    let now = Date.now(), release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const queue = new TripleStoreAsyncPromoteQueue(store, { now: () => now, leaseMs: 100, backoff: () => 0 });
+    const bound = await agent.assertion.prepareDurableShare(CG, NAME, { agentAddress: AUTHOR });
+    const job = await queue.enqueueAndClaim({ contextGraphId: CG, assertionName: NAME, entities: 'all', ...bound }, 'old');
+    const execute = (q: typeof queue, claim: typeof job) => runPromoteJob({ job: claim, queue: q,
+      workerId: claim.lease!.workerId, now: () => now, heartbeatIntervalMs: 60_000, bookkeepingRetryBudgetMs: 0,
+      log: () => undefined, runPromote: (request, executionAuthority) => executePromoteRequest(agent, request, { executionAuthority }) });
+    const promote = publisher.assertionPromote.bind(publisher);
+    let locked!: Promise<void>;
+    vi.spyOn(publisher, 'assertionPromote').mockImplementationOnce(async (...args) => {
+      const result = await promote(...args);
+      locked = (publisher as any).withAssertionLifecycleWriteLock(CG, NAME, AUTHOR, undefined, () => gate);
+      return result;
+    });
+    const stamp = vi.spyOn(agent, '_stampSwmPointer');
+    const pointer = () => store.query(`ASK { GRAPH ?g { <${lifecycle}> <http://dkg.io/ontology/swmCurrentAssertion> ?root } }`);
+    const old = execute(queue, job);
+    const reopened = new TripleStoreAsyncPromoteQueue(store, { now: () => now, leaseMs: 100, backoff: () => 0 });
+    let replacement: typeof job;
+    try {
+      await vi.waitFor(() => expect(stamp).toHaveBeenCalledOnce());
+      expect(await publisher.hasSwmShareComplete(CG, NAME, AUTHOR)).toBe(true);
+      now += 101;
+      replacement = (await reopened.claimNext('new'))!;
+      expect(replacement.jobId).toBe(job.jobId);
+    } finally { release(); await locked; }
+    expect((await old).outcome).not.toBe('succeeded');
+    expect(await pointer()).toMatchObject({ type: 'boolean', value: false });
+    expect((await execute(reopened, replacement)).outcome).toBe('succeeded');
+    expect(await pointer()).toMatchObject({ type: 'boolean', value: true });
+    await store.close();
+  });
+
   it('fences a claim that expires while waiting for the publisher lifecycle lock', async () => {
     const { store, agent, publisher, finalized } = await setup();
     let now = Date.now(), release!: () => void;

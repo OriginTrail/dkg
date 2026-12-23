@@ -13,12 +13,15 @@ export interface BoundDurableSwmPromotionParamsV1
   readonly recoveryBinding: PromoteRecoveryBinding;
 }
 
-export type AfterDurableSwmPromotionParamsV1 = BoundDurableSwmPromotionParamsV1
+export type AfterDurableSwmPromotionParamsV1 = {
+  readonly committedRoot?: string;
+  readonly authority?: import('@origintrail-official/dkg-publisher').PromoteExecutionAuthority;
+} & (BoundDurableSwmPromotionParamsV1
   | (Omit<ObserveRfc64DurableSwmPromotionParamsV1, 'shareOperationId'> & {
     readonly recoveryBinding?: undefined;
     readonly shareOperationId: string | null;
     readonly swmObservationOwner?: 'durable';
-  });
+  }));
 
 export type ConfirmedInventoryRemovalOutcomeV1 =
   | Readonly<{ status: 'applied' | 'absent'; attempts: number; headObjectDigest: string | null }>

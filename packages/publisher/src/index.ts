@@ -582,6 +582,8 @@ export { PromoteStaleAdmissionError, validatePromoteRecoveryBinding, type Promot
 export { UnfinishedBoundShareError } from './bound-share-mutation-guard.js';
 export { overlayLocallyAuthenticatedGraphKnowledgeAssetMetadataV1 } from './graph-knowledge-asset-metadata.js';
 
+export { withCatalogVmRead, withStableVmRead, alreadyCurrentDuringSigning } from './catalog-vm-read.js';
+export { readAssertionPromoteEvidence } from './assertion-promote-evidence.js';
 export { withMaterializationLocks } from './materialization-lock-group.js';
 export { readCurrentAssertionVersion } from './materialization-assertion-version.js';
 

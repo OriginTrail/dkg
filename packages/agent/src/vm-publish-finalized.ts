@@ -1,3 +1,5 @@
+import { INTERNAL_QUEUED_UPDATE_OPERATION, INTERNAL_MINT_ACK_HEAD } from './internal/vm-update-markers.js';
+import { rememberQueuedPredecessor } from './internal/staged-update-retirement.js';
 import { afterConfirmedGraphScopedVmPublishV1 } from './internal/confirmed-publish-tail.js';
 import { PUBLISH_NOT_FULL_SHARE_CODE } from '@origintrail-official/dkg-core';
 import type { DKGAgent } from './dkg-agent.js';
@@ -200,13 +202,38 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
       ),
     });
 
+    // Draining SWM removes the evidence that two operation IDs describe the
+    // same share. Pin the lifecycle claim before either mint or update can drain it.
+    let admittedShare: Parameters<typeof publisher.stampQueuedPublication>[0] | undefined;
+    if (rfc64WorkspaceHead?.shareOperationId) {
+      if (String(rfc64WorkspaceHead.assertionVersion) !== String(graphScope.assertionVersion))
+        throw Object.assign(new Error('The staged share version changed before synchronous publication'), { code: 'PUBLISH_INTENT_STALE' });
+      const target = { contextGraphId, agentAddress, name, subGraphName: opts?.subGraphName,
+        graphScope, shareOperationId: rfc64WorkspaceHead.shareOperationId };
+      await publisher.withCurrentPublishedShare(target, async alias => {
+        admittedShare = alias ? { ...target, shareOperationId: alias } : target;
+      });
+      if (!admittedShare) throw Object.assign(new Error('The staged share changed before synchronous publication'), { code: 'PUBLISH_INTENT_STALE' });
+    }
+
     let result: PublishResult;
     if (operationPlan.kind === 'update') {
     result = await executeSealedKnowledgeAssetVmUpdate({
       host: this, publisher, seal, packedKaId, contextGraphId,
       publicQuads: canonicalSwmQuads, privateQuads: canonicalPrivateQuads,
       privateRoot: privateMerkleRoot, scope: graphScope,
-      updateOptions: { operationCtx: opts?.operationCtx, onPhase: opts?.onPhase, subGraphName: opts?.subGraphName },
+      updateOptions: {
+        operationCtx: opts?.operationCtx, onPhase: opts?.onPhase, subGraphName: opts?.subGraphName,
+        // Use the same immutable snapshot on every attempt. Re-staging with a
+        // fresh operation ID would orphan the named claim on a pre-submit error.
+        ...(rfc64WorkspaceHead ? {
+          [INTERNAL_QUEUED_UPDATE_OPERATION]: {
+            shareOperationId: rfc64WorkspaceHead.shareOperationId,
+            publisherPeerId: rfc64WorkspaceHead.publisherPeerId,
+            workspaceAccess: rfc64WorkspaceHead.access,
+          },
+        } : {}),
+      },
     });
 
       // #1099: the update primitive (`publisher.update`) has no SWM-drain of
@@ -273,6 +300,17 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
             // where it is never submitted.
             reservedKaId: recoveredReservedKaId ?? 0n,
           },
+          ...(rfc64WorkspaceHead ? {
+            [INTERNAL_MINT_ACK_HEAD]: {
+              shareOperationId: rfc64WorkspaceHead.shareOperationId,
+              publisherPeerId: rfc64WorkspaceHead.publisherPeerId,
+              kaUal: graphScope.ual,
+              assertionVersion: String(graphScope.assertionVersion),
+              expectedAccessKind: rfc64WorkspaceHead.access.kind,
+              accessPolicy: rfc64WorkspaceHead.access.accessPolicy,
+              allowedPeers: [...rfc64WorkspaceHead.access.allowedPeers],
+            },
+          } : {}),
           publisherOverride: publisher,
         },
       );
@@ -298,17 +336,39 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
       }
     }
 
-    // OT-RFC-43 A2 (decision 2) — stamp the VM pointer on the lifecycle URN
-    // together with update lineage and WM convergence.
+    // A delayed gossip tail can leave an older explicit SWM root in place.
+    // Confirm the exact version under the same lifecycle and VM locks as queued stamps.
+    const confirmedShare = result.status === 'confirmed' ? admittedShare : undefined;
+    // Confirmation consumes the admitted share even if the next metadata read
+    // fails. The independent clear rechecks operation ownership under lock.
+    let clearConfirmedMarker = !!confirmedShare;
     if (result.status === 'confirmed' || result.status === 'tentative') {
       try {
-        await this.publishedNamedKaVmLifecycleWriter({
+        const stamp = {
           contextGraphId, agentAddress, name, subGraphName: opts?.subGraphName,
           publishedUal: result.ual || undefined, merkleRoot: newMerkleHexBare,
           priorAssertion: operationPlan.kind === 'update' ? operationPlan.vmCurrentAssertion : undefined,
-          // Tentative results do not yet own a durable VM graph.
           packedKaId: result.status === 'confirmed' && result.onChainResult ? packedKaId : undefined,
-        });
+        };
+        if (confirmedShare) {
+          await publisher.stampQueuedPublication(confirmedShare, newMerkleHexBare, stamp.priorAssertion,
+            async (preserveDraft, newerRoot, inheritedRoots, retirement) => {
+              // Transfer ownership before any fallible retirement work.
+              if (retirement === 'retire' || retirement === 'defer') clearConfirmedMarker = false;
+              if (retirement === 'defer') {
+                await rememberQueuedPredecessor(this.store, {
+                  target: confirmedShare, root: newMerkleHexBare, prior: stamp.priorAssertion, publishedUal: result.ual,
+                });
+              }
+              // A successful return authorizes retirement. Always persist the
+              // root admitted by the locked version check before returning.
+              await this.publishedNamedKaVmLifecycleWriter({
+                ...stamp, merkleRoot: newerRoot ?? newMerkleHexBare,
+                preserveDraft, inheritedRoots, consumeSwmPointer: !preserveDraft,
+                retireOvertakenShare: retirement === 'retire',
+              });
+            });
+        } else await this.publishedNamedKaVmLifecycleWriter(stamp);
       } catch (err) {
         this.log.warn(
           opts?.operationCtx ?? createOperationContext('publishFromSWM'),
@@ -328,7 +388,10 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     // re-sets the marker via assertionPromote). Covers BOTH MINT and UPDATE.
     if (result.status === 'confirmed') {
       try {
-        await publisher.clearSwmShareComplete(contextGraphId, name, agentAddress, opts?.subGraphName);
+        if (confirmedShare) {
+          if (clearConfirmedMarker) await publisher.clearConfirmedShareMarker(confirmedShare);
+        }
+        else await publisher.clearSwmShareComplete(contextGraphId, name, agentAddress, opts?.subGraphName);
       } catch (err) {
         this.log.warn(
           opts?.operationCtx ?? createOperationContext('publishFromSWM'),

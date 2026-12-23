@@ -70,3 +70,21 @@ export async function incompleteNamedKaLifecycleOwner(
   if (request.shareOperationId !== undefined && operation !== undefined && operation !== request.shareOperationId) return refuse('a different share owns this lifecycle');
   return candidate.author;
 }
+
+/** History fills a missing SWM pointer from VM. During a delayed promotion,
+ * only the exact consumed share can retire that inherited value. */
+export async function ownsUnstampedShare(
+  store: TripleStore, request: KnowledgeAssetVmPublishRequest, author: string,
+): Promise<boolean> {
+  const candidates = await readAssertionLifecycleCandidates(
+    store, request.contextGraphId, author, request.name, request.subGraphName,
+  );
+  if (candidates.length !== 1 || candidates[0]!.author !== author) return false;
+  const { literal } = lifecycleFields(candidates[0]!.record.bindings, reason => {
+    throw Object.assign(new Error(reason), { code: 'KA_VM_RECOVERY_INCONSISTENT' });
+  });
+  return !!request.kaUal && literal('reservedUal') === request.kaUal
+    && literal('memoryLayer') === MemoryLayer.SharedWorkingMemory
+    && literal('shareOperationId') === request.shareOperationId
+    && literal('swmCurrentAssertion') === undefined;
+}

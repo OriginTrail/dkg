@@ -15,7 +15,7 @@ export type { PublisherAssertionPromoteOptions } from './assertion-promote-types
 import { tryCreateShareCompletionEvidence } from './share-completion-evidence.js';
 import { preparePromoteRecoveryBinding, assertPromoteRecoveryBinding, type PromoteRecoveryAdmission } from './promote-recovery-binding.js';
 import { throwIfCatalogFloorAuthorityUnavailable } from './catalog-floor-authority-error.js';
-import { readAssertionLifecycleRecord, resolveAssertionReadAuthor, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
+import { preserveCommittedSwm, readAssertionLifecycleRecord, resolveAssertionReadAuthor, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { readAssertionLifecycleSubjects } from './assertion-lifecycle-subjects.js';
 import { assertExpectedKaSlotMatchesLifecycle, assertExpectedKaSlotMatchesAllocation } from './assertion-reserved-slot.js';
 import { assertKaSlotOwnershipAvailable, assertionAllocationLockKey } from './assertion-ka-slot-ownership.js';
@@ -6319,16 +6319,16 @@ export class DKGPublisher implements Publisher {
       if (retirementOnly && !headVersion && planned !== 'obsolete') return;
       outcome = planned;
       if (!decision) return;
-      if (decision.stagedSuccessor) return write(true, undefined, decision.inherited, 'defer');
-      if (decision.inherited) return write(true, newerRoot, decision.inherited);
-      if (!newerRoot) return write(decision.preserve);
-      if (!decision.archive) return write(decision.preserve, newerRoot);
-      // A direct update carries its own update attestation, not a named seal.
-      // Keep the old signed record for recovery without freezing a fresh draft.
+      if (decision.stagedSuccessor && decision.preserve) return write(true, undefined, decision.inherited, 'defer');
+      if (!decision.stagedSuccessor && decision.inherited) return write(true, newerRoot, decision.inherited);
+      if (!decision.stagedSuccessor && !newerRoot) return write(decision.preserve);
+      if (newerRoot && !decision.archive) return write(decision.preserve, newerRoot);
+      // Only the predecessor's signed record can authorize consuming the named share.
       const subject = contextGraphAssertionUri(contextGraphId, agentAddress, name, subGraphName);
       const archived = this.assertionRecoverySealSubject(contextGraphId, name, agentAddress, subGraphName);
       const active = await preflight(recovery, async () => retirementSeal(this.store, target, root, subject, archived,
         await this.loadAssertionSeals(contextGraphId, name, agentAddress, subGraphName), !!recovery || !!retirementOnly, decision.requireArchive));
+      if (decision.stagedSuccessor) return write(!active || active === 'archived-only', undefined, decision.inherited, 'defer');
       if (!active || active === 'archived-only') {
         if (!active || !stamped) outcome = undefined;
         return recovery || retirementOnly ? undefined : write(true, newerRoot);
@@ -6909,7 +6909,7 @@ export class DKGPublisher implements Publisher {
           subGraphName,
         )
       ) {
-        return { kind: 'mutable' };
+        return { kind: 'mutable', committedSwmRoot: ethers.hexlify(seal.merkleRoot).slice(2) };
       }
     }
     return { kind: 'blocked', error: recoveryError };
@@ -7944,9 +7944,10 @@ export class DKGPublisher implements Publisher {
   ): Promise<AssertionPullFromResult> {
     const subGraphName = opts?.subGraphName;
     await this.ensureSubGraphRegistered(contextGraphId, subGraphName);
+    const state = await this.inspectAssertionPromoteState(contextGraphId, name, agentAddress, subGraphName);
     const source = await resolveAssertionPullSource({
       contextGraphId, name, agentAddress, subGraphName, sourceLayer, recoverExact: opts?.recoverExact,
-      state: await this.inspectAssertionPromoteState(contextGraphId, name, agentAddress, subGraphName),
+      state,
       loadSeals: () => this.loadAssertionSeals(contextGraphId, name, agentAddress, subGraphName),
       verifyRecovery: (operationId) => this.verifyPullRecoverySeal(contextGraphId, name, agentAddress, operationId, subGraphName),
       readPublicQuads: (graph) => this.assertionScopedQuads(graph),
@@ -7987,13 +7988,7 @@ export class DKGPublisher implements Publisher {
     // draft seal. Finalization must see no active seal so a sanctioned edit can
     // create the next assertion version, while pull/discard recovery can still
     // verify the last durable SWM/VM copy after a crash.
-    await this.archiveAssertionSeal(
-      contextGraphId,
-      name,
-      agentAddress,
-      selectedSeal,
-      subGraphName,
-    );
+    await this.archiveAssertionSeal(contextGraphId, name, agentAddress, selectedSeal, subGraphName);
     await this.clearActiveAssertionSeal(contextGraphId, name, agentAddress, subGraphName);
 
     // The complete source has been validated. Only now is replace allowed to
@@ -8007,7 +8002,11 @@ export class DKGPublisher implements Publisher {
         subGraphName,
       );
     }
-    await this.assertionCreateUnlocked(contextGraphId, name, agentAddress, subGraphName);
+    // Gossip may still be pending. Reopen with the committed SWM head, never an older fallback source.
+    const swmRoot = state.kind === 'mutable' ? state.committedSwmRoot
+      : state.kind === 'swm-seal-unavailable' && sourceLayer === 'swm' ? ethers.hexlify(selectedSeal.seal.merkleRoot).slice(2) : undefined;
+    const lifecycle = await readAssertionLifecycleRecord(this.store, contextGraphId, agentAddress, name, subGraphName);
+    await this.assertionCreateUnlocked(contextGraphId, name, agentAddress, subGraphName, { lifecycle: preserveCommittedSwm(lifecycle, swmRoot) });
     // The source was already canonicalized and seal-verified. Re-materialize it
     // through the internal exact-graph primitive: public assertionWrite rightly
     // rejects protocol-owned c14n skolem IRIs as user input.
