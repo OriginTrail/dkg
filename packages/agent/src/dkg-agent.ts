@@ -1040,9 +1040,7 @@ export class DKGAgent extends DKGAgentBase {
           // policy snapshots on its first asynchronous pass. Re-enter the
           // idempotent projection boundary after acceptance so restart repair
           // sees the now-authorized lanes and durable author inventories.
-          this.startRfc64SwmCatalogProjectionSupervisorV1(
-            createOperationContext('system'),
-          );
+          projectionOwner.refresh(createOperationContext('system'));
         },
         connectToPeerId: (peerId, options) => this.connectToPeerId(peerId, options),
         queueRecoveryPlan: (plan, onError, delayMs) => this.queueRfc64CatalogRecoveryPlanV1(plan, onError, delayMs),
@@ -1082,8 +1080,8 @@ export class DKGAgent extends DKGAgentBase {
           if (this.rfc64PersistenceV1 === undefined) throw new CatalogRepairConditionErrorV1('persistence_unavailable', 'Private placement failure persistence is unavailable');
           this.rfc64PersistenceV1.finalizedPrivatePlacementRepairs.writeFailures(entries);
         },
-        repairFinalizedPrivatePlacement: async (repair, placement) => {
-          await this.repairObservedRfc64FinalizedPrivateCatalogPlacementV1(repair, placement); },
+        repairFinalizedPrivatePlacement: (repair, placement) =>
+          this.repairObservedRfc64FinalizedPrivateCatalogPlacementV1(repair, placement),
         reconcile: (params) => this.reconcileRfc64PublicCatalogFromSwmInventoryV1(params),
         readAppliedCatalogHead: (scope, author) => this.rfc64PersistenceV1?.inventory.readAppliedCatalogHeadV1(scope, author),
         warn: (ctx, message) => this.log.warn(ctx, message),
@@ -1171,7 +1169,8 @@ export class DKGAgent extends DKGAgentBase {
         close: () => this.closeRfc64PublicCatalogMutationPersistenceV1(),
       },
       publicCatalog: this.rfc64PublicCatalogOwnerV1,
-      workloads: [bootstrapOwner, projectionOwner, this.createRfc64OwedShareInventoryOwnerV1(resolveCatalogPartition), this.createReadGraphWorkloadV1()],
+      workloads: [bootstrapOwner, projectionOwner,
+        this.createRfc64OwedShareInventoryOwnerV1(resolveCatalogPartition), this.createReadGraphWorkloadV1()],
     });
   }
 

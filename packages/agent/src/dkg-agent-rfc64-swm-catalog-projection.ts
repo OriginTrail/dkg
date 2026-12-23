@@ -1,3 +1,4 @@
+import { InventoryAdmissionClosedV1 } from './rfc64/swm-inventory-shadow-runtime-v1.js';
 import type { CatalogLaneV1, CatalogAuthoringLaneDecisionV1 } from './internal/catalog-lane-types.js';
 import { catalogAuthoringApplicability } from './internal/catalog-authoring-applicability.js';
 import { SwmCatalogAuthorityNotReady } from './internal/swm-inventory-write.js';
@@ -221,7 +222,9 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
     this: DKGAgent,
     repair: Readonly<Rfc64FinalizedPrivatePlacementRepairV1>,
   ): Promise<'repaired' | 'already-complete'> {
-    return this.repairObservedRfc64FinalizedPrivateCatalogPlacementV1(repair, INERT_CATALOG_PLACEMENT_ATTEMPT_V1);
+    const result = this.repairObservedRfc64FinalizedPrivateCatalogPlacementV1(repair, INERT_CATALOG_PLACEMENT_ATTEMPT_V1);
+    if (result.kind === 'refused') throw new InventoryAdmissionClosedV1();
+    return result.completion;
   }
 
   /**
@@ -302,7 +305,10 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
 
   /** Current authority, action and scope shared by repair admission and execution. */
   protected resolveRfc64FinalizedPlacementAuthorityV1(this: DKGAgent, contextGraphId: string) {
-    return this.resolveRfc64CatalogAuthoringLaneDecisionV1(contextGraphId, null);
+    const authority = this.resolveRfc64CatalogAuthoringLaneDecisionV1(contextGraphId, null);
+    return authority.status === 'suspended'
+      ? Object.freeze({ status: 'unavailable' as const, error: new SwmCatalogAuthorityNotReady('authority-refresh') })
+      : authority;
   }
 
   protected resolveRfc64FinalizedPlacementDecisionV1(this: DKGAgent, repair: Readonly<Rfc64FinalizedPrivatePlacementRepairV1>) {
@@ -341,7 +347,7 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
       contextGraphId,
       subGraphName,
     );
-    if (decision.status === 'inactive') return null;
+    if (decision.status === 'inactive' || decision.status === 'suspended') return null;
     if (decision.status === 'unavailable') throw decision.error;
     return decision.lane;
   }
@@ -592,11 +598,17 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
     this: DKGAgent,
     contextGraphId: string,
     subGraphName: string | null | undefined,
-  ): Rfc64CatalogAuthoringLaneDecisionV1 {
+  ): Rfc64CatalogAuthoringLaneDecisionV1 | Readonly<{ status: 'suspended' }> {
     const applicability = catalogAuthoringApplicability({ authority: this.resolveRfc64CatalogReceiverAuthorityV1(contextGraphId),
       config: this.config, service: this.rfc64PublicCatalogServiceV1 }, contextGraphId, subGraphName);
     if (applicability.status === 'excluded') return Object.freeze({ status: 'inactive' });
     if (applicability.status === 'unavailable') return applicability;
+    // Keep placement repair parked across a refresh. An owed share instead
+    // stays dormant until authority acceptance wakes its inventory observer.
+    if ('suspensionReason' in applicability.authority
+      && applicability.authority.suspensionReason === 'authority-refresh') {
+      return Object.freeze({ status: 'suspended' });
+    }
     if (!applicability.authority.authoringAllowed) return Object.freeze({ status: 'inactive' });
     const authoringPolicy = this.config.rfc64CatalogAuthoringPolicy;
     const exactControl = authoringPolicy?.byContextGraph[contextGraphId];
