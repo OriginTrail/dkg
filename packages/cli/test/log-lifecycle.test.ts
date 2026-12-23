@@ -49,6 +49,23 @@ describe('startupFailureCleanup', () => {
       .resolves.toBe('[startup] Failed: no route; caused by: EHOSTUNREACH');
   });
 
+  it('names only the host of an RPC endpoint in a cause, never the key in its URL', async () => {
+    // The chain adapter keeps the key out of its own message and leaves the original error as the cause.
+    const response = Object.assign(
+      new Error('server response 401 (requestUrl="https://user:PASSWORD@rpc.example/v2/API-KEY", code=SERVER_ERROR)'),
+      { code: 'SERVER_ERROR' },
+    );
+    const failed = new Error('all RPC endpoints failed (rpc.example)', {
+      cause: new Error('wss://rpc.example/ws/API-KEY did not answer', { cause: response }),
+    });
+    await expect(startupFailureLine(failed)).resolves.toBe(
+      '[startup] Failed: all RPC endpoints failed (rpc.example); caused by: rpc.example did not answer; '
+        + 'caused by: server response 401 (requestUrl="rpc.example", code=SERVER_ERROR)',
+    );
+    await expect(startupFailureLine(new Error('no answer', { cause: 'https://rpc.example/v2/API-KEY' })))
+      .resolves.toBe('[startup] Failed: no answer; caused by: rpc.example');
+  });
+
   it('keeps a failure without a cause as it was, and ends on a cause that points back', async () => {
     await expect(startupFailureLine(new Error('no network config'))).resolves.toBe('[startup] Failed: no network config');
     await expect(startupFailureLine('plain text')).resolves.toBe('[startup] Failed: plain text');

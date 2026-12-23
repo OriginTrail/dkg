@@ -1,3 +1,4 @@
+import { hostOnlyRpcText } from '@origintrail-official/dkg-chain';
 import { Logger } from '@origintrail-official/dkg-core';
 import type { ActiveLogExporterMode } from '../telemetry-config.js';
 import {
@@ -157,7 +158,11 @@ export function startDaemonLogController(opts: {
   };
 }
 
-/** An error's message, followed by those of the errors that caused it. */
+/**
+ * An error's message, followed by those of the errors that caused it. The chain
+ * adapter keeps RPC keys out of its own messages, but not out of the errors it
+ * gives as the cause, so those name only the host of a URL.
+ */
 function describeWithCauses(error: unknown): string {
   const messages: string[] = [];
   const seen = new Set<unknown>();
@@ -165,9 +170,10 @@ function describeWithCauses(error: unknown): string {
   do {
     seen.add(current);
     // Node leaves the message of some errors empty (a refused connection to several addresses) and sets only the code.
-    messages.push(current instanceof Error
+    const message = current instanceof Error
       ? current.message || (current as NodeJS.ErrnoException).code || current.name
-      : String(current));
+      : String(current);
+    messages.push(messages.length === 0 ? message : hostOnlyRpcText(message));
     current = current instanceof Error ? current.cause : undefined;
   } while (current !== undefined && !seen.has(current));
   return messages.join('; caused by: ');
