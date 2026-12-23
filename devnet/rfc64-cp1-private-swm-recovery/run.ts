@@ -33,12 +33,12 @@ import {
 import {
   Gate2AgentChild,
   type Gate2AgentEvent,
+  type Gate2ReadyEvent,
 } from '../rfc64-gate2-multi-asset-completeness/agent-child.js';
 import {
   consumeGate2RuntimeLaunchReceiptV1,
 } from '../rfc64-gate2-multi-asset-completeness/runtime-provenance.ts';
 import {
-  assertGate2HarnessReadyV1,
   assertGate2HarnessSourceStateV1,
   connectGate2HarnessAgentsV1,
   createGate2TwoAgentDataDirsV1,
@@ -96,6 +96,7 @@ async function execute(): Promise<void> {
   let operationFailed = true;
   try {
     const author = spawnGate2HarnessAgentV1({
+      finalizedMode: { kind: 'off' },
       role: 'author',
       catalogLocalAgentAddress: OWNER,
       dataDir: dataDirs.author,
@@ -105,6 +106,7 @@ async function execute(): Promise<void> {
       sourceCommit: head,
     });
     const receiver = spawnGate2HarnessAgentV1({
+      finalizedMode: { kind: 'off' },
       role: 'receiver',
       catalogLocalAgentAddress: RECEIVER,
       dataDir: dataDirs.receiver,
@@ -114,15 +116,13 @@ async function execute(): Promise<void> {
       sourceCommit: head,
     });
     const [authorReady, receiverReady] = await Promise.all([
-      author.waitFor('ready'),
-      receiver.waitFor('ready'),
+      author.waitForReady(),
+      receiver.waitForReady(),
     ]);
-    assertGate2HarnessReadyV1(authorReady, 'author', launch.manifest.manifestDigest);
-    assertGate2HarnessReadyV1(receiverReady, 'receiver', launch.manifest.manifestDigest);
     requireCapabilities(authorReady, 'author');
     requireCapabilities(receiverReady, 'receiver');
-    const authorPeerId = requiredString(authorReady.peerId, 'author peer ID');
-    const receiverPeerId = requiredString(receiverReady.peerId, 'receiver peer ID');
+    const authorPeerId = authorReady.peerId;
+    const receiverPeerId = receiverReady.peerId;
     if (authorPeerId === receiverPeerId) throw new Error('private canary peer IDs are equal');
     await connectGate2HarnessAgentsV1(author, receiver, authorReady, receiverReady, 'cp1-private');
 
@@ -448,15 +448,15 @@ function stagedHead(value: Record<string, unknown>, label: string): Record<strin
   };
 }
 
-function requireCapabilities(event: Gate2AgentEvent, role: string): void {
-  const capabilities = record(event.capabilities, `${role} capabilities`);
+function requireCapabilities(event: Gate2ReadyEvent, role: string): void {
+  const { capabilities } = event;
   for (const name of [
     'acceptPolicySnapshot',
     'announce',
     'exactInventoryReadback',
     'publishPolicyBoundExactSetSuccessor',
     'publishPolicyBoundGenesis',
-  ]) exact(capabilities[name], true, `${role} capability ${name}`);
+  ] as const) exact(capabilities[name], true, `${role} capability ${name}`);
 }
 
 function output(event: Gate2AgentEvent, label: string): Record<string, unknown> {

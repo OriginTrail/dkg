@@ -22,22 +22,44 @@ import {
   CONTEXT_GRAPH_STORAGE_REFRESH_INTERVAL_MS,
   ContextGraphStorageDiscovery,
   createInMemoryContextGraphStorageDiscoveryStore,
+  disputedFacts,
   mergeOnChainContextGraphFacts,
   onChainContextGraphFactsFromObservation,
   onChainContextGraphIdentityDiffers,
+  detachedAnchors, storageSlotAdmission,
   sameOnChainContextGraphFacts,
   type ContextGraphStorageDiscoveryApplyResult,
   type ObservedOnChainContextGraphFacts,
   type OnChainContextGraphFacts,
   type OnChainContextGraphObservation,
 } from './context-graph-storage-discovery.js';
+import { refutesObservedBinding } from './context-graph-claim-proof.js';
+import { compareSavedAnchor, proveContextGraphReplacement } from './context-graph-replacement-proof.js';
+import { resetObservedSubscription } from './context-graph-subscription-policy.js';
+import { resetReplacedGraphProgress } from './vm-reconcile-cursor-reset.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
+import type { ContextGraphSub } from './dkg-agent-types.js';
 import type { DKGAgent } from './dkg-agent.js';
 
 /** Where an on-chain observation came from. */
 export type OnChainContextGraphObservationSource = 'event' | 'storage' | 'checkpoint';
 
+interface ObservationOptions {
+  source: OnChainContextGraphObservationSource;
+  ctx?: OperationContext;
+  signal?: AbortSignal;
+}
+
 export class ContextGraphChainObservationMethods extends DKGAgentBase {
+  // Subscription storage can be restored before the discovery checkpoint.
+  hasRefutedSubscription(this: DKGAgent, incoming: ObservedOnChainContextGraphFacts): boolean {
+    const previous = this.onChainContextGraphFacts.get(incoming.onChainId);
+    for (const [id, row] of this.subscribedContextGraphs) {
+      if (refutesObservedBinding(id, row, incoming, previous?.nameHash, key => this.isWireIdKeyedSubscription(key))) return true;
+    }
+    return false;
+  }
+
   /**
    * Whether a ContextGraphNameRegistry is bound in the Hub. The registry is
    * archived and neither mainnet registers it, so its `NameClaimed` scans find
@@ -162,10 +184,71 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
         maxIds,
         ...(signal ? { signal } : {}),
       }),
-      apply: (record, origin) => this.applyOnChainContextGraphObservation(record, {
-        source: origin === 'checkpoint' ? 'checkpoint' : 'storage',
-        ctx,
-      }),
+      apply: async (record, ...[origin, anchor]) => {
+        const source = origin === 'checkpoint' ? 'checkpoint' : 'storage';
+        const options = { source, ctx, signal: anchor?.signal } as const;
+        if (origin === 'checkpoint' && record.forkFenced) this.contextGraphForks.set(record.contextGraphId, Symbol());
+        const previous = this.onChainContextGraphFacts.get(record.contextGraphId);
+        // A failover may show a competing identity at any height. Both
+        // memory and disk matter after a failed checkpoint save.
+        const incoming = onChainContextGraphFactsFromObservation(record);
+        if (!anchor) return this.applyObservedGraphFacts(incoming, options, 'merge');
+        const admission = !previous && this.hasRefutedSubscription(incoming)
+          ? 'conflict' : storageSlotAdmission(previous, incoming, anchor);
+        if (admission === 'merge') return this.applyObservedGraphFacts(incoming, options, 'merge');
+        const unchanged = () => this.onChainContextGraphFacts.get(record.contextGraphId) === previous;
+        const saved = anchor.saved ?? (previous && detachedAnchors.get(previous));
+        // A range-only RPC can withdraw a competing row. It cannot authorize
+        // even a change in active status or advance the disputed checkpoint.
+        const original = anchor.pending && saved && previous && sameOnChainContextGraphFacts(previous, incoming)
+          && sameOnChainContextGraphFacts(onChainContextGraphFactsFromObservation(saved), incoming);
+        const exactAnchor = saved && record.observedAtHash === saved.observedAtHash
+          && record.observedAtBlock === saved.observedAtBlock;
+        if (original && saved && !saved.forkFenced && !chain.readContextGraphBlockHash
+          && !chain.readCanonicalContextGraphStorageEntry && !chain.isReceiptBlockFinalAndCanonical
+          && (exactAnchor || record.observedAtBlock > saved.observedAtBlock)) {
+          return { isNew: false, changed: false, checkpoint: 'retain' };
+        }
+        if (original && exactAnchor && saved?.observedAtHash
+          && await chain.isReceiptBlockFinalAndCanonical?.({
+            blockNumber: saved.observedAtBlock, blockHash: saved.observedAtHash,
+          }, { signal: anchor.signal })) {
+          anchor.signal?.throwIfAborted();
+          if (unchanged()) return { isNew: false, changed: false, checkpoint: 'verified' };
+        }
+        if (anchor.pending && admission === 'verify' && !chain.readContextGraphBlockHash)
+          return { isNew: false, changed: false, checkpoint: 'skip' };
+        const continuity = admission === 'verify' && saved
+          ? await compareSavedAnchor(chain, saved, record.observedAtBlock, anchor.blockHash, anchor.hashes, anchor.signal)
+          : 'replaced';
+        if (continuity === 'unknown' && chain.readContextGraphBlockHash)
+          return { isNew: false, changed: false, checkpoint: 'retry' };
+        if (continuity === 'unknown' || !unchanged()
+          || (continuity === 'same' && saved && saved.observedAtBlock > record.observedAtBlock)) {
+          return { isNew: false, changed: false, checkpoint: 'skip' };
+        }
+        if (continuity === 'replaced') await anchor.requireProof();
+        // Ancestry authenticates the anchor, not the number-based range
+        // reads. Keep the original unchanged or verify the full row by hash.
+        if (continuity === 'same' && original && !saved?.forkFenced)
+          return { isNew: false, changed: false, checkpoint: 'retain' };
+        if (continuity === 'replaced' || saved?.forkFenced || anchor.pending) {
+          const checkpoint = await proveContextGraphReplacement(chain, record, anchor.blockHash, anchor.signal);
+          anchor.signal?.throwIfAborted();
+          if (checkpoint !== 'replace') return { isNew: false, changed: false,
+            checkpoint: continuity === 'replaced' ? checkpoint : checkpoint === 'defer' ? 'retry' : 'skip' };
+        }
+        if (continuity === 'same') {
+          if (!unchanged()) return { isNew: false, changed: false, checkpoint: 'skip' };
+          return { ...this.applyObservedGraphFacts(incoming, options, 'merge'), checkpoint: 'verified' };
+        }
+        if (!unchanged()) return { isNew: false, changed: false, checkpoint: 'defer' };
+        return await resetReplacedGraphProgress({
+          agent: this, config: this.config, rows: this.subscribedContextGraphs, deploymentId: this.chain.deploymentId,
+          incoming, previous, current: () => !anchor.signal?.aborted && unchanged(),
+          install: resets => this.applyObservedGraphFacts(incoming, options, resets),
+        }) ?? { isNew: false, changed: false, checkpoint: 'defer' };
+      },
       log: (message) => this.log.warn(ctx, message),
     });
     return this.contextGraphStorageDiscovery;
@@ -182,25 +265,82 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
   applyOnChainContextGraphObservation(
     this: DKGAgent,
     observation: OnChainContextGraphObservation,
-    options: {
-      source: OnChainContextGraphObservationSource;
-      ctx?: OperationContext;
-      signal?: AbortSignal;
-    },
+    options: ObservationOptions,
+  ): ContextGraphStorageDiscoveryApplyResult {
+    return this.applyObservedGraphFacts(onChainContextGraphFactsFromObservation(observation), options, 'merge');
+  }
+
+  private applyObservedGraphFacts(
+    this: DKGAgent,
+    incoming: ObservedOnChainContextGraphFacts,
+    options: ObservationOptions,
+    decision: 'merge' | ReadonlyMap<string, ContextGraphSub>,
   ): ContextGraphStorageDiscoveryApplyResult {
     options.signal?.throwIfAborted();
     const ctx = options.ctx ?? createOperationContext('system');
-    const incoming = onChainContextGraphFactsFromObservation(observation);
     const previous = this.onChainContextGraphFacts.get(incoming.onChainId);
-    if (!this.admitOnChainContextGraphIdentity(previous, incoming, ctx)) {
+    const replacedFork = decision !== 'merge';
+    // A buffered creation event from a retired fork can have a higher
+    // height than its canonical replacement. Only storage can supersede it.
+    if (options.source === 'event' && this.contextGraphForks.has(incoming.onChainId)) {
+      // Creation logs can omit the timestamp and share the replacement's
+      // name and access policy. They cannot authenticate a fork transition.
       return { isNew: false, changed: false };
+    }
+    const refuted = (id: string, row: ContextGraphSub) =>
+      refutesObservedBinding(id, row, incoming, previous?.nameHash, key => this.isWireIdKeyedSubscription(key));
+    if (options.source === 'event' && ((previous && onChainContextGraphIdentityDiffers(previous, incoming))
+      || [...this.subscribedContextGraphs].some(([id, row]) => refuted(id, row)))) {
+      // A live log is only a hint. A conflicting saved identity must go
+      // through the same serialized, hash-pinned reset as a storage scan.
+      this.chainPoller?.retireInitialContextGraph(incoming.onChainId, false);
+      if (!this.workLifetime.closed && this.getContextGraphStorageDiscovery()) {
+        // Share a physical read with SDK lookups. Only the wait is bounded
+        // here. The agent lifetime owns cancellation and drain of the read.
+        void this.readContextGraphStorageIdOnDemand(incoming.onChainId, { wait: 'background' });
+      }
+      return { isNew: false, changed: false };
+    }
+    if (!this.admitOnChainContextGraphIdentity(previous, incoming, ctx, replacedFork)) {
+      return { isNew: false, changed: false };
+    }
+    if (replacedFork) {
+      this.contextGraphForks.set(incoming.onChainId, Symbol());
+      this.chainPoller?.retireInitialContextGraph(incoming.onChainId, false);
+      // Install the exact saved reset even when identical creation fields
+      // on a competing block would make a normal observation a no-op.
+      for (const [id, reset] of decision) {
+        // Admission may just have retired the old hash-only placeholder.
+        if (this.subscribedContextGraphs.has(id)) this.setContextGraphSubscription(id, reset, { persist: false });
+      }
+    } else if (previous && onChainContextGraphIdentityDiffers(previous, incoming)) {
+      this.chainPoller?.retireInitialContextGraph(incoming.onChainId, options.source === 'event');
+      // Even an unchanged numeric id and commitment can name a new
+      // creation. Retire old cursor objects and persist the reset through
+      // the canonical setter so in-flight work cannot advance the new row.
+      for (const [id, row] of this.subscribedContextGraphs) {
+        if (row.onChainId !== incoming.onChainId) continue;
+        // Unbinding below also resets progress. Issue just one queued
+        // write for a refuted row so the two changes cannot diverge.
+        if (refuted(id, row)) continue;
+        resetObservedSubscription(this, this.config.contextGraphSubscriptionStore, id, row, false,
+          error => this.log.warn(ctx, 'Failed to reset dormant subscription ' + id + ': ' + String(error)));
+      }
     }
     // The chain now says what this id commits: drop any binding it refutes
     // (ontology claims bound unchecked by older versions, persisted by Cores),
     // before it can make the id look known or answer a reverse lookup, and
     // repair a subscription keyed by this hash that never recorded it.
-    if (incoming.nameHash !== null) {
-      const cleared = this.clearRefutedOnChainContextGraphBindings(incoming.onChainId, incoming.nameHash);
+    // An opt-out supersedes a known name. By itself it cannot refute a
+    // legacy ontology claim that never carried a commitment.
+    if (!replacedFork && incoming.nameHash === null) {
+      for (const [localId, row] of this.subscribedContextGraphs) {
+        if (refuted(localId, row)) {
+          this.unbindSubscriptionOnChainId(localId, 'chain');
+        }
+      }
+    } else if (incoming.nameHash != null) {
+      const cleared = replacedFork ? [] : this.clearRefutedOnChainContextGraphBindings(incoming.onChainId, incoming.nameHash);
       if (cleared.length > 0) {
         this.log.info(
           ctx,
@@ -221,10 +361,9 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
         this.nudgeOnChainContextGraphHostMode(incoming, localId, ctx, options.signal);
       }
     }
-    return {
-      isNew: !knownBefore,
-      changed: this.recordOnChainContextGraphFacts(previous, incoming),
-    };
+    const changed = this.recordOnChainContextGraphFacts(replacedFork ? undefined : previous, incoming);
+    if (options.source === 'event') this.chainPoller?.recordAdmittedContextGraph(incoming, options.signal);
+    return { isNew: !knownBefore, changed, checkpoint: replacedFork ? 'replace' : 'merge' };
   }
 
   /**
@@ -239,9 +378,10 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
     previous: OnChainContextGraphFacts | undefined,
     incoming: ObservedOnChainContextGraphFacts,
     ctx: OperationContext,
+    confirmed = false,
   ): boolean {
     if (previous === undefined || !onChainContextGraphIdentityDiffers(previous, incoming)) return true;
-    if (previous.observedAtBlock > incoming.observedAtBlock) return false;
+    if (!confirmed && previous.observedAtBlock > incoming.observedAtBlock) return false;
     this.retireStaleOnChainContextGraphPlaceholder(previous, ctx);
     return true;
   }
@@ -279,7 +419,7 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
   ): string | null {
     const { onChainId, nameHash } = incoming;
     let localId: string | null = null;
-    if (nameHash !== null) {
+    if (nameHash != null) {
       // The live event keeps the canonical setter call it always made (a write
       // site for the row's onChainHash). Enumeration and hydration skip it when
       // the row is already bound, so passes do not re-persist every row.
@@ -340,7 +480,7 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
     signal: AbortSignal | undefined,
   ): void {
     if (
-      incoming.nameHash === null
+      incoming.nameHash == null
       || incoming.accessPolicy !== 1
       || localId === null
       || incoming.active === false
@@ -367,7 +507,18 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
     incoming: ObservedOnChainContextGraphFacts,
   ): boolean {
     const merged = mergeOnChainContextGraphFacts(previous, incoming);
-    if (sameOnChainContextGraphFacts(previous, merged)) return false;
+    if (previous && merged.active === null && !onChainContextGraphIdentityDiffers(previous, merged)) {
+      const dispute = disputedFacts.get(previous);
+      if (dispute) disputedFacts.set(merged, dispute);
+    }
+    // An unchanged refresh still fences older conflicting observations.
+    // Keep its block without invalidating a list whose visible facts are unchanged.
+    if (sameOnChainContextGraphFacts(previous, merged)) {
+      if (previous && merged.observedAtBlock > previous.observedAtBlock) {
+        this.onChainContextGraphFacts.set(incoming.onChainId, merged);
+      }
+      return false;
+    }
     this.onChainContextGraphFacts.set(incoming.onChainId, merged);
     this.invalidateListContextGraphsCache();
     return true;
@@ -398,7 +549,7 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
     stale: OnChainContextGraphFacts,
     ctx: OperationContext,
   ): void {
-    if (stale.nameHash === null) return;
+    if (stale.nameHash == null) return;
     const wireId = this.contextGraphWireId(stale.nameHash);
     const sub = this.subscribedContextGraphs.get(wireId);
     if (

@@ -72,7 +72,8 @@ interface ChainEventPollerLaneRuntime {
 interface ChainEventPollerLaneScanResult {
   lane: ChainEventPollerLaneRuntime;
   blockNumber: number;
-  advanced: boolean;
+  /** Cursor-only resets must persist even if the new range failed. */
+  outcome: 'scanned' | 'cursor-only' | 'unchanged';
   caughtUp?: boolean;
   lease?: EventScanHorizonLease;
   stateBefore?: ChainEventPollerLaneState;
@@ -134,18 +135,19 @@ export class ChainEventLaneRunner {
     return this.scanFailures.storeBusyScans(lane);
   }
 
-  async poll(signal?: AbortSignal): Promise<void> {
+  async poll(signal?: AbortSignal): Promise<ReadonlySet<ChainEventPollerLane>> {
+    const completed = new Set<ChainEventPollerLane>();
     signal?.throwIfAborted();
     const ctx = createOperationContext('publish');
     const activeLanes = this.activeLaneSpecs();
-    if (activeLanes.length === 0) return;
+    if (activeLanes.length === 0) return completed;
 
     await this.restoreLaneCursors(activeLanes, ctx);
     signal?.throwIfAborted();
 
     const now = this.clock();
     const dueLanes = activeLanes.filter((lane) => this.laneDue(lane, now));
-    if (dueLanes.length === 0) return;
+    if (dueLanes.length === 0) return completed;
 
     let liveHeadRead: Promise<number | undefined> | undefined;
     const readLiveHead = (): Promise<number | undefined> => {
@@ -172,29 +174,36 @@ export class ChainEventLaneRunner {
       if (this.cursorStore?.kind === 'lane') {
         // Independent cursors settle under their own lease before a later
         // lane's scan or validation can outlast this index revision.
-        await this.persistLaneScanResult(result, now, ctx, signal);
-        await this.reportCaughtUp(result, now, ctx, signal);
+        const settled = await this.persistLaneScanResult(result, now, ctx, signal);
+        if (await this.completeScan(settled, now, ctx, signal)) completed.add(settled.lane.spec.name);
       } else {
         scanResults.push(result);
       }
     }
     signal?.throwIfAborted();
     const currentResults = await this.revalidateScanResults(scanResults, now, ctx, signal);
-    await this.persistAggregateScanResults(currentResults, activeLanes, now, ctx, signal);
-    for (const result of currentResults) await this.reportCaughtUp(result, now, ctx, signal);
+    const settled = await this.persistAggregateScanResults(currentResults, activeLanes, now, ctx, signal);
+    for (const result of settled) {
+      if (await this.completeScan(result, now, ctx, signal)) completed.add(result.lane.spec.name);
+    }
+    return completed;
   }
 
-  private async reportCaughtUp(result: ChainEventPollerLaneScanResult, now: number, ctx: OperationContext, signal?: AbortSignal): Promise<void> {
+  private async completeScan(result: ChainEventPollerLaneScanResult, now: number, ctx: OperationContext,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
     const strategy = result.lane.cursorPolicy;
-    if (!result.caughtUp || !strategy.complete) return;
-    signal?.throwIfAborted();
-    if (result.lease !== undefined && !await this.eventScanLeaseHolds(result.lease)) {
-      if (result.stateBefore) this.retireScanResult(result, result.stateBefore, now, ctx, 'recovery completion');
-      return;
+    if (result.caughtUp && strategy.complete) {
+      signal?.throwIfAborted();
+      if (result.lease !== undefined && !await this.eventScanLeaseHolds(result.lease)) {
+        if (result.stateBefore) this.retireScanResult(result, result.stateBefore, now, ctx, 'recovery completion');
+        return false;
+      }
+      signal?.throwIfAborted();
+      const state = result.lane.state;
+      state.cursor = await strategy.complete(state.cursor, signal);
     }
-    signal?.throwIfAborted();
-    const state = result.lane.state;
-    state.cursor = await strategy.complete(state.cursor, signal);
+    return result.outcome === 'scanned';
   }
 
   private async readLiveHead(signal?: AbortSignal): Promise<number | undefined> {
@@ -309,17 +318,19 @@ export class ChainEventLaneRunner {
     now: number,
     ctx: OperationContext,
     signal?: AbortSignal,
-  ): Promise<void> {
-    if (this.cursorStore?.kind !== 'lane' || !result.advanced || result.blockNumber <= 0) return;
+  ): Promise<ChainEventPollerLaneScanResult> {
+    if (this.cursorStore?.kind !== 'lane' || result.outcome === 'unchanged' || result.blockNumber <= 0) return result;
     signal?.throwIfAborted();
-    if (!await this.scanResultLeaseHoldsForPersistence(result, now, ctx, signal)) return;
+    const settled = await this.revalidateForSave(result, now, ctx, signal);
+    if (settled.outcome === 'unchanged') return settled;
     const persistable = this.persistableCursor(result.lane, result.blockNumber);
-    if (persistable <= 0) return;
+    if (persistable <= 0) return result;
     try {
       await this.cursorStore.saveLane(result.lane.spec.name, persistable);
     } catch {
       // Non-fatal - this lane will be re-scanned on restart.
     }
+    return result;
   }
 
   private async persistAggregateScanResults(
@@ -328,10 +339,10 @@ export class ChainEventLaneRunner {
     now: number,
     ctx: OperationContext,
     signal?: AbortSignal,
-  ): Promise<void> {
-    if (this.cursorStore?.kind !== 'legacy') return;
-    const advancedResults = scanResults.filter((result) => result.advanced && result.blockNumber > 0);
-    if (advancedResults.length === 0) return;
+  ): Promise<readonly ChainEventPollerLaneScanResult[]> {
+    if (this.cursorStore?.kind !== 'legacy') return scanResults;
+    const advancedResults = scanResults.filter((result) => result.outcome !== 'unchanged' && result.blockNumber > 0);
+    if (advancedResults.length === 0) return scanResults;
 
     const leasedResults = advancedResults.filter((
       result,
@@ -344,26 +355,15 @@ export class ChainEventLaneRunner {
       // cannot be proven atomically: while the second awaits, the first can
       // retire. Refuse the aggregate and replay every leased lane instead of
       // composing separately-current observations into one stale commit.
-      for (const result of leasedResults) {
-        this.retireScanResult(
-          result,
-          result.stateBefore,
-          now,
-          ctx,
-          'legacy aggregate cursor persistence',
-        );
-      }
-      return;
+      return scanResults.map(result => result.lease && result.stateBefore
+        ? this.retireScanResult(result, result.stateBefore, now, ctx, 'legacy aggregate cursor persistence')
+        : result);
     }
-    if (
-      leasedResults[0] !== undefined
-      && !await this.scanResultLeaseHoldsForPersistence(
-        leasedResults[0],
-        now,
-        ctx,
-        signal,
-      )
-    ) return;
+    const leased = leasedResults[0];
+    if (leased) {
+      const settled = await this.revalidateForSave(leased, now, ctx, signal);
+      if (settled.outcome === 'unchanged') return scanResults.map(item => item === leased ? settled : item);
+    }
 
     const legacySafeCursor = this.legacyAggregateCursorToSave(activeLanes);
     if (legacySafeCursor > 0) {
@@ -373,6 +373,7 @@ export class ChainEventLaneRunner {
         // Non-fatal - legacy aggregate callers will re-scan on restart.
       }
     }
+    return scanResults;
   }
 
   private legacyAggregateCursorToSave(activeLanes: readonly ChainEventPollerLaneRuntime[]): number {
@@ -415,7 +416,7 @@ export class ChainEventLaneRunner {
       // in-memory mock, keeps its bounded page scan.)
       this.log.warn(ctx, `Poll lane ${lane.spec.name} skipped: chain head unknown, cursor held at ${state.cursor.lastBlock}`);
       this.applyLaneSchedule(lane, { kind: 'failure', now });
-      return { lane, blockNumber: state.cursor.lastBlock, advanced: false };
+      return { lane, blockNumber: state.cursor.lastBlock, outcome: 'unchanged' };
     }
 
     const policy = lane.cursorPolicy;
@@ -427,7 +428,7 @@ export class ChainEventLaneRunner {
       signal?.throwIfAborted();
       this.log.warn(ctx, `Poll lane ${lane.spec.name} cursor preparation deferred: ${error instanceof Error ? error.message : String(error)}`);
       this.applyLaneSchedule(lane, { kind: 'failure', now });
-      return { lane, blockNumber: state.cursor.lastBlock, advanced: false };
+      return { lane, blockNumber: state.cursor.lastBlock, outcome: 'unchanged' };
     }
     state.cursor = prepared.cursor;
     const justSeeded = prepared.seeded;
@@ -449,7 +450,7 @@ export class ChainEventLaneRunner {
 
     if (fromBlock > upperBound) {
       this.applyLaneSchedule(lane, { kind: 'noWork', now });
-      return { lane, blockNumber: state.cursor.lastBlock, advanced: reset,
+      return { lane, blockNumber: state.cursor.lastBlock, outcome: reset ? 'cursor-only' : 'unchanged',
         caughtUp: head !== undefined && state.cursor.lastBlock >= head, ...(lease ? { lease, stateBefore } : {}) };
     }
 
@@ -553,7 +554,7 @@ export class ChainEventLaneRunner {
       blockNumber: state.cursor.lastBlock,
       // A reset cursor is saved even when its range then fails, so a restart
       // does not reload the one past the chain.
-      advanced: advanced || reset,
+      outcome: advanced ? 'scanned' : reset ? 'cursor-only' : 'unchanged',
       caughtUp: advanced && caughtUp,
       ...(advanced && lease !== undefined ? { lease, stateBefore } : {}),
     };
@@ -605,7 +606,7 @@ export class ChainEventLaneRunner {
   ): Promise<readonly ChainEventPollerLaneScanResult[]> {
     const current: ChainEventPollerLaneScanResult[] = [];
     for (const result of scanResults) {
-      if (!result.advanced || result.lease === undefined || result.stateBefore === undefined) {
+      if (result.outcome === 'unchanged' || result.lease === undefined || result.stateBefore === undefined) {
         current.push(result);
         continue;
       }
@@ -627,20 +628,14 @@ export class ChainEventLaneRunner {
     return current;
   }
 
-  private async scanResultLeaseHoldsForPersistence(
-    result: ChainEventPollerLaneScanResult,
-    now: number,
-    ctx: OperationContext,
-    signal?: AbortSignal,
-  ): Promise<boolean> {
-    if (result.lease === undefined || result.stateBefore === undefined) return true;
+  private async revalidateForSave(
+    result: ChainEventPollerLaneScanResult, now: number, ctx: OperationContext, signal?: AbortSignal,
+  ): Promise<ChainEventPollerLaneScanResult> {
+    if (result.lease === undefined || result.stateBefore === undefined) return result;
     signal?.throwIfAborted();
-    if (await this.eventScanLeaseHolds(result.lease)) {
-      signal?.throwIfAborted();
-      return true;
-    }
-    this.retireScanResult(result, result.stateBefore, now, ctx, 'cursor save');
-    return false;
+    const held = await this.eventScanLeaseHolds(result.lease);
+    signal?.throwIfAborted();
+    return held ? result : this.retireScanResult(result, result.stateBefore, now, ctx, 'cursor save');
   }
 
   private retireScanResult(
@@ -660,7 +655,7 @@ export class ChainEventLaneRunner {
     return {
       lane: result.lane,
       blockNumber: result.lane.state.cursor.lastBlock,
-      advanced: false,
+      outcome: 'unchanged',
     };
   }
 

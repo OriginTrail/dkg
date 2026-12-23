@@ -1988,6 +1988,7 @@ async function runDaemonInnerWithStartupOwnership(
       },
     },
     selectedVmReconcileCursorStore: {
+      listSelectedVmCursorIds: async (deployment, slot) => dashDb.listSelectedVmCursorIds(deployment, slot),
       loadSelectedVmReconcileCursor: async (
         deploymentId,
         contextGraphId,

@@ -1,3 +1,4 @@
+import type { DKGAgent } from './dkg-agent.js';
 import type {
   ContextGraphSub,
   ContextGraphSubInput,
@@ -14,6 +15,55 @@ export function isAdmittedContextGraphSubscription(
   subscription: Pick<ContextGraphSub, 'subscribed' | 'coreHosted'> | undefined,
 ): boolean {
   return subscription?.subscribed === true || subscription?.coreHosted === true;
+}
+
+// A replacement writes multiple durable records before installing any live
+// row. Saves queued for an old subscription must not restore retired progress.
+// Key by the exact projection so a new binding never inherits its reset.
+const replacing = new WeakMap<ContextGraphSub, ContextGraphSub>();
+
+export function fenceSubscriptionReset(row: ContextGraphSub, reset: ContextGraphSub) {
+  replacing.set(row, reset);
+  return () => { if (replacing.get(row) === reset) replacing.delete(row); };
+}
+
+export function applySubscriptionReset(
+  row: ContextGraphSub | undefined, record: ContextGraphSubscriptionRecord,
+): ContextGraphSubscriptionRecord {
+  const reset = row && replacing.get(row);
+  if (!reset || record.onChainId !== row?.onChainId) return record;
+  return { ...record, onChainId: reset.onChainId, lastReconciledOrdinal: 0 };
+}
+
+// A dormant row describes activation, not durable membership. Only patch
+// an existing saved intent, in queue order with unsubscribe and rebind.
+export async function resetDormantBinding(
+  agent: DKGAgent, store: ContextGraphSubscriptionStore | undefined,
+  id: string, expected: string | undefined, refuted: boolean | ((row: ContextGraphSubscriptionRecord) => boolean),
+  valid: () => boolean = () => true,
+) {
+  if (!store || !expected) return;
+  await agent.enqueueContextGraphSubscriptionPersistWrite(id, async () => {
+    const saved = store.load ? await store.load(id) : (await store.loadAll()).find(record => record.id === id);
+    if (valid() && saved?.onChainId === expected && (saved.subscribed || saved.coreHosted)) {
+      const unbind = typeof refuted === 'function' ? refuted(saved) : refuted;
+      await store.save({ ...saved, lastReconciledOrdinal: 0, ...(unbind && { onChainId: undefined }) });
+    }
+  });
+}
+
+/** Ordinary observation updates the runtime projection immediately. A
+ * confirmed fork instead awaits the same durable patch before installation. */
+export function resetObservedSubscription(
+  agent: DKGAgent, store: ContextGraphSubscriptionStore | undefined, id: string,
+  row: ContextGraphSub, unbind: boolean, onError: (error: unknown) => void,
+): void {
+  const active = isAdmittedContextGraphSubscription(row);
+  agent.forceClearVmReconcileStateForContextGraph(id);
+  agent.setContextGraphSubscription(id, {
+    ...row, lastReconciledOrdinal: 0, ...(unbind && { onChainId: undefined }),
+  }, { persist: active });
+  if (!active) void resetDormantBinding(agent, store, id, row.onChainId, unbind).catch(onError);
 }
 
 /** Bulk recovery removes member backlog, never independent saved Core intent. */

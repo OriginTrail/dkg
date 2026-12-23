@@ -18,7 +18,7 @@ import type { BackgroundContractReadBatching } from './evm-background-read-batch
 import {
   CONTEXT_GRAPH_STORAGE_ENUMERATION_RPC_CONSUMER,
   contextGraphStorageBatchCalls,
-  decodeContextGraphStorageBatch,
+  decodeContextGraphStorageBatch, decodeContextGraphStorageEntryV1,
   isContextGraphStorageEnumerationReadRetryable,
   isNonexistentContextGraphStorageRevert,
   readContextGraphStorageRangeV1,
@@ -143,4 +143,20 @@ export async function readEvmContextGraphStorageRange(
   // its own signal, instead of handing back the ids read before that.
   activeRpcRequestAbortSignal()?.throwIfAborted();
   return range;
+}
+
+/** Only a disputed slot needs the two hash-pinned calls. Never substitute
+ * block height on failover, even for a provider without EIP-1898 support. */
+export async function readCanonicalStorageEntry(
+  storage: Contract, provider: JsonRpcProvider, id: bigint, blockHash: string, signal?: AbortSignal,
+) {
+  const to = await storage.getAddress();
+  const read = async (method: 'getContextGraph' | 'getNameHash') => {
+    signal?.throwIfAborted();
+    const data = storage.interface.encodeFunctionData(method, [id]);
+    const result = await provider.send('eth_call', [{ to, data }, { blockHash, requireCanonical: true }]);
+    signal?.throwIfAborted();
+    return storage.interface.decodeFunctionResult(method, result);
+  };
+  return decodeContextGraphStorageEntryV1(id, await read('getContextGraph'), (await read('getNameHash'))[0]);
 }

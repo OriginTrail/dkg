@@ -38,7 +38,6 @@ import { canonicalDocument, type CanonicalValue } from
 import { consumeGate2RuntimeLaunchReceiptV1 } from
   '../rfc64-gate2-multi-asset-completeness/runtime-provenance.ts';
 import {
-  assertGate2HarnessReadyV1,
   assertGate2HarnessSourceStateV1,
   connectGate2HarnessAgentsV1,
   createGate2TwoAgentDataDirsV1,
@@ -105,12 +104,12 @@ async function execute(): Promise<void> {
   let operationFailed = true;
   try {
     const author = spawnGate2HarnessAgentV1({
+      finalizedMode: { kind: 'off', networkChainId: NETWORK_ID },
       role: 'author',
       allowBulkCatalogPredecessor: true,
       catalogLocalAgentAddress: AUTHOR,
       dataDir: dataDirs.author,
       eventTimeoutMs: PROCESS_EVENT_TIMEOUT_MS,
-      networkChainId: NETWORK_ID,
       registry,
       repoRoot: REPO_ROOT,
       runtimeManifestDigest: launch.manifest.manifestDigest,
@@ -125,7 +124,8 @@ async function execute(): Promise<void> {
         seal,
       });
     }));
-    const finalizedVmConfigJson = JSON.stringify({
+    const finalizedMode = {
+      kind: 'vm',
       accessPolicy: 1,
       assets: assets.map(({ seal }) => ({
         assertionRoot: seal.assertionMerkleRoot,
@@ -134,31 +134,25 @@ async function execute(): Promise<void> {
         kaId: seal.reservedKaId,
       })),
       contextGraphId: CONTEXT_GRAPH_ID,
-      nameHash: ethers.keccak256(ethers.toUtf8Bytes(CONTEXT_GRAPH_ID)).toLowerCase(),
       onChainContextGraphId: ON_CHAIN_CONTEXT_GRAPH_ID,
-    });
+    } as const;
     const receiver = spawnGate2HarnessAgentV1({
       role: 'receiver',
       catalogLocalAgentAddress: RECEIVER,
       dataDir: dataDirs.receiver,
       eventTimeoutMs: PROCESS_EVENT_TIMEOUT_MS,
-      finalizedVmConfigJson,
-      networkChainId: NETWORK_ID,
+      finalizedMode,
       registry,
       repoRoot: REPO_ROOT,
       runtimeManifestDigest: launch.manifest.manifestDigest,
       sourceCommit: head,
     });
     const [authorReady, receiverReady] = await Promise.all([
-      author.waitFor('ready'),
-      receiver.waitFor('ready'),
+      author.waitForReady(),
+      receiver.waitForReady(),
     ]);
-    assertGate2HarnessReadyV1(authorReady, 'author', launch.manifest.manifestDigest);
-    assertGate2HarnessReadyV1(receiverReady, 'receiver', launch.manifest.manifestDigest);
-    exact(authorReady.finalizedVmRuntime, false, 'author finalized VM runtime');
-    exact(receiverReady.finalizedVmRuntime, true, 'receiver finalized VM runtime');
-    const authorPeerId = requiredString(authorReady.peerId, 'author peer ID');
-    const receiverPeerId = requiredString(receiverReady.peerId, 'receiver peer ID');
+    const authorPeerId = authorReady.peerId;
+    const receiverPeerId = receiverReady.peerId;
     if (authorPeerId === receiverPeerId) throw new Error('private canary peer IDs are equal');
     await connectGate2HarnessAgentsV1(author, receiver, authorReady, receiverReady, 'cp2-private');
 

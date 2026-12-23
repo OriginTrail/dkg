@@ -19,7 +19,7 @@ import {
 import {
   isTooLowAllowanceError,
 } from './evm-adapter-errors.js';
-import { errorCode as rpcErrorCode, errorMessage as rpcErrorMessage } from './evm-adapter-errors.js';
+import { errorCode as rpcErrorCode, errorMessage as rpcErrorMessage, unsupportedCanonicalRead } from './evm-adapter-errors.js';
 import {
   ContextGraphLiveAuthorityUnsupportedError,
   type ContextGraphLiveAuthority,
@@ -39,6 +39,7 @@ import {
 import { readAdaptiveEvmLogRange } from './evm-log-range.js';
 import { resolveEvmFinalityAnchorBlockV1 } from './evm-finality-anchor.js';
 import { isRetryableRpcError, isRpcEndpointFailoverEligible } from './evm-adapter-rpc.js';
+import { isContextGraphStorageEnumerationReadRetryable } from './evm-context-graph-storage-enumeration.js';
 import { isContextGraphAuthorityIndexRetryableError } from './context-graph-authority-index.js';
 import { markContextGraphRegistrationNotSubmitted } from
   './context-graph-registration-error.js';
@@ -55,7 +56,7 @@ import type {
   ContextGraphStorageRangeOptions,
 } from './chain-adapter.js';
 import { buildPublicContextGraphRegistryScanPlan, buildCursorContextGraphRegistryScanPlan, CONTEXT_GRAPH_REGISTRY_LIVE_SCAN_POLICY, type ContextGraphRegistryLiveScanPlan, type ContextGraphRegistryRepairScanPlan } from './context-graph-registry-scan-policy.js';
-import { readEvmContextGraphStorageRange } from './evm-context-graph-storage-range-read.js';
+import { readCanonicalStorageEntry, readEvmContextGraphStorageRange } from './evm-context-graph-storage-range-read.js';
 
 type ContextGraphAuthorityMutation = 'addParticipantAgent' | 'removeParticipantAgent';
 
@@ -1460,10 +1461,47 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
     return this.contracts.contextGraphNameRegistry !== undefined;
   }
 
-  /**
-   * See ChainAdapter.readContextGraphStorageRange and
-   * evm-context-graph-storage-range-read.ts.
-   */
+  async readContextGraphBlockHash(blockNumber: number, signal?: AbortSignal, page?: { height: number; hash: string }) {
+    await this.init();
+    signal?.throwIfAborted();
+    return this.readTipProvider('cgStorage.blockHash', async provider => {
+      // A retry must repeat both reads on its provider. Never treat an
+      // unrelated provider's historical hash as ancestry of this page.
+      const saved = (await provider.getBlock(blockNumber))?.hash;
+      if (!saved || !page) return saved ?? null;
+      signal?.throwIfAborted();
+      const current = (await provider.getBlock(page.height))?.hash;
+      if (current?.toLowerCase() !== page.hash.toLowerCase()) return null;
+      signal?.throwIfAborted();
+      // Bypass ethers' short getBlock cache when checking for a switch
+      // between the historical read and the incoming page observation.
+      const again = await provider.send('eth_getBlockByNumber', [ethers.toQuantity(blockNumber), false]);
+      return again?.hash?.toLowerCase() === saved.toLowerCase() ? saved : null;
+    }, { signal, policy: 'securityGatePointRead', isEmptyResult: value => value == null });
+  }
+
+  async readCanonicalContextGraphStorageEntry(id: bigint, blockHash: string, signal?: AbortSignal) {
+    await this.init();
+    // The failover client retains only the last cause. An unsupported
+    // endpoint must not turn a peer's transport failure into a permanent skip.
+    let temporaryFailure = false;
+    try {
+      return await this.readTipProvider('cgStorage.canonicalEntry', provider =>
+        readCanonicalStorageEntry(this.requireContextGraphStorage(), provider, id, blockHash, signal),
+      { signal, policy: 'securityGatePointRead',
+        isRetryable: error => {
+          if (unsupportedCanonicalRead(error)) return true;
+          if (!isContextGraphStorageEnumerationReadRetryable(error) && !isRpcEndpointFailoverEligible(error)) return false;
+          temporaryFailure = true;
+          return true;
+        } });
+    } catch (err) {
+      signal?.throwIfAborted();
+      if (temporaryFailure || !unsupportedCanonicalRead(err)) throw err;
+      throw new ContextGraphLiveAuthorityUnsupportedError(rpcErrorMessage(err), { cause: err });
+    }
+  }
+
   async readContextGraphStorageRange(
     options: ContextGraphStorageRangeOptions,
   ): Promise<ContextGraphStorageRange> {

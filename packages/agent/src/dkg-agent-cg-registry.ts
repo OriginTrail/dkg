@@ -1585,7 +1585,7 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
     const refuted = [...this.subscribedContextGraphs]
       .filter(([localId, row]) => refutesOnChainBinding(localId, row, onChainId, committedNameHash, isWireIdKeyedRow))
       .map(([localId]) => localId);
-    for (const localId of refuted) this.unbindSubscriptionOnChainId(localId);
+    for (const localId of refuted) this.unbindSubscriptionOnChainId(localId, 'chain');
     return refuted;
   }
 

@@ -1,3 +1,6 @@
+import type { Gate2ReadyPayload, Gate2Capabilities } from './model.js';
+import { plainRecord, plainArray, requiredString, requiredDigest } from './wire-values.ts';
+import { decodeLaunch } from './finalized-mode.ts';
 import { mkdir, open, readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import process from 'node:process';
@@ -9,11 +12,8 @@ import {
   RFC64_PUBLIC_CATALOG_HEAD_ANNOUNCEMENT_KIND_V1,
   produceDirectAuthorCatalogIssuerDelegationV1,
   produceEmptyAuthorCatalogGenesisV1,
-  type ContextGraphSubscriptionRecord,
-  type ContextGraphSubscriptionStore,
 } from '@origintrail-official/dkg-agent';
 import {
-  MockChainAdapter,
   verifyControlEnvelopeIssuerSignatureV1,
 } from '@origintrail-official/dkg-chain';
 import {
@@ -47,9 +47,7 @@ import {
 } from './model.js';
 import {
   RFC64_GATE2_DEPLOYMENT,
-  parseFinalizedVmHarnessConfigV1,
-  startFinalizedVmHarnessRuntimeV1,
-  type FinalizedVmHarnessRuntimeV1,
+  selectGate2Runtime,
 } from './finalized-vm-harness-runtime.ts';
 import { sealGate2ExecutedRuntimeManifestV1 } from './runtime-load-hook.ts';
 import { createRuntimeProcessIdentityV1 } from '../rfc64-runtime-process-evidence.mts';
@@ -87,7 +85,7 @@ const processIdentity = createRuntimeProcessIdentityV1(runtimeHostIdentity, proc
 const dataDir = resolve(dataDirInput);
 const pinnedMasterKeyHex = masterKeyHex;
 let agent: DKGAgent | undefined;
-let finalizedVmRuntime: Readonly<FinalizedVmHarnessRuntimeV1> | undefined;
+let runtime: Awaited<ReturnType<typeof selectGate2Runtime>> | undefined;
 let stopping = false;
 let commandTail = Promise.resolve();
 const peerCatalogAgentAddresses = new Map<string, EvmAddressV1>();
@@ -144,32 +142,14 @@ async function ensureDeterministicAgentKey(): Promise<void> {
 
 async function boot(): Promise<void> {
   await ensureDeterministicAgentKey();
-  const finalizedVmConfig = finalizedVmConfigInput === undefined
-    ? null
-    : parseFinalizedVmHarnessConfigV1(finalizedVmConfigInput);
-  if (finalizedVmConfig !== null && role !== 'receiver') {
-    throw new Error('finalized VM harness runtime is receiver-only');
-  }
-  if (networkChainIdInput !== undefined) {
-    assertNetworkIdV1(networkChainIdInput);
-  }
+  const mode = decodeLaunch(role, finalizedVmConfigInput, networkChainIdInput);
   const localCatalogAgentAddress = localCatalogAgentAddressInput === undefined
     ? null
     : canonicalNonZeroEvmAddress(
         localCatalogAgentAddressInput,
         'DKG_RFC64_GATE2_CATALOG_LOCAL_AGENT_ADDRESS',
       );
-  if (
-    finalizedVmConfig !== null
-    && networkChainIdInput !== RFC64_GATE2_DEPLOYMENT.networkId
-  ) {
-    throw new Error('finalized VM harness network chain id differs from its deployment');
-  }
-  if (finalizedVmConfig !== null) {
-    finalizedVmRuntime = await startFinalizedVmHarnessRuntimeV1(finalizedVmConfig);
-  }
-  const networkChainAdapter = finalizedVmRuntime?.chainAdapter
-    ?? (networkChainIdInput === undefined ? undefined : new MockChainAdapter(networkChainIdInput));
+  runtime = await selectGate2Runtime(mode);
   const created = await DKGAgent.create({
     name: `RFC64Gate2${role}`,
     dataDir,
@@ -192,29 +172,14 @@ async function boot(): Promise<void> {
           peerCatalogAgentAddresses.get(remotePeerId) ?? null,
       },
     }),
-    ...(networkChainAdapter === undefined ? {} : { chainAdapter: networkChainAdapter }),
-    ...(finalizedVmRuntime === undefined ? {} : {
-      chainConfig: {
-        rpcUrl: finalizedVmRuntime.rpcUrl,
-        hubAddress: '0x3333333333333333333333333333333333333333',
-        operationalKeys: [`0x${'12'.repeat(32)}`],
-      },
-    }),
-    ...(finalizedVmConfig === null ? {} : {
-      contextGraphSubscriptionStore: createHarnessSubscriptionStore(
-        finalizedVmConfig.contextGraphId,
-      ),
-    }),
+    ...runtime.agentOptions,
   });
   installHarnessCatalogFailureDiagnostics(created);
   if (bundleServeDelayMs > 0) {
     installHarnessBundleServeDelay(created, bundleServeDelayMs);
   }
   agent = created;
-  await created.start();
-  if (finalizedVmConfig !== null) {
-    await created.awaitInitialChainPoll();
-  }
+  const ready = await runtime.start(created);
   const tcp = created.multiaddrs.find((address) => address.includes('/tcp/'));
   if (tcp === undefined) throw new Error('real DKGAgent exposed no TCP multiaddr');
   emit({
@@ -228,10 +193,10 @@ async function boot(): Promise<void> {
     protocolVersion: GATE2_ADAPTER_PROTOCOL_VERSION,
     processId: process.pid,
     processIdentity,
-    runtimeBuildManifestDigest,
-    finalizedVmRuntime: finalizedVmConfig !== null,
+    runtimeBuildManifestDigest: requiredDigest(runtimeBuildManifestDigest, 'runtime manifest'),
+    ...ready,
     startupRepair: null,
-  });
+  } satisfies Gate2ReadyPayload);
 }
 
 function installHarnessCatalogFailureDiagnostics(created: DKGAgent): void {
@@ -340,27 +305,6 @@ function parseBoundedDelayMs(value: string | undefined): number {
     throw new TypeError('DKG_RFC64_GATE2_BUNDLE_SERVE_DELAY_MS must be 0-10000');
   }
   return parsed;
-}
-
-/** Model an already-durable subscription through the production restore boundary. */
-function createHarnessSubscriptionStore(
-  contextGraphId: string,
-): ContextGraphSubscriptionStore {
-  const records = new Map<string, ContextGraphSubscriptionRecord>([[contextGraphId, {
-    id: contextGraphId,
-    subscribed: true,
-    synced: false,
-    syncScoped: true,
-  }]]);
-  return {
-    loadAll: async () => [...records.values()].map((record) => ({ ...record })),
-    load: async (id) => {
-      const record = records.get(id);
-      return record === undefined ? null : { ...record };
-    },
-    save: async (record) => { records.set(record.id, { ...record }); },
-    delete: async (id) => { records.delete(id); },
-  };
 }
 
 async function handle(command: Command): Promise<void> {
@@ -909,7 +853,7 @@ function compareQuad(left: Quad, right: Quad): number {
   return leftKey.localeCompare(rightKey);
 }
 
-function inspectGate2ProductCapabilities(currentAgent: DKGAgent): Record<string, boolean> {
+function inspectGate2ProductCapabilities(currentAgent: DKGAgent): Gate2Capabilities {
   const surface = currentAgent as unknown as Record<string, unknown>;
   return Object.freeze({
     acceptPolicySnapshot:
@@ -1107,8 +1051,8 @@ async function stop(exitCode: number, requestId?: string): Promise<never> {
   stopping = true;
   try {
     await agent?.stop();
-    await finalizedVmRuntime?.close();
-    finalizedVmRuntime = undefined;
+    await runtime?.close();
+    runtime = undefined;
     if (requestId !== undefined) {
       await emitAndFlush({
         event: 'stopped',
@@ -1141,31 +1085,6 @@ function requireRole(expected: 'author' | 'receiver'): void {
   if (role !== expected) throw new Error(`${role} cannot handle ${expected} operation`);
 }
 
-function plainRecord(value: unknown, label: string): Record<string, unknown> {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    throw new TypeError(`${label} must be an object`);
-  }
-  const prototype = Object.getPrototypeOf(value);
-  if (prototype !== Object.prototype && prototype !== null) {
-    throw new TypeError(`${label} must be a plain object`);
-  }
-  return value as Record<string, unknown>;
-}
-
-function plainArray(value: unknown, label: string): unknown[] {
-  if (!Array.isArray(value) || value.length > 1_024) {
-    throw new TypeError(`${label} must be a bounded Array`);
-  }
-  return value;
-}
-
-function requiredString(value: unknown, label: string): string {
-  if (typeof value !== 'string' || value.length === 0 || value.length > 4096) {
-    throw new TypeError(`${label} must be a bounded non-empty string`);
-  }
-  return value;
-}
-
 function canonicalNonZeroEvmAddress(value: unknown, label: string): EvmAddressV1 {
   const input = requiredString(value, label);
   if (!ethers.isAddress(input)) {
@@ -1176,13 +1095,6 @@ function canonicalNonZeroEvmAddress(value: unknown, label: string): EvmAddressV1
     throw new TypeError(`${label} must be a non-zero EVM address`);
   }
   return canonical as EvmAddressV1;
-}
-
-function requiredDigest(value: unknown, label: string): Digest32V1 {
-  if (typeof value !== 'string' || !/^0x[0-9a-f]{64}$/u.test(value)) {
-    throw new TypeError(`${label} must be a canonical digest`);
-  }
-  return value as Digest32V1;
 }
 
 function isNodeError(error: unknown): error is NodeJS.ErrnoException {

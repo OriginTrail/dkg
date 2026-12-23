@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,10 +7,11 @@ import test from 'node:test';
 import ts from 'typescript';
 import { parse } from 'yaml';
 import { CI_LANES, WORKSPACE_OWNING_EVM_SCOPES, WORKSPACE_OWNING_LANES, WORKSPACE_RULES, needsSharedBuild, planCi } from '../ci-delta.mjs';
-import { COVERAGE_JOBS } from '../ci-lanes.mjs';
+import { CI_MATRICES, COVERAGE_JOBS } from '../ci-lanes.mjs';
 import { PRIMARY_LANE_JOBS, validatePrimaryResults } from '../ci-results.mjs';
 import { EVM_TEST_SCOPES } from '../../ci/evm-test-scopes.mjs';
-import { REPO_ROOT, change, gateNeeds, pullRequestPlan, selectedLanes, sourceFiles, succeeded } from './ci-plan-fixtures.mjs';
+import { CONTROLLER_POLICY_FILES } from '../../ci/trusted-controller-pins.mjs';
+import { REPO_ROOT, TRUSTED_CI_CONTROLLER_SHA, change, gateNeeds, pullRequestPlan, selectedLanes, sourceFiles, succeeded } from './ci-plan-fixtures.mjs';
 import { INSTALL_HOOK_INPUTS } from '../ci-routing.mjs';
 import { BROWSER_SUITE_DEFERRED, jobLane, laneExecution, requirement } from './lane-entrypoints.mjs';
 import { loadReferences, packageImports, traceLaneLoads, workspaceCatalog, workspaceClosure } from './load-graph.mjs';
@@ -341,6 +342,62 @@ test('the Windows lifecycle job follows the agent lane, which covers the closure
   assert.deepEqual(selectedLanes(harness), ['tornado_blazegraph', 'tornado_agent']);
   assert.equal(needsSharedBuild(harness), true);
   assert.equal(planCi({ eventName: 'push' }).lanes[windowsLane], true);
+});
+
+test('each shared lifecycle input runs Gate 2 exactly once with the pinned planner', t => {
+  const { jobs } = parse(fs.readFileSync(path.join(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8'));
+  const command = 'pnpm --dir devnet/rfc64-gate2-multi-asset-completeness run test:integration';
+  const fallback = jobs['tornado-agent'].steps.filter(step => step.run === command);
+  assert.equal(fallback.length, 1);
+  assert.equal(fallback[0].if, "matrix.sidecars && needs.changes.outputs.bura_cli != 'true'");
+  const cli = jobs['bura-cli'].steps.filter(step => step.run === command);
+  assert.equal(cli.length, 1);
+  assert.equal(cli[0].if, 'matrix.shard == 1');
+  for (const [job, lane] of [['bura-cli', 'bura_cli'], ['tornado-agent', 'tornado_agent']]) {
+    assert.equal(jobs[job].if, "needs.changes.outputs." + lane + " == 'true'");
+    assert.equal(jobs[job].strategy.matrix, "${{ fromJSON(needs.build.outputs.test_matrices)['" + job + "'] }}");
+  }
+  // Repository checks fetch the protected pin before running these tests.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gate2-planner-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  for (const file of CONTROLLER_POLICY_FILES) {
+    fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+    fs.writeFileSync(path.join(dir, file), execFileSync('git', [
+      '-C', REPO_ROOT, 'cat-file', 'blob', TRUSTED_CI_CONTROLLER_SHA + ':' + file,
+    ]));
+  }
+  for (const file of ['devnet/rfc64-persistence-lifecycle/process-lifecycle.ts',
+    'devnet/rfc64-persistence-lifecycle/evidence.ts', 'packages/cli/src/cli.ts']) {
+    const changes = path.join(dir, 'changes.z');
+    fs.writeFileSync(changes, Buffer.from('M\0' + file + '\0'));
+    const { lanes } = JSON.parse(execFileSync(process.execPath, [
+      'scripts/ci/plan-ci.mjs', '--event', 'pull_request', '--changes-z', changes,
+    ], { cwd: dir, encoding: 'utf8' }));
+    const selectCli = lanes.bura_cli;
+    const agentRows = CI_MATRICES['tornado-agent'].include.filter(row => lanes.tornado_agent && row.sidecars && !selectCli);
+    const cliRows = CI_MATRICES['bura-cli'].include.filter(row => selectCli && row.shard === 1);
+    assert.equal(agentRows.length + cliRows.length, 1);
+  }
+});
+
+test('candidate policy selects the CLI canary for individual Gate 2 dependencies', () => {
+  for (const file of [
+    'packages/cli/src/cli.ts',
+    'devnet/rfc64-gate2-multi-asset-completeness/runtime-load-hook.ts',
+    'devnet/rfc64-gate2-multi-asset-completeness/test/failed-head.ts',
+    'devnet/rfc64-gate2-multi-asset-completeness/test/runtime-provenance.test.ts',
+    'devnet/rfc64-gate2-multi-asset-completeness/launch-public-vm.ts',
+    'devnet/rfc64-gate2-multi-asset-completeness/launch-live.ts',
+    'devnet/rfc64-gate2-multi-asset-completeness/gate2-launcher.ts',
+    'devnet/rfc64-gate2-multi-asset-completeness/test/finalized-mode.integration.test.ts',
+    'devnet/rfc64-persistence-lifecycle/process-lifecycle.ts',
+    'devnet/rfc64-persistence-lifecycle/evidence.ts',
+    ...sourceFiles('devnet').filter(path => /^devnet\/rfc64-runtime-[^/]+$/u.test(path)),
+  ]) {
+    const plan = pullRequestPlan([change(file)]);
+    assert.equal(plan.mode, 'delta', file);
+    assert.equal(plan.lanes.bura_cli, true, file);
+  }
 });
 
 test('each changed path gets one routing decision with a fixed precedence', () => {

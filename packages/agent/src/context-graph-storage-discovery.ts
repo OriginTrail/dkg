@@ -24,6 +24,7 @@
  * policy) do not go stale.
  */
 
+import { decodeCheckpoint, EMPTY_CHECKPOINT, encodeCheckpoint, type CheckpointV1 } from './context-graph-discovery-checkpoint.js';
 import type {
   ContextGraphStorageEntry,
   ContextGraphStorageRange,
@@ -31,7 +32,7 @@ import type {
 import { NO_NAME_COMMITMENT } from './context-graph-claim-proof.js';
 
 /**
- * Ids read per durable page (one checkpoint save per page). A page costs its
+ * Ids read per durable page (one save per ordinary page, plus write-ahead saves for new disputes). A page costs its
  * anchor and latest-id reads whatever its size, and where the chain adapter
  * aggregates, one more request per 32 ids. So a page is sized for a chain
  * with a few dozen Context Graphs to be one page. An id that cannot be read
@@ -51,11 +52,6 @@ export const CONTEXT_GRAPH_STORAGE_DISCOVERY_ID_BUDGET = 128;
 
 /** Default spacing between two completed refresh generations: one day. */
 export const CONTEXT_GRAPH_STORAGE_REFRESH_INTERVAL_MS = 24 * 60 * 60 * 1_000;
-
-const CHECKPOINT_VERSION = 1;
-const DECIMAL_ID = /^[1-9][0-9]*$/;
-const LOWER_ADDRESS = /^0x[0-9a-f]{40}$/;
-const LOWER_BYTES32 = /^0x[0-9a-f]{64}$/;
 
 /**
  * Durable home of the storage discovery checkpoint. The value is opaque to the
@@ -80,6 +76,11 @@ export function createInMemoryContextGraphStorageDiscoveryStore(): ContextGraphS
 
 /** One enumerated slot plus the anchor block it was read at. */
 export interface ContextGraphStorageDiscoveryRecord extends ContextGraphStorageEntry {
+  /** A height rollback was proven for this slot. Creation events alone cannot replace it. */
+  readonly forkFenced?: true;
+  /** Stable across ordinary refreshes, new on each proven replacement. */
+  readonly forkId?: string;
+  readonly observedAtHash?: string;
   readonly observedAtBlock: number;
 }
 
@@ -89,6 +90,8 @@ export interface ContextGraphStorageDiscoveryApplyResult {
   readonly isNew: boolean;
   /** Any recorded fact for the id changed. */
   readonly changed: boolean;
+  /** Transient proof failure retries the page. An unsupported proof retries on the next refresh. */
+  readonly checkpoint?: 'defer' | 'retry-on-refresh' | 'replace' | 'verified' | 'retain' | 'retry' | 'skip' | 'merge';
 }
 
 /** Where an applied record came from: a chain read, or the durable checkpoint. */
@@ -108,7 +111,12 @@ export interface ContextGraphStorageDiscoveryOptions {
    */
   readonly apply: (
     record: ContextGraphStorageDiscoveryRecord,
-    origin: ContextGraphStorageDiscoveryRecordOrigin,
+    ...source: [origin: 'checkpoint', anchor?: undefined]
+      | [origin: 'read', anchor: {
+        blockHash: string; pending?: boolean; signal?: AbortSignal; saved?: ContextGraphStorageDiscoveryRecord;
+        hashes: Map<number, Promise<string | null>>;
+        requireProof(): Promise<void>;
+      }]
   ) => ContextGraphStorageDiscoveryApplyResult | Promise<ContextGraphStorageDiscoveryApplyResult>;
   readonly log?: (message: string) => void;
   readonly pageSize?: number;
@@ -136,22 +144,6 @@ export interface ContextGraphStorageDiscoveryPassResult {
    */
   readonly restored: number;
 }
-
-interface CheckpointV1 {
-  readonly storageAddress: string | null;
-  readonly nextId: bigint;
-  readonly refreshNextId: bigint | null;
-  readonly lastRefreshAt: number | null;
-  readonly entries: ReadonlyMap<string, ContextGraphStorageDiscoveryRecord>;
-}
-
-const EMPTY_CHECKPOINT: CheckpointV1 = Object.freeze({
-  storageAddress: null,
-  nextId: 1n,
-  refreshNextId: null,
-  lastRefreshAt: null,
-  entries: new Map(),
-});
 
 export class ContextGraphStorageDiscovery {
   private checkpoint: CheckpointV1 | undefined;
@@ -262,19 +254,20 @@ export class ContextGraphStorageDiscovery {
         }
         break;
       }
-      const applied = await this.applyRange(range, signal);
+      const applied = await this.applyRange(range, checkpoint, signal);
       discovered += applied.discovered;
       changed += applied.changed;
       checkpoint = await this.commit({
         ...checkpoint,
-        nextId: range.nextId,
+        nextId: applied.nextId,
         // A new catalog is fresh as of its first page; the first refresh is
         // due one interval later, not immediately after the initial pass.
         lastRefreshAt: checkpoint.lastRefreshAt ?? this.now(),
-        entries: mergeRecords(checkpoint.entries, applied.records),
+        entries: applied.entries, pending: applied.pending,
       }, signal);
       read += readCount;
       remaining -= readCount;
+      if (applied.nextId !== range.nextId) break;
       if (range.nextId > range.latestId) {
         complete = true;
         break;
@@ -350,23 +343,26 @@ export class ContextGraphStorageDiscovery {
       checkpoint = bound.checkpoint;
       const readCount = Number(range.nextId - fromId);
       if (readCount <= 0) break;
-      const applied = await this.applyRange(range, signal);
+      const applied = await this.applyRange(range, checkpoint, signal, true);
       discovered += applied.discovered;
       changed += applied.changed;
       checkpoint = await this.commit({
         ...checkpoint,
-        refreshNextId: range.nextId,
-        entries: mergeRecords(checkpoint.entries, applied.records),
+        refreshNextId: applied.nextId,
+        retryRefresh: applied.retryRefresh,
+        entries: applied.entries, pending: applied.pending,
       }, signal);
       read += readCount;
       remaining -= readCount;
+      if (applied.nextId !== range.nextId) break;
     }
     if (complete || (checkpoint.refreshNextId !== null && checkpoint.refreshNextId >= checkpoint.nextId)) {
       complete = true;
       checkpoint = await this.commit({
         ...checkpoint,
         refreshNextId: null,
-        lastRefreshAt: this.now(),
+        lastRefreshAt: checkpoint.retryRefresh ? null : this.now(),
+        retryRefresh: false,
       }, signal);
     }
     return Object.freeze({
@@ -381,25 +377,105 @@ export class ContextGraphStorageDiscovery {
     });
   }
 
+  get checkpointLoaded(): boolean { return this.checkpoint !== undefined; }
+
+  hasPendingReplacement(id: string): boolean {
+    return this.checkpoint?.pending.has(id) === true;
+  }
+
+  async slotForkId(id: string) {
+    // A failed startup read cannot certify that an untagged cursor is current.
+    // load() shares pending reads and retries after a store failure.
+    return (await this.load()).entries.get(id)?.forkId;
+  }
+
+  slotEvidence(id: string, blockHash: string) {
+    return { blockHash, pending: this.checkpoint?.pending.has(id), saved: this.checkpoint?.entries.get(id) };
+  }
+
+  /** Resolve a detached conflict through the same serialized proof and reset
+   * as the scanner, without advancing either enumeration cursor. */
+  reconcileSlot(range: ContextGraphStorageRange, id: string, current: () => boolean, signal: AbortSignal): Promise<boolean> {
+    return this.serialize(async () => {
+      signal.throwIfAborted();
+      await this.restoreOnce();
+      const bound = this.bindStorage(await this.load(), range.storageAddress);
+      const entries = range.entries.filter(row => row.contextGraphId === id);
+      if (bound.reset || entries.length !== 1 || !current()) return false;
+      const checkpoint = bound.checkpoint;
+      const applied = await this.applyRange({ ...range, entries }, checkpoint, signal);
+      await this.commit({ ...checkpoint, entries: applied.entries, pending: applied.pending }, signal);
+      return applied.admitted;
+    });
+  }
+
   private async applyRange(
     range: ContextGraphStorageRange,
+    checkpoint: CheckpointV1,
     signal?: AbortSignal,
-  ): Promise<{ discovered: number; changed: number; records: ContextGraphStorageDiscoveryRecord[] }> {
+    refreshing = false,
+  ) {
     let discovered = 0;
     let changed = 0;
-    const records: ContextGraphStorageDiscoveryRecord[] = [];
+    let admitted = false;
+    const hashes = new Map<number, Promise<string | null>>();
+    const saved = checkpoint.entries;
+    // Keep all proof obligations until the final page save. Installing a
+    // second marker must never clear an earlier one or advance the cursor.
+    let durable = checkpoint;
+    const pending = new Set(checkpoint.pending);
+    const entries = new Map(saved);
+    let nextId = range.nextId;
+    let retryRefresh = checkpoint.retryRefresh === true;
     for (const entry of range.entries) {
       signal?.throwIfAborted();
-      const record = Object.freeze({ ...entry, observedAtBlock: range.anchorBlockNumber });
-      const result = await this.options.apply(record, 'read');
+      const record = Object.freeze({ ...entry, observedAtBlock: range.anchorBlockNumber,
+        ...(/^0x[0-9a-f]{64}$/i.test(range.anchorBlockHash) && { observedAtHash: range.anchorBlockHash.toLowerCase() }) });
+      const result = await this.options.apply(record, 'read', {
+        blockHash: range.anchorBlockHash, signal, hashes, saved: saved.get(record.contextGraphId),
+        ...(pending.has(record.contextGraphId) && { pending: true }),
+        requireProof: async () => {
+          const id = record.contextGraphId;
+          if (durable.pending.has(id)) return;
+          // Persist the dispute even if the read is cancelled during the save.
+          durable = await this.commit({ ...durable, pending: new Set(durable.pending).add(id) });
+        },
+      });
       if (result.isNew) discovered += 1;
       if (result.changed) changed += 1;
-      records.push(record);
+      // A refresh enumerates every ID below nextId, including holes. Keep
+      // the old row (if any) for comparison without blocking unrelated IDs.
+      // Even an accepted row can have a disputed anchor. Retain that
+      // obligation if the next read advances beyond the competing height.
+      if (result.checkpoint === 'retry-on-refresh' || result.checkpoint === 'defer') pending.add(record.contextGraphId);
+      if (result.checkpoint === 'retry-on-refresh') continue;
+      if (refreshing && result.checkpoint === 'retry') {
+        retryRefresh = true;
+        continue;
+      }
+      if (result.checkpoint === 'defer' || result.checkpoint === 'retry') {
+        // The cursor and its rows commit together. Retry the first
+        // unproven identity even if the process restarts before refresh.
+        nextId = BigInt(record.contextGraphId);
+        break;
+      }
+      if (result.checkpoint === 'skip') continue;
+      if (result.checkpoint === 'replace' || result.checkpoint === 'verified' || result.checkpoint === 'retain') {
+        pending.delete(record.contextGraphId);
+        admitted = true;
+        if (result.checkpoint === 'retain') continue;
+      }
+      const existing = entries.get(record.contextGraphId);
+      if (result.checkpoint === 'replace' || !existing || existing.observedAtBlock <= record.observedAtBlock) {
+        entries.set(record.contextGraphId, result.checkpoint === 'replace' || existing?.forkFenced
+          ? Object.freeze({ ...record, forkFenced: true as const,
+            forkId: result.checkpoint === 'replace' ? crypto.randomUUID() : existing?.forkId }) : record);
+      }
     }
     // Cancellation after local work leaves the page unsaved on purpose: the
     // next pass replays it, and applying a record twice is a no-op.
     signal?.throwIfAborted();
-    return { discovered, changed, records };
+    return { discovered, changed, entries, pending, nextId, admitted, retryRefresh };
   }
 
   /**
@@ -461,123 +537,6 @@ function normalizeBudget(value: number | undefined): number {
   return value;
 }
 
-function mergeRecords(
-  current: ReadonlyMap<string, ContextGraphStorageDiscoveryRecord>,
-  incoming: readonly ContextGraphStorageDiscoveryRecord[],
-): ReadonlyMap<string, ContextGraphStorageDiscoveryRecord> {
-  if (incoming.length === 0) return current;
-  const merged = new Map(current);
-  for (const record of incoming) {
-    const existing = merged.get(record.contextGraphId);
-    if (existing === undefined || existing.observedAtBlock <= record.observedAtBlock) {
-      merged.set(record.contextGraphId, record);
-    }
-  }
-  return merged;
-}
-
-function encodeCheckpoint(checkpoint: CheckpointV1): unknown {
-  return {
-    version: CHECKPOINT_VERSION,
-    storageAddress: checkpoint.storageAddress,
-    nextId: checkpoint.nextId.toString(10),
-    refreshNextId: checkpoint.refreshNextId === null ? null : checkpoint.refreshNextId.toString(10),
-    lastRefreshAt: checkpoint.lastRefreshAt,
-    entries: [...checkpoint.entries.values()]
-      .sort((a, b) => compareDecimalIds(a.contextGraphId, b.contextGraphId))
-      .map((record) => ({
-        contextGraphId: record.contextGraphId,
-        owner: record.owner,
-        active: record.active,
-        createdAt: record.createdAt,
-        accessPolicy: record.accessPolicy,
-        publishPolicy: record.publishPolicy,
-        publishAuthority: record.publishAuthority,
-        nameHash: record.nameHash,
-        observedAtBlock: record.observedAtBlock,
-      })),
-  };
-}
-
-/** Strict decoder: anything malformed yields `undefined` (enumerate afresh). */
-function decodeCheckpoint(raw: unknown): CheckpointV1 | undefined {
-  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-  const value = raw as Record<string, unknown>;
-  if (value.version !== CHECKPOINT_VERSION) return undefined;
-  const storageAddress = value.storageAddress;
-  if (storageAddress !== null && (typeof storageAddress !== 'string' || !LOWER_ADDRESS.test(storageAddress))) {
-    return undefined;
-  }
-  if (typeof value.nextId !== 'string' || !DECIMAL_ID.test(value.nextId)) return undefined;
-  const nextId = BigInt(value.nextId);
-  let refreshNextId: bigint | null = null;
-  if (value.refreshNextId !== null) {
-    if (typeof value.refreshNextId !== 'string' || !DECIMAL_ID.test(value.refreshNextId)) return undefined;
-    refreshNextId = BigInt(value.refreshNextId);
-  }
-  const lastRefreshAt = value.lastRefreshAt;
-  if (lastRefreshAt !== null && !isNonNegativeSafeInteger(lastRefreshAt)) return undefined;
-  if (!Array.isArray(value.entries)) return undefined;
-  const entries = new Map<string, ContextGraphStorageDiscoveryRecord>();
-  for (const candidate of value.entries) {
-    const record = decodeRecord(candidate);
-    if (record === undefined) return undefined;
-    // Facts never exist beyond the cursor; ignore any that do.
-    if (BigInt(record.contextGraphId) >= nextId) continue;
-    entries.set(record.contextGraphId, record);
-  }
-  return Object.freeze({
-    storageAddress: storageAddress as string | null,
-    nextId,
-    refreshNextId,
-    lastRefreshAt: lastRefreshAt as number | null,
-    entries,
-  });
-}
-
-function decodeRecord(candidate: unknown): ContextGraphStorageDiscoveryRecord | undefined {
-  if (candidate === null || typeof candidate !== 'object' || Array.isArray(candidate)) return undefined;
-  const r = candidate as Record<string, unknown>;
-  if (typeof r.contextGraphId !== 'string' || !DECIMAL_ID.test(r.contextGraphId)) return undefined;
-  if (typeof r.owner !== 'string' || !LOWER_ADDRESS.test(r.owner)) return undefined;
-  if (typeof r.active !== 'boolean') return undefined;
-  if (!isNonNegativeSafeInteger(r.createdAt)) return undefined;
-  if (!isUint8(r.accessPolicy) || !isUint8(r.publishPolicy)) return undefined;
-  if (r.publishAuthority !== null
-    && (typeof r.publishAuthority !== 'string' || !LOWER_ADDRESS.test(r.publishAuthority))) {
-    return undefined;
-  }
-  if (r.nameHash !== null && (typeof r.nameHash !== 'string' || !LOWER_BYTES32.test(r.nameHash))) {
-    return undefined;
-  }
-  if (!isNonNegativeSafeInteger(r.observedAtBlock)) return undefined;
-  return Object.freeze({
-    contextGraphId: r.contextGraphId,
-    owner: r.owner,
-    active: r.active,
-    createdAt: r.createdAt as number,
-    accessPolicy: r.accessPolicy as number,
-    publishPolicy: r.publishPolicy as number,
-    publishAuthority: r.publishAuthority as string | null,
-    nameHash: r.nameHash as string | null,
-    observedAtBlock: r.observedAtBlock as number,
-  });
-}
-
-function isNonNegativeSafeInteger(value: unknown): value is number {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
-}
-
-function isUint8(value: unknown): value is number {
-  return isNonNegativeSafeInteger(value) && value <= 255;
-}
-
-function compareDecimalIds(a: string, b: string): number {
-  const x = BigInt(a);
-  const y = BigInt(b);
-  return x < y ? -1 : x > y ? 1 : 0;
-}
-
 // ----- Chain facts the node keeps per on-chain Context Graph -----
 
 /**
@@ -590,15 +549,15 @@ export interface OnChainContextGraphObservation {
   /** Positive decimal ContextGraphStorage id. */
   readonly contextGraphId: string;
   readonly owner?: string | null;
-  readonly accessPolicy: number;
+  readonly accessPolicy: number | null;
   readonly publishPolicy?: number | null;
   /**
    * Storage reads only: null when the read found no authority. Omitted when
    * the observation did not read it, which keeps any authority read before.
    */
   readonly publishAuthority?: string | null;
-  /** Curator-committed name hash, or null when the curator opted out. */
-  readonly nameHash: string | null;
+  /** Null or bytes32(0) is an explicit opt-out. Older events may omit the field. */
+  readonly nameHash?: string | null;
   /** Event block, or the anchor block of the storage read. */
   readonly observedAtBlock: number;
   /** Unix seconds (storage reads only). */
@@ -637,7 +596,8 @@ export function contextGraphStorageObservation(
 export interface OnChainContextGraphFacts {
   /** Positive decimal ContextGraphStorage id. */
   readonly onChainId: string;
-  readonly nameHash: string | null;
+  /** Undefined for legacy observations without the field, null for explicit opt-out. */
+  readonly nameHash: string | null | undefined;
   /** Current ERC-721 owner, lowercase (the creator unless ownership was transferred). */
   readonly owner: string | null;
   readonly accessPolicy: number | null;
@@ -663,7 +623,7 @@ export type ObservedOnChainContextGraphFacts = Omit<OnChainContextGraphFacts, 'p
 
 /**
  * The name hash an observation commits, lowercase, or null for an opt-out:
- * absent, empty, or bytes32(0). Enumeration already reads bytes32(0) as null;
+ * null, empty, or bytes32(0). Enumeration already reads bytes32(0) as null;
  * the live `ContextGraphCreated` event forwards the raw zero word.
  */
 function committedObservationNameHash(nameHash: unknown): string | null {
@@ -684,7 +644,7 @@ export function onChainContextGraphFactsFromObservation(
   const publishPolicy = observation.publishPolicy ?? null;
   return {
     onChainId: observation.contextGraphId,
-    nameHash: committedObservationNameHash(observation.nameHash),
+    nameHash: observation.nameHash === undefined ? undefined : committedObservationNameHash(observation.nameHash),
     owner: observation.owner ? observation.owner.toLowerCase() : null,
     accessPolicy: Number.isSafeInteger(observation.accessPolicy) ? observation.accessPolicy : null,
     publishPolicy,
@@ -696,6 +656,13 @@ export function onChainContextGraphFactsFromObservation(
     observedAtBlock: observation.observedAtBlock,
   };
 }
+
+// A dispute belongs to the event identity, including newer copies of
+// that event. Never serialize this process-local evidence into checkpoints.
+export const disputedFacts = new WeakMap<OnChainContextGraphFacts, string>();
+// A single-slot read can precede enumeration. Keep its proof with exactly
+// the facts it installed, without advancing or populating the page cursor.
+export const detachedAnchors = new WeakMap<ObservedOnChainContextGraphFacts, ContextGraphStorageDiscoveryRecord>();
 
 /**
  * Merge one observation into the facts already known. The newer observation
@@ -714,7 +681,7 @@ export function mergeOnChainContextGraphFacts(
   if (onChainContextGraphIdentityDiffers(older, newer)) return settledOnChainContextGraphFacts(newer);
   return Object.freeze({
     onChainId: newer.onChainId,
-    nameHash: newer.nameHash ?? older.nameHash,
+    nameHash: newer.nameHash === undefined ? older.nameHash : newer.nameHash,
     owner: newer.owner ?? older.owner,
     accessPolicy: newer.accessPolicy ?? older.accessPolicy,
     publishPolicy: newer.publishPolicy ?? older.publishPolicy,
@@ -750,20 +717,47 @@ function settledOnChainContextGraphFacts(
   return Object.freeze({ ...facts, publishAuthority: facts.publishAuthority ?? null });
 }
 
+/** Shared by detached lookups and serialized page admission. A pending
+ * dispute or competing block survives a byte-identical recreated slot. */
+export function storageSlotAdmission(
+  previous: ObservedOnChainContextGraphFacts | undefined,
+  incoming: ObservedOnChainContextGraphFacts,
+  anchor: { blockHash: string; saved?: ContextGraphStorageDiscoveryRecord; pending?: boolean },
+): 'pending' | 'conflict' | 'verify' | 'merge' {
+  const { blockHash, pending } = anchor;
+  const saved = anchor.saved ?? (previous && detachedAnchors.get(previous));
+  const conflict = (previous && onChainContextGraphIdentityDiffers(previous, incoming))
+    || (saved && onChainContextGraphIdentityDiffers(onChainContextGraphFactsFromObservation(saved), incoming));
+  // A finalized ancestor can have stale mutable facts. A pending dispute
+  // does not prove the saved higher anchor was replaced. Without a saved
+  // hash the caller must retain the higher row, just as for a matching hash.
+  if (pending && !conflict && saved) {
+    if (saved.observedAtBlock > incoming.observedAtBlock) return 'verify';
+    if (previous && saved.observedAtHash && saved.observedAtBlock < incoming.observedAtBlock) return 'verify';
+  }
+  if (pending || (saved?.observedAtHash && saved.observedAtBlock === incoming.observedAtBlock
+    && saved.observedAtHash !== blockHash.toLowerCase())) return 'pending';
+  if (conflict) return 'conflict';
+  // A proven fork may be shorter. Never accept later mutable fields
+  // from an unverified provider merely because its height is greater.
+  return saved?.forkFenced || (saved?.observedAtHash && saved.observedAtBlock !== incoming.observedAtBlock)
+    ? 'verify' : 'merge';
+}
+
 /** True when two observations of one id disagree on a write-once field. */
 export function onChainContextGraphIdentityDiffers(
   a: ObservedOnChainContextGraphFacts,
   b: ObservedOnChainContextGraphFacts,
 ): boolean {
   const differs = <T>(x: T | null, y: T | null) => x !== null && y !== null && x !== y;
-  return differs(a.nameHash, b.nameHash)
+  return (a.nameHash !== undefined && b.nameHash !== undefined && a.nameHash !== b.nameHash)
     || differs(a.accessPolicy, b.accessPolicy)
     || differs(a.createdAt, b.createdAt);
 }
 
 export function sameOnChainContextGraphFacts(
-  a: OnChainContextGraphFacts | undefined,
-  b: OnChainContextGraphFacts,
+  a: ObservedOnChainContextGraphFacts | undefined,
+  b: ObservedOnChainContextGraphFacts,
 ): boolean {
   return a !== undefined
     && a.nameHash === b.nameHash

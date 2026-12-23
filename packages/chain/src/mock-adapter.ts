@@ -843,19 +843,19 @@ export class MockChainAdapter extends MockMarketplaceMethods implements ChainAda
     return;
   }
 
-  async hasContextGraphRegistryScanWatermark(): Promise<boolean> {
-    return false;
+  async hasContextGraphRegistryScanWatermark(): Promise<boolean> { return false; }
+  async hasContextGraphNameRegistry(): Promise<boolean> { return false; }
+  async readContextGraphBlockHash(blockNumber: number, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    return blockNumber < this.nextBlock ? mockBlockHash(blockNumber) : null;
   }
 
-  /** The mock's registry scans above always return nothing, as on mainnet. */
-  async hasContextGraphNameRegistry(): Promise<boolean> {
-    return false;
+  async readCanonicalContextGraphStorageEntry(id: bigint, blockHash: string, signal?: AbortSignal) {
+    const page = await this.readContextGraphStorageRange({ fromId: id, maxIds: 1, signal });
+    return page.anchorBlockHash === blockHash ? page.entries.find(row => row.contextGraphId === String(id)) : undefined;
   }
 
-  /**
-   * ContextGraphStorage id enumeration over the in-memory graphs, through the
-   * same range semantics as the EVM adapter. The anchor is the last mined block.
-   */
+  /** The in-memory registry is anchored at the last mined block. */
   async readContextGraphStorageRange(
     options: import('./chain-adapter.js').ContextGraphStorageRangeOptions,
   ): Promise<import('./chain-adapter.js').ContextGraphStorageRange> {

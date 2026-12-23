@@ -2618,6 +2618,24 @@ export class DKGAgent extends DKGAgentBase {
     await this.chainPoller?.waitForCurrentPoll();
   }
 
+  /** Retain only observations from a successful startup range that the agent admitted. */
+  async initialContextGraphDiscovery() {
+    const poller = this.chainPoller;
+    const result = await poller?.initialContextGraphDiscovery();
+    if (!poller || !result?.completed || poller !== this.chainPoller) return { completed: false } as const;
+    // A newer admission can replace an identity before the scan settles.
+    const observations = result.observations.filter(event => {
+      const facts = this.onChainContextGraphFacts.get(event.onChainId);
+      return !poller.isInitialContextGraphRetired(event.onChainId) && facts?.nameHash === event.nameHash && facts.accessPolicy === event.accessPolicy;
+    });
+    return { completed: true, observations: Object.freeze(observations) } as const;
+  }
+
+  /** Identity of the active chain adapter, or null when running chainless. */
+  get activeChainId(): string | null {
+    return this.chain.chainId === 'none' ? null : this.chain.chainId;
+  }
+
   /** End admission waits synchronously before the daemon drains HTTP or SDK stop drains work. */
   beginShutdown(): void {
     endRfc64LegacySwmBoundaryAdmissionWaitsV1(this);

@@ -729,8 +729,8 @@ describe('ChainEventPoller scheduler', () => {
       },
     });
 
-    await runner.poll();
-
+    const completed = await runner.poll();
+    expect(completed.has('vmReconcile')).toBe(false);
     expect(holds).toBe(kind === 'legacy' ? 3 : 2);
     expect(saved).toEqual([]);
   });

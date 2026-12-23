@@ -1018,6 +1018,12 @@ jobs:
         run: node scripts/ci/apply-ci-profile.mjs
       - name: "Agent tests (shard ${{ matrix.shard }}/${{ matrix.shards }})"
         run: node scripts/ci/run-vitest-lanes.mjs --job "$GITHUB_JOB" --row "$DKG_CI_ROW"
+      # The protected planner routes the shared lifecycle helpers here.
+      # Run Gate 2 exactly once until its CLI routing lands on protected history.
+      - name: Exercise Gate 2 readiness when the CLI lane is absent
+        if: matrix.sidecars && needs.changes.outputs.bura_cli != 'true'
+        timeout-minutes: 3
+        run: pnpm --dir devnet/rfc64-gate2-multi-asset-completeness run test:integration
       # Gate 0's unit tests also run here because the Windows inventory leg
       # skips their POSIX symlink and 0600 cases.
       - name: "RFC-64 Gate 0 lifecycle harness unit tests (POSIX)"
@@ -1093,6 +1099,10 @@ jobs:
         run: node scripts/ci/apply-ci-profile.mjs
       - name: "CLI tests (shard ${{ matrix.shard }}/${{ matrix.shards }})"
         run: node scripts/ci/run-vitest-lanes.mjs --job "$GITHUB_JOB" --row "$DKG_CI_ROW"
+      - name: Exercise Gate 2 readiness against the restored CLI
+        if: matrix.shard == 1
+        timeout-minutes: 3
+        run: pnpm --dir devnet/rfc64-gate2-multi-asset-completeness run test:integration
       - name: "Publisher pause/resume process-death durability (Oxigraph)"
         if: matrix.shard == 1
         timeout-minutes: 3

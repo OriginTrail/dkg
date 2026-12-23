@@ -1,3 +1,4 @@
+import { loadSelectedWatermark, saveSelectedCursor, cursorResolutionGuard, cursorResetPending } from './vm-reconcile-cursor-reset.js';
 import { type VmRecoveryExecutionEntry, type VmRecoveryTurnDecision, type VmRecoveryRotationTarget } from './vm-recovery-rotation-policy.js';
 import type { SwmHostCatchupOptions, SwmHostCatchupResult, SwmHostCatchupEntryReport, SwmConnectedHostCatchupOptions, SwmConnectedHostCatchupResult } from './swm/host-catchup-types.js';
 // SPDX-License-Identifier: Apache-2.0
@@ -17,7 +18,7 @@ import { vmReconcilePausesFor } from './internal/vm-reconcile-pauses.js';
 import {
   isCanonicalAuthoritativeContextGraphId, localContextGraphIdMatchesCommittedNameHash,
 } from './context-graph-binding-state.js';
-import { isAdmittedContextGraphSubscription } from './context-graph-subscription-policy.js';
+import { isAdmittedContextGraphSubscription, resetObservedSubscription } from './context-graph-subscription-policy.js';
 import { normalizeContextGraphNameHash } from './context-graph-name-candidate.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { createSwmHostModeHandler } from './internal/gossip/host-mode-handler.js';
@@ -2716,18 +2717,17 @@ export class SwmHostModeMethods extends DKGAgentBase {
     }
   }
 
-  /**
-   * Inverse of {@link bindSubscriptionOnChainId}: drop a local CG's on-chain
-   * id together with every piece of reconcile progress made against it. The
-   * persisted watermark and the in-memory cursor count ordinals of the graph
-   * that id named, so neither may survive the id. The canonical setter
-   * persists the unbound row.
-   */
-  unbindSubscriptionOnChainId(this: DKGAgent, localCgId: string): void {
+  /** Drop a refuted binding. Only confirmed replacement has already saved the reset. */
+  unbindSubscriptionOnChainId(this: DKGAgent, localCgId: string, mode: 'explicit' | 'chain' = 'explicit'): void {
     const sub = this.subscribedContextGraphs.get(localCgId);
     if (sub === undefined) return;
+    if (mode === 'chain') {
+      resetObservedSubscription(this, this.config.contextGraphSubscriptionStore, localCgId, sub, true,
+        error => this.log.warn(createOperationContext('system'), 'Failed to reset dormant subscription ' + localCgId + ': ' + String(error)));
+      return;
+    }
     this.forceClearVmReconcileStateForContextGraph(localCgId);
-    this.setContextGraphSubscription(localCgId, { ...sub, onChainId: undefined, lastReconciledOrdinal: 0 });
+    this.setContextGraphSubscription(localCgId, { ...sub, onChainId: undefined, lastReconciledOrdinal: 0 }, { persist: true });
   }
 
   /**
@@ -4561,13 +4561,12 @@ export class SwmHostModeMethods extends DKGAgentBase {
   async resolveVmReconcileTarget(
     this: DKGAgent,
     localCgId: string,
-    isCurrent: () => boolean = () => true,
+    currentPass: () => boolean = () => true,
     signal?: AbortSignal,
   ): Promise<VmReconcileTarget> {
+    const isCurrent = cursorResolutionGuard(this, localCgId, currentPass);
+    if (cursorResetPending(this, localCgId)) throw new VmReconcileQueueClosedError();
     // System bootstrap/control graphs never have a ContextGraphStorage id.
-    // Keep this guard at the canonical execution boundary as well as in sweep
-    // selection so manual/live callers cannot turn them into historical
-    // reverse-name scans.
     if ((Object.values(SYSTEM_CONTEXT_GRAPHS) as string[]).includes(localCgId)) {
       throw new ContextGraphNotFoundError(localCgId);
     }
@@ -4723,6 +4722,12 @@ export class SwmHostModeMethods extends DKGAgentBase {
       }
       binding = current;
     }
+    // A pending replacement can be durable even if the cursor reset failed.
+    const discovery = this.contextGraphStorageDiscovery;
+    const target = { ...binding, bindingGeneration: this.contextGraphBindingState.capture(localCgId) };
+    if (discovery) await raceVmReconcileAbort(discovery.slotForkId(binding.onChainId), signal);
+    if (!isCurrent() || discovery?.hasPendingReplacement(binding.onChainId) || this.subscribedContextGraphs.get(localCgId) !== sub
+      || !this.contextGraphBindingState.targetStillCurrent(localCgId, sub, target)) throw new VmReconcileQueueClosedError();
     let cursor = this.reconcileCursors.get(localCgId);
     if (!cursor) {
       cursor = createCursorState(
@@ -4735,10 +4740,9 @@ export class SwmHostModeMethods extends DKGAgentBase {
     return {
       kind: 'subscription',
       sub,
-      ...binding,
+      ...target,
       onChainCgId: BigInt(binding.onChainId),
       cursor,
-      bindingGeneration: this.contextGraphBindingState.capture(localCgId),
       watermarkBefore: cursor.watermark,
     };
   }
@@ -4822,15 +4826,15 @@ export class SwmHostModeMethods extends DKGAgentBase {
   async resolveSelectedVmReconcileTarget(
     this: DKGAgent,
     localCgId: string,
-    isCurrent: () => boolean,
+    current: () => boolean,
     signal?: AbortSignal,
   ): Promise<VmReconcileSelectedTarget> {
+    const isCurrent = cursorResolutionGuard(this, localCgId, current);
+    if (!isCurrent()) throw new VmReconcileQueueClosedError();
     const nameHash = this.contextGraphNameCommitment(localCgId);
     let resolved: bigint | null = null;
     const finalized = await this.resolveFinalizedVmReconcileBinding(
-      localCgId,
-      isCurrent,
-      signal,
+      localCgId, isCurrent, signal,
     );
     if (finalized.kind === 'absent') {
       throw new ContextGraphOnChainIdUnresolvedError(localCgId);
@@ -4868,28 +4872,21 @@ export class SwmHostModeMethods extends DKGAgentBase {
     }
     const deploymentId = requireVmReconcileDeploymentId(this.chain.deploymentId);
     const onChainId = resolved.toString();
+    const store = this.config.selectedVmReconcileCursorStore;
+    const discovery = this.contextGraphStorageDiscovery;
+    const fork = discovery ? await raceVmReconcileAbort(discovery.slotForkId(onChainId), signal) : undefined;
+    const forkId = store?.listSelectedVmCursorIds && store.saveSelectedVmReconcileCursor ? undefined : fork;
+    if (!isCurrent() || discovery?.hasPendingReplacement(onChainId)
+      || !this.isRfc64SelectedVmReconcileTargetAllowed(localCgId)) throw new VmReconcileQueueClosedError();
     let selectedState = this.selectedVmReconcileCursors.get(localCgId);
     if (
       selectedState?.record.deploymentId !== deploymentId
       || selectedState.record.onChainContextGraphId !== onChainId
       || selectedState.record.nameHash !== nameHash
+      || selectedState.record.forkId !== forkId
     ) {
-      let watermark = 0;
-      try {
-        const persisted = await this.config.selectedVmReconcileCursorStore
-          ?.loadSelectedVmReconcileCursor?.(deploymentId, localCgId, onChainId);
-        if (
-          persisted?.deploymentId === deploymentId
-          && persisted.contextGraphId === localCgId
-          && persisted.onChainContextGraphId === onChainId
-          && persisted.nameHash === nameHash
-          && Number.isSafeInteger(persisted.watermark)
-          && persisted.watermark >= 0
-        ) watermark = persisted.watermark;
-      } catch {
-        // Durable progress is an optimization, not binding authority. A broken
-        // row safely falls back to a complete chain-inventory scan from zero.
-      }
+      const watermark = await loadSelectedWatermark(this.config.selectedVmReconcileCursorStore,
+        deploymentId, localCgId, onChainId, nameHash, forkId);
       if (!isCurrent() || !this.isRfc64SelectedVmReconcileTargetAllowed(localCgId)) {
         throw new VmReconcileQueueClosedError();
       }
@@ -4898,6 +4895,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
           deploymentId,
           contextGraphId: localCgId,
           onChainContextGraphId: onChainId,
+          ...(forkId && { forkId }),
           nameHash,
           watermark,
         },
@@ -4906,6 +4904,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       };
       this.selectedVmReconcileCursors.set(localCgId, selectedState);
     }
+    if (this.contextGraphStorageDiscovery?.hasPendingReplacement(onChainId)) throw new VmReconcileQueueClosedError();
     return {
       kind: 'rfc64-selected',
       deploymentId,
@@ -4927,7 +4926,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     expectedCursor: CursorState = target.cursor,
   ): boolean {
     if (
-      this.vmReconcileRotationClosed
+      this.vmReconcileRotationClosed || cursorResetPending(this, localCgId) || this.contextGraphStorageDiscovery?.hasPendingReplacement(target.onChainId)
       || this.workLifetime.generation !== lifecycleGeneration
     ) return false;
     if (target.kind === 'rfc64-selected') {
@@ -5136,14 +5135,14 @@ export class SwmHostModeMethods extends DKGAgentBase {
     const previous = target.cursor.watermark;
     if (target.kind === 'rfc64-selected') {
       const nextRecord: SelectedVmReconcileCursorRecord = {
+        ...(target.selectedState.record.forkId && { forkId: target.selectedState.record.forkId }),
         deploymentId: target.deploymentId,
         contextGraphId: localCgId,
         onChainContextGraphId: target.onChainId,
         nameHash: target.nameHash,
         watermark,
       };
-      await this.config.selectedVmReconcileCursorStore
-        ?.saveSelectedVmReconcileCursor?.(nextRecord);
+      await saveSelectedCursor(this.config.selectedVmReconcileCursorStore, nextRecord, isTargetCurrent);
       if (!isTargetCurrent()) return;
       target.selectedState.record = nextRecord;
       this.emitReplication({

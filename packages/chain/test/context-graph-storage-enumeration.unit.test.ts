@@ -666,6 +666,12 @@ describe('MockChainAdapter.readContextGraphStorageRange', () => {
 
     const range = await chain.readContextGraphStorageRange({ fromId: 1n, maxIds: 10 });
 
+    expect(await chain.hasContextGraphRegistryScanWatermark()).toBe(false);
+    expect(await chain.readContextGraphBlockHash(range.anchorBlockNumber)).toBe(range.anchorBlockHash);
+    expect(await chain.readContextGraphBlockHash(range.anchorBlockNumber + 1000)).toBeNull();
+    await expect(chain.readContextGraphBlockHash(range.anchorBlockNumber, AbortSignal.abort())).rejects.toThrow();
+    expect(await chain.readCanonicalContextGraphStorageEntry(2n, range.anchorBlockHash)).toEqual(range.entries[1]);
+    expect(await chain.readCanonicalContextGraphStorageEntry(2n, '0x' + 'ff'.repeat(32))).toBeUndefined();
     expect(range.latestId).toBe(3n);
     expect(range.nextId).toBe(4n);
     expect(range.entries.map((entry) => ({

@@ -47,7 +47,7 @@ export function toContextGraphListOnChainFacts(
     owner: facts.owner,
     createdAt: facts.createdAt === null ? null : new Date(facts.createdAt * 1_000).toISOString(),
     active: facts.active,
-    nameHash: facts.nameHash,
+    nameHash: facts.nameHash ?? null,
     observedAtBlock: facts.observedAtBlock,
   });
 }

@@ -1,8 +1,14 @@
+import type { DKGAgent, ContextGraphSubscriptionRecord, ContextGraphSubscriptionStore } from '@origintrail-official/dkg-agent';
+import { MockChainAdapter } from '@origintrail-official/dkg-chain';
+import { expectedNetwork, finalizedReady, type CheckedFinalizedMode } from './finalized-mode.ts';
+import { RFC64_GATE2_DEPLOYMENT } from './finalized-mode.ts';
+export { RFC64_GATE2_DEPLOYMENT };
+import type { CheckedVmMode } from './finalized-mode.ts';
+import { plainRecord, plainArray, requiredString } from './wire-values.ts';
 import { createServer, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
 import {
-  assertContextGraphIdV1,
   type Digest32V1,
   type EvmAddressV1,
   type NetworkIdV1,
@@ -12,35 +18,15 @@ import {
   FinalizedVmLoopbackMockChainAdapterV1,
   createFinalizedVmLoopbackRpcV1,
   type FinalizedVmLoopbackFixtureConfigV1,
-} from '../../packages/agent/test/support/rfc64-finalized-vm-loopback-fixture.js';
-
-export const RFC64_GATE2_DEPLOYMENT = Object.freeze({
-  networkId: 'otp:20430',
-  assertedAtChainId: '20430',
-  assertedAtKav10Address: '0x4444444444444444444444444444444444444444',
-});
+} from '../../packages/agent/test-support/rfc64-finalized-vm-loopback-fixture.js';
 
 const RFC64_GATE2_CONTEXT_GRAPH_STORAGE_ADDRESS =
   '0x3333333333333333333333333333333333333333' as EvmAddressV1;
 const RFC64_GATE2_KNOWLEDGE_ASSET_STORAGE_ADDRESS =
   '0x5555555555555555555555555555555555555555' as EvmAddressV1;
 
-export interface FinalizedVmHarnessAssetConfigV1 {
-  readonly assertionRoot: Digest32V1;
-  readonly assertionVersion: string;
-  readonly authorAddress: EvmAddressV1;
-  readonly kaId: string;
-}
-
-export interface FinalizedVmHarnessConfigV1 {
-  readonly accessPolicy: 0 | 1;
-  readonly assets: readonly Readonly<FinalizedVmHarnessAssetConfigV1>[];
-  readonly contextGraphId: string;
-  readonly nameHash: Digest32V1;
-  readonly onChainContextGraphId: string;
-}
-
 export interface FinalizedVmHarnessRuntimeV1 {
+  readonly contextGraphId: string;
   readonly chainAdapter: FinalizedVmLoopbackMockChainAdapterV1;
   readonly rpcUrl: string;
   close(): Promise<void>;
@@ -48,70 +34,8 @@ export interface FinalizedVmHarnessRuntimeV1 {
 
 const FINALIZED_BLOCK_HASH = `0x${'77'.repeat(32)}`;
 
-export function parseFinalizedVmHarnessConfigV1(
-  input: string,
-): Readonly<FinalizedVmHarnessConfigV1> {
-  if (Buffer.byteLength(input) > 1_000_000) {
-    throw new TypeError('finalized VM harness config exceeds 1 MiB');
-  }
-  const parsed = plainRecord(JSON.parse(input), 'finalized VM harness config');
-  const contextGraphId = requiredString(parsed.contextGraphId, 'finalizedVm.contextGraphId');
-  assertContextGraphIdV1(contextGraphId);
-  const accessPolicy = parsed.accessPolicy === undefined
-    ? 0
-    : canonicalAccessPolicy(parsed.accessPolicy, 'finalizedVm.accessPolicy');
-  const nameHash = requiredDigest(parsed.nameHash, 'finalizedVm.nameHash');
-  const assetsInput = parsed.assets === undefined
-    ? [{
-        assertionRoot: parsed.assertionRoot,
-        assertionVersion: parsed.assertionVersion,
-        authorAddress: parsed.authorAddress,
-        kaId: parsed.kaId,
-      }]
-    : plainArray(parsed.assets, 'finalizedVm.assets');
-  if (assetsInput.length === 0) {
-    throw new TypeError('finalizedVm.assets must not be empty');
-  }
-  const assets = assetsInput.map((value, index) => {
-    const asset = plainRecord(value, `finalizedVm.assets[${index}]`);
-    const assertionVersion = canonicalDecimalWire(
-      asset.assertionVersion,
-      `finalizedVm.assets[${index}].assertionVersion`,
-    );
-    if (BigInt(assertionVersion) === 0n) {
-      throw new TypeError(`finalizedVm.assets[${index}].assertionVersion must be non-zero`);
-    }
-    return Object.freeze({
-      assertionRoot: requiredDigest(
-        asset.assertionRoot,
-        `finalizedVm.assets[${index}].assertionRoot`,
-      ),
-      assertionVersion,
-      authorAddress: canonicalEvmAddress(
-        asset.authorAddress,
-        `finalizedVm.assets[${index}].authorAddress`,
-      ),
-      kaId: canonicalDecimalWire(asset.kaId, `finalizedVm.assets[${index}].kaId`),
-    });
-  });
-  const onChainContextGraphId = canonicalDecimalWire(
-    parsed.onChainContextGraphId,
-    'finalizedVm.onChainContextGraphId',
-  );
-  if (BigInt(onChainContextGraphId) === 0n) {
-    throw new TypeError('finalized VM on-chain context graph id must be non-zero');
-  }
-  return Object.freeze({
-    accessPolicy,
-    assets: Object.freeze(assets),
-    contextGraphId,
-    nameHash,
-    onChainContextGraphId,
-  });
-}
-
 export async function startFinalizedVmHarnessRuntimeV1(
-  config: Readonly<FinalizedVmHarnessConfigV1>,
+  config: Readonly<CheckedVmMode>,
 ): Promise<Readonly<FinalizedVmHarnessRuntimeV1>> {
   const fixture = Object.freeze({
     accessPolicy: config.accessPolicy,
@@ -191,6 +115,7 @@ export async function startFinalizedVmHarnessRuntimeV1(
     throw new Error('finalized VM JSON-RPC server has no address');
   }
   return Object.freeze({
+    contextGraphId: config.contextGraphId,
     chainAdapter,
     rpcUrl: `http://127.0.0.1:${address.port}`,
     close: async () => {
@@ -217,52 +142,56 @@ async function closeServer(server: Server): Promise<void> {
   });
 }
 
-function plainRecord(value: unknown, label: string): Record<string, unknown> {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    throw new TypeError(`${label} must be an object`);
-  }
-  const prototype = Object.getPrototypeOf(value);
-  if (prototype !== Object.prototype && prototype !== null) {
-    throw new TypeError(`${label} must be a plain object`);
-  }
-  return value as Record<string, unknown>;
+/** Keep the selected adapter, its startup barrier and cleanup together. */
+export async function selectGate2Runtime(mode: CheckedFinalizedMode) {
+  const network = expectedNetwork(mode);
+  const vm = mode.kind === 'vm' ? await startFinalizedVmHarnessRuntimeV1(mode) : undefined;
+  const agentOptions = vm ? {
+    chainAdapter: vm.chainAdapter,
+    chainConfig: {
+      rpcUrl: vm.rpcUrl,
+      hubAddress: '0x3333333333333333333333333333333333333333',
+      operationalKeys: [`0x${'12'.repeat(32)}`],
+    },
+    contextGraphSubscriptionStore: createHarnessSubscriptionStore(vm.contextGraphId),
+  } : mode.kind === 'off' && mode.networkChainId !== undefined
+    ? { chainAdapter: new MockChainAdapter(mode.networkChainId) } : {};
+  return {
+    agentOptions,
+    async start(agent: DKGAgent) {
+      await agent.start();
+      if (agent.activeChainId !== network) throw new Error('Agent started on the wrong network');
+      if (mode.kind === 'vm') {
+        const scan = await agent.initialContextGraphDiscovery();
+        if (!scan.completed) throw new Error('Initial chain discovery scan failed');
+        if (!scan.observations.some(event => event.onChainId === mode.onChainContextGraphId
+          && event.nameHash === mode.nameHash && event.accessPolicy === mode.accessPolicy)) {
+          throw new Error('Initial chain poll did not discover the expected Context Graph');
+        }
+      }
+      return { ...finalizedReady(mode.kind), activeChainId: agent.activeChainId };
+    },
+    async close() { await vm?.close(); },
+  };
 }
 
-function plainArray(value: unknown, label: string): unknown[] {
-  if (!Array.isArray(value) || value.length > 1_024) {
-    throw new TypeError(`${label} must be a bounded Array`);
-  }
-  return value;
-}
-
-function requiredString(value: unknown, label: string): string {
-  if (typeof value !== 'string' || value.length === 0 || value.length > 4096) {
-    throw new TypeError(`${label} must be a bounded non-empty string`);
-  }
-  return value;
-}
-
-function requiredDigest(value: unknown, label: string): Digest32V1 {
-  if (typeof value !== 'string' || !/^0x[0-9a-f]{64}$/u.test(value)) {
-    throw new TypeError(`${label} must be a canonical digest`);
-  }
-  return value as Digest32V1;
-}
-
-function canonicalDecimalWire(value: unknown, label: string): string {
-  if (typeof value === 'string' && /^(0|[1-9][0-9]*)$/u.test(value)) return value;
-  throw new TypeError(`${label} is not a canonical non-negative integer`);
-}
-
-function canonicalAccessPolicy(value: unknown, label: string): 0 | 1 {
-  if (value === 0 || value === 1) return value;
-  throw new TypeError(`${label} must be 0 or 1`);
-}
-
-function canonicalEvmAddress(value: unknown, label: string): EvmAddressV1 {
-  const address = requiredString(value, label);
-  if (!/^0x[0-9a-f]{40}$/u.test(address) || address === `0x${'0'.repeat(40)}`) {
-    throw new TypeError(`${label} is not a canonical non-zero EVM address`);
-  }
-  return address as EvmAddressV1;
+/** Model an already-durable subscription through the production restore boundary. */
+function createHarnessSubscriptionStore(
+  contextGraphId: string,
+): ContextGraphSubscriptionStore {
+  const records = new Map<string, ContextGraphSubscriptionRecord>([[contextGraphId, {
+    id: contextGraphId,
+    subscribed: true,
+    synced: false,
+    syncScoped: true,
+  }]]);
+  return {
+    loadAll: async () => [...records.values()].map((record) => ({ ...record })),
+    load: async (id) => {
+      const record = records.get(id);
+      return record === undefined ? null : { ...record };
+    },
+    save: async (record) => { records.set(record.id, { ...record }); },
+    delete: async (id) => { records.delete(id); },
+  };
 }

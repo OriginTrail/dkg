@@ -1,3 +1,5 @@
+import { spawn } from 'node:child_process';
+import { expectedNetwork, finalizedEnvironment, type FinalizedMode } from './finalized-mode.ts';
 import { mkdtempSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -5,12 +7,7 @@ import process from 'node:process';
 
 import { readCleanRepositoryHead } from '../rfc64-persistence-lifecycle/evidence.js';
 import { ChildProcessRegistry } from '../rfc64-persistence-lifecycle/process-lifecycle.js';
-import { assertRuntimeProcessIdentityV1 } from '../rfc64-runtime-process-evidence.mts';
-import { Gate2AgentChild, type Gate2AgentEvent } from './agent-child.js';
-import {
-  GATE2_ADAPTER_PROTOCOL_VERSION,
-  GATE2_REAL_DKG_AGENT_ADAPTER_ID,
-} from './model.js';
+import { Gate2AgentChild, type Gate2ReadyEvent } from './agent-child.js';
 import {
   assertGate2RuntimeManifestEqualV1,
   buildGate2RuntimeManifestV1,
@@ -66,23 +63,26 @@ export function assertGate2HarnessSourceStateV1(
   return head;
 }
 
-export function spawnGate2HarnessAgentV1(input: {
+type LaunchInput = {
   /** Permit the CP2 scale fixture to stage one test-only bulk predecessor. */
   readonly allowBulkCatalogPredecessor?: boolean;
   readonly catalogLocalAgentAddress?: string;
   readonly dataDir: string;
   readonly eventTimeoutMs?: number;
-  readonly finalizedVmConfigJson?: string;
   readonly masterKeyHex?: string;
   /** Harness-only provider delay used to prove mid-transfer failover. */
   readonly bundleServeDelayMs?: number;
-  readonly networkChainId?: string;
   readonly registry: ChildProcessRegistry;
   readonly repoRoot: string;
   readonly role: Gate2HarnessAgentRoleV1;
   readonly runtimeManifestDigest: string;
   readonly sourceCommit: string;
-}): Gate2AgentChild {
+ } & (
+  | { readonly role: Gate2HarnessAgentRoleV1; readonly finalizedMode: Extract<FinalizedMode, { kind: 'off' }> }
+  | { readonly role: 'receiver'; readonly finalizedMode: FinalizedMode }
+);
+
+export function gate2Launch(input: LaunchInput) {
   const masterKeyHex = input.masterKeyHex ?? ROLE_MASTER_KEYS[input.role];
   if (!/^[0-9a-f]{64}$/u.test(masterKeyHex)) {
     throw new TypeError('harness agent masterKeyHex must be 32 lowercase hex bytes');
@@ -98,89 +98,78 @@ export function spawnGate2HarnessAgentV1(input: {
     throw new TypeError('harness bundleServeDelayMs must be an integer from 0 to 10000');
   }
   const childEnv = { ...process.env };
+  delete childEnv.GATE2_TEST_SCAN;
   delete childEnv.NODE_OPTIONS;
+  delete childEnv.DKG_RFC64_GATE2_NETWORK_CHAIN_ID;
   delete childEnv.NODE_PATH;
   delete childEnv.TSX_TSCONFIG_PATH;
   const hostIdentity = childEnv.DKG_RFC64_RUNTIME_HOST_IDENTITY ?? hostname();
   if (hostIdentity.length === 0) {
     throw new Error('runtime host identity is unavailable; set DKG_RFC64_RUNTIME_HOST_IDENTITY');
   }
-  return new Gate2AgentChild({
-    eventTimeoutMs: input.eventTimeoutMs ?? PROCESS_TIMEOUT_MS,
-    registry: input.registry,
-    role: input.role,
-    spawn: {
-      command: process.execPath,
-      args: [
-        '--import',
-        'tsx',
-        '--import',
-        RUNTIME_LOAD_HOOK,
-        CLI_ENTRY,
-        'rfc64-gate2-adapter',
-        input.role,
-      ],
-      cwd: input.repoRoot,
-      env: {
-        ...childEnv,
-        DKG_RFC64_GATE2_ADAPTER_DATA_DIR: resolveGate2HarnessDataDirV1(
-          input.repoRoot,
-          input.dataDir,
-        ),
-        DKG_RFC64_GATE2_AGENT_MASTER_KEY_HEX: masterKeyHex,
-        DKG_RFC64_GATE2_RUNTIME_MANIFEST_DIGEST: input.runtimeManifestDigest,
-        DKG_RFC64_GATE2_RUNTIME_SOURCE_COMMIT: input.sourceCommit,
-        DKG_RFC64_RUNTIME_HOST_IDENTITY: hostIdentity,
-        ...(input.allowBulkCatalogPredecessor === true
-          ? { DKG_RFC64_GATE2_ALLOW_BULK_CATALOG_PREDECESSOR: '1' }
-          : {}),
-        ...(input.bundleServeDelayMs === undefined
-          ? {}
-          : {
-              DKG_RFC64_GATE2_BUNDLE_SERVE_DELAY_MS:
-                String(input.bundleServeDelayMs),
-            }),
-        ...(input.catalogLocalAgentAddress === undefined
-          ? {}
-          : {
-              DKG_RFC64_GATE2_CATALOG_LOCAL_AGENT_ADDRESS:
-                input.catalogLocalAgentAddress,
-            }),
-        ...(input.networkChainId === undefined
-          ? {}
-          : { DKG_RFC64_GATE2_NETWORK_CHAIN_ID: input.networkChainId }),
-        ...(input.finalizedVmConfigJson === undefined
-          ? {}
-          : { DKG_RFC64_GATE2_FINALIZED_VM_CONFIG: input.finalizedVmConfigJson }),
-        NODE_ENV: 'production',
-      },
+  return {
+    tracking: {
+      registry: input.registry, role: input.role, runtimeManifestDigest: input.runtimeManifestDigest,
+      eventTimeoutMs: input.eventTimeoutMs ?? PROCESS_TIMEOUT_MS,
+      expectedKind: input.finalizedMode.kind, expectedChainId: expectedNetwork(input.finalizedMode),
     },
-  });
+    cwd: input.repoRoot,
+    env: {
+      ...childEnv,
+      DKG_RFC64_GATE2_ADAPTER_DATA_DIR: resolveGate2HarnessDataDirV1(
+        input.repoRoot,
+        input.dataDir,
+      ),
+      DKG_RFC64_GATE2_AGENT_MASTER_KEY_HEX: masterKeyHex,
+      DKG_RFC64_GATE2_RUNTIME_MANIFEST_DIGEST: input.runtimeManifestDigest,
+      DKG_RFC64_GATE2_RUNTIME_SOURCE_COMMIT: input.sourceCommit,
+      DKG_RFC64_RUNTIME_HOST_IDENTITY: hostIdentity,
+      ...(input.allowBulkCatalogPredecessor === true
+        ? { DKG_RFC64_GATE2_ALLOW_BULK_CATALOG_PREDECESSOR: '1' }
+        : {}),
+      ...(input.bundleServeDelayMs === undefined
+        ? {}
+        : {
+            DKG_RFC64_GATE2_BUNDLE_SERVE_DELAY_MS:
+              String(input.bundleServeDelayMs),
+          }),
+      ...(input.catalogLocalAgentAddress === undefined
+        ? {}
+        : {
+            DKG_RFC64_GATE2_CATALOG_LOCAL_AGENT_ADDRESS:
+              input.catalogLocalAgentAddress,
+          }),
+      ...finalizedEnvironment(input.finalizedMode),
+      NODE_ENV: 'production',
+    },
+  };
 }
 
-export function assertGate2HarnessReadyV1(
-  event: Gate2AgentEvent,
-  expectedRole: Gate2HarnessAgentRoleV1,
-  runtimeManifestDigest: string,
-): void {
-  exact(event.role, expectedRole, 'ready role');
-  exact(event.adapterId, GATE2_REAL_DKG_AGENT_ADAPTER_ID, 'ready adapter');
-  exact(event.protocolVersion, GATE2_ADAPTER_PROTOCOL_VERSION, 'ready protocol');
-  exact(event.agentClass, 'DKGAgent', 'ready agent class');
-  exact(event.catalogServiceStarted, true, 'ready catalog service');
-  exact(event.startupRepair, null, 'ready startup repair');
-  exact(event.runtimeBuildManifestDigest, runtimeManifestDigest, 'ready runtime manifest');
-  assertRuntimeProcessIdentityV1(event.processIdentity, 'ready process identity');
-  requiredString(event.peerId, 'ready peer ID');
-  const multiaddr = requiredString(event.multiaddr, 'ready multiaddr');
-  if (!multiaddr.includes('/tcp/')) throw new Error('ready multiaddr is not TCP');
+export function spawnGate2HarnessAgentV1(input: LaunchInput): Gate2AgentChild {
+  return spawnGate2Launch(gate2Launch(input));
+}
+
+/** Process and provenance tracking shared by the typed launcher and wire fixtures. */
+export function spawnGate2Launch(
+  { tracking, cwd, env }: ReturnType<typeof gate2Launch>,
+  options: { preload?: string; timeout?: number } = {},
+): Gate2AgentChild {
+  if (!Number.isSafeInteger(tracking.eventTimeoutMs) || tracking.eventTimeoutMs < 1) throw new TypeError('Invalid eventTimeoutMs');
+  const child = spawn(process.execPath, [
+    '--import', 'tsx', '--import', RUNTIME_LOAD_HOOK,
+    ...(options.preload ? ['--import', options.preload] : []),
+    CLI_ENTRY, 'rfc64-gate2-adapter', tracking.role,
+  ], {
+    cwd, env, ...(options.timeout && { timeout: options.timeout, killSignal: 'SIGKILL' as const }),
+  });
+  return new Gate2AgentChild({ child, ...tracking });
 }
 
 export async function connectGate2HarnessAgentsV1(
   author: Gate2AgentChild,
   receiver: Gate2AgentChild,
-  authorReady: Gate2AgentEvent,
-  receiverReady: Gate2AgentEvent,
+  authorReady: Gate2ReadyEvent,
+  receiverReady: Gate2ReadyEvent,
   label: string,
 ): Promise<void> {
   await Promise.all([
@@ -193,11 +182,6 @@ export async function connectGate2HarnessAgentsV1(
       peerId: receiverReady.peerId,
     }),
   ]);
-}
-
-function requiredString(value: unknown, label: string): string {
-  if (typeof value !== 'string' || value.length === 0) throw new TypeError(`${label} is missing`);
-  return value;
 }
 
 function exact(actual: unknown, expected: unknown, label: string): void {

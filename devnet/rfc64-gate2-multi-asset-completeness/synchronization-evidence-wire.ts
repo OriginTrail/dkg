@@ -1,3 +1,4 @@
+import { plainRecord, plainArray, requiredString, requiredDigest } from './wire-values.ts';
 import {
   parseDeterministicKnowledgeAssetUal,
   type Digest32V1,
@@ -128,36 +129,4 @@ function canonicalDecimalWire(value: unknown, label: string): string {
   if (typeof value === 'bigint' && value >= 0n) return value.toString();
   if (typeof value === 'string' && /^(0|[1-9][0-9]*)$/u.test(value)) return value;
   throw new TypeError(`${label} is not a canonical non-negative integer`);
-}
-
-function plainRecord(value: unknown, label: string): Record<string, unknown> {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    throw new TypeError(`${label} must be an object`);
-  }
-  const prototype = Object.getPrototypeOf(value);
-  if (prototype !== Object.prototype && prototype !== null) {
-    throw new TypeError(`${label} must be a plain object`);
-  }
-  return value as Record<string, unknown>;
-}
-
-function plainArray(value: unknown, label: string): unknown[] {
-  if (!Array.isArray(value) || value.length > 1_024) {
-    throw new TypeError(`${label} must be a bounded Array`);
-  }
-  return value;
-}
-
-function requiredString(value: unknown, label: string): string {
-  if (typeof value !== 'string' || value.length === 0 || value.length > 4096) {
-    throw new TypeError(`${label} must be a bounded non-empty string`);
-  }
-  return value;
-}
-
-function requiredDigest(value: unknown, label: string): Digest32V1 {
-  if (typeof value !== 'string' || !/^0x[0-9a-f]{64}$/u.test(value)) {
-    throw new TypeError(`${label} must be a canonical digest`);
-  }
-  return value as Digest32V1;
 }

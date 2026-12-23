@@ -23,11 +23,15 @@ export type {
   LegacyCursorPersistence,
 } from './chain-event-lane-cursor-store.js';
 
-/** Callback invoked when a ContextGraphCreated event is detected. */
+type InitialObservation = Readonly<{ onChainId: string; nameHash: string | null; accessPolicy: number }>;
+type InitialDiscovery = { completed: true; observations: readonly InitialObservation[] } | { completed: false };
+
 export type OnContextGraphCreated = (info: {
   contextGraphId: string;
   creator: string;
   accessPolicy: number;
+  /** The numeric callback value is a legacy fallback, not an observed policy. */
+  accessPolicyUnknown?: true;
   publishPolicy?: number;
   /**
    * OT-RFC-38 / LU-6 Phase B — curator-committed wire id (the
@@ -179,6 +183,51 @@ export class ChainEventPoller {
    * the catch handler we attach) BEFORE the chain goes away.
    */
   private inFlightPoll: Promise<void> | null = null;
+  private collecting?: { observations: Map<string, InitialObservation>; failed: boolean };
+  private readonly retiredInitial = new Set<string>();
+
+  /** A later replacement invalidates even a settled startup event with the same name. */
+  retireInitialContextGraph(id: string, fromEvent = false) {
+    // The first admitted creation can itself correct a stale checkpoint.
+    // A storage replacement cannot attest an event, even during startup.
+    if (this.initialIds.has(id) || (this.collecting && !fromEvent)) this.retiredInitial.add(id);
+  }
+
+  isInitialContextGraphRetired(id: string): boolean {
+    return this.retiredInitial.has(id);
+  }
+
+  private readonly initialIds = new Set<string>();
+  private startupEvent?: { id: string; validPolicy: boolean; signal?: AbortSignal };
+
+  /** The agent acknowledges an event only after identity admission. A
+   * checkpoint, storage refresh or later scan cannot supply this evidence. */
+  recordAdmittedContextGraph(
+    observation: { onChainId: string; nameHash: string | null | undefined; accessPolicy: number | null }, signal?: AbortSignal,
+  ) {
+    const event = this.startupEvent;
+    if (!event || event.id !== observation.onChainId || signal !== event.signal || signal?.aborted) return;
+    const { onChainId, nameHash, accessPolicy } = observation;
+    if (!event.validPolicy || accessPolicy === null || nameHash === undefined) this.collecting?.observations.delete(onChainId);
+    else {
+      this.initialIds.add(onChainId);
+      // A creation log has no creation timestamp. After replacement, even
+      // an admitted same-name replay is insufficient for this generation.
+      if (this.retiredInitial.has(onChainId)) return;
+      this.collecting?.observations.set(onChainId, Object.freeze({ onChainId, nameHash, accessPolicy }));
+    }
+  }
+
+  private initialDiscovery: Promise<InitialDiscovery> = Promise.resolve({ completed: false });
+
+  /** Only the first poll of this generation can settle the startup result. */
+  async initialContextGraphDiscovery(): Promise<InitialDiscovery> {
+    const initial = await this.initialDiscovery;
+    if (!initial.completed || !this.retiredInitial.size) return initial;
+    return { completed: true, observations: Object.freeze(
+      initial.observations.filter(row => !this.retiredInitial.has(row.onChainId)),
+    ) };
+  }
 
   /**
    * Max blocks one lane scans per poll: the page the lane cursor advances by
@@ -228,14 +277,19 @@ export class ChainEventPoller {
       this.pollLifecycle = new AbortController();
     }
     const lifecycle = this.pollLifecycle;
-    this.publishHandler.resumePendingExpiry();
+    let settle!: (result: InitialDiscovery) => void;
+    this.initialDiscovery = new Promise(resolve => { settle = resolve; });
+    const cancelled = () => settle({ completed: false });
+    lifecycle.signal.addEventListener('abort', cancelled, { once: true });
     this.running = true;
 
     const ctx = createOperationContext('system');
 
     // Restore cursor from persistent storage (spec §5.1: scan from last processed block)
     try {
+      this.publishHandler.resumePendingExpiry();
       await this.publishHandler.initializePendingConfirmationRecovery();
+      if (lifecycle.signal.aborted) return;
       await this.laneRunner.restoreCurrentlyActive(ctx);
     } catch (error) {
       if (this.pollLifecycle === lifecycle) {
@@ -259,19 +313,34 @@ export class ChainEventPoller {
       // 40k+ errors per file in `chain-event-poller-extra.test.ts`. The
       // chain is monotonic and the poll catches up via `MAX_RANGE`, so a
       // skipped tick is functionally identical to slightly longer cadence.
-      if (this.inFlightPoll) return;
-      this.inFlightPoll = this.poll()
+      if (this.inFlightPoll || lifecycle.signal.aborted) return;
+      this.inFlightPoll = this.poll(lifecycle.signal).then(() => {})
         .catch((err) => {
           const pollCtx = createOperationContext('system');
           this.log.error(pollCtx, `Poll failed: ${err instanceof Error ? err.message : String(err)}`);
         })
-        .finally(() => { this.inFlightPoll = null; });
+        .finally(() => { if (this.pollLifecycle === lifecycle) this.inFlightPoll = null; });
     }, this.intervalMs);
 
     // Run first poll immediately, and track it so `stop()` can await it.
-    this.inFlightPoll = this.poll()
-      .catch(() => {})
-      .finally(() => { this.inFlightPoll = null; });
+    this.initialIds.clear();
+    this.retiredInitial.clear();
+    const attempt = this.collecting = { observations: new Map<string, InitialObservation>(), failed: false };
+    this.inFlightPoll = this.poll(lifecycle.signal)
+      .then((completed): InitialDiscovery =>
+        !lifecycle.signal.aborted && lifecycle === this.pollLifecycle && !attempt.failed
+          && completed.has('contextGraphDiscovery')
+          ? { completed: true, observations: Object.freeze([...attempt.observations.values()]) }
+          : { completed: false })
+      .catch(() => ({ completed: false as const }))
+      .then(settle)
+      .finally(() => {
+        lifecycle.signal.removeEventListener('abort', cancelled);
+        if (this.collecting === attempt) {
+          this.collecting = undefined;
+          this.inFlightPoll = null;
+        }
+      });
   }
 
   /**
@@ -307,6 +376,7 @@ export class ChainEventPoller {
       clearInterval(this.timer);
       this.timer = null;
     }
+    const lifecycle = this.pollLifecycle;
     this.running = false;
     if (!this.pollLifecycle.signal.aborted) {
       this.pollLifecycle.abort(new DOMException(
@@ -324,6 +394,7 @@ export class ChainEventPoller {
       try { await pending; } catch { /* already logged or swallowed */ }
     }
 
+    if (this.pollLifecycle !== lifecycle) return;
     await this.publishHandler.pausePendingExpiry();
     const ctx = createOperationContext('system');
     this.log.info(ctx, 'Chain event poller stopped');
@@ -409,11 +480,12 @@ export class ChainEventPoller {
     ];
   }
 
-  private async poll(): Promise<void> {
+  private async poll(signal = this.pollLifecycle.signal): Promise<ReadonlySet<ChainEventPollerLane>> {
     await this.publishHandler.initializePendingConfirmationRecovery();
-    await withRpcRequestContext(
-      { requestClass: 'background', signal: this.pollLifecycle.signal },
-      () => this.laneRunner.poll(this.pollLifecycle.signal),
+    signal.throwIfAborted();
+    return withRpcRequestContext(
+      { requestClass: 'background', signal },
+      () => this.laneRunner.poll(signal),
     );
   }
 
@@ -464,7 +536,10 @@ export class ChainEventPoller {
     const { data } = event;
     const contextGraphId = String(data['contextGraphId'] ?? '');
     const creator = String(data['creator'] ?? data['owner'] ?? data['manager'] ?? '');
-    const accessPolicy = Number(data['accessPolicy'] ?? 0);
+    const rawPolicy = data['accessPolicy'];
+    const accessPolicy = Number(rawPolicy ?? 0);
+    signal?.throwIfAborted();
+    const attempt = event.type === 'ContextGraphCreated' ? this.collecting : undefined;
     const publishPolicy = data['publishPolicy'] == null ? undefined : Number(data['publishPolicy']);
     // OT-RFC-38 / LU-6 Phase B — surface the curator-committed wire id
     // verbatim. The EVM/mock adapters already normalise to a lowercase
@@ -473,27 +548,37 @@ export class ChainEventPoller {
     // can derive the SWM gossip topic without round-tripping back to
     // chain. Field name on the adapter event surface is `nameHash`.
     const rawNameHash = data['nameHash'];
-    const nameHash: string | null = typeof rawNameHash === 'string' && rawNameHash.length > 0
+    // A legacy event did not observe a name commitment. Never turn that
+    // omission into evidence that the creator opted out.
+    const nameHash = rawNameHash === undefined ? undefined : typeof rawNameHash === 'string' && rawNameHash.length > 0
       ? rawNameHash.toLowerCase()
       : null;
 
     this.log.info(ctx,
-      `Chain event: ContextGraphCreated block=${event.blockNumber} id=${contextGraphId.slice(0, 16)}… creator=${creator.slice(0, 10)}… nameHash=${nameHash ? nameHash.slice(0, 10) + '…' : '(opt-out)'}`,
+      `Chain event: ContextGraphCreated block=${event.blockNumber} id=${contextGraphId.slice(0, 16)}… creator=${creator.slice(0, 10)}… nameHash=${nameHash ? nameHash.slice(0, 10) + '…' : nameHash === undefined ? '(unknown)' : '(opt-out)'}`,
     );
 
+    // The discovery lane dispatches serially. Preserve the historical
+    // callback default, but never attest a defaulted or coerced policy.
+    const validPolicy = rawPolicy === 0 || rawPolicy === 1 || rawPolicy === 0n || rawPolicy === 1n;
+    if (attempt) this.startupEvent = { id: contextGraphId, signal, validPolicy };
     try {
       await this.onContextGraphCreated({
         contextGraphId,
         creator,
         accessPolicy,
+        ...(!validPolicy && { accessPolicyUnknown: true as const }),
         publishPolicy,
         nameHash,
         blockNumber: event.blockNumber,
         signal,
       });
     } catch (err) {
+      if (attempt) attempt.failed = true;
       if (signal?.aborted) throw signal.reason;
       this.log.warn(ctx, `onContextGraphCreated callback failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      if (attempt && this.collecting === attempt) this.startupEvent = undefined;
     }
   }
 

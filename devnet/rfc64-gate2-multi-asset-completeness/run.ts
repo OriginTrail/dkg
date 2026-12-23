@@ -19,7 +19,7 @@ import {
   cleanupPreservingPrimaryFailure,
   type ProcessExitEvidence,
 } from '../rfc64-persistence-lifecycle/process-lifecycle.js';
-import { Gate2AgentChild, type Gate2AgentEvent } from './agent-child.js';
+import { Gate2AgentChild, type Gate2AgentEvent, type Gate2ReadyEvent } from './agent-child.js';
 import {
   GATE2_ADAPTER_PROTOCOL_VERSION,
   GATE2_RAW_SCHEMA_VERSION,
@@ -46,11 +46,10 @@ import {
 } from '../rfc64-runtime-process-evidence.mts';
 import {
   buildGate2RuntimeProvenanceV1,
-  consumeGate2RuntimeLaunchReceiptV1,
+  type Gate2RuntimeLaunchReceiptV1,
   type Gate2ExecutedRuntimeManifestV1,
 } from './runtime-provenance.ts';
 import {
-  assertGate2HarnessReadyV1,
   assertGate2HarnessSourceStateV1,
   connectGate2HarnessAgentsV1,
   createGate2TwoAgentDataDirsV1,
@@ -102,8 +101,7 @@ const SUCCESSOR_ISSUED_AT = Object.freeze([
 const FORGED_ISSUED_AT = '1773900004000';
 const DELEGATION_EFFECTIVE_AT = '1773899999000';
 const DELEGATION_EXPIRES_AT = '1774000000000';
-async function execute(): Promise<void> {
-  const launchReceipt = consumeGate2RuntimeLaunchReceiptV1();
+export async function execute(launchReceipt: Readonly<Gate2RuntimeLaunchReceiptV1>): Promise<void> {
   const headBefore = assertGate2HarnessSourceStateV1(
     REPO_ROOT,
     launchReceipt.sourceCommit,
@@ -125,19 +123,19 @@ async function execute(): Promise<void> {
   let primaryFailure: unknown;
   try {
     const author = spawnGate2HarnessAgentV1({
+      finalizedMode: { kind: 'off' },
       role: 'author', dataDir: authorDataDir, registry: children, repoRoot: REPO_ROOT,
       runtimeManifestDigest: launchReceipt.manifest.manifestDigest, sourceCommit: headBefore,
     });
     const receiver = spawnGate2HarnessAgentV1({
+      finalizedMode: { kind: 'off' },
       role: 'receiver', dataDir: receiverDataDir, registry: children, repoRoot: REPO_ROOT,
       runtimeManifestDigest: launchReceipt.manifest.manifestDigest, sourceCommit: headBefore,
     });
     const [authorReady, receiverReady] = await Promise.all([
-      author.waitFor('ready'),
-      receiver.waitFor('ready'),
+      author.waitForReady(),
+      receiver.waitForReady(),
     ]);
-    assertGate2HarnessReadyV1(authorReady, 'author', launchReceipt.manifest.manifestDigest);
-    assertGate2HarnessReadyV1(receiverReady, 'receiver', launchReceipt.manifest.manifestDigest);
     requireCondition(authorReady.peerId !== receiverReady.peerId, 'peer identities are not distinct');
     await connectGate2HarnessAgentsV1(author, receiver, authorReady, receiverReady, 'initial');
 
@@ -174,7 +172,7 @@ async function execute(): Promise<void> {
       author,
       receiver,
       genesisAnnouncement,
-      requiredString(receiverReady.peerId, 'receiver peer ID'),
+      receiverReady.peerId,
       'genesis',
     );
 
@@ -239,7 +237,7 @@ async function execute(): Promise<void> {
         author,
         receiver,
         announcement,
-        requiredString(receiverReady.peerId, 'receiver peer ID'),
+        receiverReady.peerId,
         `exact-set-${index + 1}`,
       );
       const headDigest = requiredDigest(
@@ -389,7 +387,7 @@ async function execute(): Promise<void> {
       author,
       receiver,
       forgedAnnouncement,
-      requiredString(receiverReady.peerId, 'receiver peer ID'),
+      receiverReady.peerId,
       'forged',
     );
     const statsAfterForged = await readReceiverStats(receiver, 'after-forged');
@@ -479,11 +477,11 @@ async function execute(): Promise<void> {
 
     const receiverCrashBoundary = await receiver.killRestartBoundary('receiver-crash-v1');
     const restartedReceiver = spawnGate2HarnessAgentV1({
+      finalizedMode: { kind: 'off' },
       role: 'receiver', dataDir: receiverDataDir, registry: children, repoRoot: REPO_ROOT,
       runtimeManifestDigest: launchReceipt.manifest.manifestDigest, sourceCommit: headBefore,
     });
-    const restartedReady = await restartedReceiver.waitFor('ready');
-    assertGate2HarnessReadyV1(restartedReady, 'receiver', launchReceipt.manifest.manifestDigest);
+    const restartedReady = await restartedReceiver.waitForReady();
     exact(restartedReady.peerId, receiverReady.peerId, 'receiver peer ID after restart');
     await connectGate2HarnessAgentsV1(
       author,
@@ -497,7 +495,7 @@ async function execute(): Promise<void> {
       author,
       restartedReceiver,
       finalAnnouncement,
-      requiredString(restartedReady.peerId, 'restarted receiver peer ID'),
+      restartedReady.peerId,
       'replay',
     );
     const replayApplied = await readApplied(
@@ -1077,8 +1075,7 @@ function stagedHeadRef(output: Record<string, unknown>, label: string): Record<s
   };
 }
 
-function assertGate2ProductCapabilities(value: unknown, role: string): void {
-  const capabilities = outputRecordValue({ capabilities: value }, 'capabilities', role);
+function assertGate2ProductCapabilities(capabilities: Gate2ReadyEvent['capabilities'], role: string): void {
   for (const name of [
     'acceptOpenPolicy',
     'announce',
@@ -1087,12 +1084,12 @@ function assertGate2ProductCapabilities(value: unknown, role: string): void {
     'publishExactSetSuccessor',
     'publishGenesis',
     'terminalFailureReadback',
-  ]) {
+  ] as const) {
     exact(capabilities[name], true, `${role} capability ${name}`);
   }
 }
 
-function selectReady(event: Gate2AgentEvent): Record<string, unknown> {
+function selectReady(event: Gate2ReadyEvent): Record<string, unknown> {
   return {
     adapterId: event.adapterId,
     peerId: event.peerId,
@@ -1215,4 +1212,6 @@ function requireCondition(condition: unknown, message: string): asserts conditio
   if (!condition) throw new Error(message);
 }
 
-await execute();
+if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
+  throw new Error('Gate 2 live harness requires its clean-build launcher; direct run.ts execution is forbidden');
+}
