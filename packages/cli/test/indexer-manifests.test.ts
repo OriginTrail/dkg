@@ -40,7 +40,7 @@ describe('folders with their own package.json', () => {
 
   beforeEach(async () => {
     root = await mkdtemp(join(tmpdir(), 'dkg-index-manifests-'));
-    await write('pnpm-workspace.yaml', "packages: ['packages/*', 'examples/group/*', '!packages/skip']");
+    await write('pnpm-workspace.yaml', "packages: ['packages/*', 'examples/group/*', '!packages/skip', '!**/test/**']");
     await write('packages/app/package.json', { name: 'app' });
     await write('packages/app/src/main.ts');
     await write('packages/app/src/lib/util.js');
@@ -82,6 +82,22 @@ describe('folders with their own package.json', () => {
       files: { app: [...app, ...Object.keys(inApp).map(dir => dir + '/index.js')].sort(), root: ['tools/release/index.js'] },
       leftOut: [],
     });
+  });
+
+  it.each([
+    { type: 'module' },
+    { private: true, type: 'module' },
+    { private: true, dependencies: { left: '^1' } },
+    { private: true },
+  ])('leaves out a folder that a selector excludes when its manifest is %j', async manifest => {
+    await write('package.json', { name: 'root' });
+    await write('packages/test/package.json', { name: 'test' });
+    // The selectors match all three, but the src/ of a selected package is always read.
+    for (const dir of ['packages/skip', 'packages/app/src/test/fixture', 'packages/test/src']) {
+      await write(dir + '/package.json', manifest);
+      await write(dir + '/index.js');
+    }
+    expect(await index()).toEqual({ files: { app, test: ['packages/test/src/index.js'] }, leftOut: [] });
   });
 
   it.each([
@@ -136,21 +152,25 @@ describe('folders with their own package.json', () => {
       // Contract scans read build folder names, and the root scan does so below contracts/.
       ['packages/app/contracts/addon', 'cache/Token.sol'],
       ['examples/hardhat', 'contracts/cache/Token.sol'],
+      // Selectors only exclude folders that have a manifest.
+      ['packages/app/src/suite', 'test/unit/index.js'],
       // These hold nothing that their scan reads, or only another package.
       ['packages/app/src/solidity', 'Token.sol'],
       ['packages/app/src/types', 'index.d.ts'],
       ['examples/notes', 'README.md'],
       ['examples/group', 'chosen/index.js'],
-      // A selector excludes this one.
+      // A selector excludes this one, or the only project with files in it.
       ['packages/skip', 'src/index.js'],
+      ['packages/app/src/outer', 'test/plugin/index.js'],
     ] as const) {
       await write(dir + '/package.json', { name: dir.replaceAll('/', '-') });
       await write(`${dir}/${file}`, file.endsWith('.sol') ? token : undefined);
     }
     await write('examples/group/chosen/package.json', { name: 'chosen' });
+    await write('packages/app/src/outer/test/plugin/package.json', { type: 'module' });
     expect(await index()).toEqual({
       files: { app, chosen: ['examples/group/chosen/index.js'] },
-      leftOut: ['examples/hardhat, packages/app/contracts/addon'],
+      leftOut: ['examples/hardhat, packages/app/contracts/addon, packages/app/src/suite'],
     });
   });
 

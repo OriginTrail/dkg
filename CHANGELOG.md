@@ -15,10 +15,12 @@ All notable changes to the DKG V10 node are documented here. The format is based
   `type`. 10.2.3 left such a folder out without saying so, even when it was
   a package's whole `src/`. A nested `package.json` now makes its folder a
   project of its own only if it has a `name`; without one, the folder
-  belongs to the package around it. A file that says nothing but
-  `"private": true` still keeps its folder out, unless the folder is a
-  package's `src/` or `contracts/`. The command also names the folders with
-  source files that it leaves out because of their `package.json`. (#4356)
+  belongs to the package around it. It still stays out if the file says
+  nothing but `"private": true`, or if `pnpm-workspace.yaml` excludes the
+  folder, which now also counts when the file holds only `type` or
+  `sideEffects`. Neither applies to a package's own `src/` or `contracts/`.
+  The command also names the folders with source files that it leaves out
+  because of their `package.json`, unless a selector excludes them. (#4356)
 - On Blazegraph, a read-graph build no longer copies a large member graph
   again because the count that ends its copy timed out. The build records
   that the count is due before it counts, and a later build starts with

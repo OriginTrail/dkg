@@ -146,18 +146,23 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
   const policy = (routes: ReadonlyMap<string, T>, inContracts: boolean, links: string[] = []) =>
     ({ inContracts, contractLinks: routes.has('.sol') ? links : undefined });
   const leftOut = new Set<string>();
-  // Whether a nested manifest ends a scan. If the scan would have read source
-  // files from `start` on, note the folder, unless a selector excludes it.
+  // Selectors exclude projects. They say nothing about a folder without a manifest.
+  const isSkipped = async (dir: string) =>
+    isExcluded(relative(root, dir)) && (await inspectManifest(dir)).kind !== 'absent';
+  // Whether a nested manifest ends a scan. If source files are lost from `start`
+  // on, and not because a selector excludes them, note the folder.
   async function boundary(candidate: string, owner: string, start: string, routes: ReadonlyMap<string, T>, inContracts: boolean) {
     if (candidate === owner) return false;
     if (visited.has(candidate)) return true;
     const { kind } = await inspectManifest(candidate);
+    // A package's own src/ or contracts/ belongs to it whatever the selectors say,
+    // unless the manifest there has a name or can't be read.
+    if ((kind === 'scope' || kind === 'private')
+      && visited.has(dirname(candidate)) && roots.has(basename(candidate))) return false;
+    if (await isSkipped(candidate)) return true;
     if (kind === 'absent' || kind === 'scope') return false;
-    // A private flag can't mark off a package's own src/ or contracts/.
-    if (kind === 'private' && visited.has(dirname(candidate)) && roots.has(basename(candidate))) return false;
+    const files = walkFiles(start, routes, async dir => visited.has(dir) || isSkipped(dir), policy(routes, inContracts));
     const path = relative(root, candidate);
-    if (isExcluded(path)) return true;
-    const files = walkFiles(start, routes, async dir => visited.has(dir), policy(routes, inContracts));
     if (!(await files.next()).done) leftOut.add(kind === 'invalid' ? `${path} (unreadable)` : path);
     return true;
   }
