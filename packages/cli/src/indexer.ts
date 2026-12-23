@@ -112,7 +112,7 @@ async function indexPackages(repoRoot: string, options: IndexOptions) {
   const { packages: selected, sources: discovered, canonicalTarget, leftOut } = await discoverWorkspace(repoRoot, PACKAGE_ROUTES);
   if (leftOut.length) {
     const list = leftOut.slice(0, 10).join(', ') + (leftOut.length > 10 ? ` and ${leftOut.length - 10} more` : '');
-    process.stderr.write(`Warning [workspace]: folders with their own package.json were left out of the index: ${list}. `
+    process.stderr.write(`Warning [workspace]: source files in folders with their own package.json were left out: ${list}. `
       + 'To index a project, give it a name and list it in pnpm-workspace.yaml.\n');
   }
   const { rootId, prefix, legacyRootIds } = resolveIndexNamespace(repoRoot, selected.find(pkg => pkg.path === '.')?.name, options);
@@ -638,9 +638,7 @@ async function createSourceRegistry(
   const grouped = new Map(packages.map(pkg => [pkg.dir,
     new Map(CODE_EXTRACTORS.map(extractor => [extractor, [] as typeof discovered] as const)),
   ] as const));
-  for (const source of discovered) {
-    if (!source.file.endsWith('.d.ts')) grouped.get(source.owner)!.get(source.extractor)!.push(source);
-  }
+  for (const source of discovered) grouped.get(source.owner)!.get(source.extractor)!.push(source);
   for (const pkg of packages) {
     for (const [extractor, files] of grouped.get(pkg.dir)!) {
       for (const { file, declaredPath, legacyPath } of files) register(file, pkg, extractor, declaredPath, legacyPath);

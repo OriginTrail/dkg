@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { lstat, readFile, readdir, realpath } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
-import { dirname, join, extname, relative, isAbsolute, win32, sep, matchesGlob } from 'node:path';
+import { basename, dirname, join, extname, relative, isAbsolute, win32, sep, matchesGlob } from 'node:path';
 import yaml from 'js-yaml';
 
 const packageName = (pkg: Record<string, unknown>) => typeof pkg.name === 'string' ? pkg.name.trim() : '';
@@ -12,7 +12,7 @@ function manifestKind(pkg: Record<string, unknown>) {
   // such as its module format, import aliases or entry point. A bare private
   // flag says nothing about the files and only marks the folder off.
   if (packageName(pkg)) return 'package';
-  return pkg.private && Object.keys(pkg).length === 1 ? 'private' : 'scope';
+  return pkg.private === true && Object.keys(pkg).length === 1 ? 'private' : 'scope';
 }
 
 interface PkgInfo {
@@ -142,23 +142,23 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
 
   // Enumerate checked links in the same deterministic order as physical roots.
   const plan: { owner: string; start: string; logicalRoot?: string; legacyRoot?: string; direct: boolean; singleFile?: boolean; sourceTree?: boolean; routes: ReadonlyMap<string, T> }[] = [];
-  // Collect the declared source folders first: a link of one package can lead
-  // into a folder that a later one declares.
-  const sourceRoots = new Set<string>();
-  for (const { path } of packages) {
-    for (const route of roots.keys()) {
-      const declared = join(root, path, route);
-      if (existsSync(declared)) sourceRoots.add(await checkedPath(declared));
-    }
-  }
-  const skipped = new Map<string, Manifest['kind']>();
-  async function boundary(candidate: string, owner: string) {
+  // One policy for reading a source tree and for telling what was kept out of it.
+  const policy = (routes: ReadonlyMap<string, T>, inContracts: boolean, links: string[] = []) =>
+    ({ inContracts, contractLinks: routes.has('.sol') ? links : undefined });
+  const leftOut = new Set<string>();
+  // Whether a nested manifest ends a scan. If the scan would have read source
+  // files from `start` on, note the folder, unless a selector excludes it.
+  async function boundary(candidate: string, owner: string, start: string, routes: ReadonlyMap<string, T>, inContracts: boolean) {
     if (candidate === owner) return false;
     if (visited.has(candidate)) return true;
     const { kind } = await inspectManifest(candidate);
-    // A private flag can't take away a folder that a package declares as its source.
-    if (kind === 'absent' || kind === 'scope' || (kind === 'private' && sourceRoots.has(candidate))) return false;
-    skipped.set(candidate, kind);
+    if (kind === 'absent' || kind === 'scope') return false;
+    // A private flag can't mark off a package's own src/ or contracts/.
+    if (kind === 'private' && visited.has(dirname(candidate)) && roots.has(basename(candidate))) return false;
+    const path = relative(root, candidate);
+    if (isExcluded(path)) return true;
+    const files = walkFiles(start, routes, async dir => visited.has(dir), policy(routes, inContracts));
+    if (!(await files.next()).done) leftOut.add(kind === 'invalid' ? `${path} (unreadable)` : path);
     return true;
   }
   const plannedLinks = new Set<string>();
@@ -170,6 +170,7 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
     // are optional, and an external target must never enter the scan plan.
     const canonical = nestedContract ? await realpath(scanRoot) : await checkedPath(scanRoot);
     if (nestedContract && outsideRoot(canonical)) return;
+    const sourceTree = nestedContract || route === 'contracts';
     let owner = dir;
     let singleFile = false;
     if (canonical !== scanRoot) {
@@ -183,11 +184,12 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
       }
       // Negative package selectors have already filtered the owners. A
       // manifest-free target is still part of the selected source route.
-      for (let parent = singleFile ? dirname(canonical) : canonical; parent !== dir; parent = dirname(parent)) {
+      const folder = singleFile ? dirname(canonical) : canonical;
+      for (let parent = folder; parent !== dir; parent = dirname(parent)) {
         // The physical package may never scan this subtree itself (e.g.
         // lib/ instead of src/). Register the checked route under its owner.
         if (visited.has(parent)) { owner = parent; break; }
-        if (await boundary(parent, dir)) return;
+        if (await boundary(parent, dir, folder, routes, sourceTree)) return;
         // A manifest-free workspace does not own an aliased source tree.
         // checkedPath has already proved the target stays inside the repo.
         if (parent === repoRoot) break;
@@ -208,7 +210,7 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
     // A root source link can cross into a selected member's lib/. Keep
     // its published spelling separate from physical ownership and imports.
     const legacyRoot = !nestedContract && dir === repoRoot && owner !== dir ? scanRoot : undefined;
-    plan.push({ owner, start: canonical, logicalRoot, legacyRoot, singleFile, direct: false, sourceTree: nestedContract || route === 'contracts', routes });
+    plan.push({ owner, start: canonical, logicalRoot, legacyRoot, singleFile, direct: false, sourceTree, routes });
   }
   const entryRoutes = new Map<string, T>();
   for (const routes of roots.values()) for (const [extension, extractor] of routes) entryRoutes.set(extension, extractor);
@@ -237,16 +239,12 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
   // New checked aliases can append routes while walking a contract tree.
   // Finish that traversal before exposing the resolver to any consumer.
   const discovered = new Map<string, { file: string; owner: string; extractor: T; declaredPath?: string; legacyPath?: string }>();
-  for (const { start, logicalRoot, legacyRoot, owner, direct, sourceTree, routes, singleFile } of plan) {
+  for (const { start, logicalRoot, legacyRoot, owner, direct, sourceTree = false, routes, singleFile } of plan) {
     const links: string[] = [];
-    const files = singleFile ? [start] : walkFiles(start, routes, async (candidate, entries) => {
+    const files = singleFile ? [start] : walkFiles(start, routes, async (candidate, entries, inContracts) => {
       if (candidate === owner || !entries.some(entry => entry.name === 'package.json')) return false;
-      return boundary(candidate, owner);
-    }, {
-      recursive: !direct,
-      inContracts: sourceTree,
-      contractLinks: routes.has('.sol') ? links : undefined,
-    });
+      return boundary(candidate, owner, candidate, routes, inContracts);
+    }, { ...policy(routes, sourceTree, links), recursive: !direct });
     for await (const file of files) {
       const source = discovered.get(file) ?? { file, owner, extractor: routes.get(extname(file))! };
       if (logicalRoot && source.owner === owner) source.declaredPath ??= join(logicalRoot, relative(start, file));
@@ -259,18 +257,9 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
       for (const link of links.sort()) await prepareRoot(owner, relative(owner, link), solidity, true);
     }
   }
-  // Name the folders their manifest kept out, unless a selector excludes them
-  // or they hold no source files.
-  const leftOut: string[] = [];
-  for (const [dir, kind] of skipped) {
-    const path = relative(root, dir);
-    if (isExcluded(path)) continue;
-    const files = walkFiles(dir, entryRoutes, async inner => visited.has(inner));
-    if (!(await files.next()).done) leftOut.push(kind === 'invalid' ? `${path} (unreadable)` : path);
-  }
   return {
     canonicalTarget,
-    leftOut: leftOut.sort(),
+    leftOut: [...leftOut].sort(),
     sources: [...discovered.values()],
     packages: packages.map(({ deps, ...pkg }) => ({
       ...pkg,
@@ -289,7 +278,8 @@ interface ScanPolicy {
 }
 
 export async function* walkFiles(
-  dir: string, extensions: Pick<Set<string>, 'has'>, boundary?: (dir: string, entries: readonly { name: string }[]) => Promise<boolean>,
+  dir: string, extensions: Pick<Set<string>, 'has'>,
+  boundary?: (dir: string, entries: readonly { name: string }[], inContracts: boolean) => Promise<boolean>,
   { recursive = true, inContracts = false, contractLinks }: ScanPolicy = {},
 ): AsyncGenerator<string> {
   // Only declared packages own code. Never absorb a nested package's files
@@ -303,7 +293,7 @@ export async function* walkFiles(
     return;
   }
 
-  if (await boundary?.(dir, entries)) return;
+  if (await boundary?.(dir, entries, inContracts)) return;
   for (const entry of entries) {
     if (entry.name === '.git' || entry.name === '.deps' || (entry.name.startsWith('.') && !inContracts)) continue;
     const full = join(dir, entry.name);
@@ -318,7 +308,7 @@ export async function* walkFiles(
       });
     } else if (inContracts && entry.isSymbolicLink() && entry.name !== 'node_modules') {
       contractLinks?.push(full);
-    } else if (entry.isFile() && extensions.has(extname(entry.name))) {
+    } else if (entry.isFile() && extensions.has(extname(entry.name)) && !entry.name.endsWith('.d.ts')) {
       yield full;
     }
   }

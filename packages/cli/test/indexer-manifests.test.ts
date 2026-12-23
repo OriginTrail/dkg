@@ -1,0 +1,178 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { indexRepository } from '../src/indexer.js';
+
+const imports = { '#util': './util.js' };
+const token = 'contract Token {}';
+// Only a scan of a contracts folder reads hidden folders.
+const app = ['contracts/.shared/Token.sol', 'src/lib/util.js', 'src/main.ts'].map(file => 'packages/app/' + file);
+const WARNING = /^Warning \[workspace\]: source files in folders with their own package\.json were left out: (.+)\. To index a project, give it a name and list it in pnpm-workspace\.yaml\.\n$/;
+
+describe('folders with their own package.json', () => {
+  let root: string;
+
+  async function write(path: string, content: string | object = 'export const value = 1;') {
+    await mkdir(dirname(join(root, path)), { recursive: true });
+    await writeFile(join(root, path), typeof content === 'string' ? content : JSON.stringify(content));
+  }
+
+  async function link(path: string, target: string) {
+    await mkdir(dirname(join(root, path)), { recursive: true });
+    await symlink(join(root, target), join(root, path), 'junction');
+  }
+
+  /** The indexed source files of each package, and what the warning names. */
+  async function index() {
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const { quads } = await indexRepository(root, { legacyRootIds: true });
+      const files: Record<string, string[]> = {};
+      for (const { subject, predicate, object } of quads) {
+        if (!predicate.endsWith('#containedIn') || !object.startsWith('pkg:')) continue;
+        (files[object.slice(4)] ??= []).push(subject.slice(5));
+      }
+      for (const list of Object.values(files)) list.sort();
+      return { files, leftOut: stderr.mock.calls.map(([line]) => WARNING.exec(String(line))?.[1] ?? line) };
+    } finally { stderr.mockRestore(); }
+  }
+
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), 'dkg-index-manifests-'));
+    await write('pnpm-workspace.yaml', "packages: ['packages/*', 'examples/group/*', '!packages/skip']");
+    await write('packages/app/package.json', { name: 'app' });
+    await write('packages/app/src/main.ts');
+    await write('packages/app/src/lib/util.js');
+    await write('packages/app/contracts/.shared/Token.sol', token);
+  });
+  afterEach(async () => { await rm(root, { recursive: true, force: true }); });
+
+  it.each([
+    undefined,
+    { type: 'module' },
+    { type: 'module', imports },
+    { imports },
+    { private: true, type: 'module' },
+    { private: true },
+    { main: './main.js' },
+    { type: 'module', dependencies: { left: '^1' }, description: 'Source' },
+    { name: ' ', type: 'module' },
+    {},
+  ])('reads src/ and contracts/ when their own manifest is %j', async manifest => {
+    if (manifest) for (const dir of ['src', 'contracts']) await write(`packages/app/${dir}/package.json`, manifest);
+    expect(await index()).toEqual({ files: { app }, leftOut: [] });
+  });
+
+  it('keeps a folder whose manifest has no name in the package around it', async () => {
+    await write('package.json', { name: 'root' });
+    await write('tools/release/package.json', { private: true, type: 'module' });
+    await write('tools/release/index.js');
+    const inApp = {
+      'packages/app/src/esm': { private: true, type: 'module', imports },
+      'packages/app/src/esm/legacy': { type: 'commonjs', main: './index.js' },
+      'packages/app/src/lambda': { private: true, dependencies: { left: '^1' } },
+      'packages/app/src/open': { private: 'false' },
+    };
+    for (const [dir, manifest] of Object.entries(inApp)) {
+      await write(dir + '/package.json', manifest);
+      await write(dir + '/index.js');
+    }
+    expect(await index()).toEqual({
+      files: { app: [...app, ...Object.keys(inApp).map(dir => dir + '/index.js')].sort(), root: ['tools/release/index.js'] },
+      leftOut: [],
+    });
+  });
+
+  it.each([
+    ['{"name":"other"}', ''],
+    ['{"name":"other","type":"module","imports":{"#util":"./util.js"}}', ''],
+    ['{ "type": "module", ', ' (unreadable)'],
+    ['["module"]', ' (unreadable)'],
+  ])('leaves out and names a folder whose manifest is %s', async (manifest, note) => {
+    await write('packages/app/src/nested/package.json', manifest);
+    await write('packages/app/src/nested/lib/lost.ts');
+    expect(await index()).toEqual({ files: { app }, leftOut: ['packages/app/src/nested' + note] });
+    for (const dir of ['src', 'contracts']) await write(`packages/app/${dir}/package.json`, manifest);
+    expect(await index()).toEqual({ files: {}, leftOut: [`packages/app/contracts${note}, packages/app/src${note}`] });
+  });
+
+  it("leaves out a folder that only says private, unless it is a package's own source folder", async () => {
+    await write('package.json', { name: 'root' });
+    for (const dir of ['src', 'tools', 'packages/app/src', 'packages/app/src/plugin/src']) {
+      await write(dir + '/package.json', { private: true });
+      await write(dir + '/marked.js');
+    }
+    expect(await index()).toEqual({
+      files: { app: [...app, 'packages/app/src/marked.js'].sort(), root: ['src/marked.js'] },
+      leftOut: ['packages/app/src/plugin/src, tools'],
+    });
+  });
+
+  it.each(['alpha', 'zeta'])('follows a link from %s into the source folder of another package', async name => {
+    await write('packages/beta/package.json', { name: 'beta' });
+    await write('packages/beta/src/package.json', { private: true });
+    await write('packages/beta/src/shared/Token.sol', token);
+    await write(`packages/${name}/package.json`, { name });
+    await link(`packages/${name}/contracts`, 'packages/beta/src/shared');
+    expect(await index()).toEqual({ files: { app, beta: ['packages/beta/src/shared/Token.sol'] }, leftOut: [] });
+  });
+
+  it('keeps a shared folder that only says private out, whatever links to it', async () => {
+    await write('shared/archive/package.json', { private: true });
+    await write('shared/archive/Token.sol', token);
+    await write('shared/archive/scripts/tool.ts');
+    await write('packages/one/package.json', { name: 'one' });
+    await link('packages/one/src', 'shared/archive/scripts');
+    expect(await index()).toEqual({ files: { app }, leftOut: ['shared/archive'] });
+    await write('packages/two/package.json', { name: 'two' });
+    await link('packages/two/contracts', 'shared/archive');
+    expect(await index()).toEqual({ files: { app }, leftOut: ['shared/archive'] });
+  });
+
+  it('names a folder only if the scan it ended would have read a source file there', async () => {
+    await write('package.json', { name: 'root' });
+    for (const [dir, file] of [
+      // Contract scans read build folder names, and the root scan does so below contracts/.
+      ['packages/app/contracts/addon', 'cache/Token.sol'],
+      ['examples/hardhat', 'contracts/cache/Token.sol'],
+      // These hold nothing that their scan reads, or only another package.
+      ['packages/app/src/solidity', 'Token.sol'],
+      ['packages/app/src/types', 'index.d.ts'],
+      ['examples/notes', 'README.md'],
+      ['examples/group', 'chosen/index.js'],
+      // A selector excludes this one.
+      ['packages/skip', 'src/index.js'],
+    ] as const) {
+      await write(dir + '/package.json', { name: dir.replaceAll('/', '-') });
+      await write(`${dir}/${file}`, file.endsWith('.sol') ? token : undefined);
+    }
+    await write('examples/group/chosen/package.json', { name: 'chosen' });
+    expect(await index()).toEqual({
+      files: { app, chosen: ['examples/group/chosen/index.js'] },
+      leftOut: ['examples/hardhat, packages/app/contracts/addon'],
+    });
+  });
+
+  it('names the folder that ends a link', async () => {
+    for (const vendor of ['built', 'file', 'tree']) await write(`vendor/${vendor}/package.json`, { name: vendor });
+    await write('packages/linked/package.json', { name: 'linked' });
+    await write('vendor/built/dist/index.js');
+    await link('packages/linked/src', 'vendor/built/dist');
+    await write('vendor/tree/contracts/cache/Token.sol', token);
+    await link('packages/linked/contracts', 'vendor/tree/contracts');
+    await write('vendor/file/Token.sol', token);
+    await symlink(join(root, 'vendor/file/Token.sol'), join(root, 'packages/app/contracts/Linked.sol'), 'file');
+    expect(await index()).toEqual({ files: { app }, leftOut: ['vendor/built, vendor/file, vendor/tree'] });
+  });
+
+  it('names ten folders and counts the rest', async () => {
+    await write('package.json', { name: 'root' });
+    for (const id of 'abcdefghijkl') {
+      await write(`examples/${id}/package.json`, { name: id });
+      await write(`examples/${id}/index.js`);
+    }
+    const { leftOut } = await index();
+    expect(leftOut).toEqual([[...'abcdefghij'].map(id => 'examples/' + id).join(', ') + ' and 2 more']);
+  });
+});
