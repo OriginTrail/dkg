@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: Apache-2.0
+/**
+ * What a budget has left for a call, against a model that knows what every call cost. Calls are sent, are answered or
+ * never are, and land in any order, and budgets are topped up, also while a balance is read, from endpoints that may be
+ * a few blocks behind and do not always answer:
+ *   - the gateway never takes a budget to have more left than it has;
+ *   - once its endpoints are at the latest block, and nothing goes on beside the read, it finds what is left exactly, or
+ *     says that the chain did not answer.
+ */
+import type { MarketplaceChainAdapter, SettlementView } from '@origintrail-official/dkg-chain';
+import { expect, it } from 'vitest';
+import type { BuyerLedger } from '../src/buyer-ledger.js';
+import { CallBook, type HeldReceipt } from '../src/gateway-book.js';
+import { availableForCall } from '../src/gateway-settlement.js';
+import { WAYS, readOnly, type Way } from './block.js';
+import { randomOf } from './random.js';
+
+interface Call { row: HeldReceipt; most: bigint; cost: bigint; landed: boolean; answered: boolean }
+/** The chain at a block: each budget's value, the calls landed by then, and what calls this node knows nothing of used of each budget. */
+interface Block { number: number; value: bigint; landed: readonly Call[]; others: bigint }
+
+const sum = (values: bigint[]): bigint => values.reduce((total, value) => total + value, 0n);
+
+/** A node with calls on two budgets, at two sellers, and its chain read one `way`: what happens is up to the `seed`. */
+function world(way: Way, seed: number) {
+  const random = randomOf(seed);
+  const [lag, outages] = [random(4), random(4) === 0];
+  // A live read cannot tell what others used from what the calls cost that a balance behind them does not have yet.
+  const others = (way !== 'live' || lag === 0) && random(3) === 0;
+  const book = new CallBook();
+  const calls: Call[] = [];
+  const nonces = [0, 0];
+  const blocks: Block[] = [{ number: 0, value: 1_000_000n, landed: [], others: 0n }];
+  const latest = () => blocks.at(-1)!;
+  let still = false;
+  /** The block an endpoint is at. */
+  const some = () => blocks.at(-1 - (still ? 0 : random(Math.min(lag + 1, blocks.length))))!;
+  /** The block of the last balance read. */
+  let read = latest();
+
+  const on = (index: number, of: readonly Call[] = calls) => of.filter(({ row }) => row.budgetIndex === index);
+  const send = (budgetIndex: number) => {
+    const [seller, most] = [random(2), 100 + random(900)];
+    const row = {
+      callId: `${calls.length}`, epoch: 1, subscriptionId: 'sub', budgetIndex, seller: `${seller}`, state: 'open',
+      request: { nonce: `${nonces[seller]}`, maxValueWei: `${most}` },
+    } as HeldReceipt;
+    // Nonces between two of them may be in another of the chain's words.
+    nonces[seller]! += 1 + random(2) * random(600);
+    calls.push({ row, most: BigInt(most), cost: BigInt(1 + random(most)), landed: false, answered: false });
+    book.record(row);
+  };
+  const answer = (call = calls[random(calls.length)]) => {
+    if (!call || call.answered) return;
+    call.answered = true;
+    call.row = { ...call.row, state: 'held', receipt: { valueWei: `${call.cost}` } } as HeldReceipt;
+    book.record(call.row);
+  };
+  const block = (changes: Partial<Block>) => blocks.push({ ...latest(), number: latest().number + 1, ...changes });
+  const land = () => {
+    for (const call of calls) call.landed ||= random(3) === 0;
+    block({ landed: calls.filter(({ landed }) => landed), others: latest().others + BigInt(others ? random(500) : 0) });
+  };
+  const topUp = () => block({ value: latest().value + BigInt(random(5_000)) });
+  /** The gateway's job sees some of the calls that landed. */
+  const look = () => { for (const { landed, row } of calls) if (landed && random(2)) book.landed(row); };
+
+  /** The chain at a block, or at any that an endpoint is at, while a call is let in on a budget. Each read takes a while. */
+  const view = (index: number, at?: Block): SettlementView => {
+    // No other call is let in on that budget meanwhile.
+    const meanwhile = () => { if (!still) [land, topUp, look, answer, () => send(1 - index)][random(15)]?.(); };
+    const slow = async <T>(answerOf: (block: Block) => T): Promise<T> => {
+      meanwhile();
+      await Promise.resolve();
+      const answered = answerOf(at ?? some());
+      meanwhile();
+      return answered;
+    };
+    const usedOf = (now: Block, budget: number) => now.others + sum(on(budget, now.landed).map(({ cost }) => cost));
+    const balance = (of: (now: Block, budget: number) => bigint) => (_id: string, budget: number) => slow((now) => of(read = now, budget));
+    return {
+      ...(at && { anchor: { number: at.number, hash: `${at.number}`, storage: '' } }),
+      follows: ({ number }) => slow((now) => number <= now.number),
+      budgetLeft: balance((now, budget) => now.value - usedOf(now, budget)),
+      budgetUsed: balance(usedOf),
+      nonceWord: (_id, seller, word) => slow((now) => {
+        if (outages && random(2)) throw new Error('no answer');
+        const used = now.landed.filter(({ row }) => BigInt(row.seller) === seller).map(({ row }) => BigInt(row.request.nonce));
+        return used.filter((nonce) => nonce >> 8n === word).reduce((bits, nonce) => bits | (1n << (nonce & 255n)), 0n);
+      }),
+      verifyCanonical: async () => {},
+    };
+  };
+
+  return {
+    random, outages,
+    step: () => {
+      for (let i = random(3); i > 0; i--) send(random(2));
+      for (const happens of [answer, land, look, topUp]) if (random(3) === 0) happens();
+    },
+    standStill: () => { still = true; },
+    /** What the gateway finds that a budget has left for a call that needs all but so much of its value. */
+    find: (index: number, less: number) => {
+      const { value } = some();
+      const chain = { ...view(index), getBudgets: async () => [some(), some()] } as unknown as MarketplaceChainAdapter;
+      readOnly(chain, way, async () => view(index, way === 'live' ? undefined : some()));
+      const ledger = { budgetSnapshot: book.snapshot.bind(book), unlandedOf: book.unlandedOf.bind(book), landed: book.landed.bind(book) };
+      return availableForCall(chain, ledger as unknown as BuyerLedger, 1, 'sub', { index, value }, ({ available }) => available >= value - BigInt(less));
+    },
+    /** What it has: each of its calls counts at its most until it lands or its receipt comes, and others' as of the last balance read. */
+    left: (index: number) =>
+      latest().value - read.others - sum(on(index).map(({ landed, answered, cost, most }) => (landed || answered ? cost : most))),
+    /** What the calls that landed and were never answered cost less than their most, and others did not use. */
+    unexplained: (index: number) => {
+      const less = sum(on(index).map(({ landed, answered, cost, most }) => (landed && !answered ? most - cost : 0n)));
+      return less > read.others ? less - read.others : 0n;
+    },
+  };
+}
+
+it.each(WAYS)('is never more than there is, and found exactly where the chain stands still and answers, read %s', async (way) => {
+  for (let seed = 1; seed <= 200; seed++) {
+    const { random, outages, step, standStill, find, left, unexplained } = world(way, seed);
+    for (let i = 0; i < 25; i++) {
+      step();
+      const index = random(2);
+      const { available, availableNow } = await find(index, random(20_000));
+      expect(available, `seed ${seed}, read ${i}`).toBeLessThanOrEqual(left(index));
+      expect(availableNow(), `seed ${seed}, read ${i}, by now`).toBeLessThanOrEqual(left(index));
+    }
+    standStill();
+    for (const index of [0, 1]) {
+      const { available, problem } = await find(index, 0);
+      // A live read never shows what a call cost that was not answered: it goes on counting at its most.
+      const exact = left(index) - (way === 'live' ? unexplained(index) : 0n);
+      if (problem === undefined) expect(available, `seed ${seed}, budget ${index}`).toBe(exact);
+      else expect([outages, available <= exact], `seed ${seed}, budget ${index}`).toEqual([true, true]);
+    }
+  }
+}, 30_000);

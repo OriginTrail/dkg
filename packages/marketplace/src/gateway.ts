@@ -23,8 +23,11 @@
  *      its seller;
  *   7. the soft ceiling: what the budget used on chain, what this node's calls
  *      on it may still cost, those running now at their most value, and this
- *      call's most value stay under 95% of the budget. Calls on one budget go
- *      through this step and the next one at a time (gateway-admission.ts);
+ *      call's most value stay under 95% of the budget. A call that landed is in
+ *      the first two where the chain could not be read at one block, until the
+ *      gateway has seen it land, so the gateway looks before it refuses a call.
+ *      Calls on one budget go through this step and the next one at a time
+ *      (gateway-admission.ts);
  *   8. the request, signed by the subscription's session key: a nonce from a
  *      counter per subscription and seller, written before it is signed;
  *      `issuedAt` half a minute before the chain's time, for a seller whose
@@ -77,11 +80,11 @@ import {
 } from '@origintrail-official/dkg-chain';
 import type { BuyerCalls } from './auto-top-up.js';
 import { Admission, MIN_REQUEST_SECONDS, type AdmittedCall, type BudgetCall } from './gateway-admission.js';
-import { epochEnding, fail, gone, type GatewayAnswer, type PaidAnswer } from './gateway-answers.js';
+import { RETRY_SHORTLY, epochEnding, fail, gone, type GatewayAnswer, type PaidAnswer } from './gateway-answers.js';
 import { migrateReceipts } from './gateway-receipt-domains.js';
 import { NO_FX, type Fx } from './config.js';
 import type { BuyerLedger } from './buyer-ledger.js';
-import { availableAtSettlement, usedCalls } from './gateway-settlement.js';
+import { availableAtSettlement, lookForLanded, usedCalls } from './gateway-settlement.js';
 import { callOutcome, exposureOf, isKept, type HeldReceipt, type CallOutcome, type UnresolvedReceipt } from './gateway-book.js';
 import { Turns, TurnsFull, type TurnLimits } from './gateway-turns.js';
 import type { AccessKey, AccessKeys } from './keys.js';
@@ -109,8 +112,6 @@ import {
   type ServeUsage,
 } from './wire.js';
 
-/** How long a caller refused for want of room is asked to wait. */
-const BUSY_RETRY_AFTER_SECONDS = 5;
 /**
  * The calls one seller may refuse or leave unanswered in an epoch before it is out of routing for the rest of it: at
  * least so many, and more where more than four run on a budget at once, as one outage may end them all.
@@ -251,7 +252,7 @@ export class Gateway {
     this.clock = deps.clock ?? Date.now;
     this.admission = new Admission({
       chain: deps.chain, ledger: this.ledger, keys: deps.keys, router, turns: this.turns, clock: this.clock,
-      sessionKeyOf: (subscriptionId, onChain) => this.sessionKeyOf(subscriptionId, onChain), domainOf: () => this.domainOf(),
+      sessionKeyOf: (subscriptionId, onChain) => this.sessionKeyOf(subscriptionId, onChain), domainOf: () => this.domainOf(), log: deps.log,
     });
     this.looked = new Promise((resolve) => { this.seenLanded = resolve; });
   }
@@ -386,9 +387,7 @@ export class Gateway {
   }
 
   private async landedIn(epoch: number): Promise<void> {
-    const open = this.ledger.unlandedOf(epoch);
-    const used = await usedCalls(this.chain, open);
-    for (const r of open) if (used.has(r.callId)) this.ledger.landed(r);
+    await lookForLanded(this.chain, this.ledger, epoch);
     this.seenLanded();
   }
 
@@ -466,10 +465,9 @@ export class Gateway {
     } catch (err) {
       if (err instanceof CallerGone) return gone();
       if (!(err instanceof TurnsFull)) throw err;
-      const retry = { 'Retry-After': String(BUSY_RETRY_AFTER_SECONDS) };
       return err.scope === 'budget'
-        ? fail(429, 'budget_busy', 'too many calls wait on this service now; try again shortly', { serviceId }, retry)
-        : fail(503, 'gateway_busy', 'the gateway has as many calls as it takes at once; try again shortly', {}, retry);
+        ? fail(429, 'budget_busy', 'too many calls wait on this service now; try again shortly', { serviceId }, RETRY_SHORTLY)
+        : fail(503, 'gateway_busy', 'the gateway has as many calls as it takes at once; try again shortly', {}, RETRY_SHORTLY);
     }
   }
 

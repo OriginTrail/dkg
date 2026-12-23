@@ -15,6 +15,9 @@ export type PaidAnswer<Output> = Refusal
 export const fail = (status: number, code: string, message: string, more: Record<string, unknown> = {}, headers?: Record<string, string>): Refusal =>
   ({ kind: 'refusal', status, body: { error: { code, message, type: 'marketplace' }, ...more }, ...(headers ? { headers } : {}) });
 
+/** What a caller refused for want of room, or of an answer from the chain, is told of when to try again. */
+export const RETRY_SHORTLY = { 'Retry-After': '5' };
+
 /** The answer to a call too near the epoch's end, at the chain's time `now`. */
 export const epochEnding = (endsAt: number, now: number): Refusal =>
   fail(503, 'epoch_ending', 'the epoch is ending; calls resume when the next one starts', { nextEpochAt: endsAt },

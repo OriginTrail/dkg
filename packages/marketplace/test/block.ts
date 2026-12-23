@@ -25,3 +25,18 @@ export function blocksOf(chain: MarketplaceChainAdapter): (subscriptionId: strin
     };
   };
 }
+
+/** How the gateway can read a balance: at one block by its hash, by its number where no endpoint takes a hash, and live where none takes either. */
+export const WAYS = ['by hash', 'by number', 'live'] as const;
+export type Way = (typeof WAYS)[number];
+
+/** Have a chain's balances read in one way alone, each read of what `view` answers for it. */
+export function readOnly(chain: MarketplaceChainAdapter, way: Way, view: () => Promise<SettlementView>): void {
+  Object.assign(chain, {
+    settlementSnapshot: way === 'live' ? undefined : async (reference = 'hash') => {
+      if (way !== `by ${reference}`) throw new Error('no endpoint takes this reference');
+      return view();
+    },
+    settlementBalances: view,
+  });
+}

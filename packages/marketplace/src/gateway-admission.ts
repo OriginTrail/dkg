@@ -15,7 +15,8 @@
  *   5. it is sent, and the next call in line looks while it runs.
  * A call that does not fit, of its key's budget or of the service's, only for
  * what the key's or the budget's other calls hold, waits for one of them to
- * end (gateway-room.ts). One that would not fit without them either is refused.
+ * end (gateway-room.ts). One that would not fit without them either is refused,
+ * or asked to try again where the chain did not answer what the budget has left.
  * A key short of money waits in its own line and has no place yet, so it is in
  * no other key's way. A call whose seller went out, or quoted something else,
  * while it waited starts again with another, as long as the ledger does not have
@@ -38,10 +39,10 @@ import {
 } from '@origintrail-official/dkg-chain';
 import type { BuyerLedger } from './buyer-ledger.js';
 import type { CallShape } from './gateway.js';
-import { epochEnding, fail, type PaidAnswer, type Refusal } from './gateway-answers.js';
+import { RETRY_SHORTLY, epochEnding, fail, type PaidAnswer, type Refusal } from './gateway-answers.js';
 import { SOFT_CEILING_PERCENT, type OpenReceipt } from './gateway-book.js';
 import { Room } from './gateway-room.js';
-import { availableAtSettlement, type BudgetAtSettlement } from './gateway-settlement.js';
+import { availableForCall, type BudgetAtSettlement } from './gateway-settlement.js';
 import type { SellerAsk, Turns } from './gateway-turns.js';
 import type { AccessKeys } from './keys.js';
 import { CallerGone, type PlacesNow } from './places.js';
@@ -101,6 +102,7 @@ export interface AdmissionDeps {
   /** The subscription's session key; `null` when this node does not hold it. */
   sessionKeyOf(subscriptionId: string, onChain: string): Promise<ethers.Wallet | null>;
   domainOf(): Promise<MarketplaceDomain>;
+  log?: ((line: string) => void) | undefined;
 }
 
 export class Admission {
@@ -173,15 +175,27 @@ export class Admission {
     const { ledger } = this.deps;
     let leftNow = () => 0n;
     let left = 0n;
-    const fits = await this.room.has(budgetOf(c), c.signal, async () => {
-      // No call is added while this one is in line. A call settled during the read counts there at its most value, so
-      // what fits by that read fits.
-      const read = await availableAtSettlement(this.deps.chain, ledger, c.times.epoch, c.subscriptionId, [{ index: c.budgetIndex, value: c.budget.value }],
-        ([budget]) => underCeiling(budget!) >= maxValueWei);
-      leftNow = read[0]!.availableNow;
-      left = underCeiling(read[0]!);
-      return maxValueWei - left;
-    });
+    let fits = false;
+    let problem: unknown;
+    try {
+      fits = await this.room.has(budgetOf(c), c.signal, async () => {
+        // No call is added while this one is in line. A call settled during the read counts there at its most value, so
+        // what fits by that read fits.
+        const read = await availableForCall(this.deps.chain, ledger, c.times.epoch, c.subscriptionId, { index: c.budgetIndex, value: c.budget.value },
+          (budget) => underCeiling(budget) >= maxValueWei);
+        ({ availableNow: leftNow, problem } = read);
+        left = underCeiling(read);
+        return maxValueWei - left;
+      });
+    } catch (err) {
+      if (err instanceof CallerGone) throw err;
+      problem = err;
+    }
+    // There may be more left than the read tells: no reason to refuse the call for good, nor to have the budget topped up.
+    if (!fits && problem !== undefined) {
+      this.deps.log?.(`[marketplace] could not read what a budget has left: ${problem instanceof Error ? problem.message : String(problem)}`);
+      return fail(503, 'gateway_busy', 'the chain did not answer what the budget has left; try again shortly', { serviceId: c.serviceId }, RETRY_SHORTLY);
+    }
     if (!fits) {
       return fail(402, 'soft_ceiling', 'the budget is at its soft ceiling', {
         serviceId: c.serviceId, ...amount('left', left > 0n ? left : 0n), fork: { topUp: true, nextEpochAt: c.times.endsAt },

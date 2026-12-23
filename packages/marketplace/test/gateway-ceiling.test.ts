@@ -1,0 +1,376 @@
+// SPDX-License-Identifier: Apache-2.0
+/**
+ * A budget near its soft ceiling, between two ticks of the gateway's job, in each way its balance can be read:
+ *   - a call that landed counts once: by a block's hash the read shows that itself, and otherwise the gateway looks
+ *     which of the budget's calls landed before it refuses one, then reads the balance again;
+ *   - a call seen to land counts, also where a balance read later is from before it landed;
+ *   - a call sent has an answer from the chain behind it, and so has a request to top up: without one, a call that may
+ *     fit waits for those that run, or is asked to try again.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ethers } from 'ethers';
+import { ChainRpcTransportError, subscriptionIdOf, type SettlementView } from '@origintrail-official/dkg-chain';
+import { CHAT, MODEL, NODE, SERVICE, body, createGatewayFixture } from './gateway-fixture.js';
+import { WAYS, blocksOf, readOnly } from './block.js';
+
+const OTHER_CHAT = { ...CHAT, model: 'urn:test:model:gateway-two' };
+/** A call that may cost so much. One of `CHAT` may cost 620. Each costs 120. */
+const upTo = (most: number) => ({ ...CHAT, max_tokens: (most - 420) / 10 });
+
+// Each call is on disk before it is sent, which takes long on a slow one.
+vi.setConfig({ testTimeout: 30_000 });
+
+let fixture: Awaited<ReturnType<typeof createGatewayFixture>>;
+let id: string;
+let landings: number;
+/** What the next reads of a balance answer, before those that answer what it is as they are made. */
+let next: Array<() => Promise<SettlementView>>;
+/** How many balances were read. */
+let reads: number;
+/** The chain at the block that is its latest now. */
+let blockNow: () => Promise<SettlementView>;
+
+// 1,000 wei for each of two services, the first the one `call()` uses: the soft ceiling is 950.
+beforeEach(async () => {
+  fixture = await createGatewayFixture();
+  await fixture.setUp(1_000n, [MODEL, OTHER_CHAT.model]);
+  id = subscriptionIdOf(NODE.address, (await fixture.chain.getEpochTimes()).epoch);
+  const blocks = blocksOf(fixture.chain);
+  blockNow = () => blocks(id, fixture.seller.gate.identityId);
+  [landings, next, reads] = [0, [], 0];
+});
+afterEach(() => fixture.close());
+
+const call = (chat?: unknown) => fixture.call(chat);
+const held = (index = 0) => fixture.gateway.heldValue(id, index);
+async function served(...chats: unknown[]): Promise<void> {
+  for (const chat of chats) expect((await call(chat)).status).toBe(200);
+}
+/** What the seller holds lands, all but a call `tooLate` makes, and the gateway's job has not looked since. */
+async function land(tooLate = async (): Promise<void> => {}): Promise<void> {
+  if (landings > 0) vi.mocked(fixture.chain.getEpochTimes).mockRestore();
+  fixture.laterBy(31 * ++landings);
+  await tooLate();
+  await fixture.landAll();
+}
+async function twoLanded(): Promise<void> {
+  await served(CHAT, CHAT);
+  await land();
+}
+/** A call that the seller serves and will land, while its answer is lost on the way: the gateway has no receipt. */
+async function lostCall(): Promise<void> {
+  fixture.behavior.tamper = () => ({ ok: false, code: 'EpochEnding', retry: true });
+  expect((await call()).status).toBe(502);
+  fixture.behavior.tamper = undefined;
+}
+/** The next balance is what it is when it is first asked for, and there once `meanwhile` is done. */
+function duringBalanceRead(meanwhile: () => Promise<void>): void {
+  next.push(async () => {
+    const block = await blockNow();
+    let done: Promise<void> | undefined;
+    return { ...block, budgetUsed: async (...of) => {
+      await (done ??= meanwhile());
+      return block.budgetUsed(...of);
+    } };
+  });
+}
+/** The first budget has so much more value from now on. */
+async function topUp(value: bigint): Promise<void> {
+  const { chain } = fixture;
+  await chain.approveServiceSubscriptionsWallet(value);
+  await chain.topUpFromWallet(id, [{ ...(await chain.getBudgets(id))[0]!, value }], ethers.ZeroHash);
+}
+const noAnswer = async (): Promise<never> => { throw new ChainRpcTransportError('RPC_TIMEOUT', 'no answer'); };
+/** The chain at its latest block now, which does not answer what nonces are used. */
+const withoutNonces = async (): Promise<SettlementView> => ({ ...(await blockNow()), nonceWord: noAnswer });
+const refused = (left: string) => ({ status: 402, body: { error: { code: 'soft_ceiling' }, serviceId: SERVICE, left, fork: { topUp: true } } });
+const busy = { status: 503, headers: { 'Retry-After': '5' }, body: { error: { code: 'gateway_busy' }, serviceId: SERVICE } };
+
+describe.each(WAYS)('a budget read %s', (way) => {
+  /** Whether the read itself shows which calls the balance has. */
+  const tells = way === 'by hash';
+  beforeEach(() => readOnly(fixture.gatewayChain, way, () => {
+    reads++;
+    return (next.shift() ?? blockNow)();
+  }));
+
+  it('counts a call that landed once: the next one that fits goes through, and one that does not is told what is left', async () => {
+    await twoLanded();
+    // 240 used, and the same 240 still held.
+    expect(held()).toBe(240n);
+    await served(CHAT);
+    // 240 used, 120 held and 620 is over 950.
+    expect(await call()).toMatchObject(refused('590'));
+    await land();
+    // 360 used and nothing held: as much is left.
+    expect(await call()).toMatchObject(refused('590'));
+  });
+
+  it('is spent as far as its ceiling, though each call lands and none is looked for before one is refused', async () => {
+    await topUp(2_000n);
+    // 19 at 120 are 2,280, and 620 is over 2,850 beside that. The 19th fits: 2,160 and 620 are 2,780.
+    for (let i = 0; i < 19; i++) {
+      await served(CHAT);
+      await land();
+    }
+    expect(await call()).toMatchObject(refused('570'));
+    expect(await fixture.chain.budgetLeft(id, 0)).toBe(720n);
+  });
+
+  it('has the gateway look which calls landed only at the ceiling, and only where it cannot tell whether one counts twice', async () => {
+    const nonces = vi.spyOn(fixture.gatewayChain, 'nonceWord');
+    const costOf = async (status: number) => {
+      nonces.mockClear();
+      reads = 0;
+      expect((await call()).status).toBe(status);
+      return [reads, nonces.mock.calls.length];
+    };
+    const looked = tells ? [1, 0] : [2, 1];
+    // Beside no call of its own, the balance is all it needs.
+    expect(await costOf(200)).toEqual([0, 0]);
+    await land();
+    expect(await costOf(200)).toEqual([1, 0]);
+    expect(await costOf(200)).toEqual(looked);
+    // Used up, and its caller goes on calling.
+    for (let i = 0; i < 2; i++) expect(await costOf(402)).toEqual([1, 0]);
+    await land();
+    expect(await costOf(402)).toEqual(looked);
+    expect(await costOf(402)).toEqual([1, 0]);
+  });
+
+  it('is looked at again when one more call lands before it is read again', async () => {
+    await served(CHAT, CHAT);
+    await land(() => served(CHAT));
+    reads = 0;
+    next = [blockNow, async () => {
+      await land();
+      return blockNow();
+    }];
+    // By a block's hash, 240 used and 120 held leave the 590 it may cost. Otherwise the look after the first read shows
+    // that two landed, and the one after the second that the third did.
+    await served(upTo(590));
+    expect([reads, next.length]).toEqual(tells ? [1, 1] : [3, 0]);
+  });
+
+  it('sends nothing and asks for another try when the chain does not answer', async () => {
+    await twoLanded();
+    const states = async () => (await fixture.ledgerLines('call')).map((r) => r.state);
+    const sent = await states();
+    // The balance, which nodes that read it by hash and then by number ask for twice.
+    next.push(noAnswer);
+    expect(await call()).toMatchObject(busy);
+    if (!tells) {
+      // Which calls landed, and the balance after that.
+      vi.spyOn(fixture.gatewayChain, 'nonceWord').mockImplementationOnce(noAnswer);
+      expect(await call()).toMatchObject(busy);
+      next.push(blockNow, noAnswer);
+      expect(await call()).toMatchObject(busy);
+    }
+    if (way !== 'live') {
+      // Which calls the balance has, those seen to land among them.
+      await fixture.gateway.tick();
+      next.push(withoutNonces);
+      expect(await call()).toMatchObject(busy);
+    }
+    expect(await states()).toEqual(sent);
+    expect(fixture.keys.reservedOf(fixture.caller.key.keyId)).toBe(0n);
+    await served(CHAT);
+  });
+
+  it('has a call wait for one that runs, though the chain does not answer which calls landed', async () => {
+    await served(CHAT);
+    await land();
+    const { behavior, gatewayChain } = fixture;
+    vi.spyOn(gatewayChain, 'nonceWord').mockImplementation(noAnswer);
+    let end!: () => void;
+    const ended = new Promise<void>((resolve) => { end = resolve; });
+    const running = new Promise<void>((resolve) => {
+      behavior.carry = async (_message, serve) => {
+        behavior.carry = undefined;
+        resolve();
+        await ended;
+        return serve();
+      };
+    });
+    reads = 0;
+    next = [withoutNonces, withoutNonces, withoutNonces];
+    const first = call();
+    await running;
+    const second = call(upTo(590));
+    await vi.waitFor(() => expect(reads).toBe(2), { timeout: 20_000 });
+    end();
+    // 120 used, the same 120 still held, 120 for the first: beside 360, 590 is all there is under 950.
+    expect([(await first).status, (await second).status, next.length]).toEqual([200, 200, 0]);
+  });
+
+  it('counts a call that the job sees land while the balance is read', async () => {
+    await twoLanded();
+    // The balance has the two calls, and by the time it is there they have left the held value.
+    duringBalanceRead(() => fixture.gateway.tick());
+    await served(CHAT);
+    // The balance does not have the third yet, and by the time it is there the third has left the held value.
+    duringBalanceRead(async () => {
+      await land();
+      await fixture.gateway.tick();
+    });
+    expect(await call()).toMatchObject(refused('590'));
+    expect(held()).toBe(0n);
+  });
+
+  it('counts a call whose receipt never came when the job sees it land while the balance is read', async () => {
+    await twoLanded();
+    await fixture.gateway.look();
+    await lostCall();
+    duringBalanceRead(async () => {
+      await land();
+      await fixture.gateway.tick();
+    });
+    // 240 used by the balance as it was first read, and up to 620 for the lost call. A live one is never known to have
+    // that call, which counts at its most from then on. The others show what it really cost.
+    const left = way === 'live' ? '90' : '590';
+    expect(await call()).toMatchObject(refused(left));
+    expect(held()).toBe(0n);
+    expect(await call()).toMatchObject(refused(left));
+  });
+
+  it('counts a call it has just seen land when the balance is then read a block behind', async () => {
+    await twoLanded();
+    await served(CHAT);
+    const behind = await blockNow();
+    await land();
+    next = [blockNow, async () => behind];
+    // 240 used and 620 would fit: the third call has left the held value, and this balance does not have it.
+    expect(await call()).toMatchObject(refused('590'));
+    expect(next).toHaveLength(tells ? 1 : 0);
+  });
+
+  it('counts a lost call it has just seen land when the balance is then read a block behind', async () => {
+    const behind = await blockNow();
+    await lostCall();
+    await land();
+    expect(held()).toBe(620n);
+    next = [blockNow, async () => behind];
+    // By the block's hash, 120 used and 840 is over 950. By the balance a block behind, the lost call may still cost 620.
+    expect(await call(upTo(840))).toMatchObject(refused(tells ? '830' : '330'));
+    expect(next).toHaveLength(tells ? 1 : 0);
+  });
+
+  it.each([['the call before', false], ['the job', true]])('counts the calls that landed when a later call reads an older balance, after %s looked', async (_who, job) => {
+    const older = await blockNow();
+    await twoLanded();
+    if (job) await fixture.gateway.tick();
+    await served(CHAT);
+    next = [async () => older];
+    // 240 used, 120 held and 620 is over 950: this balance has none of the 240.
+    expect(await call()).toMatchObject(refused('590'));
+    expect(next).toEqual([]);
+  });
+
+  it('counts a lost call that landed when a later call reads an older balance', async () => {
+    const older = await blockNow();
+    await lostCall();
+    await land();
+    await fixture.gateway.tick();
+    next = [async () => older];
+    // Up to 620 for the lost call: this balance has none of it.
+    expect(await call()).toMatchObject(refused('330'));
+    expect(next).toEqual([]);
+  });
+
+  it('sends a call when it is topped up between the reads of its value and of its balance', async () => {
+    await twoLanded();
+    await served(CHAT);
+    await land();
+    expect(await call()).toMatchObject(refused('590'));
+    const before = await fixture.chain.getBudgets(id);
+    await topUp(1_000n);
+    vi.spyOn(fixture.chain, 'getBudgets').mockResolvedValueOnce(before);
+    await served(CHAT);
+  });
+
+  it('has the calls on it looked for, whatever was seen to land on another', async () => {
+    await twoLanded();
+    await fixture.gateway.tick();
+    await served(OTHER_CHAT, OTHER_CHAT);
+    await land();
+    // 240 used of the other budget too, and the same 240 still held.
+    await served(OTHER_CHAT);
+  });
+
+  it('has only the calls on it looked for, which is no look for the job', async () => {
+    const { gateway, gatewayChain, keys } = fixture;
+    let looked = false;
+    void gateway.looked.then(() => { looked = true; });
+    // A call on the other budget, with its nonce in a word of its own.
+    vi.spyOn(keys.ledger, 'takeNonce').mockResolvedValueOnce(300n);
+    await served(OTHER_CHAT);
+    await twoLanded();
+    const nonces = vi.spyOn(gatewayChain, 'nonceWord');
+    const words = () => nonces.mock.calls.map(([, , word]) => word);
+    await served(CHAT);
+    expect(words()).toEqual(tells ? [] : [0n]);
+    expect([held(0), held(1), looked]).toEqual([tells ? 360n : 120n, 120n, false]);
+    // The job looks at all of them.
+    nonces.mockClear();
+    await gateway.tick();
+    expect(new Set(words())).toEqual(new Set([0n, 1n]));
+    expect(held(1)).toBe(0n);
+    await gateway.looked;
+  });
+
+  it('counts a call that has not landed when the others are seen to land', async () => {
+    await served(CHAT, CHAT);
+    await land(() => served(CHAT));
+    expect(held()).toBe(360n);
+    // 240 used, 120 held and 620 is over 950.
+    expect(await call()).toMatchObject(refused('590'));
+    expect(held()).toBe(tells ? 360n : 120n);
+  });
+});
+
+it.each([['by hash', 0], ['by number', 1]] as const)('is read once for each call refused beside one that was never answered, read %s, with so many looks: %i', async (way, looks) => {
+  readOnly(fixture.gatewayChain, way, () => {
+    reads++;
+    return blockNow();
+  });
+  // Without its receipt, what the lost call cost may as well be another's that landed, where the read does not tell. A
+  // look that changes nothing asks for no other read.
+  await lostCall();
+  await land();
+  await fixture.gateway.tick();
+  await served(CHAT, CHAT);
+  const nonces = vi.spyOn(fixture.gatewayChain, 'nonceWord');
+  reads = 0;
+  for (let i = 1; i < 3; i++) {
+    expect(await call()).toMatchObject(refused('590'));
+    expect([reads, nonces.mock.calls.length]).toEqual([i, i * looks]);
+  }
+});
+
+describe('live reads that do not add up', () => {
+  /** The next call reads a balance that has so much left and so much used, and those after it what it is. */
+  function reading(left: bigint, used: bigint): void {
+    next = [async () => ({ ...(await blockNow()), budgetLeft: async () => left, budgetUsed: async () => used })];
+    readOnly(fixture.gatewayChain, 'live', () => (next.shift() ?? blockNow)());
+  }
+
+  it("count the most that may be used, as another node's calls may have", async () => {
+    await twoLanded();
+    await fixture.gateway.tick();
+    // Of the 1,000, 420 are gone for the one endpoint, and 240 used for the other.
+    reading(580n, 240n);
+    expect(await call()).toMatchObject(busy);
+    reading(580n, 240n);
+    await served(upTo(530));
+  });
+
+  it('ask for no top-up, as they may be from before one', async () => {
+    await twoLanded();
+    await fixture.gateway.tick();
+    await topUp(2_000n);
+    reading(760n, 240n);
+    expect(await call()).toMatchObject(busy);
+    // 240 used and 120 for this one.
+    expect(body(await call()).marketplace?.budgetLeft).toBe('2640');
+  });
+});

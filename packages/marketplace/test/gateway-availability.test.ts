@@ -116,7 +116,7 @@ describe('settlement availability', () => {
     expect(verifyCanonical).toHaveBeenCalledOnce();
   });
 
-  it.each([[250n, 250n], [300n, 250n], [250n, 300n]])('retains unpinned charges as spend goes from %s to %s', async (first, last) => {
+  it.each([[250n, 250n], [300n, 250n], [250n, 300n]])('counts a call seen landed in an unpinned balance, at the most spent of %s and then %s', async (first, last) => {
     await fixture.setUp(1_000n);
     expect((await fixture.call()).status).toBe(200);
     fixture.laterBy(31);
@@ -128,9 +128,11 @@ describe('settlement availability', () => {
     const spend = vi.spyOn(chain, 'budgetUsed').mockResolvedValue(last);
     const nonces = vi.spyOn(chain, 'nonceWord').mockResolvedValue((1n << 256n) - 1n);
     spend.mockResolvedValueOnce(first);
-    expect((await catalogView(fixture.gateway)).services[0]!.covered?.left).toBe(first === 250n && last === 250n ? '630' : '580');
+    // 750 left and 250 used are its 1,000. Reads that do not add up refuse nothing for good.
+    const agree = first === 250n && last === 250n;
+    expect((await catalogView(fixture.gateway)).services[0]!.covered?.left).toBe(agree ? '750' : '700');
     spend.mockResolvedValueOnce(first);
-    expect(body(await fixture.call())).toMatchObject({ error: { code: 'soft_ceiling' }, left: first === 250n && last === 250n ? '580' : '530' });
+    expect(body(await fixture.call({ ...CHAT, max_tokens: 40 }))).toMatchObject(agree ? { error: { code: 'soft_ceiling' }, left: '700' } : { error: { code: 'gateway_busy' } });
     expect(nonces).not.toHaveBeenCalled();
   });
 
@@ -209,7 +211,9 @@ describe('settlement availability', () => {
       return open(evidence);
     });
     expect((await catalogView(gateway)).services[0]!.covered?.left).toBe('640');
-    expect(body(await fixture.call())).toMatchObject({ error: { code: 'soft_ceiling' } });
+    // Before a call is refused for that, the gateway looks which others landed, and has both released.
+    expect((await fixture.call()).status).toBe(200);
+    expect((await catalogView(gateway)).services[0]!.covered?.left).toBe('640');
   });
 
   it('applies the funded ceiling from the same block as a landed charge offset by a top-up', async () => {
@@ -347,7 +351,7 @@ describe('settlement availability', () => {
     }));
     expect((await catalogView(fixture.gateway)).services[0]!.covered?.left).toBe('760');
     expect((await fixture.call()).status).toBe(200);
-    expect(body(await fixture.call())).toMatchObject({ error: { code: 'soft_ceiling' } });
+    expect(body(await fixture.call())).toMatchObject({ error: { code: 'gateway_busy' } });
   });
 
   it('deducts a reservation recorded during the service detail balance read', async () => {
@@ -422,5 +426,36 @@ describe('settlement availability', () => {
     }
     expect((await pending).status).toBe(200);
     expect((await catalogView(fixture.gateway)).services[0]!.covered?.left).toBe('880');
+  });
+
+  it('says no more is left than an unpinned balance has, once the receipt of a call seen landed comes late', async () => {
+    await fixture.setUp(2_000n);
+    let resume!: () => void;
+    let served!: () => void;
+    const holding = new Promise<void>(resolve => { resume = resolve; });
+    const answered = new Promise<void>(resolve => { served = resolve; });
+    fixture.behavior.carry = async (_message, serve) => {
+      const answer = await serve();
+      served();
+      await holding;
+      return answer;
+    };
+    const late = fixture.call();
+    await answered;
+    fixture.laterBy(31);
+    await fixture.landAll();
+    await fixture.gateway.look();
+    // 700 used: what the late call cost, and 580 this node knows nothing of.
+    Object.assign(fixture.gatewayChain, {
+      settlementSnapshot: undefined,
+      settlementBalances: async () => ({ budgetLeft: async () => 1_300n, budgetUsed: async () => 700n }),
+    });
+    fixture.behavior.carry = async (_message, serve) => {
+      resume();
+      expect((await late).status).toBe(200);
+      return serve();
+    };
+    // Less what this one cost.
+    expect(body(await fixture.call()).marketplace.budgetLeft).toBe('1180');
   });
 });

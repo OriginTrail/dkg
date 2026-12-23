@@ -20,12 +20,12 @@
  *     by an older quote's word on how many it runs.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { subscriptionIdOf } from '@origintrail-official/dkg-chain';
+import { subscriptionIdOf, type SettlementView } from '@origintrail-official/dkg-chain';
 import { MAX_UNSETTLED_PER_SELLER, serviceIdOf, type GatewayAnswer, type QuoteResponse, type ServeResponse } from '../src/index.js';
 import { DEFAULT_LANDING } from '../src/landing.js';
 import type { Places } from '../src/places.js';
 import { CHAT, MODEL, NODE, SERVICE, body, createGatewayFixture } from './gateway-fixture.js';
-import { blocksOf } from './block.js';
+import { WAYS, blocksOf, readOnly, type Way } from './block.js';
 import { randomOf } from './random.js';
 
 const OTHER_MODEL = 'urn:test:model:gateway-other';
@@ -151,24 +151,35 @@ describe('several calls on one budget', () => {
 
 /**
  * Every read of the chain, and every call at the seller, takes a while: a different while each time, the same for a
- * `seed`. Receipts land meanwhile, and a read at one block goes on at that block.
+ * `seed`. Receipts land meanwhile. The gateway reads its balances one `way`, from endpoints that may be up to two
+ * landings behind: a read at one block goes on at that block, and a live one may have each value from another.
  */
-async function slowed(seed: number) {
+async function slowed(seed: number, way: Way) {
   const random = randomOf(seed);
   const pause = (below = 4) => new Promise((resolve) => setTimeout(resolve, random(below)));
-  const { chain } = fixture;
+  const { chain, gatewayChain } = fixture;
   const slow = <A extends unknown[], R>(read: (...args: A) => Promise<R>) => async (...args: A): Promise<R> => {
     await pause();
     const answer = await read(...args);
     await pause();
     return answer;
   };
-  const [blockNow, budgetLeft, id] = [blocksOf(chain), chain.budgetLeft.bind(chain), await subscriptionId()];
-  vi.spyOn(chain, 'settlementSnapshot').mockImplementation(async () => {
-    const block = await blockNow(id, fixture.seller.gate.identityId);
-    return { ...block, budgetLeft: slow(block.budgetLeft), budgetUsed: slow(block.budgetUsed), nonceWord: slow(block.nonceWord) };
+  const [blockAt, id] = [blocksOf(chain), await subscriptionId()];
+  const blocks: SettlementView[] = [];
+  /** The latest block, or one of the two before it. */
+  const someBlock = async () => {
+    const now = await blockAt(id, fixture.seller.gate.identityId);
+    if (blocks.at(-1)?.anchor!.number !== now.anchor!.number) blocks.push(now);
+    return blocks.at(-1 - random(Math.min(3, blocks.length)))!;
+  };
+  const read = <K extends 'budgetLeft' | 'budgetUsed' | 'nonceWord'>(of: K, block?: SettlementView) =>
+    slow(async (...args: Parameters<SettlementView[K]>) => ((block ?? await someBlock())[of] as (...a: typeof args) => Promise<bigint>)(...args));
+  readOnly(gatewayChain, way, async () => {
+    const block = await someBlock();
+    const at = way === 'live' ? undefined : block;
+    return { ...block, budgetLeft: read('budgetLeft', at), budgetUsed: read('budgetUsed', at), nonceWord: read('nonceWord', at) };
   });
-  vi.spyOn(chain, 'budgetLeft').mockImplementation(slow(budgetLeft));
+  Object.assign(gatewayChain, { budgetLeft: read('budgetLeft'), nonceWord: read('nonceWord') });
   return { pause };
 }
 
@@ -203,8 +214,8 @@ function exposures(pause: (below?: number) => Promise<unknown>, untilLanded: boo
   return { peak: () => peak };
 }
 
-/** Land the seller's receipts, and have the gateway look, again and again until `done`. */
-async function landMeanwhile(done: Promise<unknown>, pause: (below?: number) => Promise<unknown>): Promise<number> {
+/** Land the seller's receipts, and have the gateway's job look if it `looks`, again and again until `done`. */
+async function landMeanwhile(done: Promise<unknown>, pause: (below?: number) => Promise<unknown>, looks = true): Promise<number> {
   let landed = 0;
   let over = false;
   void done.finally(() => { over = true; });
@@ -212,7 +223,7 @@ async function landMeanwhile(done: Promise<unknown>, pause: (below?: number) => 
     fixture.seller.lander.landNow();
     const report = await fixture.seller.lander.tick();
     if ('sent' in report) landed += report.sent.length;
-    await fixture.gateway.tick();
+    if (looks) await fixture.gateway.tick();
     await pause(60);
   }
   return landed;
@@ -225,24 +236,27 @@ describe('the money of calls at once', () => {
   /** One less than two calls at the most they may cost beside six settled: it has room for eleven settled and one more. */
   const TIGHT = 2n * MOST + 6n * COST - 1n;
 
-  it.each([1, 2, 3, 4])('never passes the budget, with reads, answers and landings in any order (%i)', async (seed) => {
+  it.each(WAYS.flatMap((way) => (way === 'by hash' ? [1, 2, 3, 4] : [1, 2]).map((seed) => [way, seed] as const)))('never passes the budget read %s, with reads, answers and landings in any order (%i)', async (way, seed) => {
     // 95% of it is that one.
     const value = 2_063n;
     await fixture.setUp(value, [MODEL], many);
-    const { pause } = await slowed(seed);
+    const { pause } = await slowed(seed, way);
     const { peak } = exposures(pause, true);
     const callers = await Promise.all(['a', 'b', 'c'].map((label) => fixture.callerWith(10n ** 30n, label)));
     const calls = Promise.all(Array.from({ length: 24 }, async (_, i) => {
       await pause();
       return fixture.gateway.chatCompletion(callers[i % 3]!, CHAT);
     }));
-    const landed = await landMeanwhile(calls, pause);
+    // In every other case no job sees receipts land: the gateway has to look itself where its read does not tell.
+    const landed = await landMeanwhile(calls, pause, seed % 2 === 0);
     const answers = codes(await calls);
     expect(landed).toBeGreaterThan(0);
     expect(most).toBeGreaterThanOrEqual(3);
     expect(peak()).toBeLessThanOrEqual(TIGHT);
-    // As many are served as fit one after the other: none is refused for what a call beside it only held for a while.
-    expect([count(answers, 'served'), count(answers, 'soft_ceiling')]).toEqual([12, 12]);
+    // As many are served as fit one after the other: none is refused for what a call beside it only held for a while. Where
+    // live reads come from different blocks, a call that does not fit is asked to try again.
+    expect(count(answers, 'served')).toBe(12);
+    expect(count(answers, 'soft_ceiling') + (way === 'live' ? count(answers, 'gateway_busy') : 0)).toBe(12);
     fixture.seller.lander.landNow();
     await fixture.seller.lander.tick();
     expect(await fixture.chain.budgetLeft(await subscriptionId(), 0)).toBe(value - 12n * COST);
@@ -250,7 +264,7 @@ describe('the money of calls at once', () => {
 
   it.each([1, 2, 3, 4])("never passes a key's budget, over two services at once (%i)", async (seed) => {
     await fixture.setUp(undefined, [MODEL, OTHER_MODEL], many);
-    const { pause } = await slowed(seed);
+    const { pause } = await slowed(seed, 'by hash');
     const { peak } = exposures(pause, false);
     const caller = await fixture.callerWith(TIGHT);
     const calls = Promise.all(Array.from({ length: 24 }, async (_, i) => {

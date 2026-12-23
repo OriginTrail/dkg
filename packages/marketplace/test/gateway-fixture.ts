@@ -40,6 +40,8 @@ export async function createGatewayFixture() {
   const mock = new MockChainAdapter('mock:31337', NODE.address);
   mock.setMockACKSigner(NODE);
   const chain = marketplaceChainOf(mock)!;
+  /** The same chain as the gateway reads it, for a test that has it read in another way than the seller does. */
+  const gatewayChain: typeof chain = Object.create(chain);
   const dir = await mkdtemp(join(tmpdir(), 'marketplace-gateway-'));
   async function close() {
     vi.restoreAllMocks();
@@ -91,7 +93,7 @@ export async function createGatewayFixture() {
     router = newRouter();
     keys = new AccessKeys(join(dir, 'buyer'));
     gatewayDeps = {
-      chain, buyerWallet: NODE.address, store: buyer.store, router, keys,
+      chain: gatewayChain, buyerWallet: NODE.address, store: buyer.store, router, keys,
       send: async (_peer, payload) => {
         if (!behavior.reachable) throw new Error('unreachable');
         const message = decodeMessage(payload) as ServeRequest;
@@ -138,7 +140,7 @@ export async function createGatewayFixture() {
   }
 
   return {
-    dir, mock, chain, behavior, call, callerWith, ledgerLines, setUp, laterBy, landAll, restart, useOffer, close,
+    dir, mock, chain, gatewayChain, behavior, call, callerWith, ledgerLines, setUp, laterBy, landAll, restart, useOffer, close,
     get seller() { return seller; },
     get router() { return router; },
     get gateway() { return gateway; },
