@@ -2063,7 +2063,7 @@ describe('DkgChannelPlugin', () => {
       deliver: expect.any(Function),
       onError: expect.any(Function),
     });
-    expect(dispatchCalls[0][3]).toEqual({});
+    expect(dispatchCalls[0][3]).toEqual({ sourceReplyDeliveryMode: 'automatic' });
     expect(recordInboundSession.calls[0][0]).toEqual(expect.objectContaining({
       storePath: '/tmp/store',
       sessionKey: 'session-1',
@@ -2790,6 +2790,63 @@ describe('DkgChannelPlugin', () => {
       ctx: expect.objectContaining({ BodyForAgent: 'Hello', SessionKey: 'session-1' }),
       cfg: mockCfg,
       replyOptions: {},
+    });
+  });
+
+  describe('on an OpenClaw runtime that keeps the final text private unless the channel asks for it', () => {
+    const answerIfAsked = async (dispatcherOptions: any, replyOptions: any) => {
+      if (replyOptions?.sourceReplyDeliveryMode === 'automatic') await dispatcherOptions.deliver({ text: 'The answer' });
+    };
+    const byObject = async (params: any) => answerIfAsked(params.dispatcherOptions, params.replyOptions);
+    const byPosition = async (_ctx: any, _cfg: any, dispatcherOptions: any, replyOptions: any) =>
+      answerIfAsked(dispatcherOptions, replyOptions);
+    /** OpenClaw's SDK helper calls the dispatcher of the core it is given, with the channel's reply options. */
+    const sdkWith = (replyOptions: Record<string, unknown> = {}) => ({
+      dispatchInboundReplyWithBase: (params: any) => params.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher({
+        ctx: params.ctxPayload,
+        cfg: params.cfg,
+        dispatcherOptions: { deliver: params.deliver, onError: params.onDispatchError },
+        replyOptions: { ...params.replyOptions, ...replyOptions },
+      }),
+    });
+
+    function register(dispatcher: unknown, sdk: unknown): void {
+      const { runtime } = makeMockRuntime();
+      (runtime.channel.reply as any).dispatchReplyWithBufferedBlockDispatcher = dispatcher;
+      const api = makeApi() as any;
+      api.runtime = runtime;
+      api.cfg = { session: { dmScope: 'main' }, agents: {} };
+      client.storeChatTurn = async () => undefined as any;
+      Object.assign(plugin as any, { sdk, sdkLoaded: true });
+      plugin.register(api);
+    }
+
+    const ways = [
+      ['called directly', byObject, null],
+      ['called directly, by position', byPosition, null],
+      ['called through the SDK', byObject, sdkWith()],
+      ['called through the SDK, by position', byPosition, sdkWith()],
+      ['called through an SDK that passes the option on unset', byObject, sdkWith({ sourceReplyDeliveryMode: undefined })],
+    ] as const;
+
+    it.each(ways)('answers a message, %s', async (_name, dispatcher, sdk) => {
+      register(dispatcher, sdk);
+      expect((await plugin.processInbound('Hello', 'corr-send', 'owner')).text).toBe('The answer');
+    });
+
+    it.each(ways)('streams the answer to a message, %s', async (_name, dispatcher, sdk) => {
+      register(dispatcher, sdk);
+      const events: unknown[] = [];
+      for await (const event of plugin.processInboundStream('Hello', 'corr-stream', 'owner')) events.push(event);
+      expect(events).toEqual([
+        { type: 'text_delta', delta: 'The answer' },
+        { type: 'final', text: 'The answer', correlationId: 'corr-stream' },
+      ]);
+    });
+
+    it('leaves a delivery mode that the caller has set as it is', async () => {
+      register(byObject, sdkWith({ sourceReplyDeliveryMode: 'message_tool_only' }));
+      await expect(plugin.processInbound('Hello', 'corr-set', 'owner')).rejects.toThrow('Agent returned no text response');
     });
   });
 

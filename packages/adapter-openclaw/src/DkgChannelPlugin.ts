@@ -2012,18 +2012,18 @@ export class DkgChannelPlugin {
       return Promise.reject(new Error('runtime.channel.reply.dispatchReplyWithBufferedBlockDispatcher unavailable'));
     }
 
+    // On its default runtime for OpenAI models, OpenClaw keeps an agent's final text private unless the channel asks
+    // for automatic delivery. That text is what this chat shows. Versions without the option ignore it.
+    const options = { ...replyOptions, sourceReplyDeliveryMode: replyOptions.sourceReplyDeliveryMode ?? 'automatic' };
     // OpenClaw moved this dispatcher from positional args to a single params object.
     // Support both to keep the adapter compatible with host runtime drift.
     if (dispatch.length <= 1) {
       return dispatch.call(replyRuntime, {
-        ctx: ctxPayload,
-        cfg,
-        dispatcherOptions,
-        replyOptions,
+        ctx: ctxPayload, cfg, dispatcherOptions, replyOptions: options,
       });
     }
 
-    return dispatch.call(replyRuntime, ctxPayload, cfg, dispatcherOptions, replyOptions);
+    return dispatch.call(replyRuntime, ctxPayload, cfg, dispatcherOptions, options);
   }
 
   private buildSdkCore(runtime: any, cfg: any): {
