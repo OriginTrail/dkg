@@ -1,12 +1,14 @@
 import type { KnowledgeAssetWorkspaceHead } from './workspace-resolution.js';
 import { workspaceHeadIncludesShareOperationId } from './workspace-operation-equivalence.js';
 
-/** Immutable queued intent known only to the publishing core, never sent on the ACK wire. */
+/** Immutable workspace intent known only to the publishing core, never sent on the ACK wire. */
 export interface LocalStorageAckHeadExpectation {
   readonly shareOperationId: string;
   readonly publisherPeerId: string;
   readonly kaUal: string;
   readonly assertionVersion: string;
+  /** Queued intents require explicit metadata. Only synchronous legacy captures opt in. */
+  readonly expectedAccessKind?: KnowledgeAssetWorkspaceHead['access']['kind'];
   readonly accessPolicy: 'public' | 'ownerOnly' | 'allowList';
   readonly allowedPeers: readonly string[];
 }
@@ -53,7 +55,7 @@ export function planStorageAckHeadPersistence(input: {
       || expected.assertionVersion !== input.assertionVersion
       || head.publisherPeerId !== expected.publisherPeerId
       || !workspaceHeadIncludesShareOperationId(head, expected.shareOperationId)
-      || head.access.kind !== 'persisted'
+      || head.access.kind !== (expected.expectedAccessKind ?? 'persisted')
       || head.access.accessPolicy !== expected.accessPolicy
       || JSON.stringify(normalizedPeers(head.access.allowedPeers))
         !== JSON.stringify(normalizedPeers(expected.allowedPeers))

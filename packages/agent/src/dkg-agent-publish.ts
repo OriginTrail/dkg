@@ -2217,6 +2217,7 @@ export class PublishMethods extends DKGAgentBase {
           publisherPeerId: queuedOperation.publisherPeerId,
           kaUal: updateScope.ual,
           assertionVersion: updateScope.assertionVersion,
+          expectedAccessKind: queuedOperation.workspaceAccess?.kind,
           accessPolicy: workspaceAccess?.accessPolicy ?? 'ownerOnly',
           allowedPeers: [...(workspaceAccess?.allowedPeers ?? [])],
         } : undefined,

@@ -17,6 +17,7 @@ import {
 import { setMinimumRequiredSignatures } from '../../chain/test/hardhat-harness.js';
 import { GraphManager } from '@origintrail-official/dkg-storage';
 import {
+  workspaceOperationSubject,
   resolveKnowledgeAssetWorkspaceHead,
   resolveKnowledgeAssetWorkspaceHeadPublicQuads,
   STORAGE_ACK_LEDGER_GRAPH,
@@ -218,9 +219,7 @@ describe('E2E: queued VM publish retries after a round with a local self-ACK mis
     });
   }, 180_000);
 
-  it('updates a queued KA on retry and keeps its allow-list through the failed round', async () => {
-    const name = 'self-ack-queued-update';
-    const subject = 'urn:self-ack:queued-update';
+  async function publishInitialVersion(name: string, subject: string) {
     await publisherCore.assertion.create(contextGraphId, name);
     await publisherCore.assertion.write(contextGraphId, name, [
       { subject, predicate: 'http://schema.org/name', object: '"v1"' },
@@ -237,6 +236,42 @@ describe('E2E: queued VM publish retries after a round with a local self-ACK mis
       }, { timeout: 30_000, interval: 500 }).toBe(true);
     }
 
+    return published;
+  }
+
+  it('requires a real local UPDATE ACK for a legacy public share and preserves VM restrictions', async () => {
+    const name = 'legacy-local-update';
+    const subject = 'urn:self-ack:legacy-update';
+    const published = await publishInitialVersion(name, subject);
+    const graph = contextGraphMetaUri(contextGraphId);
+    const predicate = 'http://dkg.io/ontology/accessPolicy';
+    const policy = { graph, predicate, subject: published.ual };
+    await publisherCore.store.deleteByPattern(policy);
+    await publisherCore.store.insert([{ ...policy, object: '"ownerOnly"' }]);
+    await publisherCore.assertion.pullFrom(contextGraphId, name, 'vm', { onConflict: 'replace' });
+    await publisherCore.assertion.write(contextGraphId, name, [
+      { subject, predicate: 'http://schema.org/name', object: '"v2"' },
+    ]);
+    await publisherCore.assertion.finalize(contextGraphId, name);
+    await publisherCore.assertion.promote(contextGraphId, name, { accessPolicy: 'public' });
+    const intent = await publisherCore.resolveFinalizedAssertionVmPublishIntent(contextGraphId, name);
+    await publisherCore.store.deleteByPattern({
+      graph: new GraphManager(publisherCore.store).sharedMemoryMetaUri(contextGraphId),
+      predicate, subject: workspaceOperationSubject(contextGraphId, intent.shareOperationId),
+    });
+    expect(await readPublisherHead(intent)).toMatchObject({ access: { kind: 'legacy-default' } });
+    expect(await selfAckedVersions(published.ual)).not.toContain('2');
+    const updated = await publisherCore.publishFromFinalizedAssertion(contextGraphId, name);
+    expect(updated.status).toBe('confirmed');
+    expect(await selfAckedVersions(published.ual)).toContain('2');
+    expect(await publisherCore.store.query(`SELECT ?policy WHERE { GRAPH <${graph}> {
+      <${published.ual}> <${predicate}> ?policy } }`)).toMatchObject({ bindings: [{ policy: '"ownerOnly"' }] });
+  }, 180_000);
+
+  it('updates a queued KA on retry and keeps its allow-list through the failed round', async () => {
+    const name = 'self-ack-queued-update';
+    const subject = 'urn:self-ack:queued-update';
+    await publishInitialVersion(name, subject);
     await publisherCore.assertion.pullFrom(contextGraphId, name, 'vm', { onConflict: 'replace' });
     await publisherCore.assertion.write(contextGraphId, name, [
       { subject, predicate: 'http://schema.org/name', object: '"v2"' },
