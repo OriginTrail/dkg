@@ -92,13 +92,16 @@ describe('settlement availability', () => {
 
   it('keeps nonconsecutive budget indices attached to the returned coverage', async () => {
     await fixture.setUp(1_000n);
-    const left = vi.spyOn(fixture.chain, 'budgetLeft').mockImplementation(async (_id, index) => BigInt(index * 10));
+    const budgetLeft = vi.fn(async (_id: string, index: number) => BigInt(index * 10));
+    vi.spyOn(fixture.chain, 'settlementSnapshot').mockResolvedValue({
+      budgetLeft, budgetUsed: async (_id, index) => BigInt(index), verifyCanonical: async () => {}, nonceWord: async () => 0n,
+    });
     const { epoch } = await fixture.chain.getEpochTimes();
     const result = await fixture.gateway.availableBudgets(epoch, 'subscription', [
-      { index: 9, value: 100n }, { index: 4, value: 50n },
+      { index: 9, value: 99n }, { index: 4, value: 44n },
     ]);
-    expect(left).toHaveBeenCalledTimes(2);
-    expect(result).toMatchObject([{ index: 9, covered: 90n, funded: 100n }, { index: 4, covered: 40n, funded: 50n }]);
+    expect(budgetLeft).toHaveBeenCalledTimes(2);
+    expect(result).toMatchObject([{ index: 9, covered: 90n, funded: 99n }, { index: 4, covered: 40n, funded: 44n }]);
   });
 
   it.each([new SettlementChanged('fork'), new Error('offline')])('restarts an unverifiable nonce read (%s)', async failure => {
@@ -356,12 +359,12 @@ describe('settlement availability', () => {
 
   it('deducts a reservation recorded during the service detail balance read', async () => {
     await fixture.setUp(1_000n);
-    const read = fixture.chain.budgetLeft.bind(fixture.chain);
-    vi.spyOn(fixture.chain, 'budgetLeft').mockImplementationOnce(async (...args) => {
-      const before = await read(...args);
+    const view = await fixture.chain.settlementSnapshot!();
+    vi.spyOn(fixture.chain, 'settlementSnapshot').mockResolvedValueOnce({ ...view, budgetLeft: async (...args) => {
+      const before = await view.budgetLeft(...args);
       expect((await fixture.call()).status).toBe(200);
       return before;
-    });
+    } });
     expect(await serviceDetailView(fixture.gateway, SERVICE)).toMatchObject({ covered: { left: '880' } });
   });
 

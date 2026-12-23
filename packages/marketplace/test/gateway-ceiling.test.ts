@@ -9,7 +9,8 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
-import { ChainRpcTransportError, subscriptionIdOf, type SettlementView } from '@origintrail-official/dkg-chain';
+import { ChainRpcTransportError, signServiceRequest, subscriptionIdOf, type SettlementView } from '@origintrail-official/dkg-chain';
+import { requestToWire } from '../src/index.js';
 import { CHAT, MODEL, NODE, SERVICE, body, createGatewayFixture } from './gateway-fixture.js';
 import { WAYS, blocksOf, readOnly } from './block.js';
 
@@ -62,6 +63,20 @@ async function lostCall(): Promise<void> {
   fixture.behavior.tamper = () => ({ ok: false, code: 'EpochEnding', retry: true });
   expect((await call()).status).toBe(502);
   fixture.behavior.tamper = undefined;
+}
+/** So many calls that another node makes on the first budget and the seller serves: this one knows nothing of them. */
+async function servedElsewhere(calls: number): Promise<void> {
+  const { chain, gatewayDeps, seller } = fixture;
+  const { privateKey } = await gatewayDeps.store.sessionKeyFor(id);
+  const { requestDomain } = await chain.getMarketplaceContracts();
+  const { now } = await chain.getEpochTimes();
+  for (let nonce = 200n; nonce < 200n + BigInt(calls); nonce++) {
+    const request = {
+      subscriptionId: id, serviceId: SERVICE, seller: seller.gate.identityId, nonce, pricePerUnit: 10n, maxUnits: 62n, maxValueWei: 620n, issuedAt: now, expiry: now + 600,
+    };
+    const signature = signServiceRequest(privateKey, requestDomain, request);
+    expect(await seller.serve({ request: requestToWire(request), signature, body: { messages: CHAT.messages, max_tokens: 20 } })).toMatchObject({ ok: true });
+  }
 }
 /** The next balance is what it is when it is first asked for, and there once `meanwhile` is done. */
 function duringBalanceRead(meanwhile: () => Promise<void>): void {
@@ -127,7 +142,7 @@ describe.each(WAYS)('a budget read %s', (way) => {
     };
     const looked = tells ? [1, 0] : [2, 1];
     // Beside no call of its own, the balance is all it needs.
-    expect(await costOf(200)).toEqual([0, 0]);
+    expect(await costOf(200)).toEqual([1, 0]);
     await land();
     expect(await costOf(200)).toEqual([1, 0]);
     expect(await costOf(200)).toEqual(looked);
@@ -286,6 +301,18 @@ describe.each(WAYS)('a budget read %s', (way) => {
     await topUp(1_000n);
     vi.spyOn(fixture.chain, 'getBudgets').mockResolvedValueOnce(before);
     await served(CHAT);
+  });
+
+  it('keeps back its share of a top-up made since its value was read, though another node used more than that', async () => {
+    const before = await fixture.chain.getBudgets(id);
+    await topUp(500n);
+    await servedElsewhere(5);
+    await land();
+    // Of 1,500, 600 are used and 75 stay: 825. The 900 left are less than the 1,000 it had when its value was read.
+    const budgets = vi.spyOn(fixture.chain, 'getBudgets').mockResolvedValueOnce(before);
+    expect(await call(upTo(830))).toMatchObject(refused('825'));
+    budgets.mockResolvedValueOnce(before);
+    await served(upTo(820));
   });
 
   it('has the calls on it looked for, whatever was seen to land on another', async () => {

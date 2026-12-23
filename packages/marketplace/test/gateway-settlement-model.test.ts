@@ -3,14 +3,14 @@
  * What a budget has left for a call, against a model that knows what every call cost. Calls are sent, are answered or
  * never are, and land in any order, and budgets are topped up, also while a balance is read, from endpoints that may be
  * a few blocks behind and do not always answer:
- *   - the gateway never takes a budget to have more left than it has;
+ *   - the gateway never takes a budget to have more left than it has, in all or under its soft ceiling;
  *   - once its endpoints are at the latest block, and nothing goes on beside the read, it finds what is left exactly, or
  *     says that the chain did not answer.
  */
 import type { MarketplaceChainAdapter, SettlementView } from '@origintrail-official/dkg-chain';
 import { expect, it } from 'vitest';
 import type { BuyerLedger } from '../src/buyer-ledger.js';
-import { CallBook, type HeldReceipt } from '../src/gateway-book.js';
+import { CallBook, SOFT_CEILING_PERCENT, type HeldReceipt } from '../src/gateway-book.js';
 import { availableForCall } from '../src/gateway-settlement.js';
 import { WAYS, readOnly, type Way } from './block.js';
 import { randomOf } from './random.js';
@@ -20,6 +20,8 @@ interface Call { row: HeldReceipt; most: bigint; cost: bigint; landed: boolean; 
 interface Block { number: number; value: bigint; landed: readonly Call[]; others: bigint }
 
 const sum = (values: bigint[]): bigint => values.reduce((total, value) => total + value, 0n);
+/** What a budget funded with so much has left under its soft ceiling. */
+const underCeiling = (funded: bigint, left: bigint): bigint => (funded * SOFT_CEILING_PERCENT) / 100n - (funded - left);
 
 /** A node with calls on two budgets, at two sellers, and its chain read one `way`: what happens is up to the `seed`. */
 function world(way: Way, seed: number) {
@@ -27,6 +29,8 @@ function world(way: Way, seed: number) {
   const [lag, outages] = [random(4), random(4) === 0];
   // A live read cannot tell what others used from what the calls cost that a balance behind them does not have yet.
   const others = (way !== 'live' || lag === 0) && random(3) === 0;
+  /** Whether others alone use the second budget. */
+  const theirs = others && random(2) === 0;
   const book = new CallBook();
   const calls: Call[] = [];
   const nonces = [0, 0];
@@ -40,6 +44,7 @@ function world(way: Way, seed: number) {
 
   const on = (index: number, of: readonly Call[] = calls) => of.filter(({ row }) => row.budgetIndex === index);
   const send = (budgetIndex: number) => {
+    if (theirs && budgetIndex === 1) return;
     const [seller, most] = [random(2), 100 + random(900)];
     const row = {
       callId: `${calls.length}`, epoch: 1, subscriptionId: 'sub', budgetIndex, seller: `${seller}`, state: 'open',
@@ -61,7 +66,7 @@ function world(way: Way, seed: number) {
     for (const call of calls) call.landed ||= random(3) === 0;
     block({ landed: calls.filter(({ landed }) => landed), others: latest().others + BigInt(others ? random(500) : 0) });
   };
-  const topUp = () => block({ value: latest().value + BigInt(random(5_000)) });
+  const topUp = () => block({ value: latest().value + BigInt(random(random(2) ? 5_000 : 500)) });
   /** The gateway's job sees some of the calls that landed. */
   const look = () => { for (const { landed, row } of calls) if (landed && random(2)) book.landed(row); };
 
@@ -110,6 +115,8 @@ function world(way: Way, seed: number) {
     /** What it has: each of its calls counts at its most until it lands or its receipt comes, and others' as of the last balance read. */
     left: (index: number) =>
       latest().value - read.others - sum(on(index).map(({ landed, answered, cost, most }) => (landed || answered ? cost : most))),
+    /** The same under its soft ceiling. */
+    leftUnderCeiling(index: number) { return underCeiling(latest().value, this.left(index)); },
     /** What the calls that landed and were never answered cost less than their most, and others did not use. */
     unexplained: (index: number) => {
       const less = sum(on(index).map(({ landed, answered, cost, most }) => (landed && !answered ? most - cost : 0n)));
@@ -120,12 +127,14 @@ function world(way: Way, seed: number) {
 
 it.each(WAYS)('is never more than there is, and found exactly where the chain stands still and answers, read %s', async (way) => {
   for (let seed = 1; seed <= 200; seed++) {
-    const { random, outages, step, standStill, find, left, unexplained } = world(way, seed);
+    const budgets = world(way, seed);
+    const { random, outages, step, standStill, find, left, unexplained } = budgets;
     for (let i = 0; i < 25; i++) {
       step();
       const index = random(2);
-      const { available, availableNow } = await find(index, random(20_000));
+      const { available, availableNow, funded } = await find(index, random(20_000));
       expect(available, `seed ${seed}, read ${i}`).toBeLessThanOrEqual(left(index));
+      expect(underCeiling(funded, available), `seed ${seed}, read ${i}, under the ceiling`).toBeLessThanOrEqual(budgets.leftUnderCeiling(index));
       expect(availableNow(), `seed ${seed}, read ${i}, by now`).toBeLessThanOrEqual(left(index));
     }
     standStill();

@@ -92,11 +92,6 @@ function balanceOf({ used, ...item }: Reading, isIn: (charge: Charge) => boolean
 async function readBalances(
   chain: MarketplaceChainAdapter, id: string, items: readonly Observation[], latest: LandedAt | undefined,
 ): Promise<{ balances: Balance[]; landed?: FoundLanded }> {
-  if (items.every(item => !item.view.charges.length)) {
-    const live = await Promise.all(items.map(async item =>
-      ({ ...item, left: await chain.budgetLeft(id, item.index), credit: 0n, paid: [], funded: item.value, twice: false })));
-    if (live.every(b => b.left <= b.value)) return { balances: live };
-  }
   return readAtSettlement(chain, async ({ reader, evidence }: SettlementRead) => {
     if (evidence === 'live') {
       const observed = await Promise.all(items.map(async item => {
@@ -119,9 +114,9 @@ async function readBalances(
       }) };
     }
     const [observed, before] = await Promise.all([
+      // What it was funded with is what it has by that block: it may have been topped up since its value was read.
       Promise.all(items.map(async item => {
-        const left = await reader.budgetLeft(id, item.index);
-        const used = item.view.total || left > item.value ? await reader.budgetUsed(id, item.index) : item.value - left;
+        const [left, used] = await Promise.all([reader.budgetLeft(id, item.index), reader.budgetUsed(id, item.index)]);
         return { ...item, used, funded: left + used };
       })),
       foundBefore(reader, latest),
