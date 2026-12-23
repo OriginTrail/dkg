@@ -644,8 +644,8 @@ export interface DkgConfig extends Pick<DKGAgentConfig, 'syncResponderSnapshotLi
    * Opt an edge into authority snapshots from explicitly trusted core PeerIDs.
    * Local operator config only: network discovery/relay lists do not establish
    * authority trust. Omission preserves the independent historical index.
-   * The edge scans at most maxTailBlocks after the snapshot (default 2,000;
-   * minimum 200, maximum 10,000), refreshing from a core when farther behind.
+   * The edge scans at most maxTailBlocks after the snapshot (200 to 10,000,
+   * default 10,000), refreshing from a core when farther behind.
    * Increment cacheEpoch to discard an old trusted snapshot without changing peers.
    */
   authorityIndex?: DKGAgentConfig['authorityIndex'];

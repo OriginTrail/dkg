@@ -208,7 +208,7 @@ describe('authority index snapshot production wiring', () => {
     const persisted = JSON.parse(JSON.stringify(resolved));
     expect(persisted).toEqual({
       mode: 'core-snapshot', trustedCorePeers: [pinnedAddress, secondPinnedAddress],
-      maxTailBlocks: 2_000, cacheEpoch: 2,
+      maxTailBlocks: 10_000, cacheEpoch: 2,
     });
     expect(resolveAuthorityIndexConfig(persisted, 'edge')?.snapshot).toEqual(resolved.snapshot);
     expect(() => resolveAuthorityIndexConfig(resolved, 'core')).toThrow('only supported on edge nodes');
@@ -341,7 +341,7 @@ describe('authority index snapshot production wiring', () => {
     const abort = new AbortController();
     try {
       expect(chain.contextGraphAuthorityIndex.localStore).toBe(authorityIndexStore);
-      expect(bootstrap.maxTailBlocks).toBe(2_000);
+      expect(bootstrap.maxTailBlocks).toBe(10_000);
       expect(bootstrap.trustDomain).toBe(createHash('sha256').update(JSON.stringify([PINNED_PEER])).digest('hex'));
       // Start only the libp2p transport: this construction test must not run
       // EVM startup reads against its intentionally unreachable RPC endpoint.
@@ -541,7 +541,7 @@ describe('authority index snapshot production wiring', () => {
     const chain = (agent as any).chain;
     const bootstrap = chain.contextGraphAuthorityIndex.bootstrap as ContextGraphAuthorityIndexBootstrap;
     try {
-      expect(bootstrap.maxTailBlocks).toBe(2_000);
+      expect(bootstrap.maxTailBlocks).toBe(10_000);
       expect(bootstrap.localHistoryFallback).toBe(true);
       // The namespace an operator block pinning the same relay would use.
       expect(bootstrap.trustDomain).toBe(createHash('sha256').update(JSON.stringify([PINNED_PEER])).digest('hex'));

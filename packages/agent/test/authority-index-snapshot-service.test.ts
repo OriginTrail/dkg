@@ -47,7 +47,7 @@ describe('explicit authority-index snapshot trust', () => {
     const routed = `${address(UNTRUSTED)}/p2p-circuit/p2p/${FIRST}`;
     const normalized = normalizeAuthorityIndexSnapshotConfig({ trustedCorePeers: [routed] });
     expect(normalized.trustedCorePeers).toEqual([{ peerId: FIRST, multiaddr: routed }]);
-    expect(normalized.maxTailBlocks).toBe(2_000);
+    expect(normalized.maxTailBlocks).toBe(10_000);
   });
 
   it.each([
@@ -291,7 +291,7 @@ describe('bounded snapshot client failover', () => {
       { ...request, deploymentBlockNumber: -1 },
       { ...request, minThroughBlockNumber: 99 },
       { ...request, maxThroughBlockNumber: 499 },
-      { ...request, maxThroughBlockNumber: 2_501 },
+      { ...request, maxThroughBlockNumber: 10_501 },
       { ...request, maxThroughBlockNumber: Infinity },
     ]) await expect(client.fetchSnapshot(invalid)).rejects.toThrow(/request/);
     expect(send).not.toHaveBeenCalled();
