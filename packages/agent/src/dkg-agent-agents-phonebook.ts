@@ -18,7 +18,7 @@ import {
   SYSTEM_CONTEXT_GRAPHS,
   type OperationContext,
 } from '@origintrail-official/dkg-core';
-import { resolveWorkspaceAgentRecipientKeys, type PublishResult } from '@origintrail-official/dkg-publisher';
+import { resolveACKCandidateSource, resolveWorkspaceAgentRecipientKeys, type PublishResult } from '@origintrail-official/dkg-publisher';
 import { chainAuthorityReadBudgetsOf } from './chain-authority-read-budgets.js';
 import { agentProfileResendsFor, AgentProfileResends } from './p2p/agent-profile-resends.js';
 import { AGENT_REGISTRY_CONTEXT_GRAPH } from './profile.js';
@@ -78,6 +78,23 @@ export class AgentsPhonebookMethods extends DKGAgentBase {
   ): void {
     try {
       this.onDemandAgentsPhonebook().request(contextGraphId, trigger);
+    } catch {
+      // Advisory only: a narrow host without the agent runtime skips it.
+    }
+  }
+
+  /**
+   * Fetch the network's phonebook in the background so StorageACK rounds can
+   * map sharding-table identities to Core peers. Only where the phonebook is
+   * fetched on demand (Edges) and the table is the ACK candidate source;
+   * the daemon calls it once after start. Never throws.
+   */
+  primeStorageACKPhonebook(this: DKGAgent): void {
+    try {
+      const source = resolveACKCandidateSource(
+        this.config.storageAckTiming.candidateSource, process.env.DKG_ACK_CANDIDATE_SOURCE);
+      if (source !== 'sharding-table' || !this.onDemandAgentsPhonebookEnabled()) return;
+      this.onDemandAgentsPhonebook().requestNetworkPhonebook();
     } catch {
       // Advisory only: a narrow host without the agent runtime skips it.
     }

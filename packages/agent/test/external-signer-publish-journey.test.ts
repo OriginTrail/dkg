@@ -127,7 +127,10 @@ describe('publish journey of a node that signs through an external signer', () =
       { subject: ENTITY, predicate: 'http://schema.org/name', object: '"Journey entity"' },
     ]);
     await edge.assertion.finalize(CG, NAME);
+    const beforeShare = fake.calls('eth_sign').length;
     await edge.assertion.promote(CG, NAME);
+    // Table discovery during publish can sign additional network requests.
+    const messages = fake.calls('eth_sign').slice(beforeShare);
 
     const shared = await pollUntil(
       () => core.query(`SELECT ?name WHERE { <${ENTITY}> <http://schema.org/name> ?name }`, {
@@ -144,7 +147,6 @@ describe('publish journey of a node that signs through an external signer', () =
 
     // The shared-memory envelope was signed by the author key through the
     // signer, over the four length-framed fields; payers signed transactions.
-    const messages = fake.calls('eth_sign');
     expect(messages).toHaveLength(1);
     expect(messages[0].authorization).toBe(`Bearer ${AUTHOR_TOKEN}`);
     expect(ethers.getAddress(String(messages[0].params[0]))).toBe(author.address);

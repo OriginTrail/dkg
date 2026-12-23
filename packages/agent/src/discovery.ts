@@ -1,3 +1,4 @@
+import type { CoreProfileCursor } from './p2p/core-table-directory.js';
 import type { QueryEngine, QueryResult } from '@origintrail-official/dkg-query';
 import {
   DKG_ONTOLOGY,
@@ -181,6 +182,69 @@ export class DiscoveryClient implements AgentPeerDiscovery {
     `, { contextGraphId: AGENT_REGISTRY_CONTEXT_GRAPH, signal });
     signal.throwIfAborted();
     return result.bindings.slice(0, 128).map(row => stripQuotes(row['peerId']));
+  }
+
+  /**
+   * Core profiles that name their node's agent address, newest first. Routing
+   * hints only: StorageACK rounds map them to sharding-table identities and
+   * prove each one with a signed ACK.
+   */
+  async findCoreAgentAddresses(options: { limit: number; signal?: AbortSignal }): Promise<{ peerId: string; agentAddress: string }[]> {
+    const page = await this.findCoreAgentAddressPage(MAX_AGENT_PEER_PAGE_SIZE, undefined, options.signal);
+    return page.profiles.slice(0, Math.max(1, Math.floor(options.limit)));
+  }
+
+  async findCoreAgentAddressPage(size: number, after?: CoreProfileCursor, signal?: AbortSignal) {
+    if (!Number.isSafeInteger(size) || size < 1) throw new RangeError('Invalid Core phonebook page');
+    const limit = Math.min(size, MAX_AGENT_PEER_PAGE_SIZE);
+    // Seek in the exact ORDER BY direction. Optional terms have a stable
+    // empty key so undated profiles also participate in the traversal.
+    let seek = '';
+    if (after) {
+      const [seen, peer, address, stamp] = after.map(value => `"${escapeSparqlLiteral(value)}"`);
+      seek = `FILTER(?lastSeen < ${seen}
+        || (?lastSeen = ${seen} && (?peerId > ${peer}
+          || (?peerId = ${peer} && (?agentAddress > ${address}
+            || (?agentAddress = ${address} && ?datedPeer > ${stamp}))))))`;
+    }
+    const result = await this.engine.query(`
+      SELECT DISTINCT ?peerId ?agentAddress ?lastSeen ?datedPeer WHERE {
+        ?agent a <${DKG}Agent> ;
+               <${DKG}nodeRole> "core" ;
+               <${DKG}peerId> ?storedPeerId ;
+               <${DKG}agentAddress> ?storedAddress .
+        OPTIONAL { ?agent <${DKG}lastSeen> ?storedLastSeen }
+        OPTIONAL { ?agent <${AGENT_DATED_PEER_PREDICATE}> ?stamp .
+          FILTER(STRSTARTS(STR(?stamp), CONCAT(STR(?storedPeerId), " "))) }
+        BIND(STR(?storedPeerId) AS ?peerId)
+        BIND(STR(?storedAddress) AS ?agentAddress)
+        BIND(COALESCE(STR(?storedLastSeen), "") AS ?lastSeen)
+        BIND(COALESCE(STR(?stamp), "") AS ?datedPeer)
+        ${seek}
+      }
+      ORDER BY DESC(?lastSeen) ?peerId ?agentAddress ?datedPeer
+      LIMIT ${limit}
+    `, { contextGraphId: AGENT_REGISTRY_CONTEXT_GRAPH, signal, source: 'discovery.findCoreAgentAddresses' });
+    signal?.throwIfAborted();
+    const now = Date.now();
+    const hints = new Map<string, { peerId: string; agentAddress: string; seen: number }>();
+    for (const row of result.bindings) {
+      const peerId = stripQuotes(row['peerId'] ?? '');
+      const agentAddress = stripQuotes(row['agentAddress'] ?? '');
+      if (!peerId || !agentAddress) continue;
+      const dated = parseAgentDatedPeer(row['datedPeer'] ?? '', now);
+      const seen = dated?.peerId === peerId ? dated.seen.ms : usableLastSeenMs(stripQuotes(row['lastSeen'] ?? ''), now) ?? UNDATED;
+      const key = JSON.stringify([agentAddress, peerId]);
+      if (!hints.has(key) || hints.get(key)!.seen < seen) hints.set(key, { peerId, agentAddress, seen });
+    }
+    const profiles = [...hints.values()].sort((a, b) => b.seen - a.seen || a.peerId.localeCompare(b.peerId))
+      .map(({ peerId, agentAddress }) => ({ peerId, agentAddress }));
+    const last = result.bindings.at(-1);
+    const next: CoreProfileCursor | undefined = last && result.bindings.length === limit
+      ? [stripQuotes(last.lastSeen ?? ''), stripQuotes(last.peerId ?? ''),
+        stripQuotes(last.agentAddress ?? ''), stripQuotes(last.datedPeer ?? '')]
+      : undefined;
+    return { profiles, next };
   }
 
   async findAgents(options: {

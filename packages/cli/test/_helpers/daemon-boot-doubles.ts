@@ -126,6 +126,7 @@ export function createFakeDaemonAgent<Libp2pExtras extends object = object>(
     createContextGraph: vi.fn(),
     listContextGraphs: vi.fn(async () => []),
     createACKTransportFactory: vi.fn(() => ({})),
+    primeStorageACKPhonebook: vi.fn(),
     drainRpcUsage: vi.fn(() => ({ calls: 0, errors: 0, throttledMs: 0, byEndpoint: {} })),
   };
 }

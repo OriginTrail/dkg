@@ -1067,6 +1067,8 @@ export interface DkgConfig extends Pick<DKGAgentConfig, 'syncResponderSnapshotLi
     sendTimeoutMs?: number;
     /** Maximum publisher-side StorageACK collection rounds in flight. Default 1. */
     maxConcurrentCollections?: number;
+    /** `sharding-table` (default) or `connected`; `DKG_ACK_CANDIDATE_SOURCE` wins. */
+    candidateSource?: 'sharding-table' | 'connected';
   };
   /**
    * V10 Random Sampling prover (core-only). When the node is `core`

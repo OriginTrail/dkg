@@ -643,7 +643,7 @@ describe('DKGAgent.createV10ACKProvider — structured ACK verifier wiring (PR #
     // A bounded live protocol probe preflights still-unclassified peers too.
     for (const [peerIds, _ctx, options] of preflightPeerAdmission.mock.calls) {
       expect([...peerIds].length).toBeLessThanOrEqual(4);
-      expect(options).toEqual({ maxConcurrency: 4 });
+      expect(options).toEqual({ maxConcurrency: 4, signal: expect.any(AbortSignal) });
     }
   });
 

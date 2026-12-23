@@ -1,10 +1,11 @@
-import { PROTOCOL_STORAGE_ACK, STORAGE_ACK_PROTOCOLS, isStorageACKProtocol, type StorageACKProtocol } from '@origintrail-official/dkg-core';
+import { resolveWithinAbort, PROTOCOL_STORAGE_ACK, STORAGE_ACK_PROTOCOLS, isStorageACKProtocol, type StorageACKProtocol } from '@origintrail-official/dkg-core';
 import { PeerCapabilityRegistry, type PeerCapabilityRound } from './peer-capability.js';
 import {
   selectCanonicalACKCandidateUniverse,
   selectCanonicalACKCandidatePeersWithDiagnostics,
   type ACKCanonicalCandidatePeerSelectionInput,
   type ACKCanonicalCandidatePeerSelectionResult,
+  type ACKTableCandidateRanking,
 } from '@origintrail-official/dkg-publisher';
 
 export interface LocalACKCandidate {
@@ -32,6 +33,7 @@ function snapshotACK(round: PeerCapabilityRound): ACKCapabilitySnapshot {
 }
 
 export interface ACKRoundPorts {
+  signal?: AbortSignal;
   connectedPeers: readonly string[];
   ackCandidatePeerIds?: readonly string[];
   preferredACKPeerIds?: readonly string[];
@@ -43,6 +45,8 @@ export interface ACKRoundPorts {
   preflight(peerIds: string[]): Promise<void>;
   isAcceptedPeer(peerId: string): boolean;
   probeProtocol?(peerId: string, protocol: string): Promise<'supported' | 'unsupported' | 'unavailable'>;
+  /** Sharding-table ranking; its members are all probed, with no cap and no early stop. */
+  table?: ACKTableCandidateRanking;
 }
 
 function rotated<T>(items: readonly T[], cursor: number): T[] {
@@ -100,6 +104,7 @@ function scheduleProbeWindow(input: {
 
 /** Bounded ACK discovery and final candidate planning for publish rounds. */
 export class ACKCandidateDiscoveryCoordinator {
+  private memberProbeCursor = 0;
   private preferredProbeCursor = 0;
   private otherProbeCursor = 0;
 
@@ -123,11 +128,12 @@ export class ACKCandidateDiscoveryCoordinator {
   async resolveRound(ports: ACKRoundPorts): Promise<ACKCanonicalCandidatePeerSelectionResult> {
     if (!isStorageACKProtocol(ports.protocol)) throw new Error(`Unsupported ACK protocol: ${ports.protocol}`);
     const requestedProtocol = ports.protocol;
-    await Promise.all(ports.connectedPeers.map(async (peerId) => {
+    const { signal } = ports;
+    await resolveWithinAbort(() => Promise.all(ports.connectedPeers.map(async (peerId) => {
       const generation = this.registry.generation(peerId);
       const protocols = await ports.getPeerProtocols(peerId);
-      this.registry.observeIfGeneration(peerId, { source: 'identify-snapshot', protocols }, generation);
-    }));
+      if (!signal?.aborted) this.registry.observeIfGeneration(peerId, { source: 'identify-snapshot', protocols }, generation);
+    })), signal);
     // Keep preflight and final selection on this round's snapshot even if
     // peer:update changes the registry while the round is in progress.
     const round = this.registry.beginRound();
@@ -143,39 +149,54 @@ export class ACKCandidateDiscoveryCoordinator {
       accepted: new Set(raw.filter((peerId) => ports.isAcceptedPeer(peerId))),
       localAvailable: ports.localCandidate.available,
     });
-    await ports.preflight([...plan().confirmed]);
+    await resolveWithinAbort(() => ports.preflight([...plan().confirmed]), signal);
 
     // One spare beyond bare quorum lets the collector survive one candidate
     // decline or timeout without another discovery round.
     const target = ports.requiredACKs + 1;
-    if (ports.probeProtocol) {
-      const preferredIds = new Set(ports.preferredACKPeerIds ?? []);
-      const chosen = scheduleProbeWindow({
-        unconfirmed: plan().unconfirmed,
-        preferred: preferredIds,
-        protocol: requestedProtocol,
-        preferredCursor: this.preferredProbeCursor,
-        otherCursor: this.otherProbeCursor,
-      });
-      for (let offset = 0; offset < chosen.length; offset += 4) {
-        const batch = chosen.slice(offset, offset + 4);
+    if (ports.probeProtocol && !signal?.aborted) {
+      const probeBatch = async (batch: readonly string[]): Promise<void> => {
         // ACK preflight may bypass an automatic admission retry cooldown.
         // Without it, the router gate rejects an unknown peer before the
         // capability negotiation can discover a late StorageACK handler.
-        await ports.preflight(batch);
+        await ports.preflight([...batch]);
+        if (signal?.aborted) return;
         const discovered = (await Promise.all(batch.map(async (peerId) => {
-          if (await ports.probeProtocol!(peerId, requestedProtocol) !== 'supported') return null;
+          if (await ports.probeProtocol!(peerId, requestedProtocol) !== 'supported' || signal?.aborted) return null;
           if (!round.supports(peerId, PROTOCOL_STORAGE_ACK)) {
             if (requestedProtocol !== PROTOCOL_STORAGE_ACK &&
                 await ports.probeProtocol!(peerId, PROTOCOL_STORAGE_ACK) !== 'supported') return null;
+            if (signal?.aborted) return null;
             round.observe(peerId, { source: 'negotiation', protocol: PROTOCOL_STORAGE_ACK });
           }
           round.observe(peerId, { source: 'negotiation', protocol: requestedProtocol });
           return peerId;
         }))).filter((peerId): peerId is string => peerId !== null);
+        if (discovered.length > 0 && !signal?.aborted) await ports.preflight(discovered);
+      };
+      // Table members are the Cores this round exists to reach: probe them all.
+      const members = ports.table?.members;
+      // Continue past slow peers next time, even if this batch never settles.
+      const unconfirmedMembers = members
+        ? rotated(plan().unconfirmed.filter((peerId) => members.has(peerId)), this.memberProbeCursor) : [];
+      for (let offset = 0; offset < unconfirmedMembers.length && !signal?.aborted; offset += 4) {
+        const batch = unconfirmedMembers.slice(offset, offset + 4);
+        this.memberProbeCursor += batch.length;
+        await resolveWithinAbort(() => probeBatch(batch), signal);
+      }
+      const preferredIds = new Set(ports.preferredACKPeerIds ?? []);
+      const chosen = scheduleProbeWindow({
+        unconfirmed: plan().unconfirmed.filter((peerId) => !members?.has(peerId)),
+        preferred: preferredIds,
+        protocol: requestedProtocol,
+        preferredCursor: this.preferredProbeCursor,
+        otherCursor: this.otherProbeCursor,
+      });
+      for (let offset = 0; offset < chosen.length && !signal?.aborted; offset += 4) {
+        const batch = chosen.slice(offset, offset + 4);
+        await resolveWithinAbort(() => probeBatch(batch), signal);
         this.preferredProbeCursor += batch.filter((peerId) => preferredIds.has(peerId)).length;
         this.otherProbeCursor += batch.filter((peerId) => !preferredIds.has(peerId)).length;
-        if (discovered.length > 0) await ports.preflight(discovered);
         // Always sample at least one batch, even when advertised peers meet
         // target: advertisements do not prove valid independent ACK signers.
         const current = plan();
@@ -188,6 +209,7 @@ export class ACKCandidateDiscoveryCoordinator {
       preferredACKPeerIds: ports.preferredACKPeerIds,
       verifiedSameNetworkPeerIds: ports.verifiedSameNetworkPeerIds(),
       protocol: requestedProtocol,
+      table: ports.table,
     }, ports.localCandidate, snapshotACK(round));
   }
 }

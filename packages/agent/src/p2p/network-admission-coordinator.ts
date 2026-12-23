@@ -66,6 +66,7 @@ export interface NetworkAdmissionAttemptOptions {
 }
 
 export interface NetworkAdmissionPreflightOptions {
+  signal?: AbortSignal;
   /** Bound parallel identity streams so publish cannot fan out without limit. */
   maxConcurrency?: number;
 }
@@ -379,9 +380,9 @@ export class NetworkAdmissionCoordinator {
       pending,
       maxConcurrency,
       async (peerId) => {
-        if (!this.admission.claimRetryablePreflightProbe(peerId)) return false;
+        if (options.signal?.aborted || !this.admission.claimRetryablePreflightProbe(peerId)) return false;
         try {
-          return (await this.ensureVerdictWithPolicy(peerId, ctx, EXPLICIT_CONNECT_ADMISSION_POLICY, {})) === 'same-network';
+          return (await this.ensureVerdictWithPolicy(peerId, ctx, EXPLICIT_CONNECT_ADMISSION_POLICY, { signal: options.signal })) === 'same-network';
         } catch (error) {
           this.admission.markRetryablePreflightProbeAttempted(peerId);
           throw error;

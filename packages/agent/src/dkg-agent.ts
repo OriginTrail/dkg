@@ -154,7 +154,7 @@ import {
   type PromoteRetentionOwner, type PromoteJobRetirer, type PromoteTerminalJobClearer, type PromoteShareReconciler, type TerminalJobClearOutcome,
   type PromoteJob, type PromoteListFilter,
   wrapAsRpcPreconditionIfApplicable,
-  resolveStorageAckTiming,
+  resolveStorageAckTiming, resolveACKCandidateSource, type ACKRoundSettlement, type ACKTableCandidateRanking,
   type PublishOptions, type PublishResult, type PhaseCallback, type KAMetadata, type CASCondition,
   // OT-RFC-43 A2/B3 — per-layer pointers + derived status helper.
   deriveStatus, type KaStatus,
@@ -260,6 +260,7 @@ import {
 import { waitForPeerProtocol } from './p2p/protocol-readiness.js';
 import { orderCatchupPeers } from './p2p/peer-selection.js';
 import { connectedPeerIds as liveConnectedPeerIds } from './p2p/connected-peer-ids.js';
+import { CoreTableACKRounds, coreTableACKRoundsFor, peekCoreTableACKRounds } from './p2p/core-table-ack-round.js';
 import { reconcileWarmCoreConnections, type WarmCoreAgent } from './p2p/warm-core-connections.js';
 import {
   deleteSyncPageCheckpoint,
@@ -3052,22 +3053,24 @@ export class DKGAgent extends DKGAgentBase {
   /**
    * Resolve admission only for connected peers that advertise the core-only
    * StorageACK protocol. Unknown peers may become eligible after identify
-   * completes, but edges must never be dialled for an ACK.
+   * completes, but edges must never be dialled for an ACK. Under the
+   * sharding-table source, table members not yet connected are dialled first.
    * The admission coordinator owns same-network proof and retry cooldown;
    * the ACK candidate coordinator owns bounded discovery for this round.
    */
   private async getACKCandidatePeersAfterAdmission(
     protocol: string | undefined,
-    ctx: OperationContext,
+    ctx: OperationContext, signal?: AbortSignal,
   ): Promise<string[]> {
-    const connectedPeers = this.connectedPeerIds();
     const requestedProtocol = protocol ?? PROTOCOL_STORAGE_ACK;
     if (!isStorageACKProtocol(requestedProtocol)) {
       throw new Error(`Unsupported StorageACK protocol: ${requestedProtocol}`);
     }
     const requiredACKs = this.lastKnownRequiredACKs ?? DEFAULT_REQUIRED_ACKS;
-    const selection = await this.ackCandidateDiscovery.resolveRound({
+    const resolveRound = (connectedPeers: readonly string[], table?: ACKTableCandidateRanking, probeSignal = signal) => this.ackCandidateDiscovery.resolveRound({
       connectedPeers,
+      table,
+      signal: probeSignal,
       ackCandidatePeerIds: this.config.ackCandidatePeerIds,
       preferredACKPeerIds: this.config.preferredACKPeerIds,
       requiredACKs,
@@ -3079,11 +3082,11 @@ export class DKGAgent extends DKGAgentBase {
       getPeerProtocols: (peerId) => this.getPeerProtocols(peerId),
       isAcceptedPeer: (peerId) => this.networkAdmissionCoordinator.isAcceptedPeer(peerId),
       probeProtocol: this.router
-        ? (peerId, protocolId) => this.router.probeProtocol(peerId, protocolId)
+        ? (peerId, protocolId) => this.router.probeProtocol(peerId, protocolId, undefined, probeSignal)
         : undefined,
       preflight: async (peerIds) => {
         const result = await this.networkAdmissionCoordinator.preflightPeerAdmission(
-          peerIds, ctx, { maxConcurrency: 4 },
+          peerIds, ctx, { maxConcurrency: 4, signal: probeSignal },
         );
         if (result.checked > 0) {
           this.log.info(ctx,
@@ -3092,7 +3095,44 @@ export class DKGAgent extends DKGAgentBase {
         }
       },
     });
+    const selection = await this.coreTableACKRounds()?.resolve({
+      protocol: requestedProtocol, requiredACKs, ackCandidatePeerIds: this.config.ackCandidatePeerIds,
+      localAvailable: this.localACKCandidate().available, resolveRound, signal,
+    }) ?? await resolveRound(this.connectedPeerIds());
+    signal?.throwIfAborted();
     return this.logACKCandidatePlan(selection, requestedProtocol, requiredACKs);
+  }
+
+  /**
+   * StorageACK candidates from the publish chain's sharding table. Undefined
+   * under the `connected` source (`storageAck.candidateSource` or
+   * `DKG_ACK_CANDIDATE_SOURCE`) and on chains that cannot list the table.
+   */
+  private coreTableACKRounds(): CoreTableACKRounds | undefined {
+    const listTable = this.chain.listDesignatableNodes?.bind(this.chain);
+    if (!listTable || resolveACKCandidateSource(
+      this.config.storageAckTiming.candidateSource, process.env.DKG_ACK_CANDIDATE_SOURCE) !== 'sharding-table') return undefined;
+    const identityIdForAddress = this.chain.getIdentityIdForAddress?.bind(this.chain);
+    return coreTableACKRoundsFor(this, this.chain.chainId, () => new CoreTableACKRounds({
+      readTable: (fresh) => listTable({ fresh }),
+      findCoreProfiles: (limit, after, signal) => this.discovery.findCoreAgentAddressPage(limit, after, signal),
+      identityIdForAddress,
+      selfIdentityId: () => this.chain.getIdentityId(),
+      selfPeerId: this.peerId,
+      connectedPeers: () => this.connectedPeerIds(),
+      isConnected: (peerId) => liveConnectedPeerIds(this.node.libp2p).has(peerId),
+      isQuarantined: (peerId) => this.networkAdmissionCoordinator.isRejectedPeer(peerId),
+      isAcceptedPeer: (peerId) => this.networkAdmissionCoordinator.isAcceptedPeer(peerId),
+      isACKCapable: (peerId, protocol) => this.peerCapabilityRegistry.supports(peerId, protocol),
+      connect: (peerId, timeoutMs) => this.connectToPeerId(peerId, { timeoutMs }),
+      requestPhonebook: () => this.primeStorageACKPhonebook(),
+      log: (message, protocol) => this.log.info(this.ackOperationContext(protocol), message),
+    }));
+  }
+
+  /** Every collector reports its decided rounds here, so the table source learns which Cores ACKed. */
+  private settleACKRound(round: ACKRoundSettlement): void {
+    peekCoreTableACKRounds(this, this.chain.chainId)?.settle(round);
   }
 
   /**
@@ -3177,11 +3217,11 @@ export class DKGAgent extends DKGAgentBase {
         await this.gossip.publish(topic, data);
       },
       sendP2P: this.createACKSendP2P(timeoutMs),
-      getConnectedCorePeers: (protocol?: string) => this.getACKCandidatePeersAfterAdmission(
-        protocol,
-        this.ackOperationContext(protocol),
+      getConnectedCorePeers: (protocol?: string, signal?: AbortSignal) => this.getACKCandidatePeersAfterAdmission(
+        protocol, this.ackOperationContext(protocol), signal,
       ),
       log: options.log,
+      onRoundSettled: (round) => this.settleACKRound(round),
     });
   }
 
@@ -3260,10 +3300,10 @@ export class DKGAgent extends DKGAgentBase {
         await this.gossip.publish(topic, data);
       },
       sendP2P: this.createACKSendP2P(undefined, expectedHead),
-      getConnectedCorePeers: (protocol?: string) => this.getACKCandidatePeersAfterAdmission(
-        protocol,
-        this.ackOperationContext(protocol),
+      getConnectedCorePeers: (protocol?: string, signal?: AbortSignal) => this.getACKCandidatePeersAfterAdmission(
+        protocol, this.ackOperationContext(protocol), signal,
       ),
+      onRoundSettled: (round) => this.settleACKRound(round),
       verifyIdentity: typeof this.chain.verifyACKIdentity === 'function'
         ? async (recoveredAddress: string, claimedIdentityId: bigint, options) => {
             try {
@@ -3408,10 +3448,10 @@ export class DKGAgent extends DKGAgentBase {
         await this.gossip.publish(topic, data);
       },
       sendP2P: this.createACKSendP2P(undefined, expectedHead),
-      getConnectedCorePeers: (protocol?: string) => this.getACKCandidatePeersAfterAdmission(
-        protocol,
-        this.ackOperationContext(protocol),
+      getConnectedCorePeers: (protocol?: string, signal?: AbortSignal) => this.getACKCandidatePeersAfterAdmission(
+        protocol, this.ackOperationContext(protocol), signal,
       ),
+      onRoundSettled: (round) => this.settleACKRound(round),
       verifyIdentity: typeof this.chain.verifyACKIdentity === 'function'
         ? async (recoveredAddress: string, claimedIdentityId: bigint, options) => {
             try {
