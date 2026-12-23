@@ -54,6 +54,7 @@ import {
   type ApprovalPolicy, type ChainSignerSettings,
   type RpcRequestGovernorPolicyInput,
 } from '@origintrail-official/dkg-chain';
+import { savedRpcUrls } from './former-default-rpc-urls.js';
 import { runtimeAssetRoots } from './runtime-assets.js';
 import type { SemanticRuntimeNodeSettings } from './semantic-runtime-node-settings.js';
 
@@ -1816,9 +1817,10 @@ export function resolveChainConfig(
       isLoopbackRpcUrl(cfg.rpcUrl) ||
       (cfg?.chainId !== undefined && net?.chainId !== undefined && cfg.chainId !== net.chainId)
     );
-  const suppressInheritedBackups = cfg?.rpcUrls === undefined && operatorPinnedOffOverlayPrimary;
+  const ownRpcUrls = savedRpcUrls(cfg?.rpcUrls, net);
+  const suppressInheritedBackups = ownRpcUrls === undefined && operatorPinnedOffOverlayPrimary;
   const backupRpcUrls =
-    cfg?.rpcUrls ?? (suppressInheritedBackups ? [] : net?.rpcUrls) ?? [];
+    ownRpcUrls ?? (suppressInheritedBackups ? [] : net?.rpcUrls) ?? [];
   const orderedRpcUrls: string[] = [];
   for (const candidate of [primaryRpcUrl, ...backupRpcUrls]) {
     if (typeof candidate !== 'string') continue;
@@ -1827,7 +1829,7 @@ export function resolveChainConfig(
     orderedRpcUrls.push(trimmed);
   }
   if (orderedRpcUrls[0] !== undefined) merged.rpcUrl = orderedRpcUrls[0];
-  if (orderedRpcUrls.length > 1 || cfg?.rpcUrls !== undefined || net?.rpcUrls !== undefined) {
+  if (orderedRpcUrls.length > 1 || ownRpcUrls !== undefined || net?.rpcUrls !== undefined) {
     merged.rpcUrls = orderedRpcUrls.slice(1);
   }
   const walletRpcUrls = cfg?.walletRpcUrls ?? (operatorPinnedOffOverlayPrimary ? undefined : net?.walletRpcUrls);
