@@ -4,11 +4,15 @@ import { existsSync } from 'node:fs';
 import { dirname, join, extname, relative, isAbsolute, win32, sep, matchesGlob } from 'node:path';
 import yaml from 'js-yaml';
 
-function isModuleScope(pkg: Record<string, unknown>) {
-  // Module format and bundler tree-shaking metadata can apply to a
-  // source directory without introducing an independent project.
-  return (pkg.type === 'module' || pkg.type === 'commonjs')
-    && Object.keys(pkg).every(key => key === 'type' || key === 'sideEffects');
+const packageName = (pkg: Record<string, unknown>) => typeof pkg.name === 'string' ? pkg.name.trim() : '';
+
+function manifestKind(pkg: Record<string, unknown>) {
+  // The graph knows a package by its name. A nested manifest without one can't
+  // own files: it tells tools how to treat a folder of the package around it,
+  // such as its module format, import aliases or entry point. A bare private
+  // flag says nothing about the files and only marks the folder off.
+  if (packageName(pkg)) return 'package';
+  return pkg.private && Object.keys(pkg).length === 1 ? 'private' : 'scope';
 }
 
 interface PkgInfo {
@@ -60,7 +64,7 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
 
   const workspacePkgNames = new Set<string>();
   type Manifest = { kind: 'absent' | 'invalid' }
-    | { kind: 'loader' | 'package'; value: Record<string, unknown> };
+    | { kind: ReturnType<typeof manifestKind>; value: Record<string, unknown> };
   const snapshots = new Map<string, Manifest>();
   async function inspectManifest(dir: string): Promise<Manifest> {
     const path = join(dir, 'package.json');
@@ -82,7 +86,7 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
     try {
       const value = JSON.parse(await readFile(real, 'utf-8'));
       if (value && typeof value === 'object' && !Array.isArray(value)) {
-        result = { kind: isModuleScope(value) ? 'loader' : 'package', value };
+        result = { kind: manifestKind(value), value };
       }
     } catch { /* unreadable or malformed manifests still block traversal */ }
     snapshots.set(real, result);
@@ -99,7 +103,7 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
     if (visited.has(directory)) return;
     const pkg = manifest.value;
     const pkgPath = relative(root, directory) || '.';
-    const name = typeof pkg.name === 'string' ? pkg.name.trim() : '';
+    const name = packageName(pkg);
     if (!name && pkgPath !== '.') return;
     visited.add(directory);
     if (name) workspacePkgNames.add(name);
@@ -138,11 +142,16 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
 
   // Enumerate checked links in the same deterministic order as physical roots.
   const plan: { owner: string; start: string; logicalRoot?: string; legacyRoot?: string; direct: boolean; singleFile?: boolean; sourceTree?: boolean; routes: ReadonlyMap<string, T> }[] = [];
+  const sourceRoots = new Set<string>();
+  const skipped = new Map<string, Manifest['kind']>();
   async function boundary(candidate: string, owner: string) {
     if (candidate === owner) return false;
     if (visited.has(candidate)) return true;
     const { kind } = await inspectManifest(candidate);
-    return kind === 'package' || kind === 'invalid';
+    // A private flag can't take away a folder that a package declares as its source.
+    if (kind === 'absent' || kind === 'scope' || (kind === 'private' && sourceRoots.has(candidate))) return false;
+    skipped.set(candidate, kind);
+    return true;
   }
   const plannedLinks = new Set<string>();
   const contractTargets = new Set<string>();
@@ -153,6 +162,7 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
     // are optional, and an external target must never enter the scan plan.
     const canonical = nestedContract ? await realpath(scanRoot) : await checkedPath(scanRoot);
     if (nestedContract && outsideRoot(canonical)) return;
+    if (!nestedContract) sourceRoots.add(canonical);
     let owner = dir;
     let singleFile = false;
     if (canonical !== scanRoot) {
@@ -242,8 +252,18 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
       for (const link of links.sort()) await prepareRoot(owner, relative(owner, link), solidity, true);
     }
   }
+  // Name the folders their manifest kept out, unless a selector excludes them
+  // or they hold no source files.
+  const leftOut: string[] = [];
+  for (const [dir, kind] of skipped) {
+    const path = relative(root, dir);
+    if (isExcluded(path)) continue;
+    const files = walkFiles(dir, entryRoutes, async inner => visited.has(inner));
+    if (!(await files.next()).done) leftOut.push(kind === 'invalid' ? `${path} (unreadable)` : path);
+  }
   return {
     canonicalTarget,
+    leftOut: leftOut.sort(),
     sources: [...discovered.values()],
     packages: packages.map(({ deps, ...pkg }) => ({
       ...pkg,

@@ -109,7 +109,12 @@ function resolveIndexNamespace(repoRoot: string, name: string | undefined, optio
 
 async function indexPackages(repoRoot: string, options: IndexOptions) {
   const quads: Quad[] = [];
-  const { packages: selected, sources: discovered, canonicalTarget } = await discoverWorkspace(repoRoot, PACKAGE_ROUTES);
+  const { packages: selected, sources: discovered, canonicalTarget, leftOut } = await discoverWorkspace(repoRoot, PACKAGE_ROUTES);
+  if (leftOut.length) {
+    const list = leftOut.slice(0, 10).join(', ') + (leftOut.length > 10 ? ` and ${leftOut.length - 10} more` : '');
+    process.stderr.write(`Warning [workspace]: folders with their own package.json were left out of the index: ${list}. `
+      + 'To index a project, give it a name and list it in pnpm-workspace.yaml.\n');
+  }
   const { rootId, prefix, legacyRootIds } = resolveIndexNamespace(repoRoot, selected.find(pkg => pkg.path === '.')?.name, options);
   const packages = selected.map(pkg => ({
     ...pkg, dir: join(repoRoot, pkg.path),

@@ -10,6 +10,15 @@ All notable changes to the DKG V10 node are documented here. The format is based
   takes, no longer counting its wait for the read graph while writes to
   the read graph's member graphs go first. On a node with steady writes,
   that wait alone kept its batches small. (#4296)
+- `dkg index` again indexes a folder whose own `package.json` holds more
+  than `type` and `sideEffects`, such as `imports`, or `private` next to
+  `type`. 10.2.3 left such a folder out without saying so, even when it was
+  a package's whole `src/`. A nested `package.json` now makes its folder a
+  project of its own only if it has a `name`; without one, the folder
+  belongs to the package around it. A file that says nothing but
+  `"private": true` still keeps its folder out, unless the folder is a
+  package's `src/` or `contracts/`. The command also names the folders with
+  source files that it leaves out because of their `package.json`. (#4356)
 - On Blazegraph, a read-graph build no longer copies a large member graph
   again because the count that ends its copy timed out. The build records
   that the count is due before it counts, and a later build starts with
