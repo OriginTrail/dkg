@@ -1,7 +1,7 @@
 // Compile-time contract for the MCP Registry release scripts
 // (scripts/mcp-registry/*.mjs, checked JSDoc).
 import { checkInitialize } from '../scripts/mcp-registry/initialize-check.mjs';
-import { assertRenderedFor, releaseTarget, renderServerJson } from '../scripts/mcp-registry/manifest.mjs';
+import { assertRenderedFor, readReleaseTarget, renderServerJson } from '../scripts/mcp-registry/manifest.mjs';
 
 void checkInitialize({ command: 'npx', args: ['--yes', 'pkg@1.0.0'], env: { DKG_HOME: '/tmp' }, timeoutMs: 1_000 });
 
@@ -17,16 +17,16 @@ void checkInitialize({ command: 'npx' }).then((info) => {
 });
 
 // A rendered listing has its versions and packages filled in.
-const listing = renderServerJson({ name: 'io.github.example/x', packages: [] }, '1.0.0');
+const { listing, target } = renderServerJson({ name: 'io.github.example/x', packages: [] }, '1.0.0');
 const listingVersion: string = listing.version;
 const packageVersions: string[] = listing.packages.map((p) => p.version);
 void [listingVersion, packageVersions];
 
 // Every release step gets the same target, with a required version.
-const target = releaseTarget(listing);
 const fields: [string, string, string] = [target.identifier, target.version, target.spec];
 const received: string = assertRenderedFor(listing, '1.0.0').spec;
-void [fields, received];
+const fromFile: typeof target = readReleaseTarget('server.json');
+void [fields, received, fromFile];
 
 // @ts-expect-error a listing needs a name
 renderServerJson({ packages: [] }, '1.0.0');

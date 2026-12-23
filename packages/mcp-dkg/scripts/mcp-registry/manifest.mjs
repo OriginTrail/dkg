@@ -1,20 +1,18 @@
-// Pure helpers for the MCP Registry listing in /server.json. No dependencies,
+// Helpers for the MCP Registry listing in /server.json. No dependencies,
 // so the publish workflow can use them without installing anything from npm.
 // Types are checked JSDoc (tsconfig.typetest.json).
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 
 /**
  * @typedef {{ registryType: string, identifier: string, version?: string, [key: string]: unknown }} ListingPackage
  * @typedef {{ name: string, version?: string, packages?: ListingPackage[], [key: string]: unknown }} Listing
- * @typedef {{ registryType: string, identifier: string, version: string, [key: string]: unknown }} RenderedPackage
+ * @typedef {ListingPackage & { version: string }} RenderedPackage
  * @typedef {{ name: string, version: string, packages: RenderedPackage[], [key: string]: unknown }} RenderedListing
  * @typedef {{ identifier: string, version: string, spec: string }} ReleaseTarget
  */
 
 const EXACT_VERSION = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/;
-
-/** The npm dist-tag a version must have before it is listed: the stable release channel, and what `npx <package>` installs. */
-export const PROMOTED_DIST_TAG = 'latest';
 
 /**
  * Writes one exact release version into the listing version and every
@@ -23,7 +21,7 @@ export const PROMOTED_DIST_TAG = 'latest';
  * the listing has no single npm entry.
  * @param {Listing} server
  * @param {string} version
- * @returns {RenderedListing}
+ * @returns {{ listing: RenderedListing, target: ReleaseTarget }}
  */
 export function renderServerJson(server, version) {
   if (!EXACT_VERSION.test(version)) {
@@ -31,14 +29,23 @@ export function renderServerJson(server, version) {
   }
   /** @type {RenderedListing} */
   const listing = { ...server, version, packages: (server.packages ?? []).map((p) => ({ ...p, version })) };
-  releaseTarget(listing);
-  return listing;
+  return { listing, target: releaseTarget(listing) };
+}
+
+/**
+ * Reads a rendered listing file and returns the npm package it installs.
+ * @param {string} file
+ * @returns {ReleaseTarget}
+ */
+export function readReleaseTarget(file) {
+  return releaseTarget(JSON.parse(readFileSync(file, 'utf8')));
 }
 
 /**
  * The one npm package a listing installs, with its exact version: what the
- * promotion check reads from npm and what `npx` starts. Every release step
- * that needs the package takes it from here.
+ * promotion check reads from npm and what `npx` starts. Refuses launch
+ * options, because the smoke check starts the package as `npx <spec>` and
+ * would not cover them.
  * @param {Listing} listing
  * @returns {ReleaseTarget}
  */
@@ -48,6 +55,12 @@ export function releaseTarget(listing) {
   const { identifier, version } = npm[0];
   if (typeof version !== 'string' || !EXACT_VERSION.test(version)) {
     throw new Error(`the npm entry for ${identifier} has no exact version: render the listing first`);
+  }
+  for (const field of ['packageArguments', 'runtimeArguments', 'runtimeHint']) {
+    const value = npm[0][field];
+    if (Array.isArray(value) ? value.length : value !== undefined) {
+      throw new Error(`the npm entry for ${identifier} sets ${field}, which the start-up check (smoke.mjs) does not cover yet`);
+    }
   }
   return { identifier, version, spec: `${identifier}@${version}` };
 }
@@ -77,17 +90,5 @@ export function assertSha256(bytes, expectedSha256) {
   const actual = createHash('sha256').update(bytes).digest('hex');
   if (actual !== expectedSha256.trim().toLowerCase()) {
     throw new Error(`listing SHA-256 is ${actual}, expected ${expectedSha256}: this is not the validated listing`);
-  }
-}
-
-/**
- * Fails unless the npm dist-tag PROMOTED_DIST_TAG points at the target's version.
- * @param {Record<string, string> | undefined} distTags
- * @param {ReleaseTarget} target
- */
-export function assertPromoted(distTags, target) {
-  const current = distTags?.[PROMOTED_DIST_TAG];
-  if (current !== target.version) {
-    throw new Error(`${target.spec} is not promoted: npm dist-tag "${PROMOTED_DIST_TAG}" is ${current ?? 'unset'}. Promote it first (RELEASE_PROCESS.md section 6).`);
   }
 }

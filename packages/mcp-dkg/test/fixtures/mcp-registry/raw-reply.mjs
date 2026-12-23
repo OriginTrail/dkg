@@ -9,6 +9,7 @@
 //   exit-on-initialized    answers initialize, exits on notifications/initialized
 //   noise-on-initialized   answers initialize, writes plain text to stdout on
 //                          notifications/initialized
+//   tail-after-ping        answers everything, then writes text without a newline
 import { createInterface } from 'node:readline';
 
 const mode = process.env.MODE ?? 'valid';
@@ -35,5 +36,5 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     if (mode === 'noise-on-initialized') process.stdout.write('ready\n');
     return;
   }
-  if (message.method === 'ping') return send({ id: message.id, result: {} });
+  if (message.method === 'ping') return send({ id: message.id, result: {} }, mode === 'tail-after-ping' ? '\nready' : '\n');
 });

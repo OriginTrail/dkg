@@ -10,6 +10,25 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
 /**
+ * Records whether the server's stdout ended on a complete line. The SDK
+ * buffers an unterminated line and drops it on close without an error, though
+ * on a live connection it would corrupt the next message.
+ */
+class FramedStdioTransport extends StdioClientTransport {
+  endedOnNewline = true;
+
+  async start() {
+    await super.start();
+    // The SDK has no public access to the child's stdout.
+    const { stdout } = /** @type {{ _process: import('node:child_process').ChildProcess }} */ (/** @type {unknown} */ (this))._process;
+    if (!stdout) throw new Error('the MCP SDK transport exposes no stdout to check');
+    stdout.on('data', (/** @type {Buffer} */ chunk) => {
+      if (chunk.length) this.endedOnNewline = chunk[chunk.length - 1] === 0x0a;
+    });
+  }
+}
+
+/**
  * @typedef {object} InitializeCheckOptions
  * @property {string} command Executable to start, for example `npx` or `process.execPath`.
  * @property {string[]} [args]
@@ -23,7 +42,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
  */
 export async function checkInitialize({ command, args = [], env = {}, timeoutMs = 120_000 }) {
   const label = [command, ...args].join(' ');
-  const transport = new StdioClientTransport({
+  const transport = new FramedStdioTransport({
     command,
     args,
     env: /** @type {Record<string, string>} */ ({ ...process.env, ...env }),
@@ -36,9 +55,12 @@ export async function checkInitialize({ command, args = [], env = {}, timeoutMs 
   try {
     await client.connect(transport, { timeout: timeoutMs });
     await client.ping({ timeout: timeoutMs });
-    if (transportErrors.length) throw transportErrors[0];
     const info = client.getServerVersion();
     if (!info?.name) throw new Error('initialize reply has no serverInfo.name');
+    // Close first, so output up to shutdown is checked too.
+    await client.close();
+    if (transportErrors.length) throw transportErrors[0];
+    if (!transport.endedOnNewline) throw new Error('stdout ended with an unterminated message');
     return info;
   } catch (err) {
     throw new Error(`${label}: start-up check failed: ${err instanceof Error ? err.message : String(err)}`, { cause: err });

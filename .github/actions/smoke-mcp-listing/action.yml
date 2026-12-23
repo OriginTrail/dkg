@@ -3,7 +3,7 @@ description: Release phase of the registry workflow. Requires the listed version
 
 inputs:
   listing:
-    description: Path of the listing that receive-mcp-listing checked (its `path` output).
+    description: Path of the listing that receive-mcp-listing checked.
     required: true
 
 runs:
@@ -14,7 +14,7 @@ runs:
       shell: bash
       env:
         LISTING: ${{ inputs.listing }}
-      run: node packages/mcp-dkg/scripts/mcp-registry/promoted.mjs "$LISTING"
+      run: node packages/mcp-dkg/scripts/mcp-registry/promotion.mjs check "$LISTING"
 
     # Exact versions only (no dist-tags or ranges).
     - name: Wait for the release on npm

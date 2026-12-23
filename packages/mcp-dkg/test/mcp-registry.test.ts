@@ -9,7 +9,6 @@ import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 import { checkInitialize } from '../scripts/mcp-registry/initialize-check.mjs';
 import {
-  assertPromoted,
   assertRenderedFor,
   releaseTarget,
   renderServerJson,
@@ -34,7 +33,7 @@ describe('server.json', () => {
 
 describe('listing render', () => {
   it('writes the release into the listing and every package version', () => {
-    const listing = renderServerJson(serverJson, '99.1.2');
+    const { listing } = renderServerJson(serverJson, '99.1.2');
     expect(listing.version).toBe('99.1.2');
     expect(listing.packages.length).toBeGreaterThan(0);
     for (const p of listing.packages) expect(p.version).toBe('99.1.2');
@@ -42,7 +41,7 @@ describe('listing render', () => {
 
   it('rewrites every package entry, not only the npm one', () => {
     const withTwo = { ...serverJson, packages: [...(serverJson.packages ?? []), { registryType: 'oci', identifier: 'example/image', version: '1.0.0' }] };
-    const listing = renderServerJson(withTwo, '99.1.2');
+    const { listing } = renderServerJson(withTwo, '99.1.2');
     expect(listing.packages.map((p) => p.version)).toEqual(['99.1.2', '99.1.2']);
   });
 
@@ -59,7 +58,7 @@ describe('listing render', () => {
 
   it("takes the release target from the listing's npm entry", () => {
     const renamed = { ...serverJson, packages: (serverJson.packages ?? []).map((p) => ({ ...p, identifier: '@example/other-server' })) };
-    expect(releaseTarget(renderServerJson(renamed, '1.0.0'))).toEqual({ identifier: '@example/other-server', version: '1.0.0', spec: '@example/other-server@1.0.0' });
+    expect(renderServerJson(renamed, '1.0.0').target).toEqual({ identifier: '@example/other-server', version: '1.0.0', spec: '@example/other-server@1.0.0' });
   });
 
   it('refuses a release target from a listing that is not rendered', () => {
@@ -68,42 +67,45 @@ describe('listing render', () => {
   });
 });
 
+describe('launch options', () => {
+  it.each([
+    ['packageArguments', [{ type: 'positional', value: 'help' }]],
+    ['runtimeArguments', [{ type: 'named', name: '--quiet' }]],
+    ['runtimeHint', 'bunx'],
+  ])('refuses to render a listing with %s, which the smoke check does not cover', (field, value) => {
+    const packages = (serverJson.packages ?? []).map((p) => ({ ...p, [field]: value }));
+    expect(() => renderServerJson({ ...serverJson, packages }, '1.0.0')).toThrow(new RegExp(`sets ${field}`));
+  });
+});
+
 describe('publish preflight', () => {
   it('accepts a listing rendered for the release and leaves it untouched', () => {
-    const listing = renderServerJson(serverJson, '99.1.2');
+    const { listing } = renderServerJson(serverJson, '99.1.2');
     const before = JSON.stringify(listing);
     expect(assertRenderedFor(listing, '99.1.2')).toEqual({ identifier: packageJson.name, version: '99.1.2', spec: `${packageJson.name}@99.1.2` });
     expect(JSON.stringify(listing)).toBe(before);
   });
 
   it('rejects a listing rendered for another release', () => {
-    const listing = renderServerJson(serverJson, '99.1.2');
+    const { listing } = renderServerJson(serverJson, '99.1.2');
     expect(() => assertRenderedFor(listing, '99.1.3')).toThrow(/not rendered for 99\.1\.3/);
   });
 
   it('rejects a listing where one package version differs', () => {
-    const listing = renderServerJson(serverJson, '99.1.2');
+    const { listing } = renderServerJson(serverJson, '99.1.2');
     const stale = { ...listing, packages: listing.packages.map((p) => ({ ...p, version: '99.1.1' })) };
     expect(() => assertRenderedFor(stale, '99.1.2')).toThrow(/not rendered/);
   });
 
   it('rejects a listing where only a non-npm package version differs', () => {
-    const listing = renderServerJson(serverJson, '99.1.2');
+    const { listing } = renderServerJson(serverJson, '99.1.2');
     const mixed = { ...listing, packages: [...listing.packages, { registryType: 'oci', identifier: 'example/image', version: '99.1.1' }] };
     expect(() => assertRenderedFor(mixed, '99.1.2')).toThrow(/not rendered/);
-  });
-
-  it('requires the npm "latest" dist-tag to point at the release', () => {
-    const target = { identifier: 'pkg', version: '10.2.4', spec: 'pkg@10.2.4' };
-    expect(() => assertPromoted({ latest: '10.2.4', canary: '10.2.4' }, target)).not.toThrow();
-    expect(() => assertPromoted({ latest: '10.2.3', canary: '10.2.4' }, target)).toThrow(/not promoted.*latest.*10\.2\.3/);
-    expect(() => assertPromoted({ canary: '10.2.4' }, target)).toThrow(/unset/);
   });
 });
 
 const RECEIVE_CHECK = fileURLToPath(new URL('../scripts/mcp-registry/receive-check.mjs', import.meta.url));
-const PROMOTED = fileURLToPath(new URL('../scripts/mcp-registry/promoted.mjs', import.meta.url));
-const PUBLISH = fileURLToPath(new URL('../scripts/mcp-registry/publish.mjs', import.meta.url));
+const PROMOTION = fileURLToPath(new URL('../scripts/mcp-registry/promotion.mjs', import.meta.url));
 const RECORDING_PUBLISHER = fileURLToPath(new URL('./fixtures/mcp-registry/recording-publisher.mjs', import.meta.url));
 const scratch = mkdtempSync(join(tmpdir(), 'dkg-mcp-registry-'));
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
@@ -125,7 +127,7 @@ const finished = (child: ChildProcess) =>
   });
 
 describe('receive-check.mjs', () => {
-  const listing = renderServerJson(serverJson, '99.1.2');
+  const { listing } = renderServerJson(serverJson, '99.1.2');
   const validated = writeListing('validated.json', listing);
   const digest = sha256(validated);
   const receive = (version: string, file: string) => finished(spawn(process.execPath, [RECEIVE_CHECK, digest, version, file]));
@@ -159,7 +161,7 @@ describe('receive-check.mjs', () => {
   });
 });
 
-describe('npm promotion', () => {
+describe('promotion.mjs', () => {
   // A stub npm registry that records the requested path and serves the
   // dist-tags given for the test.
   const requested: string[] = [];
@@ -169,7 +171,7 @@ describe('npm promotion', () => {
     res.setHeader('content-type', 'application/json');
     res.end(JSON.stringify(tags));
   });
-  const listingFile = writeListing('promoted.json', renderServerJson(serverJson, '10.2.4'));
+  const listingFile = writeListing('promoted.json', renderServerJson(serverJson, '10.2.4').listing);
   const serve = async (distTags: Record<string, string>) => {
     tags = distTags;
     requested.length = 0;
@@ -178,12 +180,12 @@ describe('npm promotion', () => {
     return { ...process.env, npm_config_registry: `http://127.0.0.1:${port}/` };
   };
   const promoted = async (distTags: Record<string, string>) =>
-    finished(spawn(process.execPath, [PROMOTED, listingFile], { env: await serve(distTags) }));
-  // Runs publish.mjs with a stand-in publisher and returns the calls it got.
+    finished(spawn(process.execPath, [PROMOTION, 'check', listingFile], { env: await serve(distTags) }));
+  // Runs `publish` with a stand-in publisher and returns the calls it got.
   const publish = async (distTags: Record<string, string>, exitCode = 0) => {
     const calls = join(scratch, 'publisher-calls.jsonl');
     writeFileSync(calls, '');
-    const run = await finished(spawn(process.execPath, [PUBLISH, listingFile, process.execPath, RECORDING_PUBLISHER], {
+    const run = await finished(spawn(process.execPath, [PROMOTION, 'publish', listingFile, process.execPath, RECORDING_PUBLISHER], {
       env: { ...(await serve(distTags)), CALLS: calls, EXIT_CODE: String(exitCode) },
     }));
     const lines = readFileSync(calls, 'utf8').split('\n').filter(Boolean);
@@ -204,6 +206,18 @@ describe('npm promotion', () => {
     expect(run.status).not.toBe(0);
     expect(run.stderr).toMatch(/10\.2\.4 is not promoted: npm dist-tag "latest" is 10\.2\.3/);
     expect(requested).toEqual([expectedPath]);
+  });
+
+  it('fails when the package has no "latest" tag', async () => {
+    const run = await promoted({ canary: '10.2.4' });
+    expect(run.status).not.toBe(0);
+    expect(run.stderr).toMatch(/"latest" is unset/);
+  });
+
+  it('refuses a publisher in check mode', async () => {
+    const run = await finished(spawn(process.execPath, [PROMOTION, 'check', listingFile, process.execPath, RECORDING_PUBLISHER]));
+    expect(run.status).toBe(2);
+    expect(run.stderr).toMatch(/^usage:/);
   });
 
   it('publishes the listing once, without publisher retries, when it is on "latest"', async () => {
@@ -233,14 +247,18 @@ describe('smoke.mjs', { timeout: 30_000 }, () => {
   const shimDir = mkdtempSync(join(tmpdir(), 'dkg-mcp-npx-shim-'));
   afterAll(() => rmSync(shimDir, { recursive: true, force: true }));
   if (process.platform === 'win32') {
-    writeFileSync(join(shimDir, 'npx.cmd'), '@echo off\r\nif not "%~1"=="--yes" exit /b 3\r\nif not "%~2"=="%EXPECTED_SPEC%" exit /b 3\r\n"%NODE_BIN%" "%FIXTURE%"\r\n');
+    writeFileSync(join(shimDir, 'npx.cmd'), '@echo off\r\nif not "%~1"=="--yes" exit /b 3\r\nif not "%~2"=="%EXPECTED_SPEC%" exit /b 3\r\nif not "%~3"=="" exit /b 3\r\n"%NODE_BIN%" "%FIXTURE%"\r\n');
   } else {
-    writeFileSync(join(shimDir, 'npx'), '#!/bin/sh\n[ "$1" = "--yes" ] && [ "$2" = "$EXPECTED_SPEC" ] || exit 3\nexec "$NODE_BIN" "$FIXTURE"\n');
+    writeFileSync(join(shimDir, 'npx'), '#!/bin/sh\n[ "$#" -eq 2 ] && [ "$1" = "--yes" ] && [ "$2" = "$EXPECTED_SPEC" ] || exit 3\nexec "$NODE_BIN" "$FIXTURE"\n');
     chmodSync(join(shimDir, 'npx'), 0o755);
   }
-  const listingFile = join(shimDir, 'server.json');
-  writeFileSync(listingFile, JSON.stringify(renderServerJson(serverJson, '99.1.2')));
-  const smoke = (expectedSpec: string, mode = 'valid') =>
+  const listed = (identifier: string, version: string) => {
+    const packages = (serverJson.packages ?? []).map((p) => ({ ...p, identifier }));
+    const file = join(shimDir, 'server.json');
+    writeFileSync(file, JSON.stringify(renderServerJson({ ...serverJson, packages }, version).listing));
+    return file;
+  };
+  const smoke = (listingFile: string, expectedSpec: string, mode = 'valid') =>
     spawnSync(process.execPath, [fileURLToPath(new URL('../scripts/mcp-registry/smoke.mjs', import.meta.url)), listingFile], {
       env: {
         ...process.env,
@@ -254,21 +272,24 @@ describe('smoke.mjs', { timeout: 30_000 }, () => {
       timeout: 25_000,
     });
 
-  it('launches npx with the exact name@version from the listing', () => {
-    const run = smoke(`${packageJson.name}@99.1.2`);
+  it.each([
+    [packageJson.name as string, '99.1.2'],
+    ['@example/other-server', '99.1.3'],
+  ])('launches npx with exactly --yes %s@%s from the listing', (identifier, version) => {
+    const run = smoke(listed(identifier, version), `${identifier}@${version}`);
     expect(run.stderr).toBe('');
     expect(run.status).toBe(0);
-    expect(run.stdout).toContain(`OK ${packageJson.name}@99.1.2`);
+    expect(run.stdout).toContain(`OK ${identifier}@${version}`);
   });
 
   it('fails when npx gets a different package spec', () => {
-    const run = smoke(`${packageJson.name}@99.1.1`);
+    const run = smoke(listed(packageJson.name, '99.1.2'), `${packageJson.name}@99.1.1`);
     expect(run.status).not.toBe(0);
     expect(run.stderr).toMatch(/start-up check failed/);
   });
 
   it('fails when the launched server does not complete the MCP exchange', () => {
-    const run = smoke(`${packageJson.name}@99.1.2`, 'exit-on-initialized');
+    const run = smoke(listed(packageJson.name, '99.1.2'), `${packageJson.name}@99.1.2`, 'exit-on-initialized');
     expect(run.status).not.toBe(0);
     expect(run.stderr).toMatch(/start-up check failed/);
   });
@@ -315,5 +336,8 @@ describe('start-up check', { timeout: 20_000 }, () => {
   it('fails when the server writes plain text to stdout on the initialized notification', async () => {
     await expect(raw('noise-on-initialized')).rejects.toThrow(/JSON|Unexpected token/);
   });
-});
 
+  it('fails when text without a newline follows a valid ping reply', async () => {
+    await expect(raw('tail-after-ping')).rejects.toThrow(/unterminated/);
+  });
+});

@@ -16,7 +16,9 @@
 #   the version (render.mjs writes it into every version field), validates
 #   it, and uploads it as an artifact with its SHA-256. On a pull request
 #   it also checks that the pinned mcp-publisher still rejects a listing
-#   without a name, with the registry's diagnostic.
+#   without a name, with the registry's diagnostic, and makes one publish
+#   attempt and handles existing listings as the release needs, against a
+#   stub registry.
 # - smoke: receives the artifact by ID and checks it is the validated file.
 #   On a pull request that is all (a rehearsal of the hand-off). On a release
 #   run it then requires the version on npm "latest", waits for it on npm
@@ -52,6 +54,8 @@ env:
   MCP_PUBLISHER_VERSION: v1.8.41
   # Release version for pull request runs, which have no version input.
   RELEASE_VERSION: ${{ inputs.version || '0.0.0-registry-check.1' }}
+  # Where smoke and publish receive the listing, in the workspace.
+  LISTING_DIR: received-mcp-listing
 
 jobs:
   validate:
@@ -109,6 +113,12 @@ jobs:
           ./mcp-publisher validate "$RUNNER_TEMP/server.json"
           echo "sha256=$(sha256sum "$RUNNER_TEMP/server.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
+      # Pull requests only: runs the release's publish command with the real
+      # publisher against a stub registry on localhost.
+      - name: Check the publisher's retry and existing-listing behavior
+        if: github.event_name == 'pull_request'
+        run: node packages/mcp-dkg/scripts/mcp-registry/publisher-check.mjs "$RUNNER_TEMP/server.json" ./mcp-publisher
+
       # Kept 30 days so a failed publish can be rerun on its own later.
       # After that, rerun the whole workflow.
       - name: Upload the validated listing
@@ -137,19 +147,11 @@ jobs:
           node-version: 22
 
       - uses: ./.github/actions/receive-mcp-listing
-        id: listing
         with:
           artifact-id: ${{ needs.validate.outputs.listing-artifact-id }}
           sha256: ${{ needs.validate.outputs.listing-sha256 }}
           version: ${{ env.RELEASE_VERSION }}
-
-      # Reads the listing through the action's path output, as the release
-      # steps do, so a pull request catches a missing or wrong path.
-      - name: Check the received path is the validated listing
-        env:
-          EXPECTED_SHA256: ${{ needs.validate.outputs.listing-sha256 }}
-          LISTING: ${{ steps.listing.outputs.path }}
-        run: echo "$EXPECTED_SHA256  $LISTING" | sha256sum --check --strict
+          directory: ${{ env.LISTING_DIR }}
 
       # Pull requests stop here. The release phase follows.
       - uses: ./.github/actions/setup-mcp-publisher
@@ -160,7 +162,7 @@ jobs:
       - uses: ./.github/actions/smoke-mcp-listing
         if: github.event_name == 'workflow_dispatch'
         with:
-          listing: ${{ steps.listing.outputs.path }}
+          listing: ${{ env.LISTING_DIR }}/server.json
 
   publish:
     needs: [validate, smoke]
@@ -181,11 +183,11 @@ jobs:
           node-version: 22
 
       - uses: ./.github/actions/receive-mcp-listing
-        id: listing
         with:
           artifact-id: ${{ needs.validate.outputs.listing-artifact-id }}
           sha256: ${{ needs.validate.outputs.listing-sha256 }}
           version: ${{ env.RELEASE_VERSION }}
+          directory: ${{ env.LISTING_DIR }}
 
       - uses: ./.github/actions/setup-mcp-publisher
         with:
@@ -193,15 +195,15 @@ jobs:
 
       - name: Validate the listing
         env:
-          LISTING: ${{ steps.listing.outputs.path }}
+          LISTING: ${{ env.LISTING_DIR }}/server.json
         run: ./mcp-publisher validate "$LISTING"
 
       - name: Sign in to the MCP Registry
         run: ./mcp-publisher login github-oidc
 
-      # publish.mjs checks npm "latest" again, because this job can be rerun
+      # promotion.mjs checks npm "latest" again, because this job can be rerun
       # on its own later, and then makes a single publish attempt.
       - name: Check npm "latest" and publish
         env:
-          LISTING: ${{ steps.listing.outputs.path }}
-        run: node packages/mcp-dkg/scripts/mcp-registry/publish.mjs "$LISTING" ./mcp-publisher
+          LISTING: ${{ env.LISTING_DIR }}/server.json
+        run: node packages/mcp-dkg/scripts/mcp-registry/promotion.mjs publish "$LISTING" ./mcp-publisher
