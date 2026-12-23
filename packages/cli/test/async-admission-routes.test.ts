@@ -381,6 +381,18 @@ describe('async admission outcomes by route and phase', () => {
       const enqueued = signal();
       const granted = signal();
       const finish = signal();
+      const appending = signal();
+      const appended = signal();
+      const insert = store.insert.bind(store);
+      store.insert = async (...args) => {
+        // Hold only the granted request's own journal entry (its intent key is ab…; the owner's is cd…).
+        if (scenario === 'granted' && args[1]?.source === 'publisher.asyncLift.appendJournalEntry'
+          && JSON.stringify(args[0]).includes('ab'.repeat(32))) {
+          appending.resolve();
+          await appended.promise;
+        }
+        return await insert(...args);
+      };
       const query = store.query.bind(store);
       let reads = 0;
       store.query = async (...args) => {
@@ -452,6 +464,11 @@ describe('async admission outcomes by route and phase', () => {
           expect(settled).not.toHaveBeenCalled();
           vi.useRealTimers();
           finish.resolve();
+          // Past the lock deadline, the granted call still waits for its own journal entry.
+          await appending.promise;
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          expect(settled).not.toHaveBeenCalled();
+          appended.resolve();
         }
         const res = await pending;
         expect(enqueue.mock.calls[0]?.[1]?.claimWait?.timeoutMs).toBe(embedded ? undefined : timeoutMs);
@@ -484,10 +501,16 @@ describe('async admission outcomes by route and phase', () => {
         const { jobId } = await res.json() as { jobId: string };
         expect(jobId).not.toBe(await owner);
         expect(await publisher.list()).toContainEqual(expect.objectContaining({ jobId }));
+        if (scenario === 'granted') {
+          const { contextGraphId, name, intentKey } = kaVmPublishRequest({ name: NAME });
+          const { entries } = await publisher.readJournalByIntent({ contextGraphId, name, intentKey });
+          expect(entries.map((entry) => entry.jobId)).toEqual([jobId]);
+        }
       } finally {
         if (vi.isFakeTimers()) vi.useRealTimers();
         release.resolve();
         finish.resolve();
+        appended.resolve();
         await owner;
         vi.unstubAllEnvs();
         setStoreControlPathForTesting();

@@ -514,4 +514,55 @@ describe('bounded admission wait', () => {
       vi.useRealTimers();
     }
   });
+
+  it('withdraws an admission that expires while a claim that passed it holds the lock', async () => {
+    const queues = new Map<string, ClaimLockQueue>();
+    const release = deferred(), claimEntered = deferred(), claimRelease = deferred();
+    const owner = withClaimDomainLock(queues, 'graph', 'admin', () => release.promise);
+    const refusal = new Error('withdrawn');
+    const order: string[] = [];
+    const phases: string[] = [];
+    const work = vi.fn(async () => { order.push('admission'); });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+    try {
+      const settled = vi.fn();
+      const admission = withClaimDomainLock(queues, 'graph', 'admission', work, {
+        withdrawn: () => { phases.push('withdrawn'); },
+        acquired: () => { phases.push('acquired'); },
+      }, { timeoutMs: 40, refusal });
+      void admission.then(settled, settled);
+      const claim = withClaimDomainLock(queues, 'graph', 'claim', async () => {
+        order.push('claim');
+        claimEntered.resolve();
+        await claimRelease.promise;
+      });
+      const next = withClaimDomainLock(queues, 'graph', 'admission', async () => { order.push('next'); });
+      const timers = vi.getTimerCount();
+      clock.mockReturnValue(39);
+      release.resolve();
+      await claimEntered.promise;
+      expect(order).toEqual(['claim']);
+      // The deadline passes while the claim holds the lock. The admission's timer never runs.
+      clock.mockReturnValue(40);
+      await Promise.resolve();
+      expect(settled).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(timers);
+      claimRelease.resolve();
+      await Promise.all([owner, claim, next]);
+      expect(settled).toHaveBeenCalledExactlyOnceWith(refusal);
+      await expect(admission).rejects.toBe(refusal);
+      expect(vi.getTimerCount()).toBe(timers - 1);
+      expect(order).toEqual(['claim', 'next']);
+      expect(phases).toEqual(['withdrawn']);
+    } finally {
+      clock.mockRestore();
+      vi.useRealTimers();
+      release.resolve();
+      claimRelease.resolve();
+      await owner;
+    }
+    expect(work).not.toHaveBeenCalled();
+    expect(queues.size).toBe(0);
+  });
 });
