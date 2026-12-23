@@ -9,6 +9,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { MockChainAdapter } from '../src/mock-adapter.js';
 import {
+  SettlementChanged,
   SERVICE_CLASS_INFERENCE,
   SERVICE_CLASS_QUERY,
   hashBuyerGrant,
@@ -55,6 +56,23 @@ it('returns the mock profile name for a seller and an empty name for identity ze
   expect(await chain.getNodeName(largest)).toBe(`Node ${largest}`);
 });
 
+describe('settlement snapshot selection', () => {
+  it('discards a balance invalidated by a top-up and reads the new spend and balance together', async () => {
+    const { epoch } = await chain.getEpochTimes();
+    await chain.approveServiceSubscriptionsWallet(120n * TRAC);
+    const { subscriptionId } = await chain.fundFromWallet({
+      epoch, sessionKey: SESSION.address, planDigest: PLAN, budgets: [budget(SERVICE_A, 100n * TRAC)],
+    });
+    const view = await chain.settlementSnapshot();
+    expect(await view.budgetLeft(subscriptionId, 0)).toBe(100n * TRAC);
+    await chain.topUpFromWallet(subscriptionId, [budget(SERVICE_A, 20n * TRAC)], PLAN);
+    await expect(view.verifyCanonical()).rejects.toThrow(SettlementChanged);
+    const fresh = await chain.settlementSnapshot();
+    expect(await fresh.budgetLeft(subscriptionId, 0)).toBe(120n * TRAC);
+    expect(await fresh.budgetUsed(subscriptionId, 0)).toBe(0n);
+  });
+});
+
 describe('mock marketplace: wallet subscriptions', () => {
   it('funds the current epoch under the allowance, once per buyer and epoch, and tops up', async () => {
     const { epoch, startsAt, endsAt } = await chain.getEpochTimes();
@@ -63,18 +81,23 @@ describe('mock marketplace: wallet subscriptions', () => {
 
     expect(await revertName(chain.fundFromWallet(request))).toBe('ERC20InsufficientAllowance');
     await chain.approveServiceSubscriptionsWallet(150n * TRAC);
+    const initial = await chain.settlementSnapshot();
     const funded = await chain.fundFromWallet(request);
     expect(funded).toMatchObject({ subscriptionId: subscriptionIdOf(SIGNER.address, epoch), value: 100n * TRAC, cost: 100n * TRAC, success: true });
     expect(await chain.getServiceSubscriptionsWalletAllowance(SIGNER.address)).toBe(50n * TRAC);
     expect(await revertName(chain.fundFromWallet(request))).toBe('SubscriptionAlreadyFunded');
     expect(await chain.fundingIn(epoch)).toEqual({ wallet: 100n * TRAC, account: 0n });
 
+    await expect(initial.budgetLeft(funded.subscriptionId, 0)).rejects.toThrow('Settlement snapshot changed');
+    const beforeTopUp = await chain.settlementSnapshot();
+    expect(await beforeTopUp.budgetLeft(funded.subscriptionId, 0)).toBe(100n * TRAC);
     const s = await chain.getSubscription(funded.subscriptionId);
     expect(s).toMatchObject({ accountId: 0n, buyer: SIGNER.address, sessionKey: SESSION.address, epoch, endsAt, value: 100n * TRAC });
     expect(s!.startsAt).toBeGreaterThanOrEqual(startsAt);
 
     const topUp = await chain.topUpFromWallet(funded.subscriptionId, [budget(SERVICE_A, 10n * TRAC), budget(SERVICE_B, 20n * TRAC, SERVICE_CLASS_QUERY)], PLAN);
     expect(topUp).toMatchObject({ value: 30n * TRAC, cost: 30n * TRAC });
+    await expect(beforeTopUp.budgetLeft(funded.subscriptionId, 0)).rejects.toThrow('Settlement snapshot changed');
     expect((await chain.getBudgets(funded.subscriptionId)).map((b) => b.value)).toEqual([110n * TRAC, 20n * TRAC]);
     expect(await chain.budgetLeft(funded.subscriptionId, 1)).toBe(20n * TRAC);
     expect(await revertName(chain.topUpFromWallet(funded.subscriptionId, [{ ...budget(SERVICE_A, TRAC), maxPricePerUnit: 1n }], PLAN)))
@@ -119,10 +142,19 @@ describe('mock marketplace: Conviction Account subscriptions', () => {
     expect(await chain.getServiceSubscriptionsVersion()).toBe('1.4.0');
     expect(await chain.getPublishingConvictionVersion()).toBe('10.4.0');
 
+    const before = await chain.getBudgets(funded.subscriptionId);
+    const allowance = await chain.currentWindowAllowance(accountId);
     expect(await revertName(chain.topUpFromAccount(funded.subscriptionId, [budget(SERVICE_A, 1_000n * TRAC)], PLAN))).toBe('LimitExceeded');
+    expect(await chain.getBudgets(funded.subscriptionId)).toEqual(before);
+    expect(await chain.currentWindowAllowance(accountId)).toEqual(allowance);
     expect(await chain.topUpFromAccount(funded.subscriptionId, [budget(SERVICE_A, 100n * TRAC)], PLAN)).toMatchObject({ cost: 80n * TRAC });
 
     await chain.setBuyerLimits(accountId, SIGNER.address, { maxCostPerEpoch: 2_000n * TRAC, expiresAt: terms.expiresAt });
+    await Promise.all([100n, 200n].map(value =>
+      chain.topUpFromAccount(funded.subscriptionId, [budget(SERVICE_A, value * TRAC)], PLAN)));
+    expect((await chain.getBudgets(funded.subscriptionId))[0]!.value).toBe(900n * TRAC);
+    expect(await chain.getSubscription(funded.subscriptionId)).toMatchObject({ value: 900n * TRAC, cost: 720n * TRAC });
+    expect((await chain.currentWindowAllowance(accountId)).baseRemaining).toBe((50_000n * TRAC) / 12n - 720n * TRAC);
     expect((await chain.getGrant(accountId, SIGNER.address))!.maxCostPerEpoch).toBe(2_000n * TRAC);
     await chain.advanceGrantNonce(accountId);
     expect(await chain.grantNonce(accountId)).toBe(2n);
@@ -193,6 +225,7 @@ describe('mock marketplace: receipt batches', () => {
     const items = requests.map((r, i) => receiptItemOf(r, receipts[i]!, signServiceRequest(SESSION.privateKey, requestDomain, r)));
     const groups = [{ subscriptionId, budgetIndex: 0, minCounted: 0n, items }];
 
+    const snapshot = await chain.settlementSnapshot();
     const batch = await chain.submitReceiptBatch(groups);
     const digests = receipts.map((r) => hashQueryInferenceReceipt(requestDomain, r));
     expect(batch).toMatchObject({ seller: 7n, itemCount: 2, value: 20_000n, counted: 15_000n, batchDigest: receiptsDigest(digests) });
@@ -200,7 +233,12 @@ describe('mock marketplace: receipt batches', () => {
       subscriptionId, budgetIndex: 0, seller: 7n, itemCount: 2, value: 20_000n, counted: 15_000n, stakeFactor18: 10n ** 18n,
       groupDigest: receiptsDigest(digests),
     }]);
-    expect(await chain.budgetLeft(subscriptionId, 0)).toBe(0n);
+    const fresh = await chain.settlementSnapshot();
+    expect(await fresh.budgetLeft(subscriptionId, 0)).toBe(0n);
+    expect(await fresh.budgetLeft(subscriptionId, 0)).toBe(await chain.budgetLeft(subscriptionId, 0));
+    expect(await fresh.budgetUsed(subscriptionId, 0)).toBe(await chain.budgetUsed(subscriptionId, 0));
+    expect(await fresh.nonceWord(subscriptionId, 7n, 0n)).toBe(await chain.nonceWord(subscriptionId, 7n, 0n));
+    await expect(snapshot.nonceWord(subscriptionId, 7n, 0n)).rejects.toThrow('snapshot changed');
     expect(await chain.nonceWord(subscriptionId, 7n, 0n)).toBe(0b11n);
     expect(await chain.getNodeEpoch(7n, epoch)).toEqual({ servedValue: 15_000n, weightedValue: 15_000n });
     expect(await chain.epochPool(epoch)).toBe(15_000n);

@@ -80,6 +80,7 @@ import {
 import { migrateReceipts } from './gateway-receipt-domains.js';
 import { NO_FX, type Fx } from './config.js';
 import type { BuyerLedger } from './buyer-ledger.js';
+import { availableAtSettlement, usedCalls } from './gateway-settlement.js';
 import { callOutcome, exposureOf, isKept, SOFT_CEILING_PERCENT, type HeldReceipt, type OpenReceipt, type CallOutcome, type UnresolvedReceipt } from './gateway-book.js';
 import { CallerGone, Turns, TurnsFull, type TurnLimits } from './gateway-turns.js';
 import type { AccessKey, AccessKeys } from './keys.js';
@@ -312,6 +313,11 @@ export class Gateway {
     return this.ledger.heldValue(`${subscriptionId.toLowerCase()}:${budgetIndex}`);
   }
 
+  /** Budget views are read-only. Only look/tick release holds in the ledger. */
+  async availableBudgets(epoch: number, id: string, budgets: readonly { index: number; value: bigint }[]) {
+    return availableAtSettlement(this.chain, this.ledger, epoch, id, budgets);
+  }
+
   /** Split the unlanded budget exposure into checked receipts and reserved request ceilings. */
   budgetExposure(subscriptionId: string, budgetIndex: number) {
     return this.ledger.budgetExposure(`${subscriptionId.toLowerCase()}:${budgetIndex}`);
@@ -329,7 +335,7 @@ export class Gateway {
     const times = await this.deps.chain.getEpochTimes();
     const asked = epoch ?? times.epoch;
     const kept = this.ledger.callsOf(asked).filter((r) => keyId === undefined || r.keyId === keyId);
-    const used = await this.usedOf(kept);
+    const used = await usedCalls(this.chain, kept);
     const calls: CallView[] = kept.map((r) => {
       const state = used.has(r.callId) ? 'landed' : asked < times.epoch ? 'missed' : 'held';
       const of = { callId: r.callId, serviceId: r.request.serviceId, seller: Number(r.seller), keyId: r.keyId, state } as const;
@@ -388,7 +394,7 @@ export class Gateway {
     await this.landedIn(epoch);
     // An ended epoch takes no more receipts: what did not land by then never will.
     const ended = this.ledger.keyHeldBefore(epoch);
-    const landed = await this.usedOf(ended);
+    const landed = await usedCalls(this.chain, ended);
     for (const r of ended) if (!landed.has(r.callId)) this.ledger.releaseCall(r);
     for (const e of this.ledger.epochsBefore(epoch - 1)) await this.finalize(e);
   }
@@ -403,7 +409,7 @@ export class Gateway {
 
   private async landedIn(epoch: number): Promise<void> {
     const open = this.ledger.unlandedOf(epoch);
-    const used = await this.usedOf(open);
+    const used = await usedCalls(this.chain, open);
     for (const r of open) if (used.has(r.callId)) this.ledger.landed(r);
     this.seenLanded();
   }
@@ -524,7 +530,6 @@ export class Gateway {
   private async callInTurn<Output>(c: BudgetCall<Output>): Promise<PaidAnswer<Output>> {
     // Its client left while it waited: nothing is done for it.
     if (c.signal?.aborted) return gone();
-    const chain = this.deps.chain;
     const picked = await this.deps.router.pickFor(c.serviceId, c.times.epoch, c.budget.maxPricePerUnit, c.shape.needs);
     if (!picked.route) {
       return picked.reason === 'tools_unsupported'
@@ -534,11 +539,13 @@ export class Gateway {
     const route = picked.route;
     const maxUnits = c.shape.maxUnits;
     const maxValueWei = maxUnits * route.pricePerUnit;
-    const used = c.budget.value - await chain.budgetLeft(c.subscriptionId, c.budgetIndex);
-    const held = this.ledger.heldValue(c.budgetKey);
-    const ceiling = (c.budget.value * SOFT_CEILING_PERCENT) / 100n;
-    if (used + held + maxValueWei > ceiling) {
-      const left = ceiling > used + held ? ceiling - used - held : 0n;
+    const { available, funded } = (await availableAtSettlement(this.chain, this.ledger, c.times.epoch, c.subscriptionId, [
+      { index: c.budgetIndex, value: c.budget.value },
+    ]))[0]!;
+    const committed = funded - available;
+    const ceiling = (funded * SOFT_CEILING_PERCENT) / 100n;
+    if (committed + maxValueWei > ceiling) {
+      const left = ceiling > committed ? ceiling - committed : 0n;
       return fail(402, 'soft_ceiling', 'the budget is at its soft ceiling', {
         serviceId: c.serviceId, ...amount('left', left), fork: { topUp: true, nextEpochAt: c.times.endsAt },
       });
@@ -581,15 +588,15 @@ export class Gateway {
       // On disk before it goes, with the key's reservation: a node that stops while it waits still counts it.
       await this.ledger.recordSent({ ...kept, problem: 'sent' });
       sent = true;
-      return await this.sendAndKeep(c, route, domain, request, message, kept, used);
+      return await this.sendAndKeep(c, route, domain, request, message, kept, available);
     } finally {
       if (!sent) this.deps.keys.release(keyId, maxValueWei);
     }
   }
 
   /**
-   * Send a signed call and keep what comes back: its receipt, checked, or the call at its most value. `used` is what
-   * the budget had used on chain before it.
+   * Send a signed call and keep what comes back: its receipt, checked, or the call at its most value. `available` is the
+   * balance after earlier holds at admission.
    */
   private async sendAndKeep<Output>(
     c: BudgetCall<Output>,
@@ -598,7 +605,7 @@ export class Gateway {
     request: ServiceRequest,
     message: Uint8Array,
     kept: OpenReceipt,
-    used: bigint,
+    available: bigint,
   ): Promise<PaidAnswer<Output>> {
     const router = this.deps.router;
     const started = Date.now();
@@ -636,7 +643,7 @@ export class Gateway {
       ...kept, receipt: receiptToWire(receipt), receiptSignature: answer.receiptSignature,
       receiptDigest: hashQueryInferenceReceipt(domain, receipt), state: 'held',
     }, c.times.now);
-    const left = c.budget.value - used - this.ledger.heldValue(c.budgetKey);
+    const left = available - receipt.valueWei;
     const served: ServedForCaller = {
       callId: kept.callId, receipt, seller: route.seller, budgetLeft: left > 0n ? left : 0n, ...(answer.usage ? { usage: answer.usage } : {}),
     };
@@ -694,26 +701,13 @@ export class Gateway {
     if (this.ledger.unsettledBy(r) >= MAX_UNSETTLED_PER_SELLER) this.deps.router.failed(BigInt(r.seller), r.epoch);
   }
 
-  /** The call ids of `receipts` whose nonces the chain shows used. */
-  private async usedOf(receipts: readonly HeldReceipt[]): Promise<Set<string>> {
-    const words = new Map<string, bigint>();
-    const used = new Set<string>();
-    for (const r of receipts) {
-      const nonce = BigInt(r.request.nonce);
-      const key = `${r.subscriptionId}:${r.seller}:${nonce >> 8n}`;
-      if (!words.has(key)) words.set(key, await this.deps.chain.nonceWord(r.subscriptionId, BigInt(r.seller), nonce >> 8n));
-      if ((words.get(key)! >> (nonce & 0xffn)) & 1n) used.add(r.callId);
-    }
-    return used;
-  }
-
   private async rowsOf(epoch: number): Promise<ReconciledRow[]> {
     const chain = this.deps.chain;
     const subscriptionId = subscriptionIdOf(this.deps.buyerWallet, epoch);
     const receipts = this.ledger.callsOf(epoch).filter(isKept);
     if (!(await chain.subscriptionExists(subscriptionId))) return [];
     const budgets = await chain.getBudgets(subscriptionId);
-    const used = await this.usedOf(receipts);
+    const used = await usedCalls(this.chain, receipts);
     const domain = await this.domainOf();
     const landed = await this.landedFor(subscriptionId);
     const recovered = await migrateReceipts(this.ledger, this.deps.chain, receipts, domain, landed, used);
@@ -744,7 +738,7 @@ export class Gateway {
   private async finalize(epoch: number): Promise<void> {
     const rows = await this.rowsOf(epoch);
     const unknown = this.ledger.callsOf(epoch).filter((r) => !isKept(r));
-    const landed = await this.usedOf(unknown);
+    const landed = await usedCalls(this.chain, unknown);
     const charges = unknown.filter((r) => landed.has(r.callId)).map((r) => ({ keyId: r.keyId, value: exposureOf(r), at: r.request.issuedAt }));
     const subscriptionId = subscriptionIdOf(this.deps.buyerWallet, epoch);
     await this.ledger.finalize(epoch, subscriptionId, rows, charges);

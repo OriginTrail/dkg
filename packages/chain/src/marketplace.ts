@@ -481,6 +481,10 @@ type AdapterMethod<K extends keyof ChainAdapter> = NonNullable<ChainAdapter[K]>;
  * returns it, so the compiler checks that the adapter implements all of it.
  */
 export interface MarketplaceChainAdapter extends MarketplaceChain {
+  /** Open a fresh view by hash, or check the canonical block around each numbered call. */
+  settlementSnapshot?(reference?: SettlementReference): Promise<SettlementView>;
+  /** Live reads must use storage bound to the same settlement as budgetLeft. */
+  settlementBalances?(): Promise<Pick<MarketplaceChain, 'budgetLeft' | 'budgetUsed'>>;
   getPublishingConvictionAccountInfo: AdapterMethod<'getPublishingConvictionAccountInfo'>;
   getConvictionAccountLockDurationEpochs: AdapterMethod<'getConvictionAccountLockDurationEpochs'>;
   getPublishingConvictionAgents: AdapterMethod<'getPublishingConvictionAgents'>;
@@ -681,3 +685,16 @@ export function receiptBatchFaultOf(
   const fault = RECEIPT_BATCH_FAULTS[args[args.length - 1]!] ?? 'None';
   return { groupIndex: args[0]!, itemIndex: name === 'ReceiptFault' ? args[1]! : null, fault };
 }
+
+export type SettlementReference = 'hash' | 'number';
+
+/** Every read belongs to one anchored block. Confirm the anchor before using the result. */
+export type SettlementView = Pick<MarketplaceChain, 'budgetLeft' | 'nonceWord' | 'budgetUsed'> & {
+  verifyCanonical(): Promise<void>;
+};
+
+export class SettlementChanged extends Error {}
+
+export type SettlementRead =
+  | { evidence: 'anchored' | 'rechecked'; reader: SettlementView }
+  | { evidence: 'live'; reader: Pick<MarketplaceChain, 'budgetLeft' | 'budgetUsed'> };

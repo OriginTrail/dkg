@@ -280,6 +280,7 @@ export {
   isHubBindingNotFoundError,
 } from './hub-contract-not-found-error.js';
 export * from './marketplace.js';
+export { readAtSettlement } from './marketplace-settlement-reader.js';
 export {
   OperationalKeyUnavailableError,
   isExternalEvmSigner,

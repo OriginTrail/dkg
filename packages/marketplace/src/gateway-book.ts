@@ -73,7 +73,11 @@ export interface BudgetExposure {
   readonly reserved: bigint;
 }
 
-const EMPTY_EXPOSURE: BudgetExposure = Object.freeze({ held: 0n, reserved: 0n });
+type BudgetRecord = BudgetExposure & {
+  readonly total: bigint;
+  readonly calls: Map<string, HeldReceipt>;
+};
+const EMPTY_EXPOSURE: BudgetRecord = Object.freeze({ held: 0n, reserved: 0n, total: 0n, calls: new Map() });
 
 function reservedValueOf(row: HeldReceipt): bigint {
   return isKept(row) ? 0n : BigInt(row.request.maxValueWei);
@@ -86,8 +90,7 @@ export class CallBook {
   private readonly byEpoch = new Map<number, Map<string, HeldReceipt>>();
   /** The calls not seen landed, by call id. */
   private readonly unlanded = new Map<string, HeldReceipt>();
-  /** subscription id and budget index => what its calls not seen landed may still cost. */
-  private readonly held = new Map<string, BudgetExposure>();
+  private readonly budgets = new Map<string, BudgetRecord>();
   /** The refused and open calls whose most value their key still reserves, by call id. */
   private readonly keyHolds = new Map<string, HeldReceipt>();
   /** Epoch and seller => the calls that seller refused or never answered in it. */
@@ -99,14 +102,39 @@ export class CallBook {
   }
 
   budgetExposure(budget: string): BudgetExposure {
-    return this.held.get(budget) ?? EMPTY_EXPOSURE;
+    const { held, reserved } = this.account(budget);
+    return { held, reserved };
   }
 
-  private updateExposure(budget: string, remove: HeldReceipt | undefined, add: HeldReceipt | undefined): void {
-    const current = this.budgetExposure(budget);
-    this.held.set(budget, {
-      held: current.held - (remove ? exposureOf(remove) : 0n) + (add ? exposureOf(add) : 0n),
-      reserved: current.reserved - (remove ? reservedValueOf(remove) : 0n) + (add ? reservedValueOf(add) : 0n),
+  private account(budget: string): BudgetRecord {
+    return this.budgets.get(budget) ?? EMPTY_EXPOSURE;
+  }
+
+  snapshot(epoch: number, budgets: string[]) {
+    const captured = budgets.map(key => this.account(key));
+    const views = captured.map(({ total, calls }) => ({
+      total,
+      charges: [...calls.values()].filter(call => call.epoch === epoch)
+        .map(call => ({ call, value: exposureOf(call), released: !this.unlanded.has(call.callId) })),
+    }));
+    return { views, current: () => budgets.every((key, i) => captured[i] === this.account(key)) };
+  }
+
+  /** A new account identity invalidates readers even if the price did not change. */
+  private transition(before: HeldReceipt | undefined, after: HeldReceipt, held: boolean): void {
+    const previousHold = this.unlanded.get(after.callId);
+    if (held) this.unlanded.set(after.callId, after);
+    else this.unlanded.delete(after.callId);
+    const budget = budgetOf(after);
+    const current = this.account(budget);
+    // Captured snapshots materialize immutable charge lists before any await.
+    const calls = current === EMPTY_EXPOSURE ? new Map<string, HeldReceipt>() : current.calls;
+    calls.set(after.callId, after);
+    this.budgets.set(budget, {
+      calls,
+      total: current.total - (before ? exposureOf(before) : 0n) + exposureOf(after),
+      held: current.held - (previousHold ? exposureOf(previousHold) : 0n) + (held ? exposureOf(after) : 0n),
+      reserved: current.reserved - (previousHold ? reservedValueOf(previousHold) : 0n) + (held ? reservedValueOf(after) : 0n),
     });
   }
 
@@ -139,14 +167,7 @@ export class CallBook {
     if (!calls) this.byEpoch.set(r.epoch, (calls = new Map()));
     const before = calls.get(r.callId);
     calls.set(r.callId, r);
-    const budget = budgetOf(r);
-    if (!before) {
-      this.unlanded.set(r.callId, r);
-      this.updateExposure(budget, undefined, r);
-    } else if (this.unlanded.has(r.callId)) {
-      this.unlanded.set(r.callId, r);
-      this.updateExposure(budget, before, r);
-    }
+    this.transition(before, r, !before || this.unlanded.has(r.callId));
     if (isKept(r)) this.keyHolds.delete(r.callId);
     else if (!before || this.keyHolds.has(r.callId)) this.keyHolds.set(r.callId, r);
   }
@@ -155,9 +176,7 @@ export class CallBook {
   landed(r: HeldReceipt): void {
     const kept = this.unlanded.get(r.callId);
     if (!kept) return;
-    this.unlanded.delete(r.callId);
-    const budget = budgetOf(kept);
-    this.updateExposure(budget, kept, undefined);
+    this.transition(kept, kept, false);
   }
 
   /**
@@ -190,7 +209,9 @@ export class CallBook {
       if (kept) released.push(kept);
     }
     this.byEpoch.delete(epoch);
-    for (const key of this.held.keys()) if (key.startsWith(subscriptionId)) this.held.delete(key);
+    for (const key of this.budgets.keys()) if (key.startsWith(subscriptionId)) {
+      this.budgets.delete(key);
+    }
     for (const key of this.unsettled.keys()) if (key.startsWith(`${epoch}:`)) this.unsettled.delete(key);
     return released;
   }
