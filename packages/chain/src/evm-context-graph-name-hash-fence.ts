@@ -366,27 +366,45 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     if (verification.latestId !== latestId) {
       throw contextGraphRegistryAdvancedError(latestId, verification.latestId);
     }
-    await this.verifyCurrentBindings(bindings, verification, multicall3);
-    if (verifyFinalBoundary) {
+    const counterRead = await this.verifyCurrentBindings(bindings, verification, multicall3);
+    if (verifyFinalBoundary || (multicall3 !== undefined && !counterRead)) {
       const finalBoundary = await this.loadProviderHighWaters();
       this.assertCompleteProviderHighWaterBoundary(finalBoundary, 'current-slot resolution');
       if (finalBoundary.latestId !== latestId) {
-        throw new Error('resolveContextGraphIdsByNameHashes: registry advanced during batch verification');
+        throw contextGraphRegistryAdvancedError(latestId, finalBoundary.latestId);
       }
       if ((await this.loadAnchorHash(nextAnchor.blockNumber))?.toLowerCase() !== nextAnchor.blockHash) {
         throw new Error(
-          'resolveContextGraphIdsByNameHashes: canonical chain anchor changed during batch verification',
+          'resolveContextGraphIdByNameHash: canonical chain anchor changed during verification',
         );
       }
     }
 
+    const keep = nextState !== undefined && (multicall3 === undefined
+      || await this.anchorHasAllGraphs(nextAnchor, highWaterSnapshot));
+
     await this.assertScopeCurrent(requestScope, 'current-slot resolution');
     activeRpcRequestAbortSignal()?.throwIfAborted();
-    if (nextState !== undefined) {
+    if (keep) {
       this.currentSlotState = nextState;
       this.currentSlotGeneration += 1;
     }
     return { mode: 'current', bindings, highWater: latestId };
+  }
+
+  /**
+   * Whether the registry had all graphs at the anchor block already. A name from
+   * a newer block can still be replaced without a change of anchor or counter.
+   */
+  private async anchorHasAllGraphs(
+    { blockNumber }: ContextGraphNameHashSlotAnchor,
+    { latestId, providerHighWaters }: ContextGraphNameHashProviderHighWaters,
+  ): Promise<boolean> {
+    const storage = this.dependencies.requireContextGraphStorage();
+    const reads = await Promise.allSettled([...providerHighWaters.keys()].map((provider) =>
+      this.loadProviderHighWater(storage, provider, 'current', blockNumber)));
+    const counters = reads.flatMap((read) => read.status === 'fulfilled' ? [read.value] : []);
+    return counters.length > 0 && counters.every((counter) => counter >= latestId);
   }
 
   /**
@@ -418,12 +436,15 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     });
   }
 
-  /** Verify only positive bindings, with at most four live slot reads. */
+  /**
+   * Verify only positive bindings, with at most four live slot reads. False when
+   * they were read one by one: without the registry counter of the same block.
+   */
   private async verifyCurrentBindings(
     bindings: ReadonlyMap<string, bigint | null>,
     highWaterSnapshot?: ContextGraphNameHashProviderHighWaters,
     multicall3?: Contract,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const entries = [...bindings].filter((entry): entry is [string, bigint] => entry[1] !== null);
     // Pair by pair: creation events may give one graph two names, and only one of them is live.
     const assertBinding = ([nameHash, id]: readonly [string, bigint], currentHash: string | null): void => {
@@ -437,7 +458,10 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     const names = await this.readNamesTogether(
       entries.map(([, id]) => id), highWaterSnapshot, multicall3, BigInt(entries.length),
     );
-    if (names !== undefined) return names.forEach((name, index) => assertBinding(entries[index]!, name));
+    if (names !== undefined) {
+      names.forEach((name, index) => assertBinding(entries[index]!, name));
+      return true;
+    }
     let next = 0;
     await withRpcRequestContext({ signal: stop.signal }, async () => {
       const worker = async () => {
@@ -457,6 +481,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
         throw error;
       }
     });
+    return false;
   }
 
   /**
