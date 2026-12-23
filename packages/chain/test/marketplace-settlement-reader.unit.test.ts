@@ -1,6 +1,6 @@
 import { RpcUsageCumulativeAccumulator, RpcUsageTracker, withRpcUsageConsumer } from '../src/rpc-usage.js';
-import { Interface, type JsonRpcProvider } from 'ethers';
-import { expect, it, vi } from 'vitest';
+import { Interface, id as hashOf, type JsonRpcProvider } from 'ethers';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { loadAbi } from '../src/evm-adapter-abi.js';
 import { makeClient } from './rpc-failover-test-helpers.js';
 import { EVMChainAdapter } from '../src/evm-adapter.js';
@@ -183,4 +183,91 @@ it("ends with an observer's own error, which selects no other read", async () =>
   expect(observe).toHaveBeenCalledOnce();
   expect(settlementSnapshot.mock.calls).toEqual([['hash']]);
   expect(live.budgetLeft).not.toHaveBeenCalled();
+});
+
+it('gives its observer the block it reads at and what is behind it, where the view has them, and a failure to tell selects another read', async () => {
+  const anchor = { number: 2, hash: '0x02', storage: '0x33' };
+  const earlier = { number: 1, hash: '0x01', storage: '0x33' };
+  const observe = async ({ evidence, reader }: SettlementRead) =>
+    (evidence === 'live' ? [evidence] : [evidence, reader.anchor, await reader.follows?.(earlier)]);
+  const follows = vi.fn(async () => true);
+  expect(await readAtSettlement(chainWith(async () => viewOf({ anchor, follows })).chain, observe)).toEqual(['anchored', anchor, true]);
+  expect(follows).toHaveBeenCalledWith(earlier);
+  expect(await readAtSettlement(chainWith(async () => viewOf()).chain, observe)).toEqual(['anchored', undefined, undefined]);
+  for (const fails of [unsupported, async () => { throw down; }, async () => { throw new SettlementChanged('fork'); }]) {
+    const { chain } = chainWith(async () => viewOf({ anchor, follows: fails }));
+    expect(await readAtSettlement(chain, observe)).toEqual(['rechecked', undefined, undefined]);
+  }
+});
+
+describe.each(['hash', 'number'] as const)('the blocks behind that of a read by %s', mode => {
+  const [hubAddress, settlement, storage, otherStorage] = ['11', '22', '33', '44'].map(hex => '0x' + hex.repeat(20)) as [string, string, string, string];
+  const at = (number: number, fork = '') => ({ number, hash: hashOf(`block ${number}${fork}`), storage });
+  const TIP = at(100);
+  /** An endpoint that knows these blocks. It reads for a view only where it knows the view's. */
+  function endpoint(...known: Array<{ number: number; hash: string }>) {
+    const blocks = new Map(known.map(({ number, hash }) => [number, { hash }]));
+    const send = vi.fn(async (method: string, [what]: [never, unknown]) => {
+      if (method === 'eth_getBlockByNumber') return blocks.get(Number(what)) ?? null;
+      if (!blocks.has(TIP.number)) throw { info: { error: { code: -32602 } } };
+      const { to } = what as { to: string };
+      const abi = new Interface(loadAbi(to === hubAddress ? 'Hub' : 'QueryInferenceSettlement'));
+      const fn = abi.parseTransaction(what)!.name;
+      return abi.encodeFunctionResult(fn, [fn === 'getContractAddress' ? settlement : storage]);
+    });
+    return { getBlock: async () => TIP, send, blocks };
+  }
+  const adapters: EVMChainAdapter[] = [];
+  afterEach(() => { for (const adapter of adapters.splice(0)) adapter.destroy(); });
+  /** The view the production adapter opens over these endpoints. */
+  async function open(...endpoints: Array<ReturnType<typeof endpoint>>) {
+    const adapter = new EVMChainAdapter({
+      rpcUrl: 'http://127.0.0.1:1', privateKey: '0x' + '01'.repeat(32), hubAddress, chainId: 'evm:31337', allowNoAdminSigner: true,
+    });
+    adapters.push(adapter);
+    Object.assign(adapter, { init: async () => {}, rpcFailover: makeClient(endpoints, endpoints.map((_, i) => `http://endpoint-${i}.test`)) });
+    const view = await adapter.settlementSnapshot(mode);
+    expect(view.anchor).toEqual(TIP);
+    return view;
+  }
+
+  it('are those of its own chain, whichever endpoint knows them', async () => {
+    const whole = endpoint(at(90), TIP);
+    for (const others of [[], [endpoint()], [endpoint(TIP)], [endpoint(at(90))]]) {
+      const view = await open(...others, whole);
+      expect(await view.follows(at(90))).toBe(true);
+      expect(await view.follows(at(90, ' of a fork'))).toBe(false);
+    }
+  });
+
+  it('are none that no endpoint knows beside its own', async () => {
+    const view = await open(endpoint(TIP), endpoint(at(90)));
+    expect(await view.follows(at(90))).toBe(false);
+  });
+
+  it('are told without a request at its own height, for a later one, and for another storage', async () => {
+    const provider = endpoint(at(90), TIP, at(101));
+    const view = await open(provider);
+    const asked = provider.send.mock.calls.length;
+    expect(await view.follows(TIP)).toBe(true);
+    expect(await view.follows(at(100, ' of a fork'))).toBe(false);
+    expect(await view.follows(at(101))).toBe(false);
+    expect(await view.follows({ ...at(90), storage: otherStorage })).toBe(false);
+    expect(provider.send).toHaveBeenCalledTimes(asked);
+  });
+
+  it('are not told once its own block was replaced, before the other was read or while it was', async () => {
+    const provider = endpoint(at(90), TIP);
+    const view = await open(provider);
+    const replace = () => provider.blocks.set(100, at(100, ' of a fork'));
+    const answer = provider.send.getMockImplementation()!;
+    provider.send.mockImplementation(async (method, params) => {
+      const block = await answer(method, params);
+      if (Number(params[0]) === 90) replace();
+      return block;
+    });
+    await expect(view.follows(at(90))).rejects.toThrow(SettlementChanged);
+    provider.send.mockImplementation(answer);
+    await expect(view.follows(at(90))).rejects.toThrow(SettlementChanged);
+  });
 });

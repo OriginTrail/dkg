@@ -420,6 +420,10 @@ describe('the marketplace mixin on Hardhat', () => {
     for (const reader of [await seller.settlementSnapshot(), await seller.settlementSnapshot('number')]) {
       expect(await reader.nonceWord(subscriptionId, sellerId, 0n)).toBe(before);
       expect(await reader.budgetLeft(subscriptionId, 0)).toBe(await previous.budgetLeft(subscriptionId, 0));
+      // Of the blocks read before, those of its own chain are behind it.
+      expect(await reader.follows!(snapshot.anchor!)).toBe(true);
+      expect(await reader.follows!({ ...snapshot.anchor!, hash: ethers.id('another fork') })).toBe(false);
+      expect(await snapshot.follows!(reader.anchor!)).toBe(false);
     }
   });
 });

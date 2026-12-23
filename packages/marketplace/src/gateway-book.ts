@@ -18,7 +18,10 @@
  *     let go are returned as kept, and the ledger gives back their keys'
  *     reservations.
  *   - It counts the calls each seller refused or never answered in an epoch.
+ *   - It keeps which of a budget's calls a read of the chain found landed, and at
+ *     which block, so a later read asks only for the others (gateway-settlement.ts).
  */
+import type { SettlementAnchor } from '@origintrail-official/dkg-chain';
 import type { ReceiptWire, ServiceRequestWire } from './wire.js';
 
 /**
@@ -73,6 +76,25 @@ export interface BudgetExposure {
   readonly reserved: bigint;
 }
 
+/** The calls whose nonce was used at a block, as far as reads up to that one found. */
+export interface LandedAt {
+  readonly anchor: SettlementAnchor;
+  readonly calls: ReadonlySet<string>;
+  /** The same at a block before it on its chain, for a read of one between the two, or of a chain without the later one. */
+  readonly earlier?: LandedAt | undefined;
+}
+
+/** The calls a read found landed at its block, beside those kept `before` it on its chain. */
+export interface FoundLanded extends Pick<LandedAt, 'anchor' | 'calls'> {
+  readonly before: LandedAt | undefined;
+}
+
+/**
+ * Landed calls are kept at three blocks: the latest, one before it, and one at least this many blocks back, once there
+ * is one. That is further back than an endpoint lags, or a fork usually undoes.
+ */
+const BLOCKS_BACK = 32;
+
 type BudgetRecord = BudgetExposure & {
   readonly total: bigint;
   readonly calls: Map<string, HeldReceipt>;
@@ -95,6 +117,8 @@ export class CallBook {
   private readonly keyHolds = new Map<string, HeldReceipt>();
   /** Epoch and seller => the calls that seller refused or never answered in it. */
   private readonly unsettled = new Map<string, number>();
+  /** The budgets of a read => their calls found landed, at the latest block kept. */
+  private readonly landedAt = new Map<string, LandedAt>();
 
   /** What a budget's calls not seen landed may still cost; `budget` is its subscription id and index. */
   heldValue(budget: string): bigint {
@@ -112,6 +136,7 @@ export class CallBook {
 
   snapshot(epoch: number, budgets: string[]) {
     const captured = budgets.map(key => this.account(key));
+    const read = budgets.join();
     const views = captured.map(({ total, calls }, i) => ({
       total,
       /** What the budget's calls may cost now over `total`: those added since, and those settled since at what they cost. */
@@ -119,7 +144,24 @@ export class CallBook {
       charges: [...calls.values()].filter(call => call.epoch === epoch)
         .map(call => ({ call, value: exposureOf(call), released: !this.unlanded.has(call.callId) })),
     }));
-    return { views, current: () => budgets.every((key, i) => captured[i] === this.account(key)) };
+    return {
+      views,
+      current: () => budgets.every((key, i) => captured[i] === this.account(key)),
+      landed: this.landedAt.get(read),
+      /** Keep what a read found landed, unless the same is kept for its block or a later one, or the epoch was made final. */
+      keepLanded: ({ anchor, calls, before }: FoundLanded) => {
+        const kept = this.landedAt.get(read);
+        if (!this.byEpoch.has(epoch) || (kept && kept.anchor.number >= anchor.number)) return;
+        // The one kept last takes the second place once the one there is far enough back to be the third.
+        const second = before?.earlier;
+        const stays = second && anchor.number - second.anchor.number < BLOCKS_BACK;
+        this.landedAt.set(read, {
+          anchor,
+          calls: new Set([...(before?.calls ?? []), ...calls]),
+          earlier: stays ? second : before && { ...before, earlier: second && { ...second, earlier: undefined } },
+        });
+      },
+    };
   }
 
   /** A new account identity invalidates readers even if the price did not change. */
@@ -211,8 +253,8 @@ export class CallBook {
       if (kept) released.push(kept);
     }
     this.byEpoch.delete(epoch);
-    for (const key of this.budgets.keys()) if (key.startsWith(subscriptionId)) {
-      this.budgets.delete(key);
+    for (const kept of [this.budgets, this.landedAt]) {
+      for (const key of kept.keys()) if (key.startsWith(subscriptionId)) kept.delete(key);
     }
     for (const key of this.unsettled.keys()) if (key.startsWith(`${epoch}:`)) this.unsettled.delete(key);
     return released;

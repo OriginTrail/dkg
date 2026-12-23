@@ -1,9 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-import { SettlementChanged, readAtSettlement, type SettlementRead, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
+import {
+  SettlementChanged, readAtSettlement, type SettlementRead, type SettlementView, type MarketplaceChainAdapter,
+} from '@origintrail-official/dkg-chain';
 import type { BuyerLedger } from './buyer-ledger.js';
-import type { HeldReceipt } from './gateway-book.js';
+import type { FoundLanded, HeldReceipt, LandedAt } from './gateway-book.js';
 
-/** Deduplicate by seller and word, with at most four reads in flight per scan. */
+/** How many nonce words a scan reads at once. */
+const WORDS_AT_ONCE = 4;
+/** The nonce word a call's nonce is in. */
+const wordOf = (r: HeldReceipt): string => `${r.subscriptionId}:${r.seller}:${BigInt(r.request.nonce) >> 8n}`;
+
+/** Deduplicate by seller and word, with at most `WORDS_AT_ONCE` reads in flight per scan. */
 export async function usedCalls(
   reader: Pick<MarketplaceChainAdapter, 'nonceWord'>,
   receipts: readonly HeldReceipt[],
@@ -11,14 +18,14 @@ export async function usedCalls(
   const used = new Set<string>();
   const grouped = new Map<string, HeldReceipt[]>();
   for (const r of receipts) {
-    const key = `${r.subscriptionId}:${r.seller}:${BigInt(r.request.nonce) >> 8n}`;
+    const key = wordOf(r);
     const group = grouped.get(key) ?? [];
     group.push(r);
     grouped.set(key, group);
   }
   const groups = [...grouped.values()];
-  for (let i = 0; i < groups.length; i += 4) {
-    await Promise.all(groups.slice(i, i + 4).map(async group => {
+  for (let i = 0; i < groups.length; i += WORDS_AT_ONCE) {
+    await Promise.all(groups.slice(i, i + WORDS_AT_ONCE).map(async group => {
       const r = group[0]!;
       const bits = await reader.nonceWord(r.subscriptionId, BigInt(r.seller), BigInt(r.request.nonce) >> 8n);
       for (const call of group) if ((bits >> (BigInt(call.request.nonce) & 255n)) & 1n) used.add(call.callId);
@@ -27,18 +34,35 @@ export async function usedCalls(
   return used;
 }
 
+/** What was found landed at the latest block kept that this view's chain has: used there, a nonce is used here. */
+async function foundBefore(reader: SettlementView, latest: LandedAt | undefined): Promise<LandedAt | undefined> {
+  try {
+    let kept = latest;
+    while (kept && !(await reader.follows?.(kept.anchor))) kept = kept.earlier;
+    return kept;
+  } catch (error) {
+    // Not known: every call is asked for. A changed anchor invalidates the read.
+    if (error instanceof SettlementChanged) throw error;
+    return undefined;
+  }
+}
+
 type Budget = { index: number; value: bigint };
 type LedgerSnapshot = ReturnType<BuyerLedger['budgetSnapshot']>;
 type Observation = Budget & { view: LedgerSnapshot['views'][number] };
 type Balance = Observation & { left: bigint; credit: bigint; funded: bigint };
 
+/**
+ * The balances, and the calls found landed once they are worth keeping: where they are in more nonce words than are
+ * read at once. A read then asks for no more words of landed calls than that, however many landed before.
+ */
 async function readBalances(
-  chain: MarketplaceChainAdapter, id: string, items: readonly Observation[],
-): Promise<Balance[]> {
+  chain: MarketplaceChainAdapter, id: string, items: readonly Observation[], latest: LandedAt | undefined,
+): Promise<{ balances: Balance[]; landed?: FoundLanded }> {
   if (items.every(item => !item.view.charges.length)) {
     const live = await Promise.all(items.map(async item =>
       ({ ...item, left: await chain.budgetLeft(id, item.index), credit: 0n, funded: item.value })));
-    if (live.every(b => b.left <= b.value)) return live;
+    if (live.every(b => b.left <= b.value)) return { balances: live };
   }
   return readAtSettlement(chain, async ({ reader, evidence }: SettlementRead) => {
     if (evidence === 'live') {
@@ -50,33 +74,41 @@ async function readBalances(
         return { ...item, left, spent: after > before ? after : before };
       }));
       const fresh = observed.some(b => b.left > b.value) ? await chain.getBudgets(id) : undefined;
-      return observed.map(({ spent, ...item }) => {
+      return { balances: observed.map(({ spent, ...item }) => {
         const funded = fresh?.[item.index]?.value ?? item.value;
         const bound = funded - spent;
         return { ...item, left: item.left < bound ? item.left : bound, credit: 0n, funded };
-      });
+      }) };
     }
-    const observed = await Promise.all(items.map(async item => {
-      const left = await reader.budgetLeft(id, item.index);
-      const used = item.view.total || left > item.value ? await reader.budgetUsed(id, item.index) : undefined;
-      return { ...item, left, used };
-    }));
+    const [observed, before] = await Promise.all([
+      Promise.all(items.map(async item => {
+        const left = await reader.budgetLeft(id, item.index);
+        const used = item.view.total || left > item.value ? await reader.budgetUsed(id, item.index) : undefined;
+        return { ...item, left, used };
+      })),
+      foundBefore(reader, latest),
+    ]);
     const eligible = observed.flatMap(({ used, view }) => used === 0n
       ? [] : view.charges.filter(({ released }) => evidence === 'anchored' || released));
-    const credit = new Map<number, bigint>();
+    const uncertain = eligible.map(charge => charge.call).filter(call => !before?.calls.has(call.callId));
+    let found = new Set<string>();
     try {
-      const landed = await usedCalls(reader, eligible.map(charge => charge.call));
-      for (const { call, value } of eligible) if (landed.has(call.callId)) {
-        credit.set(call.budgetIndex, (credit.get(call.budgetIndex) ?? 0n) + value);
-      }
+      found = await usedCalls(reader, uncertain);
     } catch (error) {
-      // A nonce outage keeps all holds. A changed anchor invalidates balances too.
+      // A nonce outage keeps the holds of the calls asked for. A changed anchor invalidates balances too.
       if (error instanceof SettlementChanged) throw error;
     }
-    return observed.map(({ used, ...item }) => {
+    const credit = new Map<number, bigint>();
+    for (const { call, value } of eligible) if (found.has(call.callId) || before?.calls.has(call.callId)) {
+      credit.set(call.budgetIndex, (credit.get(call.budgetIndex) ?? 0n) + value);
+    }
+    const balances = observed.map(({ used, ...item }) => {
       const funded = used === undefined ? item.value : item.left + used;
       return { ...item, left: item.left < funded ? item.left : funded, funded, credit: credit.get(item.index) ?? 0n };
     });
+    const words = new Set(uncertain.filter(call => found.has(call.callId)).map(wordOf));
+    if (!reader.anchor || words.size <= WORDS_AT_ONCE) return { balances };
+    return { balances, landed: { anchor: reader.anchor, calls: found, before } };
   });
 }
 
@@ -106,7 +138,10 @@ export async function availableAtSettlement(
   for (let reads = 1; ; reads++) {
     const snapshot = ledger.budgetSnapshot(epoch, keys);
     const items = budgets.map((budget, position) => ({ ...budget, view: snapshot.views[position]! }));
-    const read = (await readBalances(chain, id, items)).map(({ index, value: bound, view, left, credit, funded }) => {
+    // Kept only now: the read's block was confirmed after its last one.
+    const { balances, landed } = await readBalances(chain, id, items, snapshot.landed);
+    if (landed) snapshot.keepLanded(landed);
+    const read = balances.map(({ index, value: bound, view, left, credit, funded }) => {
       const pending = view.total - credit;
       const covered = (left < bound ? left : bound) - pending;
       const available = left - pending;

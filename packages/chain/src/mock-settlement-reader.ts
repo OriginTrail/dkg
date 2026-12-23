@@ -72,6 +72,9 @@ export class MockSettlement {
       if (revision !== this.revision) throw new SettlementChanged('Settlement snapshot changed');
     };
     return {
+      // One block for each change of the state, all on one chain.
+      anchor: { number: revision, hash: `mock:${revision}`, storage: 'mock' },
+      follows: async earlier => { check(); return earlier.number <= revision; },
       verifyCanonical: async () => check(),
       budgetLeft: async (...args) => { check(); return this.budgetLeft(...args); },
       budgetUsed: async (...args) => { check(); return this.budgetUsed(...args); },

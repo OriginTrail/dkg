@@ -70,6 +70,10 @@ describe('settlement snapshot selection', () => {
     const fresh = await chain.settlementSnapshot();
     expect(await fresh.budgetLeft(subscriptionId, 0)).toBe(120n * TRAC);
     expect(await fresh.budgetUsed(subscriptionId, 0)).toBe(0n);
+    // The state before is behind it, as a block of the same chain.
+    expect(fresh.anchor!.number).toBeGreaterThan(view.anchor!.number);
+    expect(await fresh.follows!(view.anchor!)).toBe(true);
+    await expect(view.follows!(fresh.anchor!)).rejects.toThrow(SettlementChanged);
   });
 });
 

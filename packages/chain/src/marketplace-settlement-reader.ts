@@ -24,6 +24,7 @@ async function resolveLedger(hubAddress: string, send: Send) {
   const bound = await call(settlement, 'queryInferenceStorage', []);
   const storage = new Contract(bound, loadAbi('QueryInferenceStorage'));
   return {
+    storage: String(bound),
     checkBinding: async () => {
       if (await call(hub, 'getContractAddress', ['QueryInferenceSettlement']) !== address) {
         throw new SettlementChanged('Active settlement changed');
@@ -72,17 +73,18 @@ export async function settlementReader(hubAddress: string, read: Read, reference
     if (header.hash !== hash) throw changed();
     return true;
   };
+  // A miss is local to this endpoint. Let the RPC client try every provider
+  // before abandoning this anchor. What an endpoint answers for a number needs
+  // matching headers there both before and after.
+  const onThisChain = async <T>(provider: JsonRpcProvider, ask: () => Promise<T | null>): Promise<T | null> => {
+    if (!await canonical(provider)) return null;
+    const value = await ask();
+    return await canonical(provider) ? value : null;
+  };
   const skipMissing = { isEmptyResult: (value: unknown) => value == null };
-  const ledger = await resolveLedger(hubAddress, async (label, tx) => {
+  const { storage, budgetLeft, budgetUsed, nonceWord } = await resolveLedger(hubAddress, async (label, tx) => {
     const result = await read<string | null>(label, async provider => {
-      // A miss is local to this endpoint. Let the RPC client try every provider
-      // before abandoning this anchor. Numbered calls require matching headers
-      // on the serving endpoint both before and after the call.
-      if (reference === 'number') {
-        if (!await canonical(provider)) return null;
-        const value = await provider.send('eth_call', [tx, height]);
-        return await canonical(provider) ? value : null;
-      }
+      if (reference === 'number') return onThisChain(provider, () => provider.send('eth_call', [tx, height]));
       try {
         return await provider.send('eth_call', [tx, { blockHash: hash, requireCanonical: true }]);
       } catch (error) {
@@ -97,7 +99,17 @@ export async function settlementReader(hubAddress: string, read: Read, reference
     return result;
   });
   return {
-    ...ledger,
+    anchor: { number: tip.number, hash, storage },
+    budgetLeft,
+    budgetUsed,
+    nonceWord,
+    async follows(earlier) {
+      if (earlier.storage !== storage || earlier.number > tip.number) return false;
+      if (earlier.number === tip.number) return earlier.hash === hash;
+      const header = await read<{ hash?: string } | null>('queryInferenceSettlement.verifyCanonical', provider =>
+        onThisChain(provider, () => provider.send('eth_getBlockByNumber', [toQuantity(earlier.number), false])), skipMissing);
+      return header?.hash === earlier.hash;
+    },
     async verifyCanonical() {
       const confirmed = await read('queryInferenceSettlement.verifyCanonical',
         async provider => await canonical(provider) ? true : null, skipMissing);
@@ -121,6 +133,7 @@ async function openView(open: () => Promise<SettlementView>): Promise<Settlement
   };
   const view = await classified(open)();
   return {
+    ...(view.anchor && view.follows ? { anchor: view.anchor, follows: classified(earlier => view.follows!(earlier)) } : {}),
     budgetLeft: classified((...args) => view.budgetLeft(...args)),
     budgetUsed: classified((...args) => view.budgetUsed(...args)),
     nonceWord: classified((...args) => view.nonceWord(...args)),

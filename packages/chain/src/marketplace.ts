@@ -688,9 +688,23 @@ export function receiptBatchFaultOf(
 
 export type SettlementReference = 'hash' | 'number';
 
+/** A block the settlement was read at, and the storage contract it was read from. */
+export interface SettlementAnchor {
+  readonly number: number;
+  readonly hash: string;
+  readonly storage: string;
+}
+
 /** Every read belongs to one anchored block. Confirm the anchor before using the result. */
 export type SettlementView = Pick<MarketplaceChain, 'budgetLeft' | 'nonceWord' | 'budgetUsed'> & {
   verifyCanonical(): Promise<void>;
+  /** The block it reads at. Nothing read from a view without one says anything of a later view. */
+  readonly anchor?: SettlementAnchor;
+  /**
+   * Whether its block is `earlier`, or comes after it on the same chain, with the same storage: a nonce used there is
+   * used here too. `false` also where no endpoint has both blocks.
+   */
+  follows?(earlier: SettlementAnchor): Promise<boolean>;
 };
 
 export class SettlementChanged extends Error {}
