@@ -44,7 +44,7 @@ const HEAD = 51_689_638;
 
 /** What a refusal for depth ends with, and one for width does not. */
 const TOO_OLD_ADVICE = ' (if none of your endpoints serves blocks this old, '
-  + 'add one with the full log history to chain.rpcUrls)';
+  + 'add one with the full log history to rpcUrls, which is chain.rpcUrls in a node\'s config.json)';
 
 /** Alchemy's result-size refusal: it states a 2K span beside a log-count cap. */
 const ALCHEMY_RESPONSE_SIZE = 'Log response size exceeded. You can make eth_getLogs requests with up to a 2K '

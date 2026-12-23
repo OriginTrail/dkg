@@ -282,6 +282,15 @@ describe('bounded snapshot client failover', () => {
     expect(send).toHaveBeenCalledTimes(2);
   });
 
+  it('accepts a request over as many blocks as the default allows', async () => {
+    const send = vi.fn().mockResolvedValue(response());
+    const client = createAuthorityIndexSnapshotClient({ config, request: send });
+    const widest = { ...request, maxThroughBlockNumber: request.minThroughBlockNumber + 10_000 };
+    await expect(client.fetchSnapshot(widest)).resolves.toEqual(snapshot);
+    expect(send).toHaveBeenCalledOnce();
+    expect(decode(send.mock.calls[0][1]).request).toEqual(widest);
+  });
+
   it('rejects caller scope/bounds errors before transport', async () => {
     const send = vi.fn();
     const client = createAuthorityIndexSnapshotClient({ config, request: send });

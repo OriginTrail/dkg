@@ -12,6 +12,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { EVMChainAdapter } from '../src/evm-adapter.js';
 import { loadAbi } from '../src/evm-adapter-abi.js';
+import { RPC_READ_STALL_TIMEOUT_MS } from '../src/evm-adapter-constants.js';
 import {
   BASE_SPAN_CAP_REFUSAL,
   baseDefaultRpcSet,
@@ -87,7 +88,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('queryEventLogsPage on the default Base RPC set', () => {
+describe('queryEventLogsPage on the former default Base RPC set', () => {
   it('skips the depth-limited backups after one request each and fits the page to the primary', async () => {
     vi.spyOn(console, 'log').mockImplementation(() => {});
     const set = baseDefaultRpcSet({ head: () => HEAD, logs: () => LOGS });
@@ -261,6 +262,38 @@ describe('queryEventLogsPage on the last page of a scan', () => {
 
     await expect(read()).rejects.toThrow('request limit reached');
     expect(other.requests).toEqual([{ method: 'eth_blockNumber' }]);
+  });
+
+  it('goes on to the next endpoint when one never says how far it is', async () => {
+    vi.useFakeTimers();
+    const newest = fakeLogRpc({ url: 'https://newest.example', head: () => HEAD, refuse: () => REFUSED });
+    const hung = fakeLogRpc({
+      url: 'https://hung.example', head: () => HEAD, logs: () => LOGS, delayHead: () => new Promise(() => {}),
+    });
+    const caughtUp = fakeLogRpc({ url: 'https://caught-up.example', head: () => HEAD, logs: () => LOGS });
+    const adapter = makeAdapter([newest.provider, hung.provider, caughtUp.provider]);
+    const storage = new ethers.Contract(CG_STORAGE, cgInterface, newest.provider);
+
+    const pending = adapter.queryEventLogsPage(
+      storage, storage.filters.ContextGraphCreated(), lo, HEAD,
+      [
+        { provider: newest.provider, backendHead: HEAD },
+        { provider: hung.provider, backendHead: HEAD - 1 },
+        { provider: caughtUp.provider, backendHead: HEAD - 2 },
+      ],
+      new Map(), 'test page',
+    );
+    await vi.advanceTimersByTimeAsync(RPC_READ_STALL_TIMEOUT_MS - 1_000);
+    expect(hung.requests).toEqual([{ method: 'eth_blockNumber' }]);
+    expect(caughtUp.requests).toEqual([]);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(caughtUp.logRanges()).toEqual([[lo, HEAD]]);
+    const page = await pending;
+
+    expect(page.provider).toBe(caughtUp.provider);
+    expect(ids(page.logs)).toEqual([7n, 8n]);
+    expect(newest.logRanges()).toEqual([[lo, HEAD]]);
+    expect(hung.logRanges()).toEqual([]);
   });
 
   it('leaves the others alone while the newest one serves the page', async () => {

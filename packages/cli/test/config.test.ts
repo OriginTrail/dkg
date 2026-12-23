@@ -1722,7 +1722,7 @@ describe('resolveChainConfig (field-level merge)', () => {
     const LOCAL = 'http://127.0.0.1:8545';
 
     it.each([
-      // Nobody chose an exact copy, so the node follows its network.
+      // An exact copy may be one that nobody chose, so the node follows its network.
       ['an exact copy', 'mainnet-base', { rpcUrls: BASE }, BASE_NOW],
       ['an exact copy on the testnet', 'testnet', { rpcUrls: BASE_SEPOLIA }, BASE_SEPOLIA_NOW],
       ['an exact copy beside a private endpoint', 'mainnet-base', { rpcUrl: PRIVATE, rpcUrls: BASE }, BASE_NOW],

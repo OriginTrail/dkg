@@ -59,6 +59,8 @@ export interface FakeLogRpcOptions {
   readonly refuseChainId?: () => FakeLogRpcRefusal | undefined;
   /** Delay before answering an eth_getLogs, for deadline tests. */
   readonly delay?: (request: FakeLogRpcRequest) => Promise<void>;
+  /** Delay before answering an eth_blockNumber, for deadline tests. */
+  readonly delayHead?: () => Promise<void>;
 }
 
 export interface FakeLogRpc {
@@ -142,6 +144,7 @@ export function fakeLogRpc(options: FakeLogRpcOptions): FakeLogRpc {
     }
     if (payload.method === 'eth_blockNumber') {
       requests.push({ method: payload.method });
+      await options.delayHead?.();
       return ok(hex(head));
     }
     if (payload.method !== 'eth_getLogs') {
@@ -238,9 +241,11 @@ export const POCKET_SPAN_CAP_REFUSAL = {
 } as const;
 
 /**
- * The default Base mainnet RPC set (`network/mainnet-base.json`), modelled on
- * the 2026-09-23 probes. `recentBlocks` is how far behind head the two backups
- * still serve.
+ * The default Base mainnet RPC sets, modelled on the 2026-09-23 probes and, for
+ * Tenderly, the one of 2026-12-23. Today's (`network/mainnet-base.json`) is
+ * primary, publicnode, tenderly. The one before it, which nodes can still have
+ * in their config, is primary, publicnode, drpc. `recentBlocks` is how far
+ * behind head publicnode and dRPC still serve; Tenderly serves any depth.
  */
 export function baseDefaultRpcSet(options: {
   head: () => number;
@@ -270,5 +275,11 @@ export function baseDefaultRpcSet(options: {
     logs: options.logs,
     refuse: ({ fromBlock, head }) => (tooOld(fromBlock, head) ? DRPC_FREE_PLAN_REFUSAL : undefined),
   });
-  return { primary, publicnode, drpc };
+  const tenderly = fakeLogRpc({
+    url: 'https://base.gateway.tenderly.co',
+    head: options.head,
+    logs: options.logs,
+    refuse: ({ fromBlock, toBlock }) => (toBlock - fromBlock + 1 > 10_000 ? TENDERLY_SPAN_CAP_REFUSAL : undefined),
+  });
+  return { primary, publicnode, tenderly, drpc };
 }

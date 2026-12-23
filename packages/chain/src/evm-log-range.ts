@@ -78,9 +78,9 @@ export class EvmLogRangeUnavailableError extends Error {
   }
 }
 
-/** Ends a refusal for depth. The setting is the one in the node's config.json. */
+/** Ends a refusal for depth: for the operator who reads it in the node's log, and for users of this package. */
 const TOO_OLD_ADVICE = ' (if none of your endpoints serves blocks this old, '
-  + 'add one with the full log history to chain.rpcUrls)';
+  + 'add one with the full log history to rpcUrls, which is chain.rpcUrls in a node\'s config.json)';
 
 /** A block count as providers print it: `2000`, `2,000`, `10_000` or `2K`. */
 const BLOCK_COUNT = String.raw`(\d{1,3}(?:[,_]\d{3})+|\d+)(?:\s?(k)\b)?`;

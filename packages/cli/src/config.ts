@@ -6,7 +6,7 @@ import { resolveAsyncLiftRetryTuning, type AsyncLiftRetryTuning, type SharedMemo
 import { join, dirname, basename } from 'node:path';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { configFileSources, parseConfigText } from './config-file-source.js';
+import { configFileSources, parseConfigText, savedRpcUrls } from './config-file-source.js';
 import { inConfigSaveTurn, newConfigAccess, withAccess } from './config-saves.js';
 import type { DKGAgentConfig, SyncAdmissionConfig, SyncContextGraphPriorityConfig } from '@origintrail-official/dkg-agent';
 // The config loader must stay off the agent package ROOT at runtime: that entry
@@ -54,7 +54,6 @@ import {
   type ApprovalPolicy, type ChainSignerSettings,
   type RpcRequestGovernorPolicyInput,
 } from '@origintrail-official/dkg-chain';
-import { savedRpcUrls } from './former-default-rpc-urls.js';
 import { runtimeAssetRoots } from './runtime-assets.js';
 import type { SemanticRuntimeNodeSettings } from './semantic-runtime-node-settings.js';
 
