@@ -4,7 +4,9 @@ import {
   GRAPH_KA_CONTENT_SCOPE_VERSION, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri, MemoryLayer, validateSubGraphName
 } from '@origintrail-official/dkg-core/verification';
 import { assertSafeIri } from '@origintrail-official/dkg-core/sparql-safe';
-import { rdfLiteralBody } from '@origintrail-official/dkg-rdf-utils';
+import type { GraphKnowledgeAssetAccessPolicy } from '@origintrail-official/dkg-core';
+import { XSD_STRING_DATATYPE, parseRdfLiteralTerm, rdfLiteralBody } from '@origintrail-official/dkg-rdf-utils';
+import { resolveGraphPublishAccess } from './graph-publish-envelope.js';
 const DKG = 'http://dkg.io/ontology/';
 
 export interface ConfirmedGraphKnowledgeAssetMetadataEnvelope {
@@ -81,6 +83,47 @@ export function parseConfirmedGraphKnowledgeAssetMetadataEnvelope(
 ): ConfirmedGraphKnowledgeAssetMetadataRead {
   const parsed = parseGraphKnowledgeAssetMetadataEnvelope(rows, input);
   return parsed.state === 'tentative' ? { state: 'invalid' } : parsed;
+}
+
+/** The access policy and peer list stored beside an envelope. */
+export type GraphKnowledgeAssetStoredAccess =
+  /** Neither a policy nor peers: metadata from before policies were stored per asset. */
+  | { readonly state: 'absent' }
+  | {
+      readonly state: 'coherent';
+      readonly accessPolicy: GraphKnowledgeAssetAccessPolicy;
+      readonly allowedPeers: readonly string[];
+    }
+  | { readonly state: 'invalid' };
+
+/**
+ * Decode the stored access rows with the rule that admitted them on the wire.
+ * This decides nothing about the envelope, whose consumers accept what they did
+ * before. It needs every stored row: the envelope projection above has no
+ * access predicates, so its rows always read as `absent`.
+ */
+export function parseGraphKnowledgeAssetStoredAccess(
+  rows: readonly Pick<Quad, 'predicate' | 'object'>[],
+): GraphKnowledgeAssetStoredAccess {
+  const objects = metadataObjectsByPredicate(rows);
+  const policies = objects.get(`${DKG}accessPolicy`) ?? [];
+  const peers = objects.get(`${DKG}allowedPeer`) ?? [];
+  if (policies.length === 0 && peers.length === 0) return { state: 'absent' };
+  const allowedPeers = peers.map(rdfStringValue);
+  if (policies.length !== 1 || !allowedPeers.every(peer => peer !== undefined)) return { state: 'invalid' };
+  const access = resolveGraphPublishAccess(rdfStringValue(policies[0]!), allowedPeers);
+  // Readers match a peer id as stored, so one that needs trimming names nobody.
+  return access?.allowedPeers.every((peer, index) => peer === allowedPeers[index])
+    ? { state: 'coherent', ...access }
+    : { state: 'invalid' };
+}
+
+/** The value of an RDF string literal, plain or typed as one; `undefined` for any other term. */
+function rdfStringValue(term: string): string | undefined {
+  const literal = parseRdfLiteralTerm(term);
+  return literal?.kind === 'plain' || (literal?.kind === 'typed' && literal.datatype === XSD_STRING_DATATYPE)
+    ? literal.value
+    : undefined;
 }
 
 export type GraphKnowledgeAssetMetadataRead = ConfirmedGraphKnowledgeAssetMetadataRead

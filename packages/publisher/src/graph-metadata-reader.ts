@@ -2,7 +2,8 @@ import { assertSafeGraphIriForSparql } from './metadata-iri.js';
 // SPDX-License-Identifier: Apache-2.0
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import { parseConfirmedGraphKnowledgeAssetMetadataEnvelope, parseGraphKnowledgeAssetMetadataEnvelope,
-  type ConfirmedGraphKnowledgeAssetMetadataRead, type GraphKnowledgeAssetMetadataRead,
+  parseGraphKnowledgeAssetStoredAccess, type ConfirmedGraphKnowledgeAssetMetadataRead,
+  type GraphKnowledgeAssetMetadataRead, type GraphKnowledgeAssetStoredAccess,
 } from './graph-metadata-envelope.js';
 
 async function readGraphKnowledgeAssetMetadataRows(
@@ -32,6 +33,12 @@ async function readGraphKnowledgeAssetMetadataRows(
   }));
 }
 
+/** A stored read also tells the access state of the same rows; an envelope is confirmed whatever that is. */
+export type StoredConfirmedGraphKnowledgeAssetMetadataRead =
+  | Exclude<ConfirmedGraphKnowledgeAssetMetadataRead, { state: 'confirmed' }>
+  | (Extract<ConfirmedGraphKnowledgeAssetMetadataRead, { state: 'confirmed' }>
+    & { access: GraphKnowledgeAssetStoredAccess });
+
 /**
  * Read the immutable subset needed to recognize an exact, already-confirmed
  * graph-scoped Verifiable Memory assertion after its mutable workspace head has been lost.
@@ -40,9 +47,10 @@ async function readGraphKnowledgeAssetMetadataRows(
 export async function readConfirmedGraphKnowledgeAssetMetadataEnvelope(
   store: TripleStore,
   input: { contextGraphId: string; ual: string },
-): Promise<ConfirmedGraphKnowledgeAssetMetadataRead> {
+): Promise<StoredConfirmedGraphKnowledgeAssetMetadataRead> {
   const rows = await readGraphKnowledgeAssetMetadataRows(store, input.contextGraphId, input.ual);
-  return parseConfirmedGraphKnowledgeAssetMetadataEnvelope(rows, input);
+  const parsed = parseConfirmedGraphKnowledgeAssetMetadataEnvelope(rows, input);
+  return parsed.state === 'confirmed' ? { ...parsed, access: parseGraphKnowledgeAssetStoredAccess(rows) } : parsed;
 }
 
 /** Preserve valid tentative state for consumers which do not require confirmation. */

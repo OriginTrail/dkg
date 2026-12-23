@@ -47,6 +47,12 @@ export {
   type PublicFinalizedMaterializationVersionSnapshot,
 } from './public-finalized-materialization-authority.js';
 export {
+  resolveKnowledgeAssetVersionCurrency,
+  type KnowledgeAssetVersionBlockFloor,
+  type KnowledgeAssetVersionCurrency,
+  type KnowledgeAssetVersionCurrencyRequest,
+} from './knowledge-asset-version-currency.js';
+export {
   CONTROL_EIP1271_ATTEMPT_TIMEOUT_MS_V1,
   CONTROL_EIP1271_CALL_FROM_V1,
   CONTROL_EIP1271_ENDPOINT_ATTEMPT_POLICY_V1,
