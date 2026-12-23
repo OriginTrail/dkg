@@ -86,7 +86,7 @@
     "packages/mcp-dkg": {
       "entry": [
         "scripts/smoke-*.mjs",
-        "scripts/mcp-registry/{render,smoke,receive-check,promoted}.mjs"
+        "scripts/mcp-registry/{render,smoke,receive-check,promoted,publish}.mjs"
       ]
     }
   }

@@ -87,6 +87,12 @@ describe('publish preflight', () => {
     expect(() => assertRenderedFor(stale, '99.1.2')).toThrow(/not rendered/);
   });
 
+  it('rejects a listing where only a non-npm package version differs', () => {
+    const listing = renderServerJson(serverJson, '99.1.2');
+    const mixed = { ...listing, packages: [...listing.packages, { registryType: 'oci', identifier: 'example/image', version: '99.1.1' }] };
+    expect(() => assertRenderedFor(mixed, '99.1.2')).toThrow(/not rendered/);
+  });
+
   it('requires the npm "latest" dist-tag to point at the release', () => {
     const target = { identifier: 'pkg', version: '10.2.4', spec: 'pkg@10.2.4' };
     expect(() => assertPromoted({ latest: '10.2.4', canary: '10.2.4' }, target)).not.toThrow();
@@ -97,6 +103,8 @@ describe('publish preflight', () => {
 
 const RECEIVE_CHECK = fileURLToPath(new URL('../scripts/mcp-registry/receive-check.mjs', import.meta.url));
 const PROMOTED = fileURLToPath(new URL('../scripts/mcp-registry/promoted.mjs', import.meta.url));
+const PUBLISH = fileURLToPath(new URL('../scripts/mcp-registry/publish.mjs', import.meta.url));
+const RECORDING_PUBLISHER = fileURLToPath(new URL('./fixtures/mcp-registry/recording-publisher.mjs', import.meta.url));
 const scratch = mkdtempSync(join(tmpdir(), 'dkg-mcp-registry-'));
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 const writeListing = (name: string, listing: object) => {
@@ -151,7 +159,7 @@ describe('receive-check.mjs', () => {
   });
 });
 
-describe('promoted.mjs', () => {
+describe('npm promotion', () => {
   // A stub npm registry that records the requested path and serves the
   // dist-tags given for the test.
   const requested: string[] = [];
@@ -162,14 +170,24 @@ describe('promoted.mjs', () => {
     res.end(JSON.stringify(tags));
   });
   const listingFile = writeListing('promoted.json', renderServerJson(serverJson, '10.2.4'));
-  const promoted = async (distTags: Record<string, string>) => {
+  const serve = async (distTags: Record<string, string>) => {
     tags = distTags;
     requested.length = 0;
     if (!registry.listening) await new Promise<void>((ready) => registry.listen(0, '127.0.0.1', ready));
     const { port } = registry.address() as AddressInfo;
-    return finished(spawn(process.execPath, [PROMOTED, listingFile], {
-      env: { ...process.env, npm_config_registry: `http://127.0.0.1:${port}/` },
+    return { ...process.env, npm_config_registry: `http://127.0.0.1:${port}/` };
+  };
+  const promoted = async (distTags: Record<string, string>) =>
+    finished(spawn(process.execPath, [PROMOTED, listingFile], { env: await serve(distTags) }));
+  // Runs publish.mjs with a stand-in publisher and returns the calls it got.
+  const publish = async (distTags: Record<string, string>, exitCode = 0) => {
+    const calls = join(scratch, 'publisher-calls.jsonl');
+    writeFileSync(calls, '');
+    const run = await finished(spawn(process.execPath, [PUBLISH, listingFile, process.execPath, RECORDING_PUBLISHER], {
+      env: { ...(await serve(distTags)), CALLS: calls, EXIT_CODE: String(exitCode) },
     }));
+    const lines = readFileSync(calls, 'utf8').split('\n').filter(Boolean);
+    return { ...run, calls: lines.map((line) => JSON.parse(line) as string[]) };
   };
   afterAll(() => registry.close());
   const expectedPath = `/-/package/${packageJson.name.replace('/', '%2F')}/dist-tags`;
@@ -186,6 +204,26 @@ describe('promoted.mjs', () => {
     expect(run.status).not.toBe(0);
     expect(run.stderr).toMatch(/10\.2\.4 is not promoted: npm dist-tag "latest" is 10\.2\.3/);
     expect(requested).toEqual([expectedPath]);
+  });
+
+  it('publishes the listing once, without publisher retries, when it is on "latest"', async () => {
+    const run = await publish({ latest: '10.2.4' });
+    expect(run.stderr).toBe('');
+    expect(run.status).toBe(0);
+    expect(run.calls).toEqual([['publish', '--skip-existing', '--retry-timeout=0', listingFile]]);
+  });
+
+  it('never starts the publisher when "latest" has moved', async () => {
+    const run = await publish({ latest: '10.2.5' });
+    expect(run.status).not.toBe(0);
+    expect(run.stderr).toMatch(/not promoted/);
+    expect(run.calls).toEqual([]);
+  });
+
+  it('fails when the publisher fails, after one attempt', async () => {
+    const run = await publish({ latest: '10.2.4' }, 7);
+    expect(run.status).toBe(7);
+    expect(run.calls).toHaveLength(1);
   });
 });
 

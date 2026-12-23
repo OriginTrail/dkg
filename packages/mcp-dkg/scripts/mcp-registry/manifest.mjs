@@ -2,7 +2,6 @@
 // so the publish workflow can use them without installing anything from npm.
 // Types are checked JSDoc (tsconfig.typetest.json).
 import { createHash } from 'node:crypto';
-import { isDeepStrictEqual } from 'node:util';
 
 /**
  * @typedef {{ registryType: string, identifier: string, version?: string, [key: string]: unknown }} ListingPackage
@@ -54,19 +53,18 @@ export function releaseTarget(listing) {
 }
 
 /**
- * Read-only check that `listing` is exactly what renderServerJson produces
- * for `version`, so the rule for which fields carry the release lives only
- * in renderServerJson. Returns the release target.
+ * Read-only check that the listing version and every package version are
+ * `version`. Returns the release target.
  * @param {Listing} listing
  * @param {string} version
  * @returns {ReleaseTarget}
  */
 export function assertRenderedFor(listing, version) {
-  const expected = renderServerJson(listing, version);
-  if (!isDeepStrictEqual(listing, expected)) {
-    throw new Error(`listing is not rendered for ${version}: found version ${listing.version} and package versions ${(listing.packages ?? []).map((p) => p.version).join(', ')}`);
+  const packageVersions = (listing.packages ?? []).map((p) => p.version);
+  if (listing.version !== version || packageVersions.some((v) => v !== version)) {
+    throw new Error(`listing is not rendered for ${version}: found version ${listing.version} and package versions ${packageVersions.join(', ')}`);
   }
-  return releaseTarget(expected);
+  return releaseTarget(listing);
 }
 
 /**

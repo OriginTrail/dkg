@@ -14,9 +14,9 @@
 #
 # - validate: renders the listing once from the checked-out server.json and
 #   the version (render.mjs writes it into every version field), validates
-#   it, and uploads it as an artifact with its SHA-256.
-# - publisher-probe (pull requests): checks that the pinned mcp-publisher
-#   still rejects a listing without a name, with the registry's diagnostic.
+#   it, and uploads it as an artifact with its SHA-256. On a pull request
+#   it also checks that the pinned mcp-publisher still rejects a listing
+#   without a name, with the registry's diagnostic.
 # - smoke: receives the artifact by ID and checks it is the validated file.
 #   On a pull request that is all (a rehearsal of the hand-off). On a release
 #   run it then requires the version on npm "latest", waits for it on npm
@@ -25,7 +25,7 @@
 #   has no OIDC permission.
 # - publish (release runs, after smoke): receives the same artifact,
 #   validates it, signs in, checks npm "latest" again right before
-#   publishing (a rerun may come later) and publishes it. It installs
+#   publishing (a rerun may come later) and makes one attempt. It installs
 #   nothing and runs no npm code. It is the only job that can request the
 #   OIDC token, which it uses to sign in, so it needs no token or secret.
 name: Publish to MCP Registry
@@ -78,6 +78,29 @@ jobs:
       - name: Validate server.json
         run: ./mcp-publisher validate server.json
 
+      # Pull requests only: checks that the pinned publisher still reports
+      # errors. Requires a registry diagnostic at the name field, parsed from the
+      # registry's JSON response, so a file or network error can't pass as a
+      # rejection. mcp-publisher sends a missing name as an empty string.
+      - name: Check that a server.json without a name is rejected
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          jq 'del(.name)' server.json > "$RUNNER_TEMP/broken-server.json"
+          # The validate call is expected to fail: capture its exit code
+          # instead of letting `set -e` end the step.
+          status=0
+          output=$(./mcp-publisher validate "$RUNNER_TEMP/broken-server.json" 2>&1) || status=$?
+          echo "$output"
+          if [ "$status" -eq 0 ]; then
+            echo "mcp-publisher accepted a server.json without a name" >&2
+            exit 1
+          fi
+          if ! sed -n 's/^.*server returned status 422: //p' <<<"$output" | jq -e 'any(.errors[]; .location == "body.name")' > /dev/null; then
+            echo "mcp-publisher failed, but not with a registry diagnostic for the name field" >&2
+            exit 1
+          fi
+
       - name: Render and validate the listing
         id: render
         run: |
@@ -96,42 +119,6 @@ jobs:
           path: ${{ runner.temp }}/server.json
           retention-days: 30
           if-no-files-found: error
-
-  publisher-probe:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          persist-credentials: false
-
-      - uses: ./.github/actions/setup-mcp-publisher
-        with:
-          version: ${{ env.MCP_PUBLISHER_VERSION }}
-
-      # Requires a registry diagnostic at the name field, parsed from the
-      # registry's JSON response, so a file or network error can't pass as a
-      # rejection. mcp-publisher sends a missing name as an empty string.
-      - name: Check that a server.json without a name is rejected
-        run: |
-          set -euo pipefail
-          jq 'del(.name)' server.json > "$RUNNER_TEMP/broken-server.json"
-          # The validate call is expected to fail: capture its exit code
-          # instead of letting `set -e` end the step.
-          status=0
-          output=$(./mcp-publisher validate "$RUNNER_TEMP/broken-server.json" 2>&1) || status=$?
-          echo "$output"
-          if [ "$status" -eq 0 ]; then
-            echo "mcp-publisher accepted a server.json without a name" >&2
-            exit 1
-          fi
-          if ! sed -n 's/^.*server returned status 422: //p' <<<"$output" | jq -e 'any(.errors[]; .location == "body.name")' > /dev/null; then
-            echo "mcp-publisher failed, but not with a registry diagnostic for the name field" >&2
-            exit 1
-          fi
 
   smoke:
     needs: validate
@@ -155,6 +142,14 @@ jobs:
           artifact-id: ${{ needs.validate.outputs.listing-artifact-id }}
           sha256: ${{ needs.validate.outputs.listing-sha256 }}
           version: ${{ env.RELEASE_VERSION }}
+
+      # Reads the listing through the action's path output, as the release
+      # steps do, so a pull request catches a missing or wrong path.
+      - name: Check the received path is the validated listing
+        env:
+          EXPECTED_SHA256: ${{ needs.validate.outputs.listing-sha256 }}
+          LISTING: ${{ steps.listing.outputs.path }}
+        run: echo "$EXPECTED_SHA256  $LISTING" | sha256sum --check --strict
 
       # Pull requests stop here. The release phase follows.
       - uses: ./.github/actions/setup-mcp-publisher
@@ -204,16 +199,9 @@ jobs:
       - name: Sign in to the MCP Registry
         run: ./mcp-publisher login github-oidc
 
-      # npm "latest" is checked again in the same step, immediately before
-      # the one publish call, because this job can be rerun on its own later,
-      # after "latest" may have moved. If it has, nothing is published.
-      # --skip-existing makes a rerun succeed when this exact listing is
-      # already active (for example if the first run lost the response). A
-      # listing for this version with different content still fails.
+      # publish.mjs checks npm "latest" again, because this job can be rerun
+      # on its own later, and then makes a single publish attempt.
       - name: Check npm "latest" and publish
         env:
           LISTING: ${{ steps.listing.outputs.path }}
-        run: |
-          set -euo pipefail
-          node packages/mcp-dkg/scripts/mcp-registry/promoted.mjs "$LISTING"
-          ./mcp-publisher publish --skip-existing "$LISTING"
+        run: node packages/mcp-dkg/scripts/mcp-registry/publish.mjs "$LISTING" ./mcp-publisher
