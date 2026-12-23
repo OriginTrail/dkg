@@ -207,4 +207,44 @@ describe('POST /api/context-graph/register — effective publishPolicy resolutio
     expect(status).toBe(503);
     expect(json.error).toMatch(/not deployed on this Hub/);
   });
+
+  it('answers a retryable 503 while the chain does not say whether the name is registered', async () => {
+    const { status, json } = await runRegisterRouteCaptureOpts({ id: 'no-answer-cg' }, {
+      registerContextGraph: async () => {
+        throw Object.assign(new Error('Could not check on chain, so nothing was sent.'), {
+          code: 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE', reason: 'chain-name-binding-unavailable',
+        });
+      },
+    });
+    expect(status).toBe(503);
+    expect(json).toEqual({
+      error: 'Could not check on chain, so nothing was sent.',
+      code: 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE',
+      retryable: true,
+    });
+  });
+
+  it('answers 403 for a name that is on chain and not usable, never the 409 that clients read as registered', async () => {
+    const { status, json } = await runRegisterRouteCaptureOpts({ id: 'taken-cg' }, {
+      registerContextGraph: async () => {
+        throw Object.assign(new Error('Its name is on chain as 7.'), { code: 'CONTEXT_GRAPH_NAME_TAKEN' });
+      },
+    });
+    expect(status).toBe(403);
+    expect(json).toEqual({ error: 'Its name is on chain as 7.', code: 'CONTEXT_GRAPH_NAME_TAKEN' });
+  });
+
+  it('says that no transaction was sent when the same owner had registered the graph before', async () => {
+    const takenOver = await runRegisterRouteCaptureOpts({ id: 'twice-cg' }, {
+      registerContextGraph: async () => ({ onChainId: '7', alreadyOnChain: true }),
+    });
+    expect(takenOver.status).toBe(200);
+    expect(takenOver.json).toMatchObject({
+      registered: 'twice-cg', onChainId: '7', alreadyOnChain: true, hint: expect.stringMatching(/sent no transaction/),
+    });
+
+    const registered = await runRegisterRouteCaptureOpts({ id: 'first-cg' }, {});
+    expect(registered.json).not.toHaveProperty('alreadyOnChain');
+    expect(registered.json.hint).toMatch(/registered on-chain/);
+  });
 });

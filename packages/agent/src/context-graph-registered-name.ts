@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: Apache-2.0
+/**
+ * What the chain says about a context graph's name before it is registered.
+ *
+ * The contract accepts the same name again, for the full price. The graph then
+ * has two numbers, which cannot be undone, and no node can tell from the name
+ * which one is meant. So a registration is sent only for a name that is not on
+ * chain. When this owner registered it already, for example from another node,
+ * that number is used instead.
+ *
+ * Two nodes that register within the same few seconds can still both find the
+ * name free: only the contract could refuse the second one.
+ */
+import { hostOnlyRpcText, type ChainAdapter, type ContextGraphStorageEntry } from '@origintrail-official/dkg-chain';
+import { runBoundedOperation } from './bounded-operation.js';
+import { LOCAL_ACCESS_CURATED } from './dkg-agent-constants.js';
+import {
+  createContextGraphAuthorityError, type ContextGraphAuthorityUnavailableError,
+} from './internal/context-graph-authority/context-graph-authority.js';
+
+type NameLookupChain = Pick<ChainAdapter,
+  'resolveContextGraphIdByNameHash' | 'resolveContextGraphIdsByNameHashes' | 'readContextGraphStorageRange'>;
+
+/** The graph this node wants to register, and who may own its registration. */
+export interface ContextGraphNameClaim {
+  readonly contextGraphId: string;
+  /** The name as the registration commits it. */
+  readonly nameHash: string;
+  /** The local curator and the wallet that signs this node's registrations. */
+  readonly owners: readonly (string | undefined)[];
+  readonly accessPolicy: number;
+  /** How long each of the two chain reads may take. */
+  readonly timeoutMs: number;
+}
+
+/**
+ * The chain gave no answer, so nothing was sent and the same call can be
+ * repeated. The shared retryable code makes both publish lanes try again too.
+ */
+function registrationLookupError(contextGraphId: string, cause: unknown): ContextGraphAuthorityUnavailableError {
+  return Object.assign(createContextGraphAuthorityError(
+    `Could not check on chain whether context graph "${contextGraphId}" is registered, so nothing was sent. ` +
+    `Try again in a moment. Reason: ${hostOnlyRpcText(cause instanceof Error ? cause.message : String(cause))}`,
+    { reason: 'chain-name-binding-unavailable' },
+  ), { cause });
+}
+
+/**
+ * The name is on chain, but this node can't use that registration. The message
+ * avoids the phrase "already registered", which clients read as success.
+ */
+export class ContextGraphNameTakenError extends Error {
+  readonly code = 'CONTEXT_GRAPH_NAME_TAKEN';
+
+  constructor(contextGraphId: string, reason: string) {
+    super(
+      `Context graph "${contextGraphId}" was not registered and nothing was sent: ${reason} ` +
+      'Create the graph under another id.',
+    );
+    this.name = 'ContextGraphNameTakenError';
+  }
+}
+
+/** False for an adapter without a name lookup, whose registrations go out unchecked. */
+export function looksUpContextGraphNames(chain: NameLookupChain): boolean {
+  return typeof chain.resolveContextGraphIdsByNameHashes === 'function'
+    || typeof chain.resolveContextGraphIdByNameHash === 'function';
+}
+
+/**
+ * The number the chain has for a name now, or `null` for a name that is not on
+ * chain or an adapter without a name lookup. The batch lookup is preferred: the
+ * one for a single name may repeat a "not on chain" up to 30 seconds old.
+ */
+async function lookUpContextGraphName(
+  chain: NameLookupChain,
+  nameHash: string,
+  signal: AbortSignal,
+): Promise<bigint | null> {
+  if (typeof chain.resolveContextGraphIdsByNameHashes === 'function') {
+    const onChainId = (await chain.resolveContextGraphIdsByNameHashes([nameHash], { signal })).get(nameHash);
+    if (onChainId === undefined) throw new Error('the lookup left the name out of its answer');
+    return onChainId;
+  }
+  return await chain.resolveContextGraphIdByNameHash?.(nameHash, { signal }) ?? null;
+}
+
+/**
+ * The entry of this owner's own registration of the name, or `null` when the
+ * name is free. Anything else throws.
+ */
+export async function findOwnContextGraphRegistration(
+  chain: NameLookupChain,
+  claim: ContextGraphNameClaim,
+): Promise<ContextGraphStorageEntry | null> {
+  let onChainId: bigint | null;
+  try {
+    onChainId = await runBoundedOperation(
+      (signal) => lookUpContextGraphName(chain, claim.nameHash, signal),
+      { label: 'the name lookup', timeoutMs: claim.timeoutMs },
+    );
+  } catch (error) {
+    if (error instanceof Error && error.message.includes(`ambiguous ${claim.nameHash}`)) {
+      throw new ContextGraphNameTakenError(
+        claim.contextGraphId,
+        'its name has more than one number on chain, and the name does not tell which one to use.',
+      );
+    }
+    throw registrationLookupError(claim.contextGraphId, error);
+  }
+  return onChainId === null ? null : readOwnContextGraphRegistration(chain, claim, onChainId);
+}
+
+/** The entry of `onChainId`, once it is this owner's live registration with the graph's access policy. */
+export async function readOwnContextGraphRegistration(
+  chain: NameLookupChain,
+  claim: ContextGraphNameClaim,
+  onChainId: bigint,
+): Promise<ContextGraphStorageEntry> {
+  const { contextGraphId, owners, accessPolicy } = claim;
+  if (typeof chain.readContextGraphStorageRange !== 'function') {
+    throw new ContextGraphNameTakenError(
+      contextGraphId,
+      `its name is on chain as ${onChainId}, and this chain adapter cannot read who owns that registration.`,
+    );
+  }
+  let entry: ContextGraphStorageEntry | undefined;
+  try {
+    const range = await runBoundedOperation(
+      (signal) => chain.readContextGraphStorageRange!({ fromId: onChainId, maxIds: 1, signal }),
+      { label: `the read of registration ${onChainId}`, timeoutMs: claim.timeoutMs },
+    );
+    entry = range.entries.find((candidate) => candidate.contextGraphId === onChainId.toString());
+    if (entry === undefined) {
+      throw new Error(`its registration ${onChainId} cannot be read yet at block ${range.anchorBlockNumber}`);
+    }
+  } catch (error) {
+    throw registrationLookupError(contextGraphId, error);
+  }
+  if (entry.nameHash !== null && entry.nameHash !== claim.nameHash) {
+    throw new ContextGraphNameTakenError(
+      contextGraphId,
+      `this node holds ${onChainId} as its number, and that is the registration of another name.`,
+    );
+  }
+  const owner = entry.owner.toLowerCase();
+  if (!owners.some((address) => address?.toLowerCase() === owner)) {
+    throw new ContextGraphNameTakenError(
+      contextGraphId,
+      `its name is on chain as ${onChainId}, registered by ${entry.owner}. That is neither the graph's local ` +
+      'curator nor the wallet this node registers with.',
+    );
+  }
+  if (!entry.active) {
+    throw new ContextGraphNameTakenError(
+      contextGraphId,
+      `its registration ${onChainId} is not active any more.`,
+    );
+  }
+  if (entry.accessPolicy !== accessPolicy) {
+    const policyName = (policy: number) => (policy === LOCAL_ACCESS_CURATED ? 'private' : 'public');
+    throw new ContextGraphNameTakenError(
+      contextGraphId,
+      `its registration ${onChainId} is ${policyName(entry.accessPolicy)}, the graph on this node is ` +
+      `${policyName(accessPolicy)}, and the access policy of a registration cannot change.`,
+    );
+  }
+  return entry;
+}
+
+/** For the log: what a registration that was on chain before keeps of its own settings. */
+export function tookOverRegistration(own: ContextGraphStorageEntry, publishPolicy: number): string {
+  return 'was on chain before, so no transaction was sent' + (own.publishPolicy === publishPolicy
+    ? ''
+    : ` (it keeps its publish policy ${own.publishPolicy}; this call asked for ${publishPolicy})`);
+}

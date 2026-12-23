@@ -1442,6 +1442,8 @@ export class ApiClient {
   }): Promise<{
     registered: string;
     onChainId: string;
+    /** Nothing was sent: the same owner had registered it before. */
+    alreadyOnChain?: true;
     hint?: string;
   }> {
     return this.post('/api/context-graph/register', {

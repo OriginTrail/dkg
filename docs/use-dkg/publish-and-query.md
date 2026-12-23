@@ -41,7 +41,7 @@ dkg ka history atlas -c "$CG"
 dkg ka publish atlas -c "$CG"
 ```
 
-The supported per-KA publish path can register the Context Graph on first publication; that registration also needs gas and a [100 TRAC deposit](funding.md#context-graph-registration-deposit). Explicit registration remains available with `dkg context-graph register`. It is not required for the private draft tutorial.
+The supported per-KA publish path can register the Context Graph on first publication; that registration also needs gas and a [100 TRAC deposit](funding.md#context-graph-registration-deposit). Explicit registration remains available with `dkg context-graph register`. It is not required for the private draft tutorial. Both ways look the name up on chain first. If the same owner registered the graph from another node, that registration is used and no second deposit is paid.
 
 Inspect the returned UAL, transaction result, and lifecycle state. A partial result or a transaction awaiting local reconciliation is not a completed workflow. Retrieve the published content from the VM view and check it against the intended version before reporting success.
 

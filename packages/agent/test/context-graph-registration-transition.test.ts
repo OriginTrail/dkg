@@ -99,11 +99,13 @@ async function fixture(id: string): Promise<{
 }
 
 describe('Context Graph registration durability transition', () => {
-  it('does not scan historical name bindings for a fresh local-first registration', async () => {
+  it('looks a fresh local-first name up once, before it sends the registration', async () => {
     const id = 'registration-fresh-local-first';
     const { agent, chain, ownerAddress } = await fixture(id);
     const resolveNameHash = vi.spyOn(chain, 'resolveContextGraphIdByNameHash');
+    const resolveNameHashes = vi.spyOn(chain, 'resolveContextGraphIdsByNameHashes');
     agent.registerContextGraphOnChain = vi.fn(async () => {
+      expect(resolveNameHashes).toHaveBeenCalledTimes(1);
       const duringRegistration = await agent.resolveContextGraphRegistrationBinding(id);
       expect(duringRegistration).toMatchObject({
         kind: 'unavailable',
@@ -114,6 +116,8 @@ describe('Context Graph registration durability transition', () => {
 
     await agent.registerContextGraph(id, { callerAgentAddress: ownerAddress });
 
+    expect(agent.registerContextGraphOnChain).toHaveBeenCalledTimes(1);
+    expect(resolveNameHashes).toHaveBeenCalledTimes(1);
     expect(resolveNameHash).not.toHaveBeenCalled();
   });
 
