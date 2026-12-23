@@ -1,0 +1,33 @@
+@prefix dct: <http://purl.org/dc/terms/> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+@prefix skill: <https://dkg.origintrail.io/skill#> .
+@prefix search: <https://dkg.network/search#> .
+@prefix cap: <urn:local:skill:> .
+@prefix task: <urn:example:projection:> .
+
+# These four capabilities are descriptive. The registered Programs and seller
+# signatures decide what is available at the current epoch.
+cap:invoice-items a skill:Skill ;
+  rdfs:label "Serbian invoice line items"@en ;
+  dct:description "Extract invoice line items, quantities, unit prices and the computed total from Serbian text."@en ;
+  search:task task:invoice ; search:languageTag "sr" ;
+  search:inputType <urn:format:pipe-delimited-text> ; search:outputType <urn:format:JSON> .
+cap:invoice-total a skill:Skill ;
+  rdfs:label "Invoice total in RSD"@en ;
+  dct:description "Read the stated total in Serbian dinars on the final line of an invoice."@en ;
+  search:task task:invoice ; search:languageTag "sr" ;
+  search:inputType <urn:format:text> ; search:outputType <urn:format:JSON> .
+cap:invoice-supplier a skill:Skill ;
+  rdfs:label "Supplier name"@en ;
+  dct:description "Read the name of the vendor from an invoice header."@en ;
+  search:task task:invoice ; search:languageTag "sr" ;
+  search:inputType <urn:format:text> ; search:outputType <urn:format:JSON> .
+cap:invoice-english a skill:Skill ;
+  rdfs:label "English invoice line items"@en ;
+  dct:description "Return line items from an English invoice as text."@en ;
+  search:task task:invoice ; search:languageTag "en" ;
+  search:inputType <urn:format:pipe-delimited-text> ; search:outputType <urn:format:JSON> .
+task:invoice skos:prefLabel "invoice processing"@en ;
+  skos:altLabel "bill extraction"@en ; skos:broader task:document-processing .
+task:document-processing skos:prefLabel "document processing"@en .

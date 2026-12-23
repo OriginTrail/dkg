@@ -1,0 +1,29 @@
+@prefix gc: <urn:dkg:gc:> .
+@prefix search: <https://dkg.network/search#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+# Buyer-local registration example. Publication alone grants no authority.
+<urn:example:mapping:marketplace-search:v1> a gc:InvocationMapping ;
+  gc:graphId "devnet-marketplace-search" ;
+  gc:operation <urn:example:operation:marketplace-search:v1> ;
+  gc:revision "1" ; gc:effectClass gc:External ; gc:inputMode gc:Named ;
+  search:profile <urn:example:search:strategy:hybrid:v1> ;
+  gc:template """[{"filters":{}}]""" ;
+  gc:input
+    [ gc:predicate search:text ; gc:path "/0/text" ; gc:codec xsd:string ; gc:required true ],
+    [ gc:predicate search:limit ; gc:path "/0/limit" ; gc:codec xsd:integer ; gc:required true ],
+    [ gc:predicate search:task ; gc:path "/0/filters/tasks" ; gc:codec gc:Iri ; gc:required false ; gc:repeated true ],
+    [ gc:predicate search:inputType ; gc:path "/0/filters/inputTypes" ; gc:codec gc:Iri ; gc:required false ; gc:repeated true ],
+    [ gc:predicate search:outputType ; gc:path "/0/filters/outputTypes" ; gc:codec gc:Iri ; gc:required false ; gc:repeated true ],
+    [ gc:predicate search:languageTag ; gc:path "/0/filters/languages" ; gc:codec xsd:string ; gc:required false ; gc:repeated true ],
+    [ gc:predicate search:serviceKind ; gc:path "/0/filters/serviceKinds" ; gc:codec xsd:string ; gc:required false ; gc:repeated true ],
+    [ gc:predicate search:sellerFilter ; gc:path "/0/filters/sellers" ; gc:codec gc:Iri ; gc:required false ; gc:repeated true ] ;
+  # The trusted host supplies /0/profile and finalizes the candidate pool first.
+  gc:rowsPath "/hits" ; gc:maxRows 20 ;
+  gc:result
+    [ gc:predicate search:offer ; gc:scope gc:Row ; gc:path "/offerIri" ; gc:codec gc:Iri ],
+    [ gc:predicate search:serviceId ; gc:scope gc:Row ; gc:path "/serviceId" ; gc:codec xsd:string ],
+    [ gc:predicate search:seller ; gc:scope gc:Row ; gc:path "/seller" ; gc:codec xsd:string ],
+    [ gc:predicate search:label ; gc:scope gc:Row ; gc:path "/label" ; gc:codec xsd:string ],
+    [ gc:predicate search:score ; gc:scope gc:Row ; gc:path "/score" ; gc:codec xsd:double ],
+    [ gc:predicate search:partial ; gc:scope gc:Root ; gc:path "/partial" ; gc:codec xsd:boolean ] .

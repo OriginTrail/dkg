@@ -40,6 +40,9 @@
 #                 Local snapshot-store watermarks (defaults: 256 MiB, 512 MiB,
 #                 and 1 GiB) so devnet keeps capacity admission without
 #                 requiring production-scale free disk.
+#   DEVNET_MANAGED_OXIGRAPH_ONLY=1
+#                 Use a separate persistent managed store for every node,
+#                 including 3-4, when testing restarts without Docker.
 #   DEVNET_ENABLE_SEMANTIC_RUNTIME=1
 #                 Enable the Wasm semantic runtime on each node
 #   DEVNET_SNAPSHOT_GC_FINALIZED_CLEANUP=1
@@ -673,7 +676,7 @@ create_node_config() {
   #             persists by dumping the complete store through one JS string and
   #             cannot restart a >=512 MiB devnet dataset.
   local store_block=""
-  if [ "$node_num" -ge 1 ] && [ "$node_num" -le 2 ]; then
+  if [ "${DEVNET_MANAGED_OXIGRAPH_ONLY:-0}" = 1 ] || { [ "$node_num" -ge 1 ] && [ "$node_num" -le 2 ]; }; then
     # The managed oxigraph-server defaults to port 7878; multiple nodes on one
     # host must pin DISTINCT ports or the second collides ("Address already in
     # use"). Give each node its own (7900 + node_num), clear of the Dockerized
@@ -1478,8 +1481,10 @@ cmd_start() {
   prepare_layout_versions
   start_hardhat
   deploy_contracts
-  start_blazegraph
-  start_oxigraph_servers
+  if [ "${DEVNET_MANAGED_OXIGRAPH_ONLY:-0}" != 1 ]; then
+    start_blazegraph
+    start_oxigraph_servers
+  fi
 
   # ── backend coverage summary + optional strict gate ───────────────────────
   # Nodes 1-2 run the daemon-managed `oxigraph-server` (the production default)
@@ -1493,6 +1498,10 @@ cmd_start() {
   local bg_state ox_extra
   if [ "$BLAZEGRAPH_AVAILABLE" = true ]; then bg_state="blazegraph"; else bg_state="oxigraph in-process (blazegraph Docker unavailable)"; fi
   if [ "$OXIGRAPH_SERVER_AVAILABLE" = true ]; then ox_extra="sparql-http → external Oxigraph"; else ox_extra="oxigraph-server managed fallback (external Docker unavailable)"; fi
+  if [ "${DEVNET_MANAGED_OXIGRAPH_ONLY:-0}" = 1 ]; then
+    bg_state="oxigraph-server managed"
+    ox_extra="$bg_state"
+  fi
   log "Store-backend matrix:  nodes 1-2: oxigraph-server (managed, no Docker)  |  nodes 3-4: $bg_state  |  nodes 5-6: $ox_extra"
   if [ "$BLAZEGRAPH_AVAILABLE" != true ] || [ "$OXIGRAPH_SERVER_AVAILABLE" != true ]; then
     if [ "${DEVNET_REQUIRE_ALL_BACKENDS:-0}" = "1" ]; then
@@ -1997,8 +2006,8 @@ cmd_start() {
     local api_port=$((API_PORT_BASE + i - 1))
     local role="edge"
     [ "$i" -le "$NUM_CORE_NODES" ] && role="core"
-    local store_label="oxigraph-worker"
-    if [ "$i" -ge 3 ] && [ "$i" -le 4 ]; then
+    local store_label="oxigraph-server"
+    if [ "${DEVNET_MANAGED_OXIGRAPH_ONLY:-0}" != 1 ] && [ "$i" -ge 3 ] && [ "$i" -le 4 ]; then
       [ "$BLAZEGRAPH_AVAILABLE" = true ] && store_label="blazegraph" || store_label="oxigraph"
     fi
     if [ "$i" -ge 5 ]; then
@@ -2033,8 +2042,10 @@ cmd_stop() {
   fi
   rm -f "$DEVNET_DIR/hardhat.pid"
 
-  stop_blazegraph
-  stop_oxigraph_servers
+  if [ "${DEVNET_MANAGED_OXIGRAPH_ONLY:-0}" != 1 ]; then
+    stop_blazegraph
+    stop_oxigraph_servers
+  fi
 
   # Port-sweep — kills processes still holding *this* devnet's ports after the
   # normal pidfile-based stop has run. Two modes:

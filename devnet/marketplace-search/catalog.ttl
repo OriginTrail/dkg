@@ -1,0 +1,27 @@
+@prefix search: <https://dkg.network/search#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+@prefix dct: <http://purl.org/dc/terms/> .
+@prefix ex: <urn:prototype:capability:> .
+@prefix task: <urn:prototype:task:> .
+
+# Synthetic local offerings. The harness signs their marketplace offers normally.
+ex:invoice rdfs:label "Serbian invoice extraction"@en ;
+ dct:description "Extract invoice line items, supplier names and totals into JSON."@en ;
+ search:task task:invoice ; search:languageTag "sr", "en" ;
+ search:inputType <urn:format:PDF> ; search:outputType <urn:format:JSON> .
+ex:document rdfs:label "General document processing"@en ;
+ dct:description "Classify and process business documents."@en ;
+ search:task <urn:example:projection:document-processing> ; search:languageTag "en" ;
+ search:inputType <urn:format:PDF> ; search:outputType <urn:format:JSON> .
+ex:invoice-english rdfs:label "Invoice extraction in English"@en ;
+ dct:description "Invoice line items and totals for English documents."@en ;
+ search:task task:invoice ; search:languageTag "en" ;
+ search:inputType <urn:format:PDF> ; search:outputType <urn:format:JSON> .
+ex:image rdfs:label "Image classification"@en ;
+ dct:description "Label objects in photographs."@en ;
+ search:task task:image ; search:languageTag "sr", "en" ;
+ search:inputType <urn:format:PNG> ; search:outputType <urn:format:JSON> .
+task:invoice skos:prefLabel "invoice processing"@en ; skos:altLabel "bill extraction"@en ; skos:broader <urn:example:projection:document-processing> .
+<urn:example:projection:document-processing> skos:prefLabel "document processing"@en .
+task:image skos:prefLabel "image classification"@en .
