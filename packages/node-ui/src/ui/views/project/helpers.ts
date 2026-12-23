@@ -98,11 +98,10 @@ export function entityAuthorUri(e: MemoryEntity): string | null {
 }
 
 /**
- * Resolve who performed a specific layer transition on an entity.
- * Prefers the per-transition predicate (`:createdBy` / `:promotedBy` /
- * `:publishedBy`) and falls back to the authoritative
- * `prov:wasAttributedTo` when the transition agent isn't set — which is
- * the case for entities promoted in bulk by a seed script.
+ * Who performed a specific layer transition, as stated on the entity itself
+ * (`:createdBy` / `:promotedBy` / `:publishedBy`), or null. Only seeded data
+ * states it. The entity's author is no substitute: another agent may have
+ * promoted or published it.
  */
 export function transitionAgentUri(
   e: MemoryEntity,
@@ -116,10 +115,7 @@ export function transitionAgentUri(
   for (const c of e.connections) {
     if (c.predicate === stepPred) return c.targetUri;
   }
-  // Fallback: whoever authored the entity is the best guess for this
-  // transition's actor until the live promote/publish flow starts
-  // writing its own attribution triples.
-  return entityAuthorUri(e);
+  return null;
 }
 
 /** Parse the matching timestamp if set; otherwise return null. */
