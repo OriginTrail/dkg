@@ -333,8 +333,8 @@ export class BuyerLedger {
     return this.calls.heldValue(budget);
   }
 
-  landedValue(epoch: number, budget: string): bigint {
-    return this.calls.landedValue(epoch, budget);
+  landedValue(budget: string): bigint {
+    return this.calls.landedValue(budget);
   }
 
   /** A call seen landed: out of the value its budget's calls may still cost, in memory. */

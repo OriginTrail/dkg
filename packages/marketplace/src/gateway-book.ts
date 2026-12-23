@@ -88,6 +88,8 @@ export class CallBook {
   private readonly unlanded = new Map<string, HeldReceipt>();
   /** subscription id and budget index => what its calls not seen landed may still cost. */
   private readonly held = new Map<string, BudgetExposure>();
+  /** subscription id and budget index => what its calls seen landed cost, by their checked receipts. */
+  private readonly landedValues = new Map<string, bigint>();
   /** The refused and open calls whose most value their key still reserves, by call id. */
   private readonly keyHolds = new Map<string, HeldReceipt>();
   /** Epoch and seller => the calls that seller refused or never answered in it. */
@@ -120,11 +122,13 @@ export class CallBook {
     return [...this.unlanded.values()].filter((r) => r.epoch === epoch);
   }
 
-  /** What a budget's calls of `epoch` seen landed cost, by their checked receipts. */
-  landedValue(epoch: number, budget: string): bigint {
-    return this.callsOf(epoch)
-      .filter((r) => isKept(r) && !this.unlanded.has(r.callId) && budgetOf(r) === budget)
-      .reduce((value, r) => value + exposureOf(r), 0n);
+  /** What a budget's calls seen landed cost, by their checked receipts; `budget` is its subscription id and index. */
+  landedValue(budget: string): bigint {
+    return this.landedValues.get(budget) ?? 0n;
+  }
+
+  private countLanded(r: HeldReceipt): void {
+    if (isKept(r)) this.landedValues.set(budgetOf(r), this.landedValue(budgetOf(r)) + exposureOf(r));
   }
 
   /** The refused and open calls of epochs before `epoch` whose key still reserves their most value. */
@@ -153,7 +157,7 @@ export class CallBook {
     } else if (this.unlanded.has(r.callId)) {
       this.unlanded.set(r.callId, r);
       this.updateExposure(budget, before, r);
-    }
+    } else if (!isKept(before)) this.countLanded(r); // Seen landed before its receipt was checked.
     if (isKept(r)) this.keyHolds.delete(r.callId);
     else if (!before || this.keyHolds.has(r.callId)) this.keyHolds.set(r.callId, r);
   }
@@ -165,6 +169,7 @@ export class CallBook {
     this.unlanded.delete(r.callId);
     const budget = budgetOf(kept);
     this.updateExposure(budget, kept, undefined);
+    this.countLanded(kept);
   }
 
   /**
@@ -198,6 +203,7 @@ export class CallBook {
     }
     this.byEpoch.delete(epoch);
     for (const key of this.held.keys()) if (key.startsWith(subscriptionId)) this.held.delete(key);
+    for (const key of this.landedValues.keys()) if (key.startsWith(subscriptionId)) this.landedValues.delete(key);
     for (const key of this.unsettled.keys()) if (key.startsWith(`${epoch}:`)) this.unsettled.delete(key);
     return released;
   }

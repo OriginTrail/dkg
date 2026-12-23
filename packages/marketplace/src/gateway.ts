@@ -534,21 +534,18 @@ export class Gateway {
     const route = picked.route;
     const maxUnits = c.shape.maxUnits;
     const maxValueWei = maxUnits * route.pricePerUnit;
-    const ceiling = (c.budget.value * SOFT_CEILING_PERCENT) / 100n;
-    let { used, held, landed } = await this.countsOf(c);
+    let { ceiling, used, held, landed } = await this.countsOf(c);
     // A call that landed since the gateway last looked is in both `used` and `held`. There can be one only when the
     // chain counts more than the calls seen landed: a budget that is really used up costs no look per refused call.
     if (used + held + maxValueWei > ceiling && held > 0n && used > landed) {
       try {
         await this.landedIn(c.times.epoch);
-        ({ used, held, landed } = await this.countsOf(c));
+        ({ ceiling, used, held, landed } = await this.countsOf(c));
       } catch (err) {
         this.deps.log?.(`[marketplace] could not look which calls landed: ${err instanceof Error ? err.message : String(err)}`);
         return fail(503, 'gateway_busy', 'the chain did not answer what the budget has left; try again shortly', { serviceId: c.serviceId },
           { 'Retry-After': String(BUSY_RETRY_AFTER_SECONDS) });
       }
-      // The balance may come from an endpoint a block behind the one that showed the calls landed.
-      if (used < landed) used = landed;
     }
     if (used + held + maxValueWei > ceiling) {
       const left = ceiling > used + held ? ceiling - used - held : 0n;
@@ -601,14 +598,19 @@ export class Gateway {
   }
 
   /**
-   * What counts against a call's budget: `used` on chain, and `held`, what its calls not seen landed may still cost;
-   * `landed` is what those seen landed cost. The ledger is read before the chain, so a call that lands or is seen
-   * landed in between counts twice at worst, never not at all.
+   * What counts against a call's budget, up to its `ceiling`: `used` on chain, and `held`, what its calls not seen
+   * landed may still cost; `landed` is what those seen landed cost. The ledger is read before the chain, so a call
+   * that lands or is seen landed in between counts twice at worst, never not at all.
    */
-  private async countsOf(c: BudgetCall<unknown>): Promise<{ used: bigint; held: bigint; landed: bigint }> {
+  private async countsOf(c: BudgetCall<unknown>): Promise<{ ceiling: bigint; used: bigint; held: bigint; landed: bigint }> {
     const held = this.ledger.heldValue(c.budgetKey);
-    const landed = this.ledger.landedValue(c.times.epoch, c.budgetKey);
-    return { used: c.budget.value - await this.deps.chain.budgetLeft(c.subscriptionId, c.budgetIndex), held, landed };
+    const landed = this.ledger.landedValue(c.budgetKey);
+    const left = await this.deps.chain.budgetLeft(c.subscriptionId, c.budgetIndex);
+    // Less used than the calls seen landed cost: the budget was topped up since the call read it, so its value is read
+    // again, or this balance comes from an endpoint a block behind the one that showed them landed: what they cost counts.
+    if (c.budget.value - left < landed) c.budget = (await this.deps.chain.getBudgets(c.subscriptionId))[c.budgetIndex] ?? c.budget;
+    const used = c.budget.value - left;
+    return { ceiling: (c.budget.value * SOFT_CEILING_PERCENT) / 100n, used: used > landed ? used : landed, held, landed };
   }
 
   /**
