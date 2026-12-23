@@ -1,5 +1,10 @@
 name: Smoke-test the MCP Registry listing's npm package
-description: Release phase of the registry workflow. Requires the listed version on npm "latest", waits for it on npm and checks that `npx` starts it. Runs npm code, so use it only in a job without OIDC permission. Expects the listing at $RUNNER_TEMP/listing/server.json and ./mcp-publisher.
+description: Release phase of the registry workflow. Requires the listed version on npm "latest", waits for it on npm and checks that `npx` starts it. Runs npm code, so use it only in a job without OIDC permission. Expects ./mcp-publisher.
+
+inputs:
+  listing:
+    description: Path of the listing that receive-mcp-listing checked (its `path` output).
+    required: true
 
 runs:
   using: composite
@@ -7,12 +12,16 @@ runs:
     # A canary-only version must not be listed before promotion.
     - name: Check the release is on npm "latest"
       shell: bash
-      run: node packages/mcp-dkg/scripts/mcp-registry/promoted.mjs "$RUNNER_TEMP/listing/server.json"
+      env:
+        LISTING: ${{ inputs.listing }}
+      run: node packages/mcp-dkg/scripts/mcp-registry/promoted.mjs "$LISTING"
 
     # Exact versions only (no dist-tags or ranges).
     - name: Wait for the release on npm
       shell: bash
-      run: ./mcp-publisher wait-for-npm --timeout 5m "$RUNNER_TEMP/listing/server.json"
+      env:
+        LISTING: ${{ inputs.listing }}
+      run: ./mcp-publisher wait-for-npm --timeout 5m "$LISTING"
 
     - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
 
@@ -24,4 +33,6 @@ runs:
 
     - name: Check that npx starts the listed package
       shell: bash
-      run: node packages/mcp-dkg/scripts/mcp-registry/smoke.mjs "$RUNNER_TEMP/listing/server.json"
+      env:
+        LISTING: ${{ inputs.listing }}
+      run: node packages/mcp-dkg/scripts/mcp-registry/smoke.mjs "$LISTING"

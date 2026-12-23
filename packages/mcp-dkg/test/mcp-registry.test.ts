@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -11,7 +11,7 @@ import { checkInitialize } from '../scripts/mcp-registry/initialize-check.mjs';
 import {
   assertPromoted,
   assertRenderedFor,
-  npmPackageSpec,
+  releaseTarget,
   renderServerJson,
   type Listing,
 } from '../scripts/mcp-registry/manifest.mjs';
@@ -34,16 +34,15 @@ describe('server.json', () => {
 
 describe('listing render', () => {
   it('writes the release into the listing and every package version', () => {
-    const { listing, npmSpec } = renderServerJson(serverJson, '99.1.2');
+    const listing = renderServerJson(serverJson, '99.1.2');
     expect(listing.version).toBe('99.1.2');
     expect(listing.packages.length).toBeGreaterThan(0);
     for (const p of listing.packages) expect(p.version).toBe('99.1.2');
-    expect(npmSpec).toBe(`${packageJson.name}@99.1.2`);
   });
 
   it('rewrites every package entry, not only the npm one', () => {
     const withTwo = { ...serverJson, packages: [...(serverJson.packages ?? []), { registryType: 'oci', identifier: 'example/image', version: '1.0.0' }] };
-    const { listing } = renderServerJson(withTwo, '99.1.2');
+    const listing = renderServerJson(withTwo, '99.1.2');
     expect(listing.packages.map((p) => p.version)).toEqual(['99.1.2', '99.1.2']);
   });
 
@@ -58,40 +57,46 @@ describe('listing render', () => {
     expect(() => renderServerJson({ ...serverJson, packages }, '1.0.0')).toThrow(/exactly one npm package/);
   });
 
-  it("takes the npx target from the listing's npm entry", () => {
+  it("takes the release target from the listing's npm entry", () => {
     const renamed = { ...serverJson, packages: (serverJson.packages ?? []).map((p) => ({ ...p, identifier: '@example/other-server' })) };
-    expect(renderServerJson(renamed, '1.0.0').npmSpec).toBe('@example/other-server@1.0.0');
-    expect(npmPackageSpec(renderServerJson(renamed, '1.0.0').listing)).toBe('@example/other-server@1.0.0');
+    expect(releaseTarget(renderServerJson(renamed, '1.0.0'))).toEqual({ identifier: '@example/other-server', version: '1.0.0', spec: '@example/other-server@1.0.0' });
+  });
+
+  it('refuses a release target from a listing that is not rendered', () => {
+    const unversioned = { ...serverJson, packages: (serverJson.packages ?? []).map(({ version: _v, ...p }) => p) };
+    expect(() => releaseTarget(unversioned)).toThrow(/no exact version/);
   });
 });
 
 describe('publish preflight', () => {
   it('accepts a listing rendered for the release and leaves it untouched', () => {
-    const { listing } = renderServerJson(serverJson, '99.1.2');
+    const listing = renderServerJson(serverJson, '99.1.2');
     const before = JSON.stringify(listing);
-    expect(assertRenderedFor(listing, '99.1.2')).toMatchObject({ identifier: packageJson.name, version: '99.1.2' });
+    expect(assertRenderedFor(listing, '99.1.2')).toEqual({ identifier: packageJson.name, version: '99.1.2', spec: `${packageJson.name}@99.1.2` });
     expect(JSON.stringify(listing)).toBe(before);
   });
 
   it('rejects a listing rendered for another release', () => {
-    const { listing } = renderServerJson(serverJson, '99.1.2');
+    const listing = renderServerJson(serverJson, '99.1.2');
     expect(() => assertRenderedFor(listing, '99.1.3')).toThrow(/not rendered for 99\.1\.3/);
   });
 
   it('rejects a listing where one package version differs', () => {
-    const { listing } = renderServerJson(serverJson, '99.1.2');
+    const listing = renderServerJson(serverJson, '99.1.2');
     const stale = { ...listing, packages: listing.packages.map((p) => ({ ...p, version: '99.1.1' })) };
     expect(() => assertRenderedFor(stale, '99.1.2')).toThrow(/not rendered/);
   });
 
   it('requires the npm "latest" dist-tag to point at the release', () => {
-    expect(() => assertPromoted({ latest: '10.2.4', canary: '10.2.4' }, 'pkg', '10.2.4')).not.toThrow();
-    expect(() => assertPromoted({ latest: '10.2.3', canary: '10.2.4' }, 'pkg', '10.2.4')).toThrow(/not promoted.*latest.*10\.2\.3/);
-    expect(() => assertPromoted({ canary: '10.2.4' }, 'pkg', '10.2.4')).toThrow(/unset/);
+    const target = { identifier: 'pkg', version: '10.2.4', spec: 'pkg@10.2.4' };
+    expect(() => assertPromoted({ latest: '10.2.4', canary: '10.2.4' }, target)).not.toThrow();
+    expect(() => assertPromoted({ latest: '10.2.3', canary: '10.2.4' }, target)).toThrow(/not promoted.*latest.*10\.2\.3/);
+    expect(() => assertPromoted({ canary: '10.2.4' }, target)).toThrow(/unset/);
   });
 });
 
-const script = (name: string) => fileURLToPath(new URL(`../scripts/mcp-registry/${name}`, import.meta.url));
+const RECEIVE_CHECK = fileURLToPath(new URL('../scripts/mcp-registry/receive-check.mjs', import.meta.url));
+const PROMOTED = fileURLToPath(new URL('../scripts/mcp-registry/promoted.mjs', import.meta.url));
 const scratch = mkdtempSync(join(tmpdir(), 'dkg-mcp-registry-'));
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 const writeListing = (name: string, listing: object) => {
@@ -100,38 +105,47 @@ const writeListing = (name: string, listing: object) => {
   return file;
 };
 const sha256 = (file: string) => createHash('sha256').update(readFileSync(file)).digest('hex');
-// Runs a script without blocking the event loop, so an in-process stub
-// server can answer it.
-const runScript = (args: string[], env: Record<string, string> = {}) =>
+// Collects a script's result without blocking the event loop, so an
+// in-process stub server can answer it.
+const finished = (child: ChildProcess) =>
   new Promise<{ status: number | null; stdout: string; stderr: string }>((done) => {
-    const child = spawn(process.execPath, args, { env: { ...process.env, ...env } });
     let stdout = '';
     let stderr = '';
-    child.stdout.on('data', (chunk) => (stdout += chunk));
-    child.stderr.on('data', (chunk) => (stderr += chunk));
+    child.stdout?.on('data', (chunk) => (stdout += chunk));
+    child.stderr?.on('data', (chunk) => (stderr += chunk));
     child.on('close', (status) => done({ status, stdout, stderr }));
   });
 
 describe('receive-check.mjs', () => {
-  const { listing } = renderServerJson(serverJson, '99.1.2');
+  const listing = renderServerJson(serverJson, '99.1.2');
   const validated = writeListing('validated.json', listing);
   const digest = sha256(validated);
+  const receive = (version: string, file: string) => finished(spawn(process.execPath, [RECEIVE_CHECK, digest, version, file]));
 
   it('accepts the validated file for its release', async () => {
-    const run = await runScript([script('receive-check.mjs'), digest, '99.1.2', validated]);
+    const run = await receive('99.1.2', validated);
     expect(run.stderr).toBe('');
     expect(run.status).toBe(0);
   });
 
   it('rejects a same-version file with different bytes', async () => {
     const changed = writeListing('changed.json', { ...listing, title: 'Changed title' });
-    const run = await runScript([script('receive-check.mjs'), digest, '99.1.2', changed]);
+    const run = await receive('99.1.2', changed);
+    expect(run.status).not.toBe(0);
+    expect(run.stderr).toMatch(/not the validated listing/);
+  });
+
+  it('rejects the same JSON with different whitespace', async () => {
+    const reformatted = join(scratch, 'reformatted.json');
+    writeFileSync(reformatted, `${readFileSync(validated, 'utf8')}\n`);
+    expect(JSON.parse(readFileSync(reformatted, 'utf8'))).toEqual(listing);
+    const run = await receive('99.1.2', reformatted);
     expect(run.status).not.toBe(0);
     expect(run.stderr).toMatch(/not the validated listing/);
   });
 
   it('rejects the validated file for another release', async () => {
-    const run = await runScript([script('receive-check.mjs'), digest, '99.1.3', validated]);
+    const run = await receive('99.1.3', validated);
     expect(run.status).not.toBe(0);
     expect(run.stderr).toMatch(/not rendered for 99\.1\.3/);
   });
@@ -147,13 +161,15 @@ describe('promoted.mjs', () => {
     res.setHeader('content-type', 'application/json');
     res.end(JSON.stringify(tags));
   });
-  const listingFile = writeListing('promoted.json', renderServerJson(serverJson, '10.2.4').listing);
+  const listingFile = writeListing('promoted.json', renderServerJson(serverJson, '10.2.4'));
   const promoted = async (distTags: Record<string, string>) => {
     tags = distTags;
     requested.length = 0;
     if (!registry.listening) await new Promise<void>((ready) => registry.listen(0, '127.0.0.1', ready));
     const { port } = registry.address() as AddressInfo;
-    return runScript([script('promoted.mjs'), listingFile], { npm_config_registry: `http://127.0.0.1:${port}/` });
+    return finished(spawn(process.execPath, [PROMOTED, listingFile], {
+      env: { ...process.env, npm_config_registry: `http://127.0.0.1:${port}/` },
+    }));
   };
   afterAll(() => registry.close());
   const expectedPath = `/-/package/${packageJson.name.replace('/', '%2F')}/dist-tags`;
@@ -185,7 +201,7 @@ describe('smoke.mjs', { timeout: 30_000 }, () => {
     chmodSync(join(shimDir, 'npx'), 0o755);
   }
   const listingFile = join(shimDir, 'server.json');
-  writeFileSync(listingFile, JSON.stringify(renderServerJson(serverJson, '99.1.2').listing));
+  writeFileSync(listingFile, JSON.stringify(renderServerJson(serverJson, '99.1.2')));
   const smoke = (expectedSpec: string, mode = 'valid') =>
     spawnSync(process.execPath, [fileURLToPath(new URL('../scripts/mcp-registry/smoke.mjs', import.meta.url)), listingFile], {
       env: {
@@ -262,3 +278,4 @@ describe('start-up check', { timeout: 20_000 }, () => {
     await expect(raw('noise-on-initialized')).rejects.toThrow(/JSON|Unexpected token/);
   });
 });
+

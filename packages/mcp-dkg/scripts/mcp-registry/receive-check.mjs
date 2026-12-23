@@ -12,5 +12,5 @@ if (!sha256 || !version || !file) {
 }
 const bytes = readFileSync(file);
 assertSha256(bytes, sha256);
-const npm = assertRenderedFor(JSON.parse(bytes.toString('utf8')), version);
-console.log(`${file}: validated listing for ${version}, installs ${npm.identifier}@${npm.version}`);
+const target = assertRenderedFor(JSON.parse(bytes.toString('utf8')), version);
+console.log(`${file}: validated listing for ${version}, installs ${target.spec}`);

@@ -6,14 +6,14 @@ import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { checkInitialize } from './initialize-check.mjs';
-import { npmPackageSpec } from './manifest.mjs';
+import { releaseTarget } from './manifest.mjs';
 
 const [manifest] = process.argv.slice(2);
 if (!manifest) {
   console.error('usage: node smoke.mjs <server.json>');
   process.exit(2);
 }
-const spec = npmPackageSpec(JSON.parse(readFileSync(manifest, 'utf8')));
+const { spec } = releaseTarget(JSON.parse(readFileSync(manifest, 'utf8')));
 const home = mkdtempSync(join(tmpdir(), 'dkg-home-'));
 const info = await checkInitialize({
   command: 'npx',

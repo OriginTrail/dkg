@@ -23,11 +23,11 @@
 #   and starts the npm package the listing names with `npx`, as MCP clients
 #   do, requiring a clean MCP initialize and ping. It runs npm code, so it
 #   has no OIDC permission.
-# - publish (release runs, after smoke): receives the same artifact, checks
-#   npm "latest" again (a rerun may come later) and publishes it. It
-#   installs nothing and runs no npm code. It is the only job that can
-#   request the OIDC token, which it uses to sign in, so it needs no token
-#   or secret.
+# - publish (release runs, after smoke): receives the same artifact,
+#   validates it, signs in, checks npm "latest" again right before
+#   publishing (a rerun may come later) and publishes it. It installs
+#   nothing and runs no npm code. It is the only job that can request the
+#   OIDC token, which it uses to sign in, so it needs no token or secret.
 name: Publish to MCP Registry
 on:
   pull_request:
@@ -150,6 +150,7 @@ jobs:
           node-version: 22
 
       - uses: ./.github/actions/receive-mcp-listing
+        id: listing
         with:
           artifact-id: ${{ needs.validate.outputs.listing-artifact-id }}
           sha256: ${{ needs.validate.outputs.listing-sha256 }}
@@ -163,6 +164,8 @@ jobs:
 
       - uses: ./.github/actions/smoke-mcp-listing
         if: github.event_name == 'workflow_dispatch'
+        with:
+          listing: ${{ steps.listing.outputs.path }}
 
   publish:
     needs: [validate, smoke]
@@ -183,28 +186,34 @@ jobs:
           node-version: 22
 
       - uses: ./.github/actions/receive-mcp-listing
+        id: listing
         with:
           artifact-id: ${{ needs.validate.outputs.listing-artifact-id }}
           sha256: ${{ needs.validate.outputs.listing-sha256 }}
           version: ${{ env.RELEASE_VERSION }}
-
-      # Checked again here because this job can be rerun on its own later,
-      # after "latest" may have moved.
-      - name: Check the release is still on npm "latest"
-        run: node packages/mcp-dkg/scripts/mcp-registry/promoted.mjs "$RUNNER_TEMP/listing/server.json"
 
       - uses: ./.github/actions/setup-mcp-publisher
         with:
           version: ${{ env.MCP_PUBLISHER_VERSION }}
 
       - name: Validate the listing
-        run: ./mcp-publisher validate "$RUNNER_TEMP/listing/server.json"
+        env:
+          LISTING: ${{ steps.listing.outputs.path }}
+        run: ./mcp-publisher validate "$LISTING"
 
       - name: Sign in to the MCP Registry
         run: ./mcp-publisher login github-oidc
 
+      # npm "latest" is checked again in the same step, immediately before
+      # the one publish call, because this job can be rerun on its own later,
+      # after "latest" may have moved. If it has, nothing is published.
       # --skip-existing makes a rerun succeed when this exact listing is
       # already active (for example if the first run lost the response). A
       # listing for this version with different content still fails.
-      - name: Publish
-        run: ./mcp-publisher publish --skip-existing "$RUNNER_TEMP/listing/server.json"
+      - name: Check npm "latest" and publish
+        env:
+          LISTING: ${{ steps.listing.outputs.path }}
+        run: |
+          set -euo pipefail
+          node packages/mcp-dkg/scripts/mcp-registry/promoted.mjs "$LISTING"
+          ./mcp-publisher publish --skip-existing "$LISTING"
