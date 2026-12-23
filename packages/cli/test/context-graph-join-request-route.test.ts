@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createServer, type Server } from 'node:http';
+import { ApiClient } from '../src/api-client.js';
 import { handleContextGraphRoutes } from '../src/daemon/routes/context-graph.js';
 import { requestAuthentication } from './_helpers/request-authentication.js';
 
@@ -237,6 +238,75 @@ describe('POST /api/context-graph/{id}/request-join', () => {
       status: 'pending',
       delivered: 0,
       queued: true,
+    });
+  });
+
+  describe('a join request that was not accepted (#1685)', () => {
+    const NOT_REACHED = 'Could not deliver join request to curator. No reachable curator found.';
+    const contextGraphId = 'private-refused-join';
+    const curatorPeerId = '12D3KooWRefusedJoinCurator';
+    const delegation = {
+      agentAddress: '0x8888888888888888888888888888888888888888',
+      scope: `join:test:${contextGraphId}`,
+      issuedAtMs: Date.now(),
+      delegateePeerId: '12D3KooWRefusedJoiner',
+      signature: `0x${'77'.repeat(65)}`,
+    };
+
+    /** The error the client behind `dkg context-graph request-join` throws; the command prints its message. */
+    async function requestJoinError(result: { errors: string[]; refusal?: string }) {
+      server = await startRouteServer({
+        peerId: delegation.delegateePeerId,
+        isCuratorOf: vi.fn().mockResolvedValue(false),
+        ensureProfilePublished: vi.fn().mockResolvedValue(undefined),
+        forwardJoinRequest: vi.fn().mockResolvedValue({ delivered: 0, ...result }),
+        resolveAgentByToken: () => undefined,
+      });
+      const client = new ApiClient(new URL(routeUrl(server, contextGraphId)).origin);
+      return client.requestJoin(contextGraphId, delegation, curatorPeerId).then(
+        () => { throw new Error('the join request was accepted'); },
+        (error: Error & { httpStatus?: number; responseBody?: unknown }) => error,
+      );
+    }
+
+    it('gives the reason of a peer that was reached and refused', async () => {
+      const refusal = 'verifyAgentDelegation: delegation expired at 1 (now=2)';
+      const error = await requestJoinError({ errors: [`nCurator: ${refusal}`], refusal });
+
+      expect(error.httpStatus).toBe(502);
+      expect(error.message).toBe(`The peer named as the curator did not accept the join request: ${refusal}`);
+      expect(error.responseBody).toEqual({ error: error.message, errors: [`nCurator: ${refusal}`] });
+    });
+
+    it.each(['unknown CG', 'not curator'])(
+      'points at the invite when the peer answers "%s", which any peer can answer',
+      async (refusal) => {
+        const error = await requestJoinError({ errors: [`nCurator: ${refusal}`], refusal });
+
+        expect(error.httpStatus).toBe(502);
+        expect(error.message).toBe(
+          `The peer named as the curator did not accept the join request: ${refusal}. `
+          + 'Check the context graph id and the curator peer id in the invite.',
+        );
+      },
+    );
+
+    it('reports the refusal when other peers were not reached', async () => {
+      const errors = ['aaaaaaaa: dial failed (timeout)', 'nCurator: peer rate limit reached'];
+      const error = await requestJoinError({ errors, refusal: 'peer rate limit reached' });
+
+      expect(error.message).toContain('peer rate limit reached');
+      expect(error.message).not.toContain('No reachable curator');
+      expect(error.responseBody).toMatchObject({ errors });
+    });
+
+    it('still says that no curator was reachable when nobody answered', async () => {
+      const errors = ['nCurator: dial failed (timeout)'];
+      const error = await requestJoinError({ errors });
+
+      expect(error.httpStatus).toBe(502);
+      expect(error.responseBody).toEqual({ error: NOT_REACHED, errors });
+      expect(error.message).toBe(NOT_REACHED);
     });
   });
 
