@@ -763,7 +763,7 @@ export class TripleStoreAsyncLiftPublisher
       };
       await this.writeJob(section, job, 'admission');
       return jobId;
-    }, 'admission'));
+    }, 'admission', admission?.claimWait));
   }
 
 

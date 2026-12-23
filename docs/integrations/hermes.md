@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Connect a Hermes agent to your DKG node so that it can remember project knowledge, query shared evidence and contribute its findings."
 ---
 
 # Connect Hermes

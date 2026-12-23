@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Submit DKG share and publish work as background jobs, poll them until they finish, and retry safely without publishing the same asset twice."
 ---
 
 # Async Share and Publish Jobs

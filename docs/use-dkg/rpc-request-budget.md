@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Work out how many blockchain RPC requests your DKG node needs, set its request budget to match your provider, and find out what uses it up."
 ---
 
 # Size and diagnose the RPC request budget

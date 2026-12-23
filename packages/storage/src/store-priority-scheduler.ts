@@ -4,6 +4,8 @@ import { AsyncLocalStorage, AsyncResource } from 'node:async_hooks';
 import { performance } from 'node:perf_hooks';
 import { availableParallelism } from 'node:os';
 import {
+  MAX_NODE_TIMER_DELAY_MS,
+  resolveNodeTimerDelayMs,
   backpressureRegistry,
   currentAsyncAdmissionDiagnosticContext,
   getMetrics,
@@ -407,11 +409,15 @@ export class StorePriorityScheduler extends ObservableScheduler {
       healthReservedSlots: legacyHealthReservedSlots,
     });
     const resolvedNow = options.now ?? (() => performance.now());
-    const resolvedQueueWaitTimeoutMs = options.queueWaitTimeoutMs
+    const waitMs = options.queueWaitTimeoutMs
       ?? parsePositiveIntegerEnv(
         'DKG_STORE_QUEUE_WAIT_TIMEOUT_MS',
         DEFAULT_STORE_QUEUE_WAIT_TIMEOUT_MS,
       );
+    // Keep Node’s 1 ms floor for finite constructor delays. Check overflow before truncation.
+    const delay = Number.isFinite(waitMs) && waitMs <= MAX_NODE_TIMER_DELAY_MS
+      ? Math.max(1, Math.trunc(waitMs)) : waitMs;
+    const resolvedQueueWaitTimeoutMs = resolveNodeTimerDelayMs(delay, DEFAULT_STORE_QUEUE_WAIT_TIMEOUT_MS);
     const queues: Record<StoreWorkPriority, Array<QueueEntry<unknown>>> = { ack: [], health: [], normal: [], background: [] };
     const stats = new StoreSchedulerObserver(options.controlId === undefined ? Object.keys(queues) : ['control']);
     super({

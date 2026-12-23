@@ -499,6 +499,38 @@ describe('installMcp', () => {
     await rm(tmpHome, { recursive: true, force: true });
   });
 
+  async function renderClients(supportedClients?: string[]) {
+    if (mcpEntry.install.kind !== 'mcp') throw new Error('expected MCP fixture');
+    const logs: string[] = [];
+    const entry = { ...mcpEntry, install: { ...mcpEntry.install, supportedClients } };
+    const result = await installMcp({ entry, logger: line => logs.push(line) });
+    return { ...result, output: logs.join('\n') };
+  }
+
+  it('explains manual setup for node-only intent without embedding a local token', async () => {
+    await mkdir(tmpDkgHome, { recursive: true });
+    await writeFile(join(tmpDkgHome, 'auth.token'), 'test-node-token\n');
+    const result = await renderClients(['dkg-node']);
+    expect(result.suggestedPaths).toEqual([]);
+    expect(result.output).toContain('dkg-node is intent only');
+    expect(result.output).toContain('Cursor or Claude Desktop');
+    expect(result.output).not.toContain('test-node-token');
+    expect(result.token).toBeUndefined();
+    expect(result.mcpJson).toContain('<DKG_AUTH_TOKEN>');
+  });
+
+  it('limits paths to declared clients and keeps absent hints backwards compatible', async () => {
+    const mixed = await renderClients(['dkg-node', 'cursor']);
+    expect(mixed.output).toContain('dkg-node is intent only');
+    expect(mixed.suggestedPaths.map(p => p.client)).toEqual(['Cursor']);
+    const desktop = await renderClients(['claude-desktop']);
+    expect(desktop.suggestedPaths.map(p => p.client)).toEqual(['Claude Desktop (macOS)', 'Claude Desktop (Windows)']);
+    const code = await renderClients(['claude-code']);
+    expect(code.output).toContain('Claude Code');
+    expect(code.suggestedPaths).toEqual([]);
+    expect((await renderClients()).suggestedPaths).toHaveLength(3);
+  });
+
   it('emits a paste-ready mcpServers block with api-url and placeholder token when envRequired lists them', async () => {
     const logs: string[] = [];
     const res = await installMcp({ entry: mcpEntry, apiUrl: 'http://127.0.0.1:9200', logger: (m) => logs.push(m) });

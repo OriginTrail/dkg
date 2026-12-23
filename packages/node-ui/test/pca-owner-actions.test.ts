@@ -320,7 +320,7 @@ describe('resolveSignerKindForAccount (folded signerKindForAccount)', () => {
 describe('usePinnedOwnerActionSubmitter access-path (resolve signer once)', () => {
   it('daemon access submits via the daemon EOA WITHOUT re-fetching owner/wallets', async () => {
     mocks.pcaAddAgent.mockResolvedValue({ registered: true });
-    const access = resolvePcaOwnerAccess({ owner: HOT, primaryWallet: HOT, connectedWallet: HOT });
+    const access = resolvePcaOwnerAccess({ owner: HOT, walletRead: { state: 'ready', primaryWallet: HOT }, connectedWallet: HOT });
 
     await expect(usePinnedOwnerActionSubmitter({ access }).registerAgent('7', AGENT))
       .resolves.toEqual({ registered: true });
@@ -336,7 +336,7 @@ describe('usePinnedOwnerActionSubmitter access-path (resolve signer once)', () =
     mocks.fetchPca.mockResolvedValue({ owner: HW }); // on-chain owner still matches the connected wallet
     mocks.fetchWalletsBalances.mockResolvedValue({ wallets: [HOT] });
     mocks.walletSubmitter.topUp.mockResolvedValue({ addedTokens: '5' });
-    const access = resolvePcaOwnerAccess({ owner: HW, primaryWallet: HOT, connectedWallet: HW });
+    const access = resolvePcaOwnerAccess({ owner: HW, walletRead: { state: 'ready', primaryWallet: HOT }, connectedWallet: HW });
     expect(access.mode).toBe('wallet');
 
     await expect(usePinnedOwnerActionSubmitter({ access }).topUp('7', '5'))
@@ -353,7 +353,7 @@ describe('usePinnedOwnerActionSubmitter access-path (resolve signer once)', () =
     // On-chain the owner has MOVED to EXTERNAL since the render-time access said 'wallet'.
     mocks.fetchPca.mockResolvedValue({ owner: EXTERNAL });
     mocks.fetchWalletsBalances.mockResolvedValue({ wallets: [HOT] });
-    const access = resolvePcaOwnerAccess({ owner: HW, primaryWallet: HOT, connectedWallet: HW });
+    const access = resolvePcaOwnerAccess({ owner: HW, walletRead: { state: 'ready', primaryWallet: HOT }, connectedWallet: HW });
     expect(access.mode).toBe('wallet'); // the stale render-time classification
 
     await expect(usePinnedOwnerActionSubmitter({ access }).topUp('7', '5'))
@@ -367,7 +367,7 @@ describe('usePinnedOwnerActionSubmitter access-path (resolve signer once)', () =
   });
 
   it('read-only access throws ReadOnlyOwnerActionError WITHOUT re-fetching or signing', async () => {
-    const access = resolvePcaOwnerAccess({ owner: EXTERNAL, primaryWallet: HOT, connectedWallet: HW });
+    const access = resolvePcaOwnerAccess({ owner: EXTERNAL, walletRead: { state: 'ready', primaryWallet: HOT }, connectedWallet: HW });
 
     await expect(usePinnedOwnerActionSubmitter({ access }).deregisterAgent('7', AGENT))
       .rejects.toBeInstanceOf(ReadOnlyOwnerActionError);
@@ -380,7 +380,7 @@ describe('usePinnedOwnerActionSubmitter access-path (resolve signer once)', () =
 
   it('settle stays daemon on the access path (never wallet-signs)', async () => {
     mocks.pcaSettle.mockResolvedValue({ settled: true });
-    const access = resolvePcaOwnerAccess({ owner: HW, primaryWallet: HOT, connectedWallet: HW });
+    const access = resolvePcaOwnerAccess({ owner: HW, walletRead: { state: 'ready', primaryWallet: HOT }, connectedWallet: HW });
 
     await expect(usePinnedOwnerActionSubmitter({ access }).settle('7')).resolves.toEqual({ settled: true });
 
@@ -395,7 +395,7 @@ describe('usePinnedOwnerActionSubmitter access-path (resolve signer once)', () =
     mocks.fetchPca.mockResolvedValue({ owner: HOT });
     mocks.fetchWalletsBalances.mockResolvedValue({ wallets: [HOT] });
     mocks.pcaAddAgent.mockResolvedValue({ registered: true });
-    const access = resolvePcaOwnerAccess({ owner: undefined, primaryWallet: HOT, connectedWallet: HOT });
+    const access = resolvePcaOwnerAccess({ owner: undefined, walletRead: { state: 'ready', primaryWallet: HOT }, connectedWallet: HOT });
     expect(access.mode).toBe('unknown');
 
     await expect(usePinnedOwnerActionSubmitter({ access }).registerAgent('7', AGENT))
@@ -414,7 +414,7 @@ describe('usePinnedOwnerActionSubmitter access-path (resolve signer once)', () =
     mocks.fetchPca.mockResolvedValue({ owner: HOT });
     mocks.fetchWalletsBalances.mockResolvedValue({ wallets: [HOT] });
     mocks.pcaAddAgent.mockResolvedValue({ registered: true });
-    const access = resolvePcaOwnerAccess({ owner: HOT, primaryWallet: undefined, connectedWallet: HW, primaryWalletState: 'loading' });
+    const access = resolvePcaOwnerAccess({ owner: HOT, walletRead: { state: 'loading' }, connectedWallet: HW });
     expect(access.mode).toBe('unknown'); // NOT 'external' — the fix
 
     await expect(usePinnedOwnerActionSubmitter({ access }).registerAgent('8', AGENT))

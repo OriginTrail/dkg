@@ -1,3 +1,7 @@
+---
+description: "Learn how a DKG node cleans up old public snapshots of shared memory to save disk space, and how to change its limits or turn it off."
+---
+
 # SWM public snapshot garbage collection
 
 The file-backed shared-memory (SWM) public snapshot store enables a

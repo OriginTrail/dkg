@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: agent+human
 doc_type: playbook
+description: "Steps for an AI agent to retrieve evidence, write and share knowledge, and publish it on-chain only when someone has authorized the cost."
 ---
 
 # Retrieve, write, share, and publish
