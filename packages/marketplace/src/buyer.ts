@@ -78,6 +78,7 @@
  * `ServiceSubscriptionsWallet`, when short, is raised to what the plan needs
  * through its last epoch.
  */
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { ethers } from 'ethers';
 import {
@@ -94,7 +95,7 @@ import { BASE_CAPPED, accountStanding } from './account-standing.js';
 import { budgetUses, decideTopUps, topUpLeadSeconds, topUpTimesOf, type BudgetUse, type BuyerCalls, type TopUpTimes } from './auto-top-up.js';
 export { BASE_CAPPED, accountStanding, type AccountStanding } from './account-standing.js';
 import type { ResolvedMarketplaceConfig } from './config.js';
-import { Journal } from './journal.js';
+import { Journal, writeDurably } from './journal.js';
 import {
   applyTopUp, autoTopUpKey, autoTopUpsOf, recordsOf, topUpRequestOf, type TopUpDone, type TopUpKey, type TopUpRecord,
 } from './top-up-keys.js';
@@ -243,6 +244,11 @@ export class Buyer {
     this.config = deps.config;
     this.nodeWallets = (deps.nodeWallets ?? [deps.config.buyerWallet]).map((w) => ethers.getAddress(w));
     this.topUpLog = new Journal(join(deps.store.dir, 'top-ups.jsonl'));
+    // So that listing the accounts that granted the buyer wallet does not start over after a restart.
+    this.chain.keepBuyerScans?.((name) => {
+      const file = join(deps.store.dir, name);
+      return { read: () => readFile(file, 'utf8'), write: (text) => writeDurably(file, text) };
+    });
   }
 
   get buyerWallet(): string {

@@ -10,7 +10,10 @@
  *     node seals its operational wallets' keys (core's node key store: the
  *     node's `wallets.key`, and `DKG_WALLETS_PASSPHRASE` when it is set);
  *   - `fundings.json`, the block each subscription was funded in, where reading
- *     what landed for it starts.
+ *     what landed for it starts;
+ *   - `buyer-accounts.json` and `buyer-grants.json`, how far the chain was read
+ *     for grants to a buyer wallet and what was found; both are read again from
+ *     the chain when they are missing.
  *
  * A session key is written before the funding that names it is sent, so a
  * crash never leaves a funded subscription whose key is lost. Each file is

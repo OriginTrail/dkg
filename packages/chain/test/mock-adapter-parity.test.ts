@@ -109,6 +109,9 @@ const EVM_INTERNAL_METHODS = new Set<string>([
 const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   // Pure EVM bookkeeping surfaces that the mock has no reason to emulate.
   'getContract',            // resolves a Contract from the Hub — not applicable off-chain
+  // Where the two marketplace `BuyerAdded` scans keep their progress between runs. Optional on `MarketplaceChain`:
+  // the mock answers `listBuyerAccounts` and `grantDigest` from its in-memory grants and scans nothing.
+  'keepBuyerScans',
   'getBlockNumber',         // the mock exposes its own block counter differently (advanceBlock)
   // `getFinalityConfirmations` reports the depth THIS adapter resolved from
   // `chain.finalityConfirmations` so callers holding a pre-built adapter stop

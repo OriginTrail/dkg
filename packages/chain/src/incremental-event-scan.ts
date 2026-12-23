@@ -18,6 +18,9 @@ import { KeyedSingleFlight } from './keyed-ttl-single-flight-cache.js';
  * - A read that fails part-way keeps the pages it finished, and the next read
  *   goes on from there.
  * - Reads of one key that overlap share one scan (`KeyedSingleFlight`).
+ * - With a file (`keepIn`), a scan goes on after a restart as well, a page
+ *   before the last block written, so that a restart still repairs what a
+ *   reorg deeper than the tail left wrong.
  */
 
 /** How far a key's scan has read: from `anchor` through `through`. */
@@ -42,6 +45,13 @@ export interface IncrementalEventScanPlan<T> {
   readonly readPage: (fromBlock: number, toBlock: number) => Promise<Iterable<ScannedEvent<T>>>;
 }
 
+/** Where a scan keeps its progress between runs of the node: one text, replaced whole. */
+export interface EventScanFile {
+  /** Rejects before the first write. */
+  read(): Promise<string>;
+  write(text: string): Promise<void>;
+}
+
 export interface IncrementalEventScanOptions {
   /** Blocks per page. */
   readonly pageBlocks: number;
@@ -58,15 +68,22 @@ interface ScanEntry<T> {
   anchor: number;
   /** The last block read; below `anchor` before the first page. */
   through: number;
+  /** The last block read when the progress was last written to the file; -1 before that. */
+  written: number;
   /** Each event kept, by `${id}@${block}`. */
   readonly events: Map<string, KeptEvent<T>>;
 }
+
+/** A key's progress as the file holds it. */
+type WrittenScan<T> = IncrementalEventScanProgress & { readonly events: ReadonlyArray<KeptEvent<T>> };
 
 export class IncrementalEventScan<T> {
   readonly #entries = new Map<string, ScanEntry<T>>();
   readonly #flight = new KeyedSingleFlight<string>();
   readonly #pageBlocks: number;
   readonly #tailBlocks: number;
+  #file: EventScanFile | undefined;
+  #restored: Promise<void> | undefined;
 
   constructor(options: IncrementalEventScanOptions) {
     if (!Number.isSafeInteger(options.pageBlocks) || options.pageBlocks < 1) {
@@ -77,6 +94,11 @@ export class IncrementalEventScan<T> {
     }
     this.#pageBlocks = options.pageBlocks;
     this.#tailBlocks = options.tailBlocks;
+  }
+
+  /** Keep the progress in `file` as well. To be called before the first read; the items must be JSON values. */
+  keepIn(file: EventScanFile): void {
+    this.#file = file;
   }
 
   /**
@@ -99,9 +121,10 @@ export class IncrementalEventScan<T> {
     prepare: (progress: IncrementalEventScanProgress | undefined) => Promise<IncrementalEventScanPlan<T>>,
     idOf: (item: T) => string,
   ): Promise<T[]> {
+    await (this.#restored ??= this.#restore());
     let scan = this.#entries.get(key);
     if (!scan) {
-      scan = { anchor: -1, through: -1, events: new Map() };
+      scan = { anchor: -1, through: -1, written: -1, events: new Map() };
       this.#entries.set(key, scan);
     }
     const progress = scan.anchor >= 0 && scan.through >= scan.anchor ? { anchor: scan.anchor, through: scan.through } : undefined;
@@ -135,9 +158,34 @@ export class IncrementalEventScan<T> {
         scan.events.set(`${id}@${block}`, { id, item, block });
       }
       if (hi > scan.through) scan.through = hi;
+      await this.#write(scan);
     }
     const items = new Map<string, T>();
     for (const { id, item } of scan.events.values()) if (!items.has(id)) items.set(id, item);
     return [...items.values()];
+  }
+
+  async #restore(): Promise<void> {
+    try {
+      const written = JSON.parse((await this.#file?.read()) ?? '{}') as Record<string, WrittenScan<T>>;
+      for (const [key, { anchor, through: last, events }] of Object.entries(written)) {
+        const through = Math.max(anchor - 1, last - this.#pageBlocks);
+        const kept = events.filter(({ block }) => block <= through).map((event) => [`${event.id}@${event.block}`, event] as const);
+        this.#entries.set(key, { anchor, through, written: last, events: new Map(kept) });
+      }
+    } catch {
+      // Progress that cannot be read costs a scan from the start, and nothing else.
+    }
+  }
+
+  /** Once per page of progress: at the head a read moves on by a few blocks, which a restart soon reads again. */
+  async #write(scan: ScanEntry<T>): Promise<void> {
+    if (!this.#file || scan.through < scan.written + this.#pageBlocks) return;
+    scan.written = scan.through;
+    const read = [...this.#entries].filter(([, { anchor, through }]) => anchor >= 0 && through >= anchor);
+    const text = JSON.stringify(Object.fromEntries(read.map(([key, { anchor, through, events }]) =>
+      [key, { anchor, through, events: [...events.values()] } satisfies WrittenScan<T>])));
+    // A disk that takes no writes must not fail the read.
+    await this.#file.write(text).catch(() => undefined);
   }
 }

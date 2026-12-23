@@ -3,14 +3,15 @@
  * evm-adapter-marketplace.ts, without a chain:
  * - `decodeReceiptBatch`: a landed batch, read from the logs of its receipt.
  * - `listBuyerAccounts`: the adapter keeps its `BuyerAdded` scan between reads,
- *   so a repeat read covers only the new blocks and the reorg tail.
+ *   so a repeat read covers only the new blocks and the reorg tail, and with
+ *   the files of `keepBuyerScans` between runs of the node.
  */
 import { describe, expect, it } from 'vitest';
-import { requestDomain } from '../src/marketplace.js';
+import { requestDomain, type MarketplaceChain } from '../src/marketplace.js';
 import { ethers } from 'ethers';
 import { loadAbi } from '../src/evm-adapter-abi.js';
 import { EVMChainAdapter } from '../src/evm-adapter.js';
-import { CG_REGISTRY_REORG_BUFFER_BLOCKS } from '../src/evm-adapter-constants.js';
+import { BUYER_SCAN_PAGE_BLOCKS, CG_REGISTRY_REORG_BUFFER_BLOCKS } from '../src/evm-adapter-constants.js';
 import { decodeReceiptBatch } from '../src/evm-adapter-marketplace.js';
 
 describe('decodeReceiptBatch', () => {
@@ -48,9 +49,12 @@ describe('listBuyerAccounts', () => {
   const SUBSCRIPTIONS = ethers.getAddress('0x00000000000000000000000000000000000000a1');
   const REPLACEMENT = ethers.getAddress('0x00000000000000000000000000000000000000a2');
   const DEPLOYED = 10_000;
+  const subscriptions = new ethers.Interface(loadAbi('ServiceSubscriptions'));
   const topic = (value: bigint | string) => ethers.zeroPadValue(typeof value === 'bigint' ? ethers.toBeHex(value) : value, 32);
-  const buyerAdded = (accountId: bigint, blockNumber: number, buyer = BUYER, address = SUBSCRIPTIONS) => (
-    { address, blockNumber, topics: [ethers.id('BuyerAdded'), topic(accountId), topic(buyer)] }
+  /** The digest a grant's event carries here: one per account and nonce. */
+  const digestOf = (accountId: bigint, nonce: bigint) => ethers.id(`${accountId}:${nonce}`);
+  const buyerAdded = (accountId: bigint, blockNumber: number, buyer = BUYER, address = SUBSCRIPTIONS, nonce = 0n) => (
+    { address, blockNumber, ...subscriptions.encodeEventLog('BuyerAdded', [accountId, buyer, digestOf(accountId, nonce), 1n, 2n, nonce]) }
   );
 
   interface FakeChain {
@@ -66,19 +70,20 @@ describe('listBuyerAccounts', () => {
    * it reads, by contract, and each lookup it makes. Only the chain reads are stubbed: the scan it keeps is
    * the adapter's own.
    */
-  function adapterOver(chain: FakeChain) {
+  function adapterOver(chain: FakeChain, chainId = 'evm:31337') {
     const pages: Array<[number, number]> = [];
     const pagesByContract = new Map<string, Array<[number, number]>>();
     const lookups = { deployBlock: 0, head: 0 };
     const contractAt = (address: string) => ({
       getAddress: async () => address,
+      interface: subscriptions,
       filters: { BuyerAdded: (_accountId: unknown, buyer: string) => ({ buyer }) },
     });
     const real = new EVMChainAdapter({
       rpcUrl: 'http://127.0.0.1:1',
       privateKey: `0x${'11'.repeat(32)}`,
       hubAddress: '0x0000000000000000000000000000000000000001',
-      chainId: 'evm:31337',
+      chainId,
       allowNoAdminSigner: true,
       staticNetwork: false,
     });
@@ -102,9 +107,71 @@ describe('listBuyerAccounts', () => {
           && l.blockNumber >= lo && l.blockNumber <= hi);
         return { logs, provider: {} };
       },
-    }) as unknown as { listBuyerAccounts(buyer: string): Promise<bigint[]> };
+    }) as unknown as Required<Pick<MarketplaceChain, 'listBuyerAccounts' | 'grantDigest' | 'keepBuyerScans'>>;
     return { adapter, pages, pagesByContract, lookups };
   }
+
+  /** The files of one node, as each of its runs finds them. */
+  function filesOfANode() {
+    const files = new Map<string, string>();
+    const fileOf = (name: string) => ({
+      read: async () => {
+        const text = files.get(name);
+        if (text === undefined) throw new Error('no such file');
+        return text;
+      },
+      write: async (text: string) => { files.set(name, text); },
+    });
+    return { files, fileOf };
+  }
+
+  it('goes on after a restart from the files it is given, for the accounts and for the digests', async () => {
+    const { files, fileOf } = filesOfANode();
+    const chain = { head: 49_999, logs: [buyerAdded(7n, 12_345), buyerAdded(7n, 23_456, BUYER, SUBSCRIPTIONS, 1n)] };
+    const first = adapterOver(chain, 'evm:8453');
+    first.adapter.keepBuyerScans(fileOf);
+    expect(await first.adapter.listBuyerAccounts(BUYER)).toEqual([7n]);
+    expect(await first.adapter.grantDigest(7n, BUYER, 1n)).toBe(digestOf(7n, 1n));
+    expect(first.pages).toHaveLength(8);
+    expect([...files.keys()]).toEqual(['buyer-accounts.json', 'buyer-grants.json']);
+
+    chain.head = 50_100;
+    chain.logs.push(buyerAdded(9n, 50_050));
+    const second = adapterOver(chain, 'evm:8453');
+    second.adapter.keepBuyerScans(fileOf);
+    const lastPages = [
+      [50_000 - BUYER_SCAN_PAGE_BLOCKS - CG_REGISTRY_REORG_BUFFER_BLOCKS, 49_999 - CG_REGISTRY_REORG_BUFFER_BLOCKS],
+      [50_000 - CG_REGISTRY_REORG_BUFFER_BLOCKS, 50_100],
+    ];
+    expect(await second.adapter.listBuyerAccounts(BUYER)).toEqual([7n, 9n]);
+    expect(second.pages).toEqual(lastPages);
+    expect(await second.adapter.grantDigest(7n, BUYER, 0n)).toBe(digestOf(7n, 0n));
+    expect(await second.adapter.grantDigest(7n, BUYER, 1n)).toBe(digestOf(7n, 1n));
+    expect(await second.adapter.grantDigest(9n, BUYER, 0n)).toBe(digestOf(9n, 0n));
+    expect(await second.adapter.grantDigest(9n, BUYER, 1n)).toBeNull();
+    // No search for the deployment block: the files hold where each scan started.
+    expect(second.lookups.deployBlock).toBe(0);
+  });
+
+  it('starts over on another chain, though the contract and the buyer have the same addresses there', async () => {
+    const { fileOf } = filesOfANode();
+    const base = adapterOver({ head: 49_999, logs: [buyerAdded(7n, 12_345)] }, 'evm:8453');
+    base.adapter.keepBuyerScans(fileOf);
+    expect(await base.adapter.listBuyerAccounts(BUYER)).toEqual([7n]);
+
+    const gnosis = adapterOver({ head: 49_999, logs: [buyerAdded(9n, 11_111)] }, 'evm:100');
+    gnosis.adapter.keepBuyerScans(fileOf);
+    expect(await gnosis.adapter.listBuyerAccounts(BUYER)).toEqual([9n]);
+    expect(gnosis.pages[0]).toEqual([DEPLOYED, 19_999]);
+  });
+
+  it('keeps nothing of a local test chain, which can start over with the same addresses', async () => {
+    const { files, fileOf } = filesOfANode();
+    const { adapter } = adapterOver({ head: 49_999, logs: [buyerAdded(7n, 12_345)] });
+    adapter.keepBuyerScans(fileOf);
+    expect(await adapter.listBuyerAccounts(BUYER)).toEqual([7n]);
+    expect(files.size).toBe(0);
+  });
 
   it('keeps the scan between reads: a repeat read covers only the new blocks and the reorg tail', async () => {
     const chain = { head: 20_000, logs: [buyerAdded(7n, 12_345)] };

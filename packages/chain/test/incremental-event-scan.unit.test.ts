@@ -5,7 +5,8 @@
  * - a head that moves back drops the events above it and reads those blocks again later;
  * - reads that overlap share one scan;
  * - a scan that fails part-way keeps the pages it finished;
- * - a change of anchor neither drops nor misses events.
+ * - a change of anchor neither drops nor misses events;
+ * - with a file, a scan goes on after a restart instead of starting over.
  */
 import { describe, expect, it } from 'vitest';
 import {
@@ -218,6 +219,120 @@ describe('IncrementalEventScan', () => {
     chain.pages.length = 0;
     await read(scan, 'two', range, chain.readPage);
     expect(chain.pages).toEqual([[100, 150]]);
+  });
+
+  describe('with a file', () => {
+    /** A file held in memory, as each run of the node finds it. */
+    function fileWith(text?: string) {
+      const file = {
+        text,
+        writes: 0,
+        read: async () => {
+          if (file.text === undefined) throw new Error('no such file');
+          return file.text;
+        },
+        write: async (next: string) => {
+          file.writes += 1;
+          file.text = next;
+        },
+      };
+      return file;
+    }
+    /** The scan of one run of the node. */
+    function scanIn(file: ReturnType<typeof fileWith>) {
+      const scan = new IncrementalEventScan<string>({ pageBlocks: 100, tailBlocks: 10 });
+      scan.keepIn(file);
+      return scan;
+    }
+
+    it('goes on after a restart, a page before the last block written', async () => {
+      const file = fileWith();
+      const chain = chainOf({ 105: ['a'], 230: ['b'], 460: ['c'] });
+      expect(sorted(await read(scanIn(file), 'k', async () => ({ anchor: 100, head: 399 }), chain.readPage))).toEqual(['a', 'b']);
+      expect(chain.pages).toEqual([[100, 199], [200, 299], [300, 399]]);
+
+      chain.pages.length = 0;
+      const seen: Array<IncrementalEventScanProgress | undefined> = [];
+      const range = async (progress: IncrementalEventScanProgress | undefined) => { seen.push(progress); return { anchor: 100, head: 470 }; };
+      expect(sorted(await read(scanIn(file), 'k', range, chain.readPage))).toEqual(['a', 'b', 'c']);
+      expect(seen).toEqual([{ anchor: 100, through: 299 }]);
+      expect(chain.pages).toEqual([[290, 389], [390, 470]]);
+    });
+
+    it('goes on after a restart in the middle of a first scan', async () => {
+      const file = fileWith();
+      const chain = chainOf({ 105: ['a'], 450: ['b'] });
+      const range = async () => ({ anchor: 100, head: 499 });
+      const failing: ReadPage = async (lo, hi) => {
+        if (lo === 400) throw new Error('rate limited');
+        return chain.readPage(lo, hi);
+      };
+      await expect(read(scanIn(file), 'k', range, failing)).rejects.toThrow('rate limited');
+
+      chain.pages.length = 0;
+      expect(sorted(await read(scanIn(file), 'k', range, chain.readPage))).toEqual(['a', 'b']);
+      expect(chain.pages).toEqual([[290, 389], [390, 489], [490, 499]]);
+    });
+
+    it('repairs after a restart what a reorg deeper than the tail left wrong', async () => {
+      const file = fileWith();
+      const events: Record<number, string[]> = { 105: ['a'], 350: ['orphan'] };
+      const chain = chainOf(events);
+      const range = async () => ({ anchor: 100, head: 399 });
+      const scan = scanIn(file);
+      await read(scan, 'k', range, chain.readPage);
+
+      // The event moves to another block, both of them below the tail.
+      delete events[350];
+      events[340] = ['moved'];
+      expect(sorted(await read(scan, 'k', range, chain.readPage))).toEqual(['a', 'orphan']);
+      expect(sorted(await read(scanIn(file), 'k', range, chain.readPage))).toEqual(['a', 'moved']);
+    });
+
+    it('writes once per page of progress, and not on each read at the head', async () => {
+      const file = fileWith();
+      const chain = chainOf({ 105: ['a'] });
+      const scan = scanIn(file);
+      let head = 299;
+      const range = async () => ({ anchor: 100, head });
+      await read(scan, 'k', range, chain.readPage);
+      expect(file.writes).toBe(2);
+      for (head = 310; head < 399; head += 10) await read(scan, 'k', range, chain.readPage);
+      expect(file.writes).toBe(2);
+      head = 399;
+      await read(scan, 'k', range, chain.readPage);
+      expect(file.writes).toBe(3);
+    });
+
+    it('keeps every key in the one file', async () => {
+      const file = fileWith();
+      const chain = chainOf({ 105: ['a'] });
+      const range = async () => ({ anchor: 100, head: 399 });
+      const scan = scanIn(file);
+      await read(scan, 'one', range, chain.readPage);
+      await read(scan, 'two', range, chain.readPage);
+
+      const next = scanIn(file);
+      chain.pages.length = 0;
+      await read(next, 'one', range, chain.readPage);
+      await read(next, 'two', range, chain.readPage);
+      expect(chain.pages).toEqual([[290, 389], [390, 399], [290, 389], [390, 399]]);
+    });
+
+    it.each([['nothing', undefined], ['a torn text', '{"k":{"anchor":100,'], ['something else', '{"k":{"anchor":100}}'], ['no keys', 'null']])(
+      'starts from the anchor when the file holds %s',
+      async (_what, text) => {
+        const chain = chainOf({ 105: ['a'] });
+        expect(await read(scanIn(fileWith(text)), 'k', async () => ({ anchor: 100, head: 199 }), chain.readPage)).toEqual(['a']);
+        expect(chain.pages).toEqual([[100, 199]]);
+      },
+    );
+
+    it('answers all the same when the file cannot be written', async () => {
+      const file = { ...fileWith(), write: async () => { throw new Error('disk full'); } };
+      const chain = chainOf({ 105: ['a'] });
+      expect(await read(scanIn(file), 'k', async () => ({ anchor: 100, head: 299 }), chain.readPage)).toEqual(['a']);
+    });
   });
 
   it('refuses a page size or tail that is not a whole number of blocks', () => {

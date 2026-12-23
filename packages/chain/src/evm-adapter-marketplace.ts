@@ -442,12 +442,12 @@ export class MarketplaceMethods extends EVMChainAdapterBase {
     const ss = await this.resolveContract('ServiceSubscriptions');
     const address = await ss.getAddress();
     const accounts = await this.buyerAccountScan.read(
-      `${address.toLowerCase()}:${buyer.toLowerCase()}`,
+      `${this.chainId}:${address.toLowerCase()}:${buyer.toLowerCase()}`,
       // topics: the event, the indexed accountId, the indexed buyer.
-      this.buyerAddedPlan(ss, address, buyer, 'listBuyerAccounts', (log) => BigInt(log.topics[1]!)),
-      (accountId) => accountId.toString(),
+      this.buyerAddedPlan(ss, address, buyer, 'listBuyerAccounts', (log) => BigInt(log.topics[1]!).toString()),
+      (accountId) => accountId,
     );
-    return [...accounts].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    return accounts.map(BigInt).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   }
 
   /** Read as `listBuyerAccounts` reads, from the same events, in a scan of its own. */
@@ -456,14 +456,14 @@ export class MarketplaceMethods extends EVMChainAdapterBase {
     const ss = await this.resolveContract('ServiceSubscriptions');
     const address = await ss.getAddress();
     const grants = await this.buyerGrantScan.read(
-      `${address.toLowerCase()}:${buyer.toLowerCase()}`,
+      `${this.chainId}:${address.toLowerCase()}:${buyer.toLowerCase()}`,
       this.buyerAddedPlan(ss, address, buyer, 'grantDigest', (log) => {
         const { args } = ss.interface.parseLog(log)!;
-        return { accountId: BigInt(log.topics[1]!), nonce: BigInt(args.nonce), digest: String(args.termsDigest) };
+        return { accountId: BigInt(log.topics[1]!).toString(), nonce: String(args.nonce), digest: String(args.termsDigest) };
       }),
       (grant) => `${grant.accountId}:${grant.nonce}`,
     );
-    return grants.find((g) => g.accountId === accountId && g.nonce === nonce)?.digest ?? null;
+    return grants.find((g) => g.accountId === String(accountId) && g.nonce === String(nonce))?.digest ?? null;
   }
 
   /** How a scan of the `BuyerAdded` events naming `buyer` reads: in pages, each event as `itemOf` makes it. */
