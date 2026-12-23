@@ -362,11 +362,19 @@ describe('async admission outcomes by route and phase', () => {
       }
     });
 
+    // With settings, the path comes from the node's store configuration, as the daemon sets it up. Its publisher
+    // queue bounds the wait only on an external store that has the queue.
     it.each([
-      ['withdrawn', 40], ['withdrawn', 10_000], ['granted', 40], ['embedded', 40],
-    ] as const)('handles publisher lock contention (%s, %i ms)', async (scenario, timeoutMs) => {
-      const embedded = scenario === 'embedded';
+      ['withdrawn', 40, undefined],
+      ['withdrawn', 10_000, undefined],
+      ['withdrawn', 10_000, { backend: 'oxigraph-server', configured: 'publisher:2' }],
+      ['granted', 40, undefined],
+      ['unbounded', 10_000, { backend: 'oxigraph-server', configured: 0 }],
+      ['unbounded', 10_000, { backend: 'oxigraph-worker', configured: 'publisher:2' }],
+    ] as const)('handles publisher lock contention (%s, %i ms, %j)', async (scenario, timeoutMs, settings) => {
+      const unbounded = scenario === 'unbounded';
       const withdrawn = scenario === 'withdrawn';
+      const { intentKey: contendedKey } = kaVmPublishRequest({ name: NAME });
       vi.stubEnv('DKG_STORE_CONTROL_RESERVED_SLOTS', undefined);
       setStoreControlPathForTesting();
       const store = new OxigraphStore();
@@ -385,9 +393,9 @@ describe('async admission outcomes by route and phase', () => {
       const appended = signal();
       const insert = store.insert.bind(store);
       store.insert = async (...args) => {
-        // Hold only the granted request's own journal entry (its intent key is ab…; the owner's is cd…).
+        // Hold only the granted request's own journal entry, not the owner's.
         if (scenario === 'granted' && args[1]?.source === 'publisher.asyncLift.appendJournalEntry'
-          && JSON.stringify(args[0]).includes('ab'.repeat(32))) {
+          && JSON.stringify(args[0]).includes(contendedKey.replace('sha256:', ''))) {
           appending.resolve();
           await appended.promise;
         }
@@ -408,9 +416,9 @@ describe('async admission outcomes by route and phase', () => {
         }
         return result;
       };
-      if (embedded) {
-        expect(configureStoreControlPath({ backend: 'oxigraph-worker', configured: 'publisher:2' })).toBe(true);
-        expect(getStoreControlPath().publisher).toBeDefined();
+      if (settings) {
+        expect(configureStoreControlPath(settings)).toBe(true);
+        expect(getStoreControlPath().publisher !== undefined).toBe(settings.configured !== 0);
       } else {
         setStoreControlPathForTesting(buildStoreControlPath(
           { share: 0, publisher: 2 }, new StorePriorityScheduler({ queueWaitTimeoutMs: timeoutMs }),
@@ -451,8 +459,8 @@ describe('async admission outcomes by route and phase', () => {
           await vi.advanceTimersByTimeAsync(1);
           expect(settled).toHaveBeenCalledOnce();
           vi.useRealTimers();
-        } else if (embedded) {
-          await vi.advanceTimersByTimeAsync(10_001);
+        } else if (unbounded) {
+          await vi.advanceTimersByTimeAsync(timeoutMs + 1);
           expect(settled).not.toHaveBeenCalled();
           vi.useRealTimers();
           release.resolve();
@@ -471,7 +479,7 @@ describe('async admission outcomes by route and phase', () => {
           appended.resolve();
         }
         const res = await pending;
-        expect(enqueue.mock.calls[0]?.[1]?.claimWait?.timeoutMs).toBe(embedded ? undefined : timeoutMs);
+        expect(enqueue.mock.calls[0]?.[1]?.claimWait?.timeoutMs).toBe(unbounded ? undefined : timeoutMs);
         if (withdrawn) {
           expect(res.status).toBe(503);
           expect(res.headers.get('retry-after')).toBe('1');
