@@ -1055,9 +1055,12 @@ describe('published snapshot cleanup: bounded by the version a publication confi
     }).map(([p, o]) => ({ graph, subject, predicate: DKG + p, object: JSON.stringify(o) })));
     await recordConfirmed(f, 3);
     const stamp = vi.fn(async () => {});
+    const stable = vi.fn(async (_graph: string, _ual: string, read: () => Promise<void>) => read());
     await f.publisher.stampQueuedPublication(target, 'c3'.repeat(32), previous, stamp, {
       checkDeadline: () => {}, onBusy: () => { throw new Error('busy'); },
+      ...(explicit ? { withStableRead: stable } : {}),
     });
+    if (explicit) expect(stable).toHaveBeenCalledExactlyOnceWith(graph, UAL, expect.any(Function), expect.any(Function));
     expect(stamp).toHaveBeenCalledExactlyOnceWith(true, confirmedRoot, { wm: explicit ? undefined : previous, swm: previous });
   });
 

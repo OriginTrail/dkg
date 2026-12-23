@@ -12,7 +12,7 @@ import { afterConfirmedGraphScopedVmPublishV1 } from './internal/confirmed-publi
 import { repairPublishedDescriptor, type PublishedDescriptorRepairInput } from './published-descriptor-repair.js';
 import { resolveWithinAbort } from '@origintrail-official/dkg-core';
 import { incompleteNamedKaLifecycleOwner } from './incomplete-named-ka-lifecycle.js';
-import { withKeyedLocks, tryWithKeyedLocks, readConfirmedGraphKnowledgeAssetMetadataEnvelope, assertionLifecycleWriteLockKey, type PromoteExecutionAuthority } from '@origintrail-official/dkg-publisher';
+import { readAssertionPromoteEvidence, withKeyedLocks, tryWithKeyedLocks, readConfirmedGraphKnowledgeAssetMetadataEnvelope, assertionLifecycleWriteLockKey, type PromoteExecutionAuthority } from '@origintrail-official/dkg-publisher';
 
 import { createPromoteRetryableFailure, rejectUserAuthoredProtocolMetadata } from '@origintrail-official/dkg-publisher';
 import { isTransientInventorySignerFailure } from './internal/promote/share-inventory-signing-capability.js';
@@ -4805,23 +4805,12 @@ export class PublishMethods extends DKGAgentBase {
       try {
         await committed?.authority?.assertCurrent();
         const metaGraph = contextGraphMetaUri(contextGraphId);
-        const assertionUri = contextGraphAssertionUri(contextGraphId, agentAddress, name, subGraphName);
         const lifecycleUri = assertionLifecycleUri(contextGraphId, agentAddress, name, subGraphName);
-        const metaResult = await this.store.query(
-          `CONSTRUCT { <${assertionUri}> ?p ?o . <${lifecycleUri}> ?k ?v } WHERE { GRAPH <${metaGraph}> {
-            <${assertionUri}> ?p ?o . OPTIONAL { <${lifecycleUri}> ?k ?v .
-              VALUES ?k { <http://dkg.io/ontology/shareOperationId> <http://dkg.io/ontology/memoryLayer> } }
-          } }`, { source: 'agent.publish.swmPointerSeal' },
-        );
-        if (metaResult.type !== 'quads') throw new Error('Expected SWM lifecycle and seal');
-        if (committed) {
-          const matches = (field: string, expected: string | null) => {
-            const rows = metaResult.quads.filter(q => q.subject === lifecycleUri && q.predicate === 'http://dkg.io/ontology/' + field);
-            return rows.length === 1 && rows[0]!.object === JSON.stringify(expected);
-          };
-          if (!matches('memoryLayer', MemoryLayer.SharedWorkingMemory) || !matches('shareOperationId', committed.operation)) return;
-        }
-        const seal = parseAssertionSealQuads(metaResult.quads.filter(q => q.subject === assertionUri), assertionUri);
+        const evidence = await readAssertionPromoteEvidence(this.store, contextGraphId, name,
+          agentAddress, subGraphName, 'swm-pointer');
+        if (committed && (evidence.readLayer() !== MemoryLayer.SharedWorkingMemory
+          || evidence.readShareId() !== committed.operation)) return;
+        const { seal } = evidence;
         if (!seal) return;
         const merkleHexBare = ethers.hexlify(seal.merkleRoot).slice(2);
         if (committed?.root && merkleHexBare !== committed.root.replace(/^0x/i, '').toLowerCase()) return;

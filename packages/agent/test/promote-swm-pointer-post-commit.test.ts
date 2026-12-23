@@ -160,7 +160,7 @@ describe('GH#2901 — SWM pointer maintenance after a durable SWM commit', () =>
     },
   );
 
-  it.each(['operation', 'root', 'layer', 'lease'])('rechecks %s after waiting behind a lifecycle writer', async (mode) => {
+  it.each(['operation', 'root', 'layer', 'lease', 'escaped'])('rechecks %s after waiting behind a lifecycle writer', async (mode) => {
     const f = await createFixture();
     const { shareOperationId: operation } = await f.promote();
     expect(operation).toBeTruthy();
@@ -168,12 +168,25 @@ describe('GH#2901 — SWM pointer maintenance after a durable SWM commit', () =>
     const key = assertionLifecycleWriteLockKey(CG, NAME, AGENT);
     let pending!: Promise<void>;
     let leased = true;
+    const query = f.store.query.bind(f.store);
+    const sealRead = vi.fn();
+    vi.spyOn(f.store, 'query').mockImplementation(async (sparql, options) => {
+      if (options?.source === 'agent.publish.swmPointerSeal') sealRead();
+      const result = await query(sparql, options);
+      if (mode !== 'escaped' || result.type !== 'quads') return result;
+      return { ...result, quads: result.quads.map(q => q.predicate === DKG + 'memoryLayer'
+        ? { ...q, object: '"S\\u0057M"' } : q) };
+    });
+    const write = vi.spyOn(f.agent, '_stampPointerIfDivergedFromVm');
     const authority = { assertCurrent: async () => { if (!leased) throw new Error('lost lease'); } };
     await withKeyedLocks(f.publisher.writeLocks, [key], async () => {
       pending = f.agent._stampSwmPointer(CG, NAME, AGENT, undefined, {
         operation: mode === 'operation' ? 'older-operation' : operation,
         root: mode === 'root' ? STALE_ROOT : f.sealedRoot, authority,
       });
+      await new Promise(resolve => setImmediate(resolve));
+      expect(sealRead).not.toHaveBeenCalled();
+      expect(write).not.toHaveBeenCalled();
       if (mode === 'lease') leased = false;
       if (mode === 'layer') {
         const row = { graph: f.metaGraph, subject: f.lifecycleUri, predicate: DKG + 'memoryLayer' };
@@ -183,7 +196,9 @@ describe('GH#2901 — SWM pointer maintenance after a durable SWM commit', () =>
     });
     if (mode === 'lease') await expect(pending).rejects.toThrow('lost lease');
     else await pending;
-    expect(await f.readPointer(SWM_PRED)).toBeUndefined();
+    expect(sealRead).toHaveBeenCalledTimes(mode === 'lease' ? 0 : 1);
+    expect(write).toHaveBeenCalledTimes(mode === 'escaped' ? 1 : 0);
+    expect(await f.readPointer(SWM_PRED)).toBe(mode === 'escaped' ? f.sealedRoot : undefined);
   });
 
   it('does not leave an older pointer behind when the delete lands and the insert fails', async () => {
