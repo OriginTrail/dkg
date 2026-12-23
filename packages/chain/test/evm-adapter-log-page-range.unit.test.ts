@@ -15,8 +15,10 @@ import { loadAbi } from '../src/evm-adapter-abi.js';
 import { RPC_READ_STALL_TIMEOUT_MS } from '../src/evm-adapter-constants.js';
 import {
   BASE_SPAN_CAP_REFUSAL,
+  DRPC_FREE_PLAN_REFUSAL,
   baseDefaultRpcSet,
   fakeLogRpc,
+  type FakeLogRpcOptions,
   type FakeLogRpcRequest,
   type FakeRpcLog,
 } from './helpers/fake-log-rpc.js';
@@ -294,6 +296,30 @@ describe('queryEventLogsPage on the last page of a scan', () => {
     expect(ids(page.logs)).toEqual([7n, 8n]);
     expect(newest.logRanges()).toEqual([[lo, HEAD]]);
     expect(hung.logRanges()).toEqual([]);
+  });
+
+  it.each<[string, Pick<FakeLogRpcOptions, 'delayHead' | 'refuseChainId'>]>([
+    ['never says how far it is', { delayHead: () => new Promise(() => {}) }],
+    ['fails its chain check', { refuseChainId: () => ({ httpStatus: 401, rawBody: 'Unauthorized' }) }],
+  ])('still reports blocks refused as too old when the endpoint that was behind %s', async (_case, broken) => {
+    vi.useFakeTimers();
+    const newest = fakeLogRpc({ url: 'https://newest.example', head: () => HEAD, refuse: () => DRPC_FREE_PLAN_REFUSAL });
+    const other = fakeLogRpc({ url: 'https://other.example', head: () => HEAD, logs: () => LOGS, ...broken });
+    const adapter = makeAdapter([newest.provider, other.provider], { staticNetwork: true });
+    const storage = new ethers.Contract(CG_STORAGE, cgInterface, newest.provider);
+
+    const failed = adapter.queryEventLogsPage(
+      storage, storage.filters.ContextGraphCreated(), lo, HEAD,
+      [{ provider: newest.provider, backendHead: HEAD }, { provider: other.provider, backendHead: HEAD - 2 }],
+      new Map(), 'test page',
+    ).catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(RPC_READ_STALL_TIMEOUT_MS + 1_000);
+    const { message } = await failed as Error;
+
+    expect(message).toContain('is beyond the history, archive or plan limit at newest.example');
+    expect(message).toContain('add one with the full log history to rpcUrls');
+    expect(other.requests).toHaveLength(broken.delayHead === undefined ? 1 : 2);
+    expect(other.logRanges()).toEqual([]);
   });
 
   it('leaves the others alone while the newest one serves the page', async () => {
