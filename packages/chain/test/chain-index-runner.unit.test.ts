@@ -557,6 +557,22 @@ describe('ChainIndexRunner', () => {
       ]);
     });
 
+    it('keeps one regular pass per period while it catches up, and the history with it', async () => {
+      const { calls, requestClasses } = await run(9, {
+        results: Array.from({ length: 9 }, (_, done) => pass(4_000 * done)),
+        // Two and a half passes fit into a period.
+        runOnceDurationsMs: Array.from({ length: 9 }, () => 400),
+        backfillEveryTicks: 3,
+      });
+
+      expect(calls.map((call, i) => `${call} ${requestClasses[i]}`)).toEqual([
+        'tick foreground',
+        'tick foreground', 'tick background', 'tick background',
+        'tick foreground', 'backfill foreground', 'tick background', 'tick background',
+        'tick foreground', 'tick background',
+      ]);
+    });
+
     it('does not bring the history backfill forward', async () => {
       const { calls, requestClasses } = await run(6, {
         results: [pass(9_000), pass(18_000), pass(27_000), pass(36_000), AT_HEAD, AT_HEAD],

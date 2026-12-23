@@ -126,6 +126,8 @@ export class ChainIndexRunner {
   #blocksBehind = 0;
   /** The coming pass follows the last one at once, within the same period. */
   #extraPass = false;
+  /** The regular passes keep their period, also between extra ones. */
+  #regularPassStartedAtMs = 0;
   /** Bounded history aligned with the quiet-pass gate, excluding failures. */
   readonly #recentSuccessfulPassElapsedMs: number[] = [];
 
@@ -272,6 +274,7 @@ export class ChainIndexRunner {
     const abort = this.#abort;
     if (abort === undefined) return;
     const passStartedAtMs = this.#now();
+    if (!this.#extraPass) this.#regularPassStartedAtMs = passStartedAtMs;
     let readsOn = false;
     try {
       // Extra passes take the background share of the RPC budget, so that
@@ -328,10 +331,12 @@ export class ChainIndexRunner {
       // the wider of the two: idleness never shortens a failure's backoff.
       const failureDelayMs = this.#options.intervalMs * failureMultiplier;
       const idleDelayMs = this.#idleBackoffDelayMs();
-      // After a pass that took a whole period the next one is due anyway and
-      // runs as a regular one, so a crowded background share slows down only
-      // every other pass.
-      this.#extraPass = readsOn && this.#now() - passStartedAtMs < this.#options.intervalMs;
+      // A whole period after the last regular pass the next one is due, also in
+      // the middle of a catch-up. It has the regular share of the RPC budget, so
+      // a crowded background share cannot hold the index up, and it counts
+      // towards the next page of history.
+      this.#extraPass = readsOn
+        && this.#now() - this.#regularPassStartedAtMs < this.#options.intervalMs;
       this.#schedule(readsOn ? 0 : Math.max(failureDelayMs, idleDelayMs));
     }
   }

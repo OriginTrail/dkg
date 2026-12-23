@@ -212,7 +212,9 @@ export class ChainIndexTick {
     }
     this.#options = options;
     this.#now = options.now ?? (() => Date.now());
-    this.#catchUp = new ChainIndexCatchUpStep(options.backfillPageBlocks, options.maxCatchUpBlocks);
+    this.#catchUp = new ChainIndexCatchUpStep(
+      options.backfillPageBlocks, options.maxCatchUpBlocks, options.reorgHoldbackBlocks,
+    );
   }
 
   /** Hub bindings as of the last completed pass; the address array's provenance. */

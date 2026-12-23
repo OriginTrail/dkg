@@ -30,8 +30,8 @@ const cursorsOf = (count: number) => Array.from({ length: count }, (_, page) => 
 function pollerFrom(cursor: number, options: {
   head?: () => number;
   eventScanLease?: () => EventScanHorizonLease;
-  /** Runs before a page is served; a throw fails the page. */
-  onPage?: (filter: EventFilter) => void;
+  /** Runs before a page is served; a throw fails the page, a promise holds it open. */
+  onPage?: (filter: EventFilter) => void | Promise<void>;
   lanes?: readonly ('discovery' | 'registered' | 'updated')[];
   legacyCursor?: boolean;
 }) {
@@ -45,7 +45,7 @@ function pollerFrom(cursor: number, options: {
     ...(options.eventScanLease === undefined ? {} : { eventScanLease: options.eventScanLease }),
     onListen: (filter) => {
       pages.push({ type: filter.eventTypes.at(-1)!, from: filter.fromBlock!, to: filter.toBlock!, atMs: Date.now() - startedAtMs });
-      options.onPage?.(filter);
+      return options.onPage?.(filter);
     },
   });
   const lanes = options.lanes ?? ['discovery', 'registered'];
@@ -154,6 +154,27 @@ describe('ChainEventPoller of a node that was off', () => {
     expect(node.pagesOf(DISCOVERY).map((page) => page.atMs)).toEqual(attempts);
     expect(node.pagesOf(REGISTERED).map((page) => page.atMs)).toEqual(attempts);
     expect(node.saved).toEqual({});
+  });
+
+  it('leaves a page alone that is still open when the timer ticks, and reads on right after it', async () => {
+    let serve!: () => void;
+    const open = new Promise<void>((resolve) => { serve = resolve; });
+    const node = pollerFrom(STOPPED_AT, {
+      lanes: ['discovery'],
+      onPage: ({ fromBlock }) => (fromBlock === cursorAfter(2) + 1 ? open : undefined),
+    });
+
+    await node.poller.start();
+    await vi.advanceTimersByTimeAsync(2 * INTERVAL_MS + SOON_MS);
+    expect(node.pages).toHaveLength(3);
+    expect(node.saved.contextGraphDiscovery).toEqual(cursorsOf(2));
+
+    serve();
+    await vi.advanceTimersByTimeAsync(SOON_MS);
+    expect(node.pages[3]).toMatchObject({ from: cursorAfter(3) + 1, atMs: 2 * INTERVAL_MS + SOON_MS });
+    // Every page once, and every save once.
+    expect(node.pages).toHaveLength(PAGES);
+    expect(node.saved.contextGraphDiscovery).toEqual(cursorsOf(PAGES));
   });
 
   it('stops in the middle, keeps the pages it has saved and reads on after the next start', async () => {

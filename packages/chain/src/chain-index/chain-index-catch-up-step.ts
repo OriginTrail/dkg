@@ -13,28 +13,45 @@ const LOGS_PER_PASS = 4_000;
  */
 export class ChainIndexCatchUpStep {
   #blocks: number;
+  /** Widest page to ask for, once a wide one has failed. */
+  #widest = Infinity;
+  /** Width of the page that was asked for and has not come back. */
+  #pending = 0;
 
   constructor(
     private readonly regularBlocks: number,
     private readonly maxBlocks: number | undefined,
+    /** Blocks the tick never settles below the head. */
+    private readonly holdbackBlocks: number,
   ) {
     this.#blocks = regularBlocks;
   }
 
   /**
-   * Highest block the next pass may fetch through. If that fetch fails, so that
-   * {@link fetched} is not called, the pass after it gets the regular page.
+   * Highest block the next pass may fetch through.
+   *
+   * If that fetch fails, {@link fetched} is not called and the pass after it
+   * gets the regular page. No later one gets wider than half of the failed page
+   * until the node has caught up: with an endpoint that cannot serve such a
+   * width, every second pass would fail otherwise.
    */
   through(settledBlockNumber: number, headBlockNumber: number): number {
     const max = this.maxBlocks;
     if (max === undefined || !Number.isSafeInteger(max) || max < 1) return headBlockNumber;
-    const blocks = Math.min(max, this.#blocks);
+    if (this.#pending > this.regularBlocks) {
+      this.#widest = Math.max(this.regularBlocks, Math.floor(this.#pending / 2));
+    }
+    const through = Math.min(headBlockNumber, settledBlockNumber + Math.min(max, this.#widest, this.#blocks));
+    // This page settles all there is to settle, so the next catch-up is a new one.
+    if (through >= headBlockNumber - this.holdbackBlocks) this.#widest = Infinity;
     this.#blocks = this.regularBlocks;
-    return Math.min(headBlockNumber, settledBlockNumber + blocks);
+    this.#pending = through - settledBlockNumber;
+    return through;
   }
 
   /** What a pass fetched; the next one goes by how dense those blocks were. */
   fetched(blocks: number, logs: number): void {
+    this.#pending = 0;
     this.#blocks = Math.max(this.regularBlocks, Math.floor(blocks * LOGS_PER_PASS / Math.max(1, logs)));
   }
 }
