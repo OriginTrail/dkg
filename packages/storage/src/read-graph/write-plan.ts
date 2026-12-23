@@ -189,7 +189,7 @@ function dataChange(
 
 export function readGraphWriteChange(write: ReadGraphWrite, target: ReadGraphTarget, members: ReadonlySet<string>, render: SparqlTermRenderer, serialUpdates = true): ReadGraphWriteChange {
   const data = dataChange(write, target, members, render);
-  const revision = memberRevisionChange(target.readGraph, readGraphWriteGraphs(write).filter(graph => members.has(graph)), serialUpdates);
+  const revision = memberRevisionChange(target, readGraphWriteGraphs(write).filter(graph => members.has(graph)), serialUpdates);
   return { ...data, before: [...revision.before, ...data.before], after: [...data.after, ...revision.after] };
 }
 

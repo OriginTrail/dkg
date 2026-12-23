@@ -120,6 +120,25 @@ export function matchesGraphNameTest(test: GraphNameTest, graph: string): boolea
   }
 }
 
+/**
+ * Whether a membership test admits `graph` as a graph that many assets can
+ * share, and so one that grows with the context graph: a root graph, a
+ * shared-memory bucket, a per-chain-id data graph or a verified graph. The
+ * other members hold one asset each: `{address}/{number}` or `{address}/{name}`
+ * after the prefix of their layer.
+ */
+export function namesGraph(test: GraphNameTest, graph: string): boolean {
+  switch (test.kind) {
+    case 'equals':
+    case 'one-segment-after': return matchesGraphNameTest(test, graph);
+    // `_verifiable_memory/{id}`, into which any number of batches can be verified, is no asset's own graph.
+    case 'prefix': return matchesGraphNameTest(oneSegmentAfter(test.prefix), graph);
+    case 'all': return matchesGraphNameTest(test, graph) && test.tests.some((inner) => namesGraph(inner, graph));
+    case 'any': return test.tests.some((inner) => namesGraph(inner, graph));
+    default: return false;
+  }
+}
+
 const NOTHING: GraphNameTest = Object.freeze({ kind: 'any', tests: Object.freeze([]) });
 
 /**
