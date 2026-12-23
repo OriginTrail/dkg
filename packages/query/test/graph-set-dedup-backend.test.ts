@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { BlazegraphStore, OxigraphStore, sparqlEngineOf, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
+import { MemoryLayer, readGraphIri, readScope } from '@origintrail-official/dkg-core';
+import {
+  BlazegraphStore, noteStoreMayHoldReadGraphPartitions, OxigraphStore, sparqlEngineOf, type Quad, type TripleStore,
+} from '@origintrail-official/dkg-storage';
 import { materializePreparedSparql, prepareSparql } from '@origintrail-official/dkg-rdf-utils/sparql';
 import { DKGQueryEngine } from '../src/dkg-query-engine.js';
 import { planGraphDataset } from '../src/sparql-graph-dataset.js';
@@ -492,4 +495,149 @@ describe(`graph-set deduplication on ${endpoint ? 'Blazegraph' : 'Oxigraph'}`, {
     }
   }, 30_000);
 
+});
+
+describe(`correlated EXISTS on ${endpoint ? 'Blazegraph' : 'Oxigraph'}`, () => {
+  const contextGraphId = `correlated-exists-${randomUUID()}`;
+  const root = `did:dkg:context-graph:${contextGraphId}`;
+  const members = [`${root}/_verifiable_memory/a/1`, `${root}/_verifiable_memory/b/2`];
+  const outside = `urn:outside:${contextGraphId}`;
+  // A turn with one session in each member: only a comparison across the members would find two.
+  const split = ['one', 'two'].map(name => ({ turn: 'urn:turn:split', session: `urn:session:${name}` }));
+  let store: TripleStore;
+  beforeAll(async () => {
+    store = endpoint ? new BlazegraphStore(endpoint, { timeout: 20_000 }) : new OxigraphStore();
+    await store.insert(split.map(({ turn, session }, member) => quad(turn, 'urn:partOf', session, members[member])));
+    await store.insert(members.flatMap(graph => [
+      quad('urn:turn:single', 'urn:partOf', 'urn:session:one', graph),
+      quad('urn:turn:ambiguous', 'urn:partOf', 'urn:session:one', graph),
+      quad('urn:turn:ambiguous', 'urn:partOf', 'urn:session:two', graph),
+      quad('urn:turn:ambiguous', 'urn:absent', 'urn:session:one', graph),
+      quad('urn:exists:seed', 'urn:exists:value', '"1"^^<http://www.w3.org/2001/XMLSchema#integer>', graph),
+    ]));
+    await store.insert([quad('urn:turn:single', 'urn:partOf', 'urn:outside-session', outside)]);
+  });
+  afterAll(async () => {
+    if (!store) return;
+    for (const graph of [...members, outside]) await store.dropGraph(graph);
+    await store.close();
+  });
+
+  it.each(['EXISTS', 'NOT EXISTS'] as const)('preserves %s comparisons across generated and explicit subqueries', async operator => {
+    const body = `?turn <urn:partOf> ?session FILTER ${operator} {
+      ?turn <urn:partOf> ?other FILTER(?other != ?session) }`;
+    const perGraph = operator === 'EXISTS'
+      ? [{ turn: 'urn:turn:ambiguous', session: 'urn:session:one' }, { turn: 'urn:turn:ambiguous', session: 'urn:session:two' }]
+      : [{ turn: 'urn:turn:single', session: 'urn:session:one' }];
+    const engine = new DKGQueryEngine(store);
+    for (const pattern of [body, `{ SELECT ?turn ?session WHERE { ${body} } }`]) {
+      for (const projection of ['?turn ?session', '*']) {
+        const result = await engine.query(`SELECT ${projection} WHERE { ${pattern} }`,
+          { contextGraphId, view: 'verifiable-memory' });
+        expect(bag(result.bindings)).toEqual(bag([...perGraph, ...perGraph, ...(operator === 'EXISTS' ? [] : split)]));
+      }
+    }
+  });
+
+  it.each(['EXISTS', 'NOT EXISTS'] as const)('compares inside %s only with what is bound where it is tested', async operator => {
+    const engine = new DKGQueryEngine(store);
+    const seed = '<urn:exists:seed> <urn:exists:value> ?v', turn = '<urn:turn:single> <urn:partOf>';
+    const compared = `${turn} ?any FILTER(?v > 0)`, inMember = (pattern: string) => `GRAPH <${members[0]}> { ${pattern} }`;
+    for (const [holds, pattern] of [
+      [true, `${seed} FILTER ${operator} { { ${compared} } }`],
+      [true, `${inMember(seed)} FILTER ${operator} { ${inMember(compared)} }`],
+      [true, `${turn} ?session OPTIONAL { ${seed} } FILTER ${operator} { ${compared} }`],
+      [false, `FILTER ${operator} { ${seed} { ${compared} } }`],
+      [false, `${turn} ?session FILTER ${operator} { ${seed} { ${compared} } }`],
+      [false, `${turn} ?session FILTER ${operator} { ${inMember(seed)} ${inMember(compared)} }`],
+      [false, `${seed} { ${turn} ?session FILTER ${operator} { ${compared} } }`],
+    ] as const) {
+      for (const query of [`ASK { ${pattern} }`, `ASK { { SELECT ?v WHERE { ${pattern} } } }`]) {
+        const { bindings } = await engine.query(query, { contextGraphId, view: 'verifiable-memory' });
+        expect(bindings, query).toEqual([{ result: String(holds === (operator === 'EXISTS')) }]);
+      }
+    }
+  });
+
+  it.each(['EXISTS', 'NOT EXISTS'] as const)('preserves assignments and direct subqueries inside %s', async operator => {
+    const engine = new DKGQueryEngine(store);
+    for (const inner of [
+      'BIND(1 AS ?v) FILTER(?v = ?x)',
+      'SELECT ?y WHERE { VALUES ?y { 1 } }',
+      'SELECT ?y WHERE { <urn:exists:seed> <urn:exists:value> ?y FILTER EXISTS { BIND(1 AS ?v) FILTER(?v = ?y) } }',
+      '{ BIND(1 AS ?v) FILTER(?v = ?x) } FILTER(?v = ?x)',
+      '{ FILTER(!BOUND(?v)) } BIND(1 AS ?v)',
+      'SELECT (1 AS ?v) WHERE { FILTER(!BOUND(?v)) }',
+      'SELECT (1 AS ?v) WHERE { { FILTER(!BOUND(?v)) } }',
+    ]) {
+      const body = `<urn:exists:seed> <urn:exists:value> ?x FILTER ${operator} { ${inner} }`;
+      for (const pattern of [body, `{ SELECT ?x WHERE { ${body} } }`]) {
+        const result = await engine.query(`SELECT ?x WHERE { ${pattern} }`,
+          { contextGraphId, view: 'verifiable-memory' });
+        expect(result.bindings, `${operator}: ${pattern}`).toHaveLength(operator === 'EXISTS' ? members.length : 0);
+        for (const row of result.bindings) expect(integer(row.x)).toBe(1);
+      }
+    }
+  });
+
+  it('keeps outer OPTIONAL, nested NOT EXISTS and unbound comparisons', async () => {
+    const engine = new DKGQueryEngine(store);
+    const options = { contextGraphId, view: 'verifiable-memory' as const };
+    const body = `?turn <urn:partOf> ?session FILTER NOT EXISTS {
+      ?turn <urn:partOf> ?other FILTER(?other != ?session)
+      FILTER NOT EXISTS { ?turn <urn:absent> ?absent FILTER(?absent != ?session) }
+    }`;
+    const selected = await engine.query(`SELECT ?turn ?session WHERE { { SELECT ?turn ?session WHERE { ${body} } } }`, options);
+    expect(bag(selected.bindings)).toEqual(bag([...split, ...members.flatMap(() => [
+      { turn: 'urn:turn:single', session: 'urn:session:one' },
+      { turn: 'urn:turn:ambiguous', session: 'urn:session:two' },
+    ])]));
+    const unbound = await engine.query(`SELECT ?turn ?session WHERE { { SELECT ?turn ?session WHERE {
+      ?turn <urn:partOf> ?session FILTER NOT EXISTS { ?turn <urn:partOf> ?other FILTER(?other != ?missing) }
+    } } }`, options);
+    expect(unbound.bindings).toHaveLength(8);
+    const optional = await engine.query(`SELECT ?x ?turn WHERE { VALUES ?x { <urn:kept> } OPTIONAL {
+      { SELECT ?turn WHERE { ${body} FILTER(?session = <urn:missing-session>) } }
+    } }`, options);
+    expect(optional.bindings.every(row => row.x === 'urn:kept' && row.turn === undefined)).toBe(true);
+    expect(optional.bindings.length).toBeGreaterThan(0);
+  });
+});
+
+describe(`unscoped correlated EXISTS over GRAPH on ${endpoint ? 'Blazegraph' : 'Oxigraph'}`, () => {
+  // Unscoped reads see every graph of the shared namespace: unique predicates keep other suites' rows out.
+  const tag = randomUUID();
+  const scopeId = `unscoped-exists-${tag}`;
+  const member = `did:dkg:context-graph:${scopeId}/_verifiable_memory/a/1`;
+  const holder = `did:dkg:context-graph:${scopeId}/_verifiable_memory/b/2`;
+  // A read-graph copy that matches ?v = 2: an answer that sees it has read a hidden partition.
+  const readCopy = readGraphIri({ scope: readScope(scopeId), layer: MemoryLayer.VerifiableMemory });
+  const [VALUE, HELD] = [`urn:value:${tag}`, `urn:held:${tag}`];
+  const int = (n: number) => `"${n}"^^<http://www.w3.org/2001/XMLSchema#integer>`;
+  let store: TripleStore;
+  beforeAll(async () => {
+    store = endpoint ? new BlazegraphStore(endpoint, { timeout: 20_000 }) : new OxigraphStore();
+    await store.insert([
+      ...[1, 2, 3].map(n => quad(`urn:x:${n}`, VALUE, int(n), member)),
+      quad('urn:held', HELD, int(1), holder),
+      quad('urn:held', HELD, int(2), readCopy),
+    ]);
+    // As whatever creates read graphs does: unscoped reads now hide the partitions.
+    noteStoreMayHoldReadGraphPartitions(store);
+  });
+  afterAll(async () => {
+    if (!store) return;
+    for (const graph of [member, holder, readCopy]) await store.dropGraph(graph);
+    await store.close();
+  });
+
+  it.each(['EXISTS', 'NOT EXISTS'] as const)('compares inside a GRAPH group within %s, without the read graph', async operator => {
+    const engine = new DKGQueryEngine(store);
+    const body = `GRAPH ?g { ?x <${VALUE}> ?v } FILTER ${operator} { GRAPH ?h { <urn:held> <${HELD}> ?o FILTER(?o = ?v) } }`;
+    for (const pattern of [body, `{ SELECT ?x WHERE { ${body} } }`]) {
+      const result = await engine.query(`SELECT ?x WHERE { ${pattern} }`);
+      expect(result.bindings.map(row => row.x).sort(), pattern)
+        .toEqual(operator === 'EXISTS' ? ['urn:x:1'] : ['urn:x:2', 'urn:x:3']);
+    }
+  });
 });
