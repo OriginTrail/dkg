@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { buildKnowledgeAssetUal } from '@origintrail-official/dkg-chain';
+import { StoreSchedulerBusyError } from '@origintrail-official/dkg-storage';
 import {
   assertionLifecycleUri,
   contextGraphMetaUri,
@@ -475,4 +476,40 @@ describe('rootless graph-scoped KA lifecycle', () => {
     const afterSupersededRecovery = await agent.assertion.history(CG_ID, name);
     expect(afterSupersededRecovery?.vmCurrentAssertion).toBe(updateIntent.sealMerkleRoot.slice(2));
   }, 90_000);
+
+  it('marks a confirmed publish as published after the store refused that as busy', async () => {
+    const agent = await createAgent('BusyRecordStampBot');
+    await registerGraph(agent, 'Busy record stamp E2E');
+    const name = 'busy-record-stamp';
+    const root = `${ENTITY_BASE}:${name}`;
+    await writeDraft(agent, name, [
+      { subject: root, predicate: 'http://schema.org/name', object: '"v1"' },
+    ]);
+    await shareReady(agent, name);
+    const busy = new StoreSchedulerBusyError('queue_wait_timeout', 'normal', 'agent.publish.namedKaVmLifecycle');
+    const stamp = vi.spyOn(agent as any, 'publishedNamedKaVmLifecycleWriter')
+      .mockRejectedValueOnce(busy)
+      .mockRejectedValueOnce(busy);
+
+    const published = await agent.publishFromFinalizedAssertion(CG_ID, name);
+
+    expect(published.status).toBe('confirmed');
+    await expect(agent.assertion.history(CG_ID, name)).resolves.toMatchObject({
+      state: 'published',
+      memoryLayer: MemoryLayer.VerifiableMemory,
+      publishedUal: published.ual,
+    });
+    expect(stamp).toHaveBeenCalledTimes(3);
+
+    // The next version needs that record: it is published as an update of the same asset.
+    await agent.assertion.pullFrom(CG_ID, name, 'vm', { onConflict: 'replace' });
+    await agent.assertion.write(CG_ID, name, [
+      { subject: root, predicate: 'http://schema.org/name', object: '"v2"' },
+    ]);
+    await agent.assertion.finalize(CG_ID, name);
+    await shareReady(agent, name);
+    await expect(agent.publishFromFinalizedAssertion(CG_ID, name)).resolves.toMatchObject({
+      status: 'confirmed', ual: published.ual,
+    });
+  }, 60_000);
 });

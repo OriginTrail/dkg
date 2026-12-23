@@ -5,6 +5,7 @@ import { executeSealedKnowledgeAssetVmUpdate, validateVmPublishDeployment } from
 import { retireLegacySwmAfterConfirmedLocalPublish } from './queued-publish-finalization.js';
 import { planKnowledgeAssetVmPublication, type FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import { assertConfirmedCatalogSealAdmissionV1 } from './internal/confirmed-catalog-obligation.js';
+import { storeAdmissionRetrier } from './store-admission-retry.js';
 import { contextGraphMetaUri, assertionLifecycleUri, contextGraphAssertionUri, createOperationContext, buildAssertionPublishReceiptQuads, parseAssertionSealQuads, type AssertionSeal, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
 import { GraphManager, PrivateContentStore, type SharedMemoryGraphScope } from '@origintrail-official/dkg-storage';
 import { validateSealedKnowledgeAssetPayload, resolveKnowledgeAssetWorkspaceHead, type PublishResult, KA_ID_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
@@ -308,14 +309,17 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     // OT-RFC-43 A2 (decision 2) — stamp the VM pointer on the lifecycle URN
     // together with update lineage and WM convergence.
     if (result.status === 'confirmed' || result.status === 'tentative') {
+      // Nothing puts this record right later, so try again while the store is only busy.
+      const admitStamp = storeAdmissionRetrier(`VM publish of <${lifecycleUri}>`,
+        (line) => this.log.info(opts?.operationCtx ?? createOperationContext('publishFromSWM'), line));
       try {
-        await this.publishedNamedKaVmLifecycleWriter({
+        await admitStamp(() => this.publishedNamedKaVmLifecycleWriter({
           contextGraphId, agentAddress, name, subGraphName: opts?.subGraphName,
           publishedUal: result.ual || undefined, merkleRoot: newMerkleHexBare,
           priorAssertion: operationPlan.kind === 'update' ? operationPlan.vmCurrentAssertion : undefined,
           // Tentative results do not yet own a durable VM graph.
           packedKaId: result.status === 'confirmed' && result.onChainResult ? packedKaId : undefined,
-        });
+        }));
       } catch (err) {
         this.log.warn(
           opts?.operationCtx ?? createOperationContext('publishFromSWM'),
