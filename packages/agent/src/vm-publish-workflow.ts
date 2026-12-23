@@ -54,6 +54,11 @@ export async function executeSealedKnowledgeAssetVmUpdate(input: {
     });
 }
 
+/** Finalize returns an existing seal as it is, so the content has to become an unsealed draft first. */
+const STALE_SEAL_RECOVERY = ' Finalizing again keeps this seal. Its author can replace it: re-open the shared asset with '
+  + 'wm/pull-from (layer "swm"), or, if it was never shared, discard the draft, create it again and write its content. '
+  + 'Then finalize, share and publish it.';
+
 /** Bind both live and queued seals to the same deployment before any transaction. */
 export async function validateVmPublishDeployment(chain: DKGAgent['chain'],
   seal: AssertionSeal, source: 'publishQueuedKnowledgeAssetVmPublish' | 'publishFromFinalizedAssertion'): Promise<void> {
@@ -61,12 +66,13 @@ export async function validateVmPublishDeployment(chain: DKGAgent['chain'],
   const chainId = await chain.getEvmChainId();
   const address = await chain.getKnowledgeAssetsLifecycleAddress();
   if (chainId !== seal.chainId) {
-    throw new Error(`${source}: seal binds chainId=${seal.chainId} but daemon is configured for chainId=${chainId}. `
-      + (source === 'publishFromFinalizedAssertion' ? 'The author signature is not valid against this chain. ' : '')
-      + 'Re-finalize the assertion against the target chain.');
+    throw new Error(`${source}: seal binds chainId=${seal.chainId} but daemon is configured for chainId=${chainId}.`
+      + (source === 'publishFromFinalizedAssertion' ? ' The author signature is not valid against this chain.' : '')
+      + STALE_SEAL_RECOVERY);
   }
   if (address.toLowerCase() !== seal.kav10Address.toLowerCase()) {
     throw new Error(`${source}: seal binds KAv10=${seal.kav10Address} but daemon is configured for KAv10=${address}.`
-      + (source === 'publishFromFinalizedAssertion' ? ' The signature is not valid against this deployment.' : ''));
+      + (source === 'publishFromFinalizedAssertion' ? ' The signature is not valid against this deployment.' : '')
+      + STALE_SEAL_RECOVERY);
   }
 }
