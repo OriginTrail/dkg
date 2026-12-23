@@ -153,8 +153,10 @@ export class VmRefreshQueue {
   readonly #maxAgeMs: number;
   readonly #onDue: (() => void) | undefined;
   readonly #now: () => number;
-  /** The one armed wake-up, at the earliest attempt still ahead. */
+  /** The one armed wake-up, at the earliest attempt not reported yet. */
   #wake: { readonly at: number; readonly timer: ReturnType<typeof setTimeout> } | undefined;
+  /** Attempts due by this time have been reported to `onDue`. */
+  #reportedUpTo = 0;
   #refusedTotal = 0;
   #givenUpTotal = 0;
 
@@ -216,6 +218,7 @@ export class VmRefreshQueue {
         : Math.max(previousProof, incomingProof);
     this.#records.delete(key);
     const now = this.#now();
+    const nextAttemptAt = delayMs > 0 ? now + delayMs : 0;
     this.#records.set(key, {
       target: Object.freeze({
         ...target,
@@ -226,9 +229,12 @@ export class VmRefreshQueue {
       firstOfferedAt: now,
       seenUpdateKeys,
       failures: 0,
-      nextAttemptAt: delayMs > 0 ? now + delayMs : 0,
+      nextAttemptAt,
     });
-    this.#scheduleWake();
+    // A new target that is due at once, or after the wake-up, does not move it.
+    if (held !== undefined || (nextAttemptAt > 0 && nextAttemptAt < (this.#wake?.at ?? Infinity))) {
+      this.#scheduleWake();
+    }
     return 'recorded';
   }
 
@@ -327,16 +333,20 @@ export class VmRefreshQueue {
   }
 
   /**
-   * Keep the one wake-up at the earliest attempt still ahead, and none when
-   * there is no such attempt. Targets already due are not waited for: their
-   * passes were asked for when they fell due.
+   * Keep the one wake-up at the earliest attempt not reported yet, and none
+   * when there is no such attempt. One that has just fallen due counts too:
+   * its timer may still be waiting for its turn, or its time came while an
+   * earlier attempt was being reported. Reported ones are not waited for:
+   * their passes were asked for then.
    */
   #scheduleWake(): void {
     if (this.#onDue === undefined) return;
     const now = this.#now();
+    // When the clock steps back, later attempts are ahead again.
+    this.#reportedUpTo = Math.min(this.#reportedUpTo, now);
     let next: number | undefined;
     for (const { nextAttemptAt } of this.#records.values()) {
-      if (nextAttemptAt > now && (next === undefined || nextAttemptAt < next)) next = nextAttemptAt;
+      if (nextAttemptAt > this.#reportedUpTo && (next === undefined || nextAttemptAt < next)) next = nextAttemptAt;
     }
     if (next === this.#wake?.at) return;
     clearTimeout(this.#wake?.timer);
@@ -345,10 +355,14 @@ export class VmRefreshQueue {
     const at = next;
     const timer = setTimeout(() => {
       this.#wake = undefined;
+      const firedAt = this.#now();
       // A timer that ends early (the limit above, clock drift) is set again.
-      if (at <= this.#now()) this.#onDue?.();
+      if (at <= firedAt) {
+        this.#reportedUpTo = firedAt;
+        this.#onDue?.();
+      }
       this.#scheduleWake();
-    }, Math.min(at - now, MAX_WAKE_DELAY_MS));
+    }, Math.min(Math.max(at - now, 0), MAX_WAKE_DELAY_MS));
     timer.unref?.();
     this.#wake = { at, timer };
   }

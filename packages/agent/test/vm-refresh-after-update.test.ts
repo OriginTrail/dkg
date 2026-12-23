@@ -99,7 +99,7 @@ interface RefreshInternals {
   vmRefreshWorkers: Map<string, Promise<void>>;
   vmReconcileScheduling?: unknown;
   ensureVmReconcileScheduling(): {
-    triggerLive(key: string): void;
+    tryTriggerLive(key: string): boolean;
     waitForIdle(key?: string): Promise<void>;
   };
   closeVmReconcileRotationState(): void;
@@ -755,7 +755,7 @@ describe('VmRefreshQueue', () => {
       ...target(merkleRoot, `ual-${localCgId}`), localCgId,
     });
     /** A queue on a faked clock that starts at 0, and each wake-up with the graphs due then. */
-    const wakingQueue = () => {
+    const wakingQueue = (whileReporting: () => void = () => undefined) => {
       vi.useFakeTimers({ now: 0 });
       const wakes: Array<{ at: number; due: string[] }> = [];
       const queue: VmRefreshQueue = new VmRefreshQueue({
@@ -763,7 +763,10 @@ describe('VmRefreshQueue', () => {
         baseBackoffMs: 60_000,
         maxBackoffMs: 600_000,
         maxAgeMs: 24 * 60 * 60_000,
-        onDue: () => { wakes.push({ at: Date.now(), due: queue.dueContextGraphIds() }); },
+        onDue: () => {
+          wakes.push({ at: Date.now(), due: queue.dueContextGraphIds() });
+          whileReporting();
+        },
       });
       const fail = (failed: VmRefreshTarget) => queue.settle(
         failed,
@@ -819,6 +822,57 @@ describe('VmRefreshQueue', () => {
       expect(vi.getTimerCount()).toBe(0);
       vi.advanceTimersByTime(600_000);
       expect(wakes).toEqual([]);
+    });
+
+    it.each<[string, (queue: VmRefreshQueue) => void, number[]]>([
+      ['offered with a delay', (queue) => queue.offer(inGraph('next'), 30_000), [60_001]],
+      ['replaced', (queue) => queue.offer(inGraph('other', '0xc3'), 30_000), [60_001]],
+      ['failed', (queue) => queue.settle(inGraph('other'), { outcome: 'retry', retryReason: 'no-current-copy' }), [90_001]],
+      ['settled', (queue) => queue.settle(inGraph('other'), { outcome: 'current' }), []],
+      ['dropped with its graph', (queue) => queue.clearContextGraph('other'), []],
+    ])('still comes for a target whose time has passed when another is %s before the timer runs', (_how, change, later) => {
+      const { queue, wakes } = wakingQueue();
+      queue.offer(inGraph('other'));
+      queue.offer(inGraph('first'), 30_000);
+      vi.advanceTimersByTime(29_999);
+      vi.setSystemTime(30_001);
+
+      change(queue);
+
+      vi.advanceTimersByTime(1);
+      expect(wakes).toEqual([{ at: 30_002, due: expect.arrayContaining(['first']) }]);
+      // The other target's own wake-up is unchanged.
+      queue.settle(inGraph('first'), { outcome: 'refreshed' });
+      vi.advanceTimersByTime(600_000);
+      expect(wakes.slice(1).map(({ at }) => at)).toEqual(later);
+    });
+
+    it('comes at once for a target whose time passed while an earlier one was reported', () => {
+      let reportingTakesMs = 5_000;
+      const { queue, wakes } = wakingQueue(() => {
+        vi.setSystemTime(Date.now() + reportingTakesMs);
+        reportingTakesMs = 0;
+      });
+      queue.offer(inGraph('first'), 30_000);
+      queue.offer(inGraph('second'), 32_000);
+      vi.advanceTimersByTime(30_001);
+      expect(wakes.map(({ due }) => due)).toEqual([['first'], ['first', 'second']]);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('comes again for a target the clock has stepped back from', () => {
+      const { queue, wakes } = wakingQueue();
+      queue.offer(inGraph('g'), 30_000);
+      vi.advanceTimersByTime(30_000);
+      expect(wakes).toHaveLength(1);
+
+      vi.setSystemTime(10_000);
+      queue.offer(inGraph('later'), 40_000);
+      vi.advanceTimersByTime(40_000);
+      expect(wakes.slice(1)).toEqual([
+        { at: 30_000, due: ['g'] },
+        { at: 50_000, due: ['g', 'later'] },
+      ]);
     });
 
     it('waits out a delay longer than a timer can hold', () => {
@@ -1652,8 +1706,8 @@ describe('VM refresh worker (#2858)', () => {
 
   it('bounds the attempts one worker makes and hands the rest to the next pass', async () => {
     const { internals, kas, updateOnChain, fetches } = await bootMember({ kaNumbers: [7n, 8n, 9n] });
-    const triggers = recorder((_localCgId: string) => undefined);
-    internals.vmReconcileScheduling = { triggerLive: triggers };
+    const triggers = recorder((_localCgId: string) => true);
+    internals.vmReconcileScheduling = { triggerLive: triggers, tryTriggerLive: triggers };
     for (const ka of kas) {
       const root = updateOnChain(ka.kaNumber, { label: `B-${ka.kaNumber}`, assertionVersion: 2n });
       await internals.handleKAUpdatedNudge(ka.kaId, root, ctx);
@@ -1723,8 +1777,8 @@ describe('VM refresh worker (#2858)', () => {
     const rootA = await localRootHex(internals.store, ual);
     const rootB = updateOnChain(7n, { label: 'B', assertionVersion: 2n });
     await internals.handleKAUpdatedNudge(kas[0]!.kaId, rootB, ctx);
-    const triggers = recorder((_localCgId: string) => undefined);
-    internals.vmReconcileScheduling = { triggerLive: triggers };
+    const triggers = recorder((_localCgId: string) => true);
+    internals.vmReconcileScheduling = { tryTriggerLive: triggers };
     const warn = vi.spyOn(internals.log, 'warn');
 
     await internals.startVmRefreshWorker(CG, CG, () => true);
@@ -1756,8 +1810,8 @@ describe('VM refresh worker (#2858)', () => {
     const { internals, kas, updateOnChain, fetches, rootReads } = await bootMember();
     const rootB = updateOnChain(7n, { label: 'B', assertionVersion: 2n });
     await internals.handleKAUpdatedNudge(kas[0]!.kaId, rootB, ctx);
-    const triggers = recorder((_localCgId: string) => undefined);
-    internals.vmReconcileScheduling = { triggerLive: triggers };
+    const triggers = recorder((_localCgId: string) => true);
+    internals.vmReconcileScheduling = { tryTriggerLive: triggers };
     // The graph is rebound, or the lifecycle closes, while the root read runs.
     let targetCurrent = true;
     const readRoot = internals.chain.getLatestMerkleRoot.bind(internals.chain);
@@ -1828,11 +1882,11 @@ describe('VM refresh worker (#2858)', () => {
 
   it('runs at most two workers and hands a freed slot to a waiting graph', async () => {
     const { internals } = await bootMember();
-    const triggers = recorder((_localCgId: string) => undefined);
-    internals.vmReconcileScheduling = { triggerLive: triggers };
+    const triggers = recorder((_localCgId: string) => true);
+    internals.vmReconcileScheduling = { tryTriggerLive: triggers };
     const gates = new Map<string, () => void>();
     Object.assign(internals, {
-      isVmReconcileTargetSelected: (localCgId: string) => localCgId !== 'gone',
+      selectVmReconcileTargets: () => ({ bound: ['g1', 'g2', 'g4'], unbound: ['g3'] }),
       // Each worker holds until its gate opens, then settles its graph's target.
       runVmRefreshesForCg: (localCgId: string) => new Promise<void>((resolve) => {
         gates.set(localCgId, () => {
@@ -1972,9 +2026,9 @@ describe('retry and delayed start (#2858)', () => {
 
   it('asks for as many passes as there are free workers, and none for a graph that left', async () => {
     const { internals } = await bootBehindMember();
-    const triggers = recorder((_localCgId: string) => undefined);
-    internals.vmReconcileScheduling = { triggerLive: triggers };
-    Object.assign(internals, { isVmReconcileTargetSelected: (localCgId: string) => localCgId !== 'gone' });
+    const triggers = recorder((_localCgId: string) => true);
+    internals.vmReconcileScheduling = { tryTriggerLive: triggers };
+    Object.assign(internals, { selectVmReconcileTargets: () => ({ bound: ['busy', 'g1', 'g2'], unbound: [] }) });
     internals.vmRefreshWorkers.set('busy', never());
     for (const localCgId of ['gone', 'busy', 'g1', 'g2']) {
       internals.vmRefreshQueue.offer({
@@ -1995,17 +2049,47 @@ describe('retry and delayed start (#2858)', () => {
     internals.vmRefreshWorkers.clear();
   });
 
+  it('goes on to the next due graph when the last pass of one failed', async () => {
+    const { internals } = await bootBehindMember();
+    const passes = recorder(async (localCgId: string) => {
+      if (localCgId.startsWith('failing')) throw new Error('store is busy');
+    });
+    Object.assign(internals, {
+      selectVmReconcileTargets: () => ({ bound: ['failing-1', 'failing-2', 'g'], unbound: [] }),
+      executeVmReconcileForCg: passes,
+    });
+    const scheduling = internals.ensureVmReconcileScheduling();
+    for (const localCgId of ['failing-1', 'failing-2', 'g']) {
+      internals.vmRefreshQueue.offer({
+        localCgId,
+        ual: `urn:ual:${localCgId}`,
+        eventKind: 'legacy-unpositioned',
+        kaId: 1n,
+        merkleRoot: '0x01',
+      }, 30_000);
+      if (localCgId !== 'g') expect(scheduling.tryTriggerLive(localCgId)).toBe(true);
+    }
+    await scheduling.waitForIdle();
+    passes.calls.length = 0;
+
+    await vi.advanceTimersByTimeAsync(30_000);
+    await scheduling.waitForIdle();
+
+    // Both workers are free, and the two graphs asked for first wait for the sweep.
+    expect(passes.calls).toEqual([['g', 'live']]);
+  });
+
   it('asks for no pass once reconciliation has closed', async () => {
     const { internals, kas, rootB, transport, idle } = await bootBehindMember();
     transport.peerHasCurrent = false;
     await internals.handleKAUpdatedNudge(kas[0]!.kaId, rootB, ctx);
     await idle();
-    const triggerLive = vi.spyOn(internals.ensureVmReconcileScheduling(), 'triggerLive');
+    const tryTriggerLive = vi.spyOn(internals.ensureVmReconcileScheduling(), 'tryTriggerLive');
 
     internals.closeVmReconcileRotationState();
     await vi.advanceTimersByTimeAsync(600_000);
 
-    expect(triggerLive).not.toHaveBeenCalled();
+    expect(tryTriggerLive).not.toHaveBeenCalled();
   });
 
   it('leaves the retry to the sweep, with a warning, when it cannot tell which graphs to ask for', async () => {
@@ -2015,7 +2099,7 @@ describe('retry and delayed start (#2858)', () => {
     await idle();
     const warn = vi.spyOn(internals.log, 'warn');
     Object.assign(internals, {
-      isVmReconcileTargetSelected: () => { throw new Error('subscriptions are unreadable'); },
+      selectVmReconcileTargets: () => { throw new Error('subscriptions are unreadable'); },
     });
 
     await vi.advanceTimersByTimeAsync(60_000);

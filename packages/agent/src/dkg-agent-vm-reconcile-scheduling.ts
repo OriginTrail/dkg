@@ -121,23 +121,27 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
    * many as there are free refresh workers; the passes start the workers. Asked
    * when a retry or a delayed target falls due, and when a worker ends: a graph
    * past its per-run bound, or one that found every worker taken, goes on then.
-   * Never throws: the queue asks from a timer. A pass that is not granted (the
-   * graph's last one failed, or the queue is full) is left to the sweep.
+   * Never throws: the queue asks from a timer. A graph whose pass is not granted
+   * (its last one failed, or the queue is full) is left to the sweep, and the
+   * next due graph is asked for instead.
    */
   triggerDueVmRefreshPasses(this: DKGAgent): void {
     if (this.vmReconcileRotationClosed) return;
     try {
       let free = DKGAgentBase.VM_REFRESH_MAX_WORKERS - this.vmRefreshWorkers.size;
-      for (const localCgId of this.vmRefreshQueue.dueContextGraphIds()) {
+      const due = free > 0 ? this.vmRefreshQueue.dueContextGraphIds() : [];
+      if (due.length === 0) return;
+      const { bound, unbound } = this.selectVmReconcileTargets();
+      const selected = new Set([...bound, ...unbound]);
+      for (const localCgId of due) {
         if (free <= 0) break;
         if (this.vmRefreshWorkers.has(localCgId)) continue;
-        if (!this.isVmReconcileTargetSelected(localCgId)) {
+        if (!selected.has(localCgId)) {
           // The graph left VM reconciliation; no pass will work its targets.
           this.vmRefreshQueue.clearContextGraph(localCgId);
           continue;
         }
-        this.vmReconcileScheduling?.triggerLive(localCgId);
-        free -= 1;
+        if (this.vmReconcileScheduling?.tryTriggerLive(localCgId)) free -= 1;
       }
     } catch (err) {
       this.log.warn(
