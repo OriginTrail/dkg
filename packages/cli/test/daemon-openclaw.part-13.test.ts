@@ -166,6 +166,50 @@ describe('local agent integration registry helpers', () => {
     }
   });
 
+  it.each([
+    ['an answer with an error', async () => new Response(JSON.stringify({ error: 'offline' }), { status: 503 }), 'offline'],
+    ['no answer', async () => { throw new Error('fetch failed'); }, 'fetch failed'],
+  ])('gives the reason of a failed OpenClaw health check again while it is cached: %s', async (_name, answer, reason) => {
+    vi.useFakeTimers();
+    const origFetch = globalThis.fetch;
+    const fetchMock = vi.fn(answer);
+    globalThis.fetch = fetchMock as typeof fetch;
+    try {
+      const config = makeConfig();
+      const first = await probeOpenClawChannelHealth(config, 'bridge-token', { ignoreBridgeCache: true });
+      const second = await probeOpenClawChannelHealth(config, 'bridge-token');
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(first).toMatchObject({ ok: false, error: reason, bridge: { ok: false, error: reason } });
+      expect(second).toMatchObject({ ok: false, error: reason, bridge: { ok: false, cached: true, error: reason } });
+    } finally {
+      globalThis.fetch = origFetch;
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ['the health check answers with an error', '/api/openclaw-channel/send', '/health', () => new Response('', { status: 503 }), 'Health endpoint responded 503'],
+    ['the health check gets no answer', '/api/openclaw-channel/send', '/health', () => { throw new Error('fetch failed'); }, 'fetch failed'],
+    ['the message gets no answer', '/api/openclaw-channel/send', '/inbound', () => { throw new Error('socket hang up'); }, 'socket hang up'],
+    ['the streamed message gets no answer', '/api/openclaw-channel/stream', '/inbound/stream', () => { throw new Error('socket hang up'); }, 'socket hang up'],
+  ])('gives the reason after a message to OpenClaw failed: %s', async (_name, route, failing, fail, reason) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    daemonState.openClawBridgeHealth = null;
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: string) => (String(url).endsWith(failing) ? fail() : new Response('{"ok":true}'))) as typeof fetch;
+    try {
+      const { ctx, res } = makeOpenClawRouteContext({ text: 'Hello', correlationId: 'corr-1' }, route);
+      await handleOpenclawRoutes(ctx);
+      expect(res.statusCode).toBe(503);
+
+      expect(await probeOpenClawChannelHealth(ctx.config, 'bridge-token')).toMatchObject({ ok: false, error: reason });
+    } finally {
+      globalThis.fetch = origFetch;
+      vi.useRealTimers();
+    }
+  });
+
   it('updates a stored integration without dropping nested metadata', () => {
     const config = makeConfig({
       localAgentIntegrations: {
