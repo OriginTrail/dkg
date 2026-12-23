@@ -1,6 +1,6 @@
 import { GraphManager, OxigraphStore, PrivateContentStore } from '@origintrail-official/dkg-storage';
 import { HARDHAT_KEYS } from '../../chain/test/evm-test-context.js';
-import { computeFlatKCRootV10, swmKaWriteLockKey, withKeyedLocks } from '@origintrail-official/dkg-publisher';
+import { computeFlatKCRootV10, swmKaWriteLockKey, withKeyedLocks, withMaterializationLock } from '@origintrail-official/dkg-publisher';
 import { AUTHOR_SCHEME_VERSION_V1, buildUpdateAuthorAttestationTypedData, createGraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
 import { describe, it, expect, vi } from 'vitest';
 import { applyPublishedNamedKaVmLifecycle, type PublishedNamedKaVmLifecycleInput } from '../src/named-ka-vm-lifecycle.js';
@@ -112,7 +112,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
     await expectSharedNames(agent, retainedRoot, 1);
   }, 60_000);
 
-  it.each(['initial', 'alternate-live', 'update', 'policy-only', 'restore', 'replay', 'partial', 'signature', 'staged', 'restart', 'restart-torn', 'restart-ack', 'restart-ambiguous', 'archive-failure', 'rejected', 'early-rejection', 'settled', 'settled-missing', 'draft-recovery', 'draft-recovery-ordered', 'lagging', 'lagging-draft', 'duplicate'])('publishes the next named update after direct confirmation overtakes %s', async mode => {
+  it.each(['initial', 'alternate-live', 'update', 'policy-only', 'restore', 'replay', 'partial', 'signature', 'staged', 'restart', 'restart-torn', 'restart-ack', 'restart-drained', 'restart-ambiguous', 'archive-failure', 'rejected', 'early-rejection', 'settled', 'settled-missing', 'draft-recovery', 'draft-recovery-ordered', 'lagging', 'lagging-draft', 'duplicate'])('publishes the next named update after direct confirmation overtakes %s', async mode => {
     const agent = await createAgent('DirectOvertake');
     await registerGraph(agent, 'Overtaken creation');
     const name = 'direct-after-initial';
@@ -156,7 +156,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
     const remove = agent.store.delete.bind(agent.store);
     const replay = mode === 'replay' || mode === 'partial' || mode === 'signature';
     const tornRestart = mode === 'restart-torn';
-    const lostAck = mode === 'restart-ack' || mode === 'restart-ambiguous';
+    const lostAck = mode === 'restart-drained' || mode === 'restart-ack' || mode === 'restart-ambiguous';
     const interrupt = lostAck ? vi.spyOn(agent.store, 'delete').mockImplementation(async rows => {
       if (rows.some(row => row.graph === 'urn:dkg:publisher:pending-retirement')) {
         interrupted = true;
@@ -439,6 +439,10 @@ describe('rootless graph-scoped KA lifecycle', () => {
       expect(await hasSeal(contextGraphMetaUri(CG_ID), subject)).toMatchObject({ value: true });
       expect(await hasSeal(contextGraphPrivateUri(CG_ID), subject + '/_recovery_seal')).toMatchObject({ value: true });
       if (mode === 'replay') {
+        await withMaterializationLock(contextGraphMetaUri(CG_ID), intent.kaUal!, async () => {
+          await expect(replayConfirmed(agent, intent, processed)).rejects.toThrow('writer is busy');
+          expect(await hasSeal(contextGraphMetaUri(CG_ID), subject)).toMatchObject({ value: true });
+        });
         const key = swmKaWriteLockKey(CG_ID, undefined, intent.kaUal!);
         await withKeyedLocks(agent.publisher.writeLocks, [key], async () => {
           await expect(replayConfirmed(agent, intent, processed)).rejects.toThrow('writer is busy');
@@ -464,6 +468,18 @@ describe('rootless graph-scoped KA lifecycle', () => {
         expect(await agent.publisher.hasSwmShareComplete(CG_ID, name, owner)).toBe(false);
       } else expect(failedArchive).toBe(true);
       expect(await marker()).toMatchObject({ value: true });
+      let expectedRoot = liveRoot;
+      if (mode === 'restart-drained') {
+        // A direct update has no named seal to pull. Replace the draft in full.
+        await writeDraft(agent, name, [{ ...quad, object: '"newer named version"' }]);
+        await shareReady(agent, name);
+        const third = await agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, name);
+        expect(third.assertionVersion).toBe('3');
+        expect((await processIntent(queue, third)).processed?.status).toBe('finalized');
+        expectedRoot = third.sealMerkleRoot.replace(/^0x/, '');
+        expect((await agent.assertion.history(CG_ID, name)).vmCurrentAssertion).toBe(expectedRoot);
+        expect(await marker()).toMatchObject({ value: true });
+      }
       const store = new OxigraphStore();
       for (const graph of await agent.store.listGraphs()) {
         const data = await agent.store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${graph}> { ?s ?p ?o } }`);
@@ -494,6 +510,9 @@ describe('rootless graph-scoped KA lifecycle', () => {
         await store.insert([{ graph: contextGraphMetaUri(CG_ID), subject,
           predicate: 'http://dkg.io/ontology/assertionMerkleRoot', object: JSON.stringify(initialRoot) }]);
       }
+      const sealRoots = () => store.query(`SELECT ?root WHERE { GRAPH <${contextGraphMetaUri(CG_ID)}> {
+        <${subject}> <http://dkg.io/ontology/assertionMerkleRoot> ?root } }`);
+      const beforeRestart = await sealRoots();
       const restarted = await createAgent('RestartedPublisher', { store });
       if (mode === 'restart-ambiguous') {
         expect(await pendingRecords()).toEqual(original);
@@ -502,9 +521,13 @@ describe('rootless graph-scoped KA lifecycle', () => {
         return;
       }
       expect(await pendingRecords()).toEqual(remaining);
-      expect(await store.query(`ASK { GRAPH <${contextGraphMetaUri(CG_ID)}> {
-        <${subject}> <http://dkg.io/ontology/assertionMerkleRoot> ?v } }`)).toMatchObject({ value: false });
-      expect((await restarted.assertion.history(CG_ID, name, { agentAddress: owner })).vmCurrentAssertion).toBe(liveRoot);
+      if (mode === 'restart-drained') {
+        // The third publication has its own seal. The obsolete v1 record
+        // may be forgotten, but that newer seal must survive unchanged.
+        expect(beforeRestart).toMatchObject({ bindings: [{ root: expect.stringContaining(expectedRoot) }] });
+        expect(await sealRoots()).toEqual(beforeRestart);
+      } else expect(await sealRoots()).toMatchObject({ bindings: [] });
+      expect((await restarted.assertion.history(CG_ID, name, { agentAddress: owner })).vmCurrentAssertion).toBe(expectedRoot);
       expect(await restarted.publisher.hasSwmShareComplete(CG_ID, name, owner)).toBe(false);
       return;
     }

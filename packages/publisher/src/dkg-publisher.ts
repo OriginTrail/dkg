@@ -6311,12 +6311,12 @@ export class DKGPublisher implements Publisher {
     let outcome: 'completed' | 'obsolete' | undefined;
     return this.withPublishedShareState(target, (newerShare, corrupt, _alias, headVersion) => withCurrentConfirmation(this.store, target, root, async (newerRoot, newerVersion) => {
       if (retirementOnly && corrupt) throw corrupt;
-      // Retain the obligation until the workspace has caught up to a newer confirmation.
-      if (retirementOnly && (!newerVersion || !headVersion || BigInt(headVersion) !== newerVersion)) return;
+      if (retirementOnly && (!newerVersion || (headVersion && BigInt(headVersion) !== newerVersion))) return;
       const { contextGraphId, name, agentAddress, subGraphName } = target;
       const { bindings } = await preflight(recovery, () => readAssertionLifecycleRecord(this.store, contextGraphId, agentAddress, name, subGraphName));
       const { decision, outcome: planned, stamped } = planQueuedStamp(target, { root, prior, newerRoot, newerVersion, newerShare, headVersion },
         bindings, stripSparqlLiteral, !!recovery || !!retirementOnly);
+      if (retirementOnly && !headVersion && planned !== 'obsolete') return;
       outcome = planned;
       if (!decision) return;
       if (decision.stagedSuccessor) return write(true, undefined, decision.inherited, 'defer');

@@ -375,6 +375,18 @@ describe('rootless graph-scoped KA lifecycle', () => {
         const later = { blockNumber: Number(canonical.receipt.blockNumber) + 5, txIndex: 0 };
         if (scenario === 'later sweep') {
           await writeMaterializedVersion(agent.store, contextGraphMetaUri(CG_ID), request.kaUal!, later);
+          // A recovery pinned below the sweep cannot attest that public v2
+          // remained current there. Retry after a fresh view reaches the sweep.
+          const snapshot = await host.chain.readKnowledgeAssetVersionSnapshot!(canonical.receipt.kaId);
+          if (!snapshot) throw new Error('Missing pinned view');
+          const observe = vi.spyOn(host.chain, 'readKnowledgeAssetVersionSnapshot')
+            .mockResolvedValueOnce({ ...snapshot, blockNumber: later.blockNumber - 1 });
+          expect(await publisher.recover()).toBe(0);
+          expect(await policy()).toMatchObject({ bindings: [{ policy: '"ownerOnly"' }] });
+          expect(await metadata()).toMatchObject({ state: 'confirmed', envelope: { assertionVersion: '1' } });
+          expect(await readMaterializedVersion(agent.store, contextGraphMetaUri(CG_ID), request.kaUal!)).toEqual(later);
+          observe.mockRestore();
+          await createProvider().send('hardhat_mine', ['0x6']);
         } else if (mismatch) {
           // A v3 request cannot use the independently verified v2 receipt.
           const handler = agent.getOrCreateFinalizationHandler();

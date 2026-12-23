@@ -533,7 +533,7 @@ export const PATH_TRIGGERS = Object.freeze([
     ],
     lanes: ['tornado_publisher'],
     evmScopes: [],
-    reason: 'the publisher queue graph coverage test tracks the reset and deferred retirement graph references',
+    reason: 'route reset and deferred retirement changes to the publisher test lane',
   },
 ]);
 

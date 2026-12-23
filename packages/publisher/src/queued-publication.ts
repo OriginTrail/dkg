@@ -74,7 +74,12 @@ export function planQueuedStamp(
     return decode(values[0]?.o);
   };
   const decision = queuedStamp(target, current, read, retirementOnly);
+  // A drained workspace can prove obsolescence but never authorize a write.
   const obsolete = !decision && retirementOnly && current.newerRoot
+    && (current.headVersion !== undefined || (
+      read('http://dkg.io/ontology/memoryLayer') === MemoryLayer.VerifiableMemory
+      && read('http://dkg.io/ontology/publishedUal') === target.graphScope.ual
+      && (read(RESERVED_UAL_PRED) ?? target.graphScope.ual) === target.graphScope.ual))
     && read(VM_CURRENT_ASSERTION_PRED)?.replace(/^0x/i, '').toLowerCase() === current.newerRoot
     && read('http://dkg.io/ontology/shareOperationId') !== target.shareOperationId;
   const outcome = decision ? 'completed' as const : obsolete ? 'obsolete' as const : undefined;

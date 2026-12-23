@@ -4537,6 +4537,7 @@ export class PublishMethods extends DKGAgentBase {
       trustedAssertionEvidence: {
         assertionVersion: request.assertionVersion,
         receiptPosition: recovered.transaction.receiptPosition,
+        currentThroughBlock: recovered.transaction.currentThroughBlock,
         ...(operationSnapshot
           ? { publicQuadsDigest: operationSnapshot.publicQuadsDigest,
               operationSnapshot: { shareOperationId: request.shareOperationId, quads: operationSnapshot.quads } }

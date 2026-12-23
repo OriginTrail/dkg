@@ -921,7 +921,7 @@ describe('published snapshot cleanup: bounded by the version a publication confi
     expect(write).not.toHaveBeenCalled();
   });
 
-  it('excludes a second confirmation until a custom-graph lifecycle write finishes', async () => {
+  it.each(['canonical', 'selected'])('excludes a %s writer until a custom-graph lifecycle write finishes', async graph => {
     const f = await fixture();
     const meta = 'urn:test:locked-metadata';
     const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: scope,
@@ -936,7 +936,7 @@ describe('published snapshot cleanup: bounded by the version a publication confi
       await gate;
     });
     await Promise.race([stamp, locked]);
-    const next = withMaterializationLock(meta, UAL, writer);
+    const next = withMaterializationLock(graph === 'canonical' ? contextGraphMetaUri(CG) : meta, UAL, writer);
     try {
       await new Promise(resolve => setImmediate(resolve));
       expect(writer).not.toHaveBeenCalled();

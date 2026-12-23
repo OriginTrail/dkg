@@ -168,6 +168,7 @@ type GraphScopedMaterializationEnvelope = Pick<
 type TrustedGraphScopedAssertionEvidence = VerifiedGraphScopedFinalizationEvidence & {
   /** Receipt history position, independent of the queued assertion label. */
   receiptPosition?: string;
+  currentThroughBlock?: number;
   /** Original operation rows, when recovered locally after the queued receipt was verified. */
   operationSnapshot?: { shareOperationId: string; quads: Quad[] };
 };
@@ -298,6 +299,7 @@ type VerifiedGraphScopedConfirmation =
       publisherAddress: string;
       blockNumber: number;
       verifiedAssertionVersion?: string;
+      currentThroughBlock?: number;
       materializedVersion: MaterializedVersion;
     }
   | {
@@ -1636,6 +1638,7 @@ export class FinalizationHandler {
         kind: 'transaction',
         txHash: trustedAssertionEvidence.transactionHash,
         verifiedAssertionVersion: trustedAssertionEvidence.receiptPosition,
+        currentThroughBlock: trustedAssertionEvidence.currentThroughBlock,
         publisherAddress: evidencePublisherAddress,
         blockNumber: evidenceBlockNumber,
         materializedVersion,
@@ -1916,6 +1919,7 @@ export class FinalizationHandler {
         kind: 'transaction',
         txHash: evidence.transactionHash,
         verifiedAssertionVersion: evidence.receiptPosition,
+        currentThroughBlock: evidence.currentThroughBlock,
         publisherAddress: evidence.publisherAddress,
         blockNumber: evidence.blockNumber,
         materializedVersion: { blockNumber: evidence.blockNumber, txIndex: evidence.txIndex },
@@ -2010,16 +2014,20 @@ export class FinalizationHandler {
         : undefined;
       const incomingVersionIsStale = currentMaterializedVersion !== null
         && compareMaterializedVersion(materializedVersion, currentMaterializedVersion) < 0;
-      // A later root-only observation can still describe the predecessor.
-      // Only the receipt's independent position can advance its policy. Keep
-      // the sweep watermark, and never reverse tx ordering in the same block.
+      // A receipt proves position, but a policy change behind a later sweep
+      // also needs a pinned current-version view covering that sweep.
       const advancesConfirmedVersion = confirmedAssertionVersion !== undefined
         && confirmation.kind === 'transaction' && confirmation.verifiedAssertionVersion === scope.assertionVersion
         && BigInt(confirmedAssertionVersion) < BigInt(scope.assertionVersion);
-      const canRepairBehindSweep = contentAlreadyMaterialized
-        && (confirmedAssertionVersion === scope.assertionVersion || advancesConfirmedVersion)
-        && currentMaterializedVersion !== null
-        && materializedVersion.blockNumber < currentMaterializedVersion.blockNumber;
+      const canRepairBehindSweep = contentAlreadyMaterialized && currentMaterializedVersion !== null
+        && materializedVersion.blockNumber < currentMaterializedVersion.blockNumber
+        && (confirmedAssertionVersion === scope.assertionVersion || advancesConfirmedVersion);
+      // stale-target also allows receipt-only completion. A lagging recovery
+      // must retry with fresh evidence rather than discard a policy change.
+      if (canRepairBehindSweep && confirmation.kind === 'transaction' && confirmation.verifiedAssertionVersion
+        && (confirmation.currentThroughBlock ?? -1) < currentMaterializedVersion.blockNumber) {
+        throw new Error('Recovery snapshot predates the local observation of this assertion');
+      }
       if (incomingVersionIsStale && !canRepairBehindSweep) return 'stale' as const;
       const preserveConfirmedMetadata = confirmedAssertionVersion !== undefined
         && confirmedAssertionVersion !== scope.assertionVersion && !advancesConfirmedVersion;
