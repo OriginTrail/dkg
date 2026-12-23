@@ -17,6 +17,15 @@ All notable changes to the DKG V10 node are documented here. The format is based
   `sideEffects`. Neither applies to a package's own `src/` or `contracts/`.
   The command also names the folders with source files that it leaves out
   because of their `package.json`, unless a selector excludes them. (#4356)
+- A node whose store has no fast listing of its named graphs, such as
+  Blazegraph, no longer reads that whole list several times in a row while
+  it writes. The node keeps the list itself and checks it against the store
+  from time to time, but any write that finished during a check made it
+  start over. It now adds the graphs such writes created to the list it has
+  just read, removes those they emptied, and starts over only after a write
+  whose graphs it does not know or whose effect it could not read. Writes to
+  one graph at the same time no longer make the node read the whole list
+  either, unless they keep emptying that graph.
 
 ## [10.2.3] - 2026-12-23
 

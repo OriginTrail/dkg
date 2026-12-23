@@ -16,9 +16,11 @@ export type GraphSetMutationSource =
   | 'update';
 
 export type TouchedGraphMutationSource =
+  | 'insert'
   | 'delete'
   | 'deleteByPattern'
   | 'deleteBySubjectPrefix'
+  | 'dropGraph'
   | 'replaceGraph'
   | 'replaceGraphAndSubject'
   | 'replaceAssetGroup'

@@ -3,7 +3,7 @@ import { boundGraphInventory, filterGraphInventory, measureGraphInventory, readC
 import { graphCatalogFlightKey } from './graph-catalog-flight-key.js';
 import { assertGraphCatalogWithinInternalLimit, internalCatalogReadOptions, isStoreInternalLimitError, readCompleteGraphCatalog } from './graph-catalog-internal-limit.js';
 import { graphCatalogRefreshKind, recordGraphCatalogSize, timeGraphCatalogRefresh } from './graph-catalog-metrics.js';
-import { composeGraphEnumerationVisibility, isStorageHiddenGraph } from './graph-enumeration-visibility.js';
+import { composeGraphEnumerationVisibility, isStorageHiddenGraph, storeGraphEnumerationVisibility } from './graph-enumeration-visibility.js';
 import { namedGraphsFromQuads, endsWithHighSurrogate, normalizeGraphUris, queryOptionsFromUpdateOptions } from "./graph-set-index-utils.js";
 import type { AtomicAssetReplacement } from './atomic-asset-group.js';
 import type { GraphSetMutationSource, TouchedGraphMutationSource, GraphSetRefreshSource, PendingFullRefreshSource, GraphSetMutationEvent, GraphSetDiagnosticEvent } from './graph-set-index-types.js';
@@ -44,12 +44,13 @@ import { isStoreOperationNotStarted } from './store-operation-outcome.js';
 import { raceStoreWorkAgainstAbort } from './abortable-store-work-lifecycle.js';
 import { assertGraphCatalogWithinResponseLimit } from './graph-catalog-response-limit.js';
 import { graphSetRevalidationDelayMs, type GraphSetRevalidation } from './graph-set-refresh.js';
+import { GraphPresenceTracker, OwnAnswerProbes, readPresence, type GraphPresence, type SettlingGraphs } from './graph-presence-tracking.js';
 
 export const DEFAULT_GRAPH_SET_REVALIDATE_MS = 30_000;
 export const DEFAULT_GRAPH_SET_REVALIDATE_FAILURE_MAX_BACKOFF_MS = 5 * 60_000;
 const MIN_GRAPH_SET_REVALIDATE_FAILURE_BACKOFF_MS = 1_000;
-// Max times a bounded hasGraph probe is repeated when a concurrent write bumps
-// the mutation generation, before falling back to one O(store) rebuild.
+// Max times a bounded hasGraph probe is repeated because a concurrent write to the same graph may contradict it.
+// After that the index falls back to one O(store) rebuild, or to the own answer of an insert or a drop.
 const MAINTAIN_INDEX_MAX_PROBE_RETRIES = 4;
 // A warm catalog revalidates on the background lane, carrying no caller's options.
 const BACKGROUND_REVALIDATION: QueryOptions = { priority: 'background', source: 'graph-set-index.revalidate' };
@@ -151,8 +152,8 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
   /** When a current read next revalidates: `revalidateMs` after a refresh, without the cadence. */
   private nextCurrentRevalidateAt = 0;
   private revalidateFailureCount = 0;
-  private mutationGeneration = 0;
-  private readonly activePresenceProbes = new Set<{ graphs: ReadonlySet<string>; invalidated: boolean }>();
+  private readonly presence = new GraphPresenceTracker();
+  private readonly ownAnswerProbes = new OwnAnswerProbes();
   private readonly refreshCoordinator = new RefreshCoordinator<ReadonlySet<string>>();
   /**
    * Pending full rebuild requested by a mutation whose exact graph effects can't
@@ -186,17 +187,8 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
   }
 
   async insert(quads: Quad[], options?: QueryOptions): Promise<void> {
-    return runLogicalStoreMutation(this.inner, 'insert', options, async options => {
-      if (!this.enabled) {
-        await this.inner.insert(quads, options);
-        return;
-      }
-      await this.inner.insert(quads, options);
-      const touched = namedGraphsFromQuads(quads);
-      if (touched.length === 0) return;
-      this.bumpMutation(touched);
-      this.addGraphs(touched, 'insert');
-    });
+    return runLogicalStoreMutation(this.inner, 'insert', options, options =>
+      this.runSettledMutation('insert', namedGraphsFromQuads(quads), true, options, () => this.inner.insert(quads, options)));
   }
 
   async delete(quads: Quad[], options?: QueryOptions): Promise<void> {
@@ -279,7 +271,7 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
         await this.inner.update(sparql, scopedUpdateOptions);
         return;
       }
-      await this.inner.update(sparql, scopedUpdateOptions);
+      await this.presence.refill('update', scopedUpdateOptions.touchedGraphs ?? [], () => this.inner.update!(sparql, scopedUpdateOptions));
       // A server-side SPARQL UPDATE (e.g. the RS heal's INSERT…WHERE) can create or
       // drop named graphs the index must learn about. When the caller declares the
       // touched graphs (#1549: RS-heal + agents-meta prune write statically-known
@@ -319,14 +311,17 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
       throwIfAborted(options?.signal);
       return raceStoreWorkAgainstAbort(this.inner.hasGraph(graphUri, options), options?.signal);
     }
-    const hasGraph = await this.inner.hasGraph(graphUri, options);
-    const indexed = this.catalog.has(graphUri);
-    if (this.catalog.initialized && indexed !== hasGraph) {
-      this.bumpMutation([graphUri]);
-      if (hasGraph) this.addGraphs([graphUri], 'revalidate');
-      else this.removeGraphs([graphUri], 'revalidate');
+    const observation = this.presence.beginRead([graphUri]);
+    try {
+      const present = await this.inner.hasGraph(graphUri, options);
+      const answer = { graph: graphUri, present };
+      if (graphUri && this.catalog.initialized && this.catalog.has(graphUri) !== present && observation.trusts(answer)) {
+        this.settleGraphs(this.presence.noteWritten([graphUri]), [answer], 'revalidate');
+      }
+      return present;
+    } finally {
+      this.presence.end(observation);
     }
-    return hasGraph;
   }
 
   async createGraph(graphUri: string): Promise<void> {
@@ -334,15 +329,8 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
   }
 
   async dropGraph(graphUri: string, options?: QueryOptions): Promise<void> {
-    return runLogicalStoreMutation(this.inner, 'dropGraph', options, async options => {
-      if (!this.enabled) {
-        await this.inner.dropGraph(graphUri, options);
-        return;
-      }
-      await this.inner.dropGraph(graphUri, options);
-      this.bumpMutation([graphUri]);
-      this.removeGraphs([graphUri], 'dropGraph');
-    });
+    return runLogicalStoreMutation(this.inner, 'dropGraph', options, options =>
+      this.runSettledMutation('dropGraph', [graphUri], false, options, () => this.inner.dropGraph(graphUri, options)));
   }
 
   async replaceGraph(
@@ -468,6 +456,27 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
       throw error;
     }
     await this.maintainTouchedGraphs(touchedGraphs, operation, options);
+  }
+
+  /**
+   * A write that leaves each of its graphs with a triple (an insert) or without one (a drop). It reads only the
+   * graphs that another write may have emptied or refilled meanwhile: the store alone knows which came last.
+   */
+  private async runSettledMutation(
+    source: 'insert' | 'dropGraph', written: string[], present: boolean,
+    options: QueryOptions | undefined, execute: () => Promise<void>,
+  ): Promise<void> {
+    if (!this.enabled) return execute();
+    const graphs = written.filter(storeGraphEnumerationVisibility);
+    const observation = this.presence.beginOwnAnswer(graphs);
+    try {
+      await (present ? this.presence.refill('insert', graphs, execute) : execute());
+    } finally {
+      this.presence.end(observation);
+    }
+    const settling = this.presence.noteWritten(graphs);
+    this.settleGraphs(settling, graphs.map((graph) => ({ graph, present })).filter((answer) => observation.trusts(answer)), source);
+    if (settling.size > 0) await this.maintainStableGraphPresence(settling, source, options);
   }
 
   async rfc64AuthorCommitCasV1(
@@ -637,7 +646,6 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
       const dirtyRebuildSource = this.pendingFullRefresh;
       const isDirtyRebuild = dirtyRebuildSource != null;
       const sourceForScan = dirtyRebuildSource ?? source;
-      const generation = this.mutationGeneration;
       // #1549: force the bulk full-store `SELECT DISTINCT ?g` rebuild onto the
       // BACKGROUND lane ONLY when it is a DIRTY rebuild (an opaque server-side UPDATE
       // marked the index dirty). Such a rebuild would otherwise inherit an
@@ -652,14 +660,24 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
         : options;
       const scan = this.refreshCoordinator.beginScan(flight);
       const scanStarted = this.now();
-      const discovered = await timeGraphCatalogRefresh(graphCatalogRefreshKind(sourceForScan),
-        () => readCompleteGraphInventory(this.inner, scanOptions));
+      const listing = this.presence.beginListing();
+      let discovered: MeasuredGraphInventory;
+      try {
+        discovered = await timeGraphCatalogRefresh(graphCatalogRefreshKind(sourceForScan),
+          () => readCompleteGraphInventory(this.inner, scanOptions));
+      } finally {
+        this.presence.end(listing);
+      }
       const next = new Set(
         discovered.graphs.filter(
           (graph) => Boolean(graph) && !isStorageHiddenGraph(graph),
         ),
       );
-      if (generation !== this.mutationGeneration) continue;
+      // A write of unknown scope is not in this listing: repeat it. Every other write
+      // that finished meanwhile settled its own graphs, so a listing that such writes
+      // keep overtaking still ends. A required revision certifies only what the store listed.
+      if (listing.discarded) continue;
+      if (!listing.applyTo(next) && options?.graphInventoryRevision) continue;
       // Priority promotion intentionally permits overlapping scans. Fence the
       // shared cache by scan start order so an older, slower background response
       // cannot overwrite a later ACK/normal snapshot that already published.
@@ -669,11 +687,10 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
         if (options?.graphInventoryRevision) continue;
         return this.catalog.current ?? next;
       }
-      // This scan reflects every mutation up to `generation` (synchronous from
-      // here — no await — so a concurrent write can't slip between the check and
-      // the clear; if one had, it would have bumped the generation above and we
-      // would have retried, preserving the pending refresh source for the next
-      // scan attempt).
+      // This catalog reflects every finished mutation (synchronous since the
+      // listing — no await — so a concurrent write can't slip between the check
+      // and the clear; an opaque one would have discarded the listing above,
+      // preserving the pending refresh source for the next scan attempt).
       this.pendingFullRefresh = null;
       if (isDirtyRebuild) {
         this.emitDiagnostic({
@@ -687,60 +704,54 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
     }
   }
 
-  private bumpMutation(graphs?: readonly string[]): void {
-    // Full catalog scans still depend on every write. An exact presence read
-    // only races writes to one of its graphs, or a write with unknown scope.
-    this.mutationGeneration++;
-    for (const probe of this.activePresenceProbes) {
-      if (graphs === undefined || graphs.some(graph => probe.graphs.has(graph))) {
-        probe.invalidated = true;
-      }
-    }
-  }
-
   private scheduleFullRefresh(source: PendingFullRefreshSource): void {
-    this.bumpMutation();
+    this.presence.noteUnscopedWrite();
     this.pendingFullRefresh ??= source;
   }
 
   private async maintainStableGraphPresence(
-    graphs: string[],
+    settling: SettlingGraphs,
     source: TouchedGraphMutationSource,
     options?: QueryOptions,
   ): Promise<void> {
-    // hasGraph is the only operation inside this retry boundary. Applying the
+    const ownAnswer = source === 'insert' || source === 'dropGraph';
+    // An answer goes to the catalog, or to a listing in flight that will publish one. An insert or a drop sends no
+    // read for a catalog that the next reader rebuilds anyway.
+    const wanted = () => this.presence.listing || (this.catalog.initialized && !(ownAnswer && this.pendingFullRefresh));
+    // hasGraph is the only operation inside this retry boundary. Applying a
     // stable result in this same continuation leaves no await/microtask boundary
-    // where a concurrent mutation could invalidate it after the invalidation check.
-    const watched = new Set(graphs);
-    for (let attempt = 0; attempt < MAINTAIN_INDEX_MAX_PROBE_RETRIES; attempt++) {
-      const probe = { graphs: watched, invalidated: false };
-      this.activePresenceProbes.add(probe);
+    // where a concurrent mutation could contradict it after the check.
+    for (let attempt = 0; attempt <= MAINTAIN_INDEX_MAX_PROBE_RETRIES && wanted(); attempt++) {
+      const exhausted = attempt === MAINTAIN_INDEX_MAX_PROBE_RETRIES;
+      if (exhausted) {
+        this.emitDiagnostic({ type: 'probe-retry-exhausted', source, probeCount: attempt });
+        if (!ownAnswer) return this.scheduleFullRefresh(source);
+      }
+      const graphs = [...settling];
+      const observation = this.presence.beginRead(graphs);
       try {
-        const graphPresence = await Promise.all(
-          graphs.map(async (graph) => ({
-            graph,
-            present: await this.inner.hasGraph(graph, options),
-          })),
-        );
-        if (!this.catalog.initialized) return;
-        if (probe.invalidated) {
-          continue;
+        const probe = (graph: string) => this.inner.hasGraph(graph, options);
+        const answers = await (ownAnswer ? this.ownAnswerProbes.readPresence(exhausted ? [] : graphs, probe) : readPresence(graphs, probe));
+        if (!wanted()) continue;
+        this.settleGraphs(settling, answers.filter((answer) => observation.trusts(answer)), source);
+        if (answers.length < graphs.length) {
+          // An insert or a drop has its own answer, so probes that fail or are always overtaken are not worth a full
+          // listing. Until the next one, list what was inserted: an empty graph is harmless, a missing one hides data.
+          const unread = graphs.filter((graph) => !answers.some((answer) => answer.graph === graph));
+          if (source === 'insert') this.applyToCatalog(unread.map((graph) => ({ graph, present: true })), source);
+          this.presence.noteUnread(settling, source !== 'insert');
+          for (const graph of unread) settling.delete(graph);
         }
-        this.reconcileGraphs(graphPresence, source);
-        return;
+        if (settling.size === 0) return;
       } catch {
         this.clearIndex();
-        return;
+        break;
       } finally {
-        this.activePresenceProbes.delete(probe);
+        this.presence.end(observation);
       }
     }
-    this.emitDiagnostic({
-      type: 'probe-retry-exhausted',
-      source,
-      probeCount: MAINTAIN_INDEX_MAX_PROBE_RETRIES,
-    });
-    this.scheduleFullRefresh(source);
+    // The effect on these graphs was not read. A later listing finds it; an answer given before it may not hold.
+    this.presence.noteUnread(settling, source !== 'insert');
   }
 
   private clearIndex(): void {
@@ -751,7 +762,7 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
   private replaceGraphSet(next: Set<string>, source: GraphSetRefreshSource, refreshMs: number, stamp?: QueryOptions['graphInventoryRevision']): void {
     // A fresh catalog may have discovered changes made outside this decorator.
     // A probe that started before it must re-read before modifying that catalog.
-    for (const probe of this.activePresenceProbes) probe.invalidated = true;
+    this.presence.notePublished(next);
     const { added, removed } = this.catalog.replace(next, stamp);
     recordGraphCatalogSize(this.catalog.measure());
     this.revalidateFailureCount = 0;
@@ -787,23 +798,15 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
     this.nextCurrentRevalidateAt = 0;
   }
 
-  private addGraphs(graphs: string[], source: GraphSetMutationSource): void {
-    this.reconcileGraphs(graphs.map((graph) => ({ graph, present: true })), source);
+  /** Answers that hold for graphs a write has yet to settle: they go to the catalog and to any listing in flight. */
+  private settleGraphs(settling: SettlingGraphs, answers: readonly GraphPresence[], source: GraphSetMutationSource): void {
+    for (const { graph } of answers) settling.delete(graph);
+    this.presence.noteSettled(answers);
+    this.applyToCatalog(answers, source);
   }
 
-  private removeGraphs(graphs: string[], source: GraphSetMutationSource): void {
-    this.reconcileGraphs(graphs.map((graph) => ({ graph, present: false })), source);
-  }
-
-  private reconcileGraphs(
-    graphPresence: ReadonlyArray<Readonly<{ graph: string; present: boolean }>>,
-    source: GraphSetMutationSource,
-  ): void {
-    if (!this.catalog.initialized) return;
-    const eligible = graphPresence.filter(
-      ({ graph, present }) => graph && (!present || !isStorageHiddenGraph(graph)),
-    );
-    const { added, removed } = this.catalog.reconcile(eligible);
+  private applyToCatalog(answers: readonly GraphPresence[], source: GraphSetMutationSource): void {
+    const { added, removed } = this.catalog.reconcile(answers);
     for (const graph of added) {
       this.emit({ type: 'graph-added', graph, source });
     }
@@ -834,10 +837,9 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
     source: TouchedGraphMutationSource,
     options?: QueryOptions,
   ): Promise<void> {
-    this.bumpMutation(graphs);
-    if (!this.catalog.initialized) return;
-    const uniqueGraphs = [...new Set(graphs.filter(Boolean))];
-    await this.maintainStableGraphPresence(uniqueGraphs, source, options);
+    // A graph that is never listed has no place in the index.
+    const settling = this.presence.noteWritten(graphs.filter(storeGraphEnumerationVisibility));
+    await this.maintainStableGraphPresence(settling, source, options);
   }
 
   private emit(event: GraphSetMutationEvent): void {
