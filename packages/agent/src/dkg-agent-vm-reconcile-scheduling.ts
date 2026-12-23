@@ -119,8 +119,9 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
   /**
    * #2858 — ask for a pass of the graphs with a due refresh target, at most as
    * many as there are free refresh workers; the passes start the workers. Asked
-   * when a retry or a delayed target falls due, and when a worker ends: a graph
-   * past its per-run bound, or one that found every worker taken, goes on then.
+   * when a retry or a delayed target falls due; when a worker ends, for a graph
+   * past its per-run bound or one that found every worker taken; and when the
+   * pass of a graph with a due target fails, as it may have started no worker.
    * Never throws: the queue asks from a timer. A graph whose pass is not granted
    * (its last one failed, or the queue is full) is left to the sweep, and the
    * next due graph is asked for instead.
@@ -141,7 +142,7 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
           this.vmRefreshQueue.clearContextGraph(localCgId);
           continue;
         }
-        if (this.vmReconcileScheduling?.tryTriggerLive(localCgId)) free -= 1;
+        if (this.vmReconcileScheduling?.triggerLive(localCgId)) free -= 1;
       }
     } catch (err) {
       this.log.warn(

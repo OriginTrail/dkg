@@ -1613,21 +1613,21 @@ describe('capacity-aware periodic admission', () => {
       await blocked;
     });
     const runtime = new VmReconcileSchedulingRuntime(run, () => undefined, { concurrency: 1, maxPending: 1 });
-    expect(runtime.tryTriggerLive('failing')).toBe(true);
+    expect(runtime.triggerLive('failing')).toBe(true);
     await runtime.waitForIdle('failing');
-    expect(runtime.tryTriggerLive('failing')).toBe(false); // it waits for the sweep
+    expect(runtime.triggerLive('failing')).toBe(false); // it waits for the sweep
 
-    expect(runtime.tryTriggerLive('active')).toBe(true);
+    expect(runtime.triggerLive('active')).toBe(true);
     await vi.waitFor(() => expect(run).toHaveBeenCalledWith('active', 'live'));
-    expect(runtime.tryTriggerLive('queued')).toBe(true);
-    expect(runtime.tryTriggerLive('queued')).toBe(true); // joined the queued pass
-    expect(runtime.tryTriggerLive('no-room')).toBe(false);
+    expect(runtime.triggerLive('queued')).toBe(true);
+    expect(runtime.triggerLive('queued')).toBe(true); // joined the queued pass
+    expect(runtime.triggerLive('no-room')).toBe(false);
 
     release();
     await runtime.waitForIdle();
     expect(run.mock.calls.map(([key]) => key)).toEqual(['failing', 'active', 'queued']);
     await runtime.close();
-    expect(runtime.tryTriggerLive('closed')).toBe(false);
+    expect(runtime.triggerLive('closed')).toBe(false);
   });
 
   it('admits no work for an already-aborted caller', async () => {

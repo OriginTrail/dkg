@@ -231,10 +231,7 @@ export class VmRefreshQueue {
       failures: 0,
       nextAttemptAt,
     });
-    // A new target that is due at once, or after the wake-up, does not move it.
-    if (held !== undefined || (nextAttemptAt > 0 && nextAttemptAt < (this.#wake?.at ?? Infinity))) {
-      this.#scheduleWake();
-    }
+    this.#attemptMoved(held?.nextAttemptAt, nextAttemptAt);
     return 'recorded';
   }
 
@@ -289,15 +286,16 @@ export class VmRefreshQueue {
     if (held === undefined || updateKey(held.target) !== updateKey(target)) return undefined;
     if (decision.outcome !== 'retry') {
       this.#records.delete(key);
-      this.#scheduleWake();
+      this.#attemptMoved(held.nextAttemptAt, undefined);
       return undefined;
     }
+    const settledAttemptAt = held.nextAttemptAt;
     held.retryReason = decision.retryReason;
     held.failures += 1;
     const exponent = Math.min(held.failures - 1, 16);
     held.nextAttemptAt = this.#now()
       + Math.min(this.#maxBackoffMs, this.#baseBackoffMs * 2 ** exponent);
-    this.#scheduleWake();
+    this.#attemptMoved(settledAttemptAt, held.nextAttemptAt);
     return held.nextAttemptAt;
   }
 
@@ -330,6 +328,18 @@ export class VmRefreshQueue {
   clear(): void {
     this.#records.clear();
     this.#scheduleWake();
+  }
+
+  /**
+   * One attempt time changed from `before` to `after`; undefined is none, and 0
+   * is due at once, which has no wake-up. The armed one only moves when it was
+   * set for the old time or the new time comes first.
+   */
+  #attemptMoved(before: number | undefined, after: number | undefined): void {
+    const armed = this.#wake?.at;
+    const wasArmed = before !== undefined && before === armed;
+    const comesFirst = after !== undefined && after > 0 && after < (armed ?? Infinity);
+    if (wasArmed || comesFirst) this.#scheduleWake();
   }
 
   /**

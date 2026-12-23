@@ -4250,6 +4250,9 @@ export class SwmHostModeMethods extends DKGAgentBase {
       scheduling = new VmReconcileSchedulingRuntime(
         (localCgId, source) => this.executeVmReconcileForCg(localCgId, source),
         (localCgId, err) => {
+          // #2858 — this pass may have failed before it started a refresh
+          // worker: the next graph with a due target gets its turn.
+          if (this.vmRefreshQueue?.hasDue(localCgId)) this.triggerDueVmRefreshPasses();
           // Retired name-hash id: not a failure, nothing retries it
           // (see supersedingContextGraphIdFor).
           const supersedingId = this.supersedingContextGraphIdFor?.(localCgId);

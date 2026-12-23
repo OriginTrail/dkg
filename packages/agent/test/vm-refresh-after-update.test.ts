@@ -99,7 +99,7 @@ interface RefreshInternals {
   vmRefreshWorkers: Map<string, Promise<void>>;
   vmReconcileScheduling?: unknown;
   ensureVmReconcileScheduling(): {
-    tryTriggerLive(key: string): boolean;
+    triggerLive(key: string): boolean;
     waitForIdle(key?: string): Promise<void>;
   };
   closeVmReconcileRotationState(): void;
@@ -1706,8 +1706,8 @@ describe('VM refresh worker (#2858)', () => {
 
   it('bounds the attempts one worker makes and hands the rest to the next pass', async () => {
     const { internals, kas, updateOnChain, fetches } = await bootMember({ kaNumbers: [7n, 8n, 9n] });
-    const triggers = recorder((_localCgId: string) => true);
-    internals.vmReconcileScheduling = { triggerLive: triggers, tryTriggerLive: triggers };
+    const triggers = recorder((_localCgId: string) => undefined);
+    internals.vmReconcileScheduling = { triggerLive: triggers };
     for (const ka of kas) {
       const root = updateOnChain(ka.kaNumber, { label: `B-${ka.kaNumber}`, assertionVersion: 2n });
       await internals.handleKAUpdatedNudge(ka.kaId, root, ctx);
@@ -1777,8 +1777,8 @@ describe('VM refresh worker (#2858)', () => {
     const rootA = await localRootHex(internals.store, ual);
     const rootB = updateOnChain(7n, { label: 'B', assertionVersion: 2n });
     await internals.handleKAUpdatedNudge(kas[0]!.kaId, rootB, ctx);
-    const triggers = recorder((_localCgId: string) => true);
-    internals.vmReconcileScheduling = { tryTriggerLive: triggers };
+    const triggers = recorder((_localCgId: string) => undefined);
+    internals.vmReconcileScheduling = { triggerLive: triggers };
     const warn = vi.spyOn(internals.log, 'warn');
 
     await internals.startVmRefreshWorker(CG, CG, () => true);
@@ -1810,8 +1810,8 @@ describe('VM refresh worker (#2858)', () => {
     const { internals, kas, updateOnChain, fetches, rootReads } = await bootMember();
     const rootB = updateOnChain(7n, { label: 'B', assertionVersion: 2n });
     await internals.handleKAUpdatedNudge(kas[0]!.kaId, rootB, ctx);
-    const triggers = recorder((_localCgId: string) => true);
-    internals.vmReconcileScheduling = { tryTriggerLive: triggers };
+    const triggers = recorder((_localCgId: string) => undefined);
+    internals.vmReconcileScheduling = { triggerLive: triggers };
     // The graph is rebound, or the lifecycle closes, while the root read runs.
     let targetCurrent = true;
     const readRoot = internals.chain.getLatestMerkleRoot.bind(internals.chain);
@@ -1882,8 +1882,8 @@ describe('VM refresh worker (#2858)', () => {
 
   it('runs at most two workers and hands a freed slot to a waiting graph', async () => {
     const { internals } = await bootMember();
-    const triggers = recorder((_localCgId: string) => true);
-    internals.vmReconcileScheduling = { tryTriggerLive: triggers };
+    const triggers = recorder((_localCgId: string) => undefined);
+    internals.vmReconcileScheduling = { triggerLive: triggers };
     const gates = new Map<string, () => void>();
     Object.assign(internals, {
       selectVmReconcileTargets: () => ({ bound: ['g1', 'g2', 'g4'], unbound: ['g3'] }),
@@ -1958,6 +1958,17 @@ describe('retry and delayed start (#2858)', () => {
     };
   }
 
+  /** Give a graph one target, due after `delayMs`. */
+  const offerTarget = (internals: RefreshInternals, localCgId: string, delayMs = 0) => {
+    internals.vmRefreshQueue.offer({
+      localCgId,
+      ual: `urn:ual:${localCgId}`,
+      eventKind: 'legacy-unpositioned',
+      kaId: 1n,
+      merkleRoot: '0x01',
+    }, delayMs);
+  };
+
   it('retries a failed fetch when it is due, with no sweep in between', async () => {
     const { internals, kas, ual, rootB, fetches, transport, idle } = await bootBehindMember();
     transport.peerHasCurrent = false;
@@ -2027,18 +2038,10 @@ describe('retry and delayed start (#2858)', () => {
   it('asks for as many passes as there are free workers, and none for a graph that left', async () => {
     const { internals } = await bootBehindMember();
     const triggers = recorder((_localCgId: string) => true);
-    internals.vmReconcileScheduling = { tryTriggerLive: triggers };
+    internals.vmReconcileScheduling = { triggerLive: triggers };
     Object.assign(internals, { selectVmReconcileTargets: () => ({ bound: ['busy', 'g1', 'g2'], unbound: [] }) });
     internals.vmRefreshWorkers.set('busy', never());
-    for (const localCgId of ['gone', 'busy', 'g1', 'g2']) {
-      internals.vmRefreshQueue.offer({
-        localCgId,
-        ual: `urn:ual:${localCgId}`,
-        eventKind: 'legacy-unpositioned',
-        kaId: 1n,
-        merkleRoot: '0x01',
-      }, 30_000);
-    }
+    for (const localCgId of ['gone', 'busy', 'g1', 'g2']) offerTarget(internals, localCgId, 30_000);
 
     await vi.advanceTimersByTimeAsync(30_000);
 
@@ -2060,14 +2063,8 @@ describe('retry and delayed start (#2858)', () => {
     });
     const scheduling = internals.ensureVmReconcileScheduling();
     for (const localCgId of ['failing-1', 'failing-2', 'g']) {
-      internals.vmRefreshQueue.offer({
-        localCgId,
-        ual: `urn:ual:${localCgId}`,
-        eventKind: 'legacy-unpositioned',
-        kaId: 1n,
-        merkleRoot: '0x01',
-      }, 30_000);
-      if (localCgId !== 'g') expect(scheduling.tryTriggerLive(localCgId)).toBe(true);
+      offerTarget(internals, localCgId, 30_000);
+      if (localCgId !== 'g') expect(scheduling.triggerLive(localCgId)).toBe(true);
     }
     await scheduling.waitForIdle();
     passes.calls.length = 0;
@@ -2079,17 +2076,75 @@ describe('retry and delayed start (#2858)', () => {
     expect(passes.calls).toEqual([['g', 'live']]);
   });
 
+  it('goes on to the next due graph when a pass fails before it starts a worker', async () => {
+    const { internals, kas, ual, rootB, fetches, transport, idle } = await bootBehindMember();
+    // Due first, but this node holds neither graph, so their passes fail.
+    const failing = ['failing-1', 'failing-2'];
+    Object.assign(internals, { selectVmReconcileTargets: () => ({ bound: [...failing, CG], unbound: [] }) });
+    for (const localCgId of failing) offerTarget(internals, localCgId, 60_000);
+    transport.peerHasCurrent = false;
+    await internals.handleKAUpdatedNudge(kas[0]!.kaId, rootB, ctx);
+    await idle();
+    transport.peerHasCurrent = true;
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    const scheduling = internals.ensureVmReconcileScheduling();
+    await scheduling.waitForIdle();
+    await refreshWorkerSettled(internals);
+
+    expect(fetches.calls).toHaveLength(2);
+    expect(await localRootHex(internals.store, ual)).toBe(ethers.hexlify(rootB));
+    // The two graphs wait for the sweep, as after any failed pass.
+    for (const localCgId of failing) {
+      expect(internals.vmRefreshQueue.hasDue(localCgId)).toBe(true);
+      expect(scheduling.triggerLive(localCgId)).toBe(false);
+    }
+  });
+
+  it('starts a retry that fell due while both workers were busy once one of them ends', async () => {
+    const { internals, kas, ual, rootB, fetches, transport, idle } = await bootBehindMember();
+    transport.peerHasCurrent = false;
+    await internals.handleKAUpdatedNudge(kas[0]!.kaId, rootB, ctx);
+    await idle();
+    transport.peerHasCurrent = true;
+
+    const refresh = internals.runVmRefreshesForCg.bind(internals);
+    const finish = new Map<string, () => void>();
+    Object.assign(internals, {
+      selectVmReconcileTargets: () => ({ bound: ['busy-1', 'busy-2', CG], unbound: [] }),
+      runVmRefreshesForCg: (...args: Parameters<typeof refresh>) => args[0] === CG
+        ? refresh(...args)
+        : new Promise<void>((resolve) => { finish.set(args[0], resolve); }),
+    });
+    for (const localCgId of ['busy-1', 'busy-2']) offerTarget(internals, localCgId);
+    const first = internals.startVmRefreshWorker('busy-1', 'busy-1', () => true);
+    expect(internals.startVmRefreshWorker('busy-2', 'busy-2', () => true)).toBeDefined();
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    await idle();
+    expect(internals.vmRefreshQueue.hasDue(CG)).toBe(true);
+    expect(fetches.calls).toHaveLength(1);
+
+    internals.vmRefreshQueue.clearContextGraph('busy-1');
+    finish.get('busy-1')!();
+    await first;
+    await idle();
+    expect(fetches.calls).toHaveLength(2);
+    expect(await localRootHex(internals.store, ual)).toBe(ethers.hexlify(rootB));
+    finish.get('busy-2')!();
+  });
+
   it('asks for no pass once reconciliation has closed', async () => {
     const { internals, kas, rootB, transport, idle } = await bootBehindMember();
     transport.peerHasCurrent = false;
     await internals.handleKAUpdatedNudge(kas[0]!.kaId, rootB, ctx);
     await idle();
-    const tryTriggerLive = vi.spyOn(internals.ensureVmReconcileScheduling(), 'tryTriggerLive');
+    const triggerLive = vi.spyOn(internals.ensureVmReconcileScheduling(), 'triggerLive');
 
     internals.closeVmReconcileRotationState();
     await vi.advanceTimersByTimeAsync(600_000);
 
-    expect(tryTriggerLive).not.toHaveBeenCalled();
+    expect(triggerLive).not.toHaveBeenCalled();
   });
 
   it('leaves the retry to the sweep, with a warning, when it cannot tell which graphs to ask for', async () => {
