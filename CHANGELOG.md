@@ -19,6 +19,17 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ### Fixed
 
+- `dkg index` again indexes a folder whose own `package.json` holds more
+  than `type` and `sideEffects`, such as `imports`, or `private` next to
+  `type`. 10.2.3 left such a folder out without saying so, even when it was
+  a package's whole `src/`. A nested `package.json` now makes its folder a
+  project of its own only if it has a `name`; without one, the folder
+  belongs to the package around it. It still stays out if the file says
+  nothing but `"private": true`, or if `pnpm-workspace.yaml` excludes the
+  folder, which now also counts when the file holds only `type` or
+  `sideEffects`. Neither applies to a package's own `src/` or `contracts/`.
+  The command also names the folders with source files that it leaves out
+  because of their `package.json`, unless a selector excludes them. (#4356)
 - More than ten requests sent to a peer in the same instant on a new
   connection closed it, and all of them were lost. That could happen when a
   connection failed and the requests under way were sent again. A node now
