@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { readGraphIri, readGraphStateGraphIri } from '@origintrail-official/dkg-core';
+import { parseReadGraphIri, readGraphIri, readGraphStateGraphIri } from '@origintrail-official/dkg-core';
 import fc from 'fast-check';
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
@@ -8,7 +8,7 @@ import { createSparqlTermPolicy } from '../src/adapters/sparql-term-policy.js';
 import { BlazegraphNamespaceManager, blazegraphNamespaceApiUrlFromSparqlEndpoint } from '../src/blazegraph-namespace-manager.js';
 import { BlazegraphStore, OxigraphStore, OxigraphWorkerStore, type TripleStore } from '../src/index.js';
 import { spliceReadGraphPlan } from '../src/read-graph/adapter-contract.js';
-import { memberRevisionChange } from '../src/read-graph/member-revision.js';
+import { memberPresencePattern, memberPresencePlan, memberRevisionChange } from '../src/read-graph/member-revision.js';
 import { matchesGraphNameTest, readGraphMembership, workingMemoryIdentityRule } from '../src/read-graph/membership.js';
 import { READ_GRAPH_STATE_PREDICATES, readGraphStateRowQuery, parseReadGraphStateRows, readGraphStateCompareAndSet } from '../src/read-graph/state.js';
 import type { ReadGraphTarget } from '../src/read-graph/statements.js';
@@ -219,47 +219,55 @@ it('takes its members from the membership that the store gives a read graph, whi
 
 it('asks before and after a write whether each member holds a triple, and reads a graph that many assets share only up to its first', () => {
   const render = createSparqlTermPolicy('reject').renderer({ adapter: 'blazegraph', operation: 'insert' }, () => {});
-  const bounded = /\{ SELECT \(<([^<>]+)> AS \?member\) WHERE \{ GRAPH <\1> \{ \?\w+ \?\w+ \?\w+ \} \} LIMIT 1 \}/g;
-  /** The members that a write's operations read, before the write and after it: up to a first triple, and whole. */
-  const reads = (write: ReadGraphWrite, target: ReadGraphTarget, members: readonly string[]) => {
-    const { before, after } = readGraphWriteChange(write, target, new Set(members), render);
-    return [before, after].map((operations) => {
-      const text = operations.join('\n');
-      const rest = text.replace(bounded, '');
-      const together = /VALUES \?member \{ ([^}]*) \}/.exec(rest)?.[1]!.split(' ').map((graph) => graph.slice(1, -1)) ?? ['a member without a name'];
-      const whole = [...rest.matchAll(/GRAPH (?:<([^<>]+)>|\?member) \{ \?\w+ \?\w+ \?\w+ \}/g)].flatMap(([, graph]) => graph ?? together);
-      // A delete's own statement names the read graph, which it retracts from.
-      return { first: [...text.matchAll(bounded)].map(([, graph]) => graph).sort(), whole: whole.filter((graph) => graph !== target.readGraph).sort() };
-    });
+  /** The plan for a write's members. The write asks by it once before its own change and once after it. */
+  const planOf = (write: ReadGraphWrite, { readGraph, membership }: ReadGraphTarget, members: readonly string[]) => {
+    const plan = memberPresencePlan(parseReadGraphIri(readGraph)!, members);
+    const { before, after } = readGraphWriteChange(write, { readGraph, membership }, new Set(members), render);
+    for (const operations of [before, after]) {
+      expect(operations.join('\n').split(memberPresencePattern(plan)), `${write.kind} ${members.join(' ')}`).toHaveLength(2);
+    }
+    return plan;
   };
-  const each = (first: readonly string[], whole: readonly string[]) => Array(2).fill({ first: [...first].sort(), whole: [...whole].sort() });
   const quads = (graphs: readonly string[]) => graphs.map((graph) => q('urn:s', '"o"', graph));
   for (const { target, shared, assets } of revisionFixture().layouts) {
-    const insert = (graphs: readonly string[]) => reads({ kind: 'insert', quads: quads(graphs) }, target, graphs);
+    const insert = (graphs: readonly string[]) => {
+      const { alone, together } = planOf({ kind: 'insert', quads: quads(graphs) }, target, graphs);
+      return { alone: [...alone].sort(), together: [...together].sort() };
+    };
+    const sharedAlone = [...shared].sort();
     // A write's only member is read alone, whatever it holds.
     for (const graph of [...shared, assets[0]!]) {
       for (const write of [
         { kind: 'insert', quads: quads([graph]) }, { kind: 'delete', quads: quads([graph]) },
         { kind: 'delete-matching', graph, pattern: { subject: 'urn:s' } }, { kind: 'replace-subject', graph, subject: 'urn:s' },
-      ] satisfies ReadGraphWrite[]) expect(reads(write, target, [graph]), `${write.kind} ${graph}`).toEqual(each([graph], []));
+      ] satisfies ReadGraphWrite[]) expect(planOf(write, target, [graph])).toEqual({ alone: [graph], together: [] });
     }
-    expect(insert(shared)).toEqual(each(shared, []));
+    // Working memory has no graph that many assets share.
+    if (shared.length > 0) expect(insert(shared)).toEqual({ alone: sharedAlone, together: [] });
     // The graphs of one asset each are read together, without a sub-select for each; a shared graph is read alone among them too.
     for (const names of [assets.slice(0, 2), assets]) {
-      expect(insert(names)).toEqual(each([], names));
-      expect(insert([...shared, ...names])).toEqual(each(shared, names));
-      expect(insert([...names, ...shared])).toEqual(each(shared, names));
+      const together = [...names].sort();
+      expect(insert(names)).toEqual({ alone: [], together });
+      expect(insert([...shared, ...names])).toEqual({ alone: sharedAlone, together });
+      expect(insert([...names, ...shared])).toEqual({ alone: sharedAlone, together });
     }
   }
+});
+
+it('reads a member alone up to its first triple, and the others with one EXISTS', () => {
+  const triple = '{ ?memberSubject ?memberPredicate ?memberObject }';
+  expect(memberPresencePattern({ alone: ['urn:a', 'urn:b'], together: ['urn:c', 'urn:d'] })).toBe([
+    `{ SELECT (<urn:a> AS ?member) WHERE { GRAPH <urn:a> ${triple} } LIMIT 1 }`,
+    `{ SELECT (<urn:b> AS ?member) WHERE { GRAPH <urn:b> ${triple} } LIMIT 1 }`,
+    `{ VALUES ?member { <urn:c> <urn:d> } FILTER EXISTS { GRAPH ?member ${triple} } }`,
+  ].join(' UNION '));
 });
 
 it('reads at most 16 shared graphs of one write on their own, the root graphs among them', () => {
   const { root, readGraph } = revisionFixture();
   const verified = Array.from({ length: 40 }, (_, i) => `${root}/_verifiable_memory/${i + 100}`);
   const members = [...verified, `${root}/code`, root];
-  const { before: [before] } = memberRevisionChange(readGraph, members);
-  const alone = [...before!.matchAll(/SELECT \(<([^<>]+)> AS \?member\)/g)].map(([, graph]) => graph);
-  const together = /VALUES \?member \{ ([^}]*) \}/.exec(before!)![1]!.split(' ').map((graph) => graph.slice(1, -1));
+  const { alone, together } = memberPresencePlan(parseReadGraphIri(readGraph)!, members);
   expect(alone).toHaveLength(16);
   expect(alone).toEqual(expect.arrayContaining([root, `${root}/code`]));
   expect([...alone, ...together].sort()).toEqual([...members].sort());
@@ -277,7 +285,7 @@ it('names a member once when the write names it twice', () => {
 });
 
 // The checks above see which requests are sent. This one sees what Blazegraph reads for them, through the store's own insert.
-it.each(endpoint ? [endpoint] : [])('does not go through a root graph of 100,000 triples to write to it on blazegraph', async (server) => {
+it.each(endpoint ? [endpoint] : [])('does not go through shared graphs of 100,000 triples to write to them on blazegraph', async (server) => {
   const manager = new BlazegraphNamespaceManager({ namespaceApiUrl: blazegraphNamespaceApiUrlFromSparqlEndpoint(server) });
   const handles = await manager.acquireMany([`member-revision-${randomUUID()}`]);
   const url = handles[0]!.sparqlUrl;
@@ -287,6 +295,8 @@ it.each(endpoint ? [endpoint] : [])('does not go through a root graph of 100,000
     const { root, readGraphs: { wholeVm } } = fixture;
     const { store } = await layeredStore(adapter, { backend: 'blazegraph', options: { url } }, fixture, true);
     const assets = fixture.graphs.slice(1, 3);
+    const verified = `${root}/_verifiable_memory/8`;
+    await adapter.insert([q('urn:s', '"o"', verified)]);
     const lookups = async (write: () => Promise<unknown>) => {
       const before = await blazegraphIndexLookups(url);
       await write();
@@ -297,16 +307,18 @@ it.each(endpoint ? [endpoint] : [])('does not go through a root graph of 100,000
     const measure = async () => ({
       alone: await insert([root]),
       amongAssets: await insert([root, ...assets]),
+      twoShared: await insert([root, verified]),
       // What it costs to go through the whole graph once, as Blazegraph does for this form.
       whole: await lookups(() => adapter.update!(`INSERT { GRAPH <urn:out> { <urn:s> <urn:p> ?g } } WHERE { VALUES ?g { <${root}> } FILTER EXISTS { GRAPH ?g { ?s ?p ?o } } }`)),
     });
     const small = await measure();
-    await adapter.insert(Array.from({ length: 100_000 }, (_, i) => q(`urn:size:${i}`, `"${i}"`, root)));
+    for (const graph of [root, verified]) await adapter.insert(Array.from({ length: 100_000 }, (_, i) => q(`urn:size:${i}`, `"${i}"`, graph)));
     const large = await measure();
     const whole = large.whole - small.whole;
     expect(whole).toBeGreaterThan(2_000);
     expect(large.alone - small.alone).toBeLessThan(whole / 3);
     expect(large.amongAssets - small.amongAssets).toBeLessThan(whole / 3);
+    expect(large.twoShared - small.twoShared).toBeLessThan(whole / 3);
     // None of these writes filled or emptied a member. One that fills a member beside the large graph changes the revision.
     const revision = async () => {
       const result = await adapter.query(readGraphStateRowQuery(wholeVm));

@@ -28,7 +28,7 @@ WHERE { GRAPH ${state} { ${subject} ${revision} ?old } ${condition} }`;
   // Snapshot backends therefore fence every maintained write, without presence markers.
   if (!serialUpdates) return { before: [], after: [replace()] };
   const marker = `<urn:dkg:member-presence:${randomUUID()}>`;
-  const present = nonEmptyMembers(key, members);
+  const present = memberPresencePattern(memberPresencePlan(key, members));
   const remembered = `GRAPH ${state} { ${subject} ${marker} ?member }`;
   return {
     before: [`INSERT { ${remembered} } WHERE { ${present} }`],
@@ -58,25 +58,35 @@ function isSharedMember({ layer }: ReadGraphKey, member: string): boolean {
 /** The most members that one write reads on their own. Their cost grows faster than their number: 200 of them take seconds. */
 const MAX_READ_ALONE = 16;
 
+/** How a write asks which of its members hold a triple. Each member is in one of the two lists. */
+export interface MemberPresencePlan {
+  /** Members that are read up to their first triple, each by a sub-select of its own. */
+  readonly alone: readonly string[];
+  /** Members that share one `EXISTS`, which reads them whole. */
+  readonly together: readonly string[];
+}
+
 /**
- * A group pattern that binds `?member` once to each of `members` that holds a
- * triple. For an `EXISTS`, Blazegraph reads every triple of the member, while
- * every other write waits. A graph that many assets share can hold millions, so
- * it is read up to its first triple, by a sub-select of its own that names the
- * graph as a constant: a `LIMIT` in one sub-select for several would stop at the
- * first member. Blazegraph's `filterExists` query hint bounds this read in a
- * query, but not in an update.
- *
- * Such a sub-select takes about 5 ms. So the members that hold one asset each
- * share one `EXISTS`, which reads them whole but costs far less for a small one.
- * A member that is the write's only one is always read on its own. Of more than
- * {@link MAX_READ_ALONE} shared graphs, those with the shortest names are, which
- * puts the root graph first; the rest join the `EXISTS`.
+ * A graph that many assets share can hold millions of triples, so it is read
+ * alone. That takes about 5 ms, so the members that hold one asset each are read
+ * together, which costs far less for small ones. A member that is the write's
+ * only one is always read alone. Of more than {@link MAX_READ_ALONE} shared
+ * graphs, those with the shortest names are, which puts the root graph first.
  */
-function nonEmptyMembers(key: ReadGraphKey, members: readonly string[]): string {
+export function memberPresencePlan(key: ReadGraphKey, members: readonly string[]): MemberPresencePlan {
   const alone = members.length === 1 ? members : members.filter((graph) => isSharedMember(key, graph))
     .sort((a, b) => a.length - b.length).slice(0, MAX_READ_ALONE);
-  const together = members.filter((graph) => !alone.includes(graph));
+  return { alone, together: members.filter((graph) => !alone.includes(graph)) };
+}
+
+/**
+ * A group pattern that binds `?member` once to each planned member that holds a
+ * triple. For an `EXISTS`, Blazegraph reads every triple of the member, while
+ * every other write waits. A sub-select names its graph as a constant: a `LIMIT`
+ * in one sub-select for several would stop at the first member. Blazegraph's
+ * `filterExists` query hint bounds this read in a query, but not in an update.
+ */
+export function memberPresencePattern({ alone, together }: MemberPresencePlan): string {
   const iri = (graph: string) => `<${assertSafeIri(graph)}>`;
   const groups = alone.map((graph) =>
     `{ SELECT (${iri(graph)} AS ?member) WHERE { GRAPH ${iri(graph)} { ?memberSubject ?memberPredicate ?memberObject } } LIMIT 1 }`);
