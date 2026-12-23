@@ -1,18 +1,23 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Command } from 'commander';
 import { describe, expect, it, vi } from 'vitest';
+import { ApiClient } from '../src/api-client.js';
 import { stopDaemonIfRunning } from '../src/cli-helpers.js';
 import { executeStopCommand, registerLifecycleCommands } from '../src/commands/lifecycle.js';
+import { isProcessRunning } from '../src/config.js';
+import { startCheckpointStartupStatus } from '../src/daemon/public-checkpoint-status.js';
 import {
   createDaemonShutdownCoordinator,
   daemonRuntimeState,
   daemonShutdownCoordinator,
   waitForDaemonExit,
-  type DaemonShutdownResult,
 } from '../src/daemon/shutdown-wait.js';
 import { resolveShutdownPolicy } from '../src/daemon/shutdown-policy.js';
+import { clearStopRequest, STOP_REQUEST_FILE, writeStopRequest } from '../src/daemon/stop-request.js';
 
 function simulatedExitWait(exitAfterMs: number | null): {
   elapsed: () => number;
@@ -30,14 +35,13 @@ function simulatedExitWait(exitAfterMs: number | null): {
   };
 }
 
-/** A home of a running daemon (this process), with an API port only when `apiPort` is given. */
-async function withDaemonHome(apiPort: string | undefined, run: (home: string) => Promise<void>): Promise<void> {
+/** A home whose `daemon.pid` names `pid`, by default this process: a daemon that is up. */
+async function withDaemonHome(run: (home: string) => Promise<void>, pid: number = process.pid): Promise<void> {
   const home = await mkdtemp(join(tmpdir(), 'dkg-stop-command-'));
   vi.stubEnv('DKG_HOME', home);
   vi.stubEnv('DKG_API_PORT', undefined);
   try {
-    await writeFile(join(home, 'daemon.pid'), String(process.pid));
-    if (apiPort !== undefined) await writeFile(join(home, 'api.port'), apiPort);
+    await writeFile(join(home, 'daemon.pid'), String(pid));
     await run(home);
   } finally {
     vi.unstubAllEnvs();
@@ -46,56 +50,115 @@ async function withDaemonHome(apiPort: string | undefined, run: (home: string) =
   }
 }
 
-describe('dkg stop while the API cannot take the request', () => {
-  const unreachable = Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } });
-  const bootstrapping = Object.assign(new Error('HTTP 503'), {
-    httpStatus: 503, responseBody: { ready: false, state: 'public-bootstrap-starting' },
+/** The port of a server that gives every request this answer, for as long as `run` takes. */
+async function withApiAnswering(status: number, body: unknown, run: (port: string) => Promise<void>): Promise<void> {
+  const server = createServer((_request, response) => {
+    response.writeHead(status, { 'Content-Type': 'application/json' });
+    response.end(JSON.stringify(body));
   });
+  await new Promise<void>((resolve) => { server.listen(0, '127.0.0.1', resolve); });
+  try {
+    await run(String((server.address() as AddressInfo).port));
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => { server.close(resolve); });
+  }
+}
 
-  function stopCommand(shutdownError: Error, signalled: DaemonShutdownResult) {
-    const stopViaSignal = vi.fn(async () => signalled);
+async function unusedPort(): Promise<string> {
+  let port = '';
+  await withApiAnswering(200, {}, async (used) => { port = used; });
+  return port;
+}
+
+describe('dkg stop while the API cannot take the request', () => {
+  /** `dkg stop` with its real API client and files. A signal is only recorded, and `exits` is what the wait finds. */
+  async function stopNode(home: string, { exits = true } = {}) {
+    const signals: Array<[number, string]> = [];
     const messages: string[] = [];
-    const command = executeStopCommand({
-      connectApi: async () => ({ shutdown: async () => { throw shutdownError; } }),
-      coordinator: {
-        stopViaApi: async (requestShutdown) => { await requestShutdown(); throw new Error('the request must have failed'); },
-        stopViaSignal,
-      },
+    const outcome = await executeStopCommand({
+      connectApi: () => ApiClient.connect(),
+      coordinator: createDaemonShutdownCoordinator({
+        runtimeState: daemonRuntimeState,
+        stopRequest: { write: writeStopRequest, clear: clearStopRequest },
+        isRunning: isProcessRunning,
+        kill: (pid, signal) => { signals.push([pid, signal]); },
+        waitForExit: async () => exits,
+      }),
       log: (message) => messages.push(message),
       error: (message) => messages.push(message),
-    });
-    return { command, stopViaSignal, messages };
+    }).catch((error: Error) => error);
+    const requested = await readFile(join(home, STOP_REQUEST_FILE), 'utf8').catch(() => null);
+    return { outcome, signals, messages, requested };
   }
 
-  it.each([
-    ['no API port yet, and DKG_API_PORT names one nothing listens on', undefined, unreachable],
-    ['a public bootstrap answers in place of the API', '9200', bootstrapping],
-  ])('signals the worker: %s', async (_label, apiPort, error) => {
-    await withDaemonHome(apiPort, async () => {
-      const stopped = stopCommand(error, { status: 'stopped', pid: 42 });
-      await expect(stopped.command).resolves.toBe(true);
-      expect(stopped.stopViaSignal).toHaveBeenCalledTimes(1);
+  it('leaves the worker a request, and no signal, while it has no API port yet', async () => {
+    await withDaemonHome(async (home) => {
+      const stopped = await stopNode(home);
+      expect(stopped).toMatchObject({ outcome: true, signals: [], requested: String(process.pid) });
       expect(stopped.messages.at(-1)).toBe('Stopped.');
     });
   });
 
-  it.each([
-    ['a rejected token', undefined, Object.assign(new Error('Unauthorized'), { httpStatus: 401 })],
-    ['an overloaded API', '9200', Object.assign(new Error('Too many requests in flight'), { httpStatus: 503 })],
-    ['an API port of this home that does not answer', '9200', unreachable],
-  ])('does not signal the worker over %s', async (_label, apiPort, error) => {
-    await withDaemonHome(apiPort, async () => {
-      const refused = stopCommand(error, { status: 'stopped', pid: 42 });
-      await expect(refused.command).rejects.toBe(error);
-      expect(refused.stopViaSignal).not.toHaveBeenCalled();
+  it('leaves the worker a request while its public bootstrap answers in place of the API', async () => {
+    const bootstrap = await startCheckpointStartupStatus(0);
+    try {
+      await withDaemonHome(async (home) => {
+        await writeFile(join(home, 'api.port'), String(bootstrap.port));
+        await expect(stopNode(home)).resolves.toMatchObject({ outcome: true, signals: [], requested: String(process.pid) });
+      });
+    } finally {
+      await bootstrap.close();
+    }
+  });
+
+  it('does nothing to a process that only has the pid a dead daemon left behind', async () => {
+    await withDaemonHome(async (home) => {
+      const stopped = await stopNode(home, { exits: false });
+      expect(stopped).toMatchObject({ outcome: false, signals: [] });
+      expect(stopped.messages.at(-1)).toMatch(/^Daemon is still running/);
     });
   });
 
-  it('reports the failed request when no daemon runs', async () => {
-    await withDaemonHome(undefined, async () => {
-      const notRunning = stopCommand(unreachable, { status: 'not-running', pid: null });
-      await expect(notRunning.command).rejects.toBe(unreachable);
-      expect(notRunning.messages).toEqual([]);
+  it.each([0, -1])('takes a daemon.pid of %i, which stands for a group of processes, as no daemon', async (pid) => {
+    await withDaemonHome(async (home) => {
+      const stopped = await stopNode(home);
+      expect(stopped).toMatchObject({ outcome: expect.any(Error), signals: [], requested: null });
+    }, pid);
+  });
+
+  it('leaves the node of this home alone when DKG_API_PORT names another one', async () => {
+    const other = await startCheckpointStartupStatus(0);
+    try {
+      await withDaemonHome(async (home) => {
+        vi.stubEnv('DKG_API_PORT', String(other.port));
+        await expect(stopNode(home)).resolves.toMatchObject({ outcome: { httpStatus: 503 }, signals: [], requested: null });
+        vi.stubEnv('DKG_API_PORT', await unusedPort());
+        await expect(stopNode(home)).resolves.toMatchObject({ outcome: { message: 'fetch failed' }, signals: [], requested: null });
+      });
+    } finally {
+      await other.close();
+    }
+  });
+
+  it.each([
+    ['a rejected token', 401, { error: 'Unauthorized' }],
+    ['an overloaded API', 503, { error: 'Too many requests in flight' }],
+  ])('leaves no request over %s', async (_label, status, body) => {
+    await withApiAnswering(status, body, async (port) => {
+      await withDaemonHome(async (home) => {
+        await writeFile(join(home, 'api.port'), port);
+        await expect(stopNode(home)).resolves
+          .toMatchObject({ outcome: { httpStatus: status }, signals: [], requested: null });
+      });
+    });
+  });
+
+  it('leaves no request over an API port of this home that does not answer', async () => {
+    await withDaemonHome(async (home) => {
+      await writeFile(join(home, 'api.port'), await unusedPort());
+      await expect(stopNode(home)).resolves
+        .toMatchObject({ outcome: { message: 'fetch failed' }, signals: [], requested: null });
     });
   });
 
@@ -104,8 +167,8 @@ describe('dkg stop while the API cannot take the request', () => {
       'Daemon is still running after the configured shutdown deadline (1250ms).'],
     ['exits 0 once the node stopped', { status: 'stopped', pid: 42 }, [], undefined],
   ] as const)('%s', async (_label, result, exitCodes, message) => {
-    await withDaemonHome(undefined, async () => {
-      vi.spyOn(daemonShutdownCoordinator, 'stopViaSignal').mockResolvedValue(result);
+    await withDaemonHome(async () => {
+      vi.spyOn(daemonShutdownCoordinator, 'stopViaRequest').mockResolvedValue(result);
       vi.spyOn(console, 'log').mockImplementation(() => {});
       const error = vi.spyOn(console, 'error').mockImplementation(() => {});
       const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);

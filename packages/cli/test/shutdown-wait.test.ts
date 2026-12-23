@@ -11,6 +11,7 @@ import {
 } from '../src/daemon/shutdown-wait.js';
 import { _autoUpdateIo } from '../src/daemon/manifest.js';
 import { resolveShutdownPolicy } from '../src/daemon/shutdown-policy.js';
+import { clearStopRequest, takeStopRequest, writeStopRequest } from '../src/daemon/stop-request.js';
 import { stopDaemonIfRunning } from '../src/update/stop-daemon.js';
 
 const originalDkgHome = process.env.DKG_HOME;
@@ -168,26 +169,75 @@ describe('daemon lifecycle shutdown wait', () => {
     await expect(signalRace('EACCES').stopViaSignal()).rejects.toMatchObject({ code: 'EACCES' });
   });
 
-  it('tells the supervisor before it signals the worker, and takes that back when the signal was refused', async () => {
-    const stop = async (options: { killCode?: string; writeCode?: string }) => {
-      const steps: string[] = [];
-      const fail = (code: string) => { throw Object.assign(new Error(code), { code }); };
-      const outcome = await createDaemonShutdownCoordinator({
-        runtimeState: { readPid: async () => 42, resolveWaitTimeoutMs: async () => 1_000, release: async () => {} },
-        stopRequest: {
-          write: async (pid) => { steps.push(`request ${pid}`); if (options.writeCode) fail(options.writeCode); },
-          clear: async () => { steps.push('clear'); },
+  /** Stops worker 42 by `how`, with what each step does replaced as given, and says which steps were taken. */
+  async function stop(
+    how: 'stopViaSignal' | 'stopViaRequest',
+    { pid = 42, killCode, writeCode, endsMeanwhile = false }: {
+      pid?: number; killCode?: string; writeCode?: string; endsMeanwhile?: boolean;
+    } = {},
+  ) {
+    const steps: string[] = [];
+    const errors: string[] = [];
+    let running = true;
+    const fail = (code: string) => { throw Object.assign(new Error(code), { code }); };
+    const outcome = await createDaemonShutdownCoordinator({
+      runtimeState: { readPid: async () => pid, resolveWaitTimeoutMs: async () => 1_000, release: async () => {} },
+      stopRequest: {
+        write: async (worker) => {
+          steps.push(`request ${worker}`);
+          if (writeCode) fail(writeCode);
+          running = !endsMeanwhile;
         },
-        isRunning: () => true,
-        kill: (pid, signal) => { steps.push(`${signal} ${pid}`); if (options.killCode) fail(options.killCode); },
-        waitForExit: async () => true,
-      }).stopViaSignal().then((result) => result.status, (error) => error.code);
-      return { outcome, steps };
-    };
-    await expect(stop({})).resolves.toEqual({ outcome: 'stopped', steps: ['request 42', 'SIGTERM 42'] });
-    await expect(stop({ killCode: 'ESRCH' })).resolves.toEqual({ outcome: 'stopped', steps: ['request 42', 'SIGTERM 42'] });
-    await expect(stop({ killCode: 'EPERM' })).resolves.toEqual({ outcome: 'EPERM', steps: ['request 42', 'SIGTERM 42', 'clear'] });
-    await expect(stop({ writeCode: 'ENOSPC' })).resolves.toEqual({ outcome: 'stopped', steps: ['request 42', 'SIGTERM 42'] });
+        clear: async (worker) => { steps.push(`clear ${worker}`); },
+      },
+      isRunning: () => running,
+      kill: (worker, signal) => { steps.push(`${signal} ${worker}`); if (killCode) fail(killCode); },
+      waitForExit: async () => true,
+    })[how]().then(
+      (result) => [result.status, reportDaemonShutdownResult(result, { log: () => {}, error: (line) => errors.push(line) })],
+      (error) => error.code,
+    );
+    return { outcome, steps, errors };
+  }
+
+  it('tells the supervisor before it signals the worker, and takes that back when the signal was refused', async () => {
+    const stopped = ['stopped', true];
+    await expect(stop('stopViaSignal')).resolves.toMatchObject({ outcome: stopped, steps: ['request 42', 'SIGTERM 42'] });
+    await expect(stop('stopViaSignal', { killCode: 'ESRCH' })).resolves
+      .toMatchObject({ outcome: stopped, steps: ['request 42', 'SIGTERM 42'] });
+    await expect(stop('stopViaSignal', { killCode: 'EPERM' })).resolves
+      .toMatchObject({ outcome: 'EPERM', steps: ['request 42', 'SIGTERM 42', 'clear 42'] });
+  });
+
+  it('stops a worker by request without a signal', async () => {
+    await expect(stop('stopViaRequest')).resolves.toMatchObject({ outcome: ['stopped', true], steps: ['request 42'] });
+  });
+
+  it.each(['stopViaSignal', 'stopViaRequest'] as const)('%s does not say "stopped" when the supervisor may not have been told', async (how) => {
+    // Its supervisor would take the exit code of a signalled worker on Windows for a crash.
+    await expect(stop(how, { writeCode: 'ENOSPC' })).resolves.toMatchObject({ outcome: 'ENOSPC', steps: ['request 42'] });
+    // The supervisor can have seen this worker end, and decided to start another, before the request was there.
+    await expect(stop(how, { endsMeanwhile: true })).resolves.toEqual({
+      outcome: ['unconfirmed', false],
+      steps: ['request 42'],
+      errors: ['Daemon ended by itself just before it was asked to stop, and its supervisor may start it again. Check with "dkg status".'],
+    });
+  });
+
+  it.each([0, -1, Number.NaN])('takes a recorded pid of %d, which names no single process, as no daemon', async (pid) => {
+    for (const how of ['stopViaSignal', 'stopViaRequest'] as const) {
+      await expect(stop(how, { pid })).resolves.toMatchObject({ outcome: ['not-running', true], steps: [] });
+    }
+  });
+
+  it('takes back only the request for the worker it could not signal', async () => {
+    const dkgHome = await mkdtemp(join(tmpdir(), 'dkg-stop-request-'));
+    temporaryHomes.push(dkgHome);
+    process.env.DKG_HOME = dkgHome;
+    await writeStopRequest(43);
+    await clearStopRequest(42);
+    await expect(takeStopRequest(43)).resolves.toBe(true);
+    await expect(takeStopRequest(43)).resolves.toBe(false);
   });
 
   it('uses the worker-captured policy when the later command environment differs', async () => {

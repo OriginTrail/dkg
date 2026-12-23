@@ -140,16 +140,20 @@ export async function waitForDaemonExit(
 export type DaemonShutdownResult =
   | { status: 'not-running'; pid: number | null }
   | { status: 'stopped'; pid: number | null; timeoutMs?: number; cleanupError?: unknown }
-  | { status: 'timed-out'; pid: number; timeoutMs: number };
+  | { status: 'timed-out'; pid: number; timeoutMs: number }
+  /** The worker ended before its supervisor was sure to know of the request, so it may start another. */
+  | { status: 'unconfirmed'; pid: number };
 
 export interface DaemonShutdownCoordinator {
   stopViaApi(requestShutdown: () => Promise<void>): Promise<DaemonShutdownResult>;
   stopViaSignal(): Promise<DaemonShutdownResult>;
+  /** Without an API or a signal: the worker finds the request itself. */
+  stopViaRequest(): Promise<DaemonShutdownResult>;
 }
 
 interface DaemonShutdownCoordinatorIo {
   runtimeState: Pick<typeof daemonRuntimeState, 'readPid' | 'resolveWaitTimeoutMs' | 'release'>;
-  stopRequest: { write(pid: number): Promise<void>; clear(): Promise<void> };
+  stopRequest: { write(pid: number): Promise<void>; clear(pid: number): Promise<void> };
   isRunning(pid: number): boolean;
   kill(pid: number, signal: NodeJS.Signals): void;
   waitForExit(pid: number, timeoutMs: number): Promise<boolean>;
@@ -181,6 +185,17 @@ export function createDaemonShutdownCoordinator(
     }
   };
 
+  /** Asks the recorded worker to stop, then `act`s on it, and waits for its end. */
+  const stopWorker = async (act: (pid: number) => Promise<void>): Promise<DaemonShutdownResult> => {
+    const pid = await io.runtimeState.readPid();
+    // 0 and below stand for a group of processes, the caller's own among them.
+    if (pid === null || !(pid > 0) || !io.isRunning(pid)) return { status: 'not-running', pid };
+    await io.stopRequest.write(pid);
+    if (!io.isRunning(pid)) return { status: 'unconfirmed', pid };
+    await act(pid);
+    return complete(pid);
+  };
+
   return {
     async stopViaApi(requestShutdown) {
       const requestedOwnerPid = await io.runtimeState.readPid();
@@ -192,12 +207,7 @@ export function createDaemonShutdownCoordinator(
       return complete(activeOwnerPid ?? requestedOwnerPid);
     },
 
-    async stopViaSignal() {
-      const pid = await io.runtimeState.readPid();
-      if (pid === null || !io.isRunning(pid)) return { status: 'not-running', pid };
-      // Before the signal, so that the supervisor finds it when the worker ends. Best effort: a full
-      // disk must not keep the node from stopping, and a worker that handles the signal exits with 0.
-      await io.stopRequest.write(pid).catch(() => {});
+    stopViaSignal: () => stopWorker(async (pid) => {
       try {
         io.kill(pid, 'SIGTERM');
       } catch (error) {
@@ -205,12 +215,13 @@ export function createDaemonShutdownCoordinator(
           ? (error as NodeJS.ErrnoException).code
           : undefined;
         if (code !== 'ESRCH') {
-          await io.stopRequest.clear().catch(() => {});
+          await io.stopRequest.clear(pid).catch(() => {});
           throw error;
         }
       }
-      return complete(pid);
-    },
+    }),
+
+    stopViaRequest: () => stopWorker(async () => {}),
   };
 }
 
@@ -230,6 +241,13 @@ export function reportDaemonShutdownResult(
   if (result.status === 'timed-out') {
     reporter.error(
       `Daemon is still running after the configured shutdown deadline (${result.timeoutMs}ms).`,
+    );
+    return false;
+  }
+  if (result.status === 'unconfirmed') {
+    reporter.error(
+      'Daemon ended by itself just before it was asked to stop, and its supervisor may start it again. '
+      + 'Check with "dkg status".',
     );
     return false;
   }

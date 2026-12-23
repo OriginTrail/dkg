@@ -341,6 +341,7 @@ import { apiExposureWarnings } from './api-exposure-warning.js';
 import {
   daemonRuntimeState,
 } from './shutdown-wait.js';
+import { watchStopRequest } from './stop-request.js';
 import {
   resolveNameToPeerId,
   safeDecodeURIComponent,
@@ -907,6 +908,7 @@ export async function runDaemon(foreground: boolean): Promise<void> {
   };
   process.on('SIGINT', stopWhileBooting);
   process.on('SIGTERM', stopWhileBooting);
+  watchStopRequest();
   try {
     const config = await loadConfig();
     configureKaPublishLifecycleDebugLogging(config);

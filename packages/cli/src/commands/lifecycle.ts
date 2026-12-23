@@ -121,12 +121,14 @@ const defaultStopCommandDependencies: StopCommandDependencies = {
  * Whether `error` says that this home's API is not up, rather than that it
  * refused the request: the daemon has published no API port, or a public
  * bootstrap still answers in place of the API. A port that is published but
- * does not answer is not taken as proof.
+ * does not answer is not taken as proof, and neither is anything said by the
+ * API that DKG_API_PORT names, which can be another node's.
  */
 async function isApiNotUp(error: unknown): Promise<boolean> {
+  if ((process.env.DKG_API_PORT || 'home') !== 'home') return false;
   const { httpStatus, responseBody } = error as { httpStatus?: number; responseBody?: { state?: unknown } };
-  if (httpStatus === 503) return responseBody?.state === 'public-bootstrap-starting';
-  return isDaemonUnreachable(error) && await readApiPort() === null;
+  if (httpStatus !== undefined) return httpStatus === 503 && responseBody?.state === 'public-bootstrap-starting';
+  return await readApiPort() === null;
 }
 
 /** Executable boundary for the user-facing `dkg stop` lifecycle. */
@@ -142,7 +144,7 @@ export async function executeStopCommand(
     });
   } catch (error) {
     if (!await isApiNotUp(error)) throw error;
-    result = await dependencies.coordinator.stopViaSignal();
+    result = await dependencies.coordinator.stopViaRequest();
     if (result.status === 'not-running') throw error;
   }
   return reportDaemonShutdownResult(result, dependencies);

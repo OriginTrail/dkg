@@ -289,7 +289,7 @@ interface WorkerIterationResult {
   originalExitCode: number | null;
   /** How long the worker ran, from its spawn to its exit. */
   uptimeMs: number;
-  /** A command such as `dkg stop` signalled this worker to end the node. */
+  /** A command such as `dkg stop` asked this worker to end the node. */
   stopRequested: boolean;
 }
 

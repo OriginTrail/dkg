@@ -200,6 +200,70 @@ it('shuts down in process, without a signal to itself, when the API is asked to 
   expect(kill.mock.calls.filter(([, signal]) => signal !== 0)).toEqual([]);
 });
 
+/** What `dkg stop` leaves for a worker that has no API to ask. Nothing here signals the process. */
+const requestStop = (pid = process.pid) => writeFile(join(process.env.DKG_HOME!, 'stop-request'), String(pid));
+
+it('ends a worker that finds a stop request for it while it is starting', async () => {
+  const creating = deferred<typeof agent>();
+  mocks.agentCreate.mockReturnValueOnce(creating.promise);
+  const { publicSnapshotBootstrap: _checkpoint, ...config } = checkpointConfig();
+  await startWorker(config);
+  await expect.poll(() => { if (bootError) throw bootError; return mocks.agentCreate.mock.calls.length; }).toBe(1);
+  await requestStop(process.pid + 1);
+  await new Promise(resolve => setTimeout(resolve, 1_500));
+  expect(process.exit).not.toHaveBeenCalled();
+
+  await requestStop();
+  await expect.poll(() => vi.mocked(process.exit).mock.calls, { timeout: 5_000 }).toEqual([[0]]);
+  // The supervisor has to find it too: a worker that was about to restart does not end with 0.
+  expect(existsSync(join(process.env.DKG_HOME!, 'stop-request'))).toBe(true);
+  creating.reject(new Error('the process would have ended'));
+  await bootSettled;
+});
+
+it('interrupts a checkpoint start on a stop request, and closes its session first', async () => {
+  const acquired = deferred<typeof session>();
+  checkpoint.open.mockReturnValueOnce(acquired.promise);
+  await startWorker(checkpointConfig());
+  await expect.poll(() => { if (bootError) throw bootError; return checkpoint.open.mock.calls.length; }).toBe(1);
+  await requestStop();
+  await expect.poll(() => checkpoint.open.mock.calls[0][3].aborted, { timeout: 5_000 }).toBe(true);
+  expect(process.exit).not.toHaveBeenCalled();
+  acquired.resolve(session);
+  await bootSettled;
+  await expect.poll(() => vi.mocked(process.exit).mock.calls).toEqual([[0]]);
+  expect(session.close).toHaveBeenCalledTimes(1);
+});
+
+it('finishes the shutdown it is in when another stop request comes', async () => {
+  const stopping = deferred<void>();
+  agent.stop.mockReturnValueOnce(stopping.promise);
+  const { publicSnapshotBootstrap: _checkpoint, ...config } = checkpointConfig();
+  await startWorker(config);
+  await boot;
+  const shutdown = installed()[0]();
+  await expect.poll(() => agent.stop.mock.calls.length).toBe(1);
+  expect(existsSync(join(process.env.DKG_HOME!, 'api.port'))).toBe(false);
+
+  await requestStop();
+  await new Promise(resolve => setTimeout(resolve, 1_500));
+  expect(process.exit).not.toHaveBeenCalled();
+  expect(agent.stop).toHaveBeenCalledTimes(1);
+
+  stopping.resolve();
+  await shutdown;
+  expect(vi.mocked(process.exit).mock.calls).toEqual([[0]]);
+});
+
+it('shuts down gracefully on a stop request that was left just before the worker was up', async () => {
+  const { publicSnapshotBootstrap: _checkpoint, ...config } = checkpointConfig();
+  await startWorker(config);
+  await boot;
+  await requestStop();
+  await expect.poll(() => vi.mocked(process.exit).mock.calls, { timeout: 5_000 }).toEqual([[0]]);
+  expect(agent.stop).toHaveBeenCalled();
+});
+
 it('leaves an interrupted checkpoint start to close its session before the worker ends', async () => {
   const acquired = deferred<typeof session>();
   checkpoint.open.mockReturnValueOnce(acquired.promise);

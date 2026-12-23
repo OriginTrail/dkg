@@ -1,38 +1,64 @@
-import { readFile, rm, writeFile } from 'node:fs/promises';
+import { readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { dkgDir } from '../config.js';
+import { writeFileAtomic } from './fs-utils.js';
 
 /**
- * The file by which a command that stops the node with a signal tells the
- * supervisor so. How the worker then ends does not say it: Windows ends a
- * signalled process at once with exit code 1, which looks like a crash, and a
- * worker that was about to restart still exits with the restart code. In both
- * cases the supervisor started a new worker after `dkg stop` had said
- * "Stopped.".
+ * The file by which a command asks one worker of this home to stop. It has two
+ * readers:
  *
- * A request names the one worker it is for, and the supervisor drops whatever
+ * - The worker acts on it as on SIGTERM. So `dkg stop` can stop a node that has
+ *   no API yet without a signal, which could reach another process that has the
+ *   recorded pid by now, and which ends a process on Windows before it can
+ *   clean up.
+ * - The supervisor starts no new worker once that one has ended. The worker's
+ *   exit code does not tell it to: a signalled worker ends with 1 on Windows,
+ *   which looks like a crash, and one that was about to restart still ends with
+ *   the restart code.
+ *
+ * A request names the worker it is for, and the supervisor drops whatever
  * request is left before it starts a worker, so an old one never keeps a later
  * `dkg start` from running.
  */
 export const STOP_REQUEST_FILE = 'stop-request';
+const STOP_REQUEST_POLL_MS = 1_000;
 
 function stopRequestPath(): string {
   return join(dkgDir(), STOP_REQUEST_FILE);
 }
 
-/** Ask the supervisor to start no new worker once worker `pid` has ended. */
-export async function writeStopRequest(pid: number): Promise<void> {
-  await writeFile(stopRequestPath(), String(pid));
+async function isRequestFor(pid: number | undefined, path: string): Promise<boolean> {
+  return await readFile(path, 'utf8').catch(() => null) === String(pid);
 }
 
-export async function clearStopRequest(): Promise<void> {
-  await rm(stopRequestPath(), { force: true });
+/** The supervisor is sure to see it only if worker `pid` still runs once this is done. */
+export async function writeStopRequest(pid: number): Promise<void> {
+  await writeFileAtomic(stopRequestPath(), String(pid));
+}
+
+/** Drop the request for worker `pid`, or whichever is there when none is given. */
+export async function clearStopRequest(pid?: number): Promise<void> {
+  const path = stopRequestPath();
+  if (pid === undefined || await isRequestFor(pid, path)) await rm(path, { force: true });
 }
 
 /** For the supervisor, once worker `pid` has ended: whether it was asked to stop. Uses the request up. */
 export async function takeStopRequest(pid: number | undefined): Promise<boolean> {
-  const requested = await readFile(stopRequestPath(), 'utf8').catch(() => null);
-  if (requested === null || requested !== String(pid)) return false;
+  if (!await isRequestFor(pid, stopRequestPath())) return false;
   await clearStopRequest().catch(() => {});
   return true;
+}
+
+/**
+ * For the worker: handle a request for it as it handles SIGTERM at that moment,
+ * whether it is starting, running or already stopping. Lasts as long as the
+ * worker, because a request can still come from a command that looked for the
+ * API just before it was up. Leaves the file for the supervisor.
+ */
+export function watchStopRequest(): void {
+  const path = stopRequestPath();
+  const timer = setInterval(async () => {
+    if (await isRequestFor(process.pid, path) && process.emit('SIGTERM', 'SIGTERM')) clearInterval(timer);
+  }, STOP_REQUEST_POLL_MS);
+  timer.unref();
 }
