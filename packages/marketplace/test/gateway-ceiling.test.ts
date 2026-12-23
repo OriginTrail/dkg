@@ -106,6 +106,17 @@ async function running(chat?: unknown) {
   });
   return { answer, end };
 }
+/** The seller's quotes say another price by the time the next call takes its nonce, and that `meanwhile` is done. */
+function asksBy(price: bigint, meanwhile: () => void): void {
+  const { behavior, keys: { ledger }, router, seller } = fixture;
+  const takeNonce = ledger.takeNonce.bind(ledger);
+  vi.spyOn(ledger, 'takeNonce').mockImplementationOnce(async (...of) => {
+    behavior.quoted = (quote) => ({ ...quote, offers: quote.offers.map((offer) => ({ ...offer, pricePerUnit: `${price}` })) });
+    router.requote(seller.gate.identityId);
+    meanwhile();
+    return takeNonce(...of);
+  });
+}
 /** The first budget has so much more value from now on. */
 async function topUp(value: bigint): Promise<void> {
   const { chain } = fixture;
@@ -347,6 +358,15 @@ describe.each(WAYS)('a budget read %s', (way) => {
       expect((await first.answer).status).toBe(200);
       // 360 used and 120 for the first: 480 is over 950 beside that.
       expect(await second).toMatchObject(refused('470'));
+      expect(next).toEqual([]);
+    });
+
+    it('keeps what another node used, when the call starts again as its seller asks more by now', async () => {
+      await servedElsewhere(3);
+      await land();
+      asksBy(15n, () => { next = [before]; });
+      // 360 used and 480 is under 950, but at the new price it may cost 720.
+      expect(await call(upTo(480))).toMatchObject(refused('590'));
       expect(next).toEqual([]);
     });
 

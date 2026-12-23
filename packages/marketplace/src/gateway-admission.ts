@@ -43,7 +43,7 @@ import type { CallShape } from './gateway.js';
 import { RETRY_SHORTLY, epochEnding, fail, type PaidAnswer, type Refusal } from './gateway-answers.js';
 import { SOFT_CEILING_PERCENT, type OpenReceipt } from './gateway-book.js';
 import { Room } from './gateway-room.js';
-import { Known, availableForCall, type BudgetAtSettlement } from './gateway-settlement.js';
+import { availableForCall, type BudgetAtSettlement, type Known } from './gateway-settlement.js';
 import type { SellerAsk, Turns } from './gateway-turns.js';
 import type { AccessKeys } from './keys.js';
 import { CallerGone, type PlacesNow } from './places.js';
@@ -76,6 +76,11 @@ export interface BudgetCall<Output> {
   subscription: Subscription;
   budget: ServiceBudget;
   budgetIndex: number;
+  /**
+   * What the reads of its budget showed so far: kept as long as the call is, whatever it waits for and whichever sellers
+   * are picked for it, since a later read may be of an older block.
+   */
+  known: Known;
   /** Aborted when the call's client goes away. */
   signal?: AbortSignal;
 }
@@ -181,15 +186,13 @@ export class Admission {
     let left = 0n;
     let fits: boolean | null = false;
     let problem: unknown;
-    // Kept while the call is in line: what it reads after a wait may be of an older block than what it read before.
-    const known = new Known(c.budget.value);
     try {
       fits = await this.room.has(budgetOf(c), c.signal, async () => {
         if (!this.stands(c, route)) return null;
         // No call is added while this one is in line. A call settled during the read counts there at its most value, so
         // what fits by that read fits.
         const read = await availableForCall(this.deps.chain, ledger, c.times.epoch, c.subscriptionId, { index: c.budgetIndex, value: c.budget.value },
-          (budget) => underCeiling(budget) >= maxValueWei, known);
+          (budget) => underCeiling(budget) >= maxValueWei, c.known);
         ({ availableNow: leftNow, problem } = read);
         left = underCeiling(read);
         return maxValueWei - left;

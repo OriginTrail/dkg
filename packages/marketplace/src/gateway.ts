@@ -84,7 +84,7 @@ import { RETRY_SHORTLY, epochEnding, fail, gone, type GatewayAnswer, type PaidAn
 import { migrateReceipts } from './gateway-receipt-domains.js';
 import { NO_FX, type Fx } from './config.js';
 import type { BuyerLedger } from './buyer-ledger.js';
-import { availableAtSettlement, lookForLanded } from './gateway-settlement.js';
+import { Known, availableAtSettlement, lookForLanded } from './gateway-settlement.js';
 import { callOutcome, exposureOf, isKept, type HeldReceipt, type CallOutcome, type UnresolvedReceipt } from './gateway-book.js';
 import { Turns, TurnsFull, type TurnLimits } from './gateway-turns.js';
 import type { AccessKey, AccessKeys } from './keys.js';
@@ -497,8 +497,9 @@ export class Gateway {
         ? 'this service is sold per call: call it at /api/marketplace/v1/calls/run'
         : 'this service is a model: call it at /api/marketplace/v1/chat/completions', { serviceId });
     }
+    const budget = budgets[budgetIndex]!;
     const paid: BudgetCall<Output> = {
-      keyId: caller.key.keyId, shape, serviceId, times, readAt, stopAt, subscriptionId, subscription, budget: budgets[budgetIndex]!, budgetIndex, signal,
+      keyId: caller.key.keyId, shape, serviceId, times, readAt, stopAt, subscriptionId, subscription, budget, budgetIndex, known: new Known(budget.value), signal,
     };
     return this.admission.run(paid, (admitted) => this.sendAndKeep(paid, admitted));
   }
