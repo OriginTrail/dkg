@@ -13,7 +13,7 @@
  */
 import { hostOnlyRpcText, type ChainAdapter, type ContextGraphStorageEntry } from '@origintrail-official/dkg-chain';
 import { runBoundedOperation } from './bounded-operation.js';
-import { LOCAL_ACCESS_CURATED } from './dkg-agent-constants.js';
+import { CONTEXT_GRAPH_NAME_HASH_RESOLUTION_TIMEOUT_MS, LOCAL_ACCESS_CURATED } from './dkg-agent-constants.js';
 import {
   createContextGraphAuthorityError, type ContextGraphAuthorityUnavailableError,
 } from './internal/context-graph-authority/context-graph-authority.js';
@@ -29,7 +29,7 @@ export interface ContextGraphNameClaim {
   /** The local curator and the wallet that signs this node's registrations. */
   readonly owners: readonly (string | undefined)[];
   readonly accessPolicy: number;
-  /** How long each of the two chain reads may take. */
+  /** How long the read of a registration that was found may take. */
   readonly timeoutMs: number;
 }
 
@@ -52,11 +52,8 @@ function registrationLookupError(contextGraphId: string, cause: unknown): Contex
 export class ContextGraphNameTakenError extends Error {
   readonly code = 'CONTEXT_GRAPH_NAME_TAKEN';
 
-  constructor(contextGraphId: string, reason: string) {
-    super(
-      `Context graph "${contextGraphId}" was not registered and nothing was sent: ${reason} ` +
-      'Create the graph under another id.',
-    );
+  constructor(contextGraphId: string, reason: string, advice = ' Create the graph under another id.') {
+    super(`Context graph "${contextGraphId}" was not registered and nothing was sent: ${reason}${advice}`);
     this.name = 'ContextGraphNameTakenError';
   }
 }
@@ -87,17 +84,19 @@ async function lookUpContextGraphName(
 
 /**
  * The entry of this owner's own registration of the name, or `null` when the
- * name is free. Anything else throws.
+ * name is free. Anything else throws. The lookup has the longer limit of other
+ * name lookups: on a chain without Multicall3 it may have to scan old logs.
  */
 export async function findOwnContextGraphRegistration(
   chain: NameLookupChain,
   claim: ContextGraphNameClaim,
+  lookupTimeoutMs = CONTEXT_GRAPH_NAME_HASH_RESOLUTION_TIMEOUT_MS,
 ): Promise<ContextGraphStorageEntry | null> {
   let onChainId: bigint | null;
   try {
     onChainId = await runBoundedOperation(
       (signal) => lookUpContextGraphName(chain, claim.nameHash, signal),
-      { label: 'the name lookup', timeoutMs: claim.timeoutMs },
+      { label: 'the name lookup', timeoutMs: lookupTimeoutMs },
     );
   } catch (error) {
     if (error instanceof Error && error.message.includes(`ambiguous ${claim.nameHash}`)) {
@@ -140,7 +139,9 @@ export async function readOwnContextGraphRegistration(
   if (entry.nameHash !== null && entry.nameHash !== claim.nameHash) {
     throw new ContextGraphNameTakenError(
       contextGraphId,
-      `this node holds ${onChainId} as its number, and that is the registration of another name.`,
+      `this node holds ${onChainId} as its number, and that is the registration of another name. ` +
+      'The number on this node is wrong, not the id.',
+      '',
     );
   }
   const owner = entry.owner.toLowerCase();
@@ -163,6 +164,7 @@ export async function readOwnContextGraphRegistration(
       contextGraphId,
       `its registration ${onChainId} is ${policyName(entry.accessPolicy)}, the graph on this node is ` +
       `${policyName(accessPolicy)}, and the access policy of a registration cannot change.`,
+      ' To use the registered graph, subscribe to it instead of creating it. Otherwise create this one under another id.',
     );
   }
   return entry;

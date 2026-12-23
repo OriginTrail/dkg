@@ -1407,6 +1407,8 @@ export class ApiClient {
     /** Present only when caller passed `register: true`. */
     registered?: boolean;
     onChainId?: string;
+    /** Nothing was sent: the same owner had registered it before. */
+    alreadyOnChain?: true;
     /** Present when `register: true` was requested but the register leg failed. */
     registerError?: string;
     hint?: string;

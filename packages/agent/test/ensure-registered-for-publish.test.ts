@@ -12,6 +12,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { CONTEXT_GRAPH_ON_CHAIN_ID_PREDICATE, contextGraphMetaGraphUri } from '@origintrail-official/dkg-core';
 import { ethers } from 'ethers';
+import { findOwnContextGraphRegistration } from '../src/context-graph-registered-name.js';
 import { DKGAgent } from '../src/dkg-agent.js';
 
 type Stub = Record<string, any>;
@@ -379,7 +380,7 @@ describe('registering a graph whose name is on chain', () => {
     (chain as any).contextGraphs.get(retiredId).active = false;
     const registrations = vi.spyOn(chain, 'createOnChainContextGraph');
 
-    for (const [id, reason] of [[twice, /more than one number/], [policy, /private/], [retired, /not active/]] as const) {
+    for (const [id, reason] of [[twice, /more than one number/], [policy, /private.*subscribe to it/], [retired, /not active/]] as const) {
       await expect(here.registerContextGraph(id, { callerAgentAddress: owner }))
         .rejects.toMatchObject({ code: 'CONTEXT_GRAPH_NAME_TAKEN', message: expect.stringMatching(reason) });
       expect(await status(here, id)).toBe('unregistered');
@@ -397,29 +398,26 @@ describe('registering a graph whose name is on chain', () => {
     const registrations = vi.spyOn(chain, 'createOnChainContextGraph');
 
     await expect(here.registerContextGraph(id, { callerAgentAddress: owner }))
-      .rejects.toMatchObject({ code: 'CONTEXT_GRAPH_NAME_TAKEN', message: expect.stringMatching(/another name/) });
+      .rejects.toMatchObject({ code: 'CONTEXT_GRAPH_NAME_TAKEN', message: expect.stringMatching(/another name.*not the id\.$/) });
 
     expect(registrations).not.toHaveBeenCalled();
     expect(await status(here, id)).toBe('unregistered');
   });
 
-  it('stops waiting for a lookup that never answers and sends nothing', async () => {
-    const chain = new MockChainAdapter();
-    const owner = chain.signerAddress;
-    const id = `${owner}/silent`;
-    const here = await nodeWithGraph(chain, id, 0);
-    Object.defineProperty(here, 'chainAuthorityReadBudgets', {
-      value: { requestTimeoutMs: 20, coldResolutionTimeoutMs: 20 },
+  it('stops waiting for a lookup that never answers', async () => {
+    let lookupSignal: AbortSignal | undefined;
+    const silent = {
+      resolveContextGraphIdsByNameHashes: (_names: readonly string[], options?: { signal?: AbortSignal }) => {
+        lookupSignal = options?.signal;
+        return new Promise<never>(() => {});
+      },
+    };
+    const claim = { contextGraphId: 'silent', nameHash: ethers.id('silent'), owners: [], accessPolicy: 0, timeoutMs: 20 };
+
+    await expect(findOwnContextGraphRegistration(silent, claim, 20)).rejects.toMatchObject({
+      code: 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE', message: expect.stringMatching(/timed out/),
     });
-    vi.spyOn(chain, 'resolveContextGraphIdsByNameHashes').mockImplementationOnce(() => new Promise(() => {}));
-    const registrations = vi.spyOn(chain, 'createOnChainContextGraph');
-
-    await expect(here.registerContextGraph(id, { callerAgentAddress: owner }))
-      .rejects.toMatchObject({ code: 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE', message: expect.stringMatching(/timed out/) });
-    expect(registrations).not.toHaveBeenCalled();
-
-    await here.registerContextGraph(id, { callerAgentAddress: owner });
-    expect(registrations).toHaveBeenCalledTimes(1);
+    expect(lookupSignal?.aborted).toBe(true);
   });
 
   it('registers as before through a chain adapter that cannot look names up', async () => {
