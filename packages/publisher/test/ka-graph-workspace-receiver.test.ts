@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   GRAPH_KA_CONTENT_SCOPE_VERSION,
+  Logger,
   MemoryLayer,
   SPARQL_TERM_VALIDATION_ERROR_CODE,
   TypedEventBus,
@@ -25,6 +26,7 @@ import {
   storeKnowledgeAssetOperationPublicQuads,
   storageAckLedgerEntryQuads,
   workspacePublicQuadsDigest,
+  OWNER_TIE_OFFER_OPERATION_PREFIX,
 } from '../src/index.js';
 import { workspaceOperationSubject } from '../src/workspace-metadata-subjects.js';
 import { SharedMemoryHandler } from '../src/workspace-handler.js';
@@ -683,6 +685,41 @@ describe('SharedMemoryHandler graph-scoped KA receiver', () => {
     if (mixedOutcome.applied) throw new Error('unreachable');
     expect(mixedOutcome.retryable).toBe(false);
     expect(mixedOutcome.reason).toContain('MIXED_KA_CONTENT_SCOPE');
+  });
+
+  it('refuses an owner tie offer like any request without a content scope, but warns only of one that carries content', async () => {
+    const handler = new SharedMemoryHandler(new OxigraphStore(), new TypedEventBus());
+    const offer: WorkspacePublishRequestMsg = {
+      contextGraphId: CONTEXT_GRAPH,
+      nquads: new Uint8Array(),
+      manifest: [],
+      publisherPeerId: PEER_ID,
+      shareOperationId: `${OWNER_TIE_OFFER_OPERATION_PREFIX}1`,
+      timestampMs: 1,
+    };
+    const refused = async (fields: Partial<WorkspacePublishRequestMsg>) => {
+      const levels: string[] = [];
+      Logger.setSink((entry) => { if (entry.message.startsWith('SWM write ') && entry.level !== 'info') levels.push(entry.level); });
+      try {
+        const outcome = await handler.handle(encodeWorkspacePublishRequest({ ...offer, ...fields }), PEER_ID);
+        expect(outcome).toMatchObject({ applied: false, retryable: false, reason: expect.stringContaining('LEGACY_KA_READ_ONLY') });
+        return levels;
+      } finally {
+        Logger.setSink(null);
+      }
+    };
+    await expect(refused({})).resolves.toEqual(['debug']);
+    for (const fields of [
+      { shareOperationId: 'op-1' },
+      { nquads: new TextEncoder().encode(nquad('urn:legacy:1', 'legacy')) },
+      { manifest: [{ rootEntity: 'urn:legacy:1', privateTripleCount: 0 }] },
+      { contentScopeVersion: 1 },
+      { kaUal: 'did:dkg:evm:31337/0x0000000000000000000000000000000000000001/7' },
+      { privateTripleCount: 1 },
+      { subGraphName: 'reports' },
+    ] satisfies Partial<WorkspacePublishRequestMsg>[]) {
+      await expect(refused(fields), Object.keys(fields)[0]).resolves.toEqual(['warn']);
+    }
   });
 
   it('permanently rejects identity, count, blank-node, and private-commitment mismatches', async () => {

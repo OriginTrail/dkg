@@ -171,6 +171,7 @@ export {
   type WorkspaceGossipScope,
   type PrepareWorkspaceGossip,
 } from './workspace-gossip-payload.js';
+export { isOwnerTieOfferRequest, OWNER_TIE_OFFER_OPERATION_PREFIX } from './owner-tie-offer-request.js';
 export {
   isWorkspaceAgentEncryptionKeyMissingError,
   resolveWorkspaceAgentRecipients,
