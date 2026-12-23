@@ -74,6 +74,7 @@ describe('shared named KA VM publication', () => {
     const meta = contextGraphMetaUri(contextGraphId);
     const clear = vi.fn(async () => true); const marker = vi.fn(async () => {});
     const remainingClear = vi.fn(async () => { throw new Error('remaining cleanup unavailable'); });
+    const warn = vi.fn();
     const attestation = { expectedMerkleRoot: root, authorAddress: author,
       signature: { r: seal.authorAttestationR, vs: seal.authorAttestationVS }, schemeVersion: 1 };
     const result: PublishResult = { kaId, ual, merkleRoot: root, kaManifest: [], status: 'confirmed',
@@ -84,7 +85,7 @@ describe('shared named KA VM publication', () => {
     const host = Object.setPrototypeOf({
       store, chain: {}, peerId: 'peer', defaultAgentAddress: author,
       config: confirmedPublicationCatalogConfigV1(false),
-      log: { warn: vi.fn(), info: vi.fn() }, gossip: { publish: vi.fn(async () => {}) },
+      log: { warn, info: vi.fn() }, gossip: { publish: vi.fn(async () => {}) },
       publisher: { hasSwmShareComplete: async () => true, clearPublishedKnowledgeAssetSwm: clear,
         clearSwmShareComplete: marker, clearRemainingSharedMemory: remainingClear },
       resolveFinalizedAssertionPublishAuthor: async () => author,
@@ -104,11 +105,13 @@ describe('shared named KA VM publication', () => {
         ? QueuedVmPublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(host, queued, { contextGraphId, quads } as PublishOptions)
         : FinalizedVmPublishMethods.prototype.publishFromFinalizedAssertion.call(host, contextGraphId, name,
           { clearSharedMemoryAfter: mode === 'direct-cleanup-failure' });
+      expect((await output).status).toBe('confirmed');
       if (mode === 'direct-cleanup-failure') {
-        await expect(output).rejects.toThrow('remaining cleanup unavailable');
         expect(remainingClear).toHaveBeenCalledOnce();
+        expect(warn.mock.calls.map(([, message]) => message)).toEqual([
+          `Failed to clear remaining SWM after confirmed publish of <${lifecycle}>: remaining cleanup unavailable`,
+        ]);
       } else {
-        expect((await output).status).toBe('confirmed');
         expect(remainingClear).not.toHaveBeenCalled();
       }
       expect(update.mock.contexts).toEqual([host]);

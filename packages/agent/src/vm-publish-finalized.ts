@@ -362,11 +362,19 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     // clear every remaining share is a separate family-wide destructive action
     // that runs only after a confirmed publish/update.
     if (result.status === 'confirmed' && opts?.clearSharedMemoryAfter === true) {
-      await publisher.clearRemainingSharedMemory(
-        contextGraphId,
-        opts?.subGraphName,
-        opts?.operationCtx ?? createOperationContext('publishFromSWM'),
-      );
+      try {
+        await publisher.clearRemainingSharedMemory(
+          contextGraphId,
+          opts?.subGraphName,
+          opts?.operationCtx ?? createOperationContext('publishFromSWM'),
+        );
+      } catch (err) {
+        this.log.warn(
+          opts?.operationCtx ?? createOperationContext('publishFromSWM'),
+          `Failed to clear remaining SWM after confirmed publish of <${lifecycleUri}>: ` +
+            (err instanceof Error ? err.message : String(err)),
+        );
+      }
     }
 
     return { ...result, assertionUri, seal };
