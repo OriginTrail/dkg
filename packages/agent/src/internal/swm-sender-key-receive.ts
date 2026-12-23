@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { decryptSwmSenderKeyMessage, ratchetSwmSenderChainKey, uint64ForProto, logKaLifecycleEvent, SWM_SENDER_KEY_SKIPPED_MESSAGE_CACHE_LIMIT, type OperationContext, type SwmSenderKeyMessageMsg } from '@origintrail-official/dkg-core';
+import { decryptSwmSenderKeyMessage, verifySwmSenderKeyMessage, ratchetSwmSenderChainKey, uint64ForProto, logKaLifecycleEvent, SWM_SENDER_KEY_MESSAGE_GAP_LIMIT, SWM_SENDER_KEY_SKIPPED_MESSAGE_CACHE_LIMIT, type OperationContext, type SwmSenderKeyMessageMsg } from '@origintrail-official/dkg-core';
 import { ethers } from 'ethers';
 import { DKGAgentBase } from '../dkg-agent-base.js';
 import type { DKGAgent } from '../dkg-agent.js';
@@ -114,13 +114,15 @@ async function decryptSwmSenderKeyCandidate(
       throw new Error(reason);
     }
     const gap = messageIndex - state.nextMessageIndex;
-    if (gap > cacheLimit) {
-      const reason = `Sender Key message gap ${gap} exceeds skipped-message cache limit`;
+    if (gap > SWM_SENDER_KEY_MESSAGE_GAP_LIMIT) {
+      const reason = `Sender Key message gap ${gap} exceeds the limit of ${SWM_SENDER_KEY_MESSAGE_GAP_LIMIT}`;
       throw new Error(reason);
     }
+    // The gap sets how much ratchet work follows, so only the epoch's sender may choose it.
+    if (gap > 0) await verifySwmSenderKeyMessage({ message, senderSigningPublicKey: state.senderSigningPublicKey });
     chainKey = state.chainKey;
     for (let index = state.nextMessageIndex; index < messageIndex; index++) {
-      state.skippedChainKeys.set(index, chainKey);
+      if (messageIndex - index <= cacheLimit) state.skippedChainKeys.set(index, chainKey);
       chainKey = ratchetSwmSenderChainKey(chainKey);
     }
   }

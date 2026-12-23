@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
   SWM_SENDER_KEY_CIPHER_ALGORITHM,
@@ -7,6 +8,7 @@ import {
   SWM_SENDER_KEY_SETUP_KEY_AGREEMENT_ALGORITHM,
   WORKSPACE_RECIPIENT_ENCRYPTION_KEY_PURPOSE,
   computeSwmSenderKeyMembershipHash,
+  computeSwmSenderKeyMessageAAD,
   decryptSwmSenderKeyMessage,
   decryptSwmSenderKeyPackage,
   encryptSwmSenderKeyMessage,
@@ -16,6 +18,7 @@ import {
   generateSwmSenderEpochId,
   generateWorkspaceRecipientEncryptionKey,
   ratchetSwmSenderChainKey,
+  verifySwmSenderKeyMessage,
   type WorkspaceRecipientEncryptionKey,
 } from '../src/index.js';
 
@@ -121,6 +124,41 @@ describe('SWM Sender Key crypto', () => {
       message: { ...first.message, contextGraphId: 'cg-other' },
       senderSigningPublicKey: signingKeypair.publicKey,
     })).rejects.toThrow();
+  });
+
+  it('verifies the sender and the message index without the chain key', async () => {
+    const signing = await generateEd25519Keypair();
+    const chainKey = generateSwmSenderChainKey(() => new Uint8Array(32).fill(0x11));
+    const { message } = await encryptSwmSenderKeyMessage({
+      chainKey,
+      plaintext: textEncoder.encode('<urn:private> <urn:p> "secret" .'),
+      senderSigningSecretKey: signing.secretKey,
+      contextGraphId: 'cg-private',
+      senderAgentAddress: '0x1111111111111111111111111111111111111111',
+      epochId: 'epoch-1',
+      membershipHash: 'sha256:abc',
+      messageIndex: 7,
+    });
+    const verify = (changed: Partial<typeof message>, senderSigningPublicKey = signing.publicKey) =>
+      verifySwmSenderKeyMessage({ message: { ...message, ...changed }, senderSigningPublicKey });
+
+    await expect(verify({})).resolves.toEqual(computeSwmSenderKeyMessageAAD(message));
+
+    // A later index does not pass, also when its metadata hash is made to match.
+    const moved = { ...message, messageIndex: 9_000 };
+    const movedHash = new Uint8Array(createHash('sha256').update(computeSwmSenderKeyMessageAAD(moved)).digest());
+    await expect(verify(moved)).rejects.toThrow('AAD hash mismatch');
+    await expect(verify({ ...moved, aadHash: movedHash })).rejects.toThrow('Invalid Sender Key epoch signature');
+    await expect(verify({ ciphertext: message.ciphertext.map((byte) => byte ^ 1) }))
+      .rejects.toThrow('Invalid Sender Key epoch signature');
+    await expect(verify({}, (await generateEd25519Keypair()).publicKey))
+      .rejects.toThrow('Invalid Sender Key epoch signature');
+    await expect(verify({ senderKeySignature: new Uint8Array(0) })).rejects.toThrow('signature must be 64 bytes');
+
+    // Opening a message still checks the signature itself.
+    await expect(decryptSwmSenderKeyMessage({
+      chainKey, message, senderSigningPublicKey: (await generateEd25519Keypair()).publicKey,
+    })).rejects.toThrow('Invalid Sender Key epoch signature');
   });
 
   it('keeps log-only assetUal outside Sender Key crypto outputs', async () => {

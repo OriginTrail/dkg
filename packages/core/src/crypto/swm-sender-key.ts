@@ -38,6 +38,14 @@ import { ed25519Sign, ed25519Verify } from './ed25519.js';
 
 export const SWM_SENDER_KEY_CHAIN_KEY_BYTES = 32;
 export const SWM_SENDER_KEY_SKIPPED_MESSAGE_CACHE_LIMIT = 64;
+/**
+ * How far ahead of a recipient's position a message may be. Its key is one
+ * ratchet step per message away, and a setup package always starts at index 0,
+ * so this is also how long an epoch may be when a member first receives from it.
+ * It limits the work a member can cause with each message it signs: 10,000
+ * steps (one share a minute for a week) take about 10 ms, on the main thread.
+ */
+export const SWM_SENDER_KEY_MESSAGE_GAP_LIMIT = 10_000;
 const SWM_SENDER_KEY_EPOCH_ID_BYTES = 16;
 const SWM_SENDER_KEY_SETUP_KEY_PURPOSE = 'dkg.swm.sender-key.setup-key.v1';
 const SWM_SENDER_KEY_PAYLOAD_KEY_PURPOSE = 'dkg.swm.sender-key.payload-key.v1';
@@ -307,6 +315,32 @@ export async function encryptSwmSenderKeyMessage(
   };
 }
 
+/**
+ * Check that the epoch's sender signed this message, index included. Needs no
+ * chain key, so a recipient can do it before it ratchets to the message.
+ * Returns the authenticated metadata bytes.
+ */
+export async function verifySwmSenderKeyMessage(
+  input: Pick<DecryptSwmSenderKeyMessageInput, 'message' | 'senderSigningPublicKey'>,
+): Promise<Uint8Array> {
+  assertSupportedSwmSenderKeyMessage(input.message);
+  const aad = computeSwmSenderKeyMessageAAD(input.message);
+  const aadHash = sha256Bytes(aad);
+  if (!equalBytes(aadHash, input.message.aadHash)) {
+    throw new Error('Sender Key message AAD hash mismatch');
+  }
+
+  const signatureOk = await ed25519Verify(
+    input.message.senderKeySignature,
+    computeSwmSenderKeySignaturePayload(aad, aadHash, input.message.ciphertext),
+    input.senderSigningPublicKey,
+  );
+  if (!signatureOk) {
+    throw new Error('Invalid Sender Key epoch signature');
+  }
+  return aad;
+}
+
 export async function decryptSwmSenderKeyMessage(
   input: DecryptSwmSenderKeyMessageInput,
 ): Promise<SwmSenderKeyMessageCryptResult & { plaintext: Uint8Array }> {
@@ -325,21 +359,7 @@ export async function decryptSwmSenderKeyMessage(
     throw new Error('Sender Key message nonce does not match ratchet state');
   }
 
-  const aad = computeSwmSenderKeyMessageAAD(input.message);
-  const aadHash = sha256Bytes(aad);
-  if (!equalBytes(aadHash, input.message.aadHash)) {
-    throw new Error('Sender Key message AAD hash mismatch');
-  }
-
-  const signatureOk = await ed25519Verify(
-    input.message.senderKeySignature,
-    computeSwmSenderKeySignaturePayload(aad, aadHash, input.message.ciphertext),
-    input.senderSigningPublicKey,
-  );
-  if (!signatureOk) {
-    throw new Error('Invalid Sender Key epoch signature');
-  }
-
+  const aad = await verifySwmSenderKeyMessage(input);
   const payloadKey = derivePayloadKey(input.chainKey, aad);
   const plaintext = await aesGcmDecrypt(payloadKey, input.message.ciphertext, input.message.nonce, aad);
   return {
