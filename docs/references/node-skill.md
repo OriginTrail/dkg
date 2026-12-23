@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: reference
+description: "Find the Node Skill, the instructions that tell an AI agent how to work with a DKG node, and learn how to load the version yours serves."
 ---
 
 # Node Skill

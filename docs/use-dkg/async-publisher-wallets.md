@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Set up and fund the wallets that sign background publishing on a DKG node, and check, retry or clear the jobs in its publish queue."
 ---
 
 # Async Publisher Wallets

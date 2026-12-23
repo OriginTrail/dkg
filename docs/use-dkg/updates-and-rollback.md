@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Update a DKG node, go back to the previous version safely, and see what to check before you move from one release to the next."
 ---
 
 # Updates and Rollback
@@ -160,8 +161,9 @@ is.
     only to use another graph.
   - With both unset, the node starts no marketplace work, and the
     `/api/marketplace` routes answer that the marketplace is off.
-  - On mainnet the marketplace stays inactive until its contracts are
-    deployed there.
+  - 10.1.0 was a testnet release. The marketplace contracts have since been
+    deployed on Base and Gnosis mainnet: see
+    [where it's available](marketplace-buying.md#availability-by-network).
 - **What the marketplace does when it is busy or fails to start.**
   - A busy gateway answers with a `Retry-After` header: 429 `budget_busy`
     when too many calls wait on one service, or 503 `gateway_busy` when the

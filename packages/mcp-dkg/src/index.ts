@@ -10,6 +10,7 @@
  * `process.argv`) so the umbrella wrapper can pass through subcommands
  * (`join`, `status`, etc.) cleanly.
  */
+import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { BoundedStdioServerTransport } from './bounded-stdio-transport.js';
@@ -74,14 +75,23 @@ export async function main(argv: string[] = process.argv): Promise<void> {
 // directly, the module-load side effect must NOT boot a second MCP
 // server — `process.argv[1]` is the umbrella `dkg` binary in that case,
 // not this file.
-const isDirectEntrypoint = (() => {
-  if (!process.argv[1]) return false;
+//
+// npm starts the `dkg-mcp` bin through a symlink on Linux and macOS
+// (`node_modules/.bin/dkg-mcp`, `npx`, global installs), and Node keeps the
+// link path in `process.argv[1]` while `import.meta.url` is the resolved
+// file. Compare real paths so those launches start the server too.
+export function isEntrypoint(moduleUrl: string, argv1: string | undefined): boolean {
+  if (!argv1) return false;
   try {
-    return fileURLToPath(import.meta.url) === process.argv[1];
+    const self = fileURLToPath(moduleUrl);
+    if (self === argv1) return true;
+    return realpathSync(self) === realpathSync(argv1);
   } catch {
     return false;
   }
-})();
+}
+
+const isDirectEntrypoint = isEntrypoint(import.meta.url, process.argv[1]);
 
 if (isDirectEntrypoint) {
   main().catch((err: unknown) => {

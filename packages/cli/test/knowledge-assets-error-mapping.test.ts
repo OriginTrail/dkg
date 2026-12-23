@@ -1,5 +1,6 @@
+import { missingRecipient, recipient } from './_helpers/missing-share-recipient.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createPromoteRetryableFailure } from '@origintrail-official/dkg-publisher';
+import { WorkspaceAgentEncryptionKeyMissingError, createPromoteRetryableFailure } from '@origintrail-official/dkg-publisher';
 import { USER_AUTHORED_TRUST_LEVEL_CODE, UserAuthoredTrustLevelError } from '@origintrail-official/dkg-core';
 import { tagPromoteError } from '@origintrail-official/dkg-publisher';
 import { StoreSchedulerBusyError } from '@origintrail-official/dkg-storage';
@@ -407,9 +408,12 @@ describe('knowledge-assets mutation error mapping', () => {
       }]);
     });
 
-    it('is the answer of POST /api/knowledge-assets/:name/swm/share', async () => {
+    it.each(['outage', 'missing-key'])('serializes %s on POST /api/knowledge-assets/:name/swm/share', async mode => {
       vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
-      const promote = vi.fn(async () => { throw shareRecipientOutage().failure; });
+      const promote = vi.fn(async () => {
+        if (mode === 'missing-key') throw new WorkspaceAgentEncryptionKeyMissingError([recipient], missingRecipient);
+        throw shareRecipientOutage().failure;
+      });
       const agent = {
         // A write preflight that accepts the graph, so the route reaches the share.
         probeContextGraphWritePreflight: async () => ({
@@ -442,6 +446,12 @@ describe('knowledge-assets mutation error mapping', () => {
       } as unknown as RequestContext);
 
       expect(promote).toHaveBeenCalledTimes(1);
+      if (mode === 'missing-key') {
+        const { error } = JSON.parse(record.body);
+        expect(record.status).toBe(500);
+        expect(error).toBe(missingRecipient);
+        return;
+      }
       expect(record.status).toBe(503);
       expect(record.headers['Retry-After']).toBe('1');
       expect(JSON.parse(record.body)).toMatchObject({
