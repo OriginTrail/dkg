@@ -18,6 +18,7 @@ import {
   CHAIN_EVENT_LOG_FAMILIES,
   type ChainEventDecoderRegistry,
 } from './chain-event-decoders.js';
+import { ChainIndexCatchUpStep } from './chain-index-catch-up-step.js';
 import {
   hubBindingSuccessions,
   hubBoundAddressesForRange,
@@ -91,7 +92,8 @@ export interface ChainIndexTickOptions {
    * A node that was down for a day must not turn its first tick into a
    * day-wide `eth_getLogs`. It catches up over several bounded passes instead,
    * and coverage reports how far it actually got, so nothing reads the gap as
-   * absence in the meantime.
+   * absence in the meantime. Only where logs are few does one climb more than
+   * `backfillPageBlocks`, see {@link ChainIndexCatchUpStep}.
    */
   readonly maxCatchUpBlocks?: number;
   /**
@@ -194,6 +196,7 @@ interface ChainIndexFetchResult {
 export class ChainIndexTick {
   readonly #options: ChainIndexTickOptions;
   readonly #now: () => number;
+  readonly #catchUp: ChainIndexCatchUpStep;
   #bindings: readonly HubBinding[] = [];
 
   constructor(
@@ -209,6 +212,7 @@ export class ChainIndexTick {
     }
     this.#options = options;
     this.#now = options.now ?? (() => Date.now());
+    this.#catchUp = new ChainIndexCatchUpStep(options.backfillPageBlocks, options.maxCatchUpBlocks);
   }
 
   /** Hub bindings as of the last completed pass; the address array's provenance. */
@@ -337,8 +341,9 @@ export class ChainIndexTick {
       });
     }
 
-    const fetchThrough = this.#catchUpThrough(cursor.settledBlockNumber, observedHead.number);
+    const fetchThrough = this.#catchUp.through(cursor.settledBlockNumber, observedHead.number);
     const fetch = await this.#fetchRange(fetchFrom, fetchThrough, signal);
+    this.#catchUp.fetched(fetchThrough - fetchFrom + 1, fetch.rows.length);
     this.#bindings = fetch.bindings;
 
     const settledTarget = Math.max(
@@ -461,13 +466,6 @@ export class ChainIndexTick {
     return coverage.some((entry) => !chainEventLogCoverageIsComplete(entry));
   }
 
-  /** Highest block one pass may fetch through, so catch-up stays bounded. */
-  #catchUpThrough(settledBlockNumber: number, headBlockNumber: number): number {
-    const max = this.#options.maxCatchUpBlocks;
-    if (max === undefined || !Number.isSafeInteger(max) || max < 1) return headBlockNumber;
-    return Math.min(headBlockNumber, settledBlockNumber + max);
-  }
-
   /**
    * What the tick believes is bound before it has read a single Hub row.
    *
@@ -531,7 +529,7 @@ export class ChainIndexTick {
       });
     }
 
-    const fetchThrough = this.#catchUpThrough(liveFrom - 1, head.number);
+    const fetchThrough = this.#catchUp.through(liveFrom - 1, head.number);
     const fetch = await this.#fetchRange(liveFrom, fetchThrough, signal);
     this.#bindings = fetch.bindings;
     const settledTarget = Math.max(

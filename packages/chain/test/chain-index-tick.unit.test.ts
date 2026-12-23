@@ -314,6 +314,38 @@ describe('ChainIndexTick — one log', () => {
     expect(result.pendingWork).toBe(true);
   });
 
+  it('climbs more than the regular page only while few logs come in', async () => {
+    const store = new MemoryChainEventLogStore();
+    const rig = harness();
+    const index = tick(store, rig.ports, { maxCatchUpBlocks: 9_000, backfillPageBlocks: 2_000 });
+    await index.runOnce(new AbortController().signal);
+    rig.head = { number: 100_000, hash: hash(0x27), timestampSeconds: 1_700_000_000 };
+    const row = creationLog(1, 0, 4n);
+    /** One pass whose range holds `logs` logs; returns the blocks it asked for. */
+    const pass = async (logs: number): Promise<number> => {
+      rig.logs = ({ toBlock }) => Array.from({ length: logs }, (_, logIndex) => (
+        { ...row, blockNumber: toBlock, blockHash: hash(toBlock), logIndex }
+      ));
+      await index.runOnce(new AbortController().signal);
+      const { fromBlock, toBlock } = rig.requests.at(-1)!;
+      return toBlock - fromBlock + 1;
+    };
+
+    // A node that just started knows nothing about the logs ahead of it.
+    expect(await pass(0)).toBe(2_000);
+    expect(await pass(20)).toBe(9_000);
+    // Each pass goes by the logs of the one before: 8,000 are twice too many.
+    expect(await pass(8_000)).toBe(9_000);
+    expect(await pass(9_000)).toBe(4_500);
+    expect(await pass(0)).toBe(2_000);
+
+    rig.logs = () => { throw new Error('timeout'); };
+    await expect(index.runOnce(new AbortController().signal)).rejects.toThrow('timeout');
+    expect(rig.requests.at(-1)!.toBlock - rig.requests.at(-1)!.fromBlock + 1).toBe(9_000);
+    expect(await pass(0)).toBe(2_000);
+    expect(await pass(0)).toBe(9_000);
+  });
+
   it('keeps a caught-up empty head pass pending while historical coverage is incomplete', async () => {
     const store = new MemoryChainEventLogStore();
     const rig = harness();

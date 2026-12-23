@@ -414,6 +414,7 @@ export function createEvmChainIndexRuntime(
 
   const runner = new ChainIndexRunner(tick, {
     intervalMs: options.intervalMs,
+    reorgHoldbackBlocks: options.reorgHoldbackBlocks,
     // The authority anchor is provably the binding reader bound: it is the Hub
     // window's `max(3T, 15s)` with an additional 5-minute ceiling, so it can
     // never be wider and becomes strictly narrower for large T. Passing it

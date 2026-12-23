@@ -140,7 +140,7 @@ import type {
 } from './random-sampling-read-context.js';
 import { LazyContractBindings } from './evm-adapter-lazy-contracts.js';
 import type { ContractCache, EVMAdapterConfig } from './evm-adapter-types.js';
-import { RPC_READ_STALL_TIMEOUT_MS, CONFIGURED_CHAIN_ID_VALIDATION_TIMEOUT_MS, DEFAULT_RANDOM_SAMPLING_HUB_REFRESH_MS, resolveFinalityConfirmations, resolveReceiptTimeoutMs, ADMIN_KEY_PURPOSE, OPERATIONAL_KEY_PURPOSE, PUBLISHER_FUNDING_CACHE_TTL_MS, CG_REGISTRY_DEFAULT_PAGE_SIZE,
+import { RPC_READ_STALL_TIMEOUT_MS, CONFIGURED_CHAIN_ID_VALIDATION_TIMEOUT_MS, DEFAULT_RANDOM_SAMPLING_HUB_REFRESH_MS, resolveFinalityConfirmations, resolveReceiptTimeoutMs, ADMIN_KEY_PURPOSE, OPERATIONAL_KEY_PURPOSE, PUBLISHER_FUNDING_CACHE_TTL_MS, CG_REGISTRY_DEFAULT_PAGE_SIZE, CHAIN_INDEX_CATCH_UP_BLOCKS,
   TX_SERIALIZER_OBSERVE_AFTER_MS,
   TX_SERIALIZER_OBSERVE_INTERVAL_MS,
   resolveTxSerializerStallAfterMs,
@@ -4911,9 +4911,11 @@ export class EVMChainAdapterBase {
         // for, reused so the tick cannot ask for one the pool has never been
         // sized for. It is an operator knob NAMED for the registry scan, so
         // one lowered for a strict provider also shortens the log's backfill
-        // page and its catch-up step — slower to walk history, never wider.
+        // page — slower to walk history, never wider. The way back to the head
+        // has its own, wider step: what the node learned while it was off
+        // shows up only once the log has covered it.
         backfillPageBlocks: this.cgRegistryScanPageSize,
-        maxCatchUpBlocks: this.cgRegistryScanPageSize,
+        maxCatchUpBlocks: Math.max(CHAIN_INDEX_CATCH_UP_BLOCKS, this.cgRegistryScanPageSize),
         ...(resumeFromBlockNumber === undefined ? {} : { resumeFromBlockNumber }),
         hub,
         // Both indexed storages live in the Hub's ASSET STORAGE registry
