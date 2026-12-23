@@ -52,10 +52,12 @@ describe('ChainIndexCatchUpStep', () => {
     expect(climbTo(50_000, [0, 0])).toEqual([9_000, 9_000]);
   });
 
-  it('keeps the second try of a wide page when the regular page after it fails too', () => {
+  it('remembers one failed wide page when the regular page after it fails too', () => {
     const { climbTo } = climber();
 
-    expect(climbTo(100_000, [0, 'fails', 'fails', 0, 0])).toEqual([2_000, 9_000, 2_000, 2_000, 9_000]);
+    // The wide page still gets its second try, and that one failing halves the width.
+    expect(climbTo(100_000, [0, 'fails', 'fails', 0, 'fails', 0, 0]))
+      .toEqual([2_000, 9_000, 2_000, 2_000, 9_000, 2_000, 4_500]);
   });
 
   it('forgets a failed page once a wider one has arrived', () => {
