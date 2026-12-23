@@ -948,7 +948,10 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
    * rejected US and stay server faults (PR #2330 review).
    */
   private async execCallerQuery(scope: PreparedGraphScope, reads: StoreReadLane) {
-    const sparql = materializePreparedSparql((this.sparqlEngine === 'oxigraph' ? scope : preserveExistsBindings(scope)).prepared);
+    // Every other store gets the query as it is, also one whose engine we do not know:
+    // there the declarations can change the answer.
+    const sent = this.sparqlEngine === 'blazegraph' ? preserveExistsBindings(scope) : scope;
+    const sparql = materializePreparedSparql(sent.prepared);
     const endRead = startRoutedRead();
     try {
       return await reads.query(sparql, scope.hasDatasetClause);

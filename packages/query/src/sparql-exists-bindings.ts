@@ -12,6 +12,8 @@ import { transitionGraphScope } from './sparql-query-transition.js';
  * A GRAPH clause's group gets its declaration last: unscoped reads that hide
  * read-graph partitions require such a group to begin with a triple pattern,
  * and Blazegraph only keeps the correlation when the declaration is inside it.
+ * For Blazegraph alone: Oxigraph lets the groups inside `GRAPH ?g { … }` read
+ * ?g, and a declaration in such a group hides that value.
  */
 export function preserveExistsBindings(scope: PreparedSparqlQuery): PreparedSparqlQuery {
   const { tokens } = scope.prepared;

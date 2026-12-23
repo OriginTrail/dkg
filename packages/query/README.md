@@ -79,12 +79,17 @@ against an isolated daemon, Hardhat chain, and Oxigraph worker.
 
 ## Correlated EXISTS on Blazegraph
 
-Queries containing `EXISTS` or `NOT EXISTS` keep outer-variable comparisons
-when a caller or graph route introduces a subquery. At the final caller-query
-boundary, compatibility backends receive a one-row `UNDEF` VALUES declaration
-inside each EXISTS group. This preserves bindings without copying triples,
-expanding the authorized graph set, or exposing new result variables. Native
-Oxigraph execution does not need this workaround.
+Blazegraph can ignore a comparison with an outer variable inside `EXISTS` or
+`NOT EXISTS` when a caller or a graph route puts the pattern in a subquery. For
+a store that says it is Blazegraph, the engine therefore adds a one-row `UNDEF`
+VALUES declaration to each such EXISTS group just before it sends a caller's
+query. This keeps the bindings without copying triples, reading more graphs or
+adding result variables.
+
+Every other store gets the query as it is. Oxigraph does not need the
+declaration, and there it can change the answer. The engine does not know what
+runs behind a SPARQL endpoint configured as `sparql-http`, so it leaves those
+queries alone too. A Blazegraph configured that way does not get the fix.
 
 The live Blazegraph CI lane covers both generated and caller subqueries,
 including ambiguous relationships, nested negation, unbound comparisons and

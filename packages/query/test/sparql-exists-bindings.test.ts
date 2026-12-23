@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { materializePreparedSparql, prepareSparql, prepareSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
-import { OxigraphStore } from '@origintrail-official/dkg-storage';
+import { BlazegraphStore, OxigraphStore, SparqlHttpStore, type TripleStore } from '@origintrail-official/dkg-storage';
+import { startOxigraphSparqlEndpoint, type OxigraphSparqlEndpoint } from '../../storage/test/helpers/oxigraph-sparql-endpoint.js';
+import { DKGQueryEngine } from '../src/dkg-query-engine.js';
 import { preserveExistsBindings } from '../src/sparql-exists-bindings.js';
 import { hideReadGraphPartitions } from '../src/unscoped-read-graph-scope.js';
 
@@ -184,5 +186,31 @@ describe('correlated EXISTS binding declarations', () => {
         expect(bag(actual), body).toEqual(bag(expected));
       }
     } finally { await store.close(); }
+  });
+});
+
+describe('the stores whose queries get the declarations', () => {
+  // GRAPH binds ?g for its whole group. Declared again in the inner group, ?g is unbound there.
+  const query = 'ASK WHERE { FILTER EXISTS { GRAPH ?g { ?s ?p ?o { FILTER(?g = <urn:g>) } } } }';
+
+  async function ask(open: (endpoint: OxigraphSparqlEndpoint) => TripleStore) {
+    const endpoint = await startOxigraphSparqlEndpoint();
+    const store = open(endpoint);
+    const sent = vi.spyOn(store, 'query');
+    try {
+      await store.insert([{ graph: 'urn:g', subject: 'urn:s', predicate: 'urn:p', object: '"1"' }]);
+      const { bindings } = await new DKGQueryEngine(store).query(query);
+      return { bindings, sent: sent.mock.calls.map(([sparql]) => sparql) };
+    } finally { await store.close(); await endpoint.close(); }
+  }
+
+  it('a SPARQL endpoint of an unknown engine gets the query as it is and keeps its answer', async () => {
+    expect(await ask(endpoint => new SparqlHttpStore(endpoint))).toEqual({ bindings: [{ result: 'true' }], sent: [query] });
+  });
+
+  it('a store that says it is Blazegraph gets the rewritten query', async () => {
+    const { sent } = await ask(endpoint => new BlazegraphStore(endpoint.queryEndpoint));
+    expect(sent).toEqual([preserveExistsBindings(prepared(query)).source]);
+    expect(sent[0]).toContain('{ VALUES (?g) { (UNDEF) }  FILTER(?g = <urn:g>) }');
   });
 });
