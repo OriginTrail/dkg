@@ -176,6 +176,29 @@ describe('PanelRight component', () => {
     } finally { await act(async () => root.unmount()); container.remove(); }
   });
 
+  it('keeps the chat graph picker loading until the agent identity is known, which decides about some graphs', async () => {
+    let identify!: (value: any) => void;
+    fetchCurrentAgentMock.mockReturnValue(new Promise(resolve => { identify = resolve; }));
+    // The node left it open whether this graph is the agent's own.
+    fetchContextGraphsMock.mockResolvedValue({ contextGraphs: [{ id: 'own', name: 'Own graph', curator: 'did:dkg:agent:peer-self' }] });
+    const { PanelRight } = await import('../src/ui/components/Shell/PanelRight.js');
+    const { useProjectsStore } = await import('../src/ui/stores/projects.js');
+    useProjectsStore.setState({ contextGraphs: [], loading: false, inventoryLoaded: false, activeProjectId: null });
+    const container = document.createElement('div'); document.body.append(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => root.render(inRouter(React.createElement(PanelRight))));
+      const picker = () => container.querySelector('.v10-local-agent-target-select .v10-select-trigger') as HTMLButtonElement;
+      await waitForAssertion(() => expect(picker()).not.toBeNull());
+      expect(useProjectsStore.getState().contextGraphs).toHaveLength(1);
+      expect(picker().textContent).toContain('Loading context graphs…');
+      expect(picker().disabled).toBe(true);
+      await act(async () => identify({ agentDid: 'did:dkg:agent:peer-self', peerId: 'peer-self' }));
+      expect(picker().textContent).toContain('Choose a context graph');
+      expect(picker().disabled).toBe(false);
+    } finally { await act(async () => root.unmount()); container.remove(); }
+  });
+
   it.each(['https', 'http', 'no-crypto'])('local-LLM send on %s exposes results or early errors', async (origin) => {
     const crypto = globalThis.crypto;
     if (origin === 'http') vi.stubGlobal('crypto', { getRandomValues: crypto.getRandomValues.bind(crypto) });

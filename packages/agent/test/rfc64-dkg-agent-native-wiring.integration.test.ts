@@ -9164,6 +9164,24 @@ ordinaryNativeWiringDescribe('RFC-64 DKGAgent production native catalog wiring',
       errorCode: 'catalog-native-receiver-activation',
       causeCode: 'finalized-vm-composition-incomplete',
     });
+
+    // The only provider goes away. The next check fails, and the applied catalog keeps its status.
+    const appliedStatus = authorizedCold.readRfc64PublicCatalogBootstrapStatusV1()!.targets[0]!;
+    expect(appliedStatus).toMatchObject({
+      outcome: 'applied',
+      appliedHeadDigest: successor.headObjectDigest,
+      inventoryRowCount: '1',
+      lastError: null,
+    });
+    await provider.stop();
+    agents.splice(agents.indexOf(provider), 1);
+    authorizedCold.requestRfc64PublicCatalogBootstrapPassV1();
+    await authorizedCold.whenRfc64PublicCatalogBootstrapIdleV1();
+    expect(authorizedCold.readRfc64PublicCatalogBootstrapStatusV1()?.targets[0]).toEqual({
+      ...appliedStatus,
+      lastError: 'RFC-64 no configured provider was reachable',
+      updatedAtMs: expect.any(Number),
+    });
     await authorizedCold.closeRfc64CatalogRuntimeV1();
     expect(authorizedCold.readRfc64PublicCatalogSynchronizationEvidenceV1(
       successor.headObjectDigest,

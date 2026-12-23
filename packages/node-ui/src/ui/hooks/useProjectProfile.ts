@@ -150,6 +150,8 @@ export interface ProjectProfile {
   filterChips: FilterChip[];
   queryCatalogs: QueryCatalog[];
   savedQueries: SavedQuery[];
+  /** Absent until the query for the selected graph's profile has answered, and when it failed. */
+  hasProfileRoot?: boolean;
   loading: boolean;
   error?: string;
   forSubGraph: (slug: string) => SubGraphBinding | undefined;
@@ -432,6 +434,7 @@ function stripIri(value: unknown): string {
 }
 
 export function useProjectProfile(contextGraphId: string | undefined): ProjectProfile {
+  const [hasProfileRoot, setHasProfileRoot] = useState<boolean>();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | undefined>();
   const [displayName, setDisplayName] = useState<string>(DEFAULT_PROFILE_SEED.displayName);
@@ -450,7 +453,7 @@ export function useProjectProfile(contextGraphId: string | undefined): ProjectPr
   const chipsBySgRef = useRef<Map<string, FilterChip[]>>(new Map());
   const queryCatalogsBySgRef = useRef<Map<string, QueryCatalog[]>>(new Map());
   const queriesBySgRef = useRef<Map<string, SavedQuery[]>>(new Map());
-  const loadedContextGraphIdRef = useRef<string | undefined>();
+  const loadedContextGraphIdRef = useRef<string | undefined>(undefined);
 
   useEffect(() => {
     // Invalidate the prior snapshot before any asynchronous request starts.
@@ -485,7 +488,7 @@ export function useProjectProfile(contextGraphId: string | undefined): ProjectPr
       setLoading(true);
       try {
         const [rootRows, sgRows, typeRows, viewRows, chipRows, queryCatalogOutcome] = await Promise.all([
-          runProjectQuery(buildProfileRootQuery(contextGraphId), contextGraphId).catch(() => []),
+          runProjectQuery(buildProfileRootQuery(contextGraphId), contextGraphId).catch(() => undefined),
           runProjectQuery(buildSubGraphBindingsQuery(contextGraphId), contextGraphId).catch(() => []),
           runProjectQuery(buildTypeBindingsQuery(contextGraphId), contextGraphId).catch(() => []),
           runProjectQuery(buildViewConfigsQuery(contextGraphId), contextGraphId).catch(() => []),
@@ -507,7 +510,8 @@ export function useProjectProfile(contextGraphId: string | undefined): ProjectPr
         // profile root (or a partial one) would leak the previous project's
         // display name / description / colors into the header.
         const defaultName = contextGraphId;
-        if (rootRows[0]) {
+        setHasProfileRoot(rootRows && rootRows.length > 0);
+        if (rootRows?.[0]) {
           const r = rootRows[0];
           setDisplayName(stripLiteral(r.name) || defaultName);
           setDescription(stripLiteral(r.description) || undefined);
@@ -667,6 +671,7 @@ export function useProjectProfile(contextGraphId: string | undefined): ProjectPr
     filterChips,
     queryCatalogs,
     savedQueries,
+    hasProfileRoot: loadedContextGraphIdRef.current === contextGraphId && !loading ? hasProfileRoot : undefined,
     loading,
     error,
     forSubGraph,

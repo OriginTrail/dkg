@@ -199,7 +199,8 @@ function harness(options?: {
     store,
     intervalMs: options?.intervalMs ?? 6_000,
     reorgHoldbackBlocks: options?.reorgHoldbackBlocks ?? 5,
-    backfillPageBlocks: 100,
+    // The span-cap tests need a regular page that is wider than the cap.
+    backfillPageBlocks: options?.maxLogRangeBlocks === undefined ? 100 : 10_000,
     maxCatchUpBlocks: 10_000,
     ...(options?.resumeFromBlockNumber === undefined
       ? {}
@@ -305,6 +306,21 @@ describe('createEvmChainIndexRuntime', () => {
       (entry) => entry.family === 'context-graph-authority',
     );
     expect(authority?.coveredFromBlock).toBe(4_001);
+  });
+
+  it('reads a node that was off up to the head without waiting for the period', async () => {
+    // 45,000 blocks behind: two pages of 100 first, then 10,000 per pass.
+    const h = harness({ headNumber: 50_000, resumeFromBlockNumber: 5_000 });
+    const lease = () => h.runtime.binding.readEventScanLease!(CONTEXT_GRAPH_KA_SCAN_IDENTITY);
+    h.runtime.start();
+
+    await h.fireRunner();
+    expect(await lease()).toMatchObject({ throughBlockNumber: 5_100, blocksBehindHead: 44_900 });
+    for (let pass = 0; pass < 7; pass += 1) await h.fireRunner();
+
+    expect(await lease()).toMatchObject({ throughBlockNumber: 50_000, blocksBehindHead: 0 });
+    expect(h.runnerDelays).toEqual([0, 6_000, 0, 0, 0, 0, 0, 6_000, 6_000]);
+    await h.runtime.stop();
   });
 
   it('fits a catch-up range wider than the provider\'s eth_getLogs span cap', async () => {
