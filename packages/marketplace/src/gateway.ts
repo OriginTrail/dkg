@@ -21,7 +21,8 @@
  *   6. the soft ceiling: what the budget used on chain, what this node's calls
  *      on it may still cost, and this call's most value stay under 95% of the
  *      budget. A call that landed is in the first two until the gateway has
- *      seen it land, so the gateway looks before it refuses a call;
+ *      seen it land, so the gateway looks before it refuses a call, and reads
+ *      the budget again, which a top-up may have raised;
  *   7. the key's own budget: the call reserves its most value of it, beside
  *      the key's other calls in flight;
  *   8. the request, signed by the subscription's session key: a nonce from a
@@ -81,7 +82,7 @@ import {
 import { migrateReceipts } from './gateway-receipt-domains.js';
 import { NO_FX, type Fx } from './config.js';
 import type { BuyerLedger } from './buyer-ledger.js';
-import { callOutcome, exposureOf, isKept, SOFT_CEILING_PERCENT, type HeldReceipt, type OpenReceipt, type CallOutcome, type UnresolvedReceipt } from './gateway-book.js';
+import { budgetOf, callOutcome, exposureOf, isKept, SOFT_CEILING_PERCENT, type HeldReceipt, type OpenReceipt, type CallOutcome, type UnresolvedReceipt } from './gateway-book.js';
 import { CallerGone, Turns, TurnsFull, type TurnLimits } from './gateway-turns.js';
 import type { AccessKey, AccessKeys } from './keys.js';
 import { serviceIdOf } from './offers.js';
@@ -274,7 +275,7 @@ export class Gateway {
   private timer: ReturnType<typeof setInterval> | undefined;
   private ticking: Promise<void> | undefined;
   /**
-   * Settled once the gateway has looked which of the running epoch's calls landed: the ledger's calls not seen landed
+   * Settled once a tick has looked which of the running epoch's calls landed: the ledger's calls not seen landed
    * are then those that had not. Until then, after a start, it holds every call.
    */
   readonly looked: Promise<void>;
@@ -402,11 +403,12 @@ export class Gateway {
     await this.landedIn((await this.deps.chain.getEpochTimes()).epoch);
   }
 
-  private async landedIn(epoch: number): Promise<void> {
-    const open = this.ledger.unlandedOf(epoch);
+  /** Which of an epoch's calls landed: all of them, or those on one budget, by its key. */
+  private async landedIn(epoch: number, budget?: string): Promise<void> {
+    const open = this.ledger.unlandedOf(epoch).filter((r) => !budget || budgetOf(r) === budget);
     const used = await this.usedOf(open);
     for (const r of open) if (used.has(r.callId)) this.ledger.landed(r);
-    this.seenLanded();
+    if (!budget) this.seenLanded();
   }
 
   /**
@@ -534,23 +536,27 @@ export class Gateway {
     const route = picked.route;
     const maxUnits = c.shape.maxUnits;
     const maxValueWei = maxUnits * route.pricePerUnit;
-    let { ceiling, used, held, landed } = await this.countsOf(c);
-    // A call that landed since the gateway last looked is in both `used` and `held`. There can be one only when the
-    // chain counts more than the calls seen landed: a budget that is really used up costs no look per refused call.
-    if (used + held + maxValueWei > ceiling && held > 0n && used > landed) {
+    let { used, held, landed } = await this.countsOf(c);
+    const left = (): bigint => (c.budget.value * SOFT_CEILING_PERCENT) / 100n - used - held;
+    if (maxValueWei > left()) {
       try {
-        await this.landedIn(c.times.epoch);
-        ({ ceiling, used, held, landed } = await this.countsOf(c));
+        // A call that landed since the gateway last looked is in both `used` and `held`. There can be one only when the
+        // chain counts more than the calls seen landed: a budget that is really used up costs no look per refused call.
+        if (held > 0n && used > landed) {
+          await this.landedIn(c.times.epoch, c.budgetKey);
+          ({ used, held, landed } = await this.countsOf(c, used));
+        }
+        // The budget may have been topped up since the call read it.
+        if (maxValueWei > left()) c.budget = (await this.deps.chain.getBudgets(c.subscriptionId))[c.budgetIndex] ?? c.budget;
       } catch (err) {
-        this.deps.log?.(`[marketplace] could not look which calls landed: ${err instanceof Error ? err.message : String(err)}`);
+        this.deps.log?.(`[marketplace] could not read what a budget has left: ${err instanceof Error ? err.message : String(err)}`);
         return fail(503, 'gateway_busy', 'the chain did not answer what the budget has left; try again shortly', { serviceId: c.serviceId },
           { 'Retry-After': String(BUSY_RETRY_AFTER_SECONDS) });
       }
     }
-    if (used + held + maxValueWei > ceiling) {
-      const left = ceiling > used + held ? ceiling - used - held : 0n;
+    if (maxValueWei > left()) {
       return fail(402, 'soft_ceiling', 'the budget is at its soft ceiling', {
-        serviceId: c.serviceId, ...amount('left', left), fork: { topUp: true, nextEpochAt: c.times.endsAt },
+        serviceId: c.serviceId, ...amount('left', left() > 0n ? left() : 0n), fork: { topUp: true, nextEpochAt: c.times.endsAt },
       });
     }
     const keyId = c.caller.key.keyId;
@@ -598,19 +604,18 @@ export class Gateway {
   }
 
   /**
-   * What counts against a call's budget, up to its `ceiling`: `used` on chain, and `held`, what its calls not seen
-   * landed may still cost; `landed` is what those seen landed cost. The ledger is read before the chain, so a call
-   * that lands or is seen landed in between counts twice at worst, never not at all.
+   * What counts against a call's budget: `used` on chain, and `held`, what its calls not seen landed may still cost;
+   * `landed` is what those seen landed cost. The ledger is read before the chain, so a call that lands or is seen
+   * landed in between counts twice at worst, never not at all.
    */
-  private async countsOf(c: BudgetCall<unknown>): Promise<{ ceiling: bigint; used: bigint; held: bigint; landed: bigint }> {
+  private async countsOf(c: BudgetCall<unknown>, before = 0n): Promise<{ used: bigint; held: bigint; landed: bigint }> {
     const held = this.ledger.heldValue(c.budgetKey);
     const landed = this.ledger.landedValue(c.budgetKey);
-    const left = await this.deps.chain.budgetLeft(c.subscriptionId, c.budgetIndex);
-    // Less used than the calls seen landed cost: the budget was topped up since the call read it, so its value is read
-    // again, or this balance comes from an endpoint a block behind the one that showed them landed: what they cost counts.
-    if (c.budget.value - left < landed) c.budget = (await this.deps.chain.getBudgets(c.subscriptionId))[c.budgetIndex] ?? c.budget;
-    const used = c.budget.value - left;
-    return { ceiling: (c.budget.value * SOFT_CEILING_PERCENT) / 100n, used: used > landed ? used : landed, held, landed };
+    const used = await this.deps.chain.budgetUsed(c.subscriptionId, c.budgetIndex);
+    // What a budget used only grows. Less than the calls seen landed cost, or than the chain said `before`, comes from
+    // an endpoint a block behind: the most of the three counts.
+    const known = landed > before ? landed : before;
+    return { used: used > known ? used : known, held, landed };
   }
 
   /**

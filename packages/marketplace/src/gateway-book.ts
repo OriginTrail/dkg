@@ -79,7 +79,8 @@ function reservedValueOf(row: HeldReceipt): bigint {
   return isKept(row) ? 0n : BigInt(row.request.maxValueWei);
 }
 
-const budgetOf = (r: HeldReceipt): string => `${r.subscriptionId}:${r.budgetIndex}`;
+/** The key of a call's budget: its subscription id and index. */
+export const budgetOf = (r: HeldReceipt): string => `${r.subscriptionId}:${r.budgetIndex}`;
 
 export class CallBook {
   /** The calls of each epoch not made final, by call id, in the order sent. */
