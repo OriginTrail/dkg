@@ -1620,6 +1620,7 @@ export class PublishMethods extends DKGAgentBase {
         assertionCoordinate: assertionName,
         lifecycleAgentAddress,
         shareOperationId: promoted.shareOperationId,
+        committedRoot: promoted.shareEvidence?.seal.assertionMerkleRoot,
         swmObservationOwner: promoted.swmObservationOwner,
         ctx,
       });
@@ -4796,27 +4797,36 @@ export class PublishMethods extends DKGAgentBase {
     name: string,
     agentAddress: string,
     subGraphName?: string,
+    committed?: { operation: string | null; root?: string; authority?: PromoteExecutionAuthority },
   ): Promise<void> {
-    // Promotion commits before this hook. Serialize the pointer write with any
-    // older confirmation pinning the effective SWM root during that gap.
+    // Serialize the post-commit stamp with confirmation and recheck ownership inside the lock.
     const key = assertionLifecycleWriteLockKey(contextGraphId, name, agentAddress, subGraphName);
-    return withKeyedLocks(this.writeLocks, [key], async () => {
+    return withKeyedLocks(this.publisher.writeLocks, [key], async () => {
       try {
+        await committed?.authority?.assertCurrent();
         const metaGraph = contextGraphMetaUri(contextGraphId);
         const assertionUri = contextGraphAssertionUri(contextGraphId, agentAddress, name, subGraphName);
         const lifecycleUri = assertionLifecycleUri(contextGraphId, agentAddress, name, subGraphName);
         const metaResult = await this.store.query(
-          `CONSTRUCT { <${assertionUri}> ?p ?o } WHERE { GRAPH <${metaGraph}> { <${assertionUri}> ?p ?o } }`,
-          { source: 'agent.publish.swmPointerSeal' },
+          `CONSTRUCT { <${assertionUri}> ?p ?o . <${lifecycleUri}> ?k ?v } WHERE { GRAPH <${metaGraph}> {
+            <${assertionUri}> ?p ?o . OPTIONAL { <${lifecycleUri}> ?k ?v .
+              VALUES ?k { <http://dkg.io/ontology/shareOperationId> <http://dkg.io/ontology/memoryLayer> } }
+          } }`, { source: 'agent.publish.swmPointerSeal' },
         );
-        const metaQuads = metaResult.type === 'quads' ? metaResult.quads : [];
-        const seal = parseAssertionSealQuads(metaQuads, assertionUri);
-        if (!seal) return; // not finalized — nothing to point at
+        if (metaResult.type !== 'quads') throw new Error('Expected SWM lifecycle and seal');
+        if (committed) {
+          const matches = (field: string, expected: string | null) => {
+            const rows = metaResult.quads.filter(q => q.subject === lifecycleUri && q.predicate === 'http://dkg.io/ontology/' + field);
+            return rows.length === 1 && rows[0]!.object === JSON.stringify(expected);
+          };
+          if (!matches('memoryLayer', MemoryLayer.SharedWorkingMemory) || !matches('shareOperationId', committed.operation)) return;
+        }
+        const seal = parseAssertionSealQuads(metaResult.quads.filter(q => q.subject === assertionUri), assertionUri);
+        if (!seal) return;
         const merkleHexBare = ethers.hexlify(seal.merkleRoot).slice(2);
-        // RFC ka-metadata-trim Phase 2: divergence-only — a re-promote of
-        // already-published content (swm == vm) materialises no row; readers
-        // COALESCE a missing swm pointer to vm.
-        await this._stampPointerIfDivergedFromVm(lifecycleUri, SWM_CURRENT_ASSERTION_PRED, merkleHexBare, metaGraph);
+        if (committed?.root && merkleHexBare !== committed.root.replace(/^0x/i, '').toLowerCase()) return;
+        // SWM inherits VM when the values coincide.
+        await this._stampPointerIfDivergedFromVm(lifecycleUri, SWM_CURRENT_ASSERTION_PRED, merkleHexBare, metaGraph, committed?.authority);
       } catch (err) {
         this.log.warn(
           createOperationContext('share'),

@@ -9,7 +9,7 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 vi.mock('@origintrail-official/dkg-publisher', () => import('../../publisher/src/index.js'));
-import { getPromoteFailureDisposition } from '@origintrail-official/dkg-publisher';
+import { assertionLifecycleWriteLockKey, withKeyedLocks, getPromoteFailureDisposition } from '@origintrail-official/dkg-publisher';
 import {
   ASSERTION_SEAL_PREDICATES,
   assertionLifecycleUri,
@@ -159,6 +159,32 @@ describe('GH#2901 — SWM pointer maintenance after a durable SWM commit', () =>
       expect(await f.swmTripleCount()).toBe(TRIPLES.length);
     },
   );
+
+  it.each(['operation', 'root', 'layer', 'lease'])('rechecks %s after waiting behind a lifecycle writer', async (mode) => {
+    const f = await createFixture();
+    const { shareOperationId: operation } = await f.promote();
+    expect(operation).toBeTruthy();
+    await f.store.deleteByPattern({ graph: f.metaGraph, subject: f.lifecycleUri, predicate: SWM_PRED });
+    const key = assertionLifecycleWriteLockKey(CG, NAME, AGENT);
+    let pending!: Promise<void>;
+    let leased = true;
+    const authority = { assertCurrent: async () => { if (!leased) throw new Error('lost lease'); } };
+    await withKeyedLocks(f.publisher.writeLocks, [key], async () => {
+      pending = f.agent._stampSwmPointer(CG, NAME, AGENT, undefined, {
+        operation: mode === 'operation' ? 'older-operation' : operation,
+        root: mode === 'root' ? STALE_ROOT : f.sealedRoot, authority,
+      });
+      if (mode === 'lease') leased = false;
+      if (mode === 'layer') {
+        const row = { graph: f.metaGraph, subject: f.lifecycleUri, predicate: DKG + 'memoryLayer' };
+        await f.store.deleteByPattern(row);
+        await f.store.insert([{ ...row, object: '"WM"' }]);
+      }
+    });
+    if (mode === 'lease') await expect(pending).rejects.toThrow('lost lease');
+    else await pending;
+    expect(await f.readPointer(SWM_PRED)).toBeUndefined();
+  });
 
   it('does not leave an older pointer behind when the delete lands and the insert fails', async () => {
     const f = await createFixture();

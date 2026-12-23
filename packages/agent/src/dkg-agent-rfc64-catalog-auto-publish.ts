@@ -584,6 +584,8 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
     await finishDurableShare(this, params, () => this._stampSwmPointer(
       params.contextGraphId, params.assertionCoordinate, params.lifecycleAgentAddress,
       params.subGraphName ?? undefined,
+      { operation: params.recoveryBinding ? params.recoveryBinding.intent.operationId : params.shareOperationId,
+        root: params.committedRoot, authority: params.authority },
     ), (observation) => this.scheduleRfc64SwmInventoryObserverV1(observation));
   }
 
