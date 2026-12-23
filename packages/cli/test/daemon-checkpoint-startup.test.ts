@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DkgConfig } from '../src/config.js';
 import { resolveShutdownPolicy } from '../src/daemon/shutdown-policy.js';
@@ -11,7 +12,7 @@ vi.mock('../src/vector-store.js', async original => ({
   ...await original<typeof import('../src/vector-store.js')>(), VectorStore: class {},
 }));
 import { daemonWiringMocks as mocks, installDaemonLifecycleWiringFixture,
-  closeDashboardDbFromAgentCreateArg, runDaemonInner } from './helpers/daemon-lifecycle-wiring.js';
+  closeDashboardDbFromAgentCreateArg, runDaemon, runDaemonInner } from './helpers/daemon-lifecycle-wiring.js';
 
 function deferred<T>() {
   let resolve!: (value: T) => void, reject!: (error: Error) => void;
@@ -56,8 +57,7 @@ afterEach(async () => {
   closeDashboardDbFromAgentCreateArg(checkpoint.open.mock.calls[0]?.[0]);
 });
 
-function start(foreground = true) {
-  boot = runDaemonInner(foreground, {
+const checkpointConfig = (): DkgConfig => ({
     name: 'checkpoint-startup-test', networkConfig: 'mainnet-gnosis', nodeRole: 'edge', listenPort: 0, apiPort: 0,
     contextGraphs: ['native-graph'], localBootstrapContextGraphs: ['native-graph'],
     auth: { enabled: false }, promoteQueue: { enabled: false }, publisher: { enabled: false },
@@ -65,7 +65,20 @@ function start(foreground = true) {
     chain: { type: 'evm', rpcUrl: 'http://127.0.0.1:1', chainId: 'evm:100', hubAddress: '0x1111111111111111111111111111111111111111' },
     publicSnapshotBootstrap: { version: 1, runtime: { java: process.execPath, jar: '/tmp/checkpoint-fixture.jar', jarSha256: 'a'.repeat(64) },
       source: { contextGraphId: 'native-graph', onChainId: '14', mode: 'core-cache', sourcePolicy: 'DKG_Core_chain_cache', trustedCorePeerIds: [] } },
-  } as DkgConfig, Date.now(), resolveShutdownPolicy(undefined));
+} as DkgConfig);
+
+function start(foreground = true) {
+  return track(runDaemonInner(foreground, checkpointConfig(), Date.now(), resolveShutdownPolicy(undefined)));
+}
+
+/** The whole worker, which claims its pid before it boots, from the config in its home. */
+async function startWorker(config: DkgConfig) {
+  await writeFile(join(process.env.DKG_HOME!, 'config.json'), JSON.stringify(config));
+  track(runDaemon(false));
+}
+
+function track(booting: Promise<void>) {
+  boot = booting;
   bootSettled = boot.catch(error => { bootError = error; });
   return boot;
 }
@@ -123,7 +136,7 @@ it('waits for a session acquired during interruption and closes it exactly once'
   acquired.resolve(session);
   await interrupt; await expect(boot).rejects.toThrow('Checkpoint startup interrupted');
   expect(session.close).toHaveBeenCalledTimes(1);
-  expect(process.exit).toHaveBeenCalledWith(1);
+  expect(vi.mocked(process.exit).mock.calls).toEqual([[0]]);
   expect(api.listen).not.toHaveBeenCalled();
 });
 
@@ -135,7 +148,70 @@ it.each(['SIGTERM', 'SIGINT'])('owns %s after checkpoint completion while later 
   expect(handlers).toHaveLength(1);
   await (handlers[0] as () => Promise<void>)();
   expect(agent.store.close).toHaveBeenCalled();
-  expect(process.exit).toHaveBeenCalledWith(1);
+  expect(vi.mocked(process.exit).mock.calls).toEqual([[0]]);
   graph.resolve(); await expect(boot).rejects.toThrow('Checkpoint startup interrupted');
   expect(api.listen).not.toHaveBeenCalled();
+});
+
+it.each(['SIGTERM', 'SIGINT'])('ends a worker that is still starting with exit code 0 on %s, and not as a crash', async signal => {
+  const creating = deferred<typeof agent>();
+  mocks.agentCreate.mockReturnValueOnce(creating.promise);
+  const { publicSnapshotBootstrap: _checkpoint, ...config } = checkpointConfig();
+  const pid = join(process.env.DKG_HOME!, 'daemon.pid');
+  await startWorker(config);
+  await expect.poll(() => { if (bootError) throw bootError; return mocks.agentCreate.mock.calls.length; }).toBe(1);
+  expect(existsSync(pid)).toBe(true);
+  const handlers = installed(signal);
+  expect(handlers).toHaveLength(1);
+  handlers[0]();
+  await expect.poll(() => vi.mocked(process.exit).mock.calls).toEqual([[0]]);
+  expect(existsSync(pid)).toBe(false);
+  creating.reject(new Error('the process would have ended'));
+  await bootSettled;
+  expect(installed(signal)).toHaveLength(0);
+});
+
+it('hands the signals to the graceful shutdown once the worker has started', async () => {
+  mocks.agentCreate.mockResolvedValueOnce(agent);
+  const { publicSnapshotBootstrap: _checkpoint, ...config } = checkpointConfig();
+  await startWorker(config);
+  await boot;
+  expect(installed('SIGINT')).toHaveLength(1);
+  const handlers = installed();
+  expect(handlers).toHaveLength(1);
+  await handlers[0]();
+  expect(agent.stop).toHaveBeenCalled();
+  expect(vi.mocked(process.exit).mock.calls).toEqual([[0]]);
+});
+
+it('shuts down in process, without a signal to itself, when the API is asked to stop the node', async () => {
+  const http = await vi.importActual<typeof import('node:http')>('node:http');
+  mocks.createServer.mockReset().mockImplementation(http.createServer);
+  Object.assign(agent, { resolveAgentAddress: () => '0x00000000000000000000000000000000000000a1' });
+  const kill = vi.spyOn(process, 'kill');
+  const { publicSnapshotBootstrap: _checkpoint, ...config } = checkpointConfig();
+  await startWorker(config);
+  await boot;
+  const port = Number(await readFile(join(process.env.DKG_HOME!, 'api.port'), 'utf8'));
+  const response = await fetch(`http://127.0.0.1:${port}/api/shutdown`, { method: 'POST' });
+  expect(response.status).toBe(200);
+  await expect.poll(() => vi.mocked(process.exit).mock.calls).toEqual([[0]]);
+  expect(agent.stop).toHaveBeenCalled();
+  expect(kill.mock.calls.filter(([, signal]) => signal !== 0)).toEqual([]);
+});
+
+it('leaves an interrupted checkpoint start to close its session before the worker ends', async () => {
+  const acquired = deferred<typeof session>();
+  checkpoint.open.mockReturnValueOnce(acquired.promise);
+  await startWorker(checkpointConfig());
+  await expect.poll(() => { if (bootError) throw bootError; return checkpoint.open.mock.calls.length; }).toBe(1);
+  const handlers = installed();
+  expect(handlers).toHaveLength(1);
+  const interrupted = handlers[0]();
+  await new Promise(resolve => setTimeout(resolve, 50));
+  expect(process.exit).not.toHaveBeenCalled();
+  acquired.resolve(session);
+  await interrupted; await bootSettled;
+  expect(session.close).toHaveBeenCalledTimes(1);
+  expect(vi.mocked(process.exit).mock.calls).toEqual([[0]]);
 });

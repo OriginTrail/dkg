@@ -18,6 +18,8 @@ describe('daemon native bootstrap eligibility', () => {
     // Exercise the actual startup claim before native eligibility, including shutdown ownership.
     await daemonRuntimeState.claim(process.pid, { hardTimeoutMs: 180000 });
     expect(await checkDaemonCheckpointEligibility(dir, { nodeRole: 'edge' })).toBeUndefined();
+    // A stop whose supervisor was already gone leaves this behind; the next start is still a fresh one.
+    await writeFile(join(dir, 'stop-request'), '42');
     expect(await checkDaemonCheckpointEligibility(dir, { nodeRole: 'edge', publicSnapshotBootstrap: spec })).toBe('fresh');
     await writeFile(join(dir, 'community.db'), 'preserved');
     await expect(checkDaemonCheckpointEligibility(dir, { nodeRole: 'edge', publicSnapshotBootstrap: spec })).rejects.toThrow('initialized');

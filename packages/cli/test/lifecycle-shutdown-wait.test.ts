@@ -1,13 +1,16 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { Command } from 'commander';
+import { describe, expect, it, vi } from 'vitest';
 import { stopDaemonIfRunning } from '../src/cli-helpers.js';
-import { executeStopCommand } from '../src/commands/lifecycle.js';
+import { executeStopCommand, registerLifecycleCommands } from '../src/commands/lifecycle.js';
 import {
   createDaemonShutdownCoordinator,
   daemonRuntimeState,
+  daemonShutdownCoordinator,
   waitForDaemonExit,
+  type DaemonShutdownResult,
 } from '../src/daemon/shutdown-wait.js';
 import { resolveShutdownPolicy } from '../src/daemon/shutdown-policy.js';
 
@@ -26,6 +29,96 @@ function simulatedExitWait(exitAfterMs: number | null): {
     }),
   };
 }
+
+/** A home of a running daemon (this process), with an API port only when `apiPort` is given. */
+async function withDaemonHome(apiPort: string | undefined, run: (home: string) => Promise<void>): Promise<void> {
+  const home = await mkdtemp(join(tmpdir(), 'dkg-stop-command-'));
+  vi.stubEnv('DKG_HOME', home);
+  vi.stubEnv('DKG_API_PORT', undefined);
+  try {
+    await writeFile(join(home, 'daemon.pid'), String(process.pid));
+    if (apiPort !== undefined) await writeFile(join(home, 'api.port'), apiPort);
+    await run(home);
+  } finally {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    await rm(home, { recursive: true, force: true });
+  }
+}
+
+describe('dkg stop while the API cannot take the request', () => {
+  const unreachable = Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } });
+  const bootstrapping = Object.assign(new Error('HTTP 503'), {
+    httpStatus: 503, responseBody: { ready: false, state: 'public-bootstrap-starting' },
+  });
+
+  function stopCommand(shutdownError: Error, signalled: DaemonShutdownResult) {
+    const stopViaSignal = vi.fn(async () => signalled);
+    const messages: string[] = [];
+    const command = executeStopCommand({
+      connectApi: async () => ({ shutdown: async () => { throw shutdownError; } }),
+      coordinator: {
+        stopViaApi: async (requestShutdown) => { await requestShutdown(); throw new Error('the request must have failed'); },
+        stopViaSignal,
+      },
+      log: (message) => messages.push(message),
+      error: (message) => messages.push(message),
+    });
+    return { command, stopViaSignal, messages };
+  }
+
+  it.each([
+    ['no API port yet, and DKG_API_PORT names one nothing listens on', undefined, unreachable],
+    ['a public bootstrap answers in place of the API', '9200', bootstrapping],
+  ])('signals the worker: %s', async (_label, apiPort, error) => {
+    await withDaemonHome(apiPort, async () => {
+      const stopped = stopCommand(error, { status: 'stopped', pid: 42 });
+      await expect(stopped.command).resolves.toBe(true);
+      expect(stopped.stopViaSignal).toHaveBeenCalledTimes(1);
+      expect(stopped.messages.at(-1)).toBe('Stopped.');
+    });
+  });
+
+  it.each([
+    ['a rejected token', undefined, Object.assign(new Error('Unauthorized'), { httpStatus: 401 })],
+    ['an overloaded API', '9200', Object.assign(new Error('Too many requests in flight'), { httpStatus: 503 })],
+    ['an API port of this home that does not answer', '9200', unreachable],
+  ])('does not signal the worker over %s', async (_label, apiPort, error) => {
+    await withDaemonHome(apiPort, async () => {
+      const refused = stopCommand(error, { status: 'stopped', pid: 42 });
+      await expect(refused.command).rejects.toBe(error);
+      expect(refused.stopViaSignal).not.toHaveBeenCalled();
+    });
+  });
+
+  it('reports the failed request when no daemon runs', async () => {
+    await withDaemonHome(undefined, async () => {
+      const notRunning = stopCommand(unreachable, { status: 'not-running', pid: null });
+      await expect(notRunning.command).rejects.toBe(unreachable);
+      expect(notRunning.messages).toEqual([]);
+    });
+  });
+
+  it.each([
+    ['exits 1 and says the node still runs after a timeout', { status: 'timed-out', pid: 42, timeoutMs: 1_250 }, [1],
+      'Daemon is still running after the configured shutdown deadline (1250ms).'],
+    ['exits 0 once the node stopped', { status: 'stopped', pid: 42 }, [], undefined],
+  ] as const)('%s', async (_label, result, exitCodes, message) => {
+    await withDaemonHome(undefined, async () => {
+      vi.spyOn(daemonShutdownCoordinator, 'stopViaSignal').mockResolvedValue(result);
+      vi.spyOn(console, 'log').mockImplementation(() => {});
+      const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+      const program = new Command();
+      registerLifecycleCommands(program);
+
+      await program.parseAsync(['node', 'dkg', 'stop']);
+
+      expect(exit.mock.calls.flat()).toEqual(exitCodes);
+      expect(error.mock.calls.flat()).toEqual(message === undefined ? [] : [message]);
+    });
+  });
+});
 
 describe('lifecycle command shutdown waits', () => {
   it('lets dkg stop complete after a simulated 30s drain under the captured 60s policy', async () => {
@@ -80,6 +173,7 @@ describe('lifecycle command shutdown waits', () => {
         resolveWaitTimeoutMs: async () => 61_000,
         release: async () => {},
       },
+      stopRequest: { write: async () => {}, clear: async () => {} },
       isRunning: () => true,
       kill: (_pid, signal) => { signals.push(signal); },
       waitForExit: simulation.wait,
@@ -103,6 +197,7 @@ describe('lifecycle command shutdown waits', () => {
         resolveWaitTimeoutMs: async () => 1_250,
         release: async () => {},
       },
+      stopRequest: { write: async () => {}, clear: async () => {} },
       isRunning: () => true,
       kill: () => {},
       waitForExit: simulation.wait,
@@ -127,6 +222,7 @@ describe('lifecycle command shutdown waits', () => {
         resolveWaitTimeoutMs: async () => 61_000,
         release: async () => {},
       },
+      stopRequest: { write: async () => {}, clear: async () => {} },
       isRunning: () => true,
       kill: () => {},
       waitForExit: async () => { waitCalls += 1; return true; },
@@ -152,6 +248,7 @@ describe('lifecycle command shutdown waits', () => {
         resolveWaitTimeoutMs: async () => 1_250,
         release: async () => {},
       },
+      stopRequest: { write: async () => {}, clear: async () => {} },
       isRunning: () => true,
       kill: () => {},
       waitForExit: async (pid) => {

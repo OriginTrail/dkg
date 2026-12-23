@@ -134,6 +134,7 @@ describe('daemon lifecycle shutdown wait', () => {
         resolveWaitTimeoutMs: async () => 1_000,
         release: async () => { throw cleanupError; },
       },
+      stopRequest: { write: async () => {}, clear: async () => {} },
       isRunning: () => true,
       kill: () => {},
       waitForExit: async () => true,
@@ -158,12 +159,35 @@ describe('daemon lifecycle shutdown wait', () => {
         resolveWaitTimeoutMs: async () => 1_000,
         release: async () => {},
       },
+      stopRequest: { write: async () => {}, clear: async () => {} },
       isRunning: () => true,
       kill: () => { throw Object.assign(new Error(code), { code }); },
       waitForExit: async () => true,
     });
     await expect(signalRace('ESRCH').stopViaSignal()).resolves.toMatchObject({ status: 'stopped' });
     await expect(signalRace('EACCES').stopViaSignal()).rejects.toMatchObject({ code: 'EACCES' });
+  });
+
+  it('tells the supervisor before it signals the worker, and takes that back when the signal was refused', async () => {
+    const stop = async (options: { killCode?: string; writeCode?: string }) => {
+      const steps: string[] = [];
+      const fail = (code: string) => { throw Object.assign(new Error(code), { code }); };
+      const outcome = await createDaemonShutdownCoordinator({
+        runtimeState: { readPid: async () => 42, resolveWaitTimeoutMs: async () => 1_000, release: async () => {} },
+        stopRequest: {
+          write: async (pid) => { steps.push(`request ${pid}`); if (options.writeCode) fail(options.writeCode); },
+          clear: async () => { steps.push('clear'); },
+        },
+        isRunning: () => true,
+        kill: (pid, signal) => { steps.push(`${signal} ${pid}`); if (options.killCode) fail(options.killCode); },
+        waitForExit: async () => true,
+      }).stopViaSignal().then((result) => result.status, (error) => error.code);
+      return { outcome, steps };
+    };
+    await expect(stop({})).resolves.toEqual({ outcome: 'stopped', steps: ['request 42', 'SIGTERM 42'] });
+    await expect(stop({ killCode: 'ESRCH' })).resolves.toEqual({ outcome: 'stopped', steps: ['request 42', 'SIGTERM 42'] });
+    await expect(stop({ killCode: 'EPERM' })).resolves.toEqual({ outcome: 'EPERM', steps: ['request 42', 'SIGTERM 42', 'clear'] });
+    await expect(stop({ writeCode: 'ENOSPC' })).resolves.toEqual({ outcome: 'stopped', steps: ['request 42', 'SIGTERM 42'] });
   });
 
   it('uses the worker-captured policy when the later command environment differs', async () => {

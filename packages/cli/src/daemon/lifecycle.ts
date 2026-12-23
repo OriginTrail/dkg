@@ -896,6 +896,17 @@ export async function validateStartupGenesis(
 export async function runDaemon(foreground: boolean): Promise<void> {
   await ensureDkgDir();
   const shutdownPolicy = resolveShutdownPolicy(process.env.DKG_SHUTDOWN_HARD_TIMEOUT_MS);
+  // The graceful shutdown handlers exist only once the boot is complete. A worker that a stop signal
+  // kills before that looks like a crash to its supervisor, which starts another, so end it with 0.
+  const stopWhileBooting = (): void => {
+    void removeOwnedDaemonRuntimeState().catch(() => {}).finally(() => process.exit(0));
+  };
+  const releaseStopSignals = (): void => {
+    process.removeListener('SIGINT', stopWhileBooting);
+    process.removeListener('SIGTERM', stopWhileBooting);
+  };
+  process.on('SIGINT', stopWhileBooting);
+  process.on('SIGTERM', stopWhileBooting);
   try {
     const config = await loadConfig();
     configureKaPublishLifecycleDebugLogging(config);
@@ -904,10 +915,12 @@ export async function runDaemon(foreground: boolean): Promise<void> {
     // Claim PID + shutdown policy together so lifecycle commands never have
     // to coordinate independent ownership files.
     await daemonRuntimeState.claim(process.pid, shutdownPolicy);
-    await runDaemonInner(foreground, config, startedAt, shutdownPolicy);
+    await runDaemonInner(foreground, config, startedAt, shutdownPolicy, releaseStopSignals);
   } catch (err) {
     await removeOwnedDaemonRuntimeState().catch(() => {});
     throw err;
+  } finally {
+    releaseStopSignals();
   }
 }
 
@@ -1144,6 +1157,8 @@ export async function runDaemonInner(
   config: Awaited<ReturnType<typeof loadConfig>>,
   startedAt: number,
   shutdownPolicy: ShutdownPolicy,
+  /** Drops the caller's own handling of stop signals, once this boot handles them itself. */
+  releaseStopSignals: () => void = () => {},
 ): Promise<void> {
   let cleanupOwnedStartupResources: ((error: unknown) => Promise<void>) | undefined;
   try {
@@ -1153,6 +1168,7 @@ export async function runDaemonInner(
       startedAt,
       (cleanup) => { cleanupOwnedStartupResources = cleanup; },
       shutdownPolicy,
+      releaseStopSignals,
     );
   } catch (error) {
     await cleanupOwnedStartupResources?.(error);
@@ -1166,6 +1182,7 @@ async function runDaemonInnerWithStartupOwnership(
   startedAt: number,
   registerStartupFailureCleanup: (cleanup: (error: unknown) => Promise<void>) => void,
   shutdownPolicy: ShutdownPolicy,
+  releaseStopSignals: () => void,
 ): Promise<void> {
   // Snapshot peers supply authority-bearing state. Validate explicit operator
   // trust before allocating startup resources; it always wins. Without it an
@@ -2123,8 +2140,11 @@ async function runDaemonInnerWithStartupOwnership(
   let checkpointAgent: DKGAgent | undefined;
   if (checkpointMode) {
     checkpointStartup = new PublicCheckpointStartup(async () => {
-      try { await cleanupStartup(); } finally { process.exit(1); }
+      // Only a stop signal interrupts it, so this is a clean stop: any other code would restart the worker.
+      try { await cleanupStartup(); } finally { process.exit(0); }
     });
+    // It closes its session on a stop signal before the worker ends, so nothing else may end it first.
+    releaseStopSignals();
     log(`[bootstrap] ${checkpointMode === 'fresh' ? 'Preparing verified public data' : 'Opening retained native journal'}`);
     checkpointAgent = await checkpointStartup.open(agentConfig, config.publicSnapshotBootstrap!, checkpointMode,
       config.apiPort, config.apiHost, writeApiPort);
@@ -3618,6 +3638,7 @@ async function runDaemonInnerWithStartupOwnership(
         marketplaceSeller: marketplaceSeller?.seller,
         emitMemoryGraphChanged,
         emitNotification,
+        requestShutdown: () => { void shutdown(0); },
       });
     } catch (err: any) {
       // Single top-level error→HTTP mapping (in http-utils.ts

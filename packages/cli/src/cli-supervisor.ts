@@ -6,6 +6,7 @@ import {
 } from './config.js';
 import { DAEMON_EXIT_CODE_RESTART } from './daemon/manifest.js';
 import { decodeForcedExitCode } from './daemon/shutdown.js';
+import { clearStopRequest, takeStopRequest } from './daemon/stop-request.js';
 import {
   isLivenessProbeEnabled,
   startLivenessWatcher,
@@ -53,7 +54,7 @@ const CRASH_RESTART_DELAY_MS = 1_000;
  * loop and is what the supervisor logs, so the two cannot disagree.
  */
 type WorkerExitDecision =
-  | { readonly reason: 'asked-to-stop' | 'clean-stop'; readonly next: 'stop'; readonly exitCode: number }
+  | { readonly reason: 'asked-to-stop' | 'stop-requested' | 'clean-stop'; readonly next: 'stop'; readonly exitCode: number }
   | { readonly reason: 'gave-up'; readonly next: 'stop'; readonly exitCode: number; readonly crashes: number }
   | { readonly reason: 'restart-requested'; readonly next: 'restart'; readonly crashes: 0; readonly delayMs: number }
   | {
@@ -72,12 +73,14 @@ type WorkerExitDecision =
  * service manager sees a failure.
  */
 function decideWorkerExit(
-  { code, uptimeMs }: { code: number | null; uptimeMs: number },
+  { code, uptimeMs, stopRequested }: { code: number | null; uptimeMs: number; stopRequested?: boolean },
   crashes: number,
   options: { stopping?: boolean } = {},
 ): WorkerExitDecision {
   const { originalExitCode } = decodeForcedExitCode(code);
   if (options.stopping) return { reason: 'asked-to-stop', next: 'stop', exitCode: originalExitCode ?? 0 };
+  // Whatever the worker's own code: to a service manager, a stop that was asked for is not a failure.
+  if (stopRequested) return { reason: 'stop-requested', next: 'stop', exitCode: 0 };
   if (originalExitCode === DAEMON_EXIT_CODE_RESTART) {
     return { reason: 'restart-requested', next: 'restart', crashes: 0, delayMs: REQUESTED_RESTART_DELAY_MS };
   }
@@ -94,6 +97,8 @@ function describeNext(decision: WorkerExitDecision): string {
   switch (decision.reason) {
     case 'asked-to-stop':
       return 'the supervisor was asked to stop';
+    case 'stop-requested':
+      return 'the node was asked to stop, the supervisor stops too';
     case 'clean-stop':
       return 'clean stop, the supervisor stops too';
     case 'restart-requested':
@@ -284,6 +289,8 @@ interface WorkerIterationResult {
   originalExitCode: number | null;
   /** How long the worker ran, from its spawn to its exit. */
   uptimeMs: number;
+  /** A command such as `dkg stop` signalled this worker to end the node. */
+  stopRequested: boolean;
 }
 
 /**
@@ -309,6 +316,8 @@ async function runWorkerIteration(input: {
       + `${err?.message ?? String(err)}`,
     );
   });
+  // One that stays names an earlier worker, so it does not count for this one.
+  await clearStopRequest().catch(() => {});
   const child = dependencies.spawnWorker(input.childEnv);
   const startedAt = dependencies.now();
   input.onChild?.(child);
@@ -334,6 +343,7 @@ async function runWorkerIteration(input: {
       signal,
       ...decodeForcedExitCode(rawExitCode),
       uptimeMs: dependencies.now() - startedAt,
+      stopRequested: await takeStopRequest(child.pid),
     };
   } finally {
     stopWatcher?.();
@@ -371,7 +381,10 @@ async function runDaemonSupervisor(dependencies: Partial<SupervisorDependencies>
       spawnName: 'spawn',
       dependencies: { spawnWorker: spawnDetachedWorker, ...iterationDependencies },
     });
-    const decision = decideWorkerExit({ code: ended.rawExitCode, uptimeMs: ended.uptimeMs }, crashRestartCount);
+    const decision = decideWorkerExit(
+      { code: ended.rawExitCode, uptimeMs: ended.uptimeMs, stopRequested: ended.stopRequested },
+      crashRestartCount,
+    );
     await reportWorkerEnded(ended, decision);
 
     if (decision.next === 'stop') return decision.exitCode;
@@ -408,7 +421,7 @@ async function runForegroundSupervisor(
         dependencies: iterationDependencies,
       });
       const decision = decideWorkerExit(
-        { code: ended.rawExitCode, uptimeMs: ended.uptimeMs },
+        { code: ended.rawExitCode, uptimeMs: ended.uptimeMs, stopRequested: ended.stopRequested },
         crashRestartCount,
         { stopping: signalled },
       );

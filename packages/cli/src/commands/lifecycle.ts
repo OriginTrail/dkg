@@ -21,7 +21,7 @@ import {
 import yaml from 'js-yaml';
 import {
   loadConfig, saveConfig, configExists, configPath, exitOnStoreConfigErrors,
-  readPid, isProcessRunning, dkgDir, logPath, ensureDkgDir, removeApiPort,
+  readPid, readApiPort, isProcessRunning, dkgDir, logPath, ensureDkgDir, removeApiPort,
   apiPortPath,
   loadNetworkConfig, loadProjectConfig, resolveAutoUpdateConfig, resolveAutoUpdateSource, resolveChainConfig,
   releasesDir, activeSlot, swapSlot,
@@ -100,6 +100,7 @@ import {
   daemonShutdownCoordinator,
   reportDaemonShutdownResult,
   type DaemonShutdownCoordinator,
+  type DaemonShutdownResult,
 } from '../daemon/shutdown-wait.js';
 
 interface StopCommandDependencies {
@@ -116,15 +117,34 @@ const defaultStopCommandDependencies: StopCommandDependencies = {
   error: (message) => console.error(message),
 };
 
+/**
+ * Whether `error` says that this home's API is not up, rather than that it
+ * refused the request: the daemon has published no API port, or a public
+ * bootstrap still answers in place of the API. A port that is published but
+ * does not answer is not taken as proof.
+ */
+async function isApiNotUp(error: unknown): Promise<boolean> {
+  const { httpStatus, responseBody } = error as { httpStatus?: number; responseBody?: { state?: unknown } };
+  if (httpStatus === 503) return responseBody?.state === 'public-bootstrap-starting';
+  return isDaemonUnreachable(error) && await readApiPort() === null;
+}
+
 /** Executable boundary for the user-facing `dkg stop` lifecycle. */
 export async function executeStopCommand(
   dependencies: StopCommandDependencies = defaultStopCommandDependencies,
 ): Promise<boolean> {
-  const client = await dependencies.connectApi();
-  const result = await dependencies.coordinator.stopViaApi(async () => {
-    await client.shutdown();
-    dependencies.log('Daemon stopping...');
-  });
+  let result: DaemonShutdownResult;
+  try {
+    const client = await dependencies.connectApi();
+    result = await dependencies.coordinator.stopViaApi(async () => {
+      await client.shutdown();
+      dependencies.log('Daemon stopping...');
+    });
+  } catch (error) {
+    if (!await isApiNotUp(error)) throw error;
+    result = await dependencies.coordinator.stopViaSignal();
+    if (result.status === 'not-running') throw error;
+  }
   return reportDaemonShutdownResult(result, dependencies);
 }
 
@@ -401,7 +421,7 @@ program
   .description('Stop the DKG daemon')
   .action(async () => {
     try {
-      await executeStopCommand();
+      if (!await executeStopCommand()) process.exit(1);
     } catch (err) {
       console.error(toErrorMessage(err));
       process.exit(1);

@@ -15,6 +15,7 @@ import {
   resolveShutdownPolicy,
   type ShutdownPolicy,
 } from './shutdown-policy.js';
+import { clearStopRequest, writeStopRequest } from './stop-request.js';
 
 export const DAEMON_EXIT_POLL_INTERVAL_MS = 500;
 const DAEMON_SHUTDOWN_POLICY_STATE_FILE = 'shutdown-policy.json';
@@ -148,6 +149,7 @@ export interface DaemonShutdownCoordinator {
 
 interface DaemonShutdownCoordinatorIo {
   runtimeState: Pick<typeof daemonRuntimeState, 'readPid' | 'resolveWaitTimeoutMs' | 'release'>;
+  stopRequest: { write(pid: number): Promise<void>; clear(): Promise<void> };
   isRunning(pid: number): boolean;
   kill(pid: number, signal: NodeJS.Signals): void;
   waitForExit(pid: number, timeoutMs: number): Promise<boolean>;
@@ -155,6 +157,7 @@ interface DaemonShutdownCoordinatorIo {
 
 const defaultDaemonShutdownCoordinatorIo: DaemonShutdownCoordinatorIo = {
   runtimeState: daemonRuntimeState,
+  stopRequest: { write: writeStopRequest, clear: clearStopRequest },
   isRunning: isProcessRunning,
   kill: (pid, signal) => process.kill(pid, signal),
   waitForExit: (pid, timeoutMs) => waitForDaemonExit(pid, { timeoutMs }),
@@ -192,13 +195,19 @@ export function createDaemonShutdownCoordinator(
     async stopViaSignal() {
       const pid = await io.runtimeState.readPid();
       if (pid === null || !io.isRunning(pid)) return { status: 'not-running', pid };
+      // Before the signal, so that the supervisor finds it when the worker ends. Best effort: a full
+      // disk must not keep the node from stopping, and a worker that handles the signal exits with 0.
+      await io.stopRequest.write(pid).catch(() => {});
       try {
         io.kill(pid, 'SIGTERM');
       } catch (error) {
         const code = error && typeof error === 'object' && 'code' in error
           ? (error as NodeJS.ErrnoException).code
           : undefined;
-        if (code !== 'ESRCH') throw error;
+        if (code !== 'ESRCH') {
+          await io.stopRequest.clear().catch(() => {});
+          throw error;
+        }
       }
       return complete(pid);
     },
