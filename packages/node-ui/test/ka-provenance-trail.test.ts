@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 //
 // The provenance trail names who created, promoted and published an entity,
-// and when, only where a record says so. The records are written by the real
+// and when, only where a record says so. The events are written by the real
 // lifecycle writers and read through the node's scoped query engine, so a
 // query whose graphs or predicates no writer emits fails here.
 import React, { act } from 'react';
@@ -23,7 +23,6 @@ import {
   generateGraphKnowledgeAssetMetadata,
   generateSubGraphRegistration,
 } from '../../publisher/src/metadata.js';
-import { buildNamedKaVmLifecycleMutation } from '../../agent/src/internal/named-ka-vm-lifecycle-mutation.js';
 import { invalidateQueryCache } from '../src/ui/api.js';
 import { KADetailView, ProvenanceTrail } from '../src/ui/views/project/components.js';
 import { AgentsContext, type AgentsData } from '../src/ui/hooks/useAgents.js';
@@ -88,10 +87,17 @@ async function publish(ka: Ka = {}, entity = ENTITY) {
   const number = ka.number ?? 1n;
   const vmGraph = layerGraph(ka, MemoryLayer.VerifiableMemory);
   const txHash = '0x' + '11'.repeat(32);
-  await store.update(buildNamedKaVmLifecycleMutation({
-    contextGraphId, agentAddress, name: assertionName, subGraphName, publishedUal: ualOf(ka),
-    merkleRoot: 'cc'.repeat(32), packedKaId: (BigInt(agentAddress) << 96n) | number,
-  }).sparql);
+  // The lifecycle rows a publish replaces, as buildNamedKaVmLifecycleMutation in the agent package writes
+  // them. Written out here, because loading agent source would tie the UI's CI lane to that package.
+  const lifecycle = { subject: assertionLifecycleUri(contextGraphId, agentAddress, assertionName, subGraphName), graph: contextGraphMetaUri(contextGraphId) };
+  for (const [property, object] of [
+    ['memoryLayer', `"${MemoryLayer.VerifiableMemory}"`], ['state', '"published"'],
+    ['publishedUal', `"${ualOf(ka)}"`], ['assertionGraph', vmGraph],
+  ]) {
+    const predicate = `http://dkg.io/ontology/${property}`;
+    await store.deleteByPattern({ ...lifecycle, predicate });
+    await store.insert([{ ...lifecycle, predicate, object }]);
+  }
   await store.insert(generateGraphKnowledgeAssetMetadata({
     contextGraphId, ual: ualOf(ka), merkleRoot: new Uint8Array(32).fill(1), publisherPeerId: 'peer', accessPolicy: 'public', allowedPeers: [],
     timestamp: new Date(PUBLISHED), assertionVersion: 1, authorAddress: agentAddress, subGraphName, publicTripleCount: 2, privateTripleCount: 0, assertionGraph: vmGraph,
