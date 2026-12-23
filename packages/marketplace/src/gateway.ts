@@ -55,7 +55,7 @@
  * check counts at its request's most value, against the budget until the chain
  * shows its nonce used, and against its key until the epoch is made final,
  * when the key is charged that value if the request landed. A seller that
- * refuses or leaves unanswered so many calls in an epoch
+ * refuses or leaves unanswered more than so many calls in an epoch
  * (`MAX_UNSETTLED_PER_SELLER`) is out of routing for the rest of it, so its
  * calls hold no more. The activity lists these calls too, at their
  * most value, with why.
@@ -114,8 +114,9 @@ import {
 } from './wire.js';
 
 /**
- * The calls one seller may refuse or leave unanswered in an epoch before it is out of routing for the rest of it: at
- * least so many, and more where more than four run on a budget at once, as one outage may end them all.
+ * The calls one seller may refuse or leave unanswered in an epoch, before one more has it out of routing for the rest of
+ * it: at least as many as a gateway ever has at once, as one outage may end them all, and it may run fewer at once since.
+ * More where more than four run on a budget at once.
  */
 export const MAX_UNSETTLED_PER_SELLER = 32;
 const UNSETTLED_PER_PARALLEL_CALL = 8;
@@ -342,7 +343,8 @@ export class Gateway {
         this.deps.log?.('[marketplace] receipt digest migration deferred until reconciliation');
       }
     }
-    for (const r of this.ledger.openCalls()) this.unsettled(r);
+    // Not those that were on their way as the node stopped: their seller may well have answered.
+    for (const r of this.ledger.openCalls()) if (callOutcome(r) !== 'sent') this.unsettled(r);
   }
 
   /** The job: a tick now, then every `tickSeconds`. */
@@ -596,7 +598,7 @@ export class Gateway {
 
   private unsettled(r: HeldReceipt): void {
     const most = Math.max(MAX_UNSETTLED_PER_SELLER, UNSETTLED_PER_PARALLEL_CALL * this.turns.limits.parallelCalls);
-    if (this.ledger.unsettledBy(r) >= most) this.deps.router.failed(BigInt(r.seller), r.epoch);
+    if (this.ledger.unsettledBy(r) > most) this.deps.router.failed(BigInt(r.seller), r.epoch);
   }
 
   private async rowsOf(epoch: number): Promise<ReconciledRow[]> {

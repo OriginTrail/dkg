@@ -12,8 +12,8 @@
  *     place from the other keys meanwhile; and each answer says what the budget
  *     has left by then;
  *   - one lost answer keeps its reservation, through a restart, while the
- *     calls beside it settle, and a restart with many calls running leaves the
- *     seller in routing, with fewer at once after it too;
+ *     calls beside it settle, and a restart with as many calls running as there
+ *     can be leaves the seller in routing, with fewer at once after it too;
  *   - a seller whose quote does not say how many it runs gets one at a time,
  *     over every service, also while its quote for another service does; and a
  *     call whose seller changes while it waits is not sent to it as it was, nor
@@ -526,17 +526,44 @@ describe('a lost answer among calls at once', () => {
     expect(new Set(sent).size).toBe(sent.length);
   });
 
-  it('leaves the seller in routing when the node restarts with fewer at once than it had running', async () => {
-    await fixture.setUp(undefined, [MODEL, OTHER_MODEL]);
-    holdCalls();
-    const callers = await Promise.all(['a', 'b', 'c', 'd'].map((label) => fixture.callerWith(10n ** 30n, label)));
-    const running = callers.flatMap((c) => [CHAT, OTHER_CHAT].map((chat) => fixture.gateway.chatCompletion(c, chat)));
-    await onWire(8);
-    fixture.gatewayDeps.turns = { parallelCalls: 1 };
-    await fixture.restart();
-    const after = fixture.call();
-    await onWire(9);
-    expect(statuses(await letAllGo([after, ...running]))).toEqual(Array(9).fill(200));
+  describe('when a node with as many running as it can restarts with fewer at once', () => {
+    /** As many calls as a gateway ever runs, all at one seller. */
+    const allRunning = async () => {
+      const other = await fixture.callerWith(10n ** 30n);
+      const calls = [fixture.caller, other].flatMap((c) => [CHAT, OTHER_CHAT].flatMap((chat) => Array.from({ length: 8 }, () => fixture.gateway.chatCompletion(c, chat))));
+      await onWire(wire.length + 32);
+      return calls;
+    };
+    /** The node restarts with one call at once, all of `calls` still hold their most, and the seller gets the next one. */
+    const restartsWithOne = async (calls: number) => {
+      fixture.gatewayDeps.turns = { parallelCalls: 1 };
+      await fixture.restart();
+      const id = await subscriptionId();
+      expect(fixture.gateway.heldValue(id, 0) + fixture.gateway.heldValue(id, 1)).toBe(BigInt(calls) * MOST);
+      const before = wire.length;
+      const after = fixture.call();
+      await onWire(before + 1);
+      expect(statuses(await letAllGo([after]))).toEqual([200]);
+    };
+    beforeEach(async () => {
+      await fixture.setUp(undefined, [MODEL, OTHER_MODEL], { turns: { parallelCalls: 16 }, seller: { parallelCalls: 16 } });
+      holdCalls();
+    });
+
+    it('the seller stays in routing, however often that ended its calls', async () => {
+      const running = await allRunning();
+      await fixture.restart();
+      running.push(...await allRunning());
+      await restartsWithOne(64);
+      await letAllGo(running);
+    });
+
+    it('the seller stays in routing, though none of them was answered', async () => {
+      const running = await allRunning();
+      for (const call of wire) call.lose();
+      expect(codes(await Promise.all(running))).toEqual(Array(32).fill('seller_unreachable'));
+      await restartsWithOne(32);
+    });
   });
 });
 

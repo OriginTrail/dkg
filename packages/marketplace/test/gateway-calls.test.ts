@@ -414,12 +414,12 @@ describe('calls that hold their bound (re-review)', () => {
     const subscriptionId = subscriptionIdOf(NODE.address, epoch);
     // Refused for good: it is demoted, but alone it is still tried.
     tamper = () => ({ ok: false, code: 'UnitsTooFew', retry: false });
-    for (let i = 0; i < MAX_UNSETTLED_PER_SELLER; i++) expect((await call()).status).toBe(502);
+    for (let i = 0; i <= MAX_UNSETTLED_PER_SELLER; i++) expect((await call()).status).toBe(502);
     expect(await call()).toMatchObject({ status: 503, body: { error: { code: 'no_seller' } } });
-    expect(gateway.heldValue(subscriptionId, 0)).toBe(BigInt(MAX_UNSETTLED_PER_SELLER) * MOST);
+    expect(gateway.heldValue(subscriptionId, 0)).toBe(BigInt(MAX_UNSETTLED_PER_SELLER + 1) * MOST);
     // The held value has its calls: each at its most value, with why.
     const { calls } = await gateway.activity();
-    expect(calls).toHaveLength(MAX_UNSETTLED_PER_SELLER);
+    expect(calls).toHaveLength(MAX_UNSETTLED_PER_SELLER + 1);
     expect(calls[0]).toMatchObject({ state: 'held', units: Number(MOST / PRICE), value: String(MOST), problem: 'UnitsTooFew', keyId: caller.key.keyId });
     // A restarted node, with a router of its own, leaves the seller out too.
     await restart(true);
@@ -500,11 +500,11 @@ describe('an answer that is not one', () => {
     tamper = () => null as unknown as ServeResponse;
     // The seller stays reachable, so only the bound takes it out of routing.
     vi.spyOn(deps.router, 'unreachable').mockImplementation(() => {});
-    for (let i = 0; i < MAX_UNSETTLED_PER_SELLER; i++) {
+    for (let i = 0; i <= MAX_UNSETTLED_PER_SELLER; i++) {
       expect(await call()).toMatchObject({ status: 503, body: { error: { code: 'seller_unreachable' } } });
     }
     expect(await call()).toMatchObject({ status: 503, body: { error: { code: 'no_seller' } } });
-    expect(gateway.heldValue(subscriptionIdOf(NODE.address, epoch), 0)).toBe(BigInt(MAX_UNSETTLED_PER_SELLER) * MOST);
+    expect(gateway.heldValue(subscriptionIdOf(NODE.address, epoch), 0)).toBe(BigInt(MAX_UNSETTLED_PER_SELLER + 1) * MOST);
     expect((await gateway.activity()).calls[0]).toMatchObject({ state: 'held', problem: 'unanswered', value: String(MOST) });
   });
 
