@@ -60,6 +60,7 @@ import { combineConnectionGaters, type SyncConnectionGater } from './connection-
 import { parseCircuitRelayPeerIds } from './relay-path.js';
 import { isPublicLikeAddress, isPublicOrCircuitAddress } from './network/address-policy.js';
 import type { ConfiguredRelayTarget } from './network/relay-target.js';
+import { startPeerAddressRenewal } from './peer-address-renewal.js';
 
 export {
   isLocalOrInternalHostname,
@@ -327,7 +328,6 @@ export function buildKadDHTOptions(
     ? { protocol, querySelfInterval }
     : { protocol };
 }
-
 
 interface RelayTarget {
   peerId: ReturnType<typeof peerIdFromString>;
@@ -981,9 +981,8 @@ export class DKGNode {
     // `@libp2p/peer-store`; if upstream adds a third knob we want to
     // expose, the `buildPeerStoreOverrides` return type is the single
     // place to extend. Codex review of PR #698 caught the prior loose
-    // typing; round 2 then asked for a wiring test, which lives in
-    // `core/test/libp2p-tunables-wiring.test.ts` against the same
-    // helper.
+    // typing; its wiring test, against the same helper, lives in
+    // `core/test/libp2p-tunables-wiring.test.ts`.
     const peerStoreOverrides = buildPeerStoreOverrides(this.config);
 
     this.node = await createLibp2p<DKGServices>({
@@ -1037,6 +1036,7 @@ export class DKGNode {
     if (services.relay) repairRelayReservationTimers(this.node.services.relay);
 
     this.setupConnectionObservability();
+    if (this.config.nodeRole === 'core') startPeerAddressRenewal(this.node, startStopAbortController.signal, peerStoreOverrides?.maxAddressAge);
 
     // Connect to relay peers and tag them as keep-alive so libp2p's
     // connection manager maintains the connection and auto-redials.

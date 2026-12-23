@@ -1,5 +1,6 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import type { Stream } from '@libp2p/interface';
+import { peerIdFromString } from '@libp2p/peer-id';
 import { multiaddr } from '@multiformats/multiaddr';
 import { DKGNode } from '../src/node.js';
 import { LibP2PNetwork } from '../src/network/libp2p-network.js';
@@ -18,6 +19,7 @@ describe('LibP2PNetwork', () => {
   const nodes: DKGNode[] = [];
 
   afterEach(async () => {
+    vi.useRealTimers();
     for (const n of nodes) {
       await n.stop();
     }
@@ -148,6 +150,42 @@ describe('LibP2PNetwork', () => {
     const stream = await netA.dialProtocol(b.peerId, protocol);
     expect(stream).toBeDefined();
     await stream.close();
+  }, 15000);
+
+  it('addKnownAddresses makes an address usable again after it expired', async () => {
+    const a = spawn();
+    const b = spawn();
+    const netA = new LibP2PNetwork(a);
+    await netA.start();
+    await b.start();
+    const { peerStore } = a.libp2p;
+    const bId = peerIdFromString(b.peerId);
+    const known = async () => [...new Set((await peerStore.get(bId)).addresses
+      .map((address) => address.multiaddr.toString()))].sort();
+    const current = b.multiaddrs.map((address) => address.split('/p2p/')[0]!);
+    const later = '/ip4/127.0.0.1/tcp/9';
+    const minutes = (count: number) => vi.setSystemTime(Date.now() + count * 60_000);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    await peerStore.merge(bId, { tags: { 'keep-alive-test': { value: 1 } }, protocols: ['/test/1'] });
+
+    // Supplied again while it is still current, an address takes one write.
+    const merge = vi.spyOn(peerStore, 'merge');
+    await netA.addKnownAddresses(b.peerId, b.multiaddrs);
+    minutes(30);
+    await netA.addKnownAddresses(b.peerId, b.multiaddrs);
+    expect(merge).toHaveBeenCalledTimes(2);
+    await netA.addKnownAddresses(b.peerId, [later]);
+    expect(await known()).toEqual([...current, later].sort());
+    minutes(31);
+    expect(await known()).toEqual([later]);
+
+    await netA.addKnownAddresses(b.peerId, b.multiaddrs);
+
+    expect(await known()).toEqual([...current, later].sort());
+    const peer = await peerStore.get(bId);
+    expect([...peer.tags.keys()]).toEqual(['keep-alive-test']);
+    expect(peer.protocols).toEqual(['/test/1']);
+    await expect(a.libp2p.dial(bId)).resolves.toBeDefined();
   }, 15000);
 
   it('addKnownAddresses with empty array is a no-op', async () => {
