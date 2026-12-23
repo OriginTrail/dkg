@@ -921,6 +921,31 @@ describe('published snapshot cleanup: bounded by the version a publication confi
     expect(write).not.toHaveBeenCalled();
   });
 
+  it.each(['tentative', 'conflicting', 'tentative-conflict'])('checks a %s canonical record before stamping the selected graph', async mode => {
+    const f = await fixture();
+    const meta = 'urn:test:confirmed-destination';
+    const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: scope,
+      shareOperationId: 'share-v1', targetMetaGraphUri: meta };
+    await recordConfirmed(f, 1, meta);
+    const canonical = generateGraphKnowledgeAssetMetadata({
+      contextGraphId: CG, ual: UAL, assertionVersion: '1', assertionGraph: VM, publisherPeerId: 'publisher',
+      merkleRoot: new Uint8Array(32).fill(mode === 'tentative' ? 0xa1 : 0xb2),
+      timestamp: new Date(0), publicTripleCount: 1, privateTripleCount: 0,
+    }, mode !== 'conflicting' ? { status: 'tentative' } : { status: 'confirmed', confirmation: {
+      kind: 'transaction', provenance: { batchId: 61n, txHash: `0x${'11'.repeat(32)}` },
+    } });
+    await f.store.insert(canonical.map(q => ({ ...q, graph: contextGraphMetaUri(CG) })));
+    const write = vi.fn(async () => {});
+    const result = f.publisher.stampQueuedPublication(target, confirmedRoot, undefined, write);
+    if (mode === 'tentative') {
+      await result;
+      expect(write).toHaveBeenCalledOnce();
+    } else {
+      await expect(result).rejects.toThrow(/conflict|cannot verify/i);
+      expect(write).not.toHaveBeenCalled();
+    }
+  });
+
   it.each(['canonical', 'selected'])('excludes a %s writer until a custom-graph lifecycle write finishes', async graph => {
     const f = await fixture();
     const meta = 'urn:test:locked-metadata';

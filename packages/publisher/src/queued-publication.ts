@@ -3,7 +3,7 @@ import { resolveWithinAbort, ASSERTION_SEAL_PREDICATES, type AssertionSeal, cont
 import { tryWithKeyedLocks, withKeyedLocks, swmKaWriteLockKey } from './keyed-lock.js';
 import { assertionLifecycleWriteLockKey } from './store-write-locks.js';
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
-import { VM_CURRENT_ASSERTION_PRED, WM_CURRENT_ASSERTION_PRED, SWM_CURRENT_ASSERTION_PRED, RESERVED_UAL_PRED, readConfirmedGraphKnowledgeAssetMetadataEnvelope, toHex } from './metadata.js';
+import { VM_CURRENT_ASSERTION_PRED, WM_CURRENT_ASSERTION_PRED, SWM_CURRENT_ASSERTION_PRED, RESERVED_UAL_PRED, readGraphKnowledgeAssetMetadataEnvelope, toHex } from './metadata.js';
 import { withMaterializationLocks } from './materialization-lock-group.js';
 import { SWM_SHARE_COMPLETE_PRED } from './shared-memory-author-seal.js';
 import { workspaceHeadIncludesShareOperationId } from './workspace-operation-equivalence.js';
@@ -97,7 +97,7 @@ function queuedStamp(
   target: QueuedPublicationTarget,
   current: { root: string; prior?: string; newerRoot?: string; newerVersion?: bigint; newerShare: boolean; headVersion?: string },
   value: (predicate: string) => string | undefined, retirementOnly = false,
-): { preserve: boolean; archive?: boolean; stagedSuccessor?: boolean; inherited?: { wm?: string; swm?: string } } | undefined {
+): { preserve: boolean; archive?: boolean; requireArchive?: boolean; stagedSuccessor?: boolean; inherited?: { wm?: string; swm?: string } } | undefined {
   const { root, prior, newerRoot, newerVersion, newerShare, headVersion } = current;
   const bare = (hex?: string) => hex?.replace(/^0x/i, '').toLowerCase();
   const vm = bare(value(VM_CURRENT_ASSERTION_PRED));
@@ -132,11 +132,16 @@ function queuedStamp(
   const pending = layer === MemoryLayer.SharedWorkingMemory && (wm ?? vm) === bare(root);
   // Interrupted retirement can leave the old seal after the pointers have
   // converged. Still require the exact operation, workspace head and seal.
-  const retry = layer === MemoryLayer.VerifiableMemory && vm === newerRoot
+  // The ordered writer replaces VM before deleting and reinserting the
+  // layer. A missing layer is repairable only with the archived signed seal.
+  const interrupted = layer === undefined && vm === newerRoot && !!newerRoot
+    && reserved === target.graphScope.ual && wm === bare(root) && swm === bare(root);
+  const retry = (layer === MemoryLayer.VerifiableMemory || interrupted) && vm === newerRoot
     && (wm === undefined || wm === bare(root));
   const direct = (pending || retry) && headVersion !== undefined && BigInt(headVersion) === newerVersion
     && value('http://dkg.io/ontology/shareOperationId') === target.shareOperationId
     && ((swm ?? vm) === bare(root) || (retry && swm === undefined && wm === undefined));
+  if (direct && interrupted) return { preserve: false, archive: true, requireArchive: true };
   if (retirementOnly && (!direct || (!reserved && !published))) {
     // A working draft excludes seal retirement. A newer durable confirmation
     // still owns VM for this exact name, even if the old tail never stamped it.
@@ -162,7 +167,7 @@ export function withCurrentConfirmation(
   const canonical = contextGraphMetaUri(contextGraphId);
   const destination = target.targetMetaGraphUri ?? canonical;
   const read = (targetMetaGraphUri: string) => preflight(recovery, () =>
-    readConfirmedGraphKnowledgeAssetMetadataEnvelope(store, { contextGraphId, ual, targetMetaGraphUri }));
+    readGraphKnowledgeAssetMetadataEnvelope(store, { contextGraphId, ual, targetMetaGraphUri }));
   // Sync can copy a create into canonical VM, where direct updates advance
   // independently. Hold both confirmations stable through the named write.
   const check = async () => {
@@ -171,6 +176,11 @@ export function withCurrentConfirmation(
       const live = await read(canonical);
       if (live.state === 'invalid' || (live.state === 'confirmed' && live.envelope.subGraphName !== subGraphName)) {
         throw new Error('Cannot verify canonical publication before updating its lifecycle');
+      }
+      if (live.state === 'tentative' && (result.state !== 'confirmed'
+        || live.envelope.subGraphName !== subGraphName || live.envelope.assertionVersion !== result.envelope.assertionVersion
+        || toHex(live.envelope.merkleRoot) !== toHex(result.envelope.merkleRoot))) {
+        throw new Error('Conflicting tentative record for the queued publication');
       }
       if (live.state === 'confirmed' && result.state === 'confirmed') {
         const a = live.envelope, b = result.envelope;
@@ -222,9 +232,16 @@ interface SealRecord { seal: AssertionSeal; subject: string; quads: Quad[] }
  * the exact archived seal. A complete active record always takes priority. */
 export async function retirementSeal(
   store: TripleStore, target: QueuedPublicationTarget, root: string, subject: string, archived: string,
-  candidates: SealRecord[], partial: boolean,
+  candidates: SealRecord[], partial: boolean, requireArchive = false,
 ): Promise<SealRecord | 'archived-only' | undefined> {
   const current = candidates.find(c => c.subject === subject);
+  if (requireArchive) {
+    const copy = candidates.find(c => c.subject === archived);
+    if (!copy || !current || !Object.values(ASSERTION_SEAL_PREDICATES).every(predicate =>
+      copy.quads.find(q => q.predicate === predicate)?.object === current.quads.find(q => q.predicate === predicate)?.object)) {
+      throw new Error('Cannot repair an interrupted layer without the matching archived seal');
+    }
+  }
   const record = current ?? (partial ? candidates.find(c => c.subject === archived) : undefined);
   if (!record || record.seal.kaUal !== target.graphScope.ual
     || String(record.seal.assertionVersion) !== String(target.graphScope.assertionVersion)

@@ -248,7 +248,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
     expect(vmRows.bindings.map((row) => row['name'])).toContain('"Queued Async VM"');
   }, 60_000);
 
-  it.each(['catalog journal refusal', 'same-content policy update', 'later sweep', 'lost VM content'])('recovers a real confirmed queued transaction after %s without another submission', async scenario => {
+  it.each(['catalog journal refusal', 'same-content policy update', 'later sweep', 'later transaction in the same block', 'lost VM content'])('recovers a real confirmed queued transaction after %s without another submission', async scenario => {
     const update = scenario !== 'catalog journal refusal';
     const dataDir = await mkdtemp(join(tmpdir(), 'dkg-confirmed-catalog-obligation-'));
     const publicSnapshotStore = new FileWorkspacePublicSnapshotStore(join(dataDir, 'snapshots'), undefined,
@@ -373,6 +373,20 @@ describe('rootless graph-scoped KA lifecycle', () => {
         const content = () => agent.store.query(`ASK { GRAPH <${graph}> {
           <urn:confirmed:catalog> <http://schema.org/name> "Confirmed" } }`);
         const later = { blockNumber: Number(canonical.receipt.blockNumber) + 5, txIndex: 0 };
+        if (scenario === 'later transaction in the same block') {
+          // A higher index within the same block is a later transaction,
+          // not a sweep. Even a current pinned view cannot reorder it.
+          const sameBlock = { blockNumber: Number(canonical.receipt.blockNumber), txIndex: 999 };
+          await writeMaterializedVersion(agent.store, contextGraphMetaUri(CG_ID), request.kaUal!, sameBlock);
+          // Receipt recovery can finish without rewriting newer local evidence.
+          expect(await publisher.recover()).toBe(1);
+          expect(await metadata()).toEqual(initial);
+          expect(await policy()).toMatchObject({ bindings: [{ policy: '"ownerOnly"' }] });
+          expect(await readMaterializedVersion(agent.store, contextGraphMetaUri(CG_ID), request.kaUal!)).toEqual(sameBlock);
+          expect(execute).toHaveBeenCalledOnce();
+          expect(host.chain.updateKnowledgeCollectionV10).toHaveBeenCalledOnce();
+          return;
+        }
         if (scenario === 'later sweep') {
           await writeMaterializedVersion(agent.store, contextGraphMetaUri(CG_ID), request.kaUal!, later);
           // A recovery pinned below the sweep cannot attest that public v2

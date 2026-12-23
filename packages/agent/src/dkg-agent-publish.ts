@@ -3423,7 +3423,8 @@ export class PublishMethods extends DKGAgentBase {
       && assertionVersion <= BigInt(persistedAssertionVersion)) {
       const occupied = await this.store.query(
         `ASK { GRAPH ?g { <${assertSafeIri(kaUal)}> <http://dkg.io/ontology/status> "confirmed" ;
-          <http://dkg.io/ontology/assertionVersion> ?version . FILTER (STR(?version) = "${assertionVersion}") } }`);
+          <http://dkg.io/ontology/assertionVersion> ?version . FILTER (STR(?version) = "${assertionVersion}") } }`,
+        { source: 'agent.publish.finalize.confirmedPartition' });
       if (occupied.type !== 'boolean' || occupied.value) {
         throw Object.assign(new Error('Cannot reuse a confirmed assertion partition. Retry after VM synchronization.'),
           { code: 'KA_VM_CONFIRMATION_PENDING', retryable: true });

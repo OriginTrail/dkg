@@ -6328,7 +6328,7 @@ export class DKGPublisher implements Publisher {
       const subject = contextGraphAssertionUri(contextGraphId, agentAddress, name, subGraphName);
       const archived = this.assertionRecoverySealSubject(contextGraphId, name, agentAddress, subGraphName);
       const active = await preflight(recovery, async () => retirementSeal(this.store, target, root, subject, archived,
-        await this.loadAssertionSeals(contextGraphId, name, agentAddress, subGraphName), !!recovery || !!retirementOnly));
+        await this.loadAssertionSeals(contextGraphId, name, agentAddress, subGraphName), !!recovery || !!retirementOnly, decision.requireArchive));
       if (!active || active === 'archived-only') {
         if (!active || !stamped) outcome = undefined;
         return recovery || retirementOnly ? undefined : write(true, newerRoot);

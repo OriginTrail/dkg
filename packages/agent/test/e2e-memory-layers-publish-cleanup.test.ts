@@ -112,7 +112,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
     await expectSharedNames(agent, retainedRoot, 1);
   }, 60_000);
 
-  it.each(['initial', 'alternate-private', 'settled-update', 'alternate-live', 'update', 'policy-only', 'restore', 'replay', 'partial', 'signature', 'staged', 'restart', 'restart-torn', 'restart-ack', 'restart-drained', 'restart-ambiguous', 'archive-failure', 'rejected', 'early-rejection', 'settled', 'settled-missing', 'draft-recovery', 'draft-recovery-ordered', 'lagging', 'lagging-draft', 'duplicate'])('publishes the next named update after direct confirmation overtakes %s', async mode => {
+  it.each(['initial', 'alternate-private', 'settled-update', 'alternate-live', 'update', 'policy-only', 'restore', 'replay', 'missing-layer', 'partial', 'signature', 'staged', 'restart', 'restart-torn', 'restart-ack', 'restart-drained', 'restart-ambiguous', 'archive-failure', 'rejected', 'early-rejection', 'settled', 'settled-missing', 'draft-recovery', 'draft-recovery-ordered', 'lagging', 'lagging-draft', 'duplicate'])('publishes the next named update after direct confirmation overtakes %s', async mode => {
     const agent = await createAgent('DirectOvertake');
     await registerGraph(agent, 'Overtaken creation');
     const name = 'direct-after-initial';
@@ -131,7 +131,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
       },
     });
     const lagging = mode === 'lagging' || mode === 'lagging-draft';
-    const isUpdate = mode === 'settled-update' || mode === 'policy-only' || mode === 'update' || mode === 'restore' || mode.startsWith('draft-recovery');
+    const isUpdate = mode === 'missing-layer' || mode === 'settled-update' || mode === 'policy-only' || mode === 'update' || mode === 'restore' || mode.startsWith('draft-recovery');
     const initialRoot = intent.sealMerkleRoot.replace(/^0x/, '');
     if (isUpdate) {
       expect((await processIntent(queue, intent)).processed?.status).toBe('finalized');
@@ -159,6 +159,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
     let interrupted = false;
     const remove = agent.store.delete.bind(agent.store);
     const replay = mode === 'replay' || mode === 'partial' || mode === 'signature';
+    const missingLayer = mode === 'missing-layer';
     const tornRestart = mode === 'restart-torn';
     const lostAck = mode === 'restart-drained' || mode === 'restart-ack' || mode === 'restart-ambiguous';
     const interrupt = lostAck ? vi.spyOn(agent.store, 'delete').mockImplementation(async rows => {
@@ -184,6 +185,17 @@ describe('rootless graph-scoped KA lifecycle', () => {
     const skipStamp = mode.startsWith('draft-recovery') || mode === 'settled-missing' || mode === 'settled-update';
     const unstamped = skipStamp
       ? vi.spyOn(agent.publisher, 'stampQueuedPublication').mockResolvedValueOnce(undefined) : undefined;
+    const originalInsert = agent.store.insert.bind(agent.store);
+    const layerFault = missingLayer ? vi.spyOn(agent.store, 'insert').mockImplementation(async (rows, ...args) => {
+      if (!interrupted && rows.some(row => row.subject === assertionLifecycleUri(CG_ID, owner, name)
+        && row.predicate === 'http://dkg.io/ontology/memoryLayer' && row.object === JSON.stringify(MemoryLayer.VerifiableMemory))) {
+        interrupted = true;
+        throw new Error('stopped after deleting the previous layer');
+      }
+      return originalInsert(rows, ...args);
+    }) : undefined;
+    if (missingLayer) (agent as any).publishedNamedKaVmLifecycleWriter = (input: PublishedNamedKaVmLifecycleInput) =>
+      applyPublishedNamedKaVmLifecycle(agent.store, input);
     const pending = processIntent(queue, intent);
     const payload = [{ ...quad, object: mode === 'restore' ? quad.object : '"direct"', graph: '' }];
     const expectedNewMerkleRoot = computeFlatKCRootV10(payload, []);
@@ -370,6 +382,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
       release?.();
       await pending;
     }
+    layerFault?.mockRestore();
     interrupt?.mockRestore();
     const { processed } = await pending;
     if (mode === 'settled' || skipStamp || lagging) {
@@ -448,7 +461,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
       expect((await agent.assertion.history(CG_ID, name)).vmCurrentAssertion).toBe(successor.sealMerkleRoot.slice(2));
       return;
     }
-    if (replay) {
+    if (replay || missingLayer) {
       expect(interrupted).toBe(true);
       expect((await agent.assertion.history(CG_ID, name)).vmCurrentAssertion).toBe(liveRoot);
       expect(await hasSeal(contextGraphMetaUri(CG_ID), subject)).toMatchObject({ value: true });
@@ -465,6 +478,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
         });
       }
       await replayConfirmed(agent, intent, processed);
+      expect(await agent.publisher.hasSwmShareComplete(CG_ID, name, owner)).toBe(false);
       expect(await hasSeal(contextGraphMetaUri(CG_ID), subject)).toMatchObject({ value: false });
       expect(await hasSeal(contextGraphPrivateUri(CG_ID), subject + '/_recovery_seal')).toMatchObject({ value: true });
     } else expect(processed?.status).toBe('finalized');
