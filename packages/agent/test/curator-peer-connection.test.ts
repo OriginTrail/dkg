@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { OperationContext } from '@origintrail-official/dkg-core';
 import { ensureCuratorConnected, reconnectRestoredCurators } from '../src/curator-peer-connection.js';
 
@@ -125,11 +125,92 @@ it('starts the next curator with a fresh deadline after an offline curator times
     expect(timeout).toHaveBeenCalledWith(25_000);
     expect(connect).toHaveBeenCalledOnce();
     first.abort(new DOMException('Deadline reached', 'TimeoutError'));
-    await done;
+    await vi.waitFor(() => expect(connected).toEqual([OTHER_PEER_ID]));
     expect(timeout).toHaveBeenCalledTimes(2);
-    expect(connected).toEqual([OTHER_PEER_ID]);
     expect(node.signal.aborted).toBe(false);
+    // The first curator is due again after a pause, which ends with the node.
+    node.abort();
+    await done;
   } finally {
     timeout.mockRestore();
   }
+});
+
+describe('curators that are offline when the node starts', () => {
+  const MINUTE = 60_000;
+  const routes = (...peers: string[]) => new Map(peers.map(id => [id, `/ip4/127.0.0.1/tcp/9090/p2p/${id}`]));
+
+  /** An agent whose curators are down until `connects` says otherwise. Notes when each was dialled, in minutes. */
+  function makeOfflineAgent(connects: (peer: string) => boolean = () => false) {
+    const agent = makeAgent();
+    const startedAt = Date.now();
+    const dials: Array<[peer: string, minute: number]> = [];
+    const connect = vi.fn(async (peer: string) => {
+      dials.push([peer, (Date.now() - startedAt) / MINUTE]);
+      if (!connects(peer)) throw new Error('curator is down');
+      return { status: 'connected' as const, resolvedAddresses: [] };
+    });
+    return { ...agent, peerResolver: { connect }, dials };
+  }
+
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it('are tried again after growing pauses until they answer, with one warning', async () => {
+    const agent = makeOfflineAgent(() => agent.dials.length === 7);
+    const done = reconnectRestoredCurators(agent, routes(CURATOR_PEER_ID), new AbortController().signal, CONTEXT);
+    await vi.advanceTimersByTimeAsync(58 * MINUTE);
+    expect(agent.dials.map(([, minute]) => minute)).toEqual([0, 1, 3, 8, 18, 38, 58]);
+    await done;
+
+    const failures = (log: typeof agent.log.warn) => log.mock.calls.filter(([, message]) => /Failed to dial curator/.test(message));
+    expect(failures(agent.log.warn)).toHaveLength(1);
+    expect(failures(agent.log.debug)).toHaveLength(5);
+
+    await vi.advanceTimersByTimeAsync(24 * 60 * MINUTE);
+    expect(agent.dials).toHaveLength(7);
+  });
+
+  it('are left alone once another path connected them', async () => {
+    let otherIsUp = false;
+    const agent = makeOfflineAgent(peer => peer === OTHER_PEER_ID && otherIsUp);
+    const dialsOf = (peer: string) => agent.dials.filter(([dialled]) => dialled === peer).length;
+    const done = reconnectRestoredCurators(
+      agent, routes(CURATOR_PEER_ID, OTHER_PEER_ID), new AbortController().signal, CONTEXT,
+    );
+    await vi.advanceTimersByTimeAsync(MINUTE / 2);
+    expect([dialsOf(CURATOR_PEER_ID), dialsOf(OTHER_PEER_ID)]).toEqual([1, 1]);
+
+    // For example, the curator dials this node during the pause.
+    agent.markConnected();
+    await vi.advanceTimersByTimeAsync(10 * MINUTE);
+    expect([dialsOf(CURATOR_PEER_ID), dialsOf(OTHER_PEER_ID)]).toEqual([1, 4]);
+
+    otherIsUp = true;
+    await vi.advanceTimersByTimeAsync(10 * MINUTE);
+    await done;
+    expect([dialsOf(CURATOR_PEER_ID), dialsOf(OTHER_PEER_ID)]).toEqual([1, 5]);
+  });
+
+  it('are given up at once when the node stops during a pause', async () => {
+    const agent = makeOfflineAgent();
+    const stop = new AbortController();
+    const setTimer = vi.spyOn(globalThis, 'setTimeout');
+    const done = reconnectRestoredCurators(agent, routes(CURATOR_PEER_ID, OTHER_PEER_ID), stop.signal, CONTEXT);
+    await vi.advanceTimersByTimeAsync(MINUTE / 2);
+    expect(agent.dials).toHaveLength(2);
+    expect(vi.getTimerCount()).toBe(1);
+    // The waiting timer must not keep the process alive.
+    expect(setTimer).toHaveBeenCalledExactlyOnceWith(expect.any(Function), MINUTE);
+    expect(setTimer.mock.results[0].value.hasRef()).toBe(false);
+
+    stop.abort(new Error('node stopped'));
+    await expect(done).resolves.toBeUndefined();
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(24 * 60 * MINUTE);
+    expect(agent.dials).toHaveLength(2);
+  });
 });
