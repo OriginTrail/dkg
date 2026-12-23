@@ -4,7 +4,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 import { checkInitialize } from '../scripts/mcp-registry/initialize-check.mjs';
@@ -59,6 +59,11 @@ describe('listing render', () => {
   it("takes the release target from the listing's npm entry", () => {
     const renamed = { ...serverJson, packages: (serverJson.packages ?? []).map((p) => ({ ...p, identifier: '@example/other-server' })) };
     expect(renderServerJson(renamed, '1.0.0').target).toEqual({ identifier: '@example/other-server', version: '1.0.0', spec: '@example/other-server@1.0.0', launch: { command: 'npx', args: ['--yes', '@example/other-server@1.0.0'] } });
+  });
+
+  it.each(['pkg & calc', '--call', '../local', 'git+https://example.com/x', '@scope', 'a/b'])('refuses %s as an npm package name', (identifier) => {
+    const packages = (serverJson.packages ?? []).map((p) => ({ ...p, identifier }));
+    expect(() => renderServerJson({ ...serverJson, packages }, '1.0.0')).toThrow(/not an npm package name/);
   });
 
   it('refuses a release target from a listing that is not rendered', () => {
@@ -249,16 +254,22 @@ describe('promotion.mjs', () => {
 });
 
 describe('smoke.mjs', { timeout: 30_000 }, () => {
-  // A fake npx first on PATH: it exits 3 unless it gets exactly
-  // `--yes <expected spec>`, and otherwise serves the raw MCP fixture.
-  const shimDir = mkdtempSync(join(tmpdir(), 'dkg-mcp-npx-shim-'));
+  // A fake npx first on PATH, in a directory with spaces. It exits 3 unless
+  // it gets exactly `--yes <expected spec>`, and otherwise starts the raw MCP
+  // fixture as a separate process, as npx does, and records its pid.
+  const shimDir = mkdtempSync(join(tmpdir(), 'dkg mcp npx shim '));
   afterAll(() => rmSync(shimDir, { recursive: true, force: true }));
-  if (process.platform === 'win32') {
-    writeFileSync(join(shimDir, 'npx.cmd'), '@echo off\r\nif not "%~1"=="--yes" exit /b 3\r\nif not "%~2"=="%EXPECTED_SPEC%" exit /b 3\r\nif not "%~3"=="" exit /b 3\r\n"%NODE_BIN%" "%FIXTURE%"\r\n');
-  } else {
-    writeFileSync(join(shimDir, 'npx'), '#!/bin/sh\n[ "$#" -eq 2 ] && [ "$1" = "--yes" ] && [ "$2" = "$EXPECTED_SPEC" ] || exit 3\nexec "$NODE_BIN" "$FIXTURE"\n');
-    chmodSync(join(shimDir, 'npx'), 0o755);
-  }
+  const pidFile = join(shimDir, 'server.pid');
+  const npx = process.platform === 'win32' ? join(shimDir, 'node_modules/npm/bin/npx-cli.js') : join(shimDir, 'npx');
+  mkdirSync(dirname(npx), { recursive: true });
+  writeFileSync(npx, `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args.length !== 2 || args[0] !== '--yes' || args[1] !== process.env.EXPECTED_SPEC) process.exit(3);
+const server = require('child_process').spawn(process.execPath, [process.env.FIXTURE], { stdio: 'inherit' });
+require('fs').writeFileSync(process.env.PID_FILE, String(server.pid));
+server.on('exit', (code) => process.exit(code ?? 1));
+`);
+  chmodSync(npx, 0o755);
   const listed = (identifier: string, version: string) => {
     const packages = (serverJson.packages ?? []).map((p) => ({ ...p, identifier }));
     const file = join(shimDir, 'server.json');
@@ -271,7 +282,7 @@ describe('smoke.mjs', { timeout: 30_000 }, () => {
         ...process.env,
         PATH: `${shimDir}${delimiter}${process.env.PATH ?? ''}`,
         EXPECTED_SPEC: expectedSpec,
-        NODE_BIN: process.execPath,
+        PID_FILE: pidFile,
         FIXTURE: fixture('raw-reply.mjs'),
         MODE: mode,
       },
@@ -299,6 +310,20 @@ describe('smoke.mjs', { timeout: 30_000 }, () => {
     const run = smoke(listed(packageJson.name, '99.1.2'), `${packageJson.name}@99.1.2`, 'exit-on-initialized');
     expect(run.status).not.toBe(0);
     expect(run.stderr).toMatch(/start-up check failed/);
+  });
+
+  it('leaves no server behind when it outlives stdin and SIGTERM', async () => {
+    const run = smoke(listed(packageJson.name, '99.1.2'), `${packageJson.name}@99.1.2`, 'stay-alive');
+    expect(run.stderr).toBe('');
+    expect(run.status).toBe(0);
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    await expect.poll(() => {
+      try {
+        return process.kill(pid, 0);
+      } catch (err) {
+        return (err as NodeJS.ErrnoException).code;
+      }
+    }, { timeout: 3_000 }).toBe('ESRCH');
   });
 });
 

@@ -1,9 +1,10 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, expect, it } from 'vitest';
+import { packAndExtract } from '../../../scripts/testing/packed-package.mjs';
 import { checkInitialize } from '../scripts/mcp-registry/initialize-check.mjs';
 
 // Checks the built package the way it is used: imported by name, as
@@ -50,14 +51,8 @@ it('the packed dkg-mcp starts the server when launched through a symlink', async
   // the dependencies package.json declares (linked from the workspace).
   const modules = join(scratch, 'node_modules');
   const installed = join(modules, packageJson.name);
-  mkdirSync(installed, { recursive: true });
-  const pack = spawnSync('npm pack --json --ignore-scripts', {
-    cwd: packageDir, shell: true, encoding: 'utf8', timeout: LOAD_MS, env: { ...process.env, npm_config_pack_destination: scratch },
-  });
-  expect(pack.status, pack.stderr).toBe(0);
-  const tarball = JSON.parse(pack.stdout)[0].filename.replace(/^@/, '').replace('/', '-');
-  const untar = spawnSync('tar', ['-xzf', tarball, '-C', `node_modules/${packageJson.name}`, '--strip-components=1'], { cwd: scratch, encoding: 'utf8' });
-  expect(untar.status, untar.stderr).toBe(0);
+  mkdirSync(dirname(installed), { recursive: true });
+  renameSync(packAndExtract({ sourcePackageDir: resolve(packageDir), workDir: scratch, npmArguments: ['--ignore-scripts'] }), installed);
   for (const name of Object.keys(packageJson.dependencies)) {
     mkdirSync(dirname(join(modules, name)), { recursive: true });
     symlinkSync(realpathSync(join(packageDir, 'node_modules', name)), join(modules, name), 'junction');

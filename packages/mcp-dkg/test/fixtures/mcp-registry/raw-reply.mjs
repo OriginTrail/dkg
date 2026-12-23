@@ -11,10 +11,15 @@
 //                          notifications/initialized
 //   tail-after-ping        answers everything, then writes text without a newline
 //   exit-after-ping        answers everything, then exits with code 1
+//   stay-alive             answers everything, then outlives stdin and SIGTERM
 import { createInterface } from 'node:readline';
 
 const mode = process.env.MODE ?? 'valid';
 if (mode === 'exit') process.exit(1);
+if (mode === 'stay-alive') {
+  setInterval(() => {}, 1_000);
+  process.on('SIGTERM', () => {});
+}
 
 const initializeResult = { protocolVersion: '2025-06-18', capabilities: {}, serverInfo: { name: 'raw-fixture', version: '1.0.0' } };
 const send = (message, end = '\n') => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + end);

@@ -20,6 +20,9 @@ import { readFileSync } from 'node:fs';
  */
 
 const EXACT_VERSION = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/;
+// npm's rule for new package names, so an identifier can't be read as an
+// option, a path or another kind of npm spec.
+const NPM_NAME = /^(?:@[a-z0-9~][a-z0-9._~-]*\/)?[a-z0-9~][a-z0-9._~-]*$/;
 
 /**
  * Writes one exact release version into the listing version and every
@@ -77,6 +80,7 @@ export function releaseTarget(listing) {
   const npm = (listing.packages ?? []).filter((p) => p.registryType === 'npm');
   if (npm.length !== 1) throw new Error(`expected exactly one npm package in server.json, found ${npm.length}`);
   const { identifier, version } = npm[0];
+  if (!NPM_NAME.test(identifier)) throw new Error(`not an npm package name: ${JSON.stringify(identifier)}`);
   if (typeof version !== 'string' || !EXACT_VERSION.test(version)) {
     throw new Error(`the npm entry for ${identifier} has no exact version: render the listing first`);
   }
