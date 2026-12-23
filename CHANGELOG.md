@@ -6,6 +6,12 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ### Fixed
 
+- On nodes with a dedicated publisher storage queue, an asynchronous VM
+  publish request waiting for the publisher lock now uses the store queue
+  wait limit. If the request is withdrawn before it gets the lock, the
+  node replies with HTTP 503 and `jobCreated: false`. A request that has
+  acquired the lock continues normally.
+
 - A read-graph build can now retry its check for remaining triples when
   the store queue times out before sending the query. A brief queue delay
   previously sent the whole build into backoff.
