@@ -111,6 +111,13 @@ function queuedStamp(
     ? { wm: wm ? undefined : vm, swm: swm ? undefined : vm } : undefined;
   const reserved = value(RESERVED_UAL_PRED);
   const published = value('http://dkg.io/ontology/publishedUal');
+  const ownsClaim = value('http://dkg.io/ontology/shareOperationId') === target.shareOperationId;
+  const nextVersion = BigInt(target.graphScope.assertionVersion) + 1n;
+  // A direct update can stage or confirm before the share's gossip callback
+  // writes SWM. Both routes still verify the active predecessor seal under lock.
+  const namedPredecessor = ownsClaim && layer === MemoryLayer.SharedWorkingMemory
+    && reserved === target.graphScope.ual && (!published || published === reserved)
+    && (wm === undefined || wm === bare(root)) && (swm === undefined || swm === bare(root) || swm === vm);
   if (!newerRoot) {
     // The exact version and root were verified under the materialization
     // lock. Direct predecessors can leave the name one version behind.
@@ -118,18 +125,8 @@ function queuedStamp(
       && (!prior || reserved !== target.graphScope.ual || (published && published !== reserved))) return;
     // A staged direct update can already have failed by the time this tail
     // runs. The next graph and the unchanged named claim are the evidence.
-    const stagedSuccessor = preserve && headVersion !== undefined
-      && BigInt(headVersion) === BigInt(target.graphScope.assertionVersion) + 1n
-      && value('http://dkg.io/ontology/shareOperationId') === target.shareOperationId;
-    // A direct successor owns a separate snapshot, not the named draft.
-    // Keep its retirement record, but let VM seed a draft if submission fails.
-    if (stagedSuccessor && layer === MemoryLayer.SharedWorkingMemory
-      && reserved === target.graphScope.ual && (!published || published === reserved)
-      && (!wm || wm === bare(root)) && (!swm || swm === bare(root) || swm === vm)) {
-      // Gossip may not have written SWM yet. Require the active signed seal
-      // before consuming these pointers, otherwise keep the draft untouched.
-      return { preserve: false, stagedSuccessor, inherited };
-    }
+    const stagedSuccessor = preserve && ownsClaim && headVersion !== undefined && BigInt(headVersion) === nextVersion;
+    if (stagedSuccessor && namedPredecessor) return { preserve: false, stagedSuccessor, inherited };
     return { preserve, inherited, stagedSuccessor };
   }
   if ((reserved && reserved !== target.graphScope.ual) || (published && published !== target.graphScope.ual)) {
@@ -142,7 +139,7 @@ function queuedStamp(
   // successor can finish retirement, with the original claim and seal below.
   const deferred = retirementOnly && layer === MemoryLayer.VerifiableMemory && vm === bare(root)
     && reserved === target.graphScope.ual && published === reserved
-    && newerVersion === BigInt(target.graphScope.assertionVersion) + 1n;
+    && newerVersion === nextVersion;
   const pending = (layer === MemoryLayer.SharedWorkingMemory || deferred) && (wm ?? vm) === bare(root);
   // Interrupted retirement can leave the old seal after the pointers have
   // converged. Still require the exact operation, workspace head and seal.
@@ -152,9 +149,10 @@ function queuedStamp(
     && reserved === target.graphScope.ual && wm === bare(root) && swm === bare(root);
   const retry = (layer === MemoryLayer.VerifiableMemory || interrupted) && vm === newerRoot
     && (wm === undefined || wm === bare(root));
-  const direct = (pending || retry) && headVersion !== undefined && BigInt(headVersion) === newerVersion
-    && value('http://dkg.io/ontology/shareOperationId') === target.shareOperationId
+  const matchesPointers = (pending || retry)
     && ((swm ?? vm) === bare(root) || (retry && swm === undefined && wm === undefined));
+  const direct = ownsClaim && headVersion !== undefined && BigInt(headVersion) === newerVersion
+    && (matchesPointers || (namedPredecessor && newerVersion === nextVersion));
   if (direct && interrupted) return { preserve: false, archive: true, requireArchive: true };
   if (retirementOnly && (!direct || (!reserved && !published))) {
     // A working draft excludes seal retirement. A newer durable confirmation

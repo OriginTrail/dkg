@@ -255,10 +255,27 @@ it('rejects stale synchronous admission before mint when the lifecycle has chang
   await shareReady(agent, name);
   const submit = vi.spyOn(agent, 'publishFromSharedMemory');
   const current = agent.publisher.withCurrentPublishedShare.bind(agent.publisher);
-  vi.spyOn(agent.publisher, 'withCurrentPublishedShare').mockImplementationOnce((target, write) =>
-    current({ ...target, shareOperationId: 'different-operation' }, write));
+  const gate = vi.spyOn(agent.publisher, 'withCurrentPublishedShare').mockImplementationOnce(async (target, write) => {
+    const claim = { graph: contextGraphMetaUri(CG_ID), subject: assertionLifecycleUri(CG_ID, target.agentAddress, name),
+      predicate: 'http://dkg.io/ontology/shareOperationId' };
+    const intent = { ...claim, predicate: 'http://dkg.io/ontology/promoteOperationIntent' };
+    const replacement = { version: 1, operationId: 'different-operation', timestampMs: 1,
+      confirmationRequired: true, accessPolicy: 'public', allowedPeers: [] };
+    await agent.store.deleteByPattern(claim);
+    await agent.store.deleteByPattern(intent);
+    await agent.store.insert([
+      { ...claim, object: JSON.stringify(replacement.operationId) },
+      { ...intent, object: JSON.stringify(JSON.stringify(replacement)) },
+    ]);
+    const head = await resolveKnowledgeAssetWorkspaceHead({
+      store: agent.store, graphManager: new GraphManager(agent.store), contextGraphId: CG_ID, kaUal: target.graphScope.ual,
+    });
+    expect(head?.shareOperationId).toBe(target.shareOperationId);
+    return current(target, write);
+  });
   await expect(agent.publishFromFinalizedAssertion(CG_ID, name))
     .rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE' });
+  expect(gate).toHaveBeenCalledOnce();
   expect(submit).not.toHaveBeenCalled();
 });
 

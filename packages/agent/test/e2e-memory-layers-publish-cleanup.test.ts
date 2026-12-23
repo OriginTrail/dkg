@@ -193,7 +193,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
     await expectSharedNames(agent, retainedRoot, 1);
   }, 60_000);
 
-  it.each(['confirmed', 'rejected', 'retry', 'pending gossip'])('keeps the live named root when a direct update overtakes synchronous confirmation (%s)', async mode => {
+  it.each(['confirmed', 'rejected', 'retry', 'pending gossip', 'confirmed during pending gossip'])('keeps the live named root when a direct update overtakes synchronous confirmation (%s)', async mode => {
     const agent = await createAgent('DirectOvertake');
     await registerGraph(agent, 'Overtaken creation');
     const name = 'direct-after-initial';
@@ -202,12 +202,14 @@ describe('rootless graph-scoped KA lifecycle', () => {
     let release!: () => void, entered!: () => void;
     const gossip = new Promise<void>(resolve => { release = resolve; });
     const blocked = new Promise<void>(resolve => { entered = resolve; });
-    if (mode === 'pending gossip') {
+    const confirmed = mode.startsWith('confirmed');
+    const delayed = mode.endsWith('pending gossip');
+    if (delayed) {
       vi.spyOn(agent as any, 'publishWorkspaceGossip').mockImplementationOnce(async () => { entered(); await gossip; });
     }
     const promotion = shareReady(agent, name);
     try {
-      if (mode === 'pending gossip') {
+      if (delayed) {
         await Promise.race([blocked, promotion.then(() => { throw Error('missing gossip'); })]);
       } else await promotion;
       const intent = await agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, name);
@@ -232,7 +234,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
 
       const stamp = agent.publisher.stampQueuedPublication.bind(agent.publisher);
       const barrier = vi.spyOn(agent.publisher, 'stampQueuedPublication').mockImplementationOnce(async (...args) => {
-        if (mode === 'confirmed') await attempt();
+        if (confirmed) expect((await attempt()).status).toBe('confirmed');
         else {
           vi.spyOn(agent.publisher, 'updateKnowledgeAssetFromStagedSharedWorkingMemoryV1')
             .mockRejectedValueOnce(new Error('direct update rejected before broadcast'));
@@ -244,7 +246,13 @@ describe('rootless graph-scoped KA lifecycle', () => {
       expect(first.status).toBe('confirmed');
       expect(barrier).toHaveBeenCalledOnce();
       await expect(barrier.mock.results[0]!.value).resolves.toBeUndefined();
-      if (mode !== 'confirmed') {
+      if (confirmed && delayed) {
+        expect((await agent.assertion.history(CG_ID, name)).memoryLayer).toBe(MemoryLayer.VerifiableMemory);
+        expect(await agent.publisher.hasSwmShareComplete(CG_ID, name, agent.defaultAgentAddress ?? agent.peerId)).toBe(false);
+        release();
+        await promotion;
+      }
+      if (!confirmed) {
         expect((await agent.assertion.history(CG_ID, name)).vmCurrentAssertion).toBe(ethers.hexlify(first.seal.merkleRoot).slice(2));
         expect(await agent.store.query('ASK { GRAPH <urn:dkg:publisher:pending-retirement> { ?s ?p ?o } }')).toMatchObject({ value: true });
         if (mode !== 'retry') {
