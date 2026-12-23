@@ -322,6 +322,24 @@ describe('queryEventLogsPage on the last page of a scan', () => {
     expect(other.logRanges()).toEqual([]);
   });
 
+  it('reports blocks refused as too old by an endpoint that has reached the page since, not the refusal before it', async () => {
+    const newest = fakeLogRpc({ url: 'https://newest.example', head: () => HEAD, refuse: () => REFUSED });
+    const other = fakeLogRpc({ url: 'https://other.example', head: () => HEAD, refuse: () => DRPC_FREE_PLAN_REFUSAL });
+    const adapter = makeAdapter([newest.provider, other.provider]);
+    const storage = new ethers.Contract(CG_STORAGE, cgInterface, newest.provider);
+
+    const { message } = await adapter.queryEventLogsPage(
+      storage, storage.filters.ContextGraphCreated(), lo, HEAD,
+      [{ provider: newest.provider, backendHead: HEAD }, { provider: other.provider, backendHead: HEAD - 2 }],
+      new Map(), 'test page',
+    ).catch((e: unknown) => e) as Error;
+
+    expect(message).toContain('is beyond the history, archive or plan limit at other.example');
+    expect(message).toContain('add one with the full log history to rpcUrls');
+    expect(newest.logRanges()).toEqual([[lo, HEAD]]);
+    expect(other.logRanges()).toEqual([[lo, HEAD]]);
+  });
+
   it('leaves the others alone while the newest one serves the page', async () => {
     const { first, other, read } = twoEndpoints({ otherHead: HEAD });
 
