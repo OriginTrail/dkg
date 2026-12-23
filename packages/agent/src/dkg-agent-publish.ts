@@ -3416,6 +3416,19 @@ export class PublishMethods extends DKGAgentBase {
       });
     }
 
+    // Alternate destinations are selected by the queue, outside the named
+    // lifecycle. Before reusing a draft partition, let an exact confirmation
+    // veto reuse. Never infer a version or authority from an arbitrary graph.
+    if (stampedNumber !== undefined && persistedAssertionVersion !== undefined
+      && assertionVersion <= BigInt(persistedAssertionVersion)) {
+      const occupied = await this.store.query(
+        `ASK { GRAPH ?g { <${assertSafeIri(kaUal)}> <http://dkg.io/ontology/status> "confirmed" ;
+          <http://dkg.io/ontology/assertionVersion> ?version . FILTER (STR(?version) = "${assertionVersion}") } }`);
+      if (occupied.type !== 'boolean' || occupied.value) {
+        throw Object.assign(new Error('Cannot reuse a confirmed assertion partition. Retry after VM synchronization.'),
+          { code: 'KA_VM_CONFIRMATION_PENDING', retryable: true });
+      }
+    }
     await commitFinalized(kaUal, authorAddress, assertionVersion.toString(), merkleRoot,
       () => this.store.insert(sealQuads));
 
@@ -4257,7 +4270,7 @@ export class PublishMethods extends DKGAgentBase {
     this: DKGAgent,
     request: KnowledgeAssetVmPublishRequest,
     onlyReplacement = false,
-  ): Promise<{ author: string; incomplete: boolean; missingVm?: boolean; preserveDraft?: boolean; inheritedRoots?: PublishedNamedKaVmLifecycleInput['inheritedRoots'] } | false> {
+  ): Promise<{ author: string; incomplete: boolean; vmRoot?: string; preserveDraft?: boolean; inheritedRoots?: PublishedNamedKaVmLifecycleInput['inheritedRoots'] } | false> {
     const bareRoot = (value?: string | null): string | undefined => {
       const trimmed = value?.trim().toLowerCase();
       if (!trimmed) return undefined;
@@ -4295,7 +4308,7 @@ export class PublishMethods extends DKGAgentBase {
       // A replacement owns the mutable layers. Only repair the confirmed VM
       // pointer, and only for a name still bound to this exact asset.
       if (!request.kaUal || history.reservedUal !== request.kaUal || history.agentAddress !== agentAddress) return false;
-      return { author: history.agentAddress, incomplete: false, missingVm: !liveVm, preserveDraft: true,
+      return { author: history.agentAddress, incomplete: false, vmRoot: liveVm, preserveDraft: true,
         inheritedRoots: liveWm === liveVm ? { wm: liveVm, swm: liveSwm === liveVm ? liveVm : undefined } : undefined };
     }
 
@@ -4313,7 +4326,7 @@ export class PublishMethods extends DKGAgentBase {
     if (!liveShareOperationId || liveShareOperationId !== request.shareOperationId.trim()) {
       return false;
     }
-    return { author: history.agentAddress, incomplete: false, missingVm: !liveVm };
+    return { author: history.agentAddress, incomplete: false, vmRoot: liveVm };
   }
 
   async finalizeRecoveredQueuedKnowledgeAssetVmPublish(
@@ -4507,6 +4520,7 @@ export class PublishMethods extends DKGAgentBase {
         });
       }, {
         signal, checkDeadline: () => throwIfRecoveryDeadlineReached(signal),
+        withStableRead: (graph, ual, read, onBusy) => withRecoveryVmRead(this.store, graph, ual, read, { signal, onBusy }),
         onBusy: () => { throw Object.assign(new Error('Queued publication writer is busy; recovery will retry'),
           { code: KA_VM_RECOVERY_INCONSISTENT_CODE }); },
       });
@@ -4622,8 +4636,11 @@ export class PublishMethods extends DKGAgentBase {
               || !request.assertionVersion) return retry('cannot verify current VM publication');
             const version = BigInt(current.envelope.assertionVersion);
             if (version > BigInt(request.assertionVersion)) {
-              // Replay through superseded recovery to install a missing first pointer.
-              if (lifecycleAuthor.missingVm) return retry('newer confirmation before first VM stamp');
+              // Only an exact current pointer discharges the named tail. Replay
+              // older or missing pointers through superseded recovery.
+              if (lifecycleAuthor.vmRoot !== ethers.hexlify(current.envelope.merkleRoot).slice(2)) {
+                return retry('newer confirmation before VM stamp');
+              }
               return;
             }
             if (version !== BigInt(request.assertionVersion) || ethers.hexlify(current.envelope.merkleRoot)

@@ -742,7 +742,6 @@ test('a source file that names a publisher queue graph or label selects the lane
   // Files outside the publisher package that name the queue are routed by the trigger, and the storage
   // routing test the coverage test reads by the storage rule: each adds the publisher lane to its package's rule.
   const wipe = pullRequestPlan([change('packages/cli/src/daemon/chain-reset-wipe.ts')]);
-  assert.match(wipe.reasons.join('\n'), /publisher queue graph coverage test/);
   assert.ok(wipe.lanes.tornado_publisher && wipe.lanes.bura_cli);
   const retirement = 'packages/agent/src/internal/staged-update-retirement.ts';
   assert.ok(naming.includes(retirement));

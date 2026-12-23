@@ -23,6 +23,7 @@ export interface SupersededRecovery {
   readonly signal?: AbortSignal;
   readonly onBusy: () => never;
   readonly checkDeadline: () => void;
+  readonly withStableRead?: (graph: string, ual: string, read: () => Promise<void>, onBusy: () => never) => Promise<void>;
 }
 
 /** Recovery owns the queue claim. It cannot enqueue behind either writer. */
@@ -164,7 +165,7 @@ export function withCurrentConfirmation(
     readConfirmedGraphKnowledgeAssetMetadataEnvelope(store, { contextGraphId, ual, targetMetaGraphUri }));
   // Sync can copy a create into canonical VM, where direct updates advance
   // independently. Hold both confirmations stable through the named write.
-  return withMaterializationLocks([{ metaGraph: destination, ual }, { metaGraph: canonical, ual }], async () => {
+  const check = async () => {
     let result = await read(destination);
     if (canonical !== destination) {
       const live = await read(canonical);
@@ -196,7 +197,12 @@ export function withCurrentConfirmation(
       throw new Error('Confirmed version or content differs from the queued publication');
     }
     await write();
-  }, { onBusy: recovery?.onBusy });
+  };
+  if (recovery?.withStableRead && destination === canonical) {
+    return recovery.withStableRead(canonical, ual, check, recovery.onBusy);
+  }
+  return withMaterializationLocks([{ metaGraph: destination, ual }, { metaGraph: canonical, ual }], check,
+    { onBusy: recovery?.onBusy });
 }
 
 /** Bound read-only preflight. Never abandon a write which has already started. */

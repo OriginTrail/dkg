@@ -112,22 +112,26 @@ describe('rootless graph-scoped KA lifecycle', () => {
     await expectSharedNames(agent, retainedRoot, 1);
   }, 60_000);
 
-  it.each(['initial', 'alternate-live', 'update', 'policy-only', 'restore', 'replay', 'partial', 'signature', 'staged', 'restart', 'restart-torn', 'restart-ack', 'restart-drained', 'restart-ambiguous', 'archive-failure', 'rejected', 'early-rejection', 'settled', 'settled-missing', 'draft-recovery', 'draft-recovery-ordered', 'lagging', 'lagging-draft', 'duplicate'])('publishes the next named update after direct confirmation overtakes %s', async mode => {
+  it.each(['initial', 'alternate-private', 'settled-update', 'alternate-live', 'update', 'policy-only', 'restore', 'replay', 'partial', 'signature', 'staged', 'restart', 'restart-torn', 'restart-ack', 'restart-drained', 'restart-ambiguous', 'archive-failure', 'rejected', 'early-rejection', 'settled', 'settled-missing', 'draft-recovery', 'draft-recovery-ordered', 'lagging', 'lagging-draft', 'duplicate'])('publishes the next named update after direct confirmation overtakes %s', async mode => {
     const agent = await createAgent('DirectOvertake');
     await registerGraph(agent, 'Overtaken creation');
     const name = 'direct-after-initial';
     const quad = { subject: `${ENTITY_BASE}:direct`, predicate: 'http://schema.org/name', object: '"initial"' };
     await writeDraft(agent, name, [quad]);
+    if (mode === 'alternate-private') {
+      await agent.publisher.assertionWritePrivate(CG_ID, name, agent.defaultAgentAddress ?? agent.peerId,
+        [{ ...quad, object: '"original secret"', graph: '' }]);
+    }
     await shareReady(agent, name);
     let intent = await agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, name);
     const queue = new TripleStoreAsyncLiftPublisher(agent.store, {
-      resolvedSliceOverrides: mode === 'restart' || mode === 'alternate-live' ? { targetMetaGraphUri: 'urn:test:alternate-create' } : undefined,
+      resolvedSliceOverrides: mode === 'restart' || mode.startsWith('alternate-') ? { targetMetaGraphUri: 'urn:test:alternate-create' } : undefined,
       knowledgeAssetVmPublishHandler: {
         execute: ({ request, publishOptions }) => agent.publishQueuedKnowledgeAssetVmPublish(request, publishOptions),
       },
     });
     const lagging = mode === 'lagging' || mode === 'lagging-draft';
-    const isUpdate = mode === 'policy-only' || mode === 'update' || mode === 'restore' || mode.startsWith('draft-recovery');
+    const isUpdate = mode === 'settled-update' || mode === 'policy-only' || mode === 'update' || mode === 'restore' || mode.startsWith('draft-recovery');
     const initialRoot = intent.sealMerkleRoot.replace(/^0x/, '');
     if (isUpdate) {
       expect((await processIntent(queue, intent)).processed?.status).toBe('finalized');
@@ -177,7 +181,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
       }
       return remove(rows);
     }) : undefined;
-    const skipStamp = mode.startsWith('draft-recovery') || mode === 'settled-missing';
+    const skipStamp = mode.startsWith('draft-recovery') || mode === 'settled-missing' || mode === 'settled-update';
     const unstamped = skipStamp
       ? vi.spyOn(agent.publisher, 'stampQueuedPublication').mockResolvedValueOnce(undefined) : undefined;
     const pending = processIntent(queue, intent);
@@ -218,6 +222,17 @@ describe('rootless graph-scoped KA lifecycle', () => {
       : undefined;
     try {
       await vi.waitFor(() => expect(release).toBeDefined(), { timeout: 15000 });
+      if (mode === 'alternate-private') {
+        const store = new PrivateContentStore(agent.store, new GraphManager(agent.store));
+        const v1 = () => store.getKnowledgeAssetPrivateTriples(CG_ID, createGraphKnowledgeAssetScope(intent.kaUal!, 1));
+        const old = await v1();
+        expect(old.map(q => q.object)).toContain('"original secret"');
+        await agent.assertion.pullFrom(CG_ID, name, 'swm', { onConflict: 'replace' });
+        await agent.publisher.assertionWritePrivate(CG_ID, name, owner, [{ ...quad, object: '"new secret"', graph: '' }]);
+        await expect(agent.assertion.finalize(CG_ID, name)).rejects.toMatchObject({ code: 'KA_VM_CONFIRMATION_PENDING' });
+        expect(await v1()).toEqual(old);
+        return;
+      }
       if (mode === 'restart' || mode === 'alternate-live') {
         // A direct update requires local materialization. Simulate sync of
         // v1 into canonical VM while its queued create still targets the
@@ -313,7 +328,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
           signature: { r: ethers.getBytes(sig.r), vs: ethers.getBytes(sig.yParityAndS) },
         },
       });
-      if (mode === 'settled' || mode === 'settled-missing') {
+      if (mode.startsWith('settled')) {
         // Confirm v2 after v1 reconciliation, before its final lifecycle check.
         const receipt = agent._writeQueuedKnowledgeAssetVmPublishReceipt.bind(agent);
         const barrier = vi.spyOn(agent, '_writeQueuedKnowledgeAssetVmPublishReceipt').mockImplementationOnce(async (...args) => {
@@ -323,8 +338,8 @@ describe('rootless graph-scoped KA lifecycle', () => {
         const stamp = vi.spyOn(agent, '_stampQueuedKnowledgeAssetVmPublishedLifecycle');
         try {
           const recovery = replayConfirmed(agent, intent, (await pending).processed);
-          if (skipStamp) await expect(recovery).rejects.toThrow('newer confirmation');
-          else await recovery;
+          // A stale pointer needs the same superseded replay as a missing one.
+          await expect(recovery).rejects.toThrow('newer confirmation');
           expect(barrier).toHaveBeenCalledOnce();
           expect(stamp).not.toHaveBeenCalled();
         } finally {
@@ -332,7 +347,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
           stamp.mockRestore();
         }
       }
-      const updateAttempt = mode === 'settled' || mode === 'settled-missing' ? undefined : attempt();
+      const updateAttempt = mode.startsWith('settled') ? undefined : attempt();
       if (rejected) {
         await expect(updateAttempt).rejects.toThrow('direct update rejected before broadcast');
         release?.();
@@ -358,7 +373,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
     interrupt?.mockRestore();
     const { processed } = await pending;
     if (mode === 'settled' || skipStamp || lagging) {
-      if (skipStamp) {
+      if (mode === 'settled' || skipStamp) {
         const lifecycle = assertionLifecycleUri(CG_ID, owner, name);
         if (isUpdate) {
           for (const pointer of ['wmCurrentAssertion', 'swmCurrentAssertion']) {
