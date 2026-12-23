@@ -4,8 +4,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { TypedEventBus, generateEd25519Keypair, assertionLifecycleUri, contextGraphAssertionUri, contextGraphMetaUri, contextGraphSharedMemoryMetaUri,
   ASSERTION_SEAL_PREDICATES, SwmGossipPayloadTooLargeError } from '@origintrail-official/dkg-core';
-import { OxigraphStore } from '@origintrail-official/dkg-storage';
+import { GraphManager, OxigraphStore } from '@origintrail-official/dkg-storage';
 import { DKGPublisher, TripleStoreAsyncPromoteQueue, getPromoteFailureDisposition } from '../src/index.js';
+import { storeKnowledgeAssetOperationPublicQuads, storeKnowledgeAssetWorkspaceHead } from '../src/workspace-resolution.js';
 import { finalizeRootlessAssertionForTest } from './_helpers/rootless-lifecycle.js';
 const CG = 'bound-mutation', NAME = 'asset', AUTHOR = `0x${'11'.repeat(20)}`;
 const triples = [{subject:'urn:asset',predicate:'urn:value',object:'"original"'}];
@@ -311,6 +312,13 @@ describe('a refused draft change names the recovery check that failed (#2902)', 
     const { shareOperationId } = await fixture.publisher.assertionPromote(CG, NAME, AUTHOR, { recoveryBinding: fixture.request.recoveryBinding });
     return { ...fixture, operationId: shareOperationId!, head: `${fixture.seal.kaUal}#dkg-swm-head`, record: `urn:dkg:share:${CG}:${shareOperationId}` };
   }
+  /** A different share, stored the way a completed one is, becomes the asset's current head. */
+  async function supersede({ store, seal }: Shared, assertionVersion: string) {
+    const other = { store, graphManager: new GraphManager(store), contextGraphId: CG, kaUal: seal.kaUal, assertionVersion, shareOperationId: 'another-share' };
+    await storeKnowledgeAssetOperationPublicQuads({ ...other, quads: seal.publicQuads, publisherPeerId: 'test-peer' });
+    await storeKnowledgeAssetWorkspaceHead(other);
+  }
+  const integer = (value: number) => `"${value}"^^<http://www.w3.org/2001/XMLSchema#integer>`;
   const consumePointer = async ({ store }: Shared) => {
     await drop(store, meta, lifecycle, `${DKG}shareOperationId`);
     await drop(store, meta, lifecycle, `${DKG}promoteOperationIntent`);
@@ -321,7 +329,10 @@ describe('a refused draft change names the recovery check that failed (#2902)', 
     ['an intent has lost its operation id', 'share-operation-id-invalid', f => drop(f.store, meta, lifecycle, `${DKG}shareOperationId`)],
     ['two operation ids are recorded', 'share-operation-id-invalid', f => f.store.insert([
       { graph: meta, subject: lifecycle, predicate: `${DKG}shareOperationId`, object: '"another-share"' }])],
-    ['the active seal is gone', 'active-seal-missing', f => drop(f.store, meta, activeSeal, ASSERTION_SEAL_PREDICATES.ASSERTION_MERKLE_ROOT)],
+    ['the active seal is gone', 'active-seal-unavailable', async f => {
+      for (const predicate of Object.values(ASSERTION_SEAL_PREDICATES)) await drop(f.store, meta, activeSeal, predicate);
+    }],
+    ['the active seal lost only its root', 'active-seal-unavailable', f => drop(f.store, meta, activeSeal, ASSERTION_SEAL_PREDICATES.ASSERTION_MERKLE_ROOT)],
     ['the active seal has the legacy scope', 'active-seal-legacy', async f => {
       await drop(f.store, meta, activeSeal, ASSERTION_SEAL_PREDICATES.CONTENT_SCOPE_VERSION);
       await f.store.insert([{ graph: meta, subject: activeSeal, predicate: ASSERTION_SEAL_PREDICATES.ASSERTION_ROOT_ENTITY, object: 'urn:asset' }]);
@@ -332,10 +343,16 @@ describe('a refused draft change names the recovery check that failed (#2902)', 
       await consumePointer(f);
       await drop(f.store, swmMeta, f.head);
     }],
-    ['the SWM head names a different share', 'swm-head-mismatch', f => replace(f.store, swmMeta, f.head, `${DKG}shareOperationId`, '"another-share"')],
-    ['the SWM head names a different version', 'share-tail-mismatch',
-      f => replace(f.store, swmMeta, f.head, `${DKG}assertionVersion`, '"2"^^<http://www.w3.org/2001/XMLSchema#integer>')],
-    ['the operation record lost its digest', 'share-tail-mismatch', f => drop(f.store, swmMeta, f.record, `${DKG}publicQuadsDigest`)],
+    ['another share of the same version is the SWM head', 'swm-head-mismatch', f => supersede(f, '1')],
+    ['a share of a newer version is the SWM head', 'swm-head-mismatch', f => supersede(f, '2')],
+    ['the SWM head lost its operation id', 'share-tail-corrupt', f => drop(f.store, swmMeta, f.head, `${DKG}shareOperationId`)],
+    ['the SWM head has an empty operation id', 'share-tail-corrupt', f => replace(f.store, swmMeta, f.head, `${DKG}shareOperationId`, '""')],
+    ['the SWM head names a share that has no record', 'share-tail-corrupt', f => replace(f.store, swmMeta, f.head, `${DKG}shareOperationId`, '"another-share"')],
+    ['the SWM head version contradicts its graph', 'share-tail-corrupt', f => replace(f.store, swmMeta, f.head, `${DKG}assertionVersion`, integer(2))],
+    ['the operation record lost its digest', 'share-tail-corrupt', f => drop(f.store, swmMeta, f.record, `${DKG}publicQuadsDigest`)],
+    ['the operation record is gone', 'share-tail-corrupt', f => drop(f.store, swmMeta, f.record)],
+    ['an intact record and SWM head are not of the sealed version', 'share-tail-mismatch',
+      f => replace(f.store, meta, activeSeal, ASSERTION_SEAL_PREDICATES.ASSERTION_VERSION, integer(2))],
   ])('when %s: %s', async (_case, recoveryReason, damage) => {
     const f = await shared();
     await damage(f);

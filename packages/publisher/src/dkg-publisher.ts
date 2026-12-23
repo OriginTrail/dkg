@@ -6805,7 +6805,7 @@ export class DKGPublisher implements Publisher {
       } catch (error) {
         return unavailableSeal(error);
       }
-      if (!seal) return unavailableSeal(unfinishedPromoteError(name, 'active-seal-missing'));
+      if (!seal) return unavailableSeal(unfinishedPromoteError(name, 'active-seal-unavailable'));
       // A completed promote consumes its provisional lifecycle pointer. The
       // monotonic SWM head is then the authoritative recovery pointer. Resolve
       // it only for the clean completed shape; an intent without its matching
@@ -6839,9 +6839,9 @@ export class DKGPublisher implements Publisher {
         seal.assertionVersion,
         subGraphName,
       )) {
-        reason = await promoteTailRecoveryReason(
-          this.store, this.graphManager.sharedMemoryMetaUri(contextGraphId, subGraphName), seal.kaUal, operationId,
-        );
+        reason = await promoteTailRecoveryReason({
+          store: this.store, graphManager: this.graphManager, contextGraphId, kaUal: seal.kaUal, subGraphName,
+        }, operationId);
       } else {
         return { kind: 'mutable' };
       }

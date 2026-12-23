@@ -81,4 +81,4 @@ clear lifecycle metadata to bypass the guard. Ordinary create/write/discard
 operations do not receive this archive-based exception.
 
 `recoveryReason` on the error names the check that failed; `PROMOTE_RECOVERY_REASONS`
-lists the closed set. A removed active seal reports `active-seal-missing`.
+lists the closed set. A removed active seal reports `active-seal-unavailable`.

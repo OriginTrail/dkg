@@ -123,14 +123,15 @@ Durable synchronous sharing requires an available share worker and a store suppo
 | `share-job-unfinished` | A share job still owns the asset. Find it with `dkg ka share-jobs` and wait for it. |
 | `share-job-unreadable` | A stored share job that may own the asset cannot be read. |
 | `share-intent-missing` | A share job owns the asset, but the immutable intent of its operation is gone. |
-| `share-not-recorded` | A share operation was started, but the asset's lifecycle record does not say that it reached Shared Working Memory. |
+| `share-not-recorded` | A share operation was started, but the asset's lifecycle record does not name Shared Working Memory as its only layer. |
 | `share-operation-id-invalid` | The recorded share operation ID is duplicated or unreadable, or is missing although its intent is present. |
-| `active-seal-missing` | The asset is recorded as shared, but has no active seal, for example after an interrupted `wm/pull-from`. |
+| `active-seal-unavailable` | The asset is recorded as shared, but its active seal is gone or has lost its Merkle root, for example after an interrupted `wm/pull-from`. |
 | `active-seal-legacy` | The active seal predates graph-scoped Knowledge Assets. |
 | `completion-marker-missing` | The share did not write its completion marker, or the marker was cleared. |
 | `swm-head-missing` | Shared Working Memory has no current head for the asset. |
-| `swm-head-mismatch` | The current head belongs to a different share operation. |
-| `share-tail-mismatch` | The stored share operation and the current head do not match the sealed version, or could not be read to tell which part is wrong. |
+| `swm-head-mismatch` | The current head is intact and belongs to a different share operation than the one recorded for the asset. |
+| `share-tail-corrupt` | The current head, or the share operation record it names, is incomplete or damaged. |
+| `share-tail-mismatch` | The share operation record and the current head do not match the sealed version, and the node could not tell more. |
 
 The field is absent when the node has no reason to report. Do not edit or clear lifecycle metadata to get past the refusal.
 

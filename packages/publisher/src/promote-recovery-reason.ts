@@ -1,7 +1,4 @@
-import { assertSafeIri } from '@origintrail-official/dkg-core';
-import type { TripleStore } from '@origintrail-official/dkg-storage';
-import { stripOptionalLiteral } from './sparql-binding-literal.js';
-import { workspaceKnowledgeAssetHeadSubject } from './workspace-metadata-subjects.js';
+import { tryResolveKnowledgeAssetWorkspaceHead, type ResolveKnowledgeAssetWorkspaceHeadParams } from './workspace-resolution.js';
 
 /**
  * Why a change was refused with `KA_PROMOTE_RECOVERY_REQUIRED`: the first
@@ -20,17 +17,19 @@ export const PROMOTE_RECOVERY_REASONS = [
   'share-not-recorded',
   /** The lifecycle's operation id is duplicated, unreadable, or missing beside an intent. */
   'share-operation-id-invalid',
-  /** The lifecycle says SWM, but the asset has no active seal. */
-  'active-seal-missing',
+  /** The lifecycle says SWM, but the active seal is gone or has lost its Merkle root. */
+  'active-seal-unavailable',
   /** The active seal predates graph-scoped Knowledge Assets. */
   'active-seal-legacy',
   /** The share never wrote its completion marker, or the marker was cleared. */
   'completion-marker-missing',
   /** SWM metadata has no head for the asset. */
   'swm-head-missing',
-  /** The SWM head names a different share operation. */
+  /** The SWM head is intact and belongs to a different share operation. */
   'swm-head-mismatch',
-  /** The stored operation record and SWM head do not prove the sealed version. */
+  /** The SWM head, or the operation record it names, is incomplete or damaged. */
+  'share-tail-corrupt',
+  /** The operation record and SWM head do not prove the sealed version, and no reason above is known to apply. */
   'share-tail-mismatch',
 ] as const;
 
@@ -52,21 +51,17 @@ export function unfinishedPromoteError(name: string, recoveryReason: PromoteReco
 
 /**
  * Names what is wrong with a durable share tail the guard has already refused.
+ * The strict head resolver decides what is missing, damaged or another share's.
  * Diagnostic only: a failed read here must not replace that refusal.
  */
 export async function promoteTailRecoveryReason(
-  store: TripleStore, workspaceMetaGraph: string, kaUal: string, operationId: string,
+  head: ResolveKnowledgeAssetWorkspaceHeadParams, operationId: string,
 ): Promise<PromoteRecoveryReason> {
   try {
-    const head = await store.query(
-      `SELECT ?id WHERE { GRAPH <${assertSafeIri(workspaceMetaGraph)}> {
-        <${assertSafeIri(workspaceKnowledgeAssetHeadSubject(kaUal))}> <http://dkg.io/ontology/shareOperationId> ?id
-      } }`,
-      { source: 'publisher.promoteRecoveryReason' },
-    );
-    if (head.type !== 'bindings') return 'share-tail-mismatch';
-    if (head.bindings.length === 0) return 'swm-head-missing';
-    return head.bindings.some((row) => stripOptionalLiteral(row['id']) === operationId)
+    const found = await tryResolveKnowledgeAssetWorkspaceHead({ ...head, queryOptions: { source: 'publisher.promoteRecoveryReason' } });
+    if (found.status === 'missing') return 'swm-head-missing';
+    if (found.status === 'corrupt') return 'share-tail-corrupt';
+    return found.head.operationAliases.some((alias) => alias.shareOperationId === operationId)
       ? 'share-tail-mismatch' : 'swm-head-mismatch';
   } catch {
     return 'share-tail-mismatch';
