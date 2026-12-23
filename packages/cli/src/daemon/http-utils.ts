@@ -5,8 +5,6 @@ import type { CoalescingProbeAgent } from './write-preflight-coalescing.js';
 export { WRITE_PREFLIGHT_CHAIN_RESCUE_TIMEOUT_MS } from './write-context-graph-preflight.js';
 import { classifyReconcileUnavailable } from './reconcile-unavailable.js';
 export { classifyReconcileUnavailable } from './reconcile-unavailable.js';
-import { sanitizeRpcMessage } from './sanitize-rpc-message.js';
-export { sanitizeRpcMessage } from './sanitize-rpc-message.js';
 import { normalizeContextGraphIdOrUri } from '../context-graph-identifiers.js';
 export { normalizeContextGraphIdOrUri } from '../context-graph-identifiers.js';
 // HTTP request/response utilities extracted from the legacy monolithic
@@ -31,7 +29,8 @@ import {
   createOperationContext,
   type OperationContext,
 } from '@origintrail-official/dkg-core';
-import { enrichEvmError, isChainRpcTransportError } from '@origintrail-official/dkg-chain';
+import { enrichEvmError, isChainRpcTransportError, sanitizeRpcMessage } from '@origintrail-official/dkg-chain';
+export { sanitizeRpcMessage } from '@origintrail-official/dkg-chain';
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
 import { isListContextGraphsBudgetExceeded } from '@origintrail-official/dkg-agent/context-graph-list-budget-error';
 import {
