@@ -75,7 +75,7 @@ async function servedElsewhere(calls: number): Promise<void> {
       subscriptionId: id, serviceId: SERVICE, seller: seller.gate.identityId, nonce, pricePerUnit: 10n, maxUnits: 43n, maxValueWei: 430n, issuedAt: now, expiry: now + 600,
     };
     const signature = signServiceRequest(privateKey, requestDomain, request);
-    expect(await seller.serve({ request: requestToWire(request), signature, body: { messages: CHAT.messages, max_tokens: 1 } })).toMatchObject({ ok: true });
+    expect(await seller.serve({ request: requestToWire(request), signature, body: { messages: CHAT.messages, max_tokens: 1 } }, 'another-node')).toMatchObject({ ok: true });
   }
 }
 /** The next balance is what it is when it is first asked for, and there once `meanwhile` is done. */

@@ -53,7 +53,7 @@ describe('room for a call', () => {
   it('comes when a call running ends, and is looked for again each time one does', async () => {
     const { has, take, state } = budget(100n);
     const [first, second] = [take(50n), take(50n)];
-    let found: boolean | undefined;
+    let found: boolean | null | undefined;
     const waiting = has(60n).then((there) => { found = there; });
     await soon();
     await soon();
