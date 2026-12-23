@@ -272,6 +272,15 @@ describe('confirmed VM below a workspace head of another version', () => {
       );
     });
 
+    it('in a context graph that is no longer active, as with nothing staged', async () => {
+      const { message } = await publishThenStageNewer();
+      const before = await storeRows();
+      const inactive = chainAtVersionOne(message, {}, { isContextGraphActiveOnChain: async () => false });
+
+      await expect(reconcile(inactive, message)).resolves.toBe('already-confirmed');
+      expect(await storeRows()).toEqual(before);
+    });
+
     it('confirmed before metadata named an access policy', async () => {
       const { message } = await publishThenStageNewer();
       await setMetadata('accessPolicy');

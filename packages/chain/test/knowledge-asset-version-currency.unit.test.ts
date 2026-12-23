@@ -93,12 +93,14 @@ describe('resolveKnowledgeAssetVersionCurrency', () => {
   it('ends with its caller instead of answering', async () => {
     const caller = new AbortController();
     const chain = chainWithView();
+    let readCancelled: boolean | undefined;
     // An adapter answers a cancelled read like an unavailable one.
     chain.readKnowledgeAssetVersionSnapshot.mockImplementation(async (_kaId, options) => {
       caller.abort(new Error('caller left'));
-      expect(options?.signal?.aborted).toBe(true);
+      readCancelled = options?.signal?.aborted;
       return null;
     });
     await expect(ask(chain, { signal: caller.signal })).rejects.toThrow('caller left');
+    expect(readCancelled).toBe(true);
   });
 });
