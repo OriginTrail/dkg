@@ -1,3 +1,4 @@
+import type { SwmSenderKeySkippedRun } from './internal/swm-sender-key-skipped-runs.js';
 import type { SwmCatchupDiagnostics } from './sync/swm-catchup-rounds.js';
 import type { LocalFirstWriteProvenance } from './context-graph-write-provenance.js';
 import type { CoreChainCacheNetwork } from './core-chain-cache-config.js';
@@ -159,18 +160,10 @@ export type LocalSwmSenderKeyReceiveState = {
   nextMessageIndex: number;
   senderSigningPublicKey: Uint8Array;
   createdAtMs: number;
-  /** The newest skipped messages, one key each. Saved with the state. */
   skippedChainKeys: Map<number, Uint8Array>;
-  /**
-   * The messages of gaps too long for `skippedChainKeys` that were not opened
-   * yet, oldest first. In memory only: after a restart those without a saved
-   * key are refused as replays.
-   */
+  /** Unopened messages of long gaps, oldest first. In memory only: a restart drops them. */
   skippedRuns?: readonly SwmSenderKeySkippedRun[];
 };
-
-/** Unopened messages `from` to `until` (exclusive), and the chain key of the first. */
-export type SwmSenderKeySkippedRun = { from: number; until: number; chainKey: Uint8Array };
 
 /**
  * A SWM sender-key package that landed in the "no advertised peerId"

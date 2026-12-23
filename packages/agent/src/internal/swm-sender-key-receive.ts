@@ -4,7 +4,8 @@ import { ethers } from 'ethers';
 import { DKGAgentBase } from '../dkg-agent-base.js';
 import type { DKGAgent } from '../dkg-agent.js';
 import { swmReceiverStateKey } from '../dkg-agent-swm-state.js';
-import type { LocalSwmSenderKeyReceiveState, SwmSenderKeySkippedRun } from '../dkg-agent-types.js';
+import type { LocalSwmSenderKeyReceiveState } from '../dkg-agent-types.js';
+import { withoutSkippedMessage } from './swm-sender-key-skipped-runs.js';
 import { withKeyedLocks, type SharedMemoryApplyOutcome } from '@origintrail-official/dkg-publisher';
 
 const receiveLocks = new WeakMap<object, Map<string, Promise<void>>>();
@@ -93,7 +94,7 @@ export class SwmSenderKeyReceiveMethods extends DKGAgentBase {
         const keys = state.skippedChainKeys;
         if (outcome && (outcome.applied || !outcome.retryable)) {
           keys.delete(messageIndex);
-          state.skippedRuns = state.skippedRuns?.flatMap(run => withoutMessage(run, messageIndex, decrypted.nextChainKey));
+          state.skippedRuns &&= withoutSkippedMessage(state.skippedRuns, messageIndex, decrypted.nextChainKey);
         }
         while (keys.size > SWM_SENDER_KEY_SKIPPED_MESSAGE_CACHE_LIMIT) keys.delete(Math.min(...keys.keys()));
         state.skippedRuns = state.skippedRuns?.slice(-SWM_SENDER_KEY_SKIPPED_MESSAGE_CACHE_LIMIT);
@@ -101,13 +102,6 @@ export class SwmSenderKeyReceiveMethods extends DKGAgentBase {
       }
     });
   }
-}
-
-/** What is left of a run after one of its messages has been used up. */
-function withoutMessage(run: SwmSenderKeySkippedRun, index: number, nextChainKey: Uint8Array): SwmSenderKeySkippedRun[] {
-  if (index < run.from || index >= run.until) return [run];
-  return [{ ...run, until: index }, { from: index + 1, until: run.until, chainKey: nextChainKey }]
-    .filter(({ from, until }) => from < until);
 }
 
 /** Mutates only the caller's isolated candidate, never the live receive state. */
