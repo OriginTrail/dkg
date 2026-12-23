@@ -16,7 +16,10 @@
  *      back for an older or superseded event. A peer that cannot be reached
  *      costs one bounded step, and neither it nor a stuck attempt holds the
  *      pass or drops the target.
- *   4. The chain event poller's update lane is wired to the nudge, with or
+ *   4. A retry, or a target held back for a staged version, starts when it
+ *      falls due: the queue's own timer asks for the graph's pass, which the
+ *      periodic sweep may not come back to for minutes.
+ *   5. The chain event poller's update lane is wired to the nudge, with or
  *      without the RFC-64 kill switch.
  *
  * The worker runs the real exact-asset fetch (chain evidence, local inspection
@@ -95,6 +98,11 @@ interface RefreshInternals {
   vmRefreshQueue: VmRefreshQueue;
   vmRefreshWorkers: Map<string, Promise<void>>;
   vmReconcileScheduling?: unknown;
+  ensureVmReconcileScheduling(): {
+    triggerLive(key: string): void;
+    waitForIdle(key?: string): Promise<void>;
+  };
+  closeVmReconcileRotationState(): void;
   log: Record<'debug' | 'info' | 'warn', (...args: unknown[]) => void>;
   handleKAUpdatedNudge(
     kaId: bigint,
@@ -740,6 +748,88 @@ describe('VmRefreshQueue', () => {
     expect(queue.dueContextGraphIds()).toEqual([]);
     now = 35_000;
     expect(queue.due(CG, 10)).toEqual([{ ...target('0xb2'), failures: 0 }]);
+  });
+
+  describe('wake-up', () => {
+    const inGraph = (localCgId: string, merkleRoot = '0xb2'): VmRefreshTarget => ({
+      ...target(merkleRoot, `ual-${localCgId}`), localCgId,
+    });
+    /** A queue on a faked clock that starts at 0, and each wake-up with the graphs due then. */
+    const wakingQueue = () => {
+      vi.useFakeTimers({ now: 0 });
+      const wakes: Array<{ at: number; due: string[] }> = [];
+      const queue: VmRefreshQueue = new VmRefreshQueue({
+        maxEntries: 8,
+        baseBackoffMs: 60_000,
+        maxBackoffMs: 600_000,
+        maxAgeMs: 24 * 60 * 60_000,
+        onDue: () => { wakes.push({ at: Date.now(), due: queue.dueContextGraphIds() }); },
+      });
+      const fail = (failed: VmRefreshTarget) => queue.settle(
+        failed,
+        { outcome: 'retry', retryReason: 'no-current-copy' },
+      );
+      return { queue, wakes, fail };
+    };
+
+    it('comes when each failed or delayed target falls due, from one timer', () => {
+      const { queue, wakes, fail } = wakingQueue();
+      // Due as soon as it is offered: whoever offered it starts it.
+      queue.offer(inGraph('failed'));
+      expect(vi.getTimerCount()).toBe(0);
+
+      fail(inGraph('failed'));
+      expect(vi.getTimerCount()).toBe(1);
+      queue.offer(inGraph('delayed'), 30_000);
+      expect(vi.getTimerCount()).toBe(1);
+
+      vi.advanceTimersByTime(29_999);
+      expect(wakes).toEqual([]);
+      vi.advanceTimersByTime(1);
+      expect(wakes).toEqual([{ at: 30_000, due: ['delayed'] }]);
+      queue.settle(inGraph('delayed'), { outcome: 'refreshed' });
+      vi.advanceTimersByTime(30_000);
+      expect(wakes.slice(1)).toEqual([{ at: 60_000, due: ['failed'] }]);
+      // Asked for once. A due target nobody has started yet sets no timer.
+      expect(vi.getTimerCount()).toBe(0);
+
+      // The next failure waits twice as long, and so does its wake-up.
+      fail(inGraph('failed'));
+      vi.advanceTimersByTime(600_000);
+      expect(wakes.slice(2)).toEqual([{ at: 180_000, due: ['failed'] }]);
+    });
+
+    it.each<[string, (queue: VmRefreshQueue) => void]>([
+      ['settled', (queue) => queue.settle(inGraph('g'), { outcome: 'current' })],
+      ['replaced by an update that is due at once', (queue) => queue.offer(inGraph('g', '0xc3'))],
+      ['dropped with its graph', (queue) => queue.clearContextGraph('g')],
+      ['dropped at shutdown', (queue) => queue.clear()],
+      ['given up at its maximum age', (queue) => {
+        vi.setSystemTime(24 * 60 * 60_000);
+        expect(queue.expire()).toHaveLength(1);
+      }],
+    ])('is called off once its target is %s', (_how, remove) => {
+      const { queue, wakes, fail } = wakingQueue();
+      queue.offer(inGraph('g'));
+      fail(inGraph('g'));
+      expect(vi.getTimerCount()).toBe(1);
+
+      remove(queue);
+
+      expect(vi.getTimerCount()).toBe(0);
+      vi.advanceTimersByTime(600_000);
+      expect(wakes).toEqual([]);
+    });
+
+    it('waits out a delay longer than a timer can hold', () => {
+      const { queue, wakes } = wakingQueue();
+      const delayMs = 2 ** 31 + 60_000;
+      queue.offer(inGraph('g'), delayMs);
+      vi.advanceTimersByTime(delayMs - 1);
+      expect(wakes).toEqual([]);
+      vi.advanceTimersByTime(1);
+      expect(wakes).toEqual([{ at: delayMs, due: ['g'] }]);
+    });
   });
 });
 
@@ -1787,6 +1877,156 @@ describe('VM refresh worker (#2858)', () => {
   });
 });
 
+describe('retry and delayed start (#2858)', () => {
+  const START = new Date('2026-09-27T12:00:00.000Z');
+
+  /**
+   * A member whose copy is behind an update, on a faked clock. The agent is not
+   * started, so no sweep runs: a pass comes from the nudge, the test, or the
+   * refresh queue's own wake-up.
+   */
+  async function bootBehindMember() {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'], now: START });
+    const member = await bootMember();
+    const scheduling = member.internals.ensureVmReconcileScheduling();
+    const ual = member.kas[0]!.ual;
+    const versionB: KaVersion = { label: 'B', assertionVersion: 2n };
+    return {
+      ...member,
+      ual,
+      versionB,
+      rootB: member.updateOnChain(7n, versionB),
+      /** Let every pass that was asked for, and the refresh it started, finish. */
+      idle: async () => {
+        await scheduling.waitForIdle(CG);
+        await refreshWorkerSettled(member.internals);
+      },
+    };
+  }
+
+  it('retries a failed fetch when it is due, with no sweep in between', async () => {
+    const { internals, kas, ual, rootB, fetches, transport, idle } = await bootBehindMember();
+    transport.peerHasCurrent = false;
+    await internals.handleKAUpdatedNudge(kas[0]!.kaId, rootB, ctx);
+    await idle();
+    expect(fetches.calls).toHaveLength(1);
+    expect(internals.vmRefreshQueue.snapshot()).toMatchObject([
+      { failures: 1, nextAttemptAt: START.getTime() + 60_000 },
+    ]);
+
+    transport.peerHasCurrent = true;
+    await vi.advanceTimersByTimeAsync(START.getTime() + 59_999 - Date.now());
+    await idle();
+    expect(fetches.calls).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(1);
+    await idle();
+    expect(fetches.calls).toHaveLength(2);
+    expect(await localRootHex(internals.store, ual)).toBe(ethers.hexlify(rootB));
+    expect(internals.vmRefreshQueue.size).toBe(0);
+  });
+
+  it('retries after a pass that started just before the retry was due', async () => {
+    const { chain, internals, kas, ual, rootB, fetches, transport, idle } = await bootBehindMember();
+    transport.peerHasCurrent = false;
+    await internals.handleKAUpdatedNudge(kas[0]!.kaId, rootB, ctx);
+    await idle();
+    transport.peerHasCurrent = true;
+
+    // The graph's turn in the sweep comes two seconds early and is still
+    // reading the chain when the retry falls due.
+    await vi.advanceTimersByTimeAsync(START.getTime() + 58_000 - Date.now());
+    let finishRead!: () => void;
+    const read = new Promise<void>((resolve) => { finishRead = resolve; });
+    const readCount = chain.getContextGraphKCCount.bind(chain);
+    const countReads = vi.spyOn(chain, 'getContextGraphKCCount').mockImplementationOnce(async (id) => {
+      await read;
+      return readCount(id);
+    });
+    const earlyPass = internals.runVmReconcileForCg(CG, 'periodic');
+    await vi.waitFor(() => expect(countReads).toHaveBeenCalledTimes(1));
+    await vi.advanceTimersByTimeAsync(START.getTime() + 60_000 - Date.now());
+    expect(fetches.calls).toHaveLength(1);
+
+    finishRead();
+    await earlyPass;
+    await idle();
+    expect(fetches.calls).toHaveLength(2);
+    expect(await localRootHex(internals.store, ual)).toBe(ethers.hexlify(rootB));
+  });
+
+  it('refreshes a version still staged when its grace ends, with no sweep in between', async () => {
+    const { internals, kas, ual, versionB, rootB, fetches, idle } = await bootBehindMember();
+    await stageWorkspaceCopy(internals.store, ual, '2', 'curator-update-b', versionB);
+    await internals.handleKAUpdatedNudge(kas[0]!.kaId, rootB, ctx);
+    await vi.advanceTimersByTimeAsync(DKGAgentBase.VM_REFRESH_STAGED_GRACE_MS - 1);
+    await idle();
+    expect(fetches.calls).toEqual([]);
+
+    await vi.advanceTimersByTimeAsync(1);
+    await idle();
+    expect(fetches.calls).toHaveLength(1);
+    expect(await localRootHex(internals.store, ual)).toBe(ethers.hexlify(rootB));
+    expect(internals.vmRefreshQueue.size).toBe(0);
+  });
+
+  it('asks for as many passes as there are free workers, and none for a graph that left', async () => {
+    const { internals } = await bootBehindMember();
+    const triggers = recorder((_localCgId: string) => undefined);
+    internals.vmReconcileScheduling = { triggerLive: triggers };
+    Object.assign(internals, { isVmReconcileTargetSelected: (localCgId: string) => localCgId !== 'gone' });
+    internals.vmRefreshWorkers.set('busy', never());
+    for (const localCgId of ['gone', 'busy', 'g1', 'g2']) {
+      internals.vmRefreshQueue.offer({
+        localCgId,
+        ual: `urn:ual:${localCgId}`,
+        eventKind: 'legacy-unpositioned',
+        kaId: 1n,
+        merkleRoot: '0x01',
+      }, 30_000);
+    }
+
+    await vi.advanceTimersByTimeAsync(30_000);
+
+    // One of the two workers is taken. The graph it works on, and the one left
+    // over, are asked for when a worker ends.
+    expect(triggers.calls).toEqual([['g1']]);
+    expect(internals.vmRefreshQueue.snapshot().map((entry) => entry.localCgId)).toEqual(['busy', 'g1', 'g2']);
+    internals.vmRefreshWorkers.clear();
+  });
+
+  it('asks for no pass once reconciliation has closed', async () => {
+    const { internals, kas, rootB, transport, idle } = await bootBehindMember();
+    transport.peerHasCurrent = false;
+    await internals.handleKAUpdatedNudge(kas[0]!.kaId, rootB, ctx);
+    await idle();
+    const triggerLive = vi.spyOn(internals.ensureVmReconcileScheduling(), 'triggerLive');
+
+    internals.closeVmReconcileRotationState();
+    await vi.advanceTimersByTimeAsync(600_000);
+
+    expect(triggerLive).not.toHaveBeenCalled();
+  });
+
+  it('leaves the retry to the sweep, with a warning, when it cannot tell which graphs to ask for', async () => {
+    const { internals, kas, rootB, transport, idle } = await bootBehindMember();
+    transport.peerHasCurrent = false;
+    await internals.handleKAUpdatedNudge(kas[0]!.kaId, rootB, ctx);
+    await idle();
+    const warn = vi.spyOn(internals.log, 'warn');
+    Object.assign(internals, {
+      isVmReconcileTargetSelected: () => { throw new Error('subscriptions are unreadable'); },
+    });
+
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(logLines(warn)).toEqual([
+      'VM refresh: due targets wait for the periodic sweep: subscriptions are unreadable',
+    ]);
+    expect(internals.vmRefreshQueue.hasDue(CG)).toBe(true);
+  });
+});
+
 describe('restarted member (#2858)', () => {
   it('converges from v1 to v3 when its target is queued after the copy was classified not current', async () => {
     overrideRefreshBound('VM_REFRESH_PEER_STEP_TIMEOUT_MS', 200);
@@ -2099,9 +2339,7 @@ describe('lifecycle wiring (#2858)', () => {
     // The nudge decides from the subscription and the local copy alone, so a
     // held copy behind the event is queued in every mode.
     delete (agent as unknown as { handleKAUpdatedNudge?: unknown }).handleKAUpdatedNudge;
-    const internals = agent as unknown as RefreshInternals & {
-      ensureVmReconcileScheduling(): { triggerLive(key: string): void };
-    };
+    const internals = agent as unknown as RefreshInternals;
     const ual = buildKnowledgeAssetUal(internals.chain.chainId, AUTHOR, 7n);
     const kaId = kaIdOf(7n);
     internals.subscribedContextGraphs.set(CG, { subscribed: true, onChainId: CG, lastReconciledOrdinal: 1 });

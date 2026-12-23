@@ -16,6 +16,11 @@
  * local copy and the chain, so a stale target costs at most a chain read,
  * never a wrong version.
  *
+ * One timer follows that schedule ({@link VmRefreshQueueOptions.onDue}). A
+ * failed or delayed target falls due between two passes of its graph, and the
+ * periodic sweep takes minutes to come back to a graph on a node that holds
+ * many, so the owner is told when to ask for the pass that retries it.
+ *
  * The update event is the durable record. The event lane never persists its
  * cursor past the oldest held target's block ({@link VmRefreshQueue.oldestBlockNumber}),
  * so after a restart it replays every event whose target was not settled, and
@@ -92,6 +97,9 @@ export type VmRefreshOfferResult = 'recorded' | 'held' | 'full';
 /** A target given up at its maximum age, with the failed attempts behind it. */
 export type VmRefreshGivenUp = VmRefreshTarget & { readonly failures: number; readonly heldMs: number };
 
+/** The longest delay a timer can hold. */
+const MAX_WAKE_DELAY_MS = 2_147_483_647;
+
 export interface VmRefreshQueueOptions {
   /** Upper bound on targets held across all graphs; a full set refuses new ones. */
   readonly maxEntries: number;
@@ -101,6 +109,12 @@ export interface VmRefreshQueueOptions {
   readonly maxBackoffMs: number;
   /** Age, from its first offer, at which a target that never settled is given up. */
   readonly maxAgeMs: number;
+  /**
+   * Called from a timer when a target that was failed or offered with a delay
+   * falls due. Must not throw. A target due as soon as it is offered makes no
+   * call: whoever offers it starts it.
+   */
+  readonly onDue?: () => void;
   readonly now?: () => number;
 }
 
@@ -137,7 +151,10 @@ export class VmRefreshQueue {
   readonly #baseBackoffMs: number;
   readonly #maxBackoffMs: number;
   readonly #maxAgeMs: number;
+  readonly #onDue: (() => void) | undefined;
   readonly #now: () => number;
+  /** The one armed wake-up, at the earliest attempt still ahead. */
+  #wake: { readonly at: number; readonly timer: ReturnType<typeof setTimeout> } | undefined;
   #refusedTotal = 0;
   #givenUpTotal = 0;
 
@@ -146,6 +163,7 @@ export class VmRefreshQueue {
     this.#baseBackoffMs = Math.max(0, options.baseBackoffMs);
     this.#maxBackoffMs = Math.max(this.#baseBackoffMs, options.maxBackoffMs);
     this.#maxAgeMs = Math.max(0, options.maxAgeMs);
+    this.#onDue = options.onDue;
     this.#now = options.now ?? (() => Date.now());
   }
 
@@ -210,6 +228,7 @@ export class VmRefreshQueue {
       failures: 0,
       nextAttemptAt: delayMs > 0 ? now + delayMs : 0,
     });
+    this.#scheduleWake();
     return 'recorded';
   }
 
@@ -264,6 +283,7 @@ export class VmRefreshQueue {
     if (held === undefined || updateKey(held.target) !== updateKey(target)) return undefined;
     if (decision.outcome !== 'retry') {
       this.#records.delete(key);
+      this.#scheduleWake();
       return undefined;
     }
     held.retryReason = decision.retryReason;
@@ -271,6 +291,7 @@ export class VmRefreshQueue {
     const exponent = Math.min(held.failures - 1, 16);
     held.nextAttemptAt = this.#now()
       + Math.min(this.#maxBackoffMs, this.#baseBackoffMs * 2 ** exponent);
+    this.#scheduleWake();
     return held.nextAttemptAt;
   }
 
@@ -289,6 +310,7 @@ export class VmRefreshQueue {
       this.#givenUpTotal += 1;
       out.push(Object.freeze({ ...record.target, failures: record.failures, heldMs }));
     }
+    if (out.length > 0) this.#scheduleWake();
     return out;
   }
 
@@ -296,10 +318,39 @@ export class VmRefreshQueue {
     for (const [key, record] of this.#records) {
       if (record.target.localCgId === localCgId) this.#records.delete(key);
     }
+    this.#scheduleWake();
   }
 
   clear(): void {
     this.#records.clear();
+    this.#scheduleWake();
+  }
+
+  /**
+   * Keep the one wake-up at the earliest attempt still ahead, and none when
+   * there is no such attempt. Targets already due are not waited for: their
+   * passes were asked for when they fell due.
+   */
+  #scheduleWake(): void {
+    if (this.#onDue === undefined) return;
+    const now = this.#now();
+    let next: number | undefined;
+    for (const { nextAttemptAt } of this.#records.values()) {
+      if (nextAttemptAt > now && (next === undefined || nextAttemptAt < next)) next = nextAttemptAt;
+    }
+    if (next === this.#wake?.at) return;
+    clearTimeout(this.#wake?.timer);
+    this.#wake = undefined;
+    if (next === undefined) return;
+    const at = next;
+    const timer = setTimeout(() => {
+      this.#wake = undefined;
+      // A timer that ends early (the limit above, clock drift) is set again.
+      if (at <= this.#now()) this.#onDue?.();
+      this.#scheduleWake();
+    }, Math.min(at - now, MAX_WAKE_DELAY_MS));
+    timer.unref?.();
+    this.#wake = { at, timer };
   }
 
   /** Operator snapshot. Only the oldest 32 graphs leave the queue.
