@@ -2794,7 +2794,11 @@ describe('DkgChannelPlugin', () => {
   });
 
   describe('on an OpenClaw runtime that keeps the final text private unless the channel asks for it', () => {
+    /** What the channel asked for, message by message. */
+    let asked: unknown[];
+    beforeEach(() => { asked = []; });
     const answerIfAsked = async (dispatcherOptions: any, replyOptions: any) => {
+      asked.push(replyOptions?.sourceReplyDeliveryMode);
       if (replyOptions?.sourceReplyDeliveryMode === 'automatic') await dispatcherOptions.deliver({ text: 'The answer' });
     };
     const byObject = async (params: any) => answerIfAsked(params.dispatcherOptions, params.replyOptions);
@@ -2810,15 +2814,23 @@ describe('DkgChannelPlugin', () => {
       }),
     });
 
-    function register(dispatcher: unknown, sdk: unknown): void {
+    function register(dispatcher: unknown, sdk: unknown, messages: { visibleReplies?: string } = {}): void {
       const { runtime } = makeMockRuntime();
       (runtime.channel.reply as any).dispatchReplyWithBufferedBlockDispatcher = dispatcher;
       const api = makeApi() as any;
       api.runtime = runtime;
-      api.cfg = { session: { dmScope: 'main' }, agents: {} };
+      // OpenClaw hands a plugin its whole configuration, which has a `plugins` part once one is installed.
+      api.config = { session: { dmScope: 'main' }, agents: {}, messages, plugins: {} };
       client.storeChatTurn = async () => undefined as any;
       Object.assign(plugin as any, { sdk, sdkLoaded: true });
       plugin.register(api);
+    }
+
+    const send = () => plugin.processInbound('Hello', 'corr-send', 'owner');
+    async function stream(): Promise<unknown[]> {
+      const events: unknown[] = [];
+      for await (const event of plugin.processInboundStream('Hello', 'corr-stream', 'owner')) events.push(event);
+      return events;
     }
 
     const ways = [
@@ -2831,24 +2843,28 @@ describe('DkgChannelPlugin', () => {
 
     it.each(ways)('answers a message, %s', async (_name, dispatcher, sdk) => {
       register(dispatcher, sdk);
-      expect((await plugin.processInbound('Hello', 'corr-send', 'owner')).text).toBe('The answer');
+      expect((await send()).text).toBe('The answer');
     });
 
     it.each(ways)('streams the answer to a message, %s', async (_name, dispatcher, sdk) => {
       register(dispatcher, sdk);
-      const events: unknown[] = [];
-      for await (const event of plugin.processInboundStream('Hello', 'corr-stream', 'owner')) events.push(event);
-      expect(events).toEqual([
+      expect(await stream()).toEqual([
         { type: 'text_delta', delta: 'The answer' },
         { type: 'final', text: 'The answer', correlationId: 'corr-stream' },
       ]);
     });
 
     it('leaves a delivery mode that the caller has set as it is', async () => {
-      const dispatcher = vi.fn(byObject);
-      register(dispatcher, sdkWith({ sourceReplyDeliveryMode: 'message_tool_only' }));
-      await expect(plugin.processInbound('Hello', 'corr-set', 'owner')).rejects.toThrow('Agent returned no text response');
-      expect(dispatcher.mock.calls[0]![0].replyOptions).toMatchObject({ sourceReplyDeliveryMode: 'message_tool_only' });
+      register(byObject, sdkWith({ sourceReplyDeliveryMode: 'message_tool_only' }));
+      await expect(send()).rejects.toThrow('Agent returned no text response');
+      expect(asked).toEqual(['message_tool_only']);
+    });
+
+    it.each(ways)("asks for nothing when OpenClaw's setting for all chats is set, %s", async (_name, dispatcher, sdk) => {
+      register(dispatcher, sdk, { visibleReplies: 'message_tool' });
+      await expect(send()).rejects.toThrow('Agent returned no text response');
+      await expect(stream()).rejects.toThrow('Agent returned no text response');
+      expect(asked).toEqual([undefined, undefined]);
     });
   });
 

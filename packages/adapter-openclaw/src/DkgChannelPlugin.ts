@@ -2013,14 +2013,14 @@ export class DkgChannelPlugin {
     }
 
     // On its default runtime for OpenAI models, OpenClaw keeps an agent's final text private unless the channel asks
-    // for automatic delivery. That text is what this chat shows. Versions without the option ignore it.
-    const options = { ...replyOptions, sourceReplyDeliveryMode: replyOptions.sourceReplyDeliveryMode ?? 'automatic' };
+    // for automatic delivery. That text is what this chat shows, so we ask, unless the caller or the person's own
+    // setting for all chats says how replies arrive. Versions without the option ignore it.
+    const mode = replyOptions.sourceReplyDeliveryMode ?? (cfg?.messages?.visibleReplies ? undefined : 'automatic');
+    const options = { ...replyOptions, sourceReplyDeliveryMode: mode };
     // OpenClaw moved this dispatcher from positional args to a single params object.
     // Support both to keep the adapter compatible with host runtime drift.
     if (dispatch.length <= 1) {
-      return dispatch.call(replyRuntime, {
-        ctx: ctxPayload, cfg, dispatcherOptions, replyOptions: options,
-      });
+      return dispatch.call(replyRuntime, { ctx: ctxPayload, cfg, dispatcherOptions, replyOptions: options });
     }
 
     return dispatch.call(replyRuntime, ctxPayload, cfg, dispatcherOptions, options);
