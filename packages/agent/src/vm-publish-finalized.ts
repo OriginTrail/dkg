@@ -207,13 +207,13 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     let admittedShare: Parameters<typeof publisher.stampQueuedPublication>[0] | undefined;
     if (rfc64WorkspaceHead?.shareOperationId) {
       if (String(rfc64WorkspaceHead.assertionVersion) !== String(graphScope.assertionVersion))
-        throw new Error('The staged share version changed before synchronous publication');
+        throw Object.assign(new Error('The staged share version changed before synchronous publication'), { code: 'PUBLISH_INTENT_STALE' });
       const target = { contextGraphId, agentAddress, name, subGraphName: opts?.subGraphName,
         graphScope, shareOperationId: rfc64WorkspaceHead.shareOperationId };
       await publisher.withCurrentPublishedShare(target, async alias => {
         admittedShare = alias ? { ...target, shareOperationId: alias } : target;
       });
-      if (!admittedShare) throw new Error('The staged share changed before synchronous publication');
+      if (!admittedShare) throw Object.assign(new Error('The staged share changed before synchronous publication'), { code: 'PUBLISH_INTENT_STALE' });
     }
 
     let result: PublishResult;
@@ -328,7 +328,9 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     // A delayed gossip tail can leave an older explicit SWM root in place.
     // Confirm the exact version under the same lifecycle and VM locks as queued stamps.
     const confirmedShare = result.status === 'confirmed' ? admittedShare : undefined;
-    let clearConfirmedMarker = false;
+    // Confirmation consumes the admitted share even if the next metadata read
+    // fails. The independent clear rechecks operation ownership under lock.
+    let clearConfirmedMarker = !!confirmedShare;
     if (result.status === 'confirmed' || result.status === 'tentative') {
       try {
         const stamp = {
@@ -340,14 +342,13 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
         if (confirmedShare) {
           await publisher.stampQueuedPublication(confirmedShare, newMerkleHexBare, stamp.priorAssertion,
             async (preserveDraft, newerRoot, inheritedRoots, retirement) => {
+              // Transfer ownership before any fallible retirement work.
+              if (retirement === 'retire' || retirement === 'defer') clearConfirmedMarker = false;
               if (retirement === 'defer') {
                 await rememberQueuedPredecessor(this.store, {
                   target: confirmedShare, root: newMerkleHexBare, prior: stamp.priorAssertion, publishedUal: result.ual,
                 });
               }
-              // The exact share drain is independent of a failed lifecycle write.
-              // Deferred and overtaken retirement own their marker transitions.
-              clearConfirmedMarker = retirement !== 'retire' && retirement !== 'defer';
               // A successful return authorizes retirement. Always persist the
               // root admitted by the locked version check before returning.
               await this.publishedNamedKaVmLifecycleWriter({

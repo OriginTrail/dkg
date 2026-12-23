@@ -122,6 +122,17 @@ describe('knowledge asset publish-errors', () => {
     expect(enqueueCalls[0]?.intent).not.toHaveProperty('callerAgentAddress');
   });
 
+  it('returns a stale-intent conflict for a replaced synchronous share', async () => {
+    await startWith({}, {
+      publishFromFinalizedAssertion: async () => {
+        throw Object.assign(new Error('The staged share changed'), { code: 'PUBLISH_INTENT_STALE' });
+      },
+    });
+    const res = await post('vm/publish', { contextGraphId: CG_ID });
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe('PUBLISH_INTENT_STALE');
+  });
+
   it('surfaces the local-chain skip reason from vm/publish (#1299)', async () => {
     await startWith({}, {
       publishFromFinalizedAssertion: async () => ({ status: 'tentative', localChainSkipReason: 'no-chain' }),

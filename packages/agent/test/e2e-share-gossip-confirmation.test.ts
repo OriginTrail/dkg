@@ -177,7 +177,7 @@ it('clears the consumed full-share marker while preserving a draft opened before
   expect(await agent.publisher.hasSwmShareComplete(CG_ID, name, agent.defaultAgentAddress ?? agent.peerId)).toBe(false);
 });
 
-it.each(['default', 'legacy', 'write failure'])('keeps existing VM restrictions on a %s synchronous update', async mode => {
+it.each(['default', 'legacy', 'write failure', 'confirmation read failure'])('keeps existing VM restrictions on a %s synchronous update', async mode => {
   const agent = await createAgent('RestrictedUpdateBot');
   await registerGraph(agent, 'Restricted Update');
   const name = 'restricted';
@@ -206,6 +206,9 @@ it.each(['default', 'legacy', 'write failure'])('keeps existing VM restrictions 
   });
   expect(head?.access.kind).toBe(mode === 'legacy' ? 'legacy-default' : 'persisted');
   expect(head?.accessPolicy).toBe('public');
+  if (mode === 'confirmation read failure') {
+    vi.spyOn(agent.publisher, 'stampQueuedPublication').mockRejectedValueOnce(new Error('confirmation unavailable'));
+  }
   if (mode === 'write failure') {
     vi.spyOn(agent as any, 'publishedNamedKaVmLifecycleWriter').mockRejectedValueOnce(new Error('stamp interrupted'));
   }
@@ -214,4 +217,20 @@ it.each(['default', 'legacy', 'write failure'])('keeps existing VM restrictions 
   expect.soft(await agent.publisher.hasSwmShareComplete(CG_ID, name, intent.agentAddress!)).toBe(false);
   expect(await agent.store.query('SELECT ?policy WHERE { GRAPH <' + graph + '> { <' + subject
     + '> <' + predicate + '> ?policy } }')).toMatchObject({ bindings: [{ policy: '"ownerOnly"' }] });
+});
+
+it('rejects stale synchronous admission before mint when the lifecycle has changed', async () => {
+  const agent = await createAgent('ChangedShareBot');
+  await registerGraph(agent, 'Changed Share');
+  const name = 'replaced-at-admission';
+  await writeDraft(agent, name, [{ subject: ENTITY_BASE + ':changed',
+    predicate: 'http://schema.org/name', object: '"first"' }]);
+  await shareReady(agent, name);
+  const submit = vi.spyOn(agent, 'publishFromSharedMemory');
+  const current = agent.publisher.withCurrentPublishedShare.bind(agent.publisher);
+  vi.spyOn(agent.publisher, 'withCurrentPublishedShare').mockImplementationOnce((target, write) =>
+    current({ ...target, shareOperationId: 'different-operation' }, write));
+  await expect(agent.publishFromFinalizedAssertion(CG_ID, name))
+    .rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE' });
+  expect(submit).not.toHaveBeenCalled();
 });
