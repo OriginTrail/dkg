@@ -4,6 +4,17 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
+### Fixed
+
+- A synchronous VM publish that is confirmed on chain no longer ends in an
+  error when the node then fails to remove the asset's shared-memory copy,
+  for example because the store is busy. The publish returns `confirmed`,
+  peers get the finalization message, and the asset's record says
+  published. Before, the caller got an error for an asset that was minted
+  and paid for, and a retry failed with `KaIdAlreadyMinted`. The node logs
+  a warning instead, and removes the copy when shared memory expires, if
+  not sooner.
+
 ## [10.2.3] - 2026-12-23
 
 10.2.3 keeps read graphs on Blazegraph in service while the store is

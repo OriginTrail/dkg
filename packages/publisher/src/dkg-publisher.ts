@@ -2413,29 +2413,41 @@ export class DKGPublisher implements Publisher {
     // Published triples must not linger in SWM; they live in LTM now.
     // clearSharedMemoryAfter controls only whether the REMAINING unpublished triples are also cleared.
     if (publishResult.status === 'confirmed') {
-      if (graphPublish) {
-        await this.clearPublishedKnowledgeAssetSwm(
-          contextGraphId,
-          sharedMemoryScope,
-          options?.subGraphName,
+      try {
+        if (graphPublish) {
+          await this.clearPublishedKnowledgeAssetSwm(
+            contextGraphId,
+            sharedMemoryScope,
+            options?.subGraphName,
+            ctx,
+            graphPublish.scope.ual,
+            graphPublish.scope.assertionVersion,
+          );
+        } else {
+          const kaMap = skolemizeByEntity(quads);
+          await this.clearPublishedSwmRoots(
+            contextGraphId,
+            [...kaMap.keys()],
+            options?.subGraphName,
+            ctx,
+            sharedMemoryScope,
+          );
+        }
+        // If clearSharedMemoryAfter is explicitly true, also clear any remaining unpublished content.
+        // Default is false: unpublished entities stay in SWM for future publishes.
+        if (options?.clearSharedMemoryAfter === true) {
+          await this.clearRemainingSharedMemory(contextGraphId, options?.subGraphName, ctx);
+        }
+      } catch (err) {
+        // The asset is minted and paid for by now, so a failed cleanup must not fail the publish: the
+        // caller would lose the result, peers would miss the finalization message, and a retry could
+        // not mint the same id again.
+        this.log.warn(
           ctx,
-          graphPublish.scope.ual,
-          graphPublish.scope.assertionVersion,
+          `Failed to clear SWM after confirmed publish of <${publishResult.ual}>: ` +
+            `${err instanceof Error ? err.message : String(err)}. ` +
+            'What is left in shared memory is removed when it expires, if not sooner.',
         );
-      } else {
-        const kaMap = skolemizeByEntity(quads);
-        await this.clearPublishedSwmRoots(
-          contextGraphId,
-          [...kaMap.keys()],
-          options?.subGraphName,
-          ctx,
-          sharedMemoryScope,
-        );
-      }
-      // If clearSharedMemoryAfter is explicitly true, also clear any remaining unpublished content.
-      // Default is false: unpublished entities stay in SWM for future publishes.
-      if (options?.clearSharedMemoryAfter === true) {
-        await this.clearRemainingSharedMemory(contextGraphId, options?.subGraphName, ctx);
       }
     }
 

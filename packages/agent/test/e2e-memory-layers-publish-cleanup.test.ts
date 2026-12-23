@@ -2,11 +2,15 @@ import { describe, it, expect, vi } from 'vitest';
 import { buildKnowledgeAssetUal } from '@origintrail-official/dkg-chain';
 import { ethers } from 'ethers';
 import { TripleStoreAsyncLiftPublisher } from '@origintrail-official/dkg-publisher';
+import { StoreSchedulerBusyError } from '@origintrail-official/dkg-storage';
 import {
+  contextGraphFinalizationTopic,
   contextGraphMetaUri,
   contextGraphLayerUri,
   createOperationContext,
+  decodeFinalizationMessage,
   MemoryLayer,
+  PUBLISH_NOT_FULL_SHARE_CODE,
 } from '@origintrail-official/dkg-core';
 import {
   createAgent,
@@ -343,6 +347,53 @@ describe('rootless graph-scoped KA lifecycle', () => {
     expect(history?.memoryLayer).toBe(MemoryLayer.VerifiableMemory);
     expect(history?.vmCurrentAssertion).toBe(intent.sealMerkleRoot.slice(2));
   }, 120_000);
+
+  it('synchronous VM publish finishes when the store refuses to clear its shared copy, which expires later', async () => {
+    const agent = await createAgent('SyncVmPublishRefusedCleanupBot');
+    await registerGraph(agent, 'Sync VM Publish Refused Cleanup E2E');
+
+    const name = 'sync-refused-cleanup';
+    const root = `${ENTITY_BASE}:sync-refused-cleanup`;
+    await writeDraft(agent, name, [
+      { subject: root, predicate: 'http://schema.org/name', object: '"Refused cleanup"' },
+    ]);
+    await shareReady(agent, name);
+    const { kaUal } = await agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, name);
+
+    const { chain, gossip, store } = agent as any;
+    const mint = vi.spyOn(chain, 'createKnowledgeAssets');
+    const send = vi.spyOn(gossip, 'publish');
+    const dropGraph = vi.spyOn(store, 'dropGraph')
+      .mockRejectedValue(new StoreSchedulerBusyError('queue_wait_timeout', 'normal', 'test.cleanup'));
+
+    const published = await agent.publishFromFinalizedAssertion(CG_ID, name);
+    expect(published).toMatchObject({ status: 'confirmed', ual: kaUal });
+    expect(dropGraph).toHaveBeenCalled();
+    await expectSharedNames(agent, root, 1);
+
+    // The rest of the publish still runs: the message to peers and the asset's own record.
+    const finalizations = send.mock.calls
+      .filter(([topic]) => topic === contextGraphFinalizationTopic(CG_ID))
+      .map(([, message]) => decodeFinalizationMessage(message as Uint8Array));
+    expect(finalizations).toEqual([
+      expect.objectContaining({ ual: kaUal, txHash: published.onChainResult!.txHash }),
+    ]);
+    expect(await agent.assertion.history(CG_ID, name)).toMatchObject({
+      state: 'published',
+      memoryLayer: MemoryLayer.VerifiableMemory,
+      publishedUal: kaUal,
+    });
+
+    await expect(agent.publishFromFinalizedAssertion(CG_ID, name))
+      .rejects.toMatchObject({ code: PUBLISH_NOT_FULL_SHARE_CODE });
+    expect(mint).toHaveBeenCalledOnce();
+
+    // The copy that is left goes when shared memory expires.
+    dropGraph.mockRestore();
+    agent.setSharedMemoryTtlMs(1);
+    await agent.cleanupExpiredSharedMemory();
+    await expectSharedNames(agent, root, 0);
+  }, 60_000);
 
   it('synchronous VM publish updates a sub-graph KA in the sub-graph VM graph', async () => {
     const agent = await createAgent('SyncVmSubgraphUpdateBot');
