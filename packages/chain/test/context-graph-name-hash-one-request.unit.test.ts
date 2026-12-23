@@ -32,6 +32,8 @@ interface Endpoint {
   /** Runs before the endpoint answers a request for many names. */
   onTogether?: (ids: readonly bigint[]) => unknown;
   onSingle?: (id: bigint) => unknown;
+  /** The view that reports success without data inside an answered request. */
+  malformed?: bigint | 'counter';
   /** Ids whose view fails inside an answered request. */
   readonly reverts: Set<bigint>;
 }
@@ -86,6 +88,7 @@ function chain(graphs: number, { endpointCount = 3, code = MULTICALL3_RUNTIME_CO
                 if (!allowFailure) throw Object.assign(new Error('Multicall3: call failed'), { code: 'CALL_EXCEPTION' });
                 return { success: false, returnData: '0x' };
               }
+              if (endpoint.malformed === (id ?? 'counter')) return { success: true, returnData: '0x' };
               return { success: true, returnData: id === undefined ? ethers.toBeHex(counter, 32) : answer(endpoint, id, counter) };
             });
           },
@@ -223,6 +226,20 @@ describe('Context Graph names read in one request', () => {
   });
 
   it.each([
+    ['a name', 12n, 12],
+    ['the counter', 'counter', 1],
+  ] as const)('fails when an endpoint reports success without data for %s, whatever the others say', async (_name, view, slot) => {
+    const c = chain(75);
+    c.endpoints[2]!.malformed = view;
+
+    await expect(c.adapter.resolveContextGraphIdByNameHash(nameOf(3)))
+      .rejects.toThrow(new RegExp(`1 of 3 covering RPC backends returned a non-retryable failure for current slot ${slot}$`));
+    expect(c.requests.single).toEqual([]);
+    expect(c.scan).not.toHaveBeenCalled();
+    expect(c.fence.currentSlotRevision).toBe(0);
+  });
+
+  it.each([
     ['two answers for one id differ', (c: ReturnType<typeof chain>) => { c.endpoints[3]!.names.set(40n, NAME_HASH); },
       /RPC backends disagree on current slot 40/],
     ['one view fails', (c: ReturnType<typeof chain>) => { c.endpoints[3]!.reverts.add(40n); },
@@ -355,59 +372,72 @@ describe('Context Graph names read in one request', () => {
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('reading them one by one'));
   });
 
-  it('goes on one by one after the names that were read together', async () => {
-    const c = chain(550);
-    for (const endpoint of c.endpoints) endpoint.onTogether = (ids) => { if (ids.includes(550n)) throw timeout(); };
-
-    await expect(c.adapter.resolveContextGraphIdsByNameHashes([nameOf(3), nameOf(501), NAME_HASH]))
-      .resolves.toEqual(new Map([[nameOf(3), 3n], [nameOf(501), 501n], [NAME_HASH, null]]));
-    expect(c.requests.single.filter(({ endpoint }) => endpoint === 'endpoint-0').map(({ id }) => id)).toEqual(range(501, 550));
-    expect(c.requests.single).toHaveLength(50 * 3);
-    expect(c.scan).not.toHaveBeenCalled();
-  });
-
-  it('does not take the newest graph for nameless when it had to be read on its own', async () => {
-    const c = chain(501);
+  it.each([501, 550])('scans the logs when the last request fails, without single reads for the rest (%i graphs)', async (graphs) => {
+    const c = chain(graphs);
     for (const endpoint of c.endpoints) {
-      endpoint.onTogether = (ids) => { if (ids.includes(501n)) throw timeout(); };
-      // The single read is answered by a block before the registration.
-      endpoint.names.set(501n, ethers.ZeroHash);
+      endpoint.onTogether = (ids) => { if (ids.includes(BigInt(graphs))) throw timeout(); };
+      // A single read would be answered by a block before the registration.
+      endpoint.names.set(BigInt(graphs), ethers.ZeroHash);
     }
-    await expect(c.adapter.resolveContextGraphIdByNameHash(nameOf(501)))
-      .rejects.toThrow(/no name for current slot 501, one of the newest graphs.* ask again/);
-    expect(c.scan).not.toHaveBeenCalled();
-    expect(c.fence.currentSlotRevision).toBe(0);
 
-    for (const endpoint of c.endpoints) { endpoint.onTogether = undefined; endpoint.names.clear(); }
-    await expect(c.adapter.resolveContextGraphIdByNameHash(nameOf(501))).resolves.toBe(501n);
+    await expect(c.adapter.resolveContextGraphIdByNameHash(nameOf(graphs))).rejects.toThrow('log scan');
+    expect(c.requests.together.map(({ ids }) => ids.length)).toEqual([500, 500, 500, graphs - 500, graphs - 500, graphs - 500]);
+    expect(c.requests.single).toEqual([]);
+    expect(c.fence.currentSlotRevision).toBe(0);
   });
 
-  it('accepts a graph without a name in single reads only below the newest five', async () => {
-    const lookup = (nameless: bigint) => {
-      const c = chain(12);
-      for (const endpoint of c.endpoints) endpoint.onTogether = () => { throw timeout(); };
-      c.names.set(nameless, ethers.ZeroHash);
-      return c.adapter.resolveContextGraphIdByNameHash(nameOf(12));
-    };
-    await expect(lookup(7n)).resolves.toBe(12n);
-    await expect(lookup(8n)).rejects.toThrow(/no name for current slot 8, one of the newest graphs/);
+  it('scans the logs above 64 graphs also when only a few are new', async () => {
+    const c = chain(75);
+    await c.adapter.resolveContextGraphIdByNameHash(NAME_HASH);
+    c.state.latestId = 78n;
+    for (const endpoint of c.endpoints) endpoint.onTogether = () => { throw timeout(); };
+
+    await expect(c.adapter.resolveContextGraphIdByNameHash(nameOf(78))).rejects.toThrow('log scan');
+    expect(c.requests.single).toEqual([]);
+    expect(c.fence.currentSlotRevision).toBe(1);
   });
 
   it.each([
-    ['in the shared request', MULTICALL3_RUNTIME_CODE, '', 0],
-    ['without Multicall3', '0x', '', 12 * 3],
-    ['with read batching switched off', MULTICALL3_RUNTIME_CODE, '1', 12 * 3],
-  ])('accepts a newest graph without a name %s', async (_name, code, disabled, singleReads) => {
-    vi.stubEnv('DKG_DISABLE_RPC_READ_BATCHING', disabled);
-    try {
-      const c = chain(12, { code });
-      c.names.set(12n, ethers.ZeroHash);
-      await expect(c.adapter.resolveContextGraphIdByNameHash(NAME_HASH)).resolves.toBeNull();
-      expect(c.requests.single).toHaveLength(singleReads);
-      expect(c.fence.currentSlotRevision).toBe(1);
-    } finally {
-      vi.unstubAllEnvs();
+    ['accepts two unchanged names', false],
+    ['fails when one of two names changed', true],
+  ])('%s in single reads after the shared check of found names failed', async (_name, changed) => {
+    const c = chain(75);
+    for (const endpoint of c.endpoints) {
+      endpoint.onTogether = (ids) => {
+        if (ids.length !== 2) return;
+        if (changed) c.names.set(7n, NAME_HASH);
+        throw timeout();
+      };
     }
+    const lookup = c.adapter.resolveContextGraphIdsByNameHashes([nameOf(3), nameOf(7)]);
+
+    if (changed) await expect(lookup).rejects.toThrow(/indexed slot 7 currently commits/);
+    else await expect(lookup).resolves.toEqual(new Map([[nameOf(3), 3n], [nameOf(7), 7n]]));
+    expect(new Set(c.requests.single.map(({ id }) => id))).toEqual(new Set([3n, 7n]));
+    expect(c.requests.single).toHaveLength(2 * 3);
+    expect(c.scan).not.toHaveBeenCalled();
+    expect(c.fence.currentSlotRevision).toBe(changed ? 0 : 1);
+  });
+
+  it('accepts a graph without a name in the shared request', async () => {
+    const c = chain(75);
+    c.names.set(75n, ethers.ZeroHash);
+    await expect(c.adapter.resolveContextGraphIdByNameHash(NAME_HASH)).resolves.toBeNull();
+    expect(c.requests.single).toEqual([]);
+    expect(c.fence.currentSlotRevision).toBe(1);
+  });
+
+  it('fails when a second graph takes the name while the found one is checked', async () => {
+    const c = chain(75);
+    c.names.set(3n, NAME_HASH);
+    for (const endpoint of c.endpoints) {
+      endpoint.onTogether = (ids) => { if (ids.length === 1) { c.state.latestId = 76n; c.names.set(76n, NAME_HASH); } };
+    }
+
+    await expect(c.adapter.resolveContextGraphIdByNameHash(NAME_HASH)).rejects.toThrow(/registry advanced from 75 to 76/);
+    expect(c.requests.together.at(-1)!.ids).toEqual([3n]);
+    expect(c.fence.currentSlotRevision).toBe(0);
+    await expect(c.adapter.resolveContextGraphIdByNameHash(NAME_HASH)).rejects.toThrow(/ambiguous.*2 numeric ids/);
   });
 
   it('compares both names of one graph that are checked in the same request', async () => {

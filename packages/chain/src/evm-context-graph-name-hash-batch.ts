@@ -106,6 +106,8 @@ export function agreedContextGraphNameHash(
 export interface ContextGraphNameHashBatchReads {
   readonly storageAddress: string;
   readonly storageInterface: Interface;
+  /** The registry counter the lookup started from. */
+  readonly latestId: bigint;
   readonly endpoints: readonly {
     /** The registry counter this endpoint reported before. It is asked for no id above it. */
     readonly highWater: bigint;
@@ -115,15 +117,12 @@ export interface ContextGraphNameHashBatchReads {
   /** Endpoints that did not report their registry counter. */
   readonly unavailableProviderCount: number;
   readonly timeoutMs: number;
-  /** The most ids that may be read one by one instead. */
-  readonly maxSingleReads: number;
 }
 
 /**
- * Read the names of `ids` in shared requests, in order, as far as that works,
- * and return them. The caller reads the rest one by one. Throws the quorum
- * error when more ids are left than may be read that way. Every graph was there
- * when it was read: `null` means that it has no name.
+ * Read the names of all `ids` in shared requests, in order. Throws the quorum
+ * error when too few endpoints answered one of them. Every graph was there when
+ * it was read: `null` means that it has no name.
  */
 export async function readContextGraphNameHashesTogether(
   reads: ContextGraphNameHashBatchReads,
@@ -132,18 +131,19 @@ export async function readContextGraphNameHashesTogether(
   const names: (string | null)[] = [];
   while (names.length < ids.length) {
     activeRpcRequestAbortSignal()?.throwIfAborted();
-    try {
-      names.push(...await readContextGraphNameHashBatch(
-        reads, ids.slice(names.length, names.length + CONTEXT_GRAPH_NAME_HASH_IDS_PER_REQUEST),
-      ));
-    } catch (error) {
-      if (!(error instanceof ContextGraphNameHashQuorumError)
-        || ids.length - names.length > reads.maxSingleReads) throw error;
-      warnNamesNotReadTogether(error, 'reading them one by one');
-      return names;
-    }
+    names.push(...await readContextGraphNameHashBatch(
+      reads, ids.slice(names.length, names.length + CONTEXT_GRAPH_NAME_HASH_IDS_PER_REQUEST),
+    ));
   }
   return names;
+}
+
+/** A graph was registered while the lookup ran, maybe under the same name. */
+export function contextGraphRegistryAdvancedError(from: bigint, to: bigint): Error {
+  return new Error(
+    `resolveContextGraphIdByNameHash: Context Graph registry advanced from ` +
+    `${from.toString()} to ${to.toString()} during current-slot resolution`,
+  );
 }
 
 export function warnNamesNotReadTogether(error: Error, next: string): void {
@@ -168,7 +168,7 @@ export function warnNamesNotReadTogether(error: Error, next: string): void {
  * cannot tell such an id from a graph without a name.
  */
 async function readContextGraphNameHashBatch(
-  { storageAddress, storageInterface, endpoints, unavailableProviderCount, timeoutMs }: ContextGraphNameHashBatchReads,
+  { storageAddress, storageInterface, latestId, endpoints, unavailableProviderCount, timeoutMs }: ContextGraphNameHashBatchReads,
   contextGraphIds: readonly bigint[],
 ): Promise<readonly (string | null)[]> {
   const call = (view: string, args: readonly bigint[]) =>
@@ -214,6 +214,8 @@ async function readContextGraphNameHashBatch(
       const { counter, names: own } = answer.value!;
       if (counter.status === 'rejected') {
         reads.push(counter);
+      } else if (counter.value > latestId) {
+        throw contextGraphRegistryAdvancedError(latestId, counter.value);
       } else if (counter.value < id) {
         unavailable += 1;
         behind = true;
