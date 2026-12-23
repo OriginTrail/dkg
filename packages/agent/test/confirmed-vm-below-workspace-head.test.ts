@@ -466,6 +466,11 @@ describe('confirmed VM below a workspace head of another version', () => {
         await stageVersion(published, '2', DRAFT_CONTENT);
         return { merkleRoot: ethers.getBytes(OTHER_ROOT) };
       }, 'no-swm'],
+      ['stored with an unknown access policy', async (published: Published) => {
+        await stageVersion(published, '2', DRAFT_CONTENT);
+        await setMetadata('accessPolicy', '"unknown"');
+        return {};
+      }, 'no-swm'],
     ])('from its metadata alone when the copy is %s', async (_name, prepare, outcome) => {
       const published = await publish();
       const { message } = published;

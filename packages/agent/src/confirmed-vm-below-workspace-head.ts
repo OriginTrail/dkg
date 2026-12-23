@@ -65,6 +65,7 @@ export async function resolveConfirmedVmBelowWorkspaceHead(
   if (assertionVersion === BigInt(headAssertionVersion)) {
     return { status: 'unsettled', reason: 'same-version-head' };
   }
+  if (match.access.state === 'invalid') return { status: 'unsettled', reason: 'access' };
 
   const currency = await resolveKnowledgeAssetVersionCurrency(chain, {
     kaId, assertionVersion, merkleRoot, publisherAddress, blockFloor, signal,
