@@ -218,6 +218,23 @@ it('reloads the page once when the list answers 401, then says what to do; anoth
   }
 });
 
+it('ignores a late 401 of a read that a newer one with the same token has replaced', async () => {
+  const reload = vi.spyOn(window.location, 'reload').mockImplementation(() => {});
+  try {
+    await mount();
+    const pending: Array<(value: Response) => void> = [];
+    list = () => new Promise(resolve => { pending.push(resolve); });
+    let newer!: Promise<unknown>;
+    await act(async () => { void latest.retry(); });
+    await act(async () => { newer = latest.retry(); });
+    await act(async () => { pending[1]!(json(rows('newer'))); await newer; });
+    await act(async () => { pending[0]!(new Response(null, { status: 401 })); });
+    expect(reload).not.toHaveBeenCalled();
+    expect(latest.myCgs.map(cg => cg.id)).toEqual(['newer']);
+    expect(latest.cgsError).toBeNull();
+  } finally { reload.mockRestore(); }
+});
+
 it('after a token change shows none of the former graphs', async () => {
   const { useContextGraphInventory, refreshContextGraphInventory } = await import('../src/ui/hooks/useContextGraphInventory.js');
   const seen: Array<{ ids: string[]; loading: boolean }> = [];

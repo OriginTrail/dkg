@@ -468,9 +468,13 @@ async function flush(): Promise<void> {
   });
 }
 
+const Sidebar = () => { useContextGraphInventory(); return null; };
+
 describe('ProjectView entity detail navigation', () => {
   let root: Root;
   let originalRaf: typeof window.requestAnimationFrame;
+  const showWithSidebar = (contextGraphId?: string) => act(async () => root.render(React.createElement(React.Fragment, {},
+    React.createElement(Sidebar), contextGraphId && React.createElement(ProjectView, { contextGraphId }))));
 
   beforeEach(async () => {
     resetMemory();
@@ -564,16 +568,13 @@ describe('ProjectView entity detail navigation', () => {
   it('opens a listed raw graph while the sidebar reads the list, and shows what that read brings', async () => {
     await act(async () => root.unmount());
     root = createRoot(document.getElementById('root')!);
-    const Sidebar = () => { useContextGraphInventory(); return null; };
-    const show = (project: boolean) => act(async () => root.render(React.createElement(React.Fragment, {},
-      React.createElement(Sidebar), project && React.createElement(ProjectView, { contextGraphId: 'cg-test' }))));
-    await show(false);
+    await showWithSidebar();
     await flush();
     let answer!: (list: unknown) => void;
     apiWrapperMock.fetchContextGraphs.mockClear();
     apiWrapperMock.fetchContextGraphs.mockImplementationOnce(() => new Promise(resolve => { answer = resolve; }));
     await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
-    await show(true);
+    await showWithSidebar('cg-test');
     await flush();
     expect(query('overview-card')).toBeTruthy();
     expect(query('overview-card').dataset.noProfile).toBe('true');
@@ -583,6 +584,23 @@ describe('ProjectView entity detail navigation', () => {
     await flush();
     expect(query('active-subgraph').dataset.graphName).toBe('Renamed graph');
     expect(apiWrapperMock.fetchContextGraphs).toHaveBeenCalledTimes(1);
+  });
+
+  it('reads a fresh list when the sidebar has a cached one without the graph and still waits for the agent identity', async () => {
+    await act(async () => root.unmount());
+    const known = { id: 'cg-test', name: 'Context graph Test' };
+    apiWrapperMock.fetchCurrentAgent.mockImplementation(() => new Promise(() => {}));
+    apiWrapperMock.fetchContextGraphs.mockClear();
+    apiWrapperMock.fetchContextGraphs.mockImplementation(async ({ fresh }: { fresh: boolean }) => ({
+      contextGraphs: fresh ? [known, { id: 'cg-new', name: 'New graph' }] : [known],
+    }));
+    root = createRoot(document.getElementById('root')!);
+    await showWithSidebar();
+    await flush();
+    await showWithSidebar('cg-new');
+    await flush();
+    expect(apiWrapperMock.fetchContextGraphs.mock.calls).toEqual([[{ fresh: false }], [{ fresh: true }]]);
+    expect(query('active-subgraph').dataset.graphName).toBe('New graph');
   });
 
   it('reads a fresh list when nothing else keeps it, not a cached one', async () => {
@@ -629,9 +647,10 @@ describe('ProjectView entity detail navigation', () => {
     expect(document.body.textContent).toContain('Context graph not found.');
   });
 
-  it('retries a context graph list that failed to load', async () => {
+  it.each(['known', 'still being read'])('retries a context graph list that failed to load, with the agent identity %s', async identity => {
     await act(async () => root.unmount());
     useProjectsStore.setState({ contextGraphs: [], inventoryLoaded: false, inventoryError: null });
+    if (identity !== 'known') apiWrapperMock.fetchCurrentAgent.mockImplementation(() => new Promise(() => {}));
     apiWrapperMock.fetchContextGraphs.mockRejectedValueOnce(new Error('HTTP 503'));
     root = createRoot(document.getElementById('root')!);
     await act(async () => {
@@ -643,7 +662,8 @@ describe('ProjectView entity detail navigation', () => {
     await act(async () => retryIn('.v10-view-placeholder').click());
     await flush();
     expect(apiWrapperMock.fetchContextGraphs).toHaveBeenCalledTimes(calls + 1);
-    expect(document.body.textContent).not.toContain('Couldn’t load context graph.');
+    expect(query('overview-card')).toBeTruthy();
+    expect(document.body.textContent).not.toContain('Couldn’t load');
   });
 
   it('reports a failed revalidation on graph change and keeps the new graph visible', async () => {
@@ -945,6 +965,18 @@ describe('ProjectView entity detail navigation', () => {
 
     memory.loading = false;
     resetMemory();
+  });
+
+  it('says that a graph has no profile as soon as one entity is known, though more pages follow', async () => {
+    Object.assign(memory, { partial: true, hasMore: true });
+    await act(async () => { root.render(React.createElement(ProjectView, { contextGraphId: 'cg-test' })); });
+    await flush();
+    expect(query('overview-card').dataset.noProfile).toBe('true');
+    memory.counts.total = 0;
+    await act(async () => { root.render(React.createElement(ProjectView, { contextGraphId: 'cg-test' })); });
+    expect(query('overview-card').dataset.noProfile).toBe('false');
+    Object.assign(memory, { partial: false, hasMore: false });
+    memory.counts.total = 2;
   });
 
   it('does NOT pass rawMemory.entityList to SubGraphBar while memory is in a partial-failure state', async () => {

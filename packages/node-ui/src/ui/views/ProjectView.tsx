@@ -101,7 +101,7 @@ function scrollElementFor(key: string, fallback: HTMLElement | null): HTMLElemen
 
 export function ProjectView({ contextGraphId }: ProjectViewProps) {
   // Revalidate on entry even when the sidebar has a warm list. Join a pending
-  // inventory request without cancelling it or hiding the last good snapshot.
+  // list read without cancelling it or hiding the last good snapshot.
   // This comes before the inventory hook: its first read may be a cached one,
   // and whichever effect runs first starts the request that the other joins.
   useEffect(() => { void refreshContextGraphInventory(false, { revalidate: true }); }, [contextGraphId]);
@@ -880,7 +880,7 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
           <ProjectOverviewCard
             cg={cg}
             memory={rawMemory}
-            noProfile={profile.hasProfileRoot === false && !profile.error && memoryReady && rawMemory.counts.total > 0}
+            noProfile={profile.hasProfileRoot === false && !profile.error && rawMemory.counts.total > 0}
             subGraphCount={subGraphCount}
             subGraphFetchFailed={subGraphFetchFailed}
             participants={participantsForCurrentGraph}
