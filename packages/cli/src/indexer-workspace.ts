@@ -142,7 +142,15 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
 
   // Enumerate checked links in the same deterministic order as physical roots.
   const plan: { owner: string; start: string; logicalRoot?: string; legacyRoot?: string; direct: boolean; singleFile?: boolean; sourceTree?: boolean; routes: ReadonlyMap<string, T> }[] = [];
+  // Collect the declared source folders first: a link of one package can lead
+  // into a folder that a later one declares.
   const sourceRoots = new Set<string>();
+  for (const { path } of packages) {
+    for (const route of roots.keys()) {
+      const declared = join(root, path, route);
+      if (existsSync(declared)) sourceRoots.add(await checkedPath(declared));
+    }
+  }
   const skipped = new Map<string, Manifest['kind']>();
   async function boundary(candidate: string, owner: string) {
     if (candidate === owner) return false;
@@ -162,7 +170,6 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
     // are optional, and an external target must never enter the scan plan.
     const canonical = nestedContract ? await realpath(scanRoot) : await checkedPath(scanRoot);
     if (nestedContract && outsideRoot(canonical)) return;
-    if (!nestedContract) sourceRoots.add(canonical);
     let owner = dir;
     let singleFile = false;
     if (canonical !== scanRoot) {

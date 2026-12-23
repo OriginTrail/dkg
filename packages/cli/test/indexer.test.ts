@@ -696,12 +696,20 @@ describe('indexRepository', () => {
     expect(await filesOf('pkg:@acme/app')).toEqual(files);
   });
 
-  it('indexes a linked source folder whose manifest only says private', async () => {
-    await write(join(repoRoot, 'packages/linked/package.json'), '{"name":"linked"}');
+  it('indexes linked source folders whose manifest only says private', async () => {
     await write(join(repoRoot, 'shared/source/package.json'), '{"private":true}');
-    await write(join(repoRoot, 'shared/source/main.ts'), 'export const value = 1;');
-    await symlink(join(repoRoot, 'shared/source'), join(repoRoot, 'packages/linked/src'), 'junction');
-    expect(await filesOf('pkg:linked')).toEqual(['shared/source/main.ts']);
+    // The first package's link leads into the source folder that the second one declares.
+    for (const [name, target] of [['first', 'shared/source/inner'], ['second', 'shared/source']] as const) {
+      await write(join(repoRoot, 'packages', name, 'package.json'), JSON.stringify({ name }));
+      await write(join(repoRoot, target, name + '.ts'), 'export const value = 1;');
+      await symlink(join(repoRoot, target), join(repoRoot, 'packages', name, 'src'), 'junction');
+    }
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      expect(await filesOf('pkg:first')).toEqual(['shared/source/inner/first.ts']);
+      expect(await filesOf('pkg:second')).toEqual(['shared/source/second.ts']);
+      expect(stderr).not.toHaveBeenCalled();
+    } finally { stderr.mockRestore(); }
   });
 
   it('keeps folders with an unnamed manifest in the package around them at any depth', async () => {
