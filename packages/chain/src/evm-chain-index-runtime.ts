@@ -29,6 +29,7 @@ import type {
   ChainEventLogAuthoritySource,
   ChainEventLogBinding,
   ChainEventLogEventScanIdentity,
+  ChainEventLogEventScanLease,
   ChainEventLogHubRotationWindow,
 } from './chain-event-log-binding.js';
 import {
@@ -546,10 +547,7 @@ export function createEvmChainIndexRuntime(
    */
   async function readEventScanLease(
     identity: ChainEventLogEventScanIdentity,
-  ): Promise<Readonly<{
-    throughBlockNumber: number;
-    holds(): Promise<boolean>;
-  }> | undefined> {
+  ): Promise<ChainEventLogEventScanLease | undefined> {
     const event = identity.eventType === 'ContextGraphCreated'
       ? {
           family: 'context-graph-authority' as const,
@@ -607,6 +605,7 @@ export function createEvmChainIndexRuntime(
     const revision = state.cursor.revision;
     return Object.freeze({
       throughBlockNumber: horizon,
+      blocksBehindHead: state.cursor.head.number - horizon,
       async holds(): Promise<boolean> {
         const current = await options.store.load(options.scope);
         if (

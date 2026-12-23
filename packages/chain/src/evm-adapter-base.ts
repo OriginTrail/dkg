@@ -4561,6 +4561,7 @@ export class EVMChainAdapterBase {
 
       return Object.freeze({
         throughBlockNumber: logLease.throughBlockNumber,
+        blocksBehindHead: logLease.blocksBehindHead,
         holds: async (): Promise<boolean> => {
           if (!await contractGenerationHolds()) return false;
           if (!await logLease.holds()) return false;
