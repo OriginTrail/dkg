@@ -3,14 +3,29 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PeerSyncSession } from '../src/sync/peer-sync-session.js';
 import { describe, expect, it, vi } from 'vitest';
-import { PROTOCOL_NETWORK_IDENTITY, PROTOCOL_STORAGE_ACK, PROTOCOL_SYNC, PROTOCOL_SYNC_POOLED } from '@origintrail-official/dkg-core';
+import { createOperationContext, PROTOCOL_NETWORK_IDENTITY, PROTOCOL_STORAGE_ACK, PROTOCOL_SYNC, PROTOCOL_SYNC_POOLED } from '@origintrail-official/dkg-core';
 import { NetworkAdmissionCoordinator } from '../src/p2p/network-admission-coordinator.js';
+import type { Messenger } from '../src/p2p/messenger.js';
+import type { Rfc64BackgroundWorkDispatcherV1 } from '../src/rfc64/background-work-dispatcher-v1.js';
 import { DKGAgent } from '../src/index.js';
-import { MockChainAdapter } from '@origintrail-official/dkg-chain';
+import { activeRpcRequestAbortSignal, MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { asSyncOnConnectTestAgent, allowAllNetworkAdmission } from './_helpers/sync-on-connect-test-fixture.js';
 import { createPeerEventFixture, deferred, flushMicrotasks } from './_helpers/peer-event-lifecycle.js';
 
 const PROBE = { protocolsKey: null, connectionKey: null } satisfies Awaited<ReturnType<DKGAgent['getSyncReconcilerProbe']>>;
+
+interface PageRequestState {
+  chain: MockChainAdapter;
+  messenger: Messenger;
+  rfc64BackgroundWorkDispatcherV1: Rfc64BackgroundWorkDispatcherV1;
+}
+
+function fetchMetaPage(f: Awaited<ReturnType<typeof createPeerEventFixture>>) {
+  return f.agent.fetchSyncPages(
+    createOperationContext('sync'), f.peerId, 'shutdown-cg', false, 'meta',
+    'did:dkg:context-graph:shutdown-cg/_meta', Date.now() + 30_000,
+  );
+}
 
 describe('DKGAgent peer lifecycle integration', () => {
   it('accepts bootstrap-authorized recovery before listener registration with ordinary sync and retries disabled', async () => {
@@ -189,6 +204,97 @@ describe('DKGAgent peer lifecycle integration', () => {
       await stopping;
       f.dispatchUpdate();
       expect(update).not.toHaveBeenCalled();
+    } finally { await f.close(); }
+  });
+
+  // The daemon calls beginShutdown() first and stop() only after its HTTP and
+  // publisher drains; the network stays up in between.
+  it('starts no sync between beginShutdown() and stop(), and syncs again after a restart', async () => {
+    const f = await createPeerEventFixture();
+    const admitPeer = () => {
+      vi.spyOn(f.agent.networkAdmissionCoordinator, 'isAcceptedPeer').mockReturnValue(true);
+      vi.spyOn(f.agent.networkAdmissionCoordinator, 'ensureAdmitted').mockResolvedValue(true);
+    };
+    try {
+      admitPeer();
+      vi.spyOn(f.agent, 'getSyncReconcilerProbe').mockResolvedValue(PROBE);
+      const sync = vi.spyOn(f.agent, 'trySyncFromPeer').mockResolvedValue('not-started');
+      const queue = vi.spyOn(f.agent, 'queueSyncFromPeerOnConnect');
+      expect(f.agent.queueSyncFromPeerOnConnect(f.peerId, () => {}, 0)).toBe(true);
+      queue.mockClear();
+
+      f.agent.beginShutdown();
+      f.state.session.markSkipped(f.peerId);
+      f.dispatchUpdate();
+      f.dispatchOpen();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(f.agent.node.isStarted).toBe(true);
+      expect(sync).not.toHaveBeenCalled();
+      expect(queue).not.toHaveBeenCalled();
+      expect(f.agent.queueSyncFromPeerOnConnect(f.peerId, () => {}, 0)).toBe(false);
+      await f.agent.reconcileSyncFromConnectedPeers();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(sync).not.toHaveBeenCalled();
+
+      await f.agent.stop();
+      await f.agent.start();
+      admitPeer();
+      expect(f.agent.queueSyncFromPeerOnConnect(f.peerId, () => {}, 0)).toBe(true);
+      await vi.waitFor(() => expect(sync).toHaveBeenCalledOnce());
+    } finally { await f.close(); }
+  });
+
+  it('starts no shared-memory phase of a running sync once shutdown begins', async () => {
+    const f = await createPeerEventFixture();
+    const discovery = deferred<number>();
+    try {
+      vi.spyOn(f.agent.networkAdmissionCoordinator, 'isAcceptedPeer').mockReturnValue(true);
+      vi.spyOn(f.agent, 'getPeerProtocols').mockResolvedValue([PROTOCOL_SYNC]);
+      const discover = vi.spyOn(f.agent, 'discoverContextGraphsFromStore').mockReturnValue(discovery.promise);
+      const sharedMemory = vi.spyOn(f.agent, 'planSharedMemorySyncContextGraphs');
+      const settled = f.agent.trySyncFromPeer(f.peerId).then(() => 'synced', () => 'ended');
+      await vi.waitFor(() => expect(discover).toHaveBeenCalledOnce());
+      f.agent.beginShutdown();
+      discovery.resolve(0);
+      expect(await settled).toBe('ended');
+      expect(sharedMemory).not.toHaveBeenCalled();
+    } finally { discovery.resolve(0); await f.close(); }
+  });
+
+  it('does not retry a sync page whose request can no longer be built at shutdown', async () => {
+    const f = await createPeerEventFixture();
+    const page = deferred<unknown>();
+    try {
+      const { chain, messenger, rfc64BackgroundWorkDispatcherV1: dispatcher } = f.agent as unknown as PageRequestState;
+      // The EVM adapter checks its caller's signal like this before it reads.
+      const identity = vi.spyOn(chain, 'getIdentityId').mockImplementation(async () => {
+        activeRpcRequestAbortSignal()?.throwIfAborted();
+        return 0n;
+      });
+      const send = vi.spyOn(messenger, 'sendToPeer');
+      // A sync queued by RFC-64 work starts from a timer, in that work's RPC context.
+      await dispatcher.runAwaited(async () => {
+        setTimeout(() => { fetchMetaPage(f).then(page.resolve, page.reject); }, 0);
+      });
+      f.agent.beginShutdown();
+      await expect(page.promise).rejects.toMatchObject({
+        name: 'AbortError', message: 'RFC-64 background dispatcher is closing',
+      });
+      expect(identity).toHaveBeenCalledOnce();
+      expect(send).not.toHaveBeenCalled();
+    } finally { await f.close(); }
+  });
+
+  it('still retries a lost sync page of a catch-up that drains during shutdown', async () => {
+    const f = await createPeerEventFixture();
+    try {
+      vi.spyOn(f.agent, 'buildSyncRequest').mockResolvedValue(new Uint8Array([1]));
+      const send = vi.spyOn((f.agent as unknown as PageRequestState).messenger, 'sendToPeer')
+        .mockRejectedValueOnce(new Error('stream reset'))
+        .mockResolvedValue(new Uint8Array());
+      f.agent.beginShutdown();
+      await expect(fetchMetaPage(f)).resolves.toMatchObject({ completed: true });
+      expect(send).toHaveBeenCalledTimes(2);
     } finally { await f.close(); }
   });
 

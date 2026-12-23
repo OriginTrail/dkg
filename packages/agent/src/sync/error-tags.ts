@@ -132,7 +132,7 @@ export function isSyncTransportFailure(error: unknown): boolean {
   return hasSyncErrorTag(error, 'syncTransportFailure');
 }
 
-function isSyncLocalRequestFailure(error: unknown): boolean {
+export function isSyncLocalRequestFailure(error: unknown): boolean {
   return hasSyncErrorTag(error, 'syncLocalRequestFailure');
 }
 
