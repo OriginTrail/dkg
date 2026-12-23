@@ -1,0 +1,379 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import { ethers } from 'ethers';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { EVMChainAdapter } from '../src/evm-adapter.js';
+import { MULTICALL3_ADDRESS } from '../src/evm-multicall-wire.js';
+import { RpcRequestGovernorQueueFullError } from '../src/rpc-request-governor.js';
+import { activeRpcRequestAbortSignal, withRpcRequestContext } from '../src/rpc-request-transport.js';
+import { MULTICALL3_RUNTIME_CODE } from './fixtures/multicall3-runtime-code.js';
+import { deferred, minimalConfig, NAME_HASH, resolverInternals } from './context-graph-name-hash-reverse-resolution.fixtures.js';
+
+const STORAGE = '0x00000000000000000000000000000000000000c6';
+const storageInterface = new ethers.Interface(['function getNameHash(uint256) view returns (bytes32)']);
+const nameOf = (id: number | bigint) => ethers.zeroPadValue(ethers.toBeHex(BigInt(id) + 0x10000n), 32);
+const timeout = () => Object.assign(new Error('timed out'), { code: 'RPC_TIMEOUT' });
+
+interface Endpoint {
+  readonly name: string;
+  /** Registry counter, when it differs from the chain's. */
+  highWater?: bigint;
+  /** What the endpoint answers for one id, when it differs from the chain. */
+  readonly names: Map<bigint, string>;
+  /** Runs before the endpoint answers a request for many names. */
+  onTogether?: (ids: readonly bigint[]) => unknown;
+  onSingle?: (id: bigint) => unknown;
+  /** Ids whose view fails inside an answered request. */
+  readonly reverts: Set<bigint>;
+}
+
+/** A chain with `graphs` graphs behind `endpointCount` endpoints, with every request recorded. */
+function chain(graphs: number, { endpointCount = 3, code = MULTICALL3_RUNTIME_CODE as string | Error } = {}) {
+  const adapter: any = new EVMChainAdapter(minimalConfig());
+  adapter.initialized = true;
+  adapter.init = vi.fn(async () => {});
+  const state = { latestId: BigInt(graphs), anchorHash: `0x${'11'.repeat(32)}`, code };
+  const names = new Map<bigint, string>();
+  const endpoints: Endpoint[] = Array.from({ length: endpointCount }, (_, index) => ({
+    name: `endpoint-${index}`, names: new Map(), reverts: new Set(),
+  }));
+  const requests = {
+    counter: 0, block: 0, code: 0,
+    together: [] as { endpoint: string; ids: bigint[]; signal: AbortSignal | undefined }[],
+    single: [] as { endpoint: string; id: bigint }[],
+  };
+  const answer = (endpoint: Endpoint, id: bigint) =>
+    endpoint.names.get(id) ?? names.get(id) ?? (id <= state.latestId ? nameOf(id) : ethers.ZeroHash);
+
+  adapter.providers = endpoints;
+  adapter.rpcUrls = endpoints.map(({ name }) => `http://${name}.invalid`);
+  adapter.validatedRpcEndpoint = (provider: unknown) => ({ providerForRequest: async () => provider });
+  adapter.contracts = { contextGraphStorage: { getAddress: async () => STORAGE, interface: storageInterface } };
+  adapter.readTipProvider = vi.fn(async () => { requests.block += 1; return { number: 100, hash: state.anchorHash }; });
+  adapter.readProviderRetryingNull = vi.fn(async () => { requests.block += 1; return state.anchorHash; });
+  adapter.readProvider = vi.fn(async () => {
+    requests.code += 1;
+    if (state.code instanceof Error) throw state.code;
+    return state.code;
+  });
+  adapter.rebindContract = (contract: { target?: string }, endpoint: Endpoint) => contract.target === MULTICALL3_ADDRESS
+    ? {
+        aggregate3: {
+          staticCall: async (calls: { target: string; callData: string }[]) => {
+            const ids = calls.map(({ target, callData }) => {
+              expect(target).toBe(STORAGE);
+              return storageInterface.decodeFunctionData('getNameHash', callData)[0] as bigint;
+            });
+            requests.together.push({ endpoint: endpoint.name, ids, signal: activeRpcRequestAbortSignal() });
+            await endpoint.onTogether?.(ids);
+            return ids.map((id) => endpoint.reverts.has(id)
+              ? { success: false, returnData: '0x' }
+              : { success: true, returnData: answer(endpoint, id) });
+          },
+        },
+      }
+    : {
+        getLatestContextGraphId: async () => { requests.counter += 1; return endpoint.highWater ?? state.latestId; },
+        getNameHash: async (id: bigint) => {
+          requests.single.push({ endpoint: endpoint.name, id });
+          await endpoint.onSingle?.(id);
+          return answer(endpoint, id);
+        },
+      };
+  const scan = vi.fn(async () => { throw new Error('log scan'); });
+  adapter.resolveContractDeployBlock = scan;
+  const total = () => requests.counter + requests.block + requests.code
+    + requests.together.length + requests.single.length;
+  return { adapter, endpoints, names, requests, scan, state, total, fence: resolverInternals(adapter).fence };
+}
+
+const range = (first: number, last: number) =>
+  Array.from({ length: last - first + 1 }, (_, index) => BigInt(first + index));
+
+describe('Context Graph names read in one request', () => {
+  let warn: ReturnType<typeof vi.spyOn>;
+  beforeEach(() => { warn = vi.spyOn(console, 'warn').mockImplementation(() => {}); });
+  afterEach(() => { warn.mockRestore(); });
+
+  it('answers a free and a taken name above 64 graphs without a log scan', async () => {
+    const c = chain(75);
+
+    await expect(c.adapter.resolveContextGraphIdByNameHash(NAME_HASH)).resolves.toBeNull();
+    expect(c.requests.together.map(({ endpoint, ids }) => [endpoint, ids])).toEqual(
+      c.endpoints.map(({ name }) => [name, range(1, 75)]),
+    );
+    expect(c.requests.single).toEqual([]);
+    // Two counter reads per endpoint, the anchor and its check, the bytecode check, the names.
+    expect(c.total()).toBe(6 + 2 + 1 + 3);
+
+    await expect(c.adapter.resolveContextGraphIdByNameHash(nameOf(75))).resolves.toBe(75n);
+    expect(c.requests.together).toHaveLength(3);
+    // The live check of the one name that was found.
+    expect(c.requests.single.map(({ id }) => id)).toEqual([75n, 75n, 75n]);
+    expect(c.requests.code).toBe(1);
+    expect(c.scan).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('answers a bulk lookup, and checks the names it found, in one request per endpoint each', async () => {
+    const c = chain(75);
+    const taken = range(1, 70).map(nameOf);
+
+    const result = await c.adapter.resolveContextGraphIdsByNameHashes([...taken, NAME_HASH]);
+
+    expect(result.size).toBe(71);
+    expect(result.get(nameOf(70))).toBe(70n);
+    expect(result.get(NAME_HASH)).toBeNull();
+    expect(c.requests.together.map(({ ids }) => ids.length)).toEqual([75, 75, 75, 70, 70, 70]);
+    expect(c.requests.single).toEqual([]);
+    expect(c.total()).toBe(9 + 3 + 1 + 6);
+    expect(c.scan).not.toHaveBeenCalled();
+  });
+
+  it('splits a long registry into requests of 500 names', async () => {
+    const c = chain(1200, { endpointCount: 1 });
+
+    await expect(c.adapter.resolveContextGraphIdByNameHash(nameOf(1200))).resolves.toBe(1200n);
+
+    expect(c.requests.together.map(({ ids }) => [ids[0], ids.length])).toEqual([[1n, 500], [501n, 500], [1001n, 200]]);
+  });
+
+  it('still scans the creation logs above 10,000 graphs', async () => {
+    const c = chain(10_001);
+
+    await expect(c.adapter.resolveContextGraphIdByNameHash(NAME_HASH)).rejects.toThrow('log scan');
+    expect(c.requests.together).toEqual([]);
+  });
+
+  it('uses the shared request for a small registry as well', async () => {
+    const c = chain(36);
+
+    await expect(c.adapter.resolveContextGraphIdByNameHash(NAME_HASH)).resolves.toBeNull();
+    expect(c.requests.together).toHaveLength(3);
+    expect(c.requests.single).toEqual([]);
+  });
+
+  it('reads only the new ids on a later lookup, and a single new id on its own', async () => {
+    const c = chain(75);
+    await c.adapter.resolveContextGraphIdByNameHash(NAME_HASH);
+
+    c.state.latestId = 78n;
+    await expect(c.adapter.resolveContextGraphIdByNameHash(nameOf(500))).resolves.toBeNull();
+    expect(c.requests.together.slice(3).map(({ ids }) => ids)).toEqual([range(76, 78), range(76, 78), range(76, 78)]);
+
+    c.state.latestId = 79n;
+    await expect(c.adapter.resolveContextGraphIdByNameHash(nameOf(501))).resolves.toBeNull();
+    expect(c.requests.together).toHaveLength(6);
+    expect(c.requests.single.map(({ id }) => id)).toEqual([79n, 79n, 79n]);
+  });
+
+  it('fails when endpoints disagree on one id inside the request', async () => {
+    const c = chain(75);
+    c.endpoints[1]!.names.set(40n, NAME_HASH);
+
+    await expect(c.adapter.resolveContextGraphIdByNameHash(nameOf(3)))
+      .rejects.toThrow(/RPC backends disagree on current slot 40/);
+    expect(c.fence.currentSlotRevision).toBe(0);
+    expect(c.requests.single).toEqual([]);
+    expect(c.scan).not.toHaveBeenCalled();
+  });
+
+  it('fails when one view inside an answered request fails, whatever the others say', async () => {
+    const c = chain(75);
+    c.endpoints[2]!.reverts.add(12n);
+
+    await expect(c.adapter.resolveContextGraphIdByNameHash(nameOf(3)))
+      .rejects.toThrow(/1 of 3 covering RPC backends returned a non-retryable failure for current slot 12/);
+    expect(c.scan).not.toHaveBeenCalled();
+  });
+
+  it('finds a duplicate name inside the request', async () => {
+    const c = chain(75);
+    c.names.set(70n, nameOf(3));
+
+    await expect(c.adapter.resolveContextGraphIdByNameHash(nameOf(3))).rejects.toThrow(/ambiguous.*2 numeric ids/);
+  });
+
+  it('asks an endpoint that is behind only for the ids it knows', async () => {
+    const c = chain(75);
+    c.endpoints[0]!.highWater = 73n;
+
+    await expect(c.adapter.resolveContextGraphIdByNameHash(nameOf(75))).resolves.toBe(75n);
+    expect(c.requests.together.map(({ ids }) => ids.length)).toEqual([73, 75, 75]);
+  });
+
+  it.each([
+    ['times out', timeout],
+    ['refuses the call like a revert', () => Object.assign(new Error('missing revert data'), { code: 'CALL_EXCEPTION' })],
+  ])('needs a strict majority when one endpoint %s', async (_name, failure) => {
+    const c = chain(75);
+    c.endpoints[0]!.onTogether = () => { throw failure(); };
+    await expect(c.adapter.resolveContextGraphIdByNameHash(NAME_HASH)).resolves.toBeNull();
+    expect(c.requests.single).toEqual([]);
+
+    // Two of two have to answer: one of two is no majority.
+    const two = chain(75, { endpointCount: 2 });
+    two.endpoints[0]!.onTogether = () => { throw failure(); };
+    await expect(two.adapter.resolveContextGraphIdByNameHash(NAME_HASH)).rejects.toThrow('log scan');
+    expect(two.requests.single).toEqual([]);
+    expect(two.fence.currentSlotRevision).toBe(0);
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/scanning the creation logs: .*1 of 2 backends responded, need 2/));
+  });
+
+  it('reads up to 64 names one by one when the request fails', async () => {
+    const c = chain(64);
+    for (const endpoint of c.endpoints) endpoint.onTogether = () => { throw timeout(); };
+
+    await expect(c.adapter.resolveContextGraphIdByNameHash(NAME_HASH)).resolves.toBeNull();
+    expect(c.requests.single).toHaveLength(64 * 3);
+    expect(c.scan).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('reading them one by one'));
+  });
+
+  it('does not check hundreds of found names one by one when that request fails', async () => {
+    const c = chain(75);
+    await c.adapter.resolveContextGraphIdByNameHash(NAME_HASH);
+    for (const endpoint of c.endpoints) endpoint.onTogether = () => { throw timeout(); };
+
+    await expect(c.adapter.resolveContextGraphIdsByNameHashes(range(1, 75).map(nameOf)))
+      .rejects.toThrow(/insufficient covering RPC quorum/);
+    expect(c.requests.single).toEqual([]);
+  });
+
+  it('does not ask again id by id when the node itself refused the request', async () => {
+    const c = chain(30);
+    for (const endpoint of c.endpoints) endpoint.onTogether = () => { throw new RpcRequestGovernorQueueFullError(256); };
+
+    await expect(c.adapter.resolveContextGraphIdByNameHash(NAME_HASH))
+      .rejects.toBeInstanceOf(RpcRequestGovernorQueueFullError);
+    expect(c.requests.single).toEqual([]);
+  });
+
+  it.each([
+    ['no Multicall3', '0x'],
+    ['something else at its address', '0x60006000'],
+    ['a bytecode check that fails', new Error('endpoint unavailable')],
+  ])('with %s reads one by one up to 64 graphs and scans above', async (_name, code) => {
+    const small = chain(64, { code });
+    await expect(small.adapter.resolveContextGraphIdByNameHash(nameOf(64))).resolves.toBe(64n);
+    expect(small.requests.single).toHaveLength(65 * 3);
+    expect(small.scan).not.toHaveBeenCalled();
+
+    const large = chain(65, { code });
+    await expect(large.adapter.resolveContextGraphIdByNameHash(nameOf(65))).rejects.toThrow('log scan');
+    expect(large.requests.single).toEqual([]);
+    expect(large.requests.together).toEqual([]);
+  });
+
+  it('honours the read batching switch', async () => {
+    vi.stubEnv('DKG_DISABLE_RPC_READ_BATCHING', '1');
+    try {
+      const c = chain(36);
+      await expect(c.adapter.resolveContextGraphIdByNameHash(NAME_HASH)).resolves.toBeNull();
+      expect(c.requests.together).toEqual([]);
+      expect(c.requests.code).toBe(0);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('rebuilds when the anchor block moved', async () => {
+    const c = chain(75);
+    await c.adapter.resolveContextGraphIdByNameHash(NAME_HASH);
+    c.state.anchorHash = `0x${'22'.repeat(32)}`;
+    c.names.set(20n, NAME_HASH);
+
+    await expect(c.adapter.resolveContextGraphIdsByNameHashes([NAME_HASH])).resolves.toEqual(new Map([[NAME_HASH, 20n]]));
+    expect(c.requests.together.map(({ ids }) => ids.length)).toEqual(Array(6).fill(75));
+  });
+
+  it('stops the reads of a cancelled caller', async () => {
+    const c = chain(1200, { endpointCount: 1 });
+    const started = deferred<void>();
+    c.endpoints[0]!.onTogether = () => { started.resolve(undefined); return new Promise(() => {}); };
+    const controller = new AbortController();
+
+    const lookup = c.adapter.resolveContextGraphIdByNameHash(NAME_HASH, { signal: controller.signal });
+    await started.promise;
+    controller.abort(new Error('caller left'));
+
+    await expect(lookup).rejects.toThrow('caller left');
+    await vi.waitFor(() => expect(c.requests.together[0]!.signal?.aborted).toBe(true));
+    expect(c.requests.together).toHaveLength(1);
+    expect(c.requests.single).toEqual([]);
+    expect(c.scan).not.toHaveBeenCalled();
+  });
+
+  describe('a caller that stops waiting', () => {
+    /** Cancel the first bulk lookup when `id` is about to be asked for. */
+    async function cancelledAt(c: ReturnType<typeof chain>, id: bigint) {
+      const controller = new AbortController();
+      const endpoint = c.endpoints[0]!;
+      endpoint.onTogether = (ids) => { if (ids.includes(id)) controller.abort(new Error('caller left')); };
+      await expect(c.adapter.resolveContextGraphIdsByNameHashes([NAME_HASH], { signal: controller.signal }))
+        .rejects.toThrow('caller left');
+      endpoint.onTogether = undefined;
+      c.requests.together.length = 0;
+    }
+
+    it('leaves the names it had read to the next lookup, which still checks everything', async () => {
+      const c = chain(1200, { endpointCount: 1 });
+      await cancelledAt(c, 1200n);
+      expect(c.fence.currentSlotRevision).toBe(0);
+      const before = { ...c.requests };
+
+      await expect(c.adapter.resolveContextGraphIdsByNameHashes([NAME_HASH])).resolves.toEqual(new Map([[NAME_HASH, null]]));
+
+      expect(c.requests.together.map(({ ids }) => [ids[0], ids.length])).toEqual([[1001n, 200]]);
+      expect(c.requests.counter - before.counter).toBe(3);
+      expect(c.fence.currentSlotRevision).toBe(1);
+    });
+
+    it('commits kept names even when no id is left to read', async () => {
+      const c = chain(75);
+      const controller = new AbortController();
+      const readAnchor = c.adapter.readProviderRetryingNull;
+      c.adapter.readProviderRetryingNull = vi.fn(async () => {
+        controller.abort(new Error('caller left'));
+        return c.state.anchorHash;
+      });
+      await expect(c.adapter.resolveContextGraphIdsByNameHashes([NAME_HASH], { signal: controller.signal }))
+        .rejects.toThrow('caller left');
+      c.adapter.readProviderRetryingNull = readAnchor;
+      expect(c.fence.currentSlotRevision).toBe(0);
+
+      await expect(c.adapter.resolveContextGraphIdByNameHash(nameOf(75))).resolves.toBe(75n);
+      expect(c.requests.together).toHaveLength(3);
+      expect(c.fence.currentSlotRevision).toBe(1);
+    });
+
+    it.each([
+      ['the anchor block moved', (c: ReturnType<typeof chain>) => { c.state.anchorHash = `0x${'22'.repeat(32)}`; }],
+      ['the binding was invalidated', (c: ReturnType<typeof chain>) => { c.fence.invalidate(); }],
+      ['the endpoints changed', (c: ReturnType<typeof chain>) => { c.adapter.rpcUrls = ['http://other.invalid']; }],
+    ])('leaves nothing once %s', async (_name, change) => {
+      const c = chain(1200, { endpointCount: 1 });
+      await cancelledAt(c, 1200n);
+      change(c);
+
+      await expect(c.adapter.resolveContextGraphIdsByNameHashes([NAME_HASH])).resolves.toEqual(new Map([[NAME_HASH, null]]));
+      expect(c.requests.together.map(({ ids }) => ids[0])).toEqual([1n, 501n, 1001n]);
+    });
+  });
+
+  it('does not wait for a background bytecode check', async () => {
+    const c = chain(75);
+    const held = deferred<string>();
+    c.adapter.readProvider.mockImplementationOnce(() => held.promise);
+    const background = withRpcRequestContext(
+      { requestClass: 'background' },
+      () => c.adapter.resolveContextGraphIdByNameHash(NAME_HASH),
+    );
+    await vi.waitFor(() => expect(c.adapter.readProvider).toHaveBeenCalledTimes(1));
+
+    await expect(c.adapter.resolveContextGraphIdByNameHash(nameOf(75))).resolves.toBe(75n);
+
+    held.resolve(MULTICALL3_RUNTIME_CODE);
+    await expect(background).resolves.toBeNull();
+  });
+});

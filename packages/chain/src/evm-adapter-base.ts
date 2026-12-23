@@ -1079,6 +1079,7 @@ export class EVMChainAdapterBase {
         scanPageSize: () => this.cgRegistryScanPageSize,
         endpointFor: (provider) => this.validatedRpcEndpoint(provider),
         rebindContract: (contract, provider) => this.rebindContract(contract, provider),
+        multicall3: () => this.backgroundReadBatching.checkedMulticall3(),
         readLatestBlock: () => this.readTipProvider(
           'resolveContextGraphIdByNameHash current-slot anchor',
           (provider) => provider.getBlock('latest'),
