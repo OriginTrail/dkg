@@ -3,6 +3,7 @@ import {
   readConfirmedGraphKnowledgeAssetMetadataEnvelope,
   workspacePublicQuadsDigest,
   type ConfirmedGraphKnowledgeAssetMetadataEnvelope,
+  type GraphKnowledgeAssetStoredAccess,
 } from '@origintrail-official/dkg-publisher';
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import { verifyExactGraphContent } from './exact-graph-content-verifier.js';
@@ -36,6 +37,8 @@ export type ConfirmedGraphScopedVmResolution =
   | {
       status: 'verified';
       envelope: ConfirmedGraphKnowledgeAssetMetadataEnvelope;
+      /** Read with the envelope and not judged here: a copy is verified whatever its access state. */
+      access: GraphKnowledgeAssetStoredAccess;
       scope: ReturnType<typeof createGraphKnowledgeAssetScope>;
       quads: Quad[];
       publicQuadsDigest: string;
@@ -85,7 +88,7 @@ async function resolveConfirmedGraphScopedVmAgainst(
     return { status: 'invalid', reason: 'metadata' };
   }
 
-  const { envelope } = stored;
+  const { envelope, access } = stored;
   let scope: ReturnType<typeof createGraphKnowledgeAssetScope>;
   try {
     scope = createGraphKnowledgeAssetScope(input.ual, envelope.assertionVersion);
@@ -127,6 +130,7 @@ async function resolveConfirmedGraphScopedVmAgainst(
   return {
     status: 'verified',
     envelope,
+    access,
     scope,
     quads: content.quads,
     publicQuadsDigest: workspacePublicQuadsDigest(content.quads),

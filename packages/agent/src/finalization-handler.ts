@@ -283,6 +283,16 @@ export type ChainReconcileLocalCandidate =
 
 const LOCAL_CANDIDATE_PRESENT: ChainReconcileLocalCandidate = Object.freeze({ kind: 'present' });
 
+type GraphScopedReconcileInput = Omit<ChainReconciledKCInput, 'onChainCgId'> & { onChainCgId?: string };
+
+/** The assertion tried does not settle the KA. That says nothing about a confirmed copy of another version. */
+type GraphScopedUnsettledOutcome = 'no-swm' | 'verified-vm-metadata-pending';
+type GraphScopedReconcileOutcome = 'promoted' | 'already-confirmed' | 'stale-target' | GraphScopedUnsettledOutcome;
+
+function isGraphScopedUnsettled(outcome: GraphScopedReconcileOutcome): outcome is GraphScopedUnsettledOutcome {
+  return outcome === 'no-swm' || outcome === 'verified-vm-metadata-pending';
+}
+
 interface ExactChainReconcileDecision {
   outcome: ChainReconciledKCOutcome;
   legacyMarkerEligible: boolean;
@@ -1221,43 +1231,22 @@ export class FinalizationHandler {
 
   /**
    * Resolve and promote the exact graph-scoped SWM assertion for a chain-known
-   * KA. `undefined` means no V2 head exists and the caller answers `no-swm`;
-   * every other result is authoritative for V2.
+   * KA, or recognize the confirmed copy that already is what the chain records.
+   * `undefined` means no V2 head exists and the caller answers `no-swm`; every
+   * other result is authoritative for V2.
    */
-  private async reconcileGraphScopedKC(input: {
-    contextGraphId: string;
-    onChainCgId?: string;
-    ual: string;
-    assertionVersion?: bigint;
-    merkleRoot: Uint8Array;
-    publisherAddress: string;
-    kaId: bigint;
-    batchId: bigint;
-    versionBlock: number;
-    authorAddress?: string;
-    versionSnapshot?: PublicFinalizedMaterializationVersionSnapshot;
-    signal?: AbortSignal;
-    subGraphName?: string;
-    trustedAssertionEvidence?: TrustedGraphScopedAssertionEvidence;
-  }, ctx: OperationContext): Promise<
-    | 'promoted'
-    | 'already-confirmed'
-    | 'no-swm'
-    | 'stale-target'
-    | 'verified-vm-metadata-pending'
-    | undefined
-  > {
+  private async reconcileGraphScopedKC(
+    input: GraphScopedReconcileInput,
+    ctx: OperationContext,
+  ): Promise<GraphScopedReconcileOutcome | undefined> {
     const {
       contextGraphId,
-      onChainCgId,
       ual,
       assertionVersion,
       merkleRoot,
-      publisherAddress,
       kaId,
       batchId,
       versionBlock,
-      authorAddress,
       versionSnapshot,
       signal,
       subGraphName,
@@ -1321,6 +1310,40 @@ export class FinalizationHandler {
       }, ctx);
     }
 
+    const outcome = await this.reconcileGraphScopedAssertion({ ...input, workspaceHead }, ctx);
+    if (!isGraphScopedUnsettled(outcome) || !workspaceHead || trustedAssertionEvidence) return outcome;
+    // The workspace head did not settle the KA, whichever way that attempt ended,
+    // so the confirmed copy beside it answers for itself. Only this place asks
+    // it. A caller with its own evidence asked about that version, not the copy.
+    const below = await resolveConfirmedVmBelowWorkspaceHead(this.store, this.chain, {
+      contextGraphId, ual, assertionVersion, merkleRoot, kaId, batchId, subGraphName, signal,
+      headAssertionVersion: workspaceHead.assertionVersion,
+      // A version snapshot was read at a confirmed block. Without one, the
+      // version block is the head the caller saw, or 0 if it saw none.
+      blockFloor: versionSnapshot
+        ? { kind: 'finalized-observation', blockNumber: versionSnapshot.blockNumber }
+        : versionBlock > 0 ? { kind: 'observed-head', blockNumber: versionBlock } : undefined,
+    });
+    this.log.info(ctx, below.status === 'settled'
+      ? `Chain-reconcile: confirmed VM version ${below.assertionVersion} of ${ual} is current; its workspace head names version ${workspaceHead.assertionVersion}`
+      : `Chain-reconcile: confirmed VM does not settle ${ual} in place of its workspace head (${below.reason})`);
+    return below.status === 'settled' ? 'already-confirmed' : outcome;
+  }
+
+  /**
+   * Reconcile the KA from one assertion: the one the caller has evidence for,
+   * else the one the workspace head names. An unsettled outcome is about that
+   * assertion only; {@link reconcileGraphScopedKC} decides what it means.
+   */
+  private async reconcileGraphScopedAssertion(
+    input: GraphScopedReconcileInput & { workspaceHead?: KnowledgeAssetWorkspaceHead },
+    ctx: OperationContext,
+  ): Promise<GraphScopedReconcileOutcome> {
+    const {
+      contextGraphId, onChainCgId, ual, assertionVersion, merkleRoot, publisherAddress,
+      kaId, batchId, versionBlock, authorAddress, versionSnapshot, signal, subGraphName,
+      trustedAssertionEvidence, workspaceHead,
+    } = input;
     let scope: ReturnType<typeof createGraphKnowledgeAssetScope>;
     try {
       scope = createGraphKnowledgeAssetScope(
@@ -1365,19 +1388,6 @@ export class FinalizationHandler {
       && workspaceHead !== undefined
       && BigInt(workspaceHead.assertionVersion)
         > BigInt(trustedAssertionEvidence.assertionVersion);
-    // A head that is not the chain's version says nothing about the confirmed
-    // copy beside it, so that copy answers for itself before the ordinal is left
-    // unsettled.
-    const unlessConfirmedBelowHead = async <T extends string>(outcome: T): Promise<T | 'already-confirmed'> => {
-      if (trustedAssertionEvidence || (outcome !== 'no-swm' && outcome !== 'verified-vm-metadata-pending')) return outcome;
-      const below = await resolveConfirmedVmBelowWorkspaceHead(this.store, this.chain,
-        { contextGraphId, ual, assertionVersion, merkleRoot, kaId, batchId, subGraphName, signal,
-          headAssertionVersion: scope.assertionVersion, chainHeadBlock: versionBlock });
-      this.log.info(ctx, below.status === 'settled'
-        ? `Chain-reconcile: confirmed VM version ${below.assertionVersion} of ${ual} is current; its workspace head names version ${scope.assertionVersion}`
-        : `Chain-reconcile: confirmed VM does not settle ${ual} in place of its workspace head (${below.reason})`);
-      return below.status === 'settled' ? 'already-confirmed' : outcome;
-    };
     const packedKaId = (BigInt(scope.agentAddress) << 96n) | BigInt(scope.kaNumber);
     if (
       scope.ual !== ual
@@ -1390,7 +1400,7 @@ export class FinalizationHandler {
         `Chain-reconcile: local graph-scoped identity or assertion version does not match `
           + `current chain identity for ${ual}`,
       );
-      return unlessConfirmedBelowHead('no-swm');
+      return 'no-swm';
     }
     const reconciliationBatchId = batchId;
     if (head.publicTripleCount === 0 && head.privateTripleCount === 0) {
@@ -1532,7 +1542,7 @@ export class FinalizationHandler {
             ctx,
           });
         }
-        return unlessConfirmedBelowHead(await this.applyPublicFinalizedMaterialization({
+        return this.applyPublicFinalizedMaterialization({
           contextGraphId,
           onChainCgId,
           scope,
@@ -1550,7 +1560,7 @@ export class FinalizationHandler {
           },
           unavailableReason: `trusted receipt provenance (${recovery.reason})`,
           ctx,
-        }));
+        });
       }
       // The VM graph may have survived a crash before its metadata was written.
       const repaired = await this.repairExactGraphScopedVmMetadata({
@@ -1589,21 +1599,21 @@ export class FinalizationHandler {
         `Chain-reconcile: graph-scoped SWM count mismatch for ${ual}: `
           + `head=${head.publicTripleCount}, store=${swmVerification.actualCount}`,
       );
-      return unlessConfirmedBelowHead('no-swm');
+      return 'no-swm';
     }
     if (swmVerification.status === 'merkle-mismatch') {
       this.log.info(
         ctx,
         `Chain-reconcile: exact graph-scoped SWM assertion does not match the chain root for ${ual}`,
       );
-      return unlessConfirmedBelowHead('no-swm');
+      return 'no-swm';
     }
     if (swmVerification.status === 'head-mismatch') {
       this.log.info(
         ctx,
         `Chain-reconcile: graph-scoped content does not match its durable head for ${ual}`,
       );
-      return unlessConfirmedBelowHead('no-swm');
+      return 'no-swm';
     }
 
     // Public VM inventory is the chain itself. Once the current chain binding,

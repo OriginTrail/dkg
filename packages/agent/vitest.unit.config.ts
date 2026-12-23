@@ -527,6 +527,7 @@ export default defineConfig({
       "test/exact-asset-fetch-version-cause.test.ts",
       "test/vm-refresh-version-cause.test.ts",
       "test/ka-graph-finalization-handler.test.ts",
+      "test/confirmed-vm-below-workspace-head.test.ts",
       "test/ka-lifecycle-asset-ual-timeout.test.ts",
       "test/storage-ack-lifecycle-identity.test.ts",
       "test/storage-ack-endpoint.test.ts",

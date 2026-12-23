@@ -1679,6 +1679,18 @@ describe('Phase D - local-first VM reconcile and batch recovery', () => {
 
     it('settles a KA whose next version is staged but not published, and does not visit it again after a restart', async () => {
       const chain = new MockChainAdapter();
+      // The mock reports no head and no confirmations, and dates its view at the
+      // version's own block. A version is current only in a view known to be recent.
+      let headBlock = 100;
+      const readView = chain.readKnowledgeAssetVersionSnapshot.bind(chain);
+      Object.assign(chain, {
+        getBlockNumber: async () => headBlock,
+        getFinalityConfirmations: () => 1,
+        readKnowledgeAssetVersionSnapshot: async (kaId: bigint) => {
+          const view = await readView(kaId);
+          return view && { ...view, blockNumber: headBlock };
+        },
+      });
       agent = await DKGAgent.create({ name: 'VmReconcileStagedDraft', chainAdapter: chain });
       stubNode(agent);
       const internals = agent as unknown as AgentInternals;
@@ -1709,8 +1721,13 @@ describe('Phase D - local-first VM reconcile and batch recovery', () => {
       internals.recoverVmReconcileBatch = askedPeers;
 
       await expect(internals.runVmReconcileForCg(localCgId, 'manual'))
-        .resolves.toMatchObject({ watermarkAfter: 2, unresolvedOrdinals: 0 });
+        .resolves.toMatchObject({ unresolvedOrdinals: 0 });
       expect(visited.mock.calls.map(([, , ordinal]) => ordinal)).toEqual([0, 1]);
+      // The watermark follows once the settled ordinals are past the reorg depth.
+      headBlock += 100;
+      await expect(internals.runVmReconcileForCg(localCgId, 'manual'))
+        .resolves.toMatchObject({ watermarkAfter: 2, unresolvedOrdinals: 0 });
+      expect(visited).toHaveBeenCalledTimes(2);
       expect(internals.subscribedContextGraphs.get(localCgId)?.lastReconciledOrdinal).toBe(2);
 
       // A restart keeps the persisted watermark and loses the cursor in memory.

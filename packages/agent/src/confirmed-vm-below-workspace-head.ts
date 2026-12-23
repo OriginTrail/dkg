@@ -1,19 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { assertSafeIri, contextGraphMetaUri } from '@origintrail-official/dkg-core';
-import type { ChainAdapter } from '@origintrail-official/dkg-chain';
+import {
+  resolveKnowledgeAssetVersionCurrency,
+  type ChainAdapter,
+  type KnowledgeAssetVersionBlockFloor,
+} from '@origintrail-official/dkg-chain';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
-import { ethers } from 'ethers';
 import {
   resolveConfirmedGraphScopedVm,
   type ConfirmedGraphScopedVmInvalidReason,
   type ConfirmedGraphScopedVmResolutionInput,
 } from './confirmed-graph-scoped-vm-resolver.js';
-
-const DKG_NS = 'http://dkg.io/ontology/';
-/** An RDF string literal of one known policy, bare or explicitly typed. */
-const ACCESS_POLICY_LITERAL =
-  /^"(public|ownerOnly|allowList)"(?:\^\^<http:\/\/www\.w3\.org\/2001\/XMLSchema#string>)?$/;
 
 export type ConfirmedVmBelowWorkspaceHead =
   | { readonly status: 'settled'; readonly assertionVersion: string }
@@ -46,12 +43,12 @@ export async function resolveConfirmedVmBelowWorkspaceHead(
   chain: ChainAdapter | undefined,
   input: ConfirmedGraphScopedVmResolutionInput & {
     readonly headAssertionVersion: string;
-    /** The chain head the caller started from; 0 when it knows none. */
-    readonly chainHeadBlock: number;
+    /** What the caller knows of the chain's height; absent when it knows nothing. */
+    readonly blockFloor?: KnowledgeAssetVersionBlockFloor;
     readonly signal?: AbortSignal;
   },
 ): Promise<ConfirmedVmBelowWorkspaceHead> {
-  const { headAssertionVersion, chainHeadBlock, signal, ...target } = input;
+  const { headAssertionVersion, blockFloor, signal, ...target } = input;
   const copy = await resolveConfirmedGraphScopedVm(store, target);
   if (copy.status === 'absent') return { status: 'unsettled', reason: 'absent' };
   if (copy.status === 'invalid') return { status: 'unsettled', reason: copy.reason };
@@ -59,71 +56,12 @@ export async function resolveConfirmedVmBelowWorkspaceHead(
   if (BigInt(assertionVersion) === BigInt(headAssertionVersion)) {
     return { status: 'unsettled', reason: 'same-version-head' };
   }
-  if (!await hasCoherentAccessState(store, target)) return { status: 'unsettled', reason: 'access' };
+  if (copy.access.state === 'invalid') return { status: 'unsettled', reason: 'access' };
 
-  let current: boolean | undefined;
-  try {
-    current = await chainIsAtVersion(chain, target, BigInt(assertionVersion), chainHeadBlock, signal);
-  } catch {
-    // A version that cannot be read settles nothing.
-  }
-  signal?.throwIfAborted();
-  if (current === undefined) return { status: 'unsettled', reason: 'chain-version-unknown' };
-  return current ? { status: 'settled', assertionVersion } : { status: 'unsettled', reason: 'chain-version-differs' };
-}
-
-/**
- * Whether the chain records exactly this version with this root; `undefined`
- * when that cannot be told.
- *
- * The caller read the root on its own, and two reads can reach endpoints at
- * different heights. With content A, then B, then A again, an endpoint still at
- * version 1 would make the oldest copy look current. So the root and the count
- * come from one view at one block, and a view behind the head the caller
- * started from, less the confirmations such a view waits for, tells nothing.
- * An adapter that does not report its confirmations gets no such age check.
- *
- * An adapter without that view has only the count. It is read after the root,
- * and taken to come from an endpoint at least as recent.
- */
-async function chainIsAtVersion(
-  chain: ChainAdapter | undefined,
-  target: { kaId: bigint; merkleRoot: Uint8Array },
-  assertionVersion: bigint,
-  chainHeadBlock: number,
-  signal: AbortSignal | undefined,
-): Promise<boolean | undefined> {
-  if (!chain?.readKnowledgeAssetVersionSnapshot) {
-    const rootCount = await chain?.getMerkleRootCount?.(target.kaId, { signal });
-    return rootCount === undefined ? undefined : rootCount === assertionVersion;
-  }
-  const view = await chain.readKnowledgeAssetVersionSnapshot(target.kaId, { signal });
-  if (!view) return undefined;
-  const confirmations = chain.getFinalityConfirmations?.();
-  if (confirmations !== undefined && view.blockNumber < chainHeadBlock - confirmations + 1) return undefined;
-  return view.rootCount === assertionVersion
-    && view.latestRoot.toLowerCase() === ethers.hexlify(target.merkleRoot);
-}
-
-/** At most one known policy, and allowed peers exactly when that policy lists them. */
-async function hasCoherentAccessState(
-  store: TripleStore,
-  target: { contextGraphId: string; ual: string },
-): Promise<boolean> {
-  const result = await store.query(
-    `SELECT ?predicate ?object WHERE {
-      VALUES ?predicate { <${DKG_NS}accessPolicy> <${DKG_NS}allowedPeer> }
-      GRAPH <${assertSafeIri(contextGraphMetaUri(target.contextGraphId))}> {
-        <${assertSafeIri(target.ual)}> ?predicate ?object
-      }
-    }`,
-    { source: 'agent.finalization.confirmedVmAccessState' },
-  );
-  if (result.type !== 'bindings') return false;
-  const policies = result.bindings.filter((row) => row['predicate'] === `${DKG_NS}accessPolicy`);
-  const listsPeers = result.bindings.length > policies.length;
-  // Metadata from before per-KA policies has none; it cannot list peers either.
-  if (policies.length === 0) return !listsPeers;
-  const policy = ACCESS_POLICY_LITERAL.exec(policies[0]!['object'] ?? '')?.[1];
-  return policies.length === 1 && policy !== undefined && (policy === 'allowList') === listsPeers;
+  const currency = await resolveKnowledgeAssetVersionCurrency(chain, {
+    kaId: target.kaId, assertionVersion: BigInt(assertionVersion), merkleRoot: target.merkleRoot, blockFloor, signal,
+  });
+  if (currency === 'unknown') return { status: 'unsettled', reason: 'chain-version-unknown' };
+  if (currency === 'not-current') return { status: 'unsettled', reason: 'chain-version-differs' };
+  return { status: 'settled', assertionVersion };
 }
