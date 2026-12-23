@@ -73,9 +73,10 @@ This node provides a three-layer **verifiable memory system** for AI agents:
 | **Shared Working Memory (SWM)** | Visible to team | Free | Self-attested (gossip replicated) | TTL-bounded |
 | **Verifiable Memory (VM)** | Network-queryable, chain-anchored | Gas + TRAC | Self-attested → endorsed → consensus-verified | Durable |
 
-**What you can do:** create knowledge assertions, import files (PDF, DOCX, Markdown),
-share knowledge with peers, publish to the blockchain, endorse others' knowledge,
-propose M-of-N consensus verification, query across all memory layers, and discover other agents on the network.
+**What you can do:** create knowledge assertions, import files (Markdown, and with a
+document converter on the node also PDF and DOCX), share knowledge with peers, publish
+to the blockchain, endorse others' knowledge, propose M-of-N consensus verification,
+query across all memory layers, and discover other agents on the network.
 
 ## 3. Quick Start
 
@@ -691,11 +692,12 @@ To put an assertion in a sub-graph, pass `subGraphName` on `/api/knowledge-asset
 
 ## 7. File Ingestion
 
-Upload a document (PDF, DOCX, HTML, CSV, Markdown, etc.) and let the node
-extract RDF triples into a WM assertion. Non-Markdown formats may pass through a
-registered converter first; Markdown is parsed directly for frontmatter,
-wikilinks, hashtags, Dataview inline fields, and headings. Extracted triples land
-through the same path as `POST /api/knowledge-assets/{name}/wm/write`.
+Upload a document and let the node extract RDF triples into a WM assertion.
+Markdown is parsed directly for frontmatter, wikilinks, hashtags, Dataview inline
+fields, and headings. PDF, DOCX, PPTX, XLSX, CSV, HTML, EPUB and XML need a
+document converter on the node, and only the types listed under **Available
+extraction pipelines** in section 1 are read. Extracted triples land through the
+same path as `POST /api/knowledge-assets/{name}/wm/write`.
 
 `POST /api/knowledge-assets/{name}/wm/import-file` uses multipart form data:
 
@@ -718,7 +720,7 @@ an `extraction` object with `status` (`in_progress`, `completed`, `skipped`, or
 `mdIntermediateHash`, `error`, `startedAt`, and `completedAt`. A failed write is
 atomic; do not treat a non-zero `tripleCount` on `failed` as partial-write
 evidence. `skipped` usually means no converter was available, so the file was
-stored but no triples were written. `GET /api/knowledge-assets/{name}/wm/extraction-status?contextGraphId=...`
+stored but no triples were written; `skipReason` says why and what to do. `GET /api/knowledge-assets/{name}/wm/extraction-status?contextGraphId=...`
 returns `404` if no import-file record exists or the tracker was TTL-pruned.
 
 ### Imported attachment semantic enrichment

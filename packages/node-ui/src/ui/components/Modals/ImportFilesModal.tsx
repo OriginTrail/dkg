@@ -2,6 +2,7 @@ import React, { useState, useRef, useCallback } from 'react';
 import { importFile, type ImportFileResult } from '../../api.js';
 import { useModalDismiss } from './useModalDismiss.js';
 import { Check, File, FileCode, FileImage, FileSpreadsheet, FileText, Minus, Network, X } from 'lucide-react';
+import { Note } from '../ds/Note.js';
 import { pressable } from '../../lib/pressable.js';
 import { formatNumber } from '../../lib/format.js';
 import { formatBytes } from '../../hooks.js';
@@ -25,7 +26,18 @@ interface UploadResult {
   status: 'success' | 'skipped' | 'error';
   triplesWritten?: number;
   error?: string;
+  /** Stored but not read, because the node has no document converter. */
+  needsConverter?: boolean;
 }
+
+/** What a node reads only with a document converter: MARKITDOWN_CONTENT_TYPES in the CLI package. */
+const CONVERTER_TYPES = new Set([
+  'application/pdf',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'text/csv', 'text/html', 'application/epub+zip', 'application/xml', 'text/xml',
+]);
 
 const SUPPORTED_EXTENSIONS = '.md, .docx, .pdf, .txt, .csv, .json, .ttl, .rdf, .owl, .py, .ts, .js, .tsx, .jsx, .java, .go, .rs, .c, .cpp, .html, .xml, .yaml, .yml';
 
@@ -109,6 +121,7 @@ export function ImportFilesModal({ open, onClose, contextGraphId, contextGraphNa
                   result.extraction.status === 'skipped' ? 'skipped' : 'error',
           triplesWritten: triples,
           error: result.extraction.error,
+          needsConverter: result.extraction.status === 'skipped' && CONVERTER_TYPES.has(result.detectedContentType),
         });
       } catch (err: any) {
         uploadResults.push({
@@ -147,6 +160,7 @@ export function ImportFilesModal({ open, onClose, contextGraphId, contextGraphNa
   const successCount = results.filter(r => r.status === 'success').length;
   const skippedCount = results.filter(r => r.status === 'skipped').length;
   const errorCount = results.filter(r => r.status === 'error').length;
+  const needConverterCount = results.filter(r => r.needsConverter).length;
 
   return (
     <div className="v10-modal-overlay" onClick={onBackdropClick} role="presentation">
@@ -285,7 +299,7 @@ export function ImportFilesModal({ open, onClose, contextGraphId, contextGraphNa
                     {skippedCount > 0 && (
                       <>
                         {successCount > 0 ? ' ' : ''}
-                        Stored {skippedCount} file{skippedCount !== 1 ? 's' : ''} as source — no structured knowledge was extracted yet (extraction for these file types is coming soon).
+                        Stored {skippedCount} file{skippedCount !== 1 ? 's' : ''} as source, but took no text from {skippedCount !== 1 ? 'them' : 'it'}.
                       </>
                     )}
                   </>
@@ -298,6 +312,16 @@ export function ImportFilesModal({ open, onClose, contextGraphId, contextGraphNa
                   </>
                 )}
               </div>
+
+              {needConverterCount > 0 && (
+                <Note className="v10-inset-note" role="status" data-testid="import-no-converter">
+                  <span>
+                    This node has no document converter. It needs one to read PDF, Word, PowerPoint, Excel, CSV, HTML, XML and EPUB
+                    files. To add one, install <code>markitdown</code> with its pdf, docx, pptx and xlsx extras on the node's PATH,
+                    restart the node and import the file{needConverterCount !== 1 ? 's' : ''} again.
+                  </span>
+                </Note>
+              )}
 
               {results.length > 0 && (
                 <div className="v10-import-file-list ds-card-nested v10-import-list-gap">
