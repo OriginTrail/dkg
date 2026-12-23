@@ -651,7 +651,7 @@ async function createSourceRegistry(
   const documents = { dir: repoRoot, packageId: legacyRootIds ? 'pkg:repo' : root?.packageId ?? 'pkg:repo',
     prefix, preserveValidPaths: legacyRootIds };
   if (includeContent) {
-    for await (const file of walkFiles(repoRoot, CONTENT_EXTRACTOR.extensions)) {
+    for await (const file of walkFiles(repoRoot, name => CONTENT_EXTRACTOR.extensions.has(extname(name)))) {
       register(file, documents, CONTENT_EXTRACTOR);
     }
   }

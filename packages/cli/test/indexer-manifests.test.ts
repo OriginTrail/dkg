@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { indexRepository } from '../src/indexer.js';
 
@@ -25,10 +25,10 @@ describe('folders with their own package.json', () => {
   }
 
   /** The indexed source files of each package, and what the warning names. */
-  async function index() {
+  async function index(options = {}) {
     const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
     try {
-      const { quads } = await indexRepository(root, { legacyRootIds: true });
+      const { quads } = await indexRepository(root, { legacyRootIds: true, ...options });
       const files: Record<string, string[]> = {};
       for (const { subject, predicate, object } of quads) {
         if (!predicate.endsWith('#containedIn') || !object.startsWith('pkg:')) continue;
@@ -181,6 +181,55 @@ describe('folders with their own package.json', () => {
     expect(await index()).toEqual({ files: { app }, leftOut: [] });
   });
 
+  it.each(['packages/linked', 'shared/linked'])('honors selectors for paths through the links of a package in %s', async dir => {
+    await write(dir + '/package.json', { name: 'linked' });
+    if (dir !== 'packages/linked') await link('packages/linked', dir);
+    await link(dir + '/src', 'shared/tooling');
+    await link(dir + '/contracts', 'shared/solidity');
+    await write('shared/tooling/vendor/package.json', { name: 'vendor' });
+    for (const file of ['tooling/index.js', 'tooling/esm/index.js', 'tooling/vendor/esm/index.js', 'solidity/Token.sol', 'solidity/esm/Token.sol']) {
+      await write('shared/' + file, file.endsWith('.sol') ? token : undefined);
+      await write(`shared/${dirname(file)}/package.json`, { type: 'module', imports });
+    }
+    const direct = [dir + '/contracts/Token.sol', dir + '/src/index.js'];
+    const all = [...direct, dir + '/contracts/esm/Token.sol', dir + '/src/esm/index.js'].sort();
+    for (const [excluded, linked, leftOut] of [
+      [[], all, ['shared/tooling/vendor']],
+      [['contracts/esm', 'src/esm', 'src/vendor/esm'], direct, []],
+      // The src/ and contracts/ of a package are always read.
+      [['contracts', 'src'], all, ['shared/tooling/vendor']],
+      [['**'], direct, []],
+    ] as const) {
+      await write('pnpm-workspace.yaml', `packages: ['packages/*'${excluded.map(path => `, '!packages/linked/${path}'`).join('')}]`);
+      expect(await index()).toEqual({ files: { app, linked }, leftOut });
+    }
+    // Another link to the package shows the same folders where no selector excludes them.
+    await link('packages/other', dir);
+    expect(await index()).toEqual({ files: { app, linked: all }, leftOut: ['shared/tooling/vendor'] });
+  });
+
+  it('reads a folder behind two contract links when a selector excludes the path through one', async () => {
+    await write('shared/solidity/esm/package.json', { type: 'module' });
+    await write('shared/solidity/esm/Token.sol', token);
+    for (const name of ['first', 'second']) await link('packages/app/contracts/' + name, 'shared/solidity');
+    await write('pnpm-workspace.yaml', "packages: ['packages/*', '!packages/app/contracts/first/esm']");
+    expect(await index()).toEqual({ files: { app: [...app, 'shared/solidity/esm/Token.sol'] }, leftOut: [] });
+  });
+
+  it.each([
+    ['packages/app/lib/Token.sol', true],
+    ['packages/app/lib/notes.txt', false],
+    ['node_modules/dep/Token.sol', false],
+    ['missing/Token.sol', false],
+  ])('names a contracts folder that only holds a link to %s: %s', async (target, isRead) => {
+    if (!target.startsWith('missing/')) await write(target, token);
+    await mkdir(join(root, 'packages/app/contracts/addon'), { recursive: true });
+    await symlink(join(root, target), join(root, 'packages/app/contracts/addon', basename(target)), 'file');
+    expect(await index()).toEqual({ files: { app: isRead ? [...app, target].sort() : app }, leftOut: [] });
+    await write('packages/app/contracts/addon/package.json', { private: true });
+    expect(await index()).toEqual({ files: { app }, leftOut: isRead ? ['packages/app/contracts/addon'] : [] });
+  });
+
   it('names a folder only if the scan it ended would have read a source file there', async () => {
     await write('package.json', { name: 'root' });
     for (const [dir, file] of [
@@ -210,7 +259,7 @@ describe('folders with their own package.json', () => {
   });
 
   it('names the folder that ends a link', async () => {
-    for (const vendor of ['built', 'file', 'tree']) await write(`vendor/${vendor}/package.json`, { name: vendor });
+    for (const vendor of ['built', 'file', 'skipped', 'tree']) await write(`vendor/${vendor}/package.json`, { name: vendor });
     await write('packages/linked/package.json', { name: 'linked' });
     await write('vendor/built/dist/index.js');
     await link('packages/linked/src', 'vendor/built/dist');
@@ -218,7 +267,20 @@ describe('folders with their own package.json', () => {
     await link('packages/linked/contracts', 'vendor/tree/contracts');
     await write('vendor/file/Token.sol', token);
     await symlink(join(root, 'vendor/file/Token.sol'), join(root, 'packages/app/contracts/Linked.sol'), 'file');
+    // A selector excludes the only source file here, by its path in packages/test.
+    await write('packages/test/package.json', { name: 'test' });
+    await write('vendor/skipped/lib/esm/package.json', { type: 'module' });
+    await write('vendor/skipped/lib/esm/index.js');
+    await link('packages/test/src', 'vendor/skipped/lib');
     expect(await index()).toEqual({ files: { app }, leftOut: ['vendor/built, vendor/file, vendor/tree'] });
+  });
+
+  it('adds documents of every folder, but no other files', async () => {
+    await write('packages/app/src/nested/package.json', { name: 'nested' });
+    await write('packages/app/src/nested/index.js');
+    await write('docs/logo.svg', '<svg/>');
+    const repo = ['packages/app/package.json', 'packages/app/src/nested/package.json', 'pnpm-workspace.yaml'];
+    expect(await index({ includeContent: true })).toEqual({ files: { app, repo }, leftOut: ['packages/app/src/nested'] });
   });
 
   it('names ten folders and counts the rest', async () => {
