@@ -27,7 +27,10 @@ export interface FakeRpcLog {
 
 /** How the endpoint answers one request, instead of serving it. */
 export type FakeLogRpcRefusal =
-  | { readonly rpcError: { readonly code: number; readonly message: string }; readonly httpStatus?: number }
+  | {
+    readonly rpcError: { readonly code: number; readonly message: string; readonly data?: string };
+    readonly httpStatus?: number;
+  }
   /** An HTTP error whose body is not JSON-RPC at all (a gateway's HTML or text page). */
   | {
     readonly rawBody: string;
@@ -217,6 +220,21 @@ export const PUBLICNODE_ARCHIVE_REFUSAL = {
 export const DRPC_FREE_PLAN_REFUSAL = {
   httpStatus: 400,
   rpcError: { code: 35, message: 'ranges over 10000 blocks are not supported on free plan' },
+} as const;
+
+/** base.gateway.tenderly.co, as probed on 2026-12-23: the cap is in `data`, not in the message. */
+export const TENDERLY_SPAN_CAP_REFUSAL = {
+  rpcError: {
+    code: -32602,
+    message: 'invalid params',
+    data: 'Block range too large: maximum 10000 blocks without an access key. '
+      + 'Try [0x3938700, 0x393ae10], or use an access key for larger ranges.',
+  },
+} as const;
+
+/** base.api.pocket.network, as probed on 2026-12-23. */
+export const POCKET_SPAN_CAP_REFUSAL = {
+  rpcError: { code: -32602, message: 'invalid argument 0: block range exceeds maximum 10000' },
 } as const;
 
 /**

@@ -33,7 +33,9 @@ import { errorRetryAfterMs } from '../src/evm-adapter-errors.js';
 import {
   BASE_SPAN_CAP_REFUSAL,
   DRPC_FREE_PLAN_REFUSAL,
+  POCKET_SPAN_CAP_REFUSAL,
   PUBLICNODE_ARCHIVE_REFUSAL,
+  TENDERLY_SPAN_CAP_REFUSAL,
   fakeLogRpc,
   type FakeLogRpcRefusal,
 } from './helpers/fake-log-rpc.js';
@@ -295,6 +297,34 @@ describe('readAdaptiveEvmLogRange', () => {
     } finally {
       provider.destroy();
     }
+  });
+
+  it.each([
+    ['beside its message', TENDERLY_SPAN_CAP_REFUSAL],
+    ['without the word blocks', POCKET_SPAN_CAP_REFUSAL],
+  ])('reads a wide range in pages of a cap stated %s', async (_where, refusal) => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const rpc = fakeLogRpc({
+      url: 'https://rpc.example',
+      head: () => HEAD,
+      refuse: ({ fromBlock, toBlock }) => (toBlock - fromBlock + 1 > 10_000 ? refusal : undefined),
+    });
+    const { provider } = rpc;
+    try {
+      await readAdaptiveEvmLogRange({
+        provider,
+        read: (from, to) => provider.getLogs({ fromBlock: from, toBlock: to }),
+        fromBlock: 1,
+        toBlock: 50_000,
+      });
+    } finally {
+      provider.destroy();
+    }
+
+    expect(rpc.logRanges()).toEqual([
+      [1, 50_000],
+      [1, 10_000], [10_001, 20_000], [20_001, 30_000], [30_001, 40_000], [40_001, 50_000],
+    ]);
   });
 
   it('never splits a depth refusal, and never narrows the provider for recent blocks', async () => {

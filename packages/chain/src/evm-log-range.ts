@@ -90,8 +90,11 @@ const STATED_SPAN_CAP_PATTERNS: readonly RegExp[] = [
   // mainnet.base.org and QuickNode: "eth_getLogs is limited to a 2,000 range";
   // others: "limited to 50 blocks", "limited to a 1000 block range".
   new RegExp(String.raw`limited to (?:an? )?${BLOCK_COUNT} (?:blocks?(?: range)?|range)`),
-  // "Block range too large: maximum allowed is 50 blocks".
-  new RegExp(String.raw`maximum (?:allowed )?is ${BLOCK_COUNT} blocks?`),
+  // "Block range too large: maximum allowed is 50 blocks". Tenderly:
+  // "Block range too large: maximum 10000 blocks without an access key".
+  new RegExp(String.raw`maximum (?:allowed )?(?:is )?${BLOCK_COUNT} blocks?`),
+  // Pocket: "block range exceeds maximum 10000".
+  new RegExp(String.raw`block range exceeds maximum ${BLOCK_COUNT}`),
   // BSC/Erigon style: "exceed maximum block range: 5000".
   new RegExp(String.raw`exceeds? (?:the )?(?:max(?:imum)? )?(?:allowed )?block range(?: limit)?(?: of)?:? ${BLOCK_COUNT}`),
   // dRPC wording: "ranges over 10000 blocks are not supported".
