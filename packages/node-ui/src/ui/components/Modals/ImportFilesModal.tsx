@@ -319,6 +319,7 @@ export function ImportFilesModal({ open, onClose, contextGraphId, contextGraphNa
                     This node has no document converter. It needs one to read PDF, Word, PowerPoint, Excel, CSV, HTML, XML and EPUB
                     files. To add one, install <code>markitdown</code> with its pdf, docx, pptx and xlsx extras on the node's PATH,
                     restart the node and import the file{needConverterCount !== 1 ? 's' : ''} again.
+                    {needConverterCount !== 1 ? ' The copies without text stay' : ' The copy without text stays'} in Working Memory.
                   </span>
                 </Note>
               )}

@@ -51,8 +51,16 @@ describe('import dialog, files stored without extraction', () => {
     const { result, note } = await importing({ name: 'report', answer: skipped(type) });
     expect(result).toBe('Stored 1 file as source, but took no text from it.');
     expect(note).toMatch(/^This node has no document converter\./);
-    expect(note).toContain("To add one, install markitdown with its pdf, docx, pptx and xlsx extras on the node's PATH, restart the node and import the file again.");
+    expect(note).toContain("To add one, install markitdown with its pdf, docx, pptx and xlsx extras on the node's PATH, restart the node and import the file again. The copy without text stays in Working Memory.");
     expect(document.body.textContent).not.toContain('coming soon');
+  });
+
+  it('says nothing about a converter once a PDF was read', async () => {
+    const { result, note } = await importing({
+      name: 'report.pdf', answer: { detectedContentType: 'application/pdf', extraction: { status: 'completed', tripleCount: 3 } },
+    });
+    expect(result).toBe('Imported 1 file. Extracted 3 triples (facts) into Working Memory.');
+    expect(note).toBe('');
   });
 
   it('does not send anyone to a converter for a type it does not read', async () => {
@@ -69,6 +77,6 @@ describe('import dialog, files stored without extraction', () => {
       { name: 'c.pdf', answer: new Error('Upload failed') },
     );
     expect(result).toBe('1 file imported, 2 stored without extraction, 1 failed. 3 triples extracted.');
-    expect(note).toContain('import the files again.');
+    expect(note).toContain('import the files again. The copies without text stay in Working Memory.');
   });
 });
