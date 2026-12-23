@@ -224,6 +224,53 @@ describe('queryEventLogsPage on the default Base RPC set', () => {
   });
 });
 
+describe('queryEventLogsPage on the last page of a scan', () => {
+  const lo = HEAD - 18_000;
+  const REFUSED = { httpStatus: 429, rpcError: { code: -32011, message: 'request limit reached' } } as const;
+
+  /** The newest endpoint, and one that was two blocks short of the page when the scan read the heads. */
+  function twoEndpoints({ newest = undefined, otherHead }: {
+    newest?: typeof REFUSED;
+    otherHead: number;
+  }) {
+    const first = fakeLogRpc({ url: 'https://newest.example', head: () => HEAD, logs: () => LOGS, refuse: () => newest });
+    const other = fakeLogRpc({ url: 'https://other.example', head: () => otherHead, logs: () => LOGS });
+    const adapter = makeAdapter([first.provider, other.provider]);
+    const storage = new ethers.Contract(CG_STORAGE, cgInterface, first.provider);
+    const read = () => adapter.queryEventLogsPage(
+      storage, storage.filters.ContextGraphCreated(), lo, HEAD,
+      [{ provider: first.provider, backendHead: HEAD }, { provider: other.provider, backendHead: HEAD - 2 }],
+      new Map(), 'test page',
+    );
+    return { first, other, read };
+  }
+
+  it('turns to an endpoint that has reached the page since the scan began, when the newest one refuses it', async () => {
+    const { first, other, read } = twoEndpoints({ newest: REFUSED, otherHead: HEAD });
+
+    const page = await read();
+
+    expect(page.provider).toBe(other.provider);
+    expect(ids(page.logs)).toEqual([7n, 8n]);
+    expect(first.logRanges()).toEqual([[lo, HEAD]]);
+    expect(other.logRanges()).toEqual([[lo, HEAD]]);
+  });
+
+  it('never asks an endpoint for blocks it does not have, and reports why the newest one refused', async () => {
+    const { other, read } = twoEndpoints({ newest: REFUSED, otherHead: HEAD - 1 });
+
+    await expect(read()).rejects.toThrow('request limit reached');
+    expect(other.requests).toEqual([{ method: 'eth_blockNumber' }]);
+  });
+
+  it('leaves the others alone while the newest one serves the page', async () => {
+    const { first, other, read } = twoEndpoints({ otherHead: HEAD });
+
+    expect((await read()).provider).toBe(first.provider);
+    expect(other.requests).toEqual([]);
+  });
+});
+
 describe('queryEventLogsPage keeps configured RPC URLs out of its error', () => {
   it('reports an endpoint whose chainId preflight fails by host only', async () => {
     const printers = [

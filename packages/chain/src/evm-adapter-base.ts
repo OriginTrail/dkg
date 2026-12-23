@@ -3532,7 +3532,9 @@ export class EVMChainAdapterBase {
    * This keeps FallbackProvider-style resilience for the scan while never asking a
    * backend for blocks above its own tip (which some nodes reject and others
    * silently truncate). The freshest backend always covers the page (`hi <= head`
-   * = its tip), so there is always at least one candidate.
+   * = its tip), so there is always at least one candidate. When all of them fail,
+   * the backends whose tip was below `hi` are asked for it again, and serve the
+   * page if they have caught up with it.
    *
    * Each attempt is bounded by `KA_HIGH_WATER_PAGE_TIMEOUT_MS` so a hung backend
    * fails over after a bounded wait instead of stalling the whole scan; the
@@ -3587,14 +3589,26 @@ export class EVMChainAdapterBase {
                 ...eligible.filter(({ provider }) => provider !== preferred),
               ]
             : eligible;
+        // The others were short of this page when the scan read their heads, often by
+        // a block or two on a fast chain. By the time the eligible ones have refused
+        // the page, these may well have it.
+        const behind = scanProviders.filter(({ backendHead }) => backendHead < hi);
         let pageError: unknown;
-        for (const { provider: candidate } of ordered) {
+        for (const { provider: candidate, backendHead } of [...ordered, ...behind]) {
           try {
             const provider = await withRpcRequestTimeout(
               CONFIGURED_CHAIN_ID_VALIDATION_TIMEOUT_MS,
               `${label} chainId validation`,
               () => this.validatedRpcEndpoint(candidate).providerForRequest(),
             );
+            if (backendHead < hi) {
+              const currentHead = await withRpcRequestTimeout(
+                RPC_READ_STALL_TIMEOUT_MS,
+                `${label} backend head probe`,
+                () => provider.getBlockNumber(),
+              );
+              if (currentHead < hi) continue;
+            }
             let contract = connected.get(provider);
             if (!contract) {
               contract = baseContract.connect(provider) as Contract;
