@@ -750,12 +750,13 @@ describe('landing, reconciliation and pruning', () => {
     expect((await call()).status).toBe(200);
     laterBy(31);
     await landAll();
-    // Landed, and still held until the tick: 240 used, 240 held and 620 is over 950.
-    expect(body(await call()).error.code).toBe('soft_ceiling');
+    const { epoch } = await chain.getEpochTimes();
+    const id = subscriptionIdOf(NODE.address, epoch);
+    expect(gateway.heldValue(id, 0)).toBe(240n);
     await gateway.tick();
+    expect(gateway.heldValue(id, 0)).toBe(0n);
     expect((await call()).status).toBe(200);
 
-    const { epoch } = await chain.getEpochTimes();
     const reconciled = await gateway.reconciliation();
     expect(reconciled).toMatchObject({ epoch, final: false });
     expect(reconciled.rows).toEqual([{
@@ -868,18 +869,121 @@ describe('landing, reconciliation and pruning', () => {
   });
 
   it('looks which calls landed when asked, the first step of its tick, without the rest of it', async () => {
-    // 1,000 wei: the soft ceiling is 950, and a call costs 120 and may cost 620.
-    await setUp(1_000n);
+    await setUp();
     expect((await call()).status).toBe(200);
     expect((await call()).status).toBe(200);
     laterBy(31);
     await landAll();
-    expect(body(await call()).error.code).toBe('soft_ceiling');
+    const id = subscriptionIdOf(NODE.address, (await chain.getEpochTimes()).epoch);
+    expect(gateway.heldValue(id, 0)).toBe(240n);
     const tick = vi.spyOn(gateway, 'tick');
     await gateway.look();
-    // The two that landed leave the held value: a call fits again.
-    expect((await call()).status).toBe(200);
+    // The two that landed leave the held value.
+    expect(gateway.heldValue(id, 0)).toBe(0n);
     expect(tick).not.toHaveBeenCalled();
+  });
+
+  describe('at the soft ceiling, between two ticks of its job', () => {
+    let id: string;
+    let landings: number;
+    // 1,000 wei: the soft ceiling is 950, and a call costs 120 and may cost 620.
+    beforeEach(async () => {
+      await setUp(1_000n);
+      id = subscriptionIdOf(NODE.address, (await chain.getEpochTimes()).epoch);
+      landings = 0;
+    });
+    /** What the seller holds lands, and the gateway's job has not looked since. */
+    async function land(): Promise<void> {
+      if (landings > 0) vi.mocked(chain.getEpochTimes).mockRestore();
+      laterBy(31 * ++landings);
+      await landAll();
+    }
+    async function twoLanded(): Promise<void> {
+      expect((await call()).status).toBe(200);
+      expect((await call()).status).toBe(200);
+      await land();
+    }
+    /** The next balance read answers what the balance is now, once `meanwhile` is done. */
+    function duringBalanceRead(meanwhile: () => Promise<void>): void {
+      const read = chain.budgetLeft.bind(chain);
+      vi.spyOn(chain, 'budgetLeft').mockImplementationOnce(async (...of) => {
+        const left = await read(...of);
+        await meanwhile();
+        return left;
+      });
+    }
+    const usedUp = { status: 402, body: { error: { code: 'soft_ceiling' }, serviceId: SERVICE, left: '590', fork: { topUp: true } } };
+
+    it('counts a call that landed once: the next one that fits goes through, and one that does not is told what is left', async () => {
+      await twoLanded();
+      // 240 used, and the same 240 still held.
+      expect(gateway.heldValue(id, 0)).toBe(240n);
+      expect((await call()).status).toBe(200);
+      // 240 used, 120 held and 620 is over 950.
+      expect(await call()).toMatchObject(usedUp);
+      await land();
+      // 360 used and nothing held: as much is left.
+      expect(await call()).toMatchObject(usedUp);
+    });
+
+    it('looks for calls that landed only at the ceiling, and only when the chain counts more than it has seen land', async () => {
+      const balance = vi.spyOn(chain, 'budgetLeft');
+      const nonces = vi.spyOn(chain, 'nonceWord');
+      const readsOf = async (status: number): Promise<{ balance: number; nonces: number }> => {
+        balance.mockClear();
+        nonces.mockClear();
+        expect((await call()).status).toBe(status);
+        // The seller reads the balance too, once for each call it serves.
+        return { balance: balance.mock.calls.length - (status === 200 ? 1 : 0), nonces: nonces.mock.calls.length };
+      };
+      expect(await readsOf(200)).toEqual({ balance: 1, nonces: 0 });
+      await land();
+      expect(await readsOf(200)).toEqual({ balance: 1, nonces: 0 });
+      expect(await readsOf(200)).toEqual({ balance: 2, nonces: 1 });
+      // Used up, and its caller goes on calling.
+      expect(await readsOf(402)).toEqual({ balance: 1, nonces: 0 });
+      expect(await readsOf(402)).toEqual({ balance: 1, nonces: 0 });
+      await land();
+      expect(await readsOf(402)).toEqual({ balance: 2, nonces: 1 });
+      expect(await readsOf(402)).toEqual({ balance: 1, nonces: 0 });
+    });
+
+    it.each(['nonceWord', 'budgetLeft'] as const)('sends nothing and asks for another try when the chain does not answer its %s', async (read) => {
+      await twoLanded();
+      const failing = vi.spyOn(chain, read);
+      // The balance as first read is over the ceiling; the read after the look fails.
+      if (read === 'budgetLeft') failing.mockResolvedValueOnce(760n);
+      failing.mockRejectedValueOnce(new Error('socket hang up'));
+      expect(await call()).toMatchObject({ status: 503, headers: { 'Retry-After': '5' }, body: { error: { code: 'gateway_busy' }, serviceId: SERVICE } });
+      expect((await ledgerLines('call')).map((r) => r.state)).toEqual(['open', 'held', 'open', 'held']);
+      expect(keys.reservedOf(caller.key.keyId)).toBe(0n);
+      expect((await call()).status).toBe(200);
+    });
+
+    it('counts a call that its job sees land while the balance is read', async () => {
+      await twoLanded();
+      // The balance has the two calls, and by the time it is there they have left the held value.
+      duringBalanceRead(() => gateway.tick());
+      expect((await call()).status).toBe(200);
+      // The balance does not have the third yet, and by the time it is there the third has left the held value.
+      duringBalanceRead(async () => {
+        await land();
+        await gateway.tick();
+      });
+      expect(await call()).toMatchObject(usedUp);
+      expect(gateway.heldValue(id, 0)).toBe(0n);
+    });
+
+    it('counts a call it has just seen land when the balance is then read a block behind', async () => {
+      await twoLanded();
+      expect((await call()).status).toBe(200);
+      const behind = await chain.budgetLeft(id, 0);
+      await land();
+      const now = await chain.budgetLeft(id, 0);
+      vi.spyOn(chain, 'budgetLeft').mockResolvedValueOnce(now).mockResolvedValueOnce(behind);
+      // 240 used and 620 would fit: the third call has left the held value, and this balance does not have it.
+      expect(await call()).toMatchObject(usedUp);
+    });
   });
 
   it('keeps a revocation when it folds the keys', async () => {

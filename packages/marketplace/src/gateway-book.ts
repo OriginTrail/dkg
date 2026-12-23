@@ -120,6 +120,13 @@ export class CallBook {
     return [...this.unlanded.values()].filter((r) => r.epoch === epoch);
   }
 
+  /** What a budget's calls of `epoch` seen landed cost, by their checked receipts. */
+  landedValue(epoch: number, budget: string): bigint {
+    return this.callsOf(epoch)
+      .filter((r) => isKept(r) && !this.unlanded.has(r.callId) && budgetOf(r) === budget)
+      .reduce((value, r) => value + exposureOf(r), 0n);
+  }
+
   /** The refused and open calls of epochs before `epoch` whose key still reserves their most value. */
   keyHeldBefore(epoch: number): HeldReceipt[] {
     return [...this.keyHolds.values()].filter((r) => r.epoch < epoch);

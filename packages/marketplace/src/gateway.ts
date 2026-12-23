@@ -20,7 +20,8 @@
  *      anything is signed when no seller that serves now does;
  *   6. the soft ceiling: what the budget used on chain, what this node's calls
  *      on it may still cost, and this call's most value stay under 95% of the
- *      budget;
+ *      budget. A call that landed is in the first two until the gateway has
+ *      seen it land, so the gateway looks before it refuses a call;
  *   7. the key's own budget: the call reserves its most value of it, beside
  *      the key's other calls in flight;
  *   8. the request, signed by the subscription's session key: a nonce from a
@@ -273,7 +274,7 @@ export class Gateway {
   private timer: ReturnType<typeof setInterval> | undefined;
   private ticking: Promise<void> | undefined;
   /**
-   * Settled once a tick has looked which of the running epoch's calls landed: the ledger's calls not seen landed
+   * Settled once the gateway has looked which of the running epoch's calls landed: the ledger's calls not seen landed
    * are then those that had not. Until then, after a start, it holds every call.
    */
   readonly looked: Promise<void>;
@@ -524,7 +525,6 @@ export class Gateway {
   private async callInTurn<Output>(c: BudgetCall<Output>): Promise<PaidAnswer<Output>> {
     // Its client left while it waited: nothing is done for it.
     if (c.signal?.aborted) return gone();
-    const chain = this.deps.chain;
     const picked = await this.deps.router.pickFor(c.serviceId, c.times.epoch, c.budget.maxPricePerUnit, c.shape.needs);
     if (!picked.route) {
       return picked.reason === 'tools_unsupported'
@@ -534,9 +534,22 @@ export class Gateway {
     const route = picked.route;
     const maxUnits = c.shape.maxUnits;
     const maxValueWei = maxUnits * route.pricePerUnit;
-    const used = c.budget.value - await chain.budgetLeft(c.subscriptionId, c.budgetIndex);
-    const held = this.ledger.heldValue(c.budgetKey);
     const ceiling = (c.budget.value * SOFT_CEILING_PERCENT) / 100n;
+    let { used, held, landed } = await this.countsOf(c);
+    // A call that landed since the gateway last looked is in both `used` and `held`. There can be one only when the
+    // chain counts more than the calls seen landed: a budget that is really used up costs no look per refused call.
+    if (used + held + maxValueWei > ceiling && held > 0n && used > landed) {
+      try {
+        await this.landedIn(c.times.epoch);
+        ({ used, held, landed } = await this.countsOf(c));
+      } catch (err) {
+        this.deps.log?.(`[marketplace] could not look which calls landed: ${err instanceof Error ? err.message : String(err)}`);
+        return fail(503, 'gateway_busy', 'the chain did not answer what the budget has left; try again shortly', { serviceId: c.serviceId },
+          { 'Retry-After': String(BUSY_RETRY_AFTER_SECONDS) });
+      }
+      // The balance may come from an endpoint a block behind the one that showed the calls landed.
+      if (used < landed) used = landed;
+    }
     if (used + held + maxValueWei > ceiling) {
       const left = ceiling > used + held ? ceiling - used - held : 0n;
       return fail(402, 'soft_ceiling', 'the budget is at its soft ceiling', {
@@ -585,6 +598,17 @@ export class Gateway {
     } finally {
       if (!sent) this.deps.keys.release(keyId, maxValueWei);
     }
+  }
+
+  /**
+   * What counts against a call's budget: `used` on chain, and `held`, what its calls not seen landed may still cost;
+   * `landed` is what those seen landed cost. The ledger is read before the chain, so a call that lands or is seen
+   * landed in between counts twice at worst, never not at all.
+   */
+  private async countsOf(c: BudgetCall<unknown>): Promise<{ used: bigint; held: bigint; landed: bigint }> {
+    const held = this.ledger.heldValue(c.budgetKey);
+    const landed = this.ledger.landedValue(c.times.epoch, c.budgetKey);
+    return { used: c.budget.value - await this.deps.chain.budgetLeft(c.subscriptionId, c.budgetIndex), held, landed };
   }
 
   /**
