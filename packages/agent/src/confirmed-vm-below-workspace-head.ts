@@ -7,8 +7,10 @@ import {
 } from '@origintrail-official/dkg-chain';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 import {
+  matchConfirmedGraphScopedVmMetadata,
   resolveConfirmedGraphScopedVm,
   type ConfirmedGraphScopedVmInvalidReason,
+  type ConfirmedGraphScopedVmResolution,
   type ConfirmedGraphScopedVmResolutionInput,
 } from './confirmed-graph-scoped-vm-resolver.js';
 
@@ -34,6 +36,11 @@ export type ConfirmedVmBelowWorkspaceHead =
  * A head at the copy's own version does describe it, and keeps the caller's
  * stricter comparison of the two.
  *
+ * The copy's metadata rules most cases out before the chain or any content is
+ * read. The copy itself is verified last, so that a change made while the chain
+ * was asked is seen. As for a copy with no head, nothing holds it in place after
+ * that.
+ *
  * Reads only. The staged version, its head, the copy, its metadata and its
  * materialized-version stamp all stay as they are, so a later publication of the
  * staged version promotes exactly as it would have.
@@ -43,25 +50,36 @@ export async function resolveConfirmedVmBelowWorkspaceHead(
   chain: ChainAdapter | undefined,
   input: ConfirmedGraphScopedVmResolutionInput & {
     readonly headAssertionVersion: string;
+    /** The publisher the caller read beside `merkleRoot`. */
+    readonly publisherAddress: string;
     /** What the caller knows of the chain's height; absent when it knows nothing. */
     readonly blockFloor?: KnowledgeAssetVersionBlockFloor;
     readonly signal?: AbortSignal;
   },
 ): Promise<ConfirmedVmBelowWorkspaceHead> {
-  const { headAssertionVersion, blockFloor, signal, ...target } = input;
-  const copy = await resolveConfirmedGraphScopedVm(store, target);
-  if (copy.status === 'absent') return { status: 'unsettled', reason: 'absent' };
-  if (copy.status === 'invalid') return { status: 'unsettled', reason: copy.reason };
-  const { assertionVersion } = copy.envelope;
-  if (BigInt(assertionVersion) === BigInt(headAssertionVersion)) {
+  const { headAssertionVersion, publisherAddress, blockFloor, signal, ...target } = input;
+  const { kaId, merkleRoot } = target;
+  const match = await matchConfirmedGraphScopedVmMetadata(store, target, merkleRoot);
+  if (match.status !== 'matched') return unsettled(match);
+  const assertionVersion = BigInt(match.envelope.assertionVersion);
+  if (assertionVersion === BigInt(headAssertionVersion)) {
     return { status: 'unsettled', reason: 'same-version-head' };
   }
-  if (copy.access.state === 'invalid') return { status: 'unsettled', reason: 'access' };
 
   const currency = await resolveKnowledgeAssetVersionCurrency(chain, {
-    kaId: target.kaId, assertionVersion: BigInt(assertionVersion), merkleRoot: target.merkleRoot, blockFloor, signal,
+    kaId, assertionVersion, merkleRoot, publisherAddress, blockFloor, signal,
   });
   if (currency === 'unknown') return { status: 'unsettled', reason: 'chain-version-unknown' };
   if (currency === 'not-current') return { status: 'unsettled', reason: 'chain-version-differs' };
-  return { status: 'settled', assertionVersion };
+
+  const copy = await resolveConfirmedGraphScopedVm(store, { ...target, assertionVersion });
+  if (copy.status !== 'verified') return unsettled(copy);
+  if (copy.access.state === 'invalid') return { status: 'unsettled', reason: 'access' };
+  return { status: 'settled', assertionVersion: copy.envelope.assertionVersion };
+}
+
+function unsettled(
+  copy: Exclude<ConfirmedGraphScopedVmResolution, { status: 'verified' }>,
+): ConfirmedVmBelowWorkspaceHead {
+  return { status: 'unsettled', reason: copy.status === 'invalid' ? copy.reason : copy.status };
 }

@@ -1244,6 +1244,7 @@ export class FinalizationHandler {
       ual,
       assertionVersion,
       merkleRoot,
+      publisherAddress,
       kaId,
       batchId,
       versionBlock,
@@ -1316,7 +1317,7 @@ export class FinalizationHandler {
     // so the confirmed copy beside it answers for itself. Only this place asks
     // it. A caller with its own evidence asked about that version, not the copy.
     const below = await resolveConfirmedVmBelowWorkspaceHead(this.store, this.chain, {
-      contextGraphId, ual, assertionVersion, merkleRoot, kaId, batchId, subGraphName, signal,
+      contextGraphId, ual, assertionVersion, merkleRoot, publisherAddress, kaId, batchId, subGraphName, signal,
       headAssertionVersion: workspaceHead.assertionVersion,
       // A version snapshot was read at a confirmed block. Without one, the
       // version block is the head the caller saw, or 0 if it saw none.

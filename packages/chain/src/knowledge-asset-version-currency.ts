@@ -18,6 +18,8 @@ export interface KnowledgeAssetVersionCurrencyRequest {
   /** Number of roots written up to and including the version asked about. */
   readonly assertionVersion: bigint;
   readonly merkleRoot: Uint8Array;
+  /** The publisher the caller read beside this root. */
+  readonly publisherAddress: string;
   /** Absent when the caller knows nothing of the chain's height. */
   readonly blockFloor?: KnowledgeAssetVersionBlockFloor;
   readonly signal?: AbortSignal;
@@ -33,13 +35,14 @@ export type KnowledgeAssetVersionCurrency = 'current' | 'not-current' | 'unknown
  * again, a version count from an endpoint that lags behind makes the first
  * version look current beside a fresh root, and so does a whole view that is
  * older than what the caller has seen. An adapter without that view, a view
- * below the floor, and a floor that cannot be placed all answer `unknown`.
+ * below the floor, a floor that cannot be placed, and a view with another
+ * publisher for that root than the caller read all answer `unknown`.
  */
 export async function resolveKnowledgeAssetVersionCurrency(
   chain: Pick<ChainAdapter, 'readKnowledgeAssetVersionSnapshot' | 'getFinalityConfirmations'> | undefined,
   request: KnowledgeAssetVersionCurrencyRequest,
 ): Promise<KnowledgeAssetVersionCurrency> {
-  const { kaId, assertionVersion, merkleRoot, blockFloor, signal } = request;
+  const { kaId, assertionVersion, merkleRoot, publisherAddress, blockFloor, signal } = request;
   const oldestBlock = chain && oldestUsableBlock(chain, blockFloor);
   if (!chain?.readKnowledgeAssetVersionSnapshot || oldestBlock === undefined) return 'unknown';
   let view: Awaited<ReturnType<typeof chain.readKnowledgeAssetVersionSnapshot>> = null;
@@ -50,10 +53,13 @@ export async function resolveKnowledgeAssetVersionCurrency(
   }
   signal?.throwIfAborted();
   if (!view || !(view.blockNumber >= oldestBlock)) return 'unknown';
-  return view.rootCount === assertionVersion
-    && view.latestRoot.toLowerCase() === ethers.hexlify(merkleRoot)
-    ? 'current'
-    : 'not-current';
+  if (
+    view.rootCount !== assertionVersion
+    || view.latestRoot.toLowerCase() !== ethers.hexlify(merkleRoot)
+  ) return 'not-current';
+  // An update may keep the root and change the publisher. The caller may not
+  // know the block of its read, so nothing tells which of the two is older.
+  return view.latestPublisher.toLowerCase() === publisherAddress.toLowerCase() ? 'current' : 'unknown';
 }
 
 /** The oldest block a view may be pinned at, or `undefined` when that is not known. */

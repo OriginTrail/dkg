@@ -11,6 +11,7 @@ import {
 const KA_ID = 7n;
 const ROOT = new Uint8Array(32).fill(0xab);
 const OTHER_ROOT = `0x${'5a'.repeat(32)}`;
+const PUBLISHER = '0xAbCdEf0123456789aBcDeF0123456789abCDef01';
 const HEAD = 500;
 const observedHead: KnowledgeAssetVersionBlockFloor = { kind: 'observed-head', blockNumber: HEAD };
 const finalizedObservation: KnowledgeAssetVersionBlockFloor = { kind: 'finalized-observation', blockNumber: HEAD };
@@ -22,14 +23,14 @@ function chainWithView(view: Partial<KnowledgeAssetVersionSnapshot> = {}, confir
     getFinalityConfirmations: confirmations === null ? undefined : () => confirmations,
     readKnowledgeAssetVersionSnapshot: vi.fn<NonNullable<ChainAdapter['readKnowledgeAssetVersionSnapshot']>>(async () => ({
       latestRoot: ethers.hexlify(ROOT), rootCount: 1n, latestAuthor: ethers.ZeroAddress,
-      latestPublisher: ethers.ZeroAddress, blockNumber: HEAD, ...view,
+      latestPublisher: PUBLISHER, blockNumber: HEAD, ...view,
     })),
   };
 }
 
 const ask = (chain: Partial<ChainAdapter> | undefined, request: Partial<KnowledgeAssetVersionCurrencyRequest> = {}) => (
   resolveKnowledgeAssetVersionCurrency(chain as ChainAdapter | undefined, {
-    kaId: KA_ID, assertionVersion: 1n, merkleRoot: ROOT, blockFloor: observedHead, ...request,
+    kaId: KA_ID, assertionVersion: 1n, merkleRoot: ROOT, publisherAddress: PUBLISHER, blockFloor: observedHead, ...request,
   })
 );
 
@@ -49,6 +50,15 @@ describe('resolveKnowledgeAssetVersionCurrency', () => {
     ['another root at the same version', { latestRoot: OTHER_ROOT }],
   ])('is not current when the chain has %s', async (_name, view) => {
     await expect(ask(chainWithView(view))).resolves.toBe('not-current');
+  });
+
+  it('is unknown when the view names another publisher than the caller read beside the root', async () => {
+    // An update can keep the root and change the publisher, so one of the two is older.
+    const chain = chainWithView();
+    await expect(ask(chain, { publisherAddress: `0x${'33'.repeat(20)}` })).resolves.toBe('unknown');
+    // An adapter that reads no publisher gives its callers an empty one.
+    await expect(ask(chain, { publisherAddress: '' })).resolves.toBe('unknown');
+    await expect(ask(chain, { publisherAddress: PUBLISHER.toLowerCase() })).resolves.toBe('current');
   });
 
   it('never decides from a separate version count', async () => {

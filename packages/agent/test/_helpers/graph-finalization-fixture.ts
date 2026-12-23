@@ -7,21 +7,22 @@
 import { expect } from 'vitest';
 import {
   GRAPH_KA_CONTENT_SCOPE_VERSION,
-  MemoryLayer,
   createGraphKnowledgeAssetScope,
   createOperationContext,
-  knowledgeAssetLayerGraphUri,
   type FinalizationMessageMsg,
 } from '@origintrail-official/dkg-core';
 import type { ChainAdapter } from '@origintrail-official/dkg-chain';
 import {
   computeFlatKCRootV10,
   computePrivateRootV10,
-  storeKnowledgeAssetOperationPublicQuads,
-  storeKnowledgeAssetWorkspaceHead,
 } from '@origintrail-official/dkg-publisher';
 import { GraphManager, OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { FinalizationHandler } from '../../src/finalization-handler.js';
+import {
+  knowledgeAssetSharedMemoryGraph,
+  knowledgeAssetVerifiedMemoryGraph,
+  stageKnowledgeAssetInSharedMemory,
+} from './staged-knowledge-asset.js';
 
 export const CG = 'rootless-finalization';
 export const AUTHOR = '0x1111111111111111111111111111111111111111';
@@ -158,18 +159,8 @@ export function createGraphFinalizationFixture() {
     vmGraph: string;
   }> {
     const scope = createGraphKnowledgeAssetScope(UAL, VERSION);
-    const swmGraph = knowledgeAssetLayerGraphUri(
-      CG,
-      MemoryLayer.SharedWorkingMemory,
-      scope,
-      subGraphName,
-    );
-    const vmGraph = knowledgeAssetLayerGraphUri(
-      CG,
-      MemoryLayer.VerifiableMemory,
-      scope,
-      subGraphName,
-    );
+    const swmGraph = knowledgeAssetSharedMemoryGraph(CG, scope, subGraphName);
+    const vmGraph = knowledgeAssetVerifiedMemoryGraph(CG, scope, subGraphName);
     const publicQuads: Quad[] = [
       { subject: 'urn:asset:one', predicate: 'urn:predicate:value', object: '"one"', graph: swmGraph },
       { subject: 'urn:asset:two', predicate: 'urn:predicate:value', object: '"two"', graph: swmGraph },
@@ -184,35 +175,23 @@ export function createGraphFinalizationFixture() {
       [privateMerkleRoot],
     );
 
-    await store.insert(publicQuads);
     await store.insert([{
       subject: 'urn:stale:must-be-replaced',
       predicate: 'urn:predicate:value',
       object: '"stale"',
       graph: vmGraph,
     }]);
-    await storeKnowledgeAssetOperationPublicQuads({
+    await stageKnowledgeAssetInSharedMemory({
       store,
-      graphManager,
       contextGraphId: CG,
+      scope,
+      triples: publicQuads,
       shareOperationId: SHARE_ID,
-      kaUal: scope.ual,
-      assertionVersion: scope.assertionVersion,
-      quads: publicQuads,
       privateMerkleRoot,
       privateTripleCount: privateQuads.length,
       publisherPeerId: '12D3KooWPublisher',
       accessPolicy: durableAccess?.accessPolicy,
       allowedPeers: durableAccess?.allowedPeers,
-      subGraphName,
-    });
-    await storeKnowledgeAssetWorkspaceHead({
-      store,
-      graphManager,
-      contextGraphId: CG,
-      shareOperationId: SHARE_ID,
-      kaUal: scope.ual,
-      assertionVersion: scope.assertionVersion,
       subGraphName,
     });
 

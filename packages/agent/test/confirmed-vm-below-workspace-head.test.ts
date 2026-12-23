@@ -8,6 +8,7 @@
 import { ethers } from 'ethers';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  createGraphKnowledgeAssetScope,
   createOperationContext,
   encodeFinalizationMessage,
   type FinalizationMessageMsg,
@@ -17,8 +18,6 @@ import {
   computeFlatKCRootV10,
   computePrivateRootV10,
   resolveKnowledgeAssetWorkspaceHead,
-  storeKnowledgeAssetOperationPublicQuads,
-  storeKnowledgeAssetWorkspaceHead,
 } from '@origintrail-official/dkg-publisher';
 import type { Quad } from '@origintrail-official/dkg-storage';
 import { reconcileContextGraph } from '../src/chain-reconciler.js';
@@ -37,6 +36,10 @@ import {
   type GraphFinalizationFixture,
   type GraphReconcileInput,
 } from './_helpers/graph-finalization-fixture.js';
+import {
+  stageKnowledgeAssetInSharedMemory,
+  type StagedKnowledgeAssetSeal,
+} from './_helpers/staged-knowledge-asset.js';
 
 type Published = Awaited<ReturnType<GraphFinalizationFixture['stageGraph']>>;
 type VersionView = NonNullable<Awaited<ReturnType<NonNullable<ChainAdapter['readKnowledgeAssetVersionSnapshot']>>>>;
@@ -83,32 +86,25 @@ describe('confirmed VM below a workspace head of another version', () => {
   }
 
   /** Seal and stage a version in Shared Memory, in place of the one there. */
-  async function stageVersion({ message, swmGraph }: Published, assertionVersion: string, content: Quad[], sealed: {
-    privateMerkleRoot?: Uint8Array;
-    privateTripleCount?: number;
-    accessPolicy?: AccessPolicy;
-  } = {}): Promise<void> {
-    const quads = content.map((quad) => ({ ...quad, graph: swmGraph }));
-    const operation = {
-      store,
-      graphManager,
-      contextGraphId: CG,
-      shareOperationId: `staged-version-${assertionVersion}`,
-      kaUal: UAL,
-      assertionVersion,
-      subGraphName: message.subGraphName,
-    };
+  async function stageVersion(
+    { message, swmGraph }: Published,
+    assertionVersion: string,
+    triples: Quad[],
+    seal: StagedKnowledgeAssetSeal = {},
+  ): Promise<void> {
     await store.dropGraph(swmGraph);
-    await store.insert(quads);
-    await storeKnowledgeAssetOperationPublicQuads({
-      ...operation,
-      quads,
+    await stageKnowledgeAssetInSharedMemory({
+      store,
+      contextGraphId: CG,
+      scope: createGraphKnowledgeAssetScope(UAL, assertionVersion),
+      triples,
+      shareOperationId: `staged-version-${assertionVersion}`,
+      publisherPeerId: '12D3KooWPublisher',
       privateMerkleRoot: message.privateMerkleRoot,
       privateTripleCount: message.privateTripleCount,
-      publisherPeerId: '12D3KooWPublisher',
-      ...sealed,
+      subGraphName: message.subGraphName,
+      ...seal,
     });
-    await storeKnowledgeAssetWorkspaceHead(operation);
   }
 
   /** Version 1 confirmed in Verified Memory from its finalization message. */
@@ -138,17 +134,21 @@ describe('confirmed VM below a workspace head of another version', () => {
     message: FinalizationMessageMsg,
     view: Partial<VersionView> = {},
     overrides: Partial<ChainAdapter> = {},
+    whileAsked: () => Promise<unknown> = async () => {},
   ): FinalizationHandler {
     return makePublicReconcileHandler(message, {
       getFinalityConfirmations: () => 1,
-      readKnowledgeAssetVersionSnapshot: async () => ({
-        latestRoot: ethers.hexlify(message.kcMerkleRoot),
-        rootCount: 1n,
-        latestAuthor: AUTHOR,
-        latestPublisher: PUBLISHER,
-        blockNumber: HEAD,
-        ...view,
-      }),
+      readKnowledgeAssetVersionSnapshot: async () => {
+        await whileAsked();
+        return {
+          latestRoot: ethers.hexlify(message.kcMerkleRoot),
+          rootCount: 1n,
+          latestAuthor: AUTHOR,
+          latestPublisher: PUBLISHER,
+          blockNumber: HEAD,
+          ...view,
+        };
+      },
       ...overrides,
     });
   }
@@ -431,6 +431,55 @@ describe('confirmed VM below a workspace head of another version', () => {
     ])('when the chain view %s', async (_name, view) => {
       const { message } = await publishThenStageNewer();
       await expect(reconcile(chainAtVersionOne(message, view), message)).resolves.toBe('no-swm');
+    });
+
+    it('when the view disagrees with the publisher the pass read beside the root', async () => {
+      const { message } = await publishThenStageNewer();
+      // Version 2 kept the root and landed after the pass began. The pass read
+      // its publisher; an endpoint that lags behind still shows version 1.
+      await expect(reconcile(chainAtVersionOne(message), message, {
+        publisherAddress: `0x${'33'.repeat(20)}`,
+      })).resolves.toBe('no-swm');
+    });
+
+    it.each<[string, (published: Published) => Promise<unknown>]>([
+      ['is retracted', async ({ vmGraph }) => {
+        await store.dropGraph(vmGraph);
+        await store.deleteByPattern({ graph: META, subject: UAL });
+      }],
+      ['loses a triple', ({ vmGraph }) => store.deleteByPattern({ graph: vmGraph, subject: 'urn:asset:one' })],
+      ['is confirmed at another version of the same root', () => setMetadata('assertionVersion', integer(3))],
+      ['gets a damaged access state', () => setMetadata('accessPolicy', '"everyone"')],
+    ])('when the copy %s while the chain is asked', async (_name, change) => {
+      const published = await publishThenStageNewer();
+      const { message } = published;
+      await expect(reconcile(chainAtVersionOne(message, {}, {}, () => change(published)), message))
+        .resolves.toBe('no-swm');
+    });
+
+    it.each<[string, (published: Published) => Promise<Partial<GraphReconcileInput>>, string]>([
+      ['of the version the head names', async () => {
+        await setMetadata('accessPolicy', '"public"');
+        return {};
+      }, 'verified-vm-metadata-pending'],
+      ['below the root the chain has now', async (published) => {
+        await stageVersion(published, '2', DRAFT_CONTENT);
+        return { merkleRoot: ethers.getBytes(OTHER_ROOT) };
+      }, 'no-swm'],
+    ])('from its metadata alone when the copy is %s', async (_name, prepare, outcome) => {
+      const published = await publish();
+      const { message } = published;
+      const input = await prepare(published);
+      const askChain = vi.fn(async () => {});
+      const query = vi.spyOn(store, 'query');
+
+      await expect(reconcile(chainAtVersionOne(message, {}, {
+        getContextGraphAccessPolicy: async () => 1,
+      }, askChain), message, input)).resolves.toBe(outcome);
+
+      expect(askChain).not.toHaveBeenCalled();
+      expect(query.mock.calls.map(([, options]) => options?.source))
+        .not.toContain('agent.finalization.resolveConfirmedGraphScopedVm');
     });
 
     it('when the pass knows no chain head to hold the view to', async () => {
