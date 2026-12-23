@@ -185,6 +185,27 @@ export function signedPeerWalletsOf(agent: object): SignedPeerWallets {
   return wallets;
 }
 
+/**
+ * Per node and graph: when to ask the curator (again) about the member list
+ * held since before this start. Never again once the curator has answered.
+ */
+const heldListChecks = new WeakMap<object, Map<string, number>>();
+const HELD_LIST_CHECK_RETRY_MS = 60 * 60 * 1_000;
+
+function heldListChecksOf(host: object): Map<string, number> {
+  let checks = heldListChecks.get(host);
+  if (checks === undefined) heldListChecks.set(host, checks = new Map());
+  return checks;
+}
+
+/** Ask each graph's curator for its member list, in the background; without an answer nothing changes. */
+export function askCuratorsForMembers(host: PeerMetadataHost, contextGraphIds: readonly string[]): void {
+  for (const id of contextGraphIds) {
+    void host.refreshMetaFromCurator(id)
+      .then((answered) => { if (answered) heldListChecksOf(host).set(id, Infinity); }, () => {});
+  }
+}
+
 interface CuratorPeerHost {
   readonly localApprovedAgentByCG?: ReadonlyMap<string, string>;
   readRequesterJoinRequestState?(contextGraphId: string, agentAddress: string): Promise<{
@@ -265,11 +286,9 @@ export async function admitPeerMetadata(
     if (policy === 'public') continue;
     const own = await host.getOwnCgMetaFacts(contextGraphId);
     const curator = curatorWalletOf(contextGraphId, own);
-    if (fromPeerId !== undefined && (
-      (curator !== undefined && signedPeerWalletsOf(host).walletOf(contextGraphId, fromPeerId) === curator)
-      || await approvingCuratorPeerId(host, contextGraphId) === fromPeerId
-    )) continue;
-
+    const approvingPeerId = await approvingCuratorPeerId(host, contextGraphId);
+    const fromCurator = fromPeerId !== undefined && (approvingPeerId === fromPeerId
+      || (curator !== undefined && signedPeerWalletsOf(host).walletOf(contextGraphId, fromPeerId) === curator));
     const ownAgents = new Set([...host.localAgents.keys()].map((address) => address.toLowerCase()));
     if (curator !== undefined) ownAgents.add(curator);
     const heldOwner = new Map<string, string | undefined>([
@@ -278,6 +297,18 @@ export async function admitPeerMetadata(
     const heldMembers = new Set([
       ...own.allowedAgents, ...own.participantAgents, ...own.revokedAgents, ...own.allowedPeers, ...own.participantIdentityIds,
     ].map((value) => value.toLowerCase()));
+    // Without a chain roster, a list held since before this start is checked with the curator once.
+    const checks = heldListChecksOf(host);
+    const holdsOthers = [...heldMembers].some((member) => !ownAgents.has(member));
+    if (holdsOthers && known.onChainId === undefined && (own.creators.length === 1 || approvingPeerId !== undefined)
+      && (checks.get(contextGraphId) ?? 0) <= Date.now()) {
+      checks.set(contextGraphId, Date.now() + HELD_LIST_CHECK_RETRY_MS);
+      askCurator.push(contextGraphId);
+    }
+    if (fromCurator) {
+      if (!holdsOthers) checks.set(contextGraphId, Infinity);
+      continue;
+    }
     let gated = known.hasAgentGate || known.hasPeerGate;
     let droppedMemberRow = false;
     for (const quad of rows) {
