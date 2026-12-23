@@ -5,8 +5,6 @@ import { PeerSyncSession } from '../src/sync/peer-sync-session.js';
 import { describe, expect, it, vi } from 'vitest';
 import { createOperationContext, PROTOCOL_NETWORK_IDENTITY, PROTOCOL_STORAGE_ACK, PROTOCOL_SYNC, PROTOCOL_SYNC_POOLED } from '@origintrail-official/dkg-core';
 import { NetworkAdmissionCoordinator } from '../src/p2p/network-admission-coordinator.js';
-import type { Messenger } from '../src/p2p/messenger.js';
-import type { Rfc64BackgroundWorkDispatcherV1 } from '../src/rfc64/background-work-dispatcher-v1.js';
 import { DKGAgent } from '../src/index.js';
 import { activeRpcRequestAbortSignal, MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { asSyncOnConnectTestAgent, allowAllNetworkAdmission } from './_helpers/sync-on-connect-test-fixture.js';
@@ -14,17 +12,18 @@ import { createPeerEventFixture, deferred, flushMicrotasks } from './_helpers/pe
 
 const PROBE = { protocolsKey: null, connectionKey: null } satisfies Awaited<ReturnType<DKGAgent['getSyncReconcilerProbe']>>;
 
-interface PageRequestState {
-  chain: MockChainAdapter;
-  messenger: Messenger;
-  rfc64BackgroundWorkDispatcherV1: Rfc64BackgroundWorkDispatcherV1;
-}
-
-function fetchMetaPage(f: Awaited<ReturnType<typeof createPeerEventFixture>>) {
-  return f.agent.fetchSyncPages(
-    createOperationContext('sync'), f.peerId, 'shutdown-cg', false, 'meta',
-    'did:dkg:context-graph:shutdown-cg/_meta', Date.now() + 30_000,
-  );
+/** A sync queued by RFC-64 work fetches its pages from a timer, in that work's RPC context. */
+async function fetchMetaPageFromRfc64Work(f: Awaited<ReturnType<typeof createPeerEventFixture>>) {
+  const page = deferred<Awaited<ReturnType<DKGAgent['fetchSyncPages']>>>();
+  await f.dispatcher.runAwaited(async () => {
+    setTimeout(() => {
+      f.agent.fetchSyncPages(
+        createOperationContext('sync'), f.peerId, 'shutdown-cg', false, 'meta',
+        'did:dkg:context-graph:shutdown-cg/_meta', Date.now() + 30_000,
+      ).then(page.resolve, page.reject);
+    }, 0);
+  });
+  return { page: page.promise };
 }
 
 describe('DKGAgent peer lifecycle integration', () => {
@@ -191,7 +190,7 @@ describe('DKGAgent peer lifecycle integration', () => {
     } finally { await f.close(); }
   });
 
-  it('retires peer-update admission synchronously when shutdown begins', async () => {
+  it('retires peer-update admission synchronously when stop() begins', async () => {
     const f = await createPeerEventFixture();
     try {
       const update = vi.spyOn(f.agent, 'handlePeerUpdateForSyncRetry');
@@ -244,6 +243,24 @@ describe('DKGAgent peer lifecycle integration', () => {
     } finally { await f.close(); }
   });
 
+  it('keeps ACK candidates current between beginShutdown() and stop()', async () => {
+    const f = await createPeerEventFixture();
+    try {
+      vi.spyOn(f.agent.networkAdmissionCoordinator, 'verifiedSameNetworkPeerIds').mockReturnValue(new Set([f.peerId]));
+      f.dispatchUpdate([PROTOCOL_STORAGE_ACK]);
+      f.agent.beginShutdown();
+      expect(f.agent.getACKCandidatePeers()).toContain(f.peerId);
+      f.dispatchUpdate([PROTOCOL_SYNC]);
+      expect(f.agent.getACKCandidatePeers()).not.toContain(f.peerId);
+      f.dispatchUpdate([PROTOCOL_STORAGE_ACK]);
+      expect(f.agent.getACKCandidatePeers()).toContain(f.peerId);
+      // A later connection of this peer starts without the evidence of the closed one.
+      vi.spyOn(f.agent.node.libp2p, 'getPeers').mockReturnValue([]);
+      f.dispatchClose();
+      expect(f.state.knownCorePeerIds.has(f.peerId)).toBe(false);
+    } finally { await f.close(); }
+  });
+
   it('starts no shared-memory phase of a running sync once shutdown begins', async () => {
     const f = await createPeerEventFixture();
     const discovery = deferred<number>();
@@ -263,21 +280,16 @@ describe('DKGAgent peer lifecycle integration', () => {
 
   it('does not retry a sync page whose request can no longer be built at shutdown', async () => {
     const f = await createPeerEventFixture();
-    const page = deferred<unknown>();
     try {
-      const { chain, messenger, rfc64BackgroundWorkDispatcherV1: dispatcher } = f.agent as unknown as PageRequestState;
       // The EVM adapter checks its caller's signal like this before it reads.
-      const identity = vi.spyOn(chain, 'getIdentityId').mockImplementation(async () => {
+      const identity = vi.spyOn(f.chain, 'getIdentityId').mockImplementation(async () => {
         activeRpcRequestAbortSignal()?.throwIfAborted();
         return 0n;
       });
-      const send = vi.spyOn(messenger, 'sendToPeer');
-      // A sync queued by RFC-64 work starts from a timer, in that work's RPC context.
-      await dispatcher.runAwaited(async () => {
-        setTimeout(() => { fetchMetaPage(f).then(page.resolve, page.reject); }, 0);
-      });
+      const send = vi.spyOn(f.agent.messenger, 'sendToPeer');
+      const { page } = await fetchMetaPageFromRfc64Work(f);
       f.agent.beginShutdown();
-      await expect(page.promise).rejects.toMatchObject({
+      await expect(page).rejects.toMatchObject({
         name: 'AbortError', message: 'RFC-64 background dispatcher is closing',
       });
       expect(identity).toHaveBeenCalledOnce();
@@ -285,17 +297,23 @@ describe('DKGAgent peer lifecycle integration', () => {
     } finally { await f.close(); }
   });
 
-  it('still retries a lost sync page of a catch-up that drains during shutdown', async () => {
+  it('still retries a sync page lost at shutdown while its request can be built', async () => {
     const f = await createPeerEventFixture();
+    const firstSend = deferred<Uint8Array>();
     try {
       vi.spyOn(f.agent, 'buildSyncRequest').mockResolvedValue(new Uint8Array([1]));
-      const send = vi.spyOn((f.agent as unknown as PageRequestState).messenger, 'sendToPeer')
-        .mockRejectedValueOnce(new Error('stream reset'))
-        .mockResolvedValue(new Uint8Array());
+      const rpcContextEnded: Array<boolean | undefined> = [];
+      const send = vi.spyOn(f.agent.messenger, 'sendToPeer').mockImplementation(() => {
+        rpcContextEnded.push(activeRpcRequestAbortSignal()?.aborted);
+        return rpcContextEnded.length === 1 ? firstSend.promise : Promise.resolve(new Uint8Array());
+      });
+      const { page } = await fetchMetaPageFromRfc64Work(f);
+      await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
       f.agent.beginShutdown();
-      await expect(fetchMetaPage(f)).resolves.toMatchObject({ completed: true });
-      expect(send).toHaveBeenCalledTimes(2);
-    } finally { await f.close(); }
+      firstSend.reject(new Error('stream reset'));
+      await expect(page).resolves.toMatchObject({ completed: true });
+      expect(rpcContextEnded).toEqual([false, true]);
+    } finally { firstSend.resolve(new Uint8Array()); await f.close(); }
   });
 
   it('retains core evidence across one close, then evicts it on the last close', async () => {
