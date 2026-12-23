@@ -18,6 +18,8 @@ export interface ContextGraphNameHashSlotScope {
 export interface ContextGraphNameHashSlot {
   readonly id: bigint;
   readonly nameHash: string | null;
+  /** The read itself proves that the graph was there; see readContextGraphNameHashesTogether. */
+  readonly exists: boolean;
 }
 
 export interface ContextGraphNameHashSlotAnchor {
@@ -93,7 +95,9 @@ export function appendContextGraphNameHashSlots(
 
 /**
  * `previous` plus the unbroken run of `slots` that follows it, or `undefined`
- * when the next id is not among them.
+ * when the next id is not among them. The run ends at the first id not proven to
+ * exist: the registry counter may have gone back since it was read, and an id
+ * kept as nameless would hide the graph that gets it later.
  */
 export function extendContextGraphNameHashSlotState(
   scope: ContextGraphNameHashSlotScope,
@@ -104,7 +108,7 @@ export function extendContextGraphNameHashSlotState(
   const firstId = (previous?.highWater ?? 0n) + 1n;
   const byId = new Map(slots.map((slot) => [slot.id, slot]));
   const run: ContextGraphNameHashSlot[] = [];
-  for (let slot = byId.get(firstId); slot !== undefined; slot = byId.get(slot.id + 1n)) run.push(slot);
+  for (let slot = byId.get(firstId); slot?.exists; slot = byId.get(slot.id + 1n)) run.push(slot);
   if (run.length === 0) return undefined;
   const highWater = firstId + BigInt(run.length) - 1n;
   const idsByHash = cloneContextGraphNameHashIdsByHash(previous?.idsByHash);

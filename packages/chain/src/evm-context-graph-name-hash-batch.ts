@@ -59,6 +59,13 @@ export function agreedContextGraphNameHash(
       { cause: nonRetryableFailures[0]!.reason },
     );
   }
+  // Two different answers are a contradiction, also where too few endpoints answered.
+  if (observed.size > 1) {
+    throw new Error(
+      `resolveContextGraphIdByNameHash: RPC backends disagree on current slot ` +
+      contextGraphId.toString(),
+    );
+  }
   const fulfilledCount = reads.length - failures.length;
   const coveringProviderCount = reads.length + unavailableProviderCount;
   const requiredQuorum = Math.floor(coveringProviderCount / 2) + 1;
@@ -68,12 +75,6 @@ export function agreedContextGraphNameHash(
       `current slot ${contextGraphId.toString()}; ${fulfilledCount} of ` +
       `${coveringProviderCount} backends responded, need ${requiredQuorum}`,
       { cause: failures[0]?.reason },
-    );
-  }
-  if (observed.size !== 1) {
-    throw new Error(
-      `resolveContextGraphIdByNameHash: RPC backends disagree on current slot ` +
-      contextGraphId.toString(),
     );
   }
   return observed.values().next().value ?? null;
@@ -100,11 +101,16 @@ export interface ContextGraphNameHashBatchReads {
  * and return how many were read. The caller reads the rest one by one. A
  * single id is left to it at once: that costs the same number of requests.
  * Throws the quorum error when more ids are left than may be read that way.
+ *
+ * `exists` tells whether the answer itself proves that the graph was there: it
+ * has a name, or an id above it in the same request has one, and ids are given
+ * out in order. Without a name the zero word is also the answer for an id that
+ * the registry has not given out.
  */
 export async function readContextGraphNameHashesTogether(
   reads: ContextGraphNameHashBatchReads,
   ids: readonly bigint[],
-  onName: (contextGraphId: bigint, nameHash: string | null) => void,
+  onName: (contextGraphId: bigint, nameHash: string | null, exists: boolean) => void,
 ): Promise<number> {
   let done = 0;
   while (ids.length - done > 1) {
@@ -119,7 +125,8 @@ export async function readContextGraphNameHashesTogether(
       warnNamesNotReadTogether(error, 'reading them one by one');
       return done;
     }
-    run.forEach((id, index) => onName(id, names[index]!));
+    const lastNamed = names.reduce((last, name, index) => name === null ? last : index, -1);
+    run.forEach((id, index) => onName(id, names[index]!, index <= lastNamed));
     done += run.length;
   }
   return done;
@@ -165,7 +172,10 @@ async function readContextGraphNameHashBatch(
   const refused = failures.find((reason) => classifyRpcRetryDisposition(reason) === 'retry-later');
   if (refused !== undefined) throw refused;
 
-  return contextGraphIds.map((id) => {
+  // A missing answer lets the caller read the names another way. A contradiction
+  // at any id does not, so every id is looked at before the first is reported.
+  let missing: ContextGraphNameHashQuorumError | undefined;
+  const names = contextGraphIds.map((id) => {
     const reads: PromiseSettledResult<string | null>[] = [];
     let unavailable = unavailableProviderCount;
     answers.forEach((answer, index) => {
@@ -176,12 +186,14 @@ async function readContextGraphNameHashBatch(
     try {
       return agreedContextGraphNameHash(id, reads, unavailable);
     } catch (error) {
-      if (error instanceof ContextGraphNameHashQuorumError && failures.length > 0) {
-        throw new ContextGraphNameHashQuorumError(error.message, { cause: failures[0] });
-      }
-      throw error;
+      if (!(error instanceof ContextGraphNameHashQuorumError)) throw error;
+      missing ??= failures.length > 0
+        ? new ContextGraphNameHashQuorumError(error.message, { cause: failures[0] }) : error;
+      return null;
     }
   });
+  if (missing !== undefined) throw missing;
+  return names;
 }
 
 function decodeNameHash(

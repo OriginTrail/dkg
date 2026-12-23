@@ -240,11 +240,13 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     // currentSlotTail would invert priority and stall a foreground register.
     // The existing end-of-pass high-water verification makes a snapshot that
     // ages while queued fail closed without committing stale state.
-    // The same goes for the check that Multicall3 is there.
-    const [highWaterSnapshot, multicall3] = await Promise.all([
-      this.loadProviderHighWaters(),
-      this.dependencies.multicall3(),
-    ]);
+    // The same goes for the check that Multicall3 is there, awaited only where it can help.
+    const multicall3Check = this.dependencies.multicall3();
+    void multicall3Check.catch(() => undefined);
+    const highWaterSnapshot = await this.loadProviderHighWaters();
+    const { latestId } = highWaterSnapshot;
+    const multicall3 = latestId > 1n && latestId <= CONTEXT_GRAPH_NAME_HASH_BATCHED_ENUMERATION_MAX_IDS
+      ? await multicall3Check : undefined;
     const current = await this.enqueueCurrentSlotResolution(
       normalizedNameHashes,
       requestScope,
@@ -412,7 +414,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     return { mode: 'current', bindings, highWater: latestId };
   }
 
-  /** Keep the unbroken run of names a cancelled lookup had read. */
+  /** Keep the unbroken run of existing graphs a cancelled lookup had read. */
   private keepCancelledSlots(
     requestScope: ContextGraphNameHashScopeToken,
     previous: ContextGraphNameHashSlotState | undefined,
@@ -431,7 +433,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     ids: readonly bigint[],
     highWaterSnapshot: ContextGraphNameHashProviderHighWaters | undefined,
     multicall3: Contract | undefined,
-    onName: (contextGraphId: bigint, nameHash: string | null) => void,
+    onName: (contextGraphId: bigint, nameHash: string | null, exists: boolean) => void,
   ): Promise<number> {
     if (multicall3 === undefined || highWaterSnapshot === undefined) return 0;
     const storage = this.dependencies.requireContextGraphStorage();
@@ -503,7 +505,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     let nextId = firstId;
     try {
       nextId += BigInt(await this.readNamesTogether(
-        ids, highWaterSnapshot, multicall3, (id, nameHash) => { slots.push({ id, nameHash }); },
+        ids, highWaterSnapshot, multicall3, (id, nameHash, exists) => { slots.push({ id, nameHash, exists }); },
       ));
     } catch (error) {
       if (!(error instanceof ContextGraphNameHashQuorumError)) throw error;
@@ -526,7 +528,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
             scanController.signal,
             highWaterSnapshot,
           );
-          slots.push({ id: contextGraphId, nameHash: currentHash });
+          slots.push({ id: contextGraphId, nameHash: currentHash, exists: currentHash !== null });
         } catch (cause) {
           if (!failed) {
             failed = true;
