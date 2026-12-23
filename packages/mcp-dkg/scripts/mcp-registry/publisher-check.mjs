@@ -9,12 +9,13 @@
 // The publisher reads a placeholder token from a temporary home, so nothing
 // is signed in and nothing leaves this machine.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { spawnOwnedTree } from '../../../../scripts/testing/owned-process.mjs';
 import { releaseTarget } from './manifest.mjs';
 
 const [file, publisher] = process.argv.slice(2);
@@ -26,6 +27,8 @@ const listing = JSON.parse(readFileSync(file, 'utf8'));
 const { version } = releaseTarget(listing);
 
 const listedPath = `/v0/servers/${encodeURIComponent(listing.name)}/versions/${encodeURIComponent(version)}`;
+
+const RUN_MS = 60_000;
 
 /**
  * Runs one command with its own stub registry and publisher home.
@@ -64,24 +67,30 @@ async function run({ failure, existing, command, args }) {
       return reply(404, { status: 404, detail: `unexpected ${req.method} ${req.url}` });
     });
   });
-  await new Promise((ready) => stub.listen(0, '127.0.0.1', () => ready(undefined)));
-  const address = /** @type {import('node:net').AddressInfo} */ (stub.address());
-  const url = `http://127.0.0.1:${address.port}`;
   const home = mkdtempSync(join(tmpdir(), 'mcp-publisher-home-'));
   try {
+    await new Promise((ready) => stub.listen(0, '127.0.0.1', () => ready(undefined)));
+    const address = /** @type {import('node:net').AddressInfo} */ (stub.address());
+    const url = `http://127.0.0.1:${address.port}`;
     mkdirSync(join(home, '.config', 'mcp-publisher'), { recursive: true });
     writeFileSync(join(home, '.config', 'mcp-publisher', 'token.json'), JSON.stringify({ token: 'placeholder', method: 'none', registry: url }));
-    const child = spawn(command, args, { env: { ...process.env, HOME: home, USERPROFILE: home, npm_config_registry: url }, timeout: 60_000 });
-    let output = '';
-    child.stdout.on('data', (chunk) => (output += chunk));
-    child.stderr.on('data', (chunk) => (output += chunk));
-    /** @type {number | null} */
-    const status = await new Promise((done, fail) => {
-      child.on('error', fail);
-      child.on('close', done);
-    });
-    console.log(output);
-    return { status, output, publishRequests, lookups };
+    // Owns the publisher too, which promotion.mjs starts.
+    const owner = spawnOwnedTree(command, args, {
+      env: { ...process.env, HOME: home, USERPROFILE: home, npm_config_registry: url },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }, { label: 'publisher' });
+    try {
+      const late = new AbortController();
+      const exit = await Promise.race([owner.closed, delay(RUN_MS, undefined, { signal: late.signal })]);
+      late.abort();
+      const output = owner.stdout + owner.stderr;
+      console.log(output);
+      if (!exit) throw new Error(`the publisher did not finish in ${RUN_MS} ms`);
+      if (exit.error) throw exit.error;
+      return { status: exit.code, output, publishRequests, lookups };
+    } finally {
+      await owner.stop();
+    }
   } finally {
     stub.close();
     rmSync(home, { recursive: true, force: true });

@@ -155,11 +155,17 @@ jobs:
           node-version: 22
 
       - uses: ./.github/actions/receive-mcp-listing
+        id: received
         with:
           artifact-id: ${{ needs.validate.outputs.listing-artifact-id }}
           sha256: ${{ needs.validate.outputs.listing-sha256 }}
           version: ${{ env.RELEASE_VERSION }}
           directory: ${{ env.LISTING_DIR }}
+
+      - name: Check the listing path that smoke and publish use
+        env:
+          LISTING: ${{ steps.received.outputs.listing-path }}
+        run: test -f "$LISTING"
 
   smoke:
     needs: validate
@@ -178,6 +184,7 @@ jobs:
           node-version: 22
 
       - uses: ./.github/actions/receive-mcp-listing
+        id: received
         with:
           artifact-id: ${{ needs.validate.outputs.listing-artifact-id }}
           sha256: ${{ needs.validate.outputs.listing-sha256 }}
@@ -190,7 +197,7 @@ jobs:
 
       - uses: ./.github/actions/smoke-mcp-listing
         with:
-          listing: ${{ env.LISTING_DIR }}/server.json
+          listing: ${{ steps.received.outputs.listing-path }}
 
   publish:
     needs: [validate, smoke]
@@ -211,6 +218,7 @@ jobs:
           node-version: 22
 
       - uses: ./.github/actions/receive-mcp-listing
+        id: received
         with:
           artifact-id: ${{ needs.validate.outputs.listing-artifact-id }}
           sha256: ${{ needs.validate.outputs.listing-sha256 }}
@@ -223,7 +231,7 @@ jobs:
 
       - name: Validate the listing
         env:
-          LISTING: ${{ env.LISTING_DIR }}/server.json
+          LISTING: ${{ steps.received.outputs.listing-path }}
         run: ./mcp-publisher validate "$LISTING"
 
       - name: Sign in to the MCP Registry
@@ -233,5 +241,5 @@ jobs:
       # on its own later, and then makes a single publish attempt.
       - name: Check npm "latest" and publish
         env:
-          LISTING: ${{ env.LISTING_DIR }}/server.json
+          LISTING: ${{ steps.received.outputs.listing-path }}
         run: node packages/mcp-dkg/scripts/mcp-registry/promotion.mjs publish "$LISTING" ./mcp-publisher

@@ -37,6 +37,14 @@ describe('remote node setup in server.json', () => {
   afterAll(() => rmSync(root, { recursive: true, force: true }));
   afterEach(() => vi.unstubAllEnvs());
 
+  // The settings that setup needs, and that clients offer from the listing.
+  const inputs = (listing: Listing) =>
+    Object.fromEntries((listing.packages?.[0].environmentVariables ?? []).map((v) => [v.name, v.isSecret === true]));
+
+  it('is offered by the rendered listing, with the token marked as secret', () => {
+    expect(inputs(renderServerJson(serverJson, '99.1.2').listing)).toEqual({ DKG_HOME: false, DKG_API: false, DKG_TOKEN: true });
+  });
+
   it('uses only the remote URL and token, even inside a workspace with its own token', () => {
     mkdirSync(join(root, '.dkg'));
     writeFileSync(join(root, '.dkg/config.yaml'), 'node:\n  tokenFile: local-token\n');

@@ -15,7 +15,12 @@ function signalTree(child, signal) {
  * Attach immediately after spawn. Services supply readiness; this utility owns lifetime.
  * `stdinGraceMs` ends stdin first and waits that long before signalling.
  */
-export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killTimeoutMs = 2000, stdinGraceMs, kill = signal => child.kill(signal) } = {}) {
+export function ownProcess(child, options = {}) {
+  return createOwner(child, { ...options, kill: options.kill ?? (signal => child.kill(signal)) });
+}
+
+/** `sweep` ends what is left once the child has closed. */
+function createOwner(child, { label = 'Owned child', graceMs = 1200, killTimeoutMs = 2000, stdinGraceMs, kill, sweep }) {
   let stdout = '';
   let stderr = '';
   let spawnError;
@@ -37,7 +42,8 @@ export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killT
     child.off('error', onError);
     resolve(result);
   }));
-  const failure = () => new Error(`${label} closed (code ${result?.code}, signal ${result?.signal})${spawnError ? `: ${spawnError.message}` : ''}`);
+  // The child can have exited while a descendant still holds its output open.
+  const failure = () => new Error(`${label} closed (code ${result?.code ?? child.exitCode}, signal ${result?.signal ?? child.signalCode})${spawnError ? `: ${spawnError.message}` : ''}`);
   const diagnosticError = (error) => new Error(`${error.message}\nstderr: ${stderr}\nstdout: ${stdout}`, { cause: error });
   async function deadline(promise, timeoutMs) {
     let timer;
@@ -47,7 +53,11 @@ export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killT
       })]);
     } finally { clearTimeout(timer); }
   }
-  const signalChild = (signal) => { signalled = true; kill(signal); };
+  const signalChild = (signal) => {
+    // An exit before the signal is the child's own, even if descendants keep its output open.
+    if (child.exitCode === null && child.signalCode === null) signalled = true;
+    kill(signal);
+  };
   async function shutdown() {
     if (result) return;
     if (stdinGraceMs !== undefined) {
@@ -64,12 +74,12 @@ export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killT
   }
   const owner = {
     child, closed,
-    /** Whether stop() had to signal the child. */
+    /** Whether stop() had to signal the child while it was still running. */
     get signalled() { return signalled; },
     get stdout() { return stdout; },
     get stderr() { return stderr; },
     stop() {
-      stopping ??= shutdown();
+      stopping ??= shutdown().finally(() => sweep?.());
       return stopping;
     },
     async ready(probe, { timeoutMs = 45_000, intervalMs = 100, signal } = {}) {
@@ -120,21 +130,13 @@ export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killT
 
 /**
  * Starts a child and owns its descendants too. On POSIX the child leads its own process
- * group, which gets every signal. Windows finds descendants through their running parent.
- * Takes ownProcess's options except `kill`.
+ * group, which gets every signal, and a final sweep ends descendants that let go of the
+ * child's output. Windows finds descendants only through a running parent, so one that
+ * outlives the child is not stopped there. Takes ownProcess's options except `kill`.
  */
 export function spawnOwnedTree(command, args, spawnOptions, options) {
   const windows = process.platform === 'win32';
   const child = spawn(command, args, { ...spawnOptions, detached: !windows, windowsHide: true });
-  const owner = ownProcess(child, { ...options, kill: signal => signalTree(child, signal) });
-  const stopChild = owner.stop;
-  let stopping;
-  owner.stop = () => {
-    stopping ??= stopChild().finally(() => {
-      // Descendants that let go of the child's output don't delay its close.
-      if (!windows) signalTree(child, 'SIGKILL');
-    });
-    return stopping;
-  };
-  return owner;
+  const kill = signal => signalTree(child, signal);
+  return createOwner(child, { ...options, kill, sweep: windows ? undefined : () => kill('SIGKILL') });
 }

@@ -6,15 +6,16 @@ import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { checkInitialize } from './initialize-check.mjs';
-import { launchCommand } from './manifest.mjs';
+import { smokeTarget } from './manifest.mjs';
 
 /**
- * Windows has npx only as a batch file, which needs a shell. Run the script
+ * `npx --yes <spec>`. Windows has npx only as a batch file, which needs a shell. Run the script
  * behind it with Node instead, so arguments are never shell text.
- * @param {string[]} args
+ * @param {string} spec
  * @returns {{ command: string, args: string[] }}
  */
-function npx(args) {
+function npx(spec) {
+  const args = ['--yes', spec];
   if (process.platform !== 'win32') return { command: 'npx', args };
   const cli = (process.env.PATH ?? '').split(delimiter).map((dir) => join(dir, 'node_modules/npm/bin/npx-cli.js')).find(existsSync);
   if (!cli) throw new Error('npx was not found on PATH');
@@ -26,10 +27,10 @@ if (!manifest) {
   console.error('usage: node smoke.mjs <server.json>');
   process.exit(2);
 }
-const { command, args } = launchCommand(JSON.parse(readFileSync(manifest, 'utf8')));
+const { spec } = smokeTarget(JSON.parse(readFileSync(manifest, 'utf8')));
 const home = mkdtempSync(join(tmpdir(), 'dkg-home-'));
 const info = await checkInitialize({
-  ...npx(args),
+  ...npx(spec),
   env: { DKG_HOME: home, DKG_API: 'http://127.0.0.1:9' },
 });
-console.log(`OK ${command} ${args.join(' ')} completed initialize as ${JSON.stringify(info)}`);
+console.log(`OK npx --yes ${spec} completed initialize as ${JSON.stringify(info)}`);

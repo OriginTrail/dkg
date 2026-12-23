@@ -148,3 +148,19 @@ for (const [name, parentCode] of [
     assert.ok(gone(), 'the descendant must be gone');
   });
 }
+
+// Windows can't stop a descendant whose parent has exited: see spawnOwnedTree.
+if (process.platform !== 'win32') {
+  test("tree ownership keeps the child's own exit status when a descendant holds its output open", async t => {
+    const live = spawnOwnedTree(process.execPath, ['-e', `
+      require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: ['ignore', 'inherit', 'ignore'] }).unref();
+      process.stdin.resume().on('end', () => process.exit(7));
+      console.log('READY');
+    `], { stdio: ['pipe', 'pipe', 'pipe'] }, { stdinGraceMs: 500 });
+    t.after(() => live.stop());
+    await live.ready(({ stdout }) => stdout().includes('READY') ? true : undefined, { timeoutMs: 5000 });
+    await live.stop();
+    assert.equal(live.signalled, false);
+    assert.equal((await live.closed).code, 7);
+  });
+}

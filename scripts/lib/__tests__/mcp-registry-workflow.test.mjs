@@ -8,14 +8,17 @@ const ROOT = path.resolve(import.meta.dirname, '../../..');
 const yaml = (file) => parse(fs.readFileSync(path.join(ROOT, file), 'utf8'));
 const read = () => {
   const workflow = yaml('.github/workflows/publish-mcp-registry.yml');
-  return { workflow, jobs: workflow.jobs, action: yaml('.github/actions/smoke-mcp-listing/action.yml') };
+  return { workflow, jobs: workflow.jobs, action: yaml('.github/actions/smoke-mcp-listing/action.yml'), receive: yaml('.github/actions/receive-mcp-listing/action.yml') };
 };
 const SCRIPTS = 'node packages/mcp-dkg/scripts/mcp-registry';
 const SMOKE_ACTION = './.github/actions/smoke-mcp-listing';
 const RECEIVE_ACTION = './.github/actions/receive-mcp-listing';
 const START_UP_CHECK = `${SCRIPTS}/smoke.mjs "$LISTING"`;
 const PUBLISH = `${SCRIPTS}/promotion.mjs publish "$LISTING" ./mcp-publisher`;
-const RECEIVED_LISTING = '${{ env.LISTING_DIR }}/server.json';
+const PROMOTION_CHECK = `${SCRIPTS}/promotion.mjs check "$LISTING"`;
+const WAIT_FOR_NPM = './mcp-publisher wait-for-npm --timeout 5m "$LISTING"';
+const RECEIVE_CHECK = `${SCRIPTS}/receive-check.mjs "$EXPECTED_SHA256" "$RELEASE_VERSION" "$LISTING"\necho "listing-path=$LISTING" >> "$GITHUB_OUTPUT"`;
+const RECEIVED_LISTING = '${{ steps.received.outputs.listing-path }}';
 const RELEASE_RUN = "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'";
 
 const running = (steps, command) => steps.filter((step) => step.run?.trim() === command);
@@ -32,7 +35,7 @@ function onlyStep(found, what) {
  * skipped, unless its `if` calls a status function such as always(), so the
  * conditions are compared exactly.
  */
-function assertReleaseContract({ workflow, jobs, action }) {
+function assertReleaseContract({ workflow, jobs, action, receive }) {
   const { validate, rehearse, smoke, publish } = jobs;
   // Publishing needs a successful start-up check.
   assert.deepEqual([publish.needs].flat().sort(), ['smoke', 'validate'], 'publish must need validate and smoke');
@@ -41,11 +44,18 @@ function assertReleaseContract({ workflow, jobs, action }) {
   for (const job of [validate, smoke]) assert.ok(!job['continue-on-error'], 'a failed job must fail');
   const check = onlyStep(smoke.steps.filter((step) => step.uses === SMOKE_ACTION), 'the start-up check');
   assert.equal(check.with.listing, RECEIVED_LISTING, 'the start-up check must get the received listing');
-  assert.equal(onlyStep(running(action.runs.steps, START_UP_CHECK), 'smoke.mjs').env.LISTING, '${{ inputs.listing }}');
+  // The version is on "latest" and on npm before its code runs.
+  const order = [PROMOTION_CHECK, WAIT_FOR_NPM, START_UP_CHECK].map((command) => {
+    const step = onlyStep(running(action.runs.steps, command), command);
+    assert.equal(step.env.LISTING, '${{ inputs.listing }}');
+    return action.runs.steps.indexOf(step);
+  });
+  assert.deepEqual(order, order.toSorted((a, b) => a - b), 'the start-up check must come after the npm checks');
 
   // Every job uses the file validate checked, up to the publish command.
   for (const job of [rehearse, smoke, publish]) {
     const received = onlyStep(job.steps.filter((step) => step.uses === RECEIVE_ACTION), 'receiving the listing');
+    assert.equal(received.id, 'received');
     assert.deepEqual(received.with, {
       'artifact-id': '${{ needs.validate.outputs.listing-artifact-id }}',
       sha256: '${{ needs.validate.outputs.listing-sha256 }}',
@@ -53,6 +63,15 @@ function assertReleaseContract({ workflow, jobs, action }) {
       directory: '${{ env.LISTING_DIR }}',
     });
   }
+  // The path is an output of the check, so a skipped check leaves it empty.
+  const received = onlyStep(running(receive.runs.steps, RECEIVE_CHECK), 'the digest and version check');
+  assert.equal(receive.outputs['listing-path'].value, `\${{ steps.${received.id}.outputs.listing-path }}`);
+  assert.equal(received.shell, 'bash'); // Stops at the first failed command.
+  assert.deepEqual(received.env, {
+    EXPECTED_SHA256: '${{ inputs.sha256 }}',
+    RELEASE_VERSION: '${{ inputs.version }}',
+    LISTING: '${{ inputs.directory }}/server.json',
+  });
   const publishStep = onlyStep(running(publish.steps, PUBLISH), 'the publish command');
   assert.equal(publishStep.env.LISTING, RECEIVED_LISTING, 'publish must use the received listing');
   assert.ok(publish.steps.indexOf(publishStep) > publish.steps.findIndex((step) => step.uses === RECEIVE_ACTION));
@@ -86,6 +105,11 @@ for (const [change, mutate] of [
   ['the action no longer runs smoke.mjs', ({ action }) => { action.runs.steps = action.runs.steps.filter((step) => step.run?.trim() !== START_UP_CHECK); }],
   ['the action skips smoke.mjs', (files) => { startUpStep(files).if = 'false'; }],
   ['the action ignores a smoke.mjs failure', (files) => { startUpStep(files).run += ' || true'; }],
+  ['the action no longer requires npm latest', ({ action }) => { action.runs.steps = action.runs.steps.filter((step) => step.run?.trim() !== PROMOTION_CHECK); }],
+  ['the action starts the package before the npm checks', ({ action }) => { action.runs.steps.reverse(); }],
+  ['the receive action skips its check', ({ receive }) => { running(receive.runs.steps, RECEIVE_CHECK)[0].if = 'false'; }],
+  ['the receive action ignores the digest', ({ receive }) => { running(receive.runs.steps, RECEIVE_CHECK)[0].env.EXPECTED_SHA256 = ''; }],
+  ['the receive action ignores a failed check', ({ receive }) => { const step = running(receive.runs.steps, RECEIVE_CHECK)[0]; step.run = step.run.replace('\n', ' || true\n'); }],
   ['publish reads the listing from the checkout', ({ jobs }) => { running(jobs.publish.steps, PUBLISH)[0].env.LISTING = 'server.json'; }],
   ['publish skips the digest from validate', ({ jobs }) => { delete jobs.publish.steps.find((step) => step.uses === RECEIVE_ACTION).with.sha256; }],
   ['a run from another ref is no longer refused', ({ jobs }) => { jobs.validate.steps.shift(); }],
