@@ -7,7 +7,8 @@ export const INVENTORY_ERROR_SHORT = 'Couldn’t load context graphs.';
 
 const detail = (error: string | null | undefined): string => {
   const text = (error ?? '').trim().replace(/[.\s]+$/, '');
-  return text ? `: ${text.charAt(0).toLowerCase()}${text.slice(1)}.` : '.';
+  // An abbreviation (API, HTTP) keeps its capitals.
+  return text ? `: ${text.replace(/^[A-Z](?![A-Z])/, first => first.toLowerCase())}.` : '.';
 };
 
 export function inventoryErrorMessage({ listError, identityError, hasGraphs }: {
