@@ -85,6 +85,10 @@ describe('rootless assertionPullFrom', () => {
       const finalized = await seedShared(publisher, store, {
         privateQuads: [q(ENTITY_1, 'urn:secret', '"Private"')],
       });
+      const vm = 'ab'.repeat(32);
+      const lifecycle = assertionLifecycleUri(CG, AGENT, NAME);
+      const meta = contextGraphMetaUri(CG);
+      await store.insert([q(lifecycle, `${DKG}vmCurrentAssertion`, `"${vm}"`, meta)]);
       await interruptClear(publisher, store, boundary);
       const container = process.env.DKG_PULL_RECOVERY_BLAZEGRAPH_CONTAINER;
       if (container && (boundary === 4 || boundary === sealPredicates.length * 2)) {
@@ -101,8 +105,13 @@ describe('rootless assertionPullFrom', () => {
       }
       const restarted = new DKGPublisher({ store, chain: new NoChainAdapter(),
         eventBus: new TypedEventBus(), keypair: await generateEd25519Keypair() });
-      await expect(restarted.assertionPullFrom(CG, NAME, AGENT, 'swm'))
-        .resolves.toMatchObject({ kaUal: finalized.kaUal, assertionVersion: finalized.assertionVersion, seededPrivate: 1 });
+      const pulled = await restarted.assertionPullFrom(CG, NAME, AGENT, 'swm');
+      expect(pulled).toMatchObject({ kaUal: finalized.kaUal, assertionVersion: finalized.assertionVersion, seededPrivate: 1 });
+      const swm = pulled.merkleRoot.slice(2);
+      expect(swm).not.toBe(vm);
+      expect(await store.query(`ASK { GRAPH <${meta}> {
+        <${lifecycle}> <${DKG}vmCurrentAssertion> "${vm}" ; <${DKG}swmCurrentAssertion> "${swm}" .
+      } }`)).toMatchObject({ type: 'boolean', value: true });
       expect(new Set((await restarted.assertionQuery(CG, NAME, AGENT)).map(key)))
         .toEqual(new Set(finalized.publicQuads.map(key)));
       expect(new Set((await restarted.assertionQuery(CG, NAME, `0x${AGENT.slice(2).toUpperCase()}`)).map(key)))

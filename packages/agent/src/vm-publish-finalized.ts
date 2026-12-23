@@ -298,17 +298,29 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
       }
     }
 
-    // OT-RFC-43 A2 (decision 2) — stamp the VM pointer on the lifecycle URN
-    // together with update lineage and WM convergence.
+    // A delayed gossip tail can leave an older explicit SWM root in place.
+    // Confirm the exact version under the same lifecycle and VM locks as queued stamps.
+    const confirmedShare = result.status === 'confirmed' && rfc64WorkspaceHead?.shareOperationId
+      && String(rfc64WorkspaceHead.assertionVersion) === String(graphScope.assertionVersion)
+      ? { contextGraphId, agentAddress, name, subGraphName: opts?.subGraphName, graphScope,
+          shareOperationId: rfc64WorkspaceHead.shareOperationId } : undefined;
     if (result.status === 'confirmed' || result.status === 'tentative') {
       try {
-        await this.publishedNamedKaVmLifecycleWriter({
+        const stamp = {
           contextGraphId, agentAddress, name, subGraphName: opts?.subGraphName,
           publishedUal: result.ual || undefined, merkleRoot: newMerkleHexBare,
           priorAssertion: operationPlan.kind === 'update' ? operationPlan.vmCurrentAssertion : undefined,
-          // Tentative results do not yet own a durable VM graph.
           packedKaId: result.status === 'confirmed' && result.onChainResult ? packedKaId : undefined,
-        });
+        };
+        if (confirmedShare) {
+          await publisher.stampQueuedPublication(confirmedShare, newMerkleHexBare, stamp.priorAssertion,
+            async (preserveDraft, newerRoot, inheritedRoots) => {
+              if (newerRoot) return;
+              await this.publishedNamedKaVmLifecycleWriter({
+                ...stamp, preserveDraft, inheritedRoots, consumeSwmPointer: !preserveDraft,
+              });
+            });
+        } else await this.publishedNamedKaVmLifecycleWriter(stamp);
       } catch (err) {
         this.log.warn(
           opts?.operationCtx ?? createOperationContext('publishFromSWM'),
@@ -328,7 +340,8 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     // re-sets the marker via assertionPromote). Covers BOTH MINT and UPDATE.
     if (result.status === 'confirmed') {
       try {
-        await publisher.clearSwmShareComplete(contextGraphId, name, agentAddress, opts?.subGraphName);
+        if (confirmedShare) await publisher.clearConfirmedShareMarker(confirmedShare);
+        else await publisher.clearSwmShareComplete(contextGraphId, name, agentAddress, opts?.subGraphName);
       } catch (err) {
         this.log.warn(
           opts?.operationCtx ?? createOperationContext('publishFromSWM'),

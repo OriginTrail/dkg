@@ -78,6 +78,49 @@ async function replayConfirmed(
 }
 
 describe('rootless graph-scoped KA lifecycle', () => {
+  it('pins inherited SWM under an explicit draft during current-confirmation recovery', async () => {
+    const agent = await createAgent('CurrentConfirmationInheritanceBot');
+    await registerGraph(agent, 'Current confirmation SWM inheritance');
+    const name = 'current-inheritance';
+    const quad = { subject: `${ENTITY_BASE}:current`, predicate: 'http://schema.org/name', object: '"v1"' };
+    await writeDraft(agent, name, [quad]);
+    await shareReady(agent, name);
+    const queue = new TripleStoreAsyncLiftPublisher(agent.store, {
+      knowledgeAssetVmPublishHandler: {
+        execute: ({ request, publishOptions }) => agent.publishQueuedKnowledgeAssetVmPublish(request, publishOptions),
+      },
+    });
+    const first = await agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, name);
+    expect((await processIntent(queue, first)).processed?.status).toBe('finalized');
+    await agent.assertion.pullFrom(CG_ID, name, 'vm', { onConflict: 'replace' });
+    await agent.assertion.write(CG_ID, name, [{ ...quad, object: '"v2"' }]);
+    await shareReady(agent, name);
+    const second = await agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, name);
+    const skip = vi.spyOn(agent.publisher, 'stampQueuedPublication').mockResolvedValueOnce(undefined);
+    const { processed } = await processIntent(queue, second);
+    expect(skip).toHaveBeenCalledOnce();
+    skip.mockRestore();
+    // Model the crash snapshot directly. A public pull refuses an incomplete
+    // lifecycle until the named confirmation has been repaired.
+    const owner = second.agentAddress ?? agent.defaultAgentAddress ?? agent.peerId;
+    const row = { graph: contextGraphMetaUri(CG_ID), subject: assertionLifecycleUri(CG_ID, owner, name) };
+    const draft = 'cb'.repeat(32);
+    const pred = 'http://dkg.io/ontology/';
+    for (const key of ['wmCurrentAssertion', 'swmCurrentAssertion', 'memoryLayer']) {
+      await agent.store.deleteByPattern({ ...row, predicate: pred + key });
+    }
+    await agent.store.insert([
+      { ...row, predicate: pred + 'wmCurrentAssertion', object: JSON.stringify(draft) },
+      { ...row, predicate: pred + 'memoryLayer', object: '"WM"' },
+    ]);
+    expect((await agent.assertion.history(CG_ID, name)).swmCurrentAssertion).toBe(first.sealMerkleRoot.slice(2));
+    await replayConfirmed(agent, second, processed);
+    expect(await agent.assertion.history(CG_ID, name)).toMatchObject({
+      wmCurrentAssertion: draft, swmCurrentAssertion: first.sealMerkleRoot.slice(2),
+      vmCurrentAssertion: second.sealMerkleRoot.slice(2), memoryLayer: MemoryLayer.WorkingMemory,
+    });
+  });
+
   it('async VM publish with clearAfter false clears published roots but leaves unrelated SWM content', async () => {
     const agent = await createAgent('QueuedAsyncVmPublishCleanupBot');
     await registerGraph(agent, 'Queued Async VM Cleanup E2E');
