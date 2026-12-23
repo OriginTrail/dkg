@@ -784,10 +784,15 @@ describe('private CG membership bootstrap recovery', () => {
 
     // The reason is another node's text: one line, without control characters, at most 512 long.
     refuseWith({ error: `peer\nrate \u001b[31mlimit\u009b ${'x'.repeat(5_000)}` });
+    const warn = vi.spyOn((agent as any).log, 'warn');
     const noisy = await forward();
     expect(noisy.refusal).toMatch(/^peer rate \[31mlimit x+…$/);
     expect(noisy.refusal!.length).toBe(512);
     expect(noisy.errors).toEqual([`${peerTag}: ${noisy.refusal}`]);
+    expect(warn.mock.calls.map(([, message]) => message)).toContain(
+      `Targeted join-request to curator ${peerTag} returned non-ok: ${noisy.refusal}`,
+    );
+    warn.mockRestore();
 
     refuseWith({ error: { nested: true } });
     expect(typeof (await forward()).refusal).toBe('string');

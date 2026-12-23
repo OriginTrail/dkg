@@ -195,7 +195,7 @@ describe('formatJoinRequestError', () => {
 
     const msg = formatJoinRequestError(err);
 
-    expect(msg).toContain('Curator rejected this join request');
+    expect(msg).toContain('The peer named as the curator did not accept this join request.');
     expect(msg).toContain('scope mismatch');
     expect(msg).toContain('out-of-date network setting');
   });
@@ -211,6 +211,22 @@ describe('formatJoinRequestError', () => {
     expect(msg).toContain('unknown CG');
     expect(msg).toContain('double-check the invite');
   });
+
+  it.each(['no reason given', 'unknown CG', 'peer rate limit reached'])(
+    'does not say that the curator refused when a peer answers "%s" (#1685)',
+    (reason) => {
+      // The invite names the peer, and nothing proves that it is the curator.
+      const msg = formatJoinRequestError(new HttpError(502, 'refused', {
+        error: `The peer named as the curator did not accept the join request: ${reason}`,
+        errors: [`kmTfyjRK: ${reason}`],
+      }));
+
+      expect(msg).toContain(
+        `The peer named as the curator did not accept this join request. Reason: kmTfyjRK: ${reason}.`,
+      );
+      expect(msg).not.toMatch(/curator (rejected|refused|doesn't)/i);
+    },
+  );
 
   it('keeps the no-reachable-curator copy when errors[] is empty (transport failure, no per-peer detail)', () => {
     // No `errors[]` in the body means `forwardJoinRequest` had nothing
@@ -238,7 +254,7 @@ describe('formatJoinRequestError', () => {
     const msg = formatJoinRequestError(err);
 
     expect(msg).toContain("Couldn't deliver");
-    expect(msg).not.toContain('Curator rejected');
+    expect(msg).not.toContain('did not accept');
     expect(msg).toContain('dial failed');
   });
 
@@ -248,7 +264,7 @@ describe('formatJoinRequestError', () => {
   // `not curator` and get appended to `errors[]` alongside the
   // earlier `dial failed (timeout)` line. The original
   // "any entry that isn't dial-failed ⇒ rejection" heuristic flipped
-  // the headline to "Curator rejected this join request" for this
+  // the headline to the one for a refused request for this
   // mix, even though the curator was never reached. Pin the corrected
   // semantic: `dial failed` + `not curator` (the only two
   // delivery-failure signals from forwardJoinRequest) must still read
@@ -266,7 +282,7 @@ describe('formatJoinRequestError', () => {
     const msg = formatJoinRequestError(err);
 
     expect(msg).toContain("Couldn't deliver");
-    expect(msg).not.toContain('Curator rejected');
+    expect(msg).not.toContain('did not accept');
     expect(msg).toContain('dial failed');
     expect(msg).toContain('not curator');
     expect(msg).toContain('none of them curate this context graph');
@@ -285,7 +301,7 @@ describe('formatJoinRequestError', () => {
     const msg = formatJoinRequestError(err);
 
     expect(msg).toContain("Couldn't deliver");
-    expect(msg).not.toContain('Curator rejected');
+    expect(msg).not.toContain('did not accept');
     expect(msg).toContain('none of them curate this context graph');
   });
 
