@@ -4,15 +4,14 @@ import { existsSync } from 'node:fs';
 import { basename, dirname, join, extname, relative, isAbsolute, win32, sep, matchesGlob } from 'node:path';
 import yaml from 'js-yaml';
 
-const packageName = (pkg: Record<string, unknown>) => typeof pkg.name === 'string' ? pkg.name.trim() : '';
-
-function manifestKind(pkg: Record<string, unknown>) {
+function classifyManifest(value: Record<string, unknown>) {
   // The graph knows a package by its name. A nested manifest without one can't
   // own files: it tells tools how to treat a folder of the package around it,
   // such as its module format, import aliases or entry point. A bare private
   // flag says nothing about the files and only marks the folder off.
-  if (packageName(pkg)) return 'package';
-  return pkg.private === true && Object.keys(pkg).length === 1 ? 'private' : 'scope';
+  const name = typeof value.name === 'string' ? value.name.trim() : '';
+  const marker = value.private === true && Object.keys(value).length === 1;
+  return { kind: name ? 'package' : marker ? 'private' : 'scope', name, value } as const;
 }
 
 interface PkgInfo {
@@ -63,8 +62,7 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
   }
 
   const workspacePkgNames = new Set<string>();
-  type Manifest = { kind: 'absent' | 'invalid' }
-    | { kind: ReturnType<typeof manifestKind>; value: Record<string, unknown> };
+  type Manifest = { kind: 'absent' | 'invalid' } | ReturnType<typeof classifyManifest>;
   const snapshots = new Map<string, Manifest>();
   async function inspectManifest(dir: string): Promise<Manifest> {
     const path = join(dir, 'package.json');
@@ -86,7 +84,7 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
     try {
       const value = JSON.parse(await readFile(real, 'utf-8'));
       if (value && typeof value === 'object' && !Array.isArray(value)) {
-        result = { kind: manifestKind(value), value };
+        result = classifyManifest(value);
       }
     } catch { /* unreadable or malformed manifests still block traversal */ }
     snapshots.set(real, result);
@@ -101,10 +99,10 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
     if (isExcluded(relative(root, directory))) return;
     if (pkgDir !== directory) aliases.set(pkgDir, directory);
     if (visited.has(directory)) return;
-    const pkg = manifest.value;
+    const { kind, name, value: pkg } = manifest;
     const pkgPath = relative(root, directory) || '.';
-    const name = packageName(pkg);
-    if (!name && pkgPath !== '.') return;
+    // Only the root is a package without a name.
+    if (kind !== 'package' && pkgPath !== '.') return;
     visited.add(directory);
     if (name) workspacePkgNames.add(name);
     const deps = Object.entries({ ...Object(pkg.dependencies), ...Object(pkg.devDependencies) });
@@ -146,21 +144,22 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
   const policy = (routes: ReadonlyMap<string, T>, inContracts: boolean, links: string[] = []) =>
     ({ inContracts, contractLinks: routes.has('.sol') ? links : undefined });
   const leftOut = new Set<string>();
-  // Selectors exclude projects. They say nothing about a folder without a manifest.
-  const isSkipped = async (dir: string) =>
-    isExcluded(relative(root, dir)) && (await inspectManifest(dir)).kind !== 'absent';
+  // Selectors exclude projects, which are folders with a manifest. It stays unread:
+  // nothing in an excluded project may fail the command.
+  const isSkipped = async (dir: string) => isExcluded(relative(root, dir))
+    && lstat(join(dir, 'package.json')).then(() => true, () => false);
   // Whether a nested manifest ends a scan. If source files are lost from `start`
   // on, and not because a selector excludes them, note the folder.
   async function boundary(candidate: string, owner: string, start: string, routes: ReadonlyMap<string, T>, inContracts: boolean) {
     if (candidate === owner) return false;
     if (visited.has(candidate)) return true;
-    const { kind } = await inspectManifest(candidate);
     // A package's own src/ or contracts/ belongs to it whatever the selectors say,
     // unless the manifest there has a name or can't be read.
-    if ((kind === 'scope' || kind === 'private')
-      && visited.has(dirname(candidate)) && roots.has(basename(candidate))) return false;
-    if (await isSkipped(candidate)) return true;
-    if (kind === 'absent' || kind === 'scope') return false;
+    const own = visited.has(dirname(candidate)) && roots.has(basename(candidate));
+    if (!own && await isSkipped(candidate)) return true;
+    const { kind } = await inspectManifest(candidate);
+    if (kind === 'absent' || kind === 'scope' || (own && kind === 'private')) return false;
+    // Look for a source file without opening another manifest.
     const files = walkFiles(start, routes, async dir => visited.has(dir) || isSkipped(dir), policy(routes, inContracts));
     const path = relative(root, candidate);
     if (!(await files.next()).done) leftOut.add(kind === 'invalid' ? `${path} (unreadable)` : path);

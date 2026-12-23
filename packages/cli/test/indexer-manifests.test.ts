@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { indexRepository } from '../src/indexer.js';
 
 const imports = { '#util': './util.js' };
@@ -101,6 +102,21 @@ describe('folders with their own package.json', () => {
   });
 
   it.each([
+    { name: 'vendor' },
+    { type: 'module', imports },
+  ])('never opens the manifest of an excluded folder in a folder with the manifest %j', async manifest => {
+    await write('packages/app/src/vendor/package.json', manifest);
+    await write('packages/app/src/vendor/test/fixture/index.js');
+    const excluded = join(root, 'packages/app/src/vendor/test/fixture/package.json');
+    // One leads out of the repository, which is an error where a manifest is read, one leads nowhere.
+    for (const target of [fileURLToPath(import.meta.url), join(root, 'missing.json')]) {
+      await symlink(target, excluded, 'file');
+      expect(await index()).toEqual({ files: { app }, leftOut: [] });
+      await rm(excluded);
+    }
+  });
+
+  it.each([
     ['{"name":"other"}', ''],
     ['{"name":"other","type":"module","imports":{"#util":"./util.js"}}', ''],
     ['{ "type": "module", ', ' (unreadable)'],
@@ -111,17 +127,20 @@ describe('folders with their own package.json', () => {
     expect(await index()).toEqual({ files: { app }, leftOut: ['packages/app/src/nested' + note] });
     for (const dir of ['src', 'contracts']) await write(`packages/app/${dir}/package.json`, manifest);
     expect(await index()).toEqual({ files: {}, leftOut: [`packages/app/contracts${note}, packages/app/src${note}`] });
+    await write('pnpm-workspace.yaml', "packages: ['packages/*', '!packages/app/**']");
+    expect(await index()).toEqual({ files: {}, leftOut: [] });
   });
 
   it("leaves out a folder that only says private, unless it is a package's own source folder", async () => {
     await write('package.json', { name: 'root' });
-    for (const dir of ['src', 'tools', 'packages/app/src', 'packages/app/src/plugin/src']) {
+    // The selectors pick packages/bare, but a package needs a name.
+    for (const dir of ['src', 'tools', 'packages/bare', 'packages/app/src', 'packages/app/src/plugin/src']) {
       await write(dir + '/package.json', { private: true });
       await write(dir + '/marked.js');
     }
     expect(await index()).toEqual({
       files: { app: [...app, 'packages/app/src/marked.js'].sort(), root: ['src/marked.js'] },
-      leftOut: ['packages/app/src/plugin/src, tools'],
+      leftOut: ['packages/app/src/plugin/src, packages/bare, tools'],
     });
   });
 
@@ -135,15 +154,31 @@ describe('folders with their own package.json', () => {
   });
 
   it('keeps a shared folder that only says private out, whatever links to it', async () => {
-    await write('shared/archive/package.json', { private: true });
-    await write('shared/archive/Token.sol', token);
-    await write('shared/archive/scripts/tool.ts');
+    await write('shared/scripts/package.json', { private: true });
+    await write('shared/scripts/lib/tool.ts');
+    await write('shared/solidity/package.json', { private: true });
+    await write('shared/solidity/Token.sol', token);
     await write('packages/one/package.json', { name: 'one' });
-    await link('packages/one/src', 'shared/archive/scripts');
-    expect(await index()).toEqual({ files: { app }, leftOut: ['shared/archive'] });
+    await link('packages/one/src', 'shared/scripts/lib');
+    await link('packages/one/contracts', 'shared/solidity');
+    const leftOut = ['shared/scripts, shared/solidity'];
+    expect(await index()).toEqual({ files: { app }, leftOut });
     await write('packages/two/package.json', { name: 'two' });
-    await link('packages/two/contracts', 'shared/archive');
-    expect(await index()).toEqual({ files: { app }, leftOut: ['shared/archive'] });
+    await link('packages/two/src', 'shared/scripts');
+    expect(await index()).toEqual({ files: { app }, leftOut });
+  });
+
+  it.each([
+    { type: 'module' },
+    { type: 'module', imports },
+  ])('follows a linked src/ below a folder with the manifest %j unless a selector excludes it', async manifest => {
+    await write('shared/tooling/package.json', manifest);
+    await write('shared/tooling/generated/tool.ts');
+    await write('packages/linked/package.json', { name: 'linked' });
+    await link('packages/linked/src', 'shared/tooling/generated');
+    expect(await index()).toEqual({ files: { app, linked: ['packages/linked/src/tool.ts'] }, leftOut: [] });
+    await write('pnpm-workspace.yaml', "packages: ['packages/*', '!shared/tooling']");
+    expect(await index()).toEqual({ files: { app }, leftOut: [] });
   });
 
   it('names a folder only if the scan it ended would have read a source file there', async () => {
