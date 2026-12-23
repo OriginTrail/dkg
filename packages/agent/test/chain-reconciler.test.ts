@@ -1605,6 +1605,31 @@ describe('capacity-aware periodic admission', () => {
     expect(runtime.tryTriggerPeriodic('closed')).toBe(false);
   });
 
+  it('tells whether a live nudge queued or joined a pass', async () => {
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const run = vi.fn(async (key: string) => {
+      if (key === 'failing') throw new Error('store is busy');
+      await blocked;
+    });
+    const runtime = new VmReconcileSchedulingRuntime(run, () => undefined, { concurrency: 1, maxPending: 1 });
+    expect(runtime.triggerLive('failing')).toBe(true);
+    await runtime.waitForIdle('failing');
+    expect(runtime.triggerLive('failing')).toBe(false); // it waits for the sweep
+
+    expect(runtime.triggerLive('active')).toBe(true);
+    await vi.waitFor(() => expect(run).toHaveBeenCalledWith('active', 'live'));
+    expect(runtime.triggerLive('queued')).toBe(true);
+    expect(runtime.triggerLive('queued')).toBe(true); // joined the queued pass
+    expect(runtime.triggerLive('no-room')).toBe(false);
+
+    release();
+    await runtime.waitForIdle();
+    expect(run.mock.calls.map(([key]) => key)).toEqual(['failing', 'active', 'queued']);
+    await runtime.close();
+    expect(runtime.triggerLive('closed')).toBe(false);
+  });
+
   it('admits no work for an already-aborted caller', async () => {
     const run = vi.fn(async () => undefined);
     const runtime = new VmReconcileSchedulingRuntime(

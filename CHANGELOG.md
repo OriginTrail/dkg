@@ -73,6 +73,11 @@ All notable changes to the DKG V10 node are documented here. The format is based
   minutes with a window taken every two minutes. Blazegraph then closes
   the read. The copy still copies the whole windows it had read, then
   reads the graph again as before, leaving out what it already copied.
+- A node that could not fetch an updated asset tries again when its log
+  says it will, after 60 seconds at first. The retry used to wait for the
+  node's next turn on that context graph, which takes minutes on a node
+  that follows many graphs. A refresh held back for 30 seconds, because the
+  new version is already staged, starts on time as well.
 
 ## [10.2.2] - 2026-12-18
 
