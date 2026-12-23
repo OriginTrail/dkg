@@ -11,6 +11,8 @@
  *     short without them is refused; a key short of its own money keeps no
  *     place from the other keys meanwhile; and each answer says what the budget
  *     has left by then;
+ *   - a call whose client goes away leaves whatever step it waits at, at once,
+ *     and holds nothing after;
  *   - one lost answer keeps its reservation, through a restart, while the
  *     calls beside it settle, and a restart with as many calls running as there
  *     can be leaves the seller in routing, with fewer at once after it too;
@@ -438,24 +440,38 @@ describe('the money of calls at once', () => {
     expect(body(await second).marketplace.budgetLeft).toBe('760');
   });
 
-  it('is no longer held or waited for by a call whose client goes away while it waits for the budget', async () => {
-    await fixture.setUp(779n);
-    holdCalls();
-    const first = fixture.call();
-    await onWire(1);
-    const client = new AbortController();
-    const leaving = fixture.gateway.chatCompletion(fixture.caller, CHAT, { signal: client.signal });
-    await reserved(2n);
-    await settle();
-    client.abort();
-    expect(await leaving).toMatchObject({ status: 499, body: { error: { code: 'client_gone' } } });
-    expect(fixture.keys.reservedOf(fixture.caller.key.keyId)).toBe(MOST);
-    // The next in line takes its turn.
-    const last = fixture.call();
-    wire[0]!.go();
-    expect(statuses(await letAllGo([first, last]))).toEqual([200, 200]);
-    expect([sent.length, await fixture.ledgerLines('nonce')]).toMatchObject([2, [{ nonce: '0' }, { nonce: '1' }]]);
-  });
+  // 950 is room for one call at its most beside two that are settled.
+  it.each([
+    ["for its key's money", { key: 950n }, 0, [0, 0, 1, 0], 1n],
+    ["in line behind one that waits for its key's money", { key: 950n }, 1, [0, 0, 1, 1], 1n],
+    ['for a place on the budget', { over: { turns: { parallelCalls: 1 } } }, 0, [1, 0, 0, 0], 1n],
+    ['for a place at its seller', { over: { seller: { parallelCalls: 1 } } }, 0, [0, 1, 0, 0], 1n],
+    ["for the budget's money", { fund: 1_000n }, 0, [0, 0, 1, 0], 1n],
+    ["in line behind one that waits for the budget's money", { fund: 1_000n }, 1, [0, 0, 1, 1], 2n],
+  ] as [string, { key?: bigint; fund?: bigint; over?: Parameters<typeof fixture.setUp>[2] }, number, [number, number, number, number], bigint][])(
+    'is no longer held or waited for by a call whose client goes away while it waits %s', async (_what, { key, fund, over }, ahead, steps, stillReserve) => {
+      await fixture.setUp(fund, [MODEL], over);
+      const caller = key === undefined ? fixture.caller : await fixture.callerWith(key);
+      const call = (signal?: AbortSignal) => fixture.gateway.chatCompletion(caller, CHAT, { signal });
+      holdCalls();
+      const calls = [call()];
+      await onWire(1);
+      if (ahead) {
+        calls.push(call());
+        await waiting(0, 0, 1);
+      }
+      const client = new AbortController();
+      const leaving = call(client.signal);
+      await waiting(...steps);
+      client.abort();
+      // At once, while the first is still on its way.
+      expect(await leaving).toMatchObject({ status: 499, body: { error: { code: 'client_gone' } } });
+      expect([wire.length, fixture.keys.reservedOf(caller.key.keyId), (await fixture.ledgerLines('nonce')).length]).toEqual([1, stillReserve * MOST, 1]);
+      // The next one takes its turn.
+      calls.push(call());
+      expect(statuses(await letAllGo(calls))).toEqual(calls.map(() => 200));
+      expect([sent.length, new Set(sent).size, fixture.keys.reservedOf(caller.key.keyId)]).toEqual([calls.length, calls.length, 0n]);
+    });
 
   it('is given back by a call whose client goes away while it is let in, whose nonce is then used by none', async () => {
     await fixture.setUp();
