@@ -1,12 +1,12 @@
 import { GraphManager } from '@origintrail-official/dkg-storage';
-import { workspaceOperationSubject, resolveKnowledgeAssetWorkspaceHead, resolveKnowledgeAssetWorkspaceHeadPublicQuads, storeKnowledgeAssetOperationPublicQuads } from '@origintrail-official/dkg-publisher';
+import { TripleStoreAsyncLiftPublisher, workspaceOperationSubject, resolveKnowledgeAssetWorkspaceHead, resolveKnowledgeAssetWorkspaceHeadPublicQuads, storeKnowledgeAssetOperationPublicQuads } from '@origintrail-official/dkg-publisher';
 import { describe, expect, it, vi } from 'vitest';
 import { assertionLifecycleUri, contextGraphMetaUri } from '@origintrail-official/dkg-core';
 import { ethers } from 'ethers';
-import { CG_ID, ENTITY_BASE, createAgent, registerGraph, shareReady, writeDraft } from './_helpers/memory-layers.js';
+import { CG_ID, ENTITY_BASE, createAgent, registerGraph, processIntent, shareReady, writeDraft } from './_helpers/memory-layers.js';
 
 describe('synchronous VM confirmation while SWM gossip is still pending', () => {
-  it('retires only the consumed shared pointer before the delayed stamp returns', async () => {
+  it.each(['synchronous', 'queued'])('retires only the consumed shared pointer before the delayed stamp returns (%s)', async mode => {
     const agent = await createAgent('SyncShareGossipBot');
     await registerGraph(agent, 'Sync Share Gossip E2E');
     const name = 'sync-gossip';
@@ -32,9 +32,20 @@ describe('synchronous VM confirmation while SWM gossip is still pending', () => 
     let root: string;
     try {
       await Promise.race([blocked, promotion.then(() => { throw Error('missing gossip'); })]);
-      const second = await agent.publishFromFinalizedAssertion(CG_ID, name);
-      expect(second.status).toBe('confirmed');
-      root = ethers.hexlify(second.seal.merkleRoot).slice(2);
+      if (mode === 'queued') {
+        const queue = new TripleStoreAsyncLiftPublisher(agent.store, {
+          knowledgeAssetVmPublishHandler: {
+            execute: ({ request, publishOptions }) => agent.publishQueuedKnowledgeAssetVmPublish(request, publishOptions),
+          },
+        });
+        const intent = await agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, name);
+        expect((await processIntent(queue, intent)).processed?.status).toBe('finalized');
+        root = intent.sealMerkleRoot.slice(2);
+      } else {
+        const second = await agent.publishFromFinalizedAssertion(CG_ID, name);
+        expect(second.status).toBe('confirmed');
+        root = ethers.hexlify(second.seal.merkleRoot).slice(2);
+      }
       expect((await agent.assertion.history(CG_ID, name)).swmCurrentAssertion).toBe(root);
       expect(root).not.toBe(ethers.hexlify(first.seal.merkleRoot).slice(2));
       const pointer = () => agent.store.query('SELECT ?root WHERE { GRAPH <' + contextGraphMetaUri(CG_ID)
@@ -168,12 +179,18 @@ it('clears the consumed full-share marker while preserving a draft opened before
   const publish = agent.publishFromSharedMemory.bind(agent);
   const gate = vi.spyOn(agent, 'publishFromSharedMemory').mockImplementationOnce(async (...args) => {
     await agent.assertion.pullFrom(CG_ID, name, 'swm', { onConflict: 'replace' });
+    await agent.assertion.write(CG_ID, name, [{ ...quad, object: '"reopened edit"' }]);
     return publish(...args);
   });
   const result = await agent.publishFromFinalizedAssertion(CG_ID, name);
   expect(gate).toHaveBeenCalledOnce();
   expect(result.status).toBe('confirmed');
-  expect((await agent.assertion.history(CG_ID, name)).memoryLayer).toBe('WM');
+  expect(await agent.assertion.history(CG_ID, name)).toMatchObject({
+    memoryLayer: 'WM', vmCurrentAssertion: ethers.hexlify(result.seal.merkleRoot).slice(2),
+  });
+  expect(await agent.assertion.query(CG_ID, name)).toContainEqual(expect.objectContaining({
+    ...quad, object: '"reopened edit"',
+  }));
   expect(await agent.publisher.hasSwmShareComplete(CG_ID, name, agent.defaultAgentAddress ?? agent.peerId)).toBe(false);
 });
 

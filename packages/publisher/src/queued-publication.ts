@@ -125,8 +125,10 @@ function queuedStamp(
     // Keep its retirement record, but let VM seed a draft if submission fails.
     if (stagedSuccessor && layer === MemoryLayer.SharedWorkingMemory
       && reserved === target.graphScope.ual && (!published || published === reserved)
-      && (wm ?? vm) === bare(root) && (swm ?? vm) === bare(root)) {
-      return { preserve: false, stagedSuccessor };
+      && (!wm || wm === bare(root)) && (!swm || swm === bare(root) || swm === vm)) {
+      // Gossip may not have written SWM yet. Require the active signed seal
+      // before consuming these pointers, otherwise keep the draft untouched.
+      return { preserve: false, stagedSuccessor, inherited };
     }
     return { preserve, inherited, stagedSuccessor };
   }

@@ -178,62 +178,73 @@ describe('rootless graph-scoped KA lifecycle', () => {
     await expectSharedNames(agent, retainedRoot, 1);
   }, 60_000);
 
-  it.each(['confirmed', 'rejected', 'retry'])('keeps the live named root when a direct update overtakes synchronous confirmation (%s)', async mode => {
+  it.each(['confirmed', 'rejected', 'retry', 'pending gossip'])('keeps the live named root when a direct update overtakes synchronous confirmation (%s)', async mode => {
     const agent = await createAgent('DirectOvertake');
     await registerGraph(agent, 'Overtaken creation');
     const name = 'direct-after-initial';
     const quad = { subject: `${ENTITY_BASE}:direct`, predicate: 'http://schema.org/name', object: '"initial"' };
     await writeDraft(agent, name, [quad]);
-    await shareReady(agent, name);
-    const intent = await agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, name);
-    const payload = [{ ...quad, object: '"direct"', graph: '' }];
-    const expectedNewMerkleRoot = computeFlatKCRootV10(payload, []);
-    const liveRoot = ethers.hexlify(expectedNewMerkleRoot).slice(2);
-    const scope = createGraphKnowledgeAssetScope(intent.kaUal!, 1);
-    const kaId = (BigInt(scope.agentAddress) << 96n) | BigInt(scope.kaNumber);
-    const signer = new ethers.Wallet(HARDHAT_KEYS.CORE_OP);
-    const chain = (agent as any).chain;
-    const typed = buildUpdateAuthorAttestationTypedData({
-      chainId: await chain.getEvmChainId(), kav10Address: await chain.getKnowledgeAssetsLifecycleAddress(),
-      kaId, newMerkleRoot: expectedNewMerkleRoot, authorAddress: signer.address, schemeVersion: AUTHOR_SCHEME_VERSION_V1,
-    });
-    const sig = ethers.Signature.from(await signer.signTypedData(typed.domain, typed.types, typed.message));
-    const attempt = () => agent.update(kaId, CG_ID, payload, undefined, {
-      precomputedUpdateAttestation: {
-        expectedNewMerkleRoot, authorAddress: signer.address, schemeVersion: AUTHOR_SCHEME_VERSION_V1,
-        signature: { r: ethers.getBytes(sig.r), vs: ethers.getBytes(sig.yParityAndS) },
-      },
-    });
-
-    const stamp = agent.publisher.stampQueuedPublication.bind(agent.publisher);
-    const barrier = vi.spyOn(agent.publisher, 'stampQueuedPublication').mockImplementationOnce(async (...args) => {
-      if (mode === 'confirmed') await attempt();
-      else {
-        vi.spyOn(agent.publisher, 'updateKnowledgeAssetFromStagedSharedWorkingMemoryV1')
-          .mockRejectedValueOnce(new Error('direct update rejected before broadcast'));
-        await expect(attempt()).rejects.toThrow('direct update rejected before broadcast');
-      }
-      return stamp(...args);
-    });
-    const first = await agent.publishFromFinalizedAssertion(CG_ID, name);
-    expect(first.status).toBe('confirmed');
-    expect(barrier).toHaveBeenCalledOnce();
-    await expect(barrier.mock.results[0]!.value).resolves.toBeUndefined();
-    if (mode !== 'confirmed') {
-      expect((await agent.assertion.history(CG_ID, name)).vmCurrentAssertion).toBe(ethers.hexlify(first.seal.merkleRoot).slice(2));
-      expect(await agent.store.query('ASK { GRAPH <urn:dkg:publisher:pending-retirement> { ?s ?p ?o } }')).toMatchObject({ value: true });
-      if (mode === 'rejected') {
-        await agent.assertion.pullFrom(CG_ID, name, 'vm', { onConflict: 'replace' });
-        expect((await agent.assertion.history(CG_ID, name)).memoryLayer).toBe(MemoryLayer.WorkingMemory);
-        return;
-      }
-      expect((await attempt()).status).toBe('confirmed');
+    let release!: () => void, entered!: () => void;
+    const gossip = new Promise<void>(resolve => { release = resolve; });
+    const blocked = new Promise<void>(resolve => { entered = resolve; });
+    if (mode === 'pending gossip') {
+      vi.spyOn(agent as any, 'publishWorkspaceGossip').mockImplementationOnce(async () => { entered(); await gossip; });
     }
-    expect(await agent.assertion.history(CG_ID, name)).toMatchObject({
-      memoryLayer: MemoryLayer.VerifiableMemory, publishedUal: intent.kaUal,
-      vmCurrentAssertion: liveRoot, wmCurrentAssertion: liveRoot, swmCurrentAssertion: liveRoot,
-    });
-    expect(await agent.publisher.hasSwmShareComplete(CG_ID, name, agent.defaultAgentAddress ?? agent.peerId)).toBe(false);
+    const promotion = shareReady(agent, name);
+    try {
+      if (mode === 'pending gossip') {
+        await Promise.race([blocked, promotion.then(() => { throw Error('missing gossip'); })]);
+      } else await promotion;
+      const intent = await agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, name);
+      const payload = [{ ...quad, object: '"direct"', graph: '' }];
+      const expectedNewMerkleRoot = computeFlatKCRootV10(payload, []);
+      const liveRoot = ethers.hexlify(expectedNewMerkleRoot).slice(2);
+      const scope = createGraphKnowledgeAssetScope(intent.kaUal!, 1);
+      const kaId = (BigInt(scope.agentAddress) << 96n) | BigInt(scope.kaNumber);
+      const signer = new ethers.Wallet(HARDHAT_KEYS.CORE_OP);
+      const chain = (agent as any).chain;
+      const typed = buildUpdateAuthorAttestationTypedData({
+        chainId: await chain.getEvmChainId(), kav10Address: await chain.getKnowledgeAssetsLifecycleAddress(),
+        kaId, newMerkleRoot: expectedNewMerkleRoot, authorAddress: signer.address, schemeVersion: AUTHOR_SCHEME_VERSION_V1,
+      });
+      const sig = ethers.Signature.from(await signer.signTypedData(typed.domain, typed.types, typed.message));
+      const attempt = () => agent.update(kaId, CG_ID, payload, undefined, {
+        precomputedUpdateAttestation: {
+          expectedNewMerkleRoot, authorAddress: signer.address, schemeVersion: AUTHOR_SCHEME_VERSION_V1,
+          signature: { r: ethers.getBytes(sig.r), vs: ethers.getBytes(sig.yParityAndS) },
+        },
+      });
+
+      const stamp = agent.publisher.stampQueuedPublication.bind(agent.publisher);
+      const barrier = vi.spyOn(agent.publisher, 'stampQueuedPublication').mockImplementationOnce(async (...args) => {
+        if (mode === 'confirmed') await attempt();
+        else {
+          vi.spyOn(agent.publisher, 'updateKnowledgeAssetFromStagedSharedWorkingMemoryV1')
+            .mockRejectedValueOnce(new Error('direct update rejected before broadcast'));
+          await expect(attempt()).rejects.toThrow('direct update rejected before broadcast');
+        }
+        return stamp(...args);
+      });
+      const first = await agent.publishFromFinalizedAssertion(CG_ID, name);
+      expect(first.status).toBe('confirmed');
+      expect(barrier).toHaveBeenCalledOnce();
+      await expect(barrier.mock.results[0]!.value).resolves.toBeUndefined();
+      if (mode !== 'confirmed') {
+        expect((await agent.assertion.history(CG_ID, name)).vmCurrentAssertion).toBe(ethers.hexlify(first.seal.merkleRoot).slice(2));
+        expect(await agent.store.query('ASK { GRAPH <urn:dkg:publisher:pending-retirement> { ?s ?p ?o } }')).toMatchObject({ value: true });
+        if (mode !== 'retry') {
+          await agent.assertion.pullFrom(CG_ID, name, 'vm', { onConflict: 'replace' });
+          expect((await agent.assertion.history(CG_ID, name)).memoryLayer).toBe(MemoryLayer.WorkingMemory);
+          return;
+        }
+        expect((await attempt()).status).toBe('confirmed');
+      }
+      expect(await agent.assertion.history(CG_ID, name)).toMatchObject({
+        memoryLayer: MemoryLayer.VerifiableMemory, publishedUal: intent.kaUal,
+        vmCurrentAssertion: liveRoot, wmCurrentAssertion: liveRoot, swmCurrentAssertion: liveRoot,
+      });
+      expect(await agent.publisher.hasSwmShareComplete(CG_ID, name, agent.defaultAgentAddress ?? agent.peerId)).toBe(false);
+    } finally { release(); await promotion; }
   });
 
   it.each(['initial', 'alternate-private', 'settled-update', 'alternate-live', 'update', 'policy-only', 'restore', 'replay', 'missing-layer', 'partial', 'signature', 'staged', 'restart', 'restart-torn', 'restart-ack', 'restart-drained', 'restart-ambiguous', 'archive-failure', 'rejected', 'early-rejection', 'settled', 'settled-missing', 'draft-recovery', 'draft-recovery-ordered', 'lagging', 'lagging-draft', 'duplicate'])('publishes the next named update after direct confirmation overtakes %s', async mode => {

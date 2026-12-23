@@ -6319,16 +6319,16 @@ export class DKGPublisher implements Publisher {
       if (retirementOnly && !headVersion && planned !== 'obsolete') return;
       outcome = planned;
       if (!decision) return;
-      if (decision.stagedSuccessor) return write(decision.preserve, undefined, decision.inherited, 'defer');
-      if (decision.inherited) return write(true, newerRoot, decision.inherited);
-      if (!newerRoot) return write(decision.preserve);
-      if (!decision.archive) return write(decision.preserve, newerRoot);
-      // A direct update carries its own update attestation, not a named seal.
-      // Keep the old signed record for recovery without freezing a fresh draft.
+      if (decision.stagedSuccessor && decision.preserve) return write(true, undefined, decision.inherited, 'defer');
+      if (!decision.stagedSuccessor && decision.inherited) return write(true, newerRoot, decision.inherited);
+      if (!decision.stagedSuccessor && !newerRoot) return write(decision.preserve);
+      if (newerRoot && !decision.archive) return write(decision.preserve, newerRoot);
+      // Only the predecessor's signed record can authorize consuming the named share.
       const subject = contextGraphAssertionUri(contextGraphId, agentAddress, name, subGraphName);
       const archived = this.assertionRecoverySealSubject(contextGraphId, name, agentAddress, subGraphName);
       const active = await preflight(recovery, async () => retirementSeal(this.store, target, root, subject, archived,
         await this.loadAssertionSeals(contextGraphId, name, agentAddress, subGraphName), !!recovery || !!retirementOnly, decision.requireArchive));
+      if (decision.stagedSuccessor) return write(!active || active === 'archived-only', undefined, decision.inherited, 'defer');
       if (!active || active === 'archived-only') {
         if (!active || !stamped) outcome = undefined;
         return recovery || retirementOnly ? undefined : write(true, newerRoot);

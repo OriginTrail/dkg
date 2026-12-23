@@ -190,7 +190,7 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
         });
       }
       await agent._stampQueuedKnowledgeAssetVmPublishedLifecycle(request, result.ual, {
-        ...(inheritedRoots ? { inheritedRoots } : {}),
+        consumeSwmPointer: !preserveDraft, ...(inheritedRoots ? { inheritedRoots } : {}),
         packedKaId: packedKaId ?? seal.reservedKaId ?? result.onChainResult?.kaId ?? result.kaId,
         priorAssertion, ...(newerRoot ? { merkleRoot: newerRoot, retireOvertakenShare: retirement === 'retire' } : {}), preserveDraft,
       });
