@@ -141,6 +141,14 @@ export function retainsInactiveContextGraphBinding(
     ));
 }
 
+/** Hosting a copy under its name does not transfer an existing subscription. */
+export function coexistingMember(
+  destination: Pick<ContextGraphSubscriptionRecord, 'coreHosted' | 'subscribed'>,
+  predecessor: Pick<ContextGraphSubscriptionRecord, 'subscribed'>,
+): boolean {
+  return destination.coreHosted === true && !destination.subscribed && predecessor.subscribed;
+}
+
 /** Identity-only writes cannot retire already admitted wire custody. */
 export function mayAdoptContextGraphWireSubscription(
   next: ContextGraphSubInput,

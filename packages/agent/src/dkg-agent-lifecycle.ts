@@ -16,6 +16,7 @@ import { runExactRecovery } from './exact-recovery-execution.js';
 import { runAdmittedDurableGraph } from './durable-recovery-graph.js';
 import { runSyncSingleFlight, syncSingleFlightKey } from './sync-single-flight.js';
 import { DURABLE_RECOVERY_HARD_TIMEOUT_MS } from './durable-recovery-scheduling.js';
+import type { PersistedNameBinding } from './context-graph-persisted-name-aliases.js';
 import type { ExactKnowledgeAssetSyncOptions, ExactKnowledgeAssetRefreshSyncOptions, DurableSyncOptions, ExactKnowledgeAssetSyncResult, PhysicalDurableSyncResult, AdmittedDurableSyncResult, LegacyDurableContextGraphOptions } from './durable-recovery-types.js';
 export type { DurableSyncOptions, ExactKnowledgeAssetSyncResult } from './durable-recovery-types.js';
 import { registerPublicBulkGraph } from './sync/responder/bulk-graph-stream.js';
@@ -511,7 +512,7 @@ import { runCuratorMetaRefreshFromPeer } from './curator-meta-refresh.js';
 import { ensureCoreHostedDefinition, noteCoreHostedOwnerShare, refreshCoreHostedDefinitionBeforeServing } from './core-hosted-definition.js';
 import { isCanonicalAuthoritativeContextGraphId } from
   './context-graph-binding-state.js';
-import { projectContextGraphSubscriptionWrite, type ContextGraphSubscriptionWriteOptions, type SubscriptionWriteResult } from './context-graph-subscription-writer.js';
+import { projectContextGraphSubscriptionWrite, type ContextGraphSubscriptionWriteOptions, type SubscriptionWriteResult, type SubscriptionCommit } from './context-graph-subscription-writer.js';
 import { projectDormantContextGraphIdentities } from './context-graph-dormant-identity.js';
 import {
   normalizeAgentDid,
@@ -7754,27 +7755,38 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     }
   }
 
-  setContextGraphSubscription(this: DKGAgent,
-    contextGraphId: string,
-    next: ContextGraphSubInput,
-    options?: ContextGraphSubscriptionWriteOptions,
-  ): ContextGraphSub {
+  setContextGraphSubscription(this: DKGAgent, contextGraphId: string, next: ContextGraphSubInput,
+    options?: ContextGraphSubscriptionWriteOptions): ContextGraphSub {
     return this.writeContextGraphSubscription(contextGraphId, next, options).subscription;
   }
 
-  /** Project once, then apply all effects synchronously through their existing owners. */
-  writeContextGraphSubscription(this: DKGAgent,
-    contextGraphId: string, next: ContextGraphSubInput, options?: ContextGraphSubscriptionWriteOptions,
-  ): SubscriptionWriteResult {
+  writeContextGraphSubscription(this: DKGAgent, id: string, next: ContextGraphSubInput,
+    options?: ContextGraphSubscriptionWriteOptions): SubscriptionWriteResult {
+    return this.commitContextGraphSubscription(id, { action: 'ordinary', next, options });
+  }
+
+  protected commitContextGraphSubscription(this: DKGAgent, id: string, write: SubscriptionCommit & { action: 'ordinary' }): SubscriptionWriteResult;
+  protected commitContextGraphSubscription(this: DKGAgent, id: string, write: SubscriptionCommit): SubscriptionWriteResult | undefined;
+  protected commitContextGraphSubscription(this: DKGAgent, contextGraphId: string, write: SubscriptionCommit): SubscriptionWriteResult | undefined {
     const previous = this.subscribedContextGraphs.get(contextGraphId);
-    const wireOnlySubscription = this.resolveWireOnlyContextGraphSubscription(contextGraphId);
-    const plan = projectContextGraphSubscriptionWrite({ contextGraphId, previous, next, wireOnlySubscription,
+    const options = write.action === 'ordinary' ? write.options : { preserveAdmittedWireBinding: true };
+    const replacement = write.action === 'host'
+      ? this.contextGraphBindingState.prepareAuthoritative(contextGraphId, previous, write.hosted.onChainId, 'replacement') : undefined;
+    const plan = projectContextGraphSubscriptionWrite({ contextGraphId, previous, replacement,
+      routeOwner: wireId => {
+        const owner = this.wireIdToLocalCgId.get(wireId);
+        return owner === undefined || owner === contextGraphId ? undefined : this.subscribedContextGraphs.get(owner);
+      }, wireOnlySubscription: this.resolveWireOnlyContextGraphSubscription(contextGraphId),
+      next: write.action === 'ordinary' ? write.next : write.hosted,
+      hostingBlockedBy: write.action === 'ordinary' ? undefined : id => this.contextGraphSubscriptionActivations.isInstalling(id),
       localWireId: this.contextGraphNameCommitment(contextGraphId),
       normalizeWireId: hash => this.contextGraphWireId(hash),
       syncScoped: (this.config.syncContextGraphs ?? []).includes(contextGraphId), options });
-    const { subscription: canonicalNext, adoptedWire, previousWireId, nextWireId, retainsInactiveBinding } = plan;
+    const { subscription: canonicalNext, custody, previousWireId, nextWireId } = plan;
+    if (custody.kind === 'defer') return undefined;
+    const adoptedWire = custody.kind === 'retire' ? custody.predecessor : undefined;
     this.invalidateListContextGraphsCache();
-    if (options?.retireNamePlaceholder === true) this.retireLiveContextGraphNamePlaceholderFor(contextGraphId);
+    if (options?.retireNamePlaceholder && canonicalNext.subscribed) this.retireLiveContextGraphNamePlaceholderFor(contextGraphId);
     if (adoptedWire) {
       // Retire authenticated wire custody before installing the canonical binding.
       this.deleteContextGraphSubscription(adoptedWire.id);
@@ -7783,17 +7795,13 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         `Promoted wire-only Context Graph ${adoptedWire.id.slice(0, 18)}… to local identity "${contextGraphId}"`);
     }
     if (plan.continuesLine) continueContextGraphSubscriptionLine(previous!, canonicalNext);
-    const bindingFacts = this.contextGraphBindingState.applySubscriptionTransition(contextGraphId, previous, canonicalNext, nextWireId);
+    const ordinary = write.action === 'ordinary'
+      ? this.contextGraphBindingState.applySubscriptionTransition(contextGraphId, previous, canonicalNext, nextWireId) : undefined;
+    if (replacement) this.commitAuthoritativeBinding(contextGraphId, replacement);
     if (previousWireId !== nextWireId && this.wireIdToLocalCgId.get(previousWireId) === contextGraphId)
       this.wireIdToLocalCgId.delete(previousWireId);
     this.subscribedContextGraphs.set(contextGraphId, canonicalNext);
-    const wireOwnerId = this.wireIdToLocalCgId.get(nextWireId);
-    const wireOwner = wireOwnerId === undefined ? undefined : this.subscribedContextGraphs.get(wireOwnerId);
-    const preserveWireOwner = options?.deferWireAdoption === true || (
-      (options?.preserveAdmittedWireBinding === true || retainsInactiveBinding)
-      && wireOwnerId !== contextGraphId && (wireOwner?.subscribed === true || wireOwner?.coreHosted === true)
-      && (retainsInactiveBinding || wireOwner.onChainId !== canonicalNext.onChainId));
-    if (!preserveWireOwner) this.wireIdToLocalCgId.set(nextWireId, contextGraphId);
+    if (custody.route === 'claim') this.wireIdToLocalCgId.set(nextWireId, contextGraphId);
     if (plan.requestsNameResolution) this.requestContextGraphNameResolutionFor(contextGraphId);
 
     if (this.contextGraphSubscriptionActivations.updateReadiness(contextGraphId, canonicalNext, options?.rollbackSlotRelease))
@@ -7806,8 +7814,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         previousSubscribed: previous?.subscribed === true, nextSubscribed: canonicalNext.subscribed === true });
     }
     if (plan.reconcilesResponsibility) this.scheduleRfc64CatalogResponsibilityReconciliationV1(contextGraphId);
-    if (bindingFacts.reverseCandidateCleared) this.forceClearVmReconcileStateForContextGraph(contextGraphId);
-    else if (!bindingFacts.admitted) this.clearVmReconcileStateForContextGraph(contextGraphId);
+    if (ordinary?.requiresReverseCursorReset) this.forceClearVmReconcileStateForContextGraph(contextGraphId);
+    else if (ordinary && !ordinary.admitted) this.clearVmReconcileStateForContextGraph(contextGraphId);
 
     const { persistence } = plan;
     if (options?.persist !== false && persistence.action !== 'skip') {
@@ -7823,16 +7831,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     return { subscription: canonicalNext, adoptedWire };
   }
 
-  /**
-   * Find the chain-created hash-only placeholder authenticated by the exact
-   * commitment of a newly learned local id. A hash-shaped cleartext id is not
-   * mistaken for a placeholder: the reverse index must point to the raw wire
-   * key and that row must explicitly claim the same `onChainHash`.
-   */
-  resolveWireOnlyContextGraphSubscription(
-    this: DKGAgent,
-    contextGraphId: string,
-  ): { localId: string; wireId: string; subscription: ContextGraphSub } | null {
+  /** Adopt only an authenticated hash-only placeholder. A hash-shaped cleartext id is distinct. */
+  resolveWireOnlyContextGraphSubscription(this: DKGAgent, contextGraphId: string):
+    { localId: string; wireId: string; subscription: ContextGraphSub } | null {
     const wireId = this.contextGraphNameCommitment(contextGraphId);
     const localId = this.wireIdToLocalCgId.get(wireId);
     if (localId === undefined || localId === contextGraphId || localId !== wireId) {
@@ -8132,7 +8133,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       updateRehydrationStatus?: boolean;
       preserveInactiveIntent?: boolean;
       preserveDormantHosting?: boolean;
-      retiredNamePredecessor?: Pick<ContextGraphSubscriptionRecord, 'id' | 'onChainId' | 'onChainHash' | 'coreHosted'>;
+      retiredNamePredecessor?: PersistedNameBinding;
     },
   ): Promise<void> {
     this.invalidateListContextGraphsCache();
@@ -8606,8 +8607,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       persistMembership: (id) => this.persistLocalNodeMembership(id, 'rehydrated-subscription'),
       persistBinding: (id, subscription, syncScoped, isCurrent) =>
         this.persistContextGraphSubscriptionStrict(id, subscription, syncScoped, isCurrent),
-      commit: (id) => {
-        const { subscription, adoptedWire } = this.writeContextGraphSubscription(id, this.subscribedContextGraphs.get(id)!, {
+      commit: (id, current) => {
+        const { subscription, adoptedWire } = this.writeContextGraphSubscription(id, { ...current }, {
           persist: false, preserveAdmittedWireBinding: true, retireNamePlaceholder: true,
         });
         if (adoptedWire) void this.persistContextGraphSubscription(id, { retiredNamePredecessor: adoptedWire });
@@ -8854,17 +8855,17 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         activationCap: cap,
       });
 
-      // Restore exact saved identity before discovery, independently of every
-      // activation gate (disabled, capped or authority-denied). Inactive rows
-      // cannot admit gossip, sync or RFC-64 authority; installation owns no
-      // subscription, membership or RDF writes. Unbound/invalid rows stay
-      // absent, and the fresh authority gates below still own activation.
-      for (const [id, identity] of projectDormantContextGraphIdentities(rows)) {
+      // Restore saved identity without activating or writing dormant subscriptions.
+      // A literal hash-shaped name only competes for a route if its commitment matches.
+      const identities = projectDormantContextGraphIdentities(rows);
+      for (const [id, identity] of identities) {
         const current = this.subscribedContextGraphs.get(id);
         if (current?.subscribed || current?.coreHosted) continue;
-        this.setContextGraphSubscription(id, identity, {
-          persist: false, preserveAdmittedWireBinding: true,
-        });
+        const wire = identity.onChainHash;
+        const live = wire && this.subscribedContextGraphs.get(wire);
+        const claimant = live && (live.subscribed || live.coreHosted) ? live : wire && identities.get(wire);
+        const deferWireAdoption = !!wire && id !== wire && !!claimant && claimant.onChainHash === wire;
+        this.setContextGraphSubscription(id, identity, { persist: false, preserveAdmittedWireBinding: true, deferWireAdoption });
       }
       if (!this.config.contextGraphSubscriptionRehydrationEnabled) {
         for (const row of rows) this.transitionContextGraphSubscriptionDormancy(row.id, 'rehydrationDisabled');
