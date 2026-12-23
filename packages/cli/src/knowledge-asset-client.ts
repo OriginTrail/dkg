@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { decodePublishPin } from '@origintrail-official/dkg-core';
 import type { PreSignedAuthorAttestationPayload, KnowledgeAssetCreateOptions, KnowledgeAssetCreateResponse, KnowledgeAssetWriteResponse, KnowledgeAssetShareResponse, KnowledgeAssetShareTargetOptions, KnowledgeAssetShareOptions, KnowledgeAssetShareAsyncOptions, KnowledgeAssetPublishAsyncResponse, KnowledgeAssetShareJobState, KnowledgeAssetShareJobView, AssertionCreateResponse, KnowledgeAssetPublishAuthorSelection } from './knowledge-asset-client-types.js';
 export type { PreSignedAuthorAttestationPayload, KnowledgeAssetCreateOptions, KnowledgeAssetCreateResponse, KnowledgeAssetWriteResponse, KnowledgeAssetShareResponse, KnowledgeAssetShareTargetOptions, KnowledgeAssetShareOptions, KnowledgeAssetShareAsyncOptions, KnowledgeAssetLifecycleError, KnowledgeAssetPublishAsyncResponse, KnowledgeAssetShareJobState, KnowledgeAssetShareJobView, AssertionCreateResponse, KnowledgeAssetPublishAuthorSelection } from './knowledge-asset-client-types.js';
 import { readFile } from 'node:fs/promises';
@@ -128,6 +129,9 @@ export class KnowledgeAssetClient {
     name: string,
     options?: KnowledgeAssetCreateOptions,
   ): Promise<KnowledgeAssetCreateResponse> {
+    if (decodePublishPin(options) !== undefined || (typeof options?.alsoPublishVm === 'object' && decodePublishPin(options.alsoPublishVm ?? undefined) !== undefined)) {
+      throw new Error('expectedAuthorDigest requires standalone synchronous VM publish');
+    }
     assertExclusiveAuthorFields(options ?? {});
     assertCreateFinalizeFieldsHaveQuads(options ?? {});
     const payload: Record<string, unknown> = { contextGraphId, name, ...options };
@@ -275,16 +279,19 @@ export class KnowledgeAssetClient {
     contextGraphId: string,
     name: string,
     options?: KnowledgeAssetPublishAuthorSelection
-      & KnowledgeAssetFinalizedPublishOptions,
+      & KnowledgeAssetFinalizedPublishOptions & import('@origintrail-official/dkg-agent').FinalizedPublishPin,
   ): Promise<KnowledgeAssetPublishResponse> {
-    // GH#1786 — `selectedAuthorAgentAddress` is destructured out alongside
-    // `subGraphName` for two reasons: the daemon reads it at the TOP level of the
-    // body, and `finalizedPublishOptionsPayload` throws on any key outside its
-    // allowlist, so leaving it in would break every publish that supplies it.
-    const { subGraphName, selectedAuthorAgentAddress, ...finalizedOptions } = options ?? {};
+    const pin = decodePublishPin(options);
+    const { subGraphName, selectedAuthorAgentAddress, expectedAuthorDigest: _digest, expectedShareOperationId: _share, ...finalizedOptions } = options ?? {};
+    if (pin === null) {
+      throw new TypeError('expectedAuthorDigest and expectedShareOperationId must be supplied together.');
+    }
     const publishOptions = finalizedPublishOptionsPayload(finalizedOptions);
-    return this.transport.post(`/api/knowledge-assets/${encodeURIComponent(name)}/vm/publish`, {
+    // Old daemons ignore unknown JSON fields. Never let a pinned call reach their ordinary publish handler.
+    const verb = pin ? 'publish-pinned' : 'publish';
+    return this.transport.post(`/api/knowledge-assets/${encodeURIComponent(name)}/vm/${verb}`, {
       contextGraphId,
+      ...pin,
       ...(subGraphName ? { subGraphName } : {}),
       // Presence, NOT truthiness: an explicitly empty/malformed selector must reach
       // the daemon so it is rejected 400, rather than being silently omitted here and
@@ -300,6 +307,9 @@ export class KnowledgeAssetClient {
     options?: KnowledgeAssetPublishAuthorSelection
       & KnowledgeAssetFinalizedPublishOptions,
   ): Promise<KnowledgeAssetPublishAsyncResponse> {
+    if (decodePublishPin(options) !== undefined) {
+      throw new Error('expectedAuthorDigest requires standalone synchronous VM publish');
+    }
     const { subGraphName, selectedAuthorAgentAddress, ...finalizedOptions } = options ?? {};
     const publishOptions = finalizedPublishOptionsPayload(finalizedOptions);
     return this.transport.post(`/api/knowledge-assets/${encodeURIComponent(name)}/vm/publish-async`, {

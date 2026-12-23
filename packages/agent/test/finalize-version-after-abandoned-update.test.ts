@@ -16,7 +16,7 @@ import {
   MemoryLayer,
   TypedEventBus,
   assertionLifecycleUri,
-  buildAuthorAttestationTypedData,
+  buildAuthorAttestationTypedData, parseAssertionSealQuads,
   contextGraphDataUri,
   contextGraphMetaUri,
   contextGraphSubGraphUri,
@@ -27,6 +27,7 @@ import {
 import { GraphManager, OxigraphStore, PrivateContentStore, type Quad } from '@origintrail-official/dkg-storage';
 import { DKGPublisher, computeFlatKCRootV10, computeStructuredKCRootV10, computePrivateRootV10, assertionLifecycleWriteLockKey, readAssertionLifecycleCandidates } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
+import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { DKGAgent } from '../src/dkg-agent.js';
 import { applyPublishedNamedKaVmLifecycle } from '../src/named-ka-vm-lifecycle.js';
 import { makeTestKaNumberAllocator } from './_helpers/ka-allocator.js';
@@ -244,15 +245,69 @@ describe('GH#2958 finalize numbers a draft of a published KA from the confirmed 
       schemeVersion: AUTHOR_SCHEME_VERSION_V1,
     });
     const signature = await signTypedData(typedData);
-    const sealC = await agent.assertion.finalize(CG, NAME, {
-      preSignedAuthorAttestation: {
-        address: AUTHOR,
-        reservedKaId: sealA.reservedKaId,
-        expectedMerkleRoot: merkleRoot,
-        signature,
-        schemeVersion: AUTHOR_SCHEME_VERSION_V1,
-      },
-    }) as Seal;
+    const preSignedAuthorAttestation = {
+      address: AUTHOR, reservedKaId: sealA.reservedKaId, expectedMerkleRoot: merkleRoot,
+      signature, schemeVersion: AUTHOR_SCHEME_VERSION_V1,
+    };
+    const mutable = { ...preSignedAuthorAttestation, expectedMerkleRoot: new Uint8Array(merkleRoot),
+      signature: { r: new Uint8Array(signature.r), vs: new Uint8Array(signature.vs) } };
+    const selection = { subGraphName: undefined as string | undefined, preSignedAuthorAttestation: mutable };
+    const sealing = agent.assertion.finalize(CG, NAME, selection);
+    // Lane resolution crosses an await before the seal write.
+    selection.subGraphName = 'other';
+    mutable.expectedMerkleRoot.fill(0);
+    mutable.signature.r.fill(0);
+    mutable.signature.vs.fill(0);
+    const sealC = await sealing;
+    expect(ethers.hexlify(sealC.merkleRoot)).toBe(ethers.hexlify(merkleRoot));
+    const persistedSignature = async () => {
+      const subject = sealC.assertionUri;
+      const rows = await agent.store.query(`CONSTRUCT { <${subject}> ?p ?o } WHERE {
+        GRAPH <${contextGraphMetaUri(CG)}> { <${subject}> ?p ?o }
+      }`);
+      const saved = rows.type === 'quads' && parseAssertionSealQuads(rows.quads, subject);
+      if (!saved) throw new Error('Expected an active signed seal');
+      return [ethers.hexlify(saved.authorAttestationR), ethers.hexlify(saved.authorAttestationVS)];
+    };
+    const expectedSignature = [ethers.hexlify(signature.r), ethers.hexlify(signature.vs)];
+    expect(await persistedSignature()).toEqual(expectedSignature);
+    const retry = await agent.assertion.finalize(CG, NAME, { preSignedAuthorAttestation });
+    expect(retry.eip712Digest).toMatch(/^0x[0-9a-f]{64}$/);
+    expect(retry.eip712Digest).toBe(sealC.eip712Digest);
+    const bytes = secp256k1.sign(ethers.getBytes(retry.eip712Digest), ethers.getBytes(WALLET.privateKey), {
+      format: 'recovered', prehash: false, extraEntropy: true,
+    });
+    const vs = bytes.slice(33);
+    vs[0] = vs[0]! | (bytes[0]! << 7);
+    const alternate = { r: bytes.slice(1, 33), vs };
+    expect(alternate.r).not.toEqual(signature.r);
+    const resigned = await agent.assertion.finalize(CG, NAME, {
+      preSignedAuthorAttestation: { ...preSignedAuthorAttestation, signature: alternate },
+    });
+    expect(resigned.eip712Digest).toBe(sealC.eip712Digest);
+    expect(await persistedSignature()).toEqual(expectedSignature);
+    const contract = vi.spyOn(agent.chain, 'hasContractCode').mockResolvedValue(true);
+    try {
+      await expect(agent.assertion.finalize(CG, NAME, {
+        preSignedAuthorAttestation: { ...preSignedAuthorAttestation, signature: alternate },
+      })).rejects.toThrow(/does not match existing seal/);
+      expect(contract).toHaveBeenCalled();
+      const original = await agent.assertion.finalize(CG, NAME, { preSignedAuthorAttestation });
+      expect(original.eip712Digest).toBe(sealC.eip712Digest);
+      expect(await persistedSignature()).toEqual(expectedSignature);
+    } finally { contract.mockRestore(); }
+    for (const change of [
+      { reservedKaId: sealA.reservedKaId + 1n },
+      { signature: { ...signature, r: new Uint8Array(32) } },
+      { signature: { ...signature, vs: new Uint8Array(32) } },
+      { expectedMerkleRoot: undefined, signature: await signTypedData({
+        ...typedData, message: { ...typedData.message, merkleRoot: '0x' + 'aa'.repeat(32) },
+      }) },
+    ]) {
+      await expect(agent.assertion.finalize(CG, NAME, {
+        preSignedAuthorAttestation: { ...preSignedAuthorAttestation, ...change },
+      })).rejects.toThrow(/does not match existing seal/);
+    }
     expect(sealC.assertionVersion).toBe('2');
   });
 
@@ -557,6 +612,19 @@ describe('conditional finalization of an existing shared asset', () => {
     expect(sources).not.toContain('agent.assertionFinalize.lifecycleScope');
     expect(sources).not.toContain('agent.assertionFinalize.existingKaId');
     expect(sources).not.toContain('agent.assertionFinalize.reservedUal');
+  });
+
+  it('keeps nested finalize preconditions fixed while resolving the author', async () => {
+    const { agent, guard, before, history } = await workingCopy();
+    const original = guard.expectedTarget.publicTripleCount;
+    guard.expectedTarget.publicTripleCount++;
+    const invalid = finalize(agent, undefined, { guard });
+    guard.expectedTarget.publicTripleCount = original;
+    await expect(invalid).rejects.toMatchObject({ code: 'FINALIZE_PRECONDITION_FAILED' });
+    expect(await history()).toEqual(before);
+    const valid = finalize(agent, undefined, { guard });
+    guard.expectedPredecessor.swmAssertionRoot = '0x' + '00'.repeat(32);
+    await expect(valid).resolves.toMatchObject({ guardedOutcome: 'sealed' });
   });
 
   it('uses the latest retained promotion event when the lifecycle has no operation field', async () => {

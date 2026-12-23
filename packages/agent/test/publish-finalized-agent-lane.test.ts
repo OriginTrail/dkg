@@ -1,7 +1,9 @@
 import { confirmedPublicationCatalogConfigV1 } from './support/confirmed-publication-harness.js';
-import { describe, expect, it } from 'vitest';
+import { ethers } from 'ethers';
+import * as publisherApi from '@origintrail-official/dkg-publisher';
+import { describe, expect, it, vi } from 'vitest';
 import {
-  buildAssertionSealQuads,
+  ASSERTION_SEAL_PREDICATES, buildAssertionSealQuads, buildAuthorAttestationTypedData,
   contextGraphAssertionUri,
   contextGraphSharedMemoryUri,
   assertionLifecycleUri,
@@ -14,6 +16,7 @@ import {
   VM_CURRENT_ASSERTION_PRED,
   computeFlatKCRootV10,
 } from '@origintrail-official/dkg-publisher';
+import { resolveSignedFinalizeAuthor } from '../src/assertion-finalize-lifecycle.js';
 import { DKGAgent } from '../src/dkg-agent.js';
 import {
   namedSharedMemoryScopeForFinalizedLifecycle,
@@ -27,7 +30,21 @@ const CG = `${DEFAULT_AGENT}/publish-agent-lane`;
 const NAME = 'asset';
 const AGENT_B = `0x${'22'.repeat(20)}`;
 const ROOT = 'urn:test:agent-b-root';
+const DEPLOYMENT = `0x${'cc'.repeat(20)}`;
 const RESERVED_KA_ID = (BigInt(AGENT_B) << 96n) | 1n;
+function stubHead(agent: any) {
+  Object.defineProperty(agent, 'assertion', { configurable: true, value: {
+    history: async () => ({ events: [{ type: 'promoted', shareOperationId: 'share-1' }] }),
+  } });
+  agent.publisher.withPinnedAssertionPublish = (...args: any[]) => args[5](() =>
+    agent.publisher.clearSwmShareComplete(...args.slice(0, 4)));
+  const spy = vi.spyOn(publisherApi, 'resolveKnowledgeAssetWorkspaceHead');
+  spy.mockReset();
+  const head = { assertionVersion: '1', shareOperationId: 'share-2', publisherPeerId: 'test-peer',
+    access: { kind: 'persisted', accessPolicy: 'public', allowedPeers: [] },
+    operationAliases: [{ shareOperationId: 'share-2' }, { shareOperationId: 'share-1' }] } as publisherApi.KnowledgeAssetWorkspaceHead;
+  return spy.mockResolvedValueOnce(head).mockResolvedValueOnce(head);
+}
 const KA_UAL = `did:dkg:hardhat:31337/${AGENT_B}/1`;
 const PUBLIC_QUAD: Quad = {
   subject: ROOT,
@@ -40,21 +57,22 @@ const MERKLE = computeFlatKCRootV10([PUBLIC_QUAD], []);
 function buildGraphSeal(
   assertionUri: string,
   reservedKaId: bigint = RESERVED_KA_ID,
+  authorAddress = AGENT_B, kaUal = KA_UAL,
 ): Quad[] {
   return buildAssertionSealQuads({
     assertionUri,
     metaGraph: contextGraphMetaUri(CG),
     merkleRoot: MERKLE,
-    authorAddress: AGENT_B,
+    authorAddress,
     authorAttestationR: new Uint8Array(32).fill(1),
     authorAttestationVS: new Uint8Array(32).fill(2),
     authorSchemeVersion: 1,
     chainId: 31337n,
-    kav10Address: AGENT_B,
+    kav10Address: DEPLOYMENT,
     reservedKaId,
     finalizedAtIso: '2026-01-01T00:00:00.000Z',
     contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
-    kaUal: KA_UAL,
+    kaUal,
     assertionVersion: 1,
     publicTripleCount: 1,
     privateTripleCount: 0,
@@ -164,18 +182,49 @@ describe('DKGAgent publishFromFinalizedAssertion agent lane', () => {
     // sole author AGENT_B — covered by publish-foreign-author-resolution.test.ts.)
     await expect(agent.publishFromFinalizedAssertion(CG, 'no-such-name')).rejects.toThrow(/is not finalized/);
 
+    const deploymentReads: string[] = [];
+    agent.chain.getEvmChainId = async () => { deploymentReads.push('chain'); return 31337n; };
+    agent.chain.getKnowledgeAssetsLifecycleAddress = async () => { deploymentReads.push('contract'); return DEPLOYMENT; };
+    const signed = (merkleRoot: Uint8Array, kav10Address = DEPLOYMENT) => {
+      const data = buildAuthorAttestationTypedData({
+        chainId: 31337n, kav10Address, merkleRoot, authorAddress: AGENT_B,
+        reservedKaId: RESERVED_KA_ID, schemeVersion: 1,
+      });
+      return ethers.TypedDataEncoder.hash(data.domain, data.types, data.message);
+    };
+    await expect(agent.publishFromFinalizedAssertion(CG, NAME, {
+      agentAddress: AGENT_B, expectedAuthorDigest: undefined,
+    })).rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE' });
+    await expect(agent.publishFromFinalizedAssertion(CG, NAME, {
+      agentAddress: AGENT_B, expectedShareOperationId: 'share-1', expectedAuthorDigest: signed(MERKLE, AGENT_B),
+    })).rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE' });
+    await expect(agent.publishFromFinalizedAssertion(CG, NAME, {
+      agentAddress: AGENT_B, expectedShareOperationId: 'share-1', expectedAuthorDigest: signed(new Uint8Array(32).fill(23)),
+    })).rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE', message: expect.stringContaining('Signed author digest changed') });
+    expect(publishCalls).toHaveLength(0);
+    expect(markerCalls).toHaveLength(0);
+    expect(deploymentReads).toEqual([]);
+    stubHead(agent);
+    const verify = vi.fn(async () => {});
+    agent.publisher.stageKnowledgeAssetSharedWorkingMemoryV1 = verify;
+    const observe = vi.spyOn(agent, 'observeRfc64ConfirmedVmV1');
     const result = await agent.publishFromFinalizedAssertion(CG, NAME, {
-      agentAddress: AGENT_B,
+      agentAddress: AGENT_B, expectedShareOperationId: 'share-1', expectedAuthorDigest: signed(MERKLE),
       clearSharedMemoryAfter: true,
     });
 
+    expect(verify).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      contextGraphId: CG, shareOperationId: 'share-1', reuseExistingOperation: 'verify-only',
+    }));
+    expect(observe).toHaveBeenCalledWith(expect.objectContaining({ shareOperationId: 'share-1' }));
+    expect(deploymentReads).toEqual(['chain', 'contract']);
     expect(result.assertionUri).toBe(assertionUri);
-    expect(markerCalls).toEqual([{
+    expect(markerCalls).toEqual(Array(2).fill({
       contextGraphId: CG,
       name: NAME,
       agentAddress: AGENT_B,
       subGraphName: undefined,
-    }]);
+    }));
     expect(publishCalls).toHaveLength(1);
     expect(publishCalls[0]).toMatchObject({
       contextGraphId: CG,
@@ -291,7 +340,7 @@ describe('DKGAgent publishFromFinalizedAssertion agent lane', () => {
     expect(legacy).toMatchObject({ type: 'boolean', value: true });
   });
 
-  it('cleans only the finalized named lifecycle after a confirmed update', async () => {
+  it.each([true, false])('cleans only the finalized named lifecycle after a confirmed update, stamped seal %s', async stamped => {
     const store = new OxigraphStore();
     const assertionUri = contextGraphAssertionUri(CG, AGENT_B, NAME);
     const metaGraph = contextGraphMetaUri(CG);
@@ -305,7 +354,7 @@ describe('DKGAgent publishFromFinalizedAssertion agent lane', () => {
       graph: swmGraph,
     };
     await store.insert([
-      ...buildGraphSeal(assertionUri),
+      ...buildGraphSeal(assertionUri).filter(row => stamped || row.predicate !== ASSERTION_SEAL_PREDICATES.RESERVED_KA_ID),
       { subject: lifecycleUri, predicate: VM_CURRENT_ASSERTION_PRED, object: '"prior"', graph: metaGraph },
       { subject: lifecycleUri, predicate: KA_ID_PRED, object: '"1"', graph: metaGraph },
       { ...PUBLIC_QUAD, graph: namedGraph },
@@ -347,7 +396,22 @@ describe('DKGAgent publishFromFinalizedAssertion agent lane', () => {
       };
     };
 
-    const result = await agent.publishFromFinalizedAssertion(CG, NAME, { agentAddress: AGENT_B });
+    if (!stamped) agent.config = { ...agent.config, rfc64CatalogActivation: { enabled: false } };
+    const typed = buildAuthorAttestationTypedData({ chainId: 31337n, kav10Address: DEPLOYMENT,
+      merkleRoot: MERKLE, authorAddress: AGENT_B, reservedKaId: RESERVED_KA_ID, schemeVersion: 1 });
+    const expectedAuthorDigest = ethers.TypedDataEncoder.hash(typed.domain, typed.types, typed.message);
+    await expect(agent.publishFromFinalizedAssertion(CG, NAME, { agentAddress: AGENT_B, expectedShareOperationId: 'share-1', expectedAuthorDigest: ethers.ZeroHash }))
+      .rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE' });
+    expect(updateCalls).toHaveLength(0);
+    stubHead(agent);
+    await expect(agent.publishFromFinalizedAssertion(CG, NAME, {
+      agentAddress: AGENT_B, expectedShareOperationId: 'old-mint', expectedAuthorDigest,
+    })).rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE' });
+    expect(updateCalls).toHaveLength(0);
+    stubHead(agent);
+    const result = await agent.publishFromFinalizedAssertion(CG, NAME, {
+      agentAddress: AGENT_B, expectedShareOperationId: 'share-1', expectedAuthorDigest,
+    });
 
     expect(result.status).toBe('confirmed');
     expect(updateCalls).toHaveLength(1);
@@ -409,4 +473,93 @@ describe('DKGAgent publishFromFinalizedAssertion agent lane', () => {
     expect(swmLoads).toBe(0);
     expect(publishes).toBe(0);
   });
+});
+
+it.each([undefined, 'notes'])('resolves only the signed reservation in the exact scope %s', async subGraphName => {
+  const store = new OxigraphStore();
+  const upper = '0x' + 'AB'.repeat(20);
+  const address = upper.toLowerCase();
+  const reservedKaId = (BigInt(address) << 96n) | 7n;
+  const seed = async (author: string, number = 7) => {
+    const subject = assertionLifecycleUri(CG, author, NAME, subGraphName);
+    const graph = contextGraphMetaUri(CG);
+    await store.insert([
+      { subject, graph, predicate: KA_ID_PRED, object: `"${number}"^^<http://www.w3.org/2001/XMLSchema#integer>` },
+      { subject, graph, predicate: 'http://dkg.io/ontology/assertionName', object: JSON.stringify(NAME) },
+    ]);
+  };
+  const select = (slot: bigint, agentAddress?: string) => resolveSignedFinalizeAuthor(store, CG, NAME, DEFAULT_AGENT, {
+    subGraphName, agentAddress, preSignedAuthorAttestation: { address, reservedKaId: slot,
+      signature: { r: new Uint8Array(32), vs: new Uint8Array(32) } },
+  });
+  expect(await select(reservedKaId)).toBe(DEFAULT_AGENT);
+  const graph = contextGraphMetaUri(CG);
+  const subject = assertionLifecycleUri(CG, address, NAME, subGraphName);
+  const marker = { subject, graph, predicate: 'http://dkg.io/ontology/assertionName', object: JSON.stringify(NAME) };
+  await store.insert([marker]);
+  expect(await select(reservedKaId, address)).toBe(address);
+  const invalid = { subject, graph, predicate: KA_ID_PRED, object: '"invalid"' };
+  await store.insert([invalid]);
+  await expect(select(reservedKaId, address)).rejects.toMatchObject({ code: 'KA_WM_LIFECYCLE_CORRUPT' });
+  await store.delete([invalid, marker]);
+  await seed(upper);
+  expect(await select(reservedKaId)).toBe(upper);
+  expect(await select(reservedKaId + 1n)).toBe(DEFAULT_AGENT);
+  expect(await select(reservedKaId, DEFAULT_AGENT)).toBe(DEFAULT_AGENT);
+  expect(await select(reservedKaId, address)).toBe(upper);
+  const state = 'http://dkg.io/ontology/state';
+  const open = { subject: assertionLifecycleUri(CG, DEFAULT_AGENT, NAME, subGraphName), graph, predicate: state, object: '"created"' };
+  const discarded = { ...open, subject: assertionLifecycleUri(CG, upper, NAME, subGraphName), object: '"discarded"' };
+  await store.insert([open, discarded]);
+  expect(await select(reservedKaId)).toBe(DEFAULT_AGENT);
+  await store.delete([discarded]);
+  await store.insert([{ ...discarded, object: '"finalized"' }]);
+  expect(await select(reservedKaId)).toBe(upper);
+  await seed(address, 8);
+  expect(await select(reservedKaId, upper)).toBe(upper);
+  expect(await select(reservedKaId + 1n, address)).toBe(address);
+  expect(await select(reservedKaId)).toBe(upper);
+  expect(await select(reservedKaId + 1n)).toBe(address);
+  await store.deleteByPattern({ graph, subject, predicate: KA_ID_PRED });
+  await seed(address);
+  await expect(select(reservedKaId, upper)).rejects.toMatchObject({ code: 'KA_WM_LIFECYCLE_CORRUPT' });
+  await expect(select(reservedKaId)).rejects.toMatchObject({ code: 'KA_WM_LIFECYCLE_CORRUPT' });
+});
+
+it.each(['sole', 'distinct', 'duplicate'])('checks only the pinned wallet reservation with %s historical slots', async mode => {
+  const address = '0x' + 'ab'.repeat(20);
+  const stored = '0x' + 'AB'.repeat(20);
+  const graph = contextGraphMetaUri(CG);
+  const reservedKaId = (BigInt(address) << 96n) | 7n;
+  const store = new OxigraphStore();
+  const seed = (author: string, number: number) => {
+    const subject = assertionLifecycleUri(CG, author, NAME);
+    return store.insert([
+      { graph, subject, predicate: KA_ID_PRED, object: `"${number}"^^<http://www.w3.org/2001/XMLSchema#integer>` },
+      { graph, subject, predicate: 'http://dkg.io/ontology/assertionName', object: JSON.stringify(NAME) },
+    ]);
+  };
+  try {
+    await seed(stored, 7);
+    if (mode !== 'sole') await seed(address, mode === 'distinct' ? 8 : 7);
+    await store.insert(buildGraphSeal(contextGraphAssertionUri(CG, stored, NAME), reservedKaId, address,
+      `did:dkg:hardhat:31337/${address}/7`));
+    const typed = buildAuthorAttestationTypedData({ chainId: 31337n, kav10Address: DEPLOYMENT, merkleRoot: MERKLE,
+      authorAddress: address, reservedKaId, schemeVersion: 1 });
+    const expectedAuthorDigest = ethers.TypedDataEncoder.hash(typed.domain, typed.types, typed.message);
+    const agent = Object.create(DKGAgent.prototype) as any;
+    const marker = vi.fn().mockResolvedValue(false);
+    Object.assign(agent, { store, config: confirmedPublicationCatalogConfigV1(), chain: {},
+      publisher: { hasSwmShareComplete: marker }, log: makeLog() });
+    const pending = agent.publishFromFinalizedAssertion(CG, NAME, {
+      agentAddress: address, expectedShareOperationId: 'share-1', expectedAuthorDigest,
+    });
+    if (mode === 'duplicate') {
+      await expect(pending).rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE' });
+      expect(marker).not.toHaveBeenCalled();
+    } else {
+      await expect(pending).rejects.toThrow(/not a complete full share/);
+      expect(marker).toHaveBeenCalledWith(CG, NAME, stored, undefined);
+    }
+  } finally { await store.close(); }
 });

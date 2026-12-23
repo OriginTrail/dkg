@@ -1,3 +1,5 @@
+import { swmKaWriteLockKey, withSwmPublishStepLock } from '../src/keyed-lock.js';
+import { createWriteAheadHook } from '../src/publisher-write-ahead.js';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import {
   GraphManager,
@@ -7,7 +9,7 @@ import {
   type Quad,
 } from '@origintrail-official/dkg-storage';
 import {
-  DKG_GOSSIP_MAX_MESSAGE_BYTES,
+  DKG_GOSSIP_MAX_MESSAGE_BYTES, createOperationContext,
   TypedEventBus,
   generateEd25519Keypair,
   contextGraphAssertionUri,
@@ -220,6 +222,142 @@ describe('Working Memory Assertion Lifecycle', () => {
   beforeEach(async () => {
     store = new OxigraphStore();
     publisher = await createPublisher();
+  });
+
+  it('rejects a same-asset write awaited by the write-ahead phase before broadcast', async () => {
+    await publisher.assertionCreate(CG_ID, ASSERTION_NAME, AGENT);
+    const durable = vi.fn();
+    const broadcast = vi.fn();
+    const submit = publisher.withPinnedAssertionPublish(CG_ID, ASSERTION_NAME, AGENT, undefined, 'urn:asset:7', async () => {
+      const hook = createWriteAheadHook({
+        operationKind: 'create', onBeforeBroadcast: durable,
+        onPhase: async (phase, status) => {
+          if (phase === 'chain:writeahead' && status === 'start') {
+            await Promise.resolve();
+            await publisher.assertionDiscard(CG_ID, ASSERTION_NAME, AGENT);
+          }
+        },
+      });
+      await hook.emitWriteAheadStart({ txHash: '0x' + 'ab'.repeat(32) });
+      broadcast();
+    });
+    await expect(submit).rejects.toMatchObject({ code: 'PUBLISH_CALLBACK_LOCK_CONFLICT' });
+    expect(durable).not.toHaveBeenCalled();
+    expect(broadcast).not.toHaveBeenCalled();
+    await publisher.assertionDiscard(CG_ID, ASSERTION_NAME, AGENT);
+  });
+
+  it('rejects write-ahead callbacks that would wait on each other across two pinned assets', async () => {
+    const names = ['asset-a', 'asset-b'];
+    for (const name of names) await publisher.assertionCreate(CG_ID, name, AGENT);
+    let release!: () => void;
+    const ready = new Promise<void>(resolve => { release = resolve; });
+    let count = 0;
+    const durable = vi.fn();
+    const broadcast = vi.fn();
+    const submit = (name: string, other: string) => publisher.withPinnedAssertionPublish(
+      CG_ID, name, AGENT, undefined, 'urn:asset:' + name, async () => {
+        const hook = createWriteAheadHook({
+          operationKind: 'create', onBeforeBroadcast: durable,
+          onPhase: async (phase, status) => {
+            if (phase !== 'chain:writeahead' || status !== 'start') return;
+            if (++count === 2) release();
+            await ready;
+            await publisher.assertionDiscard(CG_ID, other, AGENT);
+          },
+        });
+        await hook.emitWriteAheadStart({ txHash: '0x' + 'ab'.repeat(32) });
+        broadcast();
+      });
+    const results = await Promise.allSettled([submit('asset-a', 'asset-b'), submit('asset-b', 'asset-a')]);
+    expect(results).toEqual(names.map(() => ({
+      status: 'rejected', reason: expect.objectContaining({ code: 'PUBLISH_CALLBACK_LOCK_CONFLICT' }),
+    })));
+    expect(durable).not.toHaveBeenCalled();
+    expect(broadcast).not.toHaveBeenCalled();
+    for (const name of names) await publisher.assertionDiscard(CG_ID, name, AGENT);
+  }, 8000);
+
+  it('drains the admitted local ACK after submission returns before graph-wide cleanup', async () => {
+    const graph = new GraphManager(store).sharedMemoryUri(CG_ID, 'sales');
+    const locks = Reflect.get(publisher, 'writeLocks') as Map<string, Promise<void>>;
+    const key = swmKaWriteLockKey(CG_ID, 'sales', 'urn:asset:7');
+    let release!: () => void, submitted!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const returned = new Promise<void>(resolve => { submitted = resolve; });
+    const order: string[] = [];
+    let write!: Promise<void>;
+    const pin = publisher.withPinnedAssertionPublish(CG_ID, ASSERTION_NAME, AGENT, 'sales', 'urn:asset:7', async (_, owner) => {
+      write = withSwmPublishStepLock(locks, key, owner, async () => {
+        await gate;
+        await store.insert([{ graph, subject: 'urn:pinned', predicate: 'urn:title', object: '"late"' }]);
+        order.push('ack');
+      });
+      submitted();
+    });
+    await returned;
+    await new Promise(resolve => setImmediate(resolve));
+    const clear = publisher.clearRemainingSharedMemory(CG_ID, 'sales', createOperationContext('publishFromSWM'))
+      .then(() => order.push('cleared'));
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      expect(order).toEqual([]);
+    } finally { release(); }
+    await Promise.all([write, pin, clear]);
+    expect(order).toEqual(['ack', 'cleared']);
+    expect(await store.countQuads(graph)).toBe(0);
+  });
+
+  it('defers graph-wide SWM cleanup until the pinned ACK and submission complete', async () => {
+    const graph = new GraphManager(store).sharedMemoryUri(CG_ID, 'sales');
+    await store.insert([{ graph, subject: 'urn:pinned', predicate: 'urn:title', object: '"offer"' }]);
+    const clear = (scope: string) => publisher.clearRemainingSharedMemory(CG_ID, scope, createOperationContext('publishFromSWM'));
+    let release!: () => void, admitted!: () => void;
+    const ack = new Promise<void>(resolve => { release = resolve; });
+    const waiting = new Promise<void>(resolve => { admitted = resolve; });
+    const order: string[] = [];
+    const pin = publisher.withPinnedAssertionPublish(CG_ID, ASSERTION_NAME, AGENT, 'sales', 'urn:asset:7', async () => {
+      admitted();
+      await ack;
+      expect(await store.countQuads(graph)).toBe(1);
+      order.push('submitted');
+    });
+    await waiting;
+    const cleanup = clear('sales').then(() => order.push('cleared'));
+    const second = publisher.withPinnedAssertionPublish(CG_ID, 'second', AGENT, 'sales', 'urn:asset:8', async () => {
+      expect(await store.countQuads(graph)).toBe(0);
+      order.push('second');
+    });
+    try {
+      await clear('other');
+      expect(order).toEqual([]);
+      expect(await store.countQuads(graph)).toBe(1);
+    } finally { release(); }
+    await Promise.all([pin, cleanup, second]);
+    expect(order).toEqual(['submitted', 'cleared', 'second']);
+    expect(await store.countQuads(graph)).toBe(0);
+  });
+
+  it('preserves the marker on failed pinned submit and serializes consumption before a later promotion', async () => {
+    const key = [CG_ID, ASSERTION_NAME, AGENT, 'sales'] as const;
+    await publisher.markSwmShareComplete(...key);
+    await publisher.markSwmShareComplete(CG_ID, ASSERTION_NAME, AGENT);
+    await expect(publisher.withPinnedAssertionPublish(...key, 'urn:asset:7', async () => {
+      throw new Error('submission failed');
+    })).rejects.toThrow('submission failed');
+    expect(await publisher.hasSwmShareComplete(...key)).toBe(true);
+
+    let next!: Promise<void>;
+    const receipt = await publisher.withPinnedAssertionPublish(...key, 'urn:asset:7', async consume => {
+      next = publisher.markSwmShareComplete(...key);
+      await consume();
+      expect(await publisher.hasSwmShareComplete(...key)).toBe(false);
+      expect(await publisher.hasSwmShareComplete(CG_ID, ASSERTION_NAME, AGENT)).toBe(true);
+      return 'confirmed';
+    });
+    expect(receipt).toBe('confirmed');
+    await next;
+    expect(await publisher.hasSwmShareComplete(...key)).toBe(true);
   });
 
   it('uses one canonical write-lock domain per store', async () => {

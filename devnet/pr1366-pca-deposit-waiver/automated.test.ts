@@ -44,12 +44,15 @@
  *
  * Preconditions: ./scripts/devnet.sh start 6
  */
+import { findReceiptEvent } from '../_bootstrap/contracts.js';
+import { createdContextGraphId, registrationDepositMarkers } from './waiver-receipts.js';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { ethers } from 'ethers';
 import {
   detectDevnet,
   ensureAllIdentities,
   createFreshPca,
+  bindTrackedContract,
   contractAt,
   nextNonce,
   type DevnetState,
@@ -61,39 +64,9 @@ import {
 const HUB_OWNER_PK =
   '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80';
 
-const WAIVER_ABI = [
-  'function tryConsumeWaiver(uint256 accountId, address creator, uint96 deposit) returns (bool)',
-  'function waivedCgCount(uint256 accountId) view returns (uint256)',
-  'event RegistrationDepositWaived(uint256 indexed accountId, address indexed creator, uint256 newWaivedCount, uint256 quota)',
-];
 
-const PARAMS_ABI = [
-  'function contextGraphRegistrationDeposit() view returns (uint96)',
-  'function minPcaCommitmentForCgWaiver() view returns (uint96)',
-  'function setContextGraphRegistrationDeposit(uint96 amount)',
-];
 
-const CG_ABI = [
-  'function createContextGraph(address[] participantAgents, uint256 metadataBatchId, uint8 accessPolicy, uint8 publishPolicy, address publishAuthority, uint256 publishAuthorityAccountId, bytes32 nameHash) returns (uint256)',
-  'function contextGraphStorage() view returns (address)',
-  'event ContextGraphRegistrationDepositWaived(uint256 indexed contextGraphId, uint256 indexed accountId, address indexed creator)',
-  'event ContextGraphRegistrationDeposited(uint256 indexed contextGraphId, address indexed payer, uint96 amount)',
-];
 
-const CG_STORAGE_ABI = [
-  'event ContextGraphCreated(uint256 indexed contextGraphId, address indexed owner, bytes32 indexed nameHash, address[] participantAgents, uint256 metadataBatchId, uint8 accessPolicy, uint8 publishPolicy, address publishAuthority, uint256 publishAuthorityAccountId)',
-  'function getPublishAuthorityAccountId(uint256 contextGraphId) view returns (uint256)',
-  'function getContextGraphOwner(uint256 contextGraphId) view returns (address)',
-];
-
-const TOKEN_ABI = [
-  'function balanceOf(address) view returns (uint256)',
-  'function approve(address spender, uint256 amount) returns (bool)',
-];
-
-const waiverIface = new ethers.Interface(WAIVER_ABI);
-const cgIface = new ethers.Interface(CG_ABI);
-const cgStorageIface = new ethers.Interface(CG_STORAGE_ABI);
 
 let uniqueCg = 0;
 const freshNameHash = () =>
@@ -105,6 +78,7 @@ describe('PR #1366 — PCA CG-registration deposit waiver (OT-RFC-53)', () => {
   let cgStorage: ethers.Contract; // ContextGraphStorage (read, resolved via ContextGraphs)
   let params: ethers.Contract; // ParametersStorage (read)
   let token: ethers.Contract; // Token (read)
+  let cgRead: ethers.Contract;
   let cgAddr: string; // ContextGraphs facade address (spender for the deposit)
   let floor: bigint; // live minPcaCommitmentForCgWaiver (25_000 TRAC)
   let DEPOSIT: bigint; // = floor / 2 (12_500 TRAC) — used for the whole suite
@@ -137,16 +111,15 @@ describe('PR #1366 — PCA CG-registration deposit waiver (OT-RFC-53)', () => {
 
     // ContextGraphs is the real Hub name; ContextGraphWaiverStorage too.
     // ContextGraphStorage is NOT Hub-registered — resolve it via the facade.
-    cgAddr = state.addrs.ContextGraphs;
-    expect(cgAddr, 'ContextGraphs must be registered in the Hub').toBeTruthy();
-    waiver = contractAt(state, 'ContextGraphWaiverStorage', WAIVER_ABI);
-    params = contractAt(state, 'ParametersStorage', PARAMS_ABI);
-    token = new ethers.Contract(await state.token.getAddress(), TOKEN_ABI, state.provider);
+    cgRead = contractAt(state, 'ContextGraphs');
+    cgAddr = await cgRead.getAddress();
+    waiver = contractAt(state, 'ContextGraphWaiverStorage');
+    params = contractAt(state, 'ParametersStorage');
+    token = state.token;
 
-    const cgRead = new ethers.Contract(cgAddr, CG_ABI, state.provider);
     const cgStorageAddr: string = await cgRead.contextGraphStorage();
     expect(cgStorageAddr, 'ContextGraphs must expose its storage contract').toBeTruthy();
-    cgStorage = new ethers.Contract(cgStorageAddr, CG_STORAGE_ABI, state.provider);
+    cgStorage = bindTrackedContract(state.provider, 'ContextGraphStorage', cgStorageAddr);
 
     floor = await params.minPcaCommitmentForCgWaiver();
     expect(floor, 'minPcaCommitmentForCgWaiver should be a positive floor').toBeGreaterThan(0n);
@@ -154,13 +127,7 @@ describe('PR #1366 — PCA CG-registration deposit waiver (OT-RFC-53)', () => {
 
     // The Hub owner key must actually be the Hub owner, else the setter reverts.
     ownerWallet = new ethers.Wallet(HUB_OWNER_PK, state.provider);
-    const hubOwner: string = await (
-      new ethers.Contract(
-        state.addrs.Hub,
-        ['function owner() view returns (address)'],
-        state.provider,
-      ).owner()
-    );
+    const hubOwner: string = await state.hub.owner();
     expect(
       hubOwner.toLowerCase(),
       'HUB_OWNER_PK must control the live Hub owner (else setter is unauthorized)',
@@ -189,47 +156,15 @@ describe('PR #1366 — PCA CG-registration deposit waiver (OT-RFC-53)', () => {
 
   // Parse the waiver-storage event (carries newWaivedCount + quota).
   function parseWaivedEvent(receipt: ethers.TransactionReceipt | null) {
-    for (const log of receipt?.logs ?? []) {
-      try {
-        const parsed = waiverIface.parseLog(log);
-        if (parsed?.name === 'RegistrationDepositWaived') return parsed.args;
-      } catch {
-        /* unrelated log */
-      }
-    }
-    return null;
+    return findReceiptEvent(waiver.interface, 'RegistrationDepositWaived', receipt?.logs ?? []);
   }
 
-  // Did the facade emit its own "waived" / "deposited" markers on this receipt?
   function depositMarkers(receipt: ethers.TransactionReceipt | null) {
-    let waived = false;
-    let deposited = false;
-    let depositedAmount = 0n;
-    for (const log of receipt?.logs ?? []) {
-      try {
-        const p = cgIface.parseLog(log);
-        if (p?.name === 'ContextGraphRegistrationDepositWaived') waived = true;
-        if (p?.name === 'ContextGraphRegistrationDeposited') {
-          deposited = true;
-          depositedAmount = p.args.amount as bigint;
-        }
-      } catch {
-        /* not a deposit event */
-      }
-    }
-    return { waived, deposited, depositedAmount };
+    return registrationDepositMarkers(cgRead.interface, receipt?.logs ?? []);
   }
 
   function cgIdFromReceipt(receipt: ethers.TransactionReceipt | null): bigint {
-    for (const log of receipt?.logs ?? []) {
-      try {
-        const p = cgStorageIface.parseLog(log);
-        if (p?.name === 'ContextGraphCreated') return p.args.contextGraphId as bigint;
-      } catch {
-        /* not the create event */
-      }
-    }
-    return 0n;
+    return createdContextGraphId(cgStorage.interface, receipt?.logs ?? []);
   }
 
   // Create a curated, PCA-mode CG as `owner` (publishAuthority = owner, the PCA
@@ -248,7 +183,7 @@ describe('PR #1366 — PCA CG-registration deposit waiver (OT-RFC-53)', () => {
         })
       ).wait();
     }
-    const cg = new ethers.Contract(cgAddr, CG_ABI, owner);
+    const cg = cgRead.connect(owner) as ethers.Contract;
     const tx = await cg.createContextGraph([], 0n, 0, 0, owner.address, accountId, freshNameHash(), {
       nonce: await nextNonce(state.provider, owner.address),
     });

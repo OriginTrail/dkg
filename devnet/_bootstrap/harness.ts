@@ -21,7 +21,6 @@
  *   in-flight Random Sampling challenges. Any suite that time-warps must be
  *   ordered AFTER the RS/consensus suites (and is flagged in package.json).
  */
-import { expect } from 'vitest';
 import {
   existsSync,
   mkdirSync,
@@ -31,6 +30,9 @@ import {
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { ethers } from 'ethers';
+import { runKaPublishLifecycle, type KaPublishOptions, type CliResult, type PublishResult } from '../../packages/cli/test/_helpers/ka-publish-lifecycle.js';
+export { KaPublishCommandError, prepareKaPublish, resumeKaPublish, type KaPublishIntent, parseLastJsonBlock, type CliResult, type PublishResult } from '../../packages/cli/test/_helpers/ka-publish-lifecycle.js';
+import { contractInterface, findReceiptEvent, type TrackedContractName } from './contracts.js';
 import { AUTHORITY_CODE, askWithAuthorityRetry } from '../../scripts/lib/qa/authority-retry.mjs';
 import { selectBindings, type SparqlBindingCell } from './select-response.js';
 
@@ -82,43 +84,12 @@ export interface DevnetNode {
 export interface DevnetState {
   provider: ethers.JsonRpcProvider;
   hub: ethers.Contract;
-  addrs: Record<string, string>;
+  addrs: ContractAddresses;
   token: ethers.Contract;
   nft: ethers.Contract;
   kas: ethers.Contract;
   rss: ethers.Contract;
   nodes: Record<number, DevnetNode>;
-}
-
-export interface CliResult {
-  code: number;
-  stdout: string;
-  stderr: string;
-}
-
-/**
- * Extract the final JSON object a CLI command prints after human/log lines.
- * Many devnet suites use JSON mode on commands that still emit progress text;
- * scanning from the last object start keeps those assertions consistent.
- */
-export function parseLastJsonBlock<T extends Record<string, unknown> = Record<string, unknown>>(
-  stdout: string,
-  label = 'CLI stdout',
-): T {
-  for (let i = stdout.lastIndexOf('\n{'); i >= 0; i = i === 0 ? -1 : stdout.lastIndexOf('\n{', i - 1)) {
-    const candidate = stdout.slice(i).trim();
-    try {
-      return JSON.parse(candidate) as T;
-    } catch {
-      // keep scanning earlier object starts
-    }
-  }
-
-  try {
-    return JSON.parse(stdout.trim()) as T;
-  } catch {
-    throw new Error(`no JSON object in ${label}:\n${stdout.slice(0, 2000)}`);
-  }
 }
 
 // ──────────────────────── node config / identity ────────────────────────
@@ -211,7 +182,7 @@ export async function ensureAllIdentities(
 // ───────────────────────────── CLI ─────────────────────────────
 
 export function runDkgCli(
-  node: DevnetNode,
+  node: Pick<DevnetNode, 'home' | 'apiPort'>,
   args: string[],
   timeoutMs = 60_000,
 ): Promise<CliResult> {
@@ -233,7 +204,7 @@ export function runDkgCli(
     let stderr = '';
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
-      rejectResult(new Error(`dkg CLI timeout after ${timeoutMs}ms: ${args.join(' ')}`));
+      rejectResult(new Error(`dkg CLI timeout after ${timeoutMs}ms: ${args.slice(0, 2).join(' ')}`));
     }, timeoutMs);
     child.stdout?.on('data', (d) => {
       stdout += d.toString();
@@ -252,97 +223,13 @@ export function runDkgCli(
   });
 }
 
-export interface PublishResult {
-  status: string;
-  kaId?: bigint;
-  txHash?: string;
-  raw: string;
-}
-
-export interface KaLifecycleOptions {
-  kaName: string;
-  contextGraphId: string;
-  inputFile: string;
-  /** Extra args appended to `ka create` (e.g. --sub-graph-name). */
-  createArgs?: string[];
-  /** Extra args appended to `ka publish` (e.g. --publish-epochs, --publisher-node-identity-id). */
-  publishArgs?: string[];
-}
-
-/**
- * The two-step #1410 KA publish lifecycle (`ka create --share` stages WM ->
- * finalize -> SWM, then `ka publish` lands SWM -> VM on-chain) with its output
- * parsing, in ONE place. `runCli` abstracts how a suite spawns the CLI — each
- * suite keeps its own node/env/timeout mechanics — while this helper owns the
- * argument contract and the stdout contract (`Status:`, `KA ID:`, `Tx hash:`).
- * Throws on a non-zero exit of either step. Status/kaId ASSERTIONS stay with
- * callers: accepted statuses differ per scenario (e.g. tentative-tolerant
- * suites). `status` is returned lowercased; `kaId` is undefined when no
- * "KA ID:" line was printed.
- */
-export async function runKaPublishLifecycle(
-  runCli: (args: string[]) => Promise<CliResult>,
-  opts: KaLifecycleOptions,
-): Promise<PublishResult> {
-  const created = await runCli([
-    'ka', 'create', opts.kaName,
-    '--context-graph-id', opts.contextGraphId,
-    '--input-file', opts.inputFile,
-    '--share',
-    ...(opts.createArgs ?? []),
-  ]);
-  if (created.code !== 0) {
-    throw new Error(
-      `ka create --share ${opts.kaName} failed (exit ${created.code})\nstdout: ${created.stdout}\nstderr: ${created.stderr}`,
-    );
-  }
-  const published = await runCli([
-    'ka', 'publish', opts.kaName,
-    '--context-graph-id', opts.contextGraphId,
-    ...(opts.publishArgs ?? []),
-  ]);
-  if (published.code !== 0) {
-    throw new Error(
-      `ka publish ${opts.kaName} failed (exit ${published.code})\nstdout: ${published.stdout}\nstderr: ${published.stderr}`,
-    );
-  }
-  const status = (/Status:\s*(\w+)/i.exec(published.stdout)?.[1] ?? 'unknown').toLowerCase();
-  const kaMatch = /K[AC] ID:\s*(\d+)/i.exec(published.stdout);
-  const txMatch = /Tx hash:\s*(0x[0-9a-fA-F]+)/i.exec(published.stdout);
-  return {
-    status,
-    kaId: kaMatch ? BigInt(kaMatch[1]!) : undefined,
-    txHash: txMatch?.[1],
-    raw: published.stdout,
-  };
-}
-
-const PUBLISH_OK = ['confirmed', 'finalized', 'tentative'];
-let publishSeq = 0;
-
 export async function publishViaCli(
-  node: DevnetNode,
-  contextGraph: string,
-  filePath: string,
-  options: { publisherNodeIdentityId?: bigint; extraArgs?: string[] } = {},
+  node: Pick<DevnetNode, 'home' | 'apiPort'>,
+  contextGraphId: string,
+  inputFile: string,
+  opts: KaPublishOptions = {},
 ): Promise<PublishResult> {
-  const publishArgs: string[] = [];
-  if (options.publisherNodeIdentityId !== undefined) {
-    publishArgs.push('--publisher-node-identity-id', String(options.publisherNodeIdentityId));
-  }
-  if (options.extraArgs) publishArgs.push(...options.extraArgs);
-  const result = await runKaPublishLifecycle((args) => runDkgCli(node, args), {
-    kaName: `harness-pub-${Date.now().toString(36)}-${++publishSeq}`,
-    contextGraphId: contextGraph,
-    inputFile: filePath,
-    publishArgs,
-  });
-  expect(
-    PUBLISH_OK,
-    `ka publish status="${result.status}", expected one of ${PUBLISH_OK.join('/')}\n${result.raw}`,
-  ).toContain(result.status);
-  expect(result.kaId, `ka publish surfaced no positive "KA ID:" (kaId=${result.kaId})\n${result.raw}`).toBeGreaterThan(0n);
-  return result;
+  return runKaPublishLifecycle(args => runDkgCli(node, args, opts.timeoutMs), REPO_ROOT, contextGraphId, inputFile, opts);
 }
 
 // ───────────────────────────── n-quads files ─────────────────────────────
@@ -384,72 +271,56 @@ export function makeNquadsFile(
 
 // ───────────────────────────── chain ─────────────────────────────
 
-async function loadContractAddresses(
+const REQUIRED_HUB_CONTRACTS = [
+  'DKGPublishingConvictionNFT', 'Token', 'EpochStorageV8', 'Chronos', 'RandomSamplingStorage',
+  'StakingV10', 'ParametersStorage', 'IdentityStorage', 'ProfileStorage',
+] as const satisfies readonly TrackedContractName[];
+type RequiredContract = 'Hub' | 'DKGKnowledgeAssets' | typeof REQUIRED_HUB_CONTRACTS[number];
+const OPTIONAL_CONTRACTS = ['ContextGraphs', 'ContextGraphWaiverStorage'] as const satisfies readonly TrackedContractName[];
+export type ContractAddresses = Record<RequiredContract, string>
+  & Partial<Record<typeof OPTIONAL_CONTRACTS[number], string>>;
+
+async function registryAddress(hub: ethers.Contract, name: TrackedContractName, registry: 'asset' | 'hub'): Promise<string> {
+  const address = registry === 'asset' ? await hub.getAssetStorageAddress(name) : await hub.getContractAddress(name);
+  if (!ethers.isAddress(address) || address === ethers.ZeroAddress) throw new Error(`contract ${name} not resolved`);
+  return address;
+}
+
+// Only PCA suites require this deployment. Propagate lookup errors to those callers.
+export async function requiredHubContract(
+  state: Pick<DevnetState, 'hub' | 'provider'>, name: 'PublishingConviction',
+) {
+  const address = await registryAddress(state.hub, name, 'hub');
+  return bindTrackedContract(state.provider, name, address);
+}
+
+export async function loadContractAddresses(
   provider: ethers.JsonRpcProvider,
   hubAddress: string,
-): Promise<{ hub: ethers.Contract; addrs: Record<string, string> }> {
-  const hub = new ethers.Contract(
-    hubAddress,
-    [
-      'function getContractAddress(string) view returns (address)',
-      'function getAssetStorageAddress(string) view returns (address)',
-    ],
-    provider,
-  );
-  const get = (n: string) => hub.getContractAddress(n) as Promise<string>;
-  const getAsset = (n: string) => hub.getAssetStorageAddress(n) as Promise<string>;
-  const addrs: Record<string, string> = {
-    Hub: hubAddress,
-    DKGKnowledgeAssets: await getAsset('DKGKnowledgeAssets'),
-    DKGPublishingConvictionNFT: await get('DKGPublishingConvictionNFT'),
-    Token: await get('Token'),
-    EpochStorageV8: await get('EpochStorageV8'),
-    Chronos: await get('Chronos'),
-    RandomSamplingStorage: await get('RandomSamplingStorage'),
-    StakingV10: await get('StakingV10'),
-    ParametersStorage: await get('ParametersStorage'),
-    IdentityStorage: await get('IdentityStorage'),
-    ProfileStorage: await get('ProfileStorage'),
-  };
-  // Optional contracts (present only after the relevant PR's deploy script ran).
-  for (const opt of [
-    'ContextGraphs',
-    'ContextGraphStorage',
-    'ContextGraphWaiverStorage',
-    'PublishingConviction', // upgradeable logic (registerAgents/clearAgents live here, not the NFT wrapper)
-    'PublishingConvictionStorage',
-  ]) {
-    try {
-      const a = await get(opt);
-      if (a && a !== ethers.ZeroAddress) addrs[opt] = a;
-    } catch {
-      /* not registered in this Hub */
-    }
+): Promise<{ hub: ethers.Contract; addrs: ContractAddresses }> {
+  const hub = new ethers.Contract(hubAddress, contractInterface('Hub'), provider);
+  const asset = await registryAddress(hub, 'DKGKnowledgeAssets', 'asset');
+  const required = {} as Record<typeof REQUIRED_HUB_CONTRACTS[number], string>;
+  for (const name of REQUIRED_HUB_CONTRACTS) required[name] = await registryAddress(hub, name, 'hub');
+  const addrs: ContractAddresses = { Hub: hubAddress, DKGKnowledgeAssets: asset, ...required };
+  for (const name of OPTIONAL_CONTRACTS) {
+    try { addrs[name] = await registryAddress(hub, name, 'hub'); }
+    catch { /* Optional deployments may be absent from this Hub. */ }
   }
   return { hub, addrs };
 }
 
-const TOKEN_ABI = [
-  'function balanceOf(address) view returns (uint256)',
-  'function approve(address, uint256) returns (bool)',
-  'function transfer(address, uint256) returns (bool)',
-  'function getAddress() view returns (address)',
-];
-
-const NFT_ABI = [
-  'function createAccount(uint96, uint72) external returns (uint256)',
-  'function registerAgent(uint256, address) external',
-  'function agentToAccountId(address) view returns (uint256)',
-  'function ownerOf(uint256) view returns (address)',
-  'function windowSpent(uint256, uint40) view returns (uint96)',
-  'function getCurrentBillingWindow(uint256) view returns (uint40)',
-  'function settle(uint256) external',
-  'event AccountCreated(uint256 indexed accountId, address indexed owner, uint96 committedTRAC, uint16 discountBps, uint40 createdAtEpoch, uint40 expiresAtEpoch)',
-];
-
-const KAS_ABI = [
-  'function getLatestMerkleRootAuthor(uint256) view returns (address)',
-];
+// Suites can also bind a subset or an explicitly resolved external contract.
+type ContractState = Pick<DevnetState, 'provider'> & { addrs: Record<string, string | undefined> };
+type HandleAddresses = Pick<ContractAddresses, 'Token' | 'DKGPublishingConvictionNFT' | 'DKGKnowledgeAssets' | 'RandomSamplingStorage'>;
+export function devnetHandles(state: Pick<DevnetState, 'provider'> & { addrs: HandleAddresses }) {
+  return {
+    token: contractAt(state, 'Token'),
+    nft: contractAt(state, 'DKGPublishingConvictionNFT'),
+    kas: contractAt(state, 'DKGKnowledgeAssets'),
+    rss: contractAt(state, 'RandomSamplingStorage'),
+  };
+}
 
 /** Probe hardhat + load the devnet state. Returns null if no devnet is up. */
 export async function detectDevnet(nodeCount = 6): Promise<DevnetState | null> {
@@ -476,10 +347,6 @@ export async function detectDevnet(nodeCount = 6): Promise<DevnetState | null> {
   const provider = new ethers.JsonRpcProvider(RPC, { chainId: 31337, name: 'localhost' });
   const { hub, addrs } = await loadContractAddresses(provider, hubAddress);
 
-  const rssAbi = JSON.parse(
-    readFileSync(join(REPO_ROOT, 'packages/evm-module/abi/RandomSamplingStorage.json'), 'utf8'),
-  );
-
   const nodes: Record<number, DevnetNode> = {};
   for (let i = 1; i <= nodeCount; i++) nodes[i] = readNodeConfig(i);
 
@@ -487,23 +354,29 @@ export async function detectDevnet(nodeCount = 6): Promise<DevnetState | null> {
     provider,
     hub,
     addrs,
-    token: new ethers.Contract(addrs.Token, TOKEN_ABI, provider),
-    nft: new ethers.Contract(addrs.DKGPublishingConvictionNFT, NFT_ABI, provider),
-    kas: new ethers.Contract(addrs.DKGKnowledgeAssets, KAS_ABI, provider),
-    rss: new ethers.Contract(addrs.RandomSamplingStorage, rssAbi, provider),
+    ...devnetHandles({ provider, addrs }),
     nodes,
   };
 }
 
-/** Build a contract handle for any Hub-registered contract with a custom ABI. */
-export function contractAt(
-  state: DevnetState,
-  name: string,
-  abi: string[] | ethers.InterfaceAbi,
+/** Select the tracked ABI by Hub name unless a suite needs a composite interface. */
+export function contractAt<S extends ContractState>(
+  state: S, name: TrackedContractName & keyof S['addrs'],
+): ethers.Contract;
+export function contractAt(state: ContractState, name: string, abi: ethers.Interface | ethers.InterfaceAbi): ethers.Contract;
+export function contractAt(state: ContractState, ...args:
+  [TrackedContractName] | [string, ethers.Interface | ethers.InterfaceAbi]
 ): ethers.Contract {
-  const addr = state.addrs[name];
-  if (!addr) throw new Error(`contract ${name} not resolved (not in Hub / not deployed)`);
-  return new ethers.Contract(addr, abi, state.provider);
+  const addr = state.addrs[args[0]];
+  if (!addr || addr === ethers.ZeroAddress) throw new Error(`contract ${args[0]} not resolved (not in Hub / not deployed)`);
+  return args.length === 1 ? bindTrackedContract(state.provider, args[0], addr)
+    : new ethers.Contract(addr, args[1], state.provider);
+}
+
+/** Facade-owned storage contracts supply their deployed address directly. */
+export function bindTrackedContract(provider: ethers.JsonRpcProvider, name: TrackedContractName, address: string) {
+  if (!ethers.isAddress(address) || address === ethers.ZeroAddress) throw new Error(`contract ${name} not resolved`);
+  return new ethers.Contract(address, contractInterface(name), provider);
 }
 
 /** Raw nonce read (ethers' client cache races hardhat automine on rapid txs). */
@@ -554,7 +427,7 @@ export async function fundTrac(
 
 export interface FreshPca {
   accountId: bigint;
-  admin: ethers.Wallet;
+  admin: ethers.HDNodeWallet;
 }
 
 /**
@@ -587,23 +460,14 @@ export async function createFreshPca(
     })
   ).wait();
 
-  let accountId = 0n;
-  const iface = new ethers.Interface([
-    'event AccountCreated(uint256 indexed accountId, address indexed owner, uint96 committedTRAC, uint16 discountBps, uint40 createdAtEpoch, uint40 expiresAtEpoch)',
-  ]);
-  for (const log of createReceipt?.logs ?? []) {
-    try {
-      const parsed = iface.parseLog(log);
-      if (parsed?.name === 'AccountCreated') {
-        accountId = parsed.args.accountId as bigint;
-        break;
-      }
-    } catch {
-      /* other contract's event */
-    }
-  }
+  return { accountId: createdAccountId(createReceipt?.logs ?? []), admin };
+}
+
+export function createdAccountId(logs: readonly { topics: readonly string[]; data: string }[]): bigint {
+  const args = findReceiptEvent(contractInterface('PublishingConviction'), 'AccountCreated', logs);
+  const accountId = (args?.accountId ?? 0n) as bigint;
   if (accountId === 0n) throw new Error('createFreshPca: AccountCreated not found');
-  return { accountId, admin };
+  return accountId;
 }
 
 export async function timeWarpSeconds(

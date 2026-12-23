@@ -15,6 +15,10 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { ethers } from 'ethers';
+import { ConfirmedCatalogObligationErrorV1, parseConfirmedCatalogObligationRecoveryV1 } from '@origintrail-official/dkg-agent';
+import { buildAuthorAttestationTypedData, contextGraphAssertionUri, createOperationContext } from '@origintrail-official/dkg-core';
+import { confirmedCatalogObligationResponse } from '../src/daemon/routes/confirmed-catalog-obligation.js';
 import { registerKnowledgeAssetCommand } from '../src/commands/knowledge-asset.js';
 
 const execFileAsync = promisify(execFile);
@@ -44,7 +48,7 @@ export const PENDING_OBLIGATION = {
 };
 export const PRE_SIGNED_AUTHOR_ATTESTATION = {
   address: `0x${'22'.repeat(20)}`,
-  reservedKaId: '1948668849774537224271579776955044026207910057309515413017665',
+  reservedKaId: ((BigInt('0x' + '22'.repeat(20)) << 96n) | 7n).toString(),
   signature: { r: `0x${'33'.repeat(32)}`, vs: `0x${'44'.repeat(32)}` },
 };
 
@@ -122,12 +126,14 @@ function createSmokeDaemon(record: (call: SmokeCall) => void): ReturnType<typeof
     if (method === 'POST' && url === '/api/knowledge-assets') {
       const body = await readJsonBody(req);
       record({ method, url, body });
-      if (body.name === 'partial-create') {
-        res.writeHead(207, { 'Content-Type': 'application/json' });
+      if (body.name === 'partial-create' || body.name === 'failed-share') {
+        res.writeHead(body.name === 'partial-create' ? 207 : 503, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
           name: body.name,
           assertionUri: `did:dkg:context-graph:${body.contextGraphId}/assertion/0xAgent/${body.name}`,
           status: 'wm-sealed',
+          ...(body.preSignedAuthorAttestation && { authorDigest: body.contextGraphId === 'pending-obligation' ? SIGNED_DIGEST : '0x' + '77'.repeat(32) }),
+          ...(body.preSignedAuthorAttestation && { receipt: 'x'.repeat(384 * 1024) }),
           created: true,
           swmShared: false,
           publishReady: false,
@@ -140,6 +146,7 @@ function createSmokeDaemon(record: (call: SmokeCall) => void): ReturnType<typeof
       res.end(JSON.stringify({
         name: body.name,
         assertionUri: `did:dkg:context-graph:${body.contextGraphId}/assertion/0xAgent/${body.name}`,
+        ...(body.preSignedAuthorAttestation && { authorDigest: body.contextGraphId === 'pending-obligation' ? SIGNED_DIGEST : '0x' + '77'.repeat(32) }),
         status: body.alsoShareSwm ? 'swm-shared' : 'wm-sealed',
         written: Array.isArray(body.quads) ? body.quads.length : undefined,
         merkleRoot: `0x${'11'.repeat(32)}`,
@@ -151,7 +158,7 @@ function createSmokeDaemon(record: (call: SmokeCall) => void): ReturnType<typeof
       return;
     }
 
-    const lifecycle = url.match(/^\/api\/knowledge-assets\/paper\/(wm\/write|wm\/finalize|swm\/share|swm\/share-async|vm\/publish|vm\/publish-async|wm\/pull-from|wm\/discard)$/);
+    const lifecycle = url.match(/^\/api\/knowledge-assets\/paper\/(wm\/write|wm\/finalize|swm\/share|swm\/share-async|vm\/publish|vm\/publish-pinned|vm\/publish-async|wm\/pull-from|wm\/discard)$/);
     if (method === 'POST' && lifecycle) {
       const body = await readJsonBody(req);
       record({ method, url, body });
@@ -164,6 +171,12 @@ function createSmokeDaemon(record: (call: SmokeCall) => void): ReturnType<typeof
       }
       const isSharePartial = lifecycle[1] === 'swm/share' && body.contextGraphId === 'partial-share';
       const isPublishPartial = lifecycle[1] === 'vm/publish' && body.contextGraphId === 'partial-binding';
+      if (lifecycle[1] === 'vm/publish-pinned' && body.contextGraphId === 'pending-obligation'
+        && body.selectedAuthorAgentAddress === PRE_SIGNED_AUTHOR_ATTESTATION.address
+        && body.expectedShareOperationId === 'share-op-create' && body.expectedAuthorDigest === SIGNED_DIGEST) {
+        res.writeHead(207, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(SIGNED_PENDING_OBLIGATION)); return;
+      }
       if (lifecycle[1] === 'vm/publish' && body.contextGraphId === 'pending-obligation') {
         res.writeHead(207, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(PENDING_OBLIGATION)); return;
@@ -200,7 +213,14 @@ function createSmokeDaemon(record: (call: SmokeCall) => void): ReturnType<typeof
         }));
       } else if (lifecycle[1] === 'swm/share-async') {
         res.end(JSON.stringify({ jobId: 'share-job-1', state: 'queued' }));
-      } else if (lifecycle[1] === 'vm/publish') {
+      } else if (lifecycle[1] === 'vm/publish' || lifecycle[1] === 'vm/publish-pinned') {
+        if (body.contextGraphId === 'attested') {
+          // Both the default author and the signed author have a ready seal named paper.
+          const kaId = body.selectedAuthorAgentAddress === PRE_SIGNED_AUTHOR_ATTESTATION.address
+            ? PRE_SIGNED_AUTHOR_ATTESTATION.reservedKaId : '42';
+          res.end(JSON.stringify({ kaId, ual: 'did:dkg:ka:' + kaId, txHash: '0x' + 'ab'.repeat(32), status: 'confirmed' }));
+          return;
+        }
         if (isPublishPartial) {
           res.end(JSON.stringify({
             kaId: '42',
@@ -352,6 +372,21 @@ export async function runCli(args: string[], { env, signal }: CliInvocation): Pr
   return execFileAsync(process.execPath, [CLI_ENTRY, ...args], { env, signal });
 }
 
+// A numeric child exit is a command result. Aborts, signals and launch
+// errors have no such result and must keep their original cause.
+export async function runPackagedStep(args: string[], invocation: CliInvocation) {
+  try {
+    return { ...await runCli(args, invocation), code: 0 };
+  } catch (cause) {
+    if (cause instanceof Error && 'code' in cause && typeof cause.code === 'number'
+      && 'stdout' in cause && typeof cause.stdout === 'string'
+      && 'stderr' in cause && typeof cause.stderr === 'string') {
+      return { code: cause.code, stdout: cause.stdout, stderr: cause.stderr };
+    }
+    throw cause;
+  }
+}
+
 export async function runCliInProcess(args: string[], { env, signal }: CliInvocation): Promise<{ stdout: string; stderr: string }> {
   signal.throwIfAborted();
   let stdout = '';
@@ -388,3 +423,28 @@ async function readJsonBody(req: Parameters<Parameters<typeof createServer>[0]>[
   const raw = Buffer.concat(chunks).toString('utf-8');
   return raw ? JSON.parse(raw) : {};
 }
+
+
+const signer = PRE_SIGNED_AUTHOR_ATTESTATION;
+const reservedKaId = BigInt(signer.reservedKaId);
+const commitment = { chainId: 31337n, kav10Address: AUTHOR_AGENT_ADDRESS, authorAddress: signer.address,
+  reservedKaId, merkleRoot: new Uint8Array(32).fill(0x11), schemeVersion: 1 };
+const typed = buildAuthorAttestationTypedData(commitment);
+export const SIGNED_DIGEST = ethers.TypedDataEncoder.hash(typed.domain, typed.types, typed.message);
+
+export function signedCatalogReceipt(contextGraphId: string, assertionCoordinate: string, subGraphName?: string) {
+  const error = new ConfirmedCatalogObligationErrorV1({
+    contextGraphId, assertionCoordinate, subGraphName,
+    assertionUri: contextGraphAssertionUri(contextGraphId, signer.address, assertionCoordinate, subGraphName),
+    ctx: createOperationContext('publish'), publicationLabel: 'publish',
+    seal: { ...commitment, authorSchemeVersion: 1, authorAttestationR: ethers.getBytes(signer.signature.r),
+      authorAttestationVS: ethers.getBytes(signer.signature.vs), finalizedAtIso: '2026-10-11T12:00:00.000Z',
+      contentScopeVersion: 2, kaUal: `did:dkg:evm:31337/${signer.address}/7`, assertionVersion: '2',
+      publicTripleCount: 1, privateTripleCount: 0, rootEntities: [] },
+  }, { txHash: PENDING_OBLIGATION.txHash, blockNumber: 100, txIndex: 1, batchId: reservedKaId }, new Error('marker refused'));
+  const receipt = confirmedCatalogObligationResponse(error)!;
+  if (!subGraphName) parseConfirmedCatalogObligationRecoveryV1(receipt.recovery);
+  return JSON.parse(JSON.stringify(receipt)) as typeof receipt;
+}
+
+export const SIGNED_PENDING_OBLIGATION = { ...signedCatalogReceipt('pending-obligation', 'paper'), detail: 'r'.repeat(384 * 1024) };

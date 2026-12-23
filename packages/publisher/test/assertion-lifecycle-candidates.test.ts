@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { assertionLifecycleUri, contextGraphMetaUri, MAX_ROOTLESS_KA_NUMBER_V1 } from '@origintrail-official/dkg-core';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
-import { assertionLifecycleAuthorCandidates, readAssertionLifecycleCandidates } from '../src/assertion-lifecycle-record.js';
+import { assertionLifecycleAuthorCandidates, readAssertionLifecycleCandidates, readSignedFinalizeCandidates } from '../src/assertion-lifecycle-record.js';
 
 const CG = 'lifecycle-candidates';
 const NAME = 'retained-asset';
@@ -19,6 +19,22 @@ async function seed(store: OxigraphStore, author: string, id: string, subGraphNa
 }
 
 describe('retained lifecycle candidate evidence', () => {
+  it('keeps case-distinct sibling subgraphs separate while resolving stored wallet spelling', async () => {
+    const store = new OxigraphStore();
+    try {
+      for (const sub of ['Notes', 'notes']) {
+        await store.insert([{
+          subject: assertionLifecycleUri(CG, MIXED, NAME, sub), predicate: DKG + 'assertionName',
+          object: JSON.stringify(NAME), graph: contextGraphMetaUri(CG),
+        }]);
+      }
+      for (const sub of ['Notes', 'notes']) {
+        const found = await readSignedFinalizeCandidates(store, CG, LOWER, NAME, sub);
+        expect(found.map(item => item.subject)).toEqual([assertionLifecycleUri(CG, MIXED, NAME, sub)]);
+      }
+    } finally { await store.close(); }
+  });
+
   it('retains caller spelling and finds checksum/lowercase aliases without duplicates', () => {
     expect(assertionLifecycleAuthorCandidates(MIXED)).toEqual([MIXED, CHECKSUM, LOWER]);
     expect(assertionLifecycleAuthorCandidates(CHECKSUM)).toEqual([CHECKSUM, LOWER]);
@@ -43,6 +59,19 @@ describe('retained lifecycle candidate evidence', () => {
     expect(query).toHaveBeenCalledTimes(1);
     expect(query).toHaveBeenCalledWith(expect.stringContaining('VALUES ?subject'),
       { source: 'publisher.lifecycle.candidates' });
+  });
+
+  it('allows an unnumbered signed first stamp but rejects partial identity', async () => {
+    const store = new OxigraphStore();
+    const subject = assertionLifecycleUri(CG, CHECKSUM, NAME);
+    const graph = contextGraphMetaUri(CG);
+    const read = () => readSignedFinalizeCandidates(store, CG, LOWER, NAME, undefined);
+    try {
+      await store.insert([{ subject, graph, predicate: DKG + 'assertionName', object: JSON.stringify(NAME) }]);
+      expect(await read()).toMatchObject([{ author: CHECKSUM, record: { hasKaId: false } }]);
+      await store.insert([{ subject, graph, predicate: DKG + 'reservedUal', object: '"did:dkg:evm:31337/author/42"' }]);
+      await expect(read()).rejects.toMatchObject({ code: 'KA_WM_LIFECYCLE_CORRUPT' });
+    } finally { await store.close(); }
   });
 
   it('preserves competing subjects so recovery can reject ambiguous ownership', async () => {

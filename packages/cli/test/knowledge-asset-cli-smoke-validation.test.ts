@@ -168,6 +168,26 @@ describe.sequential('knowledge-asset CLI smoke', () => {
     expect(calls).toEqual([]);
   }, 30000);
 
+  it('normalizes byte signatures and rejects malformed explicit author input', async () => {
+    const { parsePreSignedAuthorAttestation } = await import('../src/structured-input.js');
+    const valid = PRE_SIGNED_AUTHOR_ATTESTATION;
+    const parse = (fields: object) => parsePreSignedAuthorAttestation(JSON.stringify({ ...valid, ...fields }));
+    expect(parse({ signature: { r: Array(32).fill(51), vs: Array(32).fill(68) } })).toEqual(valid);
+    expect(() => parse({ signature: { r: '0x01' } })).toThrow(/signature/);
+    expect(() => parse({ reservedKaId: 1.5 })).toThrow(/reservedKaId/);
+    expect(() => parse({ address: '' })).toThrow(/address/);
+    expect(() => parsePreSignedAuthorAttestation('')).toThrow(/attestation/);
+  });
+
+  it.each(['create', 'finalize'])('rejects malformed explicit attestation before %s reaches the daemon', async command => {
+    calls = [];
+    const payload = command === 'create' ? ['--share', '--input-file', join(dkgHome, 'paper.nt')] : [];
+    await expect(runCli(['ka', command, 'paper', '-c', 'research', ...payload,
+      '--pre-signed-author-attestation', '{}'], testInvocation(dkgHome, smokeApiPort)))
+      .rejects.toMatchObject({ code: 1, stderr: expect.stringMatching(/attestation/i) });
+    expect(calls).toEqual([]);
+  });
+
   it('maps author attestation flags through CLI parsing and rejects conflicts', async () => {
     calls = [];
     const invocation = testInvocation(dkgHome, smokeApiPort);

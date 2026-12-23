@@ -1,26 +1,44 @@
+import { decodePublishPin } from '@origintrail-official/dkg-core';
 import type { Command } from 'commander';
 import { ApiClient } from '../api-client.js';
 import type { ActionOpts } from '../cli-helpers.js';
 import { addFinalizedPublishOptions, parseFinalizedPublishOptions } from './finalized-publish-command-options.js';
 import { printAsyncJobFailure } from './async-job-failure.js';
 import { requiredContextGraphId, subGraphName, addContextGraphOption, addSubGraphOption } from './knowledge-asset-options.js';
-import { assertPublishComplete } from './knowledge-asset-render.js';
+import { assertPublishComplete, writeRecoveryJson } from './knowledge-asset-render.js';
 import { runAction } from './knowledge-asset-action.js';
 
+function publishCommand(command: Command) {
+  return addFinalizedPublishOptions(addSubGraphOption(addContextGraphOption(command
+    .option('--selected-author-agent-address <address>', 'Select the resident seal by author address')
+    .option('--json', 'Print JSON'),
+  )));
+}
+
+function publishRequest(opts: ActionOpts) {
+  const scope = subGraphName(opts);
+  return {
+    ...(scope ? { subGraphName: scope } : {}),
+    ...(opts.selectedAuthorAgentAddress === undefined ? {} : { selectedAuthorAgentAddress: String(opts.selectedAuthorAgentAddress) }),
+    ...parseFinalizedPublishOptions(opts),
+  };
+}
+
 export function registerKnowledgeAssetPublishCommands(kaCmd: Command): void {
-  addFinalizedPublishOptions(addSubGraphOption(addContextGraphOption(
-    kaCmd
-      .command('publish <name>')
-      .description('Publish an already finalized and fully shared Knowledge Asset from SWM to VM')
-      .option('--json', 'Print JSON'),
-  )))
+  publishCommand(kaCmd.command('publish <name>')
+    .description('Publish an already finalized and fully shared Knowledge Asset from SWM to VM')
+    .option('--expected-author-digest <digest>', 'Require the EIP-712 digest returned by signed creation')
+    .option('--expected-share-operation-id <id>', 'Require the original share operation with the signed digest'))
     .action(async (name: string, opts: ActionOpts) => runAction(async () => {
       const contextGraphId = requiredContextGraphId(opts);
+      const pin = decodePublishPin(opts);
+      if (pin === null) {
+        throw new Error('expectedAuthorDigest and expectedShareOperationId must be supplied together.');
+      }
       const client = await ApiClient.connect();
-      const result = await client.knowledgeAssetPublish(contextGraphId, name, {
-        ...(subGraphName(opts) ? { subGraphName: subGraphName(opts) } : {}),
-        ...parseFinalizedPublishOptions(opts),
-      });
+      const base = publishRequest(opts);
+      const result = await client.knowledgeAssetPublish(contextGraphId, name, pin ? { ...base, ...pin } : base);
+      if (result.catalogObligationPending) await writeRecoveryJson(result, 2);
       assertPublishComplete(result, name, contextGraphId);
       if (opts.json) {
         console.log(JSON.stringify(result, null, 2));
@@ -34,19 +52,12 @@ export function registerKnowledgeAssetPublishCommands(kaCmd: Command): void {
       if (result.status) console.log(`  Status:  ${result.status}`);
     }));
 
-  addFinalizedPublishOptions(addSubGraphOption(addContextGraphOption(
-    kaCmd
-      .command('publish-async <name>')
-      .description('Enqueue VM publish for an already finalized and fully shared Knowledge Asset')
-      .option('--json', 'Print JSON'),
-  )))
+  publishCommand(kaCmd.command('publish-async <name>')
+    .description('Enqueue VM publish for an already finalized and fully shared Knowledge Asset'))
     .action(async (name: string, opts: ActionOpts) => runAction(async () => {
       const contextGraphId = requiredContextGraphId(opts);
       const client = await ApiClient.connect();
-      const result = await client.knowledgeAssetPublishAsync(contextGraphId, name, {
-        ...(subGraphName(opts) ? { subGraphName: subGraphName(opts) } : {}),
-        ...parseFinalizedPublishOptions(opts),
-      });
+      const result = await client.knowledgeAssetPublishAsync(contextGraphId, name, publishRequest(opts));
       if (opts.json) {
         console.log(JSON.stringify(result, null, 2));
         return;

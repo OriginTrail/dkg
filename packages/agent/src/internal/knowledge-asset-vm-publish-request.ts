@@ -11,7 +11,10 @@ export type PublishAuthorSelection =
   | { agentAddress: string; callerAgentAddress?: never; selectedAuthorAgentAddress?: never }
   | { agentAddress?: never; callerAgentAddress?: string; selectedAuthorAgentAddress?: string };
 
-export type FinalizedAssertionVmPublishOptions = PublishAuthorSelection & {
+import type { FinalizedPublishPin } from '@origintrail-official/dkg-core';
+export type { FinalizedPublishPin } from '@origintrail-official/dkg-core';
+
+export type FinalizedAssertionVmPublishOptions = PublishAuthorSelection & FinalizedPublishPin & {
   subGraphName?: string;
   operationCtx?: OperationContext;
   onPhase?: PhaseCallback;

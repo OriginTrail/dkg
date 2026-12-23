@@ -1,5 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
-import { SWM_CURRENT_ASSERTION_PRED, TripleStoreAsyncLiftPublisher } from '@origintrail-official/dkg-publisher';
+import { GraphManager } from '@origintrail-official/dkg-storage';
+import { SWM_CURRENT_ASSERTION_PRED, TripleStoreAsyncLiftPublisher, resolveKnowledgeAssetWorkspaceHead,
+  workspaceKnowledgeAssetHeadSubject, workspaceOperationSubject } from '@origintrail-official/dkg-publisher';
 import {
   assertionLifecycleUri,
   contextGraphMetaUri,
@@ -71,9 +73,38 @@ describe('rootless graph-scoped KA lifecycle', () => {
     const incompleteProjection = await agent.assertion.history(CG_ID, name);
     expect(incompleteProjection?.swmCurrentAssertion).toBeUndefined();
     expect(incompleteProjection?.currentShareOperationId).toBe(intent.shareOperationId);
+    await expect(agent.preflightQueuedKnowledgeAssetVmPublishExecution({
+      ...intent, shareOperationId: ' ' + intent.shareOperationId + ' ',
+    })).resolves.toEqual({ action: 'execute' });
+    await expect(agent.preflightQueuedKnowledgeAssetVmPublishExecution({
+      ...intent, shareOperationId: intent.shareOperationId + '-other',
+    })).rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE' });
 
     await expect(agent.preflightQueuedKnowledgeAssetVmPublishExecution(intent))
       .resolves.toEqual({ action: 'execute' });
+
+    // Change only the physical head and its referenced operation. Keep the
+    // queued ID, history and access policy fixed so the earlier checks pass.
+    const graph = contextGraphSharedMemoryMetaUri(CG_ID);
+    const before = intent.shareOperationId;
+    const after = before + '-replacement';
+    const op = workspaceOperationSubject(CG_ID, before);
+    const head = workspaceKnowledgeAssetHeadSubject(intent.kaUal!);
+    const store = agent.store;
+    const rows = await store.query(`SELECT ?s ?p ?o WHERE { GRAPH <${graph}> {
+      VALUES ?s { <${head}> <${op}> } ?s ?p ?o } }`);
+    if (rows.type !== 'bindings') throw new Error('Expected workspace rows');
+    const prior = rows.bindings.map(row => ({ graph, subject: row.s!, predicate: row.p!, object: row.o! }));
+    await store.delete(prior);
+    await store.insert(prior.map(q => ({ ...q, subject: q.subject.replace(before, after), object: q.object.replace(before, after) })));
+    const current = await resolveKnowledgeAssetWorkspaceHead({
+      store, graphManager: new GraphManager(store), contextGraphId: CG_ID, kaUal: intent.kaUal!,
+    });
+    expect(current?.shareOperationIds).toEqual([after]);
+    expect(current?.access.accessPolicy).toBe(intent.accessPolicy);
+    expect((await agent.assertion.history(CG_ID, name))?.currentShareOperationId).toBe(before);
+    await expect(agent.preflightQueuedKnowledgeAssetVmPublishExecution(intent))
+      .rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE', message: expect.stringContaining('access envelope') });
   }, 60_000);
 
   it('queued async VM preflight rejects a present SWM lifecycle pointer that mismatches the queued seal', async () => {

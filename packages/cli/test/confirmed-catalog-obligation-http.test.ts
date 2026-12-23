@@ -5,12 +5,13 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ethers } from 'ethers';
-import { contextGraphAssertionUri, contextGraphMetaUri } from '@origintrail-official/dkg-core';
+import { buildAuthorAttestationTypedData, contextGraphAssertionUri, contextGraphMetaUri } from '@origintrail-official/dkg-core';
 import { DKGAgent, type ConfirmedCatalogObligationRecoveryV1 } from '@origintrail-official/dkg-agent';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
-import { FileWorkspacePublicSnapshotStore } from '@origintrail-official/dkg-publisher';
+import { computeFlatKCRootV10, FileWorkspacePublicSnapshotStore } from '@origintrail-official/dkg-publisher';
 import { createEVMAdapter, getSharedContext, createProvider, takeSnapshot, revertSnapshot, HARDHAT_KEYS } from '../../chain/test/evm-test-context.js';
 import { mintTokens } from '../../chain/test/hardhat-harness.js';
+import { externalAttestation } from '../../agent/test/_helpers/external-attestation.js';
 import { makeTestKaNumberAllocator } from '../../agent/test/_helpers/ka-allocator.js';
 import { installHardhatACKProvider } from '../../agent/test/_helpers/v10-acks.js';
 import type { Rfc64FinalizedPrivatePlacementRepairStoreV1 } from '../../agent/src/rfc64/finalized-private-placement-repair-store-v1.js';
@@ -64,7 +65,18 @@ function pendingEvidence(f: HttpFixture, response: HttpResponse) {
 async function withHttpFixture(lane: string, run: (fixture: HttpFixture) => Promise<void>) {
   const dataDir = await mkdtemp(join(tmpdir(), 'dkg-confirmed-http-'));
   const chain = createEVMAdapter(HARDHAT_KEYS.CORE_OP);
+  // Signed creation supplies the seal. The external author must also be
+  // available for the separate inventory handoff during SWM promotion.
+  const external = lane === 'external' ? new ethers.Wallet(HARDHAT_KEYS.REC1_OP) : undefined;
   const agent = await DKGAgent.create({ name: 'ConfirmedHTTP', listenPort: 0, nodeRole: 'core',
+    authorSigners: external && {
+      addresses: [external.address],
+      signerFor: async address => address.toLowerCase() === external.address.toLowerCase() ? external : undefined,
+      firstSignerOf: async addresses => {
+        const address = addresses.find(value => value.toLowerCase() === external.address.toLowerCase());
+        return address ? { address, signer: external } : undefined;
+      },
+    },
     chainAdapter: chain, kaNumberAllocator: makeTestKaNumberAllocator(), dataDir,
     store: new OxigraphStore(join(dataDir, 'store.nq')),
     publicSnapshotStore: new FileWorkspacePublicSnapshotStore(join(dataDir, 'snapshots'), undefined,
@@ -207,6 +219,59 @@ describe('confirmed catalog obligation across synchronous HTTP', () => {
   it('retains and recovers standalone publication without another transaction', async () => {
     await withHttpFixture('standalone', async f => {
       await share(f); await recoverWithoutResubmission(f, await publish(f));
+      expect(f.submit).toHaveBeenCalledOnce();
+    });
+  }, 120_000);
+  it('recovers the daemon receipt for a pinned confirmation without resubmission', async () => {
+    await withHttpFixture('pinned', async f => {
+      const member = { agentAddress: f.authorAddress, authorAgentAddress: f.authorAddress };
+      await f.agent.assertion.create(f.cg, f.name, member);
+      await f.agent.assertion.write(f.cg, f.name, quads, member);
+      const seal = await f.agent.assertion.finalize(f.cg, f.name, member);
+      const promotion = await f.agent.assertion.promote(f.cg, f.name, member);
+      const response = await f.post(`/api/knowledge-assets/${f.name}/vm/publish-pinned`, {
+        contextGraphId: f.cg, selectedAuthorAgentAddress: f.authorAddress,
+        expectedAuthorDigest: seal.eip712Digest, expectedShareOperationId: promotion.shareOperationId,
+      });
+      await recoverWithoutResubmission(f, response);
+      expect(f.submit).toHaveBeenCalledOnce();
+    });
+  }, 120_000);
+  it('mines the external signature and exact slot returned by signed creation', async () => {
+    await withHttpFixture('external', async f => {
+      const signer = new ethers.Wallet(HARDHAT_KEYS.REC1_OP);
+      expect(signer.address).not.toBe(f.curatorAddress);
+      await f.registerMember();
+      const reservedKaId = (BigInt(signer.address) << 96n) | 701n;
+      const merkleRoot = computeFlatKCRootV10(quads.map(row => ({ ...row, graph: '' })), []);
+      const typed = buildAuthorAttestationTypedData({
+        chainId: await f.chain.getEvmChainId(), kav10Address: await f.chain.getKnowledgeAssetsLifecycleAddress(),
+        authorAddress: signer.address, reservedKaId, schemeVersion: 1, merkleRoot,
+      });
+      const digest = ethers.TypedDataEncoder.hash(typed.domain, typed.types, typed.message);
+      const sig = externalAttestation(digest, signer.privateKey);
+      expect(sig.r).not.toBe(signer.signingKey.sign(digest).r);
+      const created = await f.post('/api/knowledge-assets', { contextGraphId: f.cg, name: f.name, quads, alsoShareSwm: true,
+        preSignedAuthorAttestation: { address: signer.address, reservedKaId: reservedKaId.toString(),
+          signature: { r: sig.r, vs: sig.yParityAndS } } });
+      expect(created.status, JSON.stringify(created.body)).toBe(201);
+      expect(created.body.authorDigest).toBe(ethers.TypedDataEncoder.hash(typed.domain, typed.types, typed.message));
+      expect(created.body.shareOperationId).toBeTruthy();
+      const published = await f.post(`/api/knowledge-assets/${f.name}/vm/publish-pinned`, {
+        contextGraphId: f.cg, selectedAuthorAgentAddress: signer.address,
+        expectedAuthorDigest: created.body.authorDigest, expectedShareOperationId: created.body.shareOperationId,
+      });
+      // The fixture deliberately refuses the inventory write after mining.
+      expect(published.status, JSON.stringify(published.body)).toBe(207);
+      const result = await f.chain.resolveCanonicalFinalizationReceipt!(published.body.recovery.transactionHash);
+      if (result.status !== 'confirmed') throw new Error('missing external publication receipt');
+      const mined = await createProvider().getTransaction(published.body.recovery.transactionHash);
+      expect(mined?.data).toContain(sig.r.slice(2));
+      expect(mined?.data).toContain(sig.yParityAndS.slice(2));
+      expect(result.receipt.authorAddress?.toLowerCase()).toBe(signer.address.toLowerCase());
+      expect(result.receipt.publisherAddress.toLowerCase()).toBe(f.curatorAddress.toLowerCase());
+      expect(result.receipt.kaId).toBe(reservedKaId);
+      expect(ethers.hexlify(result.receipt.merkleRoot)).toBe(ethers.hexlify(merkleRoot));
       expect(f.submit).toHaveBeenCalledOnce();
     });
   }, 120_000);
