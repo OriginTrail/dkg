@@ -121,6 +121,13 @@ function queuedStamp(
     const stagedSuccessor = preserve && headVersion !== undefined
       && BigInt(headVersion) === BigInt(target.graphScope.assertionVersion) + 1n
       && value('http://dkg.io/ontology/shareOperationId') === target.shareOperationId;
+    // A direct successor owns a separate snapshot, not the named draft.
+    // Keep its retirement record, but let VM seed a draft if submission fails.
+    if (stagedSuccessor && layer === MemoryLayer.SharedWorkingMemory
+      && reserved === target.graphScope.ual && (!published || published === reserved)
+      && (wm ?? vm) === bare(root) && (swm ?? vm) === bare(root)) {
+      return { preserve: false, stagedSuccessor };
+    }
     return { preserve, inherited, stagedSuccessor };
   }
   if ((reserved && reserved !== target.graphScope.ual) || (published && published !== target.graphScope.ual)) {
@@ -129,7 +136,12 @@ function queuedStamp(
   }
   // An update can restore an old root. A pointer alone also cannot prove
   // retirement finished if the last clear failed after the pointer write.
-  const pending = layer === MemoryLayer.SharedWorkingMemory && (wm ?? vm) === bare(root);
+  // A deferred predecessor may already be editable in VM. Only its exact
+  // successor can finish retirement, with the original claim and seal below.
+  const deferred = retirementOnly && layer === MemoryLayer.VerifiableMemory && vm === bare(root)
+    && reserved === target.graphScope.ual && published === reserved
+    && newerVersion === BigInt(target.graphScope.assertionVersion) + 1n;
+  const pending = (layer === MemoryLayer.SharedWorkingMemory || deferred) && (wm ?? vm) === bare(root);
   // Interrupted retirement can leave the old seal after the pointers have
   // converged. Still require the exact operation, workspace head and seal.
   // The ordered writer replaces VM before deleting and reinserting the

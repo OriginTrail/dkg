@@ -206,13 +206,19 @@ it.each(['default', 'legacy', 'write failure', 'confirmation read failure'])('ke
   });
   expect(head?.access.kind).toBe(mode === 'legacy' ? 'legacy-default' : 'persisted');
   expect(head?.accessPolicy).toBe('public');
+  const fail = vi.fn(async (): Promise<never> => { throw new Error(mode); });
   if (mode === 'confirmation read failure') {
-    vi.spyOn(agent.publisher, 'stampQueuedPublication').mockRejectedValueOnce(new Error('confirmation unavailable'));
+    const stamp = agent.publisher.stampQueuedPublication.bind(agent.publisher);
+    vi.spyOn(agent.publisher, 'stampQueuedPublication').mockImplementationOnce(async (...args) => {
+      const read = vi.spyOn(agent.store, 'query').mockImplementationOnce(fail);
+      try { await stamp(...args); } finally { read.mockRestore(); }
+    });
   }
   if (mode === 'write failure') {
-    vi.spyOn(agent as any, 'publishedNamedKaVmLifecycleWriter').mockRejectedValueOnce(new Error('stamp interrupted'));
+    vi.spyOn(agent as any, 'publishedNamedKaVmLifecycleWriter').mockImplementationOnce(fail);
   }
   const result = await agent.publishFromFinalizedAssertion(CG_ID, name);
+  if (mode.endsWith('failure')) expect(fail).toHaveBeenCalledOnce();
   expect(result.status).toBe('confirmed');
   expect.soft(await agent.publisher.hasSwmShareComplete(CG_ID, name, intent.agentAddress!)).toBe(false);
   expect(await agent.store.query('SELECT ?policy WHERE { GRAPH <' + graph + '> { <' + subject

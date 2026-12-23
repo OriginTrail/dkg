@@ -178,7 +178,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
     await expectSharedNames(agent, retainedRoot, 1);
   }, 60_000);
 
-  it('keeps the live named root when a direct update overtakes synchronous confirmation', async () => {
+  it.each(['confirmed', 'rejected', 'retry'])('keeps the live named root when a direct update overtakes synchronous confirmation (%s)', async mode => {
     const agent = await createAgent('DirectOvertake');
     await registerGraph(agent, 'Overtaken creation');
     const name = 'direct-after-initial';
@@ -207,12 +207,28 @@ describe('rootless graph-scoped KA lifecycle', () => {
 
     const stamp = agent.publisher.stampQueuedPublication.bind(agent.publisher);
     const barrier = vi.spyOn(agent.publisher, 'stampQueuedPublication').mockImplementationOnce(async (...args) => {
-      await attempt();
+      if (mode === 'confirmed') await attempt();
+      else {
+        vi.spyOn(agent.publisher, 'updateKnowledgeAssetFromStagedSharedWorkingMemoryV1')
+          .mockRejectedValueOnce(new Error('direct update rejected before broadcast'));
+        await expect(attempt()).rejects.toThrow('direct update rejected before broadcast');
+      }
       return stamp(...args);
     });
     const first = await agent.publishFromFinalizedAssertion(CG_ID, name);
     expect(first.status).toBe('confirmed');
     expect(barrier).toHaveBeenCalledOnce();
+    await expect(barrier.mock.results[0]!.value).resolves.toBeUndefined();
+    if (mode !== 'confirmed') {
+      expect((await agent.assertion.history(CG_ID, name)).vmCurrentAssertion).toBe(ethers.hexlify(first.seal.merkleRoot).slice(2));
+      expect(await agent.store.query('ASK { GRAPH <urn:dkg:publisher:pending-retirement> { ?s ?p ?o } }')).toMatchObject({ value: true });
+      if (mode === 'rejected') {
+        await agent.assertion.pullFrom(CG_ID, name, 'vm', { onConflict: 'replace' });
+        expect((await agent.assertion.history(CG_ID, name)).memoryLayer).toBe(MemoryLayer.WorkingMemory);
+        return;
+      }
+      expect((await attempt()).status).toBe('confirmed');
+    }
     expect(await agent.assertion.history(CG_ID, name)).toMatchObject({
       memoryLayer: MemoryLayer.VerifiableMemory, publishedUal: intent.kaUal,
       vmCurrentAssertion: liveRoot, wmCurrentAssertion: liveRoot, swmCurrentAssertion: liveRoot,

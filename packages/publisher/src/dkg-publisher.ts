@@ -6319,7 +6319,7 @@ export class DKGPublisher implements Publisher {
       if (retirementOnly && !headVersion && planned !== 'obsolete') return;
       outcome = planned;
       if (!decision) return;
-      if (decision.stagedSuccessor) return write(true, undefined, decision.inherited, 'defer');
+      if (decision.stagedSuccessor) return write(decision.preserve, undefined, decision.inherited, 'defer');
       if (decision.inherited) return write(true, newerRoot, decision.inherited);
       if (!newerRoot) return write(decision.preserve);
       if (!decision.archive) return write(decision.preserve, newerRoot);
