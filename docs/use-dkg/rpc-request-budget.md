@@ -122,3 +122,11 @@ time out. Enclosing operation deadlines and caller cancellation remain binding.
 The local-capacity code does not prove an enclosing publish never sent an earlier
 transaction: the publisher's persisted hash/write-ahead gates still determine
 whether retry is safe. See [Held jobs](async-publisher-wallets.md#held-jobs).
+
+A read or receipt lookup can also be admitted just before its attempt deadline
+and time out because the endpoint had almost no time left to answer. If waiting
+for permits took more than three quarters of the attempt, the next endpoint is
+tried as usual, but the timeout is not held against this one: it is not
+de-preferred, and the failover counters in `/api/status` do not include it. An
+endpoint that then returns the receipt still becomes the preferred one, because
+it is known to have the transaction's block.

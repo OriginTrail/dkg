@@ -198,6 +198,57 @@ describe('EndpointStickiness complete refusal-aware plan', () => {
     });
   });
 
+  describe('when an endpoint had no fair chance to answer', () => {
+    const INCONCLUSIVE = 'inconclusive' as const;
+    /** Settle the plan's attempts with `outcomes`, in order. */
+    function settle(
+      order: ReturnType<typeof stickyOrder>, intent: 'stickyRead' | 'receiptRead',
+      outcomes: ReadonlyArray<Error | 'inconclusive' | 'served'>, memory = new EndpointReadRefusals({ now: () => 0 }),
+    ) {
+      const attempts = order.owner.readAttempts(order.endpoints, intent, { label: LABEL, memory });
+      outcomes.forEach((outcome, position) => {
+        if (outcome === 'served') attempts[position]!.recordSuccess();
+        else if (outcome === INCONCLUSIVE) attempts[position]!.recordInconclusive();
+        else attempts[position]!.recordFailure(outcome);
+      });
+      return urlsOf(attempts).slice(0, outcomes.length);
+    }
+
+    it('keeps its place at the front although another one served', () => {
+      const order = stickyOrder(PRIMARY, REFUSER, THIRD);
+      expect(settle(order, 'stickyRead', [INCONCLUSIVE, 'served'])).toEqual([PRIMARY, REFUSER]);
+      expect(order.owner.hasPreference()).toBe(false);
+    });
+
+    it('does not protect a first endpoint that did fail', () => {
+      const order = stickyOrder(PRIMARY, REFUSER, THIRD);
+      settle(order, 'stickyRead', [retryable429(), INCONCLUSIVE, 'served']);
+      expect(urlsOf(order.owner.attempts(order.endpoints, 'write'))).toEqual([THIRD, PRIMARY, REFUSER]);
+    });
+
+    it('still follows the endpoint that returned the receipt', () => {
+      const order = stickyOrder(PRIMARY, REFUSER, THIRD);
+      settle(order, 'receiptRead', [INCONCLUSIVE, 'served']);
+      expect(urlsOf(order.owner.attempts(order.endpoints, 'write'))).toEqual([REFUSER, PRIMARY, THIRD]);
+    });
+
+    it('still takes the next nonce from the primary once that returned the receipt', () => {
+      const order = stickyOrder(PRIMARY, REFUSER, THIRD);
+      order.owner.attempts(order.endpoints, 'nonceWrite')[1]!.recordSuccess(); // the backup is proven for writes
+      expect(settle(order, 'receiptRead', [INCONCLUSIVE, 'served'])).toEqual([REFUSER, PRIMARY]);
+      expect(urlsOf(order.owner.attempts(order.endpoints, 'nonceWrite'))).toEqual([PRIMARY, REFUSER, THIRD]);
+      expect(urlsOf(order.owner.attempts(order.endpoints, 'write'))).toEqual([REFUSER, PRIMARY, THIRD]);
+    });
+
+    it('keeps its place among the substitutes for a refusing endpoint', () => {
+      const memory = new EndpointReadRefusals({ now: () => 0 });
+      memory.recordFailure(LABEL, REFUSER, refused403(), 'ordinary');
+      const order = stickyOrder(REFUSER, PRIMARY, THIRD);
+      expect(settle(order, 'stickyRead', [INCONCLUSIVE, 'served'], memory)).toEqual([PRIMARY, THIRD]);
+      expect(settle(order, 'stickyRead', ['served'], memory)).toEqual([PRIMARY]);
+    });
+  });
+
   it('moves a refusing endpoint further down last and keeps every recorder as bound', () => {
     const refusals = new EndpointReadRefusals({ now: () => 0 });
     runPass(refusals, LABEL, stickyOrder(PRIMARY, REFUSER, THIRD), {

@@ -122,6 +122,11 @@ export class EndpointStickiness {
    * first endpoint refused this read, other endpoints explicitly substitute for
    * it and update refusal memory alone: a skipped preference was not disproven.
    * Refusers stay in the pass, last; if all refused, the ordinary order remains.
+   *
+   * An endpoint that was tried first and ended inconclusive keeps its place: it
+   * was not disproven either, so the one that then serves does not replace it.
+   * A receipt is the exception. The endpoint that returned it is known to hold
+   * the transaction's block, which the reads after a write follow.
    */
   readAttempts<T extends StickyEndpoint>(
     canonical: T[], intent: ReadStickinessIntent,
@@ -142,16 +147,25 @@ export class EndpointStickiness {
         } else plan = [...others, ...refused];
       }
     }
-    return plan.map(({ endpoint, index, kind }) => ({
+    // Set when the endpoint tried first ended inconclusive: the first of the stickiness order, or of its substitutes.
+    const firstKeepsPlace = { ordinary: false, substitute: false };
+    return plan.map(({ endpoint, index, kind }, position) => ({
       endpoint, kind,
       recordStart: () => this.recordReadStart(endpoint, canonical, intent),
       recordSuccess: () => {
-        if (remember) read.memory.recordSuccess(read.label, endpoint.rpcUrl, kind);
-        if (kind === 'ordinary') this.recordSuccess(endpoint, canonical, intent, index === 0);
+        if (remember && !(kind === 'substitute' && firstKeepsPlace.substitute)) {
+          read.memory.recordSuccess(read.label, endpoint.rpcUrl, kind);
+        }
+        if (kind === 'ordinary' && !(intent === 'stickyRead' && firstKeepsPlace.ordinary)) {
+          this.recordSuccess(endpoint, canonical, intent, index === 0);
+        }
       },
       recordFailure: error => {
         if (remember) read.memory.recordFailure(read.label, endpoint.rpcUrl, error, kind);
         if (kind === 'ordinary') this.recordFailure(endpoint, intent);
+      },
+      recordInconclusive: () => {
+        if ((kind === 'ordinary' ? index : position) === 0) firstKeepsPlace[kind] = true;
       },
     }));
   }

@@ -55,3 +55,15 @@ export function resolveCapMs(policy: ReadPolicy, providerCount: number): number 
   if (policy === 'securityGatePointRead') return RPC_SECURITY_GATE_ATTEMPT_TIMEOUT_MS;
   return policy === 'wideLogScan' ? RPC_LOG_SCAN_TIMEOUT_MS : RPC_READ_STALL_TIMEOUT_MS;
 }
+
+/**
+ * The part of a read attempt an endpoint must have had before a timeout counts
+ * against it: a quarter. The shortest cap above that judges an endpoint, the
+ * security gate's, is that part of the ordinary point-read cap.
+ */
+const FAIR_ENDPOINT_SHARE = RPC_SECURITY_GATE_ATTEMPT_TIMEOUT_MS / RPC_READ_STALL_TIMEOUT_MS;
+
+/** Whether waiting for local admission left the endpoint less than its fair part of an attempt that timed out. */
+export function localWaitUsedUpAttempt(localWaitMs: number, attemptBudgetMs: number): boolean {
+  return attemptBudgetMs - localWaitMs < attemptBudgetMs * FAIR_ENDPOINT_SHARE;
+}

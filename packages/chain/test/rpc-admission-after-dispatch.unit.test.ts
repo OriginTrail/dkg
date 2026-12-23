@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Network, type JsonRpcProvider } from 'ethers';
 import { RpcRequestGovernor } from '../src/rpc-request-governor.js';
 import { withRpcRequestContext, withRpcRequestTimeout, createRpcRequestProvider } from '../src/rpc-request-transport.js';
 import { startLoopbackRpc, type LoopbackRpc } from './loopback-rpc-harness.js';
 import { RpcFailoverClient } from '../src/rpc-failover-client.js';
+import {
+  RPC_BROADCAST_ATTEMPT_TIMEOUT_MS, RPC_LOG_SCAN_TIMEOUT_MS, RPC_READ_STALL_TIMEOUT_MS,
+  RPC_RECEIPT_ATTEMPT_TIMEOUT_MS, RPC_SECURITY_GATE_ATTEMPT_TIMEOUT_MS,
+} from '../src/evm-adapter-constants.js';
 import { _resetRpcFailoverStatsForTest, getRpcFailoverStats } from '../src/rpc-failover-log.js';
 import { resetRpcRequestTimingForTests, snapshotRpcRequestTiming } from '../src/rpc-request-timing.js';
 import { createRpcTimeoutError } from '../src/chain-rpc-transport-error.js';
@@ -142,5 +146,200 @@ describe('RPC admission after earlier dispatches in the same operation', () => {
     // Draining a governor log window cannot erase process-cumulative failed waits.
     governor.drainWindow();
     expect(snapshotRpcRequestTiming().foreground.admissionDeadlineWait.count).toBe(1);
+  });
+});
+
+/**
+ * #2949: a request the local queue admits just before its attempt's deadline leaves the endpoint almost no time to
+ * answer. Real governor, transport and failover client on fake time; only `fetch` is replaced.
+ */
+describe('A read attempt whose time went to the local admission queue', () => {
+  const PRIMARY = 'https://primary.example/';
+  const BACKUP = 'https://backup.example/';
+  const NO_BLAME = { failovers: 0, byErrorClass: {}, byEndpointHost: {}, preferredEstablishments: 0 };
+  const blame = () => {
+    const { failovers, byErrorClass, byEndpointHost, preferredEstablishments } = getRpcFailoverStats();
+    return { failovers, byErrorClass, byEndpointHost, preferredEstablishments };
+  };
+  const blamedPrimary = (errorClass: string, preferredEstablishments: number) => ({
+    failovers: 1, byErrorClass: { [errorClass]: 1 }, byEndpointHost: { 'primary.example': 1 }, preferredEstablishments,
+  });
+  const providers: JsonRpcProvider[] = [];
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    _resetRpcFailoverStatsForTest();
+  });
+  afterEach(() => {
+    for (const provider of providers.splice(0)) provider.destroy();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  /**
+   * Two endpoints behind one governor whose permits are spent, so the first request waits exactly `localWaitMs`.
+   * An endpoint in `silent` takes a request and never answers; one in `failing` answers HTTP 503.
+   */
+  async function setup(localWaitMs: number) {
+    const permits = Math.ceil(localWaitMs / 10_000); // the slowest governor admits one request in ten seconds
+    const governor = new RpcRequestGovernor({
+      maxRequestsPerSecond: (1_000 * permits) / localWaitMs, foregroundReservePercent: 0,
+      burstRequests: 1, maxQueueSize: 8, startupJitterMs: 0,
+    });
+    for (let spent = 0; spent < permits; spent += 1) void governor.acquire('foreground');
+    const sent: string[] = [];
+    const silent = new Set<string>();
+    const failing = new Set<string>();
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      sent.push(url);
+      if (silent.has(url)) {
+        return new Promise<Response>((_resolve, reject) => {
+          init.signal!.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true });
+        });
+      }
+      if (failing.has(url)) return new Response('unavailable', { status: 503 });
+      const { id, method } = JSON.parse(new TextDecoder().decode(init.body as ArrayBuffer)) as { id: number; method: string };
+      return Response.json({ jsonrpc: '2.0', id, result: method === 'eth_getTransactionReceipt' ? null : '0x10' });
+    });
+    const pool = [PRIMARY, BACKUP].map((rpcUrl) => {
+      const provider = createRpcRequestProvider(rpcUrl, {
+        network: Network.from(31_337), admission: governor, maxRetries: 0,
+      });
+      providers.push(provider);
+      return { rpcUrl, provider, providerForRequest: async () => provider };
+    });
+    const client = new RpcFailoverClient(() => pool, () => 'evm:31337', {
+      prepareForSigning: async () => { throw new Error('this path must never sign'); },
+    });
+    /** Settle `work` on fake time and list the endpoints it reached, in order. */
+    const run = async <T>(work: Promise<T>) => {
+      const from = sent.length;
+      let outcome: { value?: T; error?: any } | undefined;
+      void work.then((value) => { outcome = { value }; }, (error: unknown) => { outcome = { error }; });
+      for (let elapsed = 0; outcome === undefined && elapsed < 90_000; elapsed += 10) await vi.advanceTimersByTimeAsync(10);
+      return { ...outcome, sent: sent.slice(from) };
+    };
+    return { client, pool, silent, failing, run };
+  }
+  const blockNumber = (provider: JsonRpcProvider) => provider.send('eth_blockNumber', []);
+
+  it('fails over, but the next read still starts at the endpoint that had no fair time to answer', async () => {
+    const { client, silent, run } = await setup(3_900);
+    silent.add(PRIMARY);
+
+    expect(await run(client.read('point read', blockNumber)))
+      .toMatchObject({ value: '0x10', sent: [PRIMARY, BACKUP] });
+    expect(blame()).toEqual(NO_BLAME);
+
+    silent.clear();
+    expect(await run(client.read('point read', blockNumber))).toMatchObject({ value: '0x10', sent: [PRIMARY] });
+  });
+
+  it.each([
+    ['point read', 'pointRead', RPC_READ_STALL_TIMEOUT_MS],
+    ['security gate read', 'securityGatePointRead', RPC_SECURITY_GATE_ATTEMPT_TIMEOUT_MS],
+    ['wide log scan', 'wideLogScan', RPC_LOG_SCAN_TIMEOUT_MS],
+  ] as const)('%s: a timeout counts once the endpoint had a quarter of the attempt', async (label, policy, attemptMs) => {
+    const starved = await setup(attemptMs * 0.76);
+    starved.silent.add(PRIMARY);
+    expect(await starved.run(starved.client.read(label, blockNumber, { policy })))
+      .toMatchObject({ value: '0x10', sent: [PRIMARY, BACKUP] });
+    expect(blame()).toEqual(NO_BLAME);
+
+    const fair = await setup(attemptMs * 0.74);
+    fair.silent.add(PRIMARY);
+    expect(await fair.run(fair.client.read(label, blockNumber, { policy })))
+      .toMatchObject({ value: '0x10', sent: [PRIMARY, BACKUP] });
+    expect(blame()).toEqual(blamedPrimary('TIMEOUT', 1));
+    // The endpoint that did not answer in a fair time is no longer tried first.
+    expect(await fair.run(fair.client.read(label, blockNumber, { policy }))).toMatchObject({ sent: [BACKUP] });
+  });
+
+  it('applies the same rule to a receipt lookup', async () => {
+    const starved = await setup(RPC_RECEIPT_ATTEMPT_TIMEOUT_MS * 0.76);
+    starved.silent.add(PRIMARY);
+    expect(await starved.run(starved.client.getReceipt('0xhash'))).toMatchObject({ value: null, sent: [PRIMARY, BACKUP] });
+    expect(blame()).toEqual(NO_BLAME);
+
+    const fair = await setup(RPC_RECEIPT_ATTEMPT_TIMEOUT_MS * 0.74);
+    fair.silent.add(PRIMARY);
+    expect(await fair.run(fair.client.getReceipt('0xhash'))).toMatchObject({ value: null, sent: [PRIMARY, BACKUP] });
+    expect(blame()).toEqual(blamedPrimary('TIMEOUT', 0));
+  });
+
+  it('keeps a preferred backup that only the local queue held up', async () => {
+    const { client, silent, failing, run } = await setup(3_900);
+    failing.add(PRIMARY);
+    await run(client.read('point read', blockNumber)); // the primary fails for real, so the backup is preferred
+    const established = blame();
+    failing.clear();
+    silent.add(BACKUP);
+
+    expect(await run(client.read('point read', blockNumber))).toMatchObject({ value: '0x10', sent: [BACKUP, PRIMARY] });
+    expect(blame()).toEqual(established);
+
+    silent.clear();
+    expect(await run(client.read('point read', blockNumber))).toMatchObject({ value: '0x10', sent: [BACKUP] });
+  });
+
+  it('counts a local wait during the chain id validation that shares the attempt', async () => {
+    const { client, pool, silent, run } = await setup(1_950);
+    // The validation waits 1.95s and is answered, then the read itself waits until 3.9s of the 4s attempt.
+    pool[0]!.providerForRequest = async () => {
+      await pool[0]!.provider.send('eth_chainId', []);
+      silent.add(PRIMARY);
+      return pool[0]!.provider;
+    };
+    expect(await run(client.read('point read', blockNumber)))
+      .toMatchObject({ value: '0x10', sent: [PRIMARY, PRIMARY, BACKUP] });
+    expect(blame()).toEqual(NO_BLAME);
+  });
+
+  it('does not count time in which the endpoint already had a request, although another one was queued', async () => {
+    const { client, silent, run } = await setup(2_100);
+    silent.add(PRIMARY);
+    // The primary has the first request from 2.1s to 4s; the second is still queued when the attempt ends.
+    const parallel = (provider: JsonRpcProvider) => Promise.all([blockNumber(provider), blockNumber(provider)]);
+    expect(await run(client.read('parallel reads', parallel))).toMatchObject({ sent: [PRIMARY, BACKUP, BACKUP] });
+    expect(blame()).toEqual(blamedPrimary('TIMEOUT', 1));
+  });
+
+  it('still blames an endpoint that answers with an error after a long local wait', async () => {
+    const { client, failing, run } = await setup(3_900);
+    failing.add(PRIMARY);
+    expect(await run(client.read('point read', blockNumber))).toMatchObject({ value: '0x10', sent: [PRIMARY, BACKUP] });
+    expect(blame()).toEqual(blamedPrimary('SERVER_5XX', 1));
+  });
+
+  it('still blames an endpoint that let its own response deadline pass after a long local wait', async () => {
+    const { client, silent, run } = await setup(RPC_LOG_SCAN_TIMEOUT_MS * 0.8);
+    silent.add(PRIMARY);
+    const scan = (provider: JsonRpcProvider) =>
+      withRpcRequestContext({ responseStallPolicy: { timeoutMs: 5_000 } }, () => blockNumber(provider));
+    expect(await run(client.read('log scan', scan, { policy: 'wideLogScan' }))).toMatchObject({ sent: [PRIMARY, BACKUP] });
+    expect(blame()).toEqual(blamedPrimary('TIMEOUT', 1));
+  });
+
+  it('gives the caller the same timeout error when no endpoint answers', async () => {
+    const { client, silent, run } = await setup(3_900);
+    silent.add(PRIMARY).add(BACKUP);
+    const { error, sent } = await run(client.read('point read', blockNumber));
+    expect(sent).toEqual([PRIMARY, BACKUP]);
+    expect(error).toMatchObject({ code: 'RPC_ENDPOINTS_EXHAUSTED', cause: { code: 'RPC_TIMEOUT' } });
+    expect(error.message).toContain('timed out after');
+    expect(getRpcFailoverStats().exhaustions).toBe(1);
+    expect(blame()).toEqual(NO_BLAME);
+  });
+
+  it('leaves a broadcast as it was: the attempt counts and may have been accepted', async () => {
+    const { client, silent, run } = await setup(RPC_BROADCAST_ATTEMPT_TIMEOUT_MS * 0.9);
+    silent.add(PRIMARY).add(BACKUP);
+    const { error, sent } = await run(client.broadcast('0xsigned', '0xhash', 'publish'));
+    expect(sent).toEqual([PRIMARY, BACKUP]);
+    expect(error).toMatchObject({ code: 'RPC_ENDPOINTS_EXHAUSTED', txHash: '0xhash', mayHaveBeenAccepted: true });
+    expect(blame()).toEqual(blamedPrimary('TIMEOUT', 0));
   });
 });
