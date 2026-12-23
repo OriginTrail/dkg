@@ -333,20 +333,26 @@ describe('a budget that calls at once share', () => {
       }
     }
 
-    it.each<[string, (before: SettlementView) => unknown]>([
-      ['has the landing', () => {}],
-      ['is as far behind', (before) => vi.spyOn(chain, 'settlementSnapshot').mockImplementation(async () => before)],
-      ['is by its number', () => readsBy('number')],
-      ['is by its number, and as far behind', (before) => readsBy('number', before)],
-      ['cannot be had', () => readsBy('nothing')],
-    ])('is not spent twice by calls at once when a read at one block %s', async (_what, endpoints) => {
-      const before = await blockNow();
-      await land(600_000n);
-      expect(seller.ledger.owed(id, 0)).toBe(0n);
-      behind(before);
-      endpoints(before);
-      // 400,000 is left, though the balance says it is all there.
-      expect(await all(300_000n, 300_000n)).toEqual(['BudgetExhausted', 'ok']);
+    describe.each<[string, () => unknown]>([
+      ['', () => {}],
+      [', also by a seller that started again since,', () => sellWith()],
+    ])('is not spent twice by calls at once%s', (_when, restart) => {
+      it.each<[string, (before: SettlementView) => unknown]>([
+        ['has the landing', () => {}],
+        ['is as far behind', (before) => vi.spyOn(chain, 'settlementSnapshot').mockImplementation(async () => before)],
+        ['is by its number', () => readsBy('number')],
+        ['is by its number, and as far behind', (before) => readsBy('number', before)],
+        ['cannot be had', () => readsBy('nothing')],
+      ])('when a read at one block %s', async (_what, endpoints) => {
+        const before = await blockNow();
+        await land(600_000n);
+        await restart();
+        expect(seller.ledger.owed(id, 0)).toBe(0n);
+        behind(before);
+        endpoints(before);
+        // 400,000 is left, though the balance says it is all there.
+        expect(await all(300_000n, 300_000n)).toEqual(['BudgetExhausted', 'ok']);
+      });
     });
 
     it('covers a call for all that is left, once the balance has every receipt', async () => {
@@ -424,10 +430,11 @@ describe('a budget that calls at once share', () => {
       expect(reads()).toEqual([1, 0]);
     });
 
-    it('is read once again ten minutes after they landed', async () => {
+    it.each([['', false], [', also by a seller that started again since', true]])('is read once again ten minutes after they landed%s', async (_when, restarts) => {
       await land(200_000n);
-      const reads = counted();
       later(10 * 60 - 1);
+      if (restarts) await sellWith();
+      const reads = counted();
       expect(await all(800_000n)).toEqual(['ok']);
       expect(reads()).toEqual([1, 1]);
       later(1);

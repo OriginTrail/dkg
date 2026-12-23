@@ -113,7 +113,11 @@ type Entry =
   | ({ type: 'served' } & ServedCall)
   | { type: 'sent'; batchId: string; epoch: number; at: number; hash: string; wallet: string; nonce: number | null; digests: string[]; signedTx?: string }
   | { type: 'speedup'; batchId: string; hash: string }
-  | { type: 'landed'; batchId: string | null; tx: { hash: string; blockNumber: number; gasUsed: string; gasPrice?: string } | null; digests: string[]; counted: Record<string, string> }
+  | {
+    type: 'landed'; batchId: string | null; tx: { hash: string; blockNumber: number; gasUsed: string; gasPrice?: string } | null; digests: string[]; counted: Record<string, string>;
+    /** When it was recorded, by this host's clock, in ms: none in entries of earlier releases. */
+    recordedAt?: number;
+  }
   | { type: 'reverted'; batchId: string }
   | { type: 'refused'; digest: string; fault: string }
   | { type: 'missed'; digests: string[] }
@@ -169,8 +173,8 @@ const KEEPING_READ_ERRORS = new Set(['EAGAIN', 'EBUSY', 'EINTR', 'EIO', 'EMFILE'
 const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 /**
- * How long a receipt recorded as landed is one that landed lately, in ms: a balance read by then may lack it still, from an
- * endpoint that is behind. One further behind than that would be of no use to a node at all.
+ * How long a receipt recorded as landed is one that landed lately, in ms, also over a restart: a balance read by then may
+ * lack it still, from an endpoint that is behind. One further behind than that would be of no use to a node at all.
  */
 const LATELY_MS = 10 * 60_000;
 
@@ -186,10 +190,7 @@ export class SellerLedger {
   private readonly nonces = new Map<string, Map<string, string>>();
   /** subscription id and budget index => the value of its receipts served or sent. */
   private readonly open = new Map<string, bigint>();
-  /**
-   * The receipts that landed lately, by request digest, the one recorded first in front. In memory alone: by the time a
-   * node has started again, its endpoints have what landed before it stopped.
-   */
+  /** The receipts that landed lately, and any that did before and were not dropped yet, by request digest (`landedLately`). */
   private readonly lately = new Map<string, { budget: string; value: bigint; at: number }>();
   /**
    * subscription id and budget index => its calls being served, by request digest, each at the most it may cost. In
@@ -265,17 +266,16 @@ export class SellerLedger {
 
   /** The receipts that a balance of the budget may have or lack: those not recorded as landed, and those that landed lately. */
   receiptsOf(subscriptionId: string, budgetIndex: number): { call: ServedCall; state: ReceiptState }[] {
+    const lately = this.landedLately();
     return [...(this.nonces.get(subscriptionId)?.values() ?? [])].flatMap((digest) => this.calls.get(digest) ?? [])
-      .filter(({ call, state }) => call.budgetIndex === budgetIndex && (isOpen(state) || this.lately.has(call.requestDigest)));
+      .filter(({ call, state }) => call.budgetIndex === budgetIndex && (isOpen(state) || lately.has(call.requestDigest)));
   }
 
-  /** The value of a budget's receipts that landed lately. Those of any budget that no longer did are dropped. */
-  private landedLately(budget: string): bigint {
-    for (const [digest, { at }] of this.lately) {
-      if (Date.now() - at < LATELY_MS) break;
-      this.lately.delete(digest);
-    }
-    return sumOf([...this.lately.values()].map((r) => (r.budget === budget ? r.value : 0n)));
+  /** The receipts of every budget that landed lately, by request digest. Those that no longer did are dropped. */
+  private landedLately(): ReadonlyMap<string, { budget: string; value: bigint }> {
+    const longAgo = Date.now() - LATELY_MS;
+    for (const [digest, { at }] of this.lately) if (at <= longAgo) this.lately.delete(digest);
+    return this.lately;
   }
 
   /** The calls in `state`, of `epoch` or of every epoch. */
@@ -369,7 +369,8 @@ export class SellerLedger {
       : this.unlanded(subscriptionId, budgetIndex);
     const over = left - receipts - sumOf(serving.values()) - maxValueWei;
     if (over < 0n) return 'short';
-    if (!used && over < this.landedLately(budget)) return 'unsure';
+    const lately = [...this.landedLately().values()].filter((r) => r.budget === budget);
+    if (!used && over < sumOf(lately.map((r) => r.value))) return 'unsure';
     this.serving.set(budget, serving.set(requestDigest, maxValueWei));
     return 'held';
   }
@@ -404,15 +405,8 @@ export class SellerLedger {
    */
   async recordLanded(batchId: string | null, tx: LandedTx | null, digests: string[], counted: Record<string, string> = {}): Promise<void> {
     if (digests.length === 0 && !batchId) return;
-    // Before the entry is written: from the moment a receipt no longer counts as owed, it is one that landed lately.
-    for (const digest of digests) {
-      const call = this.served(digest);
-      if (!call) continue;
-      this.lately.delete(digest);
-      this.lately.set(digest, { budget: budgetKey(call.subscriptionId, call.budgetIndex), value: BigInt(call.receipt.valueWei), at: Date.now() });
-    }
     const landedTx = tx ? { hash: tx.hash, blockNumber: tx.blockNumber, gasUsed: tx.gasUsed.toString(), ...(tx.gasPrice === undefined ? {} : { gasPrice: tx.gasPrice.toString() }) } : null;
-    await this.write({ type: 'landed', batchId, tx: landedTx, digests, counted });
+    await this.write({ type: 'landed', batchId, tx: landedTx, digests, counted, recordedAt: Date.now() });
   }
 
   async recordReverted(batchId: string): Promise<void> {
@@ -443,7 +437,7 @@ export class SellerLedger {
         if (entry.type !== 'summary' && !(epoch !== undefined && ended.has(epoch))) kept.push(entry);
       }
       await this.journal.replace(kept);
-      for (const map of [this.calls, this.batches, this.summaries, this.nonces, this.open]) map.clear();
+      for (const map of [this.calls, this.batches, this.summaries, this.nonces, this.open, this.lately]) map.clear();
       for (const entry of kept) this.apply(entry);
     });
   }
@@ -512,6 +506,8 @@ export class SellerLedger {
             ...(counted === undefined ? {} : { counted: BigInt(counted) }),
             ...(batch?.txHash ? { tx: batch.txHash } : {}),
           });
+          // In the step that ends its counting as owed, so a check of the budget counts it as the one or the other.
+          this.landedAt(d, entry.recordedAt);
         }
         return;
       }
@@ -543,6 +539,13 @@ export class SellerLedger {
     // A receipt only leaves the open states: `sent` goes back to `served`, and nothing comes back from the others.
     if (isOpen(c.state) && !isOpen(state)) this.addOpen(c.call, -1n);
     this.calls.set(digest, { ...c, state, ...more });
+  }
+
+  /** A receipt was recorded as landed `at` a time. Where the journal has none, that was long ago. */
+  private landedAt(digest: string, at: unknown): void {
+    const call = this.served(digest);
+    if (!call || !isWhole(at)) return;
+    this.lately.set(digest, { budget: budgetKey(call.subscriptionId, call.budgetIndex), value: BigInt(call.receipt.valueWei), at });
   }
 
   /** The value of the receipts these digests name, as a decimal string of wei. */
