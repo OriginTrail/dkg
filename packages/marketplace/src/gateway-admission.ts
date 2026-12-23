@@ -18,8 +18,8 @@
  * end (gateway-room.ts). One that would not fit without them either is refused.
  * A key short of money waits in its own line and has no place yet, so it is in
  * no other key's way. A call whose seller went out, or quoted something else,
- * while it waited starts again with another, before anything is signed
- * (`Router.placesAt`).
+ * while it waited starts again with another, as long as the ledger does not have
+ * it (`Router.placesAt`).
  *
  * Nothing waits for a call at an earlier step than its own, so no two calls
  * wait for each other: each waits for calls further on, and those sent end
@@ -187,9 +187,6 @@ export class Admission {
         serviceId: c.serviceId, ...amount('left', left > 0n ? left : 0n), fork: { topUp: true, nextEpochAt: c.times.endsAt },
       });
     }
-    // It waited here too. Its route must stand still, and its seller run as many calls as when it got its place: one let
-    // in beside others must not go to a seller that by now takes one at a time.
-    if (this.deps.turns.placesAt(this.askOf(c, route)) !== places) return null;
     const sessionKey = await this.deps.sessionKeyOf(c.subscriptionId, c.subscription.sessionKey);
     if (!sessionKey) return fail(500, 'session_key_missing', "this node does not hold the subscription's session key");
     const domain = await this.deps.domainOf();
@@ -212,8 +209,11 @@ export class Admission {
     if (message.length + PEER_LIMITS.envelopeBytes > PEER_LIMITS.serveRequestBytes) {
       return fail(413, 'request_too_large', 'the call is larger than a seller takes');
     }
-    // The last moment its client's leaving stops the call.
+    // The last moment its client's leaving stops the call, or its seller's: calls beside it may have ended while it was
+    // let in. Its route must stand still, and its seller run as many calls as when it got its place, since one let in
+    // beside others must not go to a seller that by now takes one at a time. The nonce it took is then used by none.
     if (c.signal?.aborted) throw new CallerGone();
+    if (this.deps.turns.placesAt(this.askOf(c, route)) !== places) return null;
     const kept: OpenReceipt = {
       callId, epoch: c.times.epoch, subscriptionId: c.subscriptionId, budgetIndex: c.budgetIndex, seller: route.seller.toString(), keyId: c.keyId,
       request: requestToWire(request), signature, state: 'open',

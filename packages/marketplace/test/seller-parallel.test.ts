@@ -305,6 +305,22 @@ describe('a budget that calls at once share', () => {
     expect(codeOf(await serve(requestFor(id, { nonce: 1n, maxUnits: most / PRICE, maxValueWei: most })))).toBe(code);
     expect(reads).toHaveBeenCalledTimes(2);
   });
+
+  it('is read once when only receipts of other budgets land during the read: of another service, and of another buyer', async () => {
+    await sellWith();
+    const [id, other] = [await fund(10n ** 6n), await fund(10n ** 6n, OTHER_BUYER)];
+    const landings = [requestFor(id, { serviceId: B }), requestFor(other)];
+    const complete = vi.spyOn(seller.services.get(A)!.connector, 'complete').mockResolvedValue({ content: 'x', promptTokens: 12, completionTokens: 8 });
+    vi.spyOn(seller.services.get(B)!.connector, 'complete').mockImplementation(complete);
+    expect((await Promise.all(landings.map(serve))).map(codeOf)).toEqual(['ok', 'ok']);
+    const reads = vi.spyOn(chain, 'budgetLeft').mockImplementationOnce(async () => {
+      await seller.ledger.recordLanded(null, null, landings.map((request) => hashServiceRequest(domain, request)));
+      return MOST;
+    }).mockResolvedValue(0n);
+    expect(codeOf(await serve(requestFor(id, { nonce: 1n })))).toBe('ok');
+    expect(reads).toHaveBeenCalledOnce();
+    expect([seller.ledger.owed(id, 1), seller.ledger.owed(other, 0)]).toEqual([0n, 0n]);
+  });
 });
 
 describe('a nonce two calls ask for at once', () => {

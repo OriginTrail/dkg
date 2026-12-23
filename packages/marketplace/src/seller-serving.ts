@@ -9,12 +9,12 @@
  * - **Paid for.** A call is served only while its budget covers the most it may
  *   cost: what the chain says is left, less this seller's receipts that have
  *   not landed, less the most the other calls being served may cost. The check
- *   and the call's own hold are one step, so two calls never count on the same
- *   money. The hold goes once the ledger counts the call's receipt instead, or
- *   the call gave nothing to sign.
- * - **A landing meanwhile.** Receipts recorded as landed while the chain is read
- *   leave the ledger's count, and the balance read may not have them. It is
- *   read again.
+ *   and the call's own hold are one step of the ledger's, so two calls never
+ *   count on the same money. The hold goes once the ledger counts the call's
+ *   receipt instead, or the call gave nothing to sign.
+ * - **A landing meanwhile.** Receipts of the budget recorded as landed while the
+ *   chain is read leave the ledger's count, and the balance read may not have
+ *   them. It is read again.
  */
 import type { MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
 import type { SellerLedger } from './ledger.js';
@@ -67,20 +67,17 @@ export class ServingCalls {
       try {
         return await serve(await this.hold(call));
       } finally {
-        this.ledger.letGo(call.requestDigest);
+        this.ledger.letGo(call);
       }
     });
   }
 
   /** Hold the most the call may cost of its budget: `true`, or `false`, holding nothing, when too little is left. */
-  private async hold({ requestDigest, subscriptionId, budgetIndex, maxValueWei }: ServingCall): Promise<boolean> {
+  private async hold(call: ServingCall): Promise<boolean> {
     for (;;) {
-      const { landings } = this.ledger;
-      const left = await this.chain.budgetLeft(subscriptionId, budgetIndex);
-      if (this.ledger.landings !== landings) continue;
-      if (left - this.ledger.owed(subscriptionId, budgetIndex) < maxValueWei) return false;
-      this.ledger.hold(requestDigest, subscriptionId, budgetIndex, maxValueWei);
-      return true;
+      const landings = this.ledger.landingsOf(call.subscriptionId, call.budgetIndex);
+      const held = this.ledger.hold(call, await this.chain.budgetLeft(call.subscriptionId, call.budgetIndex), landings);
+      if (held !== 'stale') return held === 'held';
     }
   }
 }

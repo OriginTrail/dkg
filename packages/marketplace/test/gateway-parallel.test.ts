@@ -38,7 +38,7 @@ const until = (check: () => void) => vi.waitFor(check, { timeout: 10_000 });
 
 let fixture: Awaited<ReturnType<typeof createGatewayFixture>>;
 /** The calls on their way, in the order sent: each until it is let go to its seller, or lost. */
-let wire: { serviceId: string; nonce: bigint; seller: string; pricePerUnit: string; go(): void; lose(): void }[];
+let wire: { serviceId: string; nonce: bigint; seller: string; pricePerUnit: string; serve(): Promise<unknown>; go(): void; lose(): void }[];
 /** Every call sent, by seller and nonce, and the most that were on their way at once. */
 let sent: string[];
 let most: number;
@@ -51,11 +51,14 @@ function holdCalls(): void {
     if (fixture !== own) return;
     sent.push(`${request.seller}:${request.nonce}`);
     const leave = () => { wire = wire.filter((c) => c !== call); };
+    let served: Promise<ServeResponse> | undefined;
     const call = {
       serviceId: request.serviceId, nonce: BigInt(request.nonce), seller: request.seller, pricePerUnit: request.pricePerUnit,
-      go: () => { leave(); serve().then(resolve, reject); },
+      // The seller serves it, and its answer comes once it is let go.
+      serve: () => (served ??= serve()),
+      go: () => { leave(); call.serve().then(resolve, reject); },
       // The seller served it, and its answer never came.
-      lose: () => { leave(); void serve().then(() => reject(new Error('the answer was lost')), reject); },
+      lose: () => { leave(); void call.serve().then(() => reject(new Error('the answer was lost')), reject); },
     };
     wire.push(call);
     most = Math.max(most, wire.length);
@@ -308,6 +311,23 @@ describe('the money of calls at once', () => {
     expect([first, last].map((answer) => body(answer).marketplace.budgetLeft)).toEqual(['760', '1260']);
   });
 
+  it('left is told with a call that landed before its answer came counted once, at what it cost', async () => {
+    await fixture.setUp(1_000n);
+    holdCalls();
+    const first = fixture.call();
+    await onWire(1);
+    await wire[0]!.serve();
+    fixture.laterBy(31);
+    await fixture.landAll();
+    // The balance the second call reads has the first one's 120 gone, which until its answer counts at 620.
+    const second = fixture.call();
+    await onWire(2);
+    wire[0]!.go();
+    expect(body(await first).marketplace.budgetLeft).toBe('260');
+    wire[0]!.go();
+    expect(body(await second).marketplace.budgetLeft).toBe('760');
+  });
+
   it('is no longer held or waited for by a call whose client goes away while it waits for the budget', async () => {
     await fixture.setUp(779n);
     holdCalls();
@@ -534,6 +554,30 @@ describe('a seller that changes, or that says less', () => {
     expect((await calls[1]!).status).toBe(200);
     expect(body(await calls[2]!).error.code).toBe('no_seller');
     expect([sent.length, fixture.keys.reservedOf(fixture.caller.key.keyId), await held()]).toEqual([2, MOST, MOST + COST]);
+  });
+
+  it.each(['domain', 'nonce'] as const)('is sent no call it leaves another unanswered beside, though that one has its room and waits for its %s', async (what) => {
+    await fixture.setUp();
+    holdCalls();
+    const first = fixture.call();
+    await onWire(1);
+    let goOn!: () => void;
+    const paused = new Promise<void>((resolve) => { goOn = resolve; });
+    const steps = { domain: [fixture.gateway, 'domainOf'], nonce: [fixture.keys.ledger, 'takeNonce'] } as const;
+    const [owner, step] = steps[what] as unknown as [Record<string, (...args: unknown[]) => Promise<unknown>>, string];
+    const real = owner[step]!.bind(owner);
+    const asked = vi.spyOn(owner, step).mockImplementationOnce(async (...args) => {
+      await paused;
+      return real(...args);
+    });
+    const second = fixture.call();
+    await until(() => expect(asked).toHaveBeenCalledOnce());
+    wire[0]!.lose();
+    expect((await first).status).toBe(503);
+    goOn();
+    expect(codes(await letAllGo([second]))).toEqual(['no_seller']);
+    // Only the call left unanswered still holds money, of its key's budget and of the service's.
+    expect([sent.length, fixture.keys.reservedOf(fixture.caller.key.keyId), await held()]).toEqual([1, MOST, MOST]);
   });
 
   it('is sent a call that waited at the price it asks by then', async () => {

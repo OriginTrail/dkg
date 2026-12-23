@@ -139,8 +139,14 @@ export class CallBook {
     const read = budgets.join();
     const views = captured.map(({ total, calls }, i) => ({
       total,
-      /** What the budget's calls may cost now over `total`: those added since, and those settled since at what they cost. */
-      since: () => this.account(budgets[i]!).total - total,
+      /**
+       * What the budget's calls may cost now over `total`: those added since, and those settled since at what they cost.
+       * A call of `paid` changes nothing of it by settling: the balance read has it at what it cost.
+       */
+      since: (paid: readonly HeldReceipt[]) => {
+        const now = this.account(budgets[i]!);
+        return paid.reduce((sum, call) => sum + exposureOf(call) - exposureOf(now.calls.get(call.callId) ?? call), now.total - total);
+      },
       charges: [...calls.values()].filter(call => call.epoch === epoch)
         .map(call => ({ call, value: exposureOf(call), released: !this.unlanded.has(call.callId) })),
     }));

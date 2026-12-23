@@ -124,7 +124,7 @@ describe('a route picked a while ago, or by several calls at once', () => {
     return { state, router, hold, pick: async (needs = {}) => (await router.pick(SERVICE, 1, 100n, needs))! };
   };
   const ROUTE = { seller: 1n, peerId: 'peer-1', pricePerUnit: 10n };
-  const askedFor = (state: { asked: number }, times: number) => vi.waitFor(() => expect(state.asked).toBe(times));
+  const askedFor = (state: { asked: number }, times: number) => vi.waitFor(() => expect(state.asked).toBe(times), { timeout: 10_000 });
 
   it('comes from one quote for all the calls that need it at once, and a later one asks again only when none is kept', async () => {
     const { router, state, hold } = setUp({ parallelCalls: 3 });

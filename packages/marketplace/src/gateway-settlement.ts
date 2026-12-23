@@ -3,7 +3,7 @@ import {
   SettlementChanged, readAtSettlement, type SettlementRead, type SettlementView, type MarketplaceChainAdapter,
 } from '@origintrail-official/dkg-chain';
 import type { BuyerLedger } from './buyer-ledger.js';
-import type { FoundLanded, HeldReceipt, LandedAt } from './gateway-book.js';
+import { isKept, type FoundLanded, type HeldReceipt, type LandedAt } from './gateway-book.js';
 
 /** How many nonce words a scan reads at once. */
 const WORDS_AT_ONCE = 4;
@@ -50,7 +50,11 @@ async function foundBefore(reader: SettlementView, latest: LandedAt | undefined)
 type Budget = { index: number; value: bigint };
 type LedgerSnapshot = ReturnType<BuyerLedger['budgetSnapshot']>;
 type Observation = Budget & { view: LedgerSnapshot['views'][number] };
-type Balance = Observation & { left: bigint; credit: bigint; funded: bigint };
+/**
+ * `left` is less what the landed calls cost already, and the ledger still counts them: `credit` is what it counts them
+ * at, and `paid` those of them whose answer it has not, which it will count at less once that comes.
+ */
+type Balance = Observation & { left: bigint; credit: bigint; paid: readonly HeldReceipt[]; funded: bigint };
 
 /**
  * The balances, and the calls found landed once they are worth keeping: where they are in more nonce words than are
@@ -61,7 +65,7 @@ async function readBalances(
 ): Promise<{ balances: Balance[]; landed?: FoundLanded }> {
   if (items.every(item => !item.view.charges.length)) {
     const live = await Promise.all(items.map(async item =>
-      ({ ...item, left: await chain.budgetLeft(id, item.index), credit: 0n, funded: item.value })));
+      ({ ...item, left: await chain.budgetLeft(id, item.index), credit: 0n, paid: [], funded: item.value })));
     if (live.every(b => b.left <= b.value)) return { balances: live };
   }
   return readAtSettlement(chain, async ({ reader, evidence }: SettlementRead) => {
@@ -77,7 +81,7 @@ async function readBalances(
       return { balances: observed.map(({ spent, ...item }) => {
         const funded = fresh?.[item.index]?.value ?? item.value;
         const bound = funded - spent;
-        return { ...item, left: item.left < bound ? item.left : bound, credit: 0n, funded };
+        return { ...item, left: item.left < bound ? item.left : bound, credit: 0n, paid: [], funded };
       }) };
     }
     const [observed, before] = await Promise.all([
@@ -98,13 +102,14 @@ async function readBalances(
       // A nonce outage keeps the holds of the calls asked for. A changed anchor invalidates balances too.
       if (error instanceof SettlementChanged) throw error;
     }
-    const credit = new Map<number, bigint>();
-    for (const { call, value } of eligible) if (found.has(call.callId) || before?.calls.has(call.callId)) {
-      credit.set(call.budgetIndex, (credit.get(call.budgetIndex) ?? 0n) + value);
-    }
+    const landed = eligible.filter(({ call }) => found.has(call.callId) || before?.calls.has(call.callId));
     const balances = observed.map(({ used, ...item }) => {
       const funded = used === undefined ? item.value : item.left + used;
-      return { ...item, left: item.left < funded ? item.left : funded, funded, credit: credit.get(item.index) ?? 0n };
+      const own = landed.filter(({ call }) => call.budgetIndex === item.index);
+      return {
+        ...item, left: item.left < funded ? item.left : funded, funded,
+        credit: own.reduce((sum, { value }) => sum + value, 0n), paid: own.map(({ call }) => call).filter(call => !isKept(call)),
+      };
     });
     const words = new Set(uncertain.filter(call => found.has(call.callId)).map(wordOf));
     if (!reader.anchor || words.size <= WORDS_AT_ONCE) return { balances };
@@ -118,7 +123,10 @@ export interface BudgetAtSettlement {
   funded: bigint;
   available: bigint;
   covered: bigint;
-  /** `available` by the time it is asked: each call added or settled since the read counts at what it may cost by then. */
+  /**
+   * `available` by the time it is asked: each call added or settled since the read counts at what it may cost by then, and
+   * one the balance has already, as its receipt landed before its answer came, at what the chain took for it.
+   */
   availableNow(): bigint;
 }
 
@@ -141,11 +149,11 @@ export async function availableAtSettlement(
     // Kept only now: the read's block was confirmed after its last one.
     const { balances, landed } = await readBalances(chain, id, items, snapshot.landed);
     if (landed) snapshot.keepLanded(landed);
-    const read = balances.map(({ index, value: bound, view, left, credit, funded }) => {
+    const read = balances.map(({ index, value: bound, view, left, credit, paid, funded }) => {
       const pending = view.total - credit;
       const covered = (left < bound ? left : bound) - pending;
       const available = left - pending;
-      return { index, covered, funded, available, availableNow: () => available - view.since() };
+      return { index, covered, funded, available, availableNow: () => available - view.since(paid) };
     });
     if (snapshot.current() || reads === READS || enough(read)) return read;
   }

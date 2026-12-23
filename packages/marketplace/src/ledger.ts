@@ -162,6 +162,9 @@ const KEEPING_READ_ERRORS = new Set(['EAGAIN', 'EBUSY', 'EINTR', 'EIO', 'EMFILE'
 
 const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
+/** A call as its budget counts it while it is served. */
+type HeldCall = Pick<ServedCall, 'requestDigest' | 'subscriptionId' | 'budgetIndex'>;
+
 export class SellerLedger {
   private readonly journal: Journal<unknown>;
   private readonly lock = new KeyedLock();
@@ -171,12 +174,13 @@ export class SellerLedger {
   private readonly nonces = new Map<string, Map<string, string>>();
   /** subscription id and budget index => the value of its receipts served or sent. */
   private readonly open = new Map<string, bigint>();
+  /** subscription id and budget index => how many of its receipts, open until then, were recorded as landed. */
+  private readonly landings = new Map<string, number>();
   /**
-   * request digest => a call being served, at the most it may cost. In memory alone: a call that a stop cuts short has
-   * no receipt, and owes nothing.
+   * subscription id and budget index => its calls being served, by request digest, each at the most it may cost. In
+   * memory alone: a call that a stop cuts short has no receipt, and owes nothing.
    */
-  private readonly serving = new Map<string, { budget: string; value: bigint }>();
-  private landed = 0;
+  private readonly serving = new Map<string, Map<string, bigint>>();
 
   constructor(dir: string, private readonly log?: (message: string) => void) {
     this.journal = new Journal(join(dir, 'seller-ledger.jsonl'));
@@ -239,19 +243,16 @@ export class SellerLedger {
     return this.open.get(budgetKey(subscriptionId, budgetIndex)) ?? 0n;
   }
 
-  /**
-   * Goes up when receipts are recorded as landed, and no longer count as owed. A balance read from the chain while it
-   * went up may not have them either.
-   */
-  get landings(): number {
-    return this.landed;
+  /** How many of a budget's receipts were recorded as landed, and no longer count as owed: what `hold` is told. */
+  landingsOf(subscriptionId: string, budgetIndex: number): number {
+    return this.landings.get(budgetKey(subscriptionId, budgetIndex)) ?? 0;
   }
 
   /** What a budget's calls may still take of it: its receipts not landed, and the most its calls being served may cost. */
   owed(subscriptionId: string, budgetIndex: number): bigint {
     const budget = budgetKey(subscriptionId, budgetIndex);
     let owed = this.open.get(budget) ?? 0n;
-    for (const call of this.serving.values()) if (call.budget === budget) owed += call.value;
+    for (const value of this.serving.get(budget)?.values() ?? []) owed += value;
     return owed;
   }
 
@@ -332,14 +333,25 @@ export class SellerLedger {
 
   // -------------------------------------------------------------- writes
 
-  /** Count a call being served at `value`, the most it may cost, until its receipt is recorded or it is let go (`letGo`). */
-  hold(requestDigest: string, subscriptionId: string, budgetIndex: number, value: bigint): void {
-    this.serving.set(requestDigest, { budget: budgetKey(subscriptionId, budgetIndex), value });
+  /**
+   * Count a call to serve at the most it may cost, until its receipt is recorded or it is let go (`letGo`), if its budget
+   * covers that beside what the budget's other calls may still take. `left` is the budget's balance, read from the chain
+   * after `landings` was (`landingsOf`): `'stale'` when receipts of it landed since, which that balance may not have.
+   */
+  hold({ requestDigest, subscriptionId, budgetIndex, maxValueWei }: HeldCall & { maxValueWei: bigint }, left: bigint, landings: number): 'held' | 'short' | 'stale' {
+    if (this.landingsOf(subscriptionId, budgetIndex) !== landings) return 'stale';
+    if (left - this.owed(subscriptionId, budgetIndex) < maxValueWei) return 'short';
+    const budget = budgetKey(subscriptionId, budgetIndex);
+    this.serving.set(budget, (this.serving.get(budget) ?? new Map<string, bigint>()).set(requestDigest, maxValueWei));
+    return 'held';
   }
 
   /** A call no longer served: what it still held is given back. */
-  letGo(requestDigest: string): void {
-    this.serving.delete(requestDigest);
+  letGo({ requestDigest, subscriptionId, budgetIndex }: HeldCall): void {
+    const budget = budgetKey(subscriptionId, budgetIndex);
+    const calls = this.serving.get(budget);
+    calls?.delete(requestDigest);
+    if (calls?.size === 0) this.serving.delete(budget);
   }
 
   /** A call served, with its receipt, whose value counts from then in place of what the call held. */
@@ -396,7 +408,7 @@ export class SellerLedger {
         if (entry.type !== 'summary' && !(epoch !== undefined && ended.has(epoch))) kept.push(entry);
       }
       await this.journal.replace(kept);
-      for (const map of [this.calls, this.batches, this.summaries, this.nonces, this.open]) map.clear();
+      for (const map of [this.calls, this.batches, this.summaries, this.nonces, this.open, this.landings]) map.clear();
       for (const entry of kept) this.apply(entry);
     });
   }
@@ -434,7 +446,7 @@ export class SellerLedger {
         index.set(call.request.nonce, call.requestDigest);
         this.nonces.set(call.subscriptionId, index);
         // In one step, so a check of the budget meanwhile counts the call once: at what it held, or at its receipt's value.
-        this.letGo(call.requestDigest);
+        this.letGo(call);
         this.addOpen(call, 1n);
         return;
       }
@@ -449,7 +461,6 @@ export class SellerLedger {
         this.batches.get(entry.batchId)?.hashes.push(entry.hash);
         return;
       case 'landed': {
-        this.landed++;
         const batch = entry.batchId ? this.batches.get(entry.batchId) : undefined;
         if (batch) {
           batch.state = 'landed';
@@ -495,7 +506,11 @@ export class SellerLedger {
     const c = this.calls.get(digest);
     if (!c) return;
     // A receipt only leaves the open states: `sent` goes back to `served`, and nothing comes back from the others.
-    if (isOpen(c.state) && !isOpen(state)) this.addOpen(c.call, -1n);
+    if (isOpen(c.state) && !isOpen(state)) {
+      this.addOpen(c.call, -1n);
+      const { subscriptionId, budgetIndex } = c.call;
+      if (state === 'landed') this.landings.set(budgetKey(subscriptionId, budgetIndex), this.landingsOf(subscriptionId, budgetIndex) + 1);
+    }
     this.calls.set(digest, { ...c, state, ...more });
   }
 

@@ -52,7 +52,7 @@ describe('settlement availability', () => {
     expect((await catalogView(gateway)).services[0]!.covered?.left).toBe(landed ? '1000' : '1380');
   });
 
-  it.each(['catalog', 'call'])('handles a top-up on an unused budget during the first %s', async path => {
+  it.each(['catalog', 'call', 'call too large'])('handles a top-up on an unused budget during the first %s', async path => {
     await fixture.setUp(600n);
     const { chain } = fixture;
     await chain.approveServiceSubscriptionsWallet(300n);
@@ -62,8 +62,17 @@ describe('settlement availability', () => {
       await chain.topUpFromWallet(id, [{ ...before[0]!, value: 300n }], '0x' + 'ab'.repeat(32));
       return before;
     });
-    if (path === 'catalog') expect((await catalogView(fixture.gateway)).services[0]!.covered?.left).toBe('600');
-    else expect((await fixture.call()).status).toBe(200);
+    const send = vi.spyOn(fixture.gatewayDeps, 'send');
+    if (path === 'catalog') {
+      expect((await catalogView(fixture.gateway)).services[0]!.covered?.left).toBe('600');
+    } else if (path === 'call') {
+      expect((await fixture.call()).status).toBe(200);
+      expect(send).toHaveBeenCalledOnce();
+    } else {
+      // It may cost 860: over 95% of the 900 funded by now, though not over what the balance read and the 600 funded before leave.
+      expect(await fixture.call({ ...CHAT, max_tokens: 44 })).toMatchObject({ status: 402, body: { error: { code: 'soft_ceiling' }, left: '855' } });
+      expect(send).not.toHaveBeenCalled();
+    }
   });
 
   it('discards a generous balance invalidated by the nonce read before dispatching a paid request', async () => {

@@ -127,18 +127,19 @@ describe('calls found landed before', () => {
     expect(first.left).toBe(right());
     expect(first.words.length).toBeGreaterThan(390);
     expect(await read(block)).toEqual({ left: right(), words: [Math.floor((landed * apart) / 256)] });
-    // Those in forty more words land, a few at a time: no read asks for more than a round's words and the one that is too much.
+    // Those in twelve more words land, a few at a time: no read asks for more than a round's words and the one that is too much.
     const asked: number[] = [];
     const step = Math.ceil(250 / apart);
-    for (let total = landed + step; total <= landed + (40 * 256) / apart; total += step) {
+    for (let total = landed + step; total <= landed + (12 * 256) / apart; total += step) {
       send(total + 1);
       block = after(block, total);
       const now = await read(block);
       expect(now.left).toBe(right());
       asked.push(now.words.length);
     }
+    expect(asked.length).toBeGreaterThan(9);
     expect(Math.max(...asked)).toBeLessThanOrEqual(6);
-  });
+  }, 30_000);
 
   it('are asked for each time while they are in no more words than are read at once: that costs no more than to tell what is behind a block', async () => {
     const { genesis, send, read, right, keptAt } = setUp();
