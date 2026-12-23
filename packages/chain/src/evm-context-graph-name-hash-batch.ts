@@ -121,33 +121,29 @@ export interface ContextGraphNameHashBatchReads {
 
 /**
  * Read the names of `ids` in shared requests, in order, as far as that works,
- * and return how many were read. The caller reads the rest one by one. Throws
- * the quorum error when more ids are left than may be read that way. Every id
- * passed to `onName` is a graph that was there when it was read: `null` means
- * that it has no name.
+ * and return them. The caller reads the rest one by one. Throws the quorum
+ * error when more ids are left than may be read that way. Every graph was there
+ * when it was read: `null` means that it has no name.
  */
 export async function readContextGraphNameHashesTogether(
   reads: ContextGraphNameHashBatchReads,
   ids: readonly bigint[],
-  onName: (contextGraphId: bigint, nameHash: string | null) => void,
-): Promise<number> {
-  let done = 0;
-  while (done < ids.length) {
+): Promise<readonly (string | null)[]> {
+  const names: (string | null)[] = [];
+  while (names.length < ids.length) {
     activeRpcRequestAbortSignal()?.throwIfAborted();
-    const run = ids.slice(done, done + CONTEXT_GRAPH_NAME_HASH_IDS_PER_REQUEST);
-    let names: readonly (string | null)[];
     try {
-      names = await readContextGraphNameHashBatch(reads, run);
+      names.push(...await readContextGraphNameHashBatch(
+        reads, ids.slice(names.length, names.length + CONTEXT_GRAPH_NAME_HASH_IDS_PER_REQUEST),
+      ));
     } catch (error) {
       if (!(error instanceof ContextGraphNameHashQuorumError)
-        || ids.length - done > reads.maxSingleReads) throw error;
+        || ids.length - names.length > reads.maxSingleReads) throw error;
       warnNamesNotReadTogether(error, 'reading them one by one');
-      return done;
+      return names;
     }
-    run.forEach((id, index) => onName(id, names[index]!));
-    done += run.length;
   }
-  return done;
+  return names;
 }
 
 export function warnNamesNotReadTogether(error: Error, next: string): void {
