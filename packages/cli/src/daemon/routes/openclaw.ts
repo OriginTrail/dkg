@@ -798,7 +798,7 @@ export async function handleOpenclawRoutes(ctx: RequestContext): Promise<void> {
           return jsonResponse(res, 504, buildOpenClawChannelTimeoutBody(corrId, target));
         }
         if (target.name === "bridge") {
-          daemonState.openClawBridgeHealth = { ok: false, ts: Date.now() };
+          daemonState.openClawBridgeHealth = { ok: false, ts: Date.now(), error: err.message };
         }
         lastFailure = { details: err.message, offline: true };
       }
@@ -966,7 +966,7 @@ export async function handleOpenclawRoutes(ctx: RequestContext): Promise<void> {
           return jsonResponse(res, 504, buildOpenClawChannelTimeoutBody(corrId, target));
         }
         if (target.name === "bridge") {
-          daemonState.openClawBridgeHealth = { ok: false, ts: Date.now() };
+          daemonState.openClawBridgeHealth = { ok: false, ts: Date.now(), error: err.message };
         }
         lastFailure = { details: err.message, offline: true };
       }
