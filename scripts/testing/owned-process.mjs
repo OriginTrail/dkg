@@ -1,7 +1,7 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 
-/** Signals a child and its descendants. On POSIX the child must be spawned `detached`, so it leads a process group. */
+/** Signals a child started by spawnOwnedTree, and its descendants. */
 function signalTree(child, signal) {
   if (!child.pid) return;
   if (process.platform === 'win32') {
@@ -13,10 +13,9 @@ function signalTree(child, signal) {
 
 /**
  * Attach immediately after spawn. Services supply readiness; this utility owns lifetime.
- * `stdinGraceMs` ends stdin first and waits that long before signalling. `tree` signals
- * all descendants too, and on POSIX ends any that are left once the child has closed.
+ * `stdinGraceMs` ends stdin first and waits that long before signalling.
  */
-export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killTimeoutMs = 2000, stdinGraceMs, tree = false, kill = signal => tree ? signalTree(child, signal) : child.kill(signal) } = {}) {
+export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killTimeoutMs = 2000, stdinGraceMs, kill = signal => child.kill(signal) } = {}) {
   let stdout = '';
   let stderr = '';
   let spawnError;
@@ -70,10 +69,7 @@ export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killT
     get stdout() { return stdout; },
     get stderr() { return stderr; },
     stop() {
-      stopping ??= shutdown().finally(() => {
-        // Descendants that let go of the child's output don't delay its close.
-        if (tree && process.platform !== 'win32') signalTree(child, 'SIGKILL');
-      });
+      stopping ??= shutdown();
       return stopping;
     },
     async ready(probe, { timeoutMs = 45_000, intervalMs = 100, signal } = {}) {
@@ -118,6 +114,27 @@ export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killT
         throw diagnosticError(error);
       }
     },
+  };
+  return owner;
+}
+
+/**
+ * Starts a child and owns its descendants too. On POSIX the child leads its own process
+ * group, which gets every signal. Windows finds descendants through their running parent.
+ * Takes ownProcess's options except `kill`.
+ */
+export function spawnOwnedTree(command, args, spawnOptions, options) {
+  const windows = process.platform === 'win32';
+  const child = spawn(command, args, { ...spawnOptions, detached: !windows, windowsHide: true });
+  const owner = ownProcess(child, { ...options, kill: signal => signalTree(child, signal) });
+  const stopChild = owner.stop;
+  let stopping;
+  owner.stop = () => {
+    stopping ??= stopChild().finally(() => {
+      // Descendants that let go of the child's output don't delay its close.
+      if (!windows) signalTree(child, 'SIGKILL');
+    });
+    return stopping;
   };
   return owner;
 }

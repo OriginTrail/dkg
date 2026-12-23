@@ -9,10 +9,12 @@
 //   exit-on-initialized    answers initialize, exits on notifications/initialized
 //   noise-on-initialized   answers initialize, writes plain text to stdout on
 //                          notifications/initialized
-//   tail-after-ping        answers everything, then writes text without a newline
+//   tail-at-shutdown       answers everything, then writes text without a newline
+//                          when stdin ends
 //   exit-after-ping        answers everything, then exits with code 1
 //   clean-exit-after-ping  answers everything, then exits with code 0
 //   eof-after-ping         answers everything, then closes stdout and keeps running
+//   mute-after-ping        answers everything up to the first ping, then nothing
 //   stay-alive             answers everything, then outlives stdin and SIGTERM
 import { closeSync } from 'node:fs';
 import { createInterface } from 'node:readline';
@@ -27,8 +29,9 @@ if (mode === 'stay-alive') {
 const initializeResult = { protocolVersion: '2025-06-18', capabilities: {}, serverInfo: { name: 'raw-fixture', version: '1.0.0' } };
 const send = (message, end = '\n') => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + end);
 
+let muted = false;
 createInterface({ input: process.stdin }).on('line', (line) => {
-  if (mode === 'silent') return;
+  if (mode === 'silent' || muted) return;
   const message = JSON.parse(line);
   if (message.method === 'initialize') {
     if (mode === 'missing-field') {
@@ -49,5 +52,8 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   if (message.method === 'ping' && afterPing) {
     return process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: message.id, result: {} })}\n`, afterPing);
   }
-  if (message.method === 'ping') return send({ id: message.id, result: {} }, mode === 'tail-after-ping' ? '\nready' : '\n');
+  if (message.method === 'ping') muted = mode === 'mute-after-ping';
+  if (message.method === 'ping') return send({ id: message.id, result: {} });
+}).on('close', () => {
+  if (mode === 'tail-at-shutdown') process.stdout.write('stopping');
 });

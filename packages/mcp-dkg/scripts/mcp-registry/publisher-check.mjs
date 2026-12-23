@@ -15,7 +15,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { readReleaseTarget } from './manifest.mjs';
+import { releaseTarget } from './manifest.mjs';
 
 const [file, publisher] = process.argv.slice(2);
 if (!file || !publisher) {
@@ -23,7 +23,7 @@ if (!file || !publisher) {
   process.exit(2);
 }
 const listing = JSON.parse(readFileSync(file, 'utf8'));
-const { version } = readReleaseTarget(file);
+const { version } = releaseTarget(listing);
 
 const listedPath = `/v0/servers/${encodeURIComponent(listing.name)}/versions/${encodeURIComponent(version)}`;
 

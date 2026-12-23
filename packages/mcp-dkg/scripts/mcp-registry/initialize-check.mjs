@@ -2,21 +2,22 @@
 // clean start: a valid initialize handshake, an answered ping, and a server
 // that stays up until it is shut down. The SDK client validates replies
 // against their schemas and applies the deadline to each request. The
-// process belongs to ownProcess, not to the SDK's client transport, which
+// process belongs to spawnOwnedTree, not to the SDK's client transport, which
 // hides an unterminated last line on stdout and the exit status. Anything on stdout
 // that isn't a valid JSON-RPC message fails the check. stderr is passed
 // through, so ordinary server logging is fine. Types are checked JSDoc.
-import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 // The SDK's stream-based stdio transport. Its framing is the same in both
 // directions, so here it reads the server's stdout and writes its stdin.
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { ownProcess } from '../../../../scripts/testing/owned-process.mjs';
+import { spawnOwnedTree } from '../../../../scripts/testing/owned-process.mjs';
 
 const STOP_MS = 2_000;
 // How long the server must stay up after it answers ping.
 const STAY_UP_MS = 1_000;
+// Deadline for the second ping, from a server that has already started.
+const SECOND_PING_MS = 5_000;
 
 /**
  * @typedef {object} InitializeCheckOptions
@@ -31,16 +32,14 @@ const STAY_UP_MS = 1_000;
  * @returns {Promise<NonNullable<ReturnType<Client['getServerVersion']>>>}
  */
 export async function checkInitialize({ command, args = [], env = {}, timeoutMs = 120_000 }) {
-  const child = spawn(command, args, {
+  // Stops the server by ending stdin, as MCP clients do, then with signals to
+  // the whole tree: with `npx`, the server is a child of the started process.
+  const owner = spawnOwnedTree(command, args, {
     env: { ...process.env, ...env },
     stdio: ['pipe', 'pipe', 'inherit'],
-    detached: process.platform !== 'win32', // Its own process group: see `tree`.
-    windowsHide: true,
-  });
+  }, { label: 'server', stdinGraceMs: STOP_MS, graceMs: STOP_MS, killTimeoutMs: STOP_MS });
+  const { child } = owner;
   child.stdin.on('error', () => {}); // The server has gone: reported through its exit.
-  // Stops the server by ending stdin, as MCP clients do, then with signals.
-  // `tree` because with `npx` the server is a child of this process.
-  const owner = ownProcess(child, { label: 'server', tree: true, stdinGraceMs: STOP_MS, graceMs: STOP_MS, killTimeoutMs: STOP_MS });
   const client = new Client({ name: 'dkg-mcp-registry-check', version: '1.0.0' });
   /** @type {Error[]} */
   const errors = [];
@@ -54,8 +53,10 @@ export async function checkInitialize({ command, args = [], env = {}, timeoutMs 
       if (!server?.name) throw new Error('initialize reply has no serverInfo.name');
       await delay(STAY_UP_MS, undefined, { signal });
       if (child.stdout.readableEnded) throw new Error('server closed its stdout');
+      // A launcher can hold stdout open for a server that no longer answers.
+      await client.ping({ timeout: SECOND_PING_MS });
       return server;
-    }, { timeoutMs: 2 * timeoutMs + 2 * STAY_UP_MS });
+    }, { timeoutMs: 2 * timeoutMs + 2 * STAY_UP_MS + SECOND_PING_MS });
     // The client stays connected until the server has gone, so all its output
     // is checked.
     await owner.stop();

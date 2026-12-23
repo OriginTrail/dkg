@@ -61,10 +61,11 @@ describe('listing render', () => {
     for (const p of listing.packages) expect(p.version).toBe('99.1.2');
   });
 
-  it('rewrites every package entry, not only the npm one', () => {
-    const withTwo = { ...serverJson, packages: [...(serverJson.packages ?? []), { registryType: 'oci', identifier: 'example/image', version: '1.0.0' }] };
-    const { listing } = renderServerJson(withTwo, '99.1.2');
-    expect(listing.packages.map((p) => p.version)).toEqual(['99.1.2', '99.1.2']);
+  it.each([
+    ['a second package', { packages: [...(serverJson.packages ?? []), { registryType: 'oci', identifier: 'example/image', version: '1.0.0' }] }],
+    ['a remote endpoint', { remotes: [{ type: 'streamable-http', url: 'https://example.com/mcp' }] }],
+  ])('refuses a listing with %s, which the smoke check does not cover', (_label, extra) => {
+    expect(() => renderServerJson({ ...serverJson, ...extra }, '99.1.2')).toThrow(/offers more than/);
   });
 
   it.each(['latest', 'next', '^10.2.3', '10.2', 'v10.2.3'])('rejects %s as a version', (v) => {
@@ -336,6 +337,12 @@ server.on('exit', (code) => process.exit(code ?? 1));
     expect(run.stderr).toMatch(/start-up check failed/);
   });
 
+  it('fails when the launcher keeps stdout open for a server that stopped answering', () => {
+    const run = smoke(listed(packageJson.name, '99.1.2'), `${packageJson.name}@99.1.2`, 'mute-after-ping');
+    expect(run.status).not.toBe(0);
+    expect(run.stderr).toMatch(/timed out/i);
+  });
+
   it('leaves no server behind when it outlives stdin and SIGTERM', async () => {
     const run = smoke(listed(packageJson.name, '99.1.2'), `${packageJson.name}@99.1.2`, 'stay-alive');
     expect(run.stderr).toBe('');
@@ -406,9 +413,14 @@ describe('start-up check', { timeout: 20_000 }, () => {
     it('fails when the server closes stdout after a valid ping reply', async () => {
       await expect(raw('eof-after-ping')).rejects.toThrow(/closed its stdout/);
     });
+
+    it('fails when the server closes stdout behind a launcher that keeps it open', async () => {
+      const launcher = "require('child_process').spawn(process.execPath, [process.argv[1]], { stdio: 'inherit' }).on('exit', (code) => process.exit(code ?? 1))";
+      await expect(checkInitialize({ command: process.execPath, args: ['-e', launcher, fixture('raw-reply.mjs')], env: { MODE: 'eof-after-ping' }, timeoutMs: 5_000 })).rejects.toThrow(/start-up check failed/);
+    });
   }
 
-  it('fails when text without a newline follows a valid ping reply', async () => {
-    await expect(raw('tail-after-ping')).rejects.toThrow(/unterminated/);
+  it('fails when the server ends its output with text without a newline', async () => {
+    await expect(raw('tail-at-shutdown')).rejects.toThrow(/unterminated/);
   });
 });

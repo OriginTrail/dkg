@@ -13,7 +13,7 @@ import { readFileSync } from 'node:fs';
  * @property {{ name: string, value?: unknown, default?: unknown, [key: string]: unknown }[]} [environmentVariables]
  *
  * @typedef {{ registryType: string, identifier: string, version?: string, [key: string]: unknown } & LaunchFields} ListingPackage
- * @typedef {{ name: string, version?: string, packages?: ListingPackage[], [key: string]: unknown }} Listing
+ * @typedef {{ name: string, version?: string, packages?: ListingPackage[], remotes?: unknown[], [key: string]: unknown }} Listing
  * @typedef {ListingPackage & { version: string }} RenderedPackage
  * @typedef {{ name: string, version: string, packages: RenderedPackage[], [key: string]: unknown }} RenderedListing
  * @typedef {{ identifier: string, version: string, spec: string }} ReleaseTarget
@@ -90,6 +90,10 @@ export function releaseTarget(listing) {
 export function launchCommand(listing) {
   const { spec } = releaseTarget(listing);
   const { transport, runtimeHint, runtimeArguments = [], packageArguments = [], environmentVariables = [] } = npmPackage(listing);
+  // Clients can pick any package or remote endpoint a listing offers.
+  if (listing.packages?.length !== 1 || listing.remotes?.length) {
+    throw new Error(`the listing offers more than ${spec}, which the start-up check does not cover`);
+  }
   /** @param {string} what */
   const refuse = (what) => new Error(`the npm entry for ${spec} sets ${what}, which the start-up check does not cover`);
   if (transport?.type !== 'stdio') throw refuse(`transport ${transport?.type ?? '(none)'}`);

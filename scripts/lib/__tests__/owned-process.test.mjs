@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import ts from 'typescript';
-import { ownProcess } from '../../testing/owned-process.mjs';
+import { ownProcess, spawnOwnedTree } from '../../testing/owned-process.mjs';
 
 function child(code) {
   return spawn(process.execPath, ['-e', code], { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -130,18 +130,19 @@ for (const [name, parentCode] of [
   ['ends a descendant of a child that must be signalled', 'setInterval(() => {}, 1000);'],
 ]) {
   test(`tree ownership ${name}`, async t => {
-    const spawned = spawn(process.execPath, ['-e', `
+    const live = spawnOwnedTree(process.execPath, ['-e', `
       const descendant = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
       descendant.unref();
       process.stdin.resume();
       console.log('PID ' + descendant.pid + ' READY');
       ${parentCode}
-    `], { stdio: ['pipe', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
-    const live = ownProcess(spawned, { tree: true, stdinGraceMs: 500 });
+    `], { stdio: ['pipe', 'pipe', 'pipe'] }, { stdinGraceMs: 500 });
     t.after(() => live.stop());
     const pid = await live.ready(({ stdout }) => { const match = /PID (\d+) READY/.exec(stdout()); return match ? Number(match[1]) : undefined; }, { timeoutMs: 5000 });
     process.kill(pid, 0); // Running before the stop.
-    await live.stop();
+    const stopping = live.stop();
+    assert.equal(stopping, live.stop());
+    await stopping;
     const gone = () => { try { process.kill(pid, 0); return false; } catch (error) { return error.code === 'ESRCH'; } };
     for (let tries = 0; tries < 50 && !gone(); tries += 1) await new Promise(resolve => setTimeout(resolve, 50));
     assert.ok(gone(), 'the descendant must be gone');
