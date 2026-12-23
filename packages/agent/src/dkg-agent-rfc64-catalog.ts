@@ -114,6 +114,7 @@ export interface Rfc64CatalogAuthorSignerV1 {
 export type Rfc64OpenCatalogAuthorSignerV1 = Rfc64CatalogAuthorSignerV1;
 
 import { RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1, RFC64_PRIVATE_ROSTER_VERSION_RADIX_V1, readPrivateRosterGeneration } from './private-roster-version.js';
+import { signedPeerWalletsOf } from './private-graph-member-proof.js';
 
 export interface AcceptOpenContextGraphPolicyInputV1 {
   readonly networkId: NetworkIdV1;
@@ -1718,10 +1719,9 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
 
   /**
    * Resolve a catalog peer from authenticated, Context-Graph-scoped state.
-   * A peer may advertise a generic agent profile after a private transfer has
-   * already begun. That profile need not be the agent approved for this graph.
-   * Prefer the verified delegatee or curator binding, so late profile gossip
-   * cannot change the identity used for catalog authorization mid-transfer.
+   * An agent profile is the peer's own statement and never counts here. The
+   * agent's signed delegation, the approving curator's binding, or the wallet
+   * that signed this peer's sync requests for the graph names the agent.
    */
   async resolveRfc64CatalogRemoteAgentAddressV1(
     this: DKGAgent,
@@ -1767,12 +1767,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
       }
     }
 
-    const discovered = (await this.findAgentByPeerId(remotePeerId))
-      ?.agentAddress
-      ?.toLowerCase();
-    return discovered !== undefined && /^0x[0-9a-f]{40}$/u.test(discovered)
-      ? discovered as EvmAddressV1
-      : null;
+    return (signedPeerWalletsOf(this).walletOf(contextGraphId, remotePeerId) ?? null) as EvmAddressV1 | null;
   }
 
   /** Read the newest curator-authored roster generation held in authenticated metadata. */

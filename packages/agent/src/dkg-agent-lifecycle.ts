@@ -5495,7 +5495,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           await this.store.dropGraph(op.graph);
           if (op.op === 'upsert') {
             await this.insertSyncedQuadsAndInvalidateListCache(op.quads, {
-              priority: 'background', source: 'agent.changelogSync.apply',
+              priority: 'background', source: 'agent.changelogSync.apply', fromPeerId: remotePeerId,
             });
             if (op.graph.endsWith('/_meta')) insertedMetaTriples += op.quads.length;
             else insertedDataTriples += op.quads.length;
