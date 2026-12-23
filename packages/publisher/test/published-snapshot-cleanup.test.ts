@@ -3,17 +3,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NoChainAdapter } from '@origintrail-official/dkg-chain';
-import { GRAPH_KA_CONTENT_SCOPE_VERSION, Logger, TypedEventBus, createGraphKnowledgeAssetScope, createOperationContext,
+import { assertionLifecycleUri, contextGraphAssertionUri, contextGraphPrivateUri, ASSERTION_SEAL_PREDICATES, buildAssertionSealQuads, parseAssertionSealQuads, contextGraphMetaUri, GRAPH_KA_CONTENT_SCOPE_VERSION, Logger, TypedEventBus, createGraphKnowledgeAssetScope, createOperationContext,
   generateEd25519Keypair, knowledgeAssetLayerGraphUri, MemoryLayer } from '@origintrail-official/dkg-core';
 import { GraphManager, OxigraphStore } from '@origintrail-official/dkg-storage';
 import { DKGPublisher } from '../src/dkg-publisher.js';
 import { FileWorkspacePublicSnapshotStore, workspacePublicQuadsDigest, type WorkspacePublicSnapshotStore } from '../src/workspace-snapshot-store.js';
 import { snapshotReferenceCheck } from '../src/workspace-snapshot-lifecycle.js';
 import { PublishedSnapshotRetirement } from '../src/published-snapshot-retirement.js';
-import { generateKnowledgeAssetShareMetadata } from '../src/metadata.js';
+import { generateGraphKnowledgeAssetMetadata, generateKnowledgeAssetShareMetadata, withMaterializationLock } from '../src/metadata.js';
 import { storageAckOperationId } from '../src/storage-ack-ledger.js';
 import { swmKaWriteLockKey, withKeyedLocks } from '../src/keyed-lock.js';
-import { storeKnowledgeAssetWorkspaceHead } from '../src/workspace-resolution.js';
+import { resolveKnowledgeAssetWorkspaceHead, storeKnowledgeAssetOperationPublicQuads, storeKnowledgeAssetWorkspaceHead } from '../src/workspace-resolution.js';
 import { finalizeRootlessAssertionForTest } from './_helpers/rootless-lifecycle.js';
 import { makeQuads, snapshotPath } from './_helpers/workspace-snapshot-store.js';
 
@@ -686,6 +686,422 @@ describe('published snapshot cleanup: bounded by the version a publication confi
     return rows;
   };
 
+  it('preserves a replacement share that reuses version one before the first VM stamp', async () => {
+    const f = await fixture();
+    const v1 = await share(f, 1);
+    await f.publisher.markSwmShareComplete(CG, 'asset', AUTHOR);
+    const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: scope, shareOperationId: 'old-v1' };
+    const before = await metaRows(f);
+    await f.publisher.clearPublishedKnowledgeAssetSwm(CG,
+      { kind: 'named-lifecycle', identity: { agentAddress: scope.agentAddress, kaNumber: BigInt(scope.kaNumber) } },
+      undefined, createOperationContext('publish'), UAL, 1, target.shareOperationId);
+    const swept: string[] = [];
+    await f.publisher.withCurrentPublishedShare(target, async () => { swept.push(CG); });
+    await f.publisher.clearConfirmedShareMarker(target);
+    expect(swept).toEqual([]);
+    expect(await metaRows(f)).toEqual(before);
+    expect(await f.store.countQuads(SWM)).toBe(v1.quads.length);
+    expect(await f.publisher.hasSwmShareComplete(CG, 'asset', AUTHOR)).toBe(true);
+  });
+
+  it('clears a confirmed share using a secondary equivalent head alias', async () => {
+    const f = await fixture();
+    const { quads } = await share(f, 1);
+    const lookup = { store: f.store, graphManager: new GraphManager(f.store), contextGraphId: CG, kaUal: UAL };
+    await storeKnowledgeAssetOperationPublicQuads({
+      ...lookup, shareOperationId: 'also-v1', assertionVersion: 1, quads,
+      privateTripleCount: 0, publisherPeerId: 'peer-publisher', timestamp: new Date(0),
+    });
+    await f.store.insert([{ graph: META, subject: HEAD, predicate: DKG + 'shareOperationId', object: '"also-v1"' }]);
+    const head = await resolveKnowledgeAssetWorkspaceHead(lookup);
+    expect(head?.operationAliases).toHaveLength(2);
+    const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: scope,
+      shareOperationId: head!.operationAliases[1]!.shareOperationId };
+    const operationId = head!.operationAliases[0]!.shareOperationId;
+    expect(operationId).not.toBe(target.shareOperationId);
+    const intent = { version: 1, operationId, timestampMs: 1, confirmationRequired: true,
+      accessPolicy: 'public', allowedPeers: [] };
+    const graph = contextGraphMetaUri(CG);
+    const subject = assertionLifecycleUri(CG, AUTHOR, 'asset');
+    await f.store.insert([
+      { graph, subject, predicate: DKG + 'shareOperationId', object: JSON.stringify(operationId) },
+      { graph, subject, predicate: DKG + 'promoteOperationIntent', object: JSON.stringify(JSON.stringify(intent)) },
+    ]);
+    await f.publisher.markSwmShareComplete(CG, 'asset', AUTHOR);
+    let confirmedId = target.shareOperationId;
+    await f.publisher.withCurrentPublishedShare(target, async alias => {
+      expect(await confirm(f)).toBe(true);
+      confirmedId = alias ?? confirmedId;
+    });
+    expect(confirmedId).toBe(operationId);
+    await f.publisher.clearConfirmedShareMarker({ ...target, shareOperationId: confirmedId });
+    expect(await f.store.countQuads(SWM)).toBe(0);
+    expect(await f.publisher.hasSwmShareComplete(CG, 'asset', AUTHOR)).toBe(false);
+  });
+
+  const confirmedRoot = 'a1'.repeat(32);
+  const recordConfirmed = async (f: Fixture, version: number, meta = contextGraphMetaUri(CG)) => f.store.insert(generateGraphKnowledgeAssetMetadata({
+    contextGraphId: CG, ual: UAL, assertionVersion: String(version), assertionGraph: VM,
+    publisherPeerId: 'publisher', merkleRoot: new Uint8Array(32).fill(0xa1),
+    timestamp: new Date(0), publicTripleCount: 1, privateTripleCount: 0,
+  }, { status: 'confirmed', confirmation: { kind: 'transaction',
+    provenance: { batchId: 61n, txHash: `0x${'11'.repeat(32)}` } } }).map(q => ({ ...q, graph: meta })));
+
+  it('projects the latest confirmed root if a direct update overtook the initial queued stamp', async () => {
+    const f = await fixture();
+    const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: scope, shareOperationId: 'share-v1' };
+    await recordConfirmed(f, 2);
+    await f.store.insert([{ graph: contextGraphMetaUri(CG), subject: assertionLifecycleUri(CG, AUTHOR, 'asset'),
+      predicate: DKG + 'reservedUal', object: JSON.stringify(UAL) }]);
+    const stamp = vi.fn(async (_keep: boolean, _currentRoot?: string) => {});
+    await f.publisher.stampQueuedPublication(target, 'b2'.repeat(32), undefined, stamp);
+    expect(stamp).toHaveBeenCalledWith(false, confirmedRoot);
+  });
+
+  it.each([
+    { version: 1, queued: 1, retry: false },
+    { version: 3, queued: 1, retry: false },
+    { version: 1, queued: 1, retry: false, different: true },
+    { version: 2, queued: 2, retry: false },
+    { version: 2, queued: 2, retry: true },
+    ...['signature', 'version', 'changed', 'ambiguous', 'cancel'].map(fragment => ({
+      version: 2, queued: 2, retry: true, fragment,
+    })),
+  ])('archives only the overtaken seal (active v$version, queued v$queued, retry=$retry, case $#)', async ({ version, queued, retry, different = false, fragment = '' }) => {
+    const f = await fixture();
+    const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: createGraphKnowledgeAssetScope(UAL, queued),
+      shareOperationId: `share-v${queued}` };
+    const root = 'b2'.repeat(32);
+    const subject = assertionLifecycleUri(CG, AUTHOR, target.name);
+    const assertionUri = contextGraphAssertionUri(CG, AUTHOR, target.name);
+    const graph = contextGraphMetaUri(CG);
+    await share(f, queued + 1);
+    await recordConfirmed(f, queued + 1);
+    const active = buildAssertionSealQuads({
+      assertionUri, metaGraph: graph, kaUal: UAL, contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
+      assertionVersion: version, reservedKaId: (BigInt(AUTHOR) << 96n) | 61n,
+      merkleRoot: new Uint8Array(32).fill(different ? 0xc3 : 0xb2),
+      authorAddress: AUTHOR, authorAttestationR: new Uint8Array(32).fill(1), authorAttestationVS: new Uint8Array(32).fill(2),
+      authorSchemeVersion: 1, chainId: 8453n, kav10Address: AUTHOR, finalizedAtIso: new Date(0).toISOString(),
+      publicTripleCount: 1, privateTripleCount: 0,
+    });
+    await f.store.insert([...active, ...Object.entries({
+      reservedUal: UAL, shareOperationId: target.shareOperationId,
+      ...(queued === 2 ? { vmCurrentAssertion: confirmedRoot } : {}),
+      ...(!retry ? { wmCurrentAssertion: root } : {}), swmCurrentAssertion: root,
+      memoryLayer: retry ? MemoryLayer.VerifiableMemory : MemoryLayer.SharedWorkingMemory,
+    }).map(([p, o]) => ({ graph, subject, predicate: DKG + p, object: JSON.stringify(o) }))]);
+    const stamp = vi.fn(async (_keep: boolean, _root?: string) => {});
+    const finish = () => f.publisher.stampQueuedPublication(target, root, queued === 2 ? confirmedRoot : undefined, stamp);
+    const recovery = assertionUri + '/_recovery_seal';
+    const read = async (graph: string, subject: string) => {
+      const result = await f.store.query(`CONSTRUCT { <${subject}> ?p ?o } WHERE { GRAPH <${graph}> { <${subject}> ?p ?o } }`);
+      if (result.type !== 'quads') throw new Error('Expected seal quads');
+      return parseAssertionSealQuads(result.quads, subject);
+    };
+    const original = parseAssertionSealQuads(active, assertionUri);
+    expect(original).toBeTruthy();
+    if (retry) {
+      vi.spyOn(f.store, 'delete').mockRejectedValueOnce(new Error('interrupted seal retirement'));
+      await expect(finish()).rejects.toThrow('interrupted seal retirement');
+      expect(await read(graph, assertionUri)).toEqual(original);
+      expect(await read(contextGraphPrivateUri(CG), recovery)).toEqual(original);
+    }
+    if (fragment) {
+      const missing = fragment === 'version' ? 'assertionVersion' : 'authorAttestationR';
+      await f.store.delete(active.filter(row => row.predicate === DKG + missing));
+      const controller = new AbortController();
+      const resume = () => f.publisher.stampQueuedPublication(target, root, confirmedRoot, stamp, {
+        signal: controller.signal, checkDeadline: () => controller.signal.throwIfAborted(),
+        onBusy: () => { throw new Error('busy'); },
+      });
+      stamp.mockClear();
+      if (fragment === 'changed' || fragment === 'ambiguous') {
+        const id = active.find(q => q.predicate === DKG + 'assertionVersion')!;
+        await f.store.delete([id]);
+        if (fragment === 'changed') await f.store.insert([{ ...id, object: '"3"^^<http://www.w3.org/2001/XMLSchema#integer>' }]);
+        const remaining = () => f.store.query(`CONSTRUCT { <${assertionUri}> ?p ?o } WHERE { GRAPH <${graph}> { <${assertionUri}> ?p ?o } }`);
+        const before = await remaining();
+        if (fragment === 'ambiguous') await expect(resume()).rejects.toThrow('Cannot verify incomplete active seal');
+        else await resume();
+        expect(await remaining()).toEqual(before);
+        expect(stamp).not.toHaveBeenCalled();
+        return;
+      }
+      if (fragment === 'cancel') {
+        const key = swmKaWriteLockKey(CG, undefined, UAL);
+        let release!: () => void, entered!: () => void;
+        const writing = new Promise<void>(resolve => { entered = resolve; });
+        const gate = new Promise<void>(resolve => { release = resolve; });
+        stamp.mockImplementationOnce(async () => { entered(); await gate; });
+        const settled = vi.fn();
+        const attempt = resume().finally(settled);
+        const competitor = vi.fn(async () => {});
+        try {
+          await Promise.race([writing, attempt]);
+          expect(stamp).toHaveBeenCalledOnce();
+          controller.abort(new Error('cancel during mutation'));
+          const next = withKeyedLocks(f.publisher.writeLocks, [key], competitor);
+          await new Promise(resolve => setImmediate(resolve));
+          expect(competitor).not.toHaveBeenCalled();
+          expect(settled).not.toHaveBeenCalled();
+          release();
+          await Promise.all([attempt, next]);
+          expect(competitor).toHaveBeenCalledOnce();
+        } finally { release(); }
+      } else await resume();
+    } else await finish();
+    if (version === queued && !different) {
+      const retired = await f.store.query(`CONSTRUCT { <${assertionUri}> ?p ?o } WHERE { GRAPH <${graph}> { <${assertionUri}> ?p ?o } }`);
+      if (retired.type !== 'quads') throw new Error('Expected assertion quads');
+      const fields = new Set<string>(Object.values(ASSERTION_SEAL_PREDICATES));
+      expect(retired.quads.filter(row => fields.has(row.predicate))).toEqual([]);
+      expect(await read(contextGraphPrivateUri(CG), recovery)).toEqual(original);
+    } else {
+      expect(await read(graph, assertionUri)).toEqual(original);
+      expect(await read(contextGraphPrivateUri(CG), recovery)).toBeFalsy();
+    }
+    if (version !== queued || different) expect(stamp).toHaveBeenCalledWith(true, confirmedRoot);
+    else expect(stamp).toHaveBeenCalledWith(false, confirmedRoot, undefined, 'retire');
+  });
+
+  it('declines to repair a superseded stamp when the name has no binding or a different reservation', async () => {
+    const f = await fixture();
+    const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: scope, shareOperationId: 'share-v1' };
+    await recordConfirmed(f, 2);
+    const stamp = vi.fn(async (_keep: boolean) => {});
+    const finish = () => f.publisher.stampQueuedPublication(target, 'b2'.repeat(32), undefined, stamp);
+    await expect(finish()).rejects.toThrow('Cannot verify the name');
+    await f.store.insert([{ graph: contextGraphMetaUri(CG), subject: assertionLifecycleUri(CG, AUTHOR, 'asset'),
+      predicate: DKG + 'reservedUal', object: JSON.stringify(UAL + '2') }]);
+    await expect(finish()).rejects.toThrow('different publication');
+    expect(stamp).not.toHaveBeenCalled();
+  });
+
+  it('reads a queued create confirmation from its configured metadata graph', async () => {
+    const f = await fixture();
+    const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: scope,
+      shareOperationId: 'share-v1', targetMetaGraphUri: 'urn:test:other-metadata' };
+    await recordConfirmed(f, 1, target.targetMetaGraphUri);
+    const stamp = vi.fn(async (_keep: boolean) => {});
+    await f.publisher.stampQueuedPublication(target, confirmedRoot, undefined, stamp);
+    expect(stamp).toHaveBeenCalledWith(false);
+  });
+
+  it('releases recovery locks when a stalled confirmation read is cancelled', async () => {
+    const f = await fixture();
+    const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: scope, shareOperationId: 'share-v1' };
+    await recordConfirmed(f, 2);
+    let release!: () => void, entered!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const reading = new Promise<void>(resolve => { entered = resolve; });
+    const query = f.store.query.bind(f.store);
+    const intercept = vi.spyOn(f.store, 'query').mockImplementation(async (sparql, options) => {
+      if (options?.source === 'publisher.graphMetadata.read') { entered(); await held; }
+      return query(sparql, options);
+    });
+    const controller = new AbortController();
+    const write = vi.fn(async () => {});
+    const attempt = f.publisher.stampQueuedPublication(target, 'b2'.repeat(32), undefined, write, {
+      signal: controller.signal, checkDeadline: () => controller.signal.throwIfAborted(),
+      onBusy: () => { throw new Error('busy'); },
+    });
+    try {
+      await Promise.race([reading, attempt]);
+      controller.abort(new Error('pass expired'));
+      await expect(attempt).rejects.toThrow('pass expired');
+      expect(f.publisher.writeLocks.size).toBe(0);
+      await withMaterializationLock(contextGraphMetaUri(CG), UAL, async () => {},
+        { onBusy: () => { throw new Error('confirmation lock was retained'); } });
+    } finally {
+      intercept.mockRestore();
+      release();
+    }
+    await new Promise(resolve => setImmediate(resolve));
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it.each(['tentative', 'conflicting', 'tentative-conflict'])('checks a %s canonical record before stamping the selected graph', async mode => {
+    const f = await fixture();
+    const meta = 'urn:test:confirmed-destination';
+    const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: scope,
+      shareOperationId: 'share-v1', targetMetaGraphUri: meta };
+    await recordConfirmed(f, 1, meta);
+    const canonical = generateGraphKnowledgeAssetMetadata({
+      contextGraphId: CG, ual: UAL, assertionVersion: '1', assertionGraph: VM, publisherPeerId: 'publisher',
+      merkleRoot: new Uint8Array(32).fill(mode === 'tentative' ? 0xa1 : 0xb2),
+      timestamp: new Date(0), publicTripleCount: 1, privateTripleCount: 0,
+    }, mode !== 'conflicting' ? { status: 'tentative' } : { status: 'confirmed', confirmation: {
+      kind: 'transaction', provenance: { batchId: 61n, txHash: `0x${'11'.repeat(32)}` },
+    } });
+    await f.store.insert(canonical.map(q => ({ ...q, graph: contextGraphMetaUri(CG) })));
+    const write = vi.fn(async () => {});
+    const result = f.publisher.stampQueuedPublication(target, confirmedRoot, undefined, write);
+    if (mode === 'tentative') {
+      await result;
+      expect(write).toHaveBeenCalledOnce();
+    } else {
+      await expect(result).rejects.toThrow(/conflict|cannot verify/i);
+      expect(write).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each(['canonical', 'selected'])('excludes a %s writer until a custom-graph lifecycle write finishes', async graph => {
+    const f = await fixture();
+    const meta = 'urn:test:locked-metadata';
+    const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: scope,
+      shareOperationId: 'share-v1', targetMetaGraphUri: meta };
+    await recordConfirmed(f, 1, meta);
+    let release!: () => void, entered!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const locked = new Promise<void>(resolve => { entered = resolve; });
+    const writer = vi.fn(async () => {});
+    const stamp = f.publisher.stampQueuedPublication(target, confirmedRoot, undefined, async () => {
+      entered();
+      await gate;
+    });
+    await Promise.race([stamp, locked]);
+    const next = withMaterializationLock(graph === 'canonical' ? contextGraphMetaUri(CG) : meta, UAL, writer);
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      expect(writer).not.toHaveBeenCalled();
+    } finally {
+      release();
+      await Promise.all([stamp, next]);
+    }
+    expect(writer).toHaveBeenCalledOnce();
+  });
+
+  it('ignores a v2 stamp after v3 restores the root of v1 and the workspace is gone', async () => {
+    const f = await fixture();
+    const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR,
+      graphScope: createGraphKnowledgeAssetScope(UAL, 2), shareOperationId: 'share-v2' };
+    const stamp = vi.fn(async (_keep: boolean) => {});
+    await f.store.insert([{ graph: contextGraphMetaUri(CG), subject: assertionLifecycleUri(CG, AUTHOR, 'asset'),
+      predicate: DKG + 'vmCurrentAssertion', object: JSON.stringify(confirmedRoot) }]);
+    await recordConfirmed(f, 3);
+    await f.publisher.stampQueuedPublication(target, 'b2'.repeat(32), confirmedRoot, stamp);
+    expect(stamp).not.toHaveBeenCalled();
+  });
+
+  it('requires independent confirmation before a VM-only stamp with a corrupt workspace head', async () => {
+    const f = await fixture();
+    await share(f, 1);
+    await f.store.insert([{ graph: META, subject: HEAD, predicate: DKG + 'shareOperationId', object: '"missing"' }]);
+    const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: scope, shareOperationId: 'share-v1' };
+    const stamp = vi.fn(async (_keep: boolean) => {});
+    const finish = (root: string) => f.publisher.stampQueuedPublication(target, root, undefined, stamp);
+    await expect(finish(confirmedRoot)).rejects.toThrow('Cannot verify confirmed publication');
+    await recordConfirmed(f, 1);
+    await expect(finish('b2'.repeat(32))).rejects.toThrow('differs from the queued publication');
+    const drop = vi.fn(async () => { await f.store.dropGraph(SWM); });
+    await expect(f.publisher.withCurrentPublishedShare(target, drop)).rejects.toThrow();
+    await finish(confirmedRoot);
+    expect(drop).not.toHaveBeenCalled();
+    expect(await f.store.countQuads(SWM)).toBe(1);
+    expect(stamp).toHaveBeenCalledExactlyOnceWith(true);
+  });
+
+  it('accepts a drained share only when its retained intent matches the queued confirmation', async () => {
+    const f = await fixture();
+    const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: scope, shareOperationId: 'share-v1' };
+    const intent = { version: 1, operationId: target.shareOperationId, timestampMs: 1,
+      confirmationRequired: true, accessPolicy: 'public', allowedPeers: [] };
+    await f.store.insert([{ graph: contextGraphMetaUri(CG), subject: assertionLifecycleUri(CG, AUTHOR, 'asset'),
+      predicate: DKG + 'promoteOperationIntent', object: JSON.stringify(JSON.stringify(intent)) }]);
+    const clear = vi.fn(async () => {});
+    await expect(f.publisher.withCurrentPublishedShare({ ...target, shareOperationId: 'different' }, clear))
+      .rejects.toThrow('missing or corrupt');
+    expect(clear).not.toHaveBeenCalled();
+    await f.publisher.withCurrentPublishedShare(target, clear);
+    expect(clear).toHaveBeenCalledOnce();
+  });
+
+  it('keeps an incomplete replacement even when the confirmed head has not moved', async () => {
+    const f = await fixture();
+    await share(f, 1);
+    const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: scope, shareOperationId: 'share-v1' };
+    const subject = assertionLifecycleUri(CG, AUTHOR, target.name);
+    const graph = contextGraphMetaUri(CG);
+    const operationId = 'pending-v2';
+    const intent = { version: 1, operationId, timestampMs: 1, confirmationRequired: true,
+      accessPolicy: 'public', allowedPeers: [] };
+    await f.store.insert([
+      { graph, subject, predicate: DKG + 'shareOperationId', object: JSON.stringify(operationId) },
+      { graph, subject, predicate: DKG + 'promoteOperationIntent', object: JSON.stringify(JSON.stringify(intent)) },
+    ]);
+    const replacement = makeQuads(2, 'interrupted').map(q => ({ ...q, graph: SWM }));
+    await f.store.replaceGraph(SWM, replacement);
+    const drop = vi.fn(async () => { await f.store.dropGraph(SWM); });
+    await f.publisher.withCurrentPublishedShare(target, drop);
+    expect(drop).not.toHaveBeenCalled();
+    expect(await f.store.countQuads(SWM)).toBe(2);
+    const stamp = vi.fn(async (_preserve: boolean) => {});
+    await recordConfirmed(f, 1);
+    await f.publisher.stampQueuedPublication(target, confirmedRoot, undefined, stamp);
+    expect(stamp).toHaveBeenCalledWith(true);
+  });
+
+  it('repairs only VM from the latest confirmation while a working draft owns the name', async () => {
+    const f = await fixture();
+    const graph = contextGraphMetaUri(CG);
+    const subject = assertionLifecycleUri(CG, AUTHOR, 'asset');
+    const previous = 'b2'.repeat(32);
+    const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR,
+      graphScope: createGraphKnowledgeAssetScope(UAL, 2), shareOperationId: 'share-v2' };
+    await f.store.insert(Object.entries({
+      reservedUal: UAL, memoryLayer: MemoryLayer.WorkingMemory, vmCurrentAssertion: previous,
+    }).map(([p, o]) => ({ graph, subject, predicate: DKG + p, object: JSON.stringify(o) })));
+    await recordConfirmed(f, 3);
+    const stamp = vi.fn(async () => {});
+    await f.publisher.stampQueuedPublication(target, 'c3'.repeat(32), previous, stamp, {
+      checkDeadline: () => {}, onBusy: () => { throw new Error('busy'); },
+    });
+    expect(stamp).toHaveBeenCalledExactlyOnceWith(true, confirmedRoot, { wm: previous, swm: previous });
+  });
+
+  it('rechecks the working layer, prior VM pointer and conflicting lifecycle values before stamping', async () => {
+    const f = await fixture();
+    const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, graphScope: scope, shareOperationId: 'share-v1' };
+    const subject = assertionLifecycleUri(CG, AUTHOR, target.name);
+    const graph = contextGraphMetaUri(CG);
+    const add = (key: string, value: string) =>
+      f.store.insert([{ graph, subject, predicate: DKG + key, object: JSON.stringify(value) }]);
+    await recordConfirmed(f, 1);
+    const preserve: boolean[] = [];
+    const stamp = (prior?: string) =>
+      f.publisher.stampQueuedPublication(target, '0x' + confirmedRoot.toUpperCase(), prior, async keep => { preserve.push(keep); });
+    await stamp();
+    await add('vmCurrentAssertion', 'b1');
+    await stamp();
+    expect(preserve).toEqual([false]);
+    await add('memoryLayer', MemoryLayer.WorkingMemory);
+    await stamp('0xB1');
+    expect(preserve).toEqual([false, true]);
+    await add('vmCurrentAssertion', 'b2');
+    await expect(stamp()).rejects.toThrow('Ambiguous lifecycle pointer');
+    expect(preserve).toEqual([false, true]);
+  });
+
+  it('skips stale lifecycle and completion writes but lets the current share finish', async () => {
+    const f = await fixture();
+    await share(f, 3);
+    await f.publisher.markSwmShareComplete(CG, 'asset', AUTHOR);
+    const stamped: number[] = [];
+    const finish = async (version: number) => {
+      const confirmed = createGraphKnowledgeAssetScope(UAL, version);
+      const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, shareOperationId: `share-v${version}`, graphScope: confirmed };
+      await f.publisher.withCurrentPublishedShare(target, async () => { stamped.push(version); });
+      await f.publisher.clearConfirmedShareMarker(target);
+    };
+    await finish(2);
+    expect(stamped).toEqual([]);
+    expect(await f.publisher.hasSwmShareComplete(CG, 'asset', AUTHOR)).toBe(true);
+    await finish(3);
+    expect(stamped).toEqual([3]);
+    expect(await f.publisher.hasSwmShareComplete(CG, 'asset', AUTHOR)).toBe(false);
+  });
+
   it('leaves version 3, its StorageACK copy and its snapshot in place when version 2 confirms after version 3 was shared', async () => {
     const f = await fixture();
     const v2 = await share(f, 2); // its publication is queued and waits for confirmation
@@ -725,11 +1141,16 @@ describe('published snapshot cleanup: bounded by the version a publication confi
     await replaced;
     const dropGraph = vi.spyOn(f.store, 'dropGraph');
     const clearing = confirm(f, 2);
+    const target = { contextGraphId: CG, name: 'asset', agentAddress: AUTHOR, shareOperationId: "share-v2", graphScope: createGraphKnowledgeAssetScope(UAL, 2) };
+    let swept = false;
+    const sweep = f.publisher.withCurrentPublishedShare(target, async () => { swept = true; });
     await new Promise(resolve => setTimeout(resolve, 10));
     expect(dropGraph).not.toHaveBeenCalled();
+    expect(swept).toBe(false);
     resume();
     const v3 = await sharing;
-    await clearing;
+    await Promise.all([clearing, sweep]);
+    expect(swept).toBe(false);
     expect(dropGraph).not.toHaveBeenCalled();
     expect(await f.store.countQuads(SWM)).toBe(v3.quads.length);
     const rows = await metaRows(f);

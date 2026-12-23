@@ -42,6 +42,29 @@ function merkleFor(root: string, value: string): Uint8Array {
 }
 
 describe('withMaterializationLock — serialises check + write per (metaGraph, ual)', () => {
+  it('refuses recovery immediately without leaving a waiter behind the active writer', async () => {
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    let attempts = 0;
+    const recover = () => withMaterializationLock(LABEL_META, UAL, async () => { attempts++; }, {
+      onBusy: () => { throw new Error('busy'); },
+    });
+    let nested!: Promise<void>;
+    const writer = withMaterializationLock(LABEL_META, UAL, () => {
+      nested = recover();
+      return hold;
+    });
+    try {
+      await expect(nested).rejects.toThrow('busy');
+      await expect(recover()).rejects.toThrow('busy');
+    } finally {
+      release();
+      await writer;
+    }
+    await recover();
+    expect(attempts).toBe(1);
+  });
+
   it('runs two same-key callers sequentially (never concurrently)', async () => {
     const enters: number[] = [];
     const exits: number[] = [];

@@ -1,3 +1,4 @@
+import { recipientCleanupFor } from '../src/internal/recipient-cleanup.js';
 import { QueuedVmPublishMethods } from '../src/vm-publish-queued.js';
 /**
  * GH#3081 — the queued executor reports each step of its work after the confirmation as it ends,
@@ -109,8 +110,10 @@ function harness(options: {
       await options.clearPublishedGraph?.();
       return Object.hasOwn(options, 'cleanupCompletion') ? options.cleanupCompletion : true;
     },
+    withCurrentPublishedShare: async (_target: unknown, run: () => Promise<void>) => run(),
+    stampQueuedPublication: async (_target: unknown, _root: string, _prior: unknown, write: (keep: boolean) => Promise<void>) => write(false),
     clearRemainingSharedMemory: call('clearRemainingSharedMemory()'),
-    clearSwmShareComplete: call('clearShareMarker()'),
+    clearConfirmedShareMarker: call('clearShareMarker()'),
   };
   const host = Object.setPrototypeOf({
     config: confirmedPublicationCatalogConfigV1(false),
@@ -160,10 +163,54 @@ function harness(options: {
   const execute = (queued: KnowledgeAssetVmPublishRequest = request()) => (
     QueuedVmPublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(host, queued, publishOptions, { onPostConfirmationStep })
   );
-  return { calls, passedOn, execute, host };
+  return { calls, passedOn, execute, host, publishOptions };
 }
 
 describe('the steps a queued executor reports after the confirmation', () => {
+  it('uses the publication metadata graph and the current root when the create is overtaken', async () => {
+    const { host, execute, publishOptions, passedOn } = harness();
+    const targetMetaGraphUri = 'urn:test:other-metadata';
+    publishOptions.targetMetaGraphUri = targetMetaGraphUri;
+    const current = 'af'.repeat(32);
+    const stamp = vi.spyOn(host, '_stampQueuedKnowledgeAssetVmPublishedLifecycle');
+    const confirmed = vi.spyOn(host.publisher, 'stampQueuedPublication').mockImplementation(
+      async (_target, _root, _prior, write) => write(true, current),
+    );
+    expect((await execute()).localFinalizationComplete).toBe(true);
+    expect(passedOn[0]?.targetMetaGraphUri).toBe(targetMetaGraphUri);
+    expect(confirmed.mock.calls[0]?.[0].targetMetaGraphUri).toBe(targetMetaGraphUri);
+    expect(stamp.mock.calls[0]?.[2]).toMatchObject({ merkleRoot: current, preserveDraft: true });
+  });
+
+  it('keeps the confirmed predecessor when a later update has overtaken the queued update', async () => {
+    const { host, execute } = harness();
+    const prior = 'cd'.repeat(32);
+    const current = 'af'.repeat(32);
+    const stamp = vi.spyOn(host, '_stampQueuedKnowledgeAssetVmPublishedLifecycle');
+    vi.spyOn(host.publisher, 'stampQueuedPublication').mockImplementation(
+      async (_target, _root, _prior, write) => write(false, current),
+    );
+    expect((await execute(request({ vmCurrentAssertion: prior }))).localFinalizationComplete).toBe(true);
+    expect(stamp.mock.calls[0]?.[2]).toMatchObject({ priorAssertion: prior, merkleRoot: current, preserveDraft: false });
+  });
+
+  it('persists the receipt but waits before taking the graph cleanup lock', async () => {
+    const { host, calls, execute } = harness();
+    const lock = vi.spyOn(host.publisher, 'withCurrentPublishedShare');
+    const release = recipientCleanupFor(host).protectLastRead();
+    const pending = execute();
+    try {
+      await vi.waitFor(() => expect(calls).toContain('ended:receiptWrite'));
+      expect(lock).not.toHaveBeenCalled();
+      expect(calls).not.toContain('clearPublishedGraph()');
+    } finally {
+      release();
+    }
+    expect((await pending).localFinalizationComplete).toBe(true);
+    expect(lock).toHaveBeenCalledOnce();
+    expect(calls.filter(call => call === 'clearPublishedGraph()')).toHaveLength(1);
+  });
+
   it.each([
     ['initial', 'request'], ['initial', 'default'], ['update', 'request'], ['update', 'default'],
   ] as const)('keeps one %s publication identity with its captured %s author', async (kind, authorSource) => {
@@ -191,7 +238,7 @@ describe('the steps a queued executor reports after the confirmation', () => {
       lifecycleWrites.push(input);
     };
     const clear = vi.spyOn(host.publisher, 'clearPublishedKnowledgeAssetSwm');
-    const marker = vi.spyOn(host.publisher, 'clearSwmShareComplete');
+    const marker = vi.spyOn(host.publisher, 'clearConfirmedShareMarker');
     const lifecycle = vi.spyOn(host as any, '_stampQueuedKnowledgeAssetVmPublishedLifecycle');
     const pointer = vi.spyOn(host as any, '_stampPointer');
     vi.spyOn(host.store, 'insert').mockImplementation(async (quads) => { writtenQuads.push(...quads); });
@@ -199,8 +246,11 @@ describe('the steps a queued executor reports after the confirmation', () => {
     expect((await execute(queued)).localFinalizationComplete).toBe(true);
     expect(clear).toHaveBeenCalledWith(queued.contextGraphId, {
       kind: 'named-lifecycle', identity: { agentAddress: AUTHOR, kaNumber: KA_NUMBER },
-    }, 'documents', expect.any(Object), UAL, '1');
-    expect(marker).toHaveBeenCalledWith(queued.contextGraphId, queued.name, effectiveAuthor, 'documents');
+    }, 'documents', expect.any(Object), UAL);
+    expect(marker).toHaveBeenCalledWith({
+      contextGraphId: queued.contextGraphId, name: queued.name, agentAddress: effectiveAuthor, subGraphName: 'documents',
+      shareOperationId: queued.shareOperationId, graphScope: expect.objectContaining({ ual: UAL, assertionVersion: '1' }),
+    });
     const assertionUri = contextGraphAssertionUri(queued.contextGraphId, effectiveAuthor, queued.name, queued.subGraphName);
     expect(writtenQuads.some(quad => quad.subject === assertionUri)).toBe(true);
     expect(lifecycleWrites).toEqual([expect.objectContaining({
@@ -210,7 +260,7 @@ describe('the steps a queued executor reports after the confirmation', () => {
     const laterAuthor = `0x${'33'.repeat(20)}`;
     expect(writtenQuads.some(quad => quad.subject.includes(laterAuthor))).toBe(false);
     expect(lifecycleWrites.some(input => input.agentAddress === laterAuthor)).toBe(false);
-    expect(lifecycle).toHaveBeenCalledWith(expect.objectContaining({ ...queued, agentAddress: effectiveAuthor }), UAL, { packedKaId: PACKED_KA_ID, priorAssertion: queued.vmCurrentAssertion });
+    expect(lifecycle).toHaveBeenCalledWith(expect.objectContaining({ ...queued, agentAddress: effectiveAuthor }), UAL, { packedKaId: PACKED_KA_ID, priorAssertion: queued.vmCurrentAssertion, preserveDraft: false });
     expect(queued).toEqual(originalRequest);
     expect(catalog).toHaveBeenCalledWith(expect.objectContaining({
       contextGraphId: queued.contextGraphId, subGraphName: 'documents', assertionCoordinate: queued.name,
@@ -219,7 +269,7 @@ describe('the steps a queued executor reports after the confirmation', () => {
     if (kind === 'update') {
       expect(calls).toContain('update()');
       expect(pointer).not.toHaveBeenCalled();
-      expect(lifecycleWrites[0]).toMatchObject({ priorAssertion: queued.vmCurrentAssertion });
+      expect(lifecycleWrites[0]).toMatchObject({ priorAssertion: queued.vmCurrentAssertion, preserveDraft: false });
     } else {
       expect(calls).toContain('publish()');
       expect(pointer).not.toHaveBeenCalled();
@@ -255,6 +305,81 @@ describe('the steps a queued executor reports after the confirmation', () => {
       'clearShareMarker()', 'ended:shareMarkerClear',
       'catalogObserver()', 'ended:catalogObserver',
     ]);
+  });
+
+  it('drops the writer locks before waiting for a late reader and checks ownership again', async () => {
+    const { host, calls, execute } = harness();
+    let release: (() => void) | undefined;
+    let held = false;
+    const lock = vi.spyOn(host.publisher, 'withCurrentPublishedShare').mockImplementationOnce(async (_target, run) => {
+      held = true;
+      try {
+        release = recipientCleanupFor(host).protectLastRead();
+        await run();
+      } finally { held = false; }
+    });
+    const pending = execute();
+    try {
+      await vi.waitFor(() => expect(release).toBeDefined());
+      expect(held).toBe(false);
+      expect(calls).not.toContain('clearPublishedGraph()');
+    } finally { release?.(); }
+    expect((await pending).localFinalizationComplete).toBe(true);
+    expect(lock).toHaveBeenCalledTimes(2);
+    expect(calls.filter(c => c === 'clearPublishedGraph()')).toHaveLength(1);
+  });
+
+  it('uses a verified alias after graph removal without changing the captured share', async () => {
+    const { host, execute } = harness();
+    const queued = request({ clearSharedMemoryAfter: true });
+    const id = queued.shareOperationId;
+    const lock = vi.spyOn(host.publisher, 'withCurrentPublishedShare')
+      .mockImplementationOnce(async (_target, run) => run('confirmed-alias'));
+    const stamp = vi.spyOn(host.publisher, 'stampQueuedPublication');
+    const marker = vi.spyOn(host.publisher, 'clearConfirmedShareMarker');
+    expect((await execute(queued)).localFinalizationComplete).toBe(true);
+    expect(lock.mock.calls[0]?.[0].shareOperationId).toBe(id);
+    expect(lock.mock.calls[1]?.[0].shareOperationId).toBe('confirmed-alias');
+    expect(stamp.mock.calls[0]?.[0].shareOperationId).toBe('confirmed-alias');
+    expect(marker.mock.calls[0]?.[0].shareOperationId).toBe('confirmed-alias');
+    expect(queued.shareOperationId).toBe(id);
+  });
+
+  it('keeps the inventory and marker when a replacement owns the graph', async () => {
+    const { host, calls, execute } = harness();
+    vi.spyOn(host.publisher, 'withCurrentPublishedShare').mockResolvedValue(undefined);
+    expect((await execute()).localFinalizationComplete).toBe(true);
+    expect(calls).not.toContain('clearPublishedGraph()');
+    expect(calls).not.toContain('retireLegacySwm()');
+  });
+
+  it('reports a skipped sweep when a replacement owns the share', async () => {
+    const { host, calls, execute } = harness();
+    const log = (host as any).log.warn;
+    vi.spyOn(host.publisher, 'withCurrentPublishedShare')
+      .mockImplementationOnce(async (_target, run) => run())
+      .mockResolvedValueOnce(undefined);
+    expect((await execute(request({ clearSharedMemoryAfter: true }))).localFinalizationComplete).toBe(true);
+    expect(calls).not.toContain('clearRemainingSharedMemory()');
+    expect(log).toHaveBeenCalledWith(expect.anything(), expect.stringContaining('Skipped the requested SWM sweep'));
+  });
+
+  it('defers the optional sweep when protection starts after the per-asset clear', async () => {
+    let release: (() => void) | undefined;
+    const { host, calls, execute } = harness({
+      retireLegacySwm: async () => { release = recipientCleanupFor(host).protectLastRead(); },
+    });
+    const lock = vi.spyOn(host.publisher, 'withCurrentPublishedShare');
+    const pending = execute(request({ clearSharedMemoryAfter: true }));
+    try {
+      await vi.waitFor(() => expect(calls).toContain('ended:legacySwmRetire'));
+      expect(calls).toContain('ended:publishedGraphClear');
+      expect(lock).toHaveBeenCalledOnce();
+      expect(calls).not.toContain('clearRemainingSharedMemory()');
+    } finally { release?.(); }
+    expect((await pending).localFinalizationComplete).toBe(true);
+    expect(lock).toHaveBeenCalledTimes(2);
+    expect(calls.filter(call => call === 'clearRemainingSharedMemory()')).toHaveLength(1);
   });
 
   it('reports the clear of the rest of shared memory when the request asks for it', async () => {

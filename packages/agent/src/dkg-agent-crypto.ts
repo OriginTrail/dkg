@@ -7,6 +7,7 @@
  * 1:1 move; methods take `this: DKGAgent` so cross-calls resolve against the
  * composed class.
  */
+import { recipientCleanupFor } from './internal/recipient-cleanup.js';
 import { withSwmSenderKeyReceiveLock } from './internal/swm-sender-key-receive.js';
 import { acquireSwmSenderKeyEpoch, type SwmSenderKeyEpochRequest } from './swm-sender-key-epoch-setup.js';
 import { swmSenderKeySetupFailure, type SwmSenderKeyRejectingAgent } from './swm-sender-key-setup-failure.js';
@@ -1597,6 +1598,8 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
         throw isWorkspaceAgentEncryptionKeyMissingError(error) ? withMemberKeyHint(error) : error;
       }
     };
+    const overlappedCleanup = transport.kind === 'private-roster'
+      ? recipientCleanupFor(this).observe() : undefined;
     let snapshot = await resolveWithPhonebookHydration();
 
     if (
@@ -1611,50 +1614,54 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
       // moved collects again and is accepted when the exact (agent,key,peer) set
       // and the transport authority are stable. The last window never accepts a
       // snapshot whose check failed (GH#3067).
-      for (
-        let attempt = 0;
-        attempt < SWM_RECIPIENT_AUTHORITY_STABILITY_ATTEMPTS;
-        attempt += 1
-      ) {
-        const currentTransport = await withRpcUsageSite(
-          CG_AUTH_RPC_SITES.recipients,
-          () => this.resolveSwmTransportAuthority(input.contextGraphId, {
-            authorityReadMode: 'finalized-index-or-live',
-            requireLiveRosterForPrivate: true,
-          }),
-        );
-        if (currentTransport.kind === 'unavailable') {
-          throw createContextGraphAuthorityError(
-            `Context graph "${input.contextGraphId}" recipient authority is unavailable (${currentTransport.reason})`,
-            { ...currentTransport, site: 'transport-unavailable' },
+      for (let attempt = 0; attempt < SWM_RECIPIENT_AUTHORITY_STABILITY_ATTEMPTS; attempt++) {
+        const lastAttempt = attempt + 1 === SWM_RECIPIENT_AUTHORITY_STABILITY_ATTEMPTS;
+        const release = lastAttempt && attempt > 0 && overlappedCleanup?.()
+          ? recipientCleanupFor(this).protectLastRead() : undefined;
+        try {
+          if (attempt > 0) {
+            const retried = await resolveWithPhonebookHydration();
+            const sameRecipients = snapshot.resolution.requiresEncryption
+              ? retried.resolution.requiresEncryption
+                && hasExactWorkspaceRecipientSet(snapshot.resolution, retried.resolution)
+              : !retried.resolution.requiresEncryption;
+            if (!sameRecipients) {
+              throw createRecipientAuthorityChangedError(input.contextGraphId, 'recipient-set-changed');
+            }
+            snapshot = retried;
+          }
+          const currentTransport = await withRpcUsageSite(
+            CG_AUTH_RPC_SITES.recipients,
+            () => this.resolveSwmTransportAuthority(input.contextGraphId, {
+              authorityReadMode: 'finalized-index-or-live',
+              requireLiveRosterForPrivate: true,
+            }),
           );
-        }
-        const transportStayedCurrent = transport.kind === 'private-roster'
-          ? currentTransport.kind === 'private-roster'
-            && snapshot.resolution.requiresEncryption
-            && hasExactRecipientAgentRoster(snapshot.resolution, currentTransport.participantAgents)
-          : transport.kind === 'approved-private-replica'
-            ? currentTransport.kind === 'approved-private-replica'
-              && sameStringSet(transport.allowedPeers, currentTransport.allowedPeers)
-            : currentTransport.kind === 'legacy-unregistered';
-        if (transportStayedCurrent && snapshot.stayedCurrent()) break;
+          if (currentTransport.kind === 'unavailable') {
+            throw createContextGraphAuthorityError(
+              `Context graph "${input.contextGraphId}" recipient authority is unavailable (${currentTransport.reason})`,
+              { ...currentTransport, site: 'transport-unavailable' },
+            );
+          }
+          const transportStayedCurrent = transport.kind === 'private-roster'
+            ? currentTransport.kind === 'private-roster'
+              && snapshot.resolution.requiresEncryption
+              && hasExactRecipientAgentRoster(snapshot.resolution, currentTransport.participantAgents)
+            : transport.kind === 'approved-private-replica'
+              ? currentTransport.kind === 'approved-private-replica'
+                && sameStringSet(transport.allowedPeers, currentTransport.allowedPeers)
+              : currentTransport.kind === 'legacy-unregistered';
+          if (transportStayedCurrent && snapshot.stayedCurrent()) break;
 
-        if (!transportStayedCurrent) {
-          throw createRecipientAuthorityChangedError(input.contextGraphId, 'transport-changed');
+          if (!transportStayedCurrent) {
+            throw createRecipientAuthorityChangedError(input.contextGraphId, 'transport-changed');
+          }
+          if (lastAttempt) {
+            throw createRecipientAuthorityChangedError(input.contextGraphId, 'revision-moved');
+          }
+        } finally {
+          release?.();
         }
-        if (attempt + 1 >= SWM_RECIPIENT_AUTHORITY_STABILITY_ATTEMPTS) {
-          throw createRecipientAuthorityChangedError(input.contextGraphId, 'revision-moved');
-        }
-
-        const retried = await resolveWithPhonebookHydration();
-        const recipientSnapshotStayedCurrent = snapshot.resolution.requiresEncryption
-          ? retried.resolution.requiresEncryption
-            && hasExactWorkspaceRecipientSet(snapshot.resolution, retried.resolution)
-          : !retried.resolution.requiresEncryption;
-        if (!recipientSnapshotStayedCurrent) {
-          throw createRecipientAuthorityChangedError(input.contextGraphId, 'recipient-set-changed');
-        }
-        snapshot = retried;
       }
     }
     return snapshot.resolution;

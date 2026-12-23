@@ -1,3 +1,4 @@
+import { alreadyCurrentDuringSigning } from './internal/catalog-vm-read.js';
 import {
   decodeFinalizationMessage,
   contextGraphMetaUri,
@@ -165,6 +166,9 @@ type GraphScopedMaterializationEnvelope = Pick<
 
 /** Immutable queued assertion envelope supplied only after receipt/seal validation. */
 type TrustedGraphScopedAssertionEvidence = VerifiedGraphScopedFinalizationEvidence & {
+  /** Receipt history position, independent of the queued assertion label. */
+  receiptPosition?: string;
+  currentThroughBlock?: number;
   /** Original operation rows, when recovered locally after the queued receipt was verified. */
   operationSnapshot?: { shareOperationId: string; quads: Quad[] };
 };
@@ -294,6 +298,8 @@ type VerifiedGraphScopedConfirmation =
       txHash: string;
       publisherAddress: string;
       blockNumber: number;
+      verifiedAssertionVersion?: string;
+      currentThroughBlock?: number;
       materializedVersion: MaterializedVersion;
     }
   | {
@@ -1631,6 +1637,8 @@ export class FinalizationHandler {
       confirmation: {
         kind: 'transaction',
         txHash: trustedAssertionEvidence.transactionHash,
+        verifiedAssertionVersion: trustedAssertionEvidence.receiptPosition,
+        currentThroughBlock: trustedAssertionEvidence.currentThroughBlock,
         publisherAddress: evidencePublisherAddress,
         blockNumber: evidenceBlockNumber,
         materializedVersion,
@@ -1910,6 +1918,8 @@ export class FinalizationHandler {
       confirmation: {
         kind: 'transaction',
         txHash: evidence.transactionHash,
+        verifiedAssertionVersion: evidence.receiptPosition,
+        currentThroughBlock: evidence.currentThroughBlock,
         publisherAddress: evidence.publisherAddress,
         blockNumber: evidence.blockNumber,
         materializedVersion: { blockNumber: evidence.blockNumber, txIndex: evidence.txIndex },
@@ -1994,11 +2004,7 @@ export class FinalizationHandler {
     const outcome = await withMaterializationLock(metaGraph, scope.ual, async () => {
       const currentAssertion = await readCurrentAssertionVersion(this.store, metaGraph, scope.ual);
       if (currentAssertion !== undefined && currentAssertion > BigInt(scope.assertionVersion)) return 'stale' as const;
-      const currentMaterializedVersion = await readMaterializedVersion(
-        this.store,
-        metaGraph,
-        scope.ual,
-      );
+      const currentMaterializedVersion = await readMaterializedVersion(this.store, metaGraph, scope.ual);
       const confirmedAssertionVersion = source === 'chain-reconcile' || contentAlreadyMaterialized
         ? await this.confirmedGraphScopedAssertionVersionForRoot({
           contextGraphId,
@@ -2008,19 +2014,23 @@ export class FinalizationHandler {
         : undefined;
       const incomingVersionIsStale = currentMaterializedVersion !== null
         && compareMaterializedVersion(materializedVersion, currentMaterializedVersion) < 0;
-      // A verified receipt may arrive after a sweep observed this same
-      // assertion at a later block. Repair that exact metadata while retaining
-      // the later ordering stamp. Within one block, however, txIndex provides
-      // a total order and an older transaction must not rewrite provenance.
-      const canRepairStaleExactMetadata = contentAlreadyMaterialized
-        && confirmedAssertionVersion === scope.assertionVersion
-        && currentMaterializedVersion !== null
-        && materializedVersion.blockNumber < currentMaterializedVersion.blockNumber;
-      if (incomingVersionIsStale && !canRepairStaleExactMetadata) {
-        return 'stale' as const;
+      // A receipt proves position, but a policy change behind a later sweep
+      // also needs a pinned current-version view covering that sweep.
+      const advancesConfirmedVersion = confirmedAssertionVersion !== undefined
+        && confirmation.kind === 'transaction' && confirmation.verifiedAssertionVersion === scope.assertionVersion
+        && BigInt(confirmedAssertionVersion) < BigInt(scope.assertionVersion);
+      const canRepairBehindSweep = contentAlreadyMaterialized && currentMaterializedVersion !== null
+        && materializedVersion.blockNumber < currentMaterializedVersion.blockNumber
+        && (confirmedAssertionVersion === scope.assertionVersion || advancesConfirmedVersion);
+      // stale-target also allows receipt-only completion. A lagging recovery
+      // must retry with fresh evidence rather than discard a policy change.
+      if (canRepairBehindSweep && confirmation.kind === 'transaction' && confirmation.verifiedAssertionVersion
+        && (confirmation.currentThroughBlock ?? -1) < currentMaterializedVersion.blockNumber) {
+        throw new Error('Recovery snapshot predates the local observation of this assertion');
       }
+      if (incomingVersionIsStale && !canRepairBehindSweep) return 'stale' as const;
       const preserveConfirmedMetadata = confirmedAssertionVersion !== undefined
-        && confirmedAssertionVersion !== scope.assertionVersion;
+        && confirmedAssertionVersion !== scope.assertionVersion && !advancesConfirmedVersion;
       const metadataAccessPolicy = source === 'chain-reconcile'
         && requestedAccess === undefined
         ? 'ownerOnly'
@@ -2028,10 +2038,8 @@ export class FinalizationHandler {
       const metadataAllowedPeers = metadataAccessPolicy === 'allowList'
         ? safeAccess.allowedPeers
         : [];
-      // A chain sweep knows the latest root, but not which assertion version or
-      // access envelope produced it. Identical-content updates share a root and
-      // physical VM graph, so a newer mutable head must not broaden confirmed
-      // access metadata without assertion-specific finalization evidence.
+      // Same-root updates share a VM graph. Only a verified receipt for the
+      // incoming assertion can advance policy here. A sweep only knows the root.
       if (preserveConfirmedMetadata) {
         if (!contentAlreadyMaterialized) {
           const vmQuads = verifiedQuads.map((quad) => ({ ...quad, graph: vmGraph }));
@@ -2348,12 +2356,12 @@ export class FinalizationHandler {
     materializedVersion: MaterializedVersion;
   }): Promise<void> {
     const metaGraph = contextGraphMetaUri(input.contextGraphId);
+    if (await alreadyCurrentDuringSigning(this.store, metaGraph, input.scope.ual, async () => {
+      const current = await readMaterializedVersion(this.store, metaGraph, input.scope.ual);
+      return !!current && compareMaterializedVersion(input.materializedVersion, current) <= 0;
+    })) return;
     await withMaterializationLock(metaGraph, input.scope.ual, async () => {
-      const current = await readMaterializedVersion(
-        this.store,
-        metaGraph,
-        input.scope.ual,
-      );
+      const current = await readMaterializedVersion(this.store, metaGraph, input.scope.ual);
       if (
         !current
         || compareMaterializedVersion(input.materializedVersion, current) > 0

@@ -1,3 +1,4 @@
+import { recoverQueuedPredecessors } from './internal/staged-update-retirement.js';
 import type { StoreContentFence } from './internal/store-content-fence.js';
 import { ContextGraphSubscriptionActivations } from './context-graph-subscription-activation-state.js';
 import { mergeRpcUsageWindows } from '@origintrail-official/dkg-chain';
@@ -2158,16 +2159,15 @@ export class DKGAgentBase {
 
   /** Open after RFC-64 ownership and before networking starts. */
   protected async prepareFinalizationRecoveryStore(): Promise<void> {
+    const warn = (message: string) => this.log.warn(createOperationContext('system'), message);
+    await recoverQueuedPredecessors({ store: this.store, publisher: this.publisher, write: this.publishedNamedKaVmLifecycleWriter, warn });
     if (!this.config.dataDir || this.finalizationRuntime.getRecoveryStore()) return;
     const store = this.config.finalizationRecoveryStoreFactory
       ? await this.config.finalizationRecoveryStoreFactory(this.config.dataDir)
       : await openSqliteFinalizationRecoveryStore(this.config.dataDir, {
-          onDisplaced: (displaced) => this.log.warn(
-            createOperationContext('system'),
-            `Finalization recovery parked ${displaced.ual} after `
-              + `${displaced.failureStreak} consecutive ${displaced.failureSignature} `
-              + `failures to admit ${displaced.admittedUal}; it is retried when the inbox has room`,
-          ),
+          onDisplaced: ({ ual, failureStreak, failureSignature, admittedUal }) => warn(
+            `Finalization recovery parked ${ual} after ${failureStreak} consecutive ${failureSignature} `
+            + `failures to admit ${admittedUal}; it is retried when the inbox has room`),
         });
     this.finalizationRuntime.attachRecoveryStore(store);
   }

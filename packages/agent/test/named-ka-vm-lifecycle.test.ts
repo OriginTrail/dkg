@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MemoryLayer, assertionLifecycleUri, contextGraphAssertionUri, contextGraphLayerUri, contextGraphMetaUri, sparqlString } from '@origintrail-official/dkg-core';
 import { GraphSetIndexStore, OxigraphStore, UnsupportedTripleStoreCapabilityError, quadToNQuad, type Quad, type TripleStore, type UpdateOptions } from '@origintrail-official/dkg-storage';
-import { VM_CURRENT_ASSERTION_PRED, WM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
+import { VM_CURRENT_ASSERTION_PRED, WM_CURRENT_ASSERTION_PRED, SWM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
 import { applyPublishedNamedKaVmLifecycle, createPublishedNamedKaVmLifecycleWriter, type PublishedNamedKaVmLifecycleInput } from '../src/named-ka-vm-lifecycle.js';
 import { createMutationObservedStore } from '../src/internal/context-graph-cache-invalidating-store.js';
 import { createObservedStoreMutation } from '../src/internal/observed-store-mutation.js';
@@ -102,6 +102,19 @@ describe('named KA VM lifecycle batching', () => {
     expect(await all(raw)).toEqual([...rows(value), ...unrelated, ...preserved].map(quadToNQuad).sort());
     await fast(raw)(value);
     expect(await all(raw)).toEqual([...rows(value), ...unrelated, ...preserved].map(quadToNQuad).sort());
+  });
+
+  it.each([true, false])('retires divergent roots together and tolerates partial replay (atomic=%s)', async atomic => {
+    const raw = memory();
+    const vm = rows()[0]!;
+    const mutable = [WM_CURRENT_ASSERTION_PRED, SWM_CURRENT_ASSERTION_PRED].map((predicate, i) =>
+      ({ ...vm, predicate, object: sparqlString((i ? '22' : '11').repeat(32)) }));
+    const write = atomic ? fast(raw) : (value: PublishedNamedKaVmLifecycleInput) => applyPublishedNamedKaVmLifecycle(raw, value);
+    for (const remaining of [mutable, mutable.slice(1), mutable.slice(0, 1), []]) {
+      await raw.insert(remaining);
+      await write({ ...input, retireOvertakenShare: true });
+      expect(await all(raw)).toEqual(rows().map(quadToNQuad).sort());
+    }
   });
 
   it.each([true, false])('preserves verified repair proof on the atomic and compatibility paths (atomic=%s)', async atomic => {

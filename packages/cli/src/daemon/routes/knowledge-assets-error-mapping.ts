@@ -45,6 +45,10 @@ export function respondRetryablePublishAuthorityError(
   e: unknown,
   context: { contextGraphId: string; name: string; subGraphName?: string },
 ): boolean {
+  if (e !== null && typeof e === 'object' && optionalErrorString(e, 'code') === 'KA_VM_CONFIRMATION_PENDING') {
+    respondPendingVmConfirmation(res);
+    return true;
+  }
   if (!isRetryableContextGraphAuthorityUnavailableError(e)) return false;
   const rawSite = optionalErrorString(e, 'site');
   const site = rawSite && RECIPIENT_AUTHORITY_SITES.has(rawSite) ? rawSite : undefined;
@@ -62,7 +66,7 @@ export function respondRetryablePublishAuthorityError(
 }
 
 /** Serialized markers may carry malformed or unreadable optional diagnostics. */
-function optionalErrorString(error: object, field: 'site' | 'message'): string | undefined {
+function optionalErrorString(error: object, field: 'site' | 'message' | 'code'): string | undefined {
   try {
     const value: unknown = Reflect.get(error, field);
     return typeof value === 'string' ? value : undefined;
@@ -207,11 +211,19 @@ export function respondCatalogPublicationAdmissionError(res: RequestContext['res
   return true;
 }
 
+function respondPendingVmConfirmation(res: RequestContext['res'], noJob = {}) {
+  return jsonResponse(res, 503, {
+    code: 'KA_VM_CONFIRMATION_PENDING', retryable: true, ...noJob,
+    error: 'The previous publication is still being recorded. Retry shortly.',
+  }, undefined, { 'Retry-After': '1' });
+}
+
 /** Only pre-enqueue failures can attest that this request created no job. */
 export function respondAsyncVmPublishError(
   res: RequestContext['res'], err: any, phase: 'pre-enqueue' | 'enqueue',
 ): void {
   const noJob = phase === 'pre-enqueue' ? { jobCreated: false } : {};
+  if (phase === 'pre-enqueue' && err?.code === 'KA_VM_CONFIRMATION_PENDING') return respondPendingVmConfirmation(res, noJob);
   // A store read may have an indeterminate outcome while this request has
   // not created a publish job. Keep these separate; enqueue itself may
   // persist a job before throwing, so never make a no-job claim then.

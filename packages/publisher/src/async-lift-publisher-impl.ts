@@ -1098,7 +1098,7 @@ export class TripleStoreAsyncLiftPublisher
     const request = claimed.request.knowledgeAssetVmPublish;
     const snapshot = createKnowledgeAssetVmPublishSnapshotRequest(request);
     const snapshotMetadata = createKnowledgeAssetVmPublishSnapshotMetadata(request);
-    const preflightInput = { walletId, request, snapshot, snapshotMetadata };
+    const preflightInput = { walletId, request, snapshot, snapshotMetadata, targetMetaGraphUri: this.resolvedSliceOverrides?.targetMetaGraphUri };
 
     const initialPreflight = await this.runBusinessOperation(() => atLiftValidationStage('initial_preflight', () => handler.preflight?.(preflightInput)));
     if (initialPreflight.kind === 'failed') {

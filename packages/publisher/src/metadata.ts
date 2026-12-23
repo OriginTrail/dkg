@@ -1241,15 +1241,19 @@ export async function withMaterializationLock<T>(
   metaGraph: string,
   ual: string,
   fn: () => Promise<T>,
-  options: { signal?: AbortSignal } = {},
+  options: { signal?: AbortSignal; onBusy?: () => never } = {},
 ): Promise<T> {
   const key = `${metaGraph}\u0000${ual}`;
   const prev = _materializationLocks.get(key);
+  // Queue recovery already holds its claim. Refuse before allocating a waiter.
+  if (prev && options.onBusy) options.onBusy();
   let entered = false;
-  // Build our work promise so subsequent callers can chain after us
-  // BEFORE we start awaiting prev (otherwise two near-simultaneous
-  // callers would both see `prev === undefined` and run in parallel).
-  const work = (async () => {
+  // Reserve the key before calling fn. An uncontended writer can trigger
+  // recovery synchronously, before its first await.
+  let adopt!: (result: Promise<T>) => void;
+  const work = new Promise<T>(resolve => { adopt = resolve; });
+  _materializationLocks.set(key, work);
+  adopt((async () => {
     if (prev) {
       try { await prev; } catch { /* prev's caller already handled it */ }
     }
@@ -1258,8 +1262,7 @@ export async function withMaterializationLock<T>(
     }
     entered = true;
     return fn();
-  })();
-  _materializationLocks.set(key, work);
+  })());
   // Cleanup follows the serialized tail, not the caller-facing abort race. If
   // a waiter aborts behind an active owner, deleting the key immediately would
   // let a third writer bypass that owner and violate the TOCTOU guarantee.

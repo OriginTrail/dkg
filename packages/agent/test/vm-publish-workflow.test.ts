@@ -86,7 +86,9 @@ describe('shared named KA VM publication', () => {
       config: confirmedPublicationCatalogConfigV1(false),
       log: { warn: vi.fn(), info: vi.fn() }, gossip: { publish: vi.fn(async () => {}) },
       publisher: { hasSwmShareComplete: async () => true, clearPublishedKnowledgeAssetSwm: clear,
-        clearSwmShareComplete: marker, clearRemainingSharedMemory: remainingClear },
+        withCurrentPublishedShare: async (_target: unknown, run: () => Promise<void>) => run(),
+        stampQueuedPublication: async (_target: unknown, _root: string, _prior: unknown, write: (keep: boolean) => Promise<void>) => write(false),
+        clearSwmShareComplete: marker, clearConfirmedShareMarker: marker, clearRemainingSharedMemory: remainingClear },
       resolveFinalizedAssertionPublishAuthor: async () => author,
       _loadSelectedSWMQuads: async () => quads,
       _buildPrecomputedUpdateAttestationForSeal: buildAttestation,
@@ -118,7 +120,7 @@ describe('shared named KA VM publication', () => {
       }));
       expect(clear).toHaveBeenCalledExactlyOnceWith(contextGraphId, {
         kind: 'named-lifecycle', identity: { agentAddress: author, kaNumber: 7n },
-      }, undefined, expect.any(Object), ual, '2');
+      }, undefined, expect.any(Object), ual, ...(mode === 'queued' ? [] : ['2']));
       const expectedVm = contextGraphLayerUri(contextGraphId, MemoryLayer.VerifiableMemory, author, 7n);
       expect(await store.query(`ASK { GRAPH <${meta}> {
         <${lifecycle}> <${VM_CURRENT_ASSERTION_PRED}> "${ethers.hexlify(root).slice(2)}" ;
@@ -127,7 +129,11 @@ describe('shared named KA VM publication', () => {
           <http://dkg.io/ontology/assertionGraph> <${expectedVm}> ;
           <http://www.w3.org/ns/prov#wasRevisionOf> <${lifecycle}#assertion-${prior}> .
       } }`)).toMatchObject({ type: 'boolean', value: true });
-      expect(marker).toHaveBeenCalledExactlyOnceWith(contextGraphId, name, author, undefined);
+      if (mode === 'queued') expect(marker).toHaveBeenCalledExactlyOnceWith({
+        contextGraphId, name, agentAddress: author, subGraphName: undefined,
+        shareOperationId: 'share', graphScope: expect.objectContaining({ ual, assertionVersion: '2' }),
+      });
+      else expect(marker).toHaveBeenCalledExactlyOnceWith(contextGraphId, name, author, undefined);
     } finally { await store.close(); }
   });
 });

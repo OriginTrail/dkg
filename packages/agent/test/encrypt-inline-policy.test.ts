@@ -1044,6 +1044,9 @@ function makeQueuedAgentHarness(options: {
     publisher: {
       publish: publisherPublish,
       clearSwmShareComplete: recorder(async () => undefined),
+      clearConfirmedShareMarker: recorder(async () => undefined),
+      withCurrentPublishedShare: async (_target: unknown, run: () => Promise<void>) => run(),
+      stampQueuedPublication: async (_target: unknown, _root: string, _prior: unknown, write: (keep: boolean) => Promise<void>) => write(false),
     },
     createV10ACKProvider: recorder(() => undefined),
     _resolveEncryptInlinePayload: recorder(async () => options.encryptInlinePayload),
@@ -1237,7 +1240,17 @@ describe('DKGAgent.publishQueuedKnowledgeAssetVmPublish inline encryption routin
       ual: 'did:dkg:local/queued-swm-cleanup-bound',
       publishStatus: 'confirmed',
     });
-    const cleanup = recorder(async (..._args: unknown[]) => undefined);
+    let guarded = false;
+    const guard = recorder(async (_target: unknown, run: () => Promise<void>) => {
+      guarded = true;
+      try { await run(); } finally { guarded = false; }
+    });
+    agentLike.publisher.withCurrentPublishedShare = guard;
+    const guardedClears: boolean[] = [];
+    const cleanup = recorder(async (..._args: unknown[]) => {
+      guardedClears.push(guarded);
+      return true;
+    });
     agentLike.publisher.clearPublishedKnowledgeAssetSwm = cleanup;
     const snapshotQuads = [{
       subject: 'urn:test:queued-public-cleanup-bound',
@@ -1262,8 +1275,18 @@ describe('DKGAgent.publishQueuedKnowledgeAssetVmPublish inline encryption routin
     expect(cleanup.calls).toHaveLength(1);
     expect(cleanup.calls[0]?.[0]).toBe(request.contextGraphId);
     expect(cleanup.calls[0]?.[4]).toBe(request.kaUal);
-    expect(cleanup.calls[0]?.[5]).toBe(request.assertionVersion);
+    expect(guardedClears).toEqual([true]);
+    expect(guard.calls[0]?.[0]).toMatchObject({
+      contextGraphId: request.contextGraphId,
+      shareOperationId: request.shareOperationId,
+      graphScope: { ual: request.kaUal, assertionVersion: request.assertionVersion },
+    });
     expect(agentLike.retireLegacySwmAfterVerifiedVmTwin.calls).toEqual([[{
+      confirmedSeal: expect.objectContaining({
+        kaUal: request.kaUal,
+        assertionVersion: request.assertionVersion,
+        merkleRoot: ethers.getBytes(request.sealMerkleRoot),
+      }),
       contextGraphId: request.contextGraphId,
       kaUal: request.kaUal,
       assertionVersion: request.assertionVersion,

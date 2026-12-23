@@ -21,6 +21,7 @@ export function parsePromoteLifecycleLiteral(raw: string | undefined, lifecycle:
 /** Read under the lifecycle lock. Decode operation metadata only after stale-marker cleanup. */
 export async function readAssertionPromoteEvidence(
   store: TripleStore, contextGraphId: string, name: string, agentAddress: string, subGraphName?: string,
+  mode: 'complete' | 'claim-only' = 'complete',
 ) {
   const subject = assertSafeIri(contextGraphAssertionUri(contextGraphId, agentAddress, name, subGraphName));
   const lifecycle = assertSafeIri(assertionLifecycleUri(contextGraphId, agentAddress, name, subGraphName));
@@ -41,17 +42,25 @@ export async function readAssertionPromoteEvidence(
   };
   let operation: PersistedPromoteOperation | undefined;
   return {
-    seal: parseAssertionSealQuads(quads, subject),
+    // The claim is on the lifecycle URI. A partial retirement of the
+    // separate assertion URI must not prevent reading that claim.
+    seal: mode === 'complete' ? parseAssertionSealQuads(quads, subject) : undefined,
     hasPersistedIntent: rows('promoteOperationIntent').length > 0,
     readLayer: () => literal('memoryLayer', 'KA_LIFECYCLE_LAYER'),
-    readOperation: (): PersistedPromoteOperation => {
+    readOperation: (confirmedOperationId?: string): PersistedPromoteOperation => {
       if (operation) return operation;
       // Check both cardinalities before literal parsing, retaining the original error precedence.
       if (rows('shareOperationId').length > 1) fail('KA_SHARE_OPERATION_ID_CONFLICT', 'has conflicting durable share operation IDs');
       if (rows('promoteOperationIntent').length > 1) fail('KA_PROMOTE_OPERATION_INTENT_CONFLICT', 'has conflicting durable promote intent');
       const operationId = literal('shareOperationId', 'KA_SHARE_OPERATION_ID');
       const rawIntent = literal('promoteOperationIntent', 'KA_PROMOTE_OPERATION_INTENT');
-      if (!operationId && rawIntent) fail('KA_PROMOTE_OPERATION_INTENT_CONFLICT', 'has promote intent without an operation ID');
+      if (!operationId && rawIntent) {
+        // A queued confirmation can outlive the mutable share ID. Accept only
+        // the complete, independently validated intent for this exact share.
+        // Do not cache this fallback for callers that require the live ID.
+        if (confirmedOperationId) return { kind: 'complete', intent: parsePromoteOperationIntent(rawIntent, confirmedOperationId) };
+        fail('KA_PROMOTE_OPERATION_INTENT_CONFLICT', 'has promote intent without an operation ID');
+      }
       operation = operationId
         ? rawIntent ? { kind: 'complete', intent: parsePromoteOperationIntent(rawIntent, operationId) }
           : { kind: 'legacy', operationId }

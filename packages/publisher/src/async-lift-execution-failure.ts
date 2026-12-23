@@ -131,6 +131,8 @@ function classifyKnowledgeAssetVmPublishPreconditionCode(error: unknown): LiftJo
     }
   }
   if (structuredCode === 'PUBLISH_INTENT_STALE') return 'publish_intent_stale';
+  // A local lifecycle predecessor is still being recorded. Nothing was submitted.
+  if (structuredCode === 'KA_VM_CONFIRMATION_PENDING') return 'workspace_unavailable';
   // The EVM adapter rejects this before signing or broadcasting. Keep it in
   // the validated retry lane, where an operator can raise the cap or wait for
   // the base fee to fall. It must never create durable transaction evidence.

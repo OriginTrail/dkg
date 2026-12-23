@@ -1,3 +1,4 @@
+import { recipientCleanupFor } from '../src/internal/recipient-cleanup.js';
 import { createStorageAckLedgerTimestampWriter } from '../src/internal/storage-ack-ledger-timestamp-writer.js';
 import { createObservedStoreMutation } from '../src/internal/observed-store-mutation.js';
 // SPDX-License-Identifier: Apache-2.0
@@ -833,5 +834,69 @@ describe('recipient stability loop under sustained authority churn (GH#3067)', (
     expect(host.getContextGraphAllowedPeers).toHaveBeenCalledTimes(1);
     expect(host.resolveSwmTransportAuthority).toHaveBeenCalledTimes(2);
   });
+
+  it.each(['stable', 'collection', 'revocation', 'gate', 'roster'] as const)(
+    'gives a last private check priority over queued clears and still checks %s',
+    async (change) => {
+      const stack = createChurnStack();
+      const query = stack.innerStore.query.bind(stack.innerStore);
+      vi.spyOn(stack.innerStore, 'query').mockImplementation(async (sparql, options) => {
+        if (options?.source === 'agent.recipientKeyRouteFence.scan') throw new Error('store busy');
+        return query(sparql, options);
+      });
+      const clears: Promise<void>[] = [];
+      let started = 0;
+      const { host, ready } = churningHost({
+        seed: profileKeys,
+        withStack: stack,
+        during: async (read, context) => {
+          if (read === 1) return;
+          if (change === 'collection' && read === 4) {
+            expect(started).toBe(2);
+            return;
+          }
+          const clear = recipientCleanupFor(host).clear(async () => {
+            started++;
+            await stack.store.dropGraph(contextGraphDataUri(CONTEXT_GRAPH_ID) + '/_shared_memory/test-' + read);
+          });
+          clears.push(clear);
+          if (read < 4) {
+            await clear;
+            return;
+          }
+          expect(started).toBe(2);
+          if (change === 'revocation') await revokeMemberKey(context);
+          if (change === 'gate') await stack.store.insert([allowedPeerQuad(context.peerId)]);
+          if (change === 'roster') context.state.roster = [context.other.address];
+        },
+      });
+      await ready;
+      if (change === 'collection') {
+        const readGate = host.getContextGraphAllowedPeers.getMockImplementation()!;
+        host.getContextGraphAllowedPeers.mockImplementation(async () => {
+          if (host.getContextGraphAllowedPeers.mock.calls.length === 3) {
+            clears.push(recipientCleanupFor(host).clear(async () => { started++; }));
+            await Promise.resolve();
+            expect(started).toBe(2);
+          }
+          return readGate();
+        });
+      }
+      // A missing release must fail here even if the fallback timer would
+      // eventually let the clear proceed. Do not advance it until teardown.
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        if (change === 'stable' || change === 'collection') expectRecipients(await resolve(host), 2);
+        else await expect(resolve(host)).rejects.toMatchObject(change === 'roster' ? TRANSPORT_CHANGED : REVISION_MOVED);
+        await Promise.resolve();
+        expect(started).toBe(3);
+      } finally {
+        vi.advanceTimersByTime(4_000);
+        vi.useRealTimers();
+        await Promise.all(clears);
+      }
+      expect(host.resolveSwmTransportAuthority).toHaveBeenCalledTimes(4);
+    },
+  );
 
 });

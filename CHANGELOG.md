@@ -4,6 +4,15 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
+### Changed
+
+- When queued publication cleanup overlaps repeated private recipient
+  checks, new queued graph clears can wait up to four seconds for the
+  final check. Recipient, peer and roster checks still apply.
+- When a replacement share takes ownership before cleanup, the node
+  preserves it and warns if it skips a requested sweep of the remaining
+  shared memory.
+
 ### Fixed
 
 - `dkg index` again indexes a folder whose own `package.json` holds more

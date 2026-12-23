@@ -1,6 +1,7 @@
 import {
   deleteMetaForRoot, deletePublishedRootData, deletePublishedRootMetadata, validateCleanupTargets,
 } from './published-root-cleanup.js';
+import { planQueuedStamp, preflight, retirementSeal, withQueuedShareLocks, type SupersededRecovery, withCurrentConfirmation, publishedShareState, supersedesPublication, type QueuedPublicationTarget } from './queued-publication.js';
 import { assertPromoteSeal } from './assertion-promote-seal.js';
 import { certifyPromoteNoEffectRejection } from './promote-no-effect-rejection.js';
 import { createPromoteOwnershipReader, type PromoteOwnershipReader } from './async-promote-ownership.js';
@@ -6256,13 +6257,90 @@ export class DKGPublisher implements Publisher {
     agentAddress: string,
     subGraphName?: string,
   ): Promise<void> {
-    return this.withAssertionLifecycleWriteLock(
-      contextGraphId,
-      name,
-      agentAddress,
-      subGraphName,
-      () => this.clearSwmShareCompleteUnlocked(contextGraphId, name, agentAddress, subGraphName),
-    );
+    return this.withAssertionLifecycleWriteLock(contextGraphId, name, agentAddress, subGraphName,
+      () => this.clearSwmShareCompleteUnlocked(contextGraphId, name, agentAddress, subGraphName));
+  }
+
+  /** Recheck after each wait. Remote staging owns the KA lock, local promotion the lifecycle lock. */
+  private withPublishedShareState(
+    target: QueuedPublicationTarget, run: (preserve: boolean, corrupt?: Error, alias?: string, headVersion?: string) => Promise<void>,
+    recovery?: SupersededRecovery, claimOnly = !!recovery,
+  ): Promise<void> {
+    const { contextGraphId, subGraphName, graphScope: { ual, assertionVersion } } = target;
+    return withQueuedShareLocks(this.writeLocks, target, async () => {
+      const resolution = await preflight(recovery, () => tryResolveKnowledgeAssetWorkspaceHead({
+        store: this.store, graphManager: this.graphManager, contextGraphId, subGraphName, kaUal: ual,
+      }));
+      // A corrupt workspace cannot authorize deletion. VM confirmation is independent.
+      if (resolution.status === 'corrupt') return run(true, resolution.error);
+      const head = resolution.status === 'resolved' ? resolution.head : undefined;
+      // A promotion claims the lifecycle before replacing the graph. If its snapshot
+      // write fails, the head can still describe the previous graph. Keep recovery
+      // data unless both sources name this publication (or equivalent aliases).
+      const evidence = await preflight(recovery, () => readAssertionPromoteEvidence(
+        this.store, contextGraphId, target.name, target.agentAddress, subGraphName, claimOnly ? 'claim-only' : 'complete',
+      ));
+      const claim = evidence.readOperation(target.shareOperationId);
+      const claimedId = claim.kind === 'complete' ? claim.intent.operationId
+        : claim.kind === 'legacy' ? claim.operationId : undefined;
+      const { preserve, alias } = publishedShareState(head, BigInt(assertionVersion), target.shareOperationId, claimedId);
+      await run(preserve, undefined, alias, head?.assertionVersion);
+    }, recovery);
+  }
+
+  withCurrentPublishedShare(target: QueuedPublicationTarget, write: (alias?: string) => Promise<void>): Promise<void> {
+    return this.withPublishedShareState(target, async (preserve, corrupt, alias) => {
+      if (corrupt) throw corrupt;
+      if (!preserve) await write(alias);
+    });
+  }
+
+  clearConfirmedShareMarker(target: QueuedPublicationTarget): Promise<void> {
+    const { contextGraphId, name, agentAddress, subGraphName } = target;
+    return this.withCurrentPublishedShare(target, () =>
+      this.clearSwmShareCompleteUnlocked(contextGraphId, name, agentAddress, subGraphName));
+  }
+
+  /** Confirm VM lineage even when the mutable fields now belong to another draft. */
+  stampQueuedPublication(
+    target: QueuedPublicationTarget, root: string, prior: string | undefined,
+    write: (preserveDraft: boolean, newerRoot?: string, inherited?: { wm?: string; swm?: string }, retirement?: 'defer' | 'retire') => Promise<void>,
+    recovery?: SupersededRecovery,
+    retirementOnly?: { acknowledge: (outcome: 'completed' | 'obsolete') => void },
+  ): Promise<void> {
+    let outcome: 'completed' | 'obsolete' | undefined;
+    return this.withPublishedShareState(target, (newerShare, corrupt, _alias, headVersion) => withCurrentConfirmation(this.store, target, root, async (newerRoot, newerVersion) => {
+      if (retirementOnly && corrupt) throw corrupt;
+      if (retirementOnly && (!newerVersion || (headVersion && BigInt(headVersion) !== newerVersion))) return;
+      const { contextGraphId, name, agentAddress, subGraphName } = target;
+      const { bindings } = await preflight(recovery, () => readAssertionLifecycleRecord(this.store, contextGraphId, agentAddress, name, subGraphName));
+      const { decision, outcome: planned, stamped } = planQueuedStamp(target, { root, prior, newerRoot, newerVersion, newerShare, headVersion },
+        bindings, stripSparqlLiteral, !!recovery || !!retirementOnly);
+      if (retirementOnly && !headVersion && planned !== 'obsolete') return;
+      outcome = planned;
+      if (!decision) return;
+      if (decision.stagedSuccessor) return write(true, undefined, decision.inherited, 'defer');
+      if (decision.inherited) return write(true, newerRoot, decision.inherited);
+      if (!newerRoot) return write(decision.preserve);
+      if (!decision.archive) return write(decision.preserve, newerRoot);
+      // A direct update carries its own update attestation, not a named seal.
+      // Keep the old signed record for recovery without freezing a fresh draft.
+      const subject = contextGraphAssertionUri(contextGraphId, agentAddress, name, subGraphName);
+      const archived = this.assertionRecoverySealSubject(contextGraphId, name, agentAddress, subGraphName);
+      const active = await preflight(recovery, async () => retirementSeal(this.store, target, root, subject, archived,
+        await this.loadAssertionSeals(contextGraphId, name, agentAddress, subGraphName), !!recovery || !!retirementOnly, decision.requireArchive));
+      if (!active || active === 'archived-only') {
+        if (!active || !stamped) outcome = undefined;
+        return recovery || retirementOnly ? undefined : write(true, newerRoot);
+      }
+      // Stage the recoverable copy first. The exact active seal is the last
+      // thing retired, so an interrupted stamp can safely replay every step.
+      recovery?.checkDeadline();
+      const saved = await this.archiveAssertionSeal(contextGraphId, name, agentAddress, active, subGraphName);
+      await write(false, newerRoot, undefined, 'retire');
+      await this.clearSwmShareCompleteUnlocked(contextGraphId, name, agentAddress, subGraphName);
+      await this.store.delete(saved.map(q => ({ ...q, subject, graph: contextGraphMetaUri(contextGraphId) })));
+    }, recovery), recovery, !!recovery || !!retirementOnly).then(() => { if (outcome) retirementOnly?.acknowledge(outcome); });
   }
 
   private async clearSwmShareCompleteUnlocked(
@@ -7193,6 +7271,7 @@ export class DKGPublisher implements Publisher {
     ctx: OperationContext,
     kaUal: string,
     finalizedAssertionVersion?: string | number | bigint,
+    finalizedShareOperationId?: string,
   ): Promise<boolean> {
     if (scope.kind !== 'named-lifecycle') {
       throw new Error('Graph-scoped KA SWM cleanup requires an exact named-lifecycle scope');
@@ -7232,12 +7311,12 @@ export class DKGPublisher implements Publisher {
         }
         if (
           headResolution.status === 'resolved'
-          && BigInt(headResolution.head.assertionVersion) > finalizedVersion
+          && supersedesPublication(headResolution.head, finalizedVersion, finalizedShareOperationId)
         ) {
           this.log.info(
             ctx,
             `Kept graph-scoped KA SWM ${kaScope.ual} after finalized version ${finalizedVersion}: ` +
-              `its head is at version ${headResolution.head.assertionVersion}`,
+              `another share owns version ${headResolution.head.assertionVersion}`,
           );
           return true;
         }

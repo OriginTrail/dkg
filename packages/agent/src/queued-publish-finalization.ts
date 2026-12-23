@@ -3,7 +3,7 @@
 import {
   GRAPH_KA_CONTENT_SCOPE_VERSION, contextGraphFinalizationTopic, encodeFinalizationMessage,
   type AssertionSeal, type FinalizationMessageMsg, type Logger, type OperationContext,
-  createGraphKnowledgeAssetScope, contextGraphAssertionUri, assertionLifecycleUri,
+  type GraphKnowledgeAssetScope, contextGraphAssertionUri, assertionLifecycleUri,
 } from '@origintrail-official/dkg-core';
 import {
   type AsyncKnowledgeAssetVmPublishExecutionResult, type DKGPublisher,
@@ -11,6 +11,7 @@ import {
 } from '@origintrail-official/dkg-publisher';
 import type { SharedMemoryGraphScope } from '@origintrail-official/dkg-storage';
 import type { ConfirmedCatalogObligationInputV1 } from './confirmed-catalog-obligation-error.js';
+import { rememberQueuedPredecessor } from './internal/staged-update-retirement.js';
 import type { DKGAgent } from './dkg-agent.js';
 import type {
   GraphScopedKnowledgeAssetVmPublishRequest, planKnowledgeAssetVmPublication,
@@ -25,6 +26,7 @@ export async function retireLegacySwmAfterConfirmedLocalPublish(
   assertionVersion: string,
   subGraphName: string | undefined,
   ctx: OperationContext,
+  confirmedSeal?: AssertionSeal,
 ): Promise<boolean> {
   try {
     await agent.retireLegacySwmAfterVerifiedVmTwin({
@@ -32,6 +34,7 @@ export async function retireLegacySwmAfterConfirmedLocalPublish(
       kaUal,
       assertionVersion,
       subGraphName,
+      ...(confirmedSeal ? { confirmedSeal } : {}),
     });
     return true;
   } catch (err) {
@@ -45,12 +48,14 @@ export async function retireLegacySwmAfterConfirmedLocalPublish(
 }
 
 interface QueuedPublishFinalizationContext {
+  readonly graphScope: GraphKnowledgeAssetScope;
   readonly request: GraphScopedKnowledgeAssetVmPublishRequest;
   readonly seal: AssertionSeal;
   readonly result: PublishResult;
   readonly operationPlan: ReturnType<typeof planKnowledgeAssetVmPublication>;
   /** Captured before execution; lifecycle ownership can differ from the UAL author. */
   readonly effectiveAuthor: string;
+  readonly targetMetaGraphUri?: string;
   readonly snapshotPrivateRoot?: Uint8Array;
   readonly queuedOnChainContextGraphId?: string;
   readonly onChainCapable: boolean;
@@ -66,14 +71,16 @@ type FinalizationAgentMethod =
 type FinalizationAgentCapabilities = {
   readonly [Method in FinalizationAgentMethod]: OmitThisParameter<DKGAgent[Method]>;
 } & {
+  readonly store: DKGAgent['store'];
   readonly gossip: Pick<DKGAgent['gossip'], 'publish'>;
 };
 
 /** Existing capabilities only: the phase owns their arguments, order, and failure handling. */
 interface QueuedPublishFinalizationServices {
   readonly agent: FinalizationAgentCapabilities;
-  readonly publisher: Pick<DKGPublisher,
-    'clearPublishedKnowledgeAssetSwm' | 'clearRemainingSharedMemory' | 'clearSwmShareComplete'>;
+  readonly cleanup: { clear<T>(run: (beforeMutation: () => void) => Promise<T>): Promise<T> };
+  readonly publisher: Pick<DKGPublisher, 'clearPublishedKnowledgeAssetSwm' | 'clearRemainingSharedMemory'
+    | 'withCurrentPublishedShare' | 'stampQueuedPublication' | 'clearConfirmedShareMarker'>;
   readonly log: Pick<Logger, 'warn' | 'info'>;
   readonly observeConfirmedCatalog: (input: ConfirmedCatalogObligationInputV1) => Promise<void>;
   readonly onPostConfirmationStep?: LiftJobTailStepObserver;
@@ -93,7 +100,10 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
   } = context;
   // Leaf writers must retain the captured author rather than re-read a mutable default.
   const request = { ...originalRequest, agentAddress };
-  const graphScope = createGraphKnowledgeAssetScope(request.kaUal, request.assertionVersion);
+  const { graphScope } = context;
+  let target = { contextGraphId: request.contextGraphId, name: request.name, agentAddress,
+    subGraphName: request.subGraphName, graphScope, shareOperationId: request.shareOperationId,
+    targetMetaGraphUri: context.targetMetaGraphUri };
   const assertionUri = contextGraphAssertionUri(request.contextGraphId, agentAddress, request.name, request.subGraphName);
   const lifecycleUri = assertionLifecycleUri(request.contextGraphId, agentAddress, request.name, request.subGraphName);
   const packedKaId = (BigInt(graphScope.agentAddress) << 96n) | BigInt(graphScope.kaNumber);
@@ -101,7 +111,7 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
     kind: 'named-lifecycle',
     identity: { agentAddress: graphScope.agentAddress, kaNumber: BigInt(graphScope.kaNumber) },
   };
-  const { agent, publisher, log } = services;
+  const { agent, log, publisher } = services;
   const ended = (step: LiftJobTailStep): void => {
     try { services.onPostConfirmationStep?.(step); } catch { /* observation only */ }
   };
@@ -138,30 +148,55 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
       ), `Failed to write publish receipt for <${assertionUri}>`, 'receiptWrite');
     }
     const operationLabel = operationPlan.kind === 'update' ? 'update' : 'publish';
+    let admitted = false;
     const cleanup = await required(async () => {
-      const cleared = await publisher.clearPublishedKnowledgeAssetSwm(
-        request.contextGraphId, sharedMemoryScope, request.subGraphName, ctx,
-        graphScope.ual, graphScope.assertionVersion,
-      );
+      // Each grace wait ends before we acquire any writer lock.
+      // A replacement owns its graph. Only clear under both locks after checking
+      // the durable claim and head, without re-entering the per-KA lock.
+      let cleared = true;
+      await services.cleanup.clear(beforeMutation => publisher.withCurrentPublishedShare(target, async alias => {
+        beforeMutation();
+        admitted = true;
+        cleared = await publisher.clearPublishedKnowledgeAssetSwm(
+          request.contextGraphId, sharedMemoryScope, request.subGraphName, ctx, graphScope.ual,
+        );
+        if (cleared && alias) target = { ...target, shareOperationId: alias };
+      }));
       return cleared === true;
     }, `Failed to clear published SWM graph after confirmed queued ${operationLabel} of <${lifecycleUri}>`,
     'publishedGraphClear');
     // A thrown clear skips retirement; an incomplete clear still attempts its best-effort admission.
-    if (cleanup !== 'failed') {
+    if (admitted && cleanup !== 'failed') {
       await required(() => retireLegacySwmAfterConfirmedLocalPublish(
-        agent, log, request.contextGraphId, graphScope.ual, graphScope.assertionVersion, request.subGraphName, ctx,
+        agent, log, request.contextGraphId, graphScope.ual, graphScope.assertionVersion, request.subGraphName, ctx, seal,
       ), 'Failed to retire the legacy SWM boundary after confirmed local VM publish', 'legacySwmRetire');
     }
     if (request.clearSharedMemoryAfter === true) {
-      await required(() => publisher.clearRemainingSharedMemory(
-        request.contextGraphId, request.subGraphName, ctx,
-      ), `Failed to clear remaining SWM after confirmed queued publish of <${lifecycleUri}>`, 'remainingSwmClear');
+      let swept = false;
+      const sweep = await required(() => services.cleanup.clear(beforeMutation => publisher.withCurrentPublishedShare(target, async () => {
+        beforeMutation();
+        await publisher.clearRemainingSharedMemory(request.contextGraphId, request.subGraphName, ctx);
+        swept = true;
+      })), `Failed to clear remaining SWM after confirmed queued publish of <${lifecycleUri}>`, 'remainingSwmClear');
+      if (!swept && sweep === 'completed') {
+        log.warn(ctx, `Skipped the requested SWM sweep for <${lifecycleUri}> to preserve a replacement share. Other shares were retained.`);
+      }
     }
-    await required(() => agent._stampQueuedKnowledgeAssetVmPublishedLifecycle(
-      request, result.ual,
-      { packedKaId: packedKaId ?? seal.reservedKaId ?? result.onChainResult?.kaId ?? result.kaId,
-        priorAssertion: operationPlan.kind === 'update' ? operationPlan.vmCurrentAssertion : undefined },
-    ), `Failed to stamp queued VM lifecycle marker for <${lifecycleUri}>`, 'lifecycleStamp');
+    const priorAssertion = operationPlan.kind === 'update' ? operationPlan.vmCurrentAssertion : undefined;
+    const stamp: Parameters<DKGPublisher['stampQueuedPublication']>[3] = async (preserveDraft, newerRoot, inheritedRoots, retirement) => {
+      if (retirement === 'defer') {
+        await rememberQueuedPredecessor(agent.store, {
+          target, root: request.sealMerkleRoot, prior: priorAssertion, publishedUal: result.ual,
+        });
+      }
+      await agent._stampQueuedKnowledgeAssetVmPublishedLifecycle(request, result.ual, {
+        ...(inheritedRoots ? { inheritedRoots } : {}),
+        packedKaId: packedKaId ?? seal.reservedKaId ?? result.onChainResult?.kaId ?? result.kaId,
+        priorAssertion, ...(newerRoot ? { merkleRoot: newerRoot, retireOvertakenShare: retirement === 'retire' } : {}), preserveDraft,
+      });
+    };
+    await required(() => publisher.stampQueuedPublication(target, request.sealMerkleRoot, priorAssertion, stamp),
+      `Failed to stamp queued VM lifecycle marker for <${lifecycleUri}>`, 'lifecycleStamp');
     if (result.onChainResult) {
       // Graph lookup and message construction intentionally precede the best-effort gossip catch.
       const broadcastCgId = queuedOnChainContextGraphId ?? (onChainCapable
@@ -202,9 +237,7 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
       }
       ended('finalizationGossip');
     }
-    await required(() => publisher.clearSwmShareComplete(
-      request.contextGraphId, request.name, agentAddress, request.subGraphName,
-    ), `Failed to clear swmShareComplete after queued publish of <${lifecycleUri}>`, 'shareMarkerClear');
+    await required(() => publisher.clearConfirmedShareMarker(target), `Failed to clear swmShareComplete after queued publish of <${lifecycleUri}>`, 'shareMarkerClear');
   }
   // Records the durable obligation without awaiting private catalog placement. Called for tentative results too.
   await services.observeConfirmedCatalog({

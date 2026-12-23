@@ -9,8 +9,8 @@ async function readGraphKnowledgeAssetMetadataRows(
   store: TripleStore,
   contextGraphId: string,
   ual: string,
+  metaGraph = `did:dkg:context-graph:${contextGraphId}/_meta`,
 ): Promise<ReadonlyArray<Pick<Quad, 'predicate' | 'object'>>> {
-  const metaGraph = `did:dkg:context-graph:${contextGraphId}/_meta`;
   assertSafeGraphIriForSparql(metaGraph);
   assertSafeGraphIriForSparql(ual);
   const result = await store.query(
@@ -39,17 +39,17 @@ async function readGraphKnowledgeAssetMetadataRows(
  */
 export async function readConfirmedGraphKnowledgeAssetMetadataEnvelope(
   store: TripleStore,
-  input: { contextGraphId: string; ual: string },
+  input: { contextGraphId: string; ual: string; targetMetaGraphUri?: string },
 ): Promise<ConfirmedGraphKnowledgeAssetMetadataRead> {
-  const rows = await readGraphKnowledgeAssetMetadataRows(store, input.contextGraphId, input.ual);
+  const rows = await readGraphKnowledgeAssetMetadataRows(store, input.contextGraphId, input.ual, input.targetMetaGraphUri);
   return parseConfirmedGraphKnowledgeAssetMetadataEnvelope(rows, input);
 }
 
 /** Preserve valid tentative state for consumers which do not require confirmation. */
 export async function readGraphKnowledgeAssetMetadataEnvelope(
   store: TripleStore,
-  input: { contextGraphId: string; ual: string },
+  input: { contextGraphId: string; ual: string; targetMetaGraphUri?: string },
 ): Promise<GraphKnowledgeAssetMetadataRead> {
-  const rows = await readGraphKnowledgeAssetMetadataRows(store, input.contextGraphId, input.ual);
+  const rows = await readGraphKnowledgeAssetMetadataRows(store, input.contextGraphId, input.ual, input.targetMetaGraphUri);
   return parseGraphKnowledgeAssetMetadataEnvelope(rows, input);
 }

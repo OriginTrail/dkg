@@ -1,3 +1,4 @@
+import { withCatalogVmRead } from '../src/internal/catalog-vm-read.js';
 import { describe, it, expect, vi } from 'vitest';
 import { buildKnowledgeAssetUal } from '@origintrail-official/dkg-chain';
 import {
@@ -462,7 +463,8 @@ describe('rootless graph-scoped KA lifecycle', () => {
     const supersededReconcile = vi.spyOn(currentFinalizer, 'handleChainReconciledKC');
     const supersededRfc64Confirmation = vi.spyOn(agent, 'observeRfc64ConfirmedVmV1')
       .mockResolvedValue(undefined);
-    await agent.finalizeRecoveredQueuedKnowledgeAssetVmPublish(recoveryInput as any);
+    await withCatalogVmRead(agent.store, contextGraphMetaUri(CG_ID), intent.kaUal!,
+      () => agent.finalizeRecoveredQueuedKnowledgeAssetVmPublish(recoveryInput as any));
     expect(supersededReconcile).not.toHaveBeenCalled();
     expect(supersededRfc64Confirmation).toHaveBeenCalledOnce();
     expect(supersededRfc64Confirmation).toHaveBeenCalledWith(expect.objectContaining({

@@ -12,7 +12,7 @@ import {
 import {
   type Quad,
 } from '@origintrail-official/dkg-storage';
-import { VM_CURRENT_ASSERTION_PRED, WM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
+import { VM_CURRENT_ASSERTION_PRED, WM_CURRENT_ASSERTION_PRED, SWM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
 
 const MEMORY_LAYER_PRED = 'http://dkg.io/ontology/memoryLayer';
 const STATE_PRED = 'http://dkg.io/ontology/state';
@@ -32,6 +32,11 @@ export interface PublishedNamedKaVmLifecycleInput {
   readonly priorAssertion?: string;
   /** Incomplete-descriptor repair has already proved these fields; never replace its retry evidence. */
   readonly preserveVerifiedVmProof?: boolean;
+  /** Another WM draft or SWM share now owns the mutable lifecycle fields. */
+  readonly preserveDraft?: boolean;
+  /** The locked retirement proved both mutable pointers belong to the older seal. */
+  readonly retireOvertakenShare?: boolean;
+  readonly inheritedRoots?: { wm?: string; swm?: string };
 }
 
 import type { StoreMutation } from './store-mutation.js';
@@ -68,19 +73,38 @@ export function buildNamedKaVmLifecycleMutation(input: PublishedNamedKaVmLifecyc
   const replacement = (subject: string, predicate: string, object: string): Quad => ({
     subject, predicate, object, graph: metaGraph,
   });
-  const replacements = [
-    ...(input.preserveVerifiedVmProof ? [] : [
-      replacement(lifecycleUri, VM_CURRENT_ASSERTION_PRED, sparqlString(bareMerkleRoot)),
-      replacement(lifecycleUri, MEMORY_LAYER_PRED, sparqlString(MemoryLayer.VerifiableMemory)),
-    ]),
-    replacement(assertionUri, MEMORY_LAYER_PRED, sparqlString(MemoryLayer.VerifiableMemory)),
-    replacement(lifecycleUri, STATE_PRED, sparqlString('published')),
-    ...(input.publishedUal !== undefined
-      ? [replacement(lifecycleUri, PUBLISHED_UAL_PRED, sparqlString(input.publishedUal))] : []),
-  ];
+  const replacements: Quad[] = [];
+  // Absent mutable pointers inherit VM. Persist the old effective values
+  // before advancing VM, including in the ordered non-SPARQL fallback.
+  if (input.preserveDraft && input.inheritedRoots) {
+    for (const [predicate, root] of [[WM_CURRENT_ASSERTION_PRED, input.inheritedRoots.wm],
+      [SWM_CURRENT_ASSERTION_PRED, input.inheritedRoots.swm]] as const) {
+      if (root === undefined || root === bareMerkleRoot) continue;
+      if (!/^[0-9a-f]{64}$/.test(root)) throw new Error('Invalid inherited assertion root');
+      replacements.push(replacement(lifecycleUri, predicate, sparqlString(root)));
+    }
+  }
+  if (input.retireOvertakenShare) {
+    if (input.preserveDraft || input.preserveVerifiedVmProof) throw new Error('Conflicting named share retirement');
+  }
+  if (!input.preserveVerifiedVmProof) {
+    replacements.push(replacement(lifecycleUri, VM_CURRENT_ASSERTION_PRED, sparqlString(bareMerkleRoot)));
+  }
+  if (!input.preserveDraft) {
+    if (!input.preserveVerifiedVmProof) {
+      replacements.push(replacement(lifecycleUri, MEMORY_LAYER_PRED, sparqlString(MemoryLayer.VerifiableMemory)));
+    }
+    replacements.push(
+      replacement(assertionUri, MEMORY_LAYER_PRED, sparqlString(MemoryLayer.VerifiableMemory)),
+      replacement(lifecycleUri, STATE_PRED, sparqlString('published')),
+    );
+  }
+  if (input.publishedUal !== undefined) {
+    replacements.push(replacement(lifecycleUri, PUBLISHED_UAL_PRED, sparqlString(input.publishedUal)));
+  }
 
   // Without a packed ID, preserve both existing graph pointers exactly as before.
-  if (input.packedKaId !== undefined) {
+  if (!input.preserveDraft && input.packedKaId !== undefined) {
     const vmAuthor = `0x${(input.packedKaId >> 96n).toString(16).padStart(40, '0')}`;
     const vmNumber = input.packedKaId & ((1n << 96n) - 1n);
     const layerGraph = (layer: MemoryLayer) => contextGraphLayerUri(
@@ -100,12 +124,19 @@ export function buildNamedKaVmLifecycleMutation(input: PublishedNamedKaVmLifecyc
     const priorUri = `${lifecycleUri}#assertion-${prior}`;
     appendOnly.push(replacement(lifecycleUri, 'http://www.w3.org/ns/prov#wasRevisionOf', priorUri),
       replacement(priorUri, VM_CURRENT_ASSERTION_PRED, sparqlString(prior)));
+  }
+  // Missing pointers inherit VM. Retire them only after the exact seal and
+  // both mutable layers have been checked under the writer locks.
+  if (input.retireOvertakenShare || (input.priorAssertion !== undefined && !input.preserveDraft)) {
     deletions.push({ graph: metaGraph, subject: lifecycleUri, predicate: WM_CURRENT_ASSERTION_PRED });
+  }
+  if (input.retireOvertakenShare) {
+    deletions.push({ graph: metaGraph, subject: lifecycleUri, predicate: SWM_CURRENT_ASSERTION_PRED });
   }
   const renderTriple = ({ subject, predicate, object }: Quad) =>
     `${formatSparqlTerm(subject, { position: 'subject' })} ${formatSparqlTerm(predicate, { position: 'predicate' })} ${formatSparqlTerm(object, { position: 'object' })} .`;
-  const deletion = deletions.map(({ subject, predicate }) =>
-    `${formatSparqlTerm(subject, { position: 'subject' })} ${formatSparqlTerm(predicate, { position: 'predicate' })} ?priorWm .`).join('\n');
+  const deletion = deletions.map(({ subject, predicate }, index) =>
+    `${formatSparqlTerm(subject, { position: 'subject' })} ${formatSparqlTerm(predicate, { position: 'predicate' })} ?removed${index} .`);
   const additions = appendOnly.map(renderTriple).join('\n');
 
   // Validate every term before any mutation, including optional graph pointers.
@@ -120,12 +151,12 @@ export function buildNamedKaVmLifecycleMutation(input: PublishedNamedKaVmLifecyc
     replacements, appendOnly, deletions,
     graph: metaGraph,
     sparql: `
-      DELETE { GRAPH ${graph} { ?subject ?predicate ?previous . ${deletion} } }
+      DELETE { GRAPH ${graph} { ?subject ?predicate ?previous . ${deletion.join(' ')} } }
       INSERT { GRAPH ${graph} { ?subject ?predicate ?replacement . ${additions} } }
       WHERE {
         VALUES (?subject ?predicate ?replacement) { ${values} }
         OPTIONAL { GRAPH ${graph} { ?subject ?predicate ?previous } }
-        ${deletion ? `OPTIONAL { GRAPH ${graph} { ${deletion} } }` : ''}
+        ${deletion.map(term => `OPTIONAL { GRAPH ${graph} { ${term} } }`).join(' ')}
       }
     `,
     mutation: {

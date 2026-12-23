@@ -533,6 +533,7 @@ export interface AsyncKnowledgeAssetVmPublishExecutionInput {
 }
 
 export interface AsyncKnowledgeAssetVmPublishPreflightInput {
+  readonly targetMetaGraphUri?: string;
   readonly walletId: string;
   readonly request: KnowledgeAssetVmPublishRequest;
   readonly snapshot: LiftPublishSnapshotRequest;

@@ -8,6 +8,17 @@ describe('knowledge asset publish-errors', () => {
   const harness = createKnowledgeAssetRouteHarness();
   const { startWith, post } = harness;
 
+  it('vm/publish-async rejects a pending predecessor before creating a job', async () => {
+    await startWith({}, {
+      resolveFinalizedAssertionVmPublishIntent: async () => {
+        throw Object.assign(new Error('pending'), { code: 'KA_VM_CONFIRMATION_PENDING' });
+      },
+    }, {}, { enqueueKnowledgeAssetVmPublish: async () => { throw new Error('unexpected enqueue'); } });
+    const res = await post('vm/publish-async', { contextGraphId: CG_ID });
+    expect(res.status).toBe(503);
+    expect(res.body).toMatchObject({ code: 'KA_VM_CONFIRMATION_PENDING', retryable: true, jobCreated: false });
+  });
+
   it('vm/publish-async preflights the immutable share snapshot before enqueue', async () => {
     let enqueueCalls = 0;
     await startWith({}, {

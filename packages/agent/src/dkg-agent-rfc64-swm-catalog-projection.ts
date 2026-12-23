@@ -11,6 +11,7 @@ import {
   assertCanonicalEvmAddress,
   assertContextGraphIdV1,
   computeSwmAuthorInventoryScopeDigestV1,
+  type AssertionSeal, canonicalGraphScopedAuthorSealFromAssertionSealV1, computeCanonicalGraphScopedAuthorSealDigestV1,
   createOperationContext,
   type AuthorLaneScopeV1,
   type CatalogSealDeploymentProfileV1,
@@ -157,6 +158,7 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
       kaUal: string;
       assertionVersion: string;
       subGraphName?: string;
+      confirmedSeal?: AssertionSeal;
     }>,
   ): void {
     const ctx = createOperationContext('system');
@@ -195,6 +197,11 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
           ) ?? null;
           // A newer share's row has its own shared-memory head.
           if (row === null || BigInt(row.assertionVersion) > BigInt(input.assertionVersion)) return;
+          // The detached observer can run after a same-version replacement.
+          // Compare its seal before using that same digest in the removal CAS.
+          if (input.confirmedSeal && BigInt(row.assertionVersion) === BigInt(input.assertionVersion)
+            && row.sealDigest !== computeCanonicalGraphScopedAuthorSealDigestV1(
+              canonicalGraphScopedAuthorSealFromAssertionSealV1(input.confirmedSeal))) return;
           const removed = await this.removeRfc64SwmAuthorInventoryRowV1({
             contextGraphId,
             scope,

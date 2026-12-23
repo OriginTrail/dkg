@@ -6,6 +6,7 @@ import {
 import { withMaterializationLocks, readGraphKnowledgeAssetMetadataEnvelope, type ConfirmedGraphKnowledgeAssetMetadataEnvelope } from '@origintrail-official/dkg-publisher';
 import type { Rfc64CatalogTransitionV1 } from './catalog-exact-set-plan.js';
 import { storeLaneInflightLimit, type TripleStore } from '@origintrail-official/dkg-storage';
+import { withCatalogVmRead } from './catalog-vm-read.js';
 import { ethers } from 'ethers';
 import { sameRfc64SuccessorAssetV1 } from '../rfc64/public-catalog-successor-asset-v1.js';
 import type { Rfc64CatalogSuccessorAssetInputV1 } from '../dkg-agent-rfc64-catalog.js';
@@ -116,9 +117,7 @@ export function withCatalogTransitionVmAuthorizationV1<T>(
   const { currentAsset, targetAsset } = transition;
   const affected = currentAsset ?? targetAsset;
   if (affected === undefined) throw new Error('RFC-64 planner returned an empty KA transition');
-  return withMaterializationLocks([{
-    metaGraph: contextGraphMetaUri(scope.contextGraphId), ual: affected.seal.kaUal,
-  }], async () => {
+  return withCatalogVmRead(store, contextGraphMetaUri(scope.contextGraphId), affected.seal.kaUal, async () => {
     // A withdrawal explicitly carries its intended replacement. The same VM lock
     // remains held through the signed successor's applied-head CAS.
     for (const { asset, requireConfirmed } of revisionBoundaryChecksV1(currentAsset ? [currentAsset] : [],
@@ -126,5 +125,5 @@ export function withCatalogTransitionVmAuthorizationV1<T>(
       await assertCatalogAssetVmBoundaryV1(store, scope, asset, requireConfirmed, signal);
     }
     return work();
-  }, { signal });
+  }, signal);
 }

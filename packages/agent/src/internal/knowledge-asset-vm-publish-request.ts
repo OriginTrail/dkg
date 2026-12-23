@@ -1,4 +1,5 @@
-import type { LiftJobTailStepObserver } from '@origintrail-official/dkg-publisher';
+import type { TripleStore } from '@origintrail-official/dkg-storage';
+import { KA_ID_PRED, VM_CURRENT_ASSERTION_PRED, RESERVED_UAL_PRED, readGraphKnowledgeAssetMetadataEnvelope, type LiftJobTailStepObserver } from '@origintrail-official/dkg-publisher';
 // SPDX-License-Identifier: Apache-2.0
 
 import { createHash } from 'node:crypto';
@@ -167,3 +168,57 @@ export interface QueuedKnowledgeAssetVmPublishExecutionOptions {
       /** GH#3081 — observation only: where the queue hears of each step that ends after the confirmation. */
       onPostConfirmationStep?: LiftJobTailStepObserver;
     }
+
+/** A later draft can be numbered from a confirmed record before the queued
+ * predecessor's lifecycle write. Do not turn that interval into a second mint. */
+export async function resolveVmPredecessor(
+  store: TripleStore, contextGraphId: string, scope: ReturnType<typeof createGraphKnowledgeAssetScope>,
+  namedRoot: string | undefined, binding: { reservedUal?: string; subGraphName?: string }, targetMetaGraphUri?: string,
+): Promise<string | undefined> {
+  // The first publication may already be confirmed while its named VM
+  // pointer is still empty. In that gap even a v1 create needs proof of absence.
+  if (namedRoot && BigInt(scope.assertionVersion) <= 1n) return namedRoot;
+  const { ual } = scope;
+  const current = await readGraphKnowledgeAssetMetadataEnvelope(store, { contextGraphId, ual });
+  if (namedRoot) {
+    // A direct update has no named tail to wait for. Bind the next update
+    // to the confirmed predecessor even when its named pointer is behind.
+    if (current.state !== 'confirmed'
+      || BigInt(current.envelope.assertionVersion) + 1n !== BigInt(scope.assertionVersion)) return namedRoot;
+    const root = ethers.hexlify(current.envelope.merkleRoot).slice(2);
+    if (root === namedRoot.toLowerCase().replace(/^0x/, '')) return namedRoot;
+    if (binding.reservedUal === ual && binding.subGraphName === current.envelope.subGraphName) return root;
+  } else {
+    // A completed local-only v1 leaves a valid tentative record without a chain mint.
+    const canMint = (record: typeof current) => record.state === 'absent'
+      || (record.state === 'tentative' && binding.subGraphName === record.envelope.subGraphName
+        && BigInt(record.envelope.assertionVersion) === 1n && BigInt(scope.assertionVersion) === 1n);
+    if (canMint(current) && (!targetMetaGraphUri || canMint(await readGraphKnowledgeAssetMetadataEnvelope(
+      store, { contextGraphId, ual, targetMetaGraphUri })))) return;
+  }
+  throw Object.assign(new Error(`The preceding VM confirmation for ${ual} is pending. Retry after its lifecycle is updated.`),
+    { code: 'KA_VM_CONFIRMATION_PENDING', retryable: true });
+}
+
+/** Both execution paths read the same lifecycle record before selecting create or update. */
+export async function readVmLifecyclePointers(
+  store: TripleStore, metaGraph: string, lifecycleUri: string,
+  source: 'agent.vmPublish.lifecyclePointer' | 'agent.asyncVmPublish.lifecyclePointer',
+) {
+  const pointerRes = await store.query(
+    `SELECT ?vm ?kaNum ?reservation WHERE { GRAPH <${metaGraph}> {
+      OPTIONAL { <${lifecycleUri}> <${VM_CURRENT_ASSERTION_PRED}> ?vm }
+      OPTIONAL { <${lifecycleUri}> <${KA_ID_PRED}> ?kaNum }
+      OPTIONAL { <${lifecycleUri}> <${RESERVED_UAL_PRED}> ?reservation }
+    } } LIMIT 1`,
+    { source },
+  );
+  const stripLit = (v?: string) => v?.replace(/^"/, '').replace(/"(\^\^<[^>]+>)?$/, '');
+  const pointerRow = pointerRes.type === 'bindings' ? pointerRes.bindings[0] : undefined;
+
+  return {
+    vm: stripLit(pointerRow?.['vm']),
+    reservedUal: stripLit(pointerRow?.['reservation']),
+    kaNumber: stripLit(pointerRow?.['kaNum']),
+  };
+}

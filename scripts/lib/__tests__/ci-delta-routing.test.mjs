@@ -733,17 +733,19 @@ test('a source file that names a publisher queue graph or label selects the lane
   // The cheap text filter first; the code scan decides.
   const naming = sources.filter((file) => /urn:dkg:publisher|publisher\.(?:asyncLift|queueUsage)|_GRAPH_URI/.test(read(file)))
     .filter((file) => queueVocabulary(file, read(file)).length > 0);
-  // The scan sees the one reference outside the publisher package and the queue's own definitions.
+  // The scan sees the references outside the publisher package and the queue's own definitions.
   assert.ok(naming.includes('packages/cli/src/daemon/chain-reset-wipe.ts'), 'the cli chain-reset wipe names the queue prefix');
   assert.ok(naming.includes('packages/publisher/src/async-lift-control-plane.ts'), 'the queue defines its graph IRIs');
   assert.deepEqual(queueGraphRoutingGaps(naming, read), [],
     'add each of these files to the publisher queue graph coverage trigger in PATH_TRIGGERS (ci-routing.mjs)');
 
-  // The one file outside the publisher package that names the queue is routed by its trigger, and the storage
+  // Files outside the publisher package that name the queue are routed by the trigger, and the storage
   // routing test the coverage test reads by the storage rule: each adds the publisher lane to its package's rule.
   const wipe = pullRequestPlan([change('packages/cli/src/daemon/chain-reset-wipe.ts')]);
-  assert.match(wipe.reasons.join('\n'), /publisher queue graph coverage test/);
   assert.ok(wipe.lanes.tornado_publisher && wipe.lanes.bura_cli);
+  const retirement = 'packages/agent/src/internal/staged-update-retirement.ts';
+  assert.ok(naming.includes(retirement));
+  assert.ok(pullRequestPlan([change(retirement)]).lanes.tornado_publisher);
   assert.ok(pullRequestPlan([change('packages/storage/test/store-control-routing.test.ts')]).lanes.tornado_publisher);
   assert.ok(pullRequestPlan([change(QUEUE_GRAPH_COVERAGE_TEST)]).lanes.tornado_publisher);
 

@@ -4,7 +4,7 @@ import { withMaterializationLock } from './metadata.js';
 export function withMaterializationLocks<T>(
   assets: readonly { metaGraph: string; ual: string }[],
   fn: () => Promise<T>,
-  options: { signal?: AbortSignal } = {},
+  options: { signal?: AbortSignal; onBusy?: () => never } = {},
 ): Promise<T> {
   const unique = new Map(assets.map(a => [`${a.metaGraph}\0${a.ual}`, a]));
   const ordered = [...unique].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([, asset]) => asset);

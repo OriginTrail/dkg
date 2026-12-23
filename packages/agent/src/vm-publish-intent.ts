@@ -2,11 +2,11 @@ import { PUBLISH_NOT_FULL_SHARE_CODE, PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE } from '
 import type { FinalizedAssertionVmPublishIntentOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { admitQueuedCatalogPublicationV1 } from './internal/queued-catalog-publication-admission.js';
-import { planKnowledgeAssetVmPublication, type KnowledgeAssetVmPublishRequestWithoutIntentKey, createKnowledgeAssetVmPublishIntentKey } from './internal/knowledge-asset-vm-publish-request.js';
+import { resolveVmPredecessor, planKnowledgeAssetVmPublication, type KnowledgeAssetVmPublishRequestWithoutIntentKey, createKnowledgeAssetVmPublishIntentKey } from './internal/knowledge-asset-vm-publish-request.js';
 import { assertConfirmedCatalogSealAdmissionV1 } from './internal/confirmed-catalog-obligation.js';
 import { contextGraphMetaUri, contextGraphAssertionUri, parseAssertionSealQuads, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope, ASYNC_PUBLISH_FOREIGN_AUTHOR_CODE, type ContextGraphIdV1 } from '@origintrail-official/dkg-core';
 import { controlStoreOptions, GraphManager } from '@origintrail-official/dkg-storage';
-import { DKGPublisher, resolveKnowledgeAssetWorkspaceHead, workspaceHeadIncludesShareOperationId, type LiftRequestAuthorSeal, type KnowledgeAssetVmPublishRequest, type AsyncKnowledgeAssetVmPublishPreflightResult } from '@origintrail-official/dkg-publisher';
+import { DKGPublisher, readGraphKnowledgeAssetMetadataEnvelope, resolveKnowledgeAssetWorkspaceHead, workspaceHeadIncludesShareOperationId, type LiftRequestAuthorSeal, type KnowledgeAssetVmPublishRequest, type AsyncKnowledgeAssetVmPublishPreflightResult } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { resolveDurableGraphScopedAuthorSealCandidateV1 } from './durable-author-seal-resolver-v1.js';
 import { packKnowledgeAssetIdFromIdentity } from './ka-identity.js';
@@ -61,30 +61,6 @@ export class VmPublishIntentMethods extends DKGAgentBase {
         `publishFromFinalizedAssertion: assertion "${name}" in context graph "${contextGraphId}" is not finalized or does not exist.`,
       );
     }
-    // GH#1786 — an UPDATE of an author this node cannot re-sign for is a permanent caller
-    // condition that the async worker only discovers AFTER the job is accepted (the client
-    // would get 202 and then a doomed job). Refuse it here instead — but ONLY on evidence
-    // that is sound at ENQUEUE time.
-    //
-    // Custodial keys are node-global (`localAgents`), so their ABSENCE is sound here. The
-    // publisher-EOA fallback is NOT: the async lane defers wallet selection, so whichever
-    // wallet later claims the job brings its own scoped publisher with its own EOA. Judging
-    // capability from this node's default publisher would both accept jobs a different
-    // wallet cannot sign AND — worse — reject updates that the claiming wallet could have
-    // signed. So the EOA arm is only consulted when the caller named the publisher that
-    // will actually execute (`publisherOverride`); otherwise capability is INDETERMINATE and
-    // the enqueue proceeds with the worker authoritative, exactly as when the lookup fails.
-    const operationPlan = planKnowledgeAssetVmPublication({
-      vmCurrentAssertion: history.vmCurrentAssertion,
-      pricingPolicy: opts?.pricingPolicy,
-    });
-    if (operationPlan.kind === 'update' && opts?.publisherOverride) {
-      try { await this._resolveUpdateAttestationSigner(agentAddress, opts.publisherOverride); }
-      catch (error) {
-        // Unknown signer capability still admits the job; only a proved refusal blocks it.
-        if ((error as { code?: unknown } | null)?.code === PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE) throw error;
-      }
-    }
     if (!(await publisher.hasSwmShareComplete(contextGraphId, name, agentAddress, opts?.subGraphName))) {
       throw Object.assign(
         new Error(
@@ -124,6 +100,34 @@ export class VmPublishIntentMethods extends DKGAgentBase {
       || seal.privateTripleCount === undefined
     ) {
       throw new Error(`Graph-scoped assertion seal for <${assertionUri}> is incomplete`);
+    }
+    // Never freeze a create or update intent against a pending predecessor.
+    const predecessor = await resolveVmPredecessor(this.store, contextGraphId,
+      createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion), history.vmCurrentAssertion ?? undefined,
+      { reservedUal: history.reservedUal, subGraphName: opts?.subGraphName });
+    // GH#1786 — an UPDATE of an author this node cannot re-sign for is a permanent caller
+    // condition that the async worker only discovers AFTER the job is accepted (the client
+    // would get 202 and then a doomed job). Refuse it here instead — but ONLY on evidence
+    // that is sound at ENQUEUE time.
+    //
+    // Custodial keys are node-global (`localAgents`), so their ABSENCE is sound here. The
+    // publisher-EOA fallback is NOT: the async lane defers wallet selection, so whichever
+    // wallet later claims the job brings its own scoped publisher with its own EOA. Judging
+    // capability from this node's default publisher would both accept jobs a different
+    // wallet cannot sign AND — worse — reject updates that the claiming wallet could have
+    // signed. So the EOA arm is only consulted when the caller named the publisher that
+    // will actually execute (`publisherOverride`); otherwise capability is INDETERMINATE and
+    // the enqueue proceeds with the worker authoritative, exactly as when the lookup fails.
+    const operationPlan = planKnowledgeAssetVmPublication({
+      vmCurrentAssertion: predecessor,
+      pricingPolicy: opts?.pricingPolicy,
+    });
+    if (operationPlan.kind === 'update' && opts?.publisherOverride) {
+      try { await this._resolveUpdateAttestationSigner(agentAddress, opts.publisherOverride); }
+      catch (error) {
+        // Unknown signer capability still admits the job; only a proved refusal blocks it.
+        if ((error as { code?: unknown } | null)?.code === PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE) throw error;
+      }
     }
     if (opts?.entityProofs === true) {
       throw new Error('Graph-scoped async publish does not support entityProofs');
@@ -268,11 +272,11 @@ export class VmPublishIntentMethods extends DKGAgentBase {
   async preflightQueuedKnowledgeAssetVmPublishExecution(
     this: DKGAgent,
     inputRequest: KnowledgeAssetVmPublishRequest,
-    opts?: { publisherOverride?: DKGPublisher },
+    opts?: { publisherOverride?: DKGPublisher; targetMetaGraphUri?: string },
   ): Promise<AsyncKnowledgeAssetVmPublishPreflightResult> {
     const { graphScopedRequest: request } = admitQueuedCatalogPublicationV1(this, inputRequest);
     if (!request) throw new LegacyKnowledgeAssetReadOnlyError();
-    createGraphKnowledgeAssetScope(request.kaUal, request.assertionVersion);
+    const queuedScope = createGraphKnowledgeAssetScope(request.kaUal, request.assertionVersion);
     const bareRoot = (value?: string | null): string | undefined => {
       const trimmed = value?.trim().toLowerCase();
       if (!trimmed) return undefined;
@@ -299,7 +303,11 @@ export class VmPublishIntentMethods extends DKGAgentBase {
       );
     }
 
-    const liveVmBare = bareRoot(history.vmCurrentAssertion);
+    const namedVm = bareRoot(history.vmCurrentAssertion);
+    const liveVmBare = namedVm && history.reservedUal === queuedScope.ual && namedVm !== bareRoot(request.vmCurrentAssertion)
+      ? bareRoot(await resolveVmPredecessor(this.store, request.contextGraphId, queuedScope, namedVm,
+        { reservedUal: history.reservedUal, subGraphName: request.subGraphName }))
+      : namedVm;
     const liveSwmBare = bareRoot(history.swmCurrentAssertion);
     if (liveSwmBare && liveSwmBare !== queuedSealBare) {
       throw stale(
@@ -318,7 +326,28 @@ export class VmPublishIntentMethods extends DKGAgentBase {
     }
 
     if (liveVmBare === queuedSealBare) {
-      return { action: 'noop', reason: 'already-published' };
+      // A policy-only update can reuse its predecessor's content root.
+      let current = await readGraphKnowledgeAssetMetadataEnvelope(this.store, {
+        contextGraphId: request.contextGraphId, ual: queuedScope.ual,
+        targetMetaGraphUri: request.vmCurrentAssertion ? undefined : opts?.targetMetaGraphUri,
+      });
+      // Only an absent or matching tentative destination can yield to a
+      // synchronous create in canonical VM. Conflicting metadata stays stale.
+      const tentative = current.state === 'tentative' && current.envelope.subGraphName === request.subGraphName
+        && current.envelope.assertionVersion === queuedScope.assertionVersion
+        && bareRoot(ethers.hexlify(current.envelope.merkleRoot)) === queuedSealBare;
+      if ((current.state === 'absent' || tentative) && !request.vmCurrentAssertion && opts?.targetMetaGraphUri) {
+        current = await readGraphKnowledgeAssetMetadataEnvelope(this.store, {
+          contextGraphId: request.contextGraphId, ual: queuedScope.ual,
+        });
+      }
+      if (current.state !== 'confirmed' || current.envelope.subGraphName !== request.subGraphName
+        || bareRoot(ethers.hexlify(current.envelope.merkleRoot)) !== queuedSealBare) {
+        throw stale('Cannot verify the confirmed version of the queued assertion.');
+      }
+      const version = BigInt(current.envelope.assertionVersion);
+      if (version === BigInt(queuedScope.assertionVersion)) return { action: 'noop', reason: 'already-published' };
+      if (version + 1n !== BigInt(queuedScope.assertionVersion)) throw stale('Queued assertion version changed.');
     }
 
     const queuedVmBare = bareRoot(request.vmCurrentAssertion);
