@@ -14,6 +14,7 @@
 //   clean-exit-after-ping  answers everything, then exits with code 0
 //   eof-after-ping         answers everything, then closes stdout and keeps running
 //   stay-alive             answers everything, then outlives stdin and SIGTERM
+import { closeSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
 const mode = process.env.MODE ?? 'valid';
@@ -44,7 +45,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     if (mode === 'noise-on-initialized') process.stdout.write('ready\n');
     return;
   }
-  const afterPing = { 'exit-after-ping': () => process.exit(1), 'clean-exit-after-ping': () => process.exit(0), 'eof-after-ping': () => process.stdout._handle.close() }[mode];
+  const afterPing = { 'exit-after-ping': () => process.exit(1), 'clean-exit-after-ping': () => process.exit(0), 'eof-after-ping': () => closeSync(1) }[mode];
   if (message.method === 'ping' && afterPing) {
     return process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: message.id, result: {} })}\n`, afterPing);
   }

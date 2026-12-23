@@ -150,7 +150,7 @@ export const UNFOLLOWED_LOADS = new Map([
   ['packages/cli/test/foreground-supervisor-command.test.ts: harnessPath', 'a supervisor harness the test writes to a temporary directory'],
   ['packages/mcp-dkg/scripts/mcp-registry/promotion.mjs: publisher',
     'the downloaded mcp-publisher binary, outside the repository, or Node running the recording script its test writes'],
-  ['packages/mcp-dkg/scripts/mcp-registry/initialize-check.mjs: ...withoutShell(command, args)',
+  ['packages/mcp-dkg/scripts/mcp-registry/initialize-check.mjs: command',
     'the MCP server to check: npx with a published package, or the fixture or built bin its tests pass'],
   // Runners that escape into injectable code (a default, an io object), which
   // may call them with anything.

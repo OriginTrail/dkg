@@ -1,12 +1,28 @@
+import { spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 
-/** Attach immediately after spawn. Services supply readiness; this utility owns lifetime. */
-export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killTimeoutMs = 2000, stdinGraceMs, kill = signal => child.kill(signal) } = {}) {
+/** Signals a child and its descendants. On POSIX the child must be spawned `detached`, so it leads a process group. */
+function signalTree(child, signal) {
+  if (!child.pid) return;
+  if (process.platform === 'win32') {
+    spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+    return;
+  }
+  try { process.kill(-child.pid, signal); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+}
+
+/**
+ * Attach immediately after spawn. Services supply readiness; this utility owns lifetime.
+ * `stdinGraceMs` ends stdin first and waits that long before signalling. `tree` signals
+ * all descendants too, and on POSIX ends any that are left once the child has closed.
+ */
+export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killTimeoutMs = 2000, stdinGraceMs, tree = false, kill = signal => tree ? signalTree(child, signal) : child.kill(signal) } = {}) {
   let stdout = '';
   let stderr = '';
   let spawnError;
   let result;
   let stopping;
+  let signalled = false;
   const capture = (previous, chunk) => (previous + chunk.toString()).slice(-2 * 1024 * 1024);
   const onStdout = (chunk) => { stdout = capture(stdout, chunk); };
   const onStderr = (chunk) => { stderr = capture(stderr, chunk); };
@@ -32,26 +48,32 @@ export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killT
       })]);
     } finally { clearTimeout(timer); }
   }
+  const signalChild = (signal) => { signalled = true; kill(signal); };
+  async function shutdown() {
+    if (result) return;
+    if (stdinGraceMs !== undefined) {
+      child.stdin?.end();
+      try { return void await deadline(closed, stdinGraceMs); } catch { /* Still running: signal it. */ }
+    }
+    signalChild('SIGTERM');
+    try { await deadline(closed, graceMs); }
+    catch {
+      signalChild('SIGKILL');
+      // Never delete a service's files or claim teardown before close.
+      await deadline(closed, killTimeoutMs);
+    }
+  }
   const owner = {
     child, closed,
+    /** Whether stop() had to signal the child. */
+    get signalled() { return signalled; },
     get stdout() { return stdout; },
     get stderr() { return stderr; },
     stop() {
-      stopping ??= (async () => {
-        if (result) return;
-        if (stdinGraceMs !== undefined) {
-          // Opt-in for servers that stop when their input ends, such as MCP stdio servers.
-          child.stdin?.end();
-          try { return void await deadline(closed, stdinGraceMs); } catch { /* Still running: signal it. */ }
-        }
-        kill('SIGTERM');
-        try { await deadline(closed, graceMs); }
-        catch {
-          kill('SIGKILL');
-          // Never delete a service's files or claim teardown before close.
-          await deadline(closed, killTimeoutMs);
-        }
-      })();
+      stopping ??= shutdown().finally(() => {
+        // Descendants that let go of the child's output don't delay its close.
+        if (tree && process.platform !== 'win32') signalTree(child, 'SIGKILL');
+      });
       return stopping;
     },
     async ready(probe, { timeoutMs = 45_000, intervalMs = 100, signal } = {}) {

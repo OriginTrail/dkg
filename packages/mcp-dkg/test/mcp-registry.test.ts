@@ -6,8 +6,9 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { checkInitialize } from '../scripts/mcp-registry/initialize-check.mjs';
+import { loadConfig } from '../src/config.js';
 import {
   assertRenderedFor,
   releaseTarget,
@@ -28,6 +29,27 @@ describe('server.json', () => {
     const npm = (serverJson.packages ?? []).filter((p) => p.registryType === 'npm');
     expect(npm).toHaveLength(1);
     expect(npm[0].identifier).toBe(packageJson.name);
+  });
+});
+
+describe('remote node setup in server.json', () => {
+  const root = mkdtempSync(join(tmpdir(), 'dkg-mcp-remote-'));
+  afterAll(() => rmSync(root, { recursive: true, force: true }));
+  afterEach(() => vi.unstubAllEnvs());
+
+  it('uses only the remote URL and token, even inside a workspace with its own token', () => {
+    mkdirSync(join(root, '.dkg'));
+    writeFileSync(join(root, '.dkg/config.yaml'), 'node:\n  tokenFile: local-token\n');
+    writeFileSync(join(root, '.dkg/local-token'), 'local');
+    mkdirSync(join(root, 'empty-home'));
+    for (const name of ['DEVNET_API', 'DEVNET_TOKEN', 'DKG_AUTH']) vi.stubEnv(name, undefined);
+    vi.stubEnv('DKG_API', 'https://node.example');
+    vi.stubEnv('DKG_TOKEN', 'remote');
+    // Control: without DKG_HOME, the workspace token would go to the remote node.
+    vi.stubEnv('DKG_HOME', undefined);
+    expect(loadConfig(root)).toMatchObject({ api: 'https://node.example', token: 'local' });
+    vi.stubEnv('DKG_HOME', join(root, 'empty-home'));
+    expect(loadConfig(root)).toMatchObject({ api: 'https://node.example', token: 'remote' });
   });
 });
 
@@ -79,6 +101,8 @@ describe('launch options', () => {
     ['runtimeHint', 'bunx'],
     ['transport', { type: 'streamable-http', url: 'https://example.com/mcp' }],
     ['transport', undefined],
+    ['environmentVariables', [{ name: 'NODE_OPTIONS', value: '--require=/missing.cjs' }]],
+    ['environmentVariables', [{ name: 'DKG_API', default: 'http://127.0.0.1:12345' }]],
   ])('refuses to render a listing with %s, which the smoke check does not cover', (field, value) => {
     const packages = (serverJson.packages ?? []).map((p) => ({ ...p, [field]: value }));
     expect(() => renderServerJson({ ...serverJson, packages }, '1.0.0')).toThrow(new RegExp(`sets ${field}`));
@@ -297,7 +321,7 @@ server.on('exit', (code) => process.exit(code ?? 1));
     const run = smoke(listed(identifier, version), `${identifier}@${version}`);
     expect(run.stderr).toBe('');
     expect(run.status).toBe(0);
-    expect(run.stdout).toContain(`OK ${identifier}@${version}`);
+    expect(run.stdout).toContain(`OK npx --yes ${identifier}@${version}`);
   });
 
   it('fails when npx gets a different package spec', () => {

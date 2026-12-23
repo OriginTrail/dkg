@@ -10,6 +10,7 @@ import { readFileSync } from 'node:fs';
  * @property {string} [runtimeHint]
  * @property {unknown[]} [runtimeArguments]
  * @property {unknown[]} [packageArguments]
+ * @property {{ name: string, value?: unknown, default?: unknown, [key: string]: unknown }[]} [environmentVariables]
  *
  * @typedef {{ registryType: string, identifier: string, version?: string, [key: string]: unknown } & LaunchFields} ListingPackage
  * @typedef {{ name: string, version?: string, packages?: ListingPackage[], [key: string]: unknown }} Listing
@@ -26,8 +27,8 @@ const NPM_NAME = /^(?:@[a-z0-9~][a-z0-9._~-]*\/)?[a-z0-9~][a-z0-9._~-]*$/;
 /**
  * Writes one exact release version into the listing version and every
  * package version, so the listing can't advertise one release and install
- * another. Throws before returning anything if the version is not exact or
- * the listing has no single npm entry.
+ * another. Throws before returning anything if the version is not exact, the
+ * listing has no single npm entry, or the start-up check can't cover it.
  * @param {Listing} server
  * @param {string} version
  * @returns {{ listing: RenderedListing, target: ReleaseTarget }}
@@ -38,7 +39,9 @@ export function renderServerJson(server, version) {
   }
   /** @type {RenderedListing} */
   const listing = { ...server, version, packages: (server.packages ?? []).map((p) => ({ ...p, version })) };
-  return { listing, target: releaseTarget(listing) };
+  const target = releaseTarget(listing);
+  launchCommand(listing); // Refuses a listing the start-up check can't cover.
+  return { listing, target };
 }
 
 /**
@@ -51,39 +54,51 @@ export function readReleaseTarget(file) {
 }
 
 /**
- * Refuses launch settings the start-up check does not cover: smoke.mjs runs
- * `npx --yes <spec>` over stdio, so a listing that starts any other way would
- * be published untested.
- * @param {LaunchFields} fields
- * @param {string} spec
+ * @param {Listing} listing
+ * @returns {ListingPackage}
  */
-function assertSmokeCovers({ transport, runtimeHint, runtimeArguments = [], packageArguments = [] }, spec) {
+function npmPackage(listing) {
+  const npm = (listing.packages ?? []).filter((p) => p.registryType === 'npm');
+  if (npm.length !== 1) throw new Error(`expected exactly one npm package in server.json, found ${npm.length}`);
+  return npm[0];
+}
+
+/**
+ * The one npm package a listing installs, with its exact version: what the
+ * promotion check reads from npm and what the smoke check starts.
+ * @param {Listing} listing
+ * @returns {ReleaseTarget}
+ */
+export function releaseTarget(listing) {
+  const { identifier, version } = npmPackage(listing);
+  if (!NPM_NAME.test(identifier)) throw new Error(`not an npm package name: ${JSON.stringify(identifier)}`);
+  if (typeof version !== 'string' || !EXACT_VERSION.test(version)) {
+    throw new Error(`the npm entry for ${identifier} has no exact version: render the listing first`);
+  }
+  const spec = `${identifier}@${version}`;
+  return { identifier, version, spec };
+}
+
+/**
+ * The command that starts the listed npm package over stdio, as MCP clients
+ * run it. smoke.mjs runs exactly this, so a listing that would start any
+ * other way is refused: it would be published untested. Settings that only
+ * describe what a user can configure are fine.
+ * @param {Listing} listing
+ * @returns {{ command: 'npx', args: string[] }}
+ */
+export function launchCommand(listing) {
+  const { spec } = releaseTarget(listing);
+  const { transport, runtimeHint, runtimeArguments = [], packageArguments = [], environmentVariables = [] } = npmPackage(listing);
   /** @param {string} what */
   const refuse = (what) => new Error(`the npm entry for ${spec} sets ${what}, which the start-up check does not cover`);
   if (transport?.type !== 'stdio') throw refuse(`transport ${transport?.type ?? '(none)'}`);
   if (runtimeHint !== undefined && runtimeHint !== 'npx') throw refuse(`runtimeHint ${runtimeHint}`);
   if (runtimeArguments.length) throw refuse('runtimeArguments');
   if (packageArguments.length) throw refuse('packageArguments');
-}
-
-/**
- * The one npm package a listing installs, with its exact version: what the
- * promotion check reads from npm and what the smoke check starts. Throws if
- * the smoke check doesn't cover how the listing starts it.
- * @param {Listing} listing
- * @returns {ReleaseTarget}
- */
-export function releaseTarget(listing) {
-  const npm = (listing.packages ?? []).filter((p) => p.registryType === 'npm');
-  if (npm.length !== 1) throw new Error(`expected exactly one npm package in server.json, found ${npm.length}`);
-  const { identifier, version } = npm[0];
-  if (!NPM_NAME.test(identifier)) throw new Error(`not an npm package name: ${JSON.stringify(identifier)}`);
-  if (typeof version !== 'string' || !EXACT_VERSION.test(version)) {
-    throw new Error(`the npm entry for ${identifier} has no exact version: render the listing first`);
-  }
-  const spec = `${identifier}@${version}`;
-  assertSmokeCovers(npm[0], spec);
-  return { identifier, version, spec };
+  const fixed = environmentVariables.find((v) => v.value !== undefined || v.default !== undefined);
+  if (fixed) throw refuse(`environmentVariables ${fixed.name} to a value`);
+  return { command: 'npx', args: ['--yes', spec] };
 }
 
 /**
