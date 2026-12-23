@@ -81,7 +81,6 @@ import type { SyncCheckpointStore, ChangelogCursorStore } from './sync/checkpoin
 import type { JsonLdContent } from './dkg-agent-utils.js';
 import type { SwmHostModeStoreLimits } from './swm/host-mode-store.js';
 import type { KaNumberAllocator } from './allocator.js';
-import type { SyncPhase } from './sync/auth/request-build.js';
 import type { ContextGraphDormancyProjection } from './context-graph-subscription-dormancy.js';
 import type {
   Rfc64CatalogActivationInputV1,
@@ -207,54 +206,7 @@ export type ACKSignerResolution = {
   retryable: boolean;
 };
 
-export interface SyncRequestEnvelope {
-  responseEncoding?: 'gzip-nquads-v1';
-  contextGraphId: string;
-  offset: number;
-  limit: number;
-  includeSharedMemory: boolean;
-  phase?: SyncPhase;
-  snapshotRef?: string;
-  authPurpose?: string;
-  authSelector?: string;
-  /**
-   * Additive unsigned response-shaping capability. The authenticated legacy
-   * `limit` remains capped at 500; upgraded responders may honor this hint only
-   * under their own hard row/byte caps. Kept in lockstep with request-build.ts.
-   */
-  pageMode?: 'byte-budget-v1';
-  pageRowsHint?: number;
-  targetPeerId?: string;
-  requesterPeerId?: string;
-  requestId?: string;
-  issuedAtMs?: number;
-  syncSessionId?: string;
-  requesterIdentityId?: string;
-  requesterAgentAddress?: string;
-  requesterSignatureR?: string;
-  requesterSignatureVS?: string;
-  /**
-   * Phase C — optional, UNSIGNED delta-sync hint (decimal `uint256` string).
-   * When set, the responder returns only KAs whose KC `dkg:batchId` is
-   * strictly greater than this. Outside `computeSyncDigest` (narrowing-only,
-   * like `phase`/`snapshotRef`), so it's additive and backward-compatible.
-   */
-  sinceBatchId?: string;
-  /** Additive exact-KA response filter; present-but-invalid parses fail closed. */
-  assetUals?: string[];
-  /**
-   * R9 (SECURITY) — UNSIGNED member-recovery marker. When set, the responder
-   * authorizes via the strict members-only `isMemberRecoveryAuthorized`
-   * hard-deny gate (a FRESH `_meta` agent-gate read) and MUST NOT fall through
-   * to the weaker participant/peer fallback. Unsigned because it only ever
-   * ESCALATES strictness (an attacker setting it faces the harder gate;
-   * stripping it reverts to the normal path the member already passes), and the
-   * responder decides on the cryptographically RECOVERED signer — never on this
-   * flag or the (forgeable) `requesterAgentAddress` claim. Kept in lockstep with
-   * the duplicate `SyncRequestEnvelope` in `sync/auth/request-build.ts`.
-   */
-  recovery?: boolean;
-}
+export type { SyncRequestEnvelope } from './sync/auth/request-build.js';
 
 export type AssertionArtifactKind = 'source' | 'markdown' | 'original';
 

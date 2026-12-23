@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-import { isSyncTransportFailure } from './error-tags.js';
 
 /**
  * "This request cannot be served here right now": the reply of a sync responder
  * for a request it has just failed to serve within its own limits and will not
  * run again until a cooling period ends.
  *
- * The page protocol has no reply frame for a refusal, so it travels as the
- * handler's error text. The text starts with the words every released
+ * Older peers use handler errors. Negotiating peers can also carry this
+ * refusal in the page response. The text starts with the words every released
  * requester already classifies as a busy responder ("sync responder … busy"),
  * so a requester that does not know this reply keeps its existing retry and
  * backoff behaviour; one that does stops retrying the page and holds the graph
@@ -52,11 +51,24 @@ export function readSyncNotServable(error: unknown): SyncNotServable | null {
   return retryAfter ? { reason, retryAfterMs: Number(retryAfter[1]) } : { reason };
 }
 
-/**
- * A not-servable reply that came back from the peer: the failure of a request
- * that was sent. The same words in a failure of this node's own making (building
- * a request can read the local store) say nothing about the peer.
- */
-export function readSyncNotServableReply(error: unknown): SyncNotServable | null {
-  return isSyncTransportFailure(error) ? readSyncNotServable(error) : null;
+export class SyncRefusalResponse extends Error {
+  constructor(readonly details: SyncNotServable) {
+    super(`Sync request refused: ${details.reason}`);
+  }
+}
+
+// Reserved outside the N-Quads grammar. Never forward raw store error text.
+const PREFIX = '__DKG_SYNC_REFUSAL_V1__';
+export function encodeSyncRefusal(reply: SyncNotServable): Uint8Array {
+  return new TextEncoder().encode(`${PREFIX}${reply.reason}:${reply.retryAfterMs ?? ''}`);
+}
+
+export function checkSyncRefusal(body: string): void {
+  if (!body.startsWith(PREFIX)) return;
+  const match = /^(too-large|store-deadline):(\d{0,12})$/.exec(body.slice(PREFIX.length));
+  if (!match) throw new Error('Malformed sync refusal');
+  throw new SyncRefusalResponse({
+    reason: match[1] as SyncNotServableReason,
+    ...(match[2] && { retryAfterMs: Number(match[2]) }),
+  });
 }
