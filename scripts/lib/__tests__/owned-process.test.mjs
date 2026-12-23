@@ -100,3 +100,23 @@ test('custom termination target preserves graceful stop and escalation policy', 
   assert.deepEqual(signals, process.platform === 'win32' ? ['SIGTERM'] : ['SIGTERM', 'SIGKILL']);
   assert.equal((await live.closed).signal, process.platform === 'win32' ? 'SIGTERM' : 'SIGKILL');
 });
+
+test('an opt-in stdin step stops a cooperative child without signals and escalates for a stubborn one', async t => {
+  const start = (code) => {
+    const signals = [];
+    const spawned = spawn(process.execPath, ['-e', `process.stdin.resume(); console.log('READY'); ${code}`], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const live = ownProcess(spawned, { stdinGraceMs: 500, kill: signal => { signals.push(signal); spawned.kill(signal); } });
+    t.after(() => live.stop());
+    return { live, signals };
+  };
+  const ready = ({ stdout }) => stdout().includes('READY') ? true : undefined;
+  const cooperative = start('');
+  await cooperative.live.ready(ready, { timeoutMs: 5000 });
+  await cooperative.live.stop();
+  assert.deepEqual(cooperative.signals, []);
+  assert.equal((await cooperative.live.closed).code, 0);
+  const stubborn = start('setInterval(() => {}, 1000);');
+  await stubborn.live.ready(ready, { timeoutMs: 5000 });
+  await stubborn.live.stop();
+  assert.deepEqual(stubborn.signals, ['SIGTERM']);
+});

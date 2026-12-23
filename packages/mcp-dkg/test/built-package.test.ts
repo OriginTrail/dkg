@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,7 +9,8 @@ import { checkInitialize } from '../scripts/mcp-registry/initialize-check.mjs';
 
 // Checks the built package the way it is used: imported by name, as
 // `dkg mcp serve` does, and packed and launched through the bin that
-// package.json maps, via a symlink as npm installs it on Linux and macOS. Needs a build: CI test
+// package.json maps, via a symlink as npm installs it on Linux and macOS,
+// where the bin is executed itself. Needs a build: CI test
 // jobs restore every package's dist/, and `pnpm test` builds first. Loading the
 // package's dependencies can take tens of seconds on a cold Windows machine,
 // hence the long limits.
@@ -58,9 +59,11 @@ it('the packed dkg-mcp starts the server when launched through a symlink', async
     symlinkSync(realpathSync(join(packageDir, 'node_modules', name)), join(modules, name), 'junction');
   }
   const bin = resolve(installed, packageJson.bin['dkg-mcp']);
-  // On Linux and macOS, link the bin file itself, as npm does. Windows needs
-  // extra rights for file symlinks, so there the test links the bin's
-  // directory with a junction, which Node resolves the same way.
+  expect(readFileSync(bin, 'utf8')).toMatch(/^#!\/usr\/bin\/env node\r?\n/);
+  // On Linux and macOS, make the bin executable, link it and run the link, as
+  // npm and a shell do, so its `#!` line starts Node. Windows has no `#!` and
+  // needs extra rights for file symlinks, so there the test links the bin's
+  // directory with a junction and starts Node itself.
   let link: string;
   if (process.platform === 'win32') {
     const dirLink = join(scratch, 'bin-dir');
@@ -68,12 +71,12 @@ it('the packed dkg-mcp starts the server when launched through a symlink', async
     link = join(dirLink, basename(bin));
   } else {
     link = join(scratch, 'dkg-mcp');
+    chmodSync(bin, 0o755);
     symlinkSync(bin, link);
   }
   const home = mkdtempSync(join(scratch, 'home-'));
   const info = await checkInitialize({
-    command: process.execPath,
-    args: [link],
+    ...(process.platform === 'win32' ? { command: process.execPath, args: [link] } : { command: link }),
     env: { DKG_HOME: home, DKG_API: 'http://127.0.0.1:9' },
     timeoutMs: LOAD_MS,
   });

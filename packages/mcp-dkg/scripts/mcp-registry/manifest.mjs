@@ -15,8 +15,7 @@ import { readFileSync } from 'node:fs';
  * @typedef {{ name: string, version?: string, packages?: ListingPackage[], [key: string]: unknown }} Listing
  * @typedef {ListingPackage & { version: string }} RenderedPackage
  * @typedef {{ name: string, version: string, packages: RenderedPackage[], [key: string]: unknown }} RenderedListing
- * @typedef {{ command: string, args: string[] }} Launch
- * @typedef {{ identifier: string, version: string, spec: string, launch: Launch }} ReleaseTarget
+ * @typedef {{ identifier: string, version: string, spec: string }} ReleaseTarget
  */
 
 const EXACT_VERSION = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/;
@@ -52,27 +51,25 @@ export function readReleaseTarget(file) {
 }
 
 /**
- * The command that starts a listed npm package, as MCP clients run it. The
- * smoke check runs exactly this, so anything it can't express is refused:
- * only stdio, `npx` and no extra arguments are supported.
+ * Refuses launch settings the start-up check does not cover: smoke.mjs runs
+ * `npx --yes <spec>` over stdio, so a listing that starts any other way would
+ * be published untested.
  * @param {LaunchFields} fields
  * @param {string} spec
- * @returns {Launch}
  */
-function launchCommand({ transport, runtimeHint, runtimeArguments = [], packageArguments = [] }, spec) {
+function assertSmokeCovers({ transport, runtimeHint, runtimeArguments = [], packageArguments = [] }, spec) {
   /** @param {string} what */
   const refuse = (what) => new Error(`the npm entry for ${spec} sets ${what}, which the start-up check does not cover`);
   if (transport?.type !== 'stdio') throw refuse(`transport ${transport?.type ?? '(none)'}`);
   if (runtimeHint !== undefined && runtimeHint !== 'npx') throw refuse(`runtimeHint ${runtimeHint}`);
   if (runtimeArguments.length) throw refuse('runtimeArguments');
   if (packageArguments.length) throw refuse('packageArguments');
-  return { command: 'npx', args: ['--yes', spec] };
 }
 
 /**
- * The one npm package a listing installs, with its exact version and the
- * command that starts it: what the promotion check reads from npm and what
- * the smoke check runs.
+ * The one npm package a listing installs, with its exact version: what the
+ * promotion check reads from npm and what the smoke check starts. Throws if
+ * the smoke check doesn't cover how the listing starts it.
  * @param {Listing} listing
  * @returns {ReleaseTarget}
  */
@@ -85,7 +82,8 @@ export function releaseTarget(listing) {
     throw new Error(`the npm entry for ${identifier} has no exact version: render the listing first`);
   }
   const spec = `${identifier}@${version}`;
-  return { identifier, version, spec, launch: launchCommand(npm[0], spec) };
+  assertSmokeCovers(npm[0], spec);
+  return { identifier, version, spec };
 }
 
 /**

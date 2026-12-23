@@ -58,7 +58,7 @@ describe('listing render', () => {
 
   it("takes the release target from the listing's npm entry", () => {
     const renamed = { ...serverJson, packages: (serverJson.packages ?? []).map((p) => ({ ...p, identifier: '@example/other-server' })) };
-    expect(renderServerJson(renamed, '1.0.0').target).toEqual({ identifier: '@example/other-server', version: '1.0.0', spec: '@example/other-server@1.0.0', launch: { command: 'npx', args: ['--yes', '@example/other-server@1.0.0'] } });
+    expect(renderServerJson(renamed, '1.0.0').target).toEqual({ identifier: '@example/other-server', version: '1.0.0', spec: '@example/other-server@1.0.0' });
   });
 
   it.each(['pkg & calc', '--call', '../local', 'git+https://example.com/x', '@scope', 'a/b'])('refuses %s as an npm package name', (identifier) => {
@@ -370,8 +370,19 @@ describe('start-up check', { timeout: 20_000 }, () => {
   });
 
   it('fails when the server exits with an error right after a valid ping reply', async () => {
-    await expect(raw('exit-after-ping')).rejects.toThrow(/exited with code 1/);
+    await expect(raw('exit-after-ping')).rejects.toThrow(/closed \(code 1/);
   });
+
+  it('fails when the server exits cleanly right after a valid ping reply', async () => {
+    await expect(raw('clean-exit-after-ping')).rejects.toThrow(/closed \(code 0/);
+  });
+
+  // A Node process on Windows can't fully close its own stdout.
+  if (process.platform !== 'win32') {
+    it('fails when the server closes stdout after a valid ping reply', async () => {
+      await expect(raw('eof-after-ping')).rejects.toThrow(/closed its stdout/);
+    });
+  }
 
   it('fails when text without a newline follows a valid ping reply', async () => {
     await expect(raw('tail-after-ping')).rejects.toThrow(/unterminated/);

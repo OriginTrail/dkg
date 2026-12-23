@@ -13,10 +13,11 @@ if (!manifest) {
   console.error('usage: node smoke.mjs <server.json>');
   process.exit(2);
 }
-const { spec, launch } = readReleaseTarget(manifest);
+const { spec } = readReleaseTarget(manifest);
 const home = mkdtempSync(join(tmpdir(), 'dkg-home-'));
 const info = await checkInitialize({
-  ...launch,
+  command: 'npx',
+  args: ['--yes', spec],
   env: { DKG_HOME: home, DKG_API: 'http://127.0.0.1:9' },
 });
 console.log(`OK ${spec} completed initialize as ${JSON.stringify(info)}`);

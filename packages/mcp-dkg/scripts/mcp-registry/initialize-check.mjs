@@ -1,20 +1,24 @@
 // Starts an MCP server over stdio with the MCP SDK client and requires a
 // clean start: a valid initialize handshake, an answered ping, and a server
 // that stays up until it is shut down. The SDK client validates replies
-// against their schemas and applies the deadline to each request. This module
-// owns the process, so it also sees what the SDK's client transport hides: an
-// unterminated last line on stdout, and the exit status. Anything on stdout
+// against their schemas and applies the deadline to each request. The
+// process belongs to ownProcess, not to the SDK's client transport, which
+// hides an unterminated last line on stdout and the exit status. Anything on stdout
 // that isn't a valid JSON-RPC message fails the check. stderr is passed
 // through, so ordinary server logging is fine. Types are checked JSDoc.
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 // The SDK's stream-based stdio transport. Its framing is the same in both
 // directions, so here it reads the server's stdout and writes its stdin.
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { ownProcess } from '../../../../scripts/testing/owned-process.mjs';
 
 const STOP_MS = 2_000;
+// How long the server must stay up after it answers ping.
+const STAY_UP_MS = 1_000;
 
 /**
  * Windows has npx only as a batch file, which needs a shell. Run the script
@@ -31,8 +35,9 @@ function withoutShell(command, args) {
 }
 
 /**
- * Starts a server and owns its whole process tree: with `npx`, the server is
- * a child of the process started here.
+ * Starts a server that ownProcess stops by ending stdin, as MCP clients do,
+ * then with signals to the whole process tree: with `npx`, the server is a
+ * child of the process started here.
  * @param {string} command
  * @param {string[]} args
  * @param {Record<string, string>} env
@@ -46,18 +51,10 @@ function startServer(command, args, env) {
     windowsHide: true,
   });
   child.stdin.on('error', () => {}); // The server has gone: reported through its exit.
-  /**
-   * Resolves once the process has exited and its stdout is closed, which
-   * includes any descendant that inherited it.
-   * @type {Promise<string>}
-   */
-  const closed = new Promise((resolve) => {
-    let error = '';
-    child.once('error', (err) => (error = err.message));
-    child.once('close', (code, signal) => resolve(error || (code === 0 ? '' : `server exited with ${signal ? `signal ${signal}` : `code ${code}`}`)));
-  });
+  let signalled = false;
   /** @param {NodeJS.Signals} signal */
   const signalTree = (signal) => {
+    signalled = true;
     if (!child.pid) return;
     if (windows) {
       spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
@@ -69,37 +66,21 @@ function startServer(command, args, env) {
       if (/** @type {NodeJS.ErrnoException} */ (err).code !== 'ESRCH') throw err; // ESRCH: all gone.
     }
   };
-  /** @returns {Promise<boolean>} */
-  const closesInTime = () => new Promise((resolve) => {
-    const timer = setTimeout(() => resolve(false), STOP_MS);
-    void closed.then(() => {
-      clearTimeout(timer);
-      resolve(true);
-    });
-  });
-  /**
-   * Ends stdin, as MCP clients do, then falls back to signals. `exitError` is
-   * the failed exit of a server that stopped by itself, otherwise ''.
-   * @returns {Promise<{ stopped: boolean, exitError: string }>}
-   */
-  const shutdown = async () => {
-    child.stdin.end();
-    if (await closesInTime()) {
-      if (!windows) signalTree('SIGKILL'); // Any descendant that let go of stdout.
-      return { stopped: true, exitError: await closed };
-    }
-    for (const signal of /** @type {const} */ (['SIGTERM', 'SIGKILL'])) {
-      signalTree(signal);
-      if (await closesInTime()) {
-        if (!windows) signalTree('SIGKILL');
-        return { stopped: true, exitError: '' };
-      }
-    }
-    child.stdout.destroy();
-    child.unref();
-    return { stopped: false, exitError: '' };
+  const owner = ownProcess(child, { label: 'server', stdinGraceMs: STOP_MS, graceMs: STOP_MS, killTimeoutMs: STOP_MS, kill: signalTree });
+  return {
+    child,
+    owner,
+    /** Stops the server and fails if it stopped with an error by itself. */
+    async stop() {
+      await owner.stop();
+      const { code, signal } = await owner.closed;
+      if (!signalled && code !== 0) throw new Error(`server exited with ${signal ? `signal ${signal}` : `code ${code}`} at shutdown`);
+    },
+    /** Ends any descendant that let go of stdout, which the owner can't see. */
+    sweep() {
+      if (!windows) signalTree('SIGKILL');
+    },
   };
-  return { child, closed, shutdown };
 }
 
 /**
@@ -115,36 +96,32 @@ function startServer(command, args, env) {
  * @returns {Promise<NonNullable<ReturnType<Client['getServerVersion']>>>}
  */
 export async function checkInitialize({ command, args = [], env = {}, timeoutMs = 120_000 }) {
-  const label = [command, ...args].join(' ');
-  const { child, closed, shutdown } = startServer(command, args, env);
-  let endedOnNewline = true;
-  child.stdout.on('data', (/** @type {Buffer} */ chunk) => {
-    if (chunk.length) endedOnNewline = chunk[chunk.length - 1] === 0x0a;
-  });
+  const { child, owner, stop, sweep } = startServer(command, args, env);
   const client = new Client({ name: 'dkg-mcp-registry-check', version: '1.0.0' });
   /** @type {Error[]} */
   const errors = [];
   client.onerror = (err) => errors.push(err);
-  // The client stays connected until the server has gone, so all output is
-  // checked. Closing it then rejects any request still waiting.
-  const disconnected = closed.then(() => client.close());
-
-  /** @type {string | undefined} */
-  let failure;
   try {
-    await client.connect(new StdioServerTransport(child.stdout, child.stdin), { timeout: timeoutMs });
-    await client.ping({ timeout: timeoutMs });
-    if (child.exitCode !== null) failure = `server exited with code ${child.exitCode} before it was shut down`;
+    // Fails, and stops the server, if it closes before this returns.
+    const info = await owner.ready(async ({ signal }) => {
+      await client.connect(new StdioServerTransport(child.stdout, child.stdin), { timeout: timeoutMs });
+      await client.ping({ timeout: timeoutMs });
+      const server = client.getServerVersion();
+      if (!server?.name) throw new Error('initialize reply has no serverInfo.name');
+      await delay(STAY_UP_MS, undefined, { signal });
+      if (child.stdout.readableEnded) throw new Error('server closed its stdout');
+      return server;
+    }, { timeoutMs: 2 * timeoutMs + 2 * STAY_UP_MS });
+    // The client stays connected until the server has gone, so all its output
+    // is checked.
+    await stop();
+    if (errors.length) throw errors[0];
+    if (owner.stdout && !owner.stdout.endsWith('\n')) throw new Error('stdout ended with an unterminated message');
+    return info;
   } catch (err) {
-    failure = err instanceof Error ? err.message : String(err);
+    throw new Error(`${[command, ...args].join(' ')}: start-up check failed: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
+  } finally {
+    sweep();
+    await client.close();
   }
-  const info = client.getServerVersion();
-  const { stopped, exitError } = await shutdown();
-  await (stopped ? disconnected : client.close());
-  failure ||= exitError || errors[0]?.message;
-  if (!failure && !endedOnNewline) failure = 'stdout ended with an unterminated message';
-  if (!failure && !info?.name) failure = 'initialize reply has no serverInfo.name';
-  if (!stopped) failure = `${failure ? `${failure}. Also, ` : ''}could not confirm that the server stopped`;
-  if (failure || !info) throw new Error(`${label}: start-up check failed: ${failure}`);
-  return info;
 }

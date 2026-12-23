@@ -37,6 +37,7 @@ on:
       - 'server.json'
       - 'glama.json'
       - 'packages/mcp-dkg/scripts/mcp-registry/**'
+      - 'scripts/testing/owned-process.mjs'
       - '.github/actions/setup-mcp-publisher/**'
       - '.github/actions/receive-mcp-listing/**'
       - '.github/actions/smoke-mcp-listing/**'

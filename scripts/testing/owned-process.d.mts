@@ -8,4 +8,4 @@ export interface OwnedProcess {
   ready<T>(probe: (context: { signal: AbortSignal; stdout(): string }) => T | undefined | Promise<T | undefined>, options?: { timeoutMs?: number; intervalMs?: number; signal?: AbortSignal }): Promise<T>;
   waitForExit(timeoutMs?: number): Promise<{ stdout: string; stderr: string }>;
 }
-export function ownProcess(child: ChildProcess, options?: { label?: string; graceMs?: number; killTimeoutMs?: number; kill?: (signal: NodeJS.Signals) => void }): OwnedProcess;
+export function ownProcess(child: ChildProcess, options?: { label?: string; graceMs?: number; killTimeoutMs?: number; stdinGraceMs?: number; kill?: (signal: NodeJS.Signals) => void }): OwnedProcess;

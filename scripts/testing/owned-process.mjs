@@ -1,7 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 
 /** Attach immediately after spawn. Services supply readiness; this utility owns lifetime. */
-export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killTimeoutMs = 2000, kill = signal => child.kill(signal) } = {}) {
+export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killTimeoutMs = 2000, stdinGraceMs, kill = signal => child.kill(signal) } = {}) {
   let stdout = '';
   let stderr = '';
   let spawnError;
@@ -39,6 +39,11 @@ export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killT
     stop() {
       stopping ??= (async () => {
         if (result) return;
+        if (stdinGraceMs !== undefined) {
+          // Opt-in for servers that stop when their input ends, such as MCP stdio servers.
+          child.stdin?.end();
+          try { return void await deadline(closed, stdinGraceMs); } catch { /* Still running: signal it. */ }
+        }
         kill('SIGTERM');
         try { await deadline(closed, graceMs); }
         catch {
