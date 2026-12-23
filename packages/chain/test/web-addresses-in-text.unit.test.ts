@@ -32,9 +32,9 @@ describe('sanitizeRpcMessage', () => {
     ],
     // The text around an address stays.
     ['failed (https://a.example/k) after 3 tries', 'failed ([rpc]) after 3 tries'],
-    ['failed (https://a.example/k). Try again', 'failed ([rpc]). Try again'],
-    ['failed at https://a.example/k. Try again', 'failed at [rpc]. Try again'],
-    ['failed at https://a.example:8545: timeout', 'failed at [rpc]: timeout'],
+    ['failed (https://a.example/k). Try again', 'failed ([rpc] Try again'],
+    ['failed at "https://a.example/k". Try again', 'failed at "[rpc]". Try again'],
+    ["failed at 'https://a.example/k'; next", "failed at '[rpc]'; next"],
     ['"https://a.example/k"', '"[rpc]"'],
     ["'https://a.example/k'", "'[rpc]'"],
     ['"https://user:se",cret@rpc.example/v2"', '"[rpc]"'],
@@ -44,6 +44,7 @@ describe('sanitizeRpcMessage', () => {
     ['the URL must start with "http://" or "https://"', 'the URL must start with "http://" or "https://"'],
     ['{"prefix":"https://","code":1}', '{"prefix":"https://","code":1}'],
     ['https://', 'https://'],
+    ['the URL must start with http:// or https://.', 'the URL must start with http:// or https://.'],
   ])('%s -> %s', (text, expected) => {
     expect(sanitizeRpcMessage(text)).toBe(expected);
   });
@@ -67,6 +68,34 @@ describe('sanitizeRpcMessage', () => {
       'info={ "requestUrl": "[rpc]", "responseStatus": "429 Too Many Requests" }, code=SERVER_ERROR',
     ],
   ])('keeps JSON around an address readable: %s', (text, expected) => {
+    expect(sanitizeRpcMessage(text)).toBe(expected);
+  });
+
+  // Sentence marks at the end may belong to the address, so they are replaced with it.
+  it.each([
+    ['failed at https://a.example/k. Try again', 'failed at [rpc] Try again'],
+    ['failed at https://a.example:8545: timeout', 'failed at [rpc] timeout'],
+    ['failed at https://rpc.example/?apiKey=!!::!! after 3 tries', 'failed at [rpc] after 3 tries'],
+    ['failed at https://rpc.example/?apiKey=ab)!! after 3 tries', 'failed at [rpc] after 3 tries'],
+    ['failed at https://rpc.example/?apiKey=ab!!), next', 'failed at [rpc]), next'],
+    ['https://a.example/?k=!!;https://b.example/?k=!!', '[rpc];[rpc]'],
+  ])('replaces sentence marks at the end of an address: %s', (text, expected) => {
+    expect(sanitizeRpcMessage(text)).toBe(expected);
+  });
+
+  it.each([
+    ['{"code":429,"requestUrl":"https://rpc.example/?apiKey=!!::!!"}', '{"code":429,"requestUrl":"[rpc]"}'],
+    [String.raw`{\"code\":429,\"requestUrl\":\"https://rpc.example/?apiKey=!!::!!\"}`, String.raw`{\"code\":429,\"requestUrl\":\"[rpc]\"}`],
+    [String.raw`{"error":"{\"requestUrl\":\"https://rpc.example/?k=!!\"}"}`, String.raw`{"error":"{\"requestUrl\":\"[rpc]\"}"}`],
+    ['info={ "requestUrl": "https://rpc.example/?k=!!", "responseStatus": "429" }', 'info={ "requestUrl": "[rpc]", "responseStatus": "429" }'],
+    ['"https://rpc.example/?k=ab)" after', '"[rpc]" after'],
+    ["'https://rpc.example/?k=ab)' after", "'[rpc]' after"],
+    ['"https://rpc.example/?k=ab"!!, next', '"[rpc]"!!, next'],
+    ['"https://rpc.example/?k=ab"!!", next', '"[rpc]", next'],
+    // A key that ends in a backslash, which JSON writes twice.
+    [String.raw`{"requestUrl":"https://rpc.example/?k=ab\\"}`, '{"requestUrl":"[rpc]"}'],
+    ['["https://a.example/?k=!!","https://b.example/?k=!!"]', '["[rpc]","[rpc]"]'],
+  ])('ends a quoted address exactly at its closing quote: %s', (text, expected) => {
     expect(sanitizeRpcMessage(text)).toBe(expected);
   });
 
@@ -107,7 +136,8 @@ describe('sanitizeRpcMessage', () => {
   // Texts on which a scan that goes back over what it has read would take far longer.
   it.each([
     ['marks inside an address', `"https://${'a,)\'"'.repeat(200_000)}${','.repeat(200_000)}z`, '"[rpc]'],
-    ['marks after an address', `"https://a.example/k${'"'.repeat(1_000_000)}`, `"[rpc]${'"'.repeat(1_000_000)}`],
+    ['marks after an address', `"https://a.example/k${'"'.repeat(1_000_000)}`, '"[rpc]"'],
+    ['brackets after an address', `https://a.example/k${')'.repeat(1_000_000)}`, `[rpc]${')'.repeat(1_000_000)}`],
     ['backslashes', `${'\\'.repeat(500_000)}"https://a.example/${'\\"'.repeat(500_000)}z`, `${'\\'.repeat(500_000)}"[rpc]`],
     ['many addresses', '"https://a.example/k","b":'.repeat(50_000), '"[rpc]","b":'.repeat(50_000)],
     ['many schemes', `"${'https://'.repeat(200_000)}`, '"[rpc]'],
@@ -123,11 +153,11 @@ describe('replaceWebAddresses', () => {
   it('passes each whole address to the caller and puts the answer in its place', () => {
     const seen: string[] = [];
     const result = replaceWebAddresses(
-      'tried "https://user:p,w@a.example/k1", http://b.example:8545/k2. Gave up',
+      'tried "https://user:p,w@a.example/k1", (http://b.example:8545/k2) and gave up',
       (address) => `<${seen.push(address)}>`,
     );
     expect(seen).toEqual(['https://user:p,w@a.example/k1', 'http://b.example:8545/k2']);
-    expect(result).toBe('tried "<1>", <2>. Gave up');
+    expect(result).toBe('tried "<1>", (<2>) and gave up');
   });
 
   it('lets the caller replace addresses while it answers', () => {

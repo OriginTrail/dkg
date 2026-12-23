@@ -164,12 +164,13 @@ describe('classifyChainRpcTransportStatus (W2 shared transport-status helper)', 
       code: 'RPC_ENDPOINTS_EXHAUSTED',
       message:
         "failed at 'https://rpc.example/v2/ab',SECRET' and https://user:SEC,RET@backup.example "
-        + '({"requestUrl":"https://rpc.example/v2/SECRET","code":429}) after 3 tries',
+        + '({"requestUrl":"https://rpc.example/v2/SECRET","code":429}) '
+        + 'and {"code":429,"requestUrl":"https://rpc.example/?apiKey=!!::!!"} after 3 tries',
     })).toBe(true);
     const [body] = vi.mocked(response.end).mock.calls[0];
     expect(JSON.parse(String(body))).toEqual({
       code: 'RPC_ENDPOINTS_EXHAUSTED',
-      error: 'failed at \'[rpc]\' and [rpc] ({"requestUrl":"[rpc]","code":429}) after 3 tries',
+      error: 'failed at \'[rpc]\' and [rpc] ({"requestUrl":"[rpc]","code":429}) and {"code":429,"requestUrl":"[rpc]"} after 3 tries',
     });
   });
 });
