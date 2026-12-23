@@ -4,17 +4,6 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
-### Fixed
-
-- After a restart, an approved member of a private context graph connects
-  to the graph's curator again. The node kept the curator's address from
-  the approval but did not dial it, so a member with no other path to the
-  curator silently stopped getting the graph's shared memory. The node now
-  dials its curators in the background while it starts. A curator that is
-  down just then, for example because both nodes update at the same time,
-  is tried again after 1, 2, 5, 10 and 20 minutes, and every 20 minutes
-  from then on, until the two are connected. (#4228)
-
 ## [10.2.3] - 2026-12-23
 
 10.2.3 keeps read graphs on Blazegraph in service while the store is
