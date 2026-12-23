@@ -3,7 +3,7 @@ import type {
   QueryOptions as StoreQueryOptions,
 } from '@origintrail-official/dkg-storage';
 import type { DraftAccessPolicy } from './content-partition-policy.js';
-import type { GetView, ViewQuerySemantics } from '@origintrail-official/dkg-core';
+import type { GetView, QueryDenial, ViewQuerySemantics } from '@origintrail-official/dkg-core';
 import { TrustLevel } from '@origintrail-official/dkg-core';
 import type { QueryMaterializationBudget } from './query-store-read-context.js';
 
@@ -12,6 +12,8 @@ export interface QueryResult {
   quads?: Quad[];
   /** `merged` when a view query was answered from its read graph; absent when it was matched per asset, or had no view. */
   semantics?: ViewQuerySemantics;
+  /** Set when a query without a context graph was not run because the caller may not read every graph. */
+  denied?: QueryDenial;
 }
 
 export interface QueryOptions extends StoreQueryOptions {

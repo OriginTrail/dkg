@@ -2,10 +2,10 @@ import { describe, expect, it } from 'vitest';
 import { DkgClient } from '../src/client.js';
 import { makeConfig } from './harness.js';
 
-function clientReturning(result: unknown): DkgClient {
+function clientReturning(result: unknown, answer: Record<string, unknown> = {}): DkgClient {
   return new DkgClient({
     config: makeConfig(),
-    fetcher: (async () => new Response(JSON.stringify({ result }), {
+    fetcher: (async () => new Response(JSON.stringify({ result, ...answer }), {
       status: 200,
       headers: { 'Content-Type': 'application/json' },
     })) as typeof fetch,
@@ -45,6 +45,13 @@ describe('DkgClient rolling query-result compatibility', () => {
       value: true,
       bindings: [{ result: 'true' }],
     });
+  });
+
+  it('carries the reason an unscoped query was not run', async () => {
+    const denied = { code: 'UNSCOPED_QUERY_DENIED', message: 'Name one context graph to query it.' };
+    const result = await clientReturning({ type: 'bindings', bindings: [] }, { denied })
+      .query({ sparql: 'SELECT ?s WHERE { ?s ?p ?o }' });
+    expect(result).toEqual({ type: 'bindings', bindings: [], denied });
   });
 
   it('preserves additive compatibility bindings on tagged graph results', async () => {

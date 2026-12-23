@@ -425,7 +425,7 @@ The `memory_search` tool is the recommended entry point for free-text memory rec
 
 - `POST /api/query` — SPARQL query. Body parameters:
   - `sparql` (required) — the query string
-  - `contextGraphId` — scope query to one CG (recommended). A query without it is withheld when a local write lands while it runs: `503` with `code: "UNSCOPED_QUERY_INVALIDATED"`, `retryable: true` and `Retry-After: 1` — retry it, or scope it
+  - `contextGraphId` — scope query to one CG (recommended). A query without it runs only if you may read every CG the node knows of; if not, `200` with an empty `result` (`false` for an ASK) and `denied: { code: "UNSCOPED_QUERY_DENIED", message }` — name one CG. It is `400` with `code: "UNSCOPED_QUERY_NEEDS_CONTEXT_GRAPH"` when the store cannot serve it, and withheld when a local write lands while it runs: `503` with `code: "UNSCOPED_QUERY_INVALIDATED"`, `retryable: true` and `Retry-After: 1` — retry it, or scope it
   - `view` — `working-memory` | `shared-working-memory` | `verifiable-memory`
   - `agentAddress` — required when `view: "working-memory"` (WM is per-agent)
   - `assertionName` — scope to a specific WM assertion graph

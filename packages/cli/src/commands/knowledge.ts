@@ -193,9 +193,10 @@ program
         process.exit(1);
       }
 
-      const { result } = await client.query(sparql, contextGraph, {
+      const { result, denied } = await client.query(sparql, contextGraph, {
         includeSharedMemory: Boolean(opts.includeSharedMemory),
       });
+      if (denied) console.error(denied.message);
 
       if (result?.type === 'bindings' && result.bindings) {
         const { bindings } = result;
