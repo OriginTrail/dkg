@@ -7,7 +7,7 @@
  *   2. Order: demoted sellers last, then pins, the previous seller, price and measured latency.
  *   3. Quotes from the first three, kept five minutes, and only for their own
  *      epoch, each from the peer its offer names, which must answer as the
- *      offer's seller. A quote that does not read as one
+ *      offer's seller, and kept for that peer alone. A quote that does not read as one
  *      (`quoteResponseFromWire`) counts as no answer.
  *   A call with tools goes only to a seller whose quote says it takes tool
  *   calls for the service. A pick knows of each seller whether it can serve
@@ -116,12 +116,16 @@ export interface RouterDeps {
 /**
  * What the router has of one seller's quote for one service: the quote kept, and a new one asked for and not here yet,
  * which the picks that need it at once share. When the quote no longer holds, both go: an answer asked for before then
- * goes to the picks that wait for it, and to no other.
+ * goes to the picks that wait for it, and to no other. Each says something of the peer it was asked of alone: once a
+ * newer offer names another, that one is asked for its own.
  */
 interface Quoted {
-  kept?: { at: number; quote: QuoteResponse };
-  asking?: { epoch: number; answer: Promise<QuoteResponse | null> };
+  kept?: { peerId: string; at: number; quote: QuoteResponse };
+  asking?: { peerId: string; epoch: number; answer: Promise<QuoteResponse | null> };
 }
+
+/** Who a quote is asked of, as an offer or a route names them. */
+type Quoting = Pick<Route, 'seller' | 'peerId'>;
 
 export class Router {
   /** seller and service => what this node has of the seller's quote for it. */
@@ -167,7 +171,7 @@ export class Router {
       }
       if (!(await this.deps.chain.isShardingTableMember(o.seller))) continue;
       // A call with tools does not search a seller whose kept quote says it takes none: that quote is what it knows.
-      const kept = needs.tools ? this.keptQuote(o.seller, serviceId, epoch, now) : undefined;
+      const kept = needs.tools ? this.keptQuote(o, serviceId, epoch, now) : undefined;
       const known = kept && outcomeOf(kept, serviceId, epoch, maxPricePerUnit);
       if (known && known.tools !== 'yes') outcomes.push(known);
       else searched.push(o);
@@ -187,13 +191,13 @@ export class Router {
     let places = 0;
     let asked = 0;
     for (const offer of searched) {
-      const kept = this.keptQuote(offer.seller, serviceId, epoch, now);
+      const kept = this.keptQuote(offer, serviceId, epoch, now);
       if (places >= QUOTED_CANDIDATES || (!kept && asked >= QUOTES_PER_PICK)) {
         outcomes.push(UNREAD);
         continue;
       }
       if (!kept) asked += 1;
-      const outcome = outcomeOf(kept ?? await this.quoteOf(offer.seller, offer.peerId, serviceId, epoch, now), serviceId, epoch, maxPricePerUnit);
+      const outcome = outcomeOf(kept ?? await this.quoteOf(offer, serviceId, epoch, now), serviceId, epoch, maxPricePerUnit);
       outcomes.push(outcome);
       if (outcome.serves === 'yes' && (!needs.tools || outcome.tools === 'yes')) {
         if (this.sticky.get(serviceId)?.seller !== offer.seller) this.sticky.set(serviceId, { seller: offer.seller, pins: pinned });
@@ -209,14 +213,14 @@ export class Router {
    * How many calls of one subscription the seller of a route picked a while ago runs at once for the service, as the
    * quote kept from it says now, the one the route came from or a newer one. `'alone'` when that quote does not say: a
    * seller of an earlier release, which runs a subscription's calls one at a time, whatever service they are for.
-   * `null` when the route no longer stands: its seller was left out since, or no quote is kept from it that offers the
-   * service at the route's price. None is kept from a seller that was put back, or whose price no longer held.
+   * `null` when the route no longer stands: its seller was left out since, or no quote is kept from the route's peer that
+   * offers the service at the route's price. None is kept from a seller that was put back, or whose price no longer held.
    */
   placesAt(route: Route, serviceId: string, epoch: number, needs: RouteNeeds = {}): PlacesNow {
     const now = this.clock();
     const seller = route.seller.toString();
     if (this.failedIn.get(seller) === epoch || (this.unreachableUntil.get(seller) ?? 0) > now) return null;
-    const quoted = outcomeOf(this.keptQuote(route.seller, serviceId, epoch, now) ?? null, serviceId, epoch, route.pricePerUnit);
+    const quoted = outcomeOf(this.keptQuote(route, serviceId, epoch, now) ?? null, serviceId, epoch, route.pricePerUnit);
     if (quoted.serves !== 'yes' || quoted.pricePerUnit !== route.pricePerUnit || (needs.tools && quoted.tools !== 'yes')) return null;
     return quoted.parallelCalls ?? 'alone';
   }
@@ -300,17 +304,17 @@ export class Router {
     this.latency.set(seller.toString(), before === undefined ? ms : (before * 3 + ms) / 4);
   }
 
-  /** The seller's quote for `serviceId` in `epoch`: the one kept, while it is for that epoch and within its five minutes, or a new one. */
-  private quoteOf(seller: bigint, peerId: string, serviceId: string, epoch: number, now: number): Promise<QuoteResponse | null> {
-    const kept = this.keptQuote(seller, serviceId, epoch, now);
+  /** The quote of `from` for `serviceId` in `epoch`: the one kept, while it is for that epoch and within its five minutes, or a new one. */
+  private quoteOf(from: Quoting, serviceId: string, epoch: number, now: number): Promise<QuoteResponse | null> {
+    const kept = this.keptQuote(from, serviceId, epoch, now);
     if (kept) return Promise.resolve(kept);
-    const key = `${seller}:${serviceId}`;
+    const key = `${from.seller}:${serviceId}`;
     const quoted = this.quotes.get(key) ?? {};
     this.quotes.set(key, quoted);
-    if (quoted.asking?.epoch === epoch) return quoted.asking.answer;
-    const asking: NonNullable<Quoted['asking']> = { epoch, answer: Promise.resolve(null) };
+    if (quoted.asking?.peerId === from.peerId && quoted.asking.epoch === epoch) return quoted.asking.answer;
+    const asking: NonNullable<Quoted['asking']> = { peerId: from.peerId, epoch, answer: Promise.resolve(null) };
     quoted.asking = asking;
-    asking.answer = this.newQuote(seller, peerId, serviceId, now, () => {
+    asking.answer = this.newQuote(from, serviceId, now, () => {
       if (this.quotes.get(key)?.asking !== asking) return undefined;
       delete quoted.asking;
       return quoted;
@@ -320,10 +324,10 @@ export class Router {
 
   /**
    * A new quote, or `null` when none came. `mine` ends the request, and answers where its quote is kept: nowhere when
-   * the seller's quotes were dropped since, or one for another epoch was asked for. Such a request says nothing of the
-   * seller now, so its failing does not leave the seller out either.
+   * the seller's quotes were dropped since, or one for another epoch or of another peer was asked for. Such a request says
+   * nothing of the seller now, so its failing does not leave the seller out either.
    */
-  private async newQuote(seller: bigint, peerId: string, serviceId: string, now: number, mine: () => Quoted | undefined): Promise<QuoteResponse | null> {
+  private async newQuote({ seller, peerId }: Quoting, serviceId: string, now: number, mine: () => Quoted | undefined): Promise<QuoteResponse | null> {
     let quote: QuoteResponse;
     try {
       // A quote that does not read as one counts as no answer.
@@ -334,14 +338,14 @@ export class Router {
     }
     const quoted = mine();
     if (quote.seller !== seller.toString()) return null;
-    if (quoted) quoted.kept = { at: now, quote };
+    if (quoted) quoted.kept = { peerId, at: now, quote };
     return quote;
   }
 
-  /** The quote kept from `seller` for `serviceId`, while it is for `epoch` and within its five minutes. */
-  private keptQuote(seller: bigint, serviceId: string, epoch: number, now: number): QuoteResponse | undefined {
-    const kept = this.quotes.get(`${seller}:${serviceId}`)?.kept;
-    return kept && kept.quote.epoch === epoch && now - kept.at < QUOTE_TTL_MS ? kept.quote : undefined;
+  /** The quote kept from `from` for `serviceId`, while it is for `epoch` and within its five minutes. */
+  private keptQuote(from: Quoting, serviceId: string, epoch: number, now: number): QuoteResponse | undefined {
+    const kept = this.quotes.get(`${from.seller}:${serviceId}`)?.kept;
+    return kept?.peerId === from.peerId && kept.quote.epoch === epoch && now - kept.at < QUOTE_TTL_MS ? kept.quote : undefined;
   }
 
   private forget(seller: bigint): void {

@@ -9,6 +9,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { CallerGone, Places, shareOf, type PlaceAsk, type PlacesNow } from '../src/places.js';
+import { randomOf } from './random.js';
 
 class Full extends Error {}
 
@@ -272,11 +273,7 @@ describe('places of several kinds', () => {
   });
 
   it.each([1, 2, 3, 4, 5, 6])('are kept as the rule says, and none is left waiting with nothing running, whatever comes, ends, leaves or changes (%i)', async (seed) => {
-    let state = seed;
-    const random = (below: number) => {
-      state = (state * 1_103_515_245 + 12_345) % 2_147_483_648;
-      return Math.floor((state / 2_147_483_648) * below);
-    };
+    const random = randomOf(seed);
     const KINDS = ['a', 'b', 'c'];
     const said = (): PlacesNow => ([1, 2, 3, 'alone', 'alone', null] as const)[random(6)]!;
     const now = (): Record<string, PlacesNow> => Object.fromEntries(KINDS.map((kind) => [kind, said()]));

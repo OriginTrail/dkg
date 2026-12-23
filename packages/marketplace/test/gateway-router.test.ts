@@ -4,8 +4,9 @@
  * every other seller for ten minutes, still tried when no other can serve.
  * A seller left out for a while, as long as it is told and never less.
  * One quote for the calls that need it at once, none of which outlives what it
- * said; and whether a route a call waited with still stands by the time its
- * turn comes, and how many calls its seller runs then.
+ * said, and none counted for another peer than the one that gave it; and
+ * whether a route a call waited with still stands by the time its turn comes,
+ * and how many calls its seller runs then.
  * And a call with tools among sellers that take them and sellers that do not:
  * which it goes to, in what order, and when it is told none takes them.
  */
@@ -96,18 +97,22 @@ describe('a route picked a while ago, or by several calls at once', () => {
     seller: 1n, serviceId: SERVICE, serviceClass: 1, unit: 'token' as const, model: MODEL, provenance: 'upstream-claimed' as const, capacity: null,
     peerId: 'peer-1', pricePerUnit: 10n, priceEpoch: 1, validUntilEpoch: 12, withdrawn: false, signedAt: 1,
   };
-  const offer: ServiceOffer = { ...unsigned, signature: wallet.signingKey.sign(hashServiceOffer(domain, unsigned)).serialized };
-  /** A router with one seller, whose quotes say what `quoted` does as they are asked for, and come once `gate` opens. */
+  const offerFrom = (peerId: string): ServiceOffer => {
+    const offer = { ...unsigned, peerId };
+    return { ...offer, signature: wallet.signingKey.sign(hashServiceOffer(domain, offer)).serialized };
+  };
+  /** A router with one seller, at the peer its offer names, whose quotes say what `quoted` does as they are asked for, and come once `gate` opens. */
   const setUp = (quoted: Record<string, unknown> = {}) => {
-    const state: { clock: number; quoted: Record<string, unknown>; asked: number; gate?: Promise<void> } = { clock: 0, quoted, asked: 0 };
+    const state: { clock: number; peerId: string; quoted: Record<string, unknown>; asked: number; gate?: Promise<void> } = { clock: 0, peerId: 'peer-1', quoted, asked: 0 };
     const router = new Router({
       chain: {
         isShardingTableMember: async () => true,
         getMarketplaceContracts: async () => ({ requestDomain: domain }) as MarketplaceContracts,
         getIdentityIdForAddress: async (address) => (address === wallet.address ? 1n : 0n),
       },
-      offers: async () => [offer],
-      quote: async (_peer, services) => {
+      offers: async () => [offerFrom(state.peerId)],
+      quote: async (peerId, services) => {
+        expect(peerId).toBe(state.peerId);
         state.asked++;
         const { epoch = 1, ...said } = state.quoted;
         await state.gate;
@@ -124,6 +129,8 @@ describe('a route picked a while ago, or by several calls at once', () => {
     return { state, router, hold, pick: async (needs = {}) => (await router.pick(SERVICE, 1, 100n, needs))! };
   };
   const ROUTE = { seller: 1n, peerId: 'peer-1', pricePerUnit: 10n };
+  /** The route once the seller's offer names another peer, for the same service at the same price. */
+  const MOVED = { ...ROUTE, peerId: 'peer-2' };
   const askedFor = (state: { asked: number }, times: number) => vi.waitFor(() => expect(state.asked).toBe(times), { timeout: 10_000 });
 
   it('comes from one quote for all the calls that need it at once, and a later one asks again only when none is kept', async () => {
@@ -184,6 +191,31 @@ describe('a route picked a while ago, or by several calls at once', () => {
     expect(await router.pick(SERVICE, 1, 100n)).toBeNull();
     expect(state.asked).toBe(3);
   });
+
+  it('comes from a quote of its own peer: one that a newer offer names is asked for its own, and says itself what it runs at once and takes', async () => {
+    const { router, state, pick } = setUp({ parallelCalls: 4 });
+    expect([await pick(), router.placesAt(ROUTE, SERVICE, 1)]).toEqual([ROUTE, 4]);
+    // The seller moves to a node of an earlier release, which takes tools.
+    Object.assign(state, { peerId: 'peer-2', quoted: { tools: true } });
+    expect(router.placesAt(MOVED, SERVICE, 1)).toBeNull();
+    expect(await pick({ tools: true })).toEqual(MOVED);
+    expect([router.placesAt(MOVED, SERVICE, 1), router.placesAt(ROUTE, SERVICE, 1), state.asked]).toEqual(['alone', null, 2]);
+  });
+
+  it.each([['fails', null], ['answers', ROUTE]])(
+    'comes from a new request to the peer a newer offer names while the old one has not answered, whether that one then %s', async (_what, first) => {
+      const { router, state, hold, pick } = setUp({ parallelCalls: 4 });
+      const answers = hold();
+      const before = router.pick(SERVICE, 1, 100n);
+      await askedFor(state, 1);
+      Object.assign(state, { peerId: 'peer-2', quoted: { parallelCalls: 2 } });
+      hold()();
+      expect(await pick()).toEqual(MOVED);
+      answers(first ? undefined : new Error('no answer'));
+      expect(await before).toEqual(first);
+      // The old peer's answer is not kept for the new one, and its failure does not leave the seller out.
+      expect([await pick(), router.placesAt(MOVED, SERVICE, 1), router.placesAt(ROUTE, SERVICE, 1), state.asked]).toEqual([MOVED, 2, null, 2]);
+    });
 
   it('comes from a quote asked for its own epoch, and keeps that of the last epoch asked for', async () => {
     const { router, state, hold, pick } = setUp({ epoch: 2, parallelCalls: 2 });

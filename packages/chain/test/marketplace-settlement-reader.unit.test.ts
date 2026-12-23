@@ -64,6 +64,29 @@ it.each(['hash', 'number'] as const)('rejects a fork change with a %s reader', a
   await expect(reader.verifyCanonical!()).rejects.toThrow('Settlement block changed');
 });
 
+it.each((['budgetLeft', 'budgetUsed'] as const).flatMap(balance => [
+  [balance, 'the active settlement', 'getContractAddress', 'Active settlement changed'] as const,
+  [balance, "the settlement's storage", 'queryInferenceStorage', 'Settlement storage changed'] as const,
+]))('throws away a live %s when %s changes while it is read', async (balance, _what, bound, message) => {
+  const [hub, settlement, storage, other] = ['11', '22', '33', '44'].map(hex => '0x' + hex.repeat(20)) as [string, string, string, string];
+  const binding: Record<string, string> = { getContractAddress: settlement, queryInferenceStorage: storage };
+  let rotates = false;
+  const provider = { send: async (_method: string, [tx]: [{ to: string; data: string }]) => {
+    const abi = new Interface(loadAbi(tx.to === hub ? 'Hub' : tx.to === settlement ? 'QueryInferenceSettlement' : 'QueryInferenceStorage'));
+    const fn = abi.parseTransaction(tx)!.name;
+    // The balance asked for is still the old one's: by the time it is here, another is bound.
+    if (rotates && fn === balance) binding[bound] = other;
+    return abi.encodeFunctionResult(fn, [binding[fn] ?? 120n]);
+  } } as unknown as JsonRpcProvider;
+  const live = await liveSettlementBalances(hub, (_label, read) => read(provider));
+  const id = '0x' + '12'.repeat(32);
+  expect(await live[balance](id, 0)).toBe(120n);
+  rotates = true;
+  const asked = live[balance](id, 0);
+  await expect(asked).rejects.toBeInstanceOf(SettlementChanged);
+  await expect(asked).rejects.toThrow(message);
+});
+
 it.each(['hash', 'number'] as const)('uses the production adapter and fails over missing %s anchors', async mode => {
   const hubAddress = '0x' + '11'.repeat(20);
   const settlement = '0x' + '22'.repeat(20);

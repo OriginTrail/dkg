@@ -313,6 +313,29 @@ describe('settlement availability', () => {
     expect((await catalogView(fixture.gateway)).services[0]!.covered?.left).toBe('760');
   });
 
+  it('counts in the catalog a call added during each of its reads, the last one too', async () => {
+    await fixture.setUp(3_000n);
+    expect((await fixture.call()).status).toBe(200);
+    const open = fixture.chain.settlementSnapshot!.bind(fixture.chain);
+    let calling = false;
+    let reads = 0;
+    vi.spyOn(fixture.chain, 'settlementSnapshot').mockImplementation(async () => {
+      const snapshot = await open();
+      // The read a call makes itself is left as it is.
+      if (calling) return snapshot;
+      return { ...snapshot, budgetLeft: async (...args) => {
+        const left = await snapshot.budgetLeft(...args);
+        calling = true;
+        expect((await fixture.call()).status).toBe(200);
+        calling = false;
+        reads++;
+        return left;
+      } };
+    });
+    expect((await catalogView(fixture.gateway)).services[0]!.covered?.left).toBe('2520');
+    expect(reads).toBe(3);
+  });
+
   it('counts holds conservatively when the nonce lookup is unavailable', async () => {
     await fixture.setUp(1_000n);
     expect((await fixture.call()).status).toBe(200);

@@ -25,6 +25,8 @@ import { MAX_UNSETTLED_PER_SELLER, serviceIdOf, type GatewayAnswer, type QuoteRe
 import { DEFAULT_LANDING } from '../src/landing.js';
 import type { Places } from '../src/places.js';
 import { CHAT, MODEL, NODE, SERVICE, body, createGatewayFixture } from './gateway-fixture.js';
+import { blocksOf } from './block.js';
+import { randomOf } from './random.js';
 
 const OTHER_MODEL = 'urn:test:model:gateway-other';
 const OTHER_CHAT = { ...CHAT, model: OTHER_MODEL };
@@ -147,13 +149,13 @@ describe('several calls on one budget', () => {
   });
 });
 
-/** Every read of the chain, and every call at the seller, takes a while: a different while each time, the same for a `seed`. */
-function slowed(seed: number) {
-  let state = seed;
-  const pause = () => {
-    state = (state * 1_103_515_245 + 12_345) % 2_147_483_648;
-    return new Promise((resolve) => setTimeout(resolve, state % 4));
-  };
+/**
+ * Every read of the chain, and every call at the seller, takes a while: a different while each time, the same for a
+ * `seed`. Receipts land meanwhile, and a read at one block goes on at that block.
+ */
+async function slowed(seed: number) {
+  const random = randomOf(seed);
+  const pause = (below = 4) => new Promise((resolve) => setTimeout(resolve, random(below)));
   const { chain } = fixture;
   const slow = <A extends unknown[], R>(read: (...args: A) => Promise<R>) => async (...args: A): Promise<R> => {
     await pause();
@@ -161,36 +163,48 @@ function slowed(seed: number) {
     await pause();
     return answer;
   };
-  const [snapshot, budgetLeft] = [chain.settlementSnapshot!.bind(chain), chain.budgetLeft.bind(chain)];
-  vi.spyOn(chain, 'settlementSnapshot').mockImplementation(async (...args) => {
-    const view = await snapshot(...args);
-    return { ...view, budgetLeft: slow(view.budgetLeft.bind(view)), budgetUsed: slow(view.budgetUsed.bind(view)), nonceWord: slow(view.nonceWord.bind(view)) };
+  const [blockNow, budgetLeft, id] = [blocksOf(chain), chain.budgetLeft.bind(chain), await subscriptionId()];
+  vi.spyOn(chain, 'settlementSnapshot').mockImplementation(async () => {
+    const block = await blockNow(id, fixture.seller.gate.identityId);
+    return { ...block, budgetLeft: slow(block.budgetLeft), budgetUsed: slow(block.budgetUsed), nonceWord: slow(block.nonceWord) };
   });
   vi.spyOn(chain, 'budgetLeft').mockImplementation(slow(budgetLeft));
   return { pause };
 }
 
-/** What the calls sent may cost, by nonce: the most until each is answered, then what it cost. */
-function exposures(pause: () => Promise<unknown>) {
-  const values = new Map<string, bigint>();
-  const peaks: bigint[] = [];
+/**
+ * What the calls sent may cost as each is sent: every other one the most, until it is answered or, `untilLanded`, the
+ * chain has its receipt, then what it cost. The first three run at once, and each takes so long that the next is let in
+ * beside those still running.
+ */
+function exposures(pause: (below?: number) => Promise<unknown>, untilLanded: boolean) {
+  /** By nonce: the two services have the same subscription and seller, so no nonce comes twice. */
+  const values = new Map<bigint, bigint>();
+  let peak = 0n;
+  let threeSent!: () => void;
+  const three = new Promise<void>((resolve) => { threeSent = resolve; });
   fixture.behavior.carry = async ({ request }, serve) => {
-    const id = `${request.serviceId}:${request.nonce}`;
-    // The same nonce again would hide what one of the two costs.
-    expect(values.has(id)).toBe(false);
-    values.set(id, BigInt(request.maxValueWei));
-    peaks.push([...values.values()].reduce((sum, v) => sum + v, 0n));
-    await pause();
+    const nonce = BigInt(request.nonce);
+    expect(values.has(nonce)).toBe(false);
+    values.set(nonce, BigInt(request.maxValueWei));
+    most = Math.max(most, count([...values.values()], MOST));
+    if (values.size === 3) threeSent();
+    const now = [...values];
+    const landed = untilLanded ? await fixture.chain.nonceWord(request.subscriptionId, BigInt(request.seller), 0n) : 0n;
+    const exposure = now.reduce((sum, [n, value]) => sum + ((landed >> n) & 1n ? COST : value), 0n);
+    if (exposure > peak) peak = exposure;
+    await three;
+    await pause(160);
     const answer = await serve();
-    await pause();
-    if (answer.ok) values.set(id, BigInt(answer.receipt.valueWei));
+    await pause(40);
+    if (answer.ok) values.set(nonce, BigInt(answer.receipt.valueWei));
     return answer;
   };
-  return { values, peak: () => peaks.reduce((max, v) => (v > max ? v : max), 0n) };
+  return { peak: () => peak };
 }
 
 /** Land the seller's receipts, and have the gateway look, again and again until `done`. */
-async function landMeanwhile(done: Promise<unknown>): Promise<number> {
+async function landMeanwhile(done: Promise<unknown>, pause: (below?: number) => Promise<unknown>): Promise<number> {
   let landed = 0;
   let over = false;
   void done.finally(() => { over = true; });
@@ -199,7 +213,7 @@ async function landMeanwhile(done: Promise<unknown>): Promise<number> {
     const report = await fixture.seller.lander.tick();
     if ('sent' in report) landed += report.sent.length;
     await fixture.gateway.tick();
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    await pause(60);
   }
   return landed;
 }
@@ -208,42 +222,116 @@ describe('the money of calls at once', () => {
   /** Eight at once on a budget, and a seller that lands a receipt as soon as it has one. */
   const many = { turns: { parallelCalls: 8, waitingPerKey: 40, calls: 40 }, seller: { parallelCalls: 16, landing: { ...DEFAULT_LANDING, completedMarginSeconds: 0 } } };
 
+  /** One less than two calls at the most they may cost beside six settled: it has room for eleven settled and one more. */
+  const TIGHT = 2n * MOST + 6n * COST - 1n;
+
   it.each([1, 2, 3, 4])('never passes the budget, with reads, answers and landings in any order (%i)', async (seed) => {
-    // 95% of 1,958 is 1,860: three calls at the most they may cost, or ten settled and one more.
-    await fixture.setUp(1_958n, [MODEL], many);
-    const { pause } = slowed(seed);
-    const { peak } = exposures(pause);
+    // 95% of it is that one.
+    const value = 2_063n;
+    await fixture.setUp(value, [MODEL], many);
+    const { pause } = await slowed(seed);
+    const { peak } = exposures(pause, true);
     const callers = await Promise.all(['a', 'b', 'c'].map((label) => fixture.callerWith(10n ** 30n, label)));
     const calls = Promise.all(Array.from({ length: 24 }, async (_, i) => {
       await pause();
       return fixture.gateway.chatCompletion(callers[i % 3]!, CHAT);
     }));
-    const landed = await landMeanwhile(calls);
+    const landed = await landMeanwhile(calls, pause);
     const answers = codes(await calls);
     expect(landed).toBeGreaterThan(0);
-    expect(peak()).toBeLessThanOrEqual(1_860n);
+    expect(most).toBeGreaterThanOrEqual(3);
+    expect(peak()).toBeLessThanOrEqual(TIGHT);
     // As many are served as fit one after the other: none is refused for what a call beside it only held for a while.
-    expect([count(answers, 'served'), count(answers, 'soft_ceiling')]).toEqual([11, 13]);
+    expect([count(answers, 'served'), count(answers, 'soft_ceiling')]).toEqual([12, 12]);
     fixture.seller.lander.landNow();
     await fixture.seller.lander.tick();
-    expect(await fixture.chain.budgetLeft(await subscriptionId(), 0)).toBe(1_958n - 11n * COST);
+    expect(await fixture.chain.budgetLeft(await subscriptionId(), 0)).toBe(value - 12n * COST);
   });
 
   it.each([1, 2, 3, 4])("never passes a key's budget, over two services at once (%i)", async (seed) => {
     await fixture.setUp(undefined, [MODEL, OTHER_MODEL], many);
-    const { pause } = slowed(seed);
-    const { peak } = exposures(pause);
-    const caller = await fixture.callerWith(1_860n);
+    const { pause } = await slowed(seed);
+    const { peak } = exposures(pause, false);
+    const caller = await fixture.callerWith(TIGHT);
     const calls = Promise.all(Array.from({ length: 24 }, async (_, i) => {
       await pause();
       return fixture.gateway.chatCompletion(caller, i % 2 ? CHAT : OTHER_CHAT);
     }));
-    await landMeanwhile(calls);
+    await landMeanwhile(calls, pause);
     const answers = codes(await calls);
-    expect(peak()).toBeLessThanOrEqual(1_860n);
-    expect([count(answers, 'served'), count(answers, 'key_budget')]).toEqual([11, 13]);
-    expect(await spentOf(caller.key.keyId)).toBe(11n * COST);
+    expect(most).toBe(3);
+    expect(peak()).toBeLessThanOrEqual(TIGHT);
+    expect([count(answers, 'served'), count(answers, 'key_budget')]).toEqual([12, 12]);
+    expect(await spentOf(caller.key.keyId)).toBe(12n * COST);
     expect(fixture.keys.reservedOf(caller.key.keyId)).toBe(0n);
+  });
+
+  it('never passes the budget when a receipt lands while a call beside others reads the balance', async () => {
+    // 95% of 1,400 is 1,330: two calls at the most they may cost, but not beside a third that cost 120.
+    await fixture.setUp(1_400n);
+    holdCalls();
+    const calls = [fixture.call(), fixture.call()];
+    await onWire(2);
+    const [first, second] = wire;
+    await first!.serve();
+    fixture.laterBy(31);
+    const { chain, gateway, seller } = fixture;
+    const before = await blocksOf(chain)(await subscriptionId(), seller.gate.identityId);
+    let landed = 0n;
+    vi.spyOn(chain, 'settlementSnapshot').mockImplementationOnce(async () => ({
+      ...before,
+      // The gateway sees the receipt land before it has the balance, which is from the block before that.
+      budgetLeft: async (...budget) => {
+        await fixture.landAll();
+        await gateway.tick();
+        landed = await chain.budgetUsed(...budget);
+        return before.budgetLeft(...budget);
+      },
+    }));
+    calls.push(fixture.call());
+    await until(() => expect(landed).toBe(COST));
+    await settle();
+    expect(sent).toHaveLength(2);
+    // The first one's answer comes: what it cost, and the most the second may, still leave too little for a third.
+    first!.go();
+    expect((await calls[0]!).status).toBe(200);
+    await settle();
+    expect(sent).toHaveLength(2);
+    second!.go();
+    expect(statuses(await letAllGo(calls))).toEqual([200, 200, 200]);
+    expect([sent.length, most, await held()]).toEqual([3, 2, 2n * COST]);
+  });
+
+  it("never passes a key's budget when calls of two services end in another order than they were sent in", async () => {
+    await fixture.setUp(undefined, [MODEL, OTHER_MODEL]);
+    holdCalls();
+    const caller = await fixture.callerWith(3n * MOST);
+    const calls: Promise<GatewayAnswer>[] = [];
+    const send = (chat: unknown) => calls.push(fixture.gateway.chatCompletion(caller, chat));
+    for (const [i, chat] of [CHAT, OTHER_CHAT, CHAT].entries()) {
+      send(chat);
+      await onWire(i + 1);
+    }
+    const [first, second, third] = wire;
+    // The key's money is all set aside: a fourth waits until enough of it comes back.
+    send(OTHER_CHAT);
+    const has = async (reserved: bigint, spent: bigint, running: unknown[]) => {
+      await settle();
+      expect([fixture.keys.reservedOf(caller.key.keyId), await spentOf(caller.key.keyId)]).toEqual([reserved * MOST, spent * COST]);
+      expect(wire.slice(0, running.length)).toEqual(running);
+      expect(wire).toHaveLength(Number(reserved));
+    };
+    await has(3n, 0n, [first, second, third]);
+    third!.go();
+    expect((await calls[2]!).status).toBe(200);
+    // 500 came back, of the 620 it may cost.
+    await has(2n, 1n, [first, second]);
+    second!.go();
+    expect((await calls[1]!).status).toBe(200);
+    await has(2n, 2n, [first]);
+    expect(wire[1]!.serviceId).toBe(serviceIdOf(OTHER_MODEL));
+    expect(statuses(await letAllGo(calls))).toEqual([200, 200, 200, 200]);
+    await has(0n, 4n, []);
   });
 
   it('is waited for by a call short only of what the calls running hold, and one short without them is refused', async () => {

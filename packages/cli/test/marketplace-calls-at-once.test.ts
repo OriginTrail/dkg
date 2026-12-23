@@ -10,7 +10,7 @@
 import { multiaddr } from '@multiformats/multiaddr';
 import { DKGNode, InMemoryMessageIdempotencyStore, InMemoryProtocolOutboxStore, ProtocolRouter } from '@origintrail-official/dkg-core';
 import { PEER_LIMITS } from '@origintrail-official/dkg-marketplace';
-import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { MarketplaceAgentMethods } from '../../agent/src/dkg-agent-marketplace.js';
 import { Messenger } from '../../agent/src/p2p/messenger.js';
 import { turnLimitsOf } from '../../marketplace/src/gateway-turns.js';
@@ -44,6 +44,11 @@ beforeAll(async () => {
   buyer = await startPeer();
   seller = await startPeer();
 }, 30_000);
+
+/** Every test makes its own connection. */
+beforeEach(async () => {
+  await Promise.all(buyer.node.libp2p.getConnections().map((c) => c.close()));
+});
 
 /** What a test left held, to let go. */
 const releases: Array<() => void> = [];
@@ -161,10 +166,11 @@ it('carries every call a gateway may have under way to one seller at once, befor
 it('answers every one of them when the connection fails while they run, and hands none to the seller twice', async () => {
   // As the node ends a connection whose peer no longer answers its pings. The calls are then all sent again at once, on
   // a connection the seller has not set up yet.
+  const connection = await connect();
   let held: ReturnType<typeof holdNextConnection> | undefined;
   const failed = () => {
     held = holdNextConnection();
-    buyer.node.libp2p.getConnections().forEach((c) => c.abort(new Error('The operation was aborted due to timeout')));
+    connection.abort(new Error('The operation was aborted due to timeout'));
   };
   expect(await sendAll('failed', failed)).toEqual(EACH);
   expect(held!.early).toBeGreaterThanOrEqual(MOST);
@@ -172,7 +178,6 @@ it('answers every one of them when the connection fails while they run, and hand
 }, 30_000);
 
 it('would lose the connection, with every call on it, if no more could wait there than libp2p lets by default', async () => {
-  await Promise.all(buyer.node.libp2p.getConnections().map((c) => c.close()));
   const held = holdNextConnection(10);
   await connect();
   // What becomes of the calls then depends on how soon they find another connection.

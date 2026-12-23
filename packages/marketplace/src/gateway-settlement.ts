@@ -7,16 +7,18 @@ import { isKept, type FoundLanded, type HeldReceipt, type LandedAt } from './gat
 
 /** How many nonce words a scan reads at once. */
 const WORDS_AT_ONCE = 4;
+/** What a call's nonce is looked up by: a buyer's call, or a seller's. */
+type NoncedCall = Pick<HeldReceipt, 'callId' | 'subscriptionId' | 'seller'> & { request: Pick<HeldReceipt['request'], 'nonce'> };
 /** The nonce word a call's nonce is in. */
-const wordOf = (r: HeldReceipt): string => `${r.subscriptionId}:${r.seller}:${BigInt(r.request.nonce) >> 8n}`;
+const wordOf = (r: NoncedCall): string => `${r.subscriptionId}:${r.seller}:${BigInt(r.request.nonce) >> 8n}`;
 
 /** Deduplicate by seller and word, with at most `WORDS_AT_ONCE` reads in flight per scan. */
 export async function usedCalls(
   reader: Pick<MarketplaceChainAdapter, 'nonceWord'>,
-  receipts: readonly HeldReceipt[],
+  receipts: readonly NoncedCall[],
 ): Promise<Set<string>> {
   const used = new Set<string>();
-  const grouped = new Map<string, HeldReceipt[]>();
+  const grouped = new Map<string, NoncedCall[]>();
   for (const r of receipts) {
     const key = wordOf(r);
     const group = grouped.get(key) ?? [];
@@ -122,6 +124,7 @@ export interface BudgetAtSettlement {
   index: number;
   funded: bigint;
   available: bigint;
+  /** What the catalog shows: as `availableNow` is once the read has come, within the budget's value as it was given. */
   covered: bigint;
   /**
    * `available` by the time it is asked: each call added or settled since the read counts at what it may cost by then, and
@@ -135,8 +138,8 @@ const READS = 3;
 
 /**
  * What each budget has left beside this node's calls on it. Read again when a call was added or settled meanwhile,
- * unless the read is `enough` as it is, or was the last of `READS`: it then stands, as of the calls it began with, each
- * settled since at the most it could cost.
+ * unless the read is `enough` as it is, or was the last of `READS`: it then stands, `available` as of the calls it began
+ * with, each settled since at the most it could cost.
  */
 export async function availableAtSettlement(
   chain: MarketplaceChainAdapter, ledger: BuyerLedger, epoch: number, id: string,
@@ -151,7 +154,7 @@ export async function availableAtSettlement(
     if (landed) snapshot.keepLanded(landed);
     const read = balances.map(({ index, value: bound, view, left, credit, paid, funded }) => {
       const pending = view.total - credit;
-      const covered = (left < bound ? left : bound) - pending;
+      const covered = (left < bound ? left : bound) - pending - view.since(paid);
       const available = left - pending;
       return { index, covered, funded, available, availableNow: () => available - view.since(paid) };
     });

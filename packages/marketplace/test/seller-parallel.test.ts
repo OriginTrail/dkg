@@ -3,8 +3,9 @@
  * Several calls of one subscription at once at the seller, against
  * MockChainAdapter's marketplace: as many run as its quotes say and the rest
  * wait their turn; together they never take more than their budget covers,
- * with slow reads and a landing in the middle of one; what a call held is
- * given back when it ends; and a nonce is claimed by one call alone.
+ * with slow reads, and balances that lack receipts landed just before; what a
+ * call held is given back when it ends; and a nonce is claimed by one call
+ * alone.
  */
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -14,12 +15,14 @@ import { ethers } from 'ethers';
 import {
   MockChainAdapter,
   SERVICE_CLASS_INFERENCE,
+  SettlementChanged,
   hashServiceRequest,
   marketplaceChainOf,
   signServiceRequest,
   type MarketplaceChainAdapter,
   type MarketplaceDomain,
   type ServiceRequest,
+  type SettlementView,
 } from '@origintrail-official/dkg-chain';
 import {
   Seller,
@@ -33,6 +36,7 @@ import {
   type ServeResponse,
 } from '../src/index.js';
 import { ServingCalls } from '../src/seller-serving.js';
+import { blocksOf } from './block.js';
 
 const SELLER = new ethers.Wallet(`0x${'22'.repeat(32)}`);
 const SESSION = new ethers.Wallet(`0x${'33'.repeat(32)}`);
@@ -284,42 +288,161 @@ describe('a budget that calls at once share', () => {
     expect([...new Set(owed)]).toEqual([MOST, COST]);
   });
 
-  it.each([
-    ['before it, so nothing past the budget is served', 10n ** 6n, 700_000n, 'BudgetExhausted'],
-    ['after it, so a call the budget covers is served', 600_000n, 600_000n, 'ok'],
-  ])('is read again when a receipt lands during the read, whether the balance is from %s', async (_what, first, most, code) => {
-    await sellWith();
-    const id = await fund(10n ** 6n);
-    // One receipt of 400,000 wei, which lands while the next call's balance is read.
-    const landing = requestFor(id, { maxUnits: 40_000n, maxValueWei: 400_000n });
-    const complete = vi.spyOn(seller.services.get(A)!.connector, 'complete')
-      .mockResolvedValueOnce({ content: 'x', promptTokens: 30_000, completionTokens: 10_000 });
-    expect(codeOf(await serve(landing))).toBe('ok');
-    complete.mockResolvedValue({ content: 'x', promptTokens: 12, completionTokens: 8 });
-    const reads = vi.spyOn(chain, 'budgetLeft')
-      .mockImplementationOnce(async () => {
-        await seller.ledger.recordLanded(null, null, [hashServiceRequest(domain, landing)]);
-        return first;
-      })
-      .mockResolvedValue(600_000n);
-    expect(codeOf(await serve(requestFor(id, { nonce: 1n, maxUnits: most / PRICE, maxValueWei: most })))).toBe(code);
-    expect(reads).toHaveBeenCalledTimes(2);
-  });
+  describe('whose receipts landed lately, which a balance may lack', () => {
+    const FUNDED = 10n ** 6n;
+    let id: string;
+    let nonce: bigint;
+    beforeEach(async () => {
+      await sellWith();
+      id = await fund(FUNDED);
+      nonce = 0n;
+    });
+    const call = (value: bigint) => requestFor(id, { nonce: nonce++, maxUnits: value / PRICE, maxValueWei: value });
+    const later = (seconds: number) => { clock += seconds * 1_000; now += seconds; };
+    /** A call served at all it may cost, whose receipt lands on the chain: the seller has recorded it unless `recorded` waits. */
+    async function land(value: bigint, over: Partial<ServiceRequest> = {}) {
+      const units = Number(value / PRICE);
+      const request = { ...call(value), ...over };
+      const { connector: backend } = seller.services.get(request.serviceId)!;
+      vi.spyOn(backend, 'complete').mockResolvedValueOnce({ content: 'x', promptTokens: units - 8, completionTokens: 8 });
+      expect(codeOf(await serve(request))).toBe('ok');
+      later(31);
+      seller.lander.landNow();
+      expect(await seller.lander.tick()).toMatchObject({ sent: [expect.anything()] });
+      return hashServiceRequest(domain, request);
+    }
+    const blockNow = () => blocksOf(chain)(id, seller.gate.identityId);
+    /** The balance by itself comes from this block from now on, an old one: its endpoint is behind. */
+    const behind = (block: SettlementView) => vi.spyOn(chain, 'budgetLeft').mockImplementation(block.budgetLeft);
+    /** Endpoints that read at one block by its number alone, or not at all, and never by its hash. */
+    function readsBy(reference: 'number' | 'nothing', block?: SettlementView) {
+      const open = chain.settlementSnapshot!.bind(chain);
+      return vi.spyOn(chain, 'settlementSnapshot').mockImplementation(async (asked) => {
+        if (asked !== reference) throw new Error('this kind of read is not supported');
+        return block ?? open(asked);
+      });
+    }
+    /** These calls at once: what each was answered, once those served have ended. */
+    async function all(...values: bigint[]): Promise<string[]> {
+      const calls = values.map((value) => serve(call(value)));
+      const timer = setInterval(() => running[0]?.end(), 1);
+      try {
+        return (await Promise.all(calls)).map(codeOf).sort();
+      } finally {
+        clearInterval(timer);
+      }
+    }
 
-  it('is read once when only receipts of other budgets land during the read: of another service, and of another buyer', async () => {
-    await sellWith();
-    const [id, other] = [await fund(10n ** 6n), await fund(10n ** 6n, OTHER_BUYER)];
-    const landings = [requestFor(id, { serviceId: B }), requestFor(other)];
-    const complete = vi.spyOn(seller.services.get(A)!.connector, 'complete').mockResolvedValue({ content: 'x', promptTokens: 12, completionTokens: 8 });
-    vi.spyOn(seller.services.get(B)!.connector, 'complete').mockImplementation(complete);
-    expect((await Promise.all(landings.map(serve))).map(codeOf)).toEqual(['ok', 'ok']);
-    const reads = vi.spyOn(chain, 'budgetLeft').mockImplementationOnce(async () => {
-      await seller.ledger.recordLanded(null, null, landings.map((request) => hashServiceRequest(domain, request)));
-      return MOST;
-    }).mockResolvedValue(0n);
-    expect(codeOf(await serve(requestFor(id, { nonce: 1n })))).toBe('ok');
-    expect(reads).toHaveBeenCalledOnce();
-    expect([seller.ledger.owed(id, 1), seller.ledger.owed(other, 0)]).toEqual([0n, 0n]);
+    it.each<[string, (before: SettlementView) => unknown]>([
+      ['has the landing', () => {}],
+      ['is as far behind', (before) => vi.spyOn(chain, 'settlementSnapshot').mockImplementation(async () => before)],
+      ['is by its number', () => readsBy('number')],
+      ['is by its number, and as far behind', (before) => readsBy('number', before)],
+      ['cannot be had', () => readsBy('nothing')],
+    ])('is not spent twice by calls at once when a read at one block %s', async (_what, endpoints) => {
+      const before = await blockNow();
+      await land(600_000n);
+      expect(seller.ledger.owed(id, 0)).toBe(0n);
+      behind(before);
+      endpoints(before);
+      // 400,000 is left, though the balance says it is all there.
+      expect(await all(300_000n, 300_000n)).toEqual(['BudgetExhausted', 'ok']);
+    });
+
+    it('covers a call for all that is left, once the balance has every receipt', async () => {
+      await land(600_000n);
+      // What another service's call owes is of a budget of its own.
+      const elsewhere = serve({ ...call(MOST), serviceId: B });
+      await until(() => running.length === 1);
+      running[0]!.end();
+      expect(codeOf(await elsewhere)).toBe('ok');
+      expect(await all(400_000n)).toEqual(['ok']);
+      expect(await all(400_000n)).toEqual(['BudgetExhausted']);
+    });
+
+    it('counts one that is recorded as landed while the balance is read, whether that is from before it or after', async () => {
+      const read = chain.budgetLeft.bind(chain);
+      const reads = vi.spyOn(chain, 'budgetLeft');
+      const landsDuring = (balance: 'before' | 'after') => reads.mockImplementationOnce(async (...args) => {
+        const before = await read(...args);
+        await land(200_000n);
+        return balance === 'before' ? before : read(...args);
+      });
+      landsDuring('before');
+      expect(await all(800_001n)).toEqual(['BudgetExhausted']);
+      landsDuring('after');
+      // Two landed by now, and 600,000 is left.
+      expect(await all(600_000n)).toEqual(['ok']);
+    });
+
+    it.each([
+      ['once when the balance that has it is read by its block\'s hash', 'hash', 'ok'],
+      ['as owed still when that is read by its block\'s number', 'number', 'BudgetExhausted'],
+    ] as const)('counts one that is on the chain but not recorded yet %s', async (_what, reference, code) => {
+      await land(300_000n);
+      const before = await blockNow();
+      let record: (() => void) | undefined;
+      const recorded = seller.ledger.recordLanded.bind(seller.ledger);
+      vi.spyOn(seller.ledger, 'recordLanded').mockImplementation(async (batchId, ...rest) => {
+        if (batchId) await new Promise<void>((resolve) => { record = resolve; });
+        await recorded(batchId, ...rest);
+      });
+      const landing = land(300_000n);
+      await until(() => record !== undefined);
+      expect([await chain.budgetLeft(id, 0), seller.ledger.owed(id, 0)]).toEqual([400_000n, 300_000n]);
+      behind(before);
+      if (reference === 'number') readsBy('number');
+      expect(await all(400_000n)).toEqual([code]);
+      record!();
+      await landing;
+    });
+
+    /** How often a balance was read by itself since, and how often one block was. */
+    function counted(): () => number[] {
+      const reads = [vi.spyOn(chain, 'budgetLeft'), vi.spyOn(chain, 'settlementSnapshot')];
+      for (const read of reads) read.mockClear();
+      return () => reads.map((read) => read.mock.calls.length);
+    }
+
+    it('is read once for a call that fits whether the balance has them or not, and at one block for one that may not', async () => {
+      await land(200_000n);
+      const reads = counted();
+      // 800,000 is left, and may be 600,000 for all that a balance by itself says.
+      expect(await all(300_000n, 300_000n)).toEqual(['ok', 'ok']);
+      expect(reads()).toEqual([2, 0]);
+      expect(seller.ledger.owed(id, 0)).toBe(2n * COST);
+      expect(await all(600_000n - 2n * COST + PRICE)).toEqual(['ok']);
+      expect(reads()).toEqual([3, 1]);
+    });
+
+    it('is read once when they are of other budgets: of another service, and of another buyer', async () => {
+      const other = await fund(FUNDED, OTHER_BUYER);
+      await land(200_000n, { serviceId: B });
+      await land(200_000n, { subscriptionId: other });
+      const reads = counted();
+      expect(await all(FUNDED)).toEqual(['ok']);
+      expect(reads()).toEqual([1, 0]);
+    });
+
+    it('is read once again ten minutes after they landed', async () => {
+      await land(200_000n);
+      const reads = counted();
+      later(10 * 60 - 1);
+      expect(await all(800_000n)).toEqual(['ok']);
+      expect(reads()).toEqual([1, 1]);
+      later(1);
+      expect(await all(800_000n - COST)).toEqual(['ok']);
+      expect(reads()).toEqual([2, 1]);
+    });
+
+    it('is not known when the read at one block fails: the call is not served, and holds nothing', async () => {
+      await land(600_000n);
+      const broken = vi.spyOn(chain, 'settlementSnapshot').mockRejectedValue(new SettlementChanged('another block'));
+      expect(await all(400_000n)).toEqual(['Unavailable']);
+      expect(seller.ledger.owed(id, 0)).toBe(0n);
+      broken.mockRestore();
+      expect(await all(400_000n)).toEqual(['ok']);
+    });
   });
 });
 

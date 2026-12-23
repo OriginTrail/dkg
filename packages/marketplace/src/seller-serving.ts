@@ -12,11 +12,14 @@
  *   and the call's own hold are one step of the ledger's, so two calls never
  *   count on the same money. The hold goes once the ledger counts the call's
  *   receipt instead, or the call gave nothing to sign.
- * - **A landing meanwhile.** Receipts of the budget recorded as landed while the
- *   chain is read leave the ledger's count, and the balance read may not have
- *   them. It is read again.
+ * - **A landing just before.** The ledger stops counting a receipt once it is
+ *   recorded as landed, and a balance read then may still lack it: the read
+ *   began before, or its endpoint is behind. Where the budget would not cover a
+ *   call if the balance lacked those that landed lately, it is read again at one
+ *   block, with which receipts it has there, and the others count.
  */
-import type { MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
+import { readAtSettlement, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
+import { usedCalls } from './gateway-settlement.js';
 import type { SellerLedger } from './ledger.js';
 import { DEFAULT_PARALLEL_CALLS, Places, shareOf, type PlaceAsk } from './places.js';
 
@@ -41,7 +44,7 @@ export class ServingCalls {
 
   /** @param set the setting `marketplace.seller.parallelCalls`, when the operator made it */
   constructor(
-    private readonly chain: Pick<MarketplaceChainAdapter, 'budgetLeft'>,
+    private readonly chain: MarketplaceChainAdapter,
     private readonly ledger: SellerLedger,
     private readonly set?: number,
   ) {}
@@ -74,10 +77,17 @@ export class ServingCalls {
 
   /** Hold the most the call may cost of its budget: `true`, or `false`, holding nothing, when too little is left. */
   private async hold(call: ServingCall): Promise<boolean> {
-    for (;;) {
-      const landings = this.ledger.landingsOf(call.subscriptionId, call.budgetIndex);
-      const held = this.ledger.hold(call, await this.chain.budgetLeft(call.subscriptionId, call.budgetIndex), landings);
-      if (held !== 'stale') return held === 'held';
-    }
+    const { subscriptionId, budgetIndex } = call;
+    const held = this.ledger.hold(call, await this.chain.budgetLeft(subscriptionId, budgetIndex));
+    if (held !== 'unsure') return held === 'held';
+    const receipts = this.ledger.receiptsOf(subscriptionId, budgetIndex)
+      .map(({ call: r, state }) => ({ ...r, callId: r.requestDigest, seller: r.request.seller, landed: state === 'landed' }));
+    const { left, used } = await readAtSettlement(this.chain, async ({ reader, evidence }) => ({
+      left: await reader.budgetLeft(subscriptionId, budgetIndex),
+      // Those whose nonces are used at the balance's block. As at a buyer (gateway-settlement.ts), a read by the block's
+      // number shows that only of receipts recorded as landed, and a live read of none.
+      used: evidence === 'live' ? new Set<string>() : await usedCalls(reader, receipts.filter((r) => evidence === 'anchored' || r.landed)),
+    }));
+    return this.ledger.hold(call, left, used) === 'held';
   }
 }
