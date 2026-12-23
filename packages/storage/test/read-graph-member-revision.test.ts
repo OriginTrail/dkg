@@ -1,28 +1,35 @@
 // SPDX-License-Identifier: Apache-2.0
-import { readGraphIri, readGraphStateGraphIri, type ReadGraphKey } from '@origintrail-official/dkg-core';
+import { readGraphIri, readGraphStateGraphIri } from '@origintrail-official/dkg-core';
 import fc from 'fast-check';
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { propertyOptions } from '../../../scripts/testing/property-options.js';
 import { createSparqlTermPolicy } from '../src/adapters/sparql-term-policy.js';
+import { BlazegraphNamespaceManager, blazegraphNamespaceApiUrlFromSparqlEndpoint } from '../src/blazegraph-namespace-manager.js';
 import { BlazegraphStore, OxigraphStore, OxigraphWorkerStore, type TripleStore } from '../src/index.js';
 import { spliceReadGraphPlan } from '../src/read-graph/adapter-contract.js';
 import { memberRevisionChange } from '../src/read-graph/member-revision.js';
-import { matchesGraphNameTest, namesGraph, readGraphMembership, workingMemoryIdentityRule } from '../src/read-graph/membership.js';
+import { matchesGraphNameTest, readGraphMembership, workingMemoryIdentityRule } from '../src/read-graph/membership.js';
 import { READ_GRAPH_STATE_PREDICATES, readGraphStateRowQuery, parseReadGraphStateRows, readGraphStateCompareAndSet } from '../src/read-graph/state.js';
 import type { ReadGraphTarget } from '../src/read-graph/statements.js';
 import { readGraphWriteChange, type ReadGraphWrite } from '../src/read-graph/write-plan.js';
+import { blazegraphIndexLookups } from './helpers/blazegraph-index-lookups.js';
 import { AGENT, layerFixture, layeredStore, q, readyRow, expectLayerUnions } from './helpers/read-graph-layer-conformance.js';
 
 const endpoint = process.env.BLAZEGRAPH_TEST_URL;
 if (process.env.DKG_REQUIRE_BLAZEGRAPH === '1' && !endpoint) throw new Error('Blazegraph endpoint required');
-it.each(['embedded', 'worker', ...(endpoint ? ['blazegraph'] : [])])('changes all affected revision stamps only at presence boundaries on %s', async backend => {
+const backends = ['embedded', 'worker', ...(endpoint ? ['blazegraph'] : [])];
+it.each(backends.flatMap(backend => [[backend, 'the graph of one asset'], [backend, 'a shared-memory bucket']] as const))(
+  'changes all affected revision stamps only at presence boundaries on %s for %s', async (backend, member) => {
   const adapter = backend === 'blazegraph' ? new BlazegraphStore(endpoint!) : backend === 'worker' ? new OxigraphWorkerStore() : new OxigraphStore();
   const fixture = layerFixture(`member-revision-${randomUUID()}`);
   const { layer, store } = await layeredStore(adapter, { backend: 'oxigraph' }, fixture, true);
-  const graph = `${fixture.root}/code/_verifiable_memory/${AGENT}/99`;
-  const other = `${fixture.root}/code/_verifiable_memory/${AGENT}/100`;
-  const affected = [fixture.readGraphs.wholeVm, fixture.readGraphs.codeVm];
+  const { wholeVm, codeVm, wholeSwm } = fixture.readGraphs;
+  const bucket = member === 'a shared-memory bucket';
+  const layerRoot = `${fixture.root}/code/${bucket ? '_shared_memory' : '_verifiable_memory'}`;
+  const graph = bucket ? layerRoot : `${layerRoot}/${AGENT}/99`;
+  const other = `${layerRoot}/${AGENT}/100`;
+  const [affected, unaffected] = bucket ? [[wholeSwm], [wholeVm, codeVm]] : [[wholeVm, codeVm], [wholeSwm]];
   const revision = async (readGraph: string) => {
     const result = await adapter.query(readGraphStateRowQuery(readGraph));
     expect(result.type).toBe('bindings');
@@ -37,7 +44,7 @@ it.each(['embedded', 'worker', ...(endpoint ? ['blazegraph'] : [])])('changes al
       expect(current).toHaveLength(1);
       previous.set(readGraph, current);
     }
-    expect((await revision(fixture.readGraphs.wholeSwm)).memberRevision).toEqual(['initial']);
+    for (const readGraph of unaffected) expect((await revision(readGraph)).memberRevision).toEqual(['initial']);
     const markers = await adapter.query('ASK { GRAPH ?g { ?s ?p ?o } FILTER(STRSTARTS(STR(?p), "urn:dkg:member-presence:")) }');
     expect(markers).toEqual({ type: 'boolean', value: false });
     await expectLayerUnions(adapter, layer, fixture, `revision changed: ${changed}`);
@@ -72,42 +79,38 @@ it.each(['embedded', 'worker', ...(endpoint ? ['blazegraph'] : [])])('changes al
 }, 60_000);
 
 /**
- * The read graphs of one context graph, with the membership the store gives them, and members of its whole VM read graph:
- * every kind of graph that assets share, and graphs of one asset each. Two child context graphs have the names of a
- * sub-graph's root and of a per-chain-id graph.
+ * The read graphs of one context graph with a sub-graph, under the membership that the store gives them. For each: the members
+ * that many assets share, members of one asset each, and names that are no members. Two child context graphs have the names
+ * of a sub-graph's root and of a per-chain-id graph.
  */
 function revisionFixture() {
   const fixture = layerFixture(`member-check-${randomUUID()}`);
   const { root, contextGraphId } = fixture;
   const registry = { contextGraphId, subGraphNames: ['code', 'kid'], childContextGraphRoots: [`${root}/kid`, `${root}/context/8`] };
   const identity = workingMemoryIdentityRule({ defaultAgentAddress: AGENT });
-  const target = (key: ReadGraphKey): ReadGraphTarget => ({ readGraph: readGraphIri(key), membership: readGraphMembership(key, registry, identity) });
-  const [checked, wholeSwm, reference, agentWm] = fixture.keys.map(target) as [ReadGraphTarget, ReadGraphTarget, ReadGraphTarget, ReadGraphTarget];
-  const shared = [root, `${root}/code`, `${root}/context/7`, `${root}/_verifiable_memory/7`] as const;
-  const assets = Array.from({ length: 8 }, (_, i) => `${root}/_verifiable_memory/${AGENT}/${i}`);
-  return { root, state: readGraphStateGraphIri(contextGraphId), shared, assets, members: [...shared, ...assets], checked, reference, wholeSwm, agentWm };
+  const [wholeVm, wholeSwm, codeVm, agentWm] = fixture.keys.map((key): ReadGraphTarget =>
+    ({ readGraph: readGraphIri(key), membership: readGraphMembership(key, registry, identity) })) as [ReadGraphTarget, ReadGraphTarget, ReadGraphTarget, ReadGraphTarget];
+  const assets = (folder: string) => Array.from({ length: 8 }, (_, i) => `${folder}/${AGENT}/${i}`);
+  const vm = {
+    target: wholeVm,
+    shared: [root, `${root}/code`, `${root}/context/7`, `${root}/_verifiable_memory/7`, `${root}/code/_verifiable_memory/7`],
+    assets: assets(`${root}/_verifiable_memory`),
+    others: [`${root}/kid`, `${root}/context/8`, `${root}/context/7/_meta`, `${root}/_verifiable_memory/staging`, `${root}/_shared_memory`],
+  };
+  const layouts = [
+    vm,
+    { target: codeVm, shared: [`${root}/code`, `${root}/code/_verifiable_memory/7`], assets: assets(`${root}/code/_verifiable_memory`), others: [root, `${root}/context/7`] },
+    { target: wholeSwm, shared: [`${root}/_shared_memory`, `${root}/code/_shared_memory`],
+      assets: [...assets(`${root}/_shared_memory`), ...assets(`${root}/code/_shared_memory`)], others: [root, `${root}/kid/_shared_memory`, `${root}/_shared_memory/staging`] },
+    { target: agentWm, shared: [], assets: [`${root}/_working_memory/${AGENT}/1`, `${root}/assertion/${AGENT}/name`, `${root}/code/assertion/${AGENT}/name`],
+      others: [root, `${root}/_working_memory`] },
+  ];
+  return { ...vm, root, state: readGraphStateGraphIri(contextGraphId), readGraph: wholeVm.readGraph, members: [...vm.shared, ...vm.assets], layouts };
 }
-/** The number of members in a {@link revisionFixture}. */
-const POOL = 12;
 type RevisionFixture = ReturnType<typeof revisionFixture>;
 
-/** What the presence check must decide: the form with an `EXISTS` over each member, which reads the member whole on Blazegraph. */
-function referenceRevisionChange({ readGraph }: ReadGraphTarget, state: string, members: readonly string[]): { before: string[]; after: string[] } {
-  const row = (predicate: string, object: string) => `GRAPH <${state}> { <${readGraph}> <${predicate}> ${object} }`;
-  const revision = READ_GRAPH_STATE_PREDICATES.memberRevision;
-  const remembered = row(`urn:dkg:member-presence:${randomUUID()}`, '?member');
-  const values = `VALUES ?member { ${members.map((graph) => `<${graph}>`).join(' ')} }`;
-  const present = 'GRAPH ?member { ?memberSubject ?memberPredicate ?memberObject }';
-  return {
-    before: [`INSERT { ${remembered} } WHERE { ${values} FILTER EXISTS { ${present} } }`],
-    after: [`DELETE { ${row(revision, '?old')} } INSERT { ${row(revision, `"${randomUUID()}"`)} } WHERE { ${row(revision, '?old')} ${values}
-      BIND(EXISTS { ${present} } AS ?presentAfter) BIND(EXISTS { ${remembered} } AS ?presentBefore) FILTER(?presentAfter != ?presentBefore) }`,
-    `DELETE WHERE { ${remembered} }`],
-  };
-}
-
-/** One request with a write and the revision operations of both read graphs. Returns whether each revision changed, and whether a member's presence did. */
-async function writeWithRevisions(store: TripleStore, { state, members, checked, reference }: RevisionFixture, touched: readonly string[], operations: readonly string[]) {
+/** One request with a write and its revision operations. Returns whether the revision changed, and whether a member was filled or emptied. */
+async function writeWithRevision(store: TripleStore, { state, members, readGraph }: RevisionFixture, touched: readonly string[], operations: readonly string[]) {
   const look = async () => {
     const rows = await store.query(`SELECT ?s ?p ?o WHERE { GRAPH <${state}> { ?s ?p ?o } }`);
     if (rows.type !== 'bindings') throw new Error('expected bindings');
@@ -116,16 +119,15 @@ async function writeWithRevisions(store: TripleStore, { state, members, checked,
       const answer = await store.query(`ASK { GRAPH <${graph}> { ?s ?p ?o } }`);
       return answer.type === 'boolean' && answer.value;
     }));
-    // One stamp for each read graph, and no marker left.
-    expect(rows.bindings.map((row) => row.p)).toEqual(Array(2).fill(READ_GRAPH_STATE_PREDICATES.memberRevision));
-    const revision = (target: ReadGraphTarget) => rows.bindings.find((row) => row.s === target.readGraph)!.o;
-    return { checked: revision(checked), reference: revision(reference), held: held.join() };
+    // One stamp, and no marker left.
+    expect(rows.bindings.map(({ s, p }) => [s, p])).toEqual([[readGraph, READ_GRAPH_STATE_PREDICATES.memberRevision]]);
+    return { revision: rows.bindings[0]!.o, held: held.join() };
   };
-  const [ours, theirs] = [memberRevisionChange(checked, touched), referenceRevisionChange(reference, state, touched)];
-  const before = await look();
-  await store.update!(spliceReadGraphPlan({ readGraphs: [], before: [...ours.before, ...theirs.before], after: [...ours.after, ...theirs.after] }, operations));
-  const after = await look();
-  return { checked: before.checked !== after.checked, reference: before.reference !== after.reference, presence: before.held !== after.held };
+  const { before, after } = memberRevisionChange(readGraph, touched);
+  const old = await look();
+  await store.update!(spliceReadGraphPlan({ readGraphs: [], before, after }, operations));
+  const now = await look();
+  return { revision: old.revision !== now.revision, presence: old.held !== now.held };
 }
 
 describe.each(['oxigraph', ...(endpoint ? ['blazegraph'] : [])])('member presence check on %s', (backend) => {
@@ -133,8 +135,7 @@ describe.each(['oxigraph', ...(endpoint ? ['blazegraph'] : [])])('member presenc
     const store = backend === 'blazegraph' ? new BlazegraphStore(endpoint!) : new OxigraphStore();
     const fixture = revisionFixture();
     try {
-      await store.update!(`INSERT DATA { GRAPH <${fixture.state}> { ${[fixture.checked, fixture.reference]
-        .map(({ readGraph }) => `<${readGraph}> <${READ_GRAPH_STATE_PREDICATES.memberRevision}> "initial" .`).join(' ')} } }`);
+      await store.update!(`INSERT DATA { GRAPH <${fixture.state}> { <${fixture.readGraph}> <${READ_GRAPH_STATE_PREDICATES.memberRevision}> "initial" } }`);
       await run(store, fixture);
     } finally {
       await store.update!([fixture.state, ...fixture.members].map((graph) => `DROP SILENT GRAPH <${graph}>`).join(' ;\n'));
@@ -177,12 +178,13 @@ describe.each(['oxigraph', ...(endpoint ? ['blazegraph'] : [])])('member presenc
       ['empties many members', all, all.map(drop), true],
     ];
     for (const [name, touched, operations, changes] of steps) {
-      expect(await writeWithRevisions(store, fixture, touched, operations), name).toEqual({ checked: changes, reference: changes, presence: changes });
+      expect(await writeWithRevision(store, fixture, touched, operations), name).toEqual({ revision: changes, presence: changes });
     }
   }), 60_000);
 
-  it('decides as an EXISTS over each member does, for generated writes', async () => {
-    const graph = fc.nat({ max: POOL - 1 });
+  it('changes the revision exactly when a member is filled or emptied, for generated writes', async () => {
+    const pool = revisionFixture().members.length;
+    const graph = fc.nat({ max: pool - 1 });
     const value = fc.constantFrom('a', 'b');
     const operation = fc.oneof(
       fc.tuple(graph, value).map(([i, v]) => ({ graphs: [i], text: ([g]: string[]) => [insert(g!, v)] })),
@@ -191,97 +193,130 @@ describe.each(['oxigraph', ...(endpoint ? ['blazegraph'] : [])])('member presenc
       graph.map((i) => ({ graphs: [i], text: ([g]: string[]) => [`DELETE WHERE { GRAPH <${g}> { ?s <urn:p> ?o } }`] })),
       graph.map((i) => ({ graphs: [i], text: ([g]: string[]) => [drop(g!)] })),
       fc.tuple(graph, value).map(([i, v]) => ({ graphs: [i], text: ([g]: string[]) => [drop(g!), insert(g!, v)] })),
-      fc.tuple(fc.uniqueArray(graph, { minLength: 2, maxLength: POOL }), value).map(([graphs, v]) => ({
+      fc.tuple(fc.uniqueArray(graph, { minLength: 2, maxLength: pool }), value).map(([graphs, v]) => ({
         graphs, text: (names: string[]) => [`INSERT DATA { ${names.map((g) => triple(g, v)).join(' ')} }`] })),
     );
     // A write may declare members that it leaves as they are.
-    const write = fc.record({ operations: fc.array(operation, { minLength: 1, maxLength: 4 }), declared: fc.uniqueArray(graph, { maxLength: POOL }) });
+    const write = fc.record({ operations: fc.array(operation, { minLength: 1, maxLength: 4 }), declared: fc.uniqueArray(graph, { maxLength: pool }) });
     const runs = backend === 'blazegraph' ? 8 : Math.min(propertyOptions().numRuns, 60);
     await fc.assert(fc.asyncProperty(fc.array(write, { minLength: 1, maxLength: 6 }), (writes) => withStore(async (store, fixture) => {
       const name = (i: number) => fixture.members[i]!;
       for (const { operations, declared } of writes) {
         const touched = [...new Set([...operations.flatMap((one) => one.graphs), ...declared])].map(name);
-        const { checked, reference, presence } = await writeWithRevisions(store, fixture, touched, operations.flatMap((one) => one.text(one.graphs.map(name))));
-        expect({ checked, reference }).toEqual({ checked: presence, reference: presence });
+        const { revision, presence } = await writeWithRevision(store, fixture, touched, operations.flatMap((one) => one.text(one.graphs.map(name))));
+        expect(revision).toBe(presence);
       }
     })), { ...propertyOptions(), numRuns: runs });
   }, 300_000);
 });
 
-it('knows the graphs that many assets share by the names the membership gives them', () => {
-  const { root, shared, assets, checked, wholeSwm, agentWm } = revisionFixture();
-  const cases: readonly (readonly [target: ReadGraphTarget, shared: readonly string[], assets: readonly string[], others: readonly string[]])[] = [
-    [checked, [...shared, `${root}/code/_verifiable_memory/7`], [...assets, `${root}/code/_verifiable_memory/${AGENT}/1`],
-      // The roots of child context graphs, and graphs that the view route leaves out.
-      [`${root}/kid`, `${root}/context/8`, `${root}/context/7/_meta`, `${root}/_verifiable_memory/staging`, `${root}/_shared_memory`]],
-    [wholeSwm, [`${root}/_shared_memory`, `${root}/code/_shared_memory`], [`${root}/_shared_memory/${AGENT}/1`, `${root}/code/_shared_memory/${AGENT}/1`],
-      [root, `${root}/kid/_shared_memory`, `${root}/_shared_memory/staging`]],
-    [agentWm, [], [`${root}/_working_memory/${AGENT}/1`, `${root}/assertion/${AGENT}/name`], [root, `${root}/_working_memory`]],
-  ];
-  for (const [{ membership }, sharedNames, assetNames, otherNames] of cases) {
-    const look = (graph: string) => ({ graph, member: matchesGraphNameTest(membership, graph), shared: namesGraph(membership, graph) });
-    for (const graph of sharedNames) expect(look(graph)).toEqual({ graph, member: true, shared: true });
-    for (const graph of assetNames) expect(look(graph)).toEqual({ graph, member: true, shared: false });
-    for (const graph of otherNames) expect(look(graph)).toEqual({ graph, member: false, shared: false });
+it('takes its members from the membership that the store gives a read graph, which holds no child context graph', () => {
+  for (const { target: { membership }, shared, assets, others } of revisionFixture().layouts) {
+    expect([...shared, ...assets].filter((graph) => !matchesGraphNameTest(membership, graph))).toEqual([]);
+    expect(others.filter((graph) => matchesGraphNameTest(membership, graph))).toEqual([]);
   }
 });
 
-it('reads a graph that many assets share only up to its first triple to decide whether it is empty', () => {
-  const { root, shared, assets, checked, wholeSwm } = revisionFixture();
+it('asks before and after a write whether each member holds a triple, and reads a graph that many assets share only up to its first', () => {
   const render = createSparqlTermPolicy('reject').renderer({ adapter: 'blazegraph', operation: 'insert' }, () => {});
-  const alone = /\{ SELECT \((<[^<>]+>) AS \?member\) WHERE \{ GRAPH \1 \{ \?\w+ \?\w+ \?\w+ \} \} LIMIT 1 \}/g;
-  /** The members that a write's operations still read whole, once the reads that a `LIMIT 1` of their own ends are taken out. */
-  const readWhole = (write: ReadGraphWrite, target: ReadGraphTarget, members: readonly string[]) => {
+  const bounded = /\{ SELECT \(<([^<>]+)> AS \?member\) WHERE \{ GRAPH <\1> \{ \?\w+ \?\w+ \?\w+ \} \} LIMIT 1 \}/g;
+  /** The members that a write's operations read, before the write and after it: up to a first triple, and whole. */
+  const reads = (write: ReadGraphWrite, target: ReadGraphTarget, members: readonly string[]) => {
     const { before, after } = readGraphWriteChange(write, target, new Set(members), render);
-    const rest = [...before, ...after].join('\n').replace(alone, '');
-    const reads = [...rest.matchAll(/GRAPH (?:<([^<>]+)>|\?member) \{ \?\w+ \?\w+ \?\w+ \}/g)].filter(([, graph]) => graph === undefined || members.includes(graph));
-    const together = [...rest.matchAll(/VALUES \?member \{ ([^}]*) \}/g)].map(([, graphs]) => graphs!.split(' ').map((graph) => graph.slice(1, -1)));
-    return { reads: reads.length, together };
+    return [before, after].map((operations) => {
+      const text = operations.join('\n');
+      const rest = text.replace(bounded, '');
+      const together = /VALUES \?member \{ ([^}]*) \}/.exec(rest)?.[1]!.split(' ').map((graph) => graph.slice(1, -1)) ?? ['a member without a name'];
+      const whole = [...rest.matchAll(/GRAPH (?:<([^<>]+)>|\?member) \{ \?\w+ \?\w+ \?\w+ \}/g)].flatMap(([, graph]) => graph ?? together);
+      // A delete's own statement names the read graph, which it retracts from.
+      return { first: [...text.matchAll(bounded)].map(([, graph]) => graph).sort(), whole: whole.filter((graph) => graph !== target.readGraph).sort() };
+    });
   };
+  const each = (first: readonly string[], whole: readonly string[]) => Array(2).fill({ first: [...first].sort(), whole: [...whole].sort() });
   const quads = (graphs: readonly string[]) => graphs.map((graph) => q('urn:s', '"o"', graph));
-  const none = { reads: 0, together: [] };
-  for (const [target, sharedNames, assetNames] of [
-    [checked, shared, assets],
-    [wholeSwm, [`${root}/_shared_memory`, `${root}/code/_shared_memory`], assets.map((graph) => graph.replace('/_verifiable_memory/', '/_shared_memory/'))],
-  ] as const) {
+  for (const { target, shared, assets } of revisionFixture().layouts) {
+    const insert = (graphs: readonly string[]) => reads({ kind: 'insert', quads: quads(graphs) }, target, graphs);
     // A write's only member is read alone, whatever it holds.
-    for (const graph of [...sharedNames, assetNames[0]!]) {
+    for (const graph of [...shared, assets[0]!]) {
       for (const write of [
         { kind: 'insert', quads: quads([graph]) }, { kind: 'delete', quads: quads([graph]) },
         { kind: 'delete-matching', graph, pattern: { subject: 'urn:s' } }, { kind: 'replace-subject', graph, subject: 'urn:s' },
-      ] satisfies ReadGraphWrite[]) expect(readWhole(write, target, [graph]), `${write.kind} ${graph}`).toEqual(none);
+      ] satisfies ReadGraphWrite[]) expect(reads(write, target, [graph]), `${write.kind} ${graph}`).toEqual(each([graph], []));
     }
-    expect(readWhole({ kind: 'insert', quads: quads(sharedNames) }, target, sharedNames)).toEqual(none);
-    // Two graphs of one asset each are read together, without a sub-select for each.
-    const pair = assetNames.slice(0, 2);
-    expect(readWhole({ kind: 'insert', quads: quads(pair) }, target, pair)).toEqual({ reads: 2, together: [pair, pair] });
-    // A shared graph is read alone among other members too: only graphs of one asset are read together, before the write and after it.
-    for (const names of [assetNames.slice(0, 2), assetNames]) {
-      for (const members of [[...sharedNames, ...names], [...names, ...sharedNames]]) {
-        expect(readWhole({ kind: 'insert', quads: quads(members) }, target, members)).toEqual({ reads: 2, together: [names, names] });
-      }
+    expect(insert(shared)).toEqual(each(shared, []));
+    // The graphs of one asset each are read together, without a sub-select for each; a shared graph is read alone among them too.
+    for (const names of [assets.slice(0, 2), assets]) {
+      expect(insert(names)).toEqual(each([], names));
+      expect(insert([...shared, ...names])).toEqual(each(shared, names));
+      expect(insert([...names, ...shared])).toEqual(each(shared, names));
     }
   }
 });
 
-it('reads at most 16 shared graphs of one write on their own, the root graph among them', () => {
-  const { root, checked } = revisionFixture();
+it('reads at most 16 shared graphs of one write on their own, the root graphs among them', () => {
+  const { root, readGraph } = revisionFixture();
   const verified = Array.from({ length: 40 }, (_, i) => `${root}/_verifiable_memory/${i + 100}`);
-  const { before: [before] } = memberRevisionChange(checked, [...verified, root]);
+  const members = [...verified, `${root}/code`, root];
+  const { before: [before] } = memberRevisionChange(readGraph, members);
   const alone = [...before!.matchAll(/SELECT \(<([^<>]+)> AS \?member\)/g)].map(([, graph]) => graph);
   const together = /VALUES \?member \{ ([^}]*) \}/.exec(before!)![1]!.split(' ').map((graph) => graph.slice(1, -1));
   expect(alone).toHaveLength(16);
-  expect(alone).toContain(root);
-  expect([...alone, ...together].sort()).toEqual([...verified, root].sort());
+  expect(alone).toEqual(expect.arrayContaining([root, `${root}/code`]));
+  expect([...alone, ...together].sort()).toEqual([...members].sort());
 });
 
 it('names a member once when the write names it twice', () => {
-  const { assets, checked } = revisionFixture();
+  const { assets, readGraph } = revisionFixture();
   const [first, second] = assets as [string, string];
   const plan = (touched: readonly string[]) => {
-    const { before, after } = memberRevisionChange(checked, touched);
+    const { before, after } = memberRevisionChange(readGraph, touched);
     return [...before, ...after].join('\n').replace(/[0-9a-f]{8}-[0-9a-f-]{27}/g, 'id');
   };
   expect(plan([first, first])).toBe(plan([first]));
   expect(plan([first, second, first])).toBe(plan([first, second]));
 });
+
+// The checks above see which requests are sent. This one sees what Blazegraph reads for them, through the store's own insert.
+it.each(endpoint ? [endpoint] : [])('does not go through a root graph of 100,000 triples to write to it on blazegraph', async (server) => {
+  const manager = new BlazegraphNamespaceManager({ namespaceApiUrl: blazegraphNamespaceApiUrlFromSparqlEndpoint(server) });
+  const handles = await manager.acquireMany([`member-revision-${randomUUID()}`]);
+  const url = handles[0]!.sparqlUrl;
+  const adapter = new BlazegraphStore(url, { timeout: 60_000 });
+  try {
+    const fixture = layerFixture('sizes');
+    const { root, readGraphs: { wholeVm } } = fixture;
+    const { store } = await layeredStore(adapter, { backend: 'blazegraph', options: { url } }, fixture, true);
+    const assets = fixture.graphs.slice(1, 3);
+    const lookups = async (write: () => Promise<unknown>) => {
+      const before = await blazegraphIndexLookups(url);
+      await write();
+      return await blazegraphIndexLookups(url) - before;
+    };
+    let writes = 0;
+    const insert = (graphs: readonly string[]) => lookups(() => store.insert(graphs.map((graph) => q(`urn:write:${writes += 1}`, '"new"', graph))));
+    const measure = async () => ({
+      alone: await insert([root]),
+      amongAssets: await insert([root, ...assets]),
+      // What it costs to go through the whole graph once, as Blazegraph does for this form.
+      whole: await lookups(() => adapter.update!(`INSERT { GRAPH <urn:out> { <urn:s> <urn:p> ?g } } WHERE { VALUES ?g { <${root}> } FILTER EXISTS { GRAPH ?g { ?s ?p ?o } } }`)),
+    });
+    const small = await measure();
+    await adapter.insert(Array.from({ length: 100_000 }, (_, i) => q(`urn:size:${i}`, `"${i}"`, root)));
+    const large = await measure();
+    const whole = large.whole - small.whole;
+    expect(whole).toBeGreaterThan(2_000);
+    expect(large.alone - small.alone).toBeLessThan(whole / 3);
+    expect(large.amongAssets - small.amongAssets).toBeLessThan(whole / 3);
+    // None of these writes filled or emptied a member. One that fills a member beside the large graph changes the revision.
+    const revision = async () => {
+      const result = await adapter.query(readGraphStateRowQuery(wholeVm));
+      return parseReadGraphStateRows(result.type === 'bindings' ? result.bindings : []).rows[0]!.memberRevision;
+    };
+    expect(await revision()).toEqual(['initial']);
+    await insert([root, `${root}/_verifiable_memory/7`]);
+    expect(await revision()).not.toEqual(['initial']);
+  } finally {
+    await adapter.close();
+    await manager.disposeAll(handles);
+  }
+}, 120_000);
