@@ -159,8 +159,18 @@ export type LocalSwmSenderKeyReceiveState = {
   nextMessageIndex: number;
   senderSigningPublicKey: Uint8Array;
   createdAtMs: number;
+  /** The newest skipped messages, one key each. Saved with the state. */
   skippedChainKeys: Map<number, Uint8Array>;
+  /**
+   * The messages of gaps too long for `skippedChainKeys` that were not opened
+   * yet, oldest first. In memory only: after a restart those without a saved
+   * key are refused as replays.
+   */
+  skippedRuns?: readonly SwmSenderKeySkippedRun[];
 };
+
+/** Unopened messages `from` to `until` (exclusive), and the chain key of the first. */
+export type SwmSenderKeySkippedRun = { from: number; until: number; chainKey: Uint8Array };
 
 /**
  * A SWM sender-key package that landed in the "no advertised peerId"

@@ -107,7 +107,6 @@ export {
   encryptSwmSenderKeyPackage,
   decryptSwmSenderKeyPackage,
   encryptSwmSenderKeyMessage,
-  verifySwmSenderKeyMessage,
   decryptSwmSenderKeyMessage,
   ratchetSwmSenderChainKey,
   assertSupportedSwmSenderKeyPackage,

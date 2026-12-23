@@ -98,7 +98,12 @@ export interface EncryptSwmSenderKeyMessageInput {
 }
 
 export interface DecryptSwmSenderKeyMessageInput {
-  chainKey: Uint8Array;
+  /**
+   * The message's chain key, or how to derive it. A function is called only
+   * after the epoch's sender is known to have signed the message, index
+   * included, so nobody else can cause the work of deriving a key.
+   */
+  chainKey: Uint8Array | (() => Uint8Array);
   message: SwmSenderKeyMessageMsg;
   senderSigningPublicKey: Uint8Array;
 }
@@ -315,15 +320,11 @@ export async function encryptSwmSenderKeyMessage(
   };
 }
 
-/**
- * Check that the epoch's sender signed this message, index included. Needs no
- * chain key, so a recipient can do it before it ratchets to the message.
- * Returns the authenticated metadata bytes.
- */
-export async function verifySwmSenderKeyMessage(
-  input: Pick<DecryptSwmSenderKeyMessageInput, 'message' | 'senderSigningPublicKey'>,
-): Promise<Uint8Array> {
+export async function decryptSwmSenderKeyMessage(
+  input: DecryptSwmSenderKeyMessageInput,
+): Promise<SwmSenderKeyMessageCryptResult & { plaintext: Uint8Array }> {
   assertSupportedSwmSenderKeyMessage(input.message);
+
   const aad = computeSwmSenderKeyMessageAAD(input.message);
   const aadHash = sha256Bytes(aad);
   if (!equalBytes(aadHash, input.message.aadHash)) {
@@ -338,16 +339,10 @@ export async function verifySwmSenderKeyMessage(
   if (!signatureOk) {
     throw new Error('Invalid Sender Key epoch signature');
   }
-  return aad;
-}
 
-export async function decryptSwmSenderKeyMessage(
-  input: DecryptSwmSenderKeyMessageInput,
-): Promise<SwmSenderKeyMessageCryptResult & { plaintext: Uint8Array }> {
-  assertChainKey(input.chainKey);
-  assertSupportedSwmSenderKeyMessage(input.message);
-
-  const expectedNonce = deriveMessageNonce(input.chainKey, {
+  const chainKey = typeof input.chainKey === 'function' ? input.chainKey() : input.chainKey;
+  assertChainKey(chainKey);
+  const expectedNonce = deriveMessageNonce(chainKey, {
     contextGraphId: input.message.contextGraphId,
     subGraphName: input.message.subGraphName,
     senderAgentAddress: input.message.senderAgentAddress,
@@ -359,13 +354,12 @@ export async function decryptSwmSenderKeyMessage(
     throw new Error('Sender Key message nonce does not match ratchet state');
   }
 
-  const aad = await verifySwmSenderKeyMessage(input);
-  const payloadKey = derivePayloadKey(input.chainKey, aad);
+  const payloadKey = derivePayloadKey(chainKey, aad);
   const plaintext = await aesGcmDecrypt(payloadKey, input.message.ciphertext, input.message.nonce, aad);
   return {
     message: input.message,
     plaintext,
-    nextChainKey: ratchetSwmSenderChainKey(input.chainKey),
+    nextChainKey: ratchetSwmSenderChainKey(chainKey),
   };
 }
 

@@ -21,6 +21,12 @@ import { swmReceiverStateKey } from '../src/dkg-agent-swm-state.js';
 import type { LocalSwmSenderKeyReceiveState } from '../src/dkg-agent-types.js';
 import * as receiveOwnership from '../src/internal/swm-sender-key-receive.js';
 
+// Counts ratchet steps; the real function still runs.
+vi.mock('@origintrail-official/dkg-core', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@origintrail-official/dkg-core')>();
+  return { ...actual, ratchetSwmSenderChainKey: vi.fn(actual.ratchetSwmSenderChainKey) };
+});
+
 const CG = 'sender-key-retry';
 const PEER = '12D3KooWSenderKeyReceiveRetry';
 const CTX = { operationId: 'sender-key-retry', operationName: 'share' as const };
@@ -387,6 +393,16 @@ describe('Sender Key receive acceptance', () => {
     expect(f.state().nextMessageIndex).toBe(1);
   });
 
+  const indexes = (from: number, until: number) => Array.from({ length: until - from }, (_, i) => from + i);
+  type Fixture = Awaited<ReturnType<typeof fixture>>;
+  const receive = async (f: Fixture, index: number, apply: Parameters<DKGAgent['receiveWorkspacePayloadWithSenderKey']>[3] = accepted) =>
+    f.agent.receiveWorkspacePayloadWithSenderKey(await f.message(index), CG, CTX, apply);
+  const expectReplay = async (f: Fixture, index: number) => {
+    const apply = vi.fn(accepted);
+    await expect(receive(f, index, apply)).rejects.toThrow(`replay rejected for index ${index}`);
+    expect(apply).not.toHaveBeenCalled();
+  };
+
   it('applies a share that follows more than 64 missed ones, and the shares after it', async () => {
     const f = await fixture();
     const graph = rootlessSharedMemoryGraphFromWire(f.payload);
@@ -399,86 +415,145 @@ describe('Sender Key receive acceptance', () => {
     expect(f.state().nextMessageIndex).toBe(503);
   });
 
-  it('keeps every key of a gap of 64 and only the newest 64 of a longer one', async () => {
+  it('saves every key of a gap of 64 and only the newest 64 of a longer one', async () => {
     const f = await fixture();
-    await f.agent.receiveWorkspacePayloadWithSenderKey(await f.message(64), CG, CTX, accepted);
-    expect([...f.state().skippedChainKeys.keys()]).toEqual(Array.from({ length: 64 }, (_, i) => i));
-    await f.agent.receiveWorkspacePayloadWithSenderKey(await f.message(500), CG, CTX, accepted);
+    const saved = async () => (JSON.parse(await readFile(f.statePath, 'utf8')) as {
+      receive: Array<{ skippedChainKeys: Array<{ index: number }> }>;
+    }).receive[0];
+    await receive(f, 64);
+    expect([...f.state().skippedChainKeys.keys()]).toEqual(indexes(0, 64));
+    const format = Object.keys(await saved());
+    await receive(f, 500);
     expect(f.state().nextMessageIndex).toBe(501);
-    expect([...f.state().skippedChainKeys.keys()]).toEqual(Array.from({ length: 64 }, (_, i) => 436 + i));
+    expect([...f.state().skippedChainKeys.keys()]).toEqual(indexes(436, 500));
+    expect((await saved()).skippedChainKeys.map(({ index }) => index)).toEqual(indexes(436, 500));
+    expect(Object.keys(await saved())).toEqual(format);
   });
 
-  it('opens each missed message once after a long gap and never one older than the kept keys', async () => {
+  it('applies every missed share replayed in order after a newer live one, each once', async () => {
     const f = await fixture();
-    await f.agent.receiveWorkspacePayloadWithSenderKey(await f.message(500), CG, CTX, accepted);
-    const apply = vi.fn(accepted);
-    const refusedAsReplay = async (index: number) => expect(
-      f.agent.receiveWorkspacePayloadWithSenderKey(await f.message(index), CG, CTX, apply),
-    ).rejects.toThrow(`replay rejected for index ${index}`);
-    for (const index of [0, 435, 500]) await refusedAsReplay(index);
-    expect(apply).not.toHaveBeenCalled();
-    for (const index of [499, 436]) await f.agent.receiveWorkspacePayloadWithSenderKey(await f.message(index), CG, CTX, apply);
-    expect(apply).toHaveBeenCalledTimes(2);
-    f.reload();
-    for (const index of [0, 435, 436, 499, 500]) await refusedAsReplay(index);
-    expect(apply).toHaveBeenCalledTimes(2);
-    expect(f.state().nextMessageIndex).toBe(501);
-  });
-
-  it('accepts a gap at the limit and refuses a longer one without changing the state', async () => {
-    const f = await fixture();
-    const state = f.state();
-    const before = await readFile(f.statePath, 'utf8');
-    const apply = vi.fn(accepted);
-    await expect(f.agent.receiveWorkspacePayloadWithSenderKey(await f.message(SWM_SENDER_KEY_MESSAGE_GAP_LIMIT + 1), CG, CTX, apply))
-      .rejects.toThrow(`Sender Key message gap ${SWM_SENDER_KEY_MESSAGE_GAP_LIMIT + 1} exceeds the limit of ${SWM_SENDER_KEY_MESSAGE_GAP_LIMIT}`);
-    expect(apply).not.toHaveBeenCalled();
-    expect(f.state()).toBe(state);
-    expect(await readFile(f.statePath, 'utf8')).toBe(before);
-    await f.agent.receiveWorkspacePayloadWithSenderKey(await f.message(SWM_SENDER_KEY_MESSAGE_GAP_LIMIT), CG, CTX, apply);
-    expect(apply).toHaveBeenCalledTimes(1);
-    expect(f.state().nextMessageIndex).toBe(SWM_SENDER_KEY_MESSAGE_GAP_LIMIT + 1);
-    expect(f.state().skippedChainKeys.size).toBe(64);
-  });
-
-  // The first two forgeries also carry a chain key of their own. Only a check
-  // made before the ratchet reports the signature instead of the nonce.
-  it.each([
-    ['another signer, short gap', 4, 'Invalid Sender Key epoch signature'],
-    ['another signer, long gap', 500, 'Invalid Sender Key epoch signature'],
-    ['a genuine message moved to a later index', 500, 'AAD hash mismatch'],
-    ['a signed message off the chain', 500, 'nonce does not match ratchet state'],
-    ['a signed message with a damaged ciphertext', 500, 'operation-specific reason'],
-  ] as const)('leaves the state unchanged after %s', async (mode, index, reason) => {
-    const f = await fixture();
-    const valid = await f.message(index);
-    let invalid: SwmSenderKeyMessageMsg = { ...valid, ciphertext: new Uint8Array(valid.ciphertext) };
-    if (mode.startsWith('another signer')) {
-      invalid = await f.message(index, f.payload, {
-        chainKey: new Uint8Array(32).fill(1), signingKey: (await generateEd25519Keypair()).secretKey,
-      });
-    } else if (mode.startsWith('a genuine message')) {
-      invalid = { ...await f.message(0), messageIndex: index };
-    } else if (mode.endsWith('off the chain')) {
-      invalid = await f.message(index, f.payload, { chainKey: new Uint8Array(32).fill(1) });
-    } else {
-      invalid.ciphertext[0] ^= 1;
-      invalid.senderKeySignature = await ed25519Sign(computeSwmSenderKeySignaturePayload(
-        computeSwmSenderKeyMessageAAD(invalid), invalid.aadHash, invalid.ciphertext,
-      ), f.signing.secretKey);
+    const missed = await Promise.all(indexes(0, 100).map(async (index) => f.wire(await f.message(index))));
+    await expect(f.handler.handle(await f.wire(await f.message(100)), PEER)).resolves.toMatchObject({ applied: true });
+    const replay = (bytes: Uint8Array) => f.handler.handle(bytes, PEER, undefined, { trustedReplay: true });
+    for (const bytes of missed) await expect(replay(bytes)).resolves.toMatchObject({ applied: true });
+    for (const bytes of missed) {
+      await expect(replay(bytes)).resolves.toMatchObject({ applied: false, reason: expect.stringContaining('replay rejected') });
     }
+    expect(f.state().nextMessageIndex).toBe(101);
+    expect(f.state().skippedChainKeys.size).toBe(0);
+    expect(f.state().skippedRuns).toEqual([]);
+  });
+
+  it('opens the messages of a long gap in any order, each once, also after a second long gap', async () => {
+    const f = await fixture();
+    await receive(f, 500);
+    await receive(f, 2_000);
+    const late = [300, 0, 435, 301, 499, 299, 1, 501, 1_000, 1_999];
+    for (const index of late) {
+      await receive(f, index, transient);
+      const forged = await f.message(index, f.payload, { signingKey: (await generateEd25519Keypair()).secretKey });
+      await expect(f.agent.receiveWorkspacePayloadWithSenderKey(forged, CG, CTX, accepted)).rejects.toThrow('Invalid Sender Key epoch signature');
+      await expect(receive(f, index)).resolves.toMatchObject({ applied: true });
+      await expectReplay(f, index);
+    }
+    for (const index of [...late, 500, 2_000]) await expectReplay(f, index);
+    expect(f.state().nextMessageIndex).toBe(2_001);
+  });
+
+  it('keeps at most 64 runs of missed messages and gives up the oldest', async () => {
+    const f = await fixture();
+    await receive(f, 200);
+    for (const index of indexes(0, 70)) await receive(f, 2 * index + 1);
+    expect(f.state().skippedRuns).toHaveLength(64);
+    await expectReplay(f, 0);
+    await expect(receive(f, 138)).resolves.toMatchObject({ applied: true });
+    await expect(receive(f, 150)).resolves.toMatchObject({ applied: true });
+  });
+
+  it('opens only the saved keys of a long gap after a restart, and nothing twice', async () => {
+    const f = await fixture();
+    await receive(f, 500);
+    await receive(f, 10);
+    await receive(f, 499);
+    f.reload();
+    for (const index of [0, 10, 435, 499, 500]) await expectReplay(f, index);
+    await expect(receive(f, 436)).resolves.toMatchObject({ applied: true });
+    f.reload();
+    await expectReplay(f, 436);
+    expect(f.state().nextMessageIndex).toBe(501);
+  });
+
+  it('accepts a gap at the limit and refuses a longer one without changing the state, from any position', async () => {
+    const f = await fixture();
+    for (const position of [0, SWM_SENDER_KEY_MESSAGE_GAP_LIMIT + 1]) {
+      const state = f.state();
+      const before = await readFile(f.statePath, 'utf8');
+      const apply = vi.fn(accepted);
+      expect(state.nextMessageIndex).toBe(position);
+      const tooFar = await f.message(position + SWM_SENDER_KEY_MESSAGE_GAP_LIMIT + 1);
+      vi.mocked(ratchetSwmSenderChainKey).mockClear();
+      await expect(f.agent.receiveWorkspacePayloadWithSenderKey(tooFar, CG, CTX, apply))
+        .rejects.toThrow(`Sender Key message gap ${SWM_SENDER_KEY_MESSAGE_GAP_LIMIT + 1} exceeds the limit of ${SWM_SENDER_KEY_MESSAGE_GAP_LIMIT}`);
+      expect(ratchetSwmSenderChainKey).not.toHaveBeenCalled();
+      expect(apply).not.toHaveBeenCalled();
+      expect(f.state()).toBe(state);
+      expect(await readFile(f.statePath, 'utf8')).toBe(before);
+      await receive(f, position + SWM_SENDER_KEY_MESSAGE_GAP_LIMIT, apply);
+      expect(apply).toHaveBeenCalledTimes(1);
+      expect(f.state().nextMessageIndex).toBe(position + SWM_SENDER_KEY_MESSAGE_GAP_LIMIT + 1);
+      expect(f.state().skippedChainKeys.size).toBe(64);
+    }
+  });
+
+  const offChain = new Uint8Array(32).fill(1);
+  const byAnotherSigner = async (f: Fixture, index: number) =>
+    f.message(index, f.payload, { signingKey: (await generateEd25519Keypair()).secretKey });
+  const movedFromStart = async (f: Fixture, index: number) => ({ ...await f.message(0), messageIndex: index });
+  const signedOffChain = async (f: Fixture, index: number) => f.message(index, f.payload, { chainKey: offChain });
+  const signedWithDamage = async (f: Fixture, index: number) => {
+    const message = await f.message(index);
+    const ciphertext = message.ciphertext.map((byte, at) => (at === 0 ? byte ^ 1 : byte));
+    const senderKeySignature = await ed25519Sign(computeSwmSenderKeySignaturePayload(
+      computeSwmSenderKeyMessageAAD(message), message.aadHash, ciphertext,
+    ), f.signing.secretKey);
+    return { ...message, ciphertext, senderKeySignature };
+  };
+
+  // Only the epoch's sender may cause ratchet work, so the rejection has to come before the first step.
+  it.each([
+    { name: 'another signer, short gap', index: 4, forge: byAnotherSigner, reason: 'Invalid Sender Key epoch signature', steps: 0 },
+    { name: 'another signer, long gap', index: 500, forge: byAnotherSigner, reason: 'Invalid Sender Key epoch signature', steps: 0 },
+    { name: 'a genuine message moved to a later index', index: 500, forge: movedFromStart, reason: 'AAD hash mismatch', steps: 0 },
+    { name: 'a signed message off the chain', index: 500, forge: signedOffChain, reason: 'nonce does not match ratchet state', steps: 500 },
+    { name: 'a signed message with a damaged ciphertext', index: 500, forge: signedWithDamage, reason: 'operation-specific reason', steps: 500 },
+  ])('leaves the state unchanged after $name', async ({ index, forge, reason, steps }) => {
+    const f = await fixture();
+    const invalid: SwmSenderKeyMessageMsg = await forge(f, index);
     const state = f.state();
     const before = await readFile(f.statePath, 'utf8');
     const apply = vi.fn(accepted);
+    vi.mocked(ratchetSwmSenderChainKey).mockClear();
     await expect(f.agent.receiveWorkspacePayloadWithSenderKey(invalid, CG, CTX, apply)).rejects.toThrow(reason);
+    expect(ratchetSwmSenderChainKey).toHaveBeenCalledTimes(steps);
     expect(apply).not.toHaveBeenCalled();
     expect(f.state()).toBe(state);
     expect(f.state().nextMessageIndex).toBe(0);
     expect(f.state().skippedChainKeys.size).toBe(0);
     expect(await readFile(f.statePath, 'utf8')).toBe(before);
-    await f.agent.receiveWorkspacePayloadWithSenderKey(valid, CG, CTX, apply);
+    await receive(f, index, apply);
     expect(apply).toHaveBeenCalledTimes(1);
     expect(f.state().nextMessageIndex).toBe(index + 1);
+  });
+
+  it('does no ratchet work for a forged message inside a gap', async () => {
+    const f = await fixture();
+    await receive(f, 500);
+    const forged = await byAnotherSigner(f, 400);
+    const state = f.state();
+    vi.mocked(ratchetSwmSenderChainKey).mockClear();
+    await expect(f.agent.receiveWorkspacePayloadWithSenderKey(forged, CG, CTX, accepted)).rejects.toThrow('Invalid Sender Key epoch signature');
+    expect(ratchetSwmSenderChainKey).not.toHaveBeenCalled();
+    expect(f.state()).toBe(state);
   });
 
   it('retries a share refused for a temporary reason after a long gap, then rejects replay', async () => {
@@ -504,20 +579,18 @@ describe('Sender Key receive acceptance', () => {
       entered.resolve(); await release.promise; return accepted();
     });
     await Promise.race([entered.promise, high]);
-    const applyKept = vi.fn(accepted), applyOld = vi.fn(accepted);
-    const kept = f.agent.receiveWorkspacePayloadWithSenderKey(await f.message(450), CG, CTX, applyKept);
-    const old = f.agent.receiveWorkspacePayloadWithSenderKey(await f.message(10), CG, CTX, applyOld).catch(error => error);
+    const applyLow = vi.fn(accepted);
+    // Two copies of message 10: whichever is first in the queue opens it.
+    const low = [450, 10, 10].map((index) => receive(f, index, applyLow).then(() => 'applied', (error: Error) => error.message));
     try {
-      await new Promise(resolve => setImmediate(resolve));
-      expect(applyKept).not.toHaveBeenCalled();
+      await new Promise(resolve => setTimeout(resolve, 50));
+      expect(applyLow).not.toHaveBeenCalled();
       expect(f.state().nextMessageIndex).toBe(0);
-    } finally { release.resolve(); await Promise.all([high, kept, old]); }
-    expect(applyKept).toHaveBeenCalledTimes(1);
-    expect((await old).message).toContain('replay rejected for index 10');
-    expect(applyOld).not.toHaveBeenCalled();
+    } finally { release.resolve(); await Promise.all([high, ...low]); }
+    expect(applyLow).toHaveBeenCalledTimes(2);
+    expect((await Promise.all(low)).sort()).toEqual(['Sender Key replay rejected for index 10', 'applied', 'applied']);
     expect(f.state().nextMessageIndex).toBe(501);
-    expect(f.state().skippedChainKeys.has(450)).toBe(false);
-    expect(f.state().skippedChainKeys.size).toBe(63);
+    expect([...f.state().skippedChainKeys.keys()]).toEqual(indexes(436, 500).filter((index) => index !== 450));
   });
 
   it('advances past more than 64 authenticated terminal payload rejections', async () => {
