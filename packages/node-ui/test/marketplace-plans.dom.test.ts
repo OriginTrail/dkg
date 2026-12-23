@@ -101,7 +101,7 @@ describe('marketplace Plans', () => {
     failingPlanNode('active', () => fail);
     const c = await topUpLlama();
     await click(byTestId(c, 'mkt-topup-confirm'));
-    await waitForText(c, 'llama-3.1-8b-instruct topped up · tx');
+    await waitForText(c, 'llama-3.1-8b-instruct topped up (tx');
     expect(byTestId(c, 'mkt-change-plan')).toBeTruthy();
     // Done, the page reads everything again, and this time the plan read fails.
     fail = true;

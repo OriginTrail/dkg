@@ -6,20 +6,16 @@
 // The async, deliberately re-fetching face stays in
 // `ownerActions.resolveOwnerActionSubmitterForAccount` — do NOT force it onto React state.
 import { isWrongNetwork, useWalletStore } from '../stores/wallet.js';
-import { resolvePcaOwnerAccess, type PcaOwnerAccess, type PcaPrimaryWalletState } from './ownerAccess.js';
+import { resolveOwnerWritePlan, type PcaOwnerAccessInput } from './ownerAccess.js';
 
-export function usePcaOwnerAccess(input: {
-  owner?: string | null;
-  primaryWallet?: string | null;
-  primaryWalletState?: PcaPrimaryWalletState;
-}): PcaOwnerAccess {
+type OwnerRead = Pick<PcaOwnerAccessInput, 'owner' | 'walletRead'>;
+
+export function usePcaOwnerWritePlan(input: OwnerRead) {
   const connectedWallet = useWalletStore((s) => s.address);
   const walletWrongNetwork = useWalletStore((s) => isWrongNetwork(s));
-  return resolvePcaOwnerAccess({
-    owner: input.owner,
-    primaryWallet: input.primaryWallet,
-    connectedWallet,
-    walletWrongNetwork,
-    primaryWalletState: input.primaryWalletState,
-  });
+  return resolveOwnerWritePlan({ ...input, connectedWallet, walletWrongNetwork });
+}
+
+export function usePcaOwnerAccess(input: OwnerRead) {
+  return usePcaOwnerWritePlan(input).access;
 }

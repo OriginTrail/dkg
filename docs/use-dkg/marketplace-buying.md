@@ -3,11 +3,34 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Buy AI model inference through the NeuroSymbolic Marketplace on your DKG node: networks, spending plans, price caps and automatic top-ups."
 ---
 
 # Paying for Marketplace Services
 
 A node with `marketplace.enabled` buys marketplace services for its agents from a standing plan: each service, its monthly amount, the most it pays per unit, and where the TRAC comes from, the buyer wallet or a Conviction Account that granted it. An epoch is 30 days on mainnet and 1 day on testnet.
+
+## Availability by network
+
+The marketplace is off by default. A node opts in with `marketplace.enabled: true` in `config.json`. See [Updating from 10.0.27](updates-and-rollback.md#updating-from-10027) for the buyer and seller settings.
+
+| Network | Contracts | Default Marketplace Context Graph |
+| --- | --- | --- |
+| Base Sepolia (testnet) | Deployed, since 10.1.0 | `testnet-marketplace` |
+| Base (mainnet) | Deployed | `mainnet-base-marketplace`, since 10.2.2 |
+| Gnosis (mainnet) | Deployed | None: set `marketplace.contextGraphId` yourself |
+
+Contracts being deployed doesn't mean that a seller is offering the service you want. Check the current offers on the node UI's Marketplace pages before you save a plan.
+
+## Streaming chat clients
+
+Clients can set `"stream": true` on `POST /api/marketplace/v1/chat/completions`.
+The gateway waits for the paid answer, then sends one server-sent event with
+the complete text or indexed tool calls, a finish event, a usage event with
+the marketplace receipt details, and `[DONE]`. Allow enough time for the full
+answer before the first byte. The seller does not send individual tokens.
+Charges are the same as for a plain call. Refusals keep their HTTP status
+and JSON body.
 
 ## How the node pays
 

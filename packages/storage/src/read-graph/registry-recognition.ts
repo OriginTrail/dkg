@@ -323,6 +323,13 @@ export function sameRegistry(left: ReadGraphRegistrySnapshot, right: ReadGraphRe
     && same([...left.childContextGraphRoots].sort(), [...right.childContextGraphRoots].sort());
 }
 
+/** Two lists of registry facts hold the same facts, in any order. */
+export function sameRegistryFacts(left: readonly ReadGraphRegistryFact[], right: readonly ReadGraphRegistryFact[]): boolean {
+  const keys = (facts: readonly ReadGraphRegistryFact[]) => new Set(facts.map((fact) => JSON.stringify([fact.graph, fact.subject, fact.predicate, fact.object])));
+  const [a, b] = [keys(left), keys(right)];
+  return a.size === b.size && [...b].every((key) => a.has(key));
+}
+
 /** The quads that are registry facts: any of the registry predicates, with a class object for `rdf:type`. */
 function registryFactsAmong(quads: readonly Quad[]): ReadGraphRegistryFact[] {
   return quads.flatMap((quad) => {

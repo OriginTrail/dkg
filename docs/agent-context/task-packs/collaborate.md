@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: agent+human
 doc_type: playbook
+description: "Steps for an AI agent to find another participant's knowledge in a Context Graph, use it as evidence and keep its source in the answer."
 ---
 
 # Collaborate through a Context Graph

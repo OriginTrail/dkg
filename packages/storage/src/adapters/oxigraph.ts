@@ -71,6 +71,24 @@ type OxStore = InstanceType<typeof oxigraph.Store>;
 type OxTerm = oxigraph.Term;
 type OxQuad = oxigraph.Quad;
 
+// A snapshot batch can produce 2,048 rows of four WASM term wrappers.
+// Disposing them here spreads the work across reads instead of leaving
+// bursts of finalizers on the worker that also serves interactive queries.
+// Oxigraph's RDF/JS declarations omit the optional wasm-bindgen hook.
+function releaseSelectTerms(rows: readonly Map<string, OxTerm>[]): void {
+  const owned = new Set<OxTerm & Partial<Disposable>>();
+  let remaining = 8192;
+  for (const row of rows) {
+    // Count empty rows too so even a SELECT with no bound variables is bounded.
+    remaining -= Math.max(1, row.size);
+    if (remaining < 0) break;
+    for (const term of row.values()) owned.add(term);
+  }
+  // A term may occur in several bindings. Only release it once, after
+  // every row is normalized. Larger results keep normal GC for the rest.
+  for (const term of owned) term[Symbol.dispose]?.();
+}
+
 export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
   readonly atomicSparqlModify = true as const;
   readonly writeRevisionCoverage = 'all-writers' as const;
@@ -284,11 +302,14 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
 
     const first = result[0];
     if (first instanceof Map) {
-      return mapBoundedSelectResult(
-        result as Map<string, OxTerm>[],
+      const rows = result as Map<string, OxTerm>[];
+      const normalized = mapBoundedSelectResult(
+        rows,
         (row) => Object.fromEntries(Array.from(row, ([key, term]) => [key, termToString(term)])),
         options?.maxResponseBytes,
       );
+      releaseSelectTerms(rows);
+      return normalized;
     }
 
     return mapBoundedConstructResult(

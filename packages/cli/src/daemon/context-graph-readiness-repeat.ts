@@ -70,8 +70,9 @@ import {
   type ContextGraphCatchupJobInput,
   type StartedContextGraphCatchupJob,
 } from './context-graph-catchup-job.js';
-import { readContextGraphSubscriptionAdmission } from './context-graph-subscription-admission.js';
+import { readContextGraphSubscriptionAdmission, type AllowedContextGraphSubscriptionAuthority } from './context-graph-subscription-admission.js';
 import { daemonState } from './state.js';
+import type { ContextGraphCatchupCoordinator } from './context-graph-catchup-coordinator.js';
 import type { CatchupJob } from './types.js';
 
 /**
@@ -92,9 +93,6 @@ export type ContextGraphReadinessRepeatCaller = ContextGraphCatchupJobInput & {
   readonly requestAgentAddress: string | undefined;
 };
 
-/** The current sequence of each graph that has one. */
-const sequences = new Map<string, ReadinessRepeatSequence>();
-
 /**
  * Follow the job a subscribe call started: repeat it while it leaves the
  * graph unproven. Call it right after the mint, without an await in between,
@@ -104,16 +102,14 @@ export function followContextGraphCatchupJob(
   caller: ContextGraphReadinessRepeatCaller,
   started: StartedContextGraphCatchupJob,
 ): void {
-  sequences.get(caller.contextGraphId)?.cancel();
-  const sequence = new ReadinessRepeatSequence(caller);
-  sequences.set(caller.contextGraphId, sequence);
-  sequence.follow(started, caller.admissionAuthority);
+  const owner = daemonState.backgroundCatchups;
+  const sequence = new ReadinessRepeatSequence(caller, owner);
+  if (owner.install(caller.contextGraphId, sequence)) sequence.follow(started, caller.admissionAuthority);
 }
 
 /** End every sequence and its pending repeat: when the daemon shuts down, and between tests. */
 export function cancelContextGraphReadinessRepeats(): void {
-  for (const sequence of sequences.values()) sequence.cancel();
-  sequences.clear();
+  daemonState.backgroundCatchups.cancelReadinessRepeats();
 }
 
 /**
@@ -123,8 +119,8 @@ export function cancelContextGraphReadinessRepeats(): void {
  * repeat waited only for the graph's authority (`expedite`).
  */
 export const readinessRepeatProgress: ContextGraphCatchupProgressSource = Object.freeze({
-  catchingUp: (contextGraphId: string) => sequences.has(contextGraphId),
-  hurry: (contextGraphId: string) => sequences.get(contextGraphId)?.expedite(),
+  catchingUp: (contextGraphId: string) => daemonState.backgroundCatchups.catchingUp(contextGraphId),
+  hurry: (contextGraphId: string) => daemonState.backgroundCatchups.hurry(contextGraphId),
 });
 
 /**
@@ -132,7 +128,7 @@ export const readinessRepeatProgress: ContextGraphCatchupProgressSource = Object
  * not. A private graph has proofs of its own (the member catalog, the empty-VM
  * proof).
  */
-function admitsRepeat(authority: ContextGraphReadAuthorityDecision): boolean {
+function admitsRepeat(authority: ContextGraphReadAuthorityDecision): authority is AllowedContextGraphSubscriptionAuthority {
   return authority.outcome === 'allowed' && authority.grantScope === 'public';
 }
 
@@ -177,10 +173,10 @@ class ReadinessRepeatSequence {
   /** Attempts in a row whose walk stalled without writing anything new. */
   #stalledInARow = 0;
 
-  constructor(caller: ContextGraphReadinessRepeatCaller) {
+  constructor(caller: ContextGraphReadinessRepeatCaller, owner: ContextGraphCatchupCoordinator) {
     this.#caller = caller;
     this.#schedule = new BoundedRepeatLifecycle(CONTEXT_GRAPH_READINESS_REPEAT_DELAYS_MS, readinessRepeatTimers, () => {
-      if (sequences.get(caller.contextGraphId) === this) sequences.delete(caller.contextGraphId);
+      owner.forget(caller.contextGraphId, this);
     });
   }
 

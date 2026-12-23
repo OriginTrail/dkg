@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Reference for the dkg okf commands, which import Google Open Knowledge Format bundles, export them again and verify that they're complete."
 ---
 
 # OKF Import, Export, and Verify

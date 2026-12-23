@@ -1,3 +1,4 @@
+import { formatPromoteMessage } from '../promote-stage-diagnostics.js';
 import { AsyncLiftJobConflictError, LiftJobPendingChainProofError, isKnowledgeAssetWorkspaceHeadCorruptError } from '@origintrail-official/dkg-publisher';
 import { CATALOG_PUBLICATION_ADMISSION_CODE, isRetryableContextGraphAuthorityUnavailableError } from '@origintrail-official/dkg-agent';
 import { classifyPromoteAdmissionError } from './promote-admission-response.js';
@@ -156,10 +157,16 @@ export function respondAssertionCodeError(res: RequestContext["res"], e: any): b
  * VM publishing keeps its own mapping so chain failures remain server errors.
  */
 export function classifyAssertionError(e: any, context?: PromoteRecoveryContext): AssertionFailureResponse {
+  const recovery = classifyPromoteRecoveryError(e, context);
+  if (recovery) return recovery;
+  const failure = classifyAssertionErrorBody(e);
+  return typeof failure.body.error === 'string'
+    ? { ...failure, body: { ...failure.body, error: formatPromoteMessage(e, failure.body.error) } } : failure;
+}
+
+function classifyAssertionErrorBody(e: any): AssertionFailureResponse {
   const admission = classifyPromoteAdmissionError(e);
   if (admission) return admission;
-  const promote = classifyPromoteRecoveryError(e, context);
-  if (promote) return promote;
   if (e?.code === "OVERSIZED_RDF_LITERAL") return { status: 400, body: oversizedRdfLiteralResponseBody(e) };
   if (isPayloadTooLargeError(e)) return { status: 413, body: payloadTooLargeResponseBody(e) };
   const store = classifyStoreUnavailable(e);

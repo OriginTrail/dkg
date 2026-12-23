@@ -6,6 +6,21 @@ import * as bulkPlanner from '../src/adapters/bulk-asset-group.js';
 import { OxigraphStore } from '../src/adapters/oxigraph.js';
 import { BlazegraphStore } from '../src/adapters/blazegraph.js';
 
+/**
+ * Stub fetch with `request`, answering Blazegraph's cancel requests apart from it, so a test counts the requests of a
+ * publication only. Returns the IDs of the updates cancelled, and the ID each counted request carried, by call.
+ */
+function stubFetchWithCancels(request: ReturnType<typeof vi.fn>): { readonly cancelled: string[]; readonly idOf: (call: number) => string | null } {
+  const cancelled: string[] = [];
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    const target = new URL(String(url));
+    if (!target.searchParams.has('cancelQuery')) return request(url, init);
+    cancelled.push(target.searchParams.get('queryId')!);
+    return new Response('');
+  });
+  return { cancelled, idOf: (call) => new URL(String(request.mock.calls[call]![0])).searchParams.get('queryId') };
+}
+
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 const members = [{ graphUri: 'urn:data', metaGraphUri: 'urn:meta', metadataSubject: 'urn:asset',
   graphQuads: [{ graph: 'urn:data', subject: 'urn:s', predicate: 'urn:p', object: '"value"' }],
@@ -150,11 +165,13 @@ describe('Blazegraph confirmed bulk publication', () => {
           init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
         });
       });
-    vi.stubGlobal('fetch', request);
+    const { cancelled, idOf } = stubFetchWithCancels(request);
     const store = new BlazegraphStore('http://fixture.invalid/sparql', { timeout: 100 });
     try {
       await expect(store.replaceAssetGroup(members)).resolves.toBeUndefined();
       expect(request).toHaveBeenCalledTimes(4);
+      // The cleanup given up on at its deadline is cancelled; one that answered is not.
+      expect(cancelled).toEqual(failure === 'deadline' ? [idOf(3)] : []);
       const receiptHeaders = new Headers(request.mock.calls[2]![1].headers);
       expect(receiptHeaders.get('x-bigdata-max-query-millis')).toBeTruthy();
       expect(receiptHeaders.get('accept')).toBe('application/sparql-results+json');
@@ -215,7 +232,7 @@ describe('Blazegraph confirmed bulk publication', () => {
         expect(store.getPressureSnapshot().normalInflight).toBe(1);
         return new Response('');
       });
-    vi.stubGlobal('fetch', request);
+    const { cancelled, idOf } = stubFetchWithCancels(request);
     const store = new BlazegraphStore('http://fixture.invalid/sparql', { timeout: 40, scheduler });
     try {
       const error = await store.replaceAssetGroup(members, { signal: caller.signal }).catch(error => error);
@@ -223,6 +240,8 @@ describe('Blazegraph confirmed bulk publication', () => {
       if (cause === 'caller-abort') expect(error).toBe(cancellation);
       else expect(error).toMatchObject({ outcome: 'indeterminate' });
       expect(request).toHaveBeenCalledTimes(3);
+      // The publication given up on is cancelled before the cleanup, so it cannot land after it.
+      expect(cancelled).toEqual([idOf(1)]);
       const cleanup = String(request.mock.calls[2]![1].body);
       expect(cleanup.split(';').every(line => /^\s*DROP SILENT GRAPH <urn:dkg:/.test(line))).toBe(true);
       expect(cleanup).not.toContain('<urn:data>'); expect(cleanup).not.toContain('<urn:meta>');
@@ -236,11 +255,13 @@ describe('Blazegraph confirmed bulk publication', () => {
     const failure = new Error('publication failed');
     const request = vi.fn().mockResolvedValueOnce(new Response('')).mockRejectedValueOnce(failure)
       .mockRejectedValueOnce(new Error('cleanup failed'));
-    vi.stubGlobal('fetch', request);
+    const { cancelled, idOf } = stubFetchWithCancels(request);
     const store = new BlazegraphStore('http://fixture.invalid/sparql');
     try {
       await expect(store.replaceAssetGroup(members)).rejects.toBe(failure);
       expect(request).toHaveBeenCalledTimes(3);
+      // A request that failed without an answer may still run: both updates are cancelled by their IDs.
+      expect(cancelled).toEqual([idOf(1), idOf(2)]);
       const cleanup = String(request.mock.calls[2]![1].body);
       expect(cleanup.split(';').every(line => /^\s*DROP SILENT GRAPH <urn:dkg:/.test(line))).toBe(true);
       expect(cleanup).not.toContain('<urn:data>'); expect(cleanup).not.toContain('<urn:meta>');
@@ -263,11 +284,13 @@ describe('Blazegraph confirmed bulk publication', () => {
     const failure = new Error('receipt read failed');
     const request = vi.fn().mockResolvedValueOnce(new Response('')).mockResolvedValueOnce(new Response(''))
       .mockRejectedValueOnce(failure).mockRejectedValueOnce(new Error('cleanup failed'));
-    vi.stubGlobal('fetch', request);
+    const { cancelled, idOf } = stubFetchWithCancels(request);
     const store = new BlazegraphStore('http://fixture.invalid/sparql');
     try {
       await expect(store.replaceAssetGroup(members)).rejects.toBe(failure);
       expect(request).toHaveBeenCalledTimes(4);
+      // The receipt is a query, which needs no cancel; the cleanup update that failed without an answer is cancelled.
+      expect(cancelled).toEqual([idOf(3)]);
       expect(String(request.mock.calls[2]![1].body)).toMatch(/^ASK/);
       expect(String(request.mock.calls[3]![1].body)).toMatch(/^DROP SILENT GRAPH/);
     } finally { await store.close(); }

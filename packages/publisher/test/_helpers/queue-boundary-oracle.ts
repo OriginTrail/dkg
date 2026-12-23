@@ -230,9 +230,9 @@ export const PUBLISHER_TAGGING_ROWS: readonly TaggingRow[] = [
     // control path (two slots that a claim or an admission waits for) is not theirs, and a background lane would
     // starve them exactly when an operator needs them. They keep the caller's lane, like the reads they replace.
     id: 'bounded-page-reads',
-    row: 'Bounded page and COUNT reads (P9a): listPage(), getStats(). Decided: normal, the caller\'s lane',
+    row: 'Bounded page and COUNT reads (P9a): listPage(), getStats(), startup included probe. Decided: normal, the caller\'s lane',
     lane: 'normal',
-    sources: ['listPage', 'stats'].map((name) => `${LIFT}${name}`),
+    sources: ['listPage', 'stats', 'hasIncludedJobs'].map((name) => `${LIFT}${name}`),
   },
   {
     // P11: the retention candidate scan runs outside the claim lock and is not queue control work, so it is the one background row of the sweep.
@@ -334,6 +334,7 @@ export const LABEL_TO_BASE: Readonly<Record<string, string | undefined>> = Objec
   'publisher.asyncLift.retryList': 'publisher.asyncLift.list',
   // getStats() was a list() until P9a made it a COUNT: one call before, one call after.
   'publisher.asyncLift.stats': 'publisher.asyncLift.list',
+  'publisher.asyncLift.hasIncludedJobs': 'publisher.asyncLift.list',
   // Catalog repair added diagnostics to existing, previously unlabelled reads.
   // Keep counting these calls under their original method and resolved lane.
   'publisher.workspaceSnapshot.read': undefined,

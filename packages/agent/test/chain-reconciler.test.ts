@@ -49,8 +49,6 @@ function recoveryTarget(
   overrides: Partial<OrdinalRecoveryTarget> = {},
 ): OrdinalRecoveryTarget {
   return {
-    localCgId: 'cg',
-    onChainCgId: '1',
     ordinal,
     ual: `did:dkg:base:84532/0x0000000000000000000000000000000000000001/${ordinal}`,
     merkleRoot: `0x${ordinal.toString(16).padStart(64, '0')}`,
@@ -1605,6 +1603,31 @@ describe('capacity-aware periodic admission', () => {
       expect(runtime.isInFlight('active')).toBe(true);
     } finally { release(); await active; await closing; await runtime.close(); }
     expect(runtime.tryTriggerPeriodic('closed')).toBe(false);
+  });
+
+  it('tells whether a live nudge queued or joined a pass', async () => {
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const run = vi.fn(async (key: string) => {
+      if (key === 'failing') throw new Error('store is busy');
+      await blocked;
+    });
+    const runtime = new VmReconcileSchedulingRuntime(run, () => undefined, { concurrency: 1, maxPending: 1 });
+    expect(runtime.triggerLive('failing')).toBe(true);
+    await runtime.waitForIdle('failing');
+    expect(runtime.triggerLive('failing')).toBe(false); // it waits for the sweep
+
+    expect(runtime.triggerLive('active')).toBe(true);
+    await vi.waitFor(() => expect(run).toHaveBeenCalledWith('active', 'live'));
+    expect(runtime.triggerLive('queued')).toBe(true);
+    expect(runtime.triggerLive('queued')).toBe(true); // joined the queued pass
+    expect(runtime.triggerLive('no-room')).toBe(false);
+
+    release();
+    await runtime.waitForIdle();
+    expect(run.mock.calls.map(([key]) => key)).toEqual(['failing', 'active', 'queued']);
+    await runtime.close();
+    expect(runtime.triggerLive('closed')).toBe(false);
   });
 
   it('admits no work for an already-aborted caller', async () => {

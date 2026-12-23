@@ -34,5 +34,8 @@
     "checkIntervalMinutes": 5,
     "channel": "mainnet",
     "allowPrerelease": false
+  },
+  "marketplace": {
+    "contextGraphId": "mainnet-base-marketplace"
   }
 }

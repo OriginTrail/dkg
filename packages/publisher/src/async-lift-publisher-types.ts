@@ -188,10 +188,11 @@ export interface AsyncLiftAdmissionContext {
   /**
    * The authenticated identity admitting the job. REQUIRED whenever a context is supplied
    * (3825162430): an authenticated admission has exactly one principal, so `{}` must not compile
-   * into a job that is silently unowned. A caller with no principal omits the whole argument,
-   * which is a different and visible statement.
+   * into an unowned job. Callers without a principal omit the entire argument.
    */
   readonly admittedByAgentAddress: string;
+  /** Optional wait limit only for acquiring the admission lock. Never persisted or used after grant. */
+  readonly claimWait?: { readonly timeoutMs: number; readonly refusal: Error };
 }
 
 export interface AsyncLiftPublisher {
@@ -214,6 +215,8 @@ export interface AsyncLiftPublisher {
    */
   update(jobId: string, status: LiftJobState, data?: Partial<LiftJob>): Promise<void>;
   getStatus(jobId: string): Promise<PersistedLiftJob | null>;
+  /** Startup recovery guard. A stored included status counts even if its payload is unreadable. */
+  hasIncludedJobs?(): Promise<boolean>;
   list(filter?: { status?: LiftJobState; contextGraphId?: string }): Promise<PersistedLiftJob[]>;
   inspectPreparedPayload(jobId: string): Promise<AsyncPreparedPublishPayload | null>;
   processNext(walletId: string): Promise<PersistedLiftJob | null>;

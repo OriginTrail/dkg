@@ -1,3 +1,4 @@
+import { SwmCatchupRounds } from './sync/swm-catchup-rounds.js';
 import { runSyncSendAttempt } from './sync/send-attempt.js';
 import { backgroundWorkRetirementOf } from './background-work-retirement.js';
 import { persistJoinApprovalTransaction } from './join-approval-persistence.js';
@@ -177,6 +178,7 @@ import {
 import {
   describeSyncPeerGraphHold, observeSyncPageFetch, syncPeerGraphHoldScope, syncPeerGraphHoldsFor, SyncPeerGraphHeldError,
 } from './sync/requester/peer-graph-holds.js';
+import { sharedMemoryPeerDeliveriesFor } from './sync/shared-memory-peer-deliveries.js';
 import {
   composeSyncWorkAdmission,
   createSyncFetchSharingIdentity,
@@ -217,9 +219,7 @@ import {
 import  {
   emptySharedMemorySyncResult,
   mergeSamePeerSharedMemoryDiagnostics,
-  mergeFleetSharedMemoryDiagnostics,
   recordSharedMemoryPhaseFailure,
-  sharedMemoryRoundFoundNothingMissing,
 } from './sync/shared-memory-diagnostics.js';
 import {
   createSelectedSwmMetaFetcher,
@@ -280,7 +280,6 @@ import {
   type CatchupMode,
 } from './sync/catchup-policy.js';
 import {
-  SwmCatchupPassTracker,
   catchupPassNowMs,
   resolveSwmCatchupPassConfig,
   runSwmCatchupContinuations,
@@ -312,6 +311,8 @@ import {
   type DurableSyncAccumulator,
 } from './sync/durable-progress.js';
 import  {
+  bindSyncScheduler,
+  releaseSyncScheduler,
   getSyncBackpressureSnapshot,
   getSyncBackpressureBusyError,
   resolveExactBatchStreamEnabled,
@@ -486,7 +487,6 @@ import  {
   type CatchupSyncDiagnostics,
   type DurableSyncResult,
   type SharedMemorySyncResult,
-  type SwmSnapshotCoverage,
   type ResolvedDKGAgentConfig,
   type SyncReconcilerProbe,
   type SyncReconcilerBackoff,
@@ -613,15 +613,8 @@ const DEFAULT_HOST_MODE_RECONCILE_JITTER_RATIO = 0.15;
 const RFC64_SELECTED_SWM_ADMISSION_PRIORITY = 2_000;
 
 function resolveAgentSyncGlobalBackpressure(config: ResolvedDKGAgentConfig) {
-  // `trackSyncContextGraph()` mutates this list when an Edge explicitly
-  // subscribes or starts a foreground catch-up. Those operator-selected graphs
-  // need the same admission guarantee as an RFC-64 pinned scope: otherwise a
-  // mature Edge can fill every global slot with unrelated background VM
-  // recovery and repeatedly reject the graph the user just selected.
-  //
-  // Keep this Edge-only. Core nodes intentionally host the public corpus and
-  // grow `syncContextGraphs` through discovery; treating that all-CG inventory
-  // as one selected scope would permanently reduce Core background throughput.
+  // Re-evaluate Edge subscriptions and RFC-64 selections at each admission.
+  // Discovered Core graphs must not reserve a foreground slot.
   const edgeSelectedContextGraphIds = (config.nodeRole ?? 'edge') === 'edge'
     ? config.syncContextGraphs ?? []
     : [];
@@ -1477,13 +1470,21 @@ export class LifecycleSyncMethods extends DKGAgentBase {
   async start(this: DKGAgent): Promise<void> {
     backgroundWorkRetirementOf(this).assertCanReopen();
     if (this.started) return;
+    bindSyncScheduler(this, resolveAgentSyncGlobalBackpressure(this.config));
+    try {
+      await LifecycleSyncMethods.prototype.startBoundAgent.call(this);
+    } finally {
+      if (!this.started) releaseSyncScheduler(this);
+    }
+  }
+
+  private async startBoundAgent(this: DKGAgent): Promise<void> {
     this.storageACKRegistrationRuntime.retireCurrentGeneration();
     this.chain.contextGraphAuthorityIndexSnapshots?.open();
     // Validate and capture the substrate before persistence/network startup.
     // Caller changes during awaits cannot introduce a late configuration error.
     const outboxDrain = resolveOutboxDrainerOptions(this.config.messengerOutboxDrain);
-    // The daemon supplies durable stores. SDK embedders default to process-local
-    // stores whose reliability state lasts only for this agent lifetime.
+    // SDK defaults last one agent lifetime. The daemon supplies durable stores.
     const idempotencyStore =
       this.config.messengerStores?.idempotencyStore ??
       new InMemoryMessageIdempotencyStore();
@@ -1496,8 +1497,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     this.rfc64BackgroundWorkDispatcherV1.reopen();
     peekOwedLegacySwmRetirementsV1(this)?.reopen();
     this.contextGraphMembershipPersistence.reopen();
-    // stop() drained and closed subscription writes; a restarted agent admits
-    // them again. Writes issued before the first start() left it open.
+    // Reopen subscription writes drained by stop().
     this.contextGraphSubscriptionPersistence.reopenIfClosed();
     // stop() aborts detached cold authority flights; a restarted agent admits
     // new ones (the runtime is created lazily on first use otherwise).
@@ -3871,13 +3871,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     options: {
       selectedSwmRetry?: boolean;
       rfc64RecoveryPlan?: Readonly<Rfc64AuthorizedSwmRecoveryPlanV1>;
-      /** Accepted RFC-64 authority exposed a scope hidden from the prior pass. */
-      authorityScopeChanged?: boolean;
-      /**
-       * With `authorityScopeChanged`: the graphs whose authority changed. The
-       * pass syncs only these; without it the pass covers the whole scope.
-       */
-      authorityScopeContextGraphIds?: ReadonlySet<string>;
+      /** Accepted authority exposes this scope; null explicitly requests all graphs. */
+      authorityCatchup?: { readonly contextGraphIds: SyncOnConnectGraphScope };
     } = {},
   ): boolean {
     if (!this.peerSyncSession.checkpoint()) return false;
@@ -3891,10 +3886,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     if (!this.networkAdmissionCoordinator.isAcceptedPeer(remotePeer)) {
       return false;
     }
-    const authorityScopeChanged = options.authorityScopeChanged === true;
-    const ordinaryScope: SyncOnConnectGraphScope = authorityScopeChanged
-      ? options.authorityScopeContextGraphIds ?? null
-      : null;
+    const authorityScopeChanged = options.authorityCatchup !== undefined;
+    const ordinaryScope: SyncOnConnectGraphScope = options.authorityCatchup?.contextGraphIds ?? null;
     if (authorityScopeChanged) this.peerSyncSession.clearBackoff(remotePeer);
     const now = Date.now();
     const disconnectBoundary = this.syncOnConnectDisconnectBoundary(remotePeer, now);
@@ -4087,6 +4080,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       signal,
       getPeerProtocols: (peerId) => this.getPeerProtocols(peerId),
       peerCapabilities: this.peerCapabilityRegistry,
+      // Discovery is node-wide. Newly discovered graphs get durable catch-up
+      // immediately, even outside an authority catch-up scope, so the prior
+      // whole-peer freshness window cannot strand their first durable read.
       getSyncContextGraphs: () => this.config.syncContextGraphs ?? [],
       getDurableSyncContextGraphs: () => automaticDurableSyncContextGraphs(
         this.config.syncContextGraphs ?? [],
@@ -5760,6 +5756,14 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       manifestDigest,
       manifestPrefixDigestAtOffset, durableResumeBoundary,
       shouldStopAfterPage,
+      // A catch-up asks whether a peer delivered rows of the graph it walks,
+      // and how long the peer has left a request of it unanswered.
+      onRowsAccepted: includeSharedMemory
+        ? (rows) => sharedMemoryPeerDeliveriesFor(this).record(remotePeerId, contextGraphId, rows)
+        : undefined,
+      onRequestSent: includeSharedMemory
+        ? () => sharedMemoryPeerDeliveriesFor(this).asking(remotePeerId, contextGraphId)
+        : undefined,
       workAdmission: effectiveWorkAdmission,
       buildSyncRequest: this.buildSyncRequest.bind(this),
       parseAndFilter: (nquadsText, targetGraphUri, targetContextGraphId) => {
@@ -6487,6 +6491,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           remotePeerId,
           createSelectedMetaFetcher,
           (selectedMetaFetcher) => runSync(selectedMetaFetcher),
+          contextGraphIds,
         )
         : runSync()
     ), {
@@ -6831,9 +6836,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     const peersResponded = new Set<string>();
     let deferredBackpressure = 0;
     let dataSynced = 0;
-    let sharedMemorySynced = 0;
     let noProtocolPeers = 0;
-    const cleanSharedMemoryPeerIds = new Set<string>();
+    const sharedRounds = new SwmCatchupRounds();
+    const cleanSharedMemoryPeerIds = sharedRounds.cleanPeerIds;
     const diagnostics: CatchupSyncDiagnostics = {
       noProtocolPeers: 0,
       durable: {
@@ -6855,28 +6860,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         failedPhases: 0,
         deferredBackpressure: 0,
       },
-      sharedMemory: {
-        snapshotPlaneIncomplete: 0,
-        fetchedMetaTriples: 0,
-        fetchedDataTriples: 0,
-        insertedMetaTriples: 0,
-        insertedDataTriples: 0,
-        bytesReceived: 0,
-        resumedPhases: 0,
-        timedOutPhases: 0,
-        completedPhases: 0,
-        checkpointAdvances: 0,
-        emptyResponses: 0,
-        droppedDataTriples: 0,
-        failedPeers: 0,
-        failedPhases: 0,
-        deferredBackpressure: 0,
-        continuationPasses: 0,
-        replayPhaseBytesReceived: 0,
-        snapshotPhaseBytesReceived: 0,
-      },
+      sharedMemory: sharedRounds.diagnostics,
     };
-    const passTracker = new SwmCatchupPassTracker<SwmSnapshotCoverage>();
+    const passTracker = sharedRounds.tracker;
 
     if (DEBUG_SYNC_PROGRESS) {
       this.log.info(
@@ -6999,9 +6985,6 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     let cleanDurablePrivateOnlyCompletions = 0;
     /** Assets of clean durable rounds that found the whole generation already stored and current. */
     let cleanDurableHeldAssets = 0;
-    let cleanSharedMemoryDataSynced = 0;
-    /** Assets of clean SWM rounds that found nothing missing: already held here. */
-    let cleanSharedMemoryHeldAssets = 0;
     const peersSucceeded = new Set<string>();
     for (const [resultIndex, r] of results.entries()) {
       const remotePeerId = catchupPeers[resultIndex]!;
@@ -7014,16 +6997,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         complete: r.durable.complete,
       });
       const sharedProgress = r.shared ? classifyDurableProgress(r.shared) : null;
-      if (sharedProgress?.completedWithoutFailure) {
-        cleanSharedMemoryPeerIds.add(remotePeerId);
-      }
-      if (r.shared) {
-        passTracker.recordPeerRound(
-          remotePeerId,
-          r.shared.swmCoverage,
-          Boolean(sharedProgress?.completedWithoutFailure),
-        );
-      }
+      if (r.shared) sharedRounds.fold(remotePeerId, r.shared);
       const durableFailed = durableProgress.transportFailed;
       const sharedFailed = Boolean(sharedProgress?.transportFailed);
       const durablePhaseFailed = durableProgress.phaseFailed;
@@ -7061,20 +7035,11 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       // A plane deferred by local admission pressure did not complete, so it
       // cannot stand as readiness evidence either.
       const durableCompletedCleanly = durableProgress.completedReadinessCleanly;
-      const sharedMemoryCompletedCleanly = r.shared != null
-        && r.shared.insertedDataTriples > 0
-        && Boolean(sharedProgress?.completedWithoutFailure);
       if (durableCompletedCleanly) {
         cleanDurableDataSynced += r.durable.insertedDataTriples;
         cleanDurablePrivateOnlyCompletions +=
           durableProgress.hasVerifiedPrivateOnlyResponse ? 1 : 0;
         cleanDurableHeldAssets += r.durable.verifiedHeldAssets ?? 0;
-      }
-      if (sharedMemoryCompletedCleanly) {
-        cleanSharedMemoryDataSynced += r.shared!.insertedDataTriples;
-      }
-      if (r.shared && sharedProgress?.completedWithoutFailure && sharedMemoryRoundFoundNothingMissing(r.shared)) {
-        cleanSharedMemoryHeldAssets += r.shared.alreadyHeldAssets ?? 0;
       }
       if (durableResponded || sharedResponded) {
         peersResponded.add(remotePeerId);
@@ -7117,11 +7082,6 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       deferredBackpressure += r.durable.deferredBackpressure ?? 0;
       let peerDenied = durableProgress.denied;
       if (r.shared) {
-        sharedMemorySynced += r.shared.insertedDataTriples;
-        diagnostics.sharedMemory = mergeFleetSharedMemoryDiagnostics(
-          diagnostics.sharedMemory,
-          r.shared,
-        );
         deferredBackpressure += r.shared.deferredBackpressure ?? 0;
         peerDenied = peerDenied || Boolean(sharedProgress?.denied);
       }
@@ -7133,20 +7093,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       shared: SharedMemorySyncResult,
     ): void => {
       const progress = classifyDurableProgress(shared);
-      if (progress.completedWithoutFailure) {
-        cleanSharedMemoryPeerIds.add(remotePeerId);
-      }
-      passTracker.recordPeerRound(
-        remotePeerId,
-        shared.swmCoverage,
-        progress.completedWithoutFailure,
-      );
-
-      sharedMemorySynced += shared.insertedDataTriples;
-      diagnostics.sharedMemory = mergeFleetSharedMemoryDiagnostics(
-        diagnostics.sharedMemory,
-        shared,
-      );
+      sharedRounds.fold(remotePeerId, shared);
       deferredBackpressure += shared.deferredBackpressure ?? 0;
 
       const responded = !progress.transportFailed
@@ -7171,12 +7118,6 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       }
       if (progress.denied) accessDeniedPeers.add(remotePeerId);
 
-      if (shared.insertedDataTriples > 0 && progress.completedWithoutFailure) {
-        cleanSharedMemoryDataSynced += shared.insertedDataTriples;
-      }
-      if (progress.completedWithoutFailure && sharedMemoryRoundFoundNothingMissing(shared)) {
-        cleanSharedMemoryHeldAssets += shared.alreadyHeldAssets ?? 0;
-      }
     };
 
     if (includeSharedMemory) {
@@ -7185,7 +7126,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         units: [{
           key: contextGraphId,
           tracker: passTracker,
-          planeProven: () => cleanSharedMemoryDataSynced > 0,
+          planeProven: () => sharedRounds.planeProvenByData,
         }],
         config: passConfig,
         nowMs: catchupPassNowMs,
@@ -7236,6 +7177,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     diagnostics.noProtocolPeers = noProtocolPeers;
     peersTried = attemptedPeers.size;
 
+    const sharedMemorySynced = sharedRounds.diagnostics.insertedDataTriples;
     this.log.info(
       ctx,
       `Catch-up sync for "${contextGraphId}": peers=${peersTried}/${syncCapablePeers} data=${dataSynced} sharedMemory=${sharedMemorySynced} denied=${accessDeniedPeers.size} deferred=${deferredBackpressure}`,
@@ -7254,7 +7196,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // the node received those writes earlier and holds what that peer holds.
     const durableCompletedCleanly =
       cleanDurableDataSynced > 0 || cleanDurablePrivateOnlyCompletions > 0 || cleanDurableHeldAssets > 0;
-    const sharedMemoryCompletedCleanly = cleanSharedMemoryDataSynced > 0 || cleanSharedMemoryHeldAssets > 0;
+    const sharedMemoryCompletedCleanly = sharedRounds.cleanDataSynced > 0 || sharedRounds.cleanHeldAssets > 0;
     if (durableCompletedCleanly || sharedMemoryCompletedCleanly) {
       this.markContextGraphSubscriptionState(contextGraphId, {
         // `synced` is the overall graph-readiness bit. A clean SWM-only
@@ -7266,8 +7208,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       this.eventBus.emit(DKGEvent.PROJECT_SYNCED, {
         contextGraphId,
         dataSynced: cleanDurableDataSynced,
-        sharedMemorySynced: cleanSharedMemoryDataSynced,
-        sharedMemoryHeldAssets: cleanSharedMemoryHeldAssets,
+        sharedMemorySynced: sharedRounds.cleanDataSynced,
+        sharedMemoryHeldAssets: sharedRounds.cleanHeldAssets,
         durableHeldAssets: cleanDurableHeldAssets,
         verifiedPrivateOnlyResponses: cleanDurablePrivateOnlyCompletions,
       });

@@ -152,6 +152,7 @@ export {
   RELAY_RESERVATION_TTL_MS,
   EDGE_NODE_MAX_CONNECTIONS,
   deriveRelayCaps,
+  resolveRelayServer,
   validateRelayServerCapacity,
   type RelayCapacityValidation,
   type DerivedRelayCaps,
@@ -571,3 +572,5 @@ export { canonicalizeAuthorSealStoreXsdDateTimeValue as canonicalizeExactStoreDa
 export { canonicalContextGraphAgentDid, contextGraphBelongsToAgent, type ContextGraphMembership } from './context-graph-membership.js';
 
 export { observeSafely } from './observe-safely.js';
+
+export { recordStoreInternalLimit, STORE_GRAPH_CATALOG_LIMIT_NAME, QUERY_CATALOG_LIMIT_NAME } from './query-internal-limit-metric.js';

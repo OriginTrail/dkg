@@ -7,8 +7,8 @@
 //     own EIP-712 encoder, the one wallets and external signers use, field by
 //     field and at the type bounds;
 //   - the subscription id, one per buyer and epoch;
-//   - initialize: onlyHub, the five dependencies it wires, and re-wiring after
-//     the Hub re-registers one.
+//   - initialize: onlyHub, the six dependencies it wires (the vault since
+//     1.5.0), and re-wiring after the Hub re-registers one.
 //
 // Opt-in, consent, limits and funding run against the real account stack in
 // v10-conviction-service-grants.test.ts and
@@ -43,7 +43,14 @@ type Fixture = {
 };
 
 async function deployFixture(): Promise<Fixture> {
-  await hre.deployments.fixture(['Hub', 'ParametersStorage', 'Chronos', 'PublishingConvictionStorage']);
+  // ServiceSubscriptions 1.5.0 wires the vault, which pays the treasury fee, at initialize().
+  await hre.deployments.fixture([
+    'Hub',
+    'ParametersStorage',
+    'Chronos',
+    'PublishingConvictionStorage',
+    'ConvictionStakingStorage',
+  ]);
   const accounts = await hre.ethers.getSigners();
   const Hub = await hre.ethers.getContract<Hub>('Hub');
   // No staking stack here, which an activation needs, and nothing is funded.
@@ -72,9 +79,9 @@ describe('@unit ServiceSubscriptions', () => {
   });
 
   describe('metadata and EIP-712 constants', () => {
-    it('is named ServiceSubscriptions, version 1.4.0, with a 10,000 bps denominator', async () => {
+    it('is named ServiceSubscriptions, version 1.6.0, with a 10,000 bps denominator', async () => {
       expect(await SS.name()).to.equal('ServiceSubscriptions');
-      expect(await SS.version()).to.equal('1.4.0');
+      expect(await SS.version()).to.equal('1.6.0');
       expect(await SS.BPS_DENOMINATOR()).to.equal(10_000n);
       expect(await SS.hub()).to.equal(await HubContract.getAddress());
     });
@@ -175,7 +182,7 @@ describe('@unit ServiceSubscriptions', () => {
   });
 
   describe('initialize', () => {
-    it('wires PublishingConvictionStorage, ServiceSubscriptionsStorage, Chronos, ParametersStorage and QueryInferenceStorage from the Hub', async () => {
+    it('wires PublishingConvictionStorage, ServiceSubscriptionsStorage, Chronos, ParametersStorage, QueryInferenceStorage and, since 1.5.0, ConvictionStakingStorage from the Hub', async () => {
       expect(await SS.publishingConvictionStorage()).to.equal(
         await HubContract.getContractAddress('PublishingConvictionStorage'),
       );
@@ -183,6 +190,9 @@ describe('@unit ServiceSubscriptions', () => {
       expect(await SS.chronos()).to.equal(await HubContract.getContractAddress('Chronos'));
       expect(await SS.parametersStorage()).to.equal(await HubContract.getContractAddress('ParametersStorage'));
       expect(await SS.queryInferenceStorage()).to.equal(await HubContract.getContractAddress('QueryInferenceStorage'));
+      expect(await SS.convictionStakingStorage()).to.equal(
+        await HubContract.getContractAddress('ConvictionStakingStorage'),
+      );
     });
 
     it('is onlyHub: a stranger and a Hub-registered contract are refused', async () => {
@@ -210,6 +220,10 @@ describe('@unit ServiceSubscriptions', () => {
         await hre.ethers.getContractFactory('ServiceSubscriptions')
       ).deploy(await HubContract.getAddress())) as unknown as ServiceSubscriptions;
       await fresh.waitForDeployment();
+      await HubContract.removeContractByName('ConvictionStakingStorage');
+      await expect(fresh.initialize())
+        .to.be.revertedWithCustomError(HubContract, 'ContractDoesNotExist')
+        .withArgs('ConvictionStakingStorage');
       await HubContract.removeContractByName('QueryInferenceStorage');
       await expect(fresh.initialize())
         .to.be.revertedWithCustomError(HubContract, 'ContractDoesNotExist')

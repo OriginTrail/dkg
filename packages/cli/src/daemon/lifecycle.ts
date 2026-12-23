@@ -88,6 +88,7 @@ import {
   type DKGAgentConfig,
 } from '@origintrail-official/dkg-agent';
 import { configureStoreControlPath, isExternalBackend, logStoreControlPathGeometry } from '@origintrail-official/dkg-storage';
+import { daemonRelayEnabled, relayStatsForNode } from './relay-service.js';
 import { BackpressureMonitor, computeNetworkId, createOperationContext, createLogRedactor, DKGEvent, Logger, GET_VIEWS, TrustLevel, validateSubGraphName, validateAssertionName, validateContextGraphId, isSafeIri, assertSafeIri, sparqlIri, contextGraphSharedMemoryUri, contextGraphAssertionUri, contextGraphMetaUri, pickNetworkTunables, isKaPublishLifecycleDebugLoggingEnabled, setKaPublishLifecycleDebugLoggingEnabled, SYSTEM_CONTEXT_GRAPHS } from '@origintrail-official/dkg-core';
 import {
   DEFAULT_REQUIRED_ACKS,
@@ -225,13 +226,11 @@ import {
   type ContextGraphReadinessStore,
 } from '../context-graph-readiness.js';
 import { registerJoinMetadataEmptyVmSettlement } from '../context-graph-empty-vm-readiness.js';
+import { startBackgroundContextGraphCatchups } from './context-graph-background-catchups.js';
 import { recoverApprovedMemberReadinessAtStartup } from '../context-graph-empty-vm-startup.js';
-import { startActivationCatchups } from './context-graph-activation-catchup.js';
-import { cancelContextGraphReadinessRepeats } from './context-graph-readiness-repeat.js';
 import { endContextGraphWriteReadinessWaits } from './context-graph-write-readiness.js';
 import { daemonCpuProfiles } from './cpu-profile.js';
 import { daemonReadGraphRequests } from './routes/read-graphs.js';
-import { startContextGraphCatchupProgress } from './context-graph-catchup-progress-sources.js';
 import { observeShareConnections } from './share-connection-timing.js';
 import { beginAsyncAdmissionTrace } from './async-admission-trace.js';
 import { authenticateHttpRequest, canAdministerNode, loadTokens } from '../auth.js';
@@ -1275,6 +1274,8 @@ async function runDaemonInnerWithStartupOwnership(
     log(`FATAL: ${apiRefusal}`);
     throw new Error(`Refusing to start: ${apiRefusal}`);
   }
+  // Once daemon.log is ready and before the dashboard database opens: a relay setting that is not a boolean warns and keeps the role default.
+  const serveRelay = daemonRelayEnabled(config.nodeRole, config, (message) => log(`[warn] ${message}`));
   refuseBrotliOnDaemonFetch(log);
   const backpressureMonitor = new BackpressureMonitor({
     emit: (level, message) => log(`[${level}] ${message}`),
@@ -1767,7 +1768,7 @@ async function runDaemonInnerWithStartupOwnership(
         ? `${chainBase.chainId}:hub=none`
         : 'none:hub=none';
 
-  if (role === 'core' && config.core?.allowDegradedRelay === false) {
+  if (role === 'core' && serveRelay && config.core?.allowDegradedRelay === false) {
     const hostInterfaces = Object.values(osModule.networkInterfaces())
       .flat()
       .filter((i): i is NetworkInterfaceInfo => i !== undefined);
@@ -1824,6 +1825,8 @@ async function runDaemonInnerWithStartupOwnership(
     graphCatalog,
   });
 
+  // Snapshot the admission budget before agent startup. Both paths stamp the same value.
+  const maxRetries: AsyncLiftPublisherConfig['maxRetries'] = config.publisher?.maxRetries;
   const agentConfig: DKGAgentConfig = {
     ...buildCoreChainCacheConfig({ enabled: config.DKG_Core_chain_cache, role,
       networkName: selectedNetworkConfig, networkId, chain: chainBase, admission: rpcRequestGovernor }),
@@ -1852,6 +1855,7 @@ async function runDaemonInnerWithStartupOwnership(
     publicAddressesOnly,
     nodeRole: role,
     authorityIndex,
+    enableRelayServer: serveRelay,
     relayServerCapacity: config.relayServerCapacity,
     relayReservationCount: config.relayReservationCount,
     logging: config.logging,
@@ -1906,8 +1910,7 @@ async function runDaemonInnerWithStartupOwnership(
     syncContextGraphPriorities: config.syncContextGraphPriorities,
     storageAckHandlerDeadlineMs: config.storageAckHandlerDeadlineMs,
     swmAwaitCuratorAck: config.swmAwaitCuratorAck,
-    // Forward the operator retry budget to publishAsync producers (#1836).
-    publisherMaxRetries: config.publisher?.maxRetries,
+    publisherMaxRetries: maxRetries,
     syncAgentsMeta: resolveSyncAgentsMeta(config.syncAgentsMeta, process.env.DKG_SYNC_AGENTS_META),
     // The agent's write-preflight policy: how long sharing stays off after a policy write of unknown outcome (0 = strict).
     writePreflightUnresolvedWriteWindowMs: writePreflightCoalescing.unresolvedWriteWindowMs,
@@ -2166,10 +2169,7 @@ async function runDaemonInnerWithStartupOwnership(
 
   const publisherControl = createPublisherControlFromStore(agent.store, {
     publicSnapshotStore,
-    // #1836 — the daemon admission instance MUST carry the operator's retry
-    // budget; without it every API-admitted VM-publish job was stamped with the
-    // built-in default (10) even when publisher.maxRetries was configured (incl. 0).
-    maxRetries: config.publisher?.maxRetries,
+    maxRetries,
     // GH#2270 — the retry knobs must reach this instance too: it derives the `retryState`
     // the job-detail routes serve. A DORMANT publisher block is deliberately not resolved
     // (a typo there must not stop a node that publishes nothing — the boot gate above skips
@@ -2424,7 +2424,7 @@ async function runDaemonInnerWithStartupOwnership(
   // latter is the advertised self-address set and can include public
   // announce addrs or `/p2p-circuit` reservations.
   let natStatusWatcherStop: (() => void) | null = null;
-  if (role === 'core') {
+  if (role === 'core' && serveRelay) {
     const watcher = startNatStatusWatcher({
       node: agent.node.libp2p as unknown as {
         addEventListener(event: 'self:peer:update', h: () => void): void;
@@ -3431,17 +3431,7 @@ async function runDaemonInnerWithStartupOwnership(
 
   let corsAllowed: CorsAllowlist = "*";
   daemonState.catchupRunner = createCatchupRunner(agent);
-  // A persisted subscription the agent restores unsynced (at start, or later
-  // when its authority recovers) gets the subscribe route's catch-up job.
-  const stopActivationCatchups = startActivationCatchups({ agent, store: dashDb, catchupTracker, log });
-  // A write that finds its graph unsynced waits while a catch-up job or a
-  // readiness repeat catches the graph up (context-graph-write-readiness.ts).
-  const stopCatchupProgress = startContextGraphCatchupProgress();
-  stopCatchupTriggers = () => {
-    stopActivationCatchups();
-    stopCatchupProgress();
-    cancelContextGraphReadinessRepeats();
-  };
+  stopCatchupTriggers = startBackgroundContextGraphCatchups({ agent, store: dashDb, catchupTracker, log });
 
   const server = createServer(async (req, res) => {
     try {
@@ -3576,21 +3566,7 @@ async function runDaemonInnerWithStartupOwnership(
         validTokens,
         resolveAgentByToken: (token) => agent.resolveAgentByToken(token),
       });
-      // Only inject the relay-stats provider when this node is actually
-      // running a relay server. Without this gate, edge nodes always
-      // hit the `relayStatsProvider != null` branch in `api.ts` and
-      // surface the "not yet ready" 404 path even though they're a
-      // perfectly healthy non-relay node — Codex review on PR #525
-      // (round 2) flagged this as a misleading 404. The "this node is
-      // not running a relay server" branch was unreachable in
-      // production until now.
-      //
-      // The daemon's DkgConfig doesn't expose `enableRelayServer`
-      // independently of `nodeRole` — DKGNode.start() defaults
-      // `enableRelayServer` to `nodeRole === 'core'`, and that's the
-      // only path the daemon uses. So role-based gating here matches
-      // the actual runtime behaviour.
-      const relayStatsProvider = role === 'core' ? () => agent.node.getRelayStats() : undefined;
+      const relayStatsProvider = relayStatsForNode(serveRelay, agent.node);
       // Metrics presence (#1066 Item 1): a served read of /api/metrics[/history]
       // marks a consumer, keeping the collector's store scans warm for Grafana /
       // health probes as well as the dashboard. Marking happens INSIDE the route

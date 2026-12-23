@@ -49,6 +49,7 @@ import {
   escapeSparqlLiteral,
   isReadGraphPartitionIri,
 } from '@origintrail-official/dkg-core';
+import { XSD_STRING_DATATYPE } from '@origintrail-official/dkg-rdf-utils';
 import type { SparqlTermRenderer } from '../adapters/sparql-term-policy.js';
 import type { Quad } from '../triple-store.js';
 import type { GraphNameTest } from './membership.js';
@@ -258,6 +259,161 @@ ${fenceLines(target, fence)}  VALUES ?g { ${sources.join(' ')} }
 }`;
 }
 
+/** Where a page of a member graph starts, in the store's order of the graph, and how many triples it takes. */
+export interface ReadGraphPage {
+  readonly offset: number;
+  readonly limit: number;
+}
+
+/**
+ * The triples of some member graphs counted up to `bound`, as `?n`: whether
+ * one backfill batch of them stays within a budget, without reading further.
+ */
+export function readGraphMemberTriplesWithin(graphs: readonly string[], bound: number): string {
+  const sources = [...new Set(graphs)].map((graph) => `<${checkedGraph(graph)}>`);
+  if (sources.length === 0) throw new Error('A triple count needs at least one graph');
+  if (!Number.isSafeInteger(bound) || bound < 1) throw new Error(`Invalid triple count bound: ${bound}`);
+  // sparql-scan-allow: R2 -- ?g is bound by a finite VALUES list of member graph IRIs, and LIMIT bounds the read
+  return `SELECT (COUNT(*) AS ?n) WHERE {\n  { SELECT ?s WHERE { VALUES ?g { ${sources.join(' ')} } GRAPH ?g { ?s ?p ?o } } LIMIT ${bound} }\n}`;
+}
+
+/** The number of triples in one member graph, as `?n`. */
+export function readGraphMemberSizeQuery(graph: string): string {
+  return `SELECT (COUNT(*) AS ?n) WHERE { GRAPH <${checkedGraph(graph)}> { ?s ?p ?o } }`;
+}
+
+/**
+ * Every triple of one member graph, as `?s ?p ?o`, in no stated order: the one
+ * read of a graph that a build streams and copies in windows on a store that
+ * keeps no position in a graph (`memberPages: 'stream'` in the adapter's
+ * read-graph capabilities).
+ */
+export function readGraphMemberStreamQuery(graph: string): string {
+  return `SELECT ?s ?p ?o WHERE { GRAPH <${checkedGraph(graph)}> { ?s ?p ?o } }`;
+}
+
+/**
+ * Triples of one member graph named by keys, for a copy in windows
+ * ({@link readGraphCopyKeyed}). A key that names a subject, or a subject and a
+ * predicate, names every triple of it; the others name single triples, or the
+ * triples that a blank node keeps from being named one by one. Terms are in
+ * the form a store reads them: bare IRIs, and a literal's parts.
+ */
+export interface ReadGraphCopyKeys {
+  /** Every triple of each subject. */
+  readonly subjects?: readonly string[];
+  /** Every triple of each subject and predicate. */
+  readonly pairs?: readonly (readonly [subject: string, predicate: string])[];
+  /** Each triple, which has an IRI object. */
+  readonly triples?: readonly (readonly [subject: string, predicate: string, object: string])[];
+  /**
+   * Each triple, which has a literal object: its lexical form, and its language tag or else its datatype, the other
+   * part `''`. A plain literal has neither, and names the literal with or without `xsd:string`: an engine on RDF 1.0
+   * (Blazegraph 2.1.5) holds them as two terms, which it reads back alike.
+   */
+  readonly literals?: readonly (readonly [subject: string, predicate: string, lexical: string, language: string, datatype: string])[];
+  /** The triples of a subject and predicate whose object is a blank node. */
+  readonly blankObjects?: readonly (readonly [subject: string, predicate: string])[];
+  /** The triples of a predicate whose subject is a blank node. */
+  readonly blankSubjects?: readonly string[];
+}
+
+/**
+ * Copy the triples of a member graph that `keys` name into R, fenced: one
+ * window of a member graph too large for one operation. The keys come from a
+ * read of the window in the same lock hold, and every triple they name is one
+ * the graph holds.
+ */
+export function readGraphCopyKeyed(readGraph: string, fence: ReadGraphFence, graph: string, keys: ReadGraphCopyKeys): string {
+  const target = checkedReadGraph(readGraph);
+  return `INSERT { GRAPH <${target}> { ?s ?p ?o } }\nWHERE {\n${fenceLines(target, fence)}${keyedTriples(graph, keys)}\n}`;
+}
+
+/** The number of triples that `keys` name in a member graph, counted up to `bound`, as `?n`. */
+export function readGraphKeyedTriplesWithin(graph: string, keys: ReadGraphCopyKeys, bound: number): string {
+  if (!Number.isSafeInteger(bound) || bound < 1) throw new Error(`Invalid count bound: ${bound}`);
+  return `SELECT (COUNT(*) AS ?n) WHERE {\n  { SELECT ?s WHERE {\n${keyedTriples(graph, keys)}\n  } LIMIT ${bound} }\n}`;
+}
+
+/**
+ * Of the triples that `keys` name in a member graph, the number the read graph
+ * holds as well, counted up to `bound`, as `?n`: a copy that read the graph
+ * again leaves out the keys whose triples it copied already.
+ */
+export function readGraphKeyedTriplesHeld(readGraph: string, graph: string, keys: ReadGraphCopyKeys, bound: number): string {
+  if (!Number.isSafeInteger(bound) || bound < 1) throw new Error(`Invalid count bound: ${bound}`);
+  return `SELECT (COUNT(*) AS ?n) WHERE {\n  { SELECT ?s WHERE {\n${keyedTriples(graph, keys, readGraph)}\n  } LIMIT ${bound} }\n}`;
+}
+
+/**
+ * One group per kind of key: `VALUES` rows joined with the graph, so each key is a lookup in the store's indexes. A
+ * literal is made a term from its parts as the query runs, which finds the stored literal again however the store
+ * reads it back: a store that keeps a number or a date as a value reads it in its own form, and Blazegraph refuses a
+ * query that writes out a literal its datatype does not accept, though it stores and reads one. A plain literal is
+ * looked for as itself and typed `xsd:string`, the second left out where the two are one term.
+ */
+function keyedTriples(graph: string, keys: ReadGraphCopyKeys, heldIn?: string): string {
+  // With `heldIn`, each triple is looked up in the read graph as well, by all three of its terms.
+  const source = `GRAPH <${checkedGraph(graph)}> { ?s ?p ?o }${heldIn === undefined ? '' : ` GRAPH <${checkedReadGraph(heldIn)}> { ?s ?p ?o }`}`;
+  const iri = (term: string) => `<${assertSafeIri(term)}>`;
+  const row = (terms: readonly string[]) => `(${terms.join(' ')})`;
+  const groups: string[] = [];
+  const add = (variables: string, rows: readonly string[], filter?: string) => {
+    if (rows.length > 0) groups.push(`{ VALUES ${variables} { ${rows.join(' ')} } ${source}${filter === undefined ? '' : ` FILTER(${filter})`} }`);
+  };
+  add('?s', (keys.subjects ?? []).map(iri));
+  add('(?s ?p)', (keys.pairs ?? []).map(([s, p]) => row([iri(s), iri(p)])));
+  add('(?s ?p ?o)', (keys.triples ?? []).map(([s, p, o]) => row([iri(s), iri(p), iri(o)])));
+  const literals = (keys.literals ?? []).flatMap(([s, p, lexical, language, datatype]) => {
+    const head = [iri(s), iri(p), literal(lexical)];
+    if (language !== '') return [row([...head, literal(checkedLanguage(language)), 'UNDEF'])];
+    if (datatype !== '' && datatype !== XSD_STRING_DATATYPE) return [row([...head, 'UNDEF', iri(datatype)])];
+    return [row([...head, 'UNDEF', 'UNDEF']), row([...head, 'UNDEF', iri(XSD_STRING_DATATYPE)])];
+  });
+  if (literals.length > 0) {
+    // No BOUND of a VALUES variable: Blazegraph makes the variables of a single row constants in an update, and refuses
+    // BOUND of a constant.
+    groups.push(`{ { VALUES (?s ?p ?lexical ?language ?datatype) { ${literals.join(' ')} }\n    `
+      + 'BIND(COALESCE(STRLANG(?lexical, ?language), STRDT(?lexical, ?datatype), ?lexical) AS ?o)\n    '
+      + `FILTER(BOUND(?o) && (COALESCE(!sameTerm(?datatype, <${XSD_STRING_DATATYPE}>), true) || !sameTerm(?o, ?lexical))) } ${source} }`);
+  }
+  add('(?s ?p)', (keys.blankObjects ?? []).map(([s, p]) => row([iri(s), iri(p)])), 'isBlank(?o)');
+  add('?p', (keys.blankSubjects ?? []).map(iri), 'isBlank(?s)');
+  if (groups.length === 0) throw new Error('A keyed copy names no triple');
+  return `  ${groups.join('\n  UNION ')}`;
+}
+
+/** A language tag in SPARQL's and N-Quads' form, which allows longer parts than BCP 47: a store may hold one. */
+function checkedLanguage(tag: string): string {
+  if (!/^[A-Za-z]+(?:-[A-Za-z0-9]+)*$/.test(tag)) throw new Error(`Invalid language tag: ${tag.slice(0, 40)}`);
+  return tag;
+}
+
+/**
+ * The triples at a run of positions in the store's order of a member graph,
+ * as `?s ?p ?o`, by `OFFSET`: a build copies the graph in windows that reads
+ * like this one name ({@link readGraphCopyKeyed}), on an engine that reads an
+ * unchanged graph in one order on every request (`memberPages: 'offset'`).
+ * Blazegraph does not: its `OFFSET` reads take other triples from one request
+ * to the next, and its positional read (`bd:slice`) keeps where a graph starts
+ * in a cache that a write to an earlier graph makes stale. A build streams a
+ * graph there instead ({@link readGraphMemberStreamQuery}).
+ */
+export function readGraphMemberPageQuery(graph: string, page: ReadGraphPage): string {
+  // sparql-scan-allow: R3 -- reads a window of a build, or the triple before it, on an engine whose OFFSET pages keep their triples
+  return `SELECT ?s ?p ?o WHERE { GRAPH <${checkedGraph(graph)}> { ?s ?p ?o } }${pageModifiers(page)}`;
+}
+
+function checkedPage(page: ReadGraphPage): void {
+  if (!Number.isSafeInteger(page.offset) || page.offset < 0) throw new Error(`Invalid page offset: ${page.offset}`);
+  if (!Number.isSafeInteger(page.limit) || page.limit < 1) throw new Error(`Invalid page size: ${page.limit}`);
+}
+
+function pageModifiers(page: ReadGraphPage): string {
+  checkedPage(page);
+  return `${page.offset > 0 ? ` OFFSET ${page.offset}` : ''} LIMIT ${page.limit}`;
+}
+
 /**
  * The retractions of a repair for intact graphs that left the read graph:
  * fenced, checked against the membership after the change, which no longer
@@ -323,7 +479,8 @@ export function readGraphUnheldSubjectAsk(target: ReadGraphTarget, subject: stri
  * as `?size`, and as `?n` how many of its triples R holds. R lacks a triple of
  * the graph when `?n` is less than `?size`. Blazegraph streams the join and its
  * count, where it would hold the whole graph in memory for the anti-join of
- * {@link readGraphMissingTripleAsk}.
+ * {@link readGraphMissingTripleAsk}. A copy of a member graph from one streamed
+ * read ends with this count too (`./member-window-copy.ts`).
  */
 export function readGraphHeldTripleCount(readGraph: string, graph: string): string {
   const target = checkedReadGraph(readGraph);

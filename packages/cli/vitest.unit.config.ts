@@ -12,6 +12,8 @@ export default defineConfig({
     include: runsDaemonHttpBehavior
       ? ['test/daemon-http-behavior-extra.test.ts']
       : [
+          'test/semantic-runtime-program-page.test.ts',
+          'test/semantic-runtime-graph-configuration-limits.test.ts',
           'test/async-share-bound-recovery.test.ts',
           'test/async-share-completion-lock.test.ts',
           'test/write-preflight-diagnostics.test.ts',
@@ -128,6 +130,7 @@ export default defineConfig({
       'test/status-route-store-quads.test.ts',
       'test/store-reachability.test.ts',
       'test/query-route-lifecycle.test.ts',
+      'test/query-internal-limit-route.test.ts',
       'test/bounded-query.test.ts',
       'test/query-route-unheld-context-graph.test.ts',
       'test/entity-search.test.ts',
@@ -180,6 +183,8 @@ export default defineConfig({
           'test/cpu-profile-live.test.ts',
           // Node-admin read-graph commands: routes on a real read-graph layer, command and client.
           'test/read-graphs-route.test.ts',
+          'test/daemon-read-graph-rollback-wiring.test.ts',
+          'test/start-read-graph-rollback-wiring.test.ts',
           'test/read-graphs-command.test.ts',
           'test/private-access-route.test.ts',
           // R8 — #1085 /register policy-matrix route tests, extracted from
@@ -297,6 +302,7 @@ export default defineConfig({
           // already succeeded (the daemon route short-circuits classification
           // on the job-level scalar), and denial counts DISTINCT peers.
           'test/catchup-runner-worker-continuation-deferral.test.ts',
+          'test/catchup-round-parity.test.ts',
           'test/relay-status-block.test.ts',
           // `/api/status` → `eventLoopDelay`: the gauge with a fake histogram
           // plus one real-histogram smoke test, and the route block shape.
@@ -380,6 +386,9 @@ export default defineConfig({
           'test/store-wizard.test.ts',
           'test/blazegraph-docker.test.ts',
           'test/blazegraph-jvm.test.ts',
+          'test/blazegraph-heap-move.test.ts',
+          'test/blazegraph-heap-command.test.ts',
+          'test/blazegraph-container-settings.test.ts',
           'test/blazegraph-image-metadata.test.ts',
           'test/store-identity-tag.test.ts',
           'test/publisher-runner-lu11.test.ts',

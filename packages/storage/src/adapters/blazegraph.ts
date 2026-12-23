@@ -16,6 +16,7 @@ import type {
   StorePressureSnapshot,
   TripleStoreQueryOptions,
   QueryResult,
+  SelectResult,
   ConstructResult,
 } from '../triple-store.js';
 import { registerTripleStoreAdapter } from '../triple-store.js';
@@ -52,9 +53,12 @@ import { readResponseTextBounded } from '../http-response-limit.js';
 import { parseBlazegraphConstructNQuads } from './blazegraph-construct-nquads.js';
 import { readCompleteGraphCatalog } from '../graph-catalog-internal-limit.js';
 import { operationsOf, withReadGraphOperations, withReadGraphOperationsAroundCallerUpdate } from './read-graph-request.js';
-import type { ReadGraphAdapterCapabilities, ReadGraphCapableAdapter } from '../read-graph/adapter-contract.js';
+import type { ReadGraphAdapterCapabilities, ReadGraphCapableAdapter, SelectRowStream } from '../read-graph/adapter-contract.js';
 import { BLAZEGRAPH_GRAPH_LIST_QUERY, decodeBlazegraphGraphList, GRAPH_LIST_ACCEPT } from './blazegraph-graph-list.js';
 import { StoreOperationTimeoutError } from '../store-operation-timeout.js';
+import { openBlazegraphSelectStream, readBlazegraphLongSelect, type BlazegraphSelectRequest } from './blazegraph-select-stream.js';
+import { blazegraphUpdateRequest, cancelBlazegraphUpdate } from './blazegraph-update-cancel.js';
+import { noteStoreRequestFailure } from '../store-request-failure.js';
 import { isReadOnlyStoreOperation, type StoreOperation, type StoreOperationOutcome } from '../store-operation-outcome.js';
 import {
   createRfc64HttpSharedProjectionRunnerV1,
@@ -69,13 +73,21 @@ const NQUADS_CONTENT_TYPE = 'text/x-nquads';
 
 export const DEFAULT_BLAZEGRAPH_OPERATION_TIMEOUT_MS = 30_000;
 
-/** Every planned write sends its read-graph operations in one request; the engine runs one update at a time. */
+/**
+ * Every planned write sends its read-graph operations in one request; the engine runs one update at a time, and those
+ * that wait for it in the order they came (the lock its journal gives a writer, `AccessSemaphore`, is fair). A build
+ * copies a large member graph from one streamed read of it (`streamSelect`): the engine keeps no position in a graph.
+ * Batches aim at one second: one member graph's count and copy take Blazegraph about 80 ms, more than a quarter of the
+ * default 200 ms, so at that target a build copies one member graph a batch and drops 500 triples a batch.
+ */
 const READ_GRAPH_CAPABILITIES: ReadGraphAdapterCapabilities = Object.freeze({
   methods: Object.freeze([
     'insert', 'delete', 'deleteByPattern', 'deleteByPatternWithoutCount', 'deleteBySubjectPrefix', 'dropGraph', 'replaceAssetGroup',
     'replaceGraph', 'replaceGraphAndSubject', 'replaceSubject', 'replaceSubjectAndInsert', 'rfc64AuthorCommitCasV1', 'update',
   ] as const),
   serialUpdates: true,
+  memberPages: 'stream',
+  batchTargetMs: 1_000,
 });
 
 /**
@@ -269,7 +281,6 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
   private readonly url: string;
   private readonly operationTimeoutMs: number;
   private readonly schedulers: ReturnType<typeof blazegraphSchedulers>;
-
   constructor(url: string, options: BlazegraphStoreOptions = {}) {
     this.url = url.replace(/\/$/, '');
     this.operationTimeoutMs = resolveOperationTimeout(options.timeout);
@@ -627,6 +638,25 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     return this.queryWithOperation(sparql, options);
   }
 
+  async streamSelect(sparql: string, options?: QueryOptions): Promise<SelectRowStream> {
+    return openBlazegraphSelectStream(this.selectRequest(sparql, options, 'headers'));
+  }
+
+  /** Admission checks the ordinary deadline before dispatch. Only the count timer and caller apply after dispatch. */
+  async longSelect(sparql: string, options?: QueryOptions): Promise<SelectResult> {
+    return readBlazegraphLongSelect(this.selectRequest(sparql, options, 'dispatch'), this.operationTimeoutMs);
+  }
+
+  private selectRequest(sparql: string, options: QueryOptions | undefined, releaseAt: 'dispatch' | 'headers'): BlazegraphSelectRequest {
+    refuseWithheldGraphQuery(options, 'BlazegraphStore');
+    // Such a read goes on once its slot is back, and an admission promises that its reads have ended when it does.
+    if (this.queryAdmission.active) throw new Error('Streamed reads are not supported inside a query read admission');
+    return { url: this.url, sparql, signal: options?.signal, maxResponseBytes: options?.maxResponseBytes,
+      admit: send => releaseAt === 'dispatch'
+        ? this.withStoreAdmission('query', options, deadline => send(deadline.signal))
+        : this.runStoreWork('query', options, deadline => send(deadline.signal)) };
+  }
+
   private async queryWithOperation(
     sparql: string,
     options: TripleStoreQueryOptions | undefined,
@@ -827,9 +857,22 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     responsePolicy: 'insert' | 'update' | 'bulk group',
   ): Promise<void> {
     deadline.check();
-    const response = await deadline.waitFor(fetch(this.url, {
-      method: 'POST', headers: { 'Content-Type': contentType }, body, signal: deadline.signal,
-    }));
+    // A SPARQL update carries an ID, so that one given up on before its response can be cancelled (./blazegraph-update-cancel.ts).
+    const update = contentType === SPARQL_UPDATE_CONTENT_TYPE ? blazegraphUpdateRequest(this.url) : undefined;
+    const sent = performance.now();
+    let response: Response;
+    try {
+      response = await deadline.waitFor(fetch(update?.url ?? this.url, {
+        method: 'POST', headers: { 'Content-Type': contentType }, body, signal: deadline.signal,
+      }));
+    } catch (error) {
+      if (update) {
+        // For the log of whoever gave up on it: how long it ran, its ID and how its cancel went (../store-request-failure.ts).
+        const ranMs = Math.round(performance.now() - sent);
+        noteStoreRequestFailure(error, { ranMs, queryId: update.id, cancel: await cancelBlazegraphUpdate(this.url, update.id) });
+      }
+      throw error;
+    }
     if (responsePolicy === 'bulk group') {
       // Bulk staging bounds and drains every response before the next write.
       await deadline.waitFor(readResponseTextBounded(response, 64 * 1024));

@@ -4,7 +4,7 @@
 // must not change what a query that does not use it sends, and the three response
 // shapes and the status-and-body diagnostics must keep working for all of them.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { buildQueryBody, postJson, queryNode, type DevnetNode, type QueryOpts } from './harness.js';
+import { buildQueryBody, postJson, queryNode, subscribeToGraph, type DevnetNode, type QueryOpts } from './harness.js';
 
 const NODE = { num: 3, apiPort: 9203, authToken: 'secret-token' } as unknown as DevnetNode;
 
@@ -191,6 +191,32 @@ describe('queryNode', () => {
       const requests = answering(status, json);
 
       await expect(queryNode(NODE, 'SELECT ?s WHERE { ?s ?p ?o }')).rejects.toThrow(`failed (${status})`);
+      expect(requests).toHaveLength(1);
+    });
+
+    it('waits for subscription authority before retrying the same edge subscription', async () => {
+      const busy = { ...UNAVAILABLE, code: 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE' };
+      const sentAt = scripted([
+        () => new Response(JSON.stringify(busy), { status: 503, headers: { 'Retry-After': '3' } }),
+        () => new Response(JSON.stringify({ subscribed: 'cg' })),
+      ]);
+      const result = subscribeToGraph(NODE, 'cg');
+      await vi.advanceTimersByTimeAsync(3_000);
+      await expect(result).resolves.toMatchObject({ status: 200, json: { subscribed: 'cg' } });
+      expect(sentAt).toEqual([0, 3_000]);
+      for (const [url, init] of vi.mocked(fetch).mock.calls) {
+        expect(url).toBe('http://127.0.0.1:9203/api/context-graph/subscribe');
+        expect(init?.body).toBe(JSON.stringify({ contextGraphId: 'cg' }));
+      }
+    });
+
+    it.each([
+      [403, { error: 'Not authorized' }],
+      [503, { code: 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE', retryable: false }],
+      [503, UNAVAILABLE],
+    ])('surfaces a non-repeatable subscribe answer immediately (%s)', async (status, json) => {
+      const requests = answering(status, json);
+      await expect(subscribeToGraph(NODE, 'cg')).resolves.toMatchObject({ status, json });
       expect(requests).toHaveLength(1);
     });
 

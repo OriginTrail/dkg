@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Start, stop and check a DKG node, choose between the Edge and Core roles, and register a Core Node profile with the stake that it needs."
 ---
 
 # Daemon Lifecycle

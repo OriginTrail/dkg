@@ -25,7 +25,7 @@ vi.mock('../src/ui/web3/walletOwnerActionSubmitter.js', () => ({
   walletOwnerActionSubmitter: () => ({}),
 }));
 
-const { resolvePcaOwnerAccess, mayTargetWritePromptWallet, resolvePrimaryWalletState } = await import('../src/ui/pca/ownerAccess.js');
+const { resolvePcaOwnerAccess, resolveOwnerWritePlan, resolvePrimaryWalletState } = await import('../src/ui/pca/ownerAccess.js');
 const { resolveOwnerActionSubmitterKind, submitterKindForOwnerMode } = await import('../src/ui/pca/ownerActions.js');
 
 const HOT = `0x${'11'.repeat(20)}`; // this node's primary operational (daemon) wallet
@@ -34,7 +34,7 @@ const EXTERNAL = `0x${'33'.repeat(20)}`; // a third-party owner
 
 describe('resolvePcaOwnerAccess — core classification', () => {
   it('daemon wins even when the primary wallet is ALSO the connected wallet (inv-17 ordering)', () => {
-    const access = resolvePcaOwnerAccess({ owner: HOT, primaryWallet: HOT, connectedWallet: HOT });
+    const access = resolvePcaOwnerAccess({ owner: HOT, walletRead: { state: 'ready', primaryWallet: HOT }, connectedWallet: HOT });
     expect(access.mode).toBe('daemon');
     expect(access.writesEnabled).toBe(true);
     expect(access.wrongNetwork).toBe(false);
@@ -42,7 +42,7 @@ describe('resolvePcaOwnerAccess — core classification', () => {
   });
 
   it('daemon ignores wrong-network (the daemon EOA signs regardless of the connected chain)', () => {
-    const access = resolvePcaOwnerAccess({ owner: HOT, primaryWallet: HOT, connectedWallet: HOT, walletWrongNetwork: true });
+    const access = resolvePcaOwnerAccess({ owner: HOT, walletRead: { state: 'ready', primaryWallet: HOT }, connectedWallet: HOT, walletWrongNetwork: true });
     expect(access.mode).toBe('daemon');
     expect(access.writesEnabled).toBe(true);
     // wrongNetwork is reported raw; it just doesn't gate the daemon.
@@ -50,70 +50,70 @@ describe('resolvePcaOwnerAccess — core classification', () => {
   });
 
   it('daemon wins when owner == primary even if a DIFFERENT wallet is connected', () => {
-    const access = resolvePcaOwnerAccess({ owner: HOT, primaryWallet: HOT, connectedWallet: HW });
+    const access = resolvePcaOwnerAccess({ owner: HOT, walletRead: { state: 'ready', primaryWallet: HOT }, connectedWallet: HW });
     expect(access.mode).toBe('daemon');
   });
 
   it('connected owner != primary → wallet-managed', () => {
-    const access = resolvePcaOwnerAccess({ owner: HW, primaryWallet: HOT, connectedWallet: HW });
+    const access = resolvePcaOwnerAccess({ owner: HW, walletRead: { state: 'ready', primaryWallet: HOT }, connectedWallet: HW });
     expect(access.mode).toBe('wallet');
     expect(access.writesEnabled).toBe(true);
   });
 
   it('wrong-network wallet: mode STAYS wallet (address-only), only writesEnabled flips', () => {
-    const access = resolvePcaOwnerAccess({ owner: HW, primaryWallet: HOT, connectedWallet: HW, walletWrongNetwork: true });
+    const access = resolvePcaOwnerAccess({ owner: HW, walletRead: { state: 'ready', primaryWallet: HOT }, connectedWallet: HW, walletWrongNetwork: true });
     expect(access.mode).toBe('wallet'); // network is NOT folded into classification
     expect(access.wrongNetwork).toBe(true);
     expect(access.writesEnabled).toBe(false); // the network gate lives here, separately
   });
 
   it('external (a wallet is connected but is not the owner) → not enabled', () => {
-    const access = resolvePcaOwnerAccess({ owner: EXTERNAL, primaryWallet: HOT, connectedWallet: HW });
+    const access = resolvePcaOwnerAccess({ owner: EXTERNAL, walletRead: { state: 'ready', primaryWallet: HOT }, connectedWallet: HW });
     expect(access.mode).toBe('external');
     expect(access.writesEnabled).toBe(false);
   });
 
   it('external (no wallet connected) → not enabled', () => {
-    const access = resolvePcaOwnerAccess({ owner: EXTERNAL, primaryWallet: HOT, connectedWallet: null });
+    const access = resolvePcaOwnerAccess({ owner: EXTERNAL, walletRead: { state: 'ready', primaryWallet: HOT }, connectedWallet: null });
     expect(access.mode).toBe('external');
     expect(access.writesEnabled).toBe(false);
   });
 
   it('owner == connected but ALSO == primary → the redundant guard keeps it daemon', () => {
     // Exercises the load-bearing `&& !eqAddress(owner, primaryWallet)` guard on the wallet branch.
-    const access = resolvePcaOwnerAccess({ owner: HW, primaryWallet: HW, connectedWallet: HW });
+    const access = resolvePcaOwnerAccess({ owner: HW, walletRead: { state: 'ready', primaryWallet: HW }, connectedWallet: HW });
     expect(access.mode).toBe('daemon');
   });
 
   it('case-insensitive owner matching', () => {
-    const access = resolvePcaOwnerAccess({ owner: HW.toUpperCase(), primaryWallet: HOT, connectedWallet: HW.toLowerCase() });
+    const access = resolvePcaOwnerAccess({ owner: HW.toUpperCase(), walletRead: { state: 'ready', primaryWallet: HOT }, connectedWallet: HW.toLowerCase() });
     expect(access.mode).toBe('wallet');
   });
 });
 
 describe('resolvePcaOwnerAccess — the two distinct unknown causes', () => {
   it("wallets-unreadable: primaryWalletState 'unreadable' wins even with an owner present", () => {
-    const access = resolvePcaOwnerAccess({ owner: HOT, primaryWallet: HOT, connectedWallet: HOT, primaryWalletState: 'unreadable' });
+    const access = resolvePcaOwnerAccess({ owner: HOT, walletRead: { state: 'unreadable' }, connectedWallet: HOT });
     expect(access.mode).toBe('unknown');
     expect(access.ownerUnknownCause).toBe('wallets-unreadable');
     expect(access.writesEnabled).toBe(false);
   });
 
   it('no-snapshot: a missing owner (no PCA snapshot) → unknown', () => {
-    const access = resolvePcaOwnerAccess({ owner: undefined, primaryWallet: HOT, connectedWallet: HW });
+    const access = resolvePcaOwnerAccess({ owner: undefined, walletRead: { state: 'ready', primaryWallet: HOT }, connectedWallet: HW });
     expect(access.mode).toBe('unknown');
     expect(access.ownerUnknownCause).toBe('no-snapshot');
     expect(access.writesEnabled).toBe(false);
   });
 
   it('empty-string owner is treated as no-snapshot', () => {
-    const access = resolvePcaOwnerAccess({ owner: '', primaryWallet: HOT, connectedWallet: HW });
+    const access = resolvePcaOwnerAccess({ owner: '', walletRead: { state: 'ready', primaryWallet: HOT }, connectedWallet: HW });
     expect(access.mode).toBe('unknown');
     expect(access.ownerUnknownCause).toBe('no-snapshot');
   });
 
   it("primaryWalletState 'unreadable' takes precedence over a missing owner (documented ordering)", () => {
-    const access = resolvePcaOwnerAccess({ owner: undefined, primaryWallet: HOT, connectedWallet: HW, primaryWalletState: 'unreadable' });
+    const access = resolvePcaOwnerAccess({ owner: undefined, walletRead: { state: 'unreadable' }, connectedWallet: HW });
     expect(access.mode).toBe('unknown');
     expect(access.ownerUnknownCause).toBe('wallets-unreadable');
   });
@@ -121,113 +121,110 @@ describe('resolvePcaOwnerAccess — the two distinct unknown causes', () => {
 
 describe('resolvePcaOwnerAccess — primaryWalletState load model (#1470)', () => {
   it("'loading' → unknown + cause 'wallets-loading' + writesEnabled false", () => {
-    const access = resolvePcaOwnerAccess({ owner: HOT, primaryWallet: HOT, connectedWallet: HOT, primaryWalletState: 'loading' });
+    const access = resolvePcaOwnerAccess({ owner: HOT, walletRead: { state: 'loading' }, connectedWallet: HOT });
     expect(access.mode).toBe('unknown');
     expect(access.ownerUnknownCause).toBe('wallets-loading');
     expect(access.writesEnabled).toBe(false);
   });
 
   it("'unreadable' → unknown + cause 'wallets-unreadable'", () => {
-    const access = resolvePcaOwnerAccess({ owner: HOT, primaryWallet: HOT, connectedWallet: HOT, primaryWalletState: 'unreadable' });
+    const access = resolvePcaOwnerAccess({ owner: HOT, walletRead: { state: 'unreadable' }, connectedWallet: HOT });
     expect(access.mode).toBe('unknown');
     expect(access.ownerUnknownCause).toBe('wallets-unreadable');
     expect(access.writesEnabled).toBe(false);
   });
 
   it("'ready' with a valid owner/primary → classifies normally (daemon), no unknown cause", () => {
-    const access = resolvePcaOwnerAccess({ owner: HOT, primaryWallet: HOT, connectedWallet: HOT, primaryWalletState: 'ready' });
+    const access = resolvePcaOwnerAccess({ owner: HOT, walletRead: { state: 'ready', primaryWallet: HOT }, connectedWallet: HOT });
     expect(access.mode).toBe('daemon');
     expect(access.ownerUnknownCause).toBeUndefined();
     expect(access.writesEnabled).toBe(true);
   });
 
-  it("omitted primaryWalletState behaves as 'ready' (classifies normally)", () => {
-    const access = resolvePcaOwnerAccess({ owner: HW, primaryWallet: HOT, connectedWallet: HW });
+  it("an explicitly ready empty wallet list permits a connected owner", () => {
+    const access = resolvePcaOwnerAccess({ owner: HW, walletRead: { state: 'ready' }, connectedWallet: HW });
     expect(access.mode).toBe('wallet');
     expect(access.ownerUnknownCause).toBeUndefined();
   });
 });
 
-// `mayTargetWritePromptWallet(access, owner, connectedWallet)` is a pure helper OVER the model
-// (not a field on it). Each case builds `access` then asserts the helper's verdict for the same
-// owner/connectedWallet inputs.
-describe('mayTargetWritePromptWallet — truth table (#1469 + R4)', () => {
+describe('resolveOwnerWritePlan — truth table (#1469 + R4)', () => {
   it('(i) loaded wallet-owned, right network ⇒ true', () => {
-    const access = resolvePcaOwnerAccess({ owner: HW, primaryWallet: HOT, connectedWallet: HW });
+    const { access, mayPromptWallet } = resolveOwnerWritePlan({ owner: HW, walletRead: { state: 'ready', primaryWallet: HOT }, connectedWallet: HW });
     expect(access.mode).toBe('wallet');
     expect(access.writesEnabled).toBe(true);
-    expect(mayTargetWritePromptWallet(access, HW, HW)).toBe(true);
+    expect(mayPromptWallet).toBe(true);
   });
 
   it('(ii) loaded wallet-owned, WRONG network ⇒ false (mode wallet, writesEnabled false)', () => {
-    const access = resolvePcaOwnerAccess({ owner: HW, primaryWallet: HOT, connectedWallet: HW, walletWrongNetwork: true });
+    const { access, mayPromptWallet } = resolveOwnerWritePlan({ owner: HW, walletRead: { state: 'ready', primaryWallet: HOT }, connectedWallet: HW, walletWrongNetwork: true });
     expect(access.mode).toBe('wallet');
     expect(access.writesEnabled).toBe(false);
-    expect(mayTargetWritePromptWallet(access, HW, HW)).toBe(false);
+    expect(mayPromptWallet).toBe(false);
   });
 
   it('(iii) daemon-owned (owner==primary, owner!=connected) ⇒ false', () => {
-    const access = resolvePcaOwnerAccess({ owner: HOT, primaryWallet: HOT, connectedWallet: HW });
+    const { access, mayPromptWallet } = resolveOwnerWritePlan({ owner: HOT, walletRead: { state: 'ready', primaryWallet: HOT }, connectedWallet: HW });
     expect(access.mode).toBe('daemon');
-    expect(mayTargetWritePromptWallet(access, HOT, HW)).toBe(false);
+    expect(mayPromptWallet).toBe(false);
   });
 
   it('(iv) #1469: primaryWalletState loading, owner undefined, connectedWallet set ⇒ true', () => {
-    const access = resolvePcaOwnerAccess({ owner: undefined, primaryWallet: HOT, connectedWallet: HW, primaryWalletState: 'loading' });
+    const { access, mayPromptWallet } = resolveOwnerWritePlan({ owner: undefined, walletRead: { state: 'loading' }, connectedWallet: HW });
     expect(access.mode).toBe('unknown');
     expect(access.ownerUnknownCause).toBe('wallets-loading');
-    expect(mayTargetWritePromptWallet(access, undefined, HW)).toBe(true);
+    expect(mayPromptWallet).toBe(true);
   });
 
   it('(v) R4: mode unknown (loading), owner == connectedWallet ⇒ true', () => {
-    const access = resolvePcaOwnerAccess({ owner: HW, primaryWallet: HOT, connectedWallet: HW, primaryWalletState: 'loading' });
+    const { access, mayPromptWallet } = resolveOwnerWritePlan({ owner: HW, walletRead: { state: 'loading' }, connectedWallet: HW });
     expect(access.mode).toBe('unknown');
-    expect(mayTargetWritePromptWallet(access, HW, HW)).toBe(true);
+    expect(mayPromptWallet).toBe(true);
   });
 
   it('(vi) unknown (loading) + NO connected wallet ⇒ false', () => {
-    const access = resolvePcaOwnerAccess({ owner: undefined, primaryWallet: HOT, connectedWallet: null, primaryWalletState: 'loading' });
+    const { access, mayPromptWallet } = resolveOwnerWritePlan({ owner: undefined, walletRead: { state: 'loading' }, connectedWallet: null });
     expect(access.mode).toBe('unknown');
-    expect(mayTargetWritePromptWallet(access, undefined, null)).toBe(false);
+    expect(mayPromptWallet).toBe(false);
   });
 
   it('(vii) unknown (loading) + owner present but != connectedWallet ⇒ false', () => {
-    const access = resolvePcaOwnerAccess({ owner: EXTERNAL, primaryWallet: HOT, connectedWallet: HW, primaryWalletState: 'loading' });
+    const { access, mayPromptWallet } = resolveOwnerWritePlan({ owner: EXTERNAL, walletRead: { state: 'loading' }, connectedWallet: HW });
     expect(access.mode).toBe('unknown');
-    expect(mayTargetWritePromptWallet(access, EXTERNAL, HW)).toBe(false);
+    expect(mayPromptWallet).toBe(false);
   });
 
   it("(viii) #1469 wallets-loaded-before-snapshot: owner undefined, primaryWalletState 'ready', connectedWallet set ⇒ no-snapshot + true", () => {
     // Distinct code path from (iv): wallets are READY but the PCA snapshot (owner) isn't loaded
     // yet, so classification falls through to the `!owner` → no-snapshot branch. The lock must
     // still arm for the connected wallet (the resolving submitter confirms the owner call-time).
-    const access = resolvePcaOwnerAccess({ owner: undefined, primaryWallet: HOT, connectedWallet: HW, primaryWalletState: 'ready' });
+    const { access, mayPromptWallet } = resolveOwnerWritePlan({ owner: undefined, walletRead: { state: 'ready', primaryWallet: HOT }, connectedWallet: HW });
     expect(access.mode).toBe('unknown');
     expect(access.ownerUnknownCause).toBe('no-snapshot');
-    expect(mayTargetWritePromptWallet(access, undefined, HW)).toBe(true);
+    expect(mayPromptWallet).toBe(true);
   });
 
   it('(ix) loaded EXTERNAL-owned (a wallet is connected but is not the owner) ⇒ false', () => {
     // Locks the `external` branch against a future fall-through: an external owner can never open a
     // wallet prompt (the connected wallet isn't the owner), so the lock must stay disarmed.
-    const access = resolvePcaOwnerAccess({ owner: EXTERNAL, primaryWallet: HOT, connectedWallet: HW });
+    const { access, mayPromptWallet } = resolveOwnerWritePlan({ owner: EXTERNAL, walletRead: { state: 'ready', primaryWallet: HOT }, connectedWallet: HW });
     expect(access.mode).toBe('external');
-    expect(mayTargetWritePromptWallet(access, EXTERNAL, HW)).toBe(false);
+    expect(mayPromptWallet).toBe(false);
   });
 });
 
 describe('resolvePrimaryWalletState', () => {
   it('data present ⇒ ready (even with a stale error)', () => {
-    expect(resolvePrimaryWalletState({ wallets: [HOT] }, null)).toBe('ready');
-    expect(resolvePrimaryWalletState({ wallets: [] }, new Error('stale'))).toBe('ready');
+    expect(resolvePrimaryWalletState({ wallets: [HOT] }, null)).toEqual({ state: 'ready', primaryWallet: HOT });
+    expect(resolvePrimaryWalletState({ wallets: [] }, new Error('stale'))).toEqual({ state: 'ready', primaryWallet: undefined });
   });
   it('no data + error ⇒ unreadable', () => {
-    expect(resolvePrimaryWalletState(null, new Error('balances down'))).toBe('unreadable');
-    expect(resolvePrimaryWalletState(undefined, 'boom')).toBe('unreadable');
+    expect(resolvePrimaryWalletState(null, new Error('balances down'))).toEqual({ state: 'unreadable' });
+    expect(resolvePrimaryWalletState(undefined, 'boom')).toEqual({ state: 'unreadable' });
   });
   it('no data + no error ⇒ loading', () => {
-    expect(resolvePrimaryWalletState(null, null)).toBe('loading');
-    expect(resolvePrimaryWalletState(undefined, undefined)).toBe('loading');
+    expect(resolvePrimaryWalletState(null, null)).toEqual({ state: 'loading' });
+    expect(resolvePrimaryWalletState(undefined, undefined)).toEqual({ state: 'loading' });
   });
 });
 
@@ -295,7 +292,7 @@ describe('call-site parity — the model reproduces every former owner-mode site
     describe(s.name, () => {
       const access = resolvePcaOwnerAccess({
         owner: s.owner,
-        primaryWallet: s.primary,
+        walletRead: { state: 'ready', primaryWallet: s.primary },
         connectedWallet: s.connected,
         walletWrongNetwork: s.wrong,
       });

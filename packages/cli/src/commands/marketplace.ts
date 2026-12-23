@@ -344,7 +344,7 @@ export function registerMarketplaceCommand(program: Command): void {
     .action((file: string, opts: { backendKeyEnv?: string }) => call('POST', '/seller/offerings/test', async () => withBackendKey(await jsonFile(file), opts.backendKeyEnv)));
   sell
     .command('add-service <file>')
-    .description('Add a model service from a JSON file of its setup and the epoch it is listed from; the node serves it once it restarts')
+    .description('Add a model service from a JSON file with setup and optional fromEpoch (default current epoch). Restart to serve it. Price changes start next epoch.')
     .option('--backend-key-env <name>', "an environment variable of this shell holding the backend's key, which the node keeps in a file only it reads")
     .action((file: string, opts: { backendKeyEnv?: string }) => call('POST', '/seller/offerings', async () => withBackendKey(await jsonFile(file), opts.backendKeyEnv)));
 

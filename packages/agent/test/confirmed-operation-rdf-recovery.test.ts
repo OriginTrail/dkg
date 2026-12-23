@@ -127,7 +127,7 @@ describe('confirmed queued publication with an escaped operation snapshot', () =
         getContextGraphOnChainId: async () => '1', getOrCreateFinalizationHandler: () => handler,
         writeLocks, _writeQueuedKnowledgeAssetVmPublishReceipt: writeReceipt,
         _resolveRecoveredKnowledgeAssetVmLifecycleAuthor: async () => undefined,
-        afterConfirmedGraphScopedVmPublishV1: catalog,
+        observeRfc64ConfirmedVmV1: catalog,
       };
       const evidence = positionedEvidence();
       const input = {

@@ -109,7 +109,8 @@ export function registerPrimaryPersistenceBlazegraphCases({
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
       const body = init?.body;
       const contentType = new Headers(init?.headers).get('content-type') ?? '';
-      const isPrimary = url === handles[0]!.sparqlUrl && contentType.includes('application/sparql-update')
+      // The adapter sends each update with a `queryId` it can be cancelled by: match the endpoint without its query.
+      const isPrimary = url.split('?')[0] === handles[0]!.sparqlUrl.split('?')[0] && contentType.includes('application/sparql-update')
         && typeof body === 'string' && body.includes(`<${graph}>`) && body.includes(`<${jobSubject(jobId)}>`)
         && body.includes(`<${CONTROL_PAYLOAD}>`);
       if (!isPrimary) return originalFetch(input, init);

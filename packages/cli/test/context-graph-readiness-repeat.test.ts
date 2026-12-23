@@ -24,6 +24,7 @@ import {
 import { readinessRepeatHarness } from './_helpers/readiness-repeat-harness.js';
 import { startReadinessRoutes } from './_helpers/readiness-subscribe-routes.js';
 import { recordSharedMemoryPhaseFailure } from '@origintrail-official/dkg-agent/dist/sync/shared-memory-diagnostics.js';
+import { sharedMemoryPeerDeliveriesFor } from '@origintrail-official/dkg-agent';
 
 await import('../src/catchup-runner-worker-impl.js');
 const { createCatchupRunner } = await import('../src/catchup-runner.js');
@@ -133,11 +134,14 @@ describe('a public graph that its subscribe job left unproven is caught up again
     await expect(awaitContextGraphWriteReadiness(member.agent, CG)).resolves.toBe('ready');
   });
 
-  it('keeps an empty graph unproven, and repeats its job, when that peer delivered a page before its stream reset', async () => {
+  it('keeps an empty graph unproven, and repeats its job, when that peer\'s page carried rows before its stream reset', async () => {
     const member = memberEdge();
-    member.node.answer = (peerId) => (
-      peerId === 'peer-8' ? resetAfterFirstPageAnswer() : emptyAnswer(peerId)
-    );
+    member.node.answer = (peerId) => {
+      if (peerId !== 'peer-8') return emptyAnswer(peerId);
+      // The agent notes the rows it accepted from the peer's page.
+      sharedMemoryPeerDeliveriesFor(member.agent).record(peerId, CG, 12);
+      return resetAfterFirstPageAnswer();
+    };
     const runner = createCatchupRunner(member.agent);
     runners.push(runner);
     daemonState.catchupRunner = runner;
@@ -145,7 +149,7 @@ describe('a public graph that its subscribe job left unproven is caught up again
 
     const job = await api.finished(await api.subscribe());
 
-    // A peer that began to answer and then failed may hold what the others do
+    // A peer that delivered rows and then failed may hold what the others do
     // not, so "nobody has anything" is not established.
     expect(job.result.cleanPlaneCompletions.sharedMemory).toMatchObject({ emptyPeers: 7, incompleteResponders: 1 });
     expect(job.result.diagnostics.sharedMemory).toMatchObject({ failedPeers: 0, failedPhases: 1 });
@@ -153,6 +157,36 @@ describe('a public graph that its subscribe job left unproven is caught up again
     expect(member.subscription()).toMatchObject({ subscribed: true, synced: false });
     expect(member.readiness()).toMatchObject({ version: 1, sharedMemoryVerified: false });
     expect(armed().map((timer) => timer.delayMs)).toEqual([CONTEXT_GRAPH_READINESS_REPEAT_DELAYS_MS[0]]);
+  });
+
+  it('proves an empty graph after one short retry when that peer\'s page carried no row before its stream reset', async () => {
+    const member = memberEdge();
+    let asked = 0;
+    member.node.answer = (peerId) => {
+      if (peerId !== 'peer-8') return emptyAnswer(peerId);
+      asked += 1;
+      return resetAfterFirstPageAnswer();
+    };
+    const runner = createCatchupRunner(member.agent);
+    runners.push(runner);
+    daemonState.catchupRunner = runner;
+    const api = await startRoutes(member);
+
+    const job = await api.finished(await api.subscribe());
+
+    // Nothing it delivered is missing here. It was asked once more, broke off
+    // the same way, and stands aside from the round.
+    expect(asked).toBe(2);
+    expect(job.result.cleanPlaneCompletions.sharedMemory).toMatchObject({ emptyPeers: 7, brokeOffWithoutRowsPeers: 2 });
+    expect(job.result.cleanPlaneCompletions.sharedMemory.incompleteResponders).toBeUndefined();
+    expect(job.result.diagnostics.sharedMemory).toMatchObject({
+      failedPeers: 0, failedPhases: 2, interruptedAnswerPhases: 2,
+    });
+    expect(job.status).toBe('done');
+    expect(member.subscription()).toMatchObject({ subscribed: true, synced: true, sharedMemorySynced: true });
+    expect(member.readiness()).toMatchObject({ version: 1, sharedMemoryVerified: true });
+    expect(armed()).toEqual([]);
+    await expect(awaitContextGraphWriteReadiness(member.agent, CG)).resolves.toBe('ready');
   });
 
   it('arms no repeat for a graph the job proved, a private graph, a denial or a job without shared memory', async () => {
