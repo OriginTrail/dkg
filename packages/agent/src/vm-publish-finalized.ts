@@ -1,3 +1,4 @@
+import { rememberQueuedPredecessor } from './internal/staged-update-retirement.js';
 import { afterConfirmedGraphScopedVmPublishV1 } from './internal/confirmed-publish-tail.js';
 import { PUBLISH_NOT_FULL_SHARE_CODE } from '@origintrail-official/dkg-core';
 import type { DKGAgent } from './dkg-agent.js';
@@ -200,6 +201,20 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
       ),
     });
 
+    // Draining SWM removes the evidence that two operation IDs describe the
+    // same share. Pin the lifecycle claim before either mint or update can drain it.
+    let admittedShare: Parameters<typeof publisher.stampQueuedPublication>[0] | undefined;
+    if (rfc64WorkspaceHead?.shareOperationId) {
+      if (String(rfc64WorkspaceHead.assertionVersion) !== String(graphScope.assertionVersion))
+        throw new Error('The staged share version changed before synchronous publication');
+      const target = { contextGraphId, agentAddress, name, subGraphName: opts?.subGraphName,
+        graphScope, shareOperationId: rfc64WorkspaceHead.shareOperationId };
+      await publisher.withCurrentPublishedShare(target, async alias => {
+        admittedShare = alias ? { ...target, shareOperationId: alias } : target;
+      });
+      if (!admittedShare) throw new Error('The staged share changed before synchronous publication');
+    }
+
     let result: PublishResult;
     if (operationPlan.kind === 'update') {
     result = await executeSealedKnowledgeAssetVmUpdate({
@@ -300,10 +315,8 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
 
     // A delayed gossip tail can leave an older explicit SWM root in place.
     // Confirm the exact version under the same lifecycle and VM locks as queued stamps.
-    const confirmedShare = result.status === 'confirmed' && rfc64WorkspaceHead?.shareOperationId
-      && String(rfc64WorkspaceHead.assertionVersion) === String(graphScope.assertionVersion)
-      ? { contextGraphId, agentAddress, name, subGraphName: opts?.subGraphName, graphScope,
-          shareOperationId: rfc64WorkspaceHead.shareOperationId } : undefined;
+    const confirmedShare = result.status === 'confirmed' ? admittedShare : undefined;
+    let clearConfirmedMarker = false;
     if (result.status === 'confirmed' || result.status === 'tentative') {
       try {
         const stamp = {
@@ -314,11 +327,20 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
         };
         if (confirmedShare) {
           await publisher.stampQueuedPublication(confirmedShare, newMerkleHexBare, stamp.priorAssertion,
-            async (preserveDraft, newerRoot, inheritedRoots) => {
-              if (newerRoot) return;
+            async (preserveDraft, newerRoot, inheritedRoots, retirement) => {
+              if (retirement === 'defer') {
+                await rememberQueuedPredecessor(this.store, {
+                  target: confirmedShare, root: newMerkleHexBare, prior: stamp.priorAssertion, publishedUal: result.ual,
+                });
+              }
+              // A successful return authorizes retirement. Always persist the
+              // root admitted by the locked version check before returning.
               await this.publishedNamedKaVmLifecycleWriter({
-                ...stamp, preserveDraft, inheritedRoots, consumeSwmPointer: !preserveDraft,
+                ...stamp, merkleRoot: newerRoot ?? newMerkleHexBare,
+                preserveDraft, inheritedRoots, consumeSwmPointer: !preserveDraft,
+                retireOvertakenShare: retirement === 'retire',
               });
+              clearConfirmedMarker = !preserveDraft && retirement !== 'retire';
             });
         } else await this.publishedNamedKaVmLifecycleWriter(stamp);
       } catch (err) {
@@ -340,7 +362,9 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     // re-sets the marker via assertionPromote). Covers BOTH MINT and UPDATE.
     if (result.status === 'confirmed') {
       try {
-        if (confirmedShare) await publisher.clearConfirmedShareMarker(confirmedShare);
+        if (confirmedShare) {
+          if (clearConfirmedMarker) await publisher.clearConfirmedShareMarker(confirmedShare);
+        }
         else await publisher.clearSwmShareComplete(contextGraphId, name, agentAddress, opts?.subGraphName);
       } catch (err) {
         this.log.warn(
