@@ -330,6 +330,7 @@ describe('the money of calls at once', () => {
     // The key's money is all set aside: a fourth waits until enough of it comes back.
     send(OTHER_CHAT);
     const has = async (reserved: bigint, spent: bigint, running: unknown[]) => {
+      await onWire(Number(reserved));
       await settle();
       expect([fixture.keys.reservedOf(caller.key.keyId), await spentOf(caller.key.keyId)]).toEqual([reserved * MOST, spent * COST]);
       expect(wire.slice(0, running.length)).toEqual(running);
