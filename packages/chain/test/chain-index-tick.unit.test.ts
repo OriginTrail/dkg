@@ -397,45 +397,41 @@ describe('ChainIndexTick — one log', () => {
       .toEqual([9_000, 2_000, 9_000, 2_000, 4_500, 2_000, 4_500, 2_000, 2_250]);
   });
 
-  /** A node that climbs to one head after the other, with the reads that fail given by number. */
-  async function climber(): Promise<(head: number, failing: number[], passes: number) => Promise<number[]>> {
+  it('climbs at full width again after a confirmed fork, whatever failed before it', async () => {
+    const store = new MemoryChainEventLogStore();
     const rig = harness();
-    const index = tick(new MemoryChainEventLogStore(), rig.ports, { maxCatchUpBlocks: 9_000, backfillPageBlocks: 2_000 });
+    const index = tick(store, rig.ports, { maxCatchUpBlocks: 9_000, backfillPageBlocks: 2_000 });
     await index.runOnce(new AbortController().signal);
-    return async (head, failing, passes) => {
+    const moveHead = (head: number): void => {
       rig.head = { number: head, hash: hash(head), timestampSeconds: 1_700_000_000 };
       rig.requests.length = 0;
+    };
+    const widths = (): number[] => rig.requests.map(({ fromBlock, toBlock }) => toBlock - fromBlock + 1);
+
+    // Two wide pages fail, and the ones after them get no wider than half.
+    moveHead(100_000);
+    for (const fails of [false, true, false, true, false, false]) {
       rig.logs = () => {
-        if (failing.includes(rig.requests.length)) throw new Error('timeout');
+        if (fails) throw new Error('timeout');
         return [];
       };
-      for (let pass = 1; pass <= passes; pass += 1) {
-        const ran = index.runOnce(new AbortController().signal);
-        if (failing.includes(pass)) await expect(ran).rejects.toThrow('timeout');
-        else await ran;
-      }
-      return rig.requests.map(({ fromBlock, toBlock }) => toBlock - fromBlock + 1);
-    };
-  }
+      const ran = index.runOnce(new AbortController().signal);
+      if (fails) await expect(ran).rejects.toThrow('timeout');
+      else await ran;
+    }
+    expect(widths()).toEqual([2_000, 9_000, 2_000, 9_000, 2_000, 4_500]);
 
-  it('gives a wide page its second try in every catch-up', async () => {
-    const climbTo = await climber();
+    // The settled block is no longer on the chain: the index starts over at the head.
+    rig.blockHashes.set((await store.load(SCOPE))!.cursor.settledBlockNumber, hash(0xfe));
+    expect((await index.runOnce(new AbortController().signal)).outcome).toBe('fork-suspected');
+    expect((await index.runOnce(new AbortController().signal)).outcome).toBe('tombstoned');
+    expect((await index.runOnce(new AbortController().signal)).outcome).toBe('advanced');
+    expect((await store.load(SCOPE))!.cursor.settledBlockNumber).toBe(99_995);
 
-    // The page that catches up is narrower than the one that failed.
-    expect(await climbTo(11_500, [2], 4)).toEqual([2_000, 9_000, 2_000, 7_405]);
-    expect(await climbTo(50_000, [1], 4)).toEqual([9_000, 2_000, 9_000, 9_000]);
-  });
-
-  it('forgets no failure before the page that catches up has arrived', async () => {
-    const climbTo = await climber();
-
-    // The last page is the second one in a row to fail: what is left comes in halves of it.
-    expect(await climbTo(11_500, [2, 4], 6)).toEqual([2_000, 9_000, 2_000, 7_405, 2_000, 3_702]);
-    // The new last page fails too, and the head moves on: still no wider than that.
-    expect(await climbTo(11_501, [1], 1)).toEqual([1_704]);
-    expect(await climbTo(20_000, [], 4)).toEqual([2_000, 3_702, 3_702, 799]);
-    // Now it has caught up, and the next catch-up starts at full width.
-    expect(await climbTo(50_000, [], 2)).toEqual([9_000, 9_000]);
+    moveHead(200_000);
+    await index.runOnce(new AbortController().signal);
+    await index.runOnce(new AbortController().signal);
+    expect(widths()).toEqual([2_000, 9_000]);
   });
 
   it('keeps a caught-up empty head pass pending while historical coverage is incomplete', async () => {
