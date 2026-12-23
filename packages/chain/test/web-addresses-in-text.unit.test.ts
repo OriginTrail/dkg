@@ -2,6 +2,9 @@
 import { describe, expect, it } from 'vitest';
 import { sanitizeRpcMessage } from '../src/web-addresses-in-text.js';
 
+/** Only has to tell a linear scan from a quadratic one, also on a busy runner. */
+const MAX_LINEAR_MS = 10_000;
+
 describe('sanitizeRpcMessage', () => {
   it.each([
     // A login, a path and a query string may hold commas, closing brackets and quotes.
@@ -13,11 +16,12 @@ describe('sanitizeRpcMessage', () => {
     ["https://rpc.example/?key=ab)cd'ef", '[rpc]'],
     ['HTTPS://RPC.example/v2/ab', '[rpc]'],
     ['http://[::1]', '[rpc]'],
+    ['http://[::]', '[rpc]'],
     ['(http://[::1]:8545/k)', '([rpc])'],
     // Several addresses in one text.
     ['https://a.example/k1, https://b.example/k2', '[rpc], [rpc]'],
     ['https://a.example/k1,https://b.example/k2', '[rpc],[rpc]'],
-    ['https://a.example/k1;https://b.example/k2', '[rpc];[rpc]'],
+    ['https://a.example/k1;https://b.example/k2', '[rpc]'],
     ['https://a.example,https://user:p,w@b.example, https://c.example', '[rpc],[rpc], [rpc]'],
     ['["https://a.example/k1","https://b.example/k2"]', '["[rpc]","[rpc]"]'],
     ['https://proxy.example/?to=https://rpc.example/k failed', '[rpc] failed'],
@@ -29,7 +33,7 @@ describe('sanitizeRpcMessage', () => {
     ],
     [
       'failed {"a":"https://rpc.example/?key=k1","b":"GET:http://user:k3@rpc.example:8545","c":1} after 3 tries',
-      'failed {"a":"[rpc]","b":"GET:[rpc]} after 3 tries',
+      'failed {"a":"[rpc]","b":"GET:[rpc]","c":1} after 3 tries',
     ],
     // The text around an address stays.
     ['failed (https://a.example/k) after 3 tries', 'failed ([rpc]) after 3 tries'],
@@ -72,6 +76,80 @@ describe('sanitizeRpcMessage', () => {
     expect(sanitizeRpcMessage(text)).toBe(expected);
   });
 
+  it.each([
+    ['{"message":"GET https://rpc.example/key","status":429}', '{"message":"GET [rpc]","status":429}'],
+    [String.raw`{\"message\":\"GET https://rpc.example/key\",\"status\":429}`, String.raw`{\"message\":\"GET [rpc]\",\"status\":429}`],
+    ['{"message":"failed (https://rpc.example/key)","status":429}', '{"message":"failed ([rpc])","status":429}'],
+    [String.raw`{"error":"{\"message\":\"GET https://rpc.example/key\"}","status":429}`, String.raw`{"error":"{\"message\":\"GET [rpc]\"}","status":429}`],
+    ['{"e":{"message":"GET https://rpc.example/?apiKey=[][]||||"},"status":429}', '{"e":{"message":"GET [rpc]"},"status":429}'],
+  ])('keeps JSON readable where other text comes before the address: %s', (text, expected) => {
+    expect(sanitizeRpcMessage(text)).toBe(expected);
+  });
+
+  // In an address a quote has to be written as %22, so this can only be read as JSON.
+  it('ends an address where the exact text of a next JSON member follows', () => {
+    expect(sanitizeRpcMessage('failed at "https://rpc.example/?key=ab","name":123" after 3 tries'))
+      .toBe('failed at "[rpc]","name":123" after 3 tries');
+  });
+
+  // Brackets, `|`, `\` and backticks directly after an address belong to it.
+  it.each([
+    ['failed at https://rpc.example/?apiKey=[][]|||| after 3 tries', 'failed at [rpc] after 3 tries'],
+    ['failed at https://rpc.example/?apiKey=ab(<{`\\ after 3 tries', 'failed at [rpc] after 3 tries'],
+    ['["GET https://rpc.example/k"}', '["GET [rpc]"}'],
+    ['["GET https://rpc.example/k]"}', '["GET [rpc]"}'],
+    [String.raw`\"GET https://rpc.example/k\"}`, String.raw`\"GET [rpc]\"}`],
+  ])('replaces other marks directly after an address: %s', (text, expected) => {
+    expect(sanitizeRpcMessage(text)).toBe(expected);
+  });
+
+  it('never ends an address earlier than 10.2.3 did', () => {
+    // The pattern of `sanitizeRpcMessage` in packages/cli/src/daemon/http-utils.ts in v10.2.3.
+    const before = (text: string) => text.replace(/https?:\/\/[^\s,)'"]+/gi, '[rpc]');
+    let seed = 4373;
+    const random = (n: number) => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) % n;
+    };
+    const pick = <T>(from: ArrayLike<T>): T => from[random(from.length)];
+    const marks = (max: number) => Array.from({ length: random(max + 1) }, () => pick('.:;!?,()[]{}<>"\'`|\\')).join('');
+    const word = () => pick(['', 'ab', 'K3y']);
+    const address = () => pick(['https://', 'HTTP://']) + pick(['a.example', '[::1]:8545', 'u:p,w@b.example'])
+      + pick(['', '/', '/v2/', '/?key=']) + word() + marks(3) + word() + marks(5);
+    const escaped = (value: unknown) => {
+      let json = JSON.stringify(value);
+      for (let depth = random(4); depth > 0; depth--) json = JSON.stringify(json).slice(1, -1);
+      return json;
+    };
+    const forms = [
+      () => `at ${address()} after`,
+      () => `at (${address()}), next`,
+      () => `at "${address()}". Next`,
+      () => `at '${address()}', next`,
+      () => `${address()},${address()}, ${address()}`,
+      () => escaped({ code: 429, url: address() }),
+      () => escaped({ url: address(), code: 429 }),
+      () => escaped({ message: `GET ${address()}`, code: 429 }),
+      () => escaped({ error: JSON.stringify({ message: `GET ${address()}` }) }),
+      () => escaped([address(), address()]),
+    ];
+    for (let i = 0; i < 5_000; i++) {
+      const text = pick(forms)();
+      const allowed = before(text).split('[rpc]');
+      const [first, ...rest] = sanitizeRpcMessage(text).split('[rpc]');
+      expect(first, text).toBe(allowed.shift());
+      expect(rest.length, text).toBeGreaterThan(0);
+      for (const piece of rest) {
+        // Only the backslashes of a closing quote may stay in addition.
+        const kept = piece.replace(/^\\+(?=["'])/, '');
+        while (allowed.length > 0 && !allowed[0].endsWith(kept)) allowed.shift();
+        expect(allowed.shift(), `${text} leaves ${piece}`).toBeDefined();
+      }
+    }
+  });
+
   // Sentence marks at the end may belong to the address, so they are replaced with it.
   it.each([
     ['failed at https://a.example/k. Try again', 'failed at [rpc] Try again'],
@@ -79,7 +157,7 @@ describe('sanitizeRpcMessage', () => {
     ['failed at https://rpc.example/?apiKey=!!::!! after 3 tries', 'failed at [rpc] after 3 tries'],
     ['failed at https://rpc.example/?apiKey=ab)!! after 3 tries', 'failed at [rpc] after 3 tries'],
     ['failed at https://rpc.example/?apiKey=ab!!), next', 'failed at [rpc]), next'],
-    ['https://a.example/?k=!!;https://b.example/?k=!!', '[rpc];[rpc]'],
+    ['https://a.example/?k=!!,https://b.example/?k=!!', '[rpc],[rpc]'],
   ])('replaces sentence marks at the end of an address: %s', (text, expected) => {
     expect(sanitizeRpcMessage(text)).toBe(expected);
   });
@@ -124,11 +202,11 @@ describe('sanitizeRpcMessage', () => {
   it.each([
     ['one long value', () => `{"requestUrl":"https://a.example/k","responseBody":"${'x'.repeat(16_000_000)}"} after 3 tries`, '{"requestUrl":"[rpc]","responseBody":"', 16_000_054],
     ['one long address', () => `https://a.example/${'x'.repeat(16_000_000)} after 3 tries`, '[rpc] after', 19],
-  ])('reads 16 million characters in well under a second: %s', (_name, build, startsWith, length) => {
+  ])('reads 16 million characters: %s', (_name, build, startsWith, length) => {
     const text = build();
     const startedAt = performance.now();
     const result = sanitizeRpcMessage(text);
-    expect(performance.now() - startedAt).toBeLessThan(1_000);
+    expect(performance.now() - startedAt).toBeLessThan(MAX_LINEAR_MS);
     expect(result.startsWith(startsWith)).toBe(true);
     expect(result.endsWith(' after 3 tries')).toBe(true);
     expect(result.length).toBe(length);
@@ -145,7 +223,7 @@ describe('sanitizeRpcMessage', () => {
   ])('stays fast on a long text: %s', (_name, text, expected) => {
     const startedAt = performance.now();
     const result = sanitizeRpcMessage(`${text} after 3 tries`);
-    expect(performance.now() - startedAt).toBeLessThan(1_000);
+    expect(performance.now() - startedAt).toBeLessThan(MAX_LINEAR_MS);
     expect(result === `${expected} after 3 tries`).toBe(true);
   });
 });

@@ -5,32 +5,30 @@
  * an API key in its login, path or query, so no piece of an address may stay behind.
  *
  * Every mark in a text may also belong to an address, so the end is often unclear.
- * We then replace more rather than less. An address runs to the next whitespace or to
- * a separator directly followed by another http(s) address. Within that run:
+ * We then replace more rather than less:
+ *  - An address runs to the next whitespace, or to one of `, ) ' "` directly followed by
+ *    another address.
+ *  - It also ends at a double quote that the next JSON member follows, as in
+ *    `"GET https://h/k","code":429`. A key that holds exactly such text can't be told from
+ *    JSON. In an address a quote has to be written as %22.
  *  - If a quote opened directly before the address, the address ends exactly at the last
- *    such quote that only marks follow, as in `"https://h/k").`, or at the first one that
- *    the next JSON member follows, as in `{"requestUrl":"https://h/k","code":429}`.
- *  - Otherwise brackets, quotes, commas, `|` and `\` at the very end stay in the text.
- *    Sentence marks (`. : ; ! ?`) are replaced with the address.
+ *    such quote that only marks follow, as in `"https://h/k)", next`.
+ *  - Otherwise `, ) ' "` at the very end stay, with the escapes of a quote and the brackets
+ *    and other marks after them. Sentence marks (`. : ; ! ?`) are always replaced.
  *
- * This runs inside error handlers. It reads the text once from start to end, and no
- * pattern repeats without a limit, so a very long text takes linear time and can't throw.
+ * This runs inside error handlers. It reads the text once from start to end, so a very
+ * long text takes linear time and can't throw.
  */
-
-/** Marks that may stand around an address. All but the sentence marks stay in the text at its very end. */
-const MARKS = charCodes(',.:;!?()[]{}<>"\'`|\\');
-const SENTENCE_MARKS = charCodes('.:;!?');
-const SEPARATORS = charCodes(',;()[]{}<>"\'`|');
-const DOUBLE_QUOTE = 0x22;
-const SINGLE_QUOTE = 0x27;
 
 const SCHEME = /https?:\/\//gi;
 const SCHEME_HERE = /https?:\/\//iy;
-const IPV6_HOST_HERE = /\[[0-9a-f:.]{2,45}\]/iy;
-/** What follows a closed JSON string if another member comes next, as in `},"code":`. */
-const NEXT_MEMBER_HERE = /[}\]]{0,32},[{[]{0,32}(\\{0,15})"[\w.$-]{1,64}(\\{0,15})":/y;
-/** JSON inside JSON escapes its quotes. Deeper than this we don't look for a closing quote. */
-const MAX_QUOTE_ESCAPES = 15;
+/** A stretch of characters that aren't marks or whitespace. */
+const PLAIN_HERE = /[^\s.:;!?,()[\]{}<>"'`|\\]+/y;
+/** A quote with its escapes. JSON inside JSON adds backslashes, and we look at 15 at most. */
+const QUOTE_HERE = /\\{0,15}["']/y;
+const QUOTE_BEFORE = /\\{0,15}["']$/;
+/** A quote that closes a JSON string, up to the name of the next member, as in `"},"code":`. */
+const NEXT_MEMBER_HERE = /(\\{0,15}")[}\]]{0,32},[{[]{0,32}\1[\w.$-]{1,64}\1:/y;
 
 /**
  * A chain error message for an HTTP response body, with `[rpc]` in place of every
@@ -40,82 +38,52 @@ export function sanitizeRpcMessage(message: string): string {
   const text = typeof message === 'string' ? message : String(message ?? '');
   let result = '';
   let cursor = 0;
-  let start = nextAddress(text, 0);
-  while (start >= 0) {
-    const body = text.indexOf('//', start) + 2;
-    const end = addressEnd(text, start, body);
+  SCHEME.lastIndex = 0;
+  for (let found = SCHEME.exec(text); found !== null; found = SCHEME.exec(text)) {
+    const body = SCHEME.lastIndex;
+    const end = addressEnd(text, found.index, body);
     // A scheme named on its own, as in `"https://"`, is not an address.
     if (end > body) {
-      result += `${text.slice(cursor, start)}[rpc]`;
+      result += `${text.slice(cursor, found.index)}[rpc]`;
       cursor = end;
     }
-    start = nextAddress(text, end);
+    SCHEME.lastIndex = end;
   }
   return result + text.slice(cursor);
 }
 
-function nextAddress(text: string, from: number): number {
-  SCHEME.lastIndex = from;
-  return SCHEME.exec(text)?.index ?? -1;
-}
-
-/** Where the address ends whose scheme starts at `start`. It equals `body` if only the scheme is there. */
+/** Where the address ends whose scheme runs from `start` to `body`. It equals `body` without a host. */
 function addressEnd(text: string, start: number, body: number): number {
-  const quote = openingQuote(text, start);
-  // The closing bracket of an IPv6 host is part of the address, also at its very end.
-  let end = matchesAt(IPV6_HOST_HERE, text, body) ? IPV6_HOST_HERE.lastIndex : body;
+  const opening = QUOTE_BEFORE.exec(text.slice(Math.max(0, start - 16), start))?.[0];
   let closing = -1;
-  for (let at = end; at < text.length; at++) {
-    const code = text.charCodeAt(at);
-    if (isWhitespace(code)) break;
-    if (!MARKS.has(code)) {
-      end = at + 1;
+  // A bracket right after the scheme starts an IPv6 host.
+  let end = text[body] === '[' ? body + 1 : body;
+  let at = end;
+  while (at < text.length) {
+    const mark = text[at];
+    if (matchesAt(PLAIN_HERE, text, at)) {
+      at = end = PLAIN_HERE.lastIndex;
       closing = -1;
-      continue;
-    }
-    if (SEPARATORS.has(code) && matchesAt(SCHEME_HERE, text, at + 1)) break;
-    if (SENTENCE_MARKS.has(code)) {
+    } else if ('\\"\''.includes(mark) && matchesAt(QUOTE_HERE, text, at)) {
+      const after = QUOTE_HERE.lastIndex;
+      const quote = text.slice(at, after);
+      if (matchesAt(SCHEME_HERE, text, after)) break;
+      if (opening !== undefined && quote.endsWith(opening)) closing = after - opening.length;
+      if ((opening ?? quote) === quote && matchesAt(NEXT_MEMBER_HERE, text, at)) break;
+      at = after;
+    } else if (',)'.includes(mark)) {
+      at++;
+      if (matchesAt(SCHEME_HERE, text, at)) break;
+    } else if ('.:;!?([]{}<>|`\\'.includes(mark)) {
       // Without a host before it, as in `starts with https://.`, there is no address yet.
-      if (end > body) end = at + 1;
-    } else if (quote !== '' && text.startsWith(quote, at + 1 - quote.length)) {
-      closing = at + 1 - quote.length;
-      if (nextMemberFollows(text, at, quote)) break;
-    }
+      if (end > body && (at === end || '.:;!?'.includes(mark))) end = at + 1;
+      at++;
+    } else break;
   }
   return closing >= 0 ? closing : end;
-}
-
-/** The quote directly before `start`, with its escapes (`\"`), or an empty string. */
-function openingQuote(text: string, start: number): string {
-  const code = text.charCodeAt(start - 1);
-  if (code !== DOUBLE_QUOTE && code !== SINGLE_QUOTE) return '';
-  let from = start - 1;
-  while (from > 0 && text[from - 1] === '\\') {
-    from--;
-    if (start - 1 - from > MAX_QUOTE_ESCAPES) return '';
-  }
-  return text.slice(from, start);
-}
-
-/** Whether the quote at `at` ends a JSON string, with the same escapes as `quote`, and the next member follows. */
-function nextMemberFollows(text: string, at: number, quote: string): boolean {
-  if (text.charCodeAt(at) !== DOUBLE_QUOTE || text[at - quote.length] === '\\') return false;
-  NEXT_MEMBER_HERE.lastIndex = at + 1;
-  const next = NEXT_MEMBER_HERE.exec(text);
-  const escapes = quote.slice(0, -1);
-  return next !== null && next[1] === escapes && next[2] === escapes;
 }
 
 function matchesAt(pattern: RegExp, text: string, at: number): boolean {
   pattern.lastIndex = at;
   return pattern.test(text);
-}
-
-function isWhitespace(code: number): boolean {
-  if (code <= 0x20) return code === 0x20 || (code >= 0x09 && code <= 0x0d);
-  return code >= 0xa0 && /\s/.test(String.fromCharCode(code));
-}
-
-function charCodes(marks: string): ReadonlySet<number> {
-  return new Set(Array.from(marks, (mark) => mark.charCodeAt(0)));
 }
