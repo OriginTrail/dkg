@@ -448,6 +448,10 @@ be empty; gate that lane by exact SWM asset/byte coverage before and after
 receiver restart, plus exact chain-derived VM coverage. In either mode, test
 provider loss/failover explicitly.
 
+An applied target stays `applied` when a later check fails, for example because
+its provider can't be reached. `lastError` then says why and `updatedAtMs` when,
+until a check works again. `privateRecovery` counts such a target as `applied`.
+
 ## Current boundary
 
 This release enables release-native RFC-64 responsibilities from ordinary DKG
