@@ -160,6 +160,34 @@ describe('GH#2901 — SWM pointer maintenance after a durable SWM commit', () =>
     },
   );
 
+  it('carries the committed SWM root into a draft opened while gossip is pending', async () => {
+    const f = await createFixture();
+    await f.store.insert([{ graph: f.metaGraph, subject: f.lifecycleUri, predicate: VM_PRED, object: `"${STALE_ROOT}"` }]);
+    let release!: () => void, resume!: () => void, pulling!: () => void, committed!: () => void;
+    const gossip = new Promise<void>(resolve => { resume = resolve; });
+    const waiting = new Promise<void>(resolve => { committed = resolve; });
+    const archive = new Promise<void>(resolve => { release = resolve; });
+    const locked = new Promise<void>(resolve => { pulling = resolve; });
+    f.agent.publishWorkspaceGossip.mockImplementationOnce(async () => { committed(); await gossip; });
+    const publisher = f.publisher as unknown as { archiveAssertionSeal(...args: unknown[]): Promise<unknown> };
+    const save = publisher.archiveAssertionSeal.bind(publisher);
+    vi.spyOn(publisher, 'archiveAssertionSeal').mockImplementationOnce(async (...args) => {
+      pulling(); await archive; return save(...args);
+    });
+    const stamp = vi.spyOn(f.agent, '_stampSwmPointer');
+    const promotion = f.promote();
+    await Promise.race([waiting, promotion.then(() => { throw Error('missing gossip'); })]);
+    const pull = f.publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
+    try {
+      await Promise.race([locked, pull.then(() => { throw Error('missing archive'); })]);
+      resume();
+      await vi.waitFor(() => expect(stamp).toHaveBeenCalledOnce());
+    } finally { release(); resume(); }
+    await Promise.all([pull, promotion]);
+    expect(await f.describeKa()).toMatchObject({ memoryLayer: 'WM', swmCurrentAssertion: f.sealedRoot });
+    expect(await f.readPointer(VM_PRED)).toBe(STALE_ROOT);
+  });
+
   it.each(['operation', 'root', 'layer', 'lease', 'escaped'])('rechecks %s after waiting behind a lifecycle writer', async (mode) => {
     const f = await createFixture();
     const { shareOperationId: operation } = await f.promote();

@@ -4807,7 +4807,7 @@ export class PublishMethods extends DKGAgentBase {
         const metaGraph = contextGraphMetaUri(contextGraphId);
         const lifecycleUri = assertionLifecycleUri(contextGraphId, agentAddress, name, subGraphName);
         const evidence = await readAssertionPromoteEvidence(this.store, contextGraphId, name,
-          agentAddress, subGraphName, 'swm-pointer');
+          agentAddress, subGraphName, 'complete', { source: 'agent.publish.swmPointerSeal' });
         if (committed && (evidence.readLayer() !== MemoryLayer.SharedWorkingMemory
           || evidence.readShareId() !== committed.operation)) return;
         const { seal } = evidence;

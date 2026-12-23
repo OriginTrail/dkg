@@ -21,14 +21,15 @@ export function parsePromoteLifecycleLiteral(raw: string | undefined, lifecycle:
 /** Read under the lifecycle lock. Decode operation metadata only after stale-marker cleanup. */
 export async function readAssertionPromoteEvidence(
   store: TripleStore, contextGraphId: string, name: string, agentAddress: string, subGraphName?: string,
-  mode: 'complete' | 'claim-only' | 'swm-pointer' = 'complete',
+  mode: 'complete' | 'claim-only' = 'complete',
+  options?: Parameters<TripleStore['query']>[1],
 ) {
   const subject = assertSafeIri(contextGraphAssertionUri(contextGraphId, agentAddress, name, subGraphName));
   const lifecycle = assertSafeIri(assertionLifecycleUri(contextGraphId, agentAddress, name, subGraphName));
   const graph = assertSafeIri(contextGraphMetaUri(contextGraphId));
   const result = await store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${graph}> {
     VALUES ?s { <${subject}> <${lifecycle}> } ?s ?p ?o
-  } }`, mode === 'swm-pointer' ? { source: 'agent.publish.swmPointerSeal' } : undefined);
+  } }`, options);
   const fail = (code: string, detail: string): never => {
     throw Object.assign(new Error(`Graph-scoped assertion lifecycle <${lifecycle}> ${detail}`), { code });
   };
@@ -45,7 +46,7 @@ export async function readAssertionPromoteEvidence(
     // The claim is on the lifecycle URI. A partial retirement of the
     // separate assertion URI must not prevent reading that claim.
     readShareId: () => literal('shareOperationId', 'KA_SHARE_OPERATION_ID'),
-    seal: mode !== 'claim-only' ? parseAssertionSealQuads(quads, subject) : undefined,
+    seal: mode === 'complete' ? parseAssertionSealQuads(quads, subject) : undefined,
     hasPersistedIntent: rows('promoteOperationIntent').length > 0,
     readLayer: () => literal('memoryLayer', 'KA_LIFECYCLE_LAYER'),
     readOperation: (confirmedOperationId?: string): PersistedPromoteOperation => {

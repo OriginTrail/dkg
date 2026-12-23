@@ -2,6 +2,8 @@
 import { ethers } from 'ethers';
 import { assertSafeIri, assertionLifecycleUri, contextGraphMetaUri, escapeSparqlLiteral, MAX_ROOTLESS_KA_NUMBER_V1 } from '@origintrail-official/dkg-core';
 import { parseRdfLiteralTerm } from '@origintrail-official/dkg-rdf-utils';
+import { SWM_CURRENT_ASSERTION_PRED, VM_CURRENT_ASSERTION_PRED } from './metadata.js';
+import { stripOptionalLiteral } from './sparql-binding-literal.js';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 
 export interface AssertionLifecycleRecord {
@@ -9,6 +11,17 @@ export interface AssertionLifecycleRecord {
   readonly hasKaId: boolean;
   readonly number?: bigint;
   readonly reservedUal?: string;
+}
+
+// Called with the assertion lifecycle lock held. A SWM root matching VM is inherited.
+export function preserveCommittedSwm(record: AssertionLifecycleRecord, root?: string): AssertionLifecycleRecord {
+  if (!root) return record;
+  const bindings = record.bindings.filter(row => row.p !== SWM_CURRENT_ASSERTION_PRED);
+  const vm = bindings.find(row => row.p === VM_CURRENT_ASSERTION_PRED);
+  if (stripOptionalLiteral(vm?.o)?.toLowerCase().replace(/^0x/, '') !== root) {
+    bindings.push({ p: SWM_CURRENT_ASSERTION_PRED, o: JSON.stringify(root) });
+  }
+  return { ...record, bindings };
 }
 
 /** One identity decoder. Reservations require exact RDF integers; ordinary
