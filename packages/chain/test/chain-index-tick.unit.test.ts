@@ -397,6 +397,47 @@ describe('ChainIndexTick — one log', () => {
       .toEqual([9_000, 2_000, 9_000, 2_000, 4_500, 2_000, 4_500, 2_000, 2_250]);
   });
 
+  /** A node that climbs to one head after the other, with the reads that fail given by number. */
+  async function climber(): Promise<(head: number, failing: number[], passes: number) => Promise<number[]>> {
+    const rig = harness();
+    const index = tick(new MemoryChainEventLogStore(), rig.ports, { maxCatchUpBlocks: 9_000, backfillPageBlocks: 2_000 });
+    await index.runOnce(new AbortController().signal);
+    return async (head, failing, passes) => {
+      rig.head = { number: head, hash: hash(head), timestampSeconds: 1_700_000_000 };
+      rig.requests.length = 0;
+      rig.logs = () => {
+        if (failing.includes(rig.requests.length)) throw new Error('timeout');
+        return [];
+      };
+      for (let pass = 1; pass <= passes; pass += 1) {
+        const ran = index.runOnce(new AbortController().signal);
+        if (failing.includes(pass)) await expect(ran).rejects.toThrow('timeout');
+        else await ran;
+      }
+      return rig.requests.map(({ fromBlock, toBlock }) => toBlock - fromBlock + 1);
+    };
+  }
+
+  it('gives a wide page its second try in every catch-up', async () => {
+    const climbTo = await climber();
+
+    // The page that catches up is narrower than the one that failed.
+    expect(await climbTo(11_500, [2], 4)).toEqual([2_000, 9_000, 2_000, 7_405]);
+    expect(await climbTo(50_000, [1], 4)).toEqual([9_000, 2_000, 9_000, 9_000]);
+  });
+
+  it('forgets no failure before the page that catches up has arrived', async () => {
+    const climbTo = await climber();
+
+    // The last page is the second one in a row to fail: what is left comes in halves of it.
+    expect(await climbTo(11_500, [2, 4], 6)).toEqual([2_000, 9_000, 2_000, 7_405, 2_000, 3_702]);
+    // The new last page fails too, and the head moves on: still no wider than that.
+    expect(await climbTo(11_501, [1], 1)).toEqual([1_704]);
+    expect(await climbTo(20_000, [], 4)).toEqual([2_000, 3_702, 3_702, 799]);
+    // Now it has caught up, and the next catch-up starts at full width.
+    expect(await climbTo(50_000, [], 2)).toEqual([9_000, 9_000]);
+  });
+
   it('keeps a caught-up empty head pass pending while historical coverage is incomplete', async () => {
     const store = new MemoryChainEventLogStore();
     const rig = harness();
