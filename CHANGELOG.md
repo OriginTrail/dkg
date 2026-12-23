@@ -23,7 +23,7 @@ All notable changes to the DKG V10 node are documented here. The format is based
   the asset for missing and kept asking its peers for it. After each
   restart it also checked all later assets of the graph again. Now the
   confirmed copy settles the asset if its content and its version are those
-  the chain records. The staged version stays as it is.
+  the chain records. The staged version stays as it is. (#4382)
 
 ## [10.2.3] - 2026-12-23
 
