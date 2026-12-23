@@ -53,6 +53,7 @@ interface Internals {
   getCgMeta(id: string): Promise<{ allowedAgents: string[]; revokedAgents: string[]; creators: string[]; curators: string[] }>;
   localApprovedAgentByCG: Map<string, string>;
   readRequesterJoinRequestState: unknown;
+  contextGraphMetaProjection: { markDirty(id: string): void };
   buildSyncRequest(id: string, offset: number, limit: number, swm: boolean, peerId: string): Promise<Uint8Array>;
 }
 
@@ -304,17 +305,30 @@ describe('a delegation its agent signed', () => {
 
   it('is read from the approved join request where the curator stored it without a signature', async () => {
     const id = 'delegation-of-an-earlier-version';
-    const member = ethers.Wallet.createRandom();
+    const [member, opKey] = [ethers.Wallet.createRandom(), ethers.Wallet.createRandom()];
     const { node, store } = await privateGraph(id, false);
     await node.persistAgentToStore(agentFromPrivateKey(member.privateKey, 'member'));
     await node.storePendingJoinRequest(id, await signAgentDelegation({
       agentAddress: member.address, agentPrivateKey: member.privateKey, issuedAtMs: Date.now(), expiresAtMs: Date.now() + 60_000,
       scope: joinDelegationScope(node.chain.deploymentId, id), delegateePeerId: REMOTE_PEER,
-      delegateeOpKey: ethers.Wallet.createRandom().address,
+      delegateeOpKey: opKey.address,
     }));
     await node.approveJoinRequest(id, member.address);
     await store.deleteByPattern({ graph: contextGraphMetaGraphUri(id), predicate: SIGNED_DELEGATION_PREDICATE });
     expect((await node.getContextGraphAllowedDelegateePeers(id)).get(member.address.toLowerCase())).toEqual([REMOTE_PEER]);
+    expect(await node.resolveRfc64CatalogRemoteAgentAddressV1(REMOTE_PEER, id)).toBe(member.address.toLowerCase());
+
+    // A member's node that signs with its node key passes on the curator, and on a replica once it has the signature.
+    const copy = await replica(id, node.defaultAgentAddress, [member.address]);
+    await copy.store.insert(unsignedDelegationRows(id, member.address, opKey.address));
+    for (const host of [node, copy.node]) host.chain.seedIdentity(opKey.address, 41n);
+    const passes = (host: Internals) => authorized(host, opKey, id, { identityId: 41n, claimedAgent: member.address });
+    expect(await passes(node)).toBe(true);
+    expect(await passes(copy.node)).toBe(false);
+    expect(await authorized(copy.node, member, id)).toBe(true);
+    await copy.store.insert(await signedDelegationQuads(id, member, { opKey: opKey.address, deploymentId: copy.node.chain.deploymentId }));
+    copy.node.contextGraphMetaProjection.markDirty(id);
+    expect(await passes(copy.node)).toBe(true);
 
     // The plain rows add nothing to what the request's signature covers.
     await store.insert(unsignedDelegationRows(id, member.address, ethers.Wallet.createRandom().address, OTHER_PEER));
@@ -384,6 +398,8 @@ describe('the member list of a private graph on a replica', () => {
     const id = 'replica-page';
     const [curator, member, added] = Array.from({ length: 3 }, () => ethers.Wallet.createRandom());
     const { node, askCurator } = await replica(id, curator.address, [member.address]);
+    await node.insertSyncedQuadsAndInvalidateListCache([rootRow(id, DKG_ONTOLOGY.DKG_ALLOWED_AGENT, member.address)], { fromPeerId: REMOTE_PEER });
+    askCurator.mockClear(); // The list held since before the start was asked about once.
     const page = (rows: Quad[]) => node.insertSyncedQuadsAndInvalidateListCache(rows, { fromPeerId: REMOTE_PEER });
 
     await page([rootRow(id, DKG_ONTOLOGY.DKG_ALLOWED_AGENT, member.address), rootRow(id, DKG_ONTOLOGY.DKG_ALLOWED_AGENT, node.defaultAgentAddress)]);
@@ -396,6 +412,47 @@ describe('the member list of a private graph on a replica', () => {
 
     await page([rootRow(id, DKG_ONTOLOGY.DKG_REVOKED_AGENT, member.address)]);
     expect(await authorized(node, member, id)).toBe(false);
+  }, 60_000);
+
+  it('is checked with the curator once after a start when it was held before', async () => {
+    const [curator, member] = [ethers.Wallet.createRandom(), ethers.Wallet.createRandom()];
+    const { node, store, askCurator } = await replica('held-list', curator.address, [member.address]);
+    const page = async (id: string, peer = REMOTE_PEER) => {
+      await node.insertSyncedQuadsAndInvalidateListCache([rootRow(id, DKG_ONTOLOGY.DKG_ALLOWED_AGENT, curator.address)], { fromPeerId: peer });
+      await new Promise((resolve) => setImmediate(resolve));
+      return askCurator.mock.calls.length;
+    };
+    expect(await page('held-list')).toBe(1);
+    expect(await page('held-list')).toBe(1);
+    // No answer: again after an hour, and never again once the curator answered.
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 61 * 60_000 });
+    askCurator.mockResolvedValue(true);
+    expect(await page('held-list')).toBe(2);
+    vi.setSystemTime(Date.now() + 61 * 60_000);
+    expect(await page('held-list')).toBe(2);
+    vi.useRealTimers();
+
+    // Nobody but the curator on it, a chain roster beside it, or two creators to choose from: nothing to ask.
+    const hold = (id: string, members: string[], extra: Quad[] = []) => store.insert([
+      { ...rootRow(id, DKG_ONTOLOGY.RDF_TYPE, ''), object: DKG_ONTOLOGY.DKG_CONTEXT_GRAPH },
+      rootRow(id, DKG_ONTOLOGY.DKG_ACCESS_POLICY, 'private'),
+      { ...rootRow(id, DKG_ONTOLOGY.DKG_CREATOR, ''), object: `did:dkg:agent:${OTHER_PEER}` },
+      { ...rootRow(id, DKG_ONTOLOGY.DKG_CURATOR, ''), object: `did:dkg:agent:${curator.address.toLowerCase()}` },
+      ...members.map((address) => rootRow(id, DKG_ONTOLOGY.DKG_ALLOWED_AGENT, address)), ...extra,
+    ]);
+    await hold('curator-only', [curator.address]);
+    await hold('two-creators', [member.address], [
+      { ...rootRow('two-creators', DKG_ONTOLOGY.DKG_CREATOR, ''), object: `did:dkg:agent:${REMOTE_PEER}` },
+    ]);
+    await hold('on-chain', [member.address], [rootRow('on-chain', `${DKG_ONTOLOGY.DKG_CONTEXT_GRAPH}OnChainId`, '7')]);
+    for (const id of ['curator-only', 'two-creators', 'on-chain']) expect(await page(id), id).toBe(2);
+
+    // A list this run learned from the curator's own page needs no check either.
+    expect(await authorized(node, curator, 'curator-only')).toBe(true);
+    await page('curator-only');
+    await store.insert([rootRow('curator-only', DKG_ONTOLOGY.DKG_ALLOWED_AGENT, member.address)]);
+    node.contextGraphMetaProjection.markDirty('curator-only');
+    expect(await page('curator-only')).toBe(2);
   }, 60_000);
 
   it('is taken from a peer whose sync request the curator\'s wallet signed', async () => {
