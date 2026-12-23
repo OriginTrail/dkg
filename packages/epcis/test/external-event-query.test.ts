@@ -1,9 +1,15 @@
 import { createRequire } from 'node:module';
 import { describe, expect, it } from 'vitest';
-import { contextGraphDataUri, contextGraphMetaUri, contextGraphPrivateUri, contextGraphSharedMemoryUri } from '@origintrail-official/dkg-core';
+import {
+  contextGraphDataUri, contextGraphMetaUri, contextGraphPrivateUri, contextGraphSharedMemoryMetaUri, contextGraphSharedMemoryUri,
+  contextGraphSubGraphPrivateUri, contextGraphSubGraphUri,
+} from '@origintrail-official/dkg-core';
 import { OxigraphStore, BlazegraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { buildEpcisQuery } from '../src/query-builder.js';
+import { readEpcisEventPage } from '../src/event-page.js';
 import { handleCaptureAsync, handleEventsQuery, toEpcisEvent } from '../src/handlers.js';
+import type { EpcisQueryParams } from '../src/types.js';
+import { ALL_ROWS, FILTERED_ROWS, PAGE_ROWS, pageFixture, type PageGraphs, type PageRow } from './fixtures/event-pages.js';
 
 const CG = 'external-epcis-type';
 const EPCIS = 'https://gs1.github.io/EPCIS/';
@@ -33,6 +39,55 @@ const backends: Array<{ name: string; create: () => OxigraphStore | BlazegraphSt
   { name: 'Oxigraph', create: () => new OxigraphStore() },
 ];
 if (blazegraphUrl) backends.push({ name: 'Blazegraph', create: () => new BlazegraphStore(blazegraphUrl) });
+
+const PAGES_CG = `${CG}-pages`;
+const FINALIZED_GRAPHS: PageGraphs = {
+  public: contextGraphDataUri(PAGES_CG), private: contextGraphPrivateUri(PAGES_CG), meta: contextGraphMetaUri(PAGES_CG),
+};
+const PAGE_PARTITIONS: Array<{ name: string; params: EpcisQueryParams; graphs: PageGraphs }> = [
+  { name: 'finalized', params: {}, graphs: FINALIZED_GRAPHS },
+  { name: 'shared memory', params: { finalized: false }, graphs: {
+    ...FINALIZED_GRAPHS, public: contextGraphSharedMemoryUri(PAGES_CG), meta: contextGraphSharedMemoryMetaUri(PAGES_CG),
+  } },
+  { name: 'finalized sub-graph', params: { subGraphName: 'sub' }, graphs: {
+    ...FINALIZED_GRAPHS, public: contextGraphSubGraphUri(PAGES_CG, 'sub'), private: contextGraphSubGraphPrivateUri(PAGES_CG, 'sub'),
+  } },
+  { name: 'shared memory sub-graph', params: { subGraphName: 'sub', finalized: false }, graphs: {
+    public: contextGraphSharedMemoryUri(PAGES_CG, 'sub'), private: contextGraphSubGraphPrivateUri(PAGES_CG, 'sub'),
+    meta: contextGraphSharedMemoryMetaUri(PAGES_CG, 'sub'),
+  } },
+];
+
+/** Run a test on a store that holds the page fixture, then remove the fixture. */
+async function withPageFixture(
+  store: OxigraphStore | BlazegraphStore,
+  graphs: PageGraphs,
+  run: (query: (sparql: string) => Promise<Record<string, string>[]>) => Promise<void>,
+): Promise<void> {
+  try {
+    await store.insert(pageFixture(graphs));
+    await run(async (sparql) => {
+      const result = await store.query(sparql);
+      if (result.type !== 'bindings') throw new Error('Expected event bindings');
+      return result.bindings;
+    });
+  } finally {
+    for (const graph of Object.values(graphs)) await store.dropGraph(graph);
+    await store.close();
+  }
+}
+
+/** A list field is a set: no store promises an order inside GROUP_CONCAT. */
+const sortLists = (event: Record<string, unknown>) => Object.fromEntries(
+  Object.entries(event).map(([field, value]) => [field, Array.isArray(value) ? [...value].sort() : value]));
+const expectedEvents = (rows: readonly PageRow[]) => rows.map((row) => PAGE_ROWS[row]);
+
+/** The events whose fields a query reads, per GRAPH block; null when it reads those of every event. */
+function eventsWithFieldsRead(sparql: string): string[][] | null {
+  if (!sparql.includes('/readPoint>')) return [];
+  const lists = [...sparql.matchAll(/VALUES \?event \{ ([^}]*) \}/g)].map(([, iris]) => iris.split(' ').map((iri) => iri.slice('<urn:page:'.length, -1)));
+  return lists.length ? lists : null;
+}
 
 // A cold live store takes seconds to answer this query, so every case gets the limit of the other live suites.
 describe.each(backends)('$name capture/query', { timeout: 30_000 }, ({ create }) => {
@@ -637,6 +692,109 @@ it.each(['public', 'private'] as const)('rejects forged reserved declarations be
     publisher: { publishAsync: async () => { published = true; return { captureID: 'must-not-publish' }; } },
   })).rejects.toThrow('reserved');
   expect(published).toBe(false);
+});
+
+describe('pages of events', { timeout: 120_000 }, () => {
+  it('returns the rows of the single query for every filter, whole and in pages', async () => {
+    await withPageFixture(create(), FINALIZED_GRAPHS, async (query) => {
+      for (const [filter, rows] of [[{}, ALL_ROWS] as const, ...FILTERED_ROWS]) {
+        const read = async (limit: number, offset: number) =>
+          (await readEpcisEventPage({ ...filter, limit, offset }, PAGES_CG, query)).map(toEpcisEvent).map(sortLists);
+        expect(await read(100, 0), JSON.stringify(filter)).toEqual(expectedEvents(rows));
+        if (rows.length <= 2) continue;
+        const paged = [];
+        for (let offset = 0; offset <= rows.length; offset += 2) paged.push(...await read(2, offset));
+        expect(paged, `${JSON.stringify(filter)} in pages of 2`).toEqual(expectedEvents(rows));
+      }
+    });
+  });
+
+  it.each(PAGE_PARTITIONS)('returns the same rows from $name data', async ({ params, graphs }) => {
+    await withPageFixture(create(), graphs, async (query) => {
+      const paged = [];
+      for (let offset = 0; offset <= ALL_ROWS.length; offset += 4) {
+        paged.push(...await readEpcisEventPage({ ...params, limit: 4, offset }, PAGES_CG, query));
+      }
+      expect(paged.map(toEpcisEvent).map(sortLists)).toEqual(expectedEvents(ALL_ROWS));
+    });
+  });
+
+  it.each([1, 3, 5])('follows the next links through every row once with %i per page', async (perPage) => {
+    await withPageFixture(create(), FINALIZED_GRAPHS, async (query) => {
+      const pages: Record<string, unknown>[][] = [];
+      let next: URLSearchParams | undefined = new URLSearchParams({ perPage: String(perPage) });
+      while (next && pages.length <= ALL_ROWS.length) {
+        const { body, headers } = await handleEventsQuery(next, {
+          contextGraphId: PAGES_CG, basePath: '/api/epcis/events', queryEngine: { query: async (sparql) => ({ bindings: await query(sparql) }) },
+        });
+        pages.push(body.epcisBody.queryResults.resultsBody.eventList.map(sortLists));
+        next = headers?.link ? new URL(headers.link.slice(1, headers.link.indexOf('>')), 'http://localhost').searchParams : undefined;
+      }
+      expect(pages.flat()).toEqual(expectedEvents(ALL_ROWS));
+      expect(pages.map((page) => page.length)).toEqual(
+        Array.from({ length: Math.ceil(ALL_ROWS.length / perPage) }, (_, page) => Math.min(perPage, ALL_ROWS.length - page * perPage)));
+    });
+  });
+
+  it('reads the fields of only the events that can be on the page', async () => {
+    await withPageFixture(create(), FINALIZED_GRAPHS, async (query) => {
+      const read = async (params: string) => {
+        const reads: Array<string[][] | null> = [];
+        await handleEventsQuery(new URLSearchParams(params), {
+          contextGraphId: PAGES_CG, basePath: '/api/epcis/events',
+          queryEngine: { query: async (sparql) => { reads.push(eventsWithFieldsRead(sparql)); return { bindings: await query(sparql) }; } },
+        });
+        return reads;
+      };
+      // Two rows, and one more to see whether there is a next page. The list is in the public and in the private block.
+      const first = ['two-assets', 'tie-a', 'tie-b'];
+      expect(await read('perPage=2')).toEqual([[], [first, first]]);
+      // The rows in front of a later page can only be counted by reading their events.
+      const upToSecond = [...first, 'tie-c', 'private'];
+      expect(await read('perPage=2&offset=2')).toEqual([[], [upToSecond, upToSecond]]);
+      // Nothing matches, so there are no fields to read; one named event needs no page.
+      expect(await read('epc=urn:epc:absent')).toEqual([[]]);
+      expect(await read('eventID=urn:page:tie-a')).toEqual([null]);
+    });
+  });
+
+  it('reads the page again when events in front of its end are removed between the two queries', async () => {
+    const store = create();
+    await withPageFixture(store, FINALIZED_GRAPHS, async (query) => {
+      let queries = 0;
+      const { body, headers } = await handleEventsQuery(new URLSearchParams('perPage=2&offset=2'), {
+        contextGraphId: PAGES_CG, basePath: '/api/epcis/events',
+        queryEngine: { query: async (sparql) => {
+          if (++queries === 2) {
+            for (const removed of ['tie-a', 'tie-b']) {
+              await store.update(`DELETE WHERE { GRAPH <${FINALIZED_GRAPHS.public}> { <urn:page:${removed}> ?p ?o } }`);
+            }
+          }
+          return { bindings: await query(sparql) };
+        } },
+      });
+      // Without the second try these two rows would come without a next link.
+      expect(body.epcisBody.queryResults.resultsBody.eventList).toEqual(expectedEvents(['tie-c', 'private']));
+      expect(headers?.link).toContain('nextPageToken=');
+      expect(queries).toBe(3);
+    });
+  });
+
+  it('still pages events that are blank nodes', async () => {
+    const store = create();
+    await withPageFixture(store, FINALIZED_GRAPHS, async (query) => {
+      await store.insert([
+        ['eventTime', '"2024-03-09T09:00:00Z"'], ['action', '"ADD"'],
+      ].map(([field, object]) => ({ subject: '_:unnamed', predicate: `${EPCIS}${field}`, object, graph: FINALIZED_GRAPHS.public })).concat(
+        [RDF_TYPE, `${DKG}epcisEventType`].map((predicate) => ({
+          subject: '_:unnamed', predicate, object: `${EPCIS}ObjectEvent`, graph: FINALIZED_GRAPHS.public,
+        }))));
+      const page = await readEpcisEventPage({ limit: 2 }, PAGES_CG, query);
+      expect(page.map(toEpcisEvent).map(sortLists)).toEqual([
+        { type: 'ObjectEvent', eventTime: '2024-03-09T09:00:00Z', action: 'ADD' }, PAGE_ROWS['two-assets 1'],
+      ]);
+    });
+  });
 });
 
 });
