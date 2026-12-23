@@ -1,5 +1,5 @@
 import { RpcUsageCumulativeAccumulator, RpcUsageTracker, withRpcUsageConsumer } from '../src/rpc-usage.js';
-import { Interface, id as hashOf, type JsonRpcProvider } from 'ethers';
+import { Interface, JsonRpcProvider, id as hashOf } from 'ethers';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { loadAbi } from '../src/evm-adapter-abi.js';
 import { makeClient } from './rpc-failover-test-helpers.js';
@@ -87,7 +87,22 @@ it.each((['budgetLeft', 'budgetUsed'] as const).flatMap(balance => [
   await expect(asked).rejects.toThrow(message);
 });
 
-it.each(['hash', 'number'] as const)('uses the production adapter and fails over missing %s anchors', async mode => {
+/** An endpoint's error to a call, as ethers hands it on: a call exception, with the endpoint's own words inside. */
+function callError(code: number, message: string): Error {
+  const provider = new JsonRpcProvider('http://127.0.0.1:1', 31337, { staticNetwork: true });
+  try {
+    return provider.getRpcError({ id: 1, jsonrpc: '2.0', method: 'eth_call', params: [{ to: '0x' + '22'.repeat(20), data: '0x' }, 'latest'] }, { id: 1, error: { code, message } });
+  } finally {
+    provider.destroy();
+  }
+}
+
+it.each([
+  ['hash', 'takes no hash', { info: { error: { code: -32602 } } }],
+  ['hash', 'does not have the block yet', callError(-32001, `block not found: canonical hash ${'0x' + 'ab'.repeat(32)}`)],
+  ['hash', 'does not have its header yet', callError(-32000, 'header not found')],
+  ['number', 'does not have the block yet', new Error('not asked for')],
+] as const)('uses the production adapter and reads by %s at the next endpoint where one %s', async (mode, _what, refusal) => {
   const hubAddress = '0x' + '11'.repeat(20);
   const settlement = '0x' + '22'.repeat(20);
   const storage = '0x' + '33'.repeat(20);
@@ -97,13 +112,13 @@ it.each(['hash', 'number'] as const)('uses the production adapter and fails over
   const primary = { getBlock: async () => tip, send: vi.fn(async (method: string) => {
     if (reorg && method === 'eth_getBlockByNumber') return { ...tip, hash: '0x' + 'ee'.repeat(32) };
     if (method === 'eth_getBlockByNumber') return null;
-    throw { info: { error: { code: -32602 } } };
+    throw refusal;
   }) };
   let healthy = true;
   const methods: string[] = [];
   const backup = { getBlock: primary.getBlock, send: vi.fn(async (method, [tx, tag]) => {
     if (method === 'eth_getBlockByNumber') return healthy ? tip : { ...tip, hash: '0x' + 'cd'.repeat(32) };
-    if (!healthy) throw { code: -32602 };
+    if (!healthy) throw refusal;
     expect(tag).toEqual(mode === 'hash' ? { blockHash: tip.hash, requireCanonical: true } : '0x64');
     const abi = new Interface(loadAbi(tx.to === hubAddress ? 'Hub' :
       tx.to === settlement ? 'QueryInferenceSettlement' : 'QueryInferenceStorage'));

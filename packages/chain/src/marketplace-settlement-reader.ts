@@ -2,6 +2,7 @@
 import { Contract, toQuantity, type JsonRpcProvider } from 'ethers';
 import { loadAbi } from './evm-adapter-abi.js';
 import { isChainRpcTransportError } from './chain-rpc-transport-error.js';
+import { isEvmBlockUnavailableError } from './evm-error-text.js';
 import { SettlementChanged, type SettlementReference, type SettlementView, type MarketplaceChainAdapter, type SettlementRead } from './marketplace.js';
 
 type Read = <T>(label: string, work: (provider: JsonRpcProvider) => Promise<T>, opts?: import('./rpc-failover-client.js').ReadOpts) => Promise<T>;
@@ -88,13 +89,14 @@ export async function settlementReader(hubAddress: string, read: Read, reference
       try {
         return await provider.send('eth_call', [tx, { blockHash: hash, requireCanonical: true }]);
       } catch (error) {
-        if (unsupportedReference(error)) return null;
+        // An endpoint that does not have the block yet: another may.
+        if (unsupportedReference(error) || isEvmBlockUnavailableError(error)) return null;
         throw error;
       }
     }, skipMissing);
     if (result === null) {
       if (reference === 'number') throw changed();
-      throw new Error('No endpoint supports block-bound settlement reads');
+      throw new Error('No endpoint could read at the settlement block');
     }
     return result;
   });
