@@ -49,6 +49,42 @@ describe('sync-on-connect graph scope', () => {
     })).toEqual({ reconcilerDisposition: 'defer', fresh: false, progress: false });
   });
 
+  it('keeps the original quiet deadline for duplicate arrivals', async () => {
+    vi.useFakeTimers();
+    const batches: string[][] = [];
+    const batch = new AuthorityAcceptedCatchupBatch(3_000, ids => batches.push([...ids]));
+    try {
+      batch.add('a');
+      await vi.advanceTimersByTimeAsync(2_000);
+      batch.add('a');
+      await vi.advanceTimersByTimeAsync(999);
+      expect(batches).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(batches).toEqual([['a']]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('flushes accepted authority during continuous discovery and starts a fresh window', async () => {
+    vi.useFakeTimers();
+    const batches: string[][] = [];
+    const batch = new AuthorityAcceptedCatchupBatch(3_000, ids => batches.push([...ids]));
+    setTimeout(() => batch.add('at-deadline'), 6_000);
+    for (const id of ['a', 'b', 'c']) {
+      batch.add(id);
+      await vi.advanceTimersByTimeAsync(2_000);
+    }
+    expect(batches).toEqual([['a', 'b', 'c', 'at-deadline']]);
+    await vi.advanceTimersByTimeAsync(500);
+    batch.add('d');
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(batches).toEqual([['a', 'b', 'c', 'at-deadline']]);
+    await vi.advanceTimersByTimeAsync(499);
+    expect(batches).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(batches).toEqual([['a', 'b', 'c', 'at-deadline'], ['d']]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('runs one catch-up for the graphs added in one quiet window and starts a new batch after it', async () => {
     vi.useFakeTimers();
     const batches: string[][] = [];
