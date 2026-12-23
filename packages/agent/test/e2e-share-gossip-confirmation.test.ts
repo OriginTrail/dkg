@@ -37,10 +37,29 @@ describe('synchronous VM confirmation while SWM gossip is still pending', () => 
       root = ethers.hexlify(second.seal.merkleRoot).slice(2);
       expect((await agent.assertion.history(CG_ID, name)).swmCurrentAssertion).toBe(root);
       expect(root).not.toBe(ethers.hexlify(first.seal.merkleRoot).slice(2));
+      await agent.assertion.pullFrom(CG_ID, name, 'vm', { onConflict: 'replace' });
+      await agent.assertion.write(CG_ID, name, quad('third'));
+      await agent.assertion.finalize(CG_ID, name);
+      let resume!: () => void, ready!: () => void;
+      const paused = new Promise<void>(resolve => { ready = resolve; });
+      const wait = new Promise<void>(resolve => { resume = resolve; });
+      vi.spyOn(agent as any, 'publishWorkspaceGossip').mockImplementationOnce(async () => { ready(); await wait; });
+      const next = shareReady(agent, name);
+      const pointer = () => agent.store.query('SELECT ?root WHERE { GRAPH <' + contextGraphMetaUri(CG_ID)
+        + '> { <' + assertionLifecycleUri(CG_ID, owner, name) + '> <http://dkg.io/ontology/swmCurrentAssertion> ?root } }');
+      let before;
+      try {
+        await Promise.race([paused, next.then(() => { throw Error('missing replacement gossip'); })]);
+        before = await pointer();
+        release();
+        await promotion;
+        expect(await pointer()).toEqual(before);
+      } finally { resume(); await next; }
+      expect(await pointer()).not.toEqual(before);
+      const current = await agent.assertion.history(CG_ID, name);
+      expect(current.vmCurrentAssertion).toBe(root);
+      expect(current.swmCurrentAssertion).not.toBe(root);
     } finally { release(); await promotion; }
-    expect(await agent.assertion.history(CG_ID, name)).toMatchObject({
-      vmCurrentAssertion: root, swmCurrentAssertion: root,
-    });
   });
 });
 
@@ -110,3 +129,49 @@ it('lets a replacement publish after synchronous confirmation resumes its late m
   expect(third.status).toBe('confirmed');
   expect(String(third.seal.assertionVersion)).toBe('3');
 }, 60_000);
+
+it('retries a synchronous update with the same operation after a pre-submit failure', async () => {
+  const agent = await createAgent('RetrySameShareBot');
+  await registerGraph(agent, 'Retry Same Share');
+  const name = 'retry-same';
+  const quad = (text: string) => [{ subject: ENTITY_BASE + ':retry-same',
+    predicate: 'http://schema.org/name', object: JSON.stringify(text) }];
+  await writeDraft(agent, name, quad('one'));
+  await shareReady(agent, name);
+  await agent.publishFromFinalizedAssertion(CG_ID, name);
+  await agent.assertion.pullFrom(CG_ID, name, 'vm', { onConflict: 'replace' });
+  await agent.assertion.write(CG_ID, name, quad('two'));
+  await agent.assertion.finalize(CG_ID, name);
+  await agent.assertion.promote(CG_ID, name, { accessPolicy: 'ownerOnly' });
+  const intent = await agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, name);
+  const send = vi.spyOn(agent.publisher, 'updateKnowledgeAssetFromStagedSharedWorkingMemoryV1')
+    .mockRejectedValueOnce(new Error('before submission'));
+  await expect(agent.publishFromFinalizedAssertion(CG_ID, name)).rejects.toThrow('before submission');
+  const head = await resolveKnowledgeAssetWorkspaceHead({
+    store: agent.store, graphManager: new GraphManager(agent.store), contextGraphId: CG_ID, kaUal: intent.kaUal!,
+  });
+  expect.soft(head?.shareOperationId).toBe(intent.shareOperationId);
+  expect.soft(head?.accessPolicy).toBe('ownerOnly');
+  const retry = await agent.publishFromFinalizedAssertion(CG_ID, name);
+  expect(retry.status).toBe('confirmed');
+  expect(send).toHaveBeenCalledTimes(2);
+});
+
+it('clears the consumed full-share marker while preserving a draft opened before mint', async () => {
+  const agent = await createAgent('OpenDraftBot');
+  await registerGraph(agent, 'Open Draft');
+  const name = 'mint-with-draft';
+  const quad = { subject: ENTITY_BASE + ':open', predicate: 'http://schema.org/name', object: '"open"' };
+  await writeDraft(agent, name, [quad]);
+  await shareReady(agent, name);
+  const publish = agent.publishFromSharedMemory.bind(agent);
+  const gate = vi.spyOn(agent, 'publishFromSharedMemory').mockImplementationOnce(async (...args) => {
+    await agent.assertion.pullFrom(CG_ID, name, 'swm', { onConflict: 'replace' });
+    return publish(...args);
+  });
+  const result = await agent.publishFromFinalizedAssertion(CG_ID, name);
+  expect(gate).toHaveBeenCalledOnce();
+  expect(result.status).toBe('confirmed');
+  expect((await agent.assertion.history(CG_ID, name)).memoryLayer).toBe('WM');
+  expect(await agent.publisher.hasSwmShareComplete(CG_ID, name, agent.defaultAgentAddress ?? agent.peerId)).toBe(false);
+});

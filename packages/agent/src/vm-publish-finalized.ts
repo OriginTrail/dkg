@@ -1,3 +1,4 @@
+import { INTERNAL_QUEUED_UPDATE_OPERATION } from './internal/vm-update-markers.js';
 import { rememberQueuedPredecessor } from './internal/staged-update-retirement.js';
 import { afterConfirmedGraphScopedVmPublishV1 } from './internal/confirmed-publish-tail.js';
 import { PUBLISH_NOT_FULL_SHARE_CODE } from '@origintrail-official/dkg-core';
@@ -221,7 +222,19 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
       host: this, publisher, seal, packedKaId, contextGraphId,
       publicQuads: canonicalSwmQuads, privateQuads: canonicalPrivateQuads,
       privateRoot: privateMerkleRoot, scope: graphScope,
-      updateOptions: { operationCtx: opts?.operationCtx, onPhase: opts?.onPhase, subGraphName: opts?.subGraphName },
+      updateOptions: {
+        operationCtx: opts?.operationCtx, onPhase: opts?.onPhase, subGraphName: opts?.subGraphName,
+        // Use the same immutable snapshot on every attempt. Re-staging with a
+        // fresh operation ID would orphan the named claim on a pre-submit error.
+        ...(rfc64WorkspaceHead ? {
+          [INTERNAL_QUEUED_UPDATE_OPERATION]: {
+            shareOperationId: rfc64WorkspaceHead.shareOperationId,
+            publisherPeerId: rfc64WorkspaceHead.publisherPeerId,
+          },
+          accessPolicy: rfc64WorkspaceHead.accessPolicy,
+          allowedPeers: rfc64WorkspaceHead.allowedPeers,
+        } : {}),
+      },
     });
 
       // #1099: the update primitive (`publisher.update`) has no SWM-drain of
@@ -340,7 +353,9 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
                 preserveDraft, inheritedRoots, consumeSwmPointer: !preserveDraft,
                 retireOvertakenShare: retirement === 'retire',
               });
-              clearConfirmedMarker = !preserveDraft && retirement !== 'retire';
+              // A newer WM draft can coexist with a drained share. Only
+              // the locked operation check can decide who owns the marker.
+              clearConfirmedMarker = retirement !== 'retire' && retirement !== 'defer';
             });
         } else await this.publishedNamedKaVmLifecycleWriter(stamp);
       } catch (err) {
