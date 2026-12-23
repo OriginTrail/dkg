@@ -35,6 +35,8 @@ export const DKGEvent = {
   PROJECT_SYNCED: 'project:synced',
   CATALOG_READINESS_CHECK_REQUESTED: 'catalog:readiness-check-requested',
   MEMORY_GRAPH_CHANGED: 'memory-graph:changed',
+  /** Replay and metadata refreshes invalidate readers without renewing SWM pull windows. */
+  MEMORY_GRAPH_REFRESH: 'memory-graph:refresh',
 } as const;
 
 export type DKGEventType = (typeof DKGEvent)[keyof typeof DKGEvent];

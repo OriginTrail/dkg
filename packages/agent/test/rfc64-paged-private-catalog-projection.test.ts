@@ -1,9 +1,11 @@
+import { OxigraphStore } from '@origintrail-official/dkg-storage';
+import { readPeerPromotions } from '../src/rfc64/catalog-promotion-activity.js';
 import { describe, expect, it, vi } from 'vitest';
 import {
   CONTEXT_GRAPH_POLICY_OBJECT_TYPE_V1,
   CONTEXT_GRAPH_SHARED_PROJECTION_ID_V1,
   MEMBER_ROSTER_OBJECT_TYPE_V1,
-  computeAuthorCatalogScopeDigestV1,
+  computeAuthorCatalogScopeDigestV1, projectCanonicalGraphScopedAuthorSealRowsV1,
   computeContextGraphPolicyObjectDigestV1,
   computeSwmAuthorInventoryScopeDigestV1,
   type ContextGraphPolicyV1,
@@ -13,7 +15,7 @@ import {
 
 import {
   AUTHOR,
-  AUTHOR_WALLET,
+  AUTHOR_WALLET, authorSealV1,
   CONTEXT_GRAPH_ID,
   NATIVE_DEPLOYMENT,
   NETWORK_ID,
@@ -135,5 +137,38 @@ describe('the catalog of a registered private graph whose share inventory moved 
     const held = (assets: ReadonlyArray<{ assertionCoordinate: string; seal: { kaUal?: string } }>) =>
       assets.map(({ assertionCoordinate, seal }) => `${assertionCoordinate} ${seal.kaUal}`).sort();
     expect(held(catalog?.assets ?? [])).toEqual(held(shared));
+    // Model a receiver of the same signed head with only a subset shared
+    // locally. The real paged inventory must supply every local comparison.
+    const live = agent.rfc64PersistenceV1!;
+    const remote = shared[0]!.seal.kaUal;
+    const lookup = vi.fn((...args: Parameters<typeof live.swmAuthorInventory.readSwmAuthorInventoryRowV1>) => {
+      const row = live.swmAuthorInventory.readSwmAuthorInventoryRowV1(...args);
+      return args[2] === remote ? null : row;
+    });
+    // Receiver storage uses the canonical projection. The author fixture
+    // seeds a legacy working copy at a different placement.
+    const received = new OxigraphStore();
+    try {
+      for (const [i, asset] of shared.entries()) {
+        await received.insert([...projectCanonicalGraphScopedAuthorSealRowsV1(await authorSealV1(BigInt(301 + i)), {
+          contextGraphId: CONTEXT_GRAPH_ID, authorAddress: AUTHOR, subGraphName: null,
+          assertionCoordinate: asset.assertionCoordinate as never,
+        })]);
+      }
+      const events = await readPeerPromotions({
+        peerId: agent.peerId, store: received, query: async () => ({ bindings: [] }),
+        resolveContextGraphReadAuthority: async () => ({
+          outcome: 'allowed', source: 'legacy-local', reason: 'local-agent-allowlist', grantScope: 'caller', metadataBootstrap: 'eligible',
+        }),
+        resolveSharedMemoryReadAdmission: async () => ({ outcome: 'allowed' }),
+        assertSharedMemoryQueryReadinessV1: () => {},
+      }, {
+        ...live, inventory: { ...live.inventory, isStagedCatalogHeadV1: () => false,
+          readAppliedCatalogHeadsSnapshotV1: () => live.inventory.readAppliedCatalogHeadsSnapshotV1() },
+        swmAuthorInventory: { ...live.swmAuthorInventory, readSwmAuthorInventoryRowV1: lookup },
+      }, CONTEXT_GRAPH_ID, AUTHOR);
+      expect(lookup).toHaveBeenCalledTimes(shared.length);
+      expect(events.map(event => event.subjectUri)).toEqual([remote]);
+    } finally { await received.close(); }
   }, 60_000);
 });

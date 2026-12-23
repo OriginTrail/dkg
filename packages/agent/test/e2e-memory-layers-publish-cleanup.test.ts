@@ -1,11 +1,11 @@
 import { describe, it, expect, vi } from 'vitest';
 import { buildKnowledgeAssetUal } from '@origintrail-official/dkg-chain';
 import { ethers } from 'ethers';
-import { TripleStoreAsyncLiftPublisher } from '@origintrail-official/dkg-publisher';
+import { STORAGE_ACK_LEDGER_GRAPH, TripleStoreAsyncLiftPublisher } from '@origintrail-official/dkg-publisher';
 import {
   contextGraphMetaUri,
   contextGraphLayerUri,
-  createOperationContext,
+  createOperationContext, DKGEvent, toAgentDid, contextGraphSharedMemoryMetaUri,
   MemoryLayer,
 } from '@origintrail-official/dkg-core';
 import {
@@ -118,8 +118,8 @@ describe('rootless graph-scoped KA lifecycle', () => {
     expect(sibling).toMatchObject({ type: 'boolean', value: true });
   }, 60_000);
 
-  it('async VM publish with clearAfter true clears the remaining SWM scope', async () => {
-    const agent = await createAgent('QueuedAsyncVmPublishClearAllBot');
+  it.each(['publish', 'expiry', 'ledger failure', 'no progress'])('refreshes only after metadata removal for %s (async VM publish with clearAfter true)', async mode => {
+    const agent = await createAgent('QueuedAsyncVmPublishClearAllBot', { sharedMemoryTtlMs: 86_400_000 });
     await registerGraph(agent, 'Queued Async VM Clear All E2E');
 
     const publishedName = 'queued-async-clearall-published';
@@ -129,13 +129,82 @@ describe('rootless graph-scoped KA lifecycle', () => {
     await writeDraft(agent, publishedName, [
       { subject: publishedRoot, predicate: 'http://schema.org/name', object: '"Published root"' },
     ]);
-    await shareReady(agent, publishedName);
+    const share = await shareReady(agent, publishedName);
 
     await writeDraft(agent, retainedName, [
       { subject: retainedRoot, predicate: 'http://schema.org/name', object: '"Retained root"' },
     ]);
     await shareReady(agent, retainedName);
 
+    // A peer operation in the same workspace remains visible until
+    // family-wide cleanup, independently of this publisher's own KA.
+    const op = 'urn:op:queued-peer';
+    const dkg = 'http://dkg.io/ontology/';
+    const graph = contextGraphSharedMemoryMetaUri(CG_ID);
+    const fact = (predicate: string, object: string) => ({ subject: op, graph, predicate, object });
+    await agent.store.insert([
+      fact('http://www.w3.org/1999/02/22-rdf-syntax-ns#type', dkg + 'WorkspaceOperation'),
+      fact('http://www.w3.org/ns/prov#wasAttributedTo', toAgentDid('0x' + '55'.repeat(20))),
+      fact(dkg + 'publisherPeerId', '"12D3remote"'),
+      fact(dkg + 'publishedAt', JSON.stringify(new Date(mode === 'publish' ? Date.now() : 0).toISOString()) + '^^<http://www.w3.org/2001/XMLSchema#dateTime>'),
+      fact(dkg + 'kaUal', 'urn:ka:peer'), fact(dkg + 'assertionVersion', '"1"^^<http://www.w3.org/2001/XMLSchema#integer>'),
+    ]);
+    const visible = async () => (await agent.readPeerPromotions(CG_ID)).some(event => event.eventUri === op);
+    expect(await visible()).toBe(true);
+    const remove = agent.store.deleteByPattern.bind(agent.store);
+    const observations: Promise<boolean>[] = [];
+    const completed: boolean[] = [];
+    const hasShare = async () => {
+      const result = await agent.store.query(`ASK { GRAPH <${graph}> {
+        ?s <http://dkg.io/ontology/shareOperationId> ${JSON.stringify(share.shareOperationId)}
+      } }`);
+      return result.type === 'boolean' ? result.value : undefined;
+    };
+    expect(await hasShare()).toBe(true);
+    const exact: Promise<boolean | undefined>[] = [];
+    const atRetirement: boolean[] = [];
+    let removed = false, failed = false;
+    agent.eventBus.on(DKGEvent.MEMORY_GRAPH_REFRESH, event => {
+      if (event.contextGraphId !== CG_ID || event.source !== (mode === 'publish' ? 'publish' : 'cleanup')
+        || !event.layers.includes('swm')) return;
+      if (event.operation === 'published_twin_retired') {
+        // This publication has retired its own KA. The unrelated peer
+        // operation is removed by the subsequent family-wide sweep.
+        atRetirement.push(removed);
+        exact.push(hasShare());
+        return;
+      }
+      completed.push(removed);
+      observations.push(visible());
+    });
+    const deletion = vi.spyOn(agent.store, 'deleteByPattern').mockImplementation(async (...args) => {
+      const [pattern] = args;
+      if (mode === 'no progress' && pattern.graph === graph && pattern.subject === op) return 0;
+      if (mode === 'ledger failure' && pattern.graph === STORAGE_ACK_LEDGER_GRAPH && pattern.subject === op) {
+        failed = true;
+        throw new Error('ACK ledger unavailable');
+      }
+      if (pattern.graph === graph && (mode === 'publish' ? !pattern.subject : pattern.subject === op)) {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        const count = await remove(...args);
+        removed = count > 0;
+        return count;
+      }
+      return remove(...args);
+    });
+    if (mode !== 'publish') {
+      try { await agent.cleanupExpiredSharedMemory(); } finally { deletion.mockRestore(); }
+      if (mode === 'no progress') {
+        expect(completed).toEqual([]);
+        expect(await visible()).toBe(true);
+        return;
+      }
+      expect(failed).toBe(mode === 'ledger failure');
+      expect(completed).toEqual([true]);
+      expect(await Promise.all(observations)).toEqual([false]);
+      expect(await visible()).toBe(false);
+      return;
+    }
     const intent = await agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, publishedName, {
       clearSharedMemoryAfter: true,
     });
@@ -150,6 +219,12 @@ describe('rootless graph-scoped KA lifecycle', () => {
     const { processed } = await processIntent(asyncPublisher, intent);
     expect(processed?.status).toBe('finalized');
 
+    expect(await visible()).toBe(false);
+    deletion.mockRestore();
+    expect(atRetirement).toEqual([false]);
+    expect(await Promise.all(exact)).toEqual([false]);
+    expect(completed).toEqual([true]);
+    expect(await Promise.all(observations)).toEqual([false]);
     await expectSharedNames(agent, publishedRoot, 0);
 
     await expectSharedNames(agent, retainedRoot, 0);

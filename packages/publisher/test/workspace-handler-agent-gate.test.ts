@@ -1,3 +1,4 @@
+import { verifiedPromotionEvidence } from '../src/verified-promotion.js';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { ethers } from 'ethers';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
@@ -168,6 +169,14 @@ describe('SharedMemoryHandler agent-gated gossip', () => {
     });
   });
 
+  it('applies a signed open-graph share without attributing it to an authenticated member', async () => {
+    const signer = ethers.Wallet.createRandom();
+    const wire = await signWorkspaceMessage(signer, workspaceMessage('Signed Open', 'ws-open-signed'));
+    expect((await handler.handle(wire, PEER_ID)).applied).toBe(true);
+    await expectStoredName('Signed Open');
+    expect(verifiedPromotionEvidence(store, CONTEXT_GRAPH_ID)).toEqual([]);
+  });
+
   it('accepts unsigned V2 SWM gossip for open context graphs with no policy or allowlist', async () => {
     const outcome = await handler.handle(
       workspaceMessage('Raw Open', 'ws-agent-gate-raw-open'),
@@ -176,6 +185,7 @@ describe('SharedMemoryHandler agent-gated gossip', () => {
 
     expect(outcome.applied).toBe(true);
     await expectStoredName('Raw Open');
+    expect(verifiedPromotionEvidence(store, CONTEXT_GRAPH_ID)).toEqual([]);
     // Graph-scoped KAs retain transport ownership in durable KA metadata, not
     // in the legacy per-root in-memory ownership map.
     expect(workspaceOwned.get(CONTEXT_GRAPH_ID)?.get(ENTITY)).toBeUndefined();

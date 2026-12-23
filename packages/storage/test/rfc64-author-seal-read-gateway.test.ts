@@ -1,3 +1,4 @@
+import { StoreResponseTooLargeError } from '../src/http-response-limit.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -11,6 +12,7 @@ import {
 import {
   OxigraphStore,
   OxigraphWorkerStore,
+  readRenderedAuthorSealsV1,
   Rfc64AuthorSealReadGatewayErrorV1,
   Rfc64ExactBindingsReadResultErrorV1,
   SyncAuthorSealStoreV1,
@@ -54,6 +56,90 @@ const PRIVATE_PAYLOAD = Object.freeze({
 describe('SyncAuthorSealStoreV1', () => {
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it('groups interleaved graphs in bounded batches and drains the queue with four workers', async () => {
+    const store = new OxigraphStore();
+    try {
+      const coordinates = Array.from({ length: 50 }, (_, n) => ({
+        ...COORDINATE, contextGraphId: n % 2 ? 'other' : 'a/b', assertionCoordinate: 'item-' + n,
+      } as CanonicalGraphScopedAuthorSealCoordinateV1));
+      coordinates.push({ ...COORDINATE, contextGraphId: 'third' } as CanonicalGraphScopedAuthorSealCoordinateV1);
+      const payloads = coordinates.map((_, i) => ({
+        ...(i % 2 ? PRIVATE_PAYLOAD : PAYLOAD), publicTripleCount: String(1000 + i),
+      } as CanonicalGraphScopedAuthorSealV1));
+      const rows = coordinates.flatMap((coordinate, i) => [...projectCanonicalGraphScopedAuthorSealRowsV1(payloads[i]!, coordinate)]);
+      await store.insert(rows);
+      const query = store.query.bind(store);
+      let running = 0;
+      let peak = 0;
+      const calls = vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
+        peak = Math.max(peak, ++running);
+        try { return await query(sparql, options); } finally { running--; }
+      });
+      const { seals: result, failures } = await readRenderedAuthorSealsV1(store, coordinates);
+      expect(failures).toEqual([]);
+      expect(result).toHaveLength(coordinates.length);
+      for (const [i, coordinate] of coordinates.entries()) {
+        const { subjectIri, graphIri } = compileRfc64AuthorSealReadOperationV1({ coordinate });
+        expect(result[i]?.placement).toEqual({ subject: subjectIri, metaGraph: graphIri });
+        expect(result[i]?.payload).toEqual(payloads[i]);
+      }
+      expect(calls).toHaveBeenCalledTimes(5);
+      expect(peak).toBe(4);
+      expect(running).toBe(0);
+      const controller = new AbortController();
+      controller.abort(new Error('peer left'));
+      await expect(readRenderedAuthorSealsV1(store, coordinates, controller.signal)).rejects.toThrow('peer left');
+      expect(await readRenderedAuthorSealsV1(store, [])).toEqual({ seals: [], failures: [] });
+      expect(calls).toHaveBeenCalledTimes(5);
+    } finally { await store.close(); }
+  });
+
+  it('keeps the healthy subject beside malformed and overflowing neighbours, and drains aborts', async () => {
+    const store = new OxigraphStore();
+    try {
+      const other = { ...COORDINATE, assertionCoordinate: 'other' } as CanonicalGraphScopedAuthorSealCoordinateV1;
+      const good = [...projectCanonicalGraphScopedAuthorSealRowsV1(PAYLOAD, COORDINATE)];
+      const bad = [...projectCanonicalGraphScopedAuthorSealRowsV1(PRIVATE_PAYLOAD, other)];
+      const mixed = async () => (await readRenderedAuthorSealsV1(store, [other, COORDINATE])).seals;
+      await store.insert([...good, ...bad.slice(1), { ...bad[0]!, object: '"malformed"' }]);
+      expect((await mixed()).map(row => row?.payload)).toEqual([undefined, PAYLOAD]);
+      await store.insert(Array.from({ length: 35 }, (_, i) => ({ ...bad[0]!, object: `"junk${i}"` })));
+      expect((await mixed()).map(row => row?.payload)).toEqual([undefined, PAYLOAD]);
+      const query = store.query.bind(store);
+      const requests: number[] = [];
+      const overflow = vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
+        const limit = options!.maxResponseBytes!;
+        requests.push(limit);
+        if (sparql.includes(bad[0]!.subject)) throw new StoreResponseTooLargeError(limit, limit + 1);
+        return query(sparql, options);
+      });
+      expect((await mixed()).map(row => row?.payload)).toEqual([undefined, PAYLOAD]);
+      expect(requests).toEqual([requests[1]! * 2, requests[1], requests[1]]);
+      expect(requests[1]).toBeGreaterThan(0);
+      const unavailable = new Error('half unavailable');
+      overflow.mockImplementation(async (sparql, options) => {
+        const limit = options!.maxResponseBytes!;
+        if (!sparql.includes(bad[0]!.subject)) return query(sparql, options);
+        if (sparql.includes(good[0]!.subject)) throw new StoreResponseTooLargeError(limit, limit + 1);
+        throw unavailable;
+      });
+      for (const coords of [[other, COORDINATE], [COORDINATE, other]]) {
+        const partial = await readRenderedAuthorSealsV1(store, coords);
+        expect(partial.failures).toEqual([unavailable]);
+        expect(partial.seals[coords.indexOf(COORDINATE)]?.payload).toEqual(PAYLOAD);
+      }
+      overflow.mockRestore();
+      const abort = new AbortController();
+      vi.spyOn(store, 'query').mockImplementationOnce(async () => {
+        abort.abort(new Error('disconnected'));
+        return { type: 'bindings', bindings: [] };
+      });
+      await expect(readRenderedAuthorSealsV1(store, [COORDINATE], abort.signal)).rejects.toThrow('disconnected');
+      const duplicates = await readRenderedAuthorSealsV1(store, Array(25).fill(COORDINATE));
+      expect(duplicates.seals.map(seal => seal?.payload)).toEqual(Array(25).fill(PAYLOAD));
+    } finally { await store.close(); }
   });
 
   it('round-trips the exact seal through embedded Oxigraph', async () => {

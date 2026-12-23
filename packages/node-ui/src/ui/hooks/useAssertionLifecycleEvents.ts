@@ -30,8 +30,11 @@
  * fold-in tracked in the implementation plan.
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
+import { useAbortableFetch } from '../hooks.js';
 import { authHeaders } from '../api.js';
+import { normalizeQueryExecutionResponse } from '../query-api.js';
+import { fetchBoundedJson } from '../http.js';
 import { subGraphFromAssertionGraphUri } from '../lib/sub-graph-uri.js';
 
 export type AssertionLifecycleKind = 'created' | 'promoted';
@@ -39,6 +42,7 @@ export type AssertionLifecycleKind = 'created' | 'promoted';
 export interface AssertionLifecycleEvent {
   /** Stable per-event identifier (`prov:Activity` URI). */
   eventUri: string;
+  shareOperationId?: string;
   /** Event class: which lifecycle transition this row represents. */
   kind: AssertionLifecycleKind;
   /** The assertion entity URI the event was generated for. */
@@ -62,17 +66,14 @@ export interface AssertionLifecycleEvent {
 }
 
 export interface AssertionLifecycleEventsResult {
-  /**
-   * Context graph id whose SPARQL response produced `events`. Lags
-   * behind the caller's `contextGraphId` during a project switch — the
-   * in-flight result is still for the *previous* graph until the new
-   * query lands. Same gate pattern as `useSwmAttributions`.
-   */
+  /** Graph of the last result in this scope, including a failed first read. */
   resultContextGraphId: string | undefined;
   /** Sorted newest-first. Empty when the query hasn't returned yet. */
   events: AssertionLifecycleEvent[];
   loading: boolean;
   error: string | null;
+  refresh: () => void;
+  invalidate: () => void;
 }
 
 const QUERY_TIMEOUT_MS = 10_000;
@@ -128,7 +129,7 @@ export function buildLifecycleEventsQuery(cgId: string): string {
   //     count when present (old rows), else the subject-side one.
   return `PREFIX dkg: <${DKG}>
 PREFIX prov: <http://www.w3.org/ns/prov#>
-SELECT ?event ?type ?assertion ?name ?agent ?ts ?subGraphName ?assertionGraph (COUNT(DISTINCT ?root) AS ?entityCount) (COUNT(DISTINCT ?subjRoot) AS ?subjectEntityCount) WHERE {
+SELECT ?event ?type ?assertion ?name ?agent ?ts ?subGraphName ?assertionGraph (MIN(STR(?share)) AS ?shareOperationId) (COUNT(DISTINCT ?share) AS ?shareCount) (COUNT(DISTINCT ?root) AS ?entityCount) (COUNT(DISTINCT ?subjRoot) AS ?subjectEntityCount) WHERE {
   GRAPH <${metaGraph}> {
     ?event a ?type ;
            prov:startedAtTime ?ts .
@@ -142,6 +143,7 @@ SELECT ?event ?type ?assertion ?name ?agent ?ts ?subGraphName ?assertionGraph (C
     BIND(COALESCE(?agentAssoc, ?agentAttr) AS ?agent)
     OPTIONAL { ?assertion dkg:subGraphName ?subGraphName }
     OPTIONAL { ?assertion dkg:assertionGraph ?assertionGraph }
+    OPTIONAL { ?event dkg:shareOperationId ?share }
     OPTIONAL { ?event dkg:rootEntity ?root }
     OPTIONAL { ?assertion dkg:rootEntity ?subjRoot }
   }
@@ -168,191 +170,106 @@ function kindForType(typeUri: string | undefined): AssertionLifecycleKind | null
   return null;
 }
 
-export function useAssertionLifecycleEvents(
-  contextGraphId: string | undefined,
-): AssertionLifecycleEventsResult {
-  const [events, setEvents] = useState<AssertionLifecycleEvent[]>([]);
-  const [loading, setLoading] = useState<boolean>(Boolean(contextGraphId));
-  const [error, setError] = useState<string | null>(null);
-  const [resultContextGraphId, setResultContextGraphId] = useState<string | undefined>(undefined);
-  const lastRequestedCg = useRef<string | undefined>(undefined);
-  // Mirrors `resultContextGraphId` for use inside the async effect
-  // closure WITHOUT capturing a stale value. PR #769 Codex review —
-  // the prior shape read `resultContextGraphId` via a functional
-  // `setResultContextGraphId(prev => …)` updater that also fired
-  // `setEvents([])` as a side effect; React requires updaters to
-  // stay pure (and Strict Mode invokes them twice to detect impurity).
-  // A ref kept in sync at every write site is the contract-clean way
-  // to read "what graph last resolved" inside the catch path.
-  const lastResultCg = useRef<string | undefined>(undefined);
-
-  useEffect(() => {
-    if (!contextGraphId) {
-      // PR #694 Comment 20 — when the caller gates the hook off (e.g.
-      // user switched away from Overview), STOP fetching but preserve
-      // the last successful result so returning to the gated state
-      // doesn't render an empty feed during the re-fetch window. The
-      // `resultContextGraphId === contextGraphId` discriminator in
-      // consumers still correctly identifies "stale prev-project
-      // result" when the user later switches to a different cgId,
-      // because that new cgId will trigger a fresh fetch.
-      setLoading(false);
-      return;
-    }
-    // Stale cache from a DIFFERENT cgId — clear so the consumer's
-    // discriminator doesn't accidentally accept prev-project events
-    // during the new fetch window. Compared via the ref so this
-    // effect can stay keyed only on `contextGraphId`.
-    if (lastRequestedCg.current != null && lastRequestedCg.current !== contextGraphId) {
-      setEvents([]);
-      setError(null);
-      setResultContextGraphId(undefined);
-      lastResultCg.current = undefined;
-    }
-    let cancelled = false;
-    const controller = new AbortController();
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
-
-    lastRequestedCg.current = contextGraphId;
-    setLoading(true);
-    setError(null);
-
-    (async () => {
-      try {
-        const timeout = new Promise<never>((_, reject) => {
-          timeoutId = setTimeout(() => {
-            controller.abort();
-            reject(new Error(
-              `Assertion-lifecycle query timed out after ${Math.round(QUERY_TIMEOUT_MS / 1000)}s`,
-            ));
-          }, QUERY_TIMEOUT_MS);
-        });
-        const request = (async () => {
-          const res = await fetch('/api/query', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', ...authHeaders() },
-            signal: controller.signal,
-            body: JSON.stringify({
-              sparql: buildLifecycleEventsQuery(contextGraphId),
-              contextGraphId,
-            }),
-          });
-          if (!res.ok) throw new Error(`SPARQL query failed: ${res.status}`);
-          return res.json();
-        })();
-        const data = await Promise.race([request, timeout]);
-        if (cancelled || lastRequestedCg.current !== contextGraphId) return;
-        const rows: any[] = data?.result?.bindings ?? [];
-        const out: AssertionLifecycleEvent[] = [];
-        for (const row of rows) {
-          const eventUri = bv(row.event);
-          const typeUri = bv(row.type);
-          const assertionUri = bv(row.assertion);
-          const assertionName = bv(row.name);
-          const agentUri = bv(row.agent);
-          const ts = bv(row.ts);
-          if (!eventUri || !assertionUri || !agentUri || !ts) continue;
-          const kind = kindForType(typeUri);
-          if (!kind) continue;
-          // entityCount is only meaningful on promoted rows. The
-          // GROUP BY produces a numeric literal (often typed as
-          // xsd:integer); `bv()` strips the type tag, leaving a
-          // bare digit string. Missing/zero on created rows.
-          let entityCount: number | undefined;
-          if (kind === 'promoted') {
-            // Read-both (RFC ka-metadata-trim Phase 2): old-store promote
-            // events carry event-side `dkg:rootEntity` rows; new ones don't
-            // — fall back to the stable subject-side member-stamp count.
-            const raw = bv(row.entityCount);
-            const n = raw != null ? Number(raw) : NaN;
-            if (Number.isFinite(n) && n > 0) {
-              entityCount = n;
-            } else {
-              const subjRaw = bv(row.subjectEntityCount);
-              const subjN = subjRaw != null ? Number(subjRaw) : NaN;
-              if (Number.isFinite(subjN) && subjN >= 0) entityCount = subjN;
-            }
-          }
-          // PR #771 (Task #18) — read `dkg:subGraphName` directly
-          // from the assertion subject for post-#770 rows.
-          // PR #839 sweep 1 — fall back to URI parsing for legacy
-          // pre-#770 scoped events that carry `dkg:assertionGraph`
-          // but not the new predicate. Literal wins when both are
-          // present, so a post-#770 row with a stale-shape URI
-          // still resolves via the canonical predicate; pre-#770
-          // scoped rows recover their slug from the URI segment.
-          const subGraphLiteral = bv(row.subGraphName);
-          let subGraph = subGraphLiteral;
-          if (subGraph === undefined) {
-            const assertionGraphUri = bv(row.assertionGraph);
-            if (assertionGraphUri) {
-              subGraph = subGraphFromAssertionGraphUri(assertionGraphUri, contextGraphId);
-            }
-          }
-          out.push({
-            eventUri,
-            kind,
-            assertionUri,
-            assertionName: assertionName ?? '',
-            agentUri,
-            publishedAt: ts,
-            subGraph,
-            entityCount,
-          });
-        }
-        setEvents(out);
-        setResultContextGraphId(contextGraphId);
-        lastResultCg.current = contextGraphId;
-        setError(null);
-      } catch (err) {
-        if (cancelled || (err as any)?.name === 'AbortError') return;
-        setError((err as Error).message ?? String(err));
-        // PR #694 polish carry-over (a) — preserve the last-known-
-        // good feed on a same-graph refresh failure (transient
-        // 503 / timeout / network blip). Different-graph stale
-        // cache was already cleared at the top of the effect
-        // (lines ~176-181) before the fetch fired, so by the time
-        // we reach this catch `lastResultCg.current` is EITHER
-        // undefined (first fetch on this graph — nothing cached
-        // for us to keep) OR === contextGraphId (a prior fetch on
-        // THIS graph succeeded — keep those rows so the UI doesn't
-        // collapse to empty while the error indicator surfaces
-        // alongside).
-        //
-        // PR #769 Codex review — the ref-based read avoids both
-        // the stale-closure trap on `resultContextGraphId` AND
-        // the React-contract violation of nesting `setEvents([])`
-        // inside a `setResultContextGraphId` updater (updaters must
-        // stay pure; Strict Mode invokes them twice to detect
-        // impurity).
-        if (lastResultCg.current !== contextGraphId) {
-          setEvents([]);
-        }
-        // PR #694 review fix — advance `resultContextGraphId` on
-        // failure so consumers gating on
-        // `resultContextGraphId === contextGraphId` (the Code7 pattern
-        // shared with `useSwmAttributions`) can distinguish "still
-        // loading the new graph" from "the new graph errored and
-        // that's the answer for this graph". Without this, an early
-        // failure keeps consumers stuck in the previous-graph state
-        // until the hook re-runs.
-        setResultContextGraphId(contextGraphId);
-        lastResultCg.current = contextGraphId;
-      } finally {
-        if (timeoutId) clearTimeout(timeoutId);
-        if (!cancelled) setLoading(false);
+function parseLifecycleEvents(rows: Record<string, unknown>[], contextGraphId: string) {
+  const out: AssertionLifecycleEvent[] = [];
+  for (const row of rows) {
+    const eventUri = bv(row.event);
+    const typeUri = bv(row.type);
+    const assertionUri = bv(row.assertion);
+    const assertionName = bv(row.name);
+    const agentUri = bv(row.agent);
+    const ts = bv(row.ts);
+    if (!eventUri || !assertionUri || !agentUri || !ts) continue;
+    const kind = kindForType(typeUri);
+    if (!kind) continue;
+    // entityCount is only meaningful on promoted rows. The
+    // GROUP BY produces a numeric literal (often typed as
+    // xsd:integer); `bv()` strips the type tag, leaving a
+    // bare digit string. Missing/zero on created rows.
+    let entityCount: number | undefined;
+    if (kind === 'promoted') {
+      // Read-both (RFC ka-metadata-trim Phase 2): old-store promote
+      // events carry event-side `dkg:rootEntity` rows; new ones don't
+      // — fall back to the stable subject-side member-stamp count.
+      const raw = bv(row.entityCount);
+      const n = raw != null ? Number(raw) : NaN;
+      if (Number.isFinite(n) && n > 0) {
+        entityCount = n;
+      } else {
+        const subjRaw = bv(row.subjectEntityCount);
+        const subjN = subjRaw != null ? Number(subjRaw) : NaN;
+        if (Number.isFinite(subjN) && subjN >= 0) entityCount = subjN;
       }
-    })();
+    }
+    // PR #771 (Task #18) — read `dkg:subGraphName` directly
+    // from the assertion subject for post-#770 rows.
+    // PR #839 sweep 1 — fall back to URI parsing for legacy
+    // pre-#770 scoped events that carry `dkg:assertionGraph`
+    // but not the new predicate. Literal wins when both are
+    // present, so a post-#770 row with a stale-shape URI
+    // still resolves via the canonical predicate; pre-#770
+    // scoped rows recover their slug from the URI segment.
+    const subGraphLiteral = bv(row.subGraphName);
+    let subGraph = subGraphLiteral;
+    if (subGraph === undefined) {
+      const assertionGraphUri = bv(row.assertionGraph);
+      if (assertionGraphUri) {
+        subGraph = subGraphFromAssertionGraphUri(assertionGraphUri, contextGraphId);
+      }
+    }
+    out.push({
+      eventUri,
+      ...(kind === 'promoted' && bv(row.shareCount) === '1' && { shareOperationId: bv(row.shareOperationId) }),
+      kind,
+      assertionUri,
+      assertionName: assertionName ?? '',
+      agentUri,
+      publishedAt: ts,
+      subGraph,
+      entityCount,
+    });
+  }
+  return out;
+}
 
-    return () => {
-      cancelled = true;
-      controller.abort();
-      if (timeoutId) clearTimeout(timeoutId);
-    };
-  }, [contextGraphId]);
+async function readLifecycleEvents(contextGraphId: string, signal: AbortSignal) {
+  signal.throwIfAborted();
+  try {
+    const sparql = buildLifecycleEventsQuery(contextGraphId);
+    const { body } = await fetchBoundedJson('/api/query', {
+      method: 'POST', signal,
+      headers: { 'Content-Type': 'application/json', ...authHeaders() },
+      body: JSON.stringify({ sparql, literalContextGraphId: true, contextGraphId }),
+    }, {
+      timeoutMs: QUERY_TIMEOUT_MS, maxResponseBytes: null,
+      onResponse: response => {
+        if (!response.ok) throw new Error(`SPARQL query failed: ${response.status}`);
+      },
+    });
+    const { result } = normalizeQueryExecutionResponse(body, sparql);
+    return parseLifecycleEvents(result.type === 'bindings' ? result.bindings : [], contextGraphId);
+  } catch (error) {
+    if (!signal.aborted && error instanceof Error && error.message.startsWith('Request timed out after ')) {
+      throw new Error(`Assertion-lifecycle query timed out after ${Math.round(QUERY_TIMEOUT_MS / 1000)}s`);
+    }
+    throw error;
+  }
+}
 
-  return useMemo(
-    () => ({ resultContextGraphId, events, loading, error }),
-    [resultContextGraphId, events, loading, error],
+export function useAssertionLifecycleEvents(
+  contextGraphId: string | undefined, enabled = true,
+): AssertionLifecycleEventsResult {
+  // Legacy callers pause by clearing the ID. Keep their previous scope until
+  // they choose a graph. Overview can pause without changing the scope.
+  const [previous, setPrevious] = useState(contextGraphId);
+  useEffect(() => { if (contextGraphId) setPrevious(contextGraphId); }, [contextGraphId]);
+  const scope = contextGraphId ?? previous;
+  const { data, loading, error, refresh, invalidate } = useAbortableFetch(
+    signal => readLifecycleEvents(contextGraphId!, signal), [contextGraphId], 0,
+    { enabled: enabled && Boolean(contextGraphId), scope, retention: 'scope' },
   );
+  return {
+    resultContextGraphId: data !== null || error !== null ? scope : undefined,
+    events: data ?? [], loading, error, refresh, invalidate,
+  };
 }

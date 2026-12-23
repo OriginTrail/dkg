@@ -29,6 +29,13 @@ export function useFetch<T>(
   fetcher: () => Promise<T>, deps: unknown[] = [], intervalMs = 0,
   options: { scope?: unknown; retention?: 'keep' | 'scope'; enabled?: boolean } = {},
 ) {
+  return useRead(() => fetcher(), deps, intervalMs, options);
+}
+
+export function useAbortableFetch<T>(
+  fetcher: (signal: AbortSignal) => Promise<T>, deps: unknown[] = [], intervalMs = 0,
+  options: { scope?: unknown; retention?: 'keep' | 'scope'; enabled?: boolean; refreshOnVisibility?: boolean; clearOnAccessDenied?: boolean; deferInvalidation?: (error: ReadFailure) => boolean } = {},
+) {
   return useRead(fetcher, deps, intervalMs, options);
 }
 
@@ -38,16 +45,18 @@ export function useViewFetch<A extends ViewParam[], T>(
   options: { scope?: ViewParam; enabled?: boolean } = {},
 ) {
   const view = request.bind(params, options.scope);
-  return useRead(view.load, params, intervalMs, { enabled: options.enabled, view });
+  return useRead(() => view.load(), params, intervalMs, { enabled: options.enabled, view });
 }
 
+type ReadFailure = { message: string; status?: number; name?: string; retryAfterMs?: number };
+
 function useRead<T>(
-  fetcher: () => Promise<T>,
+  fetcher: (signal: AbortSignal) => Promise<T>,
   deps: unknown[] = [],
   intervalMs = 0,
-  options: { scope?: unknown; retention?: 'keep' | 'scope'; enabled?: boolean; view?: ViewRead<T> } = {},
-): { data: T | null; loading: boolean; refreshing: boolean; error: string | null; refresh: () => void } {
-  const { enabled = true, view } = options;
+  options: { scope?: unknown; retention?: 'keep' | 'scope'; enabled?: boolean; refreshOnVisibility?: boolean; clearOnAccessDenied?: boolean; deferInvalidation?: (error: ReadFailure) => boolean; view?: ViewRead<T> } = {},
+): { data: T | null; loading: boolean; refreshing: boolean; error: string | null; failure: ReadFailure | null; refresh: () => void; refreshIfIdle: () => void; invalidate: () => void } {
+  const { enabled = true, view, refreshOnVisibility = true, deferInvalidation } = options;
   const session = view ? viewSession() : undefined;
   const key = view?.key;
   const identity = useMemo(() => ({ session, key, scope: options.scope }), [session, key, options.scope]);
@@ -55,29 +64,30 @@ function useRead<T>(
   const retention = view ? 'scope' : options.retention ?? 'keep';
   const [data, setData] = useState<{ scope?: unknown; value: T } | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<{ scope?: unknown; message: string } | null>(null);
+  const [error, setError] = useState<ReadFailure & { scope?: unknown } | null>(null);
   const startedScope = useRef(scope);
-  const mountedRef = useRef(true);
-  const generationRef = useRef(0);
-  const inFlightRef = useRef<number | null>(null);
+  const request = useRef<AbortController | null>(null);
+  const dirty = useRef(false);
 
-  const load = useCallback(async (force = true) => {
+  const load = useCallback(async function read(force = true): Promise<void> {
     if (!enabled) return;
     // A slow poll must still be allowed to publish its result. Interval ticks
     // coalesce while it runs; explicit refreshes may supersede an old read.
-    if (!force && inFlightRef.current !== null) return;
-    const generation = ++generationRef.current;
-    inFlightRef.current = generation;
+    if (!force && request.current) return;
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    dirty.current = false;
     try {
-      const result = await fetcher();
-      if (mountedRef.current && generation === generationRef.current) {
+      const result = await fetcher(controller.signal);
+      if (request.current === controller) {
         view?.keep(session, result);
         setData({ scope, value: result });
         setError(null);
       }
     } catch (err: any) {
-      if (mountedRef.current && generation === generationRef.current) {
-        if (view && (err?.status === 401 || err?.status === 403)) {
+      if (request.current === controller) {
+        if ((view || options.clearOnAccessDenied) && (err?.status === 401 || err?.status === 403)) {
           session?.invalidate();
           setData(null);
         }
@@ -94,18 +104,21 @@ function useRead<T>(
             : 'API token required — enter it at the top of the page.' });
           return;
         }
-        setError({ scope, message: err.message });
+        // A refresh queued during the failed request must also respect backoff.
+        if (err && deferInvalidation?.(err)) dirty.current = false;
+        setError({ scope, message: err?.message ?? 'Request failed', status: err?.status, name: err?.name, retryAfterMs: err?.retryAfterMs });
       }
     } finally {
-      if (inFlightRef.current === generation) inFlightRef.current = null;
-      if (mountedRef.current && generation === generationRef.current) setLoading(false);
+      if (request.current === controller) {
+        request.current = null;
+        setLoading(false);
+        if (dirty.current) void read(false);
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [enabled, scope, ...deps]);
+  }, [enabled, scope, deferInvalidation, options.clearOnAccessDenied, ...deps]);
 
   useEffect(() => {
-    generationRef.current++;
-    mountedRef.current = true;
     startedScope.current = scope;
     setLoading(enabled);
     if (enabled) load();
@@ -128,18 +141,18 @@ function useRead<T>(
     const onVisibility = () => {
       if (typeof document === 'undefined') return;
       if (document.hidden) stopTimer();
-      else { void load(false); startTimer(); }
+      else { if (refreshOnVisibility) void load(false); startTimer(); }
     };
     if (typeof document === 'undefined' || !document.hidden) startTimer();
     if (enabled && typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility);
     return () => {
-      generationRef.current++;
-      inFlightRef.current = null;
-      mountedRef.current = false;
+      dirty.current = false;
+      request.current?.abort();
+      request.current = null;
       stopTimer();
       if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [load, intervalMs]);
+  }, [load, intervalMs, refreshOnVisibility]);
 
   // Scoped reads retain data during a refresh, but never expose another
   // selection's data or error, including the render before effects run.
@@ -150,8 +163,14 @@ function useRead<T>(
     data: own ? data?.value ?? null : cached,
     loading: pending && cached === null,
     refreshing: cached !== null,
+    failure: retention === 'scope' && error?.scope !== scope ? null : error,
     error: retention === 'scope' && error?.scope !== scope ? null : error?.message ?? null,
     refresh: load,
+    refreshIfIdle: useCallback(() => { void load(false); }, [load]),
+    invalidate: () => {
+      if (request.current === null) void load(false);
+      else dirty.current = true;
+    },
   };
 }
 

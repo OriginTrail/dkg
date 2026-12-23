@@ -8,6 +8,7 @@ import { DKGAgent } from '../src/index.js';
 import { createEVMAdapter, getSharedContext, createProvider, takeSnapshot, revertSnapshot, HARDHAT_KEYS } from '../../chain/test/evm-test-context.js';
 import { mintTokens } from '../../chain/test/hardhat-harness.js';
 import { ethers } from 'ethers';
+import { DKGEvent } from '@origintrail-official/dkg-core';
 
 let _fileSnapshot: string;
 beforeAll(async () => {
@@ -72,8 +73,16 @@ describe('Workspace TTL', () => {
       { subject: FRESH_ENTITY, predicate: 'http://schema.org/name', object: '"Still Fresh"', graph: '' },
     ]);
 
+    const refreshes: unknown[] = [];
+    const activity: unknown[] = [];
+    node.eventBus.on(DKGEvent.MEMORY_GRAPH_REFRESH, event => refreshes.push(event));
+    node.eventBus.on(DKGEvent.MEMORY_GRAPH_CHANGED, event => activity.push(event));
     const deleted = await node.cleanupExpiredSharedMemory();
     expect(deleted).toBeGreaterThan(0);
+    expect(refreshes).toContainEqual({
+      contextGraphId: CONTEXT_GRAPH, layers: ['swm'], operation: 'shared_memory_expired', source: 'cleanup',
+    });
+    expect(activity).toEqual([]);
 
     const result = await node.query(
       'SELECT ?s ?name WHERE { ?s <http://schema.org/name> ?name }',

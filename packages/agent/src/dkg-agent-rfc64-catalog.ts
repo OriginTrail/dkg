@@ -1,3 +1,4 @@
+import { admitPromotionRead, readPeerPromotionPage, readPeerPromotions, withCatalogRefresh } from './rfc64/catalog-promotion-activity.js';
 import type { Rfc64CatalogSelectionV1, Rfc64CatalogRuntimeSelectionStatusV1 } from './rfc64/catalog-selection-types-v1.js';
 export type { Rfc64CatalogSelectionV1, Rfc64CatalogConnectionReplayStatusV1, Rfc64CatalogRuntimeSelectionStatusV1 } from './rfc64/catalog-selection-types-v1.js';
 import { selectCatalogReplayGraphsV1, resolveCatalogReplayRolesV1, type CatalogReplayRolesV1 } from './rfc64/catalog-replay-selection-v1.js';
@@ -7,25 +8,6 @@ import { Rfc64CatalogReplayRunReporterV1 } from './rfc64/catalog-replay-run-repo
 import type { Rfc64SharedMemoryAuthority } from './swm-read-admission.js';
 import { waitForRfc64ScheduledResponsibilityDelayV1 } from './rfc64/abort-v1.js';
 
-/**
- * RFC-64 Gate 1 public author-catalog wiring, extracted as a DKGAgent mixin
- * holder. Methods take `this: DKGAgent` so cross-mixin calls resolve against
- * the composed class.
- *
- * Responsibilities:
- *   - construct + start {@link Rfc64PublicCatalogServiceV1} on the production
- *     router during `start()` (dormant when no `dataDir` opened the RFC-64
- *     persistence), and drain + close it during `stop()`;
- *   - expose the author path (sign + durably stage the direct-author issuer
- *     delegation, produce + durably stage + best-effort announce its bound
- *     genesis head) and the accepted-open-policy seed used by both sides;
- *   - expose read-only observability for tests / evidence.
- *
- * Gate-1 boundary: staging a fetched head is the terminal step. Nothing here
- * admits candidate rows or activates KA / SWM / VM state.
- */
-
-// SPDX-License-Identifier: Apache-2.0
 /**
  * RFC-64 Gate 1 public author-catalog wiring, extracted as a DKGAgent mixin
  * holder. Methods take `this: DKGAgent` so cross-mixin calls resolve against
@@ -4901,6 +4883,17 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     return stored.envelope.objectDigest as Digest32V1;
   }
 
+  canReadPeerPromotions(this: DKGAgent, id: string, callerAgentAddress?: string, signal?: AbortSignal) {
+    return admitPromotionRead(this, id, callerAgentAddress, signal);
+  }
+
+  readPeerPromotions(this: DKGAgent, id: string, callerAgentAddress?: string, signal?: AbortSignal) {
+    return readPeerPromotions(this, this.rfc64PersistenceV1, id, callerAgentAddress, signal, 'complete');
+  }
+  readPeerPromotionPage(this: DKGAgent, id: string, caller: string | undefined, signal: AbortSignal, chainEvidenceMode?: 'core-cache' | 'rpc-only') {
+    return readPeerPromotionPage(this, this.rfc64PersistenceV1, id, caller, signal, { window: 41, completeness: 'complete', allowUnknownScope: true, chainEvidenceMode });
+  }
+
   /** Read the exact durable applied-head record; returns null while dormant/missing. */
   readRfc64AppliedCatalogHeadV1(
     this: DKGAgent,
@@ -5111,17 +5104,16 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
             deployment,
             signal,
           ) => {
-            const evidence = await nativeReceiver.synchronizeBoundedPublicRootCatalog(
-              remotePeerId,
-              announcement,
-              trustedCatalogScope,
-              deployment,
-              signal,
+            const evidence = await withCatalogRefresh(this, trustedCatalogScope,
+              () => nativeReceiver.synchronizeBoundedPublicRootCatalog(
+                remotePeerId, announcement, trustedCatalogScope, deployment, signal,
+              ),
+              () => persistence.inventory.readAppliedCatalogHeadV1(
+                computeAuthorCatalogScopeDigestV1(trustedCatalogScope), trustedCatalogScope.authorAddress,
+              )?.currentCatalogHeadDigest === announcement.catalogHeadObjectDigest,
             );
             const current = snapshotRfc64CatalogSynchronizationEvidenceV1(evidence);
-            const previous = this.rfc64PublicCatalogSynchronizationEvidenceV1.get(
-              evidence.catalogHeadDigest,
-            );
+            const previous = this.rfc64PublicCatalogSynchronizationEvidenceV1.get(evidence.catalogHeadDigest);
             const observed = previous === undefined
               ? current
               : reduceRfc64CatalogSynchronizationEvidenceReplayV1(previous, current);

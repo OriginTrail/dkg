@@ -6,11 +6,13 @@
 // the curator. A member approved after that roster was taken writes into the
 // graph; the injected refresh oracle stands in for the agent's fresh read of the
 // canonical gate after a curator metadata refresh.
+import { verifiedPromotionEvidence } from '../src/verified-promotion.js';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import {
   TypedEventBus,
+  toAgentDid,
   computeGossipSigningPayload,
   contextGraphDataUri,
   contextGraphSharedMemoryUri,
@@ -162,6 +164,51 @@ describe('SharedMemoryHandler: second look at the agent gate for a signer the pr
     expect(oracle).toHaveBeenCalledTimes(1);
     expect(oracle).toHaveBeenCalledWith(CONTEXT_GRAPH_ID, ethers.getAddress(newMember.address), PEER_ID);
     await expect(storedName()).resolves.toBe('"Late Member"');
+    expect(verifiedPromotionEvidence(store, CONTEXT_GRAPH_ID)).toMatchObject([
+      { publisherPeerId: PEER_ID, author: expect.stringMatching(new RegExp(newMember.address, 'i')) },
+    ]);
+  });
+
+  it('withholds a new live receipt while the stored author differs after trusted replay', async () => {
+    const handler = createHandler(freshGateOracle());
+    const wire = await writeBy(newMember, 'Attribution');
+    expect(await handler.handle(wire, OTHER_PEER_ID, undefined, { trustedReplay: true })).toMatchObject({ applied: true });
+    const evidence = () => verifiedPromotionEvidence(store, CONTEXT_GRAPH_ID);
+    expect(evidence()).toHaveLength(0);
+    const setAuthor = async (from: string, to: string) => {
+      const triple = (agent: string) => `?s <http://www.w3.org/ns/prov#wasAttributedTo> <${toAgentDid(agent)}>`;
+      await store.update(`DELETE { GRAPH ?g { ${triple(from)} } } INSERT { GRAPH ?g { ${triple(to)} } }
+        WHERE { GRAPH ?g { ${triple(from)} } }`);
+    };
+    await setAuthor(newMember.address, curator.address);
+    expect(await handler.handle(wire, PEER_ID)).toMatchObject({ applied: true });
+    expect(evidence()).toHaveLength(0);
+    await setAuthor(curator.address, newMember.address);
+    expect(await handler.handle(wire, PEER_ID)).toMatchObject({ applied: true });
+    expect(evidence()).toMatchObject([{ publisherPeerId: PEER_ID, author: expect.stringMatching(new RegExp(newMember.address, 'i')) }]);
+  });
+
+  it('credits exact live replay only after verifying the stored author, preserving evidence through a read error', async () => {
+    const handler = createHandler(freshGateOracle());
+    const wire = await writeBy(newMember, 'Replay');
+    expect(await handler.handle(wire, PEER_ID)).toMatchObject({ applied: true });
+    const before = verifiedPromotionEvidence(store, CONTEXT_GRAPH_ID);
+    expect(before).toHaveLength(1);
+    const query = store.query.bind(store);
+    let checks = 0;
+    const spy = vi.spyOn(store, 'query').mockImplementation(async (...args) => {
+      if (args[0].startsWith('ASK') && args[0].includes('prov#wasAttributedTo')) {
+        if (++checks === 2) throw new Error('metadata read offline');
+      }
+      return query(...args);
+    });
+    try {
+      for (let n = 0; n < 2; n++) {
+        expect(await handler.handle(wire, PEER_ID)).toMatchObject({ applied: true });
+        expect(verifiedPromotionEvidence(store, CONTEXT_GRAPH_ID)).toEqual(before);
+      }
+      expect(checks).toBe(2);
+    } finally { spy.mockRestore(); }
   });
 
   it('answers a retryable rejection when the fresh gate authority is unavailable but can heal', async () => {

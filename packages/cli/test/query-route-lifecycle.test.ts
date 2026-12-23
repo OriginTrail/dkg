@@ -92,6 +92,32 @@ function queryRouteContext(
   } as unknown as RequestContext;
 }
 
+it('aborts peer promotion reads on disconnect and ignores late pages', async () => {
+  const req = new RequestStub({ contextGraphId: 'sales' });
+  const res = new ResponseStub();
+  let finish!: () => void;
+  let started!: (signal: AbortSignal) => void;
+  const ready = new Promise<AbortSignal>(resolve => { started = resolve; });
+  const page = new Promise(resolve => { finish = () => resolve({ events: [] }); });
+  const ctx = queryRouteContext(req, res, {
+    readPeerPromotionPage: (_id: string, _author: unknown, signal: AbortSignal) => {
+      started(signal);
+      return page;
+    },
+  }, {});
+  const path = '/api/query/peer-promotions';
+  const pending = handleQueryRoutes({ ...ctx, path, url: new URL(path, ctx.url) });
+  const signal = await ready;
+  expect(signal.aborted).toBe(false);
+  res.emit('close');
+  expect(signal.aborted).toBe(true);
+  finish();
+  await pending;
+  expect(res.headersSent).toBe(false);
+  expect(res.writableEnded).toBe(false);
+  expect(res.listenerCount('close')).toBe(0);
+});
+
 function cclRouteContext(
   path: string,
   body: Record<string, unknown>,

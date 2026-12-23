@@ -1,25 +1,25 @@
 import { describe, expect, it } from 'vitest';
 import { buildLifecycleActivityRows } from '../src/ui/hooks/useProjectActivity.js';
-import type { AssertionLifecycleEvent } from '../src/ui/hooks/useAssertionLifecycleEvents.js';
+import type { FeedEvent } from '../src/ui/hooks/activity-event.js';
 
 // N6 polish (task #23) — `buildLifecycleActivityRows` converts
 // agent-DID-keyed lifecycle events into rows the activity feed
 // renders. One row per event, agent attribution on `authorUri`,
 // per-bundle root count on `entityCount` (promoted only).
 describe('buildLifecycleActivityRows', () => {
-  const baseCreated: AssertionLifecycleEvent = {
+  const baseCreated: FeedEvent = {
     eventUri: 'urn:evt:create-1',
     kind: 'created',
-    assertionUri: 'urn:assert:doc-1',
-    assertionName: 'doc-1',
+    subjectUri: 'urn:assert:doc-1',
+    label: 'doc-1',
     agentUri: 'did:dkg:agent:alice',
     publishedAt: '2026-05-20T10:00:00Z',
   };
-  const basePromoted: AssertionLifecycleEvent = {
+  const basePromoted: FeedEvent = {
     eventUri: 'urn:evt:promote-1',
     kind: 'promoted',
-    assertionUri: 'urn:assert:doc-1',
-    assertionName: 'doc-1',
+    subjectUri: 'urn:assert:doc-1',
+    label: 'doc-1',
     agentUri: 'did:dkg:agent:bob',
     publishedAt: '2026-05-22T10:00:00Z',
     entityCount: 5,
@@ -55,7 +55,7 @@ describe('buildLifecycleActivityRows', () => {
   it('uses the assertion name as the entity label, with URI-tail fallback', () => {
     const items = buildLifecycleActivityRows([
       baseCreated,
-      { ...basePromoted, assertionName: '' },
+      { ...basePromoted, label: '' },
     ]);
     expect(items.find(i => i.event === 'added')?.entity.label).toBe('doc-1');
     // Fallback path strips the URN prefix and shows the tail.

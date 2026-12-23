@@ -1,3 +1,4 @@
+import { matchesStoredPromotionAuthor, rememberVerifiedPromotion } from './verified-promotion.js';
 import type { SharedMemoryApplyOutcome, WorkspaceSenderKeyReceiver, WorkspaceSenderKeyDecryptor } from './workspace-sender-key-receive.js';
 import type { TripleStore, Quad } from '@origintrail-official/dkg-storage';
 import {
@@ -81,6 +82,7 @@ interface WorkspaceRequestApplyContext {
   readonly signedPayload: Uint8Array;
   readonly allowedPeers: string[] | null;
   readonly trustedReplay: boolean;
+  readonly authenticatedSender: boolean;
 }
 
 type SharedMemoryLifecycleValue = string | number | bigint | (() => string | number | bigint | undefined);
@@ -1110,7 +1112,7 @@ export class SharedMemoryHandler {
 
       const applyContext: WorkspaceRequestApplyContext = {
         contextGraphId, encodedSubGraphName, fromPeerId, ctx, onPhase,
-        envelope, signedPayload, allowedPeers, trustedReplay,
+        envelope, signedPayload, allowedPeers, trustedReplay, authenticatedSender: !trustedReplay && agentGateAddresses !== null,
       };
       if (decoded.senderKeyMessage) {
         if (!supportsEncryptedPayload) {
@@ -1487,6 +1489,34 @@ export class SharedMemoryHandler {
           this.log.warn(ctx, `SWM validation rejected: ${reason}`);
           return rejectWithinLocks('validation', reason);
         }
+        // The gossip envelope carries the verified author address
+        // (`verifyAgentEnvelope` above already cryptographically bound
+        // it to `recovered`); use it for SWM `prov:wasAttributedTo` so
+        // attribution survives peer-key rotation. Falls back to peer-ID
+        // literal in the writer if envelope agentAddress is missing or
+        // unparseable. See GH #748.
+        let senderAgentAddress: string | undefined;
+        if (envelope?.agentAddress && envelope.agentAddress.length > 0) {
+          try {
+            senderAgentAddress = ethers.getAddress(envelope.agentAddress);
+          } catch {
+            senderAgentAddress = undefined;
+          }
+        }
+        const merkleRoot = computeFlatKCRootV10(
+          normalized.map((quad) => ({ ...quad, graph: '' })),
+          privateMerkleRoot?.length ? [privateMerkleRoot] : [],
+        );
+        const creditVerifiedGossip = () => {
+          // The live transport bound the peer and the gated envelope authenticated
+          // the sender. Never infer either from replicated RDF or unsigned gossip.
+          if (context.authenticatedSender && senderAgentAddress) {
+            rememberVerifiedPromotion(this.store, { contextGraphId, subGraphName, shareOperationId,
+              publisherPeerId, author: senderAgentAddress, time: operationTimestamp.getTime(),
+              assertionMerkleRoot: ethers.hexlify(merkleRoot), publicQuadsDigest: publicDigest,
+              ual: contentScope.ual, version: String(contentScope.assertionVersion) });
+          }
+        };
         const resolveRootCompanion = () => subGraphName === undefined
           ? this.resolveDurableRootAtomicCompanion?.(Object.freeze({
               contextGraphId,
@@ -1496,10 +1526,6 @@ export class SharedMemoryHandler {
             }))
           : undefined;
         const persistLocallyTrustedControls = async (): Promise<void> => {
-          const merkleRoot = computeFlatKCRootV10(
-            normalized.map((quad) => ({ ...quad, graph: '' })),
-            privateMerkleRoot?.length ? [privateMerkleRoot] : [],
-          );
           await replaceLocallyTrustedKnowledgeAssetControlEnvelope(
             this.store,
             contentScope.ual,
@@ -1593,6 +1619,17 @@ export class SharedMemoryHandler {
               // head/sidecar tear.
               await persistLocallyTrustedControls();
               await this.authorSeals.keep(ctx, sealedShare, contentScope, normalized, { envelope, signedPayload });
+              // A replay leaves stored metadata unchanged. Only promote an
+              // exact match, preserving the original receipt on mismatch or read failure.
+              if (context.authenticatedSender && senderAgentAddress
+                && currentHead.operationAliases.some(alias => alias.shareOperationId === shareOperationId
+                  && Number(alias.publishedAt) === operationTimestamp.getTime())
+                && await matchesStoredPromotionAuthor(
+                  this.store, this.graphManager.sharedMemoryMetaUri(contextGraphId, subGraphName),
+                  contextGraphId, shareOperationId, senderAgentAddress,
+                ).catch(() => false)) {
+                creditVerifiedGossip();
+              }
               return swmWriteApplied;
             }
             const reason =
@@ -1685,20 +1722,6 @@ export class SharedMemoryHandler {
         await invalidateSwmMaterializationWitness(this.store, swmGraph, {
           source: 'publisher.swm.graphScopedReplace.witnessInvalidate',
         }).catch(() => {});
-        // The gossip envelope carries the verified author address
-        // (`verifyAgentEnvelope` above already cryptographically bound
-        // it to `recovered`); use it for SWM `prov:wasAttributedTo` so
-        // attribution survives peer-key rotation. Falls back to peer-ID
-        // literal in the writer if envelope agentAddress is missing or
-        // unparseable. See GH #748.
-        let senderAgentAddress: string | undefined;
-        if (envelope?.agentAddress && envelope.agentAddress.length > 0) {
-          try {
-            senderAgentAddress = ethers.getAddress(envelope.agentAddress);
-          } catch {
-            senderAgentAddress = undefined;
-          }
-        }
         await storeKnowledgeAssetOperationPublicQuads({
           store: this.store,
           graphManager: this.graphManager,
@@ -1732,6 +1755,7 @@ export class SharedMemoryHandler {
         // head has committed. Receipt recovery must fail closed without them.
         await persistLocallyTrustedControls();
         await this.authorSeals.keep(ctx, sealedShare, contentScope, normalized, { envelope, signedPayload });
+        creditVerifiedGossip();
 
         return swmWriteApplied;
       });

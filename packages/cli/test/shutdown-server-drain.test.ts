@@ -89,9 +89,9 @@ describe('HTTP callback draining during bounded shutdown', () => {
 
     registry.add(healthy);
     registry.add(brokenWrite);
-    expect(registry.size).toBe(2);
+    expect(registry.size).toBe(1);
     registry.broadcast('event: test\n\n');
-    expect(writes).toEqual(['event: test\n\n']);
+    expect(writes).toEqual(['event: connected\ndata: {}\n\n', 'event: test\n\n']);
     expect(registry.size).toBe(1);
 
     registry.delete(healthy);

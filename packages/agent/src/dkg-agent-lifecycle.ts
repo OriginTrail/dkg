@@ -1273,6 +1273,11 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       ctx,
       candidate.kaUal,
     );
+    // A pull can remove the entire local twin without inserting a single
+    // triple. Invalidate only after cleanup succeeds, outside activity tracking.
+    this.eventBus?.emit(DKGEvent.MEMORY_GRAPH_REFRESH, {
+      contextGraphId: candidate.contextGraphId, layers: ['swm'], operation: 'finalized_twin_retired', source: 'sync',
+    });
   }
 
   async runContextGraphSyncWithBackpressure<T>(this: DKGAgent,
@@ -6198,6 +6203,29 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     const runSync = async (
       selectedMetaFetcher?: SelectedSwmMetaFetcher,
     ): Promise<SharedMemorySyncExecution> => {
+      // Observe each admitted round, including continuations and metadata-only
+      // updates, once inside the single flight. A rejected admission never writes.
+      const runWithAdmission = async (
+        item: ContextGraphSyncWork<SharedMemorySyncResult>, run: () => Promise<SharedMemorySyncResult>,
+      ) => {
+        const selectedSwmPriority = selectedSwmEnabled && item.lane === 'shared_memory';
+        const result = await this.runContextGraphSyncWithBackpressure(
+          ctx, item.contextGraphId, item.lane, item.operationId, run,
+          {
+            priorityOverride: selectedSwmPriority ? options?.priority : undefined,
+            source: options?.source,
+            selectedSwmPriority,
+            reservedSlotOnly: options?.reservedSlotOnly,
+          },
+        );
+        if (result.insertedMetaTriples > 0 || result.insertedDataTriples > 0) {
+          this.eventBus?.emit(DKGEvent.MEMORY_GRAPH_REFRESH, {
+            contextGraphId: item.contextGraphId, layers: ['swm'], operation: 'shared_memory_sync', source: 'sync',
+            counts: { triples: result.insertedDataTriples },
+          });
+        }
+        return result;
+      };
       const syncPublicContextGraph = async (
         contextGraphId: string,
         remainingContextGraphs: number,
@@ -6304,23 +6332,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         work,
         priorities: this.config.syncContextGraphPriorities,
         emptyResult: emptySharedMemorySyncResult,
-        runWithAdmission: (item, run) => {
-          const selectedPublicWork = selectedSwmEnabled
-            && item.lane === 'shared_memory';
-          return this.runContextGraphSyncWithBackpressure(
-            ctx,
-            item.contextGraphId,
-            item.lane,
-            item.operationId,
-            run,
-            {
-              priorityOverride: selectedPublicWork ? options?.priority : undefined,
-              source: options?.source,
-              selectedSwmPriority: selectedPublicWork,
-              reservedSlotOnly: options?.reservedSlotOnly,
-            },
-          );
-        },
+        runWithAdmission,
         merge: mergeSamePeerSharedMemoryDiagnostics,
         onResult: (item, result) => {
           if (
@@ -6393,19 +6405,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         passConfig: resolveSwmCatchupPassConfig(),
         nowMs: catchupPassNowMs,
         emptyResult: emptySharedMemorySyncResult,
-        runWithAdmission: (item, run) => this.runContextGraphSyncWithBackpressure(
-          ctx,
-          item.contextGraphId,
-          item.lane,
-          item.operationId,
-          run,
-          {
-            priorityOverride: options?.priority,
-            source: options?.source,
-            selectedSwmPriority: true,
-            reservedSlotOnly: options?.reservedSlotOnly,
-          },
-        ),
+        runWithAdmission,
         merge: mergeSamePeerSharedMemoryDiagnostics,
         markDeferred: (summary) => ({
           ...summary,
@@ -6517,7 +6517,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       this.log.warn(ctx, `Skipping SWM recovery from ${remotePeerId.slice(-8)} (DKG_DURABLE_SYNC_ENABLED=0)`);
       return emptySwmRecoveryResult();
     }
-    return this.runContextGraphSyncWithBackpressure(
+    const result = await this.runContextGraphSyncWithBackpressure(
       ctx,
       contextGraphId,
       'swm_recovery',
@@ -6533,6 +6533,15 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         }),
       { source: 'swm-recovery' },
     );
+    // Explicit recovery bypasses the sync runner's notification. Refresh
+    // connected readers without recording a new local write or pull.
+    if (result.insertedMetaQuads || result.insertedDataQuads || result.droppedDataTriples || result.replacedGraphs) {
+      this.eventBus?.emit(DKGEvent.MEMORY_GRAPH_REFRESH, {
+        contextGraphId, layers: ['swm'], operation: 'shared_memory_sync', source: 'sync',
+        counts: { triples: result.insertedDataQuads },
+      });
+    }
+    return result;
   }
 
   /**
@@ -9621,147 +9630,151 @@ export class LifecycleSyncMethods extends DKGAgentBase {
               if (expiredOps.type !== 'bindings' || expiredOps.bindings.length === 0) break;
               expiredOpsCount += expiredOps.bindings.length;
               wsGraphs ??= await listGraphFamily(this.store, wsGraph);
-              ownershipKeys ??= wsGraphs
-                .map((g) => sharedMemoryOwnershipKeyFromGraph(pid, g))
+              ownershipKeys ??= wsGraphs.map((g) => sharedMemoryOwnershipKeyFromGraph(pid, g))
                 .filter((key): key is string => Boolean(key));
               let metadataDeleted = 0;
 
-              for (const row of expiredOps.bindings) {
-                const opUri = row['op'];
-                if (!opUri) continue;
+              try {
+                for (const row of expiredOps.bindings) {
+                  const opUri = row['op'];
+                  if (!opUri) continue;
 
-                const rootEntitiesResult = await this.store.query(
-                  `SELECT ?re WHERE {
-                  GRAPH <${wsMetaGraph}> {
-                    <${opUri}> <http://dkg.io/ontology/rootEntity> ?re .
-                  }
-                }`,
-                  { source: 'agent.swmCleanup.operationRoots' },
-                );
-
-                const rootEntities: string[] = [];
-                if (rootEntitiesResult.type === 'bindings') {
-                  for (const r of rootEntitiesResult.bindings) {
-                    if (r['re']) rootEntities.push(r['re']);
-                  }
-                }
-
-                // Uniform layout: span the per-KA …/_shared_memory/{addr}/{number} graphs + bucket.
-                for (const re of rootEntities) {
-                  for (const g of wsGraphs ?? []) {
-                    // Exact root only; then skolemized descendants only (prefix would over-delete e.g. urn:foo vs urn:foobar)
-                    const exactDeleted = await this.store.deleteByPattern({ graph: g, subject: re });
-                    graphDeleted += exactDeleted;
-                    const childPrefix = `${re}/.well-known/genid/`;
-                    const childDeleted = await this.store.deleteBySubjectPrefix(g, childPrefix);
-                    graphDeleted += childDeleted;
-                  }
-                }
-
-                // Graph-scoped V2 operations (dkg:contentScopeVersion=2) have no
-                // rootEntity rows, so the legacy sweep above no-ops for them and
-                // the generic op-subject delete below would strand the rest of the
-                // KA: the per-KA SWM assertion graph, the `${kaUal}#dkg-swm-head`
-                // subject and the operation's public snapshot graph. Discard them
-                // here. The snapshot graph always dies with its operation; the
-                // head and assertion graph die only when the head still points at
-                // THIS operation — when a newer operation owns the head they carry
-                // live data, and a surviving head whose operation rows are gone
-                // reads as CORRUPT in resolveKnowledgeAssetWorkspaceHead.
-                const v2Meta = await this.store.query(
-                  `SELECT ?scopeVersion ?kaUal ?snapshotGraph WHERE {
-                  GRAPH <${wsMetaGraph}> {
-                    <${opUri}> <http://dkg.io/ontology/contentScopeVersion> ?scopeVersion .
-                    OPTIONAL { <${opUri}> <http://dkg.io/ontology/kaUal> ?kaUal }
-                    OPTIONAL { <${opUri}> <http://dkg.io/ontology/publicSnapshotGraph> ?snapshotGraph }
-                  }
-                } LIMIT 1`,
-                  { source: 'agent.swmCleanup.graphScopedMetadata' },
-                );
-                const v2Row = v2Meta.type === 'bindings' ? v2Meta.bindings[0] : undefined;
-                const scopeVersion = v2Row?.['scopeVersion'] === undefined ? NaN : Number(stripLiteral(v2Row['scopeVersion']));
-                if (scopeVersion === GRAPH_KA_CONTENT_SCOPE_VERSION) {
-                  const kaUal = v2Row?.['kaUal'];
-                  const headSubject = kaUal ? `${kaUal}#dkg-swm-head` : '';
-                  // Checked and torn down under the per-KA write lock, so an
-                  // ACK or share that repoints the head in between is never
-                  // deleted with the expired operation.
-                  if (kaUal && headSubject && isSafeIri(headSubject)) graphDeleted += await withKeyedLocks(
-                    this.writeLocks,
-                    [swmKaWriteLockKey(pid, wsSubGraphName, kaUal)],
-                    async (): Promise<number> => {
-                    let tornDown = 0;
-                    // The head is owned by exactly one operation. Join on the
-                    // dkg:shareOperationId literal (both rows are written by the
-                    // same `lit()` serializer) so this op's expiry only tears the
-                    // head down when the head still references it — and never
-                    // while it is also the head of a retained StorageACK copy.
-                    const headOwned = await this.store.query(
-                      `SELECT ?assertionGraph WHERE {
-                      GRAPH <${wsMetaGraph}> {
-                        <${opUri}> <http://dkg.io/ontology/shareOperationId> ?opId .
-                        <${headSubject}> <http://dkg.io/ontology/shareOperationId> ?opId .
-                        OPTIONAL { <${headSubject}> <http://dkg.io/ontology/assertionGraph> ?assertionGraph }
-                      }
-                      ${storageAckNotRetained(`GRAPH <${wsMetaGraph}> {
-                          <${headSubject}> <http://dkg.io/ontology/shareOperationId> ?aliasOpId .
-                          ?aliasOp <http://dkg.io/ontology/shareOperationId> ?aliasOpId ;
-                            <http://dkg.io/ontology/publishedAt> ?aliasTs .
-                          FILTER(?aliasOp != <${opUri}>)
-                        }`, '?aliasOp', '?aliasTs', 'Alias')}
-                    } LIMIT 1`,
-                      { source: 'agent.swmCleanup.currentHeadOwner' },
-                    );
-                    if (headOwned.type === 'bindings' && headOwned.bindings.length > 0) {
-                      // Whole KA expired: drop the per-KA SWM assertion graph and
-                      // the current-head subject with the operation.
-                      const assertionGraph = headOwned.bindings[0]?.['assertionGraph'];
-                      if (assertionGraph && isSafeIri(assertionGraph)) {
-                        tornDown += await this.store.deleteByPattern({ graph: assertionGraph });
-                        await this.store.dropGraph(assertionGraph);
-                      }
-                      tornDown += await this.store.deleteByPattern({ graph: wsMetaGraph, subject: headSubject });
+                  const rootEntitiesResult = await this.store.query(
+                    `SELECT ?re WHERE {
+                    GRAPH <${wsMetaGraph}> {
+                      <${opUri}> <http://dkg.io/ontology/rootEntity> ?re .
                     }
-                    return tornDown;
-                  });
-                  const snapshotGraph = v2Row?.['snapshotGraph'];
-                  if (snapshotGraph && isSafeIri(snapshotGraph)) {
-                    graphDeleted += await this.store.deleteByPattern({ graph: snapshotGraph });
-                    await this.store.dropGraph(snapshotGraph);
+                  }`,
+                    { source: 'agent.swmCleanup.operationRoots' },
+                  );
+
+                  const rootEntities: string[] = [];
+                  if (rootEntitiesResult.type === 'bindings') {
+                    for (const r of rootEntitiesResult.bindings) {
+                      if (r['re']) rootEntities.push(r['re']);
+                    }
                   }
-                }
 
-                // Exact subject delete for this operation's metadata (prefix would match opUri that are prefixes of others, e.g. ...:ws-123 vs ...:ws-1234)
-                const metaDeleted = await this.store.deleteByPattern({ graph: wsMetaGraph, subject: opUri });
-                graphDeleted += metaDeleted;
-                metadataDeleted += metaDeleted;
-                // The copy is gone, so is this core's signed-ACK record of it.
-                await this.store.deleteByPattern({ graph: STORAGE_ACK_LEDGER_GRAPH, subject: opUri });
-
-                for (const re of rootEntities) {
-                  const ownerDeleted = await this.store.deleteByPattern({
-                    graph: wsMetaGraph, subject: re, predicate: 'http://dkg.io/ontology/workspaceOwner',
-                  });
-                  graphDeleted += ownerDeleted;
-                }
-
-                // Evict every per-subgraph ownership key for the expired roots.
-                // SWM data now spans the root workspace graph plus the per-KA /
-                // subgraph `…/_shared_memory/{addr}/{number}` graphs. Ownership
-                // keys are resolved once per metadata graph per cleanup run.
-                for (const ownershipKey of ownershipKeys ?? []) {
-                  const ownedSet = this.workspaceOwnedEntities.get(ownershipKey);
-                  if (!ownedSet) continue;
+                  // Uniform layout: span the per-KA …/_shared_memory/{addr}/{number} graphs + bucket.
                   for (const re of rootEntities) {
-                    ownedSet.delete(re);
+                    for (const g of wsGraphs ?? []) {
+                      // Exact root only; then skolemized descendants only (prefix would over-delete e.g. urn:foo vs urn:foobar)
+                      const exactDeleted = await this.store.deleteByPattern({ graph: g, subject: re });
+                      graphDeleted += exactDeleted;
+                      const childPrefix = `${re}/.well-known/genid/`;
+                      const childDeleted = await this.store.deleteBySubjectPrefix(g, childPrefix);
+                      graphDeleted += childDeleted;
+                    }
+                  }
+
+                  // Graph-scoped V2 operations (dkg:contentScopeVersion=2) have no
+                  // rootEntity rows, so the legacy sweep above no-ops for them and
+                  // the generic op-subject delete below would strand the rest of the
+                  // KA: the per-KA SWM assertion graph, the `${kaUal}#dkg-swm-head`
+                  // subject and the operation's public snapshot graph. Discard them
+                  // here. The snapshot graph always dies with its operation; the
+                  // head and assertion graph die only when the head still points at
+                  // THIS operation — when a newer operation owns the head they carry
+                  // live data, and a surviving head whose operation rows are gone
+                  // reads as CORRUPT in resolveKnowledgeAssetWorkspaceHead.
+                  const v2Meta = await this.store.query(
+                    `SELECT ?scopeVersion ?kaUal ?snapshotGraph WHERE {
+                    GRAPH <${wsMetaGraph}> {
+                      <${opUri}> <http://dkg.io/ontology/contentScopeVersion> ?scopeVersion .
+                      OPTIONAL { <${opUri}> <http://dkg.io/ontology/kaUal> ?kaUal }
+                      OPTIONAL { <${opUri}> <http://dkg.io/ontology/publicSnapshotGraph> ?snapshotGraph }
+                    }
+                  } LIMIT 1`,
+                    { source: 'agent.swmCleanup.graphScopedMetadata' },
+                  );
+                  const v2Row = v2Meta.type === 'bindings' ? v2Meta.bindings[0] : undefined;
+                  const scopeVersion = v2Row?.['scopeVersion'] === undefined ? NaN : Number(stripLiteral(v2Row['scopeVersion']));
+                  if (scopeVersion === GRAPH_KA_CONTENT_SCOPE_VERSION) {
+                    const kaUal = v2Row?.['kaUal'];
+                    const headSubject = kaUal ? `${kaUal}#dkg-swm-head` : '';
+                    // Checked and torn down under the per-KA write lock, so an
+                    // ACK or share that repoints the head in between is never
+                    // deleted with the expired operation.
+                    if (kaUal && headSubject && isSafeIri(headSubject)) graphDeleted += await withKeyedLocks(
+                      this.writeLocks,
+                      [swmKaWriteLockKey(pid, wsSubGraphName, kaUal)],
+                      async (): Promise<number> => {
+                      let tornDown = 0;
+                      // The head is owned by exactly one operation. Join on the
+                      // dkg:shareOperationId literal (both rows are written by the
+                      // same `lit()` serializer) so this op's expiry only tears the
+                      // head down when the head still references it — and never
+                      // while it is also the head of a retained StorageACK copy.
+                      const headOwned = await this.store.query(
+                        `SELECT ?assertionGraph WHERE {
+                        GRAPH <${wsMetaGraph}> {
+                          <${opUri}> <http://dkg.io/ontology/shareOperationId> ?opId .
+                          <${headSubject}> <http://dkg.io/ontology/shareOperationId> ?opId .
+                          OPTIONAL { <${headSubject}> <http://dkg.io/ontology/assertionGraph> ?assertionGraph }
+                        }
+                        ${storageAckNotRetained(`GRAPH <${wsMetaGraph}> {
+                            <${headSubject}> <http://dkg.io/ontology/shareOperationId> ?aliasOpId .
+                            ?aliasOp <http://dkg.io/ontology/shareOperationId> ?aliasOpId ;
+                              <http://dkg.io/ontology/publishedAt> ?aliasTs .
+                            FILTER(?aliasOp != <${opUri}>)
+                          }`, '?aliasOp', '?aliasTs', 'Alias')}
+                      } LIMIT 1`,
+                        { source: 'agent.swmCleanup.currentHeadOwner' },
+                      );
+                      if (headOwned.type === 'bindings' && headOwned.bindings.length > 0) {
+                        // Whole KA expired: drop the per-KA SWM assertion graph and
+                        // the current-head subject with the operation.
+                        const assertionGraph = headOwned.bindings[0]?.['assertionGraph'];
+                        if (assertionGraph && isSafeIri(assertionGraph)) {
+                          tornDown += await this.store.deleteByPattern({ graph: assertionGraph });
+                          await this.store.dropGraph(assertionGraph);
+                        }
+                        tornDown += await this.store.deleteByPattern({ graph: wsMetaGraph, subject: headSubject });
+                      }
+                      return tornDown;
+                    });
+                    const snapshotGraph = v2Row?.['snapshotGraph'];
+                    if (snapshotGraph && isSafeIri(snapshotGraph)) {
+                      graphDeleted += await this.store.deleteByPattern({ graph: snapshotGraph });
+                      await this.store.dropGraph(snapshotGraph);
+                    }
+                  }
+
+                  // Exact subject delete for this operation's metadata (prefix would match opUri that are prefixes of others, e.g. ...:ws-123 vs ...:ws-1234)
+                  const metaDeleted = await this.store.deleteByPattern({ graph: wsMetaGraph, subject: opUri });
+                  graphDeleted += metaDeleted;
+                  metadataDeleted += metaDeleted;
+                  // The copy is gone, so is this core's signed-ACK record of it.
+                  await this.store.deleteByPattern({ graph: STORAGE_ACK_LEDGER_GRAPH, subject: opUri });
+
+                  for (const re of rootEntities) {
+                    const ownerDeleted = await this.store.deleteByPattern({
+                      graph: wsMetaGraph, subject: re, predicate: 'http://dkg.io/ontology/workspaceOwner',
+                    });
+                    graphDeleted += ownerDeleted;
+                  }
+
+                  // Evict every per-subgraph ownership key for the expired roots.
+                  // SWM data now spans the root workspace graph plus the per-KA /
+                  // subgraph `…/_shared_memory/{addr}/{number}` graphs. Ownership
+                  // keys are resolved once per metadata graph per cleanup run.
+                  for (const ownershipKey of ownershipKeys ?? []) {
+                    const ownedSet = this.workspaceOwnedEntities.get(ownershipKey);
+                    if (!ownedSet) continue;
+                    for (const re of rootEntities) {
+                      ownedSet.delete(re);
+                    }
                   }
                 }
+              } finally {
+                // Later ACK or ownership cleanup can fail after feed rows disappeared.
+                if (metadataDeleted > 0) this.eventBus?.emit(DKGEvent.MEMORY_GRAPH_REFRESH, {
+                  contextGraphId: pid, layers: ['swm'], operation: 'shared_memory_expired', source: 'cleanup',
+                  ...(wsSubGraphName ? { subGraphName: wsSubGraphName } : {}),
+                });
               }
               if (metadataDeleted === 0) {
-                this.log.warn(
-                  ctx,
-                  `SWM cleanup for "${wsMetaGraph}" made no metadata-deletion progress; stopping this batch loop`,
-                );
+                this.log.warn(ctx, `SWM cleanup for "${wsMetaGraph}" made no metadata-deletion progress; stopping this batch loop`);
                 break;
               }
             }

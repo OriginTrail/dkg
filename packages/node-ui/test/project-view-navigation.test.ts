@@ -1,6 +1,11 @@
 // @vitest-environment happy-dom
 
 import React from 'react';
+import { useAgentsStore } from '../src/ui/stores/agents.js';
+import { MEMORY_GRAPH_REFRESH_DEBOUNCE_MS } from '../src/ui/hooks/useNodeEvents.js';
+import type { FeedEvent } from '../src/ui/hooks/activity-event.js';
+import { buildLifecycleActivityRows } from '../src/ui/hooks/useProjectActivity.js';
+import * as peerApi from '../src/ui/peer-promotions.js';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -178,15 +183,23 @@ vi.mock('../src/ui/api-wrapper.js', () => ({
 
 vi.mock('../src/ui/api.js', () => ({
   listParticipants: vi.fn(async () => ({ allowedAgents: [] })),
+  invalidateQueryCache: vi.fn(),
+  authHeaders: () => ({}),
 }));
 
-vi.mock('../src/ui/hooks/useNodeEvents.js', () => ({
-  useNodeEvents: () => {},
-  useMemoryGraphEvents: () => {},
-}));
+class ViewEvents extends EventTarget {
+  static current: ViewEvents;
+  constructor() { super(); ViewEvents.current = this; }
+  close() {}
+}
+function notifyChange(contextGraphId: string, layer: string) {
+  const data = JSON.stringify({ contextGraphId, layers: [layer] });
+  ViewEvents.current.dispatchEvent(new MessageEvent('memory_graph_changed', { data }));
+}
 
 vi.mock('../src/ui/hooks/useMemoryEntities.js', () => ({
   useMemoryEntities: () => memory,
+  uriTail: (uri: string) => uri.split(':').pop(),
   fetchMemoryEntity: fetchMemoryEntityMock,
   buildMemoryEntities: buildTestMemoryEntities,
   // ProjectView imports `canonicalEntityUri` for `dedupeTriplesBySpo`.
@@ -224,9 +237,13 @@ vi.mock('../src/ui/components/Modals/ShareProjectModal.js', () => ({
 }));
 
 vi.mock('../src/ui/components/ActivityFeed.js', () => ({
-  ActivityFeed: ({ onSelectEntity }: { onSelectEntity: (uri: string) => void }) =>
+  ActivityFeed: ({ onSelectEntity, lifecycleEvents }: {
+    onSelectEntity: (uri: string) => void; lifecycleEvents?: FeedEvent[];
+  }) =>
     React.createElement('button', {
       'data-testid': 'open-activity-entity',
+      'data-events': lifecycleEvents?.map(event => event.eventUri).join(','),
+      'data-rows': buildLifecycleActivityRows(lifecycleEvents ?? []).map(row => row.entity.label).join(','),
       onClick: () => onSelectEntity('urn:entity:working'),
     }, 'Open activity entity'),
 }));
@@ -288,8 +305,12 @@ vi.mock('../src/ui/components/SubGraphBar.js', () => ({
 vi.mock('../src/ui/views/project/components.js', () => ({
   ProjectHeaderStrip: ({ activeSubGraph }: { activeSubGraph: any }) =>
     React.createElement('div', { 'data-testid': 'active-subgraph' }, activeSubGraph?.slug ?? 'none'),
-  LayerSwitcher: ({ active, onSwitch }: { active: string; onSwitch: (layer: string) => void }) =>
+  LayerSwitcher: ({ active, onSwitch, onRefresh }: {
+    active: string; onSwitch: (layer: string) => void; onRefresh: () => void;
+  }) =>
     React.createElement('div', { 'data-testid': 'active-layer', 'data-layer': active },
+      React.createElement('button', { 'data-testid': 'refresh-graph', onClick: onRefresh }, 'Refresh'),
+      React.createElement('button', { 'data-testid': 'switch-overview', onClick: () => onSwitch('overview') }, 'Overview'),
       React.createElement('button', { 'data-testid': 'switch-wm', onClick: () => onSwitch('wm') }, 'WM'),
       React.createElement('button', { 'data-testid': 'switch-swm', onClick: () => onSwitch('swm') }, 'SWM'),
       React.createElement('button', { 'data-testid': 'switch-subgraphs', onClick: () => onSwitch('graph-overview') }, 'Subgraphs')),
@@ -467,6 +488,8 @@ describe('ProjectView entity detail navigation', () => {
   let originalRaf: typeof window.requestAnimationFrame;
 
   beforeEach(async () => {
+    vi.stubGlobal('EventSource', ViewEvents);
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ result: { bindings: [] } })));
     resetMemory();
     fetchMemoryEntityMock.mockReset().mockImplementation(async (_cg: string, uri: string, layer?: string) => ({
       partial: false, blankGraphs: [], triples: memory.allTriples.filter(t => (t.subject === uri || t.object === uri)
@@ -508,6 +531,7 @@ describe('ProjectView entity detail navigation', () => {
       value: originalRaf,
     });
     document.body.innerHTML = '';
+    vi.unstubAllGlobals();
     vi.clearAllMocks();
   });
 
@@ -637,6 +661,377 @@ describe('ProjectView entity detail navigation', () => {
     expect(query('active-layer').dataset.layer).toBe('swm');
     expect(query('layer-detail').dataset.tab).toBe('graph');
     expect(query('layer-scroll').scrollTop).toBe(86);
+  });
+
+  it('refreshes new peer promotions once on the current overview only', async () => {
+    const previous = useAgentsStore.getState().nodeStatus;
+    const read = vi.spyOn(peerApi, 'peerPromotions');
+    const row = { eventUri: 'urn:peer:op', agentUri: 'did:dkg:agent:b', publishedAt: '2026-01-01T00:00:00Z', subjectUri: 'urn:ka', kind: 'promoted' as const };
+    try {
+      read.mockResolvedValueOnce({ events: [], retryable: false })
+        .mockResolvedValue({ events: [row], retryable: false });
+      await act(async () => { useAgentsStore.setState({ nodeStatus: { peerId: '12D3own' } as never }); });
+      await flush();
+      expect(query('open-activity-entity').dataset.events).toBe('');
+      await click('refresh-graph');
+      await flush();
+      expect(query('open-activity-entity').dataset.events).toBe('urn:peer:op');
+      await click('switch-wm');
+      await click('refresh-graph');
+      expect(read.mock.calls).toHaveLength(2);
+    } finally {
+      read.mockRestore();
+      await act(async () => { useAgentsStore.setState({ nodeStatus: previous }); });
+    }
+  });
+
+  it('refreshes only on a matching SWM event and coalesces a burst', async () => {
+    const previous = useAgentsStore.getState().nodeStatus;
+    const read = vi.spyOn(peerApi, 'peerPromotions');
+    const peerReads = () => read.mock.calls.length;
+    const row = { eventUri: 'urn:peer:op', agentUri: 'did:dkg:agent:b', publishedAt: '2026-01-01T00:00:00Z', subjectUri: 'urn:ka', kind: 'promoted' as const };
+    try {
+      read.mockResolvedValueOnce({ events: [], retryable: false })
+        .mockResolvedValue({ events: [row], retryable: false });
+      await act(async () => { useAgentsStore.setState({ nodeStatus: { peerId: '12D3own' } as never }); });
+      await flush();
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      notifyChange('other', 'swm');
+      notifyChange('cg-test', 'wm');
+      await act(async () => { await vi.advanceTimersByTimeAsync(MEMORY_GRAPH_REFRESH_DEBOUNCE_MS); });
+      expect(peerReads()).toBe(1);
+      expect(query('open-activity-entity').dataset.events).toBe('');
+      notifyChange('cg-test', 'swm');
+      notifyChange('cg-test', 'swm');
+      await act(async () => { await vi.advanceTimersByTimeAsync(MEMORY_GRAPH_REFRESH_DEBOUNCE_MS); });
+      expect(peerReads()).toBe(2);
+      expect(query('open-activity-entity').dataset.events).toBe('urn:peer:op');
+    } finally {
+      vi.useRealTimers();
+      read.mockRestore();
+      await act(async () => { useAgentsStore.setState({ nodeStatus: previous }); });
+    }
+  });
+
+  it('recovers a missed promotion on reconnect only while Overview is active', async () => {
+    const previous = useAgentsStore.getState().nodeStatus;
+    const read = vi.spyOn(peerApi, 'peerPromotions');
+    const reconnect = () => ViewEvents.current.dispatchEvent(new MessageEvent('connected', { data: '{}' }));
+    try {
+      read.mockResolvedValueOnce({ events: [], retryable: false }).mockResolvedValue({ events: [{
+        eventUri: 'urn:missed', agentUri: 'did:dkg:agent:b', publishedAt: '2026-01-01T00:00:00Z',
+        subjectUri: 'urn:ka', kind: 'promoted',
+      }], retryable: false });
+      await act(async () => { useAgentsStore.setState({ nodeStatus: { peerId: '12D3own' } as never }); });
+      await flush();
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      reconnect();
+      reconnect();
+      await act(async () => { await vi.advanceTimersByTimeAsync(MEMORY_GRAPH_REFRESH_DEBOUNCE_MS); });
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(query('open-activity-entity').dataset.events).toBe('urn:missed');
+      vi.useRealTimers();
+      await click('switch-wm');
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      reconnect();
+      await act(async () => { await vi.advanceTimersByTimeAsync(MEMORY_GRAPH_REFRESH_DEBOUNCE_MS); });
+      expect(read).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+      read.mockRestore();
+      await act(async () => { useAgentsStore.setState({ nodeStatus: previous }); });
+    }
+  });
+
+  it.each([{ status: 429, retryAfterMs: 8_000 }, { status: 503 }, { name: 'TimeoutError' }, { name: 'NetworkError' }])('retains mixed activity and retries after %o without another change', async failure => {
+    const previous = useAgentsStore.getState().nodeStatus;
+    const read = vi.spyOn(peerApi, 'peerPromotions');
+    const row = (eventUri: string) => ({ eventUri, agentUri: 'did:dkg:agent:b', publishedAt: '2026-01-01T00:00:00Z',
+      subjectUri: 'urn:ka', kind: 'promoted' as const });
+    try {
+      read.mockResolvedValueOnce({ events: [row('urn:workspace'), row('urn:catalog')], retryable: false })
+        .mockRejectedValueOnce(Object.assign(new Error('catalog unavailable'), failure))
+        .mockResolvedValueOnce({ events: [row('urn:workspace')], retryable: true })
+        .mockResolvedValue({ events: [row('urn:recovered')], retryable: false });
+      await act(async () => { useAgentsStore.setState({ nodeStatus: { peerId: '12D3own' } as never }); });
+      await flush();
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      notifyChange('cg-test', 'swm');
+      await act(async () => { await vi.advanceTimersByTimeAsync(MEMORY_GRAPH_REFRESH_DEBOUNCE_MS); });
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(query('open-activity-entity').dataset.events).toBe('urn:workspace,urn:catalog');
+      const wait = failure.retryAfterMs ?? 5_000;
+      if (failure.retryAfterMs) {
+        await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+        notifyChange('cg-test', 'swm');
+        notifyChange('cg-test', 'swm');
+      }
+      await act(async () => { await vi.advanceTimersByTimeAsync(wait - 1); });
+      expect(read).toHaveBeenCalledTimes(2);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(read).toHaveBeenCalledTimes(3);
+      expect(query('open-activity-entity').dataset.events).toBe('urn:workspace');
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+      expect(query('open-activity-entity').dataset.events).toBe('urn:recovered');
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+      expect(read).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.useRealTimers();
+      read.mockRestore();
+      await act(async () => { useAgentsStore.setState({ nodeStatus: previous }); });
+    }
+  });
+
+  it('keeps independent retry timers across graph switches', async () => {
+    const previous = useAgentsStore.getState().nodeStatus;
+    const read = vi.spyOn(peerApi, 'peerPromotions');
+    const show = (contextGraphId: string) => act(async () => {
+      root.render(React.createElement(ProjectView, { contextGraphId }));
+    });
+    try {
+      apiWrapperMock.fetchContextGraphs.mockResolvedValue({ contextGraphs: [
+        { id: 'cg-test', name: 'Context graph Test' }, { id: 'cg-next', name: 'Next context graph' },
+      ] });
+      read.mockRejectedValueOnce(Object.assign(new Error('busy'), { status: 429, retryAfterMs: 8000 }))
+        .mockRejectedValueOnce(Object.assign(new Error('busy'), { status: 503, retryAfterMs: 12000 }))
+        .mockResolvedValue({ events: [], retryable: false });
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      await act(async () => { useAgentsStore.setState({ nodeStatus: { peerId: '12D3own' } as never }); });
+      await show('cg-next');
+      await show('cg-test');
+      await act(async () => { await vi.advanceTimersByTimeAsync(7999); });
+      expect(read.mock.calls.map(([id]) => id)).toEqual(['cg-test', 'cg-next']);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      await show('cg-next');
+      expect(read.mock.calls.map(([id]) => id)).toEqual(['cg-test', 'cg-next', 'cg-test']);
+      await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
+      expect(read.mock.calls.map(([id]) => id)).toEqual(['cg-test', 'cg-next', 'cg-test', 'cg-next']);
+    } finally {
+      vi.useRealTimers();
+      read.mockRestore();
+      await act(async () => { useAgentsStore.setState({ nodeStatus: previous }); });
+    }
+  });
+
+  it('keeps a queued invalidation and a reopened Overview behind one Retry-After deadline', async () => {
+    const previous = useAgentsStore.getState().nodeStatus;
+    const read = vi.spyOn(peerApi, 'peerPromotions');
+    let reject!: (error: Error) => void;
+    try {
+      read.mockImplementationOnce(() => new Promise((_resolve, fail) => { reject = fail; }))
+        .mockResolvedValue({ events: [], retryable: false });
+      await act(async () => { useAgentsStore.setState({ nodeStatus: { peerId: '12D3own' } as never }); });
+      await flush();
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      notifyChange('cg-test', 'swm');
+      await act(async () => { await vi.advanceTimersByTimeAsync(MEMORY_GRAPH_REFRESH_DEBOUNCE_MS); });
+      await act(async () => { reject(Object.assign(new Error('rate limited'), { status: 429, retryAfterMs: 8000 })); });
+      expect(read).toHaveBeenCalledTimes(1);
+      await click('switch-wm');
+      await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+      await click('switch-overview');
+      await act(async () => { await vi.advanceTimersByTimeAsync(4999); });
+      expect(read).toHaveBeenCalledTimes(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(read).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+      read.mockRestore();
+      await act(async () => { useAgentsStore.setState({ nodeStatus: previous }); });
+    }
+  });
+
+  it('clears peer activity after revocation without a stream event, and pauses outside Overview', async () => {
+    const previous = useAgentsStore.getState().nodeStatus;
+    const read = vi.fn();
+    const previousFetch = vi.mocked(fetch).getMockImplementation();
+    const row = { eventUri: 'urn:private', agentUri: 'did:dkg:agent:b', publishedAt: '2026-01-01T00:00:00Z',
+      subjectUri: 'urn:ka', kind: 'promoted' as const };
+    let allowed = true;
+    try {
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+      vi.mocked(fetch).mockImplementation(async (url, init) => {
+        if (!String(url).endsWith('/api/query/peer-promotions')) return previousFetch!(url, init);
+        read();
+        return Response.json({ events: allowed ? [row] : [] });
+      });
+      await act(async () => { useAgentsStore.setState({ nodeStatus: { peerId: '12D3own' } as never }); });
+      await flush();
+      const stream = ViewEvents.current;
+      expect(query('open-activity-entity').dataset.events).toBe('urn:private');
+      allowed = false;
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+      expect(ViewEvents.current).toBe(stream);
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(query('open-activity-entity').dataset.events).toBe('');
+      await click('switch-wm');
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+      expect(read).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+      vi.mocked(fetch).mockImplementation(previousFetch!);
+      await act(async () => { useAgentsStore.setState({ nodeStatus: previous }); });
+    }
+  });
+
+  it.each([401, 403])('clears retained peer rows after %s even when there is no browser reload', async status => {
+    const previous = useAgentsStore.getState().nodeStatus;
+    const read = vi.spyOn(peerApi, 'peerPromotions');
+    const row = { eventUri: 'urn:private', agentUri: 'did:dkg:agent:b', publishedAt: '2026-01-01T00:00:00Z',
+      subjectUri: 'urn:ka', kind: 'promoted' as const };
+    try {
+      read.mockResolvedValueOnce({ events: [row], retryable: false })
+        .mockRejectedValueOnce(Object.assign(new Error('temporary'), { status: 500 }))
+        .mockRejectedValue(Object.assign(new Error('access denied'), { status }));
+      await act(async () => { useAgentsStore.setState({ nodeStatus: { peerId: '12D3own' } as never }); });
+      await flush();
+      expect(query('open-activity-entity').dataset.events).toBe('urn:private');
+      await click('refresh-graph');
+      await flush();
+      expect(query('open-activity-entity').dataset.events).toBe('urn:private');
+      await click('refresh-graph');
+      await flush();
+      expect(query('open-activity-entity').dataset.events).toBe('');
+    } finally {
+      read.mockRestore();
+      await act(async () => { useAgentsStore.setState({ nodeStatus: previous }); });
+    }
+  });
+
+  it('clears peer rows on a graph switch and ignores the old pending response', async () => {
+    const previous = useAgentsStore.getState().nodeStatus;
+    const read = vi.spyOn(peerApi, 'peerPromotions');
+    const old = { eventUri: 'urn:old', agentUri: 'did:dkg:agent:b', publishedAt: '2026-01-01T00:00:00Z',
+      subjectUri: 'urn:ka', kind: 'promoted' as const };
+    try {
+      apiWrapperMock.fetchContextGraphs.mockResolvedValue({ contextGraphs: [
+        { id: 'cg-test', name: 'Context graph Test' }, { id: 'cg-next', name: 'Next context graph' },
+      ] });
+      await act(async () => { root.render(React.createElement(ProjectView, { key: 'peer-switch', contextGraphId: 'cg-test' })); });
+      await flush();
+      let finish!: () => void;
+      read.mockResolvedValueOnce({ events: [old], retryable: false }).mockImplementationOnce(() => new Promise(resolve => {
+        finish = () => resolve({ events: [old], retryable: false });
+      })).mockImplementation(() => new Promise(() => {}));
+      await act(async () => { useAgentsStore.setState({ nodeStatus: { peerId: '12D3own' } as never }); });
+      await flush();
+      expect(query('open-activity-entity').dataset.events).toBe('urn:old');
+      await click('refresh-graph');
+      await act(async () => { root.render(React.createElement(ProjectView, { key: 'peer-switch', contextGraphId: 'cg-next' })); });
+      await flush();
+      expect(read.mock.calls[1][1]?.aborted).toBe(true);
+      expect(query('open-activity-entity').dataset.events).toBe('');
+      await act(async () => finish());
+      expect(query('open-activity-entity').dataset.events).toBe('');
+    } finally {
+      read.mockRestore();
+      await act(async () => { useAgentsStore.setState({ nodeStatus: previous }); });
+    }
+  });
+
+  it('publishes a slow read, follows up once for expiry, and cancels superseded requests', async () => {
+    const previous = useAgentsStore.getState().nodeStatus;
+    const read = vi.spyOn(peerApi, 'peerPromotions');
+    const row = { eventUri: 'urn:peer:op', agentUri: 'did:dkg:agent:b', publishedAt: '2026-01-01T00:00:00Z', subjectUri: 'urn:ka', kind: 'promoted' as const };
+    try {
+      let first!: () => void;
+      let expire!: () => void;
+      read.mockImplementationOnce(() => new Promise(resolve => { first = () => resolve({ events: [row], retryable: false }); }))
+        .mockImplementationOnce(() => new Promise(resolve => { expire = () => resolve({ events: [], retryable: false }); }))
+        .mockImplementation(() => new Promise(() => {}));
+      await act(async () => { useAgentsStore.setState({ nodeStatus: { peerId: '12D3own' } as never }); });
+      await flush();
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      for (let i = 0; i < 3; i++) {
+        notifyChange('cg-test', 'swm');
+        await act(async () => { await vi.advanceTimersByTimeAsync(MEMORY_GRAPH_REFRESH_DEBOUNCE_MS); });
+      }
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(read.mock.calls[0][1]?.aborted).toBe(false);
+      await act(async () => first());
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(query('open-activity-entity').dataset.events).toBe('urn:peer:op');
+      await act(async () => expire());
+      expect(query('open-activity-entity').dataset.events).toBe('');
+      vi.useRealTimers();
+      await click('refresh-graph');
+      await click('refresh-graph');
+      expect(read.mock.calls[2][1]?.aborted).toBe(true);
+      expect(read.mock.calls[3][1]?.aborted).toBe(false);
+      await click('switch-wm');
+      expect(read.mock.calls[3][1]?.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+      read.mockRestore();
+      await act(async () => { useAgentsStore.setState({ nodeStatus: previous }); });
+    }
+  });
+
+  it('finishes a slow lifecycle read and coalesces changes into a single follow-up', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    let complete!: (response: Response) => void;
+    const pending = new Promise<Response>(resolve => { complete = resolve; });
+    const changes = async () => {
+      notifyChange('cg-test', 'swm');
+      await act(async () => { await vi.advanceTimersByTimeAsync(MEMORY_GRAPH_REFRESH_DEBOUNCE_MS); });
+    };
+    try {
+      const lifecycle = vi.mocked(fetch).mockClear();
+      lifecycle.mockImplementationOnce(() => pending).mockImplementation(async () => Response.json({ result: { bindings: [] } }));
+      await changes();
+      await changes();
+      await changes();
+      expect(lifecycle).toHaveBeenCalledTimes(1);
+      expect(lifecycle.mock.calls[0]?.[1]?.signal?.aborted).toBe(false);
+      await act(async () => { complete(Response.json({ result: { bindings: [] } })); });
+      expect(lifecycle).toHaveBeenCalledTimes(2);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('picks up a new local share on a matching graph event', async () => {
+    const local = { event: 'urn:local-share', agent: 'did:dkg:agent:a', ts: '2025-12-31T23:59:00Z',
+      type: 'http://dkg.io/ontology/AssertionPromoted', assertion: 'urn:assert', name: '"Draft"' };
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      vi.mocked(fetch).mockImplementation(async () => Response.json({ result: { bindings: [local] } }));
+      notifyChange('other', 'swm');
+      await act(async () => { await vi.advanceTimersByTimeAsync(MEMORY_GRAPH_REFRESH_DEBOUNCE_MS); });
+      expect(query('open-activity-entity').dataset.events).not.toContain('urn:local-share');
+      notifyChange('cg-test', 'swm');
+      notifyChange('cg-test', 'swm');
+      await act(async () => { await vi.advanceTimersByTimeAsync(MEMORY_GRAPH_REFRESH_DEBOUNCE_MS); });
+      expect(query('open-activity-entity').dataset.events).toBe('urn:local-share');
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('keeps local history visible until the newer peer event arrives, then orders both', async () => {
+    const previous = useAgentsStore.getState().nodeStatus;
+    const read = vi.spyOn(peerApi, 'peerPromotions');
+    const local = { event: 'urn:local', agent: 'did:dkg:agent:a', ts: '2025-12-31T23:59:00Z',
+      type: 'http://dkg.io/ontology/AssertionCreated', assertion: 'urn:assert', name: '"Draft"' };
+    const peer = { eventUri: 'urn:peer:op', agentUri: 'did:dkg:agent:b', publishedAt: '2026-01-01T00:00:00Z', subjectUri: 'urn:ka', kind: 'promoted' as const };
+    try {
+      vi.mocked(fetch).mockImplementation(async () => Response.json({ result: { bindings: [local] } }));
+      let release!: () => void;
+      const pending = new Promise<void>(resolve => { release = resolve; });
+      read.mockImplementation(async () => { await pending; return { events: [peer], retryable: false }; });
+      await act(async () => {
+        useAgentsStore.setState({ nodeStatus: { peerId: '12D3own' } as never });
+        root.render(React.createElement(ProjectView, { key: 'both', contextGraphId: 'cg-test' }));
+      });
+      await flush();
+      expect(query('open-activity-entity').dataset.rows).toBe('Draft');
+      await act(async () => { release(); });
+      await flush();
+      expect(query('open-activity-entity').dataset.rows).toBe('ka,Draft');
+      vi.mocked(fetch).mockImplementation(async () => Response.json({ result: { bindings: [{ ...local, name: '"Updated"' }] } }));
+      await click('refresh-graph');
+      await flush();
+      expect(query('open-activity-entity').dataset.rows).toBe('ka,Updated');
+    } finally {
+      read.mockRestore();
+      await act(async () => { useAgentsStore.setState({ nodeStatus: previous }); });
+    }
   });
 
   it('restores page scroll when overview activity opens an entity detail', async () => {

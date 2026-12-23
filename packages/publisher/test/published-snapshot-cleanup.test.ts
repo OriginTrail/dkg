@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NoChainAdapter } from '@origintrail-official/dkg-chain';
-import { GRAPH_KA_CONTENT_SCOPE_VERSION, Logger, TypedEventBus, createGraphKnowledgeAssetScope, createOperationContext,
+import { DKGEvent, GRAPH_KA_CONTENT_SCOPE_VERSION, Logger, TypedEventBus, createGraphKnowledgeAssetScope, createOperationContext,
   generateEd25519Keypair, knowledgeAssetLayerGraphUri, MemoryLayer } from '@origintrail-official/dkg-core';
 import { GraphManager, OxigraphStore } from '@origintrail-official/dkg-storage';
 import { DKGPublisher } from '../src/dkg-publisher.js';
@@ -50,8 +50,9 @@ async function fixture(finalizedCleanupEnabled = true, enabled = true) {
     for (const each of opened) each.stopGarbageCollection();
     await rm(directory, { recursive: true, force: true });
   });
+  const eventBus = new TypedEventBus();
   const publisher = new DKGPublisher({ store, publicSnapshotStore: snapshots,
-    chain: new NoChainAdapter(), eventBus: new TypedEventBus(), keypair: await generateEd25519Keypair() });
+    chain: new NoChainAdapter(), eventBus, keypair: await generateEd25519Keypair() });
   const seed = async (number: number, payload = { quads, digest }, assertionVersion: number | bigint = 1) => {
     const { quads, digest } = payload;
     const ual = `did:dkg:base:8453/${AUTHOR}/${number}`;
@@ -84,7 +85,7 @@ async function fixture(finalizedCleanupEnabled = true, enabled = true) {
     { graph: META, subject, predicate: `${DKG}publicQuadsDigest`, object: JSON.stringify(digest) },
   ];
   return {
-    store, snapshots, publisher, seed, operationRows, directory, open, path: snapshotPath(directory, digest), advance: () => { now += 1_001; },
+    store, snapshots, publisher, eventBus, seed, operationRows, directory, open, path: snapshotPath(directory, digest), advance: () => { now += 1_001; },
     setFree: (bytes: number) => { free = bytes; },
   };
 }
@@ -676,6 +677,18 @@ describe('published snapshot cleanup: bounded by the version a publication confi
   const confirm = (f: Fixture, finalizedVersion?: number) => f.publisher.clearPublishedKnowledgeAssetSwm(CG,
     { kind: 'named-lifecycle', identity: { agentAddress: scope.agentAddress, kaNumber: BigInt(scope.kaNumber) } },
     undefined, createOperationContext('publish'), UAL, finalizedVersion);
+  it('refreshes once after versioned exact publication without a remaining-content sweep', async () => {
+    const f = await fixture();
+    const version = await share(f, 2);
+    const refresh = vi.fn();
+    f.eventBus.on(DKGEvent.MEMORY_GRAPH_REFRESH, refresh);
+    expect(await confirm(f, 2)).toBe(true);
+    expect((await metaRows(f)).has(version.operation)).toBe(false);
+    expect(await confirm(f, 2)).toBe(true);
+    expect(refresh).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      contextGraphId: CG, layers: ['swm'], operation: 'published_twin_retired', source: 'publish',
+    }));
+  });
   /** Every row of the SWM meta graph, by subject. */
   const metaRows = async (f: Fixture) => {
     const result = await f.store.query(`SELECT ?s ?p ?o WHERE { GRAPH <${META}> { ?s ?p ?o } }`);

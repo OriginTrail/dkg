@@ -1,3 +1,6 @@
+import { readCatalogSeals } from '../src/rfc64/catalog-seal-read-v1.js';
+import { readPeerPromotions } from '../src/rfc64/catalog-promotion-activity.js';
+import { contextGraphSharedMemoryMetaUri, toAgentDid } from '@origintrail-official/dkg-core';
 import { Rfc64PublicCatalogReceiverV1 } from '../src/rfc64/public-catalog-receiver-v1.js';
 import { createRfc64BoundedPublicRootCatalogNativeReconcilerV1 } from '../src/rfc64/public-catalog-native-reconciler-v1.js';
 import { mkdir } from 'node:fs/promises';
@@ -634,6 +637,101 @@ describe('RFC-64 Gate 1 native successor to public SWM', () => {
       inventoryRowCount: 0,
       appliedHeadStatus: 'applied',
     });
+  }, 30_000);
+
+  it('projects a replayed catalog-only root share once under its original author', async () => {
+    const owner = createNativeGate1FixtureOwner();
+    try {
+      const fixture = await owner.setupLiveReceiver();
+      await fixture.bootstrap();
+      await fixture.synchronize();
+      const store = fixture.receiverStore;
+      const engine = new (await import('@origintrail-official/dkg-query')).DKGQueryEngine(store);
+      const controls = fixture.receiverPersistence.controlObjects;
+      const getVerifiedObjectByDigest = vi.fn(controls.getVerifiedObjectByDigest.bind(controls));
+      const persistence = { ...fixture.receiverPersistence, controlObjects: { ...controls, getVerifiedObjectByDigest } };
+      let access: 'allowed' | 'pending' | 'denied' = 'allowed';
+      const registered = vi.fn(() => [{ agentAddress: AUTHOR }]);
+      const reader = {
+        store, peerId: '12D3local', listLocalAgents: registered,
+      resolveContextGraphReadAuthority: async () => ({
+        outcome: 'allowed', source: 'rfc64-public', reason: 'accepted-public-policy', grantScope: 'public', metadataBootstrap: 'eligible',
+      }),
+      resolveSharedMemoryReadAdmission: async () => access === 'pending'
+        ? { outcome: 'pending', source: 'catalog-authority' } : { outcome: access },
+      assertSharedMemoryQueryReadinessV1: () => {},
+        query: (sparql, opts) => engine.query(sparql, opts as never),
+      } satisfies Parameters<typeof readPeerPromotions>[0] & { listLocalAgents: typeof registered };
+      const read = () => readPeerPromotions(reader, persistence, CONTEXT_GRAPH_ID);
+      const graph = contextGraphSharedMemoryMetaUri(CONTEXT_GRAPH_ID);
+      const snapshot = () => store.query(`SELECT ?s ?p ?o WHERE { GRAPH <${graph}> { ?s ?p ?o } } ORDER BY ?s ?p ?o`);
+      const cold = await snapshot();
+      // Simulate a transient failure on the first read of an already applied
+      // head. Recovery is a new read of the same head, without another sync.
+      getVerifiedObjectByDigest.mockRejectedValueOnce(new Error('transient catalog read'));
+      await expect(read()).rejects.toMatchObject({ code: 'CATALOG_HEAD_UNAVAILABLE' });
+      const events = await read();
+      expect(await snapshot()).toEqual(cold);
+      expect(events).toEqual([expect.objectContaining({ agentUri: toAgentDid(AUTHOR), subjectUri: UAL,
+        publishedAt: '2026-07-19T12:34:56.789Z', timeSource: 'finalized', kind: 'promoted' })]);
+      expect(registered).not.toHaveBeenCalled();
+      const scope = deriveAuthorCatalogScopeFromHeadV1(fixture.successor.head.payload);
+      const changedDigest = { ...fixture.rowBundle.row, sealDigest: ('0x' + '00'.repeat(32)) as never };
+      const targets = [{ scope, row: changedDigest }, { scope, row: fixture.rowBundle.row }];
+      const query = vi.spyOn(store, 'query').mockRejectedValueOnce(new Error('transient read'));
+      try {
+        await expect(readCatalogSeals(store, targets)).rejects.toThrow('transient read');
+        const recovered = await readCatalogSeals(store, targets);
+        expect(query).toHaveBeenCalledTimes(2);
+        // Force the good stored seal into the second batch after 24 misses.
+        const siblings = Array.from({ length: 24 }, (_, i) => ({
+          scope, row: { ...changedDigest, assertionCoordinate: ('missing-' + i) as never },
+        }));
+        query.mockRejectedValueOnce(new Error('failed sibling batch'));
+        const surviving = await readCatalogSeals(store, [...siblings, targets[1]!]);
+        expect(surviving.map(entry => entry.payload.kaUal)).toEqual([UAL]);
+        expect(recovered.map(result => result.row)).toEqual([fixture.rowBundle.row]);
+      } finally { query.mockRestore(); }
+      const headDigest = fixture.receiverPersistence.inventory.readAppliedCatalogHeadsSnapshotV1().heads[0].currentCatalogHeadDigest;
+      expect(getVerifiedObjectByDigest.mock.calls.filter(([input]) => input.objectDigest === headDigest)).toHaveLength(2);
+      access = 'pending';
+      await expect(read()).rejects.toMatchObject({ code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true });
+      access = 'denied';
+      await expect(read()).resolves.toEqual([]);
+      access = 'allowed';
+      const calls = getVerifiedObjectByDigest.mock.calls.length;
+      await expect(read()).resolves.toEqual(events);
+      expect(getVerifiedObjectByDigest).toHaveBeenCalledTimes(calls);
+      // Revoke access while an otherwise valid, cached head is being read.
+      let entered!: () => void;
+      let release!: () => void;
+      const started = new Promise<void>(resolve => { entered = resolve; });
+      const resume = new Promise<void>(resolve => { release = resolve; });
+      const original = reader.query;
+      const pending = readPeerPromotions({ ...reader, query: async (...args) => {
+        entered();
+        await resume;
+        return original(...args);
+      } }, persistence, CONTEXT_GRAPH_ID);
+      await started;
+      access = 'denied';
+      release();
+      await expect(pending).resolves.toEqual([]);
+      access = 'allowed';
+      await expect(read()).resolves.toEqual(events);
+      await fixture.synchronize();
+      const before = await snapshot();
+      expect(await read()).toEqual(events);
+      expect(await snapshot()).toEqual(before);
+      const next = await fixture.synchronizeAny(fixture.multiAssetAnnouncement);
+      expect(next.catalogHeadDigest).toBe(fixture.multiAssetSuccessor.head.objectDigest);
+      expect(next.catalogHeadDigest).not.toBe(fixture.successor.head.objectDigest);
+      const advanced = await read();
+      expect(advanced.map(event => event.subjectUri).sort()).toEqual([UAL, SECOND_UAL].sort());
+      expect(advanced.filter(event => event.subjectUri === UAL)).toEqual(events);
+      expect(await store.query(`ASK { GRAPH <${graph}> { ?op a <http://dkg.io/ontology/CatalogPromotion> } }`))
+        .toMatchObject({ value: false });
+    } finally { await owner.dispose(); }
   }, 30_000);
 
   it('bootstraps exact empty genesis then activates one successor without manual seeding', async () => {

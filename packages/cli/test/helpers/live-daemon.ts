@@ -287,10 +287,12 @@ export interface EventStream {
  * daemon `sseBroadcast`s a `memory_graph_changed` frame, and it arrives here —
  * the real emit pipeline, no injected emitter stub.
  */
-export async function openEventStream(daemon: LiveDaemon): Promise<EventStream> {
+export async function openEventStream(daemon: LiveDaemon, transport: 'header' | 'query' = 'header'): Promise<EventStream> {
   const controller = new AbortController();
-  const res = await fetch(`${daemon.base}/api/events`, {
-    headers: daemon.token ? { Authorization: `Bearer ${daemon.token}` } : {},
+  const endpoint = new URL('/api/events', daemon.base);
+  if (transport === 'query' && daemon.token) endpoint.searchParams.set('token', daemon.token);
+  const res = await fetch(endpoint, {
+    headers: transport === 'header' && daemon.token ? { Authorization: `Bearer ${daemon.token}` } : {},
     signal: controller.signal,
   });
   if (!res.ok || !res.body) throw new Error(`/api/events not ok: ${res.status}`);
