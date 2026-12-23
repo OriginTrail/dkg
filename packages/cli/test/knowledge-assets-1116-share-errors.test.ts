@@ -329,7 +329,9 @@ describe('knowledge asset share-errors', () => {
     { route: 'vm/publish', status: 'confirmed', expectedStatus: 200 },
     { route: 'one-shot create', status: 'vm-confirmed', expectedStatus: 201 },
   ])('$route still answers $expectedStatus when the clear it was asked for failed, and says so', async ({ route, status, expectedStatus }) => {
-    const published: Record<string, unknown> = { status: 'confirmed', sharedMemoryClearError: 'store offline' };
+    // A store's error can name the store's address, with the login in it. The answer must not.
+    const published: Record<string, unknown> = { status: 'confirmed',
+      sharedMemoryClearError: 'delete refused by https://user:secret@store.example/sparql, store offline' };
     const publishFromFinalizedAssertion = vi.fn(async (..._args: unknown[]) => published);
     await startWith({ create: async () => 'did:dkg:assertion:cleared', write: async () => {},
       finalize: async () => ({ merkleRoot: new Uint8Array(32), authorAddress: ROOTLESS_AUTHOR }),
@@ -341,7 +343,7 @@ describe('knowledge asset share-errors', () => {
 
     const failed = await publish();
     expect(failed.status).toBe(expectedStatus);
-    expect(failed.body).toMatchObject({ status, sharedMemoryClearError: 'store offline' });
+    expect(failed.body).toMatchObject({ status, sharedMemoryClearError: 'delete refused by [rpc], store offline' });
     expect(failed.body).not.toHaveProperty('error');
     expect(failed.body).not.toHaveProperty('errors');
 

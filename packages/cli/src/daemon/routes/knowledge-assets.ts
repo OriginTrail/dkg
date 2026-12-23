@@ -975,7 +975,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
           if (pub?.onChainResult?.convictionCostCovered) {
             result.convictionCostCovered = pub.onChainResult.convictionCostCovered;
           }
-          if (typeof pub?.sharedMemoryClearError === "string") result.sharedMemoryClearError = pub.sharedMemoryClearError;
+          if (typeof pub?.sharedMemoryClearError === "string") result.sharedMemoryClearError = sanitizeRpcMessage(pub.sharedMemoryClearError);
           // PR #972: only a fully-confirmed publish is "vm-confirmed"; a partial
           // (207) or non-confirmed (502) outcome is flagged as a tail error so
           // the atomic response is a 207 rather than a misleading success.
@@ -1492,7 +1492,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
           ...(pub?.onChainResult?.blockNumber !== undefined ? { blockNumber: pub.onChainResult.blockNumber } : {}),
           ...(pub?.onChainResult?.convictionCostCovered ? { convictionCostCovered: pub.onChainResult.convictionCostCovered } : {}),
           ...(typeof pub?.contextGraphError === "string" ? { contextGraphError: pub.contextGraphError } : {}),
-          ...(typeof pub?.sharedMemoryClearError === "string" ? { sharedMemoryClearError: pub.sharedMemoryClearError } : {}),
+          ...(typeof pub?.sharedMemoryClearError === "string" ? { sharedMemoryClearError: sanitizeRpcMessage(pub.sharedMemoryClearError) } : {}),
           ...(storageAckPeerIds.length > 0 ? { storageAckPeerIds } : {}),
           ...(reason ? { error: reason } : {}),
         });
