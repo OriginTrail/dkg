@@ -227,7 +227,11 @@ it.each(['default', 'legacy', 'write failure', 'confirmation read failure'])('ke
   if (mode === 'confirmation read failure') {
     const stamp = agent.publisher.stampQueuedPublication.bind(agent.publisher);
     vi.spyOn(agent.publisher, 'stampQueuedPublication').mockImplementationOnce(async (...args) => {
-      const read = vi.spyOn(agent.store, 'query').mockImplementationOnce(fail);
+      const query = agent.store.query.bind(agent.store);
+      const read = vi.spyOn(agent.store, 'query').mockImplementation((sparql, options) => {
+        if (options?.source === 'publisher.graphMetadata.read' && !fail.mock.calls.length) return fail();
+        return query(sparql, options);
+      });
       try { await stamp(...args); } finally { read.mockRestore(); }
     });
   }

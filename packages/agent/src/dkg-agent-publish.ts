@@ -11,7 +11,7 @@ import { admitQueuedCatalogPublicationV1 } from './internal/queued-catalog-publi
 import { afterConfirmedGraphScopedVmPublishV1 } from './internal/confirmed-publish-tail.js';
 import { repairPublishedDescriptor, type PublishedDescriptorRepairInput } from './published-descriptor-repair.js';
 import { resolveWithinAbort } from '@origintrail-official/dkg-core';
-import { incompleteNamedKaLifecycleOwner } from './incomplete-named-ka-lifecycle.js';
+import { incompleteNamedKaLifecycleOwner, ownsUnstampedShare } from './incomplete-named-ka-lifecycle.js';
 import { readAssertionPromoteEvidence, withKeyedLocks, tryWithKeyedLocks, readConfirmedGraphKnowledgeAssetMetadataEnvelope, assertionLifecycleWriteLockKey, type PromoteExecutionAuthority } from '@origintrail-official/dkg-publisher';
 
 import { createPromoteRetryableFailure, rejectUserAuthoredProtocolMetadata } from '@origintrail-official/dkg-publisher';
@@ -4311,8 +4311,12 @@ export class PublishMethods extends DKGAgentBase {
     if (history.kaNumber && request.kaNumber && history.kaNumber !== request.kaNumber) return false;
     if (history.reservedUal && request.reservedUal && history.reservedUal !== request.reservedUal) return false;
     const liveShare = history.currentShareOperationId?.trim();
+    const unstamped = !onlyReplacement && liveSwm && liveSwm === liveVm && liveSwm !== queuedSeal
+      && history.memoryLayer === MemoryLayer.SharedWorkingMemory && history.agentAddress === agentAddress
+      && liveWm === queuedSeal && liveShare === request.shareOperationId
+      && await ownsUnstampedShare(this.store, request, agentAddress);
     if (history.memoryLayer === MemoryLayer.WorkingMemory
-      || (liveSwm && liveSwm !== queuedSeal) || (liveWm && queuedWm && liveWm !== queuedWm)
+      || (liveSwm && liveSwm !== queuedSeal && !unstamped) || (liveWm && queuedWm && liveWm !== queuedWm)
       || (liveShare && liveShare !== request.shareOperationId.trim())) {
       // A replacement owns the mutable layers. Only repair the confirmed VM
       // pointer, and only for a name still bound to this exact asset.

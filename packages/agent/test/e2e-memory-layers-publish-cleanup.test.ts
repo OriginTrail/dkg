@@ -78,7 +78,7 @@ async function replayConfirmed(
 }
 
 describe('rootless graph-scoped KA lifecycle', () => {
-  it('pins inherited SWM under an explicit draft during current-confirmation recovery', async () => {
+  it.each(['draft', 'consumed'])('reconciles inherited SWM during current-confirmation recovery (%s)', async mode => {
     const agent = await createAgent('CurrentConfirmationInheritanceBot');
     await registerGraph(agent, 'Current confirmation SWM inheritance');
     const name = 'current-inheritance';
@@ -106,6 +106,21 @@ describe('rootless graph-scoped KA lifecycle', () => {
     const row = { graph: contextGraphMetaUri(CG_ID), subject: assertionLifecycleUri(CG_ID, owner, name) };
     const draft = 'cb'.repeat(32);
     const pred = 'http://dkg.io/ontology/';
+    if (mode === 'consumed') {
+      // The named share was committed, but gossip never stamped its SWM pointer.
+      await agent.store.deleteByPattern({ ...row, predicate: pred + 'swmCurrentAssertion' });
+      expect(await agent.assertion.history(CG_ID, name)).toMatchObject({
+        memoryLayer: MemoryLayer.SharedWorkingMemory, currentShareOperationId: second.shareOperationId,
+        wmCurrentAssertion: second.sealMerkleRoot.slice(2), swmCurrentAssertion: first.sealMerkleRoot.slice(2),
+      });
+      await replayConfirmed(agent, second, processed);
+      const current = second.sealMerkleRoot.slice(2);
+      expect(await agent.assertion.history(CG_ID, name)).toMatchObject({
+        memoryLayer: MemoryLayer.VerifiableMemory, wmCurrentAssertion: current, swmCurrentAssertion: current,
+        vmCurrentAssertion: current,
+      });
+      return;
+    }
     for (const key of ['wmCurrentAssertion', 'swmCurrentAssertion', 'memoryLayer']) {
       await agent.store.deleteByPattern({ ...row, predicate: pred + key });
     }
