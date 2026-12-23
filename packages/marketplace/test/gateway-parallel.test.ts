@@ -487,6 +487,8 @@ describe('a seller that changes, or that says less', () => {
     const callers = await Promise.all(['a', 'b', 'c', 'd'].map((label) => fixture.callerWith(10n ** 30n, label)));
     const calls = callers.map((c) => fixture.gateway.chatCompletion(c, CHAT));
     await waiting(0, 3);
+    // Not sent yet, the first would start again too, under the new number.
+    await onWire(1);
     says = 4;
     fixture.router.requote(fixture.seller.gate.identityId);
     await settle();
