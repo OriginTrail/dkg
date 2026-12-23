@@ -17,7 +17,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     contextGraphId: string,
     name: string,
     opts?: FinalizedAssertionVmPublishOptions,
-  ): Promise<PublishResult & { assertionUri: string; seal: AssertionSeal }> {
+  ): Promise<PublishResult & { assertionUri: string; seal: AssertionSeal; sharedMemoryClearError?: string }> {
     const catalogObligationRequired = this.admitConfirmedCatalogPublicationV1({ contextGraphId, assertionCoordinate: name, subGraphName: opts?.subGraphName });
     const agentAddress = await this.resolveFinalizedAssertionPublishAuthor(contextGraphId, name, opts);
     const publisher = opts?.publisherOverride ?? this.publisher;
@@ -366,15 +366,20 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
 
     // Exact scope owns published-root cleanup. A caller's explicit request to
     // clear every remaining share is a separate family-wide destructive action
-    // that runs only after a confirmed publish/update.
+    // that runs only after a confirmed publish/update. If it fails, the publish
+    // stays confirmed and the result tells the caller.
+    let clearFailure: { sharedMemoryClearError?: string } = {};
     if (result.status === 'confirmed' && opts?.clearSharedMemoryAfter === true) {
-      await publisher.clearRemainingSharedMemory(
-        contextGraphId,
-        opts?.subGraphName,
-        opts?.operationCtx ?? createOperationContext('publishFromSWM'),
-      );
+      const ctx = opts.operationCtx ?? createOperationContext('publishFromSWM');
+      try {
+        await publisher.clearRemainingSharedMemory(contextGraphId, opts.subGraphName, ctx);
+      } catch (err) {
+        const sharedMemoryClearError = err instanceof Error ? err.message : String(err);
+        clearFailure = { sharedMemoryClearError };
+        this.log.warn(ctx, `Failed to clear remaining SWM after confirmed publish of <${lifecycleUri}>: ${sharedMemoryClearError}`);
+      }
     }
 
-    return { ...result, assertionUri, seal };
+    return { ...result, assertionUri, seal, ...clearFailure };
   }
 }
