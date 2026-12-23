@@ -68,7 +68,10 @@ export interface Rfc64PublicCatalogBootstrapTargetStatusV1 {
   readonly stagedHeadDigest: Digest32V1 | null;
   readonly catalogVersion: string | null;
   readonly inventoryRowCount: string | null;
-  /** Why the last check failed, at `updatedAtMs`. A catalog applied before that stays `applied`. */
+  /**
+   * Why the last check failed, at `updatedAtMs`. A catalog applied before that stays `applied`, and
+   * its head, version and row count stay those of the last check that worked.
+   */
   readonly lastError: string | null;
   readonly updatedAtMs: number | null;
 }
@@ -427,8 +430,8 @@ export class Rfc64CatalogBootstrapOwnerV1 implements Rfc64CatalogWorkloadOwnerV1
       terminalError,
     );
     if (classification.outcome === 'failed' && target.outcome === 'applied') {
-      // A failed check takes nothing back: the head applied before is still in place
-      // (heads are only withdrawn at startup). Keep it, and show the failure next to it.
+      // A failed check takes no head back. The status keeps what the last check that worked found,
+      // as it does between two checks, although a newer head may have been applied since then.
       Object.assign(target, { lastError, updatedAtMs: Date.now() });
       return;
     }
