@@ -9,6 +9,10 @@
  * in one Multicall3 `aggregate3` request per endpoint. Only the transport is
  * shared: which endpoints may speak about an id, and how many of them have to
  * agree on it, is the same rule for both kinds of read and lives here.
+ *
+ * Every shared request also reads the registry counter, so the counter and the
+ * names come from the same block of the same endpoint. That tells a graph
+ * without a name from an id the registry has not given out: both read as zero.
  */
 
 import type { Contract, Interface } from 'ethers';
@@ -22,6 +26,25 @@ import { activeRpcRequestAbortSignal, withRpcRequestTimeout } from './rpc-reques
 
 /** Ids one request carries: about 230 KB out and 160 KB back as JSON. */
 export const CONTEXT_GRAPH_NAME_HASH_IDS_PER_REQUEST = 500;
+
+/**
+ * How much longer a lookup that can also read its names one by one waits for
+ * the check that Multicall3 is there, once it knows the registry counter.
+ */
+export const CONTEXT_GRAPH_NAME_HASH_MULTICALL3_WAIT_MS = 1_000;
+
+/** The answer of `check`, or `undefined` after that wait. The check goes on for the next lookup. */
+export async function answeredSoon<T>(check: Promise<T>): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<undefined>((resolve) => {
+    timer = setTimeout(resolve, CONTEXT_GRAPH_NAME_HASH_MULTICALL3_WAIT_MS, undefined);
+  });
+  try {
+    return await Promise.race([check, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /** Too few endpoints answered for an id: a missing answer, not a contradiction. */
 export class ContextGraphNameHashQuorumError extends Error {
@@ -84,7 +107,7 @@ export interface ContextGraphNameHashBatchReads {
   readonly storageAddress: string;
   readonly storageInterface: Interface;
   readonly endpoints: readonly {
-    /** The registry counter this endpoint reported. It is asked for no id above it. */
+    /** The registry counter this endpoint reported before. It is asked for no id above it. */
     readonly highWater: bigint;
     /** Multicall3, bound to this endpoint alone. */
     readonly multicall3: Contract;
@@ -98,22 +121,18 @@ export interface ContextGraphNameHashBatchReads {
 
 /**
  * Read the names of `ids` in shared requests, in order, as far as that works,
- * and return how many were read. The caller reads the rest one by one. A
- * single id is left to it at once: that costs the same number of requests.
- * Throws the quorum error when more ids are left than may be read that way.
- *
- * `exists` tells whether the answer itself proves that the graph was there: it
- * has a name, or an id above it in the same request has one, and ids are given
- * out in order. Without a name the zero word is also the answer for an id that
- * the registry has not given out.
+ * and return how many were read. The caller reads the rest one by one. Throws
+ * the quorum error when more ids are left than may be read that way. Every id
+ * passed to `onName` is a graph that was there when it was read: `null` means
+ * that it has no name.
  */
 export async function readContextGraphNameHashesTogether(
   reads: ContextGraphNameHashBatchReads,
   ids: readonly bigint[],
-  onName: (contextGraphId: bigint, nameHash: string | null, exists: boolean) => void,
+  onName: (contextGraphId: bigint, nameHash: string | null) => void,
 ): Promise<number> {
   let done = 0;
-  while (ids.length - done > 1) {
+  while (done < ids.length) {
     activeRpcRequestAbortSignal()?.throwIfAborted();
     const run = ids.slice(done, done + CONTEXT_GRAPH_NAME_HASH_IDS_PER_REQUEST);
     let names: readonly (string | null)[];
@@ -125,8 +144,7 @@ export async function readContextGraphNameHashesTogether(
       warnNamesNotReadTogether(error, 'reading them one by one');
       return done;
     }
-    const lastNamed = names.reduce((last, name, index) => name === null ? last : index, -1);
-    run.forEach((id, index) => onName(id, names[index]!, index <= lastNamed));
+    run.forEach((id, index) => onName(id, names[index]!));
     done += run.length;
   }
   return done;
@@ -145,25 +163,36 @@ export function warnNamesNotReadTogether(error: Error, next: string): void {
  * about any id and counts as unavailable, whatever it failed with: some
  * endpoints refuse a large call with the same error code as a revert. A view
  * that fails inside an answered request does speak about its id, and is
- * judged like a failed single read.
+ * judged like a failed single read; a failed counter does so for every id.
+ *
+ * An endpoint speaks only about ids up to the counter in its own answer. It
+ * has said nothing about an id above that, so one that is a block behind does
+ * not contradict the others. When they are too few without it, the registry
+ * may have gone back. That ends the lookup: single reads and the log scan
+ * cannot tell such an id from a graph without a name.
  */
 async function readContextGraphNameHashBatch(
   { storageAddress, storageInterface, endpoints, unavailableProviderCount, timeoutMs }: ContextGraphNameHashBatchReads,
   contextGraphIds: readonly bigint[],
 ): Promise<readonly (string | null)[]> {
+  const call = (view: string, args: readonly bigint[]) =>
+    ({ target: storageAddress, callData: storageInterface.encodeFunctionData(view, args) });
   const answers = await Promise.allSettled(endpoints.map(async ({ highWater, multicall3 }) => {
     const ids = contextGraphIds.filter((id) => id <= highWater);
-    if (ids.length === 0) return new Map<bigint, PromiseSettledResult<string | null>>();
-    const results = await withRpcRequestTimeout(
+    if (ids.length === 0) return undefined;
+    const [counter, ...names] = await withRpcRequestTimeout(
       timeoutMs,
       'resolveContextGraphIdByNameHash current-slot names',
-      () => staticAggregate3(multicall3, ids.map((id) => ({
-        target: storageAddress,
-        callData: storageInterface.encodeFunctionData('getNameHash', [id]),
-      }))),
+      () => staticAggregate3(multicall3, [
+        call('getLatestContextGraphId', []), ...ids.map((id) => call('getNameHash', [id])),
+      ]),
     );
-    return new Map(ids.map((id, index) =>
-      [id, decodeNameHash(storageInterface, id, results[index]!)] as const));
+    return {
+      counter: decodeView(storageInterface, 'getLatestContextGraphId', counter!, (value) => BigInt(value as bigint)),
+      names: new Map(ids.map((id, index) => [id, decodeView(
+        storageInterface, 'getNameHash', names[index]!, (value) => normalizeContextGraphNameHash(value as string),
+      )] as const)),
+    };
   }));
   activeRpcRequestAbortSignal()?.throwIfAborted();
 
@@ -175,45 +204,59 @@ async function readContextGraphNameHashBatch(
   // A missing answer lets the caller read the names another way. A contradiction
   // at any id does not, so every id is looked at before the first is reported.
   let missing: ContextGraphNameHashQuorumError | undefined;
+  let wentBack: Error | undefined;
   const names = contextGraphIds.map((id) => {
     const reads: PromiseSettledResult<string | null>[] = [];
     let unavailable = unavailableProviderCount;
+    let behind = false;
     answers.forEach((answer, index) => {
       if (endpoints[index]!.highWater < id) return;
-      if (answer.status === 'rejected') unavailable += 1;
-      else reads.push(answer.value.get(id)!);
+      if (answer.status === 'rejected') {
+        unavailable += 1;
+        return;
+      }
+      const { counter, names: own } = answer.value!;
+      if (counter.status === 'rejected') {
+        reads.push(counter);
+      } else if (counter.value < id) {
+        unavailable += 1;
+        behind = true;
+      } else {
+        reads.push(own.get(id)!);
+      }
     });
     try {
       return agreedContextGraphNameHash(id, reads, unavailable);
     } catch (error) {
       if (!(error instanceof ContextGraphNameHashQuorumError)) throw error;
+      if (behind) {
+        wentBack ??= new Error(
+          `resolveContextGraphIdByNameHash: the registry went back below current slot ${id.toString()}, `
+          + 'or an RPC backend is behind, and too few of the others answered',
+          { cause: error },
+        );
+      }
       missing ??= failures.length > 0
         ? new ContextGraphNameHashQuorumError(error.message, { cause: failures[0] }) : error;
       return null;
     }
   });
+  if (wentBack !== undefined) throw wentBack;
   if (missing !== undefined) throw missing;
   return names;
 }
 
-function decodeNameHash(
+function decodeView<T>(
   storageInterface: Interface,
-  contextGraphId: bigint,
+  view: string,
   result: { readonly success: boolean; readonly returnData: string },
-): PromiseSettledResult<string | null> {
+  parse: (value: unknown) => T,
+): PromiseSettledResult<T> {
   try {
     if (!result.success) {
-      throw Object.assign(
-        new Error(`getNameHash(${contextGraphId.toString()}) reverted`),
-        { code: 'CALL_EXCEPTION' as const, data: result.returnData },
-      );
+      throw Object.assign(new Error(`${view} reverted`), { code: 'CALL_EXCEPTION' as const, data: result.returnData });
     }
-    return {
-      status: 'fulfilled',
-      value: normalizeContextGraphNameHash(
-        decodeContractResult(storageInterface, 'getNameHash', result.returnData) as string,
-      ),
-    };
+    return { status: 'fulfilled', value: parse(decodeContractResult(storageInterface, view, result.returnData)) };
   } catch (reason) {
     return { status: 'rejected', reason };
   }

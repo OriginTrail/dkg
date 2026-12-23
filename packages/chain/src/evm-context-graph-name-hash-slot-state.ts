@@ -18,7 +18,10 @@ export interface ContextGraphNameHashSlotScope {
 export interface ContextGraphNameHashSlot {
   readonly id: bigint;
   readonly nameHash: string | null;
-  /** The read itself proves that the graph was there; see readContextGraphNameHashesTogether. */
+  /**
+   * The read itself proves that the graph was there. A shared request reads the
+   * registry counter as well; a single read proves it only with a name.
+   */
   readonly exists: boolean;
 }
 
