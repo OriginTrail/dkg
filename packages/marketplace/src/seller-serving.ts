@@ -18,10 +18,17 @@
  */
 import type { MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
 import type { SellerLedger } from './ledger.js';
-import { DEFAULT_PARALLEL_CALLS, Places, shareOf } from './places.js';
+import { DEFAULT_PARALLEL_CALLS, Places, shareOf, type PlaceAsk } from './places.js';
+
+/** What of a service says how many of its calls run at once. */
+interface ServedService {
+  capacity: number | null;
+  connector?: { kind: string };
+}
 
 /** What a call to serve asks of its budget. */
-export interface ServingCall {
+export interface ServingCall extends PlaceAsk {
+  service: ServedService;
   requestDigest: string;
   subscriptionId: string;
   budgetIndex: number;
@@ -30,7 +37,7 @@ export interface ServingCall {
 }
 
 export class ServingCalls {
-  private readonly places = new Places();
+  private readonly places = new Places<ServingCall>(({ service }) => this.parallelCallsFor(service));
 
   /** @param set the setting `marketplace.seller.parallelCalls`, when the operator made it */
   constructor(
@@ -45,18 +52,18 @@ export class ServingCalls {
    * the operator both set how many run and stated how many the service takes. The second alone is not enough: the node
    * UI fills in a number.
    */
-  parallelCallsFor({ capacity, connector }: { capacity: number | null; connector?: { kind: string } }): number {
+  parallelCallsFor({ capacity, connector }: ServedService): number {
     if (connector?.kind === 'llamacpp' && (this.set === undefined || capacity === null)) return 1;
     const most = this.set ?? DEFAULT_PARALLEL_CALLS;
     return capacity === null ? most : Math.min(most, shareOf(capacity));
   }
 
   /**
-   * Run `serve` once the call has one of its budget's `places`, telling it whether the budget covers the most the call
+   * Run `serve` once the call has one of its budget's places, telling it whether the budget covers the most the call
    * may cost. The call then holds that much until `serve` ends, or until the ledger counts its receipt instead.
    */
-  run<R>(call: ServingCall, places: number, serve: (covered: boolean) => Promise<R>): Promise<R> {
-    return this.places.run(`${call.subscriptionId}:${call.budgetIndex}`, { places }, async () => {
+  run<R>(call: ServingCall, serve: (covered: boolean) => Promise<R>): Promise<R> {
+    return this.places.run(`${call.subscriptionId}:${call.budgetIndex}`, call, async () => {
       try {
         return await serve(await this.hold(call));
       } finally {

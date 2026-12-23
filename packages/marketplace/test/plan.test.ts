@@ -2,6 +2,7 @@
 import { describe, expect, it } from 'vitest';
 import { ethers } from 'ethers';
 import {
+  Buyer,
   DEFAULT_PREFUND_LEAD_MINUTES,
   PlanError,
   budgetsOf,
@@ -11,6 +12,7 @@ import {
   planDigestOf,
   planToWire,
   resolveMarketplaceConfig,
+  type BuyerDeps,
   type StandingPlanWire,
 } from '../src/index.js';
 
@@ -50,6 +52,14 @@ describe('the marketplace config', () => {
     for (const parallelCalls of [0, 17, 1.5, -1, Number.NaN, '4' as unknown as number]) {
       expect(() => resolveMarketplaceConfig({ parallelCalls }, [WALLET])).toThrow('marketplace.parallelCalls must be a whole number from 1 to 16');
     }
+  });
+
+  it('is read by a buyer also as it was before there was the setting of calls at once, which then has its default', () => {
+    const config = { enabled: true, buyerWallet: WALLET, prefundLeadSeconds: 7_200, tickSeconds: 300 };
+    const buyerWith = (over: Partial<BuyerDeps['config']>) => new Buyer({ store: { dir: '/nowhere' }, config: { ...config, ...over } } as BuyerDeps).config;
+    expect(buyerWith({})).toEqual({ ...config, parallelCalls: 4 });
+    expect(buyerWith({ parallelCalls: undefined })).toEqual({ ...config, parallelCalls: 4 });
+    expect(buyerWith({ parallelCalls: 2 })).toEqual({ ...config, parallelCalls: 2 });
   });
 });
 

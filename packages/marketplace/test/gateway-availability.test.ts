@@ -1,8 +1,8 @@
-import { SettlementChanged } from '@origintrail-official/dkg-chain';
+import { SettlementChanged, subscriptionIdOf } from '@origintrail-official/dkg-chain';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { catalogView, serviceDetailView, serviceIdOf } from '../src/index.js';
 
-import { MODEL, SERVICE, CHAT, body, createGatewayFixture } from './gateway-fixture.js';
+import { MODEL, NODE, SERVICE, CHAT, body, createGatewayFixture } from './gateway-fixture.js';
 let fixture: Awaited<ReturnType<typeof createGatewayFixture>>;
 beforeEach(async () => { fixture = await createGatewayFixture(); return fixture.close; });
 
@@ -11,19 +11,28 @@ describe('settlement availability', () => {
     await fixture.setUp(700n);
     expect((await fixture.call()).status).toBe(200);
     fixture.laterBy(31);
-    const snapshot = await fixture.chain.settlementSnapshot!();
-    vi.spyOn(fixture.chain, 'settlementSnapshot').mockResolvedValueOnce({
-      ...snapshot,
-      async budgetLeft(...args) {
-        const before = await snapshot.budgetLeft(...args);
-        await fixture.landAll();
-        await fixture.gateway.tick();
-        return before;
-      },
+    const { chain, gateway } = fixture;
+    const id = subscriptionIdOf(NODE.address, (await chain.getEpochTimes()).epoch);
+    expect(gateway.heldValue(id, 0)).toBe(120n);
+    // Every balance read is of a block before the landing, which is confirmed each time: the endpoint asked is behind the
+    // one the tick has it from. None is of a block after it, whose balance would be right with the hold gone.
+    const leftNow = chain.budgetLeft.bind(chain);
+    const budgetLeft = vi.fn(async () => 700n).mockImplementationOnce(async () => {
+      await fixture.landAll();
+      await gateway.tick();
+      return 700n;
     });
+    const verifyCanonical = vi.fn(async () => {});
+    vi.spyOn(chain, 'budgetLeft').mockImplementation(budgetLeft);
+    const snapshot = vi.spyOn(chain, 'settlementSnapshot').mockImplementation(async () =>
+      ({ budgetLeft, budgetUsed: async () => 0n, nonceWord: async () => 0n, verifyCanonical }));
     const send = vi.spyOn(fixture.gatewayDeps, 'send');
     expect(body(await fixture.call())).toMatchObject({ error: { code: 'soft_ceiling' }, left: '545' });
     expect(send).not.toHaveBeenCalled();
+    // The tick let the hold go as the receipt landed, and no read failed or was thrown away.
+    expect([gateway.heldValue(id, 0), await leftNow(id, 0)]).toEqual([0n, 580n]);
+    expect(verifyCanonical).toHaveBeenCalledTimes(snapshot.mock.calls.length);
+    expect(verifyCanonical).toHaveBeenCalled();
   });
 
   it.each([false, true])('checks a top-up after the metadata read (landed=%s)', async landed => {

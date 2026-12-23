@@ -66,7 +66,7 @@ const waitingOf = () => (gateway as unknown as { turns: { waiting: number } }).t
 /** Each call is on disk before it is sent, which takes a while on a slow one. */
 const until = (check: () => void) => vi.waitFor(check, { timeout: 10_000 });
 
-async function setUp(turns?: { parallelCalls: number; waitingPerBudget?: number }): Promise<void> {
+async function setUp(turns?: { parallelCalls: number; waitingPerKey?: number }): Promise<void> {
   const mock = new MockChainAdapter('mock:31337', NODE.address);
   mock.setMockACKSigner(NODE);
   chain = marketplaceChainOf(mock)!;
@@ -174,7 +174,7 @@ describe('the chat route while its budget is busy', () => {
   });
 
   it.each([true, false])('keeps Retry-After and a JSON 429 when busy, stream=%s', async stream => {
-    await setUp({ parallelCalls: 1, waitingPerBudget: 0 });
+    await setUp({ parallelCalls: 1, waitingPerKey: 0 });
     let open!: () => void;
     gate = new Promise<void>((resolve) => { open = resolve; });
     const running = request(CHAT);

@@ -7,6 +7,10 @@
  * or is refused at once where none may wait. One whose client goes away while
  * it waits leaves the queue, so it never takes a place.
  *
+ * How many there are is for one rule to say, given with the places and read
+ * again each time one may be taken (`PlaceRule`). So what it says by then
+ * stands for every call that waits, and no call brings a number of its own.
+ *
  * Where askers are named, as the gateway names its access keys, one asker
  * never holds the last of several places, so it never keeps every other out. A
  * place that comes free goes to the asker with the fewest calls running, first
@@ -27,11 +31,11 @@ export class CallerGone extends Error {
 }
 
 export interface PlaceAsk {
-  /** How many places the name has by now: the newest call's number stands for every call that waits. */
-  places: number;
+  /** What the call is for, where a name has places apart for each: at a seller, the service. */
+  kind?: string;
   /** Who asks. Without one, first come first served. */
   asker?: string;
-  /** The most of them one asker holds: all but one, or the only one, when not given. */
+  /** The most places one asker holds: all but one, or the only one, when not given. */
   share?: number;
   /** `false` for a call that is refused at once when no place is free for it, and does not wait for one. */
   waits?: false;
@@ -39,17 +43,24 @@ export interface PlaceAsk {
   signal?: AbortSignal;
 }
 
-interface Waiter {
-  ask: PlaceAsk;
-  start(): void;
+/**
+ * What a rule says of a call now: how many calls of its kind run at once under its name; `'alone'`, that it runs while
+ * no other call of its name does, of any kind; or `null`, that it goes on at once and takes no place.
+ */
+export type PlacesNow = number | 'alone' | null;
+export type PlaceRule<Ask extends PlaceAsk> = (ask: Ask) => PlacesNow;
+
+/** A call that waits for its place, or has it: what the rule said when it got it. */
+interface Call<Ask> {
+  readonly ask: Ask;
+  places: PlacesNow;
+  go(): void;
 }
 
-interface Named {
-  places: number;
-  running: number;
-  /** asker => its calls running. */
-  byAsker: Map<string, number>;
-  queue: Waiter[];
+interface Named<Ask> {
+  readonly running: Set<Call<Ask>>;
+  /** In the order they came. */
+  readonly waiting: Call<Ask>[];
 }
 
 /** The most of `places` that one of several askers holds: all but one, or the only one. */
@@ -57,115 +68,120 @@ export function shareOf(places: number): number {
   return Math.max(1, places - 1);
 }
 
-export class Places {
-  private readonly names = new Map<string, Named>();
+export class Places<Ask extends PlaceAsk = PlaceAsk> {
+  private readonly names = new Map<string, Named<Ask>>();
 
   /** @param full the error a call that does not wait is refused with */
-  constructor(private readonly full: () => Error = () => new Error('no place is free')) {}
+  constructor(private readonly rule: PlaceRule<Ask>, private readonly full: () => Error = () => new Error('no place is free')) {}
 
   /** Calls with a place, over every name. */
   get running(): number {
-    return this.sum((n) => n.running);
+    return this.sum((n) => n.running.size);
   }
 
   /** Calls waiting for a place, over every name. */
   get waiting(): number {
-    return this.sum((n) => n.queue.length);
+    return this.sum((n) => n.waiting.length);
   }
 
-  /** Run `fn` with a place under `name`. */
-  async run<R>(name: string, ask: PlaceAsk, fn: () => Promise<R>): Promise<R> {
-    await this.take(name, ask);
+  /** Run `fn` with a place under `name`, telling it what the rule said as it got it: `null` for a call that needed none. */
+  async run<R>(name: string, ask: Ask, fn: (places: PlacesNow) => Promise<R>): Promise<R> {
+    const call = await this.take(name, ask);
     try {
-      return await fn();
+      return await fn(call.places);
     } finally {
-      this.leave(name, ask);
+      this.leave(name, call);
     }
   }
 
-  /** Take a place now, or wait for one. */
-  private async take(name: string, ask: PlaceAsk): Promise<void> {
-    if (ask.signal?.aborted) throw new CallerGone();
-    const named = this.names.get(name) ?? { places: 0, running: 0, byAsker: new Map(), queue: [] };
+  /** Take a place: now, or once one comes free for the call. It leaves the queue when its signal aborts first. */
+  private take(name: string, ask: Ask): Promise<Call<Ask>> {
+    if (ask.signal?.aborted) return Promise.reject(new CallerGone());
+    const named: Named<Ask> = this.names.get(name) ?? { running: new Set(), waiting: [] };
     this.names.set(name, named);
-    named.places = ask.places;
-    // Places there are more of than before go to the calls that wait. Any free after that is one none of them may take.
-    fill(named);
-    if (mayRun(named, ask)) {
-      begin(named, ask);
-      return;
-    }
-    if (ask.waits === false) throw this.full();
-    await this.placeOf(named, ask);
-  }
-
-  /** Wait in the queue until a place comes free for the call, or leave it when its signal aborts first. */
-  private placeOf(named: Named, ask: PlaceAsk): Promise<void> {
-    return new Promise<void>((resolve, reject) => {
-      const waiter: Waiter = {
+    return new Promise((resolve, reject) => {
+      const call: Call<Ask> = {
         ask,
-        start: () => {
-          ask.signal?.removeEventListener('abort', leave);
-          resolve();
+        places: null,
+        go: () => {
+          ask.signal?.removeEventListener('abort', gone);
+          resolve(call);
         },
       };
-      const leave = () => {
-        const at = named.queue.indexOf(waiter);
-        // Already given a place: the call runs, and checks its client itself.
-        if (at < 0) return;
-        named.queue.splice(at, 1);
-        reject(new CallerGone());
+      // With its place already, a call runs, and checks its client itself.
+      const gone = () => {
+        if (this.withdraw(name, named, call)) reject(new CallerGone());
       };
-      ask.signal?.addEventListener('abort', leave, { once: true });
-      named.queue.push(waiter);
+      ask.signal?.addEventListener('abort', gone, { once: true });
+      // In line behind the calls that came before it, which take any place the rule has for them by now.
+      named.waiting.push(call);
+      this.fill(name, named);
+      if (ask.waits === false && this.withdraw(name, named, call)) reject(this.full());
     });
   }
 
-  /** Give a place back, and to each call waiting that may take one its place. */
-  private leave(name: string, ask: PlaceAsk): void {
-    const named = this.names.get(name)!;
-    named.running--;
-    if (ask.asker !== undefined) {
-      const left = named.byAsker.get(ask.asker)! - 1;
-      if (left > 0) named.byAsker.set(ask.asker, left);
-      else named.byAsker.delete(ask.asker);
-    }
-    fill(named);
-    if (named.running === 0 && named.queue.length === 0) this.names.delete(name);
+  /** Take a call that waits out of the line, `false` when it does not: those behind it may have waited for it alone. */
+  private withdraw(name: string, named: Named<Ask>, call: Call<Ask>): boolean {
+    const at = named.waiting.indexOf(call);
+    if (at < 0) return false;
+    named.waiting.splice(at, 1);
+    this.fill(name, named);
+    return true;
   }
 
-  private sum(of: (named: Named) => number): number {
+  /** Give a call's place back. */
+  private leave(name: string, call: Call<Ask>): void {
+    const named = this.names.get(name);
+    if (named?.running.delete(call)) this.fill(name, named);
+  }
+
+  /** Let every call that waits go which may, one after the other. */
+  private fill(name: string, named: Named<Ask>): void {
+    for (let next = this.next(named); next; next = this.next(named)) {
+      const { call, places } = next;
+      named.waiting.splice(named.waiting.indexOf(call), 1);
+      call.places = places;
+      if (places !== null) named.running.add(call);
+      call.go();
+    }
+    if (named.running.size === 0 && named.waiting.length === 0) this.names.delete(name);
+  }
+
+  /**
+   * The call waiting that goes next, if any may, and what the rule says of it: one that takes no place, else the one
+   * whose asker has the fewest running, and that came first of those. None goes before one that came earlier and is to
+   * run alone: calls that keep coming would keep it waiting. With nothing running, the first in line always may.
+   */
+  private next({ running, waiting }: Named<Ask>): { call: Call<Ask>; places: PlacesNow } | undefined {
+    const asked = waiting.map((call) => ({ call, places: this.rule(call.ask) }));
+    const passing = asked.find(({ places }) => places === null);
+    if (passing) return passing;
+    let next: { call: Call<Ask>; places: PlacesNow; own: number } | undefined;
+    for (const { call, places } of asked) {
+      const own = ownOf(running, call.ask);
+      if (mayRun(running, call.ask, places) && (!next || own < next.own)) next = { call, places, own };
+      if (places === 'alone') break;
+    }
+    return next;
+  }
+
+  private sum(of: (named: Named<Ask>) => number): number {
     let n = 0;
     for (const named of this.names.values()) n += of(named);
     return n;
   }
 }
 
-const runningOf = (named: Named, asker: string | undefined): number => (asker === undefined ? 0 : named.byAsker.get(asker) ?? 0);
+const alike = <Ask extends PlaceAsk>(running: ReadonlySet<Call<Ask>>, ask: Ask) => [...running].filter((other) => other.ask.kind === ask.kind);
 
-function mayRun(named: Named, { asker, share }: PlaceAsk): boolean {
-  return named.running < named.places && (asker === undefined || runningOf(named, asker) < (share ?? shareOf(named.places)));
+/** How many of the calls running, of the kind asked for, are the asker's: none without a name. */
+function ownOf<Ask extends PlaceAsk>(running: ReadonlySet<Call<Ask>>, ask: Ask): number {
+  return ask.asker === undefined ? 0 : alike(running, ask).filter((other) => other.ask.asker === ask.asker).length;
 }
 
-function begin(named: Named, ask: PlaceAsk): void {
-  named.running++;
-  if (ask.asker !== undefined) named.byAsker.set(ask.asker, runningOf(named, ask.asker) + 1);
-}
-
-/** Give the places that are free to the calls waiting that may take them. */
-function fill(named: Named): void {
-  for (let next = nextOf(named); next; next = nextOf(named)) {
-    named.queue.splice(named.queue.indexOf(next), 1);
-    begin(named, next.ask);
-    next.start();
-  }
-}
-
-/** The call waiting that takes the place that came free: its asker has the fewest running, and it came first of those. */
-function nextOf(named: Named): Waiter | undefined {
-  let next: Waiter | undefined;
-  for (const w of named.queue) {
-    if (mayRun(named, w.ask) && (!next || runningOf(named, w.ask.asker) < runningOf(named, next.ask.asker))) next = w;
-  }
-  return next;
+/** Whether a call may take one of its `places` beside those that run. */
+function mayRun<Ask extends PlaceAsk>(running: ReadonlySet<Call<Ask>>, ask: Ask, places: PlacesNow): boolean {
+  if (places === null) return true;
+  if (places === 'alone' || [...running].some((other) => other.places === 'alone')) return running.size === 0;
+  return alike(running, ask).length < places && (ask.asker === undefined || ownOf(running, ask) < (ask.share ?? shareOf(places)));
 }

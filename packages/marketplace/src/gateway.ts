@@ -187,7 +187,10 @@ export interface ServedForCaller {
   receipt: QueryInferenceReceipt;
   usage?: ServeUsage;
   seller: bigint;
-  /** What the budget had left when the call was let in, less what this node's calls before it could cost, and what it cost. */
+  /**
+   * What the budget has left as the answer goes back: its balance as read when the call was let in, less what this
+   * node's calls on it cost, each not answered by then at the most it may.
+   */
   budgetLeft: bigint;
 }
 
@@ -242,10 +245,12 @@ export class Gateway {
 
   constructor(private readonly deps: GatewayDeps) {
     this.ledger = deps.keys.ledger;
-    this.turns = new Turns(deps.turns);
+    // One router for both: the seller a call is given, and how many run there.
+    const { router } = deps;
+    this.turns = new Turns(deps.turns, ({ route, serviceId, epoch, needs }) => router.placesAt(route, serviceId, epoch, needs));
     this.clock = deps.clock ?? Date.now;
     this.admission = new Admission({
-      chain: deps.chain, ledger: this.ledger, keys: deps.keys, router: deps.router, turns: this.turns, clock: this.clock,
+      chain: deps.chain, ledger: this.ledger, keys: deps.keys, router, turns: this.turns, clock: this.clock,
       sessionKeyOf: (subscriptionId, onChain) => this.sessionKeyOf(subscriptionId, onChain), domainOf: () => this.domainOf(),
     });
     this.looked = new Promise((resolve) => { this.seenLanded = resolve; });
@@ -498,7 +503,7 @@ export class Gateway {
   }
 
   /** Send a call let in and keep what comes back: its receipt, checked, or the call at its most value. */
-  private async sendAndKeep<Output>(c: BudgetCall<Output>, { route, domain, request, message, kept, available }: AdmittedCall): Promise<PaidAnswer<Output>> {
+  private async sendAndKeep<Output>(c: BudgetCall<Output>, { route, domain, request, message, kept, leftNow }: AdmittedCall): Promise<PaidAnswer<Output>> {
     const router = this.deps.router;
     const started = Date.now();
     let answer: ShapedResponse<unknown>;
@@ -535,7 +540,8 @@ export class Gateway {
       ...kept, receipt: receiptToWire(receipt), receiptSignature: answer.receiptSignature,
       receiptDigest: hashQueryInferenceReceipt(domain, receipt), state: 'held',
     }, c.times.now);
-    const left = available - receipt.valueWei;
+    // The ledger counts this call at what it cost by now, and every call let in or answered beside it.
+    const left = leftNow();
     const served: ServedForCaller = {
       callId: kept.callId, receipt, seller: route.seller, budgetLeft: left > 0n ? left : 0n, ...(answer.usage ? { usage: answer.usage } : {}),
     };

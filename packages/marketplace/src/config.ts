@@ -245,7 +245,8 @@ export interface ResolvedMarketplaceConfig {
   buyerWallet: string;
   prefundLeadSeconds: number;
   tickSeconds: number;
-  parallelCalls: number;
+  /** `DEFAULT_PARALLEL_CALLS` when absent, as in a configuration made before there was the setting. */
+  parallelCalls?: number;
 }
 
 export const DEFAULT_PREFUND_LEAD_MINUTES = 120;
@@ -259,7 +260,7 @@ export const DEFAULT_TICK_SECONDS = 300;
 export function resolveMarketplaceConfig(
   config: MarketplaceConfig | undefined,
   operationalWallets: readonly string[],
-): ResolvedMarketplaceConfig {
+): Required<ResolvedMarketplaceConfig> {
   const primary = operationalWallets[0];
   const buyer = config?.buyerWallet ?? primary;
   if (buyer === undefined || !ethers.isAddress(buyer)) {

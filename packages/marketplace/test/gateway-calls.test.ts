@@ -178,7 +178,7 @@ const until = (check: () => void) => vi.waitFor(check, { timeout: 10_000 });
 
 describe('calls waiting for their turn', () => {
   it("refuse a call at once when its budget's queue is full, and run the rest in turn", async () => {
-    await setUp({ turns: { parallelCalls: 1, waitingPerBudget: 2 } });
+    await setUp({ turns: { parallelCalls: 1, waitingPerKey: 2 } });
     const other = await anotherCaller();
     const open = holdSends();
     const running = call();

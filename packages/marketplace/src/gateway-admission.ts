@@ -6,7 +6,8 @@
  *   1. the seller the router picks for it, whose price says the most it may
  *      cost;
  *   2. that much of its key's budget, in the key's line;
- *   3. a place on its budget, and one at the seller (gateway-turns.ts);
+ *   3. a place on its budget, and one at the seller, as many as its quote says
+ *      by then (gateway-turns.ts);
  *   4. its budget's line, where one call at a time reads what the budget has
  *      left, under the soft ceiling and beside every call let in before it, is
  *      signed, and is written to the ledger. That record is its reservation of
@@ -18,7 +19,7 @@
  * A key short of money waits in its own line and has no place yet, so it is in
  * no other key's way. A call whose seller went out, or quoted something else,
  * while it waited starts again with another, before anything is signed
- * (`Router.stands`).
+ * (`Router.placesAt`).
  *
  * Nothing waits for a call at an earlier step than its own, so no two calls
  * wait for each other: each waits for calls further on, and those sent end
@@ -41,9 +42,9 @@ import { epochEnding, fail, type PaidAnswer, type Refusal } from './gateway-answ
 import { SOFT_CEILING_PERCENT, type OpenReceipt } from './gateway-book.js';
 import { Room } from './gateway-room.js';
 import { availableAtSettlement, type BudgetAtSettlement } from './gateway-settlement.js';
-import type { Turns } from './gateway-turns.js';
+import type { SellerAsk, Turns } from './gateway-turns.js';
 import type { AccessKeys } from './keys.js';
-import { CallerGone } from './places.js';
+import { CallerGone, type PlacesNow } from './places.js';
 import type { Route, Router } from './router.js';
 import { amount } from './views.js';
 import { PEER_LIMITS, encodeMessage, requestToWire } from './wire.js';
@@ -86,8 +87,8 @@ export interface AdmittedCall {
   message: Uint8Array;
   /** Its record, which what comes back takes the place of. */
   kept: OpenReceipt;
-  /** What its budget had left when it was let in, less what the calls let in before it may still cost. */
-  available: bigint;
+  /** What its budget has left by the time it is asked, less what the calls let in so far may still cost. */
+  leftNow(): bigint;
 }
 
 export interface AdmissionDeps {
@@ -146,38 +147,38 @@ export class Admission {
     // The reservation goes unless the call is sent: a sent call settles it, or keeps it while its cost is not known.
     let sent = false;
     try {
-      return await turns.onBudget(budgetOf(c), c, async () => {
-        // Looked at after every wait. Here too: how many places a seller has is what the newest call for it says.
-        if (!this.stands(c, route)) return null;
-        return turns.atSeller(route, c.subscriptionId, c.serviceId, c, async () => {
-          if (!this.stands(c, route)) return null;
-          const admitted = await this.room.alone(budgetOf(c), c.signal, () => this.admit(c, route, maxValueWei));
-          if (!admitted || 'status' in admitted) return admitted;
-          sent = true;
-          try {
-            return await send(admitted.call);
-          } finally {
-            admitted.ends();
-          }
-        });
-      });
+      return await turns.onBudget(budgetOf(c), c, () => turns.atSeller(this.askOf(c, route), async (places) => {
+        // Its route no longer stood when its turn came: it has no place there.
+        if (places === null) return null;
+        const admitted = await this.room.alone(budgetOf(c), c.signal, () => this.admit(c, route, places, maxValueWei));
+        if (!admitted || 'status' in admitted) return admitted;
+        sent = true;
+        try {
+          return await send(admitted.call);
+        } finally {
+          admitted.ends();
+        }
+      }));
     } finally {
       if (!sent) keys.release(c.keyId, maxValueWei);
       keyEnds();
     }
   }
 
-  /** A call at the head of its budget's line, from the ceiling to its record: `null` when it needs another route. */
-  private async admit<Output>(c: BudgetCall<Output>, route: Route, maxValueWei: bigint): Promise<{ call: AdmittedCall; ends: () => void } | Refusal | null> {
+  /**
+   * A call at the head of its budget's line, from the ceiling to its record: `null` when it needs another route.
+   * `places` is what its seller's quote said as the call got its place there.
+   */
+  private async admit<Output>(c: BudgetCall<Output>, route: Route, places: PlacesNow, maxValueWei: bigint): Promise<{ call: AdmittedCall; ends: () => void } | Refusal | null> {
     const { ledger } = this.deps;
-    let available = 0n;
+    let leftNow = () => 0n;
     let left = 0n;
     const fits = await this.room.has(budgetOf(c), c.signal, async () => {
       // No call is added while this one is in line. A call settled during the read counts there at its most value, so
       // what fits by that read fits.
       const read = await availableAtSettlement(this.deps.chain, ledger, c.times.epoch, c.subscriptionId, [{ index: c.budgetIndex, value: c.budget.value }],
         ([budget]) => underCeiling(budget!) >= maxValueWei);
-      ({ available } = read[0]!);
+      leftNow = read[0]!.availableNow;
       left = underCeiling(read[0]!);
       return maxValueWei - left;
     });
@@ -186,7 +187,9 @@ export class Admission {
         serviceId: c.serviceId, ...amount('left', left > 0n ? left : 0n), fork: { topUp: true, nextEpochAt: c.times.endsAt },
       });
     }
-    if (!this.stands(c, route)) return null;
+    // It waited here too. Its route must stand still, and its seller run as many calls as when it got its place: one let
+    // in beside others must not go to a seller that by now takes one at a time.
+    if (this.deps.turns.placesAt(this.askOf(c, route)) !== places) return null;
     const sessionKey = await this.deps.sessionKeyOf(c.subscriptionId, c.subscription.sessionKey);
     if (!sessionKey) return fail(500, 'session_key_missing', "this node does not hold the subscription's session key");
     const domain = await this.deps.domainOf();
@@ -220,7 +223,7 @@ export class Admission {
     const ends = this.room.hold(budgetOf(c), maxValueWei);
     this.sent.add(callId);
     return {
-      call: { route, domain, request, message, kept, available },
+      call: { route, domain, request, message, kept, leftNow },
       ends: () => {
         this.sent.delete(callId);
         ends();
@@ -228,8 +231,8 @@ export class Admission {
     };
   }
 
-  private stands(c: BudgetCall<unknown>, route: Route): boolean {
-    return this.deps.router.stands(route, c.serviceId, c.times.epoch, c.shape.needs);
+  private askOf(c: BudgetCall<unknown>, route: Route): SellerAsk {
+    return { route, subscriptionId: c.subscriptionId, serviceId: c.serviceId, epoch: c.times.epoch, needs: c.shape.needs, keyId: c.keyId, signal: c.signal };
   }
 }
 

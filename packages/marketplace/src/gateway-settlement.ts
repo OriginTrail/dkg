@@ -86,6 +86,8 @@ export interface BudgetAtSettlement {
   funded: bigint;
   available: bigint;
   covered: bigint;
+  /** `available` by the time it is asked: each call added or settled since the read counts at what it may cost by then. */
+  availableNow(): bigint;
 }
 
 /** How often balances are read, at most, for a read during which no call was added or settled. */
@@ -107,7 +109,8 @@ export async function availableAtSettlement(
     const read = (await readBalances(chain, id, items)).map(({ index, value: bound, view, left, credit, funded }) => {
       const pending = view.total - credit;
       const covered = (left < bound ? left : bound) - pending;
-      return { index, covered, funded, available: left - pending };
+      const available = left - pending;
+      return { index, covered, funded, available, availableNow: () => available - view.since() };
     });
     if (snapshot.current() || reads === READS || enough(read)) return read;
   }

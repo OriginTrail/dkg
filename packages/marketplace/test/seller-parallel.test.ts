@@ -190,14 +190,16 @@ describe('calls of one subscription at once', () => {
   });
 
   it('are refused, not served, once their buyer would have stopped waiting by the time they are answered', async () => {
-    // It runs fewer than the quote these calls came under said, and a backend may take a minute of the two a buyer waits.
+    // It runs fewer than the quote these calls came under said. Of the two minutes a buyer waits, a backend may take one,
+    // and the receipt five seconds more.
     await sellWith({ parallelCalls: 1 });
     const id = await fund(10n ** 6n);
     const calls = [0n, 1n, 2n].map((nonce) => serve(requestFor(id, { nonce })));
     await until(() => running.length === 1 && waiting() === 2);
-    clock += 59_000;
+    clock += 54_000;
     running[0]!.end();
-    // The second still fits. The third gets its place two seconds later, and its request has eight minutes left.
+    // The second still fits. The third gets its place two seconds later: its backend would end in time, but its buyer would
+    // have left before the receipt was stored, and pay for no answer. Its request itself has nine minutes left.
     await until(() => running.length === 1 && waiting() === 1);
     clock += 2_000;
     running[0]!.end();

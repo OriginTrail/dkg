@@ -106,24 +106,53 @@ export async function settlementReader(hubAddress: string, read: Read, reference
   };
 }
 
+/** A read this kind of reference could not give: no endpoint takes it, or knows its block. Another kind may. */
+class SettlementUnreadable extends Error {}
+
+/** A view whose every failure says what failed: the endpoints, the anchor, or this kind of reference. */
+async function openView(open: () => Promise<SettlementView>): Promise<SettlementView> {
+  const classified = <A extends unknown[], R>(read: (...args: A) => Promise<R>) => async (...args: A): Promise<R> => {
+    try {
+      return await read(...args);
+    } catch (error) {
+      if (isChainRpcTransportError(error) || error instanceof SettlementChanged) throw error;
+      throw new SettlementUnreadable('Settlement read failed at this reference', { cause: error });
+    }
+  };
+  const view = await classified(open)();
+  return {
+    budgetLeft: classified((...args) => view.budgetLeft(...args)),
+    budgetUsed: classified((...args) => view.budgetUsed(...args)),
+    nonceWord: classified((...args) => view.nonceWord(...args)),
+    verifyCanonical: async () => {
+      try {
+        await view.verifyCanonical();
+      } catch (error) {
+        if (isChainRpcTransportError(error) || error instanceof SettlementChanged) throw error;
+        throw new SettlementChanged('Could not confirm settlement block');
+      }
+    },
+  };
+}
+
 /** Each attempt owns its reader and validates the anchor after the final read.
- * Only unavailable snapshot support can downgrade to a live observation. */
+ * Only the reader's failures select another read: a reference it cannot read at,
+ * an anchor that changed, or a transport failure. An observer's own error ends the
+ * read. Only unavailable snapshot support can downgrade to a live observation. */
 export async function readAtSettlement<T>(chain: MarketplaceChainAdapter,
   observe: (read: SettlementRead) => Promise<T>): Promise<T> {
   let failure: unknown;
   if (chain.settlementSnapshot) {
     for (const reference of ['hash', 'number'] as const) {
       try {
-        const reader = await chain.settlementSnapshot(reference);
+        const reader = await openView(() => chain.settlementSnapshot!(reference));
         const result = await observe({ reader, evidence: reference === 'hash' ? 'anchored' : 'rechecked' });
-        try { await reader.verifyCanonical(); }
-        catch (error) {
-          if (isChainRpcTransportError(error) || error instanceof SettlementChanged) throw error;
-          throw new SettlementChanged('Could not confirm settlement block');
-        }
+        await reader.verifyCanonical();
         return result;
       } catch (error) {
-        if (error instanceof SettlementChanged || isChainRpcTransportError(error)) failure = error;
+        if (error instanceof SettlementUnreadable) continue;
+        if (!(error instanceof SettlementChanged) && !isChainRpcTransportError(error)) throw error;
+        failure = error;
       }
     }
   }

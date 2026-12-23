@@ -4,7 +4,9 @@ import { expect, it, vi } from 'vitest';
 import { loadAbi } from '../src/evm-adapter-abi.js';
 import { makeClient } from './rpc-failover-test-helpers.js';
 import { EVMChainAdapter } from '../src/evm-adapter.js';
-import { liveSettlementBalances, settlementReader } from '../src/marketplace-settlement-reader.js';
+import { ChainRpcTransportError } from '../src/chain-rpc-transport-error.js';
+import { liveSettlementBalances, readAtSettlement, settlementReader } from '../src/marketplace-settlement-reader.js';
+import { SettlementChanged, type MarketplaceChainAdapter, type SettlementRead, type SettlementView } from '../src/marketplace.js';
 
 it.each(['hash', 'number'] as const)('rejects a fork change with a %s reader', async mode => {
   const addrs = ['11', '22', '33'].map(hex => '0x' + hex.repeat(20));
@@ -112,4 +114,73 @@ it.each(['hash', 'number'] as const)('uses the production adapter and fails over
     await expect(view.budgetLeft(id, 0)).rejects.toThrow(/No endpoint|block changed/);
     await expect(view.verifyCanonical()).rejects.toThrow('Settlement block changed');
   } finally { adapter.destroy(); }
+});
+
+/** A view that reads as it should, but for what `over` says. */
+const viewOf = (over: Partial<SettlementView> = {}): SettlementView => ({
+  budgetLeft: async () => 120n, budgetUsed: async () => 30n, nonceWord: async () => 7n, verifyCanonical: async () => {}, ...over,
+});
+
+/** A chain that opens these views, by hash and then by number, and what an observer that reads a budget and a nonce word saw. */
+function chainWith(byHash: () => Promise<SettlementView>, byNumber = async () => viewOf({ budgetLeft: async () => 110n }), balances = true) {
+  const settlementSnapshot = vi.fn((reference?: 'hash' | 'number') => (reference === 'number' ? byNumber() : byHash()));
+  const live = { budgetLeft: vi.fn(async () => 100n), budgetUsed: async () => 50n };
+  const chain = { settlementSnapshot, ...live, ...(balances ? { settlementBalances: async () => live } : {}) } as unknown as MarketplaceChainAdapter;
+  const seen: string[] = [];
+  const observe = async ({ evidence, reader }: SettlementRead) => {
+    seen.push(evidence);
+    if ('nonceWord' in reader) await reader.nonceWord('0x', 1n, 0n);
+    await reader.budgetUsed('0x', 0);
+    return reader.budgetLeft('0x', 0);
+  };
+  return { chain, settlementSnapshot, live, seen, observe };
+}
+
+const unsupported = async () => { throw new Error('unknown block'); };
+const down = new ChainRpcTransportError('RPC_TIMEOUT', 'no answer');
+
+it.each([
+  ['it cannot be opened', unsupported, ['rechecked']],
+  ['the balance cannot be read', async () => viewOf({ budgetLeft: unsupported }), ['anchored', 'rechecked']],
+  ['what was used cannot be read', async () => viewOf({ budgetUsed: unsupported }), ['anchored', 'rechecked']],
+  ['a nonce word cannot be read', async () => viewOf({ nonceWord: unsupported }), ['anchored', 'rechecked']],
+  ['its block changed', async () => viewOf({ budgetLeft: async () => { throw new SettlementChanged('fork'); } }), ['anchored', 'rechecked']],
+  ['its block cannot be confirmed', async () => viewOf({ verifyCanonical: unsupported }), ['anchored', 'rechecked']],
+  ['the endpoints fail', async () => viewOf({ verifyCanonical: async () => { throw down; } }), ['anchored', 'rechecked']],
+])('reads by number once a read by hash fails, as %s', async (_what, byHash, evidence) => {
+  const { chain, observe, seen, live } = chainWith(byHash);
+  expect(await readAtSettlement(chain, observe)).toBe(110n);
+  expect(seen).toEqual(evidence);
+  expect(live.budgetLeft).not.toHaveBeenCalled();
+});
+
+it.each([true, false])('reads live only where neither kind of reference can be read, from the balances the settlement is bound to (given=%s)', async (balances) => {
+  const { chain, observe, seen } = chainWith(unsupported, async () => viewOf({ budgetUsed: unsupported }), balances);
+  expect(await readAtSettlement(chain, observe)).toBe(100n);
+  expect(seen).toEqual(['rechecked', 'live']);
+});
+
+it.each([
+  ['a changed block', async () => { throw new SettlementChanged('fork'); }, 'fork'],
+  ['endpoints that fail', async () => { throw down; }, 'no answer'],
+])('is refused after %s, not read live', async (_what, fails, message) => {
+  // Whether the read by number fails the same way, or cannot be read at all.
+  for (const byNumber of [fails, unsupported]) {
+    const { chain, observe, live } = chainWith(async () => viewOf({ budgetLeft: fails }), async () => viewOf({ budgetLeft: byNumber }));
+    await expect(readAtSettlement(chain, observe)).rejects.toThrow(message);
+    expect(live.budgetLeft).not.toHaveBeenCalled();
+  }
+});
+
+it("ends with an observer's own error, which selects no other read", async () => {
+  const { chain, settlementSnapshot, live } = chainWith(async () => viewOf());
+  const wrong = new TypeError('cannot read what the view answered');
+  const observe = vi.fn(async ({ reader }: SettlementRead) => {
+    await reader.budgetLeft('0x', 0);
+    throw wrong;
+  });
+  await expect(readAtSettlement(chain, observe)).rejects.toBe(wrong);
+  expect(observe).toHaveBeenCalledOnce();
+  expect(settlementSnapshot.mock.calls).toEqual([['hash']]);
+  expect(live.budgetLeft).not.toHaveBeenCalled();
 });

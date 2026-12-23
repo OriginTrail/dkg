@@ -23,12 +23,12 @@ interface Held {
 }
 
 export class Room {
-  private readonly lines = new Places();
+  private readonly lines = new Places(() => 1);
   private readonly names = new Map<string, Held>();
 
   /** Run `fn` once every call before it in `name`'s line is done with its own: whatever it looks at, only calls that end change. */
   alone<R>(name: string, signal: AbortSignal | undefined, fn: () => Promise<R>): Promise<R> {
-    return this.lines.run(name, { places: 1, signal }, fn);
+    return this.lines.run(name, { signal }, fn);
   }
 
   /**

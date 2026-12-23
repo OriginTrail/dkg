@@ -112,8 +112,10 @@ export class CallBook {
 
   snapshot(epoch: number, budgets: string[]) {
     const captured = budgets.map(key => this.account(key));
-    const views = captured.map(({ total, calls }) => ({
+    const views = captured.map(({ total, calls }, i) => ({
       total,
+      /** What the budget's calls may cost now over `total`: those added since, and those settled since at what they cost. */
+      since: () => this.account(budgets[i]!).total - total,
       charges: [...calls.values()].filter(call => call.epoch === epoch)
         .map(call => ({ call, value: exposureOf(call), released: !this.unlanded.has(call.callId) })),
     }));
