@@ -685,6 +685,19 @@ throughput, write latency percentiles, per-node `store.nq`/snapshot/log/process
 samples, and appended daemon-log counters. A Markdown summary is written to
 `<output>.analysis.md` by default, or to `--analysis-output <path>`.
 
+## MCP integration registry entries
+
+For an MCP entry, `install.supportedClients` lists clients for manual setup.
+Use `cursor`, `claude-desktop` or `claude-code` when the server supports them.
+The CLI renders an `mcpServers` block and suggests config locations for the
+declared desktop clients. It leaves existing client files unchanged.
+
+The schema value `dkg-node` is intent only. The daemon does not register
+or run a server from this field. For an entry listing only `dkg-node`,
+confirm client compatibility with its author, then merge the server entry
+into Cursor or Claude Desktop manually. In this case the CLI keeps the
+local token out of the example. Only supply a token to a server you trust.
+
 ## MCP client config updates
 
 `dkg mcp setup` and `dkg mcp uninstall` preserve existing config permissions,

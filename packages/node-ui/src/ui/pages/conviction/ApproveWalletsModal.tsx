@@ -6,8 +6,8 @@ import {
   describePcaError,
 } from '../../api.js';
 import { usePinnedOwnerActionSubmitter, useResolvingOwnerActionSubmitter, resolveSignerKindForAccount } from '../../pca/ownerActions.js';
-import { usePcaOwnerAccess } from '../../pca/usePcaOwnerAccess.js';
-import { mayTargetWritePromptWallet, resolvePrimaryWalletState } from '../../pca/ownerAccess.js';
+import { usePcaOwnerWritePlan } from '../../pca/usePcaOwnerAccess.js';
+import { resolvePrimaryWalletState } from '../../pca/ownerAccess.js';
 import { resolveWalletBinding, planSelfCoverage, signableOwnersFor } from '../../pca/walletBinding.js';
 import {
   approveBatchReducer,
@@ -96,7 +96,9 @@ export function ApproveWalletsModal({
   // (⇒ mode 'unknown') routes the resolved submitter through the re-fetching path (which self-heals
   // to daemon once wallets[0] is readable).
   const primaryWalletState = resolvePrimaryWalletState(wb, wbError);
-  const access = usePcaOwnerAccess({ owner: snapshot?.owner, primaryWallet: ownerWallet, primaryWalletState });
+  const { access, mayPromptWallet: targetWalletManaged } = usePcaOwnerWritePlan({
+    owner: snapshot?.owner, walletRead: primaryWalletState,
+  });
   // Item 3 (#1375) — resolve THIS account's owner submitter ONCE from `access`, so the batch's
   // registerAgent (ALWAYS on the TARGET) submits directly with no per-write owner/wallet re-fetch.
   // The wallet branch keeps its per-prompt loadContext / assertStillConnected liveness guards.
@@ -180,12 +182,11 @@ export function ApproveWalletsModal({
   const addresses = mode === 'self' ? selfSelected : parsed.valid;
   const overCap = addresses.length > cap;
   // R4 (#1468) + #1469 — arm the batch's device-progress + cancel/dismiss lock whenever the TARGET
-  // write could open a browser-wallet signature. `mayTargetWritePromptWallet` is the pure signing-
+  // write could open a browser-wallet signature. `resolveOwnerWritePlan` is the pure signing-
   // plan helper OVER the owner-access model: the loaded wallet-owned case AND the load window
   // (mode 'unknown' with a connected wallet whose address is — or may turn out to be — the owner).
   // runApproveBatch sets `walletBatchSigning`/deviceTotal BEFORE the in-flight wallet action, so a
   // wallet-signed approve never runs under the daemon (no-prompt, freely-dismissable) contract.
-  const targetWalletManaged = mayTargetWritePromptWallet(access, snapshot?.owner, connectedWallet);
   const signableOwners = signableOwnersFor(ownerWallet, connectedWallet);
 
   const run = async () => {

@@ -89,7 +89,7 @@
 
 ## Active Now
 
-* [DKG V10 Bounty Program](active-now/dkg-v10-bounty.md)
+* [DKG V10 Bounty Program (closed)](active-now/dkg-v10-bounty.md)
 * [Staking & Migration (V8 → V10)](active-now/staking-migration.md)
 
 ## General

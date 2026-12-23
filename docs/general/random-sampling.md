@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: concept
+description: "Learn how Random Sampling checks that DKG Core Nodes still store the knowledge they host, and how those checks decide network rewards."
 ---
 
 # Random Sampling
