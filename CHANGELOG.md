@@ -17,6 +17,13 @@ All notable changes to the DKG V10 node are documented here. The format is based
   `sideEffects`. Neither applies to a package's own `src/` or `contracts/`.
   The command also names the folders with source files that it leaves out
   because of their `package.json`, unless a selector excludes them. (#4356)
+- A published asset whose next version is sealed and staged, but not
+  published yet, no longer keeps the VM reconcile of its context graph from
+  finishing. The node compared only the staged version with the chain, took
+  the asset for missing and kept asking its peers for it. After each
+  restart it also checked all later assets of the graph again. Now the
+  confirmed copy settles the asset if its content and its version are those
+  the chain records. The staged version stays as it is.
 
 ## [10.2.3] - 2026-12-23
 

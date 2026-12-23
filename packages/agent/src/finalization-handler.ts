@@ -67,6 +67,7 @@ import {
 import { FinalizationRecoveryWorker } from './finalization-recovery-worker.js';
 import type { VerifiedMemoryCopyReader } from './finalization-recovery-verified-memory.js';
 import { resolveExactVerifiedMemoryCopy, reportUnmatchedGraphScopedSwmHead } from './finalization-verified-memory-copy.js';
+import { resolveConfirmedVmBelowWorkspaceHead } from './confirmed-vm-below-workspace-head.js';
 import type {
   FinalizationRecoveryEntry,
   FinalizationRecoveryStore,
@@ -1364,6 +1365,19 @@ export class FinalizationHandler {
       && workspaceHead !== undefined
       && BigInt(workspaceHead.assertionVersion)
         > BigInt(trustedAssertionEvidence.assertionVersion);
+    // A head that is not the chain's version says nothing about the confirmed
+    // copy beside it, so that copy answers for itself before the ordinal is left
+    // unsettled.
+    const unlessConfirmedBelowHead = async <T extends string>(outcome: T): Promise<T | 'already-confirmed'> => {
+      if (trustedAssertionEvidence || (outcome !== 'no-swm' && outcome !== 'verified-vm-metadata-pending')) return outcome;
+      const below = await resolveConfirmedVmBelowWorkspaceHead(this.store, this.chain,
+        { contextGraphId, ual, assertionVersion, merkleRoot, kaId, batchId, subGraphName, signal,
+          headAssertionVersion: scope.assertionVersion, chainHeadBlock: versionBlock });
+      this.log.info(ctx, below.status === 'settled'
+        ? `Chain-reconcile: confirmed VM version ${below.assertionVersion} of ${ual} is current; its workspace head names version ${scope.assertionVersion}`
+        : `Chain-reconcile: confirmed VM does not settle ${ual} in place of its workspace head (${below.reason})`);
+      return below.status === 'settled' ? 'already-confirmed' : outcome;
+    };
     const packedKaId = (BigInt(scope.agentAddress) << 96n) | BigInt(scope.kaNumber);
     if (
       scope.ual !== ual
@@ -1376,7 +1390,7 @@ export class FinalizationHandler {
         `Chain-reconcile: local graph-scoped identity or assertion version does not match `
           + `current chain identity for ${ual}`,
       );
-      return 'no-swm';
+      return unlessConfirmedBelowHead('no-swm');
     }
     const reconciliationBatchId = batchId;
     if (head.publicTripleCount === 0 && head.privateTripleCount === 0) {
@@ -1518,7 +1532,7 @@ export class FinalizationHandler {
             ctx,
           });
         }
-        return this.applyPublicFinalizedMaterialization({
+        return unlessConfirmedBelowHead(await this.applyPublicFinalizedMaterialization({
           contextGraphId,
           onChainCgId,
           scope,
@@ -1536,7 +1550,7 @@ export class FinalizationHandler {
           },
           unavailableReason: `trusted receipt provenance (${recovery.reason})`,
           ctx,
-        });
+        }));
       }
       // The VM graph may have survived a crash before its metadata was written.
       const repaired = await this.repairExactGraphScopedVmMetadata({
@@ -1575,21 +1589,21 @@ export class FinalizationHandler {
         `Chain-reconcile: graph-scoped SWM count mismatch for ${ual}: `
           + `head=${head.publicTripleCount}, store=${swmVerification.actualCount}`,
       );
-      return 'no-swm';
+      return unlessConfirmedBelowHead('no-swm');
     }
     if (swmVerification.status === 'merkle-mismatch') {
       this.log.info(
         ctx,
         `Chain-reconcile: exact graph-scoped SWM assertion does not match the chain root for ${ual}`,
       );
-      return 'no-swm';
+      return unlessConfirmedBelowHead('no-swm');
     }
     if (swmVerification.status === 'head-mismatch') {
       this.log.info(
         ctx,
         `Chain-reconcile: graph-scoped content does not match its durable head for ${ual}`,
       );
-      return 'no-swm';
+      return unlessConfirmedBelowHead('no-swm');
     }
 
     // Public VM inventory is the chain itself. Once the current chain binding,

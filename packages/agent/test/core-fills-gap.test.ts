@@ -78,6 +78,7 @@ import {
 import { packKnowledgeAssetIdFromIdentity } from '../src/ka-identity.js';
 import {
   graphHoldsTriple,
+  knowledgeAssetSharedMemoryGraph,
   knowledgeAssetVerifiedMemoryGraph,
   stageKnowledgeAssetInSharedMemory,
 } from './_helpers/staged-knowledge-asset.js';
@@ -1674,6 +1675,56 @@ describe('Phase D - local-first VM reconcile and batch recovery', () => {
         ordinal: 0,
         detail: 'local-vm',
       }));
+    });
+
+    it('settles a KA whose next version is staged but not published, and does not visit it again after a restart', async () => {
+      const chain = new MockChainAdapter();
+      agent = await DKGAgent.create({ name: 'VmReconcileStagedDraft', chainAdapter: chain });
+      stubNode(agent);
+      const internals = agent as unknown as AgentInternals;
+      const { contextGraphId } = await chain.createOnChainContextGraph({ accessPolicy: 0, publishPolicy: 1 });
+      const localCgId = contextGraphId.toString();
+      for (const kaNumber of [1n, 2n]) {
+        await stageRegisteredKnowledgeAsset(
+          internals.store, chain, localCgId, contextGraphId, kaNumber, `urn:fact:published-${kaNumber}`, 'Published',
+        );
+        await expect(internals.reconcileChainOrdinal(localCgId, contextGraphId, Number(kaNumber) - 1, 100))
+          .resolves.toEqual({ status: 'reconciled', blockNumber: 100 });
+      }
+      const published = stagedKnowledgeAssetScope(chain, 1n);
+      await internals.store.dropGraph(knowledgeAssetSharedMemoryGraph(localCgId, published));
+      await stageKnowledgeAssetInSharedMemory({
+        store: internals.store,
+        contextGraphId: localCgId,
+        scope: createGraphKnowledgeAssetScope(published.ual, '2'),
+        triples: [nameTriple('urn:fact:draft', 'Draft')],
+        shareOperationId: 'staged-share-1-draft',
+      });
+
+      internals.subscribedContextGraphs.set(localCgId, {
+        subscribed: false, coreHosted: true, onChainId: localCgId, lastReconciledOrdinal: 0,
+      });
+      const visited = vi.spyOn(internals, 'reconcileChainOrdinal');
+      const askedPeers = vi.fn(async () => { throw new Error('a settled KA was asked for'); });
+      internals.recoverVmReconcileBatch = askedPeers;
+
+      await expect(internals.runVmReconcileForCg(localCgId, 'manual'))
+        .resolves.toMatchObject({ watermarkAfter: 2, unresolvedOrdinals: 0 });
+      expect(visited.mock.calls.map(([, , ordinal]) => ordinal)).toEqual([0, 1]);
+      expect(internals.subscribedContextGraphs.get(localCgId)?.lastReconciledOrdinal).toBe(2);
+
+      // A restart keeps the persisted watermark and loses the cursor in memory.
+      (internals as unknown as { reconcileCursors: Map<string, unknown> }).reconcileCursors.delete(localCgId);
+      visited.mockClear();
+      await expect(internals.runVmReconcileForCg(localCgId, 'manual'))
+        .resolves.toMatchObject({ watermarkAfter: 2, unresolvedOrdinals: 0 });
+      expect(visited).not.toHaveBeenCalled();
+      expect(askedPeers).not.toHaveBeenCalled();
+      await expect(graphHoldsTriple(
+        internals.store,
+        knowledgeAssetSharedMemoryGraph(localCgId, published),
+        nameTriple('urn:fact:draft', 'Draft'),
+      )).resolves.toBe(true);
     });
 
     it('answers from local state for a KA held nowhere locally even when its graph has historical workspace operations', async () => {
