@@ -69,6 +69,8 @@ interface SelectedSwmMetaContinuationState {
   retentionLease: SelectedSwmMetaRetentionLease;
   /** Consecutive shared-pool yields since this prefix last grew. */
   sharedPoolYields: number;
+  /** Retryable transport interruptions of the latest fetch for this manifest. */
+  transportInterruptions: number;
 }
 
 export interface SelectedSwmMetaFetcher {
@@ -90,6 +92,16 @@ interface SelectedSwmMetaFetcherLifecycle {
    * useful incomplete prefix that remains eligible for a later invocation.
    */
   settleOuterInvocation(): SelectedSwmMetaRetentionState;
+  /**
+   * Whether the graph's continuation is kept: a metadata prefix holding rows,
+   * or a complete manifest whose snapshot walk is incomplete.
+   */
+  retains(contextGraphId: string): boolean;
+  /**
+   * Release the graph's continuation, unless a fetch of it is in flight, while
+   * an outer peer operation for other graphs may be live.
+   */
+  forget(contextGraphId: string): SelectedSwmMetaRetentionState;
   cleanup(): void;
 }
 
@@ -185,6 +197,27 @@ export class SelectedSwmMetaTransferOwner {
     return this.#pendingRuns === 0 && !this.#fetcher;
   }
 
+  /** Whether this owner keeps a continuation of the graph. */
+  retains(contextGraphId: string): boolean {
+    return this.#fetcher !== undefined && this.#lifecycle(this.#fetcher).retains(contextGraphId);
+  }
+
+  /**
+   * Let the graph's continuation go, since another owner of the peer runs the
+   * graph next. The peer keeps one session of a graph for this node, which the
+   * other owner's fresh start replaces, so this owner's could no longer resume.
+   */
+  forget(contextGraphId: string): void {
+    if (this.#closed || !this.#fetcher) return;
+    const retention = this.#lifecycle(this.#fetcher).forget(contextGraphId);
+    if (retention.retained) {
+      this.#scheduleExpiry(retention.nextExpiryAtMs);
+    } else if (!this.#active) {
+      this.#releaseFetcher();
+      this.#notifyIdle();
+    }
+  }
+
   async close(): Promise<void> {
     this.#closed = true;
     this.#clearExpiryTimer();
@@ -249,6 +282,13 @@ export interface SelectedSwmMetaContinuation {
   readonly progress: number | undefined;
   readonly generation: number;
   readonly completed: boolean;
+  /**
+   * Retryable transport interruptions of the latest fetch for this manifest:
+   * its stream broke and a page was sent again, or the fetch ended on one.
+   * Omitted or zero for a fetch that ended complete or at its deadline on a
+   * quiet transport.
+   */
+  readonly transportInterruptions?: number;
 }
 
 interface SelectedMetaPageFetchRequest {
@@ -328,6 +368,7 @@ export function createSelectedSwmMetaFetcher(options: {
       metadataExpiresAtMs: 0,
       retentionLease: options.retentionBudget.lease(),
       sharedPoolYields: 0,
+      transportInterruptions: 0,
     };
     states.set(contextGraphId, state);
     return state;
@@ -498,6 +539,7 @@ export function createSelectedSwmMetaFetcher(options: {
         maxAcceptedQuads: reservation.maxRows,
         maxAcceptedHeapBytesEstimate: reservation.maxBytesEstimate,
       });
+      state.transportInterruptions += fetched.transportInterruptions ?? 0;
       const resumesPrefix = fetched.resumedFromOffset === state.nextOffset;
       const restartedFromZero = fetched.resumedFromOffset === 0;
       const previousGeneration = state.generation;
@@ -610,6 +652,9 @@ export function createSelectedSwmMetaFetcher(options: {
       pruneExpiredStates();
       const state = ensureState(request.contextGraphId);
       activeContextGraphs.add(request.contextGraphId);
+      // The count speaks for this fetch only, also when it replays a manifest
+      // that is already complete or yields before it asks the peer.
+      state.transportInterruptions = 0;
       try {
         if (state.completed) {
           state.replayedAt ??= {
@@ -669,6 +714,7 @@ export function createSelectedSwmMetaFetcher(options: {
         progress: state?.nextOffset,
         generation: state?.generation ?? 0,
         completed: completedContextGraphs.has(contextGraphId),
+        transportInterruptions: state?.transportInterruptions ?? 0,
       };
     },
   };
@@ -702,6 +748,19 @@ export function createSelectedSwmMetaFetcher(options: {
           // fetches for it again, the pool keeps no room for its next pass.
           state.retentionLease.endRound();
         }
+      }
+      return retentionState();
+    },
+    retains(contextGraphId) {
+      const state = states.get(contextGraphId);
+      if (!state || !hasRetainedContinuation(state)) return false;
+      const expiryAtMs = retainedContinuationExpiry(state);
+      return activeContextGraphs.has(contextGraphId) || expiryAtMs === undefined || expiryAtMs > now();
+    },
+    forget(contextGraphId) {
+      if (!activeContextGraphs.has(contextGraphId)) {
+        release(contextGraphId);
+        completedContextGraphs.delete(contextGraphId);
       }
       return retentionState();
     },

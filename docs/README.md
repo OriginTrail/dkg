@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: concept
+description: "Learn how the OriginTrail Decentralized Knowledge Graph gives people and AI agents shared, verifiable knowledge, and choose where to start."
 ---
 
 # OriginTrail DKG: a neuro-symbolic AI network
@@ -71,4 +72,4 @@ Most builders start with an **Edge Node**, their connection to the DKG for agent
 - Connect an existing application to shared knowledge through authenticated node APIs.
 - Publish useful results with a provenance record that other participants can check.
 
-Start with the [quickstart](getting-started/quickstart.md). Consult the [roadmap](how-dkg-works/roadmap-and-convergence.md) for proposals and the [DKG v10 bounty](active-now/dkg-v10-bounty.md) for the current program.
+Start with the [quickstart](getting-started/quickstart.md). Consult the [roadmap](how-dkg-works/roadmap-and-convergence.md) for proposals.

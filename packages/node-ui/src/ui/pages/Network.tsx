@@ -1,6 +1,8 @@
+import { ViewRequest } from '../lib/view-cache.js';
 import React from 'react';
-import { useFetch, shortId, formatDuration } from '../hooks.js';
+import { useViewFetch, shortId, formatDuration } from '../hooks.js';
 import { fetchConnections, fetchAgents } from '../api.js';
+import { Loading } from '../components/ds/Loading.js';
 import { Badge } from '../components/ds/Badge.js';
 import { humanizeStatus } from '../lib/formatLabels.js';
 import { formatNodeRole } from '../lib/format.js';
@@ -14,7 +16,7 @@ function ConnectionBadge({ agent: a }: { agent: any }) {
   }
   if (a.connectionStatus === 'connected') {
     const label = a.connectionTransport === 'relayed' ? 'Relayed' : 'Direct';
-    const duration = a.connectedSinceMs ? ` · ${formatDuration(a.connectedSinceMs)}` : '';
+    const duration = a.connectedSinceMs ? `, ${formatDuration(a.connectedSinceMs)}` : '';
     return (
       <Badge
         tone="success"
@@ -28,15 +30,19 @@ function ConnectionBadge({ agent: a }: { agent: any }) {
   return <Badge tone="danger" size="sm">Disconnected</Badge>;
 }
 
+const connectionsRequest = new ViewRequest(fetchConnections);
+const agentsRequest = new ViewRequest(fetchAgents);
+
 export function NetworkConnections() {
-  const { data: connData } = useFetch(fetchConnections, [], 10_000);
-  const { data: agentData } = useFetch(fetchAgents, [], 15_000);
+  const { data: connData, refreshing: connRefreshing } = useViewFetch(connectionsRequest, [], 10_000);
+  const { data: agentData, refreshing: agentRefreshing } = useViewFetch(agentsRequest, [], 15_000);
 
   const connections = connData?.connections ?? [];
   const agents = agentData?.agents ?? [];
 
   return (
     <div className="network-tab">
+      {(connRefreshing || agentRefreshing) && <Loading label="Refreshing network data…" />}
       <div className="stats-grid">
         <StatTile label="Total connections" value={connData?.total ?? '—'} />
         <StatTile label="Direct" value={connData?.direct ?? '—'} />

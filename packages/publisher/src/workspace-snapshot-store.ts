@@ -1,3 +1,6 @@
+import { observeSnapshot, type SnapshotValidationEvidence } from './workspace-snapshot-validation.js';
+import { PressureSnapshotCollector } from './pressure-snapshot-collector.js';
+import { resolveSnapshotGarbageCollectionConfig, snapshotGarbageCollectionWatermarks, DEFAULT_SNAPSHOT_GC_REFERENCE_FILESYSTEM_BYTES, type ResolvedSnapshotGarbageCollectionConfig } from './workspace-snapshot-gc-config.js';
 import { InvalidWorkspaceSnapshotError } from './workspace-snapshot-error.js';
 import { FinalizedSnapshotCollector, SNAPSHOT_RETIREMENT_PATTERN } from './finalized-snapshot-collector.js';
 import {
@@ -14,7 +17,7 @@ import type { Dirent } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import type { Quad } from '@origintrail-official/dkg-storage';
-import { withSnapshotSource, readSnapshotSource, readSnapshotFileIdentity, sameSnapshotSource, sameSnapshotFileIdentity, snapshotPath, SnapshotSourceChangedError, type OpenedSnapshotSource, type SnapshotFileSource, type SnapshotFileIdentity, type SnapshotFileReader } from './workspace-snapshot-source.js';
+import { withSnapshotSource, readSnapshotSource, readSnapshotFileIdentity, sameSnapshotFileIdentity, snapshotPath, SnapshotSourceChangedError, type OpenedSnapshotSource, type SnapshotFileIdentity, type SnapshotFileReader } from './workspace-snapshot-source.js';
 import { BoundedLruCache } from '@origintrail-official/dkg-core';
 import { snapshotHash, snapshotLifecycleGate, type WorkspaceSnapshotLifecycle } from './workspace-snapshot-lifecycle.js';
 export interface SharedMemoryPublicSnapshotStorageConfig {
@@ -70,6 +73,7 @@ export interface FileWorkspacePublicSnapshotStoreOptions {
   }>;
   /** Test seam; production callers use Date.now(). */
   readonly now?: () => number;
+  /** Protect references during pressure eviction too; omit only for the legacy age-only cache policy. */
   readonly isSnapshotReferenced?: (ref: string) => Promise<boolean>;
 }
 
@@ -124,30 +128,9 @@ export interface SnapshotPageIndexStore {
 const SNAPSHOT_PAGE_INDEX_VERSION = 1;
 const SNAPSHOT_PAGE_INDEX_STRIDE = 128;
 const SNAPSHOT_PAGE_INDEX_CACHE_MAX = 64;
-const GIB = 1024 ** 3;
-const DEFAULT_SNAPSHOT_GC_INTERVAL_MS = 5 * 60 * 1_000;
-const DEFAULT_SNAPSHOT_GC_TRIGGER_FREE_BYTES = 15 * GIB;
-const DEFAULT_SNAPSHOT_GC_TARGET_FREE_BYTES = 25 * GIB;
-const DEFAULT_SNAPSHOT_GC_HARD_RESERVE_BYTES = 5 * GIB;
-const DEFAULT_SNAPSHOT_GC_MIN_AGE_MS = 7 * 24 * 60 * 60 * 1_000;
-const DEFAULT_SNAPSHOT_GC_STALE_TEMP_AGE_MS = 60 * 60 * 1_000;
-const DEFAULT_SNAPSHOT_GC_REFERENCE_FILESYSTEM_BYTES = 75 * GIB;
 const SNAPSHOT_FILE_PATTERN = /^([a-f0-9]{64})\.(?:nq|json)$/i;
 const SNAPSHOT_TEMP_FILE_PATTERN = /^([a-f0-9]{64})\.(?:nq|json|retired)\.\d+\.[a-f0-9-]+\.tmp$/i;
 const SNAPSHOT_FILE_STAT_CONCURRENCY = 64;
-
-interface ResolvedSnapshotGarbageCollectionConfig {
-  enabled: boolean;
-  scaleDefaultWatermarksToFilesystem: boolean;
-  intervalMs: number;
-  triggerFreeBytes: number;
-  targetFreeBytes: number;
-  hardReserveBytes: number;
-  minAgeMs: number;
-  staleTempAgeMs: number;
-  finalizedCleanupEnabled: boolean;
-  finalizedRetentionMs: number;
-}
 
 interface SnapshotStoreFile {
   path: string;
@@ -184,9 +167,7 @@ interface SnapshotPageIndexCore {
 }
 
 export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshotStore {
-  private readonly validationCache = new BoundedLruCache<string, {
-    source: SnapshotFileSource; digest: string; count: number;
-  }>(2048);
+  private readonly validationCache = new BoundedLruCache<string, SnapshotValidationEvidence>(2048);
   private readonly pageIndexCache = new BoundedLruCache<string, Promise<SnapshotPageIndexCore>>(SNAPSHOT_PAGE_INDEX_CACHE_MAX);
   private readonly pendingWrites = new Map<
     string,
@@ -205,6 +186,7 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
   private readonly lifecycleGate: ReturnType<typeof snapshotLifecycleGate>;
   readonly lifecycle: WorkspaceSnapshotLifecycle;
   private readonly finalizedCollector: FinalizedSnapshotCollector;
+  private readonly pressureCollector: PressureSnapshotCollector;
 
   constructor(
     private readonly directory: string,
@@ -244,16 +226,25 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
         await this.pageIndexStore?.delete?.(`sha256:${hash}`);
       },
     });
+    this.pressureCollector = new PressureSnapshotCollector(this.lifecycleGate, {
+      log: this.log,
+      isSnapshotReferenced: options.isSnapshotReferenced,
+      isRetired: async hash => this.gcConfig.finalizedCleanupEnabled
+        && await existingFileSize(this.finalizedCollector.path(hash)) !== null,
+      onDeleted: hash => { this.pageIndexCache.delete(hash); },
+    });
     this.lifecycle = {
-      // Operation-long leases keep files out of the collectors for a whole operation. They belong to
-      // finalized cleanup; a store without it keeps its earlier policy (a file is in use only while
-      // an individual read or write runs), so it does not offer the capability.
+      // A reference-aware collector must also protect the gap before operation metadata commits.
+      // Standalone stores without a checker keep their earlier pressure policy.
       ...(enabled
         ? {
           finalizedCleanupEnabled: true as const,
           operationLease: (ref: string) => this.lifecycleGate.acquire(snapshotHash(ref)),
         }
-        : { finalizedCleanupEnabled: false as const }),
+        : { finalizedCleanupEnabled: false as const,
+          ...(this.gcConfig.enabled && options.isSnapshotReferenced
+            ? { operationLease: (ref: string) => this.lifecycleGate.acquire(snapshotHash(ref)) } : {}),
+        }),
       // `false` means the file is absent (ENOENT for every payload format) and nothing else does: any
       // other failure to open it (EACCES, EIO, a directory or device at the path) rejects, and so does a
       // failing gate, so reuse cannot mistake a present, unreadable file for a missing one. The lease the
@@ -353,7 +344,10 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
 
   /** Lease-free primitive over the source already opened by the owning operation. */
   private async readSnapshot(source: OpenedSnapshotSource, ref: string): Promise<Quad[] | null> {
-    const raw = await readSnapshotSource(source);
+    return this.parseSnapshot(source, ref, await readSnapshotSource(source));
+  }
+
+  private parseSnapshot(source: OpenedSnapshotSource, ref: string, raw: string): Quad[] | null {
     return source.reference.format === 'nq'
       ? parseWorkspacePublicSnapshotNQuads(raw, ref)
       : parseLegacyJsonSnapshot(raw, ref);
@@ -366,17 +360,12 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
     try {
       return await this.withActiveSnapshotSource(hash, async source => {
         if (source === null) { this.validationCache.delete(hash); return false; }
-        const cached = this.validationCache.get(hash);
-        if (cached && sameSnapshotSource(cached.source, source.reference)) {
-          await source.assertCurrent();
-          return cached.digest === expectedDigest && cached.count === expectedCount;
-        }
-        this.validationCache.delete(hash);
-        const quads = await this.readSnapshot(source, ref);
-        if (quads === null) return false;
-        const observed = { count: quads.length, digest: workspacePublicQuadsDigest(quads) };
-        await source.assertCurrent();
-        this.validationCache.set(hash, { source: source.reference, ...observed });
+        const observed = await observeSnapshot(source, this.validationCache.get(hash), raw => {
+          const quads = this.parseSnapshot(source, ref, raw);
+          return quads && { count: quads.length, digest: workspacePublicQuadsDigest(quads) };
+        });
+        if (!observed) { this.validationCache.delete(hash); return false; }
+        this.validationCache.set(hash, observed);
         return observed.digest === expectedDigest && observed.count === expectedCount;
       });
     } catch {
@@ -494,6 +483,7 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
     deletedSnapshotBytes += finalized.bytes;
     availableBytesAfter += finalized.bytes;
     failedDeletions += finalized.failed;
+    let referencedSnapshots = finalized.referenced;
     const tempFiles = files.filter((file) => SNAPSHOT_TEMP_FILE_PATTERN.test(file.name));
     const staleTempFiles = await statSnapshotStoreFiles(
       tempFiles,
@@ -530,29 +520,13 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
         snapshotFiles,
         now - this.gcConfig.minAgeMs,
       );
-      candidates.sort(
-        (left, right) => left.mtimeMs - right.mtimeMs || left.path.localeCompare(right.path),
-      );
-
-      for (const file of candidates) {
-        if (availableBytesAfter >= targetAvailableBytes) break;
-        try {
-          const collected = await this.lifecycleGate.tryCollect(file.hash, async () => {
-            // A retirement may have been recorded after the directory scan.
-            if (this.gcConfig.finalizedCleanupEnabled
-              && await existingFileSize(this.finalizedCollector.path(file.hash)) !== null) return false;
-            await unlink(file.path);
-            deletedSnapshots += 1;
-            deletedSnapshotBytes += file.size;
-            availableBytesAfter += file.size;
-            this.pageIndexCache.delete(file.hash);
-            return true;
-          });
-          if (collected === undefined) skippedActiveFiles += 1;
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') failedDeletions += 1;
-        }
-      }
+      const pressure = await this.pressureCollector.collect(candidates, targetAvailableBytes - availableBytesAfter);
+      deletedSnapshots += pressure.deleted;
+      deletedSnapshotBytes += pressure.bytes;
+      availableBytesAfter += pressure.bytes;
+      skippedActiveFiles += pressure.busy;
+      referencedSnapshots += pressure.referenced;
+      failedDeletions += pressure.failed;
     }
 
     return {
@@ -566,7 +540,7 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
       skippedActiveFiles,
       failedDeletions,
       finalizedSnapshots: finalized.deleted,
-      referencedSnapshots: finalized.referenced,
+      referencedSnapshots,
     };
   }
 
@@ -709,115 +683,6 @@ function canonicalSnapshotDigest(ref: string): string {
   return `sha256:${snapshotHash(ref)}`;
 }
 
-function resolveSnapshotGarbageCollectionConfig(
-  config: SharedMemoryPublicSnapshotGarbageCollectionConfig | undefined,
-): ResolvedSnapshotGarbageCollectionConfig {
-  const enabled = config?.enabled ?? true;
-  if (typeof enabled !== 'boolean') {
-    throw new Error('sharedMemoryPublicSnapshotStorage.gc.enabled must be a boolean');
-  }
-  const finalizedCleanupEnabled = config?.finalizedCleanupEnabled ?? false;
-  if (typeof finalizedCleanupEnabled !== 'boolean') {
-    throw new Error('sharedMemoryPublicSnapshotStorage.gc.finalizedCleanupEnabled must be a boolean');
-  }
-  const resolved = {
-    enabled,
-    finalizedCleanupEnabled,
-    finalizedRetentionMs: snapshotGcInteger(
-      config?.finalizedRetentionMs, 24 * 60 * 60 * 1_000, 'finalizedRetentionMs', 0,
-    ),
-    scaleDefaultWatermarksToFilesystem: config?.triggerFreeBytes === undefined
-      && config?.targetFreeBytes === undefined
-      && config?.hardReserveBytes === undefined,
-    intervalMs: snapshotGcInteger(
-      config?.intervalMs,
-      DEFAULT_SNAPSHOT_GC_INTERVAL_MS,
-      'intervalMs',
-      1,
-    ),
-    triggerFreeBytes: snapshotGcInteger(
-      config?.triggerFreeBytes,
-      DEFAULT_SNAPSHOT_GC_TRIGGER_FREE_BYTES,
-      'triggerFreeBytes',
-      0,
-    ),
-    targetFreeBytes: snapshotGcInteger(
-      config?.targetFreeBytes,
-      DEFAULT_SNAPSHOT_GC_TARGET_FREE_BYTES,
-      'targetFreeBytes',
-      0,
-    ),
-    hardReserveBytes: snapshotGcInteger(
-      config?.hardReserveBytes,
-      DEFAULT_SNAPSHOT_GC_HARD_RESERVE_BYTES,
-      'hardReserveBytes',
-      0,
-    ),
-    minAgeMs: snapshotGcInteger(
-      config?.minAgeMs,
-      DEFAULT_SNAPSHOT_GC_MIN_AGE_MS,
-      'minAgeMs',
-      0,
-    ),
-    staleTempAgeMs: snapshotGcInteger(
-      config?.staleTempAgeMs,
-      DEFAULT_SNAPSHOT_GC_STALE_TEMP_AGE_MS,
-      'staleTempAgeMs',
-      0,
-    ),
-  };
-  if (resolved.targetFreeBytes < resolved.triggerFreeBytes) {
-    throw new Error(
-      'sharedMemoryPublicSnapshotStorage.gc.targetFreeBytes must be greater than or equal to triggerFreeBytes',
-    );
-  }
-  if (resolved.hardReserveBytes >= resolved.triggerFreeBytes) {
-    throw new Error(
-      'sharedMemoryPublicSnapshotStorage.gc.hardReserveBytes must be less than triggerFreeBytes',
-    );
-  }
-  return resolved;
-}
-
-function snapshotGarbageCollectionWatermarks(
-  config: ResolvedSnapshotGarbageCollectionConfig,
-  totalBytes: number,
-): Pick<
-  ResolvedSnapshotGarbageCollectionConfig,
-  'triggerFreeBytes' | 'targetFreeBytes' | 'hardReserveBytes'
-> {
-  if (!config.scaleDefaultWatermarksToFilesystem) return config;
-  const safeTotalBytes = Math.max(1, Math.floor(totalBytes));
-  const triggerFreeBytes = Math.max(
-    1,
-    Math.min(config.triggerFreeBytes, Math.floor(safeTotalBytes / 5)),
-  );
-  const targetFreeBytes = Math.max(
-    triggerFreeBytes,
-    Math.min(config.targetFreeBytes, Math.floor(safeTotalBytes / 3)),
-  );
-  const hardReserveBytes = Math.min(
-    triggerFreeBytes - 1,
-    config.hardReserveBytes,
-    Math.floor(safeTotalBytes / 15),
-  );
-  return { triggerFreeBytes, targetFreeBytes, hardReserveBytes };
-}
-
-function snapshotGcInteger(
-  value: number | undefined,
-  defaultValue: number,
-  field: string,
-  minimum: number,
-): number {
-  const resolved = value ?? defaultValue;
-  if (!Number.isSafeInteger(resolved) || resolved < minimum) {
-    throw new Error(
-      `sharedMemoryPublicSnapshotStorage.gc.${field} must be a safe integer greater than or equal to ${minimum}`,
-    );
-  }
-  return resolved;
-}
 
 async function filesystemSpace(directory: string): Promise<{
   readonly availableBytes: number;

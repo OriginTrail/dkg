@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Update a DKG node, go back to the previous version safely, and see what to check before you move from one release to the next."
 ---
 
 # Updates and Rollback
@@ -160,8 +161,9 @@ is.
     only to use another graph.
   - With both unset, the node starts no marketplace work, and the
     `/api/marketplace` routes answer that the marketplace is off.
-  - On mainnet the marketplace stays inactive until its contracts are
-    deployed there.
+  - 10.1.0 was a testnet release. The marketplace contracts have since been
+    deployed on Base and Gnosis mainnet: see
+    [where it's available](marketplace-buying.md#availability-by-network).
 - **What the marketplace does when it is busy or fails to start.**
   - A busy gateway answers with a `Retry-After` header: 429 `budget_busy`
     when too many calls wait on one service, or 503 `gateway_busy` when the
@@ -172,9 +174,14 @@ is.
     the first answer, also after a restart.
   - If buying or selling fails to start, that part stays off and the node
     keeps running. The log says why.
-- **The node UI has a new look.** Its Marketplace section stays hidden
-  until you open the node UI once with `?marketplace` in its address; that
-  browser then keeps showing it.
+- **The node UI has a new look,** with a Marketplace section in its
+  sidebar.
+- **Marketplace seller names and RPC diagnostics.**
+  Consumer vocabulary version 7 adds `profileStorage.getName`. Refresh clients
+  that validate the exact vocabulary. Names are optional display text and
+  may be shared by different sellers. Keep using the numeric identity for
+  routing and accounting.
+
 - **RPC usage diagnostics report vocabulary version 4.**
   `GET /api/diagnostics/rpc-usage` reports `consumerVocabularyVersion` 4,
   which adds the marketplace's contract lookups and views to its consumer

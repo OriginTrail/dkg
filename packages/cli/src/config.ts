@@ -1,4 +1,5 @@
 import { normalizeOxigraphMemoryLimits, oxigraphMemorySupportError } from './oxigraph-memory-limits.js';
+import { programConfigurationForFile } from './semantic-runtime-configuration.js';
 import { resolveBooleanEnvOverride } from './boolean-env-override.js';
 import { readFile, writeFile, mkdir, symlink, rename, unlink, readlink } from 'node:fs/promises';
 import { resolveAsyncLiftRetryTuning, type AsyncLiftRetryTuning, type SharedMemoryPublicSnapshotStorageConfig } from '@origintrail-official/dkg-publisher';
@@ -669,19 +670,10 @@ export interface DkgConfig extends Pick<DKGAgentConfig, 'syncResponderSnapshotLi
      */
     allowDegradedRelay?: boolean;
   };
-  /**
-   * Core Node relay-server capacity tuning. Forwarded into the libp2p
-   * relay configuration via `DKGNodeConfig.relayServerCapacity`. Sets
-   * the maximum number of simultaneous circuit-relay v2 reservations
-   * this node will hold; HOP/STOP stream caps and
-   * `connectionManager.maxConnections` are derived at a 1:2 ratio
-   * (capacity=1024 → 2048 streams + 2048 max conns).
-   *
-   * Default: 1024 when omitted on a Core Node. Ignored on edge nodes
-   * (with a startup warning if set there). Invalid values (0,
-   * negative, fractional, NaN) fall back to the default with a
-   * warning. See packages/core/src/types.ts and packages/cli/README.md
-   * for the full rationale + ulimit -n requirements.
+  /** Serve circuit relay v2 independently of role. Defaults on for Core and off for Edge. */
+  enableRelayServer?: boolean;
+  /** Maximum concurrent relay reservations. Defaults to 1024 when serving.
+   * Ignored when disabled. See packages/cli/README.md for resource sizing.
    */
   relayServerCapacity?: number;
   /**
@@ -690,7 +682,7 @@ export interface DkgConfig extends Pick<DKGAgentConfig, 'syncResponderSnapshotLi
    * when relayPeers are configured (N-2 tolerance to relay blackouts).
    * Capped at 16. Ignored (with a warning when set explicitly) in two
    * cases: no relayPeers configured, or the node itself runs a relay
-   * server (core / `enableRelayServer: true` — relay servers don't
+   * server (relay servers don't
    * multi-reserve through other relays). Invalid values
    * (0/neg/NaN/fractional/non-numeric/over-cap) fall back to the
    * default with a warning. See packages/core/src/types.ts for the
@@ -2442,7 +2434,8 @@ export class DkgHomeFiles {
       await mkdir(this.home, { recursive: true });
       // A config.json made on a node set up from config.yaml takes its owner, group and permissions (newConfigAccess).
       const yaml = existsSync(this.configPath) ? undefined : await newConfigAccess([this.configYamlPath]);
-      await writeFile(this.configPath, JSON.stringify(config, null, 2) + '\n', yaml ? { mode: 0o600 } : undefined);
+      const persisted = config.semanticRuntime ? { ...config, semanticRuntime: programConfigurationForFile(config.semanticRuntime) } : config;
+      await writeFile(this.configPath, JSON.stringify(persisted, null, 2) + '\n', yaml ? { mode: 0o600 } : undefined);
       if (yaml) await withAccess(this.configPath, yaml);
     });
   }

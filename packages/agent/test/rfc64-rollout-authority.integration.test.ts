@@ -2546,8 +2546,7 @@ describe('RFC-64 rollout authority integration', () => {
       expect.any(Function),
       0,
       {
-        authorityScopeChanged: true,
-        authorityScopeContextGraphIds: new Set(contextGraphIds),
+        authorityCatchup: { contextGraphIds: new Set(contextGraphIds) },
       },
     );
     // Unchanged direct reconciliations must not create another timer.

@@ -9,6 +9,9 @@ import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { connectorOf } from '../src/connector.js';
+import { unitsBound } from '../src/gateway-chat.js';
+import { type InferenceBody } from '../src/wire.js';
 import { ethers } from 'ethers';
 import {
   MockChainAdapter,
@@ -24,6 +27,10 @@ import {
 } from '@origintrail-official/dkg-chain';
 import {
   MARKETPLACE_NS,
+  parseAddService,
+  resolveSellerConfig,
+  serviceEntryOf,
+  withAddedService,
   Seller,
   UpstreamError,
   cutTo,
@@ -94,11 +101,11 @@ function serviceOf(model: string, pricePerUnit = PRICE): SellerService {
 }
 
 /** A seller of A and B; with `offers`, one that publishes them. */
-function sellerWith(over: { stopServingSeconds?: number; price?: bigint; offers?: boolean } = {}): Seller {
+function sellerWith(over: { first?: Connector; stopServingSeconds?: number; price?: bigint; offers?: boolean } = {}): Seller {
   return new Seller({
     chain,
     dir,
-    services: [serviceOf(MODEL_A, over.price), serviceOf(MODEL_B, over.price)],
+    services: [{ ...serviceOf(MODEL_A, over.price), connector: over.first ?? connector, tools: !!over.first }, serviceOf(MODEL_B, over.price)],
     signer: SELLER.address,
     peerId: 'seller-peer',
     stopServingSeconds: over.stopServingSeconds ?? 180,
@@ -163,6 +170,31 @@ afterEach(async () => {
 });
 
 describe('the gate, quotes and offers', () => {
+  it('lists a newly added service on restart and serves a funded buyer at the frozen current price', async () => {
+    const { epoch } = await chain.getEpochTimes();
+    const { setup, fromEpoch } = parseAddService({
+      setup: { kind: 'model', config: {
+        model: MODEL_A, pricePerUnit: String(PRICE),
+        backend: { kind: 'openai', baseUrl: 'https://gpu.example/v1', model: 'm' },
+      } },
+      fromEpoch: epoch,
+    }, epoch);
+    const saved = withAddedService({}, serviceEntryOf(setup, fromEpoch));
+    const resolved = resolveSellerConfig(JSON.parse(JSON.stringify(saved)))!;
+    const seller = new Seller({
+      chain, dir, offers, signer: SELLER.address, peerId: 'seller-peer', stopServingSeconds: 180, tickSeconds: 300,
+      services: resolved.services.map(s => ({ ...s, connector })),
+    });
+    await seller.load();
+    await settle(seller);
+    expect(offerIn(published[0]!.quads)).toMatchObject({ serviceId: A, priceEpoch: epoch, pricePerUnit: PRICE });
+    await seller.setNextPrice(A, PRICE + 1n);
+    expect(await seller.pricesOf(A)).toMatchObject({ price: PRICE, nextPrice: PRICE + 1n });
+    expect((await seller.quote({ services: [A] })).offers[0]).toMatchObject({ available: true, pricePerUnit: String(PRICE) });
+    expect(codeOf(await seller.serve(wire(await requestFor(await fund()))))).toBe('ok');
+    expect(backend.calls).toBe(1);
+  });
+
   it('serves nothing before its first tick, nor while it is not a Core Node, and publishes no offer then', async () => {
     const seller = sellerWith({ offers: true });
     await seller.load();
@@ -198,6 +230,31 @@ describe('the gate, quotes and offers', () => {
     expect((await repriced.quote({ services: [A] })).offers[0]!.pricePerUnit).toBe('10');
     expect(published.slice(2).map((p) => offerIn(p.quads)).map((o) => [o.pricePerUnit, o.nextPricePerUnit])).toEqual([[10n, 20n], [10n, 20n]]);
     await expect(repriced.quote({ services: ['0x01'] })).rejects.toThrow(/32 bytes/);
+  });
+
+  it('re-signs every unchanged offer once when the contract changes during operation', async () => {
+    const log = vi.fn();
+    const seller = new Seller({
+      chain, dir, offers, signer: SELLER.address, peerId: 'seller-peer', stopServingSeconds: 180, tickSeconds: 300,
+      services: [serviceOf(MODEL_A), serviceOf(MODEL_B)], log,
+    });
+    await seller.load();
+    await settle(seller);
+    expect(codeOf(await seller.serve(wire(await requestFor(await fund()))))).toBe('ok');
+    const old = await chain.getMarketplaceContracts();
+    const verifyingContract = ethers.Wallet.createRandom().address;
+    const replacement = { ...domain, verifyingContract };
+    vi.spyOn(chain, 'getMarketplaceContracts').mockResolvedValue({
+      ...old, requestDomain: replacement, queryInferenceStorage: verifyingContract,
+    });
+    await settle(seller);
+    await settle(seller);
+    expect(published).toHaveLength(4);
+    for (const { quads } of published.slice(2)) {
+      expect(serviceOfferSignerOf(replacement, offerIn(quads))).toBe(SELLER.address);
+      expect(serviceOfferSignerOf(domain, offerIn(quads))).not.toBe(SELLER.address);
+    }
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('1 outstanding receipts worth 200 wei'));
   });
 
   it('publishes each offer once when two ticks run at once', async () => {
@@ -288,6 +345,37 @@ describe('a call', () => {
     expect(backend.calls).toBe(1);
     // The same nonce in another request is refused, after the restart too.
     expect(codeOf(await restarted.serve(wire({ ...request, maxUnits: 999n })))).toBe('NonceUsed');
+  });
+
+  it('finishes an in-flight call under its original domain during a replacement tick', async () => {
+    const request = await requestFor(await fund());
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const complete = connector.complete.bind(connector);
+    const backendCall = vi.spyOn(connector, 'complete').mockImplementationOnce(async (input) => {
+      await held;
+      return complete(input);
+    });
+    const serving = seller.serve(wire(request));
+    const old = await chain.getMarketplaceContracts();
+    const verifyingContract = ethers.Wallet.createRandom().address;
+    const replacement = { ...domain, verifyingContract };
+    try {
+      await vi.waitFor(() => expect(backendCall).toHaveBeenCalledTimes(1));
+      vi.spyOn(chain, 'getMarketplaceContracts').mockResolvedValue({
+        ...old, requestDomain: replacement, queryInferenceStorage: verifyingContract,
+      });
+      await seller.tick();
+    } finally {
+      release();
+      backendCall.mockRestore();
+    }
+    const answer = await serving as ServeAnswer;
+    expect(answer.ok).toBe(true);
+    const receipt = receiptFromWire(answer.receipt);
+    expect(receipt.requestDigest).toBe(hashServiceRequest(domain, request));
+    expect(receiptSignerOf(domain, receipt, answer.receiptSignature)).toBe(SELLER.address);
+    expect(receiptSignerOf(replacement, receipt, answer.receiptSignature)).not.toBe(SELLER.address);
   });
 
   it.each([40, 60])('serves a request that lasts %i days, its receipt completed before it expires', async (days) => {
@@ -407,4 +495,97 @@ describe('a call', () => {
     const id = subscriptionIdOf(buyerKey.address, epoch);
     expect(codeOf(await seller.serve(wire(await requestFor(id))))).toBe('GrantEnded');
   });
+});
+
+it('limits reasoning replay to the signing subscription and its remaining unit allowance', async () => {
+  const first = connectorOf({ kind: 'openai', baseUrl: 'https://example.invalid/v1', model: 'test', api: 'responses', reasoningEffortWithTools: 'medium' });
+  const seller = sellerWith({ first });
+  await seller.load();
+  await seller.tick();
+  const a = await fund();
+  const b = await fund(ethers.getAddress(`0x${'b2'.repeat(20)}`));
+  const seen: Array<{ input: unknown[]; max_output_tokens: number }> = [];
+  const reasoning = { type: 'reasoning', encrypted_content: 'opaque'.repeat(100) };
+  const fn = { name: 'lookup', arguments: '{}' };
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (_, init) => {
+    const request = JSON.parse(String(init?.body));
+    seen.push(request);
+    const replay = request.input.some((item: { type?: string }) => item.type === 'reasoning');
+    return Response.json({
+      status: 'completed', usage: { input_tokens: replay ? 930 : 40, output_tokens: seen.length === 1 ? 900 : 20 },
+      output: seen.length === 1 ? [reasoning, { type: 'function_call', call_id: 'c1', ...fn }]
+        : [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'done' }] }],
+    });
+  });
+  const send = async (id: string, nonce: bigint, body: InferenceBody) => {
+    const maxUnits = unitsBound(body);
+    const req = await requestFor(id, { nonce, maxUnits, maxValueWei: maxUnits * PRICE });
+    const result = await seller.serve(wire(req, SESSION, body)) as ServeAnswer;
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
+    return receiptFromWire(result.receipt).units;
+  };
+  const initial: InferenceBody = { ...BODY, max_tokens: 2048,
+    tools: [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object' } } }],
+  };
+  await send(a, 0n, initial);
+  const next: InferenceBody = { messages: [
+    ...BODY.messages, { role: 'assistant', content: null, tool_calls: [{ type: 'function', id: 'c1', function: fn }] },
+    { role: 'tool', tool_call_id: 'c1', content: 'result' },
+  ], max_tokens: 2048 };
+  expect(await send(a, 1n, next)).toBe(950n);
+  expect(seen[1]!.input).toContainEqual(reasoning);
+  expect(seen[1]!.max_output_tokens).toBeLessThanOrEqual(2048 - 900);
+  expect(await send(b, 0n, next)).toBe(60n);
+  expect(await send(a, 2n, { ...next, max_tokens: 128 })).toBe(60n);
+  for (const sent of seen.slice(2)) {
+    expect(sent.input).not.toContainEqual(reasoning);
+    expect(sent.input).toContainEqual({ type: 'function_call', call_id: 'c1', ...fn });
+  }
+  expect(seen[3]!.max_output_tokens).toBe(128);
+});
+
+it('serves a refusal as a metered answer without marking the backend down', async () => {
+  const first = connectorOf({ kind: 'openai', baseUrl: 'https://example.invalid/v1', model: 'test', api: 'responses' });
+  const seller = sellerWith({ first });
+  await seller.load();
+  await seller.tick();
+  const refusal = 'I cannot help with that.';
+  vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({
+    status: 'completed', usage: { input_tokens: 12, output_tokens: 11 },
+    output: [{ type: 'message', role: 'assistant', content: [{ type: 'refusal', refusal }] }],
+  }));
+  const body = { ...BODY, max_tokens: 128 };
+  const maxUnits = unitsBound(body);
+  const request = await requestFor(await fund(), { maxUnits, maxValueWei: maxUnits * PRICE });
+  const answer = await seller.serve(wire(request, SESSION, body)) as ServeAnswer;
+  expect(answer).toMatchObject({ ok: true, result: { content: refusal } });
+  expect(receiptFromWire(answer.receipt)).toMatchObject({ units: 23n, resultCommitment: resultCommitmentOf(refusal) });
+  expect(seller.backendOf(request.serviceId)).toBe('up');
+});
+
+it('enforces the Responses minimum before dispatch even when a signed cap clips the requested output', async () => {
+  const first = connectorOf({ kind: 'openai', baseUrl: 'https://example.invalid/v1', model: 'test', api: 'responses' });
+  const seller = sellerWith({ first });
+  await seller.load();
+  await seller.tick();
+  const id = await fund();
+  const limits: number[] = [];
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (_, init) => {
+    limits.push(JSON.parse(String(init?.body)).max_output_tokens);
+    return Response.json({
+      status: 'completed', usage: { input_tokens: 12, output_tokens: 11 },
+      output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'done' }] }],
+    });
+  });
+  const send = async (nonce: bigint, requested: number, allowed: number) => {
+    const maxUnits = unitsBound({ ...BODY, max_tokens: allowed });
+    const request = await requestFor(id, { nonce, maxUnits, maxValueWei: maxUnits * PRICE });
+    return codeOf(await seller.serve(wire(request, SESSION, { ...BODY, max_tokens: requested })));
+  };
+  expect(await send(0n, 15, 15)).toBe('BadRequest');
+  expect(await send(1n, 128, 15)).toBe('UnitsTooFew');
+  expect(limits).toEqual([]);
+  expect(await send(2n, 16, 16)).toBe('ok');
+  expect(await send(3n, 128, 16)).toBe('ok');
+  expect(limits).toEqual([16, 16]);
 });

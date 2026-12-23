@@ -9,6 +9,7 @@
 import React, { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
+import { MemoryRouter } from 'react-router-dom';
 
 const fetchCurrentAgentMock = vi.fn();
 const fetchLocalAgentIntegrationsMock = vi.fn();
@@ -147,7 +148,8 @@ describe('PanelLeft — sidebar cleanup + collapsible sections', () => {
     mountedRoots.push(root);
     mountedContainers.push(container);
     await act(async () => {
-      root.render(React.createElement(React.Fragment, null, React.createElement(PanelLeft), React.createElement(ContextGraphDialogs)));
+      // The shell mounts the sidebar inside its router; the Marketplace rows read the address.
+      root.render(React.createElement(MemoryRouter, null, React.createElement(PanelLeft), React.createElement(ContextGraphDialogs)));
     });
     await flush();
     await flush();
@@ -263,29 +265,25 @@ describe('PanelLeft — sidebar cleanup + collapsible sections', () => {
     localStorage.removeItem('v10:hiddenProjectIds');
   });
 
-  it('renders the graph and integration section headers with the v10-peer-group pattern', async () => {
+  it('renders the marketplace, graph and integration section headers with the v10-peer-group pattern', async () => {
     const { container } = await renderPanel();
     const headers = container.querySelectorAll('.v10-peer-group-header');
-    expect(headers.length).toBe(3);
+    expect(headers.length).toBe(4);
     const labels = Array.from(container.querySelectorAll('.v10-peer-group-label')).map((el) => el.textContent);
-    expect(labels).toEqual(['My context graphs', 'Public graphs', 'Integrations']);
+    expect(labels).toEqual(['NS Marketplace', 'My context graphs', 'Public graphs', 'Integrations']);
   });
 
-  it('hides Marketplace until the feature flag is set', async () => {
-    const { container } = await renderPanel();
-    expect(container.textContent).not.toContain('Marketplace');
-  });
-
-  it('renders Marketplace as an expandable icon tree when the feature is enabled', async () => {
-    localStorage.setItem('dkg-marketplace-enabled', '1');
+  it('renders Marketplace as an expandable icon tree', async () => {
     const { container } = await renderPanel();
     const marketplaceHeader = sectionHeader(container, 'NS Marketplace');
     expect(marketplaceHeader.getAttribute('aria-expanded')).toBe('true');
+    // A screen reader hears the full name with the short one it sees.
+    expect(marketplaceHeader.getAttribute('aria-label')).toBe('NeuroSymbolic Marketplace (NS Marketplace)');
 
     const items = container.querySelector('.v10-sidebar-marketplace-items');
     expect(items?.textContent).toContain('Browse');
     expect(items?.textContent).toContain('Plans');
-    expect(items?.textContent).toContain('Access');
+    expect(items?.textContent).toContain('API keys');
     expect(items?.textContent).toContain('Operate');
     expect(items?.querySelector('.lucide-store')).toBeTruthy();
     expect(items?.querySelector('.lucide-clipboard-list')).toBeTruthy();
@@ -309,7 +307,6 @@ describe('PanelLeft — sidebar cleanup + collapsible sections', () => {
   });
 
   it('discloses each section\'s body from its header, mounted only while open, so Integrations polls only then', async () => {
-    localStorage.setItem('dkg-marketplace-enabled', '1');
     const { container } = await renderPanel();
     for (const label of ['NS Marketplace', 'My context graphs', 'Public graphs', 'Integrations']) {
       const header = sectionHeader(container, label);
@@ -388,7 +385,7 @@ describe('PanelLeft — sidebar cleanup + collapsible sections', () => {
     mountedRoots.push(root);
     mountedContainers.push(container);
     await act(async () => {
-      root.render(React.createElement(PanelLeft));
+      root.render(React.createElement(MemoryRouter, null, React.createElement(PanelLeft)));
     });
     await flush();
     await flush();
@@ -498,7 +495,6 @@ describe('PanelLeft — sidebar cleanup + collapsible sections', () => {
   it('keeps Browse passive with the routing hook mounted, while picking a working graph still targets it', async () => {
     const { PanelLeft } = await import('../src/ui/components/Shell/PanelLeft.js');
     const { useShellRouting } = await import('../src/ui/hooks/useShellRouting.js');
-    const { MemoryRouter } = await import('react-router-dom');
     const { useProjectsStore } = await import('../src/ui/stores/projects.js');
     const { useTabsStore } = await import('../src/ui/stores/tabs.js');
     const { useLayoutStore } = await import('../src/ui/stores/layout.js');

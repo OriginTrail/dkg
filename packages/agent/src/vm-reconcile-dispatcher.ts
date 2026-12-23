@@ -1,4 +1,5 @@
 /** Agent-owned admission and scheduling for chain-driven VM reconciliation. */
+import { DeferredVmSweeps, type SweepSlice } from './internal/vm-reconcile-deferred-sweeps.js';
 import { VmReconcilePauses } from './internal/vm-reconcile-pauses.js';
 
 import {
@@ -16,7 +17,7 @@ import {
   ContextGraphNameAbsentError,
   VmReconcileQueueClosedError,
   VmReconcileQueueFullError,
-  type VmReconcileSource,
+  type VmReconcileSource, type ContextGraphReconcileResult,
 } from './vm-reconcile-service.js';
 
 /**
@@ -143,8 +144,7 @@ export class VmReconcileDispatcher<T> {
 
   /** Enqueue a low-latency chain-event nudge; suppressed until a sweep after failure. */
   triggerLive(key: string): void {
-    if (this.states.get(key)?.hold === 'live-blocked') return;
-    void this.dispatch(key, 'live').catch(() => undefined);
+    void this.tryDispatchLive(key);
   }
 
   /**
@@ -545,7 +545,7 @@ class VmReconcileRuntimeDispatcher<T> extends VmReconcileDispatcher<T> {
     }));
   }
 
-  /** The runtime's nudge for a graph that waited for sync admission. */
+  /** The runtime's nudge for a caller that must know whether it was taken. */
   nudgeLive(key: string): Promise<T> | undefined {
     return this.tryDispatchLive(key);
   }
@@ -566,6 +566,7 @@ export class VmReconcileSchedulingRuntime<T> {
   private readonly sweepAdmission: VmReconcileSweepAdmission<T>;
   private readonly localAdmissionWait: VmReconcileLocalAdmissionWait;
   private readonly localRpcRefusals: VmReconcileLocalRpcRefusalWindow;
+  private readonly deferredSweeps = new DeferredVmSweeps();
   private readonly absentTargets: VmReconcileAbsentTargetBackoff;
 
   constructor(
@@ -576,6 +577,7 @@ export class VmReconcileSchedulingRuntime<T> {
     let sweepAdmission!: VmReconcileSweepAdmission<T>;
     this.dispatcher = new VmReconcileRuntimeDispatcher(
       async (key, source) => {
+        if (source !== 'periodic') this.deferredSweeps.clear(key);
         const pass = this.localAdmissionWait.passStarted(key);
         let succeeded = false;
         try {
@@ -584,6 +586,7 @@ export class VmReconcileSchedulingRuntime<T> {
           this.absentTargets.clear(key);
           return result;
         } catch (error) {
+          this.deferredSweeps.clear(key);
           if (error instanceof ContextGraphNameAbsentError) this.absentTargets.noteAbsent(key);
           throw error;
         } finally {
@@ -621,7 +624,13 @@ export class VmReconcileSchedulingRuntime<T> {
     this.sweepAdmission = sweepAdmission;
   }
 
-  triggerLive(key: string): void { this.dispatcher.triggerLive(key); }
+  /**
+   * Ask for a live pass. True when the nudge queued or joined one; false when
+   * the graph waits for the sweep after a failed pass, or the queue is full or
+   * closed.
+   */
+  triggerLive(key: string): boolean { return this.dispatcher.nudgeLive(key) !== undefined; }
+
   /**
    * Local sync pressure earns a bounded retry, rather than peer backoff: the
    * graph waits in arrival order and is nudged once the node's sync admission
@@ -702,6 +711,7 @@ export class VmReconcileSchedulingRuntime<T> {
   /** Fresh evidence for the graph, such as a new binding: no earlier failure holds it back. */
   releaseLiveHold(key: string): void {
     this.absentTargets.clear(key);
+    this.deferredSweeps.clear(key);
     this.dispatcher.releaseLiveHold(key);
   }
   triggerPeriodic(key: string): void { this.dispatcher.triggerPeriodic(key); }
@@ -719,13 +729,18 @@ export class VmReconcileSchedulingRuntime<T> {
   }
   waitForIdle(key?: string): Promise<void> { return this.dispatcher.waitForIdle(key); }
 
+  /** Report completed subscription work without exposing timer eligibility to the host. */
+  recordSweepOutcome(pass: ContextGraphReconcileResult, slice: SweepSlice, metRpcRefusal: boolean): void {
+    this.deferredSweeps.observe(pass, slice, metRpcRefusal);
+  }
+
   scheduleSweep(
     boundKeys: readonly string[],
     unboundKeys: readonly string[],
     isCurrent: () => boolean,
   ): void {
     this.planner.admit(
-      boundKeys,
+      this.deferredSweeps.due(boundKeys),
       this.absentTargets.due(unboundKeys),
       {
         tryAdmit: key => isCurrent() ? this.sweepAdmission.tryAdmit(key) : undefined,

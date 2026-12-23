@@ -3,10 +3,11 @@ import { OxigraphStore, StoreResponseTooLargeError, type StorePressureSnapshot, 
 import { exactGraphSnapshotBatchWidth, readExactGraphSnapshotBatch } from '../src/sync/responder/exact-graph-snapshot-batch.js';
 import { readExactGraphPlanSnapshot, type ExactGraphPagePlan } from '../src/sync/responder/exact-graph-reader.js';
 import { compareRows } from '../src/sync/responder/row-serialization.js';
+import { createResponderSyncRowListMemo } from '../src/sync/responder/snapshot-cache.js';
 import type { RowListCache } from '../src/sync/responder/responder-row-page.js';
 
 const limits = { maxRows: 10_000, maxBytesEstimate: 4 * 1024 * 1024 };
-const cache = { key: 'snapshot-batch-test' } as RowListCache;
+const cache: RowListCache = { key: 'snapshot-batch-test', memo: createResponderSyncRowListMemo() };
 const idle: StorePressureSnapshot = {
   ackInflight: 0, normalInflight: 0, backgroundInflight: 0,
   ackQueued: 0, normalQueued: 0, backgroundQueued: 0, maxConcurrent: 4, ackReservedSlots: 1,
@@ -25,7 +26,7 @@ async function seed(store: TripleStore, snapshot: ExactGraphPagePlan) {
 
 describe('bounded exact graph snapshot batches', () => {
   it.each([
-    [undefined, 4], [idle, 2], [{ ...idle, normalInflight: 1 }, 13],
+    [undefined, 7], [idle, 2], [{ ...idle, normalInflight: 1 }, 13],
     [{ ...idle, backgroundQueued: 1 }, 4], [{ ...idle, ackQueued: 1 }, 13],
   ] as const)('keeps complete sorted snapshots under pressure %j', async (pressure, expectedQueries) => {
     const store: TripleStore = new OxigraphStore();
@@ -62,6 +63,14 @@ describe('bounded exact graph snapshot batches', () => {
       expect(await readExactGraphPlanSnapshot(store, snapshot, cache, limits)).toEqual(expected);
       expect(query.mock.calls.map(([text]) => (text.match(/<urn:graph:/g) ?? []).length)).toEqual([64, 8, 8]);
     } finally { await store.close(); }
+  });
+
+  it('only shortens the no-pressure fallback for Oxigraph', () => {
+    const entries = plan(Array(64).fill(2)).entries;
+    const width = (store: TripleStore) => exactGraphSnapshotBatchWidth(store, entries, 0, 10_000, new Set());
+    expect(width({} as TripleStore)).toBe(32);
+    expect(width({ sparqlEngine: 'blazegraph' } as unknown as TripleStore)).toBe(32);
+    expect(width({ sparqlEngine: 'oxigraph' } as unknown as TripleStore)).toBe(16);
   });
 
   it('bounds planned rows and keeps large or already-paged graphs on the existing path', () => {
@@ -107,10 +116,14 @@ describe('bounded exact graph snapshot batches', () => {
     } finally { await store.close(); }
   });
 
-  it('lets queued event-loop work run before a bulk snapshot finishes', async () => {
+  it.each([
+    [32, 20], // Yields within a dense batch.
+    [64, 8],  // Exactly 128 rows per 16-graph batch.
+    [64, 5],  // Every batch stays below the in-batch yield threshold.
+  ])('runs queued work before a snapshot of %i graphs with %i rows each finishes', async (graphs, rowsPerGraph) => {
     const store: TripleStore = new OxigraphStore();
     try {
-      const snapshot = plan(Array(32).fill(20));
+      const snapshot = plan(Array(graphs).fill(rowsPerGraph));
       const expected = await seed(store, snapshot);
       let settled = false;
       const pending = readExactGraphPlanSnapshot(store, snapshot, cache, limits)

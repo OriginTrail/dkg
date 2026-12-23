@@ -3,7 +3,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 
-// DESIGN.md · Colour: `--text-ghost` is decoration only. Contrast itself is checked in a
+// DESIGN.md, Colour: `--text-ghost` is decoration only. Contrast itself is checked in a
 // real browser (browser-regressions/shell/badge-contrast.spec.ts); this pins where the
 // stylesheets may use ghost as a text colour.
 
@@ -12,10 +12,7 @@ const styles = resolve(dirname(fileURLToPath(import.meta.url)), '../src/ui/style
 describe('--text-ghost is decoration only', () => {
   // Separators and marks with no words in them. Anything a person reads uses tertiary or stronger.
   const DECORATION = new Set([
-    '.v10-header-meta-sep',
-    '.v10-po-participant-tag::before',
     '.v10-ka-conn-arrow',
-    '.v10-memstack-cell-sep',
     '.v10-project-strip-sep',
   ]);
 

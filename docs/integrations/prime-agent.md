@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Connect a live Prime Intellect Prime Agent session to the DKG Node UI for chat, and see what the connection does and doesn't support."
 ---
 
 # Connect Prime Agent

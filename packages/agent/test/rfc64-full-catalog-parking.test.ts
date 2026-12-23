@@ -148,7 +148,7 @@ function supervisor(model: ReturnType<typeof node>, options: { readHead?: boolea
     listLocalAuthorAddresses: () => [AUTHOR],
     acceptsPublicRootLane: () => true,
     readFinalizedPlacementAuthority: resolvePlacement,
-    readRepairRevision: () => revision,
+    readRepairObservation: () => ({ kind: 'active', revision }),
     readPrivateFailure: () => null,
     writePrivateFailures: () => {},
     listFinalizedPrivateRepairs: () => model.state.markers,

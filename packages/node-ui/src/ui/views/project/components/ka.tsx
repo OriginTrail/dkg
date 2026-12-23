@@ -449,7 +449,7 @@ export function KADetailView({ entity, allEntities, allTriples, onNavigate, onCl
             {icon} {entity.label}
             <LayerBadge layer={layerBadge} label={layerLabel} size="sm" className={`v10-trust-badge ${layerBadge}`} />
           </div>
-          <div className="v10-ka-ual">{entity.uri} · {type} · {tripleCount} triples</div>
+          <div className="v10-ka-ual">{entity.uri}, {type}, {tripleCount} triples</div>
         </div>
         {(author || authorUri) && (
           <div className="v10-ka-header-author">

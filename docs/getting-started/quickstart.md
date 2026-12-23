@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Install a DKG node, connect your AI agent, store a first fact with its source and read it back in a new conversation. No tokens needed."
 ---
 
 # Your first node + agent workflow

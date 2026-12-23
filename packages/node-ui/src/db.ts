@@ -8,7 +8,12 @@ import {
   RoutineLogRetention,
   installRoutineLogRetentionSchema,
 } from './routine-log-retention.js';
-import { shouldVacuumNodeUiDb } from './db-vacuum-policy.js';
+import {
+  NodeUiDbMaintenance,
+  type LogVolumePruneResult,
+  type NodeUiDbMaintenanceOptions,
+} from './db-maintenance.js';
+export type { LogVolumePruneResult } from './db-maintenance.js';
 // Protocol persistence (outbox, sync checkpoints, changelog cursors, KA
 // numbers, message idempotency, chain log and cursors) moved to
 // `@origintrail-official/dkg-node-store`. `DashboardDB` still opens
@@ -45,8 +50,9 @@ export const SCHEMA_VERSION = 38;
 const DEFAULT_RETENTION_DAYS = 14;
 const LEGACY_IMPLICIT_RETENTION_DAYS = 90;
 const DEFAULT_ROUTINE_LOG_ROW_CAP = 1_000_000;
-const DEFAULT_LOG_VOLUME_PRUNE_BATCH_ROWS = 25_000;
-const LOGS_VACUUM_DELETE_THRESHOLD = 10_000;
+// One batch is one synchronous DELETE on the daemon's thread: about 10 ms
+// on a 2 GB file (db-maintenance.ts).
+const DEFAULT_LOG_VOLUME_PRUNE_BATCH_ROWS = 250;
 
 /**
  * Rolling window for `assertion_activity` digest collapse (V16
@@ -123,11 +129,8 @@ export interface DashboardDBOptions {
   routineLogRowCap?: number;
   /** Maximum oldest routine rows removed by one bounded catch-up tick. */
   logVolumePruneBatchRows?: number;
-}
-
-export interface LogVolumePruneResult {
-  deleted: number;
-  status: 'more' | 'reclaim-pending' | 'done' | 'done-compacted';
+  /** Batch, slice and pause sizes of the runtime prune (see db-maintenance.ts). */
+  maintenance?: Partial<NodeUiDbMaintenanceOptions>;
 }
 
 export type StoredContextGraphJoinPolicy = ContextGraphJoinPolicyRecord;
@@ -234,6 +237,7 @@ export class DashboardDB {
   private retentionDays: number;
   private readonly explicitRetentionDays: boolean;
   private readonly routineLogRetention: RoutineLogRetention;
+  private readonly maintenance: NodeUiDbMaintenance;
 
   constructor(opts: DashboardDBOptions) {
     this.dataDir = opts.dataDir;
@@ -255,6 +259,10 @@ export class DashboardDB {
       routineLogRowCap,
       logVolumePruneBatchRows,
     );
+    this.maintenance = new NodeUiDbMaintenance(
+      this.db, this.routineLogRetention, () => this.retentionDays, opts.maintenance,
+    );
+    NodeUiDbMaintenance.requestIncrementalAutoVacuum(this.db);
     this.db.pragma('journal_mode = WAL');
     this.db.pragma('synchronous = NORMAL');
     // Cap the persisted WAL file. A PASSIVE autocheckpoint resets WAL
@@ -262,13 +270,13 @@ export class DashboardDB {
     // that once took a heavy write burst (e.g. the pre-rc.14 sync-page
     // idempotency firehose) keeps a multi-GB -wal on disk forever. With
     // journal_size_limit set, checkpoints truncate the file back to this
-    // cap. Per-connection setting (not persisted), so it is re-applied on
-    // every open. 64 MiB leaves headroom above the ~4 MiB default
+    // cap. Re-apply this per-connection setting on every open. 64 MiB leaves headroom above the ~4 MiB default
     // autocheckpoint while bounding the worst case.
     this.db.pragma('journal_size_limit = 67108864');
     this.migrate();
+    NodeUiDbMaintenance.ensureExpiryIndexes(this.db);
     this.loadRetentionSetting();
-    this.prune();
+    this.maintenance.pruneAtOpen();
   }
 
   getRetentionDays(): number { return this.retentionDays; }
@@ -941,10 +949,10 @@ export class DashboardDB {
       //      which we never called.
       //
       // V15 deletes the dead infrastructure: triggers first, then the
-      // virtual table (which drops its 4 shadow tables atomically), then
-      // a one-shot VACUUM to actually reclaim disk on existing nodes.
-      // The base `logs` table is preserved — it still backs the
-      // operation-correlated log views (`getOperation`,
+      // virtual table (which drops its 4 shadow tables atomically). The
+      // prune at open, right after migrate(), returns the freed pages to
+      // the OS (db-maintenance.ts). The base `logs` table is preserved — it
+      // still backs the operation-correlated log views (`getOperation`,
       // `getFailedOperations`). Substring/text search moves to
       // /api/node-log, which already supports `?q=`.
       this.db.exec(`
@@ -952,20 +960,6 @@ export class DashboardDB {
         DROP TRIGGER IF EXISTS logs_ad;
         DROP TABLE   IF EXISTS logs_fts;
       `);
-      // VACUUM cannot run inside a transaction; better-sqlite3 wraps
-      // multi-statement exec() in implicit BEGIN/COMMIT, so we issue
-      // it as its own call. Skipped on fresh installs where the
-      // virtual table never existed: VACUUM on an empty DB is cheap
-      // but unnecessary, and is harmless if it runs anyway.
-      try {
-        this.db.exec(`VACUUM`);
-      } catch {
-        // VACUUM can fail if a connection elsewhere holds the DB open
-        // (it requires an exclusive lock). prune() also checks the
-        // freelist size, so the next boot retries as long as dropping
-        // FTS left meaningful reclaimable space behind. We never block
-        // startup on disk reclamation.
-      }
     }
 
     if (version < 16) {
@@ -1442,154 +1436,26 @@ export class DashboardDB {
     }
   }
 
-  prune(): void {
-    const cutoff = Date.now() - this.retentionDays * 86_400_000;
-    this.db.prepare(
-      `DELETE FROM logs WHERE ts < ?`,
-    ).run(cutoff);
-    this.db.exec(`DELETE FROM metric_snapshots WHERE ts < ${cutoff}`);
-    this.db.exec(`DELETE FROM operation_phases WHERE started_at < ${cutoff}`);
-    this.db.exec(`DELETE FROM operations WHERE started_at < ${cutoff}`);
-    this.db.exec(`DELETE FROM query_history WHERE ts < ${cutoff}`);
-    this.db.exec(`DELETE FROM chat_messages WHERE ts < ${cutoff}`);
-    this.db.exec(`DELETE FROM chat_persistence_jobs WHERE updated_at < ${cutoff} AND status IN ('stored', 'failed')`);
-    this.db.exec(`DELETE FROM notifications WHERE ts < ${cutoff}`);
-    this.db.exec(`DELETE FROM replication_events WHERE ts < ${cutoff}`);
-    this.db.exec(`DELETE FROM context_graph_join_policy_audit WHERE ts < ${cutoff}`);
-    // The admission ledger has its own typed lifetime. It intentionally does
-    // not depend on whether the corresponding audit rows still exist. Preserve
-    // the historical retention envelope for durable commit idempotency while
-    // allowing fully expired reservation/commit state to age out.
-    this.db.prepare(`
-      DELETE FROM context_graph_join_approval_ledger
-      WHERE reserved_at < ?
-        AND (committed_at IS NULL OR committed_at < ?)
-    `).run(cutoff, cutoff);
-    this.db.prepare(`DELETE FROM sync_checkpoints WHERE expires_at < ?`).run(Date.now());
-    // Reconcile negatives are accelerators, never historical records. Once the
-    // retry window elapses they must not survive indefinitely or accumulate one
-    // row per previously-seen KA across restarts.
-    // Universal Messenger idempotency table. Shorter TTL than the
-    // operator retention: no realistic dedup window extends beyond
-    // a day. The protocol_outbox table is intentionally not pruned
-    // here; its max-age is store policy and must be applied by
-    // SqliteProtocolOutboxStore.dropExpired().
-    const messengerCutoff = Date.now() - 24 * 60 * 60 * 1000;
-    this.db.exec(`DELETE FROM message_idempotency WHERE ts < ${messengerCutoff}`);
-
-    // Avoid rebuilding an oversized DB at startup while millions of routine
-    // rows are still live. The independent volume pruner trims only rows above
-    // the published count cap, in bounded batches, and performs the final
-    // compaction. Ambiguous rows below the cap remain untouched.
-    if (!this.hasRoutineLogOverflow()) {
-      this.reclaimFreePagesIfNeeded(false);
-    }
-
-    // Return the WAL file itself to the OS. journal_size_limit bounds it
-    // in steady state, but a TRUNCATE checkpoint here shrinks it promptly
-    // on the prune cadence (~6h) and after a cleanup VACUUM, which rewrites
-    // the whole DB through the WAL and momentarily grows it. Runs
-    // unconditionally because an idle node still wants its -wal reclaimed.
-    this.truncateWal('prune');
+  /**
+   * Delete rows past retention. Runs as short steps with pauses between them
+   * (db-maintenance.ts), so the daemon keeps serving while it works, and it
+   * never rewrites the file. A full rewrite happens only while the database
+   * opens.
+   */
+  prune(): Promise<void> {
+    return this.maintenance.prune();
   }
 
   /**
-   * Remove one bounded batch of the oldest routine (non-warning/error) logs
-   * above the public count cap. The cap is the only ownership-neutral rule we
-   * can safely apply to pre-upgrade rows: historical daemon sink records and
-   * published compatibility API records have identical schemas.
-   *
-   * Deletion is deliberately incremental so an upgrade does not block node
-   * startup on a multi-GB transaction. Once the backlog reaches the cap, one
-   * VACUUM returns the accumulated free pages to the OS and the file shrinks.
+   * One bounded step of the routine-log count cap: delete one batch of the
+   * oldest routine (non-warning/error) logs above the cap, or, once none are
+   * left, return one slice of free pages to the OS. The cap is the only
+   * ownership-neutral rule we can safely apply to pre-upgrade rows: historical
+   * daemon sink records and published compatibility API records have
+   * identical schemas.
    */
   pruneLogVolumeBatch(): LogVolumePruneResult {
-    const batch = this.routineLogRetention.pruneOverflowBatch();
-    if (!batch.hadOverflow) {
-      const reclaim = this.reclaimFreePagesIfNeeded(false);
-      if (!reclaim.reclaimPending) this.truncateWal('log-volume prune');
-      return {
-        deleted: 0,
-        status: reclaim.reclaimPending
-          ? 'reclaim-pending'
-          : reclaim.compacted
-            ? 'done-compacted'
-            : 'done',
-      };
-    }
-
-    const { deleted, hasMore } = batch;
-    const reclaim = hasMore
-      ? { compacted: false, reclaimPending: false }
-      : this.reclaimFreePagesIfNeeded(deleted > LOGS_VACUUM_DELETE_THRESHOLD);
-    if (!hasMore && !reclaim.reclaimPending) this.truncateWal('log-volume prune');
-    return {
-      deleted,
-      status: hasMore
-        ? 'more'
-        : reclaim.reclaimPending
-          ? 'reclaim-pending'
-          : reclaim.compacted
-            ? 'done-compacted'
-            : 'done',
-    };
-  }
-
-  private hasRoutineLogOverflow(): boolean {
-    return this.routineLogRetention.hasOverflow();
-  }
-
-  private reclaimFreePagesIfNeeded(force: boolean): {
-    compacted: boolean;
-    reclaimPending: boolean;
-  } {
-    // DELETE / DROP only marks pages reusable; VACUUM is what returns them to
-    // the OS. A failed exclusive-lock/disk attempt remains pending for a later
-    // background retry and never prevents the node from running.
-    const freePages = Number(this.db.pragma('freelist_count', { simple: true }) ?? 0);
-    const totalPages = Number(this.db.pragma('page_count', { simple: true }) ?? 0);
-    if (!shouldVacuumNodeUiDb(freePages, totalPages, force)) {
-      return { compacted: false, reclaimPending: false };
-    }
-    try {
-      this.db.exec(`VACUUM`);
-      return { compacted: true, reclaimPending: false };
-    } catch {
-      return { compacted: false, reclaimPending: true };
-    }
-  }
-
-  private truncateWal(reason: string): void {
-    try {
-      // wal_checkpoint signals reader contention through its result row
-      // (`busy = 1`), NOT by throwing — so a busy checkpoint leaves the
-      // WAL un-truncated while looking like success. With better-sqlite3's
-      // single synchronous connection this should not happen, but surface
-      // it if it ever does so a silently-failing reclaim is observable
-      // rather than indistinguishable from a real one.
-      const [checkpoint] = this.db.pragma('wal_checkpoint(TRUNCATE)') as Array<{
-        busy: number;
-        log: number;
-        checkpointed: number;
-      }>;
-      if (checkpoint?.busy) {
-        console.warn(
-          `[DashboardDB] wal_checkpoint(TRUNCATE) busy — WAL not reclaimed during ${reason} ` +
-            `(log=${checkpoint.log}, checkpointed=${checkpoint.checkpointed}); retried next prune`,
-        );
-      }
-    } catch (err) {
-      // Reaching here means the pragma threw, which is distinct from the
-      // handled busy case above: contention surfaces as busy>0, not an
-      // exception. Log it (don't swallow) so that if a future SQLite /
-      // better-sqlite3 change turns lock or I/O errors into throws, the
-      // stalled WAL reclaim is visible in the daemon log instead of only
-      // showing up later as unexplained disk growth. Never block prune.
-      console.warn(
-        `[DashboardDB] wal_checkpoint(TRUNCATE) failed — WAL not reclaimed during ${reason}: ` +
-          `${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
+    return this.maintenance.logVolumeStep();
   }
 
   // --- Prepared statements (lazy-initialized) ---

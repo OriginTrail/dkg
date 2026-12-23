@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 export type { SyncPageFetchOptions } from './sync-page-fetch-options.js';
 import { eligibleDurableBoundarySource, type VerifiedDurableBoundary } from '../durable-recovery-boundary-seed.js';
 import {
@@ -203,6 +204,13 @@ interface SyncPageResultFields {
   /** Raw responder-session coordinate after the last accepted page. */
   rawNextOffset?: number;
   checkpointKey: string;
+  /**
+   * Retryable transport interruptions this fetch went through: page attempts
+   * that were sent again, and the one that ended the fetch with an accepted
+   * prefix. Omitted when there were none, so a fetch that ran into its
+   * deadline on a quiet transport and one whose stream kept breaking differ.
+   */
+  transportInterruptions?: number;
 }
 
 /**
@@ -502,6 +510,15 @@ interface FetchSyncPagesParams {
   maxAcceptedHeapBytesEstimate?: number;
   /** Soft, progress-only page boundary; never interrupts an in-flight request. */
   shouldStopAfterPage?: (progress: SyncPageProgress) => boolean;
+  /** Told the rows of each page as it is accepted; it cannot stop the fetch. */
+  onRowsAccepted?: (rows: number) => void;
+  /**
+   * Told as the transport writes each attempt of a page request to a stream
+   * to the peer; the call it returns is told when that attempt ends, answered
+   * or not. Building a request, admitting, routing, dialing or queueing it
+   * here, and the pause before a retry are this node's time, and are never told.
+   */
+  onRequestSent?: () => () => void;
   /** Optional bounded agent-local profiles keyed inside the requester. */
   pageSizeProfileCache?: SyncPageSizeProfileCache;
   parseAndFilter: (nquadsText: string, graphUri: string, contextGraphId: string) => Promise<{ quads: Quad[]; totalQuads: number }>;
@@ -639,6 +656,8 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     maxAcceptedQuads,
     maxAcceptedHeapBytesEstimate,
     shouldStopAfterPage,
+    onRowsAccepted,
+    onRequestSent,
     pageSizeProfileCache,
     parseAndFilter,
     send,
@@ -656,7 +675,9 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
 
   const allQuads: Quad[] = [];
   const allQuadRawOffsets: number[] = [];
-  let hasCompleteQuadRawOffsetMapping = true;
+  // Only durable DATA uses row coordinates for a partial checkpoint.
+  // Metadata and shared-memory fetches retain the phase cursor alone.
+  let hasCompleteQuadRawOffsetMapping = !includeSharedMemory && phase === 'data';
   // Check for a pre-aborted signal BEFORE starting phase telemetry so a caller
   // that passes an already-aborted signal never records a phase_start without a
   // terminal outcome. Every started phase is guaranteed a finish() below.
@@ -735,6 +756,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
   };
   let acceptedHeapBytesEstimate = 0;
   let responsePages = 0;
+  let transportInterruptions = 0;
   let admissionOutcome: SyncAdmissionTerminalOutcome | undefined;
   let yielded = false;
   // Ordinary unknown paths start conservatively; a bounded exact singleton
@@ -799,6 +821,28 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
       ? rawResumedFromOffset : offset);
   };
 
+  // The transport calls this once per physical attempt, and tells it once it
+  // writes the attempt's request to a stream to the peer: each attempt is told
+  // on its own, from that write until its send settles, and nothing is told
+  // while this node still admits, routes, dials or queues it, or after the send
+  // settled.
+  // A pooled write can run in the previous request's async context.
+  const submitted = onRequestSent && AsyncLocalStorage.bind(onRequestSent);
+  const sendTellingEachAttempt: SingleUseSyncSender = submitted
+    ? async (peerId, protocolId, data, timeoutMs, messageId, signal) => {
+      let attemptEnded: (() => void) | undefined;
+      let settled = false;
+      try {
+        return await send(peerId, protocolId, data, timeoutMs, messageId, signal, {
+          onSubmitted: () => { if (!settled) attemptEnded ??= submitted(); },
+        });
+      } finally {
+        settled = true;
+        attemptEnded?.();
+      }
+    }
+    : send;
+
   const requestPage = async (
     requestOffset: number,
     selectPageSize: () => number,
@@ -845,7 +889,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
         throwIfAborted(signal);
         return request;
       },
-      send,
+      send: sendTellingEachAttempt,
       validateResponse: (responseBytes) => {
         decodedBody = decodeSyncResponse(responseBytes);
         if (decodedBody === LEGACY_SYNC_BUSY_RESPONSE) {
@@ -941,6 +985,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
         curOffset,
         () => adaptivePageSizer.current(),
         (attempt, delay, err) => {
+          if (isKnownRetryableSyncTransportInterruption(err)) transportInterruptions += 1;
           const adjustment = adaptivePageSizer.onRetryFailure(err, signal);
           const pageSizeNote = adjustment.currentPageSize < adjustment.previousPageSize
             ? `; reducing page size ${adjustment.previousPageSize}->${adjustment.currentPageSize}`
@@ -1011,22 +1056,22 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
           );
         }
         acceptedHeapBytesEstimate = nextAcceptedHeapBytesEstimate;
-        const sourceIndexes = parsed.sourceIndexes;
-        if (
-          sourceIndexes !== undefined
-          && sourceIndexes.length === parsed.quads.length
-          && sourceIndexes.every(
-            (index, position) => Number.isSafeInteger(index)
-              && index >= 0
-              && index < parsed.totalQuads
-              && (position === 0 || index > sourceIndexes[position - 1]!),
-          )
-        ) {
-          allQuadRawOffsets.push(...sourceIndexes.map((index) => curOffset + index));
-        } else if (parsed.totalQuads === parsed.quads.length) {
-          allQuadRawOffsets.push(...parsed.quads.map((_, index) => curOffset + index));
-        } else if (parsed.quads.length > 0) {
-          hasCompleteQuadRawOffsetMapping = false;
+        if (hasCompleteQuadRawOffsetMapping) {
+          const indexes = parsed.sourceIndexes;
+          const dense = parsed.totalQuads === parsed.quads.length;
+          const start = allQuadRawOffsets.length;
+          for (let i = 0; i < parsed.quads.length; i++) {
+            const index = dense ? i : indexes?.[i];
+            if (index === undefined || (!dense && indexes?.length !== parsed.quads.length)
+              || !Number.isSafeInteger(index) || index < 0 || index >= parsed.totalQuads
+              || (i > 0 && index + curOffset <= allQuadRawOffsets[start + i - 1]!)) {
+              // A later page cannot repair a missing raw coordinate.
+              hasCompleteQuadRawOffsetMapping = false;
+              allQuadRawOffsets.length = 0;
+              break;
+            }
+            allQuadRawOffsets.push(curOffset + index);
+          }
         }
       } catch (error) {
         throw toSyncPeerRespondedError(error);
@@ -1041,12 +1086,16 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
       }
 
       if (parsed.totalQuads === 0) {
-        if (parsed.quads.length > 0) appendInPlace(allQuads, parsed.quads);
+        if (parsed.quads.length > 0) {
+          appendInPlace(allQuads, parsed.quads);
+          onRowsAccepted?.(parsed.quads.length);
+        }
         break;
       }
 
       appendInPlace(allQuads, parsed.quads);
       offset += parsed.totalQuads;
+      if (parsed.quads.length > 0) onRowsAccepted?.(parsed.quads.length);
       // Keep the size that actually crossed the path. The requester policy
       // probes upward only after sustained success, at most doubling each time.
       adaptivePageSizer.onPageSuccess();
@@ -1240,6 +1289,8 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
         nextOffset: offset,
         rawNextOffset: offset,
         checkpointKey,
+        // The attempts that were sent again, and this last one.
+        transportInterruptions: transportInterruptions + 1,
       });
     }
 
@@ -1326,6 +1377,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     nextOffset: offset,
     rawNextOffset: offset,
     checkpointKey,
+    ...(transportInterruptions > 0 ? { transportInterruptions } : {}),
     ...sharedMemoryCompletionFields(
       admissionOutcome ?? (yielded ? 'incomplete' : 'completed'),
     ),

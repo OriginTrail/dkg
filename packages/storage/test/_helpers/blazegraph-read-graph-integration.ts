@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { performance } from 'node:perf_hooks';
 import { expect, it } from 'vitest';
 import { BlazegraphStore } from '../../src/adapters/blazegraph.js';
 import type { AtomicAssetReplacement } from '../../src/atomic-asset-group.js';
 import { readGraphDeltaDelete, readGraphInsertQuads } from '../../src/read-graph/statements.js';
+import { untilRunsOnBlazegraph } from '../helpers/blazegraph-running-queries.js';
 import { has, P, planned, q, readGraphWriteSuite, sentOverFetch } from './read-graph-write-suite.js';
 
 /**
@@ -13,16 +13,6 @@ import { has, P, planned, q, readGraphWriteSuite, sentOverFetch } from './read-g
  * request at a time.
  */
 export function blazegraphReadGraphWriteTests(url: string): void {
-  /** Wait until Blazegraph's status page lists a running request whose text holds `marker`. */
-  async function untilRunningOnServer(marker: string): Promise<void> {
-    const status = `${url.replace(/\/namespace\/[^/]+\/sparql\/?$/, '')}/status?showQueries`;
-    const deadline = performance.now() + 10_000;
-    while (!(await (await fetch(status)).text()).includes(marker)) {
-      if (performance.now() > deadline) throw new Error('The first update never showed as running on the server');
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
-  }
-
   readGraphWriteSuite({
     name: 'Blazegraph (live server)',
     adapter: 'blazegraph',
@@ -60,7 +50,7 @@ export function blazegraphReadGraphWriteTests(url: string): void {
           const firstWrite = store().delete([shared], planned(s.plan([slow], [readGraphDeltaDelete(s.target, [shared], render)!])))
             .then(() => { finished.push('first'); });
           // The second request is sent only once the server shows the first one running.
-          await untilRunningOnServer(marker);
+          await untilRunsOnBlazegraph(url, marker);
           // Sent past the adapter's own scheduler, so only the server can make it wait.
           const secondWrite = fetch(url, {
             method: 'POST', headers: { 'Content-Type': 'application/sparql-update; charset=utf-8' },

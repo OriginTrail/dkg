@@ -15,8 +15,14 @@
  * retracts and copies on the server: no write skips maintenance.
  */
 
+import {
+  MemoryLayer, compareCodePoint, contextGraphDataGraphUri, readGraphIri, readScope, validateSubGraphName,
+} from '@origintrail-official/dkg-core';
 import { memberRevisionChange } from './member-revision.js';
 import type { SparqlTermRenderer } from '../adapters/sparql-term-policy.js';
+import type { AtomicAssetReplacement } from '../atomic-asset-group.js';
+import type { Rfc64AuthorCommitCasInputV1 } from '../rfc64-author-commit-cas.js';
+import { describeRfc64AuthorCommitCasV1 } from '../rfc64-author-commit-mutation.js';
 import type { Quad } from '../triple-store.js';
 import {
   ReadGraphDeltaFormError,
@@ -28,6 +34,42 @@ import {
   readGraphReferenceProcedure,
   type ReadGraphTarget,
 } from './statements.js';
+
+export interface MaintainedReadGraph {
+  readonly target: ReadGraphTarget;
+  readonly members: ReadonlySet<string>;
+}
+
+export type ReadGraphWriteTarget =
+  | { readonly readGraph: string; readonly kind: 'incremental'; readonly maintenance: MaintainedReadGraph }
+  | { readonly readGraph: string; readonly kind: 'bulk' };
+
+/** Recompute under the locks. Bulk supersedes incremental maintenance even for
+ * a graph with no local row, since another process may have built it. */
+export function readGraphWriteTargets(maintained: readonly MaintainedReadGraph[], bulk: readonly string[]): ReadGraphWriteTarget[] {
+  const targets = new Map<string, ReadGraphWriteTarget>();
+  for (const maintenance of maintained) {
+    const { readGraph } = maintenance.target;
+    targets.set(readGraph, { readGraph, kind: 'incremental', maintenance });
+  }
+  for (const readGraph of bulk) targets.set(readGraph, { readGraph, kind: 'bulk' });
+  return [...targets.values()];
+}
+
+/** Conservative root/subgraph candidates, derived without a process-local registry. */
+export function importReadGraphs(contextGraphId: string, write: ReadGraphWrite): string[] {
+  const prefix = `${contextGraphDataGraphUri(contextGraphId)}/`;
+  const graphs = new Set<string>();
+  for (const graph of readGraphWriteGraphs(write)) {
+    if (!graph.startsWith(prefix)) continue;
+    const parts = graph.slice(prefix.length).split('/');
+    const layerAt = parts.indexOf('_shared_memory');
+    if (layerAt !== 0 && (layerAt !== 1 || !validateSubGraphName(parts[0]!).valid)) continue;
+    graphs.add(readGraphIri({ scope: readScope(contextGraphId), layer: MemoryLayer.SharedWorkingMemory }));
+    if (layerAt === 1) graphs.add(readGraphIri({ scope: readScope(contextGraphId, parts[0]!), layer: MemoryLayer.SharedWorkingMemory }));
+  }
+  return [...graphs].sort(compareCodePoint);
+}
 
 /** A write, as the read-graph layer sees it. */
 export type ReadGraphWrite =
@@ -59,6 +101,37 @@ export function readGraphWriteGraphs(write: ReadGraphWrite): string[] {
     default:
       return [write.graph];
   }
+}
+
+/** A change to whole graphs: `graphs`, and those of `quads`. */
+export function replaceOf(graphs: readonly string[], quads: readonly Quad[]): ReadGraphWrite {
+  return { kind: 'replace', graphs: [...graphs, ...quads.map((quad) => quad.graph)] };
+}
+
+/** The graphs an asset group writes. */
+export function assetGroupGraphs(assets: readonly AtomicAssetReplacement[]): string[] {
+  return assets.flatMap((asset) => [
+    asset.graphUri, asset.metaGraphUri,
+    ...asset.graphQuads.map((quad) => quad.graph), ...asset.metadataQuads.map((quad) => quad.graph),
+  ]);
+}
+
+/** The graphs an RFC-64 author commit replaces or removes. An input its canonical plan refuses, the adapter refuses too. */
+export function authorCommitGraphs(input: Rfc64AuthorCommitCasInputV1): string[] {
+  try {
+    const described = describeRfc64AuthorCommitCasV1(input);
+    return [...described.removals.map((removal) => removal.graph), ...described.quads.map((quad) => quad.graph)];
+  } catch {
+    return [];
+  }
+}
+
+/** A delete that names a blank node, in a quad or in its pattern. */
+export function namesBlankNode(write: ReadGraphWrite): boolean {
+  const blank = (term: string | undefined) => term?.startsWith('_:') === true;
+  if (write.kind === 'delete') return write.quads.some((quad) => blank(quad.subject) || blank(quad.object));
+  if (write.kind === 'delete-matching') return blank(write.pattern.subject) || blank(write.pattern.object);
+  return false;
 }
 
 /** What one write does to one read graph. */

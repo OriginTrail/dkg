@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: reference
+description: "Reference for the dkg command line: commands to run a node, manage Context Graphs and Knowledge Assets, publish and check your wallets."
 ---
 
 # CLI
@@ -21,6 +22,7 @@ dkg logs                                 # tail the daemon log
 dkg debug cpu-profile [--seconds <n>]    # record a CPU profile of the node (node-admin token; 10 s default, 60 s max)
 dkg store read-graphs status|rebuild|drop [-c <id>] [--layer wm|swm|vm] [--json]   # list, rebuild or drop the node's read graphs (node-admin token; drop needs --yes)
 dkg store read-graphs check [--full|--sampled] [--json]   # check every ready read graph against its member graphs (node-admin token)
+dkg store blazegraph-heap [--apply]      # move the Blazegraph container dkg init created onto a bounded heap (dry run without --apply; node stopped)
 dkg peers                                # list discovered agents on the network
 dkg peer info <peer-id>                  # inspect a peer's identity and addresses
 

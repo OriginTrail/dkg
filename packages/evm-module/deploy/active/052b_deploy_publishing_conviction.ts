@@ -22,6 +22,10 @@ import { DeployFunction } from 'hardhat-deploy/types';
  * NFT wrapper and the dedicated storage. Logic can be redeployed
  * without touching account state — Hub re-registration plus
  * `initialize()` re-bind is enough.
+ *
+ * 10.5.0 runs service spends while a protocol treasury is set and leaves the
+ * treasury fee to `ServiceSubscriptions` 1.5.0: deploy the two together. 000
+ * refuses a run that would leave them apart.
  */
 const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
   await hre.helpers.deploy({
@@ -32,9 +36,9 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
 export default func;
 func.tags = ['PublishingConviction', 'v10'];
 func.dependencies = [
-  // 10.4.0 — 000 first: this build needs ServiceSubscriptions 1.4.0 and a
-  // StakingV10 and a StakingKPI from 10.2.0 on, and the run is refused before
-  // anything deploys when it would leave them older.
+  // 10.4.0 — 000 first: this build needs ServiceSubscriptions 1.4.0 (1.5.0 from
+  // 10.5.0) and a StakingV10 and a StakingKPI from 10.2.0 on, and the run is
+  // refused before anything deploys when it would leave them older.
   'ServiceSpendingBuilds',
   'Hub',
   'PublishingConvictionStorage',
