@@ -54,25 +54,33 @@ export async function executeSealedKnowledgeAssetVmUpdate(input: {
     });
 }
 
-/** Finalize returns an existing seal as it is, so the content has to become an unsealed draft first. */
-const STALE_SEAL_RECOVERY = ' Finalizing again keeps this seal. Its author can replace it: re-open the shared asset with '
-  + 'wm/pull-from (layer "swm"), or, if it was never shared, discard the draft, create it again and write its content. '
-  + 'Then finalize, share and publish it.';
+/** `PUBLISH_INTENT_STALE` lets a queued job keep the message and the publish route answer 409. */
+function foreignSealError(message: string): Error {
+  return Object.assign(new Error(message), { code: 'PUBLISH_INTENT_STALE' as const });
+}
 
-/** Bind both live and queued seals to the same deployment before any transaction. */
+/**
+ * Bind both live and queued seals to the same deployment before any transaction. Call it for an asset with a complete
+ * share only: a new seal starts from the shared copy, and a confirmed publish uses that copy up.
+ */
 export async function validateVmPublishDeployment(chain: DKGAgent['chain'],
   seal: AssertionSeal, source: 'publishQueuedKnowledgeAssetVmPublish' | 'publishFromFinalizedAssertion'): Promise<void> {
   if (!chain.getEvmChainId || !chain.getKnowledgeAssetsLifecycleAddress) return;
   const chainId = await chain.getEvmChainId();
   const address = await chain.getKnowledgeAssetsLifecycleAddress();
   if (chainId !== seal.chainId) {
-    throw new Error(`${source}: seal binds chainId=${seal.chainId} but daemon is configured for chainId=${chainId}.`
-      + (source === 'publishFromFinalizedAssertion' ? ' The author signature is not valid against this chain.' : '')
-      + STALE_SEAL_RECOVERY);
+    // Not re-sealed for this chain: the asset would keep a number that its author may have used here already.
+    throw foreignSealError(`${source}: seal binds chainId=${seal.chainId} but daemon is configured for chainId=${chainId}. `
+      + (source === 'publishFromFinalizedAssertion' ? 'The author signature is not valid against this chain. ' : '')
+      + 'An asset stays with the chain it was sealed for, and finalizing it again keeps this seal. '
+      + 'Check which chain this node is configured for, or create a new asset to publish on this chain.');
   }
   if (address.toLowerCase() !== seal.kav10Address.toLowerCase()) {
-    throw new Error(`${source}: seal binds KAv10=${seal.kav10Address} but daemon is configured for KAv10=${address}.`
-      + (source === 'publishFromFinalizedAssertion' ? ' The signature is not valid against this deployment.' : '')
-      + STALE_SEAL_RECOVERY);
+    // Finalize returns an existing seal as it is. Only pull-from opens the content for a new one without losing any of
+    // it, but it replaces the draft, so newer edits have to be shared first.
+    throw foreignSealError(`${source}: seal binds KAv10=${seal.kav10Address} but daemon is configured for KAv10=${address}. `
+      + (source === 'publishFromFinalizedAssertion' ? 'The signature is not valid against this deployment. ' : '')
+      + 'Finalizing again keeps this seal. Its author can replace it: share the latest draft if it is not shared yet, '
+      + 're-open it with wm/pull-from (layer "swm"), then finalize, share and publish it.');
   }
 }
