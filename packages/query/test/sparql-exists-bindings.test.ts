@@ -182,6 +182,128 @@ describe('correlated EXISTS binding declarations', () => {
     } finally { await store.close(); }
   });
 
+  // The issue's shape: which tasks use only what their section allows?
+  const TASK = '?task <urn:in> ?section', USES = '?task <urn:uses> ?x', ALLOWS = '?section <urn:allows> ?x';
+  const NESTED = `FILTER NOT EXISTS { ${ALLOWS} }`, DECLARED = 'VALUES (?section) { (UNDEF) }';
+  const declare = (source: string) => preserveExistsBindings(prepared(source)).source.replace(/\s+/g, ' ');
+
+  it.each([
+    [`${TASK} FILTER NOT EXISTS { ${USES} ${NESTED} }`,
+      `${TASK} FILTER NOT EXISTS { ${DECLARED} ${USES} ${NESTED} }`],
+    [`{ SELECT ?task WHERE { ${TASK} FILTER NOT EXISTS { ${NESTED} ${USES} } } }`,
+      `{ SELECT ?task WHERE { ${TASK} FILTER NOT EXISTS { ${DECLARED} ${NESTED} ${USES} } } }`],
+    [`${TASK} BIND(EXISTS { ${USES} BIND(EXISTS { ${ALLOWS} } AS ?in) FILTER(!?in) } AS ?out)`,
+      `${TASK} BIND(EXISTS { ${DECLARED} ${USES} BIND(EXISTS { ${ALLOWS} } AS ?in) FILTER(!?in) } AS ?out)`],
+    // A comparison at the innermost level needs a declaration there too.
+    [`${TASK} FILTER EXISTS { ${USES} FILTER EXISTS { ?x <urn:of> ?y FILTER(?y != ?section) } }`,
+      `${TASK} FILTER EXISTS { ${DECLARED} ${USES} FILTER EXISTS { ${DECLARED} ?x <urn:of> ?y FILTER(?y != ?section) } }`],
+    // Every level in between hands the variable on.
+    [`${TASK} FILTER EXISTS { ${USES} FILTER EXISTS { ?x <urn:of> ?y FILTER EXISTS { ?y <urn:of> ?z ${NESTED} } } }`,
+      `${TASK} FILTER EXISTS { ${DECLARED} ${USES} FILTER EXISTS { ${DECLARED} ?x <urn:of> ?y`
+        + ` FILTER EXISTS { VALUES (?section ?x) { (UNDEF UNDEF) } ?y <urn:of> ?z ${NESTED} } } }`],
+    [`${TASK} FILTER EXISTS { ${USES} FILTER EXISTS { ?x <urn:of> ?section FILTER EXISTS { ?section <urn:of> ?y } } }`,
+      `${TASK} FILTER EXISTS { ${DECLARED} ${USES} FILTER EXISTS { ?x <urn:of> ?section FILTER EXISTS { ?section <urn:of> ?y } } }`],
+    // Only the group that holds the nested EXISTS declares it, a GRAPH group as its last pattern.
+    [`${TASK} FILTER EXISTS { { ?task <urn:off> ?x } UNION { ${USES} ${NESTED} } }`,
+      `${TASK} FILTER EXISTS { { ?task <urn:off> ?x } UNION { ${DECLARED} ${USES} ${NESTED} } }`],
+    [`${TASK} FILTER EXISTS { { ${TASK} } UNION { ${USES} ${NESTED} } }`,
+      `${TASK} FILTER EXISTS { { ${TASK} } UNION { ${DECLARED} ${USES} ${NESTED} } }`],
+    [`${USES} FILTER EXISTS { ${USES} { ${TASK} } FILTER EXISTS { ?x <urn:of> ?y ${NESTED} } }`,
+      `${USES} FILTER EXISTS { ${USES} { ${TASK} } FILTER EXISTS { ${DECLARED} ?x <urn:of> ?y ${NESTED} } }`],
+    [`GRAPH ?g { ${TASK} } FILTER EXISTS { GRAPH ?h { ${USES} FILTER NOT EXISTS { GRAPH ?g { ${ALLOWS} } } } }`,
+      `GRAPH ?g { ${TASK} } FILTER EXISTS { GRAPH ?h { ${USES} FILTER NOT EXISTS { GRAPH ?g { ${ALLOWS} } }`
+        + ' VALUES (?g ?section) { (UNDEF UNDEF) } } }'],
+  ])('declares in an EXISTS what a nested EXISTS needs from outside: %s', (body, expected) => {
+    expect(declare(`ASK { ${body} }`)).toBe(`ASK { ${expected} }`);
+  });
+
+  it.each([
+    // The middle EXISTS binds the variable, or the nested one does not ask for the outer value.
+    `${TASK} FILTER NOT EXISTS { ?task <urn:in> ?section ; <urn:uses> ?x ${NESTED} }`,
+    `${TASK} FILTER NOT EXISTS { ${USES} OPTIONAL { ?x <urn:for> ?section } ${NESTED} }`,
+    `${TASK} FILTER NOT EXISTS { ${USES} BIND(<urn:s1> AS ?section) ${NESTED} }`,
+    `${TASK} FILTER NOT EXISTS { ${USES} { ${USES} ${NESTED} } BIND(<urn:s1> AS ?section) }`,
+    `${TASK} FILTER NOT EXISTS { ${USES} FILTER NOT EXISTS { BIND(<urn:s1> AS ?section) } }`,
+    `${TASK} FILTER NOT EXISTS { ${USES} FILTER NOT EXISTS { { SELECT ?x WHERE { ${ALLOWS} } } } }`,
+    `${TASK} FILTER NOT EXISTS { ${USES} FILTER NOT EXISTS { SELECT ?x WHERE { ${ALLOWS} } } }`,
+    `${TASK} FILTER NOT EXISTS { ${USES} FILTER NOT EXISTS { ?x <urn:of> ?y MINUS { ${ALLOWS} } } }`,
+    `${TASK} FILTER NOT EXISTS { ${USES} FILTER NOT EXISTS { ?x <urn:of> ?y OPTIONAL { ${ALLOWS} } } }`,
+    // The group that holds the nested EXISTS keeps its names apart, or is an OPTIONAL.
+    `${TASK} FILTER NOT EXISTS { ${USES} MINUS { ${USES} ${NESTED} } }`,
+    `${TASK} FILTER NOT EXISTS { { SELECT ?x WHERE { ${USES} ${NESTED} } } }`,
+    `${TASK} FILTER NOT EXISTS { SELECT ?x WHERE { ${USES} ${NESTED} } }`,
+    `${TASK} FILTER NOT EXISTS { ${USES} OPTIONAL { ?x <urn:of> ?y ${NESTED} } }`,
+    `${TASK} FILTER NOT EXISTS { ${USES} OPTIONAL { { ?x <urn:of> ?y ${NESTED} } } }`,
+    // Not bound around the middle EXISTS, or not in every solution.
+    `${USES} FILTER NOT EXISTS { ${USES} ${NESTED} }`,
+    `${TASK} { ${USES} FILTER NOT EXISTS { ${USES} ${NESTED} } }`,
+    `${TASK} MINUS { ${USES} FILTER NOT EXISTS { ${USES} ${NESTED} } }`,
+    `${USES} FILTER NOT EXISTS { ${TASK} } FILTER NOT EXISTS { ${USES} ${NESTED} }`,
+    `${USES} OPTIONAL { ${TASK} } FILTER NOT EXISTS { ${USES} ${NESTED} }`,
+    `${USES} OPTIONAL { ${TASK} } FILTER EXISTS { ${USES} FILTER EXISTS { ?x <urn:of> ?y FILTER(?y != ?section) } }`,
+  ])('hands nothing on to a nested EXISTS: %s', body => {
+    const scope = prepared(`ASK { ${body} }`);
+    expect(preserveExistsBindings(scope)).toBe(scope);
+  });
+
+  it('keeps the answers of nested EXISTS unchanged on the reference engine', async () => {
+    const store = new OxigraphStore();
+    const graph = 'urn:nested';
+    const facts = (lines: string) => lines.trim().split(/\s*;\s*/).map(line => {
+      const [subject, predicate, object] = line.split(' ').map(term => `urn:${term}`);
+      return { graph, subject, predicate, object };
+    });
+    // t2 uses what only the other section allows, t3 what none does, t4 nothing, t5 has no section, t6 has both.
+    await store.insert(facts(`
+      t1 in s1; t2 in s1; t3 in s2; t4 in s2; t6 in s1; t6 in s2; s1 allows x1; s2 allows x2; s2 allows x1;
+      t1 uses x1; t2 uses x1; t2 uses x2; t3 uses x3; t5 uses x2; t6 uses x2; t6 off x1; x1 of s1; x2 of s1; x2 of s2; s1 of s2`));
+    const rows = async (source: string) => {
+      const result = await store.query(source);
+      return result.type === 'bindings' ? result.bindings.map(row => JSON.stringify(Object.entries(row).sort())).sort() : [];
+    };
+    try {
+      const compared = '?x <urn:of> ?y FILTER(?y != ?section)';
+      const sizes = new Set<number>();
+      for (const outer of ['EXISTS', 'NOT EXISTS']) for (const inner of ['EXISTS', 'NOT EXISTS']) for (const middle of [
+        `${USES} FILTER ${inner} { ${ALLOWS} }`,
+        `${USES} FILTER ${inner} { ${compared} }`,
+        `${USES} BIND(${inner} { ${ALLOWS} } AS ?in) FILTER(?in)`,
+        `${USES} FILTER ${inner} { { ${ALLOWS} } UNION { ?task <urn:off> ?x } }`,
+        `${USES} FILTER ${inner} { ${ALLOWS} MINUS { ?x <urn:of> ?section } }`,
+        `${USES} FILTER ${inner} { ${ALLOWS} { SELECT ?x WHERE { ?x <urn:of> ?section } } }`,
+        `${USES} FILTER ${inner} { ?section <urn:allows> [ <urn:of> ?section ] }`,
+        `[] <urn:uses> ?x FILTER ${inner} { ${ALLOWS} } ?task <urn:uses> ?x`,
+        `{ ?task <urn:off> ?x } UNION { ${USES} FILTER ${inner} { ${ALLOWS} } }`,
+        `{ ${TASK} } UNION { ${USES} FILTER ${inner} { ${ALLOWS} } }`,
+        `${USES} { ?x <urn:of> ?y FILTER ${inner} { ${ALLOWS} } } OPTIONAL { ?x <urn:of> ?section } MINUS { ?task <urn:off> ?x }`,
+        `${USES} FILTER EXISTS { ?x <urn:of> ?y FILTER ${inner} { ${ALLOWS} } }`,
+        `GRAPH ?h { ${USES} FILTER ${inner} { ${ALLOWS} } }`,
+      ]) for (const body of [
+        `${TASK} FILTER ${outer} { ${middle} }`,
+        `{ SELECT ?task ?section WHERE { ${TASK} FILTER ${outer} { ${middle} } } }`,
+      ]) {
+        const source = `SELECT * FROM <${graph}> FROM NAMED <${graph}> WHERE { ${body} }`;
+        const fixed = preserveExistsBindings(prepared(source));
+        expect(fixed.source, body).toContain('VALUES (?section');
+        const expected = await rows(source);
+        expect(await rows(materializePreparedSparql(fixed.prepared)), body).toEqual(expected);
+        sizes.add(expected.length);
+      }
+      // The fixture tells the shapes apart: from no task at all to every task.
+      expect([...sizes].sort()).toEqual([0, 1, 2, 3, 4, 5, 6]);
+    } finally { await store.close(); }
+  });
+
+  it('hands names on through many levels without a much longer query', () => {
+    const levels = 1_000, names = Array.from({ length: 1_000 }, (_, index) => `?v${index}`);
+    const nest = (count: number, inner: string) => `${'FILTER EXISTS { ?s ?p ?o '.repeat(count)}${inner}${'}'.repeat(count)}`;
+    const body = (count: number, used: string[]) =>
+      `ASK { ?s <urn:p> ${used.join(', ')} ${nest(count, `FILTER EXISTS { ?s <urn:q> ${used.join(', ')} }`)} }`;
+    expect(preserveExistsBindings(prepared(body(4, names.slice(0, 10)))).source.match(/UNDEF/g)).toHaveLength(40);
+    const source = body(levels, names);
+    expect(preserveExistsBindings(prepared(source)).source.length).toBeLessThan(source.length * 5);
+  });
+
   it('resumes correlation inside a nested EXISTS under SELECT *', () => {
     const query = prepared(`ASK WHERE { FILTER EXISTS {
       { SELECT * WHERE { VALUES ?seed { 1 } FILTER(!BOUND(?v)) FILTER EXISTS { FILTER(?seed = 1) } } }
