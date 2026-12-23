@@ -44,6 +44,8 @@ export interface StageKnowledgeAssetSharedWorkingMemoryInputV1 {
   readonly timestamp?: Date;
   /** Validate and reuse an already-promoted queued intent without restaging it. */
   readonly reuseExistingOperation?: true;
+  /** Pin the captured source of the policy. A queued request always requires a persisted policy. */
+  readonly expectedAccessKind?: 'persisted' | 'legacy-default';
 }
 
 export interface StagedKnowledgeAssetSharedWorkingMemoryV1 {
@@ -127,7 +129,7 @@ export async function stageKnowledgeAssetSharedWorkingMemoryStorageV1(
         || head.privateMerkleRoot?.toLowerCase() !== privateMerkleRoot
         || head.publisherPeerId !== input.publisherPeerId?.trim()
         || input.accessPolicy === undefined
-        || head.access.kind !== 'persisted'
+        || head.access.kind !== (input.expectedAccessKind ?? 'persisted')
         || head.access.accessPolicy !== input.accessPolicy
         || normalizePeers(head.access.allowedPeers) !== normalizePeers(input.allowedPeers)
       ) {

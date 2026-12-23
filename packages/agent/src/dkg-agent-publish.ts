@@ -2010,6 +2010,7 @@ export class PublishMethods extends DKGAgentBase {
       [INTERNAL_QUEUED_UPDATE_OPERATION]?: Readonly<{
         shareOperationId: string;
         publisherPeerId: string;
+        workspaceAccess?: import('@origintrail-official/dkg-publisher').WorkspaceOperationAccessEnvelope;
       }>;
       accessPolicy?: PublishOptions['accessPolicy'];
       allowedPeers?: PublishOptions['allowedPeers'];
@@ -2139,6 +2140,9 @@ export class PublishMethods extends DKGAgentBase {
     // without rewriting either private content or the operation/head metadata
     // that same-job retry validates. Direct updates still stage fresh content.
     const queuedOperation = opts?.[INTERNAL_QUEUED_UPDATE_OPERATION];
+    // The workspace policy authenticates staging and storage ACKs. Only explicit
+    // VM options can replace an existing policy on the published asset.
+    const workspaceAccess = queuedOperation?.workspaceAccess ?? opts;
     if (!queuedOperation) {
       const graphManager = new GraphManager(this.store);
       const updatePrivateStore = new PrivateContentStore(this.store, graphManager);
@@ -2173,8 +2177,9 @@ export class PublishMethods extends DKGAgentBase {
       timestamp: new Date(),
       ...(queuedOperation ? {
         reuseExistingOperation: true,
-        accessPolicy: opts?.accessPolicy,
-        allowedPeers: opts?.allowedPeers,
+        expectedAccessKind: queuedOperation.workspaceAccess?.kind,
+        accessPolicy: workspaceAccess?.accessPolicy,
+        allowedPeers: workspaceAccess?.allowedPeers,
       } : {}),
     });
       // GH #842: thread the on-chain cgId so the publisher can promote the update
@@ -2212,8 +2217,8 @@ export class PublishMethods extends DKGAgentBase {
           publisherPeerId: queuedOperation.publisherPeerId,
           kaUal: updateScope.ual,
           assertionVersion: updateScope.assertionVersion,
-          accessPolicy: opts?.accessPolicy ?? 'ownerOnly',
-          allowedPeers: opts?.allowedPeers ?? [],
+          accessPolicy: workspaceAccess?.accessPolicy ?? 'ownerOnly',
+          allowedPeers: [...(workspaceAccess?.allowedPeers ?? [])],
         } : undefined,
       );
 

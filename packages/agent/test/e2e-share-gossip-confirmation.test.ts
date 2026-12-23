@@ -1,5 +1,5 @@
 import { GraphManager } from '@origintrail-official/dkg-storage';
-import { resolveKnowledgeAssetWorkspaceHead, resolveKnowledgeAssetWorkspaceHeadPublicQuads, storeKnowledgeAssetOperationPublicQuads } from '@origintrail-official/dkg-publisher';
+import { workspaceOperationSubject, resolveKnowledgeAssetWorkspaceHead, resolveKnowledgeAssetWorkspaceHeadPublicQuads, storeKnowledgeAssetOperationPublicQuads } from '@origintrail-official/dkg-publisher';
 import { describe, expect, it, vi } from 'vitest';
 import { assertionLifecycleUri, contextGraphMetaUri } from '@origintrail-official/dkg-core';
 import { ethers } from 'ethers';
@@ -37,6 +37,9 @@ describe('synchronous VM confirmation while SWM gossip is still pending', () => 
       root = ethers.hexlify(second.seal.merkleRoot).slice(2);
       expect((await agent.assertion.history(CG_ID, name)).swmCurrentAssertion).toBe(root);
       expect(root).not.toBe(ethers.hexlify(first.seal.merkleRoot).slice(2));
+      const pointer = () => agent.store.query('SELECT ?root WHERE { GRAPH <' + contextGraphMetaUri(CG_ID)
+        + '> { <' + assertionLifecycleUri(CG_ID, owner, name) + '> <http://dkg.io/ontology/swmCurrentAssertion> ?root } }');
+      expect(await pointer()).toMatchObject({ bindings: [] });
       await agent.assertion.pullFrom(CG_ID, name, 'vm', { onConflict: 'replace' });
       await agent.assertion.write(CG_ID, name, quad('third'));
       await agent.assertion.finalize(CG_ID, name);
@@ -45,8 +48,6 @@ describe('synchronous VM confirmation while SWM gossip is still pending', () => 
       const wait = new Promise<void>(resolve => { resume = resolve; });
       vi.spyOn(agent as any, 'publishWorkspaceGossip').mockImplementationOnce(async () => { ready(); await wait; });
       const next = shareReady(agent, name);
-      const pointer = () => agent.store.query('SELECT ?root WHERE { GRAPH <' + contextGraphMetaUri(CG_ID)
-        + '> { <' + assertionLifecycleUri(CG_ID, owner, name) + '> <http://dkg.io/ontology/swmCurrentAssertion> ?root } }');
       let before;
       try {
         await Promise.race([paused, next.then(() => { throw Error('missing replacement gossip'); })]);
@@ -174,4 +175,43 @@ it('clears the consumed full-share marker while preserving a draft opened before
   expect(result.status).toBe('confirmed');
   expect((await agent.assertion.history(CG_ID, name)).memoryLayer).toBe('WM');
   expect(await agent.publisher.hasSwmShareComplete(CG_ID, name, agent.defaultAgentAddress ?? agent.peerId)).toBe(false);
+});
+
+it.each(['default', 'legacy', 'write failure'])('keeps existing VM restrictions on a %s synchronous update', async mode => {
+  const agent = await createAgent('RestrictedUpdateBot');
+  await registerGraph(agent, 'Restricted Update');
+  const name = 'restricted';
+  const quad = (object: string) => [{ subject: ENTITY_BASE + ':restricted', predicate: 'http://schema.org/name', object }];
+  await writeDraft(agent, name, quad('"first"'));
+  await shareReady(agent, name);
+  const first = await agent.publishFromFinalizedAssertion(CG_ID, name);
+  const graph = contextGraphMetaUri(CG_ID);
+  const predicate = 'http://dkg.io/ontology/accessPolicy';
+  const subject = first.ual;
+  const policy = { graph, predicate, subject };
+  await agent.store.deleteByPattern(policy);
+  await agent.store.insert([{ ...policy, object: '"ownerOnly"' }]);
+  await agent.assertion.pullFrom(CG_ID, name, 'vm', { onConflict: 'replace' });
+  await agent.assertion.write(CG_ID, name, quad('"updated"'));
+  await agent.assertion.finalize(CG_ID, name);
+  await shareReady(agent, name);
+  const intent = await agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, name);
+  const graphManager = new GraphManager(agent.store);
+  if (mode === 'legacy') {
+    await agent.store.deleteByPattern({ graph: graphManager.sharedMemoryMetaUri(CG_ID), predicate,
+      subject: workspaceOperationSubject(CG_ID, intent.shareOperationId) });
+  }
+  const head = await resolveKnowledgeAssetWorkspaceHead({
+    contextGraphId: CG_ID, kaUal: intent.kaUal!, store: agent.store, graphManager,
+  });
+  expect(head?.access.kind).toBe(mode === 'legacy' ? 'legacy-default' : 'persisted');
+  expect(head?.accessPolicy).toBe('public');
+  if (mode === 'write failure') {
+    vi.spyOn(agent as any, 'publishedNamedKaVmLifecycleWriter').mockRejectedValueOnce(new Error('stamp interrupted'));
+  }
+  const result = await agent.publishFromFinalizedAssertion(CG_ID, name);
+  expect(result.status).toBe('confirmed');
+  expect.soft(await agent.publisher.hasSwmShareComplete(CG_ID, name, intent.agentAddress!)).toBe(false);
+  expect(await agent.store.query('SELECT ?policy WHERE { GRAPH <' + graph + '> { <' + subject
+    + '> <' + predicate + '> ?policy } }')).toMatchObject({ bindings: [{ policy: '"ownerOnly"' }] });
 });

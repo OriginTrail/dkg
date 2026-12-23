@@ -230,9 +230,8 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
           [INTERNAL_QUEUED_UPDATE_OPERATION]: {
             shareOperationId: rfc64WorkspaceHead.shareOperationId,
             publisherPeerId: rfc64WorkspaceHead.publisherPeerId,
+            workspaceAccess: rfc64WorkspaceHead.access,
           },
-          accessPolicy: rfc64WorkspaceHead.accessPolicy,
-          allowedPeers: rfc64WorkspaceHead.allowedPeers,
         } : {}),
       },
     });
@@ -346,6 +345,9 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
                   target: confirmedShare, root: newMerkleHexBare, prior: stamp.priorAssertion, publishedUal: result.ual,
                 });
               }
+              // The exact share drain is independent of a failed lifecycle write.
+              // Deferred and overtaken retirement own their marker transitions.
+              clearConfirmedMarker = retirement !== 'retire' && retirement !== 'defer';
               // A successful return authorizes retirement. Always persist the
               // root admitted by the locked version check before returning.
               await this.publishedNamedKaVmLifecycleWriter({
@@ -353,9 +355,6 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
                 preserveDraft, inheritedRoots, consumeSwmPointer: !preserveDraft,
                 retireOvertakenShare: retirement === 'retire',
               });
-              // A newer WM draft can coexist with a drained share. Only
-              // the locked operation check can decide who owns the marker.
-              clearConfirmedMarker = retirement !== 'retire' && retirement !== 'defer';
             });
         } else await this.publishedNamedKaVmLifecycleWriter(stamp);
       } catch (err) {
