@@ -1718,6 +1718,17 @@ describe('ApiClient — GitHub-shaped knowledge-assets SDK (OT-RFC-43 §10.5)', 
       pricingPolicy: 'full-content',
     });
   });
+
+  it.each(['publishAssertion', 'publishFromFinalizedAssertion'] as const)('%s says that the clear it asked for failed', async helper => {
+    const answer = { kaId: '1', status: 'confirmed', kas: [], assertionUri: 'urn:a' };
+    const publish = () => helper === 'publishAssertion'
+      ? client.publishAssertion('cg', 'asset', [], { clearAfter: true })
+      : client.publishFromFinalizedAssertion('cg', 'asset', { clearAfter: true });
+    track({ ...answer, sharedMemoryClearError: 'store offline' });
+    expect(await publish()).toMatchObject({ status: 'confirmed', sharedMemoryClearError: 'store offline' });
+    track(answer);
+    expect(await publish()).not.toHaveProperty('sharedMemoryClearError');
+  });
 });
 
 // Real, small deadlines: a 20 ms read class and a 1 s long class. The stub daemon

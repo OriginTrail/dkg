@@ -2446,7 +2446,8 @@ export class DKGPublisher implements Publisher {
           ctx,
           `Failed to clear SWM after confirmed publish of <${publishResult.ual}>: ` +
             `${err instanceof Error ? err.message : String(err)}. ` +
-            'What is left in shared memory is removed when it expires, if not sooner.',
+            'What is left stays in shared memory until it expires (never, if sharedMemoryTtlMs is 0) ' +
+            'or a later sync or publish of the asset removes it.',
         );
       }
     }

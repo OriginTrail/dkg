@@ -367,7 +367,9 @@ describe('rootless graph-scoped KA lifecycle', () => {
       .mockRejectedValue(new StoreSchedulerBusyError('queue_wait_timeout', 'normal', 'test.cleanup'));
 
     const published = await agent.publishFromFinalizedAssertion(CG_ID, name);
-    expect(published).toMatchObject({ status: 'confirmed', ual: kaUal });
+    const { txHash } = await mint.mock.results[0]!.value;
+    expect(txHash).toMatch(/^0x[0-9a-f]{64}$/);
+    expect(published).toMatchObject({ status: 'confirmed', ual: kaUal, onChainResult: { txHash } });
     expect(dropGraph).toHaveBeenCalled();
     await expectSharedNames(agent, root, 1);
 
@@ -376,7 +378,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
       .filter(([topic]) => topic === contextGraphFinalizationTopic(CG_ID))
       .map(([, message]) => decodeFinalizationMessage(message as Uint8Array));
     expect(finalizations).toEqual([
-      expect.objectContaining({ ual: kaUal, txHash: published.onChainResult!.txHash }),
+      expect.objectContaining({ ual: kaUal, txHash }),
     ]);
     expect(await agent.assertion.history(CG_ID, name)).toMatchObject({
       state: 'published',

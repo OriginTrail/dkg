@@ -29,7 +29,8 @@ const OFFLINE = new Error('store offline');
 interface Refusal { step: 'query' | 'dropGraph' | 'update' | 'deleteByPattern'; matching: string; error: Error }
 
 const cleanupWarning = (ual: string, { error }: Refusal) => `Failed to clear SWM after confirmed publish of <${ual}>: `
-  + `${error.message}. What is left in shared memory is removed when it expires, if not sooner.`;
+  + `${error.message}. What is left stays in shared memory until it expires (never, if sharedMemoryTtlMs is 0) `
+  + 'or a later sync or publish of the asset removes it.';
 
 async function fixture(refusal: Refusal) {
   const store = new OxigraphStore();

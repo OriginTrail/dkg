@@ -325,6 +325,35 @@ describe('knowledge asset share-errors', () => {
     if (reason) expect(res.body.error).toContain(reason);
   });
 
+  it.each([
+    { route: 'vm/publish', status: 'confirmed', expectedStatus: 200 },
+    { route: 'one-shot create', status: 'vm-confirmed', expectedStatus: 201 },
+  ])('$route still answers $expectedStatus when the clear it was asked for failed, and says so', async ({ route, status, expectedStatus }) => {
+    const published: Record<string, unknown> = { status: 'confirmed', sharedMemoryClearError: 'store offline' };
+    const publishFromFinalizedAssertion = vi.fn(async (..._args: unknown[]) => published);
+    await startWith({ create: async () => 'did:dkg:assertion:cleared', write: async () => {},
+      finalize: async () => ({ merkleRoot: new Uint8Array(32), authorAddress: ROOTLESS_AUTHOR }),
+    }, { publishFromFinalizedAssertion });
+    const publish = () => route === 'vm/publish'
+      ? post('vm/publish', { contextGraphId: CG_ID, options: { clearSharedMemoryAfter: true } })
+      : postRoot({ contextGraphId: CG_ID, name: ASSERTION_NAME, finalize: true, alsoPublishVm: { clearSharedMemoryAfter: true },
+        quads: [{ subject: 'urn:s', predicate: 'urn:p', object: '"v"' }] });
+
+    const failed = await publish();
+    expect(failed.status).toBe(expectedStatus);
+    expect(failed.body).toMatchObject({ status, sharedMemoryClearError: 'store offline' });
+    expect(failed.body).not.toHaveProperty('error');
+    expect(failed.body).not.toHaveProperty('errors');
+
+    delete published.sharedMemoryClearError;
+    const cleared = await publish();
+    const { sharedMemoryClearError: _, ...rest } = failed.body;
+    expect(cleared.status).toBe(expectedStatus);
+    expect(cleared.body).toEqual(rest);
+    expect(publishFromFinalizedAssertion.mock.calls.map(([, , options]) => options))
+      .toEqual(Array(2).fill(expect.objectContaining({ clearSharedMemoryAfter: true })));
+  });
+
   it('rejects the retired create promote flag before mutation', async () => {
     for (const promote of [true, false]) {
       let mutations = 0;
