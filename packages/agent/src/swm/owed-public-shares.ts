@@ -40,12 +40,13 @@
  * records, of at most {@link OWED_PUBLIC_SHARES_MAX_BYTES} together, are kept;
  * the oldest makes room. Shares dropped unsent are warned of once a pass.
  *
- * A pass never writes the agent's memory of Cores that refused a share
- * (`relay-only-share-routes.ts`): a receiver answers a share it will never
- * apply, an outdated version among them, as it answers one for a graph it
- * does not host, so an old share sent again must not keep a Core from the
+ * A pass never adds a refusal to the agent's memory of Cores that refused a
+ * share (`relay-only-share-routes.ts`): a receiver answers a share it will
+ * never apply, an outdated version among them, as it answers one for a graph
+ * it does not host, so an old share sent again must not keep a Core from the
  * next fresh share. A Core that refused a record is only not sent that record
- * again.
+ * again. A Core that takes a record as a holder has applied it, and is
+ * reported ({@link OwedPublicShareInput.onHolderAccepted}).
  */
 
 import { decodeGossipEnvelope, GOSSIP_ENVELOPE_FRESHNESS_MS } from '@origintrail-official/dkg-core';
@@ -116,6 +117,8 @@ export interface OwedPublicShareInput<S> {
   readonly holder: boolean;
   /** The graph's owner, on another node, did not get the share. */
   readonly owner: boolean;
+  /** Called with each Core that took the share in a pass as its holder; not with an owner's peer. Must not throw. */
+  readonly onHolderAccepted?: (peerId: string) => void;
 }
 
 /** One owed share, as the ports see it. */
@@ -431,6 +434,7 @@ export class OwedPublicShares<S> {
       const outcomes = await Promise.all(holders.map((peerId) => this.#send(peerId, share)));
       if (!this.#open(generation)) return true;
       holders.forEach((peerId, index) => {
+        if (outcomes[index] === 'delivered') share.onHolderAccepted?.(peerId);
         if (outcomes[index] === 'rejected') share.refusedBy.set(peerId, this.#now());
       });
       // A Core that does not host the graph refuses as well, so refusals only leave those Cores out of this
