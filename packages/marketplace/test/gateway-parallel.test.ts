@@ -253,10 +253,10 @@ describe('the money of calls at once', () => {
     expect(landed).toBeGreaterThan(0);
     expect(most).toBeGreaterThanOrEqual(3);
     expect(peak()).toBeLessThanOrEqual(TIGHT);
-    // As many are served as fit one after the other: none is refused for what a call beside it only held for a while. Where
-    // live reads come from different blocks, a call that does not fit is asked to try again.
+    // As many are served as fit one after the other: none is refused for what a call beside it only held for a while. One
+    // that does not fit is asked to try again where live reads come from different blocks, or each read from an older one.
     expect(count(answers, 'served')).toBe(12);
-    expect(count(answers, 'soft_ceiling') + (way === 'live' ? count(answers, 'gateway_busy') : 0)).toBe(12);
+    expect(count(answers, 'soft_ceiling') + count(answers, 'gateway_busy')).toBe(12);
     fixture.seller.lander.landNow();
     await fixture.seller.lander.tick();
     expect(await fixture.chain.budgetLeft(await subscriptionId(), 0)).toBe(value - 12n * COST);

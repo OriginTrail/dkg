@@ -3,7 +3,9 @@
  * What a budget has left for a call, against a model that knows what every call cost. Calls are sent, are answered or
  * never are, and land in any order, and budgets are topped up, also while a balance is read, from endpoints that may be
  * a few blocks behind and do not always answer:
- *   - the gateway never takes a budget to have more left than it has, in all or under its soft ceiling;
+ *   - the gateway never takes a budget to have more left than it has, in all or under its soft ceiling, whichever of the
+ *     blocks it read for a call shows most of what others used;
+ *   - it says so when all it could read was of a block where the budget had less value than the call was given for it;
  *   - once its endpoints are at the latest block, and nothing goes on beside the read, it finds what is left exactly, or
  *     says that the chain did not answer.
  */
@@ -11,7 +13,7 @@ import type { MarketplaceChainAdapter, SettlementView } from '@origintrail-offic
 import { expect, it } from 'vitest';
 import type { BuyerLedger } from '../src/buyer-ledger.js';
 import { CallBook, SOFT_CEILING_PERCENT, type HeldReceipt } from '../src/gateway-book.js';
-import { availableForCall } from '../src/gateway-settlement.js';
+import { Known, availableForCall } from '../src/gateway-settlement.js';
 import { WAYS, readOnly, type Way } from './block.js';
 import { randomOf } from './random.js';
 
@@ -39,8 +41,8 @@ function world(way: Way, seed: number) {
   let still = false;
   /** The block an endpoint is at. */
   const some = () => blocks.at(-1 - (still ? 0 : random(Math.min(lag + 1, blocks.length))))!;
-  /** The block of the last balance read. */
-  let read = latest();
+  /** The most that others had used at any block where the call that looks read a balance. */
+  let seen = 0n;
 
   const on = (index: number, of: readonly Call[] = calls) => of.filter(({ row }) => row.budgetIndex === index);
   const send = (budgetIndex: number) => {
@@ -82,7 +84,10 @@ function world(way: Way, seed: number) {
       return answered;
     };
     const usedOf = (now: Block, budget: number) => now.others + sum(on(budget, now.landed).map(({ cost }) => cost));
-    const balance = (of: (now: Block, budget: number) => bigint) => (_id: string, budget: number) => slow((now) => of(read = now, budget));
+    const balance = (of: (now: Block, budget: number) => bigint) => (_id: string, budget: number) => slow((now) => {
+      if (now.others > seen) seen = now.others;
+      return of(now, budget);
+    });
     return {
       ...(at && { anchor: { number: at.number, hash: `${at.number}`, storage: '' } }),
       follows: ({ number }) => slow((now) => number <= now.number),
@@ -104,23 +109,28 @@ function world(way: Way, seed: number) {
       for (const happens of [answer, land, look, topUp]) if (random(3) === 0) happens();
     },
     standStill: () => { still = true; },
-    /** What the gateway finds that a budget has left for a call that needs all but so much of its value. */
-    find: (index: number, less: number) => {
+    /** A call that needs all but so much of a budget's value: what the gateway finds that is left, each time it looks for that call. */
+    lookFor: (index: number, less: number) => {
       const { value } = some();
+      const known = new Known(value);
+      seen = 0n;
       const chain = { ...view(index), getBudgets: async () => [some(), some()] } as unknown as MarketplaceChainAdapter;
       readOnly(chain, way, async () => view(index, way === 'live' ? undefined : some()));
       const ledger = { budgetSnapshot: book.snapshot.bind(book), unlandedOf: book.unlandedOf.bind(book), landed: book.landed.bind(book) };
-      return availableForCall(chain, ledger as unknown as BuyerLedger, 1, 'sub', { index, value }, ({ available }) => available >= value - BigInt(less));
+      return async () => ({
+        ...await availableForCall(chain, ledger as unknown as BuyerLedger, 1, 'sub', { index, value }, ({ available }) => available >= value - BigInt(less), known),
+        value,
+      });
     },
-    /** What it has: each of its calls counts at its most until it lands or its receipt comes, and others' as of the last balance read. */
+    /** What it has: each of its calls counts at its most until it lands or its receipt comes, and others' at the most that was read. */
     left: (index: number) =>
-      latest().value - read.others - sum(on(index).map(({ landed, answered, cost, most }) => (landed || answered ? cost : most))),
+      latest().value - seen - sum(on(index).map(({ landed, answered, cost, most }) => (landed || answered ? cost : most))),
     /** The same under its soft ceiling. */
     leftUnderCeiling(index: number) { return underCeiling(latest().value, this.left(index)); },
     /** What the calls that landed and were never answered cost less than their most, and others did not use. */
     unexplained: (index: number) => {
       const less = sum(on(index).map(({ landed, answered, cost, most }) => (landed && !answered ? most - cost : 0n)));
-      return less > read.others ? less - read.others : 0n;
+      return less > seen ? less - seen : 0n;
     },
   };
 }
@@ -128,18 +138,24 @@ function world(way: Way, seed: number) {
 it.each(WAYS)('is never more than there is, and found exactly where the chain stands still and answers, read %s', async (way) => {
   for (let seed = 1; seed <= 200; seed++) {
     const budgets = world(way, seed);
-    const { random, outages, step, standStill, find, left, unexplained } = budgets;
-    for (let i = 0; i < 25; i++) {
+    const { random, outages, step, standStill, lookFor, left, unexplained } = budgets;
+    for (let i = 0; i < 20; i++) {
       step();
       const index = random(2);
-      const { available, availableNow, funded } = await find(index, random(20_000));
-      expect(available, `seed ${seed}, read ${i}`).toBeLessThanOrEqual(left(index));
-      expect(underCeiling(funded, available), `seed ${seed}, read ${i}, under the ceiling`).toBeLessThanOrEqual(budgets.leftUnderCeiling(index));
-      expect(availableNow(), `seed ${seed}, read ${i}, by now`).toBeLessThanOrEqual(left(index));
+      const look = lookFor(index, random(20_000));
+      // It waits for other calls, and looks again.
+      for (let looks = 0; looks <= random(3); looks++) {
+        const { available, availableNow, funded, problem, value } = await look();
+        expect(available, `seed ${seed}, call ${i}, look ${looks}`).toBeLessThanOrEqual(left(index));
+        expect(underCeiling(funded, available), `seed ${seed}, call ${i}, look ${looks}, under the ceiling`).toBeLessThanOrEqual(budgets.leftUnderCeiling(index));
+        expect(availableNow(), `seed ${seed}, call ${i}, look ${looks}, by now`).toBeLessThanOrEqual(left(index));
+        if (problem === undefined) expect(funded, `seed ${seed}, call ${i}, look ${looks}, funded`).toBeGreaterThanOrEqual(value);
+        step();
+      }
     }
     standStill();
     for (const index of [0, 1]) {
-      const { available, problem } = await find(index, 0);
+      const { available, problem } = await lookFor(index, 0)();
       // A live read never shows what a call cost that was not answered: it goes on counting at its most.
       const exact = left(index) - (way === 'live' ? unexplained(index) : 0n);
       if (problem === undefined) expect(available, `seed ${seed}, budget ${index}`).toBe(exact);

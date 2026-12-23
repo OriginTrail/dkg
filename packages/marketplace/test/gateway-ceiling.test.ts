@@ -72,10 +72,10 @@ async function servedElsewhere(calls: number): Promise<void> {
   const { now } = await chain.getEpochTimes();
   for (let nonce = 200n; nonce < 200n + BigInt(calls); nonce++) {
     const request = {
-      subscriptionId: id, serviceId: SERVICE, seller: seller.gate.identityId, nonce, pricePerUnit: 10n, maxUnits: 62n, maxValueWei: 620n, issuedAt: now, expiry: now + 600,
+      subscriptionId: id, serviceId: SERVICE, seller: seller.gate.identityId, nonce, pricePerUnit: 10n, maxUnits: 43n, maxValueWei: 430n, issuedAt: now, expiry: now + 600,
     };
     const signature = signServiceRequest(privateKey, requestDomain, request);
-    expect(await seller.serve({ request: requestToWire(request), signature, body: { messages: CHAT.messages, max_tokens: 20 } })).toMatchObject({ ok: true });
+    expect(await seller.serve({ request: requestToWire(request), signature, body: { messages: CHAT.messages, max_tokens: 1 } })).toMatchObject({ ok: true });
   }
 }
 /** The next balance is what it is when it is first asked for, and there once `meanwhile` is done. */
@@ -88,6 +88,23 @@ function duringBalanceRead(meanwhile: () => Promise<void>): void {
       return block.budgetUsed(...of);
     } };
   });
+}
+/** A call that is on its way until `end` lets it go to the seller. */
+async function running(chat?: unknown) {
+  const { behavior } = fixture;
+  let end!: () => void;
+  const ended = new Promise<void>((resolve) => { end = resolve; });
+  let answer!: ReturnType<typeof call>;
+  await new Promise<void>((sent) => {
+    behavior.carry = async (_message, serve) => {
+      behavior.carry = undefined;
+      sent();
+      await ended;
+      return serve();
+    };
+    answer = call(chat);
+  });
+  return { answer, end };
 }
 /** The first budget has so much more value from now on. */
 async function topUp(value: bigint): Promise<void> {
@@ -195,27 +212,15 @@ describe.each(WAYS)('a budget read %s', (way) => {
   it('has a call wait for one that runs, though the chain does not answer which calls landed', async () => {
     await served(CHAT);
     await land();
-    const { behavior, gatewayChain } = fixture;
-    vi.spyOn(gatewayChain, 'nonceWord').mockImplementation(noAnswer);
-    let end!: () => void;
-    const ended = new Promise<void>((resolve) => { end = resolve; });
-    const running = new Promise<void>((resolve) => {
-      behavior.carry = async (_message, serve) => {
-        behavior.carry = undefined;
-        resolve();
-        await ended;
-        return serve();
-      };
-    });
+    vi.spyOn(fixture.gatewayChain, 'nonceWord').mockImplementation(noAnswer);
     reads = 0;
     next = [withoutNonces, withoutNonces, withoutNonces];
-    const first = call();
-    await running;
+    const first = await running();
     const second = call(upTo(590));
     await vi.waitFor(() => expect(reads).toBe(2), { timeout: 20_000 });
-    end();
+    first.end();
     // 120 used, the same 120 still held, 120 for the first: beside 360, 590 is all there is under 950.
-    expect([(await first).status, (await second).status, next.length]).toEqual([200, 200, 0]);
+    expect([(await first.answer).status, (await second).status, next.length]).toEqual([200, 200, 0]);
   });
 
   it('counts a call that the job sees land while the balance is read', async () => {
@@ -265,8 +270,9 @@ describe.each(WAYS)('a budget read %s', (way) => {
     await land();
     expect(held()).toBe(620n);
     next = [blockNow, async () => behind];
-    // By the block's hash, 120 used and 840 is over 950. By the balance a block behind, the lost call may still cost 620.
-    expect(await call(upTo(840))).toMatchObject(refused(tells ? '830' : '330'));
+    // 120 used and 840 is over 950. By a live balance the lost call goes on counting at the 620 it might have cost. By a
+    // block's number, one more read is as late as the first.
+    expect(await call(upTo(840))).toMatchObject(refused(way === 'live' ? '330' : '830'));
     expect(next).toHaveLength(tells ? 1 : 0);
   });
 
@@ -290,6 +296,77 @@ describe.each(WAYS)('a budget read %s', (way) => {
     // Up to 620 for the lost call: this balance has none of it.
     expect(await call()).toMatchObject(refused('330'));
     expect(next).toEqual([]);
+  });
+
+  describe('and once more for the same call, by an endpoint that is behind', () => {
+    /** The chain before anything landed, and before a top-up. */
+    let before: () => Promise<SettlementView>;
+    beforeEach(async () => {
+      const block = await blockNow();
+      before = async () => block;
+    });
+
+    it('keeps what another node used, after a look which calls landed', async () => {
+      await served(CHAT);
+      await servedElsewhere(4);
+      await land();
+      next = [blockNow, before];
+      // 600 used and 620 is over 950. The older balance has none of the 600.
+      expect(await call()).toMatchObject(refused('350'));
+      expect(next).toHaveLength(tells ? 1 : 0);
+    });
+
+    it('keeps what another node used, after a call of its own was seen to land', async () => {
+      await served(CHAT);
+      await servedElsewhere(4);
+      await land();
+      duringBalanceRead(() => fixture.gateway.tick());
+      next.push(before);
+      expect(await call()).toMatchObject(refused('350'));
+      expect(next).toEqual([]);
+    });
+
+    it('keeps what another node used, after a wait for a call that ran', async () => {
+      await servedElsewhere(3);
+      await land();
+      const first = await running(upTo(430));
+      reads = 0;
+      const second = call(upTo(480));
+      await vi.waitFor(() => expect(reads).toBe(1), { timeout: 20_000 });
+      next = [before];
+      first.end();
+      expect((await first.answer).status).toBe(200);
+      // 360 used and 120 for the first: 480 is over 950 beside that.
+      expect(await second).toMatchObject(refused('470'));
+      expect(next).toEqual([]);
+    });
+
+    it('asks for another try when every endpoint stays behind', async () => {
+      await served(CHAT);
+      await servedElsewhere(4);
+      await land();
+      duringBalanceRead(() => fixture.gateway.tick());
+      next.push(before, before);
+      expect(await call()).toMatchObject(busy);
+      expect(next).toEqual([]);
+      expect(await call()).toMatchObject(refused('350'));
+    });
+
+    it('asks for no top-up, as it may just have had one', async () => {
+      await topUp(500n);
+      next = [before, before, before];
+      // Up to 1,425 of the 1,500 it has by now, and up to 950 of the 1,000 it had before.
+      expect(await call(upTo(1_000))).toMatchObject(busy);
+      // What fits in the older balance is sent by it.
+      [next, reads] = [[before], 0];
+      await served(CHAT);
+      expect(reads).toBe(1);
+      // A live read does not tell an older value from more that was used.
+      next = [before];
+      if (way === 'live') expect(await call(upTo(1_000))).toMatchObject(busy);
+      else await served(upTo(1_000));
+      expect(next).toEqual([]);
+    });
   });
 
   it('sends a call when it is topped up between the reads of its value and of its balance', async () => {

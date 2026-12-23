@@ -42,7 +42,7 @@ import type { CallShape } from './gateway.js';
 import { RETRY_SHORTLY, epochEnding, fail, type PaidAnswer, type Refusal } from './gateway-answers.js';
 import { SOFT_CEILING_PERCENT, type OpenReceipt } from './gateway-book.js';
 import { Room } from './gateway-room.js';
-import { availableForCall, type BudgetAtSettlement } from './gateway-settlement.js';
+import { Known, availableForCall, type BudgetAtSettlement } from './gateway-settlement.js';
 import type { SellerAsk, Turns } from './gateway-turns.js';
 import type { AccessKeys } from './keys.js';
 import { CallerGone, type PlacesNow } from './places.js';
@@ -177,12 +177,14 @@ export class Admission {
     let left = 0n;
     let fits = false;
     let problem: unknown;
+    // Kept while the call is in line: what it reads after a wait may be of an older block than what it read before.
+    const known = new Known(c.budget.value);
     try {
       fits = await this.room.has(budgetOf(c), c.signal, async () => {
         // No call is added while this one is in line. A call settled during the read counts there at its most value, so
         // what fits by that read fits.
         const read = await availableForCall(this.deps.chain, ledger, c.times.epoch, c.subscriptionId, { index: c.budgetIndex, value: c.budget.value },
-          (budget) => underCeiling(budget) >= maxValueWei);
+          (budget) => underCeiling(budget) >= maxValueWei, known);
         ({ availableNow: leftNow, problem } = read);
         left = underCeiling(read);
         return maxValueWei - left;

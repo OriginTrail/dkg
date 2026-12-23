@@ -2,6 +2,7 @@ import { SettlementChanged, subscriptionIdOf } from '@origintrail-official/dkg-c
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { catalogView, serviceDetailView, serviceIdOf } from '../src/index.js';
 
+import { blocksOf } from './block.js';
 import { MODEL, NODE, SERVICE, CHAT, body, createGatewayFixture } from './gateway-fixture.js';
 let fixture: Awaited<ReturnType<typeof createGatewayFixture>>;
 beforeEach(async () => { fixture = await createGatewayFixture(); return fixture.close; });
@@ -102,6 +103,30 @@ describe('settlement availability', () => {
     ]);
     expect(budgetLeft).toHaveBeenCalledTimes(2);
     expect(result).toMatchObject([{ index: 9, covered: 90n, funded: 99n }, { index: 4, covered: 40n, funded: 44n }]);
+  });
+
+  it('reads the balances again when one is from before a top-up it was listed with, and counts what each has used either way', async () => {
+    const other = 'urn:test:model:second';
+    await fixture.setUp(1_000n, [MODEL, other]);
+    for (const model of [MODEL, other]) expect((await fixture.call({ ...CHAT, model })).status).toBe(200);
+    fixture.laterBy(31);
+    await fixture.landAll();
+    const { chain, gateway, seller } = fixture;
+    const { epoch } = await chain.getEpochTimes();
+    const id = subscriptionIdOf(NODE.address, epoch);
+    const before = await blocksOf(chain)(id, seller.gate.identityId);
+    await chain.approveServiceSubscriptionsWallet(500n);
+    await chain.topUpFromWallet(id, [{ ...(await chain.getBudgets(id))[0]!, value: 500n }], '0x' + 'ab'.repeat(32));
+    const listed = (await chain.getBudgets(id)).map(({ value }, index) => ({ index, value }));
+    const snapshot = vi.spyOn(chain, 'settlementSnapshot');
+    const covered = async () => (await gateway.availableBudgets(epoch, id, listed)).map(budget => budget.covered);
+    snapshot.mockResolvedValueOnce(before);
+    expect(await covered()).toEqual([1_380n, 880n]);
+    expect(snapshot).toHaveBeenCalledTimes(2);
+    // No endpoint has the top-up yet.
+    snapshot.mockResolvedValue(before);
+    expect(await covered()).toEqual([880n, 880n]);
+    expect(snapshot).toHaveBeenCalledTimes(5);
   });
 
   it.each([new SettlementChanged('fork'), new Error('offline')])('restarts an unverifiable nonce read (%s)', async failure => {

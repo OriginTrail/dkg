@@ -33,14 +33,33 @@ type Charge = Observation['view']['charges'][number];
 /** What a budget used of what it was funded with, as read. `problem`: what kept the read from telling all that is left. */
 type Reading = Observation & { used: bigint; funded: bigint; problem?: unknown };
 /**
- * `left` is less what the landed calls cost already, and the ledger still counts them: `credit` is what it counts them
- * at, and `paid` those of them whose answer it has not, which it will count at less once that comes. `twice`: another
- * call may be in both.
+ * What the landed calls cost is used already, and the ledger still counts them: `credit` is what it counts them at, and
+ * `paid` those of them whose answer it has not, which it will count at less once that comes. `twice`: another call may
+ * be in both.
  */
-type Balance = Omit<Reading, 'used'> & { left: bigint; credit: bigint; paid: readonly HeldReceipt[]; twice: boolean };
+type Balance = Reading & { credit: bigint; paid: readonly HeldReceipt[]; twice: boolean };
 
 const sum = (charges: readonly Charge[]): bigint => charges.reduce((total, { value }) => total + value, 0n);
 const largest = (...values: bigint[]): bigint => values.reduce((a, b) => (a > b ? a : b));
+
+/**
+ * What is known of a budget while a call looks what it has left: the most it was funded with, and the most that was used
+ * of it. Neither ever goes down, so a read that shows less of one is of an older block, and lacks what was used since.
+ */
+export class Known {
+  used = 0n;
+
+  /** @param funded the budget's value as it was listed */
+  constructor(private funded: bigint) {}
+
+  /** Add what a read shows: `true` when it is older than what was known. */
+  add({ funded, used }: Pick<Reading, 'funded' | 'used'>): boolean {
+    const older = funded < this.funded || used < this.used;
+    this.funded = largest(this.funded, funded);
+    this.used = largest(this.used, used);
+    return older;
+  }
+}
 
 /**
  * A budget's balance beside the ledger's calls on it, of which those that `isIn` are in it too. Read by a block's hash,
@@ -49,7 +68,7 @@ const largest = (...values: bigint[]): bigint => values.reduce((a, b) => (a > b 
 function balanceOf({ used, ...item }: Reading, isIn: (charge: Charge) => boolean, byHash = false): Balance {
   const landed = item.view.charges.filter(isIn);
   return {
-    ...item, left: item.funded - used, credit: sum(landed), paid: landed.map(({ call }) => call).filter(call => !isKept(call)),
+    ...item, used, credit: sum(landed), paid: landed.map(({ call }) => call).filter(call => !isKept(call)),
     // Not where those that landed used it all, by their receipts. One without a receipt may have cost less than the ledger has it at.
     twice: !byHash && used > sum(landed.filter(({ call }) => isKept(call))) && item.view.charges.some(c => !c.released && !isIn(c)),
   };
@@ -121,7 +140,10 @@ export interface BudgetAtSettlement {
   covered: bigint;
   /** Whether it may be less than there is, as a call that landed, and was not seen to, counts twice where the read could not tell. */
   twice: boolean;
-  /** What else it may be less for, if anything: the chain did not answer all it was asked, or its live answers are of different blocks. */
+  /**
+   * What else it may be less for, if anything: the chain did not answer all it was asked, or its answers are of different
+   * blocks, or of an older one than what was known before.
+   */
   problem?: unknown;
   /** Whether no call of the budget was added, settled or seen to land since. */
   current(): boolean;
@@ -132,17 +154,19 @@ export interface BudgetAtSettlement {
   availableNow(): bigint;
 }
 
-/** How often balances are read, at most, for a read during which no call was added, settled or seen to land. */
+/** How often balances are read, at most, for a read that is not older than what is known, and during which no call was added, settled or seen to land. */
 const READS = 3;
 
 /**
- * What each budget has left beside this node's calls on it. Read again when a call was added or settled meanwhile,
- * unless the read is `enough` as it is, or was the last of `READS`: it then stands, `available` as of the calls it began
- * with, each settled since at the most it could cost.
+ * What each budget has left beside this node's calls on it. Read again when a call was added or settled meanwhile, or the
+ * read is older than what is `known`, unless it is `enough` as it is, or was the last of `READS`: it then stands,
+ * `available` as of the calls it began with, each settled since at the most it could cost, and less all that is known to
+ * be used.
  */
 export async function availableAtSettlement(
   chain: MarketplaceChainAdapter, ledger: BuyerLedger, epoch: number, id: string,
   budgets: readonly Budget[], enough: (read: BudgetAtSettlement[]) => boolean = () => false,
+  known: readonly Known[] = budgets.map(({ value }) => new Known(value)),
 ): Promise<BudgetAtSettlement[]> {
   const keys = budgets.map(b => `${id.toLowerCase()}:${b.index}`);
   for (let reads = 1; ; reads++) {
@@ -151,27 +175,32 @@ export async function availableAtSettlement(
     // Kept only now: the read's block was confirmed after its last one.
     const { balances, landed } = await readBalances(chain, id, items, snapshot.landed);
     if (landed) snapshot.keepLanded(landed);
-    const read = balances.map(({ index, value: bound, view, left, credit, paid, funded, twice, problem }) => {
+    const older = balances.map((balance, position) => known[position]!.add(balance));
+    const read = balances.map(({ index, value: bound, view, credit, paid, funded, twice, problem }, position) => {
+      const left = funded - known[position]!.used;
       const pending = view.total - credit;
       const covered = (left < bound ? left : bound) - pending - view.since(paid);
       const available = left - pending;
-      return { index, covered, funded, available, twice, problem, current: snapshot.current, availableNow: () => available - view.since(paid) };
+      return {
+        index, covered, funded, available, twice, problem: problem ?? (older[position] ? 'the balance is older than one read before' : undefined),
+        current: snapshot.current, availableNow: () => available - view.since(paid),
+      };
     });
-    if (snapshot.current() || reads === READS || enough(read)) return read;
+    if ((snapshot.current() && !older.includes(true)) || reads === READS || enough(read)) return read;
   }
 }
 
 /**
  * What a budget has left for a call that needs `enough` of it. Where a call may count twice, the gateway looks which of
  * the budget's calls landed before that has another call refused, or wait, and reads again if that changed anything.
- * A look that fails is the read's `problem`.
+ * A look that fails is the read's `problem`. What is `known` of the budget counts in every read, and each adds to it.
  */
 export async function availableForCall(
   chain: MarketplaceChainAdapter, ledger: BuyerLedger, epoch: number, id: string,
-  budget: Budget, enough: (read: BudgetAtSettlement) => boolean,
+  budget: Budget, enough: (read: BudgetAtSettlement) => boolean, known: Known,
 ): Promise<BudgetAtSettlement> {
   for (let looks = 0; ; looks++) {
-    const read = (await availableAtSettlement(chain, ledger, epoch, id, [budget], ([only]) => enough(only!)))[0]!;
+    const read = (await availableAtSettlement(chain, ledger, epoch, id, [budget], ([only]) => enough(only!), [known]))[0]!;
     if (enough(read) || !read.twice || looks === READS) return read;
     try {
       await lookForLanded(chain, ledger, epoch, `${id.toLowerCase()}:${budget.index}`);
