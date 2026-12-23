@@ -67,6 +67,7 @@ import { packKnowledgeAssetIdFromIdentity } from '../src/ka-identity.js';
 import { materializeVerifiedGraphScopedAsset } from '../src/sync/requester/graph-scoped-materialization.js';
 import type { OrdinalOutcome } from '../src/chain-reconciler.js';
 import type { ContextGraphReconcileResult } from '../src/vm-reconcile-service.js';
+import { vmReconcilePausesFor } from '../src/internal/vm-reconcile-pauses.js';
 import { VmRefreshQueue, type VmRefreshTarget } from '../src/vm-refresh.js';
 
 function recorder<A extends unknown[], R>(impl: (...args: A) => R) {
@@ -822,6 +823,17 @@ describe('VmRefreshQueue', () => {
       expect(vi.getTimerCount()).toBe(0);
       vi.advanceTimersByTime(600_000);
       expect(wakes).toEqual([]);
+    });
+
+    it('moves on to the next target once the earliest one is dropped', () => {
+      const { queue, wakes } = wakingQueue();
+      queue.offer(inGraph('first'), 30_000);
+      queue.offer(inGraph('next'), 60_000);
+
+      queue.clearContextGraph('first');
+
+      vi.advanceTimersByTime(60_000);
+      expect(wakes).toEqual([{ at: 60_000, due: ['next'] }]);
     });
 
     it.each<[string, (queue: VmRefreshQueue) => void, number[]]>([
@@ -2076,6 +2088,29 @@ describe('retry and delayed start (#2858)', () => {
     expect(passes.calls).toEqual([['g', 'live']]);
   });
 
+  it('goes on to the next due graph while a snapshot pauses the passes of one', async () => {
+    const { internals } = await bootBehindMember();
+    const passes = recorder(async (_localCgId: string) => undefined);
+    Object.assign(internals, {
+      selectVmReconcileTargets: () => ({ bound: ['busy', 'paused', 'g'], unbound: [] }),
+      executeVmReconcileForCg: passes,
+    });
+    const scheduling = internals.ensureVmReconcileScheduling();
+    internals.vmRefreshWorkers.set('busy', never());
+    const snapshot = vmReconcilePausesFor(internals).acquire('paused');
+    for (const localCgId of ['paused', 'g']) offerTarget(internals, localCgId, 30_000);
+
+    await vi.advanceTimersByTimeAsync(30_000);
+    await scheduling.waitForIdle('g');
+    expect(passes.calls).toEqual([['g', 'live']]);
+
+    // The paused graph's pass was asked for too, and runs when the snapshot ends.
+    snapshot.release();
+    await scheduling.waitForIdle();
+    expect(passes.calls).toEqual([['g', 'live'], ['paused', 'live']]);
+    internals.vmRefreshWorkers.clear();
+  });
+
   it('goes on to the next due graph when a pass fails before it starts a worker', async () => {
     const { internals, kas, ual, rootB, fetches, transport, idle } = await bootBehindMember();
     // Due first, but this node holds neither graph, so their passes fail.
@@ -2140,8 +2175,11 @@ describe('retry and delayed start (#2858)', () => {
     await internals.handleKAUpdatedNudge(kas[0]!.kaId, rootB, ctx);
     await idle();
     const triggerLive = vi.spyOn(internals.ensureVmReconcileScheduling(), 'triggerLive');
+    const timers = vi.getTimerCount();
 
     internals.closeVmReconcileRotationState();
+    expect(internals.vmRefreshQueue.size).toBe(0);
+    expect(vi.getTimerCount()).toBe(timers - 1);
     await vi.advanceTimersByTimeAsync(600_000);
 
     expect(triggerLive).not.toHaveBeenCalled();
