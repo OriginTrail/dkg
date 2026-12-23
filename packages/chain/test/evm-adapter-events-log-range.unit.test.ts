@@ -160,6 +160,7 @@ describe('listenForEvents on the default Base RPC set', () => {
       'is beyond the history, archive or plan limit at base.drpc.org: '
         + 'ranges over 10000 blocks are not supported on free plan',
     );
+    expect((err as Error).message).toContain('add one with the full log history to chain.rpcUrls');
     // A depth refusal costs ONE request per backup: never a split storm.
     expect(set.publicnode.logRanges()).toEqual([[from, from + 8_999]]);
     expect(set.drpc.logRanges()).toEqual([[from, from + 8_999]]);

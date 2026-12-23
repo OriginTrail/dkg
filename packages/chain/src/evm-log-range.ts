@@ -78,6 +78,10 @@ export class EvmLogRangeUnavailableError extends Error {
   }
 }
 
+/** Ends a refusal for depth. The setting is the one in the node's config.json. */
+const TOO_OLD_ADVICE = ' (if none of your endpoints serves blocks this old, '
+  + 'add one with the full log history to chain.rpcUrls)';
+
 /** A block count as providers print it: `2000`, `2,000`, `10_000` or `2K`. */
 const BLOCK_COUNT = String.raw`(\d{1,3}(?:[,_]\d{3})+|\d+)(?:\s?(k)\b)?`;
 
@@ -336,7 +340,8 @@ export async function readAdaptiveEvmLogRange<T>(
     cause?: unknown,
   ): EvmLogRangeUnavailableError => new EvmLogRangeUnavailableError(
     `eth_getLogs [${fromBlock}, ${toBlock}] ${detail} at ${providerHost(provider)}`
-      + (cause === undefined ? '' : `: ${providerMessage(cause)}`),
+      + (cause === undefined ? '' : `: ${providerMessage(cause)}`)
+      + (limit.kind === 'depth' ? TOO_OLD_ADVICE : ''),
     limit,
     cause === undefined ? undefined : { cause },
   );

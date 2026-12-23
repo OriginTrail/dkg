@@ -40,6 +40,10 @@ import {
 
 const HEAD = 51_689_638;
 
+/** What a refusal for depth ends with, and one for width does not. */
+const TOO_OLD_ADVICE = ' (if none of your endpoints serves blocks this old, '
+  + 'add one with the full log history to chain.rpcUrls)';
+
 /** Alchemy's result-size refusal: it states a 2K span beside a log-count cap. */
 const ALCHEMY_RESPONSE_SIZE = 'Log response size exceeded. You can make eth_getLogs requests with up to a 2K '
   + 'block range and no limit on the response size, or you can request any block range with a cap of 10K logs '
@@ -376,6 +380,7 @@ describe('readAdaptiveEvmLogRange', () => {
     }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(EvmLogRangeUnavailableError);
     expect((err as Error).message).toContain(`(budget ${EVM_LOG_RANGE_MAX_REQUESTS_PER_READ})`);
+    expect((err as Error).message).not.toContain(TOO_OLD_ADVICE);
     // Halving stopped where the remaining range no longer fit the budget —
     // eight refusals, no single-block storm.
     expect(calls).toEqual([
@@ -555,7 +560,7 @@ describe('readAdaptiveEvmLogRange', () => {
       }).catch((e: unknown) => e);
       expect((err as Error).message).toBe(
         'eth_getLogs [1, 2000] is beyond the history, archive or plan limit at base.drpc.org: '
-          + 'ranges over 10000 blocks are not supported on free plan',
+          + `ranges over 10000 blocks are not supported on free plan${TOO_OLD_ADVICE}`,
       );
     } finally {
       provider.destroy();
@@ -569,7 +574,7 @@ describe('readAdaptiveEvmLogRange', () => {
     }).catch((e: unknown) => e);
     expect((err as Error).message).toBe(
       'eth_getLogs [1, 2] is beyond the history, archive or plan limit at the provider: '
-        + 'Archive requests require a personal token',
+        + `Archive requests require a personal token${TOO_OLD_ADVICE}`,
     );
   });
 });
@@ -679,13 +684,13 @@ describe('readAdaptiveEvmLogRange keeps configured RPC URLs out of its errors an
     const drpc = await refusedRead(DRPC_FREE_PLAN_REFUSAL, 1, 2_000);
     expect((drpc.err as Error).message).toBe(
       `eth_getLogs [1, 2000] is beyond the history, archive or plan limit at ${HOST}: `
-        + 'ranges over 10000 blocks are not supported on free plan',
+        + `ranges over 10000 blocks are not supported on free plan${TOO_OLD_ADVICE}`,
     );
 
     const publicnode = await refusedRead(PUBLICNODE_ARCHIVE_REFUSAL, 1, 2_000);
     expect((publicnode.err as Error).message).toBe(
       `eth_getLogs [1, 2000] is beyond the history, archive or plan limit at ${HOST}: `
-        + 'Archive requests require a personal token. Get one at: www.allnodes.com',
+        + `Archive requests require a personal token. Get one at: www.allnodes.com${TOO_OLD_ADVICE}`,
     );
   });
 });
