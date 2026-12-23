@@ -108,4 +108,33 @@ describe('CatchupDurableRequests', () => {
 
     expect(await requests.report(catalogOwns)).toEqual({});
   });
+
+  it('knows which peers hold a durable answer, so the walk never leaves one still answering', async () => {
+    const requests = new CatchupDurableRequests();
+    let answer!: (result: DurableSyncResult) => void;
+    const pending = requests.ask('peer-slow', () => new Promise<DurableSyncResult>((resolve) => { answer = resolve; }));
+
+    // A request that is open may yet bring the plane an answer.
+    expect(requests.holdsNoDurableAnswer('peer-slow')).toBe(false);
+    expect(requests.holdsNoDurableAnswer('peer-never-asked')).toBe(true);
+
+    const result = { ...createIncompleteDurableSyncResult(), verifiedPrivateOnlyResponses: 1 };
+    answer(result);
+    expect(await pending).toEqual(result);
+    // One that ran counts for the plane once its round is reduced.
+    expect(requests.holdsNoDurableAnswer('peer-slow')).toBe(false);
+
+    // A refusal brings the plane nothing, and is still recorded as one.
+    expect(await requests.ask('peer-refused', async () => refused)).toBe(refused);
+    expect(requests.holdsNoDurableAnswer('peer-refused')).toBe(true);
+    expect(await requests.report(async () => true)).toEqual({});
+  });
+
+  it('closes a request whose send failed', async () => {
+    const requests = new CatchupDurableRequests();
+
+    await expect(requests.ask('peer-broken', async () => { throw new Error('gone'); })).rejects.toThrow('gone');
+
+    expect(requests.holdsNoDurableAnswer('peer-broken')).toBe(true);
+  });
 });

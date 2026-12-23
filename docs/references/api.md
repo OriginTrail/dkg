@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: reference
+description: "Reference for the DKG node HTTP API: how to authenticate, and the routes that query, write, share and publish knowledge from your own app."
 ---
 
 # API
@@ -48,6 +49,8 @@ Named Knowledge Assets use the lifecycle route family below. The active publishi
 | Discard WM draft | `POST /api/knowledge-assets/{name}/wm/discard` |
 | Read WM quads | `GET /api/knowledge-assets/{name}/wm/quads` |
 | Read lifecycle descriptor | `GET /api/knowledge-assets/{name}` |
+
+Both VM publish routes preserve an explicit `options.publishEpochs`. Initial PCA funding requires the signing wallet to be registered with an active, funded account and the lifetime to **exactly equal** its `lockDurationEpochs`. A shorter or longer lifetime charges full TRAC to the signing wallet or fails if it cannot pay. Omit the field to allow automatic selection. See [PCA payment examples](../use-dkg/publishing-conviction.md#which-wallet-pays-for-an-initial-publish).
 
 Both VM publish routes accept `options.publisherNodeIdentityIdOverride`. Use a non-negative decimal string; `0` means explicit no-attribution. Omit the option to use the publisher wallet's resolved default identity, which may also be `0`. Optional node attribution for a separate publisher wallet can be configured through `/api/operational-wallets`.
 
@@ -119,6 +122,21 @@ Store pressure keeps its usual answer: `503` with `code: "STORE_SCHEDULER_BUSY"`
 A job whose stored payload cannot be decoded is skipped. A page that cannot be put in order is a `500` with the fixed message `The job list cannot be paged: a stored job row is unreadable or out of order (see the node log)`. The message names no job, and the node logs one `[list-paging] ... answering 500` warn line, without a job ID, for each such request. On the publisher route the complete list still answers then. The share route's complete list reads the same ordered records, so it fails too.
 
 The CLI wraps both lists: [`dkg ka share-jobs` and `dkg publisher jobs`](cli.md#listing-async-jobs) take `--page-size`, `--cursor` and `--all`. What each job state and response means for a client is in [Async Share and Publish Jobs](../build/async-jobs.md).
+
+## Restoring Agent Context sessions
+
+Chat turns live in a root working-memory assertion. They can exist even when `GET /api/sub-graph/list?contextGraphId=agent-context` returns an empty `subGraphs` array.
+
+On the configured chat graph, a node operator can follow the `rootMemory.sessions` link in the inventory response. It advertises a retrieval route even before the first chat. It reveals no session IDs, message counts or assertion contents.
+
+```json
+{"contextGraphId":"agent-context","subGraphs":[],"rootMemory":{"view":"working-memory","sessions":"/api/memory/sessions"}}
+```
+
+1. Call `GET /api/memory/sessions?limit=100` with operator credentials to list recent sessions. The default limit is 20 and the maximum is 100.
+2. URL-encode the `session` field as one path segment. Call `GET /api/memory/sessions/{encodedSessionId}` to read `messages`. A known session ID can be used directly even if it falls outside the recent list.
+
+Older nodes may omit `rootMemory`. Try the session endpoint directly on those versions. No migration, recursive graph scan or new subgraph is required.
 
 ## Listing context graphs
 

@@ -442,6 +442,7 @@ export interface MarketplaceChain {
   getShardingTableNodeId(identityId: bigint): Promise<string | null>;
   getNodeEpochScore(epoch: number, identityId: bigint): Promise<bigint>;
   // A node's Core Node gate: ProfileStorage, ConvictionStakingStorage and ParametersStorage.
+  getNodeName(identityId: bigint): Promise<string>;
   profileExists(identityId: bigint): Promise<boolean>;
   /** The node's V10 stake, the one the sharding table admits it by. */
   getNodeStake(identityId: bigint): Promise<bigint>;

@@ -116,7 +116,7 @@ export const PENDING_ROUTES = {
     does: 'The sellers in the catalog this epoch, each with its own name, whether it is answering, how many services it sells, its stake, its operator fee and what it landed in the last ended epoch. The catalog and service answers also carry, per service, its unit (token or call), whether it takes tool calls, and for a call service the definition its offers carry; a seller\'s answer carries its name and operator fee. Needs the catalog to list call services\' offers, as the gateway does.',
   },
   keyRenew: {
-    method: 'PUT', path: '/keys/:keyId', onNode: true, pages: 'Access',
+    method: 'PUT', path: '/keys/:keyId', onNode: true, pages: 'API keys',
     does: 'Changes whether a key\'s budget renews with the plan, each epoch the plan pays for. POST /keys also takes agentId, the local agent integration a key is for, and renewsWithPlan, which makes its budget per epoch, starting again each epoch the plan pays for; GET /keys answers both. The secret is answered as for any key, to paste into the agent\'s settings.',
   },
   callsRun: {
@@ -158,11 +158,11 @@ export const PENDING_FIELDS = {
     does: 'Sends the call to the named seller in place of the one the node\'s router would pick, and refuses it when that seller cannot take it now.',
   },
   keyRenewal: {
-    method: 'POST', paths: ['/keys'], field: 'renewsWithPlan', onNode: true, pages: 'Access',
+    method: 'POST', paths: ['/keys'], field: 'renewsWithPlan', onNode: true, pages: 'API keys',
     does: 'Makes a key whose budget renews each epoch the plan pays for, in place of one budget for the key\'s whole life.',
   },
   keyAgent: {
-    method: 'POST', paths: ['/keys'], field: 'agentId', onNode: true, pages: 'Access',
+    method: 'POST', paths: ['/keys'], field: 'agentId', onNode: true, pages: 'API keys',
     does: 'Keeps the local agent integration a key is for, and answers it with the key in GET /keys.',
   },
 } as const satisfies Record<string, PendingField>;

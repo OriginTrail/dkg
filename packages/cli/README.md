@@ -137,10 +137,21 @@ are in [Async Queue Operations](../../docs/use-dkg/async-queue-operations.md).
 
 ## Running a Core Node (relay operator)
 
-A Core Node is a publicly-reachable host that runs a libp2p circuit-relay v2
-server, providing NAT traversal for the (much larger) population of edge
-agents. Edge nodes don't need any of the configuration in this section — only
-operators of relay-serving Core Nodes do.
+Set `enableRelayServer` in `config.json` and restart the daemon to choose
+whether this node accepts circuit relay v2 reservations. Set it to `false`
+to run a Core without serving relay traffic, or `true` to serve explicitly
+on a publicly reachable host. Use JSON booleans. When omitted or `null`, Core
+serves and Edge does not. Any other value logs a warning at startup and keeps
+that role default. This preserves the existing relay fleet for peers behind NAT.
+Serving consumes connection slots and bandwidth. Capacity limits bound
+reservations but do not provide a peer allowlist.
+
+The `relay` setting chooses upstream relays. Setting it to `"none"` does
+not disable the local server. A profile's `relayAddress` describes an upstream
+route. The separate `relayCapable` setting controls the on-chain hint. Set
+it to `false` when retiring an advertised relay to withdraw that hint.
+Omitting it leaves the chain untouched. An explicit server opt-out together
+with `relayCapable: true` is rejected at startup.
 
 ### Capacity tuning
 
@@ -153,7 +164,8 @@ for resource-constrained hosts (a Raspberry Pi runs comfortably at 256-512).
 
 ```jsonc
 {
-  "nodeRole": "core",            // enables the relay server
+  "nodeRole": "core",
+  "enableRelayServer": true,
   "relayServerCapacity": 1024,   // default; bump or shrink as needed
   // ...
 }
@@ -672,6 +684,19 @@ partial run and leave diagnostics enabled. The JSON report records interval
 throughput, write latency percentiles, per-node `store.nq`/snapshot/log/process
 samples, and appended daemon-log counters. A Markdown summary is written to
 `<output>.analysis.md` by default, or to `--analysis-output <path>`.
+
+## MCP integration registry entries
+
+For an MCP entry, `install.supportedClients` lists clients for manual setup.
+Use `cursor`, `claude-desktop` or `claude-code` when the server supports them.
+The CLI renders an `mcpServers` block and suggests config locations for the
+declared desktop clients. It leaves existing client files unchanged.
+
+The schema value `dkg-node` is intent only. The daemon does not register
+or run a server from this field. For an entry listing only `dkg-node`,
+confirm client compatibility with its author, then merge the server entry
+into Cursor or Claude Desktop manually. In this case the CLI keeps the
+local token out of the example. Only supply a token to a server you trust.
 
 ## MCP client config updates
 

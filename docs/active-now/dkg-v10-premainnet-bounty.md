@@ -4,6 +4,7 @@ status: historical
 version: v10
 audience: human
 doc_type: historical
+description: "Record of the DKG V10 pre-mainnet bug bounty, which closed on 17 June 2026: its scope, rules and rewards, and where to report issues now."
 ---
 
 # OriginTrail DKG V10 Pre-Mainnet Bug Bounty

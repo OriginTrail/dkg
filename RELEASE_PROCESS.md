@@ -470,6 +470,18 @@ gh release view vX.Y.Z --repo OriginTrail/dkg
 
 After the `mainnet` dist-tag moves, update at least one mainnet node, execute the mainnet smoke test, and validate `/api/status` reports the expected version, commit, dist-tag, and package build metadata.
 
+### 6e) Update the MCP Registry listing
+
+`@origintrail-official/dkg-mcp` is listed in the official MCP Registry as `io.github.OriginTrail/dkg` from the root `server.json`. Glama and PulseMCP read the listing from there. After a release is on npm and promoted, run the **Publish to MCP Registry** workflow from `main` and enter the released `@origintrail-official/dkg-mcp` version, for example `10.2.3`:
+
+```bash
+gh workflow run publish-mcp-registry.yml --repo OriginTrail/dkg --ref main -f version=X.Y.Z
+gh run watch --repo OriginTrail/dkg
+curl -s "https://registry.modelcontextprotocol.io/v0/servers?search=io.github.OriginTrail/dkg"
+```
+
+The run writes that version into both version fields of `server.json`, so the file in the repository needs no edit per release. It waits for the exact version on npm, checks that `npx` starts the server from it with no DKG node, validates the listing and publishes, signing in with GitHub Actions OIDC. Only exact versions are accepted, not dist-tags. The first listing needs a release that includes the `dkg-mcp` symlink entrypoint fix: 10.2.2 and earlier exit without starting when launched through `npx` on Linux and macOS.
+
 ## 7) Node update policy
 
 - Stable cohort:
