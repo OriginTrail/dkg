@@ -476,7 +476,7 @@ export {
   type PendingSenderKeyEntry,
   type AssertionArtifactKind,
   type ImportedArtifactByteStore,
-  type DurableSyncDiagnostics,
+  type DurableSyncDiagnostics, type DurableSyncCounters,
   type DurableSyncResult,
   type FinalizationRecoveryStoreFactory,
   type SharedMemorySyncDiagnostics,
@@ -644,8 +644,8 @@ export {
   type SyncPeerResolution,
 } from './dkg-agent-cg-resolve.js';
 export {
-  classifyDurableProgress,
-  createFailedPeerDurableSyncResult,
+  classifyDurableProgress, catchupPhaseResponded, deferredDurableProgress,
+  createFailedPeerDurableSyncResult, skippedDurableSync,
   isDurableSyncComplete,
   normalizeDurableSyncResult,
   type DurableProgressClassification,
@@ -721,6 +721,7 @@ export {
   catchupPlaneReady,
   catchupRoundBrokeOffAnswer,
   catchupUnanimousEmptyPersistable,
+  attemptedCatchupPlane, catchupPeerVerdict, classifyCatchupPlane, type CatchupPeerPlane,
   type CatchupPhaseProgress,
   type CatchupPlaneCompletionEvidence,
   type CatchupPlaneRoundDiagnostics,
