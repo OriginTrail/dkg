@@ -7,7 +7,7 @@ import { transitionGraphScope } from './sparql-query-transition.js';
 /** The tokens that bind a name first and last. Outside the group that opens at `maybe`, a solution can lack the last one. */
 type Binding = { first: number; last: number; maybe: number };
 const ONLY_READ: Binding = { first: Infinity, last: -1, maybe: -1 };
-/** For a name that the EXISTS itself doesn't mention: only an EXISTS nested in it does. */
+/** For a name that only a BIND of the EXISTS reads, or only an EXISTS nested in it mentions. */
 const ONLY_HANDED_ON: Binding = { ...ONLY_READ };
 
 /**
@@ -23,7 +23,7 @@ type Group = {
   /** The group that tests this EXISTS, and the token after which a FILTER of this group sees bindings. */
   holder: Group | undefined; from: number;
   filterEnd: number; bindEnd: number; valuesEnd: number; tests: Group[];
-  /** The names that a FILTER of this group reads, `true` for one that only an EXISTS tested here needs. */
+  /** The names that a FILTER of this group reads, `true` for one that only a BIND of it reads or an EXISTS tested here needs. */
   reads: Map<string, boolean>;
 };
 
@@ -37,6 +37,8 @@ type Group = {
  * and Blazegraph only passes on what that one mentions. So the group that tests
  * the nested EXISTS declares what is needed there and always bound outside. Not
  * in an OPTIONAL: there Blazegraph loses the value even with a declaration.
+ * The same goes for a name that a BIND reads, which Blazegraph renames as in a
+ * FILTER.
  * Assignment targets already have a local owner, and a subquery or a MINUS owns
  * its own scope; none of them may be preceded by declarations.
  * A GRAPH clause's group gets its declaration last: unscoped reads that hide
@@ -65,7 +67,7 @@ export function preserveExistsBindings(scope: PreparedSparqlQuery): PreparedSpar
       if (last > from && (always || first > from)) outer.set(name, always);
     }
   };
-  /** Let a group declare a name that a nested EXISTS which it tests needs from around both. */
+  /** Let a group declare a name that a BIND of it reads, or that a nested EXISTS which it tests needs from around both. */
   const handOn = ({ reads, scope: { names, needs } }: Group, name: string) => {
     if (!names.has(name)) {
       if ((room -= name.length) < 0) return;
@@ -118,7 +120,7 @@ export function preserveExistsBindings(scope: PreparedSparqlQuery): PreparedSpar
       if (!group.subquery) group.reads.set(name, false);
     } else if (target || (index > group.bindEnd && !word(group.opening + 1, 'SELECT'))) {
       bind(group, name, index, target || index <= group.valuesEnd ? index : group.maybe);
-    } else continue;
+    } else if (group.handsOn) handOn(group, name);
     if (group.handsOn) group.scope.needs.add(name);
   }
 

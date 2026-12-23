@@ -95,8 +95,9 @@ Blazegraph answers as it does without this step.
 An `EXISTS` nested in another one gets an outer variable only when the one
 around it mentions that variable too. So the group that tests the nested
 `EXISTS` also declares what is needed there, at every level in between, if the
-variable is bound in every solution outside. A group in an `OPTIONAL`, a `MINUS`
-or a subquery gets no such declaration.
+variable is bound in every solution outside. The same goes for an outer variable
+that a `BIND` inside the `EXISTS` reads. A group in an `OPTIONAL`, a `MINUS` or a
+subquery gets no such declaration.
 
 Every other store gets the query as it is, because only Blazegraph needs the
 declarations. The engine does not know what runs behind a SPARQL endpoint

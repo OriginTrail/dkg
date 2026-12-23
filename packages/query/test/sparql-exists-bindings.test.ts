@@ -246,6 +246,36 @@ describe('correlated EXISTS binding declarations', () => {
     expect(preserveExistsBindings(scope)).toBe(scope);
   });
 
+  const VERSION = '?doc <urn:version> ?v', GONE = '?doc <urn:withdrawn> ?w', SAME = 'BIND(?v AS ?n) FILTER(?w = ?n)';
+  const V = 'VALUES (?v) { (UNDEF) }';
+  it.each([
+    [`${VERSION} FILTER EXISTS { ${GONE} ${SAME} }`, `${VERSION} FILTER EXISTS { ${V} ${GONE} ${SAME} }`],
+    [`{ SELECT ?doc WHERE { ${VERSION} FILTER NOT EXISTS { { ${GONE} BIND(?v + 1 AS ?n) } FILTER(?w = ?n) } } }`,
+      `{ SELECT ?doc WHERE { ${VERSION} FILTER NOT EXISTS { { ${V} ${GONE} BIND(?v + 1 AS ?n) } FILTER(?w = ?n) } } }`],
+    [`${VERSION} FILTER EXISTS { ${GONE} ${SAME} FILTER(?v > 1) }`, `${VERSION} FILTER EXISTS { ${V} ${GONE} ${SAME} FILTER(?v > 1) }`],
+    [`${VERSION} FILTER EXISTS { ?doc <urn:next> ?next FILTER EXISTS { ${GONE} ${SAME} } }`,
+      `${VERSION} FILTER EXISTS { ${V} ?doc <urn:next> ?next FILTER EXISTS { ${V} ${GONE} ${SAME} } }`],
+  ])('declares what a BIND inside an EXISTS reads from outside: %s', (body, expected) => {
+    expect(declare(`ASK { ${body} }`)).toBe(`ASK { ${expected} }`);
+  });
+
+  it.each([
+    `${VERSION} FILTER EXISTS { ${GONE} ; <urn:version> ?v ${SAME} }`,
+    `${VERSION} FILTER EXISTS { ${SAME} ${GONE} ; <urn:version> ?v }`,
+    `${VERSION} FILTER EXISTS { ${GONE} BIND(1 AS ?v) ${SAME} }`,
+    `${VERSION} FILTER EXISTS { ${GONE} OPTIONAL { ${SAME} } }`,
+    `${VERSION} FILTER EXISTS { ${GONE} MINUS { ${GONE} ${SAME} } }`,
+    `${VERSION} FILTER EXISTS { ${GONE} { SELECT ?w WHERE { ${GONE} ${SAME} } } }`,
+    `${VERSION} FILTER EXISTS { SELECT ?w WHERE { ${GONE} ${SAME} } }`,
+    `${GONE} FILTER EXISTS { ${GONE} ${SAME} }`,
+    `${GONE} OPTIONAL { ${VERSION} } FILTER EXISTS { ${GONE} ${SAME} }`,
+    `${GONE} BIND(1 AS ?v) FILTER EXISTS { ${GONE} ${SAME} }`,
+    `${VERSION} ${SAME}`,
+  ])('leaves the inputs of every other BIND as they are: %s', body => {
+    const scope = prepared(`ASK { ${body} }`);
+    expect(preserveExistsBindings(scope)).toBe(scope);
+  });
+
   it('keeps the answers of nested EXISTS unchanged on the reference engine', async () => {
     const store = new OxigraphStore();
     const graph = 'urn:nested';
@@ -278,6 +308,8 @@ describe('correlated EXISTS binding declarations', () => {
         `${USES} { ?x <urn:of> ?y FILTER ${inner} { ${ALLOWS} } } OPTIONAL { ?x <urn:of> ?section } MINUS { ?task <urn:off> ?x }`,
         `${USES} FILTER EXISTS { ?x <urn:of> ?y FILTER ${inner} { ${ALLOWS} } }`,
         `GRAPH ?h { ${USES} FILTER ${inner} { ${ALLOWS} } }`,
+        `${USES} FILTER ${inner} { ?x <urn:of> ?y BIND(?section AS ?n) FILTER(?y = ?n) }`,
+        `${USES} { ?x <urn:of> ?y BIND(STR(?section) AS ?n) } FILTER(STR(?y) = ?n) FILTER ${inner} { ${ALLOWS} }`,
       ]) for (const body of [
         `${TASK} FILTER ${outer} { ${middle} }`,
         `{ SELECT ?task ?section WHERE { ${TASK} FILTER ${outer} { ${middle} } } }`,

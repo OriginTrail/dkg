@@ -603,7 +603,10 @@ describe(`correlated EXISTS on ${endpoint ? 'Blazegraph' : 'Oxigraph'}`, () => {
       `{ ?task <urn:absent> ?x } UNION { ${USES} FILTER NOT EXISTS { ${ALLOWED} } }`, ['none', 'other']],
     ['a pattern in a nested group',
       `?task <urn:in> ?section { ${USES} FILTER NOT EXISTS { ${ALLOWED} } }`, ['none', 'other']],
-  ])('hands an outer variable through an EXISTS that does not mention it: %s', async (_name, inner, holds) => {
+    ['a comparison with a BIND', `${USES} . ?x <urn:kept> ?place BIND(?section AS ?here) FILTER(?place != ?here)`, ['other']],
+    ['a comparison with a BIND, one level down',
+      `${USES} FILTER EXISTS { ?x <urn:kept> ?place BIND(?section AS ?here) FILTER(?place != ?here) }`, ['other']],
+  ])('keeps an outer variable that an EXISTS only hands to a nested EXISTS or a BIND: %s', async (_name, inner, holds) => {
     const engine = new DKGQueryEngine(store);
     for (const operator of ['EXISTS', 'NOT EXISTS']) {
       const expected = ['idle', 'none', 'other', 'own'].filter(task => holds.includes(task) === (operator === 'EXISTS'));
