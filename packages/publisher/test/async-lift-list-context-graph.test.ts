@@ -1,7 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { OxigraphStore } from '@origintrail-official/dkg-storage';
+import {
+  CONTROL_CONTEXT_GRAPH_ID,
+  CONTROL_HAS_REQUEST,
+  CONTROL_PAYLOAD,
+  CONTROL_STATUS,
+  jobSubject,
+  literal,
+  requestSubject,
+} from '../src/async-lift-control-plane.js';
+import { TripleStoreAsyncLiftPublisher } from '../src/async-lift-publisher-impl.js';
 import { publisherJobReadScope, readPublisherJournalWithScope } from '../src/async-lift-publisher-utils.js';
+import { GRAPH, STATUSES, createJobTemplates, seedJobs, type JobSpec } from './_helpers/lift-job-inventory.js';
 import { createMixedPublisherInventory } from './_helpers/publisher-inventory.js';
+
+afterEach(() => vi.restoreAllMocks());
 
 describe('canonical publisher graph inventory', () => {
   it('composes graph and status filters while retaining ordering and unscoped raw jobs', async () => {
@@ -22,6 +36,70 @@ describe('canonical publisher graph inventory', () => {
       expect(ids(await publisher.list({ contextGraphId: 'target', status: 'claimed' }))).toEqual(['own-claimed']);
       expect(ids(await publisher.list({ status: 'accepted' }))).toEqual(['legacy', 'other', 'own-a', 'own-z']);
       expect(ids(await publisher.list({ contextGraphId: 'missing' }))).toEqual([]);
+    } finally { await store.close(); }
+  });
+
+  it('neither fetches nor decodes the jobs of other graphs', async () => {
+    const { store, publisher } = await createMixedPublisherInventory('target');
+    try {
+      const query = vi.spyOn(store, 'query');
+      const parse = vi.spyOn(JSON, 'parse');
+      const read = async (filter: Parameters<typeof publisher.list>[0]) => {
+        query.mockClear();
+        parse.mockClear();
+        const jobs = await publisher.list(filter);
+        const results = await Promise.all(query.mock.results.map((result) => result.value));
+        return {
+          jobs: jobs.length,
+          fetched: results.flatMap((result) => result.type === 'bindings' ? result.bindings : []).length,
+          decodedOther: parse.mock.calls.some(([text]) => String(text).includes('another-private-cg')),
+        };
+      };
+      // Control: the complete listing does fetch and decode the other graph's job, so the probe can see one.
+      expect(await read({})).toEqual({ jobs: 5, fetched: 5, decodedOther: true });
+      expect(await read({ contextGraphId: 'target' })).toEqual({ jobs: 3, fetched: 3, decodedOther: false });
+      expect(await read({ contextGraphId: 'target', status: 'accepted' })).toEqual({ jobs: 2, fetched: 2, decodedOther: false });
+      expect(await read({ contextGraphId: 'missing' })).toEqual({ jobs: 0, fetched: 0, decodedOther: false });
+    } finally { await store.close(); }
+  });
+
+  it('answers for incomplete, old and unreadable rows what the payload says, in the order of the complete listing', async () => {
+    const store = new OxigraphStore();
+    try {
+      const quoted = 'cg"} } # \\ \n<x>';
+      const spec = (id: string, kind: JobSpec['kind'], acceptedAt: number, contextGraphId = 'target'): JobSpec =>
+        ({ id, kind, state: 'accepted', contextGraphId, acceptedAt });
+      await seedJobs(store, await createJobTemplates(), [
+        spec('z-indexed', 'vm', 3), spec('unindexed', 'vm-unindexed', 1), spec('a-no-graph', 'vm', 3), spec('no-request', 'vm', 2),
+        spec('no-graph-other', 'vm', 2, 'other'), spec('other', 'vm', 1, 'other'), spec('quoted', 'vm', 4, quoted),
+        spec('raw', 'raw', 1), spec('raw-v0', 'raw-v0', 1), spec('raw-no-graph', 'raw', 1), spec('unreadable', 'vm', 1),
+      ]);
+      for (const id of ['a-no-graph', 'no-graph-other', 'raw-no-graph']) {
+        await store.deleteByPattern({ subject: requestSubject(id), predicate: CONTROL_CONTEXT_GRAPH_ID, graph: GRAPH });
+      }
+      await store.deleteByPattern({ subject: jobSubject('no-request'), predicate: CONTROL_HAS_REQUEST, graph: GRAPH });
+      await store.deleteByPattern({ subject: jobSubject('unreadable'), predicate: CONTROL_PAYLOAD, graph: GRAPH });
+      await store.insert([
+        { subject: jobSubject('unreadable'), predicate: CONTROL_PAYLOAD, object: literal('{not-json'), graph: GRAPH },
+        // A bare row with nothing but a status and a payload.
+        { subject: jobSubject('bare'), predicate: CONTROL_STATUS, object: literal('accepted'), graph: GRAPH },
+        { subject: jobSubject('bare'), predicate: CONTROL_PAYLOAD, object: literal('{}'), graph: GRAPH },
+      ]);
+      const publisher = new TripleStoreAsyncLiftPublisher(store);
+      const ids = async (contextGraphId: string) => (await publisher.list({ contextGraphId })).map((job) => job.jobId);
+      expect(await ids('target')).toEqual(['unindexed', 'no-request', 'a-no-graph', 'z-indexed']);
+      expect(await ids('other')).toEqual(['other', 'no-graph-other']);
+      expect(await ids(quoted)).toEqual(['quoted']);
+      // The same jobs, whole, as the complete listing narrowed by the scope rule.
+      for (const status of STATUSES) {
+        const all = await publisher.list({ status });
+        for (const contextGraphId of ['target', 'other', quoted, 'none']) {
+          expect(await publisher.list({ status, contextGraphId })).toEqual(all.filter((job) => {
+            const scope = publisherJobReadScope(job);
+            return scope.kind === 'context-graph' && scope.contextGraphId === contextGraphId;
+          }));
+        }
+      }
     } finally { await store.close(); }
   });
 });
