@@ -9,6 +9,7 @@ import {
 import {
   classifyChainRpcTransportStatus,
   respondIfChainRpcTransportError,
+  sanitizeRpcMessage,
 } from '../src/daemon/http-utils.js';
 import { cliWithTimeout } from '../src/cli-rpc.js';
 
@@ -155,5 +156,54 @@ describe('classifyChainRpcTransportStatus (W2 shared transport-status helper)', 
     expect(error).toContain('[rpc]');
     // The non-URL context is preserved so the response is still meaningful.
     expect(error).toMatch(/RPC endpoints/);
+  });
+});
+
+describe('sanitizeRpcMessage', () => {
+  it.each([
+    // A login, a path and a query string may hold commas, closing brackets and quotes.
+    ['https://user:se,cret@rpc.example/v2', '[rpc]'],
+    ['https://user:se)cret@rpc.example/v2', '[rpc]'],
+    ["https://user:se'cret@rpc.example/v2", '[rpc]'],
+    ['https://user:se"cret@rpc.example/v2', '[rpc]'],
+    ['https://rpc.example/v2/ab,cd', '[rpc]'],
+    ["https://rpc.example/?key=ab)cd'ef", '[rpc]'],
+    // Several addresses in one text.
+    ['https://a.example/k1, https://b.example/k2', '[rpc], [rpc]'],
+    ['https://a.example/k1,https://b.example/k2', '[rpc],[rpc]'],
+    ['https://a.example,https://user:p,w@b.example, https://c.example', '[rpc],[rpc], [rpc]'],
+    ['["https://a.example/k1","https://b.example/k2"]', '["[rpc]","[rpc]"]'],
+    // An address later in the same run of text, after one that a quote closed.
+    [
+      'failed {"a":"https://rpc.example/?key=k1","b":"see=http://rpc.example/v2/k2"} after 3 tries',
+      'failed {"a":"[rpc]","b":"see=[rpc]"} after 3 tries',
+    ],
+    [
+      'failed {"a":"https://rpc.example/?key=k1","b":"GET:http://user:k3@rpc.example:8545","c":1} after 3 tries',
+      'failed {"a":"[rpc]","b":"GET:[rpc] after 3 tries',
+    ],
+    // The text around an address stays.
+    ['failed (https://a.example/k) after 3 tries', 'failed ([rpc]) after 3 tries'],
+    ['failed (https://a.example/k). Try again', 'failed ([rpc]). Try again'],
+    ['"https://a.example/k"', '"[rpc]"'],
+    ["'https://a.example/k'", "'[rpc]'"],
+    ['"https://user:se",cret@rpc.example/v2"', '"[rpc]"'],
+    ['{"requestUrl":"https://a.example/k","code":-32005}', '{"requestUrl":"[rpc]","code":-32005}'],
+    [
+      'info={ "requestUrl": "https://a.example/k", "responseStatus": "429 Too Many Requests" }, code=SERVER_ERROR',
+      'info={ "requestUrl": "[rpc]", "responseStatus": "429 Too Many Requests" }, code=SERVER_ERROR',
+    ],
+    // No address, so nothing changes.
+    ['execution reverted: not enough TRAC (code=CALL_EXCEPTION)', 'execution reverted: not enough TRAC (code=CALL_EXCEPTION)'],
+    ['the URL must start with "http://" or "https://"', 'the URL must start with "http://" or "https://"'],
+  ])('%s -> %s', (text, expected) => {
+    expect(sanitizeRpcMessage(text)).toBe(expected);
+  });
+
+  it('stays fast on a long text', () => {
+    const text = `https://${'a,)\'"'.repeat(100_000)}${','.repeat(100_000)}z after 3 tries`;
+    const startedAt = performance.now();
+    expect(sanitizeRpcMessage(text)).toBe('[rpc] after 3 tries');
+    expect(performance.now() - startedAt).toBeLessThan(5_000);
   });
 });
