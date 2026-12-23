@@ -11,9 +11,9 @@
  *     node's `wallets.key`, and `DKG_WALLETS_PASSPHRASE` when it is set);
  *   - `fundings.json`, the block each subscription was funded in, where reading
  *     what landed for it starts;
- *   - `buyer-accounts.json` and `buyer-grants.json`, how far the chain was read
- *     for grants to a buyer wallet and what was found; both are read again from
- *     the chain when they are missing.
+ *   - `buyer-grants.json`, the grants to a buyer wallet found in the chain's
+ *     logs and how far they were read, which the chain adapter writes and
+ *     reads (`buyerGrantsFile`); without it they are read again from the start.
  *
  * A session key is written before the funding that names it is sent, so a
  * crash never leaves a funded subscription whose key is lost. Each file is
@@ -23,6 +23,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { ethers } from 'ethers';
+import type { EventScanFile } from '@origintrail-official/dkg-chain';
 import {
   NODE_KEY_PASSPHRASE_ENV,
   nodeKeySecret,
@@ -46,6 +47,12 @@ async function readJson<T>(file: string): Promise<T | null> {
     if ((err as { code?: string }).code === 'ENOENT') return null;
     throw err;
   }
+}
+
+/** The file in `dir`, the buyer's directory, that the chain adapter keeps the grants it read in. */
+export function buyerGrantsFile(dir: string): EventScanFile {
+  const file = join(dir, 'buyer-grants.json');
+  return { read: () => readFile(file, 'utf8'), write: (text) => writeDurably(file, text) };
 }
 
 export class BuyerStore {

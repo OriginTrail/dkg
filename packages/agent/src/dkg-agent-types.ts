@@ -70,6 +70,7 @@ import type {
   ContextGraphAuthorityHistoryStore,
   ContextGraphAuthorityIndexStore,
   ContextGraphRegistryScanCursorStore,
+  EventScanFile,
   ExternalAuthorSigners,
   RpcRequestAdmission,
 } from '@origintrail-official/dkg-chain';
@@ -1866,6 +1867,8 @@ export interface DKGAgentConfig extends NodeHeldAuthorConfig {
    * opening a scanner of its own.
    */
   chainEventLogStore?: ChainEventLogStore;
+  /** Where the chain adapter keeps the grants it read for the marketplace. Defaults to in-memory adapter state. */
+  buyerGrantsFile?: EventScanFile;
   /** Opt in to trusted core bootstrap and a bounded chain tail on edges. */
   authorityIndex?: AuthorityIndexConfig;
   /**

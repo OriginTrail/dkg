@@ -2,10 +2,9 @@
 /**
  * The buyer against MockChainAdapter's marketplace: fundings from the wallet
  * and from an account, top-ups and their dry runs, the checks before sending,
- * and the job that funds, prefunds and tops up from what the chain shows; and
- * the files it gives the chain's scans.
+ * and the job that funds, prefunds and tops up from what the chain shows.
  */
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -89,18 +88,6 @@ beforeEach(async () => {
   alerts = [];
 });
 afterEach(async () => { await rm(dir, { recursive: true, force: true }); });
-
-it('gives the chain files in its own directory for the scans of the grants to it', async () => {
-  let fileOf!: Parameters<NonNullable<MarketplaceChainAdapter['keepBuyerScans']>>[0];
-  chain.keepBuyerScans = (files) => { fileOf = files; };
-  buyerWith();
-  await expect(fileOf('buyer-accounts.json').read()).rejects.toThrow();
-  await fileOf('buyer-accounts.json').write('{"a":1}');
-  await fileOf('buyer-grants.json').write('{}');
-  expect(await fileOf('buyer-accounts.json').read()).toBe('{"a":1}');
-  expect(await readFile(join(dir, 'buyer-accounts.json'), 'utf8')).toBe('{"a":1}');
-  expect((await readdir(dir)).sort()).toEqual(['buyer-accounts.json', 'buyer-grants.json']);
-});
 
 describe('funding from the wallet', () => {
   it('stores the session key before sending, raises the allowance for the plan, and funds once per epoch', async () => {

@@ -22,7 +22,6 @@ import { ethers } from 'ethers';
 import type { ChainAdapter, TxResult } from './chain-adapter.js';
 import type { PreBroadcastSignal, ReplacementBroadcastSignal } from './transaction-broadcast-types.js';
 import { enrichEvmError } from './evm-adapter-errors.js';
-import type { EventScanFile } from './incremental-event-scan.js';
 
 /** `ServiceSubscriptionsStorage.CLASS_INFERENCE`: units are tokens. */
 export const SERVICE_CLASS_INFERENCE = 1;
@@ -398,11 +397,6 @@ export interface MarketplaceChain {
    * to `buyer` consumed that nonce.
    */
   grantDigest(accountId: bigint, buyer: string, nonce: bigint): Promise<string | null>;
-  /**
-   * Keep what those two reads have covered in the files `fileOf` gives, so that they go on from there after a restart
-   * instead of from the contract's first block. To be called before either.
-   */
-  keepBuyerScans?(fileOf: (name: string) => EventScanFile): void;
   // QueryInferenceSettlement.
   /**
    * Sent from a registered operational wallet, as a random-sampling proof is.

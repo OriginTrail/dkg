@@ -6,11 +6,13 @@
  * - reads that overlap share one scan;
  * - a scan that fails part-way keeps the pages it finished;
  * - a change of anchor neither drops nor misses events;
- * - with a file, a scan goes on after a restart instead of starting over.
+ * - with a file, a scan goes on after a restart instead of starting over, and
+ *   what the file holds is checked first.
  */
 import { describe, expect, it } from 'vitest';
 import {
   IncrementalEventScan,
+  type EventScanFile,
   type IncrementalEventScanProgress,
   type ScannedEvent,
 } from '../src/incremental-event-scan.js';
@@ -34,7 +36,13 @@ function chainOf(events: Record<number, string[]>) {
 }
 
 const id = (item: string): string => item;
+const isItem = (value: unknown): value is string => typeof value === 'string';
 const sorted = (items: string[]): string[] => [...items].sort();
+
+/** A scan of string items, kept in `file` when there is one. */
+const scanOf = (pageBlocks: number, tailBlocks: number, file?: EventScanFile) => new IncrementalEventScan<string>({
+  pageBlocks, tailBlocks, idOf: id, ...(file ? { saved: { file, isItem } } : {}),
+});
 
 /** One read: its range from `range`, its pages from `readPage`. */
 function read(
@@ -43,12 +51,12 @@ function read(
   range: (progress: IncrementalEventScanProgress | undefined) => Promise<Range>,
   readPage: ReadPage,
 ): Promise<string[]> {
-  return scan.read(key, async (progress) => ({ ...(await range(progress)), readPage }), id);
+  return scan.read(key, async (progress) => ({ ...(await range(progress)), readPage }));
 }
 
 describe('IncrementalEventScan', () => {
   it('reads the whole range once, then only the blocks since the last read and the reorg tail', async () => {
-    const scan = new IncrementalEventScan<string>({ pageBlocks: 100, tailBlocks: 10 });
+    const scan = scanOf(100, 10);
     const chain = chainOf({ 105: ['a'], 230: ['b'] });
     let head = 250;
     const range = async () => ({ anchor: 100, head });
@@ -68,7 +76,7 @@ describe('IncrementalEventScan', () => {
   });
 
   it('finds an item logged in a later block', async () => {
-    const scan = new IncrementalEventScan<string>({ pageBlocks: 100, tailBlocks: 0 });
+    const scan = scanOf(100, 0);
     const events: Record<number, string[]> = { 120: ['a'] };
     const chain = chainOf(events);
     let head = 150;
@@ -80,7 +88,7 @@ describe('IncrementalEventScan', () => {
   });
 
   it('drops an item whose only event a reorg removed from the tail, and keeps one an earlier event still names', async () => {
-    const scan = new IncrementalEventScan<string>({ pageBlocks: 100, tailBlocks: 50 });
+    const scan = scanOf(100, 50);
     // Block 100 is outside the 50-block tail of a read through 150, so it is not read again.
     const events: Record<number, string[]> = { 100: ['early'], 149: ['early', 'orphan'] };
     const chain = chainOf(events);
@@ -95,7 +103,7 @@ describe('IncrementalEventScan', () => {
   });
 
   it('drops the events above a head that moved back, and reads those blocks again once the head passes them', async () => {
-    const scan = new IncrementalEventScan<string>({ pageBlocks: 100, tailBlocks: 50 });
+    const scan = scanOf(100, 50);
     const events: Record<number, string[]> = { 100: ['early'], 149: ['orphan'] };
     const chain = chainOf(events);
     let head = 150;
@@ -119,7 +127,7 @@ describe('IncrementalEventScan', () => {
   });
 
   it('keeps an item named by an event read twice once', async () => {
-    const scan = new IncrementalEventScan<string>({ pageBlocks: 100, tailBlocks: 50 });
+    const scan = scanOf(100, 50);
     const chain = chainOf({ 140: ['a'] });
     const range = async () => ({ anchor: 100, head: 150 });
     expect(await read(scan, 'k', range, chain.readPage)).toEqual(['a']);
@@ -128,7 +136,7 @@ describe('IncrementalEventScan', () => {
   });
 
   it('shares one scan between reads that overlap', async () => {
-    const scan = new IncrementalEventScan<string>({ pageBlocks: 100, tailBlocks: 0 });
+    const scan = scanOf(100, 0);
     const chain = chainOf({ 110: ['a'] });
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -145,7 +153,7 @@ describe('IncrementalEventScan', () => {
   });
 
   it('keeps the pages a failed read finished, and goes on from there', async () => {
-    const scan = new IncrementalEventScan<string>({ pageBlocks: 100, tailBlocks: 0 });
+    const scan = scanOf(100, 0);
     const chain = chainOf({ 150: ['a'], 250: ['b'] });
     let failAt: number | undefined = 200;
     const readPage: ReadPage = async (lo, hi) => {
@@ -163,7 +171,7 @@ describe('IncrementalEventScan', () => {
   });
 
   it('starts a new read after a failure instead of sharing the failed one', async () => {
-    const scan = new IncrementalEventScan<string>({ pageBlocks: 100, tailBlocks: 0 });
+    const scan = scanOf(100, 0);
     let fail = true;
     const range = async () => {
       if (fail) throw new Error('no backend');
@@ -176,7 +184,7 @@ describe('IncrementalEventScan', () => {
   });
 
   it('reads again from a lower anchor, and keeps its progress for a higher one', async () => {
-    const scan = new IncrementalEventScan<string>({ pageBlocks: 100, tailBlocks: 0 });
+    const scan = scanOf(100, 0);
     const chain = chainOf({ 50: ['early'], 150: ['a'] });
     let anchor = 100;
     const range = async () => ({ anchor, head: 199 });
@@ -196,7 +204,7 @@ describe('IncrementalEventScan', () => {
   });
 
   it('gives the plan the progress once a page is read, and none before', async () => {
-    const scan = new IncrementalEventScan<string>({ pageBlocks: 100, tailBlocks: 0 });
+    const scan = scanOf(100, 0);
     const seen: Array<IncrementalEventScanProgress | undefined> = [];
     let failFirstPage = true;
     const range = async (progress: IncrementalEventScanProgress | undefined) => { seen.push(progress); return { anchor: 100, head: 150 }; };
@@ -212,7 +220,7 @@ describe('IncrementalEventScan', () => {
   });
 
   it('keeps separate progress per key', async () => {
-    const scan = new IncrementalEventScan<string>({ pageBlocks: 100, tailBlocks: 0 });
+    const scan = scanOf(100, 0);
     const chain = chainOf({ 110: ['a'] });
     const range = async () => ({ anchor: 100, head: 150 });
     await read(scan, 'one', range, chain.readPage);
@@ -238,14 +246,10 @@ describe('IncrementalEventScan', () => {
       };
       return file;
     }
-    /** The scan of one run of the node. */
-    function scanIn(file: ReturnType<typeof fileWith>) {
-      const scan = new IncrementalEventScan<string>({ pageBlocks: 100, tailBlocks: 10 });
-      scan.keepIn(file);
-      return scan;
-    }
+    /** The scan of one run of the node, whose tail is a page. */
+    const scanIn = (file: EventScanFile) => scanOf(100, 100, file);
 
-    it('goes on after a restart, a page before the last block written', async () => {
+    it('goes on after a restart as a later read does: from the last block saved, less the tail', async () => {
       const file = fileWith();
       const chain = chainOf({ 105: ['a'], 230: ['b'], 460: ['c'] });
       expect(sorted(await read(scanIn(file), 'k', async () => ({ anchor: 100, head: 399 }), chain.readPage))).toEqual(['a', 'b']);
@@ -255,8 +259,8 @@ describe('IncrementalEventScan', () => {
       const seen: Array<IncrementalEventScanProgress | undefined> = [];
       const range = async (progress: IncrementalEventScanProgress | undefined) => { seen.push(progress); return { anchor: 100, head: 470 }; };
       expect(sorted(await read(scanIn(file), 'k', range, chain.readPage))).toEqual(['a', 'b', 'c']);
-      expect(seen).toEqual([{ anchor: 100, through: 299 }]);
-      expect(chain.pages).toEqual([[290, 389], [390, 470]]);
+      expect(seen).toEqual([{ anchor: 100, through: 399 }]);
+      expect(chain.pages).toEqual([[300, 399], [400, 470]]);
     });
 
     it('goes on after a restart in the middle of a first scan', async () => {
@@ -271,25 +275,10 @@ describe('IncrementalEventScan', () => {
 
       chain.pages.length = 0;
       expect(sorted(await read(scanIn(file), 'k', range, chain.readPage))).toEqual(['a', 'b']);
-      expect(chain.pages).toEqual([[290, 389], [390, 489], [490, 499]]);
+      expect(chain.pages).toEqual([[300, 399], [400, 499]]);
     });
 
-    it('repairs after a restart what a reorg deeper than the tail left wrong', async () => {
-      const file = fileWith();
-      const events: Record<number, string[]> = { 105: ['a'], 350: ['orphan'] };
-      const chain = chainOf(events);
-      const range = async () => ({ anchor: 100, head: 399 });
-      const scan = scanIn(file);
-      await read(scan, 'k', range, chain.readPage);
-
-      // The event moves to another block, both of them below the tail.
-      delete events[350];
-      events[340] = ['moved'];
-      expect(sorted(await read(scan, 'k', range, chain.readPage))).toEqual(['a', 'orphan']);
-      expect(sorted(await read(scanIn(file), 'k', range, chain.readPage))).toEqual(['a', 'moved']);
-    });
-
-    it('writes once per page of progress, and not on each read at the head', async () => {
+    it('saves once per page of progress, and not on each read at the head', async () => {
       const file = fileWith();
       const chain = chainOf({ 105: ['a'] });
       const scan = scanIn(file);
@@ -304,22 +293,37 @@ describe('IncrementalEventScan', () => {
       expect(file.writes).toBe(3);
     });
 
-    it('keeps every key in the one file', async () => {
+    it('keeps the progress of two keys whose reads overlap, though the first write takes longer', async () => {
       const file = fileWith();
+      const { write } = file;
+      const waiting: Array<() => void> = [];
+      let started = 0;
+      // The first write is held back; every later one is done at once.
+      file.write = async (text) => {
+        started += 1;
+        if (started === 1) await new Promise<void>((resolve) => { waiting.push(resolve); });
+        await write(text);
+      };
       const chain = chainOf({ 105: ['a'] });
-      const range = async () => ({ anchor: 100, head: 399 });
+      const range = async () => ({ anchor: 100, head: 199 });
       const scan = scanIn(file);
-      await read(scan, 'one', range, chain.readPage);
-      await read(scan, 'two', range, chain.readPage);
+      const one = read(scan, 'one', range, chain.readPage);
+      await expect.poll(() => started).toBe(1);
+      const two = read(scan, 'two', range, chain.readPage);
+      // Time for the second write to overtake the first, if nothing holds it.
+      await new Promise((resolve) => { setTimeout(resolve, 20); });
+      waiting[0]!();
+      expect(await Promise.all([one, two])).toEqual([['a'], ['a']]);
 
+      const seen: Array<IncrementalEventScanProgress | undefined> = [];
+      const again = async (progress: IncrementalEventScanProgress | undefined) => { seen.push(progress); return { anchor: 100, head: 199 }; };
       const next = scanIn(file);
-      chain.pages.length = 0;
-      await read(next, 'one', range, chain.readPage);
-      await read(next, 'two', range, chain.readPage);
-      expect(chain.pages).toEqual([[290, 389], [390, 399], [290, 389], [390, 399]]);
+      expect(await read(next, 'one', again, chain.readPage)).toEqual(['a']);
+      expect(await read(next, 'two', again, chain.readPage)).toEqual(['a']);
+      expect(seen).toEqual([{ anchor: 100, through: 199 }, { anchor: 100, through: 199 }]);
     });
 
-    it.each([['nothing', undefined], ['a torn text', '{"k":{"anchor":100,'], ['something else', '{"k":{"anchor":100}}'], ['no keys', 'null']])(
+    it.each([['nothing', undefined], ['a torn text', '{"k":{"anchor":100,'], ['no keys', 'null'], ['a list', '[1]']])(
       'starts from the anchor when the file holds %s',
       async (_what, text) => {
         const chain = chainOf({ 105: ['a'] });
@@ -328,16 +332,77 @@ describe('IncrementalEventScan', () => {
       },
     );
 
-    it('answers all the same when the file cannot be written', async () => {
-      const file = { ...fileWith(), write: async () => { throw new Error('disk full'); } };
+    it.each([
+      ['null', 'null'],
+      ['no events', '{"anchor":100,"through":299}'],
+      ['events that are no list', '{"anchor":100,"through":299,"events":{}}'],
+      ['no last block', '{"anchor":100,"events":[]}'],
+      ['no anchor', '{"through":299,"events":[]}'],
+      ['a last block that is no number', '{"anchor":100,"through":"299","events":[]}'],
+      ['a last block that is no whole number', '{"anchor":100,"through":299.5,"events":[]}'],
+      ['a last block too large to count with', '{"anchor":100,"through":1e300,"events":[]}'],
+      ['a last block far above the head', '{"anchor":100,"through":9000000000,"events":[]}'],
+      ['an anchor and a last block far above the head', '{"anchor":8000000000,"through":9000000000,"events":[]}'],
+      ['an anchor below zero', '{"anchor":-1,"through":350,"events":[]}'],
+      ['an anchor above the last block', '{"anchor":450,"through":440,"events":[]}'],
+      ['an event that is null', '{"anchor":100,"through":299,"events":[null]}'],
+      ['an event without a block', '{"anchor":100,"through":299,"events":[{"item":"x"}]}'],
+      ['an event before the anchor', '{"anchor":100,"through":299,"events":[{"item":"x","block":99}]}'],
+      ['an event after the last block', '{"anchor":100,"through":299,"events":[{"item":"x","block":300}]}'],
+      ['an item that is none', '{"anchor":100,"through":299,"events":[{"item":7,"block":150}]}'],
+    ])('reads a key again from the anchor when the file holds %s for it, and goes on with the other keys', async (_what, bad) => {
+      const file = fileWith(`{"k":${bad},"good":{"anchor":100,"through":299,"events":[{"item":"a","block":105}]}}`);
       const chain = chainOf({ 105: ['a'] });
-      expect(await read(scanIn(file), 'k', async () => ({ anchor: 100, head: 299 }), chain.readPage)).toEqual(['a']);
+      const range = async (progress: IncrementalEventScanProgress | undefined) => ({ anchor: progress?.anchor ?? 100, head: 399 });
+      const scan = scanIn(file);
+      expect(await read(scan, 'k', range, chain.readPage)).toEqual(['a']);
+      expect(chain.pages).toEqual([[100, 199], [200, 299], [300, 399]]);
+
+      // What replaced it in the file is good.
+      chain.pages.length = 0;
+      expect(await read(scanIn(file), 'k', range, chain.readPage)).toEqual(['a']);
+      expect(chain.pages).toEqual([[300, 399]]);
+
+      chain.pages.length = 0;
+      expect(await read(scan, 'good', range, chain.readPage)).toEqual(['a']);
+      expect(chain.pages).toEqual([[200, 299], [300, 399]]);
+    });
+
+    it('goes on from the file when the head is behind it by less than the tail', async () => {
+      const file = fileWith('{"k":{"anchor":100,"through":399,"events":[{"item":"a","block":105},{"item":"b","block":390}]}}');
+      const chain = chainOf({ 105: ['a'] });
+      const scan = scanIn(file);
+      let head = 350;
+      const range = async () => ({ anchor: 100, head });
+      expect(await read(scan, 'k', range, chain.readPage)).toEqual(['a']);
+      expect(chain.pages).toEqual([[251, 350]]);
+
+      // The file is on this chain, so a backend that lags further later on does not undo it.
+      head = 240;
+      chain.pages.length = 0;
+      expect(await read(scan, 'k', range, chain.readPage)).toEqual(['a']);
+      expect(chain.pages).toEqual([[141, 240]]);
+    });
+
+    it('answers all the same when the file cannot be written, and tries again with the next read', async () => {
+      const file = fileWith();
+      const { write } = file;
+      file.write = async () => { throw new Error('disk full'); };
+      const chain = chainOf({ 105: ['a'] });
+      const scan = scanIn(file);
+      const range = async () => ({ anchor: 100, head: 299 });
+      expect(await read(scan, 'k', range, chain.readPage)).toEqual(['a']);
+      expect(file.text).toBeUndefined();
+
+      file.write = write;
+      expect(await read(scan, 'k', range, chain.readPage)).toEqual(['a']);
+      expect(JSON.parse(file.text!)).toEqual({ k: { anchor: 100, through: 299, events: [{ item: 'a', block: 105 }] } });
     });
   });
 
   it('refuses a page size or tail that is not a whole number of blocks', () => {
-    expect(() => new IncrementalEventScan({ pageBlocks: 0, tailBlocks: 0 })).toThrow(RangeError);
-    expect(() => new IncrementalEventScan({ pageBlocks: 10, tailBlocks: -1 })).toThrow(RangeError);
-    expect(() => new IncrementalEventScan({ pageBlocks: 1.5, tailBlocks: 0 })).toThrow(RangeError);
+    expect(() => scanOf(0, 0)).toThrow(RangeError);
+    expect(() => scanOf(10, -1)).toThrow(RangeError);
+    expect(() => scanOf(1.5, 0)).toThrow(RangeError);
   });
 });
