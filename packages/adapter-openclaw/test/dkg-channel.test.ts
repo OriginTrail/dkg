@@ -2845,8 +2845,10 @@ describe('DkgChannelPlugin', () => {
     });
 
     it('leaves a delivery mode that the caller has set as it is', async () => {
-      register(byObject, sdkWith({ sourceReplyDeliveryMode: 'message_tool_only' }));
+      const dispatcher = vi.fn(byObject);
+      register(dispatcher, sdkWith({ sourceReplyDeliveryMode: 'message_tool_only' }));
       await expect(plugin.processInbound('Hello', 'corr-set', 'owner')).rejects.toThrow('Agent returned no text response');
+      expect(dispatcher.mock.calls[0]![0].replyOptions).toMatchObject({ sourceReplyDeliveryMode: 'message_tool_only' });
     });
   });
 
