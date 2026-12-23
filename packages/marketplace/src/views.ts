@@ -277,7 +277,8 @@ const accountListRefreshes = new WeakMap<Buyer, AccountListRefresh>();
 
 /**
  * The buyer's refresh, with a read of the account ids in flight: the one already running, or a new one. A read that
- * fails answers `null`, with the reason in `failure`; one that succeeds clears it. After either, the next view starts another.
+ * fails answers `null`, with the reason in `failure`; one that succeeds clears it. The next view starts another once both
+ * lists have been answered: when one fails at once, the other may still be reading, and asking for it again would only add to that.
  */
 function refreshAccountIds(buyer: Buyer): { refresh: AccountListRefresh; running: Promise<bigint[] | null> } {
   let refresh = accountListRefreshes.get(buyer);
@@ -287,10 +288,11 @@ function refreshAccountIds(buyer: Buyer): { refresh: AccountListRefresh; running
   }
   if (refresh.running) return { refresh, running: refresh.running };
   const owner = refresh;
-  const running = Promise.all([
+  const reads = [
     buyer.chain.listPublishingConvictionAccountsForWallets([...buyer.nodeWallets]),
     buyer.chain.listBuyerAccounts(buyer.buyerWallet),
-  ]).then(([related, granted]) => {
+  ] as const;
+  const running = Promise.all(reads).then(([related, granted]) => {
     // The accounts one of the node's wallets owns, not those it only publishes for.
     const owned = related.filter((a) => a.relation !== 'agent').map((a) => a.accountId);
     const ids = [...new Set([...owned, ...granted])].sort((a, b) => (a < b ? -1 : 1));
@@ -300,8 +302,9 @@ function refreshAccountIds(buyer: Buyer): { refresh: AccountListRefresh; running
   }).catch((err: unknown) => {
     owner.failure = err;
     return null;
-  }).finally(() => { owner.running = undefined; });
+  });
   owner.running = running;
+  void Promise.allSettled(reads).then(() => { owner.running = undefined; });
   return { refresh: owner, running };
 }
 
