@@ -28,7 +28,7 @@ const unrelated: Quad = { subject: 'urn:other:asset', predicate: 'urn:p', object
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => { vi.restoreAllMocks(); for (const close of cleanups.splice(0)) await close(); });
 
-async function fixture() {
+async function fixture(file = { filename: 'report.md', contentType: 'text/markdown', content: Buffer.from('# New report\n\nNew content.') }) {
   const directory = await mkdtemp(join(tmpdir(), 'dkg-import-replacement-'));
   const store = new OxigraphStore();
   cleanups.push(async () => { await store.close(); await rm(directory, { recursive: true, force: true }); });
@@ -38,7 +38,7 @@ async function fixture() {
     req: { headers: { 'content-type': `multipart/form-data; boundary=${BOUNDARY}` },
       __dkgPrebufferedBody: buildMultipart([
         { kind: 'text', name: 'contextGraphId', value: CG },
-        { kind: 'file', name: 'file', filename: 'report.md', contentType: 'text/markdown', content: Buffer.from('# New report\n\nNew content.') },
+        { kind: 'file', name: 'file', ...file },
       ]) },
     res: { writeHead: (status: number) => { response.status = status; }, end: (body: string) => { response.body = body; } },
     agent: { peerId: 'import-test', store,
@@ -100,5 +100,38 @@ describe('real KA import handler scoped replacement', () => {
     expect(await f.has(prior[2]!)).toBe(true);
     expect(await f.has(unrelated)).toBe(true);
     expect(f.ctx.assertionImportLocks.size).toBe(0);
+  });
+});
+
+describe('real KA import handler on a node without a document converter', () => {
+  const office = 'application/vnd.openxmlformats-officedocument';
+  async function skipped(filename: string, contentType: string) {
+    const f = await fixture({ filename, contentType, content: Buffer.from('not read') });
+    await f.run();
+    expect(f.response.status, f.response.body).toBe(200);
+    const { fileHash, detectedContentType, extraction } = JSON.parse(f.response.body);
+    expect(await f.ctx.fileStore.get(fileHash)).toEqual(Buffer.from('not read'));
+    const { skipReason, ...rest } = extraction;
+    expect({ detectedContentType, ...rest }).toEqual({ detectedContentType: contentType, status: 'skipped', tripleCount: 0, pipelineUsed: null });
+    return skipReason as string;
+  }
+
+  it.each([
+    ['report.pdf', 'application/pdf'],
+    ['report.docx', `${office}.wordprocessingml.document`],
+    ['slides.pptx', `${office}.presentationml.presentation`],
+    ['table.xlsx', `${office}.spreadsheetml.sheet`],
+  ])('stores %s and says that the converter is missing and how to add it', async (filename, contentType) => {
+    const reason = await skipped(filename, contentType);
+    expect(reason).toMatch(/^this node has no document converter/);
+    expect(reason).toContain('the file was stored but no text was taken from it');
+    expect(reason).toMatch(/install markitdown with its pdf, docx, pptx and xlsx extras on the node's PATH, restart the node and import the file again/);
+    expect(reason).not.toContain('text/markdown');
+  });
+
+  it('says nothing about a converter for a type that no converter reads', async () => {
+    const reason = await skipped('data.json', 'application/json');
+    expect(reason).toContain('no extraction pipeline registered for content type "application/json"');
+    expect(reason).not.toContain('markitdown');
   });
 });

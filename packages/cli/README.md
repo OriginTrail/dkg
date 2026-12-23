@@ -8,10 +8,15 @@ Command-line interface and daemon for DKG V10. This is the main entry point for 
 npm install -g @origintrail-official/dkg
 ```
 
-On supported platforms, the package performs a best-effort postinstall fetch of
-the standalone MarkItDown converter into the package `bin/` directory so PDF,
-DOCX, PPTX, XLSX, CSV, HTML, EPUB, and XML imports work without a separate
-system-level install.
+Every node can import Markdown files. PDF, DOCX, PPTX, XLSX, CSV, HTML, EPUB and
+XML files need the MarkItDown converter, which current releases don't include:
+without it, the node stores such a file but takes no text from it. To add it,
+install `markitdown` on the node's PATH, for example with this command (it needs
+Python 3.10 or newer), and restart the node:
+
+```bash
+pip install 'markitdown[pdf,docx,pptx,xlsx]'
+```
 
 **From source** (monorepo development):
 
