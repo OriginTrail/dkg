@@ -98,17 +98,28 @@ function replaceRefused(err: unknown): boolean {
 }
 
 /**
+ * Whether the file beside the config could not be made because its folder takes no new file, though the config in it
+ * may still be written: a link into a folder of root's, say, or a read-only mount around a writable file.
+ */
+function creationRefused(err: unknown): boolean {
+  const code = (err as { code?: unknown }).code;
+  return code === 'EACCES' || code === 'EPERM' || code === 'EROFS';
+}
+
+/**
  * Replace the config file at `path` with `data`: written and flushed to a file beside it, which is then renamed over
  * it, so the config is at every moment either the old one or the new one, whole. A save that fails leaves the old file,
  * removes the one beside it and says which file it could not save. A link stays one: the file it points to is the one
- * replaced. A file that may not be written, one made read-only say, is refused. The new file keeps the old one's owner, group and permissions; where there was none it takes those of the
- * first of `beside` that is there (`newConfigAccess`), else `newMode`, else the process's default. A new file takes the
- * process's group (or its folder's), so it is written readable by its owner alone and given the permissions only once
- * it has the old file's owner and group; a config.json that is made stays its owner's alone when it may not have those.
+ * replaced. A file that may not be written, one made read-only say, is refused. The new file keeps the old one's owner,
+ * group and permissions; where there was none it takes those of the first of `beside` that is there
+ * (`newConfigAccess`), else `newMode`, else the process's default. A new file takes the process's group (or its
+ * folder's), so it is written readable by its owner alone and given the permissions only once it has the old file's
+ * owner and group; a config.json that is made stays its owner's alone when it may not have those.
  *
- * A file that is there is written in place where a new one cannot take its place: when the rename is refused
- * (`replaceRefused`), so that such a node can still save, and when the new file may not be given the old one's owner
- * and group, so that the config stays theirs. A write in place that stops halfway does leave the file cut off.
+ * A file that is there is written in place where a new one cannot take its place, so that whatever could be saved
+ * before still can: when its folder takes no new file (`creationRefused`), when the rename is refused
+ * (`replaceRefused`), and when the new file may not be given the old one's owner and group, so that the config stays
+ * theirs. A write in place that stops halfway does leave the file cut off.
  */
 export async function replaceConfigFile(
   path: string,
@@ -122,14 +133,20 @@ export async function replaceConfigFile(
   try {
     // A rename would replace a file its owner made read-only, so ask first whether it may be written.
     if (held) await access(target, constants.W_OK);
-    await io.writeFile(part, data, { mode: wanted ? 0o600 : newMode, flag: 'wx', flush: true });
-    const given = wanted === undefined || (await withAccess(part, wanted, io.chown));
-    if (given || !held) {
-      try {
-        await io.rename(part, target);
-        return;
-      } catch (err) {
-        if (!held || !replaceRefused(err)) throw err;
+    const options = { mode: wanted ? 0o600 : newMode, flag: 'wx', flush: true };
+    const made = await io.writeFile(part, data, options).then(() => true, (err: unknown) => {
+      if (held && creationRefused(err)) return false;
+      throw err;
+    });
+    if (made) {
+      const given = wanted === undefined || (await withAccess(part, wanted, io.chown));
+      if (given || !held) {
+        try {
+          await io.rename(part, target);
+          return;
+        } catch (err) {
+          if (!held || !replaceRefused(err)) throw err;
+        }
       }
     }
     await io.unlink(part).catch(() => undefined);

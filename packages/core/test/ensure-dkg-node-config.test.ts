@@ -283,4 +283,26 @@ describe('ensureDkgNodeConfig — config.json is written whole', () => {
     expect(statSync(path).mode & 0o777).toBe(0o440);
     expect(readdirSync(home)).toEqual(['config.json']);
   });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'writes in place a config linked into a folder where no file can be made', () => {
+      const sealed = join(root, 'sealed');
+      mkdirSync(sealed);
+      const target = join(sealed, 'config.json');
+      writeFileSync(target, '{}\n');
+      chmodSync(target, 0o640);
+      symlinkSync(target, path);
+      chmodSync(sealed, 0o555);
+      try {
+        const before = statSync(target);
+        setUp('sealed');
+        expect(lstatSync(path).isSymbolicLink()).toBe(true);
+        const after = statSync(target);
+        expect({ ino: after.ino, mode: after.mode & 0o777 }).toEqual({ ino: before.ino, mode: 0o640 });
+        expect(written(target).name).toBe('sealed');
+        expect(readdirSync(sealed)).toEqual(['config.json']);
+      } finally {
+        chmodSync(sealed, 0o755);
+      }
+    });
 });

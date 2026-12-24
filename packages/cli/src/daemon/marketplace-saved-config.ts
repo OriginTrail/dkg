@@ -9,7 +9,8 @@
  * made to the file by hand, since the node started is kept; with no config file (one removed while the node runs,
  * say), it starts from the config the node runs with, so none of the node's settings is lost. The config is written
  * through a file beside it that replaces it once written, with the old file's owner, group and permissions, so a save
- * that fails, partway or not, leaves it as it was (`replaceConfigFile` says when it is written in place instead). What the saved block changes is answered beside what runs.
+ * that fails, partway or not, leaves it as it was (`replaceConfigFile` says when it is written in place instead). What
+ * the saved block changes is answered beside what runs.
  */
 import { mkdir, readFile } from 'node:fs/promises';
 import { basename } from 'node:path';
@@ -29,9 +30,9 @@ const started = new WeakMap<object, { marketplace: unknown }>();
 
 /**
  * Save the whole config, as `saveConfig` writes it, through `replaceConfigFile`, so a write that fails partway, on a
- * full disk say, leaves the saved config whole, unless it has to be written in place. A config.json it makes is the owner's alone (0600) when there is no
- * config file to take permissions from. It takes no turn of its own: call it in one (`inConfigSaveTurn`), as
- * `saveMarketplaceBlock` calls its save.
+ * full disk say, leaves the saved config whole, unless it has to be written in place. A config.json it makes is the
+ * owner's alone (0600) when there is no config file to take permissions from. It takes no turn of its own: call it in
+ * one (`inConfigSaveTurn`), as `saveMarketplaceBlock` calls its save.
  */
 export async function saveConfigAtomically(config: DkgConfig, io?: ConfigFileIo): Promise<void> {
   const files = new DkgHomeFiles();

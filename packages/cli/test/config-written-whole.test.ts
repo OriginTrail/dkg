@@ -4,10 +4,11 @@
  * are the real ones unless a test makes a write stop halfway, or a rename or a change of owner fail.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DkgHomeFiles, type DkgConfig } from '../src/config.js';
+import { replaceConfigFile } from '../src/config-saves.js';
 
 /**
  * `full` makes writes stop halfway; `rename` is the code every rename fails with; `foreign` refuses every change of
@@ -160,6 +161,32 @@ describe('saveConfig writes config.json whole', () => {
     expect(await readFile(json, 'utf8')).toBe('{}\n');
     expect((await stat(json)).mode & 0o777).toBe(0o440);
     expect(await readdir(home)).toEqual(['config.json']);
+  });
+
+  /** File calls with which no new file can be made: writing one that must not be there yet fails with `code`. */
+  const noNewFiles = (code: string) => ({
+    writeFile: async (path: string, data: string, options: { flag?: string }) => {
+      if (options.flag === 'wx') throw Object.assign(new Error(`${code}: open refused`), { code });
+      await writeFile(path, data, options);
+    },
+    rename,
+    unlink,
+  });
+
+  it.each(['EACCES', 'EPERM', 'EROFS'])('writes a config in place where no file can be made beside it (%s)', async (code) => {
+    const before = await made();
+    await replaceConfigFile(json, '{"name":"sealed"}\n', { io: noNewFiles(code) });
+    await expectWrittenInPlace(before, 'sealed');
+  });
+
+  it('does not write in place when the file beside it fails for another reason, or there is no config', async () => {
+    await expect(replaceConfigFile(json, '{}\n', { io: noNewFiles('EACCES') })).rejects.toThrow('EACCES: open refused');
+    expect(await readdir(home)).toEqual([]);
+    await made();
+    for (const code of ['ENOSPC', 'EIO']) {
+      await expect(replaceConfigFile(json, '{"name":"lost"}\n', { io: noNewFiles(code) })).rejects.toThrow(`${code}: open refused`);
+    }
+    expect(await readFile(json, 'utf8')).toBe('{}\n');
   });
 
   it('writes two saves one after the other, the later one last', async () => {

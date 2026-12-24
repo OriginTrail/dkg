@@ -118,15 +118,25 @@ function replaceRefused(err: unknown): boolean {
 }
 
 /**
+ * Whether the file beside the config could not be made because its folder takes no new file, though the config in it
+ * may still be written: a link into a folder of root's, say, or a read-only mount around a writable file.
+ */
+function creationRefused(err: unknown): boolean {
+  const code = (err as { code?: unknown }).code;
+  return code === 'EACCES' || code === 'EPERM' || code === 'EROFS';
+}
+
+/**
  * Replace the config file at `path` with `data`: written and flushed to a file beside it, which is then renamed over
  * it, so a full disk or a process that ends halfway does not leave the config cut off. A save that fails leaves the old
  * file, removes the one beside it and says which file it could not save. A link stays one. A file that may not be
  * written, one made read-only say, is refused. A replaced file keeps its owner, group and permissions; the file beside
  * it is its owner's alone until it has them.
  *
- * A file that is there is written in place where a new one cannot take its place: when the rename is refused
- * (`replaceRefused`), so that such a node can still be set up, and when the new file may not be given the old one's
- * owner and group, so that the config stays theirs. A write in place that stops halfway does leave the file cut off.
+ * A file that is there is written in place where a new one cannot take its place, so that whatever could be set up
+ * before still can: when its folder takes no new file (`creationRefused`), when the rename is refused
+ * (`replaceRefused`), and when the new file may not be given the old one's owner and group, so that the config stays
+ * theirs. A write in place that stops halfway does leave the file cut off.
  */
 function replaceConfigFileSync(path: string, data: string): void {
   const target = writtenFile(path);
@@ -135,25 +145,33 @@ function replaceConfigFileSync(path: string, data: string): void {
   try {
     // A rename would replace a file its owner made read-only, so ask first whether it may be written.
     if (held) accessSync(target, constants.W_OK);
-    writeFileSync(part, data, { mode: held ? 0o600 : 0o666, flag: 'wx', flush: true });
-    let given = true;
-    if (held) {
-      try {
-        chownSync(part, held.uid, held.gid);
-      } catch {
-        given = false;
-      }
-      if (given) chmodSync(part, held.mode & 0o777);
+    let made = true;
+    try {
+      writeFileSync(part, data, { mode: held ? 0o600 : 0o666, flag: 'wx', flush: true });
+    } catch (err) {
+      if (!held || !creationRefused(err)) throw err;
+      made = false;
     }
-    if (given) {
-      try {
-        renameSync(part, target);
-        return;
-      } catch (err) {
-        if (!held || !replaceRefused(err)) throw err;
+    if (made) {
+      let given = true;
+      if (held) {
+        try {
+          chownSync(part, held.uid, held.gid);
+        } catch {
+          given = false;
+        }
+        if (given) chmodSync(part, held.mode & 0o777);
       }
+      if (given) {
+        try {
+          renameSync(part, target);
+          return;
+        } catch (err) {
+          if (!held || !replaceRefused(err)) throw err;
+        }
+      }
+      unlinkSync(part);
     }
-    unlinkSync(part);
     writeFileSync(target, data, { flush: true });
   } catch (err) {
     try {
