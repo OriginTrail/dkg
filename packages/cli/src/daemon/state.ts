@@ -141,9 +141,9 @@ export const daemonState: {
  *     (`isStandaloneInstall()`, i.e. `repoDir() === null`).
  *
  * The first call seeds `daemonState.standaloneCache` so every subsequent caller
- * (the auto-update setup in `auto-update-polling.ts`, the `dkg update` CLI
- * subcommand) reads the same answer for the lifetime of the worker process —
- * no inconsistency where one caller thinks "git" and another thinks "npm".
+ * in the same process reads the same answer: in the daemon the auto-update setup
+ * in `auto-update-polling.ts`, in its own process the `dkg update` command. No
+ * inconsistency where one caller thinks "git" and another thinks "npm".
  *
  * Call this in preference to `isStandaloneInstall()` directly. The latter
  * stays exported (and is the underlying probe) but doesn't honour the override.

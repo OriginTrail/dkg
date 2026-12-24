@@ -88,7 +88,7 @@ describe('resolveStandaloneInstall', () => {
     });
   });
 
-  describe('cross-call semantics — what the supervisor + status route see', () => {
+  describe('cross-call semantics — what later callers in the same process see', () => {
     it("seeded cache value is read back by callers that pass no override", () => {
       // The invariant from lifecycle.ts:1062: first caller seeds, every later
       // caller (the `dkg update` CLI) reads back the same answer.
