@@ -6,7 +6,7 @@ import { resolveAsyncLiftRetryTuning, type AsyncLiftRetryTuning, type SharedMemo
 import { join, dirname, basename } from 'node:path';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { configFileSources, parseConfigText } from './config-file-source.js';
+import { configFileSources, parseConfigText, savedRpcUrls } from './config-file-source.js';
 import { inConfigSaveTurn, newConfigAccess, withAccess } from './config-saves.js';
 import type { DKGAgentConfig, SyncAdmissionConfig, SyncContextGraphPriorityConfig } from '@origintrail-official/dkg-agent';
 // The config loader must stay off the agent package ROOT at runtime: that entry
@@ -643,8 +643,8 @@ export interface DkgConfig extends Pick<DKGAgentConfig, 'syncResponderSnapshotLi
    * Opt an edge into authority snapshots from explicitly trusted core PeerIDs.
    * Local operator config only: network discovery/relay lists do not establish
    * authority trust. Omission preserves the independent historical index.
-   * The edge scans at most maxTailBlocks after the snapshot (default 2,000;
-   * minimum 200, maximum 10,000), refreshing from a core when farther behind.
+   * The edge scans at most maxTailBlocks after the snapshot (200 to 10,000,
+   * default 10,000), refreshing from a core when farther behind.
    * Increment cacheEpoch to discard an old trusted snapshot without changing peers.
    */
   authorityIndex?: DKGAgentConfig['authorityIndex'];
@@ -1816,9 +1816,10 @@ export function resolveChainConfig(
       isLoopbackRpcUrl(cfg.rpcUrl) ||
       (cfg?.chainId !== undefined && net?.chainId !== undefined && cfg.chainId !== net.chainId)
     );
-  const suppressInheritedBackups = cfg?.rpcUrls === undefined && operatorPinnedOffOverlayPrimary;
+  const ownRpcUrls = savedRpcUrls(cfg?.rpcUrls, net);
+  const suppressInheritedBackups = ownRpcUrls === undefined && operatorPinnedOffOverlayPrimary;
   const backupRpcUrls =
-    cfg?.rpcUrls ?? (suppressInheritedBackups ? [] : net?.rpcUrls) ?? [];
+    ownRpcUrls ?? (suppressInheritedBackups ? [] : net?.rpcUrls) ?? [];
   const orderedRpcUrls: string[] = [];
   for (const candidate of [primaryRpcUrl, ...backupRpcUrls]) {
     if (typeof candidate !== 'string') continue;
@@ -1827,7 +1828,7 @@ export function resolveChainConfig(
     orderedRpcUrls.push(trimmed);
   }
   if (orderedRpcUrls[0] !== undefined) merged.rpcUrl = orderedRpcUrls[0];
-  if (orderedRpcUrls.length > 1 || cfg?.rpcUrls !== undefined || net?.rpcUrls !== undefined) {
+  if (orderedRpcUrls.length > 1 || ownRpcUrls !== undefined || net?.rpcUrls !== undefined) {
     merged.rpcUrls = orderedRpcUrls.slice(1);
   }
   const walletRpcUrls = cfg?.walletRpcUrls ?? (operatorPinnedOffOverlayPrimary ? undefined : net?.walletRpcUrls);

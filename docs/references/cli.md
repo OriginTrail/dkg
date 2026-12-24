@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: reference
+description: "Reference for the dkg command line: commands to run a node, manage Context Graphs and Knowledge Assets, publish and check your wallets."
 ---
 
 # CLI
@@ -15,7 +16,7 @@ Common commands:
 dkg init                                 # interactive setup: node name, role, relay, triple-store backend (default: oxigraph-server)
 dkg init --role core --network <name>    # initialize a Core Node that will create an on-chain node profile on startup
 dkg start [-f] [--timeout <ms>]          # start the node daemon (-f for foreground; detached readiness defaults to 120000ms)
-dkg stop                                 # graceful shutdown
+dkg stop                                 # graceful shutdown, also of a node that is still starting; exits 1 if it is still running after the shutdown deadline
 dkg status                               # node health, peer count, store status
 dkg logs                                 # tail the daemon log
 dkg debug cpu-profile [--seconds <n>]    # record a CPU profile of the node (node-admin token; 10 s default, 60 s max)
@@ -136,6 +137,10 @@ client. Append `:native` or `:windows-wsl` to select a specific location. IDs ar
 independent of display labels; an unsupported selector is always an error,
 including on a machine with no detected clients. A supported but absent client
 is an idempotent no-op. Uninstall removes only the DKG entry in client configs.
+
+## Marketplace
+
+[Check the Marketplace on your node](../use-dkg/marketplace.md) shows the commands that only read, and [Paying for Marketplace Services](../use-dkg/marketplace-buying.md) those that pay. All print JSON. `dkg marketplace --help` lists every command.
 
 ## Context Graph discovery and subscriptions
 

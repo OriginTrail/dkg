@@ -41,10 +41,11 @@ export async function checkDaemonCheckpointEligibility(home: string, config: {
     return 'resume';
   }
   // These are configuration/credentials and daemon-launch bookkeeping, never graph data.
-  const initialFiles = new Set(['config.json', 'auth.token', 'daemon.pid', 'daemon.log', 'api.port', 'shutdown-policy.json',
+  const initialFiles = new Set(['config.json', 'auth.token', 'daemon.pid', 'daemon.log', 'api.port', 'shutdown-policy.json', 'stop-request',
     'blackbox-process-limits.json', 'identity.key', 'public-bootstrap-plan.json', 'wallets.json', 'agent-key.bin', 'private-key.bin', 'node-key.bin', 'keypair.bin']);
   for (const name of children) {
-    if (!initialFiles.has(name) || !(await lstat(join(home, name))).isFile())
+    // A stop request that was cut off while it was written keeps its temporary name.
+    if (!initialFiles.has(name.replace(/^stop-request\.tmp\.\d+\.[\da-z]+$/, 'stop-request')) || !(await lstat(join(home, name))).isFile())
       throw new Error('Public bootstrap refuses an initialized or unknown data directory; use ordinary sync');
   }
   return 'fresh';

@@ -78,6 +78,10 @@ export class EvmLogRangeUnavailableError extends Error {
   }
 }
 
+/** Ends a refusal for depth: for the operator who reads it in the node's log, and for users of this package. */
+const TOO_OLD_ADVICE = ' (if none of your endpoints serves blocks this old, '
+  + 'add one with the full log history to rpcUrls, which is chain.rpcUrls in a node\'s config.json)';
+
 /** A block count as providers print it: `2000`, `2,000`, `10_000` or `2K`. */
 const BLOCK_COUNT = String.raw`(\d{1,3}(?:[,_]\d{3})+|\d+)(?:\s?(k)\b)?`;
 
@@ -86,8 +90,11 @@ const STATED_SPAN_CAP_PATTERNS: readonly RegExp[] = [
   // mainnet.base.org and QuickNode: "eth_getLogs is limited to a 2,000 range";
   // others: "limited to 50 blocks", "limited to a 1000 block range".
   new RegExp(String.raw`limited to (?:an? )?${BLOCK_COUNT} (?:blocks?(?: range)?|range)`),
-  // "Block range too large: maximum allowed is 50 blocks".
-  new RegExp(String.raw`maximum (?:allowed )?is ${BLOCK_COUNT} blocks?`),
+  // "Block range too large: maximum allowed is 50 blocks". Tenderly:
+  // "Block range too large: maximum 10000 blocks without an access key".
+  new RegExp(String.raw`maximum (?:allowed )?(?:is )?${BLOCK_COUNT} blocks?`),
+  // Pocket: "block range exceeds maximum 10000".
+  new RegExp(String.raw`block range exceeds maximum ${BLOCK_COUNT}`),
   // BSC/Erigon style: "exceed maximum block range: 5000".
   new RegExp(String.raw`exceeds? (?:the )?(?:max(?:imum)? )?(?:allowed )?block range(?: limit)?(?: of)?:? ${BLOCK_COUNT}`),
   // dRPC wording: "ranges over 10000 blocks are not supported".
@@ -336,7 +343,8 @@ export async function readAdaptiveEvmLogRange<T>(
     cause?: unknown,
   ): EvmLogRangeUnavailableError => new EvmLogRangeUnavailableError(
     `eth_getLogs [${fromBlock}, ${toBlock}] ${detail} at ${providerHost(provider)}`
-      + (cause === undefined ? '' : `: ${providerMessage(cause)}`),
+      + (cause === undefined ? '' : `: ${providerMessage(cause)}`)
+      + (limit.kind === 'depth' ? TOO_OLD_ADVICE : ''),
     limit,
     cause === undefined ? undefined : { cause },
   );

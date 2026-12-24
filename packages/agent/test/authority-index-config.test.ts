@@ -39,7 +39,7 @@ describe('planAuthorityIndexBootstrap', () => {
     expect(plan.config).toEqual({
       mode: 'core-snapshot',
       trustedCorePeers: [relay, secondRelay],
-      maxTailBlocks: 2_000,
+      maxTailBlocks: 10_000,
       cacheEpoch: 0,
     });
     expect(plan.config!.snapshot.trustedCorePeers).toEqual([
@@ -50,7 +50,7 @@ describe('planAuthorityIndexBootstrap', () => {
     // block pinning the same relays, which resolves to the same trust namespace.
     const persisted = JSON.parse(JSON.stringify(plan.config));
     expect(persisted).toEqual({
-      mode: 'core-snapshot', trustedCorePeers: [relay, secondRelay], maxTailBlocks: 2_000, cacheEpoch: 0,
+      mode: 'core-snapshot', trustedCorePeers: [relay, secondRelay], maxTailBlocks: 10_000, cacheEpoch: 0,
     });
     expect(authorityIndexTrustDomain(resolveAuthorityIndexConfig(persisted, 'edge')!))
       .toBe(authorityIndexTrustDomain(plan.config!));

@@ -169,12 +169,12 @@ describe('listenForEvents over the one log', () => {
       ...binding,
       readEventScanLease: async (identity: unknown) => {
         received = identity;
-        return { throughBlockNumber: 100, holds: async () => true };
+        return { throughBlockNumber: 100, blocksBehindHead: 40, holds: async () => true };
       },
     });
 
     const lease = await adapter.acquireEventScanHorizonLease(['ContextGraphCreated']);
-    expect(lease?.throughBlockNumber).toBe(100);
+    expect(lease).toMatchObject({ throughBlockNumber: 100, blocksBehindHead: 40 });
     await expect(lease!.holds()).resolves.toBe(true);
     expect(received).toEqual({
       eventType: 'ContextGraphCreated',

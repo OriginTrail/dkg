@@ -2,6 +2,7 @@ import { vi } from 'vitest';
 import { peerIdFromString } from '@libp2p/peer-id';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { PROTOCOL_SYNC, type OperationContext } from '@origintrail-official/dkg-core';
+import type { Rfc64BackgroundWorkDispatcherV1 } from '../../src/rfc64/background-work-dispatcher-v1.js';
 import type { PeerSyncSession } from '../../src/sync/peer-sync-session.js';
 import { DKGAgent } from '../../src/index.js';
 import type { PeerCapabilityRegistry } from '../../src/p2p/peer-capability.js';
@@ -22,6 +23,7 @@ export async function flushMicrotasks(): Promise<void> {
 interface PeerEventState {
   peerCapabilityRegistry: PeerCapabilityRegistry;
   peerSyncSession: PeerSyncSession;
+  rfc64BackgroundWorkDispatcherV1: Rfc64BackgroundWorkDispatcherV1;
   lastSyncDisconnectedAt: Map<string, number>;
   log: { warn(ctx: OperationContext, message: string): void };
 }
@@ -51,8 +53,9 @@ function captureAgentConnectionOpenListeners(agent: DKGAgent) {
 }
 
 export async function createPeerEventFixture() {
+  const chain = new MockChainAdapter();
   const agent = await DKGAgent.create({
-    name: 'PeerEventLifecycle', listenHost: '127.0.0.1', chainAdapter: new MockChainAdapter(),
+    name: 'PeerEventLifecycle', listenHost: '127.0.0.1', chainAdapter: chain,
   });
   const connectionOpen = captureAgentConnectionOpenListeners(agent);
   await agent.start();
@@ -64,7 +67,8 @@ export async function createPeerEventFixture() {
   vi.spyOn(transport, 'getPeers').mockReturnValue([peer]);
   const session = new PeerSyncSessionTestDriver(() => state.peerSyncSession);
   return {
-    agent, peer, peerId,
+    agent, chain, peer, peerId,
+    dispatcher: state.rfc64BackgroundWorkDispatcherV1,
     get state() {
       return {
         session,

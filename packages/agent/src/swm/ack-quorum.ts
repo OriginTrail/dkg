@@ -192,6 +192,13 @@ export interface TrackInput {
    */
   deadlineHardMs?: number;
   /**
+   * Called once for each expected member that acknowledges the share while it
+   * is tracked, on whichever send: the first, a watchdog top-up, or one the
+   * outbox made. Not for `preAckedFromSubstrate`. Best-effort, like the
+   * observers: it must not throw.
+   */
+  onAcked?: (peerId: string) => void;
+  /**
    * Called when the record ends, completed or reaped, with the members that
    * neither acknowledged the share nor were dropped from it, and those of them
    * that declined it for now ({@link SwmAckQuorum.declinedForNowNoter}). Called
@@ -334,6 +341,7 @@ interface TrackedRecord {
   directMembers: readonly string[];
   /** Members that answered the share "retryable"; see {@link SwmAckQuorum.declinedForNowNoter}. */
   declinedForNow: Set<string>;
+  onAcked?: (peerId: string) => void;
   onEnded?: (missingPeers: readonly string[], declinedForNow: readonly string[]) => void;
 }
 
@@ -476,6 +484,7 @@ export function createSwmAckQuorum(deps: SwmAckQuorumDeps): SwmAckQuorum {
         enumerationSource: input.enumerationSource,
         directMembers: (input.directMembers ?? []).filter((peerId) => expectedMembers.has(peerId)),
         declinedForNow: new Set<string>(),
+        ...(input.onAcked === undefined ? {} : { onAcked: input.onAcked }),
         ...(input.onEnded === undefined ? {} : { onEnded: input.onEnded }),
       };
       records.set(record.shareOperationId, record);
@@ -492,6 +501,7 @@ export function createSwmAckQuorum(deps: SwmAckQuorumDeps): SwmAckQuorum {
       if (!record.expectedMembers.has(fromPeerId)) return;
       if (record.acked.has(fromPeerId)) return;
       record.acked.add(fromPeerId);
+      safeInvoke(() => record.onAcked?.(fromPeerId));
 
       if (isSettled(record)) {
         completeRecord(record);

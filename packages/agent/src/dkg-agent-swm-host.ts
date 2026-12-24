@@ -3500,8 +3500,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
           `VM refresh: ${ual} in "${localCgId}" does not hold its update's root; refresh queued`,
         );
       }
-      // A delayed target is not due yet: the graph's next reconcile pass
-      // starts the worker.
+      // A delayed target is not due yet: the queue asks for its graph's pass
+      // when it is.
       if (delayMs === 0 && this.vmReconcileScheduling && isLifecycleCurrent()) {
         this.vmReconcileScheduling.triggerLive(localCgId);
       }
@@ -3709,21 +3709,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
       );
     }).finally(() => {
       if (workers.get(localCgId) === worker) workers.delete(localCgId);
-      if (signal?.aborted || this.vmReconcileRotationClosed) return;
-      // Hand the freed slot on: this graph past its per-run bound, or a graph
-      // that found every slot taken. Their passes start the workers.
-      let free = DKGAgentBase.VM_REFRESH_MAX_WORKERS - workers.size;
-      for (const dueCgId of queue.dueContextGraphIds()) {
-        if (free <= 0) break;
-        if (workers.has(dueCgId)) continue;
-        if (!this.isVmReconcileTargetSelected(dueCgId)) {
-          // The graph left VM reconciliation; no pass will work its targets.
-          queue.clearContextGraph(dueCgId);
-          continue;
-        }
-        void this.vmReconcileScheduling?.triggerLive(dueCgId);
-        free -= 1;
-      }
+      // Hand the freed slot on to a graph with due targets.
+      if (!signal?.aborted) this.triggerDueVmRefreshPasses();
     });
     workers.set(localCgId, worker);
     this.workLifetime.track(worker);
@@ -4155,6 +4142,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
           kaId: item.kaId,
           batchId: item.batchId,
           versionBlock: item.versionBlock,
+          minFinalizedBlock: item.versionSnapshot.blockNumber,
           authorAddress: item.authorAddress,
           // The public-authority consumer validates this lease after its last
           // store/CG-gate await; stale evidence falls back to live reads.
@@ -4267,6 +4255,9 @@ export class SwmHostModeMethods extends DKGAgentBase {
       scheduling = new VmReconcileSchedulingRuntime(
         (localCgId, source) => this.executeVmReconcileForCg(localCgId, source),
         (localCgId, err) => {
+          // #2858 — this pass may have failed before it started a refresh
+          // worker: the next graph with a due target gets its turn.
+          if (this.vmRefreshQueue?.hasDue(localCgId)) this.triggerDueVmRefreshPasses();
           // Retired name-hash id: not a failure, nothing retries it
           // (see supersedingContextGraphIdFor).
           const supersedingId = this.supersedingContextGraphIdFor?.(localCgId);
@@ -7255,6 +7246,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       // V10 context-graph inventory stores one packed KA per batch.
       batchId: kaId,
       versionBlock,
+      ...(finalizedSlotBlock === undefined ? {} : { minFinalizedBlock: finalizedSlotBlock }),
       ...(ledgerSubGraphName ? { subGraphName: ledgerSubGraphName } : {}),
     };
 
@@ -7771,6 +7763,13 @@ export class SwmHostModeMethods extends DKGAgentBase {
         break;
       }
       const resp = decodeSwmHostCatchupResponse(sendResult.response);
+      // Before the graph check: a host that refuses before it reads the request
+      // names no graph. Nothing else in a refusal is used.
+      if (resp.denied) {
+        lastDenied = resp.denied;
+        this.log.info(ctx, `host-catchup denied by=${remotePeerId} cg=${contextGraphId}: ${resp.denied}`);
+        break;
+      }
       // Codex PR #610 R3: cross-CG safety. The wire response
       // echoes the contextGraphId; a buggy or hostile host
       // could return valid envelopes for a DIFFERENT CG. We
@@ -7784,11 +7783,6 @@ export class SwmHostModeMethods extends DKGAgentBase {
         const reason = `cgId mismatch in host response: requested="${contextGraphId}" got="${resp.contextGraphId}"`;
         this.log.warn(ctx, `host-catchup ${reason} from=${remotePeerId}`);
         lastDenied = reason;
-        break;
-      }
-      if (resp.denied) {
-        lastDenied = resp.denied;
-        this.log.info(ctx, `host-catchup denied by=${remotePeerId} cg=${contextGraphId}: ${resp.denied}`);
         break;
       }
       if (resp.entries.length === 0) {

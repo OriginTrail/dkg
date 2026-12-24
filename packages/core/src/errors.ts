@@ -152,6 +152,29 @@ export const UNSCOPED_QUERY_INVALIDATED_MESSAGE =
   'Unscoped query dataset or read authority changed; retry the query or specify contextGraphId';
 
 /**
+ * An unscoped query that was not run because the caller may not read every context graph it could
+ * reach: the reason beside its empty result (`denied` in the answer). It never says which graph or
+ * how many, and an empty answer to a query that names a context graph never carries it.
+ */
+export const UNSCOPED_QUERY_DENIED_CODE = 'UNSCOPED_QUERY_DENIED';
+export const UNSCOPED_QUERY_DENIED_MESSAGE =
+  'The query names no context graph, and you may not read every context graph this node knows of, '
+  + 'so it was not run. Name one context graph (contextGraphId) to query it.';
+
+/**
+ * Said for an unscoped query while no context graph refuses the caller but at least one cannot be
+ * checked: the agent's error starts with it, and the daemon's retryable 503 carries it alone. That
+ * can last, when the chain has no final answer for a graph, so it names the way out first.
+ */
+export const UNSCOPED_QUERY_UNCHECKED_MESSAGE =
+  'The query names no context graph, and this node could not check yet whether you may read every '
+  + 'context graph it knows of, so it was not run. Name one context graph (contextGraphId) to query it, '
+  + 'or try again in a moment.';
+
+/** An unscoped query that this node's store cannot answer: 400, and naming a context graph is the way out. */
+export const UNSCOPED_QUERY_NEEDS_CONTEXT_GRAPH_CODE = 'UNSCOPED_QUERY_NEEDS_CONTEXT_GRAPH';
+
+/**
  * An error caused by invalid user input or a pre-condition that the user
  * can fix. CLI handlers can show these messages directly without a stack trace.
  */

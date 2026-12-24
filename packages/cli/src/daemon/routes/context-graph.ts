@@ -1292,8 +1292,18 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
         // instead of a generic "no curator". Silent error swallowing here
         // hid bugs like protocol-format skew between curator and joiner
         // versions during PR #448 multi-laptop testing.
+        // The CLI and most API clients show only `error`, so a refusal is told
+        // there too. Nothing proves that the peer asked is the curator, and any
+        // peer can answer the two reasons below, so they point at the invite.
+        const { refusal } = result;
         return jsonResponse(res, 502, {
-          error: 'Could not deliver join request to curator. No reachable curator found.',
+          error: refusal === undefined
+            ? 'Could not deliver join request to curator. No reachable curator found.'
+            : `The peer named as the curator did not accept the join request: ${refusal}`
+              + (refusal === 'unknown CG' || refusal === 'not curator'
+                ? '. Check the context graph id and the curator peer id in the invite.'
+                : ''),
+          ...(refusal === undefined ? {} : { refusal }),
           ...(result.errors.length > 0 ? { errors: result.errors } : {}),
         });
       }

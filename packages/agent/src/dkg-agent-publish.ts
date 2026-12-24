@@ -88,7 +88,7 @@ import {
 } from './swm/swm-fanout-peer-selection.js';
 import { sharedMemoryFollowersOf, type WorkspaceShareScope } from './swm/shared-memory-followers.js';
 import {
-  chooseHoldingCores, graphOwnerPeersOf, needsHoldingCores, routeShareToGraphOwner, shareHolderRefusalsOf, type GraphOwnerRoutePorts, type GraphOwnerConnectionPorts,
+  chooseHoldingCores, graphOwnerPeersOf, needsHoldingCores, routeShareToGraphOwner, shareHolderAcceptNoter, shareHolderRefusalsOf, type GraphOwnerRoutePorts, type GraphOwnerConnectionPorts,
 } from './swm/relay-only-share-routes.js';
 import {
   envelopeSignedAtMs, owedPublicSharesOf, owedShareOutcomeOf, peekOwedPublicShares,
@@ -584,6 +584,7 @@ export class PublishMethods extends DKGAgentBase {
     readonly message: Uint8Array;
     readonly wire: Uint8Array;
     readonly signer: WorkspaceGossipSigner | null | undefined;
+    readonly onHolderAccepted: (peerId: string) => void;
   }): void {
     const shareOperationId = this.started ? share.shareOperationId : undefined;
     const reachedNobody = share.reason !== undefined;
@@ -614,6 +615,7 @@ export class PublishMethods extends DKGAgentBase {
       signer: share.signer,
       holder: reachedNobody && share.holderWanted,
       owner,
+      onHolderAccepted: share.onHolderAccepted,
     });
   }
 
@@ -973,9 +975,11 @@ export class PublishMethods extends DKGAgentBase {
       ? plan.substrateMembers
       : [...new Set([...plan.substrateMembers, ...directPeers])];
 
+    // One for all the sends of this share: this fan-out, the watchdog's and the kept share's.
+    const noteHolderAccepted = shareHolderAcceptNoter(this, contextGraphId, subGraphName);
     const retainFallback = (obligation: PublicShareFallbackObligation) => this.oweUnreachedPublicShareV1(ctx, {
       contextGraphId, subGraphName, shareOperationId, message, wire: wireMessage,
-      signer: resolvedSigner, ...obligation,
+      signer: resolvedSigner, onHolderAccepted: noteHolderAccepted, ...obligation,
     });
 
     // rc.9 PR-D codex follow-up #D5 (rebased onto PR-G's G2
@@ -1070,6 +1074,8 @@ export class PublishMethods extends DKGAgentBase {
         payload: wireMessage,
         enumerationSource: plan.enumerationSource,
         ...(!plan.useGossip ? { quorumThreshold: 1 } : {}),
+        // Also hears of a Core that applied the share only on a later send, such as a watchdog top-up.
+        onAcked: (peerId: string) => { if (holderCores.has(peerId)) noteHolderAccepted(peerId); },
         // A root write a peer declines for now (it cannot settle its authority
         // over the graph yet) may outlast this tracking: the peers that declined
         // it, on the first send or a top-up, before the tracking ended or after,
@@ -1130,7 +1136,7 @@ export class PublishMethods extends DKGAgentBase {
                 // Core does not host the graph or refused only this share, an
                 // outdated version for one (`ShareHolderRefusals`).
                 if (record.outcome === 'delivered' && holderCores.has(record.peerId)) {
-                  shareHolderRefusalsOf(this).noteAccepted(contextGraphId, subGraphName, record.peerId);
+                  noteHolderAccepted(record.peerId);
                 }
                 if (record.outcome === 'rejected' && holderCores.has(record.peerId)) {
                   if (trackedQuorum && shareOperationId) trackedQuorum.dropPeer(shareOperationId, record.peerId);

@@ -1212,6 +1212,40 @@ describe('OpenClaw bridge behavioral tests', () => {
     }
   });
 
+  it.each([
+    ['offline, with the recorded reason', { ok: false }, {
+      chatReady: false, status: 'bridge_offline', statusLabel: 'Bridge offline', error: 'Health endpoint responded 404',
+    }],
+    ['ready if it answers after all', { ok: true }, { chatReady: true, status: 'chat_ready', statusLabel: 'Ready' }],
+  ])('once the node has stopped waiting for OpenClaw, fetchLocalAgentIntegrations calls it %s', async (_name, health, expected) => {
+    const { fetch } = createTrackingFetch([
+      {
+        ok: true,
+        json: async () => ({
+          integrations: [
+            {
+              id: 'openclaw',
+              name: 'OpenClaw',
+              description: 'OpenClaw framework adapter',
+              enabled: true,
+              capabilities: { localChat: true, connectFromUi: true },
+              runtime: { status: 'connecting', lastError: 'Health endpoint responded 404' },
+            },
+          ],
+        }),
+      },
+      { ok: true, json: async () => health },
+    ]);
+    const original = globalThis.fetch;
+    globalThis.fetch = fetch;
+    try {
+      const { fetchLocalAgentIntegrations } = await import('../src/ui/api.js');
+      expect((await fetchLocalAgentIntegrations()).integrations[0]).toMatchObject({ persistentChat: true, ...expected });
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
   it('fetchLocalAgentIntegrations does not treat a failed unattached OpenClaw record as a persistent chat tab', async () => {
     const { fetch, calls } = createTrackingFetch([{
       ok: true,

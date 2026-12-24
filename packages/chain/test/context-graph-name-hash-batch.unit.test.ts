@@ -147,12 +147,10 @@ describe('bounded Context Graph name-hash batch resolution', () => {
 
     it.each(['duplicate', 'reorg'] as const)('rejects a %s during positive verification without committing slots', async (change) => {
       const scenario = fixture([NAME_HASH]);
-      let range: unknown;
       const read = scenario.fence.readCurrentNameHash.bind(scenario.fence);
       vi.spyOn(scenario.fence, 'readCurrentNameHash').mockImplementation(async (...args) => {
         const result = await read(...args);
-        range ??= args[1];
-        if (args[1] !== range) {
+        if (args[1] === undefined) {
           if (change === 'duplicate') {
             scenario.hashes.set(2n, NAME_HASH);
             scenario.setLatestId(2n);
@@ -212,12 +210,10 @@ describe('bounded Context Graph name-hash batch resolution', () => {
 
   it('rechecks the current head after all positive batch bindings are verified', async () => {
     const scenario = fixture([NAME_HASH, OTHER_HASH]);
-    let range: unknown;
     const original = scenario.fence.readCurrentNameHash.bind(scenario.fence);
     vi.spyOn(scenario.fence, 'readCurrentNameHash').mockImplementation(async (...args) => {
       const result = await original(...args);
-      range ??= args[1];
-      if (args[1] !== range) scenario.setAnchorHash(`0x${'55'.repeat(32)}`);
+      if (args[1] === undefined) scenario.setAnchorHash(`0x${'55'.repeat(32)}`);
       return result;
     });
     await expect(scenario.adapter.resolveContextGraphIdsByNameHashes([NAME_HASH, OTHER_HASH]))
@@ -228,11 +224,9 @@ describe('bounded Context Graph name-hash batch resolution', () => {
     const names = Array.from({ length: 12 }, (_, n) => hash(n + 1));
     const scenario = fixture(names);
     let active = 0;
-    let range: unknown;
     let maximum = 0;
-    vi.spyOn(scenario.fence, 'readCurrentNameHash').mockImplementation(async (id, snapshot) => {
-      range ??= snapshot;
-      if (snapshot !== range) {
+    vi.spyOn(scenario.fence, 'readCurrentNameHash').mockImplementation(async (id, signal) => {
+      if (signal === undefined) {
         active += 1;
         maximum = Math.max(maximum, active);
         await new Promise((resolve) => setTimeout(resolve, 1));
@@ -363,6 +357,20 @@ describe('bounded Context Graph name-hash batch resolution', () => {
     const scenario = batchHistory([[42n], [44n]]);
     await expect(scenario.adapter.resolveContextGraphIdsByNameHashes([NAME_HASH, OTHER_HASH]))
       .rejects.toThrow(/ambiguous/i);
+  });
+
+  it.each([[[NAME_HASH, OTHER_HASH]], [[OTHER_HASH, NAME_HASH]]])('rejects two names that historical events give to one graph (%#)', async (names) => {
+    const scenario = historicalFixture([[1n, 2n]]);
+    // Both events are about graph 42; its slot holds the second name.
+    scenario.adapter.contracts.contextGraphStorage.interface.parseLog.mockImplementation(({ data }: { data: string }) => ({
+      name: 'ContextGraphCreated',
+      args: { contextGraphId: 42n, nameHash: data === '1' ? NAME_HASH : OTHER_HASH },
+    }));
+    scenario.getNameHash.mockResolvedValue(OTHER_HASH);
+
+    await expect(scenario.adapter.resolveContextGraphIdsByNameHashes([OTHER_HASH])).resolves.toEqual(new Map([[OTHER_HASH, 42n]]));
+    await expect(scenario.adapter.resolveContextGraphIdsByNameHashes(names))
+      .rejects.toThrow(`indexed slot 42 currently commits ${OTHER_HASH}, expected ${NAME_HASH}`);
   });
 
   it('rejects an incomplete historical page and preserves no partial map', async () => {

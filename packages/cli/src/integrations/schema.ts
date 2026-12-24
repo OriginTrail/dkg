@@ -42,6 +42,7 @@ export interface InstallMcp {
   // fill in. Entries that DO NOT list DKG_AUTH_TOKEN never get the
   // local admin token injected — that's the security boundary.
   envRequired?: string[];
+  /** Client hints for manual setup. dkg-node expresses intent only and never configures the daemon. */
   supportedClients?: string[];
   usageHint?: string;
 }

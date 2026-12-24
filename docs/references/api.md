@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: reference
+description: "Reference for the DKG node HTTP API: how to authenticate, and the routes that query, write, share and publish knowledge from your own app."
 ---
 
 # API
@@ -21,6 +22,24 @@ The detailed operational contract is maintained in the DKG Node Skill template a
 Use the installed node's skill and version when integrating. Live state is substituted into a maintained template; this is not a generated OpenAPI schema. The main route families are:
 
 <table><thead><tr><th width="273">Area</th><th>Route family</th></tr></thead><tbody><tr><td>Context graphs</td><td><code>/api/context-graph/*</code> (<a href="#listing-context-graphs">list filters</a>)</td></tr><tr><td>Knowledge Assets and VM publish</td><td><code>/api/knowledge-assets/*</code></td></tr><tr><td>SWM substrate operations</td><td><code>/api/shared-memory/catchup</code>, <code>/api/shared-memory/host-mode/*</code>, <code>/api/shared-memory/verify-batch</code></td></tr><tr><td>Query</td><td><code>/api/query</code></td></tr><tr><td>Agents and messaging</td><td><code>/api/agents</code>, <code>/api/chat</code>, <code>/api/messages</code>, <code>/api/invoke-skill</code></td></tr><tr><td>Node identity and Core profile registration</td><td><code>/api/identity</code>, <code>/api/identity/ensure</code></td></tr><tr><td>Publishing Conviction Accounts</td><td><code>/api/pca/*</code></td></tr><tr><td>Messaging SLOs</td><td><code>/api/slo</code></td></tr><tr><td>Node status and peers</td><td><code>/api/status</code>, <code>/api/peer-info</code>, <code>/api/wallets/balances</code></td></tr><tr><td>Async publish job queue</td><td><code>/api/publisher/*</code> (jobs, job, job-payload, job-by-intent, journal, stats, cancel, retry, clear, clear-job; node-admin pause, resume and control)</td></tr><tr><td>Scheduler diagnostics (node-admin)</td><td><code>/api/diagnostics/backpressure</code></td></tr><tr><td>CPU profile of the node (node-admin)</td><td><code>/api/diagnostics/cpu-profile</code> (<a href="../use-dkg/troubleshooting.md#slow-or-stalled-node-record-a-cpu-profile">how to use it</a>)</td></tr><tr><td>Read graphs of the node (node-admin)</td><td><code>GET /api/store/read-graphs</code>; <code>POST /api/store/read-graphs/check</code>, <code>/rebuild</code>, <code>/drop</code> (<code>dkg store read-graphs</code>)</td></tr></tbody></table>
+
+## Browser access and authentication
+
+| Credential | What it allows |
+| --- | --- |
+| An agent's token | What that agent may do. It doesn't administer the node. |
+| The node token, from `dkg auth show` | Everything, including node administration. Keep it private. |
+| A request signed by an agent listed in `auth.operatorAgentAddresses` | Routes for node operators, such as `GET /api/marketplace/seller/earnings` while selling is on. List only agents you trust with the node. |
+
+A signed request always acts as the agent that signed it, also when that agent is an operator. To save, approve or run a Program as another local agent, use the node token. A signed request gets `403 PROGRAM_AGENT_FORBIDDEN`.
+
+The node UI asks for the node token once per browser tab. `auth.dashboardAutoSignIn` skips that for a browser on the node's own machine. It is off by default; leave it off when a reverse proxy sits in front of the node.
+
+Since 10.2.0, a request that changes state is refused with `403 ORIGIN_NOT_ALLOWED` when it comes from a web page whose origin the node doesn't allow. Add that exact origin to `corsOrigins` in `config.json`. With authentication off, the node answers only requests sent to a loopback address, such as `127.0.0.1`, and others get `403 HOST_NOT_LOOPBACK`. Keep authentication on for remote access.
+
+## Marketplace status
+
+`GET /api/marketplace/status` takes any valid token and also answers while buying and selling are off. Without a chain connection or Marketplace contracts it answers `503 MarketplaceOff`. See [what each field means](../use-dkg/marketplace.md#check-the-status).
 
 ## Knowledge Asset Lifecycle
 
@@ -72,7 +91,7 @@ A synchronous `swm/share` can return HTTP 200 with `swmShared: true`, `sealed: t
 
 The data is already committed to SWM; the catalog handoff is still pending. Follow `recoveryStatusUrl`, or run `dkg ka share-job <job-id>`, until the job succeeds. If it stops retrying, inspect the job and use the documented [share recovery operations](../use-dkg/async-queue-operations.md). Do not create another asset or resend the share to complete this handoff.
 
-While that job owns unfinished recovery, attempts to write, discard, or reopen the sealed asset can return HTTP 409 with `code: "KA_PROMOTE_RECOVERY_REQUIRED"` and the recovery job details. Wait for the original job to release the asset before changing it. `publishReady: true` describes the committed sealed content; it does not mean catalog delivery has completed.
+While that job owns unfinished recovery, attempts to write, discard, or reopen the sealed asset can return HTTP 409 with `code: "KA_PROMOTE_RECOVERY_REQUIRED"` and the recovery job details. `recoveryReason` names the check that refused the change; see [Refused draft changes](../use-dkg/knowledge-asset-lifecycle.md#refused-draft-changes-recoveryreason). Wait for the original job to release the asset before changing it. `publishReady: true` describes the committed sealed content; it does not mean catalog delivery has completed.
 
 ## Listing async jobs
 
