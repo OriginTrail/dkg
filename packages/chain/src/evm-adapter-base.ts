@@ -773,6 +773,7 @@ export class EVMChainAdapterBase {
 
   private readonly lifecycleBinding = new LifecycleContractBinding({
     handle: () => this.contracts.knowledgeAssetsLifecycle,
+    address: () => contractHandleTargetAddress(this.contracts.knowledgeAssetsLifecycle)?.toLowerCase(),
     init: () => this.init(),
     rebind: () => this.lazyBindings.get('knowledgeAssetsLifecycle', { refresh: true }),
     forgetAddress: () => { this.cachedKav10Address = undefined; },

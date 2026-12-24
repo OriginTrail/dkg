@@ -11,6 +11,8 @@ const MISS_REREAD_MS = 5_000;
 export interface LifecycleContractBindingHost {
   /** The handle the adapter holds, whether or not the Hub has replaced its contract. */
   handle(): Contract | undefined;
+  /** That handle's address, in one spelling. */
+  address(): string | undefined;
   init(): Promise<void>;
   /** Read this one name from the Hub and bind it. Parallel callers share the read. */
   rebind(): Promise<unknown>;
@@ -26,7 +28,9 @@ export interface LifecycleContractBindingHost {
  *
  * An endpoint can be behind the Hub event that made the adapter ask it. Then it
  * either does not know the contract, which an initialization tolerates and does
- * not ask again, or it still answers the old address. Hence the two reads here.
+ * not ask again, or it still answers the old address, also after another one
+ * answered the new. Hence the two reads here: one for a caller that finds no
+ * contract, and one in the background until two answers in a row agree.
  */
 export class LifecycleContractBinding {
   /** The Hub named the contract as changed or removed, or has none, and it was not bound since. */
@@ -35,6 +39,10 @@ export class LifecycleContractBinding {
   /** How often the Hub has named it: a read that was out meanwhile proves nothing. */
   #retirements = 0;
 
+  /** The address bound last. */
+  #address: string | undefined;
+
+  /** On the monotonic clock: the system clock can be set back. */
   #missedAt: number | undefined;
 
   #confirmation: ReturnType<typeof setTimeout> | undefined;
@@ -62,7 +70,10 @@ export class LifecycleContractBinding {
   bound(): void {
     this.#missedAt = undefined;
     this.host.forgetAddress();
-    if (!this.#retired) return;
+    const previous = this.#address;
+    this.#address = this.host.address();
+    const changed = previous !== undefined && previous !== this.#address;
+    if (!this.#retired && !changed) return;
     this.#retired = false;
     this.#confirmLater();
   }
@@ -92,7 +103,7 @@ export class LifecycleContractBinding {
   }
 
   async #askAgain(): Promise<void> {
-    if (this.#missedAt !== undefined && Date.now() - this.#missedAt < MISS_REREAD_MS) throw notDeployed();
+    if (this.#missedAt !== undefined && performance.now() - this.#missedAt < MISS_REREAD_MS) throw notDeployed();
     try {
       await this.#rebind();
     } catch (error) {
@@ -112,7 +123,7 @@ export class LifecycleContractBinding {
       if (isHubBindingNotFoundError(error)) {
         // The Hub has none, so a handle that is still held is a removed contract's.
         this.#retired = true;
-        this.#missedAt = Date.now();
+        this.#missedAt = performance.now();
         this.host.forgetAddress();
       }
       throw error;

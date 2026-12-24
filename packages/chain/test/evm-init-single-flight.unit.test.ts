@@ -743,10 +743,14 @@ describe('adapter initialization is shared by the callers that need it', () => {
       return name;
     }
     const missing = () => Promise.reject(new Error('ContractDoesNotExist'));
-    const later = (ms: number) => { vi.setSystemTime(Date.now() + ms); };
+    /** Both clocks and the timers: the interval after a miss runs on the monotonic one. */
+    const holdClock = () => {
+      vi.useFakeTimers({ toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'] });
+    };
+    const later = (ms: number) => { vi.advanceTimersByTime(ms); };
 
     it('is asked for again after an endpoint that was behind did not know the contract', async () => {
-      vi.useFakeTimers({ toFake: ['Date'] });
+      holdClock();
       const { adapter } = await bound();
       const name = forThisName(adapter);
       // Removed and set again at the same address; the endpoint has seen only the removal.
@@ -760,6 +764,8 @@ describe('adapter initialization is shared by the callers that need it', () => {
       await expect(adapter.getKnowledgeAssetsLifecycleAddress()).rejects.toThrow('not deployed');
       expect(name.reads).toBe(refused);
 
+      // The interval ends although the system clock was set back meanwhile.
+      vi.setSystemTime(Date.now() - 60 * 60_000);
       later(5_000);
       await expect(Promise.all(Array.from({ length: 3 }, () => adapter.getKnowledgeAssetsLifecycleAddress())))
         .resolves.toEqual([RETIRED, RETIRED, RETIRED]);
@@ -782,7 +788,7 @@ describe('adapter initialization is shared by the callers that need it', () => {
     });
 
     it('is refused while the Hub has no such contract, with one read per interval', async () => {
-      vi.useFakeTimers({ toFake: ['Date'] });
+      holdClock();
       const { adapter } = await bound();
       const name = forThisName(adapter);
       name.answer = missing;
@@ -799,7 +805,7 @@ describe('adapter initialization is shared by the callers that need it', () => {
     });
 
     it('does not count a failed read as an answer: the next request asks again', async () => {
-      vi.useFakeTimers({ toFake: ['Date'] });
+      holdClock();
       const { adapter } = await bound();
       const name = forThisName(adapter);
       name.answer = missing;
@@ -844,7 +850,7 @@ describe('adapter initialization is shared by the callers that need it', () => {
     describe('after its own rotation', () => {
       /** The Hub replaced the contract, and the endpoint that was asked is behind. */
       async function boundToTheOldOne() {
-        vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+        holdClock();
         const { adapter, register } = await bound();
         const name = forThisName(adapter);
         adapter.applyHubRotationEventName(NAME);
@@ -854,14 +860,65 @@ describe('adapter initialization is shared by the callers that need it', () => {
         return { adapter, name };
       }
 
-      it('is read once more, in case the endpoint was behind', async () => {
+      const A_DAY = 24 * 60 * 60_000;
+
+      it('is read until two answers in a row agree, in case the endpoint was behind', async () => {
         const { adapter, name } = await boundToTheOldOne();
         await vi.advanceTimersByTimeAsync(35_000);
         expect(name.reads).toBe(1);
         await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(CURRENT);
 
-        await vi.advanceTimersByTimeAsync(10 * 60_000);
+        await vi.advanceTimersByTimeAsync(A_DAY);
+        expect(name.reads).toBe(2);
+        await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(CURRENT);
+      });
+
+      it('is read once more and then left alone when that read agrees', async () => {
+        const { adapter, name } = await boundToTheOldOne();
+        name.answer = async () => RETIRED;
+        await vi.advanceTimersByTimeAsync(A_DAY);
         expect(name.reads).toBe(1);
+        await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(RETIRED);
+      });
+
+      describe('that was read as the new one', () => {
+        async function boundToTheNewOne() {
+          holdClock();
+          const { adapter, register } = await bound();
+          register(NAME, CURRENT);
+          adapter.applyHubRotationEventName(NAME);
+          await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(CURRENT);
+          return { adapter, name: forThisName(adapter) };
+        }
+
+        /** The endpoint that was behind brought the old address back, and has caught up. */
+        async function expectCorrected({ adapter, name }: Awaited<ReturnType<typeof boundToTheNewOne>>) {
+          await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(RETIRED);
+          name.answer = undefined;
+          name.reads = 0;
+          await vi.advanceTimersByTimeAsync(35_000);
+          await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(CURRENT);
+          // The read that corrected it, and one that agreed.
+          await vi.advanceTimersByTimeAsync(A_DAY);
+          expect(name.reads).toBe(2);
+          await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(CURRENT);
+        }
+
+        it('is corrected when an endpoint that is behind answers the second read', async () => {
+          const hub = await boundToTheNewOne();
+          hub.name.answer = async () => RETIRED;
+          await vi.advanceTimersByTimeAsync(35_000);
+          await expectCorrected(hub);
+        });
+
+        it('is corrected when an endpoint that is behind answers a later initialization', async () => {
+          const hub = await boundToTheNewOne();
+          await vi.advanceTimersByTimeAsync(A_DAY);
+          hub.name.answer = async () => RETIRED;
+          hub.adapter.applyHubRotationEventName('ParametersStorage');
+          await hub.adapter.init();
+          await expectCorrected(hub);
+        });
       });
 
       it('is refused once that read finds no contract, and is read again only for a caller', async () => {
@@ -897,7 +954,7 @@ describe('adapter initialization is shared by the callers that need it', () => {
       });
 
       it('is not read again after another contract\'s rotation', async () => {
-        vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+        holdClock();
         const { adapter } = await bound();
         const name = forThisName(adapter);
         adapter.applyHubRotationEventName('ParametersStorage');

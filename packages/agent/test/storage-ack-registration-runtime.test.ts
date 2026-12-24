@@ -281,7 +281,7 @@ describe('StorageACK registration against a Hub that replaces the lifecycle cont
     expect((await ask()).declineCode).toBe(STORAGE_ACK_DECLINE_CODES.CORE_TEMPORARILY_UNAVAILABLE);
 
     hub.lifecycle = FIRST;
-    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5_000);
+    vi.spyOn(performance, 'now').mockReturnValue(performance.now() + 5_000);
     await expectSignedFor(FIRST);
   });
 });
