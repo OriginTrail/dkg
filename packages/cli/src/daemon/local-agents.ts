@@ -46,6 +46,7 @@ import {
   restartOpenClawGateway,
   waitForOpenClawChatReady,
   transportPatchFromOpenClawTarget,
+  openClawWaitOutcome,
   ensureOpenClawBridgeAvailable,
   buildOpenClawChannelHeaders,
   trimTrailingSlashes,
@@ -843,26 +844,7 @@ export async function connectLocalAgentIntegrationFromUi(
       }
       if (isOpenClawUiAttachCancelled(attachJob)) return;
 
-      if (latest.ok) {
-        await persistIntegrationState({
-          transport: transportPatchFromOpenClawTarget(config, latest.target),
-          runtime: {
-            status: 'ready',
-            ready: true,
-            lastError: null,
-          },
-        });
-        return;
-      }
-
-      await persistIntegrationState({
-        transport: transportPatchFromOpenClawTarget(config, latest.target),
-        runtime: {
-          status: 'connecting',
-          ready: false,
-          lastError: latest.error ?? null,
-        },
-      });
+      await persistIntegrationState(openClawWaitOutcome(config, latest));
     } catch (err: any) {
       if (isOpenClawUiAttachCancelled(attachJob)) {
         return;
