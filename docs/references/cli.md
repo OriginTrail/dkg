@@ -16,7 +16,7 @@ Common commands:
 dkg init                                 # interactive setup: node name, role, relay, triple-store backend (default: oxigraph-server)
 dkg init --role core --network <name>    # initialize a Core Node that will create an on-chain node profile on startup
 dkg start [-f] [--timeout <ms>]          # start the node daemon (-f for foreground; detached readiness defaults to 120000ms)
-dkg stop                                 # graceful shutdown
+dkg stop                                 # graceful shutdown, also of a node that is still starting; exits 1 if it is still running after the shutdown deadline
 dkg status                               # node health, peer count, store status
 dkg logs                                 # tail the daemon log
 dkg debug cpu-profile [--seconds <n>]    # record a CPU profile of the node (node-admin token; 10 s default, 60 s max)

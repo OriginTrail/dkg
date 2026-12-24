@@ -1439,7 +1439,8 @@ export async function handleStatusRoutes(ctx: RequestContext): Promise<void> {
   if (req.method === "POST" && path === "/api/shutdown") {
     if (!requireNodeAdmin(nodeAuth(), res, 'POST /api/shutdown', 'stop the node')) return;
     jsonResponse(res, 200, { ok: true });
-    setTimeout(() => process.kill(process.pid, "SIGTERM"), 100);
+    // Not by signalling itself: on Windows that ends the process at once, without a shutdown.
+    setTimeout(ctx.requestShutdown, 100);
     return;
   }
 }
