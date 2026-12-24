@@ -8,6 +8,8 @@ export interface ContextGraphReadAuthorityAttribution {
   readonly dependency: string;
   /** The agent's classification of the reason's detail, where it gives one. */
   readonly detailCode?: string;
+  /** The query named no context graph. It picks the sentence of the answer and is not logged. */
+  readonly unscoped?: boolean;
 }
 
 /**
@@ -34,6 +36,7 @@ export function decodeReadAuthorityAttribution(err: unknown): ContextGraphReadAu
     reason: field('reason'),
     dependency: field('dependency'),
     ...(typeof detailCode === 'string' ? { detailCode } : {}),
+    ...(read('unscoped') === true ? { unscoped: true } : {}),
   };
 }
 

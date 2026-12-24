@@ -395,6 +395,14 @@ describe('ConnectedAgentsTab rendering', () => {
     expect(markup).toContain('error');
   });
 
+  it('says why an agent is offline when the node knows, with one full stop', () => {
+    const offline = (error?: string) => renderConnectedAgentsTab({
+      selectedIntegration: integration({ chatReady: false, bridgeOnline: false, status: 'bridge_offline', error }),
+    });
+    expect(offline('The backend is down.')).toContain('reach OpenClaw: The backend is down. Restart OpenClaw, then choose');
+    expect(offline()).toContain('OpenClaw is temporarily unavailable. Refresh after it recovers');
+  });
+
   it('renders chat shell, markdown bubbles, attachments, project picker, and upload composer', () => {
     const markup = renderConnectedAgentsTab({
       localMessages: [{

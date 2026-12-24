@@ -1,0 +1,26 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.OriginTrail/dkg",
+  "title": "OriginTrail DKG",
+  "description": "Shared memory for AI agents: a local knowledge graph agents write, share, query and verify.",
+  "websiteUrl": "https://docs.origintrail.io",
+  "repository": {
+    "url": "https://github.com/OriginTrail/dkg",
+    "source": "github",
+    "subfolder": "packages/mcp-dkg"
+  },
+  "version": "10.2.2",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "@origintrail-official/dkg-mcp",
+      "version": "10.2.2",
+      "transport": { "type": "stdio" },
+      "environmentVariables": [
+        { "name": "DKG_HOME", "description": "DKG node home. If it has a config.json, as dkg mcp setup creates, the API port comes from there, the token from auth.token beside it, and a config.yaml in the same home is ignored. Otherwise its config.yaml is used. When unset, the server uses .dkg/config.yaml in the working directory or a parent, and if there is none, the local node home it finds (~/.dkg)", "isRequired": false },
+        { "name": "DKG_API", "description": "DKG node API URL. Default: the local node it finds, or http://localhost:9200. For a node on another computer, set this and DKG_TOKEN. A config.yaml that sets node.api wins over this.", "isRequired": false },
+        { "name": "DKG_TOKEN", "description": "Bearer token for the node API. For a node on another computer, set that node's own token here: a local node's token is not sent there.", "isRequired": false, "isSecret": true }
+      ]
+    }
+  ]
+}

@@ -11,7 +11,8 @@ import { withChallengePeriod, type ChallengeOutcome } from './prover-challenge-e
  *
  * The orchestrator is intentionally small: every step is a single
  * adapter call, and the WAL records each transition for operator
- * diagnostics plus future crash-recovery replay.
+ * diagnostics plus future crash-recovery replay. Recording is
+ * best-effort: a failed WAL write never stops a proof.
  */
 
 import {
@@ -23,8 +24,6 @@ import {
   type NodeChallenge,
 } from '@origintrail-official/dkg-chain';
 import {
-  keccak256,
-  structuredKARootV10,
   tripleContentV10,
   V10ProofChunkOutOfRangeError,
   V10ProofLeafCountMismatchError,
@@ -32,7 +31,6 @@ import {
 } from '@origintrail-official/dkg-core';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 import {
-  extractV10KCFromStore,
   KCDataMissingError,
   KCNotFoundError,
   KCRootEntitiesNotFoundError,
@@ -41,10 +39,16 @@ import {
   extractCatalogLeavesFromStore,
   CatalogLeavesMissingError,
 } from './catalog-extractor.js';
+import {
+  LocalChallengeMaterialReader,
+  uint8ArrayEquals,
+  type PublicChallengeInput,
+} from './local-challenge-material.js';
 import type { ProofBuilder, ProofBuilderRequest } from './proof-builder.js';
 import { InProcessProofBuilder } from './proof-builder.js';
 import {
   makeWalEntry,
+  periodKeyEquals,
   type PeriodKey,
   type ProverWal,
 } from './wal.js';
@@ -197,6 +201,9 @@ export class RandomSamplingProver {
   private readonly repairOperations = new Set<RandomSamplingRepairOperation>();
   private readonly dataCorruptionCooldown = new Map<bigint, number>();
   private readonly solvedPeriodSkip: SolvedPeriodSkip;
+  /** The last period with a logged WAL failure: ticks repeat every few seconds, one warning per period is enough. */
+  private walFailureLoggedFor?: PeriodKey;
+  private readonly localMaterial: LocalChallengeMaterialReader;
 
   /**
    * Proof material pinned for the active proof period. The prover already pins
@@ -226,6 +233,7 @@ export class RandomSamplingProver {
     this.builder = deps.builder ?? new InProcessProofBuilder();
     this.wal = deps.wal ?? new InMemoryProverWal();
     this.log = deps.log ?? noopLog;
+    this.localMaterial = new LocalChallengeMaterialReader(this.store, this.chain, this.log);
     this.repairMissingKnowledgeAsset = deps.repairMissingKnowledgeAsset;
     this.solvedPeriodSkip = new SolvedPeriodSkip(deps.chain);
   }
@@ -270,6 +278,27 @@ export class RandomSamplingProver {
     }
     await this.builder.close();
     await this.wal.close();
+  }
+
+  /**
+   * Record one step of a proof period in the WAL. Nothing reads the WAL back to
+   * decide a proof, so a write that fails (for example on a full disk) is logged
+   * and the tick goes on: by then the challenge transaction may already be paid.
+   */
+  private async recordTransition(...step: Parameters<typeof makeWalEntry>): Promise<void> {
+    const [period, status] = step;
+    try {
+      await this.wal.append(makeWalEntry(...step));
+    } catch (err) {
+      if (this.walFailureLoggedFor && periodKeyEquals(this.walFailureLoggedFor, period)) return;
+      this.walFailureLoggedFor = period;
+      this.log.warn('rs.wal.append-failed', {
+        status,
+        epoch: period.epoch.toString(),
+        periodStart: period.periodStartBlock.toString(),
+        err: (err instanceof Error ? err.message : String(err)).slice(0, 200),
+      });
+    }
   }
 
   /** Reuse the proof material already verified for this exact challenge, if any. */
@@ -323,53 +352,10 @@ export class RandomSamplingProver {
     return remaining;
   }
 
-  private async extractPublicKnowledgeAssetWithRepair(input: {
-    kaId: bigint;
-    cgId: bigint;
-    expectedRoot: Uint8Array;
-    expectedLeafCount: bigint;
-    periodStartBlock: bigint;
-  }): Promise<RandomSamplingRepairMaterial> {
-    const extractLocal = async (): Promise<RandomSamplingRepairMaterial> => {
-      const extracted = await extractV10KCFromStore(
-        this.store,
-        input.cgId,
-        input.kaId,
-        undefined,
-        () => this.chain.getContextGraphNameHash?.(input.cgId) ?? Promise.resolve(null),
-      );
-      return {
-        contents: extracted.triples.map((triple) => tripleContentV10(
-          triple.subject,
-          triple.predicate,
-          triple.object,
-        )),
-        privateRoots: extracted.privateRoots,
-      };
-    };
-    type LocalOutcome =
-      | { kind: 'ready'; material: RandomSamplingRepairMaterial }
-      | { kind: 'challenge-mismatch'; material: RandomSamplingRepairMaterial }
-      | { kind: 'missing'; error: KCNotFoundError | KCDataMissingError };
-    const readLocalOutcome = async (): Promise<LocalOutcome> => {
-      try {
-        const material = await extractLocal();
-        return repairMaterialMatchesChallenge(
-          material,
-          input.expectedRoot,
-          input.expectedLeafCount,
-        )
-          ? { kind: 'ready', material }
-          : { kind: 'challenge-mismatch', material };
-      } catch (error) {
-        if (!(error instanceof KCNotFoundError) && !(error instanceof KCDataMissingError)) {
-          throw error;
-        }
-        return { kind: 'missing', error };
-      }
-    };
-
-    const local = await readLocalOutcome();
+  private async extractPublicKnowledgeAssetWithRepair(
+    input: PublicChallengeInput,
+  ): Promise<RandomSamplingRepairMaterial> {
+    const local = await this.localMaterial.read(input);
     if (local.kind === 'ready') return local.material;
     if (!this.repairMissingKnowledgeAsset) {
       if (local.kind === 'missing') throw local.error;
@@ -586,22 +572,18 @@ export class RandomSamplingProver {
     const kaId = challenge.knowledgeAssetId;
     const chunkId = challenge.chunkId;
 
-    await this.wal.append(
-      makeWalEntry(periodKey, 'challenge', {
-        kaId: kaId.toString(),
-        cgId: cgId.toString(),
-        chunkId: chunkId.toString(),
-      }),
-    );
+    await this.recordTransition(periodKey, 'challenge', {
+      kaId: kaId.toString(),
+      cgId: cgId.toString(),
+      chunkId: chunkId.toString(),
+    });
 
     if (cgId === 0n) {
       this.log.warn('rs.tick.cg-not-found', { kaId: kaId.toString() });
-      await this.wal.append(
-        makeWalEntry(periodKey, 'failed', {
-          kaId: kaId.toString(),
-          error: { code: 'cg-not-found', message: 'getKAContextGraphId returned 0' },
-        }),
-      );
+      await this.recordTransition(periodKey, 'failed', {
+        kaId: kaId.toString(),
+        error: { code: 'cg-not-found', message: 'getKAContextGraphId returned 0' },
+      });
       return { kind: 'cg-not-found', kaId };
     }
 
@@ -614,17 +596,15 @@ export class RandomSamplingProver {
         err: 'DataCorruptionCooldown',
         cooldownTicksRemaining,
       });
-      await this.wal.append(
-        makeWalEntry(periodKey, 'failed', {
-          kaId: kaId.toString(),
-          cgId: cgId.toString(),
-          chunkId: chunkId.toString(),
-          error: {
-            code: 'DataCorruptionCooldown',
-            message: `retry suppressed for ${cooldownTicksRemaining} tick(s) after data-corrupted outcome`,
-          },
-        }),
-      );
+      await this.recordTransition(periodKey, 'failed', {
+        kaId: kaId.toString(),
+        cgId: cgId.toString(),
+        chunkId: chunkId.toString(),
+        error: {
+          code: 'DataCorruptionCooldown',
+          message: `retry suppressed for ${cooldownTicksRemaining} tick(s) after data-corrupted outcome`,
+        },
+      });
       return { kind: 'kc-not-synced', kaId, cgId };
     }
 
@@ -669,14 +649,12 @@ export class RandomSamplingProver {
             periodStart: periodKey.periodStartBlock.toString(),
             err: err.name,
           });
-          await this.wal.append(
-            makeWalEntry(periodKey, 'failed', {
-              kaId: kaId.toString(),
-              cgId: cgId.toString(),
-              chunkId: chunkId.toString(),
-              error: { code: err.name, message: err.message.slice(0, 200) },
-            }),
-          );
+          await this.recordTransition(periodKey, 'failed', {
+            kaId: kaId.toString(),
+            cgId: cgId.toString(),
+            chunkId: chunkId.toString(),
+            error: { code: err.name, message: err.message.slice(0, 200) },
+          });
           return { kind: 'kc-not-synced', kaId, cgId };
         }
         throw err;
@@ -702,17 +680,15 @@ export class RandomSamplingProver {
             periodStart: periodKey.periodStartBlock.toString(),
             err: (err as Error).name,
           });
-          await this.wal.append(
-            makeWalEntry(periodKey, 'failed', {
-              kaId: kaId.toString(),
-              cgId: cgId.toString(),
-              chunkId: chunkId.toString(),
-              error: {
-                code: (err as Error).name,
-                message: (err as Error).message.slice(0, 200),
-              },
-            }),
-          );
+          await this.recordTransition(periodKey, 'failed', {
+            kaId: kaId.toString(),
+            cgId: cgId.toString(),
+            chunkId: chunkId.toString(),
+            error: {
+              code: (err as Error).name,
+              message: (err as Error).message.slice(0, 200),
+            },
+          });
           return { kind: 'kc-not-synced', kaId, cgId };
         }
         if (err instanceof KCRootEntitiesNotFoundError) {
@@ -721,14 +697,12 @@ export class RandomSamplingProver {
             cgId: cgId.toString(),
             ual: err.ual,
           });
-          await this.wal.append(
-            makeWalEntry(periodKey, 'failed', {
-              kaId: kaId.toString(),
-              cgId: cgId.toString(),
-              chunkId: chunkId.toString(),
-              error: { code: 'KCRootEntitiesNotFoundError', message: err.message.slice(0, 200) },
-            }),
-          );
+          await this.recordTransition(periodKey, 'failed', {
+            kaId: kaId.toString(),
+            cgId: cgId.toString(),
+            chunkId: chunkId.toString(),
+            error: { code: 'KCRootEntitiesNotFoundError', message: err.message.slice(0, 200) },
+          });
           this.markDataCorrupted(kaId);
           return { kind: 'data-corrupted', kaId, cgId, reason: 'meta-graph-bug' };
         }
@@ -736,13 +710,11 @@ export class RandomSamplingProver {
       }
     }
 
-    await this.wal.append(
-      makeWalEntry(periodKey, 'extracted', {
-        kaId: kaId.toString(),
-        cgId: cgId.toString(),
-        chunkId: chunkId.toString(),
-      }),
-    );
+    await this.recordTransition(periodKey, 'extracted', {
+      kaId: kaId.toString(),
+      cgId: cgId.toString(),
+      chunkId: chunkId.toString(),
+    });
 
     const expected = { merkleRoot: expectedRoot, merkleLeafCount: expectedLeafCount };
     const req: ProofBuilderRequest =
@@ -787,14 +759,12 @@ export class RandomSamplingProver {
           extractedLeafCount: contents.length,
           chainExpectedLeafCount: Number(expectedLeafCount),
         });
-        await this.wal.append(
-          makeWalEntry(periodKey, 'failed', {
-            kaId: kaId.toString(),
-            cgId: cgId.toString(),
-            chunkId: chunkId.toString(),
-            error: { code: (err as Error).name, message: (err as Error).message.slice(0, 200) },
-          }),
-        );
+        await this.recordTransition(periodKey, 'failed', {
+          kaId: kaId.toString(),
+          cgId: cgId.toString(),
+          chunkId: chunkId.toString(),
+          error: { code: (err as Error).name, message: (err as Error).message.slice(0, 200) },
+        });
         this.markDataCorrupted(kaId);
         return { kind: 'data-corrupted', kaId, cgId, reason };
       }
@@ -803,13 +773,11 @@ export class RandomSamplingProver {
     // submit retry) reuses it rather than re-extracting stale content.
     this.pinProofMaterial(periodKey, kaId, chunkId, expectedRoot, material);
 
-    await this.wal.append(
-      makeWalEntry(periodKey, 'built', {
-        kaId: kaId.toString(),
-        cgId: cgId.toString(),
-        chunkId: chunkId.toString(),
-      }),
-    );
+    await this.recordTransition(periodKey, 'built', {
+      kaId: kaId.toString(),
+      cgId: cgId.toString(),
+      chunkId: chunkId.toString(),
+    });
 
     let txResult;
     try {
@@ -822,14 +790,12 @@ export class RandomSamplingProver {
           cgId: cgId.toString(),
           periodStart: periodKey.periodStartBlock.toString(),
         });
-        await this.wal.append(
-          makeWalEntry(periodKey, 'failed', {
-            kaId: kaId.toString(),
-            cgId: cgId.toString(),
-            chunkId: chunkId.toString(),
-            error: { code: 'ChallengeNoLongerActive', message: err.message.slice(0, 200) },
-          }),
-        );
+        await this.recordTransition(periodKey, 'failed', {
+          kaId: kaId.toString(),
+          cgId: cgId.toString(),
+          chunkId: chunkId.toString(),
+          error: { code: 'ChallengeNoLongerActive', message: err.message.slice(0, 200) },
+        });
         return { kind: 'submit-stale' };
       }
       if (err instanceof MerkleRootMismatchError) {
@@ -847,28 +813,24 @@ export class RandomSamplingProver {
           cgId: cgId.toString(),
           periodStart: periodKey.periodStartBlock.toString(),
         });
-        await this.wal.append(
-          makeWalEntry(periodKey, 'failed', {
-            kaId: kaId.toString(),
-            cgId: cgId.toString(),
-            chunkId: chunkId.toString(),
-            error: { code: 'MerkleRootMismatch', message: err.message.slice(0, 200) },
-          }),
-        );
+        await this.recordTransition(periodKey, 'failed', {
+          kaId: kaId.toString(),
+          cgId: cgId.toString(),
+          chunkId: chunkId.toString(),
+          error: { code: 'MerkleRootMismatch', message: err.message.slice(0, 200) },
+        });
         this.markDataCorrupted(kaId);
         return { kind: 'data-corrupted', kaId, cgId, reason: 'root-mismatch' };
       }
       throw err;
     }
 
-    await this.wal.append(
-      makeWalEntry(periodKey, 'submitted', {
-        kaId: kaId.toString(),
-        cgId: cgId.toString(),
-        chunkId: chunkId.toString(),
-        txHash: txResult.hash,
-      }),
-    );
+    await this.recordTransition(periodKey, 'submitted', {
+      kaId: kaId.toString(),
+      cgId: cgId.toString(),
+      chunkId: chunkId.toString(),
+      txHash: txResult.hash,
+    });
     await this.solvedPeriodSkip.observeSubmittedProof({
       observationBindingId: observationBindingId,
       challenge,
@@ -890,25 +852,4 @@ function mapBuilderError(err: unknown): 'root-mismatch' | 'leaf-count-mismatch' 
   if (err instanceof V10ProofLeafCountMismatchError) return 'leaf-count-mismatch';
   if (err instanceof V10ProofChunkOutOfRangeError) return 'leaf-count-mismatch';
   return null;
-}
-
-function uint8ArrayEquals(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i += 1) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
-}
-
-function repairMaterialMatchesChallenge(
-  material: RandomSamplingRepairMaterial,
-  expectedRoot: Uint8Array,
-  expectedLeafCount: bigint,
-): boolean {
-  const computed = structuredKARootV10(
-    material.contents.map((content) => keccak256(content)),
-    material.privateRoots,
-  );
-  return BigInt(computed.leafCount) === expectedLeafCount
-    && uint8ArrayEquals(computed.root, expectedRoot);
 }

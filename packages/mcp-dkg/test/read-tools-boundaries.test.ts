@@ -356,3 +356,51 @@ it('sorts distinct objects under the same predicate and labels multiple pre-publ
   expect(result).toContain('reserved UAL, not yet on-chain');
   expect(result.indexOf('alpha')).toBeLessThan(result.indexOf('zeta'));
 });
+
+describe('an entity read while shared memory is not ready', () => {
+  const notReady = { error: 'Context Graph read authority is unavailable', retryable: true,
+    code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE' };
+  const note = 'Shared memory is not ready yet, so only working memory is shown. Try again in a moment.';
+  function reading(rows: Record<string, unknown>[], sharedAnswer: { status: number; body: unknown }) {
+    const h = harness();
+    h.fetcher.mockImplementation(async (_url, init) => {
+      // The request without a body asks who this agent is, for working memory.
+      if (!init?.body) return Response.json({ agentAddress: '0xabc' });
+      const body = JSON.parse(String(init.body)) as { graphSuffix?: string; sparql?: string };
+      if (body.graphSuffix === '_shared_memory') {
+        return Response.json(sharedAnswer.body, { status: sharedAnswer.status });
+      }
+      return Response.json(bindings(body.sparql?.includes('?p ?o') ? rows : []));
+    });
+    return h;
+  }
+
+  it.each([
+    { view: 'working-memory', includeSharedMemory: true },
+    { subGraphName: 'people' },
+  ])('shows working memory and says what is missing: %o', async (input) => {
+    const h = reading([{ p: 'http://schema.org/name', o: '"Ana"' }], { status: 503, body: notReady });
+    const result = await h.server.call('dkg_get_entity', { uri: 'urn:entity', ...input });
+    expect(result.isError).toBeFalsy();
+    expect(text(result)).toContain('Ana');
+    expect(text(result)).toContain(note);
+  });
+
+  it('says so beside an empty working memory', async () => {
+    const h = reading([], { status: 503, body: notReady });
+    const result = text(await h.server.call('dkg_get_entity',
+      { uri: 'urn:entity', view: 'working-memory', includeSharedMemory: true }));
+    expect(result).toContain('No triples found');
+    expect(result).toContain(note);
+  });
+
+  it.each([
+    ['shared memory alone', { view: 'shared-working-memory' }, { status: 503, body: notReady }],
+    ['another failure', { subGraphName: 'people' }, { status: 503, body: { error: 'store busy', retryable: true } }],
+  ])('keeps the error for %s', async (_case, input, sharedAnswer) => {
+    const h = reading([{ p: 'http://schema.org/name', o: '"Ana"' }], sharedAnswer);
+    const result = await h.server.call('dkg_get_entity', { uri: 'urn:entity', ...input });
+    expect(result.isError).toBe(true);
+    expect(text(result)).not.toContain(note);
+  });
+});

@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { createHash } from 'node:crypto';
+import { describe, expect, it, vi } from 'vitest';
 import {
   SWM_SENDER_KEY_CIPHER_ALGORITHM,
   SWM_SENDER_KEY_MESSAGE_TYPE,
@@ -7,6 +8,7 @@ import {
   SWM_SENDER_KEY_SETUP_KEY_AGREEMENT_ALGORITHM,
   WORKSPACE_RECIPIENT_ENCRYPTION_KEY_PURPOSE,
   computeSwmSenderKeyMembershipHash,
+  computeSwmSenderKeyMessageAAD,
   decryptSwmSenderKeyMessage,
   decryptSwmSenderKeyPackage,
   encryptSwmSenderKeyMessage,
@@ -121,6 +123,47 @@ describe('SWM Sender Key crypto', () => {
       message: { ...first.message, contextGraphId: 'cg-other' },
       senderSigningPublicKey: signingKeypair.publicKey,
     })).rejects.toThrow();
+  });
+
+  it('derives the chain key only for a message that the sender signed, index included', async () => {
+    const signing = await generateEd25519Keypair();
+    const otherSigner = (await generateEd25519Keypair()).publicKey;
+    const chainKey = generateSwmSenderChainKey(() => new Uint8Array(32).fill(0x11));
+    const plaintext = textEncoder.encode('<urn:private> <urn:p> "secret" .');
+    const { message, nextChainKey } = await encryptSwmSenderKeyMessage({
+      chainKey,
+      plaintext,
+      senderSigningSecretKey: signing.secretKey,
+      contextGraphId: 'cg-private',
+      senderAgentAddress: '0x1111111111111111111111111111111111111111',
+      epochId: 'epoch-1',
+      membershipHash: 'sha256:abc',
+      messageIndex: 7,
+    });
+    // A later index does not pass, also when its metadata hash is made to match.
+    const moved = { ...message, messageIndex: 9_000 };
+    const movedHash = new Uint8Array(createHash('sha256').update(computeSwmSenderKeyMessageAAD(moved)).digest());
+    const derive = vi.fn(() => chainKey);
+    for (const [changed, senderSigningPublicKey, reason] of [
+      [moved, signing.publicKey, 'AAD hash mismatch'],
+      [{ ...moved, aadHash: movedHash }, signing.publicKey, 'Invalid Sender Key epoch signature'],
+      [{ ...message, ciphertext: message.ciphertext.map((byte) => byte ^ 1) }, signing.publicKey, 'Invalid Sender Key epoch signature'],
+      [{ ...message, senderKeySignature: new Uint8Array(0) }, signing.publicKey, 'signature must be 64 bytes'],
+      [message, otherSigner, 'Invalid Sender Key epoch signature'],
+    ] as const) {
+      await expect(decryptSwmSenderKeyMessage({ chainKey: derive, message: changed, senderSigningPublicKey })).rejects.toThrow(reason);
+      await expect(decryptSwmSenderKeyMessage({ chainKey, message: changed, senderSigningPublicKey })).rejects.toThrow(reason);
+    }
+    expect(derive).not.toHaveBeenCalled();
+
+    const opened = await decryptSwmSenderKeyMessage({ chainKey: derive, message, senderSigningPublicKey: signing.publicKey });
+    expect(derive).toHaveBeenCalledTimes(1);
+    expect(new Uint8Array(opened.plaintext)).toEqual(plaintext);
+    expect(opened.nextChainKey).toEqual(nextChainKey);
+    for (const wrong of [new Uint8Array(32).fill(0x12), () => nextChainKey]) {
+      await expect(decryptSwmSenderKeyMessage({ chainKey: wrong, message, senderSigningPublicKey: signing.publicKey }))
+        .rejects.toThrow('nonce does not match ratchet state');
+    }
   });
 
   it('keeps log-only assetUal outside Sender Key crypto outputs', async () => {

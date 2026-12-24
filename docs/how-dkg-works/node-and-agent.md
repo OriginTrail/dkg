@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: concept
+description: "See how a DKG node and an AI agent work together, and how neuro-symbolic AI combines language models with a graph of linked knowledge."
 ---
 
 # Node + agent and neuro-symbolic AI

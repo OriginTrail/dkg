@@ -52,7 +52,7 @@ import {
   resolveDaemonRequestDeadlines,
   type DaemonRequestDeadlines,
 } from '@origintrail-official/dkg-core/daemon-request-deadlines';
-import type { PublicQueryResult, ViewQuerySemantics } from '@origintrail-official/dkg-core';
+import type { PublicQueryResult, QueryDenial, ViewQuerySemantics } from '@origintrail-official/dkg-core';
 export type { KnowledgeAssetFinalizedPublishOptions } from './finalized-publish-options.js';
 export type { KnowledgeAssetWritableQuad } from './knowledge-asset-write-contract.js';
 /**
@@ -463,7 +463,7 @@ export class ApiClient {
       if (!pid || !isProcessRunning(pid)) {
         throw new Error(daemonNotRunningMessage(selectedHome));
       }
-      throw new Error('Cannot read API port. Set DKG_API_PORT or restart: dkg stop && dkg start');
+      throw new Error('Cannot read API port: the node may still be starting. Try again in a moment, set DKG_API_PORT, or restart it: dkg stop && dkg start');
     }
 
     const homeToken = await loadApiClientToken(homeFiles);
@@ -1120,7 +1120,7 @@ export class ApiClient {
     sparql: string,
     contextGraphId?: string,
     opts?: QueryOptions,
-  ): Promise<{ result: QueryResult; semantics?: ViewQuerySemantics }> {
+  ): Promise<{ result: QueryResult; semantics?: ViewQuerySemantics; denied?: QueryDenial }> {
     return this.post('/api/query', {
       sparql,
       contextGraphId,

@@ -311,6 +311,31 @@ export function noteRpcExhaustion(label: string, urls: readonly string[]): void 
 }
 
 /**
+ * Log a read that needs more than half of the configured endpoints and got too
+ * few answers, with the hosts that gave none. Host-only, never-throwing, and at
+ * most one line per set of hosts and dedup window, so a job that retries does
+ * not flood the log.
+ */
+export function noteTooFewRpcAnswers(message: string, silentUrls: readonly string[]): void {
+  try {
+    const hosts = [...new Set(silentUrls.map(rpcHost))].sort().join(', ');
+    const key = `TOO_FEW_ANSWERS|${hosts}`;
+    const now = nowMs();
+    const entry = dedup.get(key);
+    if (entry && now - entry.lastEmitAt < DEFAULT_DEDUP_WINDOW_MS) {
+      entry.suppressed += 1;
+      return;
+    }
+    const suffix = entry?.suppressed ? ` (${entry.suppressed} similar failures suppressed in the previous window)` : '';
+    // eslint-disable-next-line no-console
+    console.warn(`[chain] ${hostOnlyRpcText(message)} No answer from [${hosts}]${suffix}`);
+    setDedup(key, now);
+  } catch {
+    // Observability must never break the call path.
+  }
+}
+
+/**
  * Record + log that endpoint-stickiness ESTABLISHED a preferred (last-good)
  * backend after a failover — the `RpcFailoverClient` will now try `preferredUrl`
  * first (until a TTL'd primary re-probe succeeds). Host-only, dedup-gated, and

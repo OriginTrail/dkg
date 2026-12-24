@@ -17,12 +17,19 @@ import {
 } from '@origintrail-official/dkg-query';
 import {
   canReadUnscopedQuery,
+  UnscopedReadAuthorityUnavailableError,
   type UnscopedQueryAdmissionDependencies,
 } from '../src/unscoped-query-admission.js';
 
 type ContextGraphQueryStore = Pick<TripleStore, 'query' | 'listGraphs' | 'listGraphsByPrefix'>;
 
 const contextGraphIds = Array.from({ length: 10 }, (_, index) => `authority-candidate-${index}`);
+// Running out of time says nothing about the caller, so it is the retryable answer of an unavailable authority.
+const ADMISSION_TIMEOUT = {
+  code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true,
+  source: 'unscoped-query', reason: 'admission-timeout', dependency: 'unknown',
+  cause: { code: 'BOUNDED_OPERATION_TIMEOUT', timeoutMs: 5000 },
+};
 
 function admissionDependencies(
   canReadContextGraph: UnscopedQueryAdmissionDependencies['canReadContextGraph'],
@@ -354,6 +361,39 @@ describe('unscoped query admission', () => {
     expect(canReadContextGraph).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { name: 'a later denial outweighs graphs that cannot be checked', denied: 9 },
+    { name: 'the first graph that cannot be checked is the reason once nothing is denied', denied: -1 },
+  ])('$name', async ({ denied }) => {
+    const canReadContextGraph = vi.fn(async (id: string) => {
+      const index = contextGraphIds.indexOf(id);
+      if (index === denied) return false;
+      if (index % 2 === 0) {
+        throw new UnscopedReadAuthorityUnavailableError({
+          source: 'registered-chain', reason: `chain-reason-${index}`, dependency: 'chain',
+        });
+      }
+      return true;
+    });
+    const admission = canReadUnscopedQuery(admissionDependencies(canReadContextGraph));
+    if (denied >= 0) {
+      await expect(admission).resolves.toBe(false);
+    } else {
+      const failure = await admission.catch((error: unknown) => error);
+      expect(failure).toMatchObject({
+        code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true,
+        source: 'registered-chain', reason: 'chain-reason-0', dependency: 'chain',
+      });
+      expect((failure as Error).message).not.toContain('authority-candidate');
+    }
+    expect(canReadContextGraph).toHaveBeenCalledTimes(contextGraphIds.length);
+  });
+
+  it('keeps any other check failure as it is', async () => {
+    const failure = new Error('store is closed');
+    await expect(canReadUnscopedQuery(admissionDependencies(async () => { throw failure; }))).rejects.toBe(failure);
+  });
+
   it('includes prepared authority discovery in the deadline and ignores its late result', async () => {
     vi.useFakeTimers();
     const gate = deferred<void>();
@@ -369,7 +409,7 @@ describe('unscoped query admission', () => {
     const observed = pending.catch((error: unknown) => error);
     try {
       await vi.advanceTimersByTimeAsync(5000);
-      expect(await observed).toMatchObject({ code: 'BOUNDED_OPERATION_TIMEOUT' });
+      expect(await observed).toMatchObject(ADMISSION_TIMEOUT);
       expect(preparationSignal?.aborted).toBe(true);
       gate.resolve();
       await vi.advanceTimersByTimeAsync(0);
@@ -446,7 +486,7 @@ describe('unscoped query admission', () => {
       await vi.advanceTimersByTimeAsync(4999);
       expect(failure).toBeUndefined();
       await vi.advanceTimersByTimeAsync(1);
-      expect(failure).toMatchObject({ code: 'BOUNDED_OPERATION_TIMEOUT', timeoutMs: 5000 });
+      expect(failure).toMatchObject(ADMISSION_TIMEOUT);
       expect(receivedSignals).toHaveLength(4);
       expect(receivedSignals.every((signal) => signal.aborted)).toBe(true);
       for (const gate of gates) gate.resolve(true);
@@ -485,7 +525,7 @@ describe('unscoped query admission', () => {
 
     try {
       await vi.advanceTimersByTimeAsync(5000);
-      expect(failure).toMatchObject({ code: 'BOUNDED_OPERATION_TIMEOUT', timeoutMs: 5000 });
+      expect(failure).toMatchObject(ADMISSION_TIMEOUT);
       expect(discoverySignal?.aborted).toBe(true);
       expect(canReadContextGraph).not.toHaveBeenCalled();
       gate.resolve();

@@ -226,9 +226,12 @@ export function ProjectOverviewCard({
   currentAgentStatus = 'ok',
   onSwitchLayer,
   onOpenPrimer,
+  noProfile = false,
 }: {
   cg: any;
   memory: ReturnType<typeof useMemoryEntities>;
+  /** The graph has data, and the node answered that it has no project profile. */
+  noProfile?: boolean;
   /** Count of user-facing sub-graphs (excludes the reserved `meta`
    *  slug). `null` while loading or on fetch error. */
   subGraphCount?: number | null;
@@ -377,6 +380,11 @@ export function ProjectOverviewCard({
           </button>
         )}
       </div>
+      {noProfile && (
+        <p className="v10-project-note" role="status">
+          No project profile found. Select a memory layer below to explore this context graph.
+        </p>
+      )}
       {/* §4.2.1 Delta 2 (locked) — M6 layer-availability status copy
           renders as a `title` tooltip on the Entities cell, not as
           an inline `hint:`, to keep the 4-card grid clean. */}

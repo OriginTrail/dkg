@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Take knowledge from a private draft to a shared or on-chain Knowledge Asset, then find it again with free-text search or a SPARQL query."
 ---
 
 # Publish & Query
@@ -30,7 +31,7 @@ Complete the [Atlas quickstart](../getting-started/quickstart.md) or [HTTP appli
 
 ## Optional on-chain publication
 
-Continue only after the selected named KA is sealed and its full share has succeeded. Use the exact Context Graph ID and KA name from that workflow. Confirm that the configured network, author, access policy, and funded payer match the intended publication. [Funding](funding.md) explains the wallets.
+Continue only after the selected named KA is sealed and its full share has succeeded. Use the exact Context Graph ID and KA name from that workflow. Confirm that the configured network, author, access policy, and funded payer match the intended publication. [Funding](funding.md) explains the wallets and [what publishing costs](funding.md#what-publishing-costs).
 
 ```bash
 dkg status
@@ -40,7 +41,7 @@ dkg ka history atlas -c "$CG"
 dkg ka publish atlas -c "$CG"
 ```
 
-The supported per-KA publish path can register the Context Graph on first publication; that registration also has on-chain prerequisites/costs. Explicit registration remains available with `dkg context-graph register`. It is not required for the private draft tutorial.
+The supported per-KA publish path can register the Context Graph on first publication; that registration also needs gas and a [100 TRAC deposit](funding.md#context-graph-registration-deposit). Explicit registration remains available with `dkg context-graph register`. It is not required for the private draft tutorial.
 
 Inspect the returned UAL, transaction result, and lifecycle state. A partial result or a transaction awaiting local reconciliation is not a completed workflow. Retrieve the published content from the VM view and check it against the intended version before reporting success.
 
@@ -95,7 +96,8 @@ LIMIT 25
 
 When querying sub-graph-routed data, use named graph patterns with `GRAPH ?g { ... }`. Many empty-query bugs come from asking the default graph while the data lives in named graphs.
 
+Name the Context Graph whenever you can: `dkg query <context graph id> -q "SELECT ..."`, or `contextGraphId` in `POST /api/query`. A query without one runs only if you may read every Context Graph the node knows of. Otherwise the result is empty and the answer says why: `denied` with the code `UNSCOPED_QUERY_DENIED`, which `dkg query` prints. While the node cannot check every Context Graph, it answers a retryable `503 CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE`; that can last when the chain has no final answer for one of them, and naming a Context Graph is the way out. A node whose store runs as a server of its own, such as Oxigraph server or Blazegraph, cannot run such a query and answers `400 UNSCOPED_QUERY_NEEDS_CONTEXT_GRAPH`.
 
 ### Reads immediately after restart
 
-The restart-readiness fix is currently source-only; check the installed release before relying on this behavior. While a locally created graph restores its shared-memory catalog authority, an authorized local agent's read can return `503 CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE` with `Retry-After: 3`. Retry the same read after that delay. The response does not mean the graph is empty, and does not require sharing or publishing the data again. Working-memory and verifiable-memory queries keep their existing behavior. Access denials for other callers remain unchanged.
+This applies from 10.1.4. Check your version with `dkg --version` before relying on it. While a locally created graph restores its shared-memory catalog authority, an authorized local agent's read can return `503 CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE` with `Retry-After: 3`. Retry the same read after that delay. The response does not mean the graph is empty, and does not require sharing or publishing the data again. Working-memory and verifiable-memory queries keep their existing behavior. From 10.2.5, every caller who may read gets this answer for a graph that is public on-chain, on any node, while the node loads it, shortly after a start or a new subscription, or cannot yet prove its metadata from the chain. The list of saved queries then shows those in the other memory layers, and the counts of a sub-graph leave shared memory out. For other graphs, access denials for other callers remain unchanged.

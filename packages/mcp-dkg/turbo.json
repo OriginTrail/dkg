@@ -1,0 +1,31 @@
+{
+  "extends": [
+    "//"
+  ],
+  "tasks": {
+    "test": {
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/server.json",
+        "$TURBO_ROOT$/scripts/testing/package.json",
+        "$TURBO_ROOT$/scripts/testing/packed-package.mjs",
+        "$TURBO_ROOT$/scripts/testing/owned-process.mjs",
+        "$TURBO_ROOT$/scripts/testing/owned-process.d.mts"
+      ]
+    },
+    "test:coverage": {
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/vitest.coverage.ts",
+        "$TURBO_ROOT$/scripts/lib/coverage-scope.mjs",
+        "$TURBO_ROOT$/scripts/ci/check-coverage.mjs",
+        "$TURBO_ROOT$/test-policy/coverage-baselines.json",
+        "$TURBO_ROOT$/server.json",
+        "$TURBO_ROOT$/scripts/testing/package.json",
+        "$TURBO_ROOT$/scripts/testing/packed-package.mjs",
+        "$TURBO_ROOT$/scripts/testing/owned-process.mjs",
+        "$TURBO_ROOT$/scripts/testing/owned-process.d.mts"
+      ]
+    }
+  }
+}

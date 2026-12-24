@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Compare the ways to connect an AI agent or application to a DKG node: Hermes, OpenClaw, Prime Agent, MCP clients, local models or HTTP."
 ---
 
 # Connect an agent or application

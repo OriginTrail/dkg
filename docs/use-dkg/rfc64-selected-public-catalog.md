@@ -302,7 +302,10 @@ Restart the daemon and inspect `GET /api/status`:
 The public compatibility block lists public targets only. Private provider
 identities stay out of status. The `rfc64Catalog.privateRecovery` array gives
 local aggregate counts, the effective mode, whether VM is required, and safe
-completion reasons. `rfc64Catalog.rollout` exposes `defaultMode`, the per-CG
+completion reasons. In each entry, `failingTargetCount` is the number of targets
+whose last check ended with an error, whatever their outcome, so it also shows
+an applied target whose provider is gone.
+`rfc64Catalog.rollout` exposes `defaultMode`, the per-CG
 mode map, and the kill-switch state. Its `configuration` block repeats the
 privacy-safe effective default and counts overrides without revealing private
 graph identifiers. On edges,
@@ -447,6 +450,13 @@ done. For a configuration that uses only `completeSwmProviders`, `targets` may
 be empty; gate that lane by exact SWM asset/byte coverage before and after
 receiver restart, plus exact chain-derived VM coverage. In either mode, test
 provider loss/failover explicitly.
+
+An applied target stays `applied` when a later check fails, for example because
+its provider can't be reached. `lastError` then says why and `updatedAtMs` when,
+until a check works again. The head, version and row count stay those of the last
+check that worked. A newer head that the node applied since then, for example
+after an announcement, shows once a check works again. `privateRecovery` counts
+such a target as `applied`, and `failingTargetCount` includes it.
 
 ## Current boundary
 

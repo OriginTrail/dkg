@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Fix common DKG node problems with the daemon, sign-in, memory writes, slow jobs and agent connections, and find out where to get help."
 ---
 
 # Troubleshooting
@@ -49,13 +50,21 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9200/api/agent/identity
   for a synchronous publish on `CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE`): up to four
   times, after 1, 2, 4 and 8 s, or the `Retry-After` when that is longer. A client
   of your own should do the same. If the answer stays, check the node's RPC
-  endpoints.
+  endpoints. From 10.2.5, a shared-memory query of a graph that is public on-chain
+  can also get it shortly after a start or a new subscription, while the node is
+  still loading that graph.
 - To see whether admission, the store or the workers are slow, read the
   `async_admission_usage` line in `dkg logs`. The daemon writes it every five
   minutes. How to read it: [Monitor Store and Queue Pressure](backpressure-observability.md).
 - If jobs got slower after an update, check the start-up line
   `Store control path: ...`. To turn the path off, see
   [Store control path](async-queue-operations.md#store-control-path).
+- A `503` with code `RPC_ENDPOINT_MAJORITY_UNAVAILABLE` from the first publish into
+  a new Context Graph means that too few RPC endpoints answered. Before the node
+  registers a graph, it looks the name up on the chain, and more than half of the
+  configured endpoints have to answer that lookup. Try again. If the error stays,
+  the node's log names the endpoints that gave no answer (`No answer from [...]`):
+  replace them or take them out of `chain.rpcUrls`, then restart the node.
 
 ## Slow or stalled node: record a CPU profile
 
@@ -88,3 +97,11 @@ dkg debug cpu-profile --seconds 30
 - MCP: restart the client after setup and inspect the tool list.
 - Hermes: confirm the gateway is running and `API_SERVER_ENABLED=true`.
 - OpenClaw: restart the gateway after setup if the adapter does not appear.
+
+## Get help
+
+- **Questions:** ask in the [OriginTrail Discord](https://discord.com/invite/xCaY7hvNwD) or the [Telegram group](https://t.me/origintrail).
+- **Bugs and feature requests:** [open a GitHub issue](https://github.com/OriginTrail/dkg/issues). Include your DKG version (`dkg --version`), the network and the relevant log lines.
+- **Security vulnerabilities:** [report them privately on GitHub](https://github.com/OriginTrail/dkg/security/advisories/new), never in a public issue or chat.
+
+Never share your seed phrase, private keys or node auth token with anyone, including people who offer support.
