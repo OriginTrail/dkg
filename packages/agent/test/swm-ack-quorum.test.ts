@@ -1194,6 +1194,35 @@ describe('createSwmAckQuorum: direct members', () => {
   });
 });
 
+// A share's caller learns which Cores applied it, on a later send as on the
+// first (`shareHolderAcceptNoter` in `swm/relay-only-share-routes.ts`).
+describe('createSwmAckQuorum: onAcked reports each member that acknowledges', () => {
+  it('reports an expected member once, not a pre-acknowledged, dropped or unknown one, and survives a callback that throws', () => {
+    const acked: string[] = [];
+    const q = makeQuorum();
+    q.track({
+      shareOperationId: 'op-acked',
+      cgId: 'cg-1',
+      expectedMembers: ['before', 'gone', 'core-1', 'core-2'],
+      preAckedFromSubstrate: ['before'],
+      payload: PAYLOAD,
+      enumerationSource: 'none',
+      quorumThreshold: 1,
+      onAcked: (peerId) => {
+        acked.push(peerId);
+        throw new Error('caller failed');
+      },
+    });
+    q.dropPeer('op-acked', 'gone');
+    for (const peerId of ['before', 'gone', 'stranger', 'core-1', 'core-1']) q.onAck('op-acked', peerId);
+    expect(acked).toEqual(['core-1']);
+    q.onAck('op-acked', 'core-2');
+    expect(q.inspect('op-acked'), 'every member has it').toBeUndefined();
+    q.onAck('op-acked', 'core-2');
+    expect(acked).toEqual(['core-1', 'core-2']);
+  });
+});
+
 // A share's tracking hands the members it still waits for to its caller when it
 // ends: a root write that a member declined for now is then offered to that
 // member again (`swm/pending-root-shares.ts`), past the hard deadline.

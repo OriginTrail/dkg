@@ -15,9 +15,9 @@ const posix = path => path.split('\\').join('/');
 const linksUnpublishedPage = (page, rel) =>
   !page.startsWith('docs/archive/') && /^docs\/.+\.md$/.test(posix(rel)) && !pages.includes(posix(rel));
 
-// Check only the published corpus, not deliberately unpublished engineering archives.
+// Repository entry points can link to files outside the published GitBook corpus.
 function validateLinks() {
-  for (const page of pages) {
+  for (const page of [...pages, 'examples/README.md']) {
     if (!existsSync(resolve(root, page))) { failures.push(`Missing navigation target: ${page}`); continue; }
     const text = read(page).replace(/^```[^\n]*\n[\s\S]*?^```\s*$/gm, '');
     const targets = [
@@ -36,7 +36,7 @@ function validateLinks() {
         failures.push(`${page}: missing/outside-repository link ${target}`);
       } else if (statSync(absolute).isDirectory() && !existsSync(resolve(absolute, 'README.md'))) {
         failures.push(`${page}: link to a directory without README.md: ${target}`);
-      } else if (linksUnpublishedPage(page, rel)) {
+      } else if (pages.includes(page) && linksUnpublishedPage(page, rel)) {
         failures.push(`${page}: links to unpublished page ${target}; add it to SUMMARY.md or drop the link`);
       }
     }

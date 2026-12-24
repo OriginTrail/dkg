@@ -8,6 +8,8 @@ description: "Buy AI model inference through the NeuroSymbolic Marketplace on yo
 
 # Paying for Marketplace Services
 
+First [check the Marketplace on your node](marketplace.md).
+
 A node with `marketplace.enabled` buys marketplace services for its agents from a standing plan: each service, its monthly amount, the most it pays per unit, and where the TRAC comes from, the buyer wallet or a Conviction Account that granted it. An epoch is 30 days on mainnet and 1 day on testnet.
 
 ## Availability by network
@@ -34,9 +36,21 @@ and JSON body.
 
 ## How the node pays
 
-- **Up front, for each epoch.** The plan pays each service's monthly amount when the epoch starts, or when the plan is saved during one. It pays for the next epoch shortly before that epoch begins.
+- **Up front, for each epoch.** The plan pays each service's monthly amount for the next epoch, shortly before that epoch begins. A plan saved with `dkg marketplace plan set` starts with the next epoch, unless you name a later one with `--from`. `dkg marketplace plan schedule` lists the payments to come.
 - **Unused budget is not refunded.** What a budget has left when its epoch ends is gone. Set each service's amount to what a normal month needs, not to the most a month could ever need.
 - **Pay as you go when a month needs more.** When a service spends faster than its amount allows, the node tops up its budget before it runs out, so its calls go on to the end of the epoch.
+
+## Add services to the running epoch
+
+`dkg marketplace plan set <plan file> --add-now <services file> --key <text>` adds services to the subscription you already have for the running epoch. The node pays for them **at once**, before it saves the plan.
+
+You need that subscription first. Check it with `dkg marketplace subscriptions --epoch current`. Without one, the command answers `404 SubscriptionNotFound`: nothing is paid, and the plan isn't saved either. In that case, save the plan without `--add-now`. To pay for the running epoch as well, use `dkg marketplace fund <file>`, which is a payment of its own. `dkg marketplace dry-run <file>` shows its cost first.
+
+If the command answers `PlanNotSaved`, or you got no answer, the payment may have gone through:
+
+1. Run `dkg marketplace subscriptions --epoch current` and look for the added service and its budget. If the answer named a transaction, check it on the chain.
+2. In the **same epoch**, you can repeat the exact command with the same files, options and `--key`. The node pays at most once for a key. A new key can pay again.
+3. If a new epoch has started, don't repeat the command: it would now add to the new epoch. Look at the earlier one with `dkg marketplace subscriptions --epoch <number>`, then decide what to buy.
 
 ## Automatic top-ups
 

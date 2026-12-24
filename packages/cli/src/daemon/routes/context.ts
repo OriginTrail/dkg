@@ -193,6 +193,8 @@ export class PublicRouteRequestContext {
 }
 
 export interface RequestContext extends PublicRouteRequestContext {
+  /** Stops this daemon through its graceful shutdown. Ends the process, so answer the request first. */
+  requestShutdown: () => void;
   /** Opaque: daemon request contexts are assembled only by the dispatch boundary. */
   readonly [REQUEST_CONTEXT_BRAND]: true;
 }

@@ -50,13 +50,21 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9200/api/agent/identity
   for a synchronous publish on `CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE`): up to four
   times, after 1, 2, 4 and 8 s, or the `Retry-After` when that is longer. A client
   of your own should do the same. If the answer stays, check the node's RPC
-  endpoints.
+  endpoints. From 10.2.5, a shared-memory query of a graph that is public on-chain
+  can also get it shortly after a start or a new subscription, while the node is
+  still loading that graph.
 - To see whether admission, the store or the workers are slow, read the
   `async_admission_usage` line in `dkg logs`. The daemon writes it every five
   minutes. How to read it: [Monitor Store and Queue Pressure](backpressure-observability.md).
 - If jobs got slower after an update, check the start-up line
   `Store control path: ...`. To turn the path off, see
   [Store control path](async-queue-operations.md#store-control-path).
+- A `503` with code `RPC_ENDPOINT_MAJORITY_UNAVAILABLE` from the first publish into
+  a new Context Graph means that too few RPC endpoints answered. Before the node
+  registers a graph, it looks the name up on the chain, and more than half of the
+  configured endpoints have to answer that lookup. Try again. If the error stays,
+  the node's log names the endpoints that gave no answer (`No answer from [...]`):
+  replace them or take them out of `chain.rpcUrls`, then restart the node.
 
 ## Slow or stalled node: record a CPU profile
 

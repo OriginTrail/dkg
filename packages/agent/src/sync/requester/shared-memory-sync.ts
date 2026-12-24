@@ -1764,7 +1764,7 @@ export async function syncPublicSnapshotsInScope(params: {
       }
 
       const snapshotOptions: SyncPageFetchOptions = {
-        snapshotRef: snapshot.ref,
+        snapshotRef: snapshot.ref, maxAcceptedQuads: snapshot.count, // more rows can only fail the count check below
         workAdmission,
         ...(executionBoundary.signal === undefined ? {} : { signal: executionBoundary.signal }),
       };
