@@ -7777,6 +7777,13 @@ export class SwmHostModeMethods extends DKGAgentBase {
         break;
       }
       const resp = decodeSwmHostCatchupResponse(sendResult.response);
+      // Before the graph check: a host that refuses before it reads the request
+      // names no graph. Nothing else in a refusal is used.
+      if (resp.denied) {
+        lastDenied = resp.denied;
+        this.log.info(ctx, `host-catchup denied by=${remotePeerId} cg=${contextGraphId}: ${resp.denied}`);
+        break;
+      }
       // Codex PR #610 R3: cross-CG safety. The wire response
       // echoes the contextGraphId; a buggy or hostile host
       // could return valid envelopes for a DIFFERENT CG. We
@@ -7790,11 +7797,6 @@ export class SwmHostModeMethods extends DKGAgentBase {
         const reason = `cgId mismatch in host response: requested="${contextGraphId}" got="${resp.contextGraphId}"`;
         this.log.warn(ctx, `host-catchup ${reason} from=${remotePeerId}`);
         lastDenied = reason;
-        break;
-      }
-      if (resp.denied) {
-        lastDenied = resp.denied;
-        this.log.info(ctx, `host-catchup denied by=${remotePeerId} cg=${contextGraphId}: ${resp.denied}`);
         break;
       }
       if (resp.entries.length === 0) {
