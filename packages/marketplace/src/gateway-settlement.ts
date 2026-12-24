@@ -47,6 +47,7 @@ type Balance = Reading & { credit: bigint; paid: readonly HeldReceipt[]; twice: 
 
 const sum = (charges: readonly Charge[]): bigint => charges.reduce((total, { value }) => total + value, 0n);
 const largest = (...values: bigint[]): bigint => values.reduce((a, b) => (a > b ? a : b));
+const smallest = (a: bigint, b: bigint): bigint => (a < b ? a : b);
 
 /**
  * What is known of a budget while a call looks what it has left: the most it was funded with, and the most that was used
@@ -73,10 +74,13 @@ export class Known {
  */
 function balanceOf({ used, ...item }: Reading, isIn: (charge: Charge) => boolean, byHash = false): Balance {
   const landed = item.view.charges.filter(isIn);
+  // By their receipts. One without a receipt may have cost less than the ledger has it at.
+  const cost = sum(landed.filter(({ call }) => isKept(call)));
   return {
-    ...item, used, credit: sum(landed), paid: landed.map(({ call }) => call).filter(call => !isKept(call)),
-    // Not where those that landed used it all, by their receipts. One without a receipt may have cost less than the ledger has it at.
-    twice: !byHash && used > sum(landed.filter(({ call }) => isKept(call))) && item.view.charges.some(c => !c.released && !isIn(c)),
+    // That much is used at least: read otherwise than by hash, the balance may be of a block without them.
+    ...item, used: largest(used, cost), credit: sum(landed), paid: landed.map(({ call }) => call).filter(call => !isKept(call)),
+    // Not where those that landed used it all.
+    twice: !byHash && used > cost && item.view.charges.some(c => !c.released && !isIn(c)),
   };
 }
 
@@ -87,6 +91,11 @@ function balanceOf({ used, ...item }: Reading, isIn: (charge: Charge) => boolean
 async function readBalances(
   chain: BalanceSource, id: string, items: readonly Observation[], latest: LandedAt | undefined,
 ): Promise<{ balances: Balance[]; landed?: FoundLanded }> {
+  /** What a budget is listed with, asked for again where more than that was read of one: it was topped up since. */
+  const listedNow = async (read: ReadonlyArray<Budget & { left: bigint; used: bigint }>): Promise<(budget: Budget) => bigint> => {
+    const fresh = read.some(({ left, used, value }) => left + used > value) ? await chain.getBudgets(id) : undefined;
+    return ({ index, value }) => fresh?.[index]?.value ?? value;
+  };
   return readAtSettlement(chain, async ({ reader, evidence }: SettlementRead) => {
     if (evidence === 'live') {
       const observed = await Promise.all(items.map(async item => {
@@ -95,11 +104,10 @@ async function readBalances(
         const after = await reader.budgetUsed(id, item.index);
         return { ...item, left, used: largest(before, after) };
       }));
-      // More than the budget had when it was read: it was topped up since.
-      const fresh = observed.some(({ left, used, value }) => left + used > value) ? await chain.getBudgets(id) : undefined;
+      const listed = await listedNow(observed);
       const seen = ({ released }: Charge) => released;
       return { balances: observed.map(({ left, used, ...item }) => {
-        const funded = fresh?.[item.index]?.value ?? item.value;
+        const funded = listed(item);
         return balanceOf({
           ...item, funded,
           // Each read may be from before the calls landed that were seen to: at least what the ledger has them at is used.
@@ -108,14 +116,22 @@ async function readBalances(
         }, seen);
       }) };
     }
-    const [observed, before] = await Promise.all([
-      // What it was funded with is what it has by that block: it may have been topped up since its value was read.
+    const [read, before] = await Promise.all([
       Promise.all(items.map(async item => {
         const [left, used] = await Promise.all([reader.budgetLeft(id, item.index), reader.budgetUsed(id, item.index)]);
-        return { ...item, used, funded: left + used };
+        return { ...item, left, used };
       })),
       reader.ancestry && foundBefore(reader.ancestry, latest),
     ]);
+    // By hash, the two add up to what it was funded with by that block: it may have been topped up since its value was read.
+    // By number, they may be of two blocks, from two nodes behind an endpoint's address: more than it is listed with is no
+    // funding then.
+    const listed = evidence === 'anchored' ? undefined : await listedNow(read);
+    const observed = read.map(({ left, ...item }) => {
+      const both = left + item.used;
+      const funded = listed ? smallest(both, listed(item)) : both;
+      return { ...item, funded, problem: funded < both ? 'its reads by number do not add up' : undefined };
+    });
     // Read by number, a nonce is no proof that a call landed which was not seen to.
     const mayCount = ({ released }: Charge) => evidence === 'anchored' || released;
     const uncertain = observed.flatMap(({ used, view }) => used === 0n ? [] : view.charges.filter(mayCount))
@@ -130,7 +146,7 @@ async function readBalances(
       problem = error;
     }
     const isIn = (c: Charge) => mayCount(c) && Boolean(found.has(c.call.callId) || before?.calls.has(c.call.callId));
-    const balances = observed.map(item => balanceOf({ ...item, problem }, isIn, evidence === 'anchored'));
+    const balances = observed.map(item => balanceOf({ ...item, problem: problem ?? item.problem }, isIn, evidence === 'anchored'));
     const words = new Set(uncertain.filter(call => found.has(call.callId)).map(wordOf));
     if (!reader.ancestry || words.size <= WORDS_AT_ONCE) return { balances };
     return { balances, landed: { anchor: reader.ancestry.anchor, calls: found, before } };
@@ -185,7 +201,7 @@ export async function availableAtSettlement(
     const read = balances.map(({ index, value: bound, view, credit, paid, funded, twice, problem }, position) => {
       const left = funded - known[position]!.used;
       const pending = view.total - credit;
-      const covered = (left < bound ? left : bound) - pending - view.since(paid);
+      const covered = smallest(left, bound) - pending - view.since(paid);
       const available = left - pending;
       return {
         index, covered, funded, available, twice, problem: problem ?? (older[position] ? 'the balance is older than one read before' : undefined),

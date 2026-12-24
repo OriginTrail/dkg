@@ -519,11 +519,11 @@ it.each([['by hash', 0], ['by number', 1]] as const)('is read once for each call
   }
 });
 
-describe('live reads that do not add up', () => {
-  /** The next call reads a balance that has so much left and so much used, and those after it what it is. */
+describe.each(['by number', 'live'] as const)('reads %s that do not add up', (way) => {
+  /** The next call reads a balance that has so much left and so much used, and those after it what it is. By number, less than was known is read three times. */
   function reading(left: bigint, used: bigint): void {
-    next = [async () => ({ ...(await blockNow()), budgetLeft: async () => left, budgetUsed: async () => used })];
-    readOnly(fixture.gatewayChain, 'live', () => (next.shift() ?? blockNow)());
+    next = Array(way === 'live' ? 1 : 3).fill(async () => ({ ...(await blockNow()), budgetLeft: async () => left, budgetUsed: async () => used }));
+    readOnly(fixture.gatewayChain, way, () => (next.shift() ?? blockNow)());
   }
 
   it("count the most that may be used, as another node's calls may have", async () => {
@@ -541,8 +541,37 @@ describe('live reads that do not add up', () => {
     await fixture.gateway.tick();
     await topUp(2_000n);
     reading(760n, 240n);
-    expect(await call()).toMatchObject(busy);
+    expect(await call(upTo(720))).toMatchObject(busy);
     // 240 used and 120 for this one.
     expect(body(await call()).marketplace?.budgetLeft).toBe('2640');
   });
+
+  it('count as no more than the budget was funded with', async () => {
+    await servedElsewhere(4);
+    await land();
+    const lines = await fixture.ledgerLines('call');
+    // What is left is from before the 480 that another node used: together they are no top-up to 1,480.
+    reading(1_000n, 480n);
+    expect(await call()).toMatchObject(busy);
+    expect(await fixture.ledgerLines('call')).toEqual(lines);
+    reading(1_000n, 480n);
+    await served(upTo(470));
+    // Nor are they where it is topped up meanwhile, and to more than that.
+    const before = await fixture.chain.getBudgets(id);
+    await topUp(600n);
+    vi.spyOn(fixture.chain, 'getBudgets').mockResolvedValueOnce(before);
+    reading(1_600n, 480n);
+    expect(await call(upTo(950))).toMatchObject(busy);
+  });
+});
+
+it('counts what its own calls cost that it finds landed by number, though the balance is from before them', async () => {
+  await servedElsewhere(1);
+  await land();
+  const older = await blockNow();
+  await twoLanded();
+  await fixture.gateway.tick();
+  readOnly(fixture.gatewayChain, 'by number', async () => ({ ...(await blockNow()), budgetLeft: older.budgetLeft, budgetUsed: older.budgetUsed }));
+  // 120 used by that balance, which has none of its own calls' 240.
+  expect(await call(upTo(720))).toMatchObject(refused('710'));
 });
