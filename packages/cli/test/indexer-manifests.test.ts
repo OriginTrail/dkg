@@ -322,6 +322,26 @@ describe('folders with their own package.json', () => {
     await write(last + '/esm/package.json', { type: 'module' });
     await write(last + '/esm/Token.sol', token);
     expect(await index()).toEqual({ files: { app: [...app, last + '/Token.sol', last + '/esm/Token.sol'] }, leftOut: [] });
+    // A selector still counts when there are more paths than the index looks at.
+    const packages = ['packages/*', '!packages/app/contracts/vendor/**/esm'];
+    await write('pnpm-workspace.yaml', { packages });
+    expect(await index()).toEqual({ files: { app: [...app, last + '/Token.sol'] }, leftOut: [last + '/esm (too many links)'] });
+    await write('pnpm-workspace.yaml', { packages: [...packages, `!${last}/esm`] });
+    expect(await index()).toEqual({ files: { app: [...app, last + '/Token.sol'] }, leftOut: [] });
+  });
+
+  it('never reads a folder that selectors exclude by more link paths than the index looks at', async () => {
+    await write('shared/solidity/Token.sol', token);
+    await write('shared/solidity/esm/Token.sol', token);
+    // This manifest leads out of the repository, which is an error where one is read.
+    await symlink(fileURLToPath(import.meta.url), join(root, 'shared/solidity/esm/package.json'), 'file');
+    for (let id = 0; id < 101; id++) await link(`packages/app/contracts/link${id}`, 'shared/solidity');
+    const files = { app: [...app, 'shared/solidity/Token.sol'] };
+    await write('pnpm-workspace.yaml', { packages: ['packages/*', '!packages/app/contracts/*/esm'] });
+    expect(await index()).toEqual({ files, leftOut: ['shared/solidity/esm (too many links)'] });
+    // One path less, and the index knows that all of them are excluded.
+    await rm(join(root, 'packages/app/contracts/link100'));
+    expect(await index()).toEqual({ files, leftOut: [] });
   });
 
   it('never opens the manifest of a folder that a selector excludes by its path through a link', async () => {
@@ -398,6 +418,21 @@ describe('folders with their own package.json', () => {
       expect(await index(), `${name} -> ${target}`).toEqual({ files: { app, core }, leftOut: isNamed ? [addon] : [] });
       await rm(join(root, addon, name));
     }
+    // The index opens the manifest of this one only if a scan gets there, and then fails.
+    await write('shared/external/Token.sol', token);
+    await symlink(fileURLToPath(import.meta.url), join(root, 'shared/external/package.json'), 'file');
+    await link(addon + '/vendor', 'shared/external');
+    expect(await index()).toEqual({ files: { app, core }, leftOut: [addon] });
+    await rm(join(root, addon, 'vendor'));
+    // A package's own src/ belongs to it whatever the selectors say, unless its manifest has a name.
+    await write('packages/core/src/Own.sol', token);
+    await symlink(join(root, 'packages/core/src/Own.sol'), join(root, addon, 'Own.sol'), 'file');
+    await write('pnpm-workspace.yaml', { packages: ['packages/*', '!packages/core/src'] });
+    for (const [manifest, leftOut] of [[{ private: true }, [addon]], [{ type: 'module' }, [addon]], [{ name: 'own' }, []]] as const) {
+      await write('packages/core/src/package.json', manifest);
+      expect(await index(), JSON.stringify(manifest)).toEqual({ files: { app, core }, leftOut });
+    }
+    await rm(join(root, addon, 'Own.sol'));
     // Another link shows the contracts to the index.
     await link(addon + '/vendor', 'shared/solidity');
     await link('packages/app/contracts/vendor', 'shared/solidity');

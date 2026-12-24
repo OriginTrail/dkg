@@ -20,6 +20,11 @@ interface PkgInfo {
   deps: [string, unknown][];
 }
 
+// The index reads a linked folder by at most this many paths. The search for lost
+// source files, behind the warning, follows fewer: that can only cost a warning.
+const MAX_LINK_PATHS = 100;
+const MAX_WARNING_PATHS = 10;
+
 export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<string, ReadonlyMap<string, T>>) {
   const packages: PkgInfo[] = [];
 
@@ -154,9 +159,16 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
   const isSource = (routes: ReadonlyMap<string, T>) => (name: string) => routes.has(extname(name)) && !name.endsWith('.d.ts');
   const policy = (routes: ReadonlyMap<string, T>, inContracts: boolean, links: string[]) =>
     ({ inContracts, contractLinks: routes.has('.sol') ? links : undefined });
-  const leftOut = new Set<string>();
-  /** Left-out folders without a source file of their own, and the contract links in them. */
-  const leftOutLinks: { note: string; links: string[]; scan: Scan }[] = [];
+  /** The rest of a scan from a folder on. */
+  type Rest = { entry: string; scan: Scan; inContracts: boolean };
+  /** What was not read because of a folder, by the note about that folder. */
+  const ended = new Map<string, Rest[]>();
+  function noteEnd(note: string, rest: Rest) {
+    const rests = ended.get(note) ?? [];
+    if (rests.length < MAX_WARNING_PATHS) ended.set(note, [...rests, rest]);
+  }
+  /** Folders that a selector excludes by the paths of a scan, but not by their real path. */
+  const hidden: { dir: string; scan: Scan }[] = [];
   // Contract links never lead a scan out of the repository or into dependencies.
   const isForeign = (target: string) => outsideRoot(target)
     || relative(root, target).split(sep).some(p => ['node_modules', '.deps', '.git'].includes(p));
@@ -168,29 +180,31 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
     const isShown = dir.startsWith(start + sep) || (trail !== undefined && dir === start);
     return (isExcluded(relative(root, dir))
       || (isShown && paths.every(path => isExcluded(relative(root, path + dir.slice(start.length))))))
-      && lstat(join(dir, 'package.json')).then(() => true, () => false);
+      && await lstat(join(dir, 'package.json')).then(() => true, () => false)
+      // A package's own src/ or contracts/ belongs to it whatever the selectors say,
+      // unless the manifest there has a name or can't be read.
+      && !(isOwnRoot(dir) && await isPartOfPackage(dir));
   };
+  const isOwnRoot = (dir: string) => visited.has(dirname(dir)) && roots.has(basename(dir));
+  async function isPartOfPackage(dir: string) {
+    const { kind } = await inspectManifest(dir);
+    return kind === 'absent' || kind === 'scope' || (kind === 'private' && isOwnRoot(dir));
+  }
   // Whether the path of a scan already led through a folder. Its contents are read there.
   const isOnTrail = (dir: string, { trail = [] }: Scan) =>
     trail.some(([tree, link]) => (dir + sep).startsWith(tree + sep) && link.startsWith(dir + sep));
-  // Whether a nested manifest ends a scan. If source files are lost from `entry`
-  // on, and not because a selector excludes them, note the folder.
+  // Whether a nested manifest ends a scan, which would have gone on at `entry`.
   async function boundary(candidate: string, scan: Scan, entry: string, inContracts: boolean) {
     if (candidate === scan.owner) return false;
     if (visited.has(candidate)) return true;
-    // A package's own src/ or contracts/ belongs to it whatever the selectors say,
-    // unless the manifest there has a name or can't be read.
-    const own = visited.has(dirname(candidate)) && roots.has(basename(candidate));
-    if (!own && await isSkipped(candidate, scan)) return true;
-    const { kind } = await inspectManifest(candidate);
-    if (kind === 'absent' || kind === 'scope' || (own && kind === 'private')) return false;
-    // Look for a source file without opening another manifest.
-    const links: string[] = [];
-    const files = walkFiles(entry, isSource(scan.routes), async dir => visited.has(dir) || isSkipped(dir, scan), policy(scan.routes, inContracts, links));
+    if (await isSkipped(candidate, scan)) {
+      if (!isExcluded(relative(root, candidate))) hidden.push({ dir: candidate, scan });
+      return true;
+    }
+    if (await isPartOfPackage(candidate)) return false;
     const path = relative(root, candidate);
-    const note = kind === 'invalid' ? `${path} (unreadable)` : path;
-    if (!(await files.next()).done) leftOut.add(note);
-    else if (links.length) leftOutLinks.push({ note, links, scan });
+    const { kind } = await inspectManifest(candidate);
+    noteEnd(kind === 'invalid' ? `${path} (unreadable)` : path, { entry, scan, inContracts });
     return true;
   }
   type EndsAt = (dir: string, scan: Scan, entry: string) => Promise<boolean>;
@@ -230,16 +244,16 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
   }
   // Each path to a linked folder is scanned, since a selector can exclude folders by one
   // path and not by another. Links between linked folders can multiply the paths beyond
-  // any use, so after a number of them only the real path counts.
-  const MAX_LINK_PATHS = 50;
-  function nextPath(scan: Scan, seen: Map<string, number>): Scan | undefined {
-    if (isOnTrail(scan.start, scan)) return undefined;
+  // any use, so there is a limit. `cut` collects the folders with more paths than that.
+  function isNextPath(scan: Scan, seen: Map<string, number>, limit: number, cut?: Set<string>) {
+    if (isOnTrail(scan.start, scan)) return false;
     const key = JSON.stringify([scan.owner, scan.start]);
     const count = seen.get(key) ?? 0;
-    const limit = scan.singleFile || !excluded.length ? 0 : MAX_LINK_PATHS;
-    if (count > limit) return undefined;
+    // Selectors never exclude a single file.
+    if (count && (scan.singleFile || !excluded.length)) return false;
+    if (count === limit) { cut?.add(scan.start); return false; }
     seen.set(key, count + 1);
-    return count === limit ? { ...scan, paths: [scan.start] } : scan;
+    return true;
   }
   async function prepareRoot(dir: string, route: string, routes: ReadonlyMap<string, T>) {
     const scanRoot = join(dir, route);
@@ -295,6 +309,7 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
   // Finish that traversal before exposing the resolver to any consumer.
   const discovered = new Map<string, { file: string; owner: string; extractor: T; declaredPath?: string; legacyPath?: string }>();
   const linkPaths = new Map<string, number>();
+  const cut = new Set<string>();
   for (const scan of plan) {
     const { start, logicalRoot, legacyRoot, owner, direct, sourceTree = false, routes, singleFile } = scan;
     const links: string[] = [];
@@ -314,34 +329,38 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
       // Another path can still show a folder that a selector excludes by this one,
       // so imports through the link keep their target.
       if (linkedOwner || (!isExcluded(relative(root, linked.start)) && await isSkipped(linked.start, linked))) aliases.set(link, linked.start);
-      const next = linkedOwner && nextPath({ ...linked, owner: linkedOwner }, linkPaths);
-      if (next) plan.push({ ...next, direct: false });
+      if (!linkedOwner) continue;
+      const next = { ...linked, owner: linkedOwner, direct: false };
+      if (isNextPath(next, linkPaths, MAX_LINK_PATHS, cut)) plan.push(next);
     }
   }
-  // Whether links in a left-out folder lead to a contract that no scan has read.
-  // Selectors count as they do above, but no other manifest is opened.
-  async function losesContract(folderLinks: string[], from: Scan) {
+  // Whether these folders, or the contract links in them, lead to a source file that no scan has read.
+  // Selectors count as they do above, but no manifest is opened that discovery hasn't read.
+  async function losesSource(queue: Rest[]) {
     const seen = new Map<string, number>();
-    const queue = [{ links: folderLinks, scan: from }];
-    for (const { links, scan } of queue) {
+    for (const { entry, scan, inContracts } of queue) {
+      const links: string[] = [];
+      const files = scan.singleFile ? [scan.start] : walkFiles(entry, isSource(scan.routes), async dir => dir !== entry
+        && (isOnTrail(dir, scan) || (dir !== scan.owner && visited.has(dir)) || isSkipped(dir, scan)), policy(scan.routes, inContracts, links));
+      for await (const file of files) if (!discovered.has(file)) return true;
       for await (const { linked, linkedOwner } of followLinks(links, scan, isSkipped)) {
-        const next = linkedOwner && nextPath({ ...linked, owner: linkedOwner }, seen);
-        if (!next) continue;
-        const nested: string[] = [];
-        const files = next.singleFile ? [next.start] : walkFiles(next.start, isSource(next.routes), async dir =>
-          isOnTrail(dir, next) || (dir !== next.owner && visited.has(dir)) || isSkipped(dir, next), policy(next.routes, true, nested));
-        for await (const file of files) if (!discovered.has(file)) return true;
-        queue.push({ links: nested, scan: next });
+        if (!linkedOwner) continue;
+        const next = { ...linked, owner: linkedOwner };
+        if (isNextPath(next, seen, MAX_WARNING_PATHS)) queue.push({ entry: next.start, scan: next, inContracts: true });
       }
     }
     return false;
   }
-  for (const { note, links, scan } of leftOutLinks) {
-    if (!leftOut.has(note) && await losesContract(links, scan)) leftOut.add(note);
+  // One of the paths beyond the limit may show a hidden folder. It stays out, but not silently.
+  for (const { dir, scan } of hidden) {
+    if (![scan.start, ...(scan.trail ?? []).map(([tree]) => tree)].some(tree => cut.has(tree))) continue;
+    noteEnd(`${relative(root, dir)} (too many links)`, { entry: dir, scan, inContracts: true });
   }
+  const leftOut: string[] = [];
+  for (const [note, rest] of ended) if (await losesSource(rest)) leftOut.push(note);
   return {
     canonicalTarget,
-    leftOut: [...leftOut].sort(),
+    leftOut: leftOut.sort(),
     sources: [...discovered.values()],
     packages: packages.map(({ deps, ...pkg }) => ({
       ...pkg,
