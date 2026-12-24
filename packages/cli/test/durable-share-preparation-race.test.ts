@@ -168,7 +168,7 @@ it('fences explicit wm/finalize before it can restore content behind a succeeded
     resume.release(); const response = await requestResult;
     finish.release(); expect((await worker).outcome).toBe('succeeded');
     await assertCompleted();
-    expect(response).toMatchObject({ status: 409, value: { code: 'KA_PROMOTE_RECOVERY_REQUIRED' } });
+    expect(response).toMatchObject({ status: 409, value: { code: 'KA_PROMOTE_RECOVERY_REQUIRED', recoveryReason: 'share-job-unfinished' } });
     expect(mutation).not.toHaveBeenCalled();
   } finally {
     resume.release(); finish.release(); await worker; await requestResult;

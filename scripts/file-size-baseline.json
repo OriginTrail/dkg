@@ -149,7 +149,6 @@
     "packages/storage/src/adapters/sparql-http.ts": 1417,
     "packages/storage/src/changelog-store.ts": 1157,
     "packages/storage/src/graph-manager.ts": 1050,
-    "packages/storage/src/graph-set-index-store.ts": 879,
     "packages/storage/src/rfc64-author-commit-cas.ts": 981
   }
 }

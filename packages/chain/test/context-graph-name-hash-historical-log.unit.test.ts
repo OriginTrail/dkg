@@ -33,7 +33,7 @@ describe('historical Context Graph name-hash reverse resolution', () => {
     await expect(adapter.resolveContextGraphIdByNameHash(NAME_HASH)).resolves.toBe(77n);
     expect(callsForMethod(readContractWithOptions, 'getLatestContextGraphId')).toHaveLength(1);
     expect(callsForMethod(readContractWithOptions, 'getNameHash')).toHaveLength(0);
-    expect(historical).toHaveBeenCalledWith([NAME_HASH], NAME_HASH);
+    expect(historical).toHaveBeenCalledWith([NAME_HASH], NAME_HASH, undefined);
   });
 
   it('falls back to exact-topic deploy-anchored pages and verifies the live slot', async () => {
@@ -258,13 +258,16 @@ describe('historical Context Graph name-hash reverse resolution', () => {
       'http://unavailable-a.invalid',
       'http://unavailable-b.invalid',
     ];
+    // All three answer at first; the other two go down during the scan.
+    let currentReads = 0;
     scenario.adapter.rebindContract.mockImplementation(
       (_contract: unknown, provider: unknown) => ({
         getLatestContextGraphId: async (options?: { blockTag?: number }) => {
           if (options?.blockTag !== undefined) {
             return CONTEXT_GRAPH_NAME_HASH_FAST_ENUMERATION_MAX_IDS + 1n;
           }
-          if (provider !== current) throw retryableFailure();
+          currentReads += 1;
+          if (currentReads > 3 && provider !== current) throw retryableFailure();
           return CONTEXT_GRAPH_NAME_HASH_FAST_ENUMERATION_MAX_IDS + 1n;
         },
         getNameHash: scenario.getNameHash,

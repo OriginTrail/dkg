@@ -1,5 +1,6 @@
 import { daemonRuntimeState } from '../src/daemon/shutdown-wait.js';
 import { startCheckpointStartupStatus } from '../src/daemon/public-checkpoint-status.js';
+import { STOP_REQUEST_FILE } from '../src/daemon/stop-request.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -18,10 +19,23 @@ describe('daemon native bootstrap eligibility', () => {
     // Exercise the actual startup claim before native eligibility, including shutdown ownership.
     await daemonRuntimeState.claim(process.pid, { hardTimeoutMs: 180000 });
     expect(await checkDaemonCheckpointEligibility(dir, { nodeRole: 'edge' })).toBeUndefined();
+    // A stop whose supervisor was already gone leaves this behind; the next start is still a fresh one.
+    await writeFile(join(dir, STOP_REQUEST_FILE), '42');
+    // So does one that was cut off while it wrote its request.
+    await writeFile(join(dir, `${STOP_REQUEST_FILE}.tmp.42.mbk1x2y3`), '4');
     expect(await checkDaemonCheckpointEligibility(dir, { nodeRole: 'edge', publicSnapshotBootstrap: spec })).toBe('fresh');
     await writeFile(join(dir, 'community.db'), 'preserved');
     await expect(checkDaemonCheckpointEligibility(dir, { nodeRole: 'edge', publicSnapshotBootstrap: spec })).rejects.toThrow('initialized');
     expect(await readFile(join(dir, 'community.db'), 'utf8')).toBe('preserved');
+  });
+  it.each([`${STOP_REQUEST_FILE}.tmp.42.mbk1x2y3.db`, `${STOP_REQUEST_FILE}.tmp`, `my-${STOP_REQUEST_FILE}.tmp.42.mbk1x2y3`, 'community.db.tmp.42.mbk1x2y3'])(
+    'still refuses %s, which only looks like a stop request that was cut off', async (name) => {
+      const dir = await home(); await writeFile(join(dir, name), 'preserved');
+      await expect(checkDaemonCheckpointEligibility(dir, { nodeRole: 'edge', publicSnapshotBootstrap: spec })).rejects.toThrow('initialized');
+    });
+  it('still refuses a directory in the place of a stop request that was cut off', async () => {
+    const dir = await home(); await mkdir(join(dir, `${STOP_REQUEST_FILE}.tmp.42.mbk1x2y3`));
+    await expect(checkDaemonCheckpointEligibility(dir, { nodeRole: 'edge', publicSnapshotBootstrap: spec })).rejects.toThrow('initialized');
   });
   it('rejects existing store configuration and core role before touching data', async () => {
     const dir = await home();

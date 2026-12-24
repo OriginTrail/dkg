@@ -514,6 +514,18 @@ describe(`correlated EXISTS on ${endpoint ? 'Blazegraph' : 'Oxigraph'}`, () => {
       quad('urn:turn:ambiguous', 'urn:partOf', 'urn:session:two', graph),
       quad('urn:turn:ambiguous', 'urn:absent', 'urn:session:one', graph),
       quad('urn:exists:seed', 'urn:exists:value', '"1"^^<http://www.w3.org/2001/XMLSchema#integer>', graph),
+      // "own" uses what its section allows, "other" what only the other section allows, "none" what none does, "idle" nothing.
+      ...['own a one', 'other b one', 'none c two', 'idle - two'].flatMap(line => {
+        const [task, item, section] = line.split(' ');
+        return [
+          quad(`urn:task:${task}`, 'urn:in', `urn:section:${section}`, graph),
+          ...(item === '-' ? [] : [quad(`urn:task:${task}`, 'urn:uses', `urn:item:${item}`, graph)]),
+        ];
+      }),
+      quad('urn:section:one', 'urn:allows', 'urn:item:a', graph),
+      quad('urn:section:two', 'urn:allows', 'urn:item:b', graph),
+      ...['a one', 'b two', 'c two'].map(line => line.split(' '))
+        .map(([item, section]) => quad(`urn:item:${item}`, 'urn:kept', `urn:section:${section}`, graph)),
     ]));
     await store.insert([quad('urn:turn:single', 'urn:partOf', 'urn:outside-session', outside)]);
   });
@@ -580,6 +592,62 @@ describe(`correlated EXISTS on ${endpoint ? 'Blazegraph' : 'Oxigraph'}`, () => {
     }
   });
 
+  const USES = '?task <urn:uses> ?x', ALLOWED = '?section <urn:allows> ?x';
+  it.each([
+    ['a pattern', `${USES} FILTER NOT EXISTS { ${ALLOWED} }`, ['none', 'other']],
+    ['a comparison', `${USES} FILTER EXISTS { ?x <urn:kept> ?place FILTER(?place != ?section) }`, ['other']],
+    ['a pattern in a BIND', `${USES} BIND(EXISTS { ${ALLOWED} } AS ?allowed) FILTER(!?allowed)`, ['none', 'other']],
+    ['a pattern two levels down',
+      `${USES} FILTER EXISTS { ?x <urn:kept> ?place FILTER NOT EXISTS { ${ALLOWED} } }`, ['none', 'other']],
+    ['a pattern in a UNION branch',
+      `{ ?task <urn:absent> ?x } UNION { ${USES} FILTER NOT EXISTS { ${ALLOWED} } }`, ['none', 'other']],
+    ['a pattern in a nested group',
+      `?task <urn:in> ?section { ${USES} FILTER NOT EXISTS { ${ALLOWED} } }`, ['none', 'other']],
+    ['a comparison with a BIND', `${USES} . ?x <urn:kept> ?place BIND(?section AS ?here) FILTER(?place != ?here)`, ['other']],
+    ['a comparison with a BIND, one level down',
+      `${USES} FILTER EXISTS { ?x <urn:kept> ?place BIND(?section AS ?here) FILTER(?place != ?here) }`, ['other']],
+  ])('keeps an outer variable that an EXISTS only hands to a nested EXISTS or a BIND: %s', async (_name, inner, holds) => {
+    const engine = new DKGQueryEngine(store);
+    for (const operator of ['EXISTS', 'NOT EXISTS']) {
+      const expected = ['idle', 'none', 'other', 'own'].filter(task => holds.includes(task) === (operator === 'EXISTS'));
+      const body = `?task <urn:in> ?section FILTER ${operator} { ${inner} }`;
+      for (const pattern of [body, `{ SELECT ?task WHERE { ${body} } }`]) {
+        const result = await engine.query(`SELECT ?task WHERE { ${pattern} }`, { contextGraphId, view: 'verifiable-memory' });
+        expect(result.bindings.map(row => row.task).sort(), pattern)
+          .toEqual(expected.flatMap(task => members.map(() => `urn:task:${task}`)));
+      }
+    }
+  });
+
+  it('hands two outer variables together through an EXISTS that mentions neither', async () => {
+    const engine = new DKGQueryEngine(store);
+    for (const [operator, tasks] of [['EXISTS', ['own']], ['NOT EXISTS', ['none', 'other']]] as const) {
+      const body = `?task <urn:in> ?section ; <urn:uses> ?x FILTER ${operator} { ?any <urn:kept> ?place FILTER EXISTS { ${ALLOWED} } }`;
+      for (const pattern of [body, `{ SELECT ?task WHERE { ${body} } }`]) {
+        const result = await engine.query(`SELECT ?task WHERE { ${pattern} }`, { contextGraphId, view: 'verifiable-memory' });
+        expect(result.bindings.map(row => row.task).sort(), pattern)
+          .toEqual(tasks.flatMap(task => members.map(() => `urn:task:${task}`)));
+      }
+    }
+  });
+
+  it.each([
+    ['a subquery', (test: string) => `{ SELECT ?place WHERE { ?any <urn:kept> ?place BIND(STR(?place) AS ?x) } } ${test}`],
+    ['a UNION branch', (test: string) => `{ ?any <urn:nowhere> ?place BIND(STR(?place) AS ?x) } UNION { ?any <urn:kept> ?place ${test} }`],
+  ])('keeps a right answer when a nested EXISTS also assigns an outer name in %s', async (_name, inner) => {
+    const engine = new DKGQueryEngine(store);
+    // Outside, ?x and ?section always have a value. A test that got only one of them would answer the other way round.
+    for (const [comparison, tasks] of [['=', ['none', 'other', 'own']], ['!=', []]] as const) {
+      const body = `?task <urn:in> ?section ; <urn:uses> ?x FILTER EXISTS { ?task <urn:in> ?here FILTER EXISTS {
+        ${inner(`FILTER(BOUND(?x) ${comparison} BOUND(?section))`)} } }`;
+      for (const pattern of [body, `{ SELECT ?task WHERE { ${body} } }`]) {
+        const result = await engine.query(`SELECT ?task WHERE { ${pattern} }`, { contextGraphId, view: 'verifiable-memory' });
+        expect(result.bindings.map(row => row.task).sort(), pattern)
+          .toEqual(tasks.flatMap(task => members.map(() => `urn:task:${task}`)));
+      }
+    }
+  });
+
   it('keeps outer OPTIONAL, nested NOT EXISTS and unbound comparisons', async () => {
     const engine = new DKGQueryEngine(store);
     const options = { contextGraphId, view: 'verifiable-memory' as const };
@@ -638,6 +706,18 @@ describe(`unscoped correlated EXISTS over GRAPH on ${endpoint ? 'Blazegraph' : '
       const result = await engine.query(`SELECT ?x WHERE { ${pattern} }`);
       expect(result.bindings.map(row => row.x).sort(), pattern)
         .toEqual(operator === 'EXISTS' ? ['urn:x:1'] : ['urn:x:2', 'urn:x:3']);
+    }
+  });
+
+  it.each(['EXISTS', 'NOT EXISTS'] as const)('hands a value through a GRAPH group within %s, without the read graph', async operator => {
+    const engine = new DKGQueryEngine(store);
+    const held = (name: string) => `<urn:held> <${HELD}> ?${name}`;
+    const body = `GRAPH ?g { ?x <${VALUE}> ?v } FILTER ${operator} { GRAPH ?h { ${held('any')}
+      FILTER NOT EXISTS { GRAPH ?i { ${held('o')} FILTER(?o = ?v) } } } }`;
+    for (const pattern of [body, `{ SELECT ?x WHERE { ${body} } }`]) {
+      const result = await engine.query(`SELECT ?x WHERE { ${pattern} }`);
+      expect(result.bindings.map(row => row.x).sort(), pattern)
+        .toEqual(operator === 'EXISTS' ? ['urn:x:2', 'urn:x:3'] : ['urn:x:1']);
     }
   });
 });

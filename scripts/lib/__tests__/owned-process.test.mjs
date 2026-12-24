@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import ts from 'typescript';
-import { ownProcess } from '../../testing/owned-process.mjs';
+import { ownProcess, spawnOwnedTree } from '../../testing/owned-process.mjs';
 
 function child(code) {
   return spawn(process.execPath, ['-e', code], { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -100,3 +100,67 @@ test('custom termination target preserves graceful stop and escalation policy', 
   assert.deepEqual(signals, process.platform === 'win32' ? ['SIGTERM'] : ['SIGTERM', 'SIGKILL']);
   assert.equal((await live.closed).signal, process.platform === 'win32' ? 'SIGTERM' : 'SIGKILL');
 });
+
+test('an opt-in stdin step stops a cooperative child without signals and escalates for a stubborn one', async t => {
+  const start = (code) => {
+    const signals = [];
+    const spawned = spawn(process.execPath, ['-e', `process.stdin.resume(); console.log('READY'); ${code}`], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const live = ownProcess(spawned, { stdinGraceMs: 500, kill: signal => { signals.push(signal); spawned.kill(signal); } });
+    t.after(() => live.stop());
+    return { live, signals };
+  };
+  const ready = ({ stdout }) => stdout().includes('READY') ? true : undefined;
+  const cooperative = start('');
+  await cooperative.live.ready(ready, { timeoutMs: 5000 });
+  await cooperative.live.stop();
+  assert.deepEqual(cooperative.signals, []);
+  assert.equal(cooperative.live.signalled, false);
+  assert.equal((await cooperative.live.closed).code, 0);
+  const stubborn = start('setInterval(() => {}, 1000);');
+  await stubborn.live.ready(ready, { timeoutMs: 5000 });
+  await stubborn.live.stop();
+  assert.deepEqual(stubborn.signals, ['SIGTERM']);
+  assert.equal(stubborn.live.signalled, true);
+});
+
+// On Windows a descendant can only be found through its running parent, so
+// there only the forced shutdown applies.
+for (const [name, parentCode] of [
+  ...(process.platform === 'win32' ? [] : [['ends a descendant that released its output after the child closed', '']]),
+  ['ends a descendant of a child that must be signalled', 'setInterval(() => {}, 1000);'],
+]) {
+  test(`tree ownership ${name}`, async t => {
+    const live = spawnOwnedTree(process.execPath, ['-e', `
+      const descendant = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+      descendant.unref();
+      process.stdin.resume();
+      console.log('PID ' + descendant.pid + ' READY');
+      ${parentCode}
+    `], { stdio: ['pipe', 'pipe', 'pipe'] }, { stdinGraceMs: 500 });
+    t.after(() => live.stop());
+    const pid = await live.ready(({ stdout }) => { const match = /PID (\d+) READY/.exec(stdout()); return match ? Number(match[1]) : undefined; }, { timeoutMs: 5000 });
+    process.kill(pid, 0); // Running before the stop.
+    const stopping = live.stop();
+    assert.equal(stopping, live.stop());
+    await stopping;
+    const gone = () => { try { process.kill(pid, 0); return false; } catch (error) { return error.code === 'ESRCH'; } };
+    for (let tries = 0; tries < 50 && !gone(); tries += 1) await new Promise(resolve => setTimeout(resolve, 50));
+    assert.ok(gone(), 'the descendant must be gone');
+  });
+}
+
+// Windows can't stop a descendant whose parent has exited: see spawnOwnedTree.
+if (process.platform !== 'win32') {
+  test("tree ownership keeps the child's own exit status when a descendant holds its output open", async t => {
+    const live = spawnOwnedTree(process.execPath, ['-e', `
+      require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: ['ignore', 'inherit', 'ignore'] }).unref();
+      process.stdin.resume().on('end', () => process.exit(7));
+      console.log('READY');
+    `], { stdio: ['pipe', 'pipe', 'pipe'] }, { stdinGraceMs: 500 });
+    t.after(() => live.stop());
+    await live.ready(({ stdout }) => stdout().includes('READY') ? true : undefined, { timeoutMs: 5000 });
+    await live.stop();
+    assert.equal(live.signalled, false);
+    assert.equal((await live.closed).code, 7);
+  });
+}

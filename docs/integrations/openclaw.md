@@ -14,10 +14,12 @@ Prerequisites: an installed, working OpenClaw runtime and configured model acces
 
 ```bash
 npm install -g @origintrail-official/dkg
-dkg openclaw setup --network testnet
+dkg openclaw setup --network testnet --no-fund
 openclaw gateway restart
 dkg status
 ```
+
+`--no-fund` skips the testnet faucet: private drafts need no funds, and [publishing does](../use-dkg/funding.md).
 
 Setup configures and starts the DKG node and registers the adapter. Restart the gateway when it does not automatically reload. Existing DKG nodes retain their network. Use `dkg openclaw setup --dry-run` to inspect the plan.
 
