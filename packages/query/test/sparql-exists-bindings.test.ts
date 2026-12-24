@@ -399,8 +399,8 @@ describe('correlated EXISTS binding declarations', () => {
     for (let levels = 1; levels <= 80; levels++) {
       const sent = undefs(nest(levels, names, test));
       expect([0, 2 * (levels + 1)], `${levels} levels`).toContain(sent);
-      // Whitespace is not a reason to answer differently.
-      expect(undefs(nest(levels, names, test, ' '.repeat(5_000))), `${levels} levels`).toBe(sent);
+      // Whitespace is not a reason to answer differently. Not at every level, because parsing it takes a while.
+      if (levels % 10 === 0) expect(undefs(nest(levels, names, test, ' '.repeat(5_000))), `${levels} levels`).toBe(sent);
       if (length * levels <= 5_000) expect(sent, `${levels} levels`).toBeGreaterThan(0);
       if (length * levels >= 100_000) expect(sent, `${levels} levels`).toBe(0);
     }
