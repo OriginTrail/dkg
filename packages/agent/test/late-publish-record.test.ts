@@ -84,15 +84,17 @@ describe('a first publish whose transaction is mined after the wait for it ended
     return found.type === 'bindings' ? found.bindings : [];
   };
 
-  async function sealAndShare({ agent }: Pick<Awaited<ReturnType<typeof startNode>>, 'agent'>) {
-    const sealed: AssertionFinalizeResult = await agent.assertion.finalize(contextGraphId, name, {
+  const seal = ({ agent }: { agent: DKGAgent }): Promise<AssertionFinalizeResult> =>
+    agent.assertion.finalize(contextGraphId, name, {
       authorAgentAddress: wallet.address,
       authorSignTypedData: async (typed: ReturnType<typeof buildAuthorAttestationTypedData>) => {
         const signature = ethers.Signature.from(await wallet.signTypedData(typed.domain, typed.types, typed.message));
         return { r: ethers.getBytes(signature.r), vs: ethers.getBytes(signature.yParityAndS) };
       },
     } as never);
-    await agent.assertion.promote(contextGraphId, name);
+  async function sealAndShare(node: { agent: DKGAgent }) {
+    const sealed = await seal(node);
+    await node.agent.assertion.promote(contextGraphId, name);
     return sealed;
   }
   const reopen = ({ agent }: { agent: DKGAgent }) =>
@@ -100,6 +102,15 @@ describe('a first publish whose transaction is mined after the wait for it ended
   const writeFirst = ({ agent }: { agent: DKGAgent }, withPrivatePart: boolean) =>
     agent.assertion.write(contextGraphId, name, { public: { '@id': 'urn:asset', 'urn:label': 'first' },
       ...(withPrivatePart ? { private: { '@id': 'urn:asset', 'urn:secret': 'hidden' } } : {}) } as never);
+  /** The steps the answer to an edited asset names. */
+  async function restoreFirst(node: { agent: DKGAgent }, withPrivatePart: boolean) {
+    await reopen(node);
+    await node.agent.assertion.discard(contextGraphId, name);
+    // `wm/write` does this itself for a discarded asset.
+    await node.agent.assertion.create(contextGraphId, name);
+    await writeFirst(node, withPrivatePart);
+    await sealAndShare(node);
+  }
   const edit = ({ agent }: { agent: DKGAgent }) =>
     agent.assertion.write(contextGraphId, name, { public: { '@id': 'urn:asset', 'urn:label': 'second' } } as never);
 
@@ -250,18 +261,56 @@ describe('a first publish whose transaction is mined after the wait for it ended
     chain.confirm(sealed);
     await settleUnconfirmedPublishes(node.agent);
     await expect(node.publish()).rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE',
-      message: expect.stringContaining('Finalize, share and publish that content once more') });
+      message: expect.stringContaining('you need your own copy of that content') });
     expect(await node.history()).not.toHaveProperty('vmCurrentAssertion', expect.any(String));
     expect(await records()).toHaveLength(1);
 
-    await reopen(node);
-    await node.agent.assertion.discard(contextGraphId, name);
-    await node.agent.assertion.create(contextGraphId, name);
-    await writeFirst(node, false);
-    await sealAndShare(node);
+    await restoreFirst(node, false);
     await expect(node.publish()).resolves.toMatchObject({ status: 'confirmed', onChainResult: { txHash } });
     await expectRecorded(node, sealed);
     expect(node.send).toHaveBeenCalledOnce();
+  });
+
+  it('is not recorded while its private part is replaced by that of a newer finalized draft', async () => {
+    const { sealed, ...node } = await timedOutPublish();
+    await reopen(node);
+    await node.agent.assertion.write(contextGraphId, name, { private: { '@id': 'urn:asset', 'urn:more': 'hidden' } } as never);
+    await seal(node);
+    chain.confirm(sealed);
+    await settleUnconfirmedPublishes(node.agent);
+    expect(await node.history()).not.toHaveProperty('vmCurrentAssertion', expect.any(String));
+    expect(await records()).toHaveLength(1);
+
+    await node.agent.assertion.promote(contextGraphId, name);
+    await expect(node.publish()).rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE',
+      message: expect.stringContaining('no longer holds the private part') });
+    await restoreFirst(node, true);
+    await expect(node.publish()).resolves.toMatchObject({ status: 'confirmed', onChainResult: { txHash } });
+    await expectRecorded(node, sealed);
+    await node.agent.assertion.pullFrom(contextGraphId, name, 'vm', { onConflict: 'replace' });
+    expect(await node.agent.assertion.queryPrivate(contextGraphId, name)).toHaveLength(1);
+    expect(node.send).toHaveBeenCalledOnce();
+  });
+
+  it('gives every old transaction a turn when there are more than one turn asks about', async () => {
+    const { agent } = await timedOutPublish();
+    const found = await store.query(`SELECT ?r WHERE { GRAPH <${RECORDS}> { ?tx <${RECORDS}:record> ?r } }`);
+    const first = JSON.parse(Buffer.from((found as { bindings: Record<string, string>[] }).bindings[0]!['r']!.split('"')[1]!, 'base64url').toString());
+    const hashes = Array.from({ length: 45 }, (_, index) => `0x${(index + 1).toString(16).padStart(64, '0')}`);
+    await store.insert(hashes.flatMap((hash, index) => {
+      const record = { ...first, txHash: hash, signedAtMs: Date.now() - 120 * MINUTE + index };
+      return [
+        { graph: RECORDS, subject: `${RECORDS}:${hash}`, predicate: `${RECORDS}:ual`, object: `"${first.request.kaUal}"` },
+        { graph: RECORDS, subject: `${RECORDS}:${hash}`, predicate: `${RECORDS}:record`,
+          object: `"${Buffer.from(JSON.stringify(record)).toString('base64url')}"` },
+      ];
+    }));
+    const ask = vi.spyOn(chain, 'resolvePublishTransaction');
+    const asked = () => new Set(ask.mock.calls.map(([hash]) => hash));
+    await settleUnconfirmedPublishes(agent);
+    expect(asked()).toEqual(new Set(hashes.slice(0, 20)));
+    for (let turn = 1; turn <= 20; turn++) await settleUnconfirmedPublishes(agent);
+    expect(asked()).toEqual(new Set([txHash, ...hashes]));
   });
 
   it('is sent when its record cannot be written, and the write is tried again', async () => {

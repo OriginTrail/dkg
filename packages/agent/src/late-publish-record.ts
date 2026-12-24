@@ -17,10 +17,10 @@
 import { createRpcTimeoutError, type CanonicalFinalizationReceipt, type OnChainPublishResult } from '@origintrail-official/dkg-chain';
 import { assertionLifecycleUri, contextGraphMetaUri, createOperationContext } from '@origintrail-official/dkg-core';
 import {
-  VM_CURRENT_ASSERTION_PRED, assertionLifecycleWriteLockKey, withKeyedLocks,
+  VM_CURRENT_ASSERTION_PRED, assertionLifecycleWriteLockKey, computePrivateRootV10, withKeyedLocks,
   type AsyncKnowledgeAssetVmPublishRecoveryInput, type KnowledgeAssetVmPublishRequest, type PhaseCallback,
 } from '@origintrail-official/dkg-publisher';
-import { deleteByPatternWithoutCount } from '@origintrail-official/dkg-storage';
+import { GraphManager, PrivateContentStore, deleteByPatternWithoutCount } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ConfirmedCatalogObligationErrorV1 } from './confirmed-catalog-obligation-error.js';
@@ -65,13 +65,15 @@ interface Runtime {
   storeIsEmpty: boolean;
   settling: boolean;
   turns: number;
+  /** Where the last turn for old records ended; the next one goes on after it. */
+  oldSeenUpToMs: number;
 }
 const runtimeByAgent = new WeakMap<DKGAgent, Runtime>();
 
 function runtimeOf(agent: DKGAgent): Runtime {
   let runtime = runtimeByAgent.get(agent);
   if (!runtime) {
-    runtime = { publishing: new Map(), storeIsEmpty: false, settling: false, turns: 0 };
+    runtime = { publishing: new Map(), storeIsEmpty: false, settling: false, turns: 0, oldSeenUpToMs: 0 };
     runtimeByAgent.set(agent, runtime);
   }
   return runtime;
@@ -154,9 +156,10 @@ export async function settleEarlierPublish(
     }
     if (settlement.state === 'confirmed-only') {
       if (!isEdited) throw settlement.error;
-      throw staleError(`${settlement.error.message}. The asset was edited and shared again after that transaction was `
-        + 'sent, so this node may no longer hold the published content. Finalize, share and publish that content once '
-        + 'more to have it recorded without a new transaction; after that, publish your edits as an update.');
+      throw staleError(`${settlement.error.message}. The asset was edited after that transaction was signed, so this node `
+        + 'may no longer hold the published content. If this answer stays, you need your own copy of that content: save '
+        + 'your edits elsewhere, then wm/pull-from (layer "swm"), wm/discard, wm/write the original content, finalize, '
+        + 'share and publish it. That records the asset without a new transaction. Then publish your edits as an update.');
     }
     if (settlement.state === 'pending' && settlement.retryAtMs > Math.max(Date.now(), waiting?.retryAtMs ?? 0)) {
       waiting = { txHash: record.txHash, retryAtMs: settlement.retryAtMs };
@@ -164,7 +167,7 @@ export async function settleEarlierPublish(
   }
   if (!waiting) return undefined;
   throw createRpcTimeoutError(
-    `The publish transaction ${waiting.txHash} that this node already sent for ${kaUal} is not confirmed yet. `
+    `The publish transaction ${waiting.txHash} that this node already signed for ${kaUal} is not confirmed yet. `
       + 'No second transaction was sent. The node records the asset as published once the chain confirms it. '
       + `If that does not happen, publish again after ${new Date(waiting.retryAtMs).toISOString()}.`,
     { txHash: waiting.txHash },
@@ -188,7 +191,9 @@ export async function settleUnconfirmedPublishes(agent: DKGAgent, signal?: Abort
     const due = records.reverse()
       .filter(({ signedAtMs, request }) => (withOld || Date.now() - signedAtMs < OLD_AFTER_MS)
         && !runtime.publishing.has(request.kaUal!))
+      .sort((a, b) => withOld ? Number(a.signedAtMs <= runtime.oldSeenUpToMs) - Number(b.signedAtMs <= runtime.oldSeenUpToMs) : 0)
       .slice(0, MAX_SETTLED_PER_TURN);
+    if (withOld) runtime.oldSeenUpToMs = due.at(-1)?.signedAtMs ?? 0;
     for (const record of due) {
       if (signal?.aborted) return;
       const problem = await settle(agent, record, signal)
@@ -277,6 +282,14 @@ async function recordAsPublished(agent: DKGAgent, request: KnowledgeAssetVmPubli
         merkleRoot: ethers.getBytes(sealMerkleRoot), kaId, batchId: kaId, subGraphName,
       });
       if (copy.status !== 'verified') throw new Error('this node does not hold a verified copy of the published version');
+      // That copy is public only. An edited draft that was finalized since replaced the private part of this version.
+      const privateQuads = await new PrivateContentStore(agent.store, new GraphManager(agent.store))
+        .getKnowledgeAssetPrivateTriples(contextGraphId, copy.scope, subGraphName);
+      const privateRoot = computePrivateRootV10(privateQuads);
+      if (privateQuads.length !== (request.privateTripleCount ?? 0)
+        || bareRoot(privateRoot && ethers.hexlify(privateRoot)) !== bareRoot(request.privateMerkleRoot)) {
+        throw new Error('this node no longer holds the private part of the published version');
+      }
       const identity = { contextGraphId, name, subGraphName, agentAddress: history.agentAddress };
       if (history.state === 'promoted' && shared === root && (draft ?? root) === root) {
         await agent['publishedNamedKaVmLifecycleWriter']({ ...identity, publishedUal: request.kaUal, merkleRoot: root, packedKaId: kaId });
