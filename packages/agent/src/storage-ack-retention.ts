@@ -39,9 +39,9 @@ export const STORAGE_ACK_SHARE_OPERATION_ID_PREFIX = 'storage-ack-';
 const DKG = 'http://dkg.io/ontology/';
 
 /**
- * In the ledger, on an expired share the cleanup leaves in place because this
- * node holds no complete published copy of its asset (see swm-expiry.ts). The
- * mark keeps the cleanup from listing the share again in every run.
+ * In the ledger, on an expired share from before 10.0.7 that the cleanup leaves
+ * in place, because nothing here tells whether its asset was published (see
+ * swm-expiry.ts). The mark keeps the cleanup from listing it in every run.
  */
 export const SWM_EXPIRY_KEPT_AT = `${DKG}swmExpiryKeptAt`;
 const XSD_DATE_TIME = 'http://www.w3.org/2001/XMLSchema#dateTime';

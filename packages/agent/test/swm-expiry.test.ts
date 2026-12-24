@@ -177,6 +177,23 @@ describe('shared-memory expiry', () => {
     expect(await size(inner, STORAGE_ACK_LEDGER_GRAPH)).toBe(0);
   });
 
+  it('keeps an old share that is spread over more graphs than one lookup names', async () => {
+    const inner = open();
+    const n = 300; // five lookups of entities, two of graphs
+    await inner.insert(Array.from({ length: n }, (_, i) => [
+      ...operation(`stays-${i}`, HOUR, [`urn:in:asset:${i}`]), quad(assetGraph(i), `urn:in:asset:${i}`),
+    ]).flat());
+    await inner.insert([...operation('goes', HOUR, ['urn:in:staging']), quad(`${DATA}/staging/0123456789abcdef`, 'urn:in:staging')]);
+    const { store, calls } = counted(inner);
+
+    await expect(host(store).run()).resolves.toBe(1);
+
+    for (const i of [0, 255, 256, 299]) expect(await size(inner, assetGraph(i))).toBe(1);
+    expect(await size(inner, META)).toBe(4 * n);
+    expect(await size(inner, `${DATA}/staging/0123456789abcdef`)).toBe(1); // a copy on its way in, not this run's to touch
+    expect(calls.filter(({ method }) => method.startsWith('delete') || method === 'dropGraph')).toEqual([]);
+  });
+
   it('keeps every row of a newer version that arrives while the run is on its way', async () => {
     const inner = open();
     const root = 'urn:entity';

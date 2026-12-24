@@ -35,6 +35,8 @@ const OPERATIONS_PER_STEP = 50;
 const ROOTS_PER_REQUEST = 64;
 /** Graphs named in one request: a common entity can be in any number of shares. */
 const GRAPHS_PER_REQUEST = 256;
+/** `…/_shared_memory/<author>/<number>`: the shared-memory rows of one asset. */
+const ASSET_GRAPH = /\/0x[0-9a-fA-F]{40}\/\d+$/;
 
 const log = new Logger('SwmExpiry');
 
@@ -160,7 +162,10 @@ async function findRoots(scope: SwmExpiryScope, roots: readonly string[]): Promi
     for (const { re, g } of found.type === 'bindings' ? found.bindings : []) {
       if (!re || !g || !isSafeIri(g)) continue;
       if (g === dataGraph) inSharedGraph.add(re);
-      else if (g.startsWith(`${dataGraph}/`)) rootsByGraph.set(g, [...rootsByGraph.get(g) ?? [], re]);
+      if (!g.startsWith(`${dataGraph}/`) || !ASSET_GRAPH.test(g)) continue;
+      const held = rootsByGraph.get(g);
+      if (held) held.push(re);
+      else rootsByGraph.set(g, [re]);
     }
   }
   for (const graphs of slices([...rootsByGraph.keys()], GRAPHS_PER_REQUEST)) {
