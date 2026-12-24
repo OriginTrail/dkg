@@ -4,6 +4,7 @@ import { peerIdFromString } from '@libp2p/peer-id';
 import { multiaddr } from '@multiformats/multiaddr';
 import { DKGNode } from '../src/node.js';
 import { LibP2PNetwork } from '../src/network/libp2p-network.js';
+import type { DKGNodeConfig } from '../src/types.js';
 
 const CONNECT_TARGET = '12D3KooWQz2bQbQueABKRSjV9koF8VYsXk5TdCsUmPf5zAEZg3q6';
 const CONFIGURED_RELAY = '/ip4/178.104.54.178/tcp/9090/p2p/12D3KooWSmU3owJvB9sFw8uApDgKrv2VBMecsGGvgAc4Gq6hB57M';
@@ -26,10 +27,11 @@ describe('LibP2PNetwork', () => {
     nodes.length = 0;
   });
 
-  function spawn(): DKGNode {
+  function spawn(config: DKGNodeConfig = {}): DKGNode {
     const n = new DKGNode({
       listenAddresses: ['/ip4/127.0.0.1/tcp/0'],
       enableMdns: false,
+      ...config,
     });
     nodes.push(n);
     return n;
@@ -187,6 +189,29 @@ describe('LibP2PNetwork', () => {
     expect(peer.protocols).toEqual(['/test/1']);
     await expect(a.libp2p.dial(bId)).resolves.toBeDefined();
   }, 15000);
+
+  it('addKnownAddresses restores an expired address without letting a refused one in', async () => {
+    const a = spawn({
+      networkIdentity: { networkId: 'network-a', genesisId: 'genesis-a' },
+      otherNetworkRelays: [CONFIGURED_RELAY],
+    });
+    const netA = new LibP2PNetwork(a);
+    await netA.start();
+    const { peerStore } = a.libp2p;
+    const pid = peerIdFromString(CONNECT_TARGET);
+    const known = async () => (await peerStore.get(pid)).addresses.map((address) => address.multiaddr.toString());
+    const allowed = '/ip4/127.0.0.1/tcp/9';
+    vi.useFakeTimers({ toFake: ['Date'] });
+    await netA.addKnownAddresses(CONNECT_TARGET, [allowed]);
+    vi.setSystemTime(Date.now() + 61 * 60_000);
+    expect(await known()).toEqual([]);
+
+    const merge = vi.spyOn(peerStore, 'merge');
+    await netA.addKnownAddresses(CONNECT_TARGET, [allowed, CONFIGURED_CIRCUIT]);
+    expect(await known()).toEqual([allowed]);
+    // The refused address stays missing, which must not cause more tries.
+    expect(merge).toHaveBeenCalledTimes(3);
+  });
 
   it('addKnownAddresses with empty array is a no-op', async () => {
     const a = spawn();
