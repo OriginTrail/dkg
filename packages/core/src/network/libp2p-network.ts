@@ -23,6 +23,7 @@ import type {
 } from './network.js';
 import { connectLibp2pPeer, tryConnectLibp2pRecoveryStage } from './libp2p-peer-connect.js';
 import type { DKGNode } from '../node.js';
+import { storedAddress } from '../peer-address-renewal.js';
 
 const DEFAULT_DIAL_TIMEOUT_MS = 10_000;
 const DEFAULT_FIND_PEER_TIMEOUT_MS = 5_000;
@@ -136,7 +137,17 @@ export class LibP2PNetwork implements PeerConnectionNetwork {
     if (addrs.length === 0) return;
     const pid = peerIdFromString(peerId);
     const ma = addrs.map((a) => multiaddr(a));
-    await this.node.libp2p.peerStore.merge(pid, { multiaddrs: ma });
+    const { peerStore } = this.node.libp2p;
+    const stored = await peerStore.merge(pid, { multiaddrs: ma });
+    const usable = new Set(stored.addresses.map((a) => storedAddress(pid, a.multiaddr)));
+    if (ma.every((a) => usable.has(storedAddress(pid, a)))) return;
+    // The peer store hides an address that it first saw longer ago than its
+    // maximum age, and supplying the address again keeps that first time. A
+    // merge without addresses drops the hidden ones, so that the next merge
+    // stores the address as new. Tried once: the connection gater may be the
+    // one that refuses the address.
+    await peerStore.merge(pid, {});
+    await peerStore.merge(pid, { multiaddrs: ma });
   }
 
   async findPeer(
