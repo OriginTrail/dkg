@@ -39,6 +39,7 @@ import {
   isReadGraphAgentAddress,
   isReadGraphEligibleContextGraphId,
   knowledgeAssetAgentAddressesEqual,
+  memoryLayerSlug,
   readScope,
   validateSubGraphName,
   type ReadGraphKey,
@@ -182,6 +183,26 @@ export function isReadGraphMember(
   identity: WorkingMemoryIdentityRule,
 ): boolean {
   return matchesGraphNameTest(readGraphMembership(key, registry, identity), graph);
+}
+
+/**
+ * Whether a member graph can hold many assets, so that it grows with the
+ * context graph. This is a hint about the cost of reading the graph. It takes
+ * no part in membership, and no result may depend on it.
+ *
+ * It is false only for the names that hold one asset by their layout: every
+ * member of working memory, and `{address}/{number}` after the layer's segment
+ * in the shared layers. It is true for a root graph, a per-chain-id data graph,
+ * a shared-memory bucket and a verified graph (`_verifiable_memory/{id}`, which
+ * can hold any number of batches), and also for a name with any other layout,
+ * because nothing says how large such a graph is.
+ */
+export function mayHoldManyAssets({ layer }: ReadGraphKey, member: string): boolean {
+  if (layer === MemoryLayer.WorkingMemory) return false;
+  // The first match is the layer's: neither the ID of a context graph with read graphs nor a sub-graph name has a segment that starts with `_`.
+  const segment = `/${memoryLayerSlug(layer)}/`;
+  const at = member.indexOf(segment);
+  return at < 0 || !/^[^/]+\/\d+$/.test(member.slice(at + segment.length));
 }
 
 /**
