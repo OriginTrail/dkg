@@ -31,6 +31,8 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=devnet-publish-helpers.sh
 source "$SCRIPT_DIR/devnet-publish-helpers.sh"
+# shellcheck source=devnet-privacy-helpers.sh
+source "$SCRIPT_DIR/devnet-privacy-helpers.sh"
 DEVNET_DIR="${DEVNET_DIR:-$REPO_ROOT/.devnet}"
 API_PORT_BASE=9201
 CURATOR_NODE=5
@@ -140,14 +142,9 @@ sleep 3
 # ===========================================================================
 act "3. Member of CG-A can decrypt + verify CG-A content"
 # ===========================================================================
-QUERY_A=$(api_call "$MEMBER_NODE" POST /api/query "$(cat <<EOF
-{ "contextGraphId": "$CG_A",
-  "graphSuffix": "_shared_memory",
-  "sparql": "SELECT ?o WHERE { <urn:xcg:${STAMP}/A/secret> <http://schema.org/value> ?o }" }
-EOF
-)")
-log "member query A: $QUERY_A"
-A_BINDINGS=$(printf '%s' "$QUERY_A" | node -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>{try{const j=JSON.parse(d);console.log((j?.result?.bindings||[]).length)}catch{console.log(0)}})')
+A_SPARQL="SELECT ?o WHERE { <urn:xcg:${STAMP}/A/secret> <http://schema.org/value> ?o }"
+rfc38_swm_read "$MEMBER_NODE" "$CG_A" "$A_SPARQL" o warn
+A_BINDINGS=$RFC38_ROW_COUNT
 if [ "$A_BINDINGS" -ge 1 ]; then
   log "✓ member-A sees CG-A's plaintext (decryption succeeded)"
 else
@@ -160,51 +157,28 @@ else
 EOF
 )" >/dev/null
   sleep 2
-  QUERY_A2=$(api_call "$MEMBER_NODE" POST /api/query "$(cat <<EOF
-{ "contextGraphId": "$CG_A",
-  "graphSuffix": "_shared_memory",
-  "sparql": "SELECT ?o WHERE { <urn:xcg:${STAMP}/A/secret> <http://schema.org/value> ?o }" }
-EOF
-)")
-  A_BINDINGS=$(printf '%s' "$QUERY_A2" | node -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>{try{const j=JSON.parse(d);console.log((j?.result?.bindings||[]).length)}catch{console.log(0)}})')
+  rfc38_swm_read "$MEMBER_NODE" "$CG_A" "$A_SPARQL" o warn
+  A_BINDINGS=$RFC38_ROW_COUNT
   if [ "$A_BINDINGS" -ge 1 ]; then
     log "✓ member-A sees CG-A's plaintext after catchup"
   else
     warn "member-A still does NOT see CG-A's plaintext — sender-key handshake may have failed"
-    log "raw query response: $QUERY_A2"
   fi
 fi
 
 # ===========================================================================
 act "4. ISOLATION CHECK 1: Member of CG-A does NOT see CG-B in local SWM"
 # ===========================================================================
-QUERY_B=$(api_call "$MEMBER_NODE" POST /api/query "$(cat <<EOF
-{ "contextGraphId": "$CG_B",
-  "graphSuffix": "_shared_memory",
-  "sparql": "SELECT ?s ?p ?o WHERE { ?s ?p ?o }" }
-EOF
-)")
-log "member query B (must be empty): $QUERY_B"
-B_BINDINGS=$(printf '%s' "$QUERY_B" | node -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>{try{const j=JSON.parse(d);console.log((j?.result?.bindings||[]).length)}catch{console.log(0)}})')
-if [ "$B_BINDINGS" = "0" ]; then
+rfc38_swm_read "$MEMBER_NODE" "$CG_B" "SELECT ?s ?p ?o WHERE { ?s ?p ?o }" s
+B_BINDINGS=$RFC38_ROW_COUNT
+# If there are ANY bindings here, none may hold the value the curator wrote.
+if grep -q "curator-only-secret-B" <<<"$RFC38_ROWS"; then
+  fail "PRIVACY LEAK: member-A can see CG-B's plaintext secret ($B_BINDINGS bindings)"
+elif [ "$B_BINDINGS" = "0" ]; then
   log "✓ member-A's local SWM view of CG-B is empty (no decryption possible without key)"
 else
-  # If the test sees ANY bindings here, it must NOT be the curator's
-  # secret. Look for the specific value the curator wrote.
-  LEAK=$(printf '%s' "$QUERY_B" | grep -c "curator-only-secret-B" || true)
-  if [ "$LEAK" -gt "0" ]; then
-    fail "PRIVACY LEAK: member-A can see CG-B's plaintext secret ('curator-only-secret-B')"
-  else
-    log "✓ $B_BINDINGS unrelated bindings present (auto-injected metadata, not CG-B's plaintext)"
-  fi
+  log "✓ $B_BINDINGS unrelated bindings present (auto-injected metadata, not CG-B's plaintext)"
 fi
-
-# Sanity: the value "curator-only-secret-B" must NEVER appear anywhere
-# in member-A's CG-B view.
-if grep -q "curator-only-secret-B" <<<"$QUERY_B"; then
-  fail "PRIVACY LEAK: 'curator-only-secret-B' leaked into member-A's view of CG-B"
-fi
-log "✓ string 'curator-only-secret-B' not present in member-A's CG-B view"
 
 # ===========================================================================
 act "5. ISOLATION CHECK 2: Member-A catchup against CG-B is DENIED"
@@ -223,15 +197,7 @@ EOF
 
 CURATOR_LOG_BASE=$(wc -l < "$(node_log "$CURATOR_NODE")" 2>/dev/null | tr -d ' ' || echo 0)
 
-CATCHUP_B=$(api_call "$MEMBER_NODE" POST /api/shared-memory/catchup "$(cat <<EOF
-{ "contextGraphId": "$CG_B", "peerId": "$CURATOR_PEER" }
-EOF
-)")
-log "member-A catchup-of-CG-B response: $CATCHUP_B"
-
-CATCH_B_TOTAL=$(parse_json "$CATCHUP_B" '.totalInsertedTriples')
-[ -z "$CATCH_B_TOTAL" ] || [ "$CATCH_B_TOTAL" = "0" ] || fail "member-A got $CATCH_B_TOTAL CG-B triples — expected 0"
-log "✓ member-A's CG-B catchup inserted 0 triples"
+rfc38_outsider_catchup "$MEMBER_NODE" "$CG_B" "$CURATOR_PEER" member-A
 
 log "Polling curator log for CG-B denial..."
 DENIAL=0
@@ -253,14 +219,8 @@ fi
 # ===========================================================================
 act "6. POSITIVE CONTROL: curator can still decrypt + verify CG-B"
 # ===========================================================================
-QUERY_B_CURATOR=$(api_call "$CURATOR_NODE" POST /api/query "$(cat <<EOF
-{ "contextGraphId": "$CG_B",
-  "graphSuffix": "_shared_memory",
-  "sparql": "SELECT ?o WHERE { <urn:xcg:${STAMP}/B/secret> <http://schema.org/value> ?o }" }
-EOF
-)")
-log "curator query B: $QUERY_B_CURATOR"
-if grep -q "curator-only-secret-B" <<<"$QUERY_B_CURATOR"; then
+rfc38_swm_read "$CURATOR_NODE" "$CG_B" "SELECT ?o WHERE { <urn:xcg:${STAMP}/B/secret> <http://schema.org/value> ?o }" o
+if grep -q "curator-only-secret-B" <<<"$RFC38_ROWS"; then
   log "✓ curator can still decrypt CG-B (positive control)"
 else
   fail "regression: curator cannot decrypt its OWN CG-B"
@@ -274,6 +234,6 @@ log "  CG-A:           $CG_A  (member-A is in allowlist)"
 log "  CG-B:           $CG_B  (member-A NOT in allowlist)"
 log "  Member-A view of CG-A:    ${A_BINDINGS} binding(s) — has key"
 log "  Member-A view of CG-B:    ${B_BINDINGS} binding(s) — no plaintext leak ✓"
-log "  Member-A catchup of CG-B: ${CATCH_B_TOTAL:-0} triples (denied) ✓"
+log "  Member-A catchup of CG-B: 0 triples (denied) ✓"
 log "  Curator view of CG-B:     contains plaintext (positive control) ✓"
 log "================================================================"
