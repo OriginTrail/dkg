@@ -14,6 +14,7 @@ import {
   contextGraphSharedMemoryMetaUri,
   contextGraphSubGraphPrivateUri,
   contextGraphSubGraphUri,
+  contextGraphVerifiableMemoryUri,
   sparqlIri,
 } from '@origintrail-official/dkg-core';
 import type { EpcisQueryParams } from './types.js';
@@ -63,12 +64,29 @@ export function normalizeBizStep(value: string): string {
   return normalizeGs1Vocabulary('BizStep', value);
 }
 
-function extensionLocalNameFilter(predicateVariable: string, localName: string): string {
-  return `FILTER(REPLACE(STR(?${predicateVariable}), "^.*[/#]", "") = "${localName}")`;
+function extensionFieldPattern(field: string): string {
+  return `{ ?event ?${field}Predicate ?${field} .
+      FILTER(REPLACE(STR(?${field}Predicate), "^.*[/#]", "") = "${field}") }`;
 }
 
 function propertyAlternatives(...properties: string[]): string {
   return epcisPropertyIris(...properties).map(sparqlIri).join(' ');
+}
+
+/**
+ * Makes Oxigraph read a block once for all events and join the result. Without
+ * it, the store looks each event up, and for one lookup it goes through the list
+ * of every graph the query may read. With a graph for each asset, that took 32 s
+ * for 20,000 events instead of 0.6 s. No data has this property, so nothing is
+ * taken away. (`MINUS {}` would take everything away on Oxigraph, and a subquery
+ * would join the fields of one graph to the events of another on both stores.)
+ */
+const JOIN_AS_SET = 'MINUS { ?event <urn:dkg:epcis:no-such-property> ?_noValue }';
+/** Up to this many named events are looked up one by one; for more, a field is read as a set. */
+const MAX_EVENTS_LOOKED_UP = 100;
+
+function joinedAsSet(block: string): string {
+  return `${block.slice(0, block.lastIndexOf('}'))}${JOIN_AS_SET} }`;
 }
 
 /** VALUES keeps vocabulary alternatives out of Blazegraph's nested UNION path. */
@@ -94,9 +112,15 @@ function epcisResponseFieldPattern(property: string): string {
 /**
  * Build a composite SPARQL query for EPCIS events.
  *
- * Adapted for v9's flat data graph model:
- * - Data lives in GRAPH <did:dkg:context-graph:{id}>
- * - UAL provenance is resolved via OPTIONAL join to GRAPH <did:dkg:context-graph:{id}/_meta>
+ * - Since 10.0.7 every asset has a graph of its own. Earlier events are in one graph
+ *   for the whole context graph, and a node can hold both. One graph variable reads
+ *   them all, so an event that is in two of these graphs comes back once.
+ * - The query engine limits that variable to the graphs of the context graph and the
+ *   sub-graph in its options. The filter behind the block leaves out the metadata and
+ *   private graphs among those. Only the earlier private graph is read, and there only
+ *   events that the earlier public graph names. Later private captures are not listed.
+ * - The asset address (`ual`) comes from the metadata, by the graph of the asset, or
+ *   by the event for assets from before 10.0.7.
  * - Groups by ?event (the event URI) instead of ?ual (the graph URI)
  *
  * A store reads the fields of every matching event before it applies LIMIT.
@@ -156,6 +180,11 @@ function buildEventQuery(
       : params.subGraphName
         ? contextGraphSubGraphUri(contextGraphId, params.subGraphName)
         : contextGraphDataUri(contextGraphId);
+  const dataGraphStartsWith = (prefix: string) => `STRSTARTS(STR(?dataGraph), "${escapeSparql(prefix)}")`;
+  // Shared memory keeps unfinished writes under its own root too.
+  const isAssetGraph = partition === 'swm'
+    ? `(${dataGraphStartsWith(`${publicGraph}/`)} && !${dataGraphStartsWith(`${publicGraph}/staging/`)})`
+    : dataGraphStartsWith(contextGraphVerifiableMemoryUri(contextGraphId, '', params.subGraphName));
   const metaGraph =
     partition === 'swm'
       ? contextGraphSharedMemoryMetaUri(contextGraphId, params.subGraphName)
@@ -164,17 +193,31 @@ function buildEventQuery(
     ? contextGraphSubGraphPrivateUri(contextGraphId, params.subGraphName)
     : contextGraphPrivateUri(contextGraphId);
 
-  const sharedRequiredPatterns: string[] = [];
+  // Keep this list inside the GRAPH block: outside it, Oxigraph needed 16 s for a
+  // page from 2,000 events.
+  const namedEvents = read.select === 'rows' && read.events ? read.events.map(sparqlIri)
+    : params.eventID ? [`<${escapeSparql(params.eventID)}>`] : undefined;
+  const readAsSets = !namedEvents || namedEvents.length > MAX_EVENTS_LOOKED_UP;
+  const optional = (block: string, asSet = readAsSets) => `OPTIONAL ${asSet ? joinedAsSet(block) : block}`;
+
+  const requiredPatterns: string[] = [];
   const filterClauses: string[] = [];
+  // A field that an event must have. OPTIONAL and a condition on its value give the
+  // same rows as a plain pattern, and Oxigraph then joins the field as a set too: a
+  // page of one step from 5,000 events took 3.8 s with a plain pattern, 0.13 s so.
+  const requireField = (block: string, condition: string, asSet = readAsSets) => {
+    requiredPatterns.push(optional(block, asSet));
+    filterClauses.push(`FILTER(${condition})`);
+  };
   const optionalClauses: string[] = [];
   // Every page is ordered by the event time, so the page query needs it too.
   const orderClauses: string[] = [];
 
   // New captures retain auxiliary RDF classes but declare exactly one EPCIS
   // discriminator. Unmarked historical rows use vocabulary and shape evidence.
-  sharedRequiredPatterns.push(`OPTIONAL { ?event <${EPCIS_DECLARED_EVENT_TYPE}> ?_declaredEventType . }`);
+  requiredPatterns.push(optional(`{ ?event <${EPCIS_DECLARED_EVENT_TYPE}> ?_declaredEventType . }`));
   filterClauses.push('FILTER(!BOUND(?_declaredEventType) || ?_rawEventType = ?_declaredEventType)');
-  sharedRequiredPatterns.push(buildEpcisEventTypeBinding());
+  requiredPatterns.push(buildEpcisEventTypeBinding());
 
   // External classes need both EPCIS timing fields to distinguish events from
   // ordinary RDF. Date filtering also needs eventTime; bind each field once.
@@ -184,8 +227,8 @@ function buildEventQuery(
   ] as const;
   for (const { field, required } of timingFields) {
     const binding = epcisResponseFieldPattern(field);
-    if (required) sharedRequiredPatterns.push(binding);
-    else (field === 'eventTime' ? orderClauses : optionalClauses).push(`OPTIONAL ${binding}`);
+    if (required) requireField(binding, `BOUND(?${field})`);
+    else (field === 'eventTime' ? orderClauses : optionalClauses).push(optional(binding));
   }
 
   // eventID filter — matches the RDF subject (the event's @id / rootEntity)
@@ -207,62 +250,57 @@ function buildEventQuery(
   // the two predicate variables never collide when both are set.
   if (params.epc) {
     const epcValue = escapeSparql(params.epc);
-    sharedRequiredPatterns.push(`{ VALUES ?_epcPred { ${propertyAlternatives('epcList', 'childEPCs')} }
-      ?event ?_epcPred ?_epcValue . FILTER(STR(?_epcValue) = "${epcValue}") }`);
+    requireField(`{ VALUES ?_epcPred { ${propertyAlternatives('epcList', 'childEPCs')} }
+      ?event ?_epcPred ?_epcValue . FILTER(STR(?_epcValue) = "${epcValue}") }`, 'BOUND(?_epcValue)');
   }
 
   // anyEPC — match across all 5 EPC fields (same VALUES approach,
   // own variable name to avoid collision with the epc filter above)
   if (params.anyEPC) {
     const epcValue = escapeSparql(params.anyEPC);
-    sharedRequiredPatterns.push(`{ VALUES ?_anyEpcPred { ${propertyAlternatives('epcList', 'childEPCs', 'parentID', 'inputEPCList', 'outputEPCList')} }
-      ?event ?_anyEpcPred ?_anyEpcValue . FILTER(STR(?_anyEpcValue) = "${epcValue}") }`);
+    requireField(`{ VALUES ?_anyEpcPred { ${propertyAlternatives('epcList', 'childEPCs', 'parentID', 'inputEPCList', 'outputEPCList')} }
+      ?event ?_anyEpcPred ?_anyEpcValue . FILTER(STR(?_anyEpcValue) = "${epcValue}") }`, 'BOUND(?_anyEpcValue)');
   }
-  optionalClauses.push(`OPTIONAL ${epcisPropertyPattern('epcList', '?epc')}`);
+  optionalClauses.push(optional(epcisPropertyPattern('epcList', '?epc')));
 
   // Parent ID filter (AggregationEvent)
   if (params.parentID) {
-    sharedRequiredPatterns.push(epcisResponseFieldPattern('parentID'));
-    filterClauses.push(`FILTER(STR(?parentID) = "${escapeSparql(params.parentID)}")`);
+    requireField(epcisResponseFieldPattern('parentID'), `STR(?parentID) = "${escapeSparql(params.parentID)}"`);
   } else {
-    optionalClauses.push(`OPTIONAL ${epcisResponseFieldPattern('parentID')}`);
+    optionalClauses.push(optional(epcisResponseFieldPattern('parentID')));
   }
 
   // List filters select whole events (EPCIS 2.0 section 8.2.7.1); keep all
   // values in the returned event, including EPCs that did not match.
   // Child EPCs filter (AggregationEvent)
   if (params.childEPC) {
-    sharedRequiredPatterns.push(epcisPropertyPattern('childEPCs', '?_childEPCMatch', 'filter'));
-    filterClauses.push(`FILTER(STR(?_childEPCMatch) = "${escapeSparql(params.childEPC)}")`);
+    requireField(epcisPropertyPattern('childEPCs', '?_childEPCMatch', 'filter'), `STR(?_childEPCMatch) = "${escapeSparql(params.childEPC)}"`);
   }
 
   // Input EPCs filter (TransformationEvent)
   if (params.inputEPC) {
-    sharedRequiredPatterns.push(epcisPropertyPattern('inputEPCList', '?_inputEPCMatch', 'filter'));
-    filterClauses.push(`FILTER(STR(?_inputEPCMatch) = "${escapeSparql(params.inputEPC)}")`);
+    requireField(epcisPropertyPattern('inputEPCList', '?_inputEPCMatch', 'filter'), `STR(?_inputEPCMatch) = "${escapeSparql(params.inputEPC)}"`);
   }
 
   // Output EPCs filter (TransformationEvent)
   if (params.outputEPC) {
-    sharedRequiredPatterns.push(epcisPropertyPattern('outputEPCList', '?_outputEPCMatch', 'filter'));
-    filterClauses.push(`FILTER(STR(?_outputEPCMatch) = "${escapeSparql(params.outputEPC)}")`);
+    requireField(epcisPropertyPattern('outputEPCList', '?_outputEPCMatch', 'filter'), `STR(?_outputEPCMatch) = "${escapeSparql(params.outputEPC)}"`);
   }
 
   // BizStep filter
   if (params.bizStep) {
     const bizStepUri = normalizeBizStep(params.bizStep);
-    sharedRequiredPatterns.push(epcisResponseFieldPattern('bizStep'));
-    filterClauses.push(`FILTER(STR(?bizStep) = "${escapeSparql(bizStepUri)}")`);
+    requireField(epcisResponseFieldPattern('bizStep'), `STR(?bizStep) = "${escapeSparql(bizStepUri)}"`);
   } else {
-    optionalClauses.push(`OPTIONAL ${epcisResponseFieldPattern('bizStep')}`);
+    optionalClauses.push(optional(epcisResponseFieldPattern('bizStep')));
   }
 
   // BizLocation filter — JSON-LD stores bizLocation as a URI node, match with angle brackets.
   // Also bind ?bizLocation so it appears in SELECT results for toEpcisEvent.
   if (params.bizLocation) {
-    sharedRequiredPatterns.push(epcisPropertyPattern('bizLocation', `<${escapeSparql(params.bizLocation)}>`));
+    requireField(epcisPropertyPattern('bizLocation', `<${escapeSparql(params.bizLocation)}>`, 'filter'), 'BOUND(?_epcis_bizLocation_filter)');
   }
-  optionalClauses.push(`OPTIONAL ${epcisResponseFieldPattern('bizLocation')}`);
+  optionalClauses.push(optional(epcisResponseFieldPattern('bizLocation')));
 
   // Time range filters use the eventTime binding established above.
   if (params.from && params.to) {
@@ -277,87 +315,66 @@ function buildEventQuery(
 
   // Action filter — required when filtered, OPTIONAL otherwise
   if (params.action) {
-    sharedRequiredPatterns.push(epcisResponseFieldPattern('action'));
-    filterClauses.push(`FILTER(STR(?action) = "${escapeSparql(params.action)}")`);
+    requireField(epcisResponseFieldPattern('action'), `STR(?action) = "${escapeSparql(params.action)}"`);
   } else {
-    optionalClauses.push(`OPTIONAL ${epcisResponseFieldPattern('action')}`);
+    optionalClauses.push(optional(epcisResponseFieldPattern('action')));
   }
 
   // Disposition filter — required when filtered, OPTIONAL otherwise
   if (params.disposition) {
     const dispUri = normalizeGs1Vocabulary('Disp', params.disposition);
-    sharedRequiredPatterns.push(epcisResponseFieldPattern('disposition'));
-    filterClauses.push(`FILTER(STR(?disposition) = "${escapeSparql(dispUri)}")`);
+    requireField(epcisResponseFieldPattern('disposition'), `STR(?disposition) = "${escapeSparql(dispUri)}"`);
   } else {
-    optionalClauses.push(`OPTIONAL ${epcisResponseFieldPattern('disposition')}`);
+    optionalClauses.push(optional(epcisResponseFieldPattern('disposition')));
   }
 
   // ReadPoint filter — JSON-LD stores readPoint as a URI node, match with angle brackets.
   // Also bind ?readPoint so it appears in SELECT results for toEpcisEvent.
   if (params.readPoint) {
-    sharedRequiredPatterns.push(epcisPropertyPattern('readPoint', `<${escapeSparql(params.readPoint)}>`));
+    requireField(epcisPropertyPattern('readPoint', `<${escapeSparql(params.readPoint)}>`, 'filter'), 'BOUND(?_epcis_readPoint_filter)');
   }
-  optionalClauses.push(`OPTIONAL ${epcisResponseFieldPattern('readPoint')}`);
-  optionalClauses.push(`OPTIONAL ${epcisPropertyPattern('childEPCs', '?childEPCs')}`);
-  optionalClauses.push(`OPTIONAL ${epcisPropertyPattern('inputEPCList', '?inputEPCList')}`);
-  optionalClauses.push(`OPTIONAL ${epcisPropertyPattern('outputEPCList', '?outputEPCList')}`);
+  optionalClauses.push(optional(epcisResponseFieldPattern('readPoint')));
+  optionalClauses.push(optional(epcisPropertyPattern('childEPCs', '?childEPCs')));
+  optionalClauses.push(optional(epcisPropertyPattern('inputEPCList', '?inputEPCList')));
+  optionalClauses.push(optional(epcisPropertyPattern('outputEPCList', '?outputEPCList')));
 
   // Extension identifiers carried as JSON-LD triples. Match by predicate local
   // name so project-specific ontologies stay outside the generic DKG EPCIS API.
+  // Read as a set, such a pattern goes through every triple, so named events are
+  // always looked up.
+  const extensionAsSet = !namedEvents;
+  const configurationIdPattern = extensionFieldPattern('configurationId');
   if (params.configurationId) {
-    sharedRequiredPatterns.push(`?event ?configurationIdPredicate ?configurationId .
-      ${extensionLocalNameFilter('configurationIdPredicate', 'configurationId')}`);
-    filterClauses.push(`FILTER(STR(?configurationId) = "${escapeSparql(params.configurationId)}")`);
+    requireField(configurationIdPattern, `STR(?configurationId) = "${escapeSparql(params.configurationId)}"`, extensionAsSet);
   } else {
-    optionalClauses.push(`OPTIONAL { ?event ?configurationIdPredicate ?configurationId .
-      ${extensionLocalNameFilter('configurationIdPredicate', 'configurationId')} }`);
+    optionalClauses.push(optional(configurationIdPattern, extensionAsSet));
   }
 
+  const shipmentIdPattern = extensionFieldPattern('shipmentId');
   if (params.shipmentId) {
-    sharedRequiredPatterns.push(`?event ?shipmentIdPredicate ?shipmentId .
-      ${extensionLocalNameFilter('shipmentIdPredicate', 'shipmentId')}`);
-    filterClauses.push(`FILTER(STR(?shipmentId) = "${escapeSparql(params.shipmentId)}")`);
+    requireField(shipmentIdPattern, `STR(?shipmentId) = "${escapeSparql(params.shipmentId)}"`, extensionAsSet);
   } else {
-    optionalClauses.push(`OPTIONAL { ?event ?shipmentIdPredicate ?shipmentId .
-      ${extensionLocalNameFilter('shipmentIdPredicate', 'shipmentId')} }`);
+    optionalClauses.push(optional(shipmentIdPattern, extensionAsSet));
   }
 
   // Pagination
   const { limit, offset } = epcisPageBounds(params);
-  const graphBody = (source: 'public' | 'anchored-private') => [
-    ...sharedRequiredPatterns,
-    ...(!eventTypeIri ? [buildEpcisEventDiscoveryPattern({ metaGraph, source, partition })] : []),
+  const typePattern = '?event a ?_rawEventType .';
+  const graphBody = [
+    ...(namedEvents ? [`VALUES ?event { ${namedEvents.join(' ')} }`] : []),
+    namedEvents && readAsSets ? joinedAsSet(`{ ${typePattern} }`) : typePattern,
+    ...requiredPatterns,
+    ...(!eventTypeIri ? [buildEpcisEventDiscoveryPattern({ metaGraph, publicGraph, partition })] : []),
     ...orderClauses,
     ...(read.select === 'rows' ? optionalClauses : []),
-  ].join('\n      ');
-  const publicGraphBody = graphBody('public');
-  // Private SWM payloads are readable before finalization and can contain
-  // legacy standard event roots without a finalized publication metadata
-  // record. The private anchor on the public graph already gates this branch;
-  // require an EPCIS event-time predicate as the additional positive shape
-  // evidence so document and vocabulary resources remain excluded.
-  const privateGraphBody = graphBody('anchored-private');
-  // Keep VALUES inside the GRAPH blocks: outside them, Oxigraph needed 16 s for a
-  // page from 2,000 events.
-  const events = read.select === 'rows' && read.events
-    ? `VALUES ?event { ${read.events.map(sparqlIri).join(' ')} }
-      ` : '';
-  const matches = `{
-    GRAPH <${publicGraph}> {
-      ${events}?event a ?_rawEventType .
-      ${publicGraphBody}
-    }
+  ].join('\n    ');
+  // IF, not ||: Oxigraph evaluates the sides of || in an order of its own, and
+  // EXISTS costs a lookup for every event.
+  const matches = `GRAPH ?dataGraph {
+    ${graphBody}
   }
-  union
-  {
-    GRAPH <${publicGraph}> {
-      ?event dkg:privateDataAnchor "true" .
-    }
-    GRAPH <${privateGraph}> {
-      ${events}?event a ?_rawEventType .
-      ${privateGraphBody}
-    }
-  }
+  FILTER(IF(?dataGraph = <${publicGraph}> || ${isAssetGraph}, true,
+    ?dataGraph = <${privateGraph}> && EXISTS { GRAPH <${publicGraph}> { ?event dkg:privateDataAnchor "true" . } }))
   ${filterClauses.join('\n  ')}`;
   const order = 'DESC(COALESCE(xsd:dateTime(STR(?eventTime)), "0001-01-01T00:00:00Z"^^xsd:dateTime)) ?event';
 
@@ -374,7 +391,7 @@ LIMIT ${offset + limit}`;
   // The fields that tell the rows of one event apart. They also end the order:
   // without them those rows could change places between two pages.
   const rowFields = '?eventType ?eventTime ?eventTimeZoneOffset ?bizStep ?bizLocation ?disposition ?readPoint ?action ?parentID ?configurationId ?shipmentId ?ual';
-  // sparql-scan-allow: R3 -- Exact CG graphs, LIMIT <=1000 and checked OFFSET <=10000 bound each request.
+  // sparql-scan-allow: R3 -- The engine admits only this CG's graphs, LIMIT <=1000 and checked OFFSET <=10000 bound each request.
   return `${PREFIXES}
 SELECT ?event ${rowFields}
   (GROUP_CONCAT(DISTINCT STR(?epc); SEPARATOR=", ") AS ?epcList)
@@ -383,13 +400,15 @@ SELECT ?event ${rowFields}
   (GROUP_CONCAT(DISTINCT STR(?outputEPCList); SEPARATOR=", ") AS ?outputEPCs)
 WHERE {
   ${matches}
+  OPTIONAL { GRAPH <${metaGraph}> { ?_asset dkg:assertionGraph ?dataGraph ; dkg:kaUal ?_assetUal . } }
   OPTIONAL {
     GRAPH <${metaGraph}> {
-      { ?ka dkg:rootEntity ?event . ?ka dkg:partOf ?ual . }
+      { ?ka dkg:rootEntity ?event . ?ka dkg:partOf ?_eventUal . }
       union
-      { ?ual dkg:rootEntity ?event . ?ual dkg:batchId ?ualBid . }
+      { ?_eventUal dkg:rootEntity ?event . ?_eventUal dkg:batchId ?ualBid . }
     }
   }
+  BIND(COALESCE(?_assetUal, ?_eventUal) AS ?ual)
 }
 GROUP BY ?event ${rowFields}
 ORDER BY ${order} ${rowFields}
