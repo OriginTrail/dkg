@@ -196,7 +196,7 @@ describe('requester per-CG priority admission', () => {
     const summary = await (LifecycleSyncMethods.prototype.runLegacyDurableSync as any).call(agent, ctx, 'peer', ['first', 'second']);
     expect(summary.deferredBackpressure).toBe(1);
     // Counted for the `sync_progress` line whoever reported it, once, for the graph that was put off.
-    expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 1, deferredGraphs: { count: 1, atLeast: false } });
+    expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 1, deferredGraphs: 1 });
     expect(lines.filter((line) => line.startsWith('Deferring'))).toEqual(count === 0 ? [] : [
       'Deferring durable sync at CG second due to local backpressure: busy',
     ]);

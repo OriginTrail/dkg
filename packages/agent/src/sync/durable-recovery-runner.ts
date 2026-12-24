@@ -1,4 +1,3 @@
-import { syncProgressUsage } from '@origintrail-official/dkg-core';
 import type { GraphOwnedRecoveryInput } from './requester/graph-owned-recovery.js';
 import { recoveryActionDiagnostics, exactRecoveryActionOutcome, type DurableRecoveryDiagnostics, type ExactRecoveryActionOutcome } from './durable-recovery-action.js';
 import { accountDurableRecoveryAction, type DurableRecoveryAccounting, type MutableDurableRecoveryPeerHealth } from './durable-recovery-peer-health.js';
@@ -31,7 +30,7 @@ import type { DurableMetaContinuation } from './requester/durable-sync.js';
 import { DurableGraphResumePolicy } from './durable-recovery-boundary-seed.js';
 import { DurableRecoveryFetchPolicy, type DurableRecoveryAction } from './durable-recovery-fetch-policy.js';
 import { DurableRecoveryTurns, type DurableRecoveryRetry } from './durable-recovery-turns.js';
-import { UnfinishedRecoveries } from './unfinished-recoveries.js';
+import { syncProgressUsage } from '@origintrail-official/dkg-core';
 
 /**
  * `deferred`: a slice found no free local sync slot. The round ended there, tried
@@ -161,8 +160,6 @@ export class DurableRecoveryRunner {
 
   private readonly resumePolicies = new Map<string, DurableGraphResumePolicy>();
 
-  private readonly unfinished = new UnfinishedRecoveries();
-
   private metaScopeSequence = 0;
 
   private readonly turns: DurableRecoveryTurns;
@@ -195,6 +192,7 @@ export class DurableRecoveryRunner {
     if (this.turns.isDeferred(contextGraphId)) {
       // The graph waits for a sync slot and the runner retries it: answer at once, without a round.
       this.turns.setRetry(contextGraphId, retry);
+      syncProgressUsage.recordDurableDeferral(contextGraphId);
       return Promise.resolve(deferredExecution(input.options));
     }
     return this.coordinator.join({
@@ -248,6 +246,8 @@ export class DurableRecoveryRunner {
     const fetchPolicy = new DurableRecoveryFetchPolicy();
     const confirmation = new HeldAssetsConfirmationRun();
     let slices = 0;
+    /** A slice worked with a peer or failed at it: an end short of the boundary says something about the graph. */
+    let peerAsked = false;
     let lastPeerId: string | undefined;
     let lastDiagnostics = recoveryActionDiagnostics(createIncompleteDurableSyncResult());
     let safeOffset = 0;
@@ -268,6 +268,9 @@ export class DurableRecoveryRunner {
       outcome: DurableRecoveryExecutionOutcome,
     ): DurableRecoveryExecution => {
       owner.settle();
+      if (peerAsked && (outcome === 'no-progress' || outcome === 'incompatible')) {
+        syncProgressUsage.recordRecoveryShort(contextGraphId, true, deps.inRecoveryScope);
+      }
       for (const continuation of metaContinuations.values()) {
         if (continuation.state) {
           deleteSyncPageCheckpoint(deps.checkpointStore, continuation.state.checkpointKey);
@@ -380,13 +383,7 @@ export class DurableRecoveryRunner {
       return rankDurableRecoveryPeers(candidates, canonicalManifestDigest);
     };
 
-    type ActionOutcome = {
-      readonly diagnostics: DurableRecoveryDiagnostics;
-      readonly next: 'terminal' | 'continue' | 'next-peer' | 'deferred';
-      readonly accounting: DurableRecoveryAccounting;
-      /** No slice began, and none was refused a slot or failed: policy keeps the graph out of this sync, or the node stops. */
-      readonly notStarted?: boolean;
-    };
+    type ActionOutcome = { readonly diagnostics: DurableRecoveryDiagnostics; readonly next: 'terminal' | 'continue' | 'next-peer' | 'deferred'; readonly accounting: DurableRecoveryAccounting };
     type RoundStep =
       | { readonly kind: 'missing-assets'; readonly batches: readonly (readonly MissingDurableAsset[])[] }
       | { readonly kind: DurableRecoveryContinuationOutcome };
@@ -445,6 +442,7 @@ export class DurableRecoveryRunner {
       }
       const result = round.result;
       if (round.admission === 'local-admission-deferred') return deferredAction(recoveryActionDiagnostics(result));
+      peerAsked ||= round.admission === 'work-started' || (result.failedPeers ?? 0) > 0;
       const after = deps.checkpointStore.get(checkpointKey);
       resume.recordSlice({ peerId: action.peerId, checkpointKey, after,
         rejection: round.decision.resumeRejection, candidate: seed?.kind === 'candidate' ? seed.boundary : undefined });
@@ -517,8 +515,7 @@ export class DurableRecoveryRunner {
           }
           attemptedWithoutProgress.add(action.peerId);
           if (step.kind === 'incompatible') incompatiblePeers.add(action.peerId);
-          return { diagnostics: recoveryActionDiagnostics(result), next: 'next-peer', accounting: 'failure',
-            notStarted: round.admission === 'not-started' && !result.failedPeers };
+          return { diagnostics: recoveryActionDiagnostics(result), next: 'next-peer', accounting: 'failure' };
       }
     };
 
@@ -542,11 +539,8 @@ export class DurableRecoveryRunner {
       lastPeerId = action.peerId;
       this.turns.sliceStarting(contextGraphId);
       const outcome = await (action.kind === 'exact-batch' ? executeExactAction(action) : executeGraphAction(action));
-      if (outcome.next === 'terminal') this.unfinished.reachedBoundary(contextGraphId);
-      else if (!outcome.notStarted) {
-        const advanced = outcome.accounting === 'partial-progress' || (action.kind === 'exact-batch' && outcome.accounting === 'success');
-        this.unfinished.sliceEnded(contextGraphId, advanced, deps.inRecoveryScope);
-      }
+      if (outcome.next === 'terminal') syncProgressUsage.recordRecoveryReached(contextGraphId);
+      else if (peerAsked) syncProgressUsage.recordRecoveryShort(contextGraphId, false, deps.inRecoveryScope);
       if (outcome.next === 'deferred') {
         // The round ends here: the next peer would meet the same busy slot. The graph waits its turn.
         this.turns.refused(contextGraphId, retry);

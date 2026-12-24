@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import type { OperationContext } from '@origintrail-official/dkg-core';
+import { syncProgressUsage, type OperationContext } from '@origintrail-official/dkg-core';
 import type { ChainAdapter } from '@origintrail-official/dkg-chain';
 import type { ContextGraphSub } from './dkg-agent-types.js';
 import { createAbortError as asSyncFetchAbortError } from './bounded-operation.js';
@@ -216,6 +216,7 @@ export class RecoveryMaterializationOwner {
             },
           });
           const storeFinishedAt = Date.now();
+          if (outcome === 'applied') syncProgressUsage.recordAssetStored(asset.contextGraphId);
           // A held copy gets the same twin housekeeping as one the holdings check found.
           if (outcome === 'applied' || outcome === 'unchanged') await ports.reconcile(authentication.asset, ctx);
           ports.logTiming(ctx, `Recovery store timing: laneWait=${authenticationStartedAt - storeCallStartedAt}ms `

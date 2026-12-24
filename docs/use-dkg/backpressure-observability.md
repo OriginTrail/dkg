@@ -113,30 +113,37 @@ For one investigation, two traces add detail. Start the daemon with `DKG_ASYNC_P
 
 ## Sync progress line
 
-While sync is catching up, the daemon logs one `sync_progress` line every five minutes. Two lines in a row tell you whether the node is getting there or is stuck:
+Every five minutes in which sync has something to report, the daemon logs one `sync_progress` line. Two lines in a row tell you whether the node is catching up or is stuck:
 
 ```text
-sync_progress interval_s=300 graphs_recovering=42 graphs_advanced=18 graphs_reached=6 durable_deferrals=1240 deferred_graphs=37 peer_skips=310 skipped_peers=12 probe_failures=14 probe_failed_peers=12 store_busy_scans=collectionUpdates:2
-sync_progress interval_s=300 graphs_recovering=33 graphs_advanced=21 graphs_reached=9 durable_deferrals=1105 deferred_graphs=30 peer_skips=290 skipped_peers=12 probe_failures=12 probe_failed_peers=12 store_busy_scans=-
+sync_progress interval_s=300 graphs_recovering=12 graphs_reached=31 assets_stored=5210 stored_graphs=36 durable_deferrals=1240 deferred_graphs=37 peer_skips=310 skipped_peers=12 probe_failures=14 probe_failed_peers=12 store_busy_scans=collectionUpdates:2
+sync_progress interval_s=300 graphs_recovering=9 graphs_reached=14 assets_stored=4875 stored_graphs=17 durable_deferrals=1105 deferred_graphs=30 peer_skips=290 skipped_peers=12 probe_failures=12 probe_failed_peers=12 store_busy_scans=-
 ```
 
-This node is catching up: between the two lines nine graphs finished and 21 moved forward. The deferrals only mean that graphs take turns on the sync slots.
+This node is catching up: it stored thousands of Knowledge Assets in both intervals, and graphs are finished. The deferrals only mean that graphs take turns on the sync slots.
 
-A node is stuck when `graphs_recovering` stays above zero while `graphs_advanced` and `graphs_reached` are `0` in both lines. The other fields then say where to look. One transfer may run for up to 11 minutes, so wait for a third line if only one or two large graphs are left. When graphs keep advancing over many lines and none is reached, data arrives but no graph finishes: a graph is very large, or keeps starting over.
+**A node is stuck when `graphs_recovering` is above zero and both `assets_stored` and `graphs_reached` are `0` in two lines in a row.** It then stored nothing it lacked for ten minutes. Before you act, check two things:
+
+- One transfer can run for up to 11 minutes and stores nothing until its data has arrived. With few sync slots, all other graphs wait for it. If the third line has no progress either, the node is stuck.
+- With `durable_deferrals` above zero, the graphs may only be waiting for a sync slot. Look at `sync-global` pressure for the work that holds the slots.
+
+To find out why, look for the warning `Sync for context graph "…" from … failed: …`. It names the graph, the peer and the reason. A graph that every peer refuses to serve to this node stays in `graphs_recovering` for as long as the node is subscribed to it.
+
+One graph can be stuck while others still load. The line then shows progress, and `graphs_recovering` stays above zero after the others are done.
 
 | Field | Meaning |
 | --- | --- |
-| `graphs_recovering` | Graphs whose recovery from peers has started, or waits for a sync slot, and has not reached its end. Read when the line is written. The end is the point where everything the answering peer lists for the graph is verified and stored on this node. |
-| `graphs_advanced` | Graphs that stored missing Knowledge Assets or got further through a peer's data. A graph that then finished in the same interval is also in `graphs_reached`. |
-| `graphs_reached` | Graphs that were recovering and reached the end. Routine checks of complete graphs are not counted. |
-| `durable_deferrals`, `deferred_graphs` | Syncs of Verifiable Memory put off because this node had no free sync slot, and the graphs they were for. Look at `sync-global` pressure. |
-| `peer_skips`, `skipped_peers` | Times recovery went without a peer that had just failed its network identity probe, and the peers. |
+| `graphs_recovering` | Graphs that the node could not complete yet, read when the line is written: the last attempt asked at least one peer and ended early, or a running attempt has stored assets and is not done. A graph is complete when the node holds everything that the answering peer lists for it. |
+| `graphs_reached` | Graphs that became complete after sync had stored something for them. |
+| `assets_stored`, `stored_graphs` | Knowledge Assets that sync stored and the node did not hold in that version, and their graphs. Reading again what the node already holds does not count. |
+| `durable_deferrals`, `deferred_graphs` | Times a sync of Verifiable Memory was put off because no sync slot was free, and the graphs. A waiting graph asks again at least every 75 seconds, and each time counts. Checks of complete graphs wait here too. |
+| `peer_skips`, `skipped_peers` | Times recovery went without a peer that had just failed its network identity probe, and the peers. One attempt can count the same peer several times, once for each of its transfers. |
 | `probe_failures`, `probe_failed_peers` | Identity probes that failed, for recovery or for other work, and the peers. The `Network identity probe for` warnings name the peers and the reason. |
 | `store_busy_scans` | Chain event scans put off because the store was too busy for background work, by poll lane, or `-`. Look at `store` pressure. |
 
-`graphs_recovering` is a current number. All other fields cover the time since the previous line was due, and in the first five minutes also the start of the daemon. Graphs and peers are counted once per interval, up to 1,024 of each; `1024+` means at least that many. The line never names a graph or a peer. Nothing is logged while no graph is recovering and nothing was counted, except one last line with `graphs_recovering=0` when catch-up ends.
+All fields except `graphs_recovering` cover the time since the previous line was due, and in the first five minutes also the start of the daemon. Graphs and peers are counted up to 1,024; `1024+` means that many or more. The line names no graph and no peer. When no graph is recovering and nothing was counted, no line is logged, except one after the last line with graphs recovering.
 
-`graphs_recovering=0` does not prove that every graph is complete. The line does not cover the repair of single Knowledge Assets that the chain lists and this node misses, Shared Working Memory, or graphs for which no peer could be asked yet.
+`graphs_recovering=0` does not prove that every graph is complete. The line does not count graphs that still wait for their first transfer or have it running, graphs for which no peer could be asked, Shared Working Memory, or data that is not kept as one graph per Knowledge Asset, such as the `agents` and `ontology` system graphs.
 
 ## Tuning foreground catch-up
 

@@ -1,7 +1,7 @@
 import { LOCAL_TRUSTED_KA_CONTROLS_GRAPH } from '@origintrail-official/dkg-storage';
 import { replaceLocallyTrustedKnowledgeAssetControlEnvelope } from '@origintrail-official/dkg-publisher';
 import { afterEach, expect, it, vi } from 'vitest';
-import { createOperationContext } from '@origintrail-official/dkg-core';
+import { createOperationContext, syncProgressUsage } from '@origintrail-official/dkg-core';
 import * as contentVerifier from '../src/exact-graph-content-verifier.js';
 import { classifyDurableProgress } from '../src/sync/durable-progress.js';
 import { getSyncCheckpointKey } from '../src/sync/checkpoint/state.js';
@@ -14,8 +14,10 @@ it('verifies unchanged held content once and skips payload reconciliation withou
   const h = await createHeldProductionHarness();
   const verify = vi.spyOn(contentVerifier, 'verifyExactGraphContent');
   const query = vi.spyOn(h.internal.store, 'query');
+  syncProgressUsage.reset();
   const recovered = await h.run();
   expect(recovered.outcome).toBe('terminal');
+  expect(syncProgressUsage.take()).toMatchObject({ graphsRecovering: 0, graphsReached: 0, assetsStored: 0 });
   expect(recovered.result.verifiedHeldAssets).toBe(1);
   expect(verify).toHaveBeenCalledOnce();
   expect(query.mock.calls.some(([, options]) =>
@@ -96,7 +98,9 @@ it('fetches and repairs corrupt preexisting content before readiness', async () 
   await h.internal.store.delete(h.data);
   await h.internal.store.insert([{ ...h.data[0]!, object: '"tampered"' }]);
   h.fetchMissingData();
+  syncProgressUsage.reset();
   const recovered = await h.run();
+  expect(syncProgressUsage.take()).toMatchObject({ graphsRecovering: 0, graphsReached: 1, assetsStored: 1, storedGraphs: 1 });
   expect(h.dataRequests()).toBeGreaterThan(0);
   expect(recovered.result.verifiedHeldAssets ?? 0).toBe(0);
   expect(recovered.outcome).toBe('terminal');

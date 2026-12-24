@@ -127,14 +127,14 @@ describe('durable recovery and a peer whose identity probe backs off (GH#3579)',
     await expect(Promise.all([h.admit('Sync reconciler'), h.admit('Connected catchup peer')])).resolves.toEqual([false, false]);
     expect(h.sendIdentityProbe).toHaveBeenCalledOnce();
     expect(syncProgressUsage.take()).toMatchObject({
-      probeFailures: 1, probeFailedPeers: { count: 1, atLeast: false }, peerSkips: 0, skippedPeers: { count: 0, atLeast: false },
+      probeFailures: 1, probeFailedPeers: 1, peerSkips: 0, skippedPeers: 0,
     });
 
     for (let call = 0; call < 3; call += 1) await expect(h.admit('Sync reconciler')).resolves.toBe(false);
     // A recovery round leaves the peer out before it asks.
     await expect(h.recover()).resolves.toMatchObject({ outcome: 'no-progress' });
     expect(syncProgressUsage.take()).toMatchObject({
-      probeFailures: 0, peerSkips: 4, skippedPeers: { count: 1, atLeast: false }, recovering: { count: 0, atLeast: false },
+      probeFailures: 0, peerSkips: 4, skippedPeers: 1, graphsRecovering: 0,
     });
 
     // An admitted peer is neither.

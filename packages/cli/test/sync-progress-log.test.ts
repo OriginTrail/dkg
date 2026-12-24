@@ -6,23 +6,17 @@ import {
   SYNC_PROGRESS_LOG_INTERVAL_MS,
 } from '../src/daemon/sync-progress-log.js';
 
-const ids = (count: number, atLeast = false) => ({ count, atLeast });
-
 const quiet: SyncProgressSnapshot = {
-  recovering: ids(0), advanced: ids(0), reached: ids(0),
-  durableDeferrals: 0, deferredGraphs: ids(0),
-  peerSkips: 0, skippedPeers: ids(0),
-  probeFailures: 0, probeFailedPeers: ids(0),
-  storeBusyScans: {},
+  graphsRecovering: 0, graphsReached: 0, assetsStored: 0, storedGraphs: 0,
+  durableDeferrals: 0, deferredGraphs: 0, peerSkips: 0, skippedPeers: 0,
+  probeFailures: 0, probeFailedPeers: 0, storeBusyScans: {},
 };
 
 /** A node that restarted and catches up. */
 const catchingUp: SyncProgressSnapshot = {
-  recovering: ids(9), advanced: ids(4), reached: ids(3),
-  durableDeferrals: 1240, deferredGraphs: ids(37),
-  peerSkips: 310, skippedPeers: ids(12),
-  probeFailures: 14, probeFailedPeers: ids(12),
-  storeBusyScans: { vmReconcile: 1, collectionUpdates: 2 },
+  graphsRecovering: 9, graphsReached: 3, assetsStored: 5210, storedGraphs: 4,
+  durableDeferrals: 1240, deferredGraphs: 37, peerSkips: 310, skippedPeers: 12,
+  probeFailures: 14, probeFailedPeers: 12, storeBusyScans: { vmReconcile: 1, collectionUpdates: 2 },
 };
 
 /** Runs the log over the given samples, one per interval; returns the lines so far after each. */
@@ -52,7 +46,7 @@ describe('sync_progress line', () => {
   it('is one logfmt record with every figure, and the poll lanes sorted', () => {
     const line = formatSyncProgressLine(300.2, catchingUp);
     expect(line).toBe(
-      'sync_progress interval_s=300 graphs_recovering=9 graphs_advanced=4 graphs_reached=3 '
+      'sync_progress interval_s=300 graphs_recovering=9 graphs_reached=3 assets_stored=5210 stored_graphs=4 '
       + 'durable_deferrals=1240 deferred_graphs=37 peer_skips=310 skipped_peers=12 '
       + 'probe_failures=14 probe_failed_peers=12 store_busy_scans=collectionUpdates:2,vmReconcile:1',
     );
@@ -61,10 +55,11 @@ describe('sync_progress line', () => {
     for (const token of tokens) expect(token).toMatch(/^[a-z_]+=[^\s="]+$/);
   });
 
-  it('marks a bounded number as a lower bound, and prints - for no busy lane', () => {
-    const line = formatSyncProgressLine(300, { ...quiet, recovering: ids(1024, true), deferredGraphs: ids(1024, true) });
+  it('marks a number of graphs at the bound as 1024 or more, never a number of events, and prints - for no busy lane', () => {
+    const line = formatSyncProgressLine(300, { ...quiet, graphsRecovering: 1024, deferredGraphs: 1023, durableDeferrals: 1024 });
     expect(line).toContain(' graphs_recovering=1024+ ');
-    expect(line).toContain(' deferred_graphs=1024+ ');
+    expect(line).toContain(' deferred_graphs=1023 ');
+    expect(line).toContain(' durable_deferrals=1024 ');
     expect(line).toMatch(/ store_busy_scans=-$/);
   });
 });
@@ -72,8 +67,8 @@ describe('sync_progress line', () => {
 describe('startSyncProgressLog', () => {
   it('is silent while nothing happens, and says once that no graph recovers any more', () => {
     const { lines, tick, taken } = logOver([
-      quiet, catchingUp, { ...quiet, recovering: ids(2) }, quiet, quiet,
-      { ...quiet, probeFailures: 1, probeFailedPeers: ids(1) }, quiet,
+      quiet, catchingUp, { ...quiet, graphsRecovering: 2 }, quiet, quiet,
+      { ...quiet, probeFailures: 1, probeFailedPeers: 1 }, quiet,
     ]);
     expect(lines).toEqual([]);
     tick();
@@ -85,7 +80,7 @@ describe('startSyncProgressLog', () => {
     // Graphs that recover without any event in the interval are what a stuck node looks like.
     tick();
     expect(lines).toHaveLength(2);
-    expect(lines[1]).toContain('interval_s=300 graphs_recovering=2 graphs_advanced=0 graphs_reached=0 ');
+    expect(lines[1]).toContain('interval_s=300 graphs_recovering=2 graphs_reached=0 assets_stored=0 ');
     // Catch-up ended: one closing line, then silence.
     tick();
     expect(lines).toHaveLength(3);
@@ -145,9 +140,9 @@ describe('startSyncProgressLog', () => {
     expect(info).toHaveBeenCalledTimes(1);
     const [ctx, line] = info.mock.calls[0]!;
     expect(ctx).toMatchObject({ operationName: 'system' });
-    expect(line).toBe('sync_progress interval_s=300 graphs_recovering=0 graphs_advanced=0 graphs_reached=0 '
+    expect(line).toBe('sync_progress interval_s=300 graphs_recovering=0 graphs_reached=0 assets_stored=0 stored_graphs=0 '
       + 'durable_deferrals=2 deferred_graphs=1 peer_skips=1 skipped_peers=1 probe_failures=0 probe_failed_peers=0 store_busy_scans=-');
-    // Numbers only: no graph and no peer is named.
+    // Neither a graph nor a peer is named.
     expect(line).not.toMatch(/graph-1|peer-1/);
   });
 });

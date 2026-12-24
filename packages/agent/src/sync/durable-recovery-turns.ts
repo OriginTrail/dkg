@@ -28,6 +28,8 @@
  * holds the slot, and the owner's callers are not kept waiting for it.
  */
 
+import { syncProgressUsage } from '@origintrail-official/dkg-core';
+
 /** First retry delay of a graph whose recovery found no free sync slot. */
 export const DURABLE_RECOVERY_RETRY_BASE_MS = 1_000;
 
@@ -214,8 +216,10 @@ export class DurableRecoveryTurns {
       if (waiter?.state !== 'deferred') return;
       // A turn handed over is not raced for: ask again after the same delay.
       if (this.handingOver.size > 0) waiter.timer = this.retryTimer(contextGraphId, refusals);
-      else if (!waiter.retry.admissible()) this.defer(contextGraphId, refusals + 1, waiter.retry);
-      else this.wake(contextGraphId, waiter, { retried: true });
+      else if (!waiter.retry.admissible()) {
+        syncProgressUsage.recordDurableDeferral(contextGraphId);
+        this.defer(contextGraphId, refusals + 1, waiter.retry);
+      } else this.wake(contextGraphId, waiter, { retried: true });
     }, durableRecoveryRetryDelayMs(refusals, this.clock.random));
   }
 

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createOperationContext } from '@origintrail-official/dkg-core';
+import { createOperationContext, syncProgressUsage } from '@origintrail-official/dkg-core';
 import { OxigraphStore, type Quad, type QueryOptions, type TripleStore } from '@origintrail-official/dkg-storage';
 import { RecoveryMaterializationOwner, type RecoveryMaterializationPorts } from '../src/durable-recovery-materialization.js';
 import type { DurableRecoveryAuthority } from '../src/durable-recovery-authority.js';
@@ -233,6 +233,7 @@ describe('counting an unchanged recovery write', () => {
     } as unknown as DurableRecoveryAuthority;
     const materialize = vi.spyOn(materialization, 'materializeVerifiedGraphScopedAsset')
       .mockImplementation(async () => 'unchanged');
+    syncProgressUsage.reset();
     const scope = new RecoveryMaterializationOwner(ports).forOperation({
       ctx: createOperationContext('sync'), contextGraphId, authority,
     });
@@ -243,5 +244,13 @@ describe('counting an unchanged recovery write', () => {
     expect(materialize.mock.calls[0]![0]).toMatchObject({ keepHeldCopy: true });
     expect(reconcile).toHaveBeenCalledWith(recovered, expect.anything());
     expect(timings.at(-1)).toMatch(/outcome=unchanged$/);
+
+    // The daemon's `sync_progress` line counts only a copy that was written.
+    expect(syncProgressUsage.take()).toMatchObject({ assetsStored: 0, storedGraphs: 0 });
+    for (const outcome of ['stale', 'quarantined', 'applied'] as const) {
+      materialize.mockImplementation(async () => outcome);
+      await scope.storeGraphScopedAsset({ asset: recovered, authenticationDeadline: Date.now() + 2_000 });
+      expect(syncProgressUsage.take().assetsStored).toBe(outcome === 'applied' ? 1 : 0);
+    }
   });
 });

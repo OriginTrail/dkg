@@ -39,7 +39,7 @@ it.each([
   const outcome = await runGraphOwnedDurableRecovery(input);
   expect(outcome).toMatchObject({ decision: { strategy: 'not-started' }, admission: 'local-admission-deferred', result: { deferredBackpressure: 1 } });
   expect(input.host.log.info).toHaveBeenCalledTimes(lines);
-  expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 1, deferredGraphs: { count: 1, atLeast: false } });
+  expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 1, deferredGraphs: 1 });
 });
 it.each(['cancelled', 'deferred'] as const)('reports not-started explicitly for %s admission', async state => {
   const physical = vi.spyOn(graph, 'runAdmittedGraphOwnedDurableGraph');
