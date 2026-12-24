@@ -1240,7 +1240,7 @@ describe('GraphSetIndexStore', () => {
     }
   });
 
-  it('restarts an in-flight refresh when a local write lands during the scan', async () => {
+  it('keeps an in-flight refresh, with the written graph in it, when a local write lands during the scan', async () => {
     const inner = new OxigraphStore();
     await inner.insert([q('did:dkg:context-graph:before')]);
     const counting = new CountingStore(inner);
@@ -1259,7 +1259,7 @@ describe('GraphSetIndexStore', () => {
     await expect(listed).resolves.toEqual(
       expect.arrayContaining(['did:dkg:context-graph:before', 'did:dkg:context-graph:after']),
     );
-    expect(counting.listGraphsCalls).toBe(2);
+    expect(counting.listGraphsCalls).toBe(1);
   });
 
   it('restarts an in-flight refresh when a deferred SPARQL mutation lands during the scan', async () => {
