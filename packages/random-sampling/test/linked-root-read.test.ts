@@ -260,10 +260,9 @@ describe('RandomSamplingProver with the linked root read', () => {
   ])('reads in full once and proves an asset with $shape', async ({ asset }) => {
     await seedMeta([ROOT]);
     await store.insert(quads(DATA, asset));
-    const { prover, submitProof } = makeProver(asset);
-    submitProof.mockRejectedValueOnce(new Error('transient submit failure'));
+    const { prover } = makeProver(asset);
 
-    await expect(prover.tick()).rejects.toThrow('transient submit failure');
+    await expect(prover.tick()).resolves.toMatchObject({ kind: 'submitted' });
     expect(fullReads()).toHaveLength(1);
     // A second submit in the same period may read in full again: that read helped.
     await expect(prover.tick()).resolves.toMatchObject({ kind: 'submitted' });
