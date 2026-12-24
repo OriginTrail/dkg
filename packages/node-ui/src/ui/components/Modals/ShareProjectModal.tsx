@@ -1,13 +1,17 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
-  authHeaders, removeParticipant, listParticipants,
+  authHeaders, HttpError, removeParticipant, listParticipants,
   fetchAgents, listJoinRequests, approveJoinRequest, rejectJoinRequest,
   type PendingJoinRequest,
 } from '../../api.js';
 import { useModalDismiss } from './useModalDismiss.js';
 import { Count } from '../ds/Badge.js';
 import { Button } from '../ds/Button.js';
+import { ErrorNote } from '../ds/ErrorNote.js';
+import { Loading } from '../ds/Loading.js';
 import { X } from 'lucide-react';
+import { normalizeAccessPolicy } from '../../lib/contextGraphSidebar.js';
+import { couldNot } from '../../lib/error-copy.js';
 import { formatDateTime, truncateAddress } from '../../lib/format.js';
 
 interface NetworkAgent {
@@ -23,6 +27,45 @@ interface ShareProjectModalProps {
   onClose: () => void;
   contextGraphId: string;
   contextGraphName: string;
+  /** As in the context graph list; undefined while it isn't known. */
+  accessPolicy: string | undefined;
+}
+
+type ListLoad = { status: 'loading' | 'ok' } | { status: 'error'; message: string; canRetry: boolean };
+
+/** A list in the dialog, and whether it is loaded: until then, having no items doesn't mean it is empty. */
+function useDialogList<T>(what: string, read: () => Promise<T[]>) {
+  const [items, setItems] = useState<T[]>([]);
+  const [load, setLoad] = useState<ListLoad>({ status: 'loading' });
+  // Only the latest load counts: a slow older answer may be for another context graph.
+  const latestRef = useRef(0);
+  const reload = () => {
+    const id = ++latestRef.current;
+    setItems([]);
+    setLoad({ status: 'loading' });
+    read().then((loaded) => {
+      if (id !== latestRef.current) return;
+      setItems(loaded);
+      setLoad({ status: 'ok' });
+    }).catch((err: unknown) => {
+      if (id !== latestRef.current) return;
+      // Someone who may not see the list gets the same answer again, so no Retry.
+      const canRetry = !(err instanceof HttpError && err.status === 403);
+      setLoad({ status: 'error', message: couldNot(`load ${what}`, err), canRetry });
+    });
+  };
+  return { items, setItems, load, reload };
+}
+
+/** What stands in for a list that is still loading or didn't load. */
+function ListLoadNote({ load, label, className, onRetry }: {
+  load: ListLoad;
+  label: string;
+  className: string;
+  onRetry: () => void;
+}) {
+  if (load.status === 'error') return <ErrorNote onRetry={load.canRetry ? onRetry : undefined}>{load.message}</ErrorNote>;
+  return load.status === 'loading' ? <div className={className}><Loading label={label} /></div> : null;
 }
 
 /**
@@ -101,7 +144,7 @@ export function isMultiaddrRemotelyDialable(addr: string): boolean {
   return false;
 }
 
-export function ShareProjectModal({ open, onClose, contextGraphId, contextGraphName }: ShareProjectModalProps) {
+export function ShareProjectModal({ open, onClose, contextGraphId, contextGraphName, accessPolicy }: ShareProjectModalProps) {
   const [copied, setCopied] = useState<string | null>(null);
   // V10 invites carry the curator's libp2p peer id, not a hand-picked
   // multiaddr. The joiner's daemon resolves the peer's current addresses
@@ -110,7 +153,11 @@ export function ShareProjectModal({ open, onClose, contextGraphId, contextGraphN
   // moves. The previous multiaddr-in-invite design broke whenever the
   // chosen relay rotated under the curator.
   const [peerId, setPeerId] = useState<string | null>(null);
-  const [allowedAgents, setAllowedAgents] = useState<string[]>([]);
+  const {
+    items: allowedAgents, setItems: setAllowedAgents, load: agentsLoad, reload: loadAllowedAgents,
+  } = useDialogList('the allowed agents', () => listParticipants(contextGraphId).then((data) => data.allowedAgents));
+  // Shown under the list of allowed agents, beside the button that failed.
+  const [removeError, setRemoveError] = useState<string | null>(null);
   // Surfaced only for join-request approve/reject errors. The previous
   // address-paste add-path that also wrote here was removed; the only
   // way to add an agent now is to share the text invite and approve
@@ -126,12 +173,16 @@ export function ShareProjectModal({ open, onClose, contextGraphId, contextGraphN
   // actionable as an invite path. Inviting now goes through the text
   // invite + signed join request flow exclusively.
   const [networkAgents, setNetworkAgents] = useState<NetworkAgent[]>([]);
-  const [pendingRequests, setPendingRequests] = useState<PendingJoinRequest[]>([]);
+  const {
+    items: pendingRequests, setItems: setPendingRequests, load: requestsLoad, reload: loadJoinRequests,
+  } = useDialogList<PendingJoinRequest>('the join requests', () => listJoinRequests(contextGraphId).then((data) => data.requests));
   const [processingRequest, setProcessingRequest] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'allowlist' | 'requests'>('allowlist');
 
   useEffect(() => {
     if (!open) return;
+    setRemoveError(null);
+    setAgentError(null);
     fetch('/api/status', { headers: authHeaders() })
       .then(r => r.json())
       .then((data: any) => {
@@ -141,9 +192,7 @@ export function ShareProjectModal({ open, onClose, contextGraphId, contextGraphN
       })
       .catch(() => {});
 
-    listParticipants(contextGraphId)
-      .then((data) => setAllowedAgents(data.allowedAgents))
-      .catch(() => setAllowedAgents([]));
+    loadAllowedAgents();
 
     fetchAgents()
       .then((data: any) => {
@@ -154,15 +203,15 @@ export function ShareProjectModal({ open, onClose, contextGraphId, contextGraphN
       })
       .catch(() => setNetworkAgents([]));
 
-    listJoinRequests(contextGraphId)
-      .then((data) => setPendingRequests(data.requests))
-      .catch(() => setPendingRequests([]));
+    loadJoinRequests();
   }, [open, contextGraphId]);
 
   // Esc-to-close + Tab focus-trap + focus-restore, same as Create/Join.
   const { dialogRef, onBackdropClick } = useModalDismiss(open, onClose);
 
   if (!open) return null;
+
+  const access = normalizeAccessPolicy(accessPolicy);
 
   // Always emit `<cgId>\n<peerId>` once peer-id is loaded. The earlier
   // `inviteReady` gate (which required at least one publicly-dialable
@@ -186,22 +235,25 @@ export function ShareProjectModal({ open, onClose, contextGraphId, contextGraphN
   };
 
   const handleRemoveAgent = async (addr: string) => {
+    setRemoveError(null);
     try {
       await removeParticipant(contextGraphId, addr);
       setAllowedAgents((prev) => prev.filter((a) => a !== addr));
-    } catch {
-      // silently fail
+    } catch (err) {
+      setRemoveError(couldNot(`remove ${truncateAddress(addr)}`, err));
     }
   };
 
   const handleApprove = async (agentAddress: string) => {
     setProcessingRequest(agentAddress);
+    setAgentError(null);
     try {
       await approveJoinRequest(contextGraphId, agentAddress);
       setPendingRequests((prev) => prev.filter((r) => r.agentAddress !== agentAddress));
-      setAllowedAgents((prev) => [...new Set([...prev, agentAddress])]);
-    } catch (err: any) {
-      setAgentError(err?.message || 'Failed to approve');
+      // Read the list again: adding to one that didn't load would show this agent as the only one.
+      loadAllowedAgents();
+    } catch (err) {
+      setAgentError(couldNot(`approve ${truncateAddress(agentAddress)}`, err));
     } finally {
       setProcessingRequest(null);
     }
@@ -209,11 +261,12 @@ export function ShareProjectModal({ open, onClose, contextGraphId, contextGraphN
 
   const handleReject = async (agentAddress: string) => {
     setProcessingRequest(agentAddress);
+    setAgentError(null);
     try {
       await rejectJoinRequest(contextGraphId, agentAddress);
       setPendingRequests((prev) => prev.filter((r) => r.agentAddress !== agentAddress));
-    } catch (err: any) {
-      setAgentError(err?.message || 'Failed to reject');
+    } catch (err) {
+      setAgentError(couldNot(`reject ${truncateAddress(agentAddress)}`, err));
     } finally {
       setProcessingRequest(null);
     }
@@ -285,7 +338,8 @@ export function ShareProjectModal({ open, onClose, contextGraphId, contextGraphN
               <div className="v10-form-group">
                 <label className="v10-form-label">Allowed agents</label>
                 <div className="v10-share-hint">
-                  Only agents on this list can read and write to the context graph. To add someone, share the invite code below — they'll send a signed join request you can approve in the <strong>Join requests</strong> tab.
+                  {access === 'private' && 'Agents on this list can read and write to the context graph. '}
+                  To add someone, share the invite code below — they'll send a signed join request you can approve in the <strong>Join requests</strong> tab.
                 </div>
 
                 {allowedAgents.length > 0 && (
@@ -313,10 +367,18 @@ export function ShareProjectModal({ open, onClose, contextGraphId, contextGraphN
                   </div>
                 )}
 
-                {allowedAgents.length === 0 && (
+                <ListLoadNote load={agentsLoad} label="Loading allowed agents…" className="v10-share-empty-row" onRetry={loadAllowedAgents} />
+
+                {agentsLoad.status === 'ok' && allowedAgents.length === 0 && (
                   <div className="v10-share-empty-row">
-                    No agents on this list yet: the context graph is open to anyone who subscribes.
+                    {access === 'public'
+                      ? 'No agents on this list yet: the context graph is open to anyone who subscribes.'
+                      : 'No agents on this list yet.'}
                   </div>
+                )}
+
+                {removeError && (
+                  <div className="v10-share-error" role="alert">{removeError}</div>
                 )}
               </div>
 
@@ -353,7 +415,9 @@ export function ShareProjectModal({ open, onClose, contextGraphId, contextGraphN
                 Agents who submitted a signed request to join this context graph. Approve to add them to the allowlist.
               </div>
 
-              {pendingRequests.length === 0 && (
+              <ListLoadNote load={requestsLoad} label="Loading join requests…" className="v10-share-none" onRetry={loadJoinRequests} />
+
+              {requestsLoad.status === 'ok' && pendingRequests.length === 0 && (
                 <div className="v10-share-none">
                   No pending join requests.
                 </div>
@@ -390,7 +454,7 @@ export function ShareProjectModal({ open, onClose, contextGraphId, contextGraphN
               ))}
 
               {agentError && (
-                <div className="v10-share-error">{agentError}</div>
+                <div className="v10-share-error" role="alert">{agentError}</div>
               )}
             </div>
           )}

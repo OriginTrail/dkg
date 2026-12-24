@@ -871,6 +871,50 @@ describe('Context Graph IA and Overview', () => {
     await act(async () => root.unmount());
   });
 
+  it.each([
+    ['Approve', 'approve', apiMock.approveJoinRequest],
+    ['Reject join request', 'reject', apiMock.rejectJoinRequest],
+  ] as const)('PendingJoinRequestsSection keeps the request when "%s" is refused and says why', async (name, verb, call) => {
+    const bob = '0xabc1230000000000000000000000000000000123';
+    apiMock.listJoinRequests.mockResolvedValue({ requests: [{ agentAddress: bob, status: 'pending', name: 'Pending Bob' }] } as any);
+    const onParticipantsChanged = vi.fn();
+    const { container, root } = await render(
+      React.createElement(PendingJoinRequestsSection, {
+        contextGraphId: 'cg-join',
+        curatorStatus: 'curator' as const,
+        onParticipantsChanged,
+      }),
+    );
+    const click = async () => {
+      const button = [...container.querySelectorAll('button')]
+        .find(node => (node.getAttribute('aria-label') ?? node.textContent?.trim()) === name);
+      await act(async () => { button!.click(); });
+    };
+    const alerts = () => [...container.querySelectorAll('[role="alert"]')].map(node => node.textContent);
+    expect(alerts()).toEqual([]);
+
+    call.mockRejectedValueOnce(new apiMock.HttpError(400, `No pending join request found from ${bob}`));
+    await click();
+    expect(alerts()).toEqual([`Couldn’t ${verb} 0xabc1…0123: no pending join request found from ${bob}.`]);
+    expect(container.textContent).toContain('Pending Bob');
+    expect(onParticipantsChanged).not.toHaveBeenCalled();
+
+    // The reason stays when an event reads the list again without the request.
+    apiMock.listJoinRequests.mockResolvedValueOnce({ requests: [] });
+    await act(async () => { nodeEventsMock.emit({ type: 'join_request', data: { contextGraphId: 'cg-join' } }); });
+    expect(container.textContent).toContain('No pending join requests.');
+    expect(alerts()).toHaveLength(1);
+    await act(async () => { nodeEventsMock.emit({ type: 'join_request', data: { contextGraphId: 'cg-join' } }); });
+
+    call.mockResolvedValueOnce({ ok: true });
+    await click();
+    expect(alerts()).toEqual([]);
+    expect(container.textContent).toContain('No pending join requests.');
+    expect(onParticipantsChanged).toHaveBeenCalledTimes(1);
+
+    await act(async () => root.unmount());
+  });
+
   it('Overview role badge reads "Curator" when only agentAddress matches cg.curator (Codex issue P — shared predicate with curatorStatusForOverview)', async () => {
     const address = '0xcafe000000000000000000000000000000000a0e';
     const { container, root } = await render(

@@ -13,6 +13,8 @@ import { Count } from '../../../components/ds/Badge.js';
 import { Check, Diamond, X } from 'lucide-react';
 import { RANK_ICON } from './rank-icon.js';
 import { Loading } from '../../../components/ds/Loading.js';
+import { Note } from '../../../components/ds/Note.js';
+import { couldNot } from '../../../lib/error-copy.js';
 import { formatNumber, truncateAddress } from '../../../lib/format.js';
 
 // ─── Project Header Strip ────────────────────────────────────
@@ -573,6 +575,7 @@ export function PendingJoinRequestsSection({
   const [requests, setRequests] = useState<PendingJoinRequest[]>([]);
   const [processing, setProcessing] = useState<string | null>(null);
   const [status, setStatus] = useState<'idle' | 'loading' | 'error'>('loading');
+  const [actionError, setActionError] = useState<string | null>(null);
   // Mirror `cancelled` across the effect via a ref so the
   // event-driven refetch path can share it with the mount-effect
   // path without re-creating the closure on every render.
@@ -654,20 +657,26 @@ export function PendingJoinRequestsSection({
 
   const handleApprove = async (addr: string) => {
     setProcessing(addr);
+    setActionError(null);
     try {
       await approveJoinRequest(contextGraphId, addr);
       setRequests(prev => prev.filter(r => r.agentAddress !== addr));
       onParticipantsChanged?.();
-    } catch { /* noop */ } finally { setProcessing(null); }
+    } catch (err) {
+      setActionError(couldNot(`approve ${truncateAddress(addr)}`, err));
+    } finally { setProcessing(null); }
   };
 
   const handleReject = async (addr: string) => {
     setProcessing(addr);
+    setActionError(null);
     try {
       await rejectJoinRequest(contextGraphId, addr);
       setRequests(prev => prev.filter(r => r.agentAddress !== addr));
       onParticipantsChanged?.();
-    } catch { /* noop */ } finally { setProcessing(null); }
+    } catch (err) {
+      setActionError(couldNot(`reject ${truncateAddress(addr)}`, err));
+    } finally { setProcessing(null); }
   };
 
   return (
@@ -709,6 +718,7 @@ export function PendingJoinRequestsSection({
                   </div>
                 ))}
               </div>}
+      {actionError && <Note tone="danger" stack role="alert" className="v10-inset-note">{actionError}</Note>}
     </section>
   );
 }
