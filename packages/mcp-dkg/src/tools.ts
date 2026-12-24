@@ -34,6 +34,7 @@ import {
 import { EXISTING_CONTEXT_GRAPH_ID_DESCRIPTION } from './tools/context-graph-description.js';
 import { concreteContextGraphId, listContextGraphsForScope } from './tools/context-graph-scope.js';
 import { resolveWorkingMemoryAgentAddress, normalizeRequestedAgentAddress } from './tools/working-memory-identity.js';
+import { readEntityScopes } from './tools/entity-scope-reads.js';
 import { contextGraphDisplayName } from './project-row.js';
 
 type ToolResult = {
@@ -338,12 +339,11 @@ export function registerReadTools(
         const agentAddress = scopes.some((scope) => 'view' in scope && scope.view === 'working-memory')
           ? await resolveWorkingMemoryAgentAddress(client)
           : undefined;
-        // NOTE: no explicit `GRAPH ?g { … }` wrapper here — the query
-        // engine injects one that scopes to the requested CG. Adding our
-        // own skips that scoping and lets results bleed across other
-        // context graphs on the same node. See `wrapWithGraph` in
-        // `@origintrail-official/dkg-query/dkg-query-engine.ts`.
-        const resultPairs = await Promise.all(scopes.map((scope) => Promise.all([
+        // NOTE: no explicit `GRAPH ?g { … }` wrapper here — the query engine
+        // injects one that scopes to the requested CG. Adding our own skips that
+        // scoping and lets results bleed across other context graphs on the same
+        // node. See `wrapWithGraph` in `packages/query/src/dkg-query-engine.ts`.
+        const { results: resultPairs, note } = await readEntityScopes(scopes, (scope) => Promise.all([
             client.query({
               sparql: `${PREFIXES}
 SELECT DISTINCT ?p ?o WHERE { <${uri}> ?p ?o }`,
@@ -360,7 +360,7 @@ SELECT DISTINCT ?s ?p WHERE { ?s ?p <${uri}> } LIMIT 50`,
               ...scope,
               ...('view' in scope && scope.view === 'working-memory' ? { agentAddress } : {}),
             }),
-          ])));
+          ]));
         const dedupeBindings = <T>(bindings: T[]): T[] =>
           [...new Map(bindings.map((binding) => [JSON.stringify(binding), binding])).values()];
         const out = dedupeBindings(resultPairs.flatMap(([outgoing]) => outgoing.bindings ?? []));
@@ -374,7 +374,7 @@ SELECT DISTINCT ?s ?p WHERE { ?s ?p <${uri}> } LIMIT 50`,
               : subGraphName && includeSharedMemory === false
                 ? 'working-memory'
                 : 'working-memory∪swm';
-          return ok(`No triples found for <${uri}> in '${pid}' (view=${scopeLabel}).`);
+          return ok(`No triples found for <${uri}> in '${pid}' (view=${scopeLabel}).${note}`);
         }
         const parts: string[] = [`# ${prettyTerm(uri)}`, `<${uri}>`, ''];
         if (out.length) {
@@ -396,7 +396,7 @@ SELECT DISTINCT ?s ?p WHERE { ?s ?p <${uri}> } LIMIT 50`,
               .join('\n'),
           );
         }
-        return ok(parts.join('\n'));
+        return ok(parts.join('\n') + note);
       } catch (e) {
         return err(`Failed to describe entity: ${formatError(e)}`);
       }
