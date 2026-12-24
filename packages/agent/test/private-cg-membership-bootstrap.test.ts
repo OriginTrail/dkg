@@ -757,6 +757,62 @@ describe('private CG membership bootstrap recovery', () => {
     expect(await agent.getJoinRequestStatus(contextGraphId, author)).toBe('pending');
   });
 
+  it('tells a refusal by the peer asked from a peer that was not reached (#1685)', async () => {
+    ({ agent } = await createAgent('JoinRefusalReason'));
+    const contextGraphId = 'join-refusal-reason';
+    const curatorPeerId = '12D3KooWJoinRefusalCurator';
+    const peerTag = curatorPeerId.slice(-8);
+    const delegation = await agent.signJoinRequest(contextGraphId, agent.getDefaultAgentAddress()!);
+    const send = vi.fn();
+    (agent as any).messenger.sendReliable = send;
+    const forward = () => agent!.forwardJoinRequest(contextGraphId, delegation, 'requester', curatorPeerId);
+    const refuseWith = (body: Record<string, unknown>) => send.mockResolvedValueOnce({
+      delivered: true,
+      response: encoder.encode(JSON.stringify({ ok: false, ...body })),
+    });
+
+    // The answer of the real handler for a graph it does not know.
+    send.mockImplementationOnce(async (_peer: string, _protocol: string, payload: Uint8Array) => ({
+      delivered: true,
+      response: await joinRequestHandler(agent!)(payload, agent!.peerId),
+    }));
+    await expect(forward()).resolves.toEqual({
+      delivered: 0,
+      errors: [`${peerTag}: unknown CG`],
+      refusal: 'unknown CG',
+    });
+
+    // The reason is another node's text: one line, without control characters, at most 512 long.
+    refuseWith({ error: `peer\nrate \u001b[31mlimit\u009b ${'x'.repeat(5_000)}` });
+    const warn = vi.spyOn((agent as any).log, 'warn');
+    const noisy = await forward();
+    expect(noisy.refusal).toMatch(/^peer rate \[31mlimit x+…$/);
+    expect(noisy.refusal!.length).toBe(512);
+    expect(noisy.errors).toEqual([`${peerTag}: ${noisy.refusal}`]);
+    expect(warn.mock.calls.map(([, message]) => message)).toContain(
+      `Targeted join-request to curator ${peerTag} returned non-ok: ${noisy.refusal}`,
+    );
+    warn.mockRestore();
+
+    refuseWith({ error: { nested: true } });
+    expect(typeof (await forward()).refusal).toBe('string');
+    refuseWith({});
+    await expect(forward()).resolves.toEqual({
+      delivered: 0,
+      errors: [`${peerTag}: no reason given`],
+      refusal: 'no reason given',
+    });
+
+    // Not reached, or queued for later: nobody refused anything.
+    send.mockRejectedValueOnce(new Error('no route to peer'));
+    await expect(forward()).resolves.toEqual({
+      delivered: 0,
+      errors: [`${peerTag}: dial failed (no route to peer)`],
+    });
+    send.mockResolvedValueOnce({ delivered: false, error: 'queued for retry' });
+    await expect(forward()).resolves.toEqual({ delivered: 0, queued: true, errors: [] });
+  });
+
   it('keeps requester decisions local, preserves queued generations, and drops stale decisions', async () => {
     ({ agent } = await createAgent('PrivateBootstrapGenerationBoundDecision'));
     const contextGraphId = 'private-bootstrap-generation-bound-decision';
