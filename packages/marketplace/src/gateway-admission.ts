@@ -21,7 +21,8 @@
  * no other key's way. A call whose seller went out, or quoted something else,
  * while it waited starts again with another, as long as the ledger does not have
  * it (`Router.placesAt`). So none is refused for what it lacked at a price that
- * no longer holds.
+ * no longer holds. One that had to `MOST_ROUTES` times is asked to try again
+ * later, as it keeps a place of the gateway's all the while.
  *
  * Nothing waits for a call at an earlier step than its own, so no two calls
  * wait for each other: each waits for calls further on, and those sent end
@@ -52,6 +53,8 @@ import type { Route, Router } from './router.js';
 import { amount } from './views.js';
 import { PEER_LIMITS, encodeMessage, requestToWire } from './wire.js';
 
+/** How many routes a call is given, one after the other, as each no longer holds when its turn comes. */
+const MOST_ROUTES = 10;
 /** How long a request may wait for its seller. */
 const REQUEST_LIFETIME_SECONDS = 600;
 /**
@@ -131,7 +134,7 @@ export class Admission {
    */
   run<Output>(c: BudgetCall<Output>, send: (call: AdmittedCall) => Promise<PaidAnswer<Output>>): Promise<PaidAnswer<Output>> {
     return this.deps.turns.forBudget(budgetOf(c), c, async () => {
-      for (;;) {
+      for (let routes = 0; routes < MOST_ROUTES; routes++) {
         // Its client left while it waited: nothing is done for it.
         if (c.signal?.aborted) throw new CallerGone();
         const picked = await this.deps.router.pickFor(c.serviceId, c.times.epoch, c.budget.maxPricePerUnit, c.shape.needs);
@@ -143,6 +146,7 @@ export class Admission {
         const answer = await this.onRoute(c, picked.route, send);
         if (answer) return answer;
       }
+      return fail(503, 'gateway_busy', "no seller's quote held until the call's turn came; try again shortly", { serviceId: c.serviceId }, RETRY_SHORTLY);
     });
   }
 

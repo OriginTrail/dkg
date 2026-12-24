@@ -155,13 +155,13 @@ export class Router {
    * and the reason for none comes from all of them.
    */
   async pickFor(serviceId: string, epoch: number, maxPricePerUnit: bigint, needs: RouteNeeds = {}): Promise<RoutePick> {
-    const now = this.clock();
     const pins = pinsOf(await this.deps.pinned?.(serviceId, epoch));
     const pinned = pins.sellers;
     const stays = this.staysWith(serviceId, pins);
     const outcomes: Outcome[] = [];
     const searched: Array<Offer | CallOffer> = [];
     const all = needs.call ? await this.callOffersOf([epoch]) : await this.offersOf([epoch]);
+    const now = this.clock();
     const offers = all.filter((o) =>
       o.serviceId === serviceId && o.epoch === epoch && o.pricePerUnit <= maxPricePerUnit && this.failedIn.get(o.seller.toString()) !== epoch);
     for (const o of offers) {
@@ -171,7 +171,7 @@ export class Router {
       }
       if (!(await this.deps.chain.isShardingTableMember(o.seller))) continue;
       // A call with tools does not search a seller whose kept quote says it takes none: that quote is what it knows.
-      const kept = needs.tools ? this.keptQuote(o, serviceId, epoch, now) : undefined;
+      const kept = needs.tools ? this.keptQuote(o, serviceId, epoch) : undefined;
       const known = kept && outcomeOf(kept, serviceId, epoch, maxPricePerUnit);
       if (known && known.tools !== 'yes') outcomes.push(known);
       else searched.push(o);
@@ -191,13 +191,13 @@ export class Router {
     let places = 0;
     let asked = 0;
     for (const offer of searched) {
-      const kept = this.keptQuote(offer, serviceId, epoch, now);
+      const kept = this.keptQuote(offer, serviceId, epoch);
       if (places >= QUOTED_CANDIDATES || (!kept && asked >= QUOTES_PER_PICK)) {
         outcomes.push(UNREAD);
         continue;
       }
       if (!kept) asked += 1;
-      const outcome = outcomeOf(kept ?? await this.quoteOf(offer, serviceId, epoch, now), serviceId, epoch, maxPricePerUnit);
+      const outcome = outcomeOf(kept ?? await this.quoteOf(offer, serviceId, epoch), serviceId, epoch, maxPricePerUnit);
       outcomes.push(outcome);
       if (outcome.serves === 'yes' && (!needs.tools || outcome.tools === 'yes')) {
         if (this.sticky.get(serviceId)?.seller !== offer.seller) this.sticky.set(serviceId, { seller: offer.seller, pins: pinned });
@@ -217,10 +217,9 @@ export class Router {
    * offers the service at the route's price. None is kept from a seller that was put back, or whose price no longer held.
    */
   placesAt(route: Route, serviceId: string, epoch: number, needs: RouteNeeds = {}): PlacesNow {
-    const now = this.clock();
     const seller = route.seller.toString();
-    if (this.failedIn.get(seller) === epoch || (this.unreachableUntil.get(seller) ?? 0) > now) return null;
-    const quoted = outcomeOf(this.keptQuote(route, serviceId, epoch, now) ?? null, serviceId, epoch, route.pricePerUnit);
+    if (this.failedIn.get(seller) === epoch || (this.unreachableUntil.get(seller) ?? 0) > this.clock()) return null;
+    const quoted = outcomeOf(this.keptQuote(route, serviceId, epoch) ?? null, serviceId, epoch, route.pricePerUnit);
     if (quoted.serves !== 'yes' || quoted.pricePerUnit !== route.pricePerUnit || (needs.tools && quoted.tools !== 'yes')) return null;
     return quoted.parallelCalls ?? 'alone';
   }
@@ -305,8 +304,8 @@ export class Router {
   }
 
   /** The quote of `from` for `serviceId` in `epoch`: the one kept, while it is for that epoch and within its five minutes, or a new one. */
-  private quoteOf(from: Quoting, serviceId: string, epoch: number, now: number): Promise<QuoteResponse | null> {
-    const kept = this.keptQuote(from, serviceId, epoch, now);
+  private quoteOf(from: Quoting, serviceId: string, epoch: number): Promise<QuoteResponse | null> {
+    const kept = this.keptQuote(from, serviceId, epoch);
     if (kept) return Promise.resolve(kept);
     const key = `${from.seller}:${serviceId}`;
     const quoted = this.quotes.get(key) ?? {};
@@ -314,7 +313,7 @@ export class Router {
     if (quoted.asking?.peerId === from.peerId && quoted.asking.epoch === epoch) return quoted.asking.answer;
     const asking: NonNullable<Quoted['asking']> = { peerId: from.peerId, epoch, answer: Promise.resolve(null) };
     quoted.asking = asking;
-    asking.answer = this.newQuote(from, serviceId, now, () => {
+    asking.answer = this.newQuote(from, serviceId, () => {
       if (this.quotes.get(key)?.asking !== asking) return undefined;
       delete quoted.asking;
       return quoted;
@@ -327,7 +326,7 @@ export class Router {
    * the seller's quotes were dropped since, or one for another epoch or of another peer was asked for. Such a request says
    * nothing of the seller now, so its failing does not leave the seller out either.
    */
-  private async newQuote({ seller, peerId }: Quoting, serviceId: string, now: number, mine: () => Quoted | undefined): Promise<QuoteResponse | null> {
+  private async newQuote({ seller, peerId }: Quoting, serviceId: string, mine: () => Quoted | undefined): Promise<QuoteResponse | null> {
     let quote: QuoteResponse;
     try {
       // A quote that does not read as one counts as no answer.
@@ -338,14 +337,14 @@ export class Router {
     }
     const quoted = mine();
     if (quote.seller !== seller.toString()) return null;
-    if (quoted) quoted.kept = { peerId, at: now, quote };
+    if (quoted) quoted.kept = { peerId, at: this.clock(), quote };
     return quote;
   }
 
-  /** The quote kept from `from` for `serviceId`, while it is for `epoch` and within its five minutes. */
-  private keptQuote(from: Quoting, serviceId: string, epoch: number, now: number): QuoteResponse | undefined {
+  /** The quote kept from `from` for `serviceId`, while it is for `epoch` and within five minutes from when it came. */
+  private keptQuote(from: Quoting, serviceId: string, epoch: number): QuoteResponse | undefined {
     const kept = this.quotes.get(`${from.seller}:${serviceId}`)?.kept;
-    return kept?.peerId === from.peerId && kept.quote.epoch === epoch && now - kept.at < QUOTE_TTL_MS ? kept.quote : undefined;
+    return kept?.peerId === from.peerId && kept.quote.epoch === epoch && this.clock() - kept.at < QUOTE_TTL_MS ? kept.quote : undefined;
   }
 
   private forget(seller: bigint): void {

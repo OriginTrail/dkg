@@ -810,6 +810,40 @@ describe('a seller that changes, or that says less', () => {
     expect(sent).toHaveLength(2);
   });
 
+  it('is sent a call though it took longer to find than a quote stands for', async () => {
+    const now = Date.now.bind(Date);
+    let ahead = 0;
+    vi.spyOn(Date, 'now').mockImplementation(() => now() + ahead);
+    await fixture.setUp();
+    const { router } = fixture;
+    const find = router.offersOf.bind(router);
+    const looked = vi.spyOn(router, 'offersOf').mockImplementation(async (epochs) => {
+      if (looked.mock.calls.length > 50) throw new Error('looked for again and again');
+      ahead += 310_000;
+      return find(epochs);
+    });
+    expect((await fixture.call()).status).toBe(200);
+    expect(looked).toHaveBeenCalledOnce();
+  });
+
+  it('is sent no call for which its quote never holds: that one is asked to try again, and keeps nothing', async () => {
+    await fixture.setUp();
+    const { behavior, keys, router, seller } = fixture;
+    holdCalls();
+    // Each quote is dropped before it is here, as by a call that the seller refuses meanwhile.
+    behavior.quoted = (quote) => {
+      router.requote(seller.gate.identityId);
+      return quote;
+    };
+    const picked = vi.spyOn(router, 'pickFor');
+    expect(await fixture.call()).toMatchObject({ status: 503, headers: { 'Retry-After': '5' }, body: { error: { code: 'gateway_busy' }, serviceId: SERVICE } });
+    expect(picked).toHaveBeenCalledTimes(10);
+    expect([sent.length, keys.reservedOf(fixture.caller.key.keyId), await held()]).toEqual([0, 0n, 0n]);
+    await waiting(0, 0);
+    behavior.quoted = undefined;
+    expect(statuses(await letAllGo([1, 2, 3, 4].map(() => fixture.call())))).toEqual(Array(4).fill(200));
+  });
+
   describe('is asked for its price again, once that no longer holds, by a call that waits', () => {
     // Its quotes say 20 and it takes 10: a call may cost 1,240 until it refuses one for that, and 620 after.
     const wrongPrice = { status: 502, body: { sellerCode: 'WrongPrice' } };

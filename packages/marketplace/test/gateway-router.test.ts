@@ -4,7 +4,8 @@
  * every other seller for ten minutes, still tried when no other can serve.
  * A seller left out for a while, as long as it is told and never less.
  * One quote for the calls that need it at once, none of which outlives what it
- * said, and none counted for another peer than the one that gave it; and
+ * said, and none counted for another peer than the one that gave it; how long
+ * it stands, from when it came; and
  * whether a route a call waited with still stands by the time its turn comes,
  * and how many calls its seller runs then.
  * And a call with tools among sellers that take them and sellers that do not:
@@ -103,14 +104,18 @@ describe('a route picked a while ago, or by several calls at once', () => {
   };
   /** A router with one seller, at the peer its offer names, whose quotes say what `quoted` does as they are asked for, and come once `gate` opens. */
   const setUp = (quoted: Record<string, unknown> = {}) => {
-    const state: { clock: number; peerId: string; quoted: Record<string, unknown>; asked: number; gate?: Promise<void> } = { clock: 0, peerId: 'peer-1', quoted, asked: 0 };
+    const state: { clock: number; peerId: string; quoted: Record<string, unknown>; asked: number; gate?: Promise<void>; found?: () => void } =
+      { clock: 0, peerId: 'peer-1', quoted, asked: 0 };
     const router = new Router({
       chain: {
         isShardingTableMember: async () => true,
         getMarketplaceContracts: async () => ({ requestDomain: domain }) as MarketplaceContracts,
         getIdentityIdForAddress: async (address) => (address === wallet.address ? 1n : 0n),
       },
-      offers: async () => [offerFrom(state.peerId)],
+      offers: async () => {
+        state.found?.();
+        return [offerFrom(state.peerId)];
+      },
       quote: async (peerId, services) => {
         expect(peerId).toBe(state.peerId);
         state.asked++;
@@ -245,6 +250,29 @@ describe('a route picked a while ago, or by several calls at once', () => {
     expect(router.placesAt(route, serviceIdOf('urn:test:model:another'), 1)).toBeNull();
     state.clock += 5 * 60_000;
     expect(router.placesAt(route, SERVICE, 1)).toBeNull();
+  });
+
+  it('stands for five minutes from when its quote came, however long that took', async () => {
+    const { state, router, hold } = setUp({ parallelCalls: 3 });
+    const open = hold();
+    const picking = router.pick(SERVICE, 1, 100n);
+    await askedFor(state, 1);
+    state.clock = 310_000;
+    open();
+    const route = (await picking)!;
+    expect(router.lastQuote(1n, SERVICE)).toEqual({ available: true, at: 310 });
+    state.clock += 5 * 60_000 - 1;
+    expect(router.placesAt(route, SERVICE, 1)).toBe(3);
+    state.clock += 1;
+    expect(router.placesAt(route, SERVICE, 1)).toBeNull();
+  });
+
+  it('comes from a new quote where the one kept goes out while the sellers are looked for', async () => {
+    const { state, router, pick } = setUp({ parallelCalls: 3 });
+    await pick();
+    state.found = () => { state.clock += 5 * 60_000; };
+    expect(router.placesAt(await pick(), SERVICE, 1)).toBe(3);
+    expect(state.asked).toBe(2);
   });
 
   it.each([
