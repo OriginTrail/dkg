@@ -58,13 +58,6 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
       seal.assertionVersion,
     );
 
-    // 2. Cross-check chain target — refuse to publish a sig signed
-    //    against a different deployment than this daemon currently
-    //    points at. This is the cross-deployment safety the EIP-712
-    //    domain is buying us; surface as an early 4xx-equivalent
-    //    rather than a tx revert.
-    await validateVmPublishDeployment(this.chain, seal, 'publishFromFinalizedAssertion');
-
     // #1116 (round 9, reviewer 🔴 #1/#2) — MARKER GATE. A valid seal is no longer
     // SUFFICIENT to publish: it must be backed by a LIVE complete full share
     // resident in SWM (the swmShareComplete marker). This closes the whole
@@ -88,6 +81,15 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
         { code: PUBLISH_NOT_FULL_SHARE_CODE },
       );
     }
+
+    // 2. Cross-check chain target — refuse to publish a sig signed
+    //    against a different deployment than this daemon currently
+    //    points at. This is the cross-deployment safety the EIP-712
+    //    domain is buying us; surface as an early 4xx-equivalent
+    //    rather than a tx revert. After the marker gate, because
+    //    replacing the seal starts from the shared copy.
+    await validateVmPublishDeployment(this.chain, seal, 'publishFromFinalizedAssertion');
+
     // Current graph-scoped shares retain the operation identity needed to
     // fence an exact late SWM replay. Older finalized fixtures and migrated
     // stores may not have a workspace head, so confirmation remains valid
