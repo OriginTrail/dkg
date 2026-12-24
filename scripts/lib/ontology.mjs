@@ -245,8 +245,8 @@ export const Agent = {
   // Per-layer transition attribution. These sit on the *entity* and
   // record who actually fired each promote/publish step. The UI reads
   // these to render the Provenance Trail as "Created by X · Promoted by
-  // Y · Published by Z". When a value isn't set yet (e.g. the seed
-  // script did a bulk promote) the UI falls back to `wasAttributedTo`.
+  // Y · Published by Z". When a step has none, the UI shows what the
+  // node's lifecycle events record, and otherwise no agent or time.
   Transition: {
     createdBy:   NS.agent + 'createdBy',   // WM: first draft author
     promotedBy:  NS.agent + 'promotedBy',  // WM -> SWM actor

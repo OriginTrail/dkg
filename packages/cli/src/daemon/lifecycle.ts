@@ -341,6 +341,8 @@ import { apiExposureWarnings } from './api-exposure-warning.js';
 import {
   daemonRuntimeState,
 } from './shutdown-wait.js';
+import { createStartupStop } from './startup-stop.js';
+import { watchStopRequest } from './stop-request.js';
 import {
   resolveNameToPeerId,
   safeDecodeURIComponent,
@@ -449,6 +451,7 @@ import {
   extractionRecordMatchesOpenClawAttachmentRef,
   verifyOpenClawAttachmentRefsProvenance,
 } from './openclaw.js';
+import { resumeOpenClawConnect } from './openclaw-resume-connect.js';
 import { buildChatAcl } from './chat-acl.js';
 import { recordAssertionActivity, localNodeInvolvedInContextGraph } from './activity-notification.js';
 import {
@@ -896,6 +899,10 @@ export async function validateStartupGenesis(
 export async function runDaemon(foreground: boolean): Promise<void> {
   await ensureDkgDir();
   const shutdownPolicy = resolveShutdownPolicy(process.env.DKG_SHUTDOWN_HARD_TIMEOUT_MS);
+  const startupStop = createStartupStop(shutdownPolicy);
+  process.on('SIGINT', startupStop.run);
+  process.on('SIGTERM', startupStop.run);
+  watchStopRequest();
   try {
     const config = await loadConfig();
     configureKaPublishLifecycleDebugLogging(config);
@@ -904,10 +911,15 @@ export async function runDaemon(foreground: boolean): Promise<void> {
     // Claim PID + shutdown policy together so lifecycle commands never have
     // to coordinate independent ownership files.
     await daemonRuntimeState.claim(process.pid, shutdownPolicy);
-    await runDaemonInner(foreground, config, startedAt, shutdownPolicy);
+    await runDaemonInner(foreground, config, startedAt, shutdownPolicy, startupStop);
   } catch (err) {
+    // A stop makes the start fail too, and that would end the process with 1 before the stop is done.
+    await startupStop.settled();
     await removeOwnedDaemonRuntimeState().catch(() => {});
     throw err;
+  } finally {
+    process.removeListener('SIGINT', startupStop.run);
+    process.removeListener('SIGTERM', startupStop.run);
   }
 }
 
@@ -1144,6 +1156,7 @@ export async function runDaemonInner(
   config: Awaited<ReturnType<typeof loadConfig>>,
   startedAt: number,
   shutdownPolicy: ShutdownPolicy,
+  startupStop = createStartupStop(shutdownPolicy),
 ): Promise<void> {
   let cleanupOwnedStartupResources: ((error: unknown) => Promise<void>) | undefined;
   try {
@@ -1153,6 +1166,7 @@ export async function runDaemonInner(
       startedAt,
       (cleanup) => { cleanupOwnedStartupResources = cleanup; },
       shutdownPolicy,
+      startupStop,
     );
   } catch (error) {
     await cleanupOwnedStartupResources?.(error);
@@ -1166,6 +1180,7 @@ async function runDaemonInnerWithStartupOwnership(
   startedAt: number,
   registerStartupFailureCleanup: (cleanup: (error: unknown) => Promise<void>) => void,
   shutdownPolicy: ShutdownPolicy,
+  startupStop: ReturnType<typeof createStartupStop>,
 ): Promise<void> {
   // Snapshot peers supply authority-bearing state. Validate explicit operator
   // trust before allocating startup resources; it always wins. Without it an
@@ -1259,6 +1274,7 @@ async function runDaemonInnerWithStartupOwnership(
     await daemonLogFileWriter.shutdown();
   })();
   registerStartupFailureCleanup(startupFailureCleanup(log, cleanupStartup));
+  startupStop.cleanup = cleanupStartup;
 
   function log(msg: string) {
     const line = `[${new Date().toISOString()}] ${msg}`;
@@ -2122,14 +2138,32 @@ async function runDaemonInnerWithStartupOwnership(
   for (const warning of apiExposureWarnings(config)) log(`WARNING: ${warning}`);
   let checkpointAgent: DKGAgent | undefined;
   if (checkpointMode) {
-    checkpointStartup = new PublicCheckpointStartup(async () => {
-      try { await cleanupStartup(); } finally { process.exit(1); }
-    });
+    checkpointStartup = new PublicCheckpointStartup(startupStop.run);
     log(`[bootstrap] ${checkpointMode === 'fresh' ? 'Preparing verified public data' : 'Opening retained native journal'}`);
     checkpointAgent = await checkpointStartup.open(agentConfig, config.publicSnapshotBootstrap!, checkpointMode,
       config.apiPort, config.apiHost, writeApiPort);
   }
-  const agent = checkpointAgent ?? await DKGAgent.create(agentConfig);
+  const creating = checkpointAgent ? Promise.resolve(checkpointAgent) : DKGAgent.create(agentConfig);
+  let agentStarting = false;
+  startupStop.cleanup = async () => {
+    // `create`, and `start` until the network is up, can be in the middle of a migration, and `stop` does nothing
+    // for an agent then. So neither is cut off before the shutdown deadline. The rest of `start` is not waited
+    // for: it begins with dialling the relays one by one, which can take longer than that.
+    log('[shutdown] Asked to stop while starting: waiting for the agent and its store');
+    await creating.then(async (created) => {
+      while (agentStarting && !created.node.isStarted) await new Promise((resolve) => { setTimeout(resolve, 50); });
+      if (checkpointStartup) return; // It puts its agent away itself, in `cleanupStartup`.
+      await created.stop();
+      // The store may hold writes that it has not saved, and `stop` closes it only for an agent that has started.
+      // Not reached for an agent that did not come to rest.
+      await created.store.close();
+    }).catch((err: unknown) => {
+      log(`[shutdown] Agent cleanup error: ${err instanceof Error ? err.message : String(err)}`);
+    });
+    await cleanupStartup();
+  };
+  const agent = await creating;
+  await startupStop.settled(); // A stop that came meanwhile is putting this agent away.
   agent.configurePromoteQueue(promoteQueuePolicy);
   const publicSnapshotStore = agent.publicSnapshotStore;
 
@@ -2299,7 +2333,14 @@ async function runDaemonInnerWithStartupOwnership(
   // Metadata may arrive after subscribe-time readiness attempts finish.
   registerJoinMetadataEmptyVmSettlement({ agent, dashboard: dashDb, log });
 
-  await agent.start();
+  await startupStop.settled(); // Nothing waits for a start that begins after the stop.
+  agentStarting = true;
+  try {
+    await agent.start();
+  } finally {
+    agentStarting = false;
+  }
+  await startupStop.settled();
   void recoverApprovedMemberReadinessAtStartup({ agent, dashboard: dashDb, log })
     .catch((error) => log(`[warn] Startup approved-member readiness recovery failed: ${String(error)}`));
   if (checkpointStartup) {
@@ -3618,6 +3659,7 @@ async function runDaemonInnerWithStartupOwnership(
         marketplaceSeller: marketplaceSeller?.seller,
         emitMemoryGraphChanged,
         emitNotification,
+        requestShutdown: () => { void shutdown(0); },
       });
     } catch (err: any) {
       // Single top-level error→HTTP mapping (in http-utils.ts
@@ -3687,6 +3729,7 @@ async function runDaemonInnerWithStartupOwnership(
   log(`Node UI: http://${apiHost}:${boundPort}/ui`);
   log('Node is running. Use "dkg status" or "dkg peers" to interact.');
   startPostApiPublishing();
+  resumeOpenClawConnect(config, bridgeAuthToken, { log });
 
   // Graceful shutdown — wrapped with a hard wall-clock timeout so a deadlock in
   // any of the cleanup awaits below (notably `agent.stop()` when in-flight sync

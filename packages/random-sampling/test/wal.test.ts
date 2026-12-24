@@ -7,6 +7,7 @@
  *   2. latestFor returns the most recent transition for a given key.
  *   3. FileProverWal survives reopen.
  *   4. FileProverWal tolerates a partial last line (crash mid-write).
+ *   5. The entry after a partial line is whole, with or without a reopen.
  */
 import { describe, it, expect } from 'vitest';
 import { mkdtempSync, writeFileSync, readFileSync, appendFileSync } from 'node:fs';
@@ -85,6 +86,26 @@ describe('FileProverWal', () => {
     expect(all[0].status).toBe('started');
     await wal.close();
   });
+
+  it.each([['the same handle', false], ['a reopen', true]])(
+    'keeps the next entry whole after a partial line, with %s', async (_, reopen) => {
+      const path = join(mkdtempSync(join(tmpdir(), 'rs-wal-')), 'prover.wal');
+      let wal = await FileProverWal.open(path);
+      await wal.append(makeWalEntry(KEY, 'challenge'));
+      appendFileSync(path, '{"ts":"2026-04-30T00:00:00Z","status":"extr'); // what a write on a full disk leaves
+      if (reopen) {
+        await wal.close();
+        wal = await FileProverWal.open(path);
+      }
+      await wal.append(makeWalEntry(KEY, 'built'));
+      await wal.append(makeWalEntry(KEY, 'submitted'));
+      await wal.close();
+
+      const read = await FileProverWal.open(path);
+      expect((await read.readAll()).map((e) => e.status)).toEqual(['challenge', 'built', 'submitted']);
+      await read.close();
+    },
+  );
 
   it('append fsyncs each line so a kill -9 between appends preserves prior entries', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'rs-wal-'));

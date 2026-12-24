@@ -1,8 +1,10 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import type { Stream } from '@libp2p/interface';
+import { peerIdFromString } from '@libp2p/peer-id';
 import { multiaddr } from '@multiformats/multiaddr';
 import { DKGNode } from '../src/node.js';
 import { LibP2PNetwork } from '../src/network/libp2p-network.js';
+import type { DKGNodeConfig } from '../src/types.js';
 
 const CONNECT_TARGET = '12D3KooWQz2bQbQueABKRSjV9koF8VYsXk5TdCsUmPf5zAEZg3q6';
 const CONFIGURED_RELAY = '/ip4/178.104.54.178/tcp/9090/p2p/12D3KooWSmU3owJvB9sFw8uApDgKrv2VBMecsGGvgAc4Gq6hB57M';
@@ -18,16 +20,18 @@ describe('LibP2PNetwork', () => {
   const nodes: DKGNode[] = [];
 
   afterEach(async () => {
+    vi.useRealTimers();
     for (const n of nodes) {
       await n.stop();
     }
     nodes.length = 0;
   });
 
-  function spawn(): DKGNode {
+  function spawn(config: DKGNodeConfig = {}): DKGNode {
     const n = new DKGNode({
       listenAddresses: ['/ip4/127.0.0.1/tcp/0'],
       enableMdns: false,
+      ...config,
     });
     nodes.push(n);
     return n;
@@ -149,6 +153,65 @@ describe('LibP2PNetwork', () => {
     expect(stream).toBeDefined();
     await stream.close();
   }, 15000);
+
+  it('addKnownAddresses makes an address usable again after it expired', async () => {
+    const a = spawn();
+    const b = spawn();
+    const netA = new LibP2PNetwork(a);
+    await netA.start();
+    await b.start();
+    const { peerStore } = a.libp2p;
+    const bId = peerIdFromString(b.peerId);
+    const known = async () => [...new Set((await peerStore.get(bId)).addresses
+      .map((address) => address.multiaddr.toString()))].sort();
+    const current = b.multiaddrs.map((address) => address.split('/p2p/')[0]!);
+    const later = '/ip4/127.0.0.1/tcp/9';
+    const minutes = (count: number) => vi.setSystemTime(Date.now() + count * 60_000);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    await peerStore.merge(bId, { tags: { 'keep-alive-test': { value: 1 } }, protocols: ['/test/1'] });
+
+    // Supplied again while it is still current, an address takes one write.
+    const merge = vi.spyOn(peerStore, 'merge');
+    await netA.addKnownAddresses(b.peerId, b.multiaddrs);
+    minutes(30);
+    await netA.addKnownAddresses(b.peerId, b.multiaddrs);
+    expect(merge).toHaveBeenCalledTimes(2);
+    await netA.addKnownAddresses(b.peerId, [later]);
+    expect(await known()).toEqual([...current, later].sort());
+    minutes(31);
+    expect(await known()).toEqual([later]);
+
+    await netA.addKnownAddresses(b.peerId, b.multiaddrs);
+
+    expect(await known()).toEqual([...current, later].sort());
+    const peer = await peerStore.get(bId);
+    expect([...peer.tags.keys()]).toEqual(['keep-alive-test']);
+    expect(peer.protocols).toEqual(['/test/1']);
+    await expect(a.libp2p.dial(bId)).resolves.toBeDefined();
+  }, 15000);
+
+  it('addKnownAddresses restores an expired address without letting a refused one in', async () => {
+    const a = spawn({
+      networkIdentity: { networkId: 'network-a', genesisId: 'genesis-a' },
+      otherNetworkRelays: [CONFIGURED_RELAY],
+    });
+    const netA = new LibP2PNetwork(a);
+    await netA.start();
+    const { peerStore } = a.libp2p;
+    const pid = peerIdFromString(CONNECT_TARGET);
+    const known = async () => (await peerStore.get(pid)).addresses.map((address) => address.multiaddr.toString());
+    const allowed = '/ip4/127.0.0.1/tcp/9';
+    vi.useFakeTimers({ toFake: ['Date'] });
+    await netA.addKnownAddresses(CONNECT_TARGET, [allowed]);
+    vi.setSystemTime(Date.now() + 61 * 60_000);
+    expect(await known()).toEqual([]);
+
+    const merge = vi.spyOn(peerStore, 'merge');
+    await netA.addKnownAddresses(CONNECT_TARGET, [allowed, CONFIGURED_CIRCUIT]);
+    expect(await known()).toEqual([allowed]);
+    // The refused address stays missing, which must not cause more tries.
+    expect(merge).toHaveBeenCalledTimes(3);
+  });
 
   it('addKnownAddresses with empty array is a no-op', async () => {
     const a = spawn();

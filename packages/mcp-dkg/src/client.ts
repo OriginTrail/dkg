@@ -10,7 +10,7 @@ import type { KnowledgeAssetShareResult } from './knowledge-asset-share.js';
  * `/api/context-graph/*`).
  */
 import type { DkgConfig } from './config.js';
-import { missingTokenHttpHint } from './auth-diagnostics.js';
+import { heldBackTokenHelp, missingTokenHttpHint } from './auth-diagnostics.js';
 import { DkgHttpError } from './http-error.js';
 export { DkgHttpError } from './http-error.js';
 import {
@@ -448,13 +448,13 @@ function isDispatcherTimeout(err: unknown): boolean {
 
 export class DkgClient {
   private readonly api: string;
-  private readonly token: string;
+  private readonly auth: DkgConfig;
   private readonly fetcher: typeof fetch;
   private readonly deadlines: DaemonRequestDeadlines;
 
   constructor(opts: DkgClientOptions) {
     this.api = opts.config.api.replace(/\/$/, '');
-    this.token = opts.config.token;
+    this.auth = { ...opts.config };
     this.fetcher = opts.fetcher ?? globalThis.fetch;
     this.deadlines = resolveDaemonRequestDeadlines(opts);
   }
@@ -466,7 +466,7 @@ export class DkgClient {
     opts: { longMutation?: boolean } = {},
   ): Promise<T> {
     const headers: Record<string, string> = {};
-    if (this.token) headers['Authorization'] = `Bearer ${this.token}`;
+    if (this.auth.token) headers['Authorization'] = `Bearer ${this.auth.token}`;
     if (body !== undefined) headers['Content-Type'] = 'application/json';
 
     return this.withDeadline(method, route, opts.longMutation === true, async (signal) => {
@@ -488,7 +488,7 @@ export class DkgClient {
         throw new DkgHttpError(
           res.status,
           parsed,
-          `${method} ${route} → ${res.status}: ${typeof detail === 'string' ? detail : JSON.stringify(detail)}${missingTokenHttpHint(res.status, this.token)}`,
+          `${method} ${route} → ${res.status}: ${typeof detail === 'string' ? detail : JSON.stringify(detail)}${missingTokenHttpHint(res.status, this.auth.token, heldBackTokenHelp(this.auth))}`,
         );
       }
       return parsed as T;
@@ -549,7 +549,7 @@ export class DkgClient {
    * flag. Clients that want "give me VM" should pass `view:
    * "verifiable-memory"` (and optionally `verifiedGraph: "<graphName>"`).
    */
-  async query(args: QueryArgs): Promise<SparqlResult> {
+  async query(args: QueryArgs): Promise<SparqlResult & Pick<QueryResponse, 'denied'>> {
     const body: Record<string, unknown> = { sparql: args.sparql };
     const contextGraphId = optionalContextGraphId(args.contextGraphId);
     if (contextGraphId) body.contextGraphId = contextGraphId;
@@ -565,8 +565,8 @@ export class DkgClient {
     if (args.agentAddress) body.agentAddress = args.agentAddress;
     if (args.minTrust != null) body.minTrust = args.minTrust;
 
-    const r = await this.request<{ result?: unknown }>('POST', '/api/query', body);
-    return normalizeDaemonQueryResult(r.result, args.sparql);
+    const r = await this.request<{ result?: unknown } & Pick<QueryResponse, 'denied'>>('POST', '/api/query', body);
+    return { ...normalizeDaemonQueryResult(r.result, args.sparql), ...(r.denied && { denied: r.denied }) };
   }
 
   // ── Query catalog ────────────────────────────────────────────
@@ -1043,7 +1043,7 @@ export class DkgClient {
     if (args.subGraphName) form.append('subGraphName', args.subGraphName);
 
     const headers: Record<string, string> = { Accept: 'application/json' };
-    if (this.token) headers.Authorization = `Bearer ${this.token}`;
+    if (this.auth.token) headers.Authorization = `Bearer ${this.auth.token}`;
     const route = `/api/knowledge-assets/${encodeURIComponent(args.assertionName)}/wm/import-file`;
     return this.withDeadline('POST', route, true, async (signal) => {
       const res = await this.fetcher(`${this.api}${route}`, {

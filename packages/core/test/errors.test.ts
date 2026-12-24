@@ -13,6 +13,10 @@ import {
   isRfc64LegacySwmBoundaryRetirementInProgressError,
   UNSCOPED_QUERY_INVALIDATED_CODE,
   UNSCOPED_QUERY_INVALIDATED_MESSAGE,
+  UNSCOPED_QUERY_DENIED_CODE,
+  UNSCOPED_QUERY_DENIED_MESSAGE,
+  UNSCOPED_QUERY_UNCHECKED_MESSAGE,
+  UNSCOPED_QUERY_NEEDS_CONTEXT_GRAPH_CODE,
 } from '../src/errors.js';
 
 describe('GH#3049 legacy SWM retirement fence code (cross-package contract)', () => {
@@ -46,6 +50,22 @@ describe('unscoped query invalidation (cross-package contract)', () => {
     expect(UNSCOPED_QUERY_INVALIDATED_CODE).toBe('UNSCOPED_QUERY_INVALIDATED');
     expect(UNSCOPED_QUERY_INVALIDATED_MESSAGE).toBe(
       'Unscoped query dataset or read authority changed; retry the query or specify contextGraphId',
+    );
+  });
+});
+
+describe('unscoped queries that were not run (cross-package contract)', () => {
+  it('keeps the wire codes, and sentences that name the way out but no graph and no number', () => {
+    expect(UNSCOPED_QUERY_NEEDS_CONTEXT_GRAPH_CODE).toBe('UNSCOPED_QUERY_NEEDS_CONTEXT_GRAPH');
+    expect(UNSCOPED_QUERY_DENIED_CODE).toBe('UNSCOPED_QUERY_DENIED');
+    expect(UNSCOPED_QUERY_DENIED_MESSAGE).toBe(
+      'The query names no context graph, and you may not read every context graph this node knows of, '
+      + 'so it was not run. Name one context graph (contextGraphId) to query it.',
+    );
+    expect(UNSCOPED_QUERY_UNCHECKED_MESSAGE).toBe(
+      'The query names no context graph, and this node could not check yet whether you may read every '
+      + 'context graph it knows of, so it was not run. Name one context graph (contextGraphId) to query it, '
+      + 'or try again in a moment.',
     );
   });
 });

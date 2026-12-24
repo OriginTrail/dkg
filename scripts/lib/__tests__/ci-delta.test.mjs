@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { parse } from 'yaml';
+import { workspaceCatalog } from './ci-execution-graph.mjs';
 import {
   CI_LANES,
   EVM_SCOPES,
@@ -189,12 +190,25 @@ test('documentation-only PRs select no test lane or shared build', () => {
   const plan = pullRequestPlan([
     change('CHANGELOG.md'),
     change('docs/ci/overview.md'),
+    change('examples/README.md'),
     change('packages/agent/README.md'),
   ]);
   assert.equal(plan.mode, 'docs-only');
   assert.equal(needsSharedBuild(plan), false);
   assert.deepEqual(selectedLanes(plan), []);
   assert.deepEqual(plan.evmScopes, []);
+});
+
+test('workspace documentation is relative to the owning workspace', () => {
+  for (const [workspace, lane] of [['packages/okf', 'kosava_supporting'], ['examples/demo', 'kosava_supporting']]) {
+    for (const doc of ['README.md', 'CHANGELOG.md', 'CONTRIBUTING.mdx', 'LICENSE', 'docs/setup.md']) {
+      const file = `${workspace}/${doc}`;
+      assert.equal(pullRequestPlan([change(file)]).mode, 'docs-only', file);
+    }
+    const script = pullRequestPlan([change(`${workspace}/docs/check.sh`)]);
+    assert.equal(script.mode, 'delta');
+    assert.ok(script.lanes[lane]);
+  }
 });
 
 test('markdown test fixtures are code inputs, not documentation-only changes', () => {
@@ -207,9 +221,6 @@ test('code and config files under documentation trees fail closed', () => {
   for (const filePath of ['docs/tool.mjs', 'docs/archive/input.json']) {
     assert.equal(pullRequestPlan([change(filePath)]).fullCi, true, filePath);
   }
-  const demoScript = pullRequestPlan([change('demo/docs/check.sh')]);
-  assert.equal(demoScript.mode, 'delta');
-  assert.ok(demoScript.lanes.kosava_supporting);
   assert.equal(pullRequestPlan([change('docs/diagram.png')]).mode, 'docs-only');
 });
 
@@ -361,19 +372,19 @@ test('Kafka source edits select the supporting test lane and shared build', () =
   assert.deepEqual(plan.evmScopes, []);
 });
 
-test('every tested workspace is represented by the routing manifest', () => {
-  const manifests = [
-    ...fs.readdirSync(path.join(REPO_ROOT, 'packages'), { withFileTypes: true })
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => `packages/${entry.name}`),
-    'demo',
-  ];
+test('both runnable examples select the demo test lane', () => {
+  for (const file of ['examples/demo/epcis-bike/run.mjs', 'examples/demo/kafka-streams/run.mjs']) {
+    const plan = pullRequestPlan([change(file)]);
+    assert.equal(plan.mode, 'delta', file);
+    assert.deepEqual(selectedLanes(plan), ['kosava_supporting'], file);
+  }
+});
 
-  const testedWorkspaces = manifests.filter((workspace) => {
-    const manifestPath = path.join(REPO_ROOT, workspace, 'package.json');
-    if (!fs.existsSync(manifestPath)) return false;
-    return Boolean(JSON.parse(fs.readFileSync(manifestPath, 'utf8')).scripts?.test);
-  });
+test('every tested workspace is represented by the routing manifest', () => {
+  // Devnets and nested CLI fixtures run through their parent suites.
+  const testedWorkspaces = [...workspaceCatalog().manifests]
+    .filter(([workspace, manifest]) => /^(?:packages|examples)\/[^/]+$/.test(workspace) && manifest.scripts?.test)
+    .map(([workspace]) => workspace);
 
   assert.deepEqual(
     testedWorkspaces.filter((workspace) => !WORKSPACE_RULES[workspace]),

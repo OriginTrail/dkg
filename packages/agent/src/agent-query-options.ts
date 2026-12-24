@@ -33,9 +33,10 @@ export interface AgentQueryOptions {
    * Opt-in: allow the scoped query to reference the context graph's own
    * `_private` partition (excluded from the scope guard's allow-set by
    * default). Used by the EPCIS events query, whose SPARQL always names
-   * `<cg>/_private`. Does not widen access for other callers.
+   * `<cg>/_private`. Does not widen access for other callers. `'root-graph'`
+   * leaves out the private graphs of single assets.
    */
-  includePrivate?: boolean;
+  includePrivate?: boolean | 'root-graph';
   /** Cancel the underlying store request when the outer caller disconnects. */
   signal?: AbortSignal;
   /** Store admission lane used by the query engine. */

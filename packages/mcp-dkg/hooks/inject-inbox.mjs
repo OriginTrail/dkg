@@ -77,6 +77,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { mayReceiveFileToken } from './token-address.mjs';
 
 const LOG_FILE = process.env.DKG_INBOX_LOG ?? '/tmp/dkg-inject-inbox.log';
 const STATE_DIR = path.join(os.homedir(), '.cache', 'dkg-mcp');
@@ -169,7 +170,15 @@ function tokenFromFile(filePath) {
   return line ? line.trim() : null;
 }
 
-function loadDaemonConfig() {
+/** A token read from `file`, or '' when `api` is not an address it may be sent to. */
+function fileTokenFor(api, namedApi, token, file) {
+  if (!token) return '';
+  if (mayReceiveFileToken(api, namedApi)) return token;
+  log(`the token in ${file} is not sent to ${api}; set DKG_TOKEN to that node's own token`);
+  return '';
+}
+
+export function loadDaemonConfig() {
   const envApi = process.env.DKG_API ?? process.env.DEVNET_API;
   const envToken =
     process.env.DKG_TOKEN ?? process.env.DEVNET_TOKEN ?? process.env.DKG_AUTH;
@@ -186,9 +195,14 @@ function loadDaemonConfig() {
         const apiPort = typeof parsed.apiPort === 'number' ? parsed.apiPort : 9200;
         const tokenPath = path.join(dkgHome, 'auth.token');
         const fileToken = fs.existsSync(tokenPath) ? tokenFromFile(tokenPath) : null;
+        const api = envApi ?? `http://localhost:${apiPort}`;
+        const host = typeof parsed.apiHost === 'string' ? parsed.apiHost.trim() : '';
+        const namedApi = host && host !== '0.0.0.0' && host !== '::'
+          ? `http://${host.includes(':') ? `[${host}]` : host}:${apiPort}`
+          : null;
         return {
-          api: envApi ?? `http://localhost:${apiPort}`,
-          token: envToken ?? fileToken ?? '',
+          api,
+          token: envToken ?? fileTokenFor(api, namedApi, fileToken, tokenPath),
           source: jsonPath,
         };
       } catch (err) {
@@ -213,7 +227,9 @@ function loadDaemonConfig() {
     }
   }
 
+  const api = fromFile.node?.api ?? envApi ?? DEFAULT_API;
   let token = envToken ?? fromFile.node?.token ?? '';
+  if (envToken === undefined && token) token = fileTokenFor(api, fromFile.node?.api, token, cfgPath);
   if (!token && fromFile.node?.tokenFile && cfgPath) {
     const raw = fromFile.node.tokenFile;
     const expanded =
@@ -225,11 +241,11 @@ function loadDaemonConfig() {
     const abs = path.isAbsolute(expanded)
       ? expanded
       : path.resolve(path.dirname(cfgPath), expanded);
-    token = tokenFromFile(abs) ?? '';
+    token = fileTokenFor(api, fromFile.node?.api, tokenFromFile(abs), abs);
   }
 
   return {
-    api: fromFile.node?.api ?? envApi ?? DEFAULT_API,
+    api,
     token,
     source: cfgPath,
   };

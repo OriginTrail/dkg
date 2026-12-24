@@ -114,9 +114,10 @@ export interface QueryEngine {
        * Allow the scoped query to reference the context graph's own
        * `_private` partition. The EPCIS events query always references
        * `<cg>[/<sub>]/_private`, so this must be set or the engine's scope
-       * guard rejects the query.
+       * guard rejects the query. `'root-graph'` admits that one graph and not
+       * the private graphs of single assets, which the query doesn't read.
        */
-      includePrivate?: boolean;
+      includePrivate?: boolean | 'root-graph';
     },
   ): Promise<{ bindings: Record<string, string>[] }>;
 }

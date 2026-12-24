@@ -510,6 +510,7 @@ export default defineConfig({
           'test/okf-subgraph-roundtrip.test.ts',
           'test/okf-scoped-verify.test.ts',
           'test/epcis-route-readiness.test.ts',
+          'test/epcis-event-graphs.test.ts',
           // Notifications-pane redesign (A3) — assertion_activity emitter
           // helper. Pure logic + a tmp SQLite DashboardDB, no hardhat.
           'test/activity-notification.test.ts',

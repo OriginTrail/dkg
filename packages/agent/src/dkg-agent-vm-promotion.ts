@@ -1354,9 +1354,8 @@ export class VmPromotionMethods extends DKGAgentBase {
     const ctx = createOperationContext('system');
     try {
       const { merkleRoot, publisherAddress } = await readLatestMerkleRootAndPublisher(this.chain, kaId);
-      const versionBlock = typeof this.chain.getBlockNumber === 'function'
-        ? await this.chain.getBlockNumber()
-        : 0;
+      const headBlock = await this.chain.getBlockNumber?.();
+      const minFinalizedBlock = this.vmReconcileFinalizedBlockAtHead(headBlock);
       const outcome = await this.getOrCreateFinalizationHandler().handleChainReconciledKC({
         contextGraphId: candidate.namespace,
         onChainCgId: onChainId,
@@ -1365,7 +1364,8 @@ export class VmPromotionMethods extends DKGAgentBase {
         publisherAddress,
         kaId,
         batchId: kaId,
-        versionBlock,
+        versionBlock: headBlock ?? 0,
+        ...(minFinalizedBlock === undefined ? {} : { minFinalizedBlock }),
         ...(candidate.subGraphName ? { subGraphName: candidate.subGraphName } : {}),
       }, ctx);
       if (outcome === 'promoted' || outcome === 'already-confirmed') {

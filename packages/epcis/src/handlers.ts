@@ -1,7 +1,8 @@
 import { compactEpcisEventType } from './epcis-vocabulary.js';
 import { createValidator } from './validation.js';
 import { prepareCaptureContentRdf } from './capture-rdf.js';
-import { buildEpcisQuery, EpcisQueryInputError } from './query-builder.js';
+import { EpcisQueryInputError } from './query-builder.js';
+import { readEpcisEventPage } from './event-page.js';
 import { parseQueryParams, hasValidDateRange, encodePageToken } from './utils.js';
 import type { AsyncPublisher, CaptureAcceptedResult, CaptureOptions, PublisherCaptureOpts, QueryEngine, EPCISQueryDocumentResponse } from './types.js';
 
@@ -187,22 +188,13 @@ export async function handleEventsQuery(
   const perPage = Math.min(Math.max(params.perPage ?? DEFAULT_PER_PAGE, 1), MAX_PER_PAGE);
   const offset = Math.max(params.offset ?? 0, 0);
 
-  // Request one extra row to detect if more pages exist. Sub-graph
-  // selection is per-request (route-level), not derivable from the
-  // SPARQL query string, so it lives on the config rather than in
-  // `params`.
-  let sparql: string;
-  try {
-    sparql = buildEpcisQuery({ ...params, subGraphName: config.subGraphName, limit: perPage + 1, offset }, config.contextGraphId);
-  } catch (error) {
-    if (error instanceof EpcisQueryInputError) throw new EpcisQueryError(error.message, 400);
-    throw error;
-  }
   // The engine's scope guard rejects any explicit GRAPH IRI outside the
-  // allow-set it derives from the query options, so the options MUST match
-  // exactly the graphs `buildEpcisQuery` references for this route:
-  //   - `includePrivate`        → the `<cg>[/<sub>]/_private` partition the
-  //                               private-anchored-events branch always names.
+  // allow-set it derives from the query options, and limits the builder's
+  // graph variable to that set. So the options decide which graphs are read,
+  // and MUST admit the ones the query builder names for this route:
+  //   - `includePrivate`        → the `<cg>[/<sub>]/_private` partition, which
+  //                               the builder always names, and no private graph
+  //                               of a single asset.
   //   - `subGraphName`          → reads `<cg>/<sub>` (finalized) /
   //                               `<cg>/<sub>/_shared_memory` (SWM) plus the
   //                               sub-graph private/meta graphs.
@@ -212,15 +204,31 @@ export async function handleEventsQuery(
   // Omitting any of these makes the guard reject the query with
   // "GRAPH <…> is outside the allowed graph set" (it fails for every
   // sub-graph or non-finalized request, on every store backend).
-  const result = await config.queryEngine.query(sparql, {
+  const queryOptions = {
     contextGraphId: config.contextGraphId,
     subGraphName: config.subGraphName,
-    graphSuffix: params.finalized === false ? '_shared_memory' : undefined,
-    includePrivate: true,
-  });
+    graphSuffix: params.finalized === false ? '_shared_memory' as const : undefined,
+    includePrivate: 'root-graph' as const,
+  };
 
-  const hasMore = result.bindings.length > perPage;
-  const bindings = hasMore ? result.bindings.slice(0, perPage) : result.bindings;
+  // Request one extra row to detect if more pages exist. Sub-graph
+  // selection is per-request (route-level), not derivable from the
+  // SPARQL query string, so it lives on the config rather than in
+  // `params`.
+  let rows: Record<string, string>[];
+  try {
+    rows = await readEpcisEventPage(
+      { ...params, subGraphName: config.subGraphName, limit: perPage + 1, offset },
+      config.contextGraphId,
+      async (sparql) => (await config.queryEngine.query(sparql, queryOptions)).bindings,
+    );
+  } catch (error) {
+    if (error instanceof EpcisQueryInputError) throw new EpcisQueryError(error.message, 400);
+    throw error;
+  }
+
+  const hasMore = rows.length > perPage;
+  const bindings = hasMore ? rows.slice(0, perPage) : rows;
   const eventList = bindings.map(toEpcisEvent);
 
   const body: EPCISQueryDocumentResponse = {

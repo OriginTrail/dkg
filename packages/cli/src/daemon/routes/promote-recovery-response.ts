@@ -1,3 +1,4 @@
+import { isPromoteRecoveryReason } from '@origintrail-official/dkg-publisher';
 import type { AssertionFailureResponse } from './assertion-failure-response.js';
 import type { RequestContext } from './context.js';
 import { jsonResponse, sanitizeRpcMessage } from '../http-utils.js';
@@ -78,12 +79,15 @@ export function classifyPromoteRecoveryError(
       headers: { 'Retry-After': PROMOTE_PREREQUISITE_RETRY_AFTER_SECONDS } };
   }
   if (e?.code !== 'KA_PROMOTE_RECOVERY_REQUIRED') return undefined;
+  // Which recovery check refused the change; only a known reason leaves the process.
+  const reason = isPromoteRecoveryReason(e.recoveryReason) ? { recoveryReason: e.recoveryReason } : {};
   process.stderr.write(`[DKG-Daemon] ${JSON.stringify({
     event: 'knowledge_asset_recovery_required',
     code: e.code,
+    ...reason,
     ...context,
   })}\n`);
-  return { status: 409, body: promoteRecoveryResponseBody(e, context) };
+  return { status: 409, body: { ...promoteRecoveryResponseBody(e, context), ...reason } };
 }
 
 

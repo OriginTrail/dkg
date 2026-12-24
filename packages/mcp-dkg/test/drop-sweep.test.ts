@@ -30,7 +30,7 @@
  *    and confirming the schema does NOT reject it.
  *
  * The drop-sweep + tool-count test registers every production-side tool
- * module (all 8 register functions, mirroring `src/index.ts`) so the
+ * module (all 8 register functions, mirroring `src/main.ts`) so the
  * assertions run against the full surface. Adding a new register function in
  * production without adding it here means this file silently under-covers — an
  * explicit regression in the next wave's W?-Q audit.
@@ -82,7 +82,7 @@ describe('drop-sweep — none of the 10 W2-dropped tools reappear in tools/list'
     server = new FakeServer();
     const client = new FakeClient();
     const config = makeConfig();
-    // Mirror src/index.ts (all 9 register* calls). If a new register* call lands
+    // Mirror src/main.ts (all 9 register* calls). If a new register* call lands
     // in production, add it here too.
     registerReadTools(server.asMcpServer(), client.asDkgClient(), config);
     registerAssertionTools(server.asMcpServer(), client.asDkgClient(), config);
@@ -114,7 +114,7 @@ describe('drop-sweep — none of the 10 W2-dropped tools reappear in tools/list'
   // rc.17 agent-tooling PR2: +3 net-new knowledge-asset lifecycle verbs
   // (finalize / publish / pull_from) under registerAssertionTools took the
   // assertion-module surface from 25 → 28. This fixture now registers ALL 7
-  // production modules (incl. registerChatTools, +2), matching src/index.ts and
+  // production modules (incl. registerChatTools, +2), matching src/main.ts and
   // the README's "30 tools" — so the locked count is the full 30-tool surface
   // (previously this guard registered only 6 modules and locked 28, silently
   // under-covering registerChatTools).
