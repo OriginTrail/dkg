@@ -344,7 +344,7 @@ describe('join through the real client and filesystem installer', () => {
 describe('status', () => {
   it('shows pinned membership and both present and missing workspace files', async () => {
     vi.spyOn(process, 'cwd').mockReturnValue(workspace);
-    write(path.join(home, '.dkg/config.yaml'), 'project: team\nnode:\n  token: from-config\n');
+    write(path.join(home, '.dkg/config.yaml'), 'project: team\nnode:\n  api: http://status.test:9876\n  token: from-config\n');
     write(path.join(workspace, 'AGENTS.md'), 'instructions');
     expect(await runCli(['status', '--daemon=http://status.test:9876'])).toBe(0);
     expect(fetcher.mock.calls[0]).toEqual([
