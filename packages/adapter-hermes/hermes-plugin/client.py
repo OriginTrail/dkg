@@ -17,7 +17,7 @@ import re
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -326,12 +326,44 @@ def _resolve_dkg_home(dkg_home: Optional[str] = None) -> Path:
     return Path.home() / ".dkg"
 
 
-def _load_auth_token(dkg_home: Optional[str] = None) -> Optional[str]:
-    """Try to load auth token from explicit DKG home, $DKG_HOME, or ~/.dkg."""
+def _is_this_computer(url: str) -> bool:
+    try:
+        host = urlsplit(url).hostname or ""
+    except ValueError:
+        return False
+    return host in ("localhost", "::1") or re.fullmatch(r"127(\.\d+){3}", host) is not None
+
+
+def _may_use_home_token(url: str, home: Path) -> bool:
+    """A home's ``auth.token`` is for a daemon on this computer, or at the
+    ``apiHost`` and port that the home's ``config.json`` names."""
+    if _is_this_computer(url):
+        return True
+    try:
+        config = json.loads((home / "config.json").read_text(encoding="utf-8"))
+        named = str(config.get("apiHost") or "").lower()
+        if named in ("", "0.0.0.0", "::"):
+            return False
+        target = urlsplit(url)
+        port = target.port if target.port is not None else 80
+        return (target.scheme, target.hostname, port) == ("http", named, int(config.get("apiPort", 9200)))
+    except Exception:
+        return False
+
+
+def _load_auth_token(dkg_home: Optional[str] = None, url: str = _DEFAULT_URL) -> Optional[str]:
+    """The token for the daemon at ``url``: from the environment, else from a node home.
+
+    A configured ``dkg_home`` was set together with the daemon's address, so its
+    token goes there. $DKG_HOME or ~/.dkg only where ``_may_use_home_token`` allows.
+    """
     env_token = (os.environ.get("DKG_API_TOKEN") or os.environ.get("DKG_AUTH_TOKEN") or "").strip()
     if env_token:
         return env_token
-    token_path = _resolve_dkg_home(dkg_home) / "auth.token"
+    home = _resolve_dkg_home(dkg_home)
+    if not dkg_home and not _may_use_home_token(url, home):
+        return None
+    token_path = home / "auth.token"
     if not token_path.exists():
         return None
     try:
@@ -354,7 +386,12 @@ class DKGClient:
         # A generous read timeout never shortens the long routes.
         self.long_mutation_timeout = max(long_mutation_timeout, timeout)
         self._dkg_home = dkg_home
-        self._token = _load_auth_token(dkg_home)
+        self._token = _load_auth_token(dkg_home, self.base_url)
+        # Added to the node's refusal when we had no token to send to another computer.
+        self._token_hint = "" if self._token or _is_this_computer(self.base_url) else (
+            f" (No token was sent to {self.base_url}. Set DKG_AUTH_TOKEN to that node's token, "
+            "or set dkg_home next to daemon_url in $HERMES_HOME/dkg.json.)"
+        )
         self._session = None  # lazy
         self._agent_address: Optional[str] = None
         self._peer_id: Optional[str] = None
@@ -377,13 +414,19 @@ class DKGClient:
             self._session.headers["Content-Type"] = "application/json"
         return self._session
 
+    def _failure(self, exc: Exception, post: bool = False) -> Dict[str, Any]:
+        failure = _request_failure(exc, self._token, post=post)
+        if getattr(getattr(exc, "response", None), "status_code", None) == 401 and self._token_hint:
+            failure["error"] = f"{failure['error']}{self._token_hint}"
+        return failure
+
     def _get(self, path: str) -> Dict[str, Any]:
         try:
             r = self._get_session().get(f"{self.base_url}{path}", timeout=self.timeout)
             r.raise_for_status()
             return r.json()
         except Exception as e:
-            failure = _request_failure(e, self._token)
+            failure = self._failure(e)
             return {key: failure[key] for key in _READ_REFUSAL_FIELDS if key in failure}
 
     def _timeout_for(self, long_mutation: bool) -> Any:
@@ -406,7 +449,7 @@ class DKGClient:
         except Exception as e:
             if long_mutation and _is_read_timeout(e):
                 return _outcome_unknown(path, self.long_mutation_timeout)
-            return _request_failure(e, self._token, post=True)
+            return self._failure(e, post=True)
 
     # -- Health ----------------------------------------------------------------
 
@@ -802,7 +845,7 @@ class DKGClient:
         except Exception as e:
             if _is_read_timeout(e):
                 return _outcome_unknown(route, self.long_mutation_timeout)
-            failure = _request_failure(e, self._token)
+            failure = self._failure(e)
             extraction = failure.get("extraction")
             if isinstance(extraction, dict):
                 # The node took the file but could not extract it: the reason is in there.
@@ -967,6 +1010,8 @@ class DKGClient:
         refusal = dict(body) if isinstance(body, dict) else {"error": str(body)}
         refusal["success"] = False
         refusal["status"] = r.status_code
+        if r.status_code == 401 and self._token_hint:
+            refusal["error"] = f"{refusal.get('error') or 'HTTP 401'}{self._token_hint}"
         return refusal
 
     # -- Hermes-specific routes (served by adapter-hermes on daemon) -----------

@@ -100,6 +100,7 @@ def _load_config() -> dict:
         except Exception:
             pass
 
+    file_daemon_url = config["daemon_url"]
     for env_name, config_key in (
         ("DKG_DAEMON_URL", "daemon_url"),
         ("DKG_CONTEXT_GRAPH", "context_graph"),
@@ -110,6 +111,13 @@ def _load_config() -> dict:
         env_value = os.environ.get(env_name)
         if env_value is not None and env_value != "":
             config[config_key] = env_value
+
+    # dkg.json's dkg_home was set for dkg.json's address: an address from the
+    # environment gets that home's token only where the home itself allows it.
+    if config["daemon_url"] != file_daemon_url and config.get("dkg_home"):
+        from .client import _may_use_home_token, _resolve_dkg_home
+        if not _may_use_home_token(config["daemon_url"], _resolve_dkg_home(config["dkg_home"])):
+            del config["dkg_home"]
 
     direct_publish_env = os.environ.get("DKG_ALLOW_DIRECT_PUBLISH")
     if direct_publish_env is not None and direct_publish_env != "":
