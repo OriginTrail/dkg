@@ -31,16 +31,15 @@ export interface StorageAckDigestDomain {
 
 /** There is no contract address to sign for right now. The message is safe to send to the publisher. */
 export class LifecycleAddressUnavailableError extends Error {
-  constructor(message: string, options?: ErrorOptions) {
-    super(message, options);
+  constructor(options: ErrorOptions) {
+    super('lifecycle contract address unavailable', options);
     this.name = 'LifecycleAddressUnavailableError';
   }
 }
 
 /**
- * The contract address a request that starts now signs for. The wait ends with
- * the request: it can be on the chain, and the check before a graph-scoped
- * signature runs under the asset's write lock.
+ * The contract address a request signs for. It is asked for once, when the
+ * digest is built, and the wait ends with the request: it can be on the chain.
  */
 export async function currentLifecycleAddress(
   domain: StorageAckDigestDomain,
@@ -51,25 +50,9 @@ export async function currentLifecycleAddress(
   try {
     address = await resolveWithinAbort(async () => domain.resolveKav10Address!(), signal);
   } catch (cause) {
-    throw new LifecycleAddressUnavailableError('lifecycle contract address unavailable', { cause });
+    throw new LifecycleAddressUnavailableError({ cause });
   }
   // Only an aborted request has none.
   if (address === null) throw signal!.reason;
   return address;
-}
-
-/**
- * A request keeps the address its digest was built with. Checks, right before
- * the signature, that the contract was not replaced since: the digest is not
- * rebuilt for the new address, the publisher asks again.
- */
-export async function assertLifecycleAddressCurrent(
-  domain: StorageAckDigestDomain,
-  requestAddress: string,
-  signal?: AbortSignal,
-): Promise<void> {
-  const current = await currentLifecycleAddress(domain, signal);
-  if (current.toLowerCase() !== requestAddress.toLowerCase()) {
-    throw new LifecycleAddressUnavailableError('lifecycle contract address changed during the request');
-  }
 }

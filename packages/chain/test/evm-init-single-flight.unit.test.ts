@@ -665,6 +665,7 @@ describe('adapter initialization is shared by the callers that need it', () => {
 
   describe('the lifecycle contract\'s address', () => {
     const NAME = 'KnowledgeAssetsLifecycle';
+    afterEach(() => { vi.useRealTimers(); });
 
     /** An initialized adapter that has read RETIRED as the contract's address. */
     async function bound() {
@@ -694,15 +695,6 @@ describe('adapter initialization is shared by the callers that need it', () => {
 
       await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(RETIRED);
       expect(reads(NAME)).toBe(1);
-    });
-
-    it('stands past its cache lifetime while the endpoint fails', async () => {
-      const { adapter } = await bound();
-      endpoint(adapter, () => Promise.reject(new Error('endpoint is down')));
-      adapter.applyHubRotationEventName('ParametersStorage');
-      vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 2 * 60 * 60 * 1000);
-
-      await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(RETIRED);
     });
 
     it('is refused after its own rotation until the Hub answers with the new one', async () => {
@@ -737,18 +729,170 @@ describe('adapter initialization is shared by the callers that need it', () => {
       await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(CURRENT);
     });
 
-    it('is refused once the Hub has removed the contract', async () => {
-      const { adapter } = await bound();
+    /** What the Hub's endpoint answers for this one name, until `answer` is cleared. */
+    function forThisName(adapter: any) {
       const read = vi.mocked(adapter.readContract);
       const working = read.getMockImplementation()!;
+      const name: { answer?: () => Promise<unknown>; reads: number } = { reads: 0 };
       read.mockImplementation(async (...args: unknown[]) => {
-        if (args[3] === NAME) throw new Error('ContractDoesNotExist');
-        return working(...args as Parameters<typeof working>);
+        if (args[3] === NAME) name.reads += 1;
+        return args[3] === NAME && name.answer
+          ? name.answer()
+          : working(...args as Parameters<typeof working>);
       });
-      adapter.applyHubRotationEventName(NAME);
+      return name;
+    }
+    const missing = () => Promise.reject(new Error('ContractDoesNotExist'));
+    const later = (ms: number) => { vi.setSystemTime(Date.now() + ms); };
 
+    it('is asked for again after an endpoint that was behind did not know the contract', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      const { adapter } = await bound();
+      const name = forThisName(adapter);
+      // Removed and set again at the same address; the endpoint has seen only the removal.
+      name.answer = missing;
+      adapter.applyHubRotationEventName(NAME);
       await expect(adapter.getKnowledgeAssetsLifecycleAddress()).rejects.toThrow('not deployed');
       expect(adapter.initialized).toBe(true);
+
+      name.answer = undefined;
+      const refused = name.reads;
+      await expect(adapter.getKnowledgeAssetsLifecycleAddress()).rejects.toThrow('not deployed');
+      expect(name.reads).toBe(refused);
+
+      later(5_000);
+      await expect(Promise.all(Array.from({ length: 3 }, () => adapter.getKnowledgeAssetsLifecycleAddress())))
+        .resolves.toEqual([RETIRED, RETIRED, RETIRED]);
+      expect(name.reads).toBe(refused + 1);
+      await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(RETIRED);
+      expect(name.reads).toBe(refused + 1);
+    });
+
+    it('is asked for again after one zero answer to the initialization that follows a bulk drop', async () => {
+      const { adapter } = await bound();
+      const name = forThisName(adapter);
+      name.answer = async () => { name.answer = undefined; return `0x${'0'.repeat(40)}`; };
+      adapter.invalidateAllBoundContracts();
+      // The write that dropped the bindings initializes again itself.
+      await adapter.init();
+      expect(adapter.contracts.knowledgeAssetsLifecycle).toBeUndefined();
+
+      await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(RETIRED);
+      expect(name.reads).toBe(2);
+    });
+
+    it('is refused while the Hub has no such contract, with one read per interval', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      const { adapter } = await bound();
+      const name = forThisName(adapter);
+      name.answer = missing;
+      adapter.applyHubRotationEventName(NAME);
+      await expect(adapter.getKnowledgeAssetsLifecycleAddress()).rejects.toThrow('not deployed');
+      const first = name.reads;
+      for (let interval = 1; interval <= 3; interval += 1) {
+        later(5_000);
+        for (let request = 0; request < 4; request += 1) {
+          await expect(adapter.getKnowledgeAssetsLifecycleAddress()).rejects.toThrow('not deployed');
+        }
+        expect(name.reads).toBe(first + interval);
+      }
+    });
+
+    it('does not count a failed read as an answer: the next request asks again', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      const { adapter } = await bound();
+      const name = forThisName(adapter);
+      name.answer = missing;
+      adapter.applyHubRotationEventName(NAME);
+      await expect(adapter.getKnowledgeAssetsLifecycleAddress()).rejects.toThrow('not deployed');
+
+      later(5_000);
+      name.answer = () => Promise.reject(new Error('endpoint is down'));
+      await expect(adapter.getKnowledgeAssetsLifecycleAddress()).rejects.toThrow('endpoint is down');
+      name.answer = undefined;
+      await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(RETIRED);
+    });
+
+    it('is not taken from a second read that the Hub outran', async () => {
+      const { adapter, register } = await bound();
+      const name = forThisName(adapter);
+      name.answer = missing;
+      adapter.applyHubRotationEventName(NAME);
+      // The initialization misses it; the read after that is held.
+      let answer!: () => void;
+      const asked = new Promise<void>((reached) => {
+        name.answer = () => {
+          name.answer = () => new Promise((done) => {
+            answer = () => done(RETIRED);
+            name.answer = undefined;
+            reached();
+          });
+          return missing();
+        };
+      });
+      const reading = adapter.getKnowledgeAssetsLifecycleAddress();
+      await asked;
+      register(NAME, CURRENT);
+      adapter.applyHubRotationEventName(NAME);
+      answer();
+      await expect(reading).resolves.toBe(CURRENT);
+    });
+
+    describe('after its own rotation', () => {
+      /** The Hub replaced the contract, and the endpoint that was asked is behind. */
+      async function boundToTheOldOne() {
+        vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+        const { adapter, register } = await bound();
+        const name = forThisName(adapter);
+        adapter.applyHubRotationEventName(NAME);
+        await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(RETIRED);
+        register(NAME, CURRENT);
+        name.reads = 0;
+        return { adapter, name };
+      }
+
+      it('is read once more, in case the endpoint was behind', async () => {
+        const { adapter, name } = await boundToTheOldOne();
+        await vi.advanceTimersByTimeAsync(35_000);
+        expect(name.reads).toBe(1);
+        await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(CURRENT);
+
+        await vi.advanceTimersByTimeAsync(10 * 60_000);
+        expect(name.reads).toBe(1);
+      });
+
+      it.each([
+        ['fails', () => Promise.reject(new Error('endpoint is down'))],
+        ['finds no contract', missing],
+      ])('stands while that read %s, and is read again', async (_label, answer) => {
+        const { adapter, name } = await boundToTheOldOne();
+        name.answer = answer;
+        await vi.advanceTimersByTimeAsync(35_000);
+        expect(name.reads).toBe(1);
+        await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(RETIRED);
+
+        name.answer = undefined;
+        await vi.advanceTimersByTimeAsync(35_000);
+        await expect(adapter.getKnowledgeAssetsLifecycleAddress()).resolves.toBe(CURRENT);
+      });
+
+      it('is not read again for a destroyed adapter', async () => {
+        const { adapter, name } = await boundToTheOldOne();
+        adapter.destroy();
+        await vi.advanceTimersByTimeAsync(10 * 60_000);
+        expect(name.reads).toBe(0);
+      });
+
+      it('is not read again after another contract\'s rotation', async () => {
+        vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+        const { adapter } = await bound();
+        const name = forThisName(adapter);
+        adapter.applyHubRotationEventName('ParametersStorage');
+        await adapter.init();
+        name.reads = 0;
+        await vi.advanceTimersByTimeAsync(10 * 60_000);
+        expect(name.reads).toBe(0);
+      });
     });
 
     it('is not remembered as the old one by a caller that was reading it when the Hub replaced it', async () => {

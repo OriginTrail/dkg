@@ -270,4 +270,18 @@ describe('StorageACK registration against a Hub that replaces the lifecycle cont
     hub.reachable = true;
     await expectSignedFor(REPLACEMENT);
   });
+
+  it.each([
+    ['removed and set again', () => chain.applyHubRotationEventName(LIFECYCLE)],
+    ['dropped with all other bindings', () => chain.invalidateAllBoundContracts()],
+  ])('signs again after the contract was %s and one endpoint did not know it', async (_label, reset) => {
+    const { hub, ask, expectSignedFor } = await core();
+    hub.lifecycle = ethers.ZeroAddress;
+    reset();
+    expect((await ask()).declineCode).toBe(STORAGE_ACK_DECLINE_CODES.CORE_TEMPORARILY_UNAVAILABLE);
+
+    hub.lifecycle = FIRST;
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5_000);
+    await expectSignedFor(FIRST);
+  });
 });

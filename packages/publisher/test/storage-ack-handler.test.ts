@@ -1499,19 +1499,17 @@ describe('StorageACKHandler', () => {
       expect(isSignedFor(await send(handler), digest(REPLACEMENT))).toBe(true);
     });
 
-    it.each(requests)('does not change within %s: one the Hub replaced meanwhile is not signed', async (_name, { config, send, digest }) => {
-      const signMessage = vi.spyOn(coreWallet, 'signMessage');
+    it.each(requests)('is asked for once by %s, and stays the same until it is signed', async (_name, { config, send, digest }) => {
       let current = TEST_KAV10_ADDR;
+      const resolveKav10Address = vi.fn(() => current);
       const handler = await createHandler(swmQuads, {
         ...config,
-        resolveKav10Address: () => current,
+        resolveKav10Address,
         // Runs between the digest and the signature.
         isSignerRegistered: async () => { current = REPLACEMENT; return true; },
       });
-      expectRetryableDecline(await send(handler), 'lifecycle contract address changed during the request');
-      expect(signMessage).not.toHaveBeenCalled();
-
-      // The publisher's retry.
+      expect(isSignedFor(await send(handler), digest(TEST_KAV10_ADDR))).toBe(true);
+      expect(resolveKav10Address).toHaveBeenCalledOnce();
       expect(isSignedFor(await send(handler), digest(REPLACEMENT))).toBe(true);
     });
 
@@ -1520,34 +1518,17 @@ describe('StorageACKHandler', () => {
       expect(isSignedFor(await send(await createHandler(swmQuads)), digest(TEST_KAV10_ADDR))).toBe(true);
     });
 
-    it.each([
-      ['the digest', 'a public publish', 0],
-      // Under the asset's write lock: a read that never ends must not keep it.
-      ['the signature', 'a graph-scoped publish', 1],
-    ])('ends the request at its deadline when the read before %s never answers', async (_step, name, answered) => {
-      const { config, send, digest } = requests.find(([kind]) => kind === name)![1];
+    it('ends the request at its deadline when it is never answered', async () => {
+      const [, { send, digest }] = requests[0]!;
       const onDecline = vi.fn();
-      let reads = 0;
       let answering = false;
       const handler = await createHandler(swmQuads, {
-        ...config,
-        workspaceWriteLocks: new Map(),
-        ackHandlerDeadlineMs: 500,
+        ackHandlerDeadlineMs: 100,
         onDecline,
-        resolveKav10Address: () => (answering || reads++ < answered
-          ? REPLACEMENT
-          : new Promise<string>(() => {})),
+        resolveKav10Address: () => (answering ? REPLACEMENT : new Promise<string>(() => {})),
       });
-      let completion!: Promise<unknown>;
-      const response = await send({
-        handler: (data: Uint8Array) => {
-          const execution = handler.remoteExecution(data, fakePeerId);
-          completion = execution.completion;
-          return execution.response;
-        },
-      } as unknown as StorageACKHandler);
-      expectRetryableDecline(response, 'ack handler deadline exceeded');
-      expect(reads).toBe(answered + 1);
+      const { response, completion } = handler.remoteExecution(publish({}), fakePeerId);
+      expectRetryableDecline(await response, 'ack handler deadline exceeded');
       // Shutdown waits for this, not only for the response.
       await expect(completion).rejects.toThrow();
       expect(onDecline).toHaveBeenCalledOnce();

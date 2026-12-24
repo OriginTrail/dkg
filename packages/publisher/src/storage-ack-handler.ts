@@ -55,7 +55,7 @@ import { parseSimpleNQuads } from './publish-handler.js';
 import { assertNoReceivedProtocolMetadata } from './protocol-metadata.js';
 import { replaceCatalogQuads } from './catalog-persistence.js';
 import { ACKCommitSequence } from './ack-commit-sequence.js';
-import { LifecycleAddressUnavailableError, assertLifecycleAddressCurrent, currentLifecycleAddress, type StorageAckDigestDomain } from './storage-ack-digest-domain.js';
+import { LifecycleAddressUnavailableError, currentLifecycleAddress, type StorageAckDigestDomain } from './storage-ack-digest-domain.js';
 import { GraphScopedACKPersistence, assertPersistQuadTermsSafe, type GraphScopedACKPersistenceRequest, type GraphScopedAckCopy, type GraphScopedACKPersistenceResult, type StorageAckPriorVersionRequest } from './graph-scoped-ack-persistence.js';
 import {
   type LocalStorageAckHeadExpectation,
@@ -916,8 +916,7 @@ export class StorageACKHandler {
   }
 
   /** Signing is the final irreversible ACK phase; recheck after an async signer returns. */
-  private async signDigestWhileLive(digest: Uint8Array, lifecycleAddress: string, signal?: AbortSignal): Promise<ethers.Signature> {
-    await assertLifecycleAddressCurrent(this.config, lifecycleAddress, signal);
+  private async signDigestWhileLive(digest: Uint8Array, signal?: AbortSignal): Promise<ethers.Signature> {
     const signed = await this.runWhileLive(() => this.config.signerWallet.signMessage(digest), signal);
     return ethers.Signature.from(signed);
   }
@@ -1363,8 +1362,7 @@ export class StorageACKHandler {
       return workFactory(signal);
     }).catch((err: unknown) => {
       if (!(err instanceof LifecycleAddressUnavailableError)) throw err;
-      signal.throwIfAborted();
-      return this.declineTemporarilyUnavailable(cgIdForDecline ?? '', err.message, err.cause ?? 'the Hub replaced the contract');
+      return this.declineTemporarilyUnavailable(cgIdForDecline ?? '', err.message, err.cause);
     });
     if (deadlineMs <= 0) return { response: work, completion: work };
 
@@ -1581,10 +1579,9 @@ export class StorageACKHandler {
         );
       }
 
-      const lifecycleAddress = await currentLifecycleAddress(this.config, signal);
       const digest = computePublishACKDigest(
         this.config.chainId,
-        lifecycleAddress,
+        await currentLifecycleAddress(this.config, signal),
         contextGraphIdBigInt,
         merkleRoot,
         BigInt(intent.kaCount),
@@ -1611,7 +1608,7 @@ export class StorageACKHandler {
       const persistedCatalog = await this.persistCatalogOrDecline(cgId, verifiedCatalog.catalog, signal);
       if (!persistedCatalog.ok) return persistedCatalog.decline;
 
-      const signature = await this.signDigestWhileLive(digest, lifecycleAddress, signal);
+      const signature = await this.signDigestWhileLive(digest, signal);
       const MAX_UINT64 = (1n << 64n) - 1n;
       if (this.config.nodeIdentityId > MAX_UINT64) {
         throw new Error(
@@ -1648,7 +1645,7 @@ export class StorageACKHandler {
     // The graph-scoped copy is written only after every check and gate below
     // has passed, so a declined request leaves nothing behind.
     let persistGraphCopy:
-      | ((sign: () => Promise<ethers.Signature>) => Promise<{ ok: true; signature: ethers.Signature } | { ok: false; decline: Uint8Array }>)
+      | ((digest: Uint8Array) => Promise<{ ok: true; signature: ethers.Signature } | { ok: false; decline: Uint8Array }>)
       | undefined;
 
     if (intent.stagingQuads && intent.stagingQuads.length > 0) {
@@ -1731,11 +1728,11 @@ export class StorageACKHandler {
       // invariant is why we CANNOT sign anyway, so the publisher re-sends
       // once the store worker is back rather than bucketing us as no_response.
       if (graphPublish) {
-        persistGraphCopy = (sign) => this.persistGraphScopedWorkspaceOrDecline({
+        persistGraphCopy = (digest) => this.persistGraphScopedWorkspaceOrDecline({
           cgId, swmGraphId, swmGraphUri, graphPublish, parsed,
           publisherPeerId: peerId.toString(), merkleRoot, replaceGraph: true,
           signal, recordLedger: this.config.ensureVmPromotion !== undefined,
-          context, sign,
+          context, digest,
         });
       } else {
         // Ungated embeddings only (a gated core declined legacy intents above).
@@ -1805,11 +1802,11 @@ export class StorageACKHandler {
       }
       if (graphPublish) {
         const loadedQuads = swmQuads;
-        persistGraphCopy = (sign) => this.persistGraphScopedWorkspaceOrDecline({
+        persistGraphCopy = (digest) => this.persistGraphScopedWorkspaceOrDecline({
           cgId, swmGraphId, swmGraphUri, graphPublish, parsed: loadedQuads,
           publisherPeerId: peerId.toString(), merkleRoot, replaceGraph: false,
           signal, recordLedger: this.config.ensureVmPromotion !== undefined,
-          context, sign,
+          context, digest,
         });
       }
     }
@@ -1930,10 +1927,10 @@ export class StorageACKHandler {
     }
 
     // H5-prefixed ACK digest matching `KnowledgeAssetsV10._executePublishCore`.
-    const lifecycleAddress = await currentLifecycleAddress(this.config, signal);
+    // `chainId` and `kav10Address` are threaded in via StorageACKHandlerConfig.
     const digest = computePublishACKDigest(
       this.config.chainId,
-      lifecycleAddress,
+      await currentLifecycleAddress(this.config, signal),
       contextGraphIdBigInt,
       merkleRoot,
       BigInt(verifiedKACount),
@@ -1962,14 +1959,13 @@ export class StorageACKHandler {
       ...(context.kind === 'remote' ? { publisherPeerId: peerId.toString() } : {}),
     });
     if (!promotionGate.ok) return promotionGate.decline;
-    const sign = () => this.signDigestWhileLive(digest, lifecycleAddress, signal);
     let signature: ethers.Signature;
     if (persistGraphCopy) {
-      const persisted = await persistGraphCopy(sign);
+      const persisted = await persistGraphCopy(digest);
       if (!persisted.ok) return persisted.decline;
       signature = persisted.signature;
     } else {
-      signature = await sign();
+      signature = await this.signDigestWhileLive(digest, signal);
     }
 
     const MAX_UINT64 = (1n << 64n) - 1n;
@@ -2152,7 +2148,7 @@ export class StorageACKHandler {
     }
     // Written only after every check and gate below has passed.
     let persistUpdateCopy:
-      | ((sign: () => Promise<ethers.Signature>) => Promise<{ ok: true; signature: ethers.Signature } | { ok: false; decline: Uint8Array }>)
+      | ((digest: Uint8Array) => Promise<{ ok: true; signature: ethers.Signature } | { ok: false; decline: Uint8Array }>)
       | undefined;
     // A curated update's verified catalog, persisted only once the signer gate passed.
     let verifiedUpdateCatalog: VerifiedCuratedCatalog | undefined;
@@ -2343,10 +2339,10 @@ export class StorageACKHandler {
       const updateCopy: GraphScopedAckCopy = { ...graphUpdate, allowedPeers: [] };
       const verifiedQuads = publicQuads;
       const writeData = inlineByteLength !== undefined;
-      if (this.config.ensureVmPromotion) persistUpdateCopy = (sign) => this.persistGraphScopedWorkspaceOrDecline({
+      if (this.config.ensureVmPromotion) persistUpdateCopy = (digest) => this.persistGraphScopedWorkspaceOrDecline({
         cgId, swmGraphId, swmGraphUri, graphPublish: updateCopy, parsed: verifiedQuads,
         publisherPeerId: peerId.toString(), merkleRoot: newMerkleRoot,
-        replaceGraph: writeData, signal, recordLedger: true, context, sign,
+        replaceGraph: writeData, signal, recordLedger: true, context, digest,
       });
     } else if (intent.stagingQuads && intent.stagingQuads.length > 0) {
       if (intent.stagingQuads.length > STORAGE_ACK_MAX_STAGING_BYTES) {
@@ -2477,10 +2473,9 @@ export class StorageACKHandler {
     // floored INSIDE `computeUpdateACKDigest` (floorPublishTokenAmount),
     // matching the on-chain submission, so the publisher and this signer
     // bind the same `newTokenAmount` wire value.
-    const lifecycleAddress = await currentLifecycleAddress(this.config, signal);
     const digest = computeUpdateACKDigest(
       this.config.chainId,
-      lifecycleAddress,
+      await currentLifecycleAddress(this.config, signal),
       contextGraphIdBigInt,
       kaIdBigInt,
       preUpdateMerkleRootCount,
@@ -2515,14 +2510,13 @@ export class StorageACKHandler {
       const persistedCatalog = await this.persistCatalogOrDecline(cgId, verifiedUpdateCatalog, signal);
       if (!persistedCatalog.ok) return persistedCatalog.decline;
     }
-    const sign = () => this.signDigestWhileLive(digest, lifecycleAddress, signal);
     let signature: ethers.Signature;
     if (persistUpdateCopy) {
-      const persisted = await persistUpdateCopy(sign);
+      const persisted = await persistUpdateCopy(digest);
       if (!persisted.ok) return persisted.decline;
       signature = persisted.signature;
     } else {
-      signature = await sign();
+      signature = await this.signDigestWhileLive(digest, signal);
     }
     const MAX_UINT64 = (1n << 64n) - 1n;
     if (this.config.nodeIdentityId > MAX_UINT64) {
