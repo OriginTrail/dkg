@@ -1,9 +1,11 @@
-import { readLiftJobPage, readLiftJobStats } from './lift-job-listing-selectors.js';
+import { contextGraphJobConditions, readLiftJobPage, readLiftJobStats } from './lift-job-listing-selectors.js';
 import type { LiftJobPageRequest, LiftJobPage } from './lift-job-page.js';
 import { controlStoreOptions, type QueryOptions, type QueryResult, type TripleStore } from '@origintrail-official/dkg-storage';
 import type { LiftJobAccepted, LiftJobState, PersistedLiftJob } from './lift-job.js';
 import {
   CONTROL_ACCEPTED_AT,
+  CONTROL_CONTEXT_GRAPH_ID,
+  CONTROL_HAS_REQUEST,
   CONTROL_LIFECYCLE_KEY,
   CONTROL_NEXT_RETRY_AT,
   CONTROL_PAYLOAD,
@@ -89,13 +91,27 @@ export class LiftJobStoreSelectors {
     return expectBindings(result).length > 0;
   }
 
+  /**
+   * Every job that matches. A graph filter selects in the store, by the page's own conditions, so the payloads of other
+   * graphs never transfer; `projectInventory` still decides on the decoded payload. The second branch keeps a job whose
+   * request triples name no graph, because only its payload can tell. A request that names another graph than its payload
+   * is not found; no writer stores one. The second branch is an OPTIONAL because Oxigraph compares every pair of jobs for
+   * a NOT EXISTS over two patterns. DISTINCT keeps one row per job, payload and status, as without a graph filter, when a
+   * job has several request links to the graph.
+   */
   async list(
     filter: { status?: LiftJobState; contextGraphId?: string } = {},
     options: QueryOptions = { source: 'publisher.asyncLift.list' },
   ): Promise<PersistedLiftJob[]> {
     const statusFilter = filter.status ? `FILTER (?status = ${literal(filter.status)})` : '';
+    const jobs = `?job <${CONTROL_STATUS}> ?status ; <${CONTROL_PAYLOAD}> ?payload . ${statusFilter}`;
+    const selected = filter.contextGraphId === undefined ? jobs : `{
+          ${jobs} ${contextGraphJobConditions(filter.contextGraphId).join(' ')}
+        } UNION {
+          ${jobs} OPTIONAL { ?job <${CONTROL_HAS_REQUEST}> ?anyRequest . ?anyRequest <${CONTROL_CONTEXT_GRAPH_ID}> ?anyGraph } FILTER (!BOUND(?anyGraph))
+        }`;
     const result = await this.store.query(
-      `SELECT ?payload ?status WHERE { GRAPH <${this.graphUri}> { ?job <${CONTROL_STATUS}> ?status ; <${CONTROL_PAYLOAD}> ?payload . ${statusFilter} } }`,
+      `SELECT ${filter.contextGraphId === undefined ? '' : 'DISTINCT ?job '}?payload ?status WHERE { GRAPH <${this.graphUri}> { ${selected} } }`,
       options,
     );
     return this.projectInventory(result, filter.contextGraphId);
