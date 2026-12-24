@@ -222,23 +222,23 @@ describe('a route picked a while ago, or by several calls at once', () => {
       expect([await pick(), router.placesAt(MOVED, SERVICE, 1), router.placesAt(ROUTE, SERVICE, 1), state.asked]).toEqual([MOVED, 2, null, 2]);
     });
 
-  it('comes from a quote asked for its own epoch, and keeps that of the last epoch asked for', async () => {
-    const { router, state, hold, pick } = setUp({ epoch: 2, parallelCalls: 2 });
-    const open = hold();
+  it('comes from a quote asked for its own epoch, and keeps that of the last epoch asked for, though the one before comes last', async () => {
+    const { router, state, hold, pick } = setUp({ epoch: 1, parallelCalls: 1 });
+    const openEarly = hold();
     const early = pick();
     await askedFor(state, 1);
-    const [of1, of2] = [hold(), router.placesAt(ROUTE, SERVICE, 2)];
-    expect(of2).toBeNull();
-    const next = router.pick(SERVICE, 2, 100n);
     // The offer is priced from epoch 1 to 12, so epoch 2's calls ask it too: a request of their own.
-    await askedFor(state, 2);
-    of1();
-    expect(await next).toEqual(ROUTE);
-    state.quoted = { epoch: 1 };
-    open();
-    // The seller is in epoch 2 by then: nothing for a call of the epoch before.
-    expect(await early).toBeNull();
+    state.quoted = { epoch: 2, parallelCalls: 2 };
+    hold()();
+    const next = () => router.pick(SERVICE, 2, 100n);
+    expect(await next()).toEqual(ROUTE);
+    openEarly();
+    // Its answer is for the call that asked for it, and takes no other's place.
+    expect(await early).toEqual(ROUTE);
     expect([router.placesAt(ROUTE, SERVICE, 2), router.placesAt(ROUTE, SERVICE, 1)]).toEqual([2, null]);
+    expect([await next(), state.asked]).toEqual([ROUTE, 2]);
+    // The seller is in epoch 2 by now: nothing for a call of the epoch before.
+    expect([await pick(), state.asked]).toEqual([null, 3]);
   });
 
   it('stands while the quote it came from is kept, for its service and epoch alone, and says how many calls run at once', async () => {
