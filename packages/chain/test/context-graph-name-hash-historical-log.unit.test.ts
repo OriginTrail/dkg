@@ -399,6 +399,15 @@ describe('a registry above the fast cap without Multicall3', () => {
     expect(queryEventLogsPage).not.toHaveBeenCalled();
   });
 
+  it('reads the names one by one also where the log scan is over its page budget', async () => {
+    const { adapter, queryEventLogsPage } = longRegistry(100n, CG_REGISTRY_MAX_SCAN_PAGES + 1);
+
+    await expect(withRpcRequestContext({ requestClass: 'background' }, () => lookUp(adapter, [100n])))
+      .rejects.toThrow(`budget ${CG_REGISTRY_MAX_SCAN_PAGES} pages`);
+    await expect(lookUp(adapter, [100n, 101n])).resolves.toEqual(new Map([[name(100n), 100n], [name(101n), null]]));
+    expect(queryEventLogsPage).not.toHaveBeenCalled();
+  });
+
   it('counts a request for every endpoint, and scans the logs where they are shorter', async () => {
     const { adapter, provider, queryEventLogsPage, slotReads } = longRegistry(100n, 101);
     adapter.providers = [provider, { ...provider }];

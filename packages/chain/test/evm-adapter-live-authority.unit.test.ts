@@ -9,6 +9,7 @@ import { fixture } from './context-graph-name-hash-reverse-resolution.fixtures.j
 
 const MEMBER = '0x00000000000000000000000000000000000000a1';
 const OTHER = '0x00000000000000000000000000000000000000b2';
+const PUBLISH_AUTHORITY = '0x00000000000000000000000000000000000000c3';
 const NONEXISTENT = new ethers.Interface(['error ERC721NonexistentToken(uint256 tokenId)']);
 const AUTHORITY = { active: true, accessPolicy: 1, participantAgents: [MEMBER] };
 const TUPLE = { active: true, accessPolicy: 1n, participantAgents: [MEMBER] };
@@ -233,7 +234,7 @@ describe('EVM adapter: one-read live context graph authority', () => {
     // (owner, participantAgents, metadataBatchId, active, createdAt, accessPolicy, publishPolicy, ...)
     // Every slot holds a DIFFERENT value, so reading a neighbouring index
     // cannot produce the right answer by coincidence.
-    readContractWithOptions.mockResolvedValue([OTHER, [MEMBER, OTHER], 9n, true, 1234n, 1n, 0n, OTHER, 77n]);
+    readContractWithOptions.mockResolvedValue([OTHER, [MEMBER, OTHER], 9n, true, 1234n, 1n, 0n, PUBLISH_AUTHORITY, 77n]);
 
     await expect(adapter.getContextGraphLiveAuthority(7n)).resolves.toEqual({
       owner: OTHER,

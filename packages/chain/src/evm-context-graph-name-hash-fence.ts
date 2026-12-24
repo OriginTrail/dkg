@@ -300,25 +300,20 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     let rebuild = previous === undefined
       || !sameContextGraphNameHashSlotScope(previous.scope, requestScope.scope)
       || latestId < previous.highWater;
+    // The new anchor first: a reorg between the two reads must not keep names of the old branch.
+    let nextAnchor = rebuild || latestId !== previous?.highWater ? await this.captureAnchor() : previous.anchor;
     if (!rebuild && previous !== undefined) {
       const currentAnchorHash = await this.loadAnchorHash(previous.anchor.blockNumber);
       rebuild = currentAnchorHash?.toLowerCase() !== previous.anchor.blockHash;
+      if (rebuild && nextAnchor === previous.anchor) nextAnchor = await this.captureAnchor();
     }
 
     const firstId = rebuild ? 1n : (previous?.highWater ?? 0n) + 1n;
-    const nextAnchor = rebuild || firstId <= latestId
-      ? await this.captureAnchor()
-      : previous?.anchor;
     const staged = firstId <= latestId
       ? await this.loadSlots(firstId, latestId, highWaterSnapshot, multicall3)
       : [];
     if (staged === undefined) return { mode: 'historical' };
 
-    if (nextAnchor === undefined) {
-      throw new Error(
-        'resolveContextGraphIdByNameHash: current-slot refresh has no chain anchor',
-      );
-    }
     if (rebuild || staged.length > 0) {
       const currentAnchorHash = await this.loadAnchorHash(nextAnchor.blockNumber);
       if (currentAnchorHash?.toLowerCase() !== nextAnchor.blockHash) {
