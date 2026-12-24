@@ -1270,6 +1270,11 @@ export class TripleStoreAsyncLiftPublisher
    *
    * Only a record that already names the confirmed transaction can wait. A job without one is still
    * `validated`, which recovery hands to a worker again; that would send a second transaction.
+   *
+   * And only if recovery can settle it, because the wait holds the wallet. The capability is asked
+   * again here: before execution the signed operation was unknown and read as an update, and an
+   * adapter can support one kind without the other. A seal without a pinned asset id (only old
+   * records) can never be matched to its transaction.
    */
   private async jobAwaitingLocalRepair(
     jobId: string,
@@ -1277,8 +1282,13 @@ export class TripleStoreAsyncLiftPublisher
   ): Promise<LiftJob | null> {
     if (result?.status !== 'confirmed' || !result.onChainResult || result.localFinalizationComplete === true) return null;
     const job = await this.getRequiredJob(jobId);
-    return (job.status === 'broadcast' || job.status === 'included')
-      && job.broadcast.txHash === result.onChainResult.txHash ? job : null;
+    if ((job.status !== 'broadcast' && job.status !== 'included')
+      || job.broadcast.txHash !== result.onChainResult.txHash
+      || pinnedPublishIdentityKaId(job) === undefined) return null;
+    const canSettle: boolean = this.chainProofCapableForWallet?.(
+      job.broadcast.walletId, queuedLiftOperationKind(job),
+    ) ?? true;
+    return canSettle ? job : null;
   }
 
   private async recordWorkerPublishResult(

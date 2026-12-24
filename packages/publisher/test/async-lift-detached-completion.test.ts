@@ -2,8 +2,9 @@ import { describe, expect, it, vi } from 'vitest';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { TripleStoreAsyncLiftPublisher } from '../src/async-lift-publisher-impl.js';
 import type { PublishResult } from '../src/publisher.js';
+import { AsyncLiftJobConflictError } from '../src/index.js';
 import type { AsyncKnowledgeAssetVmPublishCertifiedResult, AsyncKnowledgeAssetVmPublishExecutionResult,
-  AsyncLiftPublisherConfig } from '../src/index.js';
+  AsyncLiftPublisherConfig, KnowledgeAssetVmPublishRequest } from '../src/index.js';
 import { CONTROL_STATUS, DEFAULT_CONTROL_GRAPH_URI, DEFAULT_WALLET_LOCK_GRAPH_URI,
   jobSubject, serializeJobRecord, walletLockSubject } from '../src/async-lift-control-plane.js';
 import {
@@ -241,6 +242,8 @@ function uncertifiedResult(): AsyncKnowledgeAssetVmPublishExecutionResult {
 async function inlineScenario(options: {
   result?: AsyncKnowledgeAssetVmPublishExecutionResult;
   config?: Partial<AsyncLiftPublisherConfig>;
+  request?: KnowledgeAssetVmPublishRequest;
+  operationKind?: 'create' | 'update';
   withoutLifecycleRepair?: boolean;
   withoutWriteAhead?: boolean;
 } = {}) {
@@ -255,15 +258,16 @@ async function inlineScenario(options: {
     return replace(...args);
   };
   const clock = { now: 1_000 };
+  const signed = { txHash: KA_VM_EXECUTOR_TX_HASH, nonce: 17, operationKind: options.operationKind ?? 'create' };
   let ids = 0;
   let executed = false;
   const repair = vi.fn(async () => {});
   const execute = vi.fn<NonNullable<AsyncLiftPublisherConfig['knowledgeAssetVmPublishHandler']>['execute']>(
     async ({ publishOptions }) => {
       if (!options.withoutWriteAhead) {
-        await publishOptions.onBeforeBroadcast?.({ txHash: KA_VM_EXECUTOR_TX_HASH, nonce: 17, operationKind: 'create' });
+        await publishOptions.onBeforeBroadcast?.(signed);
         try {
-          await publishOptions.onBroadcastAccepted?.({ txHash: KA_VM_EXECUTOR_TX_HASH, nonce: 17, operationKind: 'create' });
+          await publishOptions.onBroadcastAccepted?.(signed);
         } catch { /* the transaction is already on the wire */ }
       }
       publishOptions.onPublishConfirmed?.({ txHash: KA_VM_EXECUTOR_TX_HASH });
@@ -282,9 +286,18 @@ async function inlineScenario(options: {
   });
   const publisher = start();
   await stageKnowledgeAssetShareSnapshot({ store });
-  const jobId = await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest());
+  const jobId = await publisher.enqueueKnowledgeAssetVmPublish(options.request ?? kaVmPublishRequest());
   return { store, publisher, start, clock, jobId, execute, repair,
     executed: () => executed, refusedCheckpoints: () => refusedCheckpoints };
+}
+
+const updatesOnly = (_walletId: string, kind: 'create' | 'update' | undefined) => kind !== 'create';
+
+/** A seal stored before the asset id was part of it. */
+function requestWithoutPinnedId(): KnowledgeAssetVmPublishRequest {
+  const request = kaVmPublishRequest();
+  const { reservedKaId: _unpinned, ...seal } = request.seal;
+  return { ...request, seal };
 }
 
 describe('inline local completion', () => {
@@ -314,7 +327,10 @@ describe('inline local completion', () => {
     s.repair.mockRejectedValueOnce(new Error('Store scheduler queue wait timeout'));
     await s.publisher.processNext('wallet-1');
     expect(await s.publisher.reconcileTransactions()).toBe(0);
-    expect((await s.publisher.getStatus(s.jobId))?.status).toBe('broadcast');
+    const waiting = await s.publisher.getStatus(s.jobId);
+    expect(waiting?.status).toBe('broadcast');
+    // What the job itself says about the wait: the chain part is done, the local part is not.
+    expect(waiting?.timestamps.finalityObservedAt).toBe(s.clock.now);
     // The proof frees the wallet, but the job itself is never offered to a worker again.
     expect(await s.publisher.processNext('wallet-1')).toBeNull();
     expect(await s.publisher.reconcileTransactions()).toBe(1);
@@ -368,10 +384,41 @@ describe('inline local completion', () => {
     ['there is no chain-proof resolver', { config: { chainProofResolver: undefined } }],
     ['there is no canonical recovery resolver', { config: { knowledgeAssetVmPublishRecoveryResolver: undefined } }],
     ['the wallet cannot prove its transactions', { config: { chainProofCapableForWallet: () => false } }],
+    // Before the send the queue can only ask about an update; the record then says it was a create.
+    ['the wallet can settle updates but not the create it sent', { config: { chainProofCapableForWallet: updatesOnly } }],
+    ['the seal pins no asset id', { request: requestWithoutPinnedId() }],
     ['nothing can repair the lifecycle', { withoutLifecycleRepair: true }],
   ])('still finalizes an uncertified result when %s', async (_label, options) => {
     const s = await inlineScenario(options);
     expect((await s.publisher.processNext('wallet-1'))?.status).toBe('finalized');
+    expect(s.execute).toHaveBeenCalledOnce();
+    // Nothing would ever free the wallet of a job that recovery cannot settle.
+    const nextId = await s.publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest({
+      name: 'next', shareOperationId: 'next', intentKey: `sha256:${'cd'.repeat(32)}`,
+    }));
+    expect((await s.publisher.claimNext('wallet-1'))?.jobId).toBe(nextId);
+  });
+
+  it('leaves an update to recovery on a wallet that can settle only updates', async () => {
+    const s = await inlineScenario({ operationKind: 'update', config: { chainProofCapableForWallet: updatesOnly } });
+    expect((await s.publisher.processNext('wallet-1'))?.status).toBe('broadcast');
+    expect(await s.publisher.reconcileTransactions()).toBe(1);
+    expect((await s.publisher.getStatus(s.jobId))?.status).toBe('finalized');
+    expect(s.repair).toHaveBeenCalledOnce();
+    expect(s.execute).toHaveBeenCalledOnce();
+  });
+
+  it('refuses another version of the asset while the job waits, until it is cleared with the override', async () => {
+    const s = await inlineScenario();
+    s.repair.mockRejectedValue(new Error('VM materialization is not ready'));
+    await s.publisher.processNext('wallet-1');
+    expect(await s.publisher.reconcileTransactions()).toBe(0);
+    const nextVersion = kaVmPublishRequest({ shareOperationId: 'share-op-2', intentKey: `sha256:${'cd'.repeat(32)}` });
+    await expect(s.publisher.enqueueKnowledgeAssetVmPublish(nextVersion)).rejects.toThrow(AsyncLiftJobConflictError);
+    expect(await s.publisher.clearTerminalJob(s.jobId)).toEqual({ outcome: 'rejected', reason: 'nonterminal' });
+    expect(await s.publisher.clearTerminalJob(s.jobId, { pendingTransactionOverride: { kind: 'nodeOperator' } }))
+      .toEqual({ outcome: 'cleared' });
+    expect(await s.publisher.enqueueKnowledgeAssetVmPublish(nextVersion)).not.toBe(s.jobId);
     expect(s.execute).toHaveBeenCalledOnce();
   });
 
