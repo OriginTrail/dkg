@@ -5,6 +5,7 @@ import {
   createResolveCurrentWorkspaceGossipPayload,
   DKGPublisher,
   getPromoteFailureDisposition,
+  getPromoteSwmCommit,
 } from '@origintrail-official/dkg-publisher';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import {
@@ -18,6 +19,7 @@ import {
 } from '../src/internal/context-graph-authority/context-graph-authority.js';
 import { DKGAgent } from '../src/dkg-agent.js';
 import type { AssertionPromoteOptions } from '../src/index.js';
+import { inventoryHandoffPendingFailure } from '../src/internal/promote/inventory-recovery-failure.js';
 import {
   prepareAssertionPromote,
   PROMOTE_RECIPIENT_RETRY_BUDGET_MS,
@@ -325,6 +327,44 @@ describe('DKGAgent assertion promote boundary', () => {
         code: 'PROMOTE_POST_COMMIT_FAILURE',
       },
     });
+  });
+
+  it('records a known Shared Memory commit on whatever fails after it, and on nothing else (GH#2713)', async () => {
+    const recoveryBinding = {
+      version: 1 as const, sealDigest: `0x${'ab'.repeat(32)}` as const, inventoryRequired: true,
+      intent: { version: 1 as const, operationId: 'share-operation-1', timestampMs: 1,
+        confirmationRequired: false, accessPolicy: 'public' as const, allowedPeers: [] },
+    };
+    const promoteWith = async (options: AssertionPromoteOptions, promoted: () => Promise<object>, afterwards: Error) => {
+      const agent = promoteBoundaryAgent();
+      agent.resolveWorkspaceGossipSigningAgent = async () => undefined;
+      agent.publisher = { assertionPromote: promoted };
+      agent.afterDurableSwmPromotionV1 = async () => { throw afterwards; };
+      // A share of an already published version reads its seal first and then hands over the ownership.
+      agent.store = { query: async () => { throw afterwards; } };
+      return agent.assertion.promote('cg-1', 'asset-1', options).catch((error: unknown) => error);
+    };
+    const committed = async () => ({ promotedCount: 1, promotedAllRoots: true, shareOperationId: 'share-operation-1' });
+    const alreadyPublished = async () => ({ promotedCount: 0, promotedAllRoots: false });
+    const ordinary: AssertionPromoteOptions = { accessPolicy: 'public' };
+    const bound: AssertionPromoteOptions = { recoveryBinding, entities: 'all' };
+    const pending = inventoryHandoffPendingFailure('inactive-lane', 'pending');
+    const refused = new Error('catalog policy changed');
+
+    expect(await promoteWith(ordinary, committed, refused)).toBe(refused);
+    expect(getPromoteSwmCommit(refused)).toBe('committed');
+    // The bound share throws its own normalized failure; that one carries the record.
+    const handoff = await promoteWith(bound, committed, pending);
+    expect(handoff).not.toBe(pending);
+    expect(getPromoteFailureDisposition(handoff)).toMatchObject({ classification: 'transient', retryable: true });
+    expect(getPromoteSwmCommit(handoff)).toBe('committed');
+
+    const unpublished = new Error('ownership unavailable');
+    expect(await promoteWith(bound, alreadyPublished, unpublished)).toBe(unpublished);
+    expect(getPromoteSwmCommit(unpublished)).toBeUndefined();
+    const beforeCommit = new Error('authority unavailable');
+    expect(await promoteWith(ordinary, async () => { throw beforeCommit; }, refused)).toBe(beforeCommit);
+    expect(getPromoteSwmCommit(beforeCommit)).toBeUndefined();
   });
 
   it('leaves an authoritative empty signing roster terminal and unmarked', async () => {

@@ -17,6 +17,7 @@ import {
   isStoreOperationProvenNotStarted,
   runPromoteCommittedFinalization,
 } from '../src/promote-replay-safety.js';
+import { getPromoteSwmCommit, recordPromoteSwmCommit } from '../src/promote-swm-commit-evidence.js';
 
 function schedulerBusy(): StoreSchedulerBusyError {
   return new StoreSchedulerBusyError(
@@ -134,6 +135,40 @@ describe('promote replay safety', () => {
         expect(getPromoteFailureDisposition(classified)).toMatchObject({
           classification: 'fatal', retryable: false,
         });
+      }
+    });
+  });
+
+  describe('Shared Memory commit evidence (GH#2713)', () => {
+    const timeout = (operation: string, outcome: 'indeterminate' | 'not_started') =>
+      new StoreOperationTimeoutError({ backend: 'managed-oxigraph', operation, outcome });
+    const finalization = (failure: unknown) => runPromoteCommittedFinalization(async () => { throw failure; })
+      .catch((error: unknown) => error);
+
+    it('records what each producer boundary knows about the commit', async () => {
+      expect(getPromoteSwmCommit(await finalization(timeout('insert', 'indeterminate')))).toBe('committed');
+      expect(getPromoteSwmCommit(await finalization(schedulerBusy()))).toBe('committed');
+      expect(getPromoteSwmCommit(await finalization('primitive rejection'))).toBe('committed');
+      for (const failure of [new Error('settlement failed'), schedulerBusy()]) {
+        expect(getPromoteSwmCommit(classifyPromoteCompanionSettlementFailure(failure, true))).toBe('committed');
+        expect(getPromoteSwmCommit(classifyPromoteCompanionSettlementFailure(failure, undefined))).toBe('unproven');
+        expect(getPromoteSwmCommit(classifyPromoteCompanionSettlementFailure(failure, false))).toBeUndefined();
+      }
+      expect(getPromoteSwmCommit(classifyExactSwmGraphReplaceFailure(timeout('replaceGraph', 'indeterminate')))).toBe('unproven');
+      expect(getPromoteSwmCommit(classifyExactSwmGraphReplaceFailure(timeout('replaceGraph', 'not_started')))).toBeUndefined();
+      expect(getPromoteSwmCommit(createPromotePostCommitFailure(new Error('no evidence')))).toBeUndefined();
+    });
+
+    it('keeps the record beside the error: identity, serialized form and disposition do not change', () => {
+      const plain = createPromotePostCommitFailure(new Error('tail failed'));
+      const before = { json: JSON.stringify(plain), keys: Reflect.ownKeys(plain), disposition: getPromoteFailureDisposition(plain) };
+      expect(recordPromoteSwmCommit(plain, 'committed')).toBe(plain);
+      expect({ json: JSON.stringify(plain), keys: Reflect.ownKeys(plain), disposition: getPromoteFailureDisposition(plain) }).toEqual(before);
+      const frozen = Object.freeze(schedulerBusy());
+      expect(getPromoteSwmCommit(recordPromoteSwmCommit(frozen, 'committed'))).toBe('committed');
+      for (const value of [undefined, null, 'text', 7]) {
+        expect(recordPromoteSwmCommit(value, 'committed')).toBe(value);
+        expect(getPromoteSwmCommit(value)).toBeUndefined();
       }
     });
   });

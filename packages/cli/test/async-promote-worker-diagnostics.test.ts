@@ -7,10 +7,18 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('@origintrail-official/dkg-publisher', () => import('../../publisher/src/index.js'));
 import {
+  createPromotePostCommitFailure,
+  createPromoteRetryableFailure,
+  runPromoteCommittedFinalization,
   tagPromoteError,
   type AsyncPromoteQueue,
   type PromoteTerminalJobClearer,
 } from '@origintrail-official/dkg-publisher';
+import { StoreOperationTimeoutError, StoreSchedulerBusyError } from '@origintrail-official/dkg-storage';
+import {
+  classifyExactSwmGraphReplaceFailure,
+  classifyPromoteCompanionSettlementFailure,
+} from '../../publisher/test/_helpers/promote-replay-safety.js';
 import {
   normalizePromoteWorkerLogger,
   runPromoteJob,
@@ -314,6 +322,106 @@ describe('runPromoteJob diagnostics', () => {
     expect(logs).toContain(`Heartbeat error for ${job.jobId}: store unavailable`);
   });
 
+});
+
+// GH#2713: these failures were logged as if nothing had been committed, without a cause.
+describe('runPromoteJob diagnostics of a failure at or after the Shared Memory commit', () => {
+  const SECRET = 'secret-sentinel https://store.example/private-key';
+  let fixture: AsyncPromoteWorkerFixture;
+
+  beforeEach(() => { fixture = createAsyncPromoteWorkerFixture(); });
+
+  const storeTimeout = (outcome: 'indeterminate' | 'not_started', operation = 'insert') =>
+    new StoreOperationTimeoutError({ backend: SECRET, operation, outcome, message: SECRET });
+  const queueWait = () => new StoreSchedulerBusyError('queue_wait_timeout', 'normal', SECRET, { storeOperation: 'insert' });
+  const afterCommit = (cause: unknown) => runPromoteCommittedFinalization(async () => { throw cause; })
+    .catch((failure: unknown) => failure);
+
+  async function logged(failure: unknown) {
+    const { queue, logs } = fixture;
+    const job = await fixture.enqueueAndClaim();
+    const result = await runPromoteJob({ job, queue, workerId: 'worker-test',
+      runPromote: async () => { throw failure; }, now: fixture.clock.now,
+      heartbeatIntervalMs: 0, log: message => { logs.push(message); } });
+    const lines = promoteFailureDiagnostics(logs);
+    expect(lines).toHaveLength(1);
+    return { job, line: lines[0]!, result, lastError: (await queue.getStatus(job.jobId))?.attempt.lastError };
+  }
+
+  it('names the store timeout behind a failure after the commit, and nothing else about it', async () => {
+    const { job, line, result, lastError } = await logged(await afterCommit(storeTimeout('indeterminate')));
+    expect(line).toEqual({
+      event: 'async_promote_attempt_failed',
+      schemaVersion: 1,
+      jobId: job.jobId,
+      attempt: 1,
+      maxAttempts: 3,
+      promoteStartedMarkerPersisted: true,
+      swmCommitObserved: true,
+      stage: 'unknown',
+      classification: 'fatal',
+      retryable: false,
+      errorName: 'PromotePostCommitFailureError',
+      errorCode: 'PROMOTE_POST_COMMIT_FAILURE',
+      storeFailure: 'store_timeout_indeterminate',
+    });
+    expect(fixture.logs.join('\n')).not.toContain('secret-sentinel');
+    expect(fixture.logs.join('\n')).not.toContain('store.example');
+    // The queue row and the disposition are the ones the recovery sweep already relies on.
+    expect(result.outcome).toBe('failed_terminal');
+    expect(lastError).toEqual({
+      message: 'A promote post-commit step failed after Shared Memory was committed',
+      retryable: false,
+      classification: 'fatal',
+      diagnosticCode: 'PROMOTE_POST_COMMIT_FAILURE',
+      recordedAt: fixture.clock.now(),
+    });
+  });
+
+  it('names an authority cause in the log line only: the queue row does not change', async () => {
+    const { line, lastError } = await logged(await afterCommit(Object.assign(new Error(SECRET), {
+      code: 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE', reason: 'chain-access-policy-timeout', site: 'revision-moved', detail: SECRET,
+    })));
+    expect(line).toMatchObject({ swmCommitObserved: true, errorCode: 'PROMOTE_POST_COMMIT_FAILURE',
+      authorityReason: 'chain-access-policy-timeout', authoritySite: 'revision-moved' });
+    expect(fixture.logs.join('\n')).not.toContain('secret-sentinel');
+    expect(lastError).not.toHaveProperty('authorityReason');
+  });
+
+  it('names no cause it does not know', async () => {
+    const { line } = await logged(await afterCommit(Object.assign(new Error(SECRET), { name: 'AKIAIOSFODNN7EXAMPLE', code: 'AKIAIOSFODNN7EXAMPLE' })));
+    expect(line).toMatchObject({ swmCommitObserved: true, errorCode: 'PROMOTE_POST_COMMIT_FAILURE' });
+    for (const field of ['storeFailure', 'causeCode', 'authorityReason', 'authoritySite', 'authorityOrigin']) {
+      expect(line).not.toHaveProperty(field);
+    }
+    expect(fixture.logs.join('\n')).not.toMatch(/secret-sentinel|AKIAIOSFODNN7EXAMPLE/);
+  });
+
+  it.each([
+    ['a store queue wait after the commit', () => afterCommit(queueWait()),
+      { swmCommitObserved: true, storeFailure: 'queue_wait', classification: 'transient', retryable: true }],
+    ['a settlement failure after a known commit', () => classifyPromoteCompanionSettlementFailure(storeTimeout('not_started'), true),
+      { swmCommitObserved: true, storeFailure: 'store_timeout_not_started', errorCode: 'PROMOTE_POST_COMMIT_FAILURE', retryable: false }],
+    ['a settlement failure after a commit of unknown outcome', () => classifyPromoteCompanionSettlementFailure(storeTimeout('indeterminate'), undefined),
+      { swmCommitObserved: null, storeFailure: 'store_timeout_indeterminate', errorCode: 'PROMOTE_POST_COMMIT_FAILURE', retryable: false }],
+    ['a retryable settlement failure after a commit of unknown outcome', () => classifyPromoteCompanionSettlementFailure(queueWait(), undefined),
+      { swmCommitObserved: null, storeFailure: 'queue_wait', errorCode: 'PROMOTE_RETRYABLE_FAILURE', retryable: true }],
+    ['a settlement failure after a proven non-commit', () => classifyPromoteCompanionSettlementFailure(queueWait(), false),
+      { swmCommitObserved: false, storeFailure: 'queue_wait', retryable: true }],
+    ['a commit that timed out', () => classifyExactSwmGraphReplaceFailure(storeTimeout('indeterminate', 'replaceGraph')),
+      { swmCommitObserved: null, storeFailure: 'store_timeout_indeterminate', errorCode: 'PROMOTE_REPLAY_SAFE_FAILURE', retryable: true }],
+    ['a commit that never started', () => classifyExactSwmGraphReplaceFailure(storeTimeout('not_started', 'replaceGraph')),
+      { swmCommitObserved: false, storeFailure: 'store_timeout_not_started', retryable: true }],
+    ['a post-commit failure whose producer recorded nothing', () => createPromotePostCommitFailure(queueWait()),
+      { swmCommitObserved: null, storeFailure: 'queue_wait', errorCode: 'PROMOTE_POST_COMMIT_FAILURE', retryable: false }],
+    ['a prerequisite that was unavailable', () => createPromoteRetryableFailure(queueWait()),
+      { swmCommitObserved: false, storeFailure: 'queue_wait', errorCode: 'PROMOTE_RETRYABLE_FAILURE', retryable: true }],
+  ] as const)('says what is known about the commit for %s', async (_label, failure, expected) => {
+    const { line, result } = await logged(await failure());
+    expect(line).toMatchObject(expected);
+    expect(result.outcome).toBe(expected.retryable ? 'failed_retrying' : 'failed_terminal');
+    expect(fixture.logs.join('\n')).not.toContain('secret-sentinel');
+  });
 });
 
 // Worker code calls the normalized logger directly, so this function is the

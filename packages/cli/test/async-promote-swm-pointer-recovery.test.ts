@@ -28,7 +28,7 @@ import {
 import { finalizeRootlessAssertionForTest } from '../../publisher/test/_helpers/rootless-lifecycle.js';
 import { promoteJobToView } from '../src/daemon/routes/shared-assertion-helpers.js';
 import { runPromoteJob } from '../src/daemon/worker/async-promote-worker.js';
-import { createAsyncPromoteWorkerFixture } from './_helpers/async-promote-worker-fixture.js';
+import { createAsyncPromoteWorkerFixture, promoteFailureDiagnostics } from './_helpers/async-promote-worker-fixture.js';
 
 const CG = 'swm-pointer-recovery-cg';
 const NAME = 'pointer-asset';
@@ -45,6 +45,7 @@ describe('async promote repairs a failed SWM pointer stamp (GH#2901)', () => {
         storeOperation: 'query',
       }),
       path: 'direct-retry' as const,
+      storeFailure: 'queue_wait',
     },
     {
       label: 'indeterminate (pointer delete, outcome unknown)',
@@ -53,10 +54,11 @@ describe('async promote repairs a failed SWM pointer stamp (GH#2901)', () => {
         backend: 'managed-oxigraph', operation: 'deleteByPattern', outcome: 'indeterminate',
       }),
       path: 'sweep' as const,
+      storeFailure: 'store_timeout_indeterminate',
     },
   ])(
     'never succeeds on a $label failure and repairs the same operation after a restart',
-    async ({ fault, failure, path }) => {
+    async ({ fault, failure, path, storeFailure }) => {
       const store = new SwmPointerFaultStore();
       const { queue, clock, logs, makeRequest } = createAsyncPromoteWorkerFixture({ maxRetries: 5, store });
       const { agent, publisher } = await createPromotionAgentForTest(store, { agentAddress: AGENT, peerId: '12D3KooWPointerRecovery' });
@@ -108,6 +110,7 @@ describe('async promote repairs a failed SWM pointer stamp (GH#2901)', () => {
       );
       expect(await store.countQuads(finalized.sharedGraphUri)).toBe(1);
       expect(await readLiteral(SWM_POINTER_PRED)).toBeUndefined();
+      expect(promoteFailureDiagnostics(logs)).toEqual([expect.objectContaining({ swmCommitObserved: true, storeFailure })]);
       const operationId = await readLiteral(OPERATION_PRED);
       expect(operationId).toBeTruthy();
 
