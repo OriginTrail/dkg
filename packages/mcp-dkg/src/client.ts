@@ -1217,12 +1217,10 @@ export class DkgClient {
    * custom `accessPolicy`/`publishPolicy` before publishing. The CG must exist
    * locally first (via `createContextGraph`).
    *
-   * Idempotent on already-registered: the daemon route returns HTTP 409
-   * when the CG is already on-chain; this wrapper catches that 409 and
-   * returns `{ alreadyRegistered: true }` so callers can branch on a
-   * typed signal rather than parsing error message text. Mirrors the
-   * `createAssertion` / `createContextGraph` shape — same convention,
-   * same idempotency contract.
+   * Idempotent on already-registered: this wrapper catches the daemon's HTTP
+   * 409 and returns `{ alreadyRegistered: true }`, a typed signal as in
+   * `createAssertion` / `createContextGraph`. `alreadyOnChain: true` says that
+   * the owner had registered it before and that no transaction was sent.
    */
   async registerContextGraph(args: {
     id: string;
@@ -1233,6 +1231,7 @@ export class DkgClient {
     registered: string;
     onChainId?: string;
     txHash?: string;
+    alreadyOnChain?: true;
     hint?: string;
     alreadyRegistered: boolean;
   }> {
@@ -1241,6 +1240,7 @@ export class DkgClient {
         registered: string;
         onChainId: string;
         txHash?: string;
+        alreadyOnChain?: true;
         hint?: string;
       }>('POST', '/api/context-graph/register', {
         id: normalizeContextGraphId(args.id),
