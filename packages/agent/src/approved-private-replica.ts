@@ -150,7 +150,7 @@ export async function proveApprovedPrivateReplicaAuthority(
   // Own-meta reads and the proof query are separate store operations. Fence the
   // projection revision so a root/member/delegation mutation between them
   // cannot authorize from a mixed generation.
-  const state = await agent.readRequesterJoinRequestState(contextGraphId, approved);
+  const state = await agent.readRequesterJoinRequestState(contextGraphId, approved, signal);
   if (
     state?.status !== 'approved'
     || !state.curatorPeerId
@@ -166,7 +166,8 @@ export async function proveApprovedPrivateReplicaAuthority(
   const owners = new Set(meta.curators.map((did) => did
     .replace(/^did:dkg:agent:/u, '').toLowerCase()));
   const creators = new Set(meta.creators);
-  const registrationStatus = await agent.readLocalContextGraphRegistrationStatus(contextGraphId);
+  const registrationStatus = await agent.readLocalContextGraphRegistrationStatus(contextGraphId, signal);
+  signal?.throwIfAborted();
   if (
     meta.accessPolicy?.trim().toLowerCase() !== 'private'
     || owners.size !== 1
@@ -198,7 +199,8 @@ export async function proveApprovedPrivateReplicaAuthority(
   // rejection, replacement request, or local-agent removal cannot race into a
   // successful result based on a stale snapshot.
   const currentRegistrationStatus = await agent
-    .readLocalContextGraphRegistrationStatus(contextGraphId);
+    .readLocalContextGraphRegistrationStatus(contextGraphId, signal);
+  signal?.throwIfAborted();
   if (
     currentRegistrationStatus === 'pending'
     || (
@@ -208,7 +210,7 @@ export async function proveApprovedPrivateReplicaAuthority(
   ) {
     return { kind: 'absent' };
   }
-  const current = await agent.readRequesterJoinRequestState(contextGraphId, approved);
+  const current = await agent.readRequesterJoinRequestState(contextGraphId, approved, signal);
   if (
     !approvalStillHolds()
     || !hasLocalAgent()

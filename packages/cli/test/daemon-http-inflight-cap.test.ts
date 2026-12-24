@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { SYSTEM_CONTEXT_GRAPHS } from '@origintrail-official/dkg-core';
-import { startLiveDaemon, stopLiveDaemon, authHeaders, type LiveDaemon } from './helpers/live-daemon.js';
+import { startLiveDaemon, stopLiveDaemon, authHeaders, postJson, type LiveDaemon } from './helpers/live-daemon.js';
 
 /**
  * Real-node admission-control test. Boots an actual daemon with the in-flight
@@ -82,6 +82,40 @@ describe('daemon admission control (real node, maxInFlightRequests=1)', () => {
   function unexpected(answers: QueryAnswer[]): QueryAnswer[] {
     return answers.filter((r) => r.status !== 200 && r.status !== 503);
   }
+
+  it('can shed an authenticated read precondition before route dispatch', async () => {
+    const d = daemon!;
+    const registered = await postJson(d, '/api/agent/register', { name: 'read-cap-agent', framework: 'test' });
+    expect(registered.status).toBeLessThan(300);
+    const headers = { Authorization: `Bearer ${registered.body.authToken}` };
+    // An authenticated registered graph holds the admission slot across real
+    // chain I/O. System-graph grants can all finish on the same event-loop turn.
+    const id = 'cap-' + Date.now().toString(36);
+    for (const verb of ['create', 'register']) {
+      const result = await fetch(`${d.base}/api/context-graph/${verb}`, {
+        method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id, ...(verb === 'create' ? { name: id } : {}), accessPolicy: 1 }),
+      });
+      expect(result.ok, await result.text()).toBe(true);
+    }
+    const url = `${d.base}/api/context-graph/${id}/read-access`;
+    const read = async () => {
+      const response = await fetch(url, { headers });
+      return { status: response.status, retryAfter: response.headers.get('retry-after'), body: await response.text() };
+    };
+    const first = await read();
+    expect(first.status).toBe(200);
+    expect(JSON.parse(first.body)).toMatchObject({ canRead: true, authority: 'registered-chain' });
+    const results = await Promise.all(Array.from({ length: 24 }, read));
+    expect(results.some(r => r.status === 200)).toBe(true);
+    const shed = results.filter(r => r.status === 503);
+    expect(shed.length).toBeGreaterThan(0);
+    for (const answer of shed) expect(answer).toEqual({ status: 503, retryAfter: '1', body: SHED_BODY });
+    expect(unexpected(results)).toEqual([]);
+    const followUp = await fetch(url, { headers });
+    expect(followUp.status).toBe(200);
+    expect(await followUp.json()).toMatchObject({ canRead: true });
+  }, 60_000);
 
   it('sheds concurrent over-capacity requests with 503 + Retry-After, then recovers', async () => {
     const d = daemon!;

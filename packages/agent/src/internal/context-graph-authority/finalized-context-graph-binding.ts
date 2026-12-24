@@ -74,6 +74,14 @@ export function finalizedContextGraphSnapshotMismatchV1(
   expected: Readonly<{ onChainId: bigint; nameHash?: string }>,
 ): FinalizedContextGraphSnapshotMismatchV1 | undefined {
   if (snapshot.active !== true) return 'inactive';
+  return finalizedContextGraphIdentityMismatchV1(snapshot, expected);
+}
+
+/** A current read confirms liveness separately, after verifying the exact finalized identity. */
+export function finalizedContextGraphIdentityMismatchV1(
+  snapshot: Readonly<{ contextGraphId: string; nameHash: string }>,
+  expected: Readonly<{ onChainId: bigint; nameHash?: string }>,
+): FinalizedContextGraphSnapshotMismatchV1 | undefined {
   if (snapshot.contextGraphId !== expected.onChainId.toString(10)) return 'context-graph-id';
   if (
     expected.nameHash !== undefined

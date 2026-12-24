@@ -46,7 +46,7 @@ export class EvmContextGraphNameHashResolver {
   }
 
   /** One fresh proof for all names; supersede older scalar evidence before return. */
-  async resolveMany(nameHashes: readonly string[], signal?: AbortSignal): Promise<ReadonlyMap<string, bigint | null>> {
+  async resolveMany(nameHashes: readonly string[], signal?: AbortSignal, supersededScalarReads?: 'restart'): Promise<ReadonlyMap<string, bigint | null>> {
     signal?.throwIfAborted();
     const normalized = normalizeContextGraphNameHashBatch(nameHashes);
     if (normalized.length === 0) return new Map();
@@ -56,7 +56,7 @@ export class EvmContextGraphNameHashResolver {
         activeRpcRequestContext().signal?.throwIfAborted();
         // Historical proofs do not advance the current-slot generation. A
         // subsequent scalar policy check must not reuse an older cached miss.
-        this.resolutionCache.invalidateNames(normalized);
+        this.resolutionCache.invalidateNames(normalized, supersededScalarReads === 'restart');
         return bindings;
       });
     } catch (error) {

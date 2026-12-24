@@ -261,7 +261,10 @@ describe('exact Context Graph asset fetch', () => {
     expect(scalarRoot).not.toHaveBeenCalled();
     expect(scalarPublisher).not.toHaveBeenCalled();
     expect(scalarBlock).not.toHaveBeenCalled();
-    expect(chainRoster).toHaveBeenCalledWith(BigInt(ON_CHAIN_ID));
+    expect(chainRoster).toHaveBeenCalledWith(
+      BigInt(ON_CHAIN_ID),
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
     expect(resolveFinalized).toHaveBeenCalledWith(
       [NAME_HASH],
       expect.objectContaining({ signal: expect.any(AbortSignal) }),

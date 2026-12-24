@@ -84,6 +84,18 @@ export async function resolveLiveOnChainAccessPolicyState(
   opCtx?: OperationContext,
   options: { signal?: AbortSignal } = {},
 ): Promise<LiveOnChainAccessPolicyState> {
+  const result = await observeLiveOnChainAccessPolicy(dependencies, onChainId, opCtx, options);
+  return result.kind === 'inactive' ? { kind: 'unavailable', reason: 'chain-access-policy-unknown' } : result;
+}
+
+export type LivePolicyObservation = LiveOnChainAccessPolicyState | { kind: 'inactive' };
+
+export async function observeLiveOnChainAccessPolicy(
+  dependencies: LiveOnChainAccessPolicyDependencies,
+  onChainId: string,
+  opCtx?: OperationContext,
+  options: { signal?: AbortSignal } = {},
+): Promise<LivePolicyObservation> {
   let numericId: bigint;
   try {
     numericId = BigInt(onChainId);
@@ -135,7 +147,7 @@ export async function resolveLiveOnChainAccessPolicyState(
     return { kind: 'unavailable', reason: 'chain-access-policy-timeout', detail };
   }
   if (live.value !== true) {
-    return { kind: 'unavailable', reason: 'chain-access-policy-unknown' };
+    return live.value === false ? { kind: 'inactive' } : { kind: 'unavailable', reason: 'chain-access-policy-unknown' };
   }
 
   // Never trust the cache for a security downgrade. Numeric ids can be reused
@@ -200,7 +212,7 @@ async function resolveFromLiveAuthority(
   onChainId: string,
   opCtx: OperationContext | undefined,
   options: { signal?: AbortSignal },
-): Promise<LiveOnChainAccessPolicyState | 'unsupported'> {
+): Promise<LivePolicyObservation | 'unsupported'> {
   let read: BoundedPolicyRead<ContextGraphLiveAuthority | null>;
   try {
     read = await dependencies.runBoundedRead(
@@ -240,12 +252,21 @@ async function resolveFromLiveAuthority(
     );
     return { kind: 'unavailable', reason: 'chain-access-policy-timeout', detail };
   }
-  const authority = read.value;
-  if (authority === null) return { kind: 'unavailable', reason: 'chain-access-policy-unknown' };
-  if (authority.active !== true) return { kind: 'unavailable', reason: 'chain-access-policy-unknown' };
+  const state = normalizeLiveAuthority(read.value);
+  if (state.kind === 'available') dependencies.cacheAccessPolicy(onChainId, state.accessPolicy);
+  return state;
+}
+
+/** Normalize anchored and numeric tuples identically. Cache and fallback policy belong to the reader. */
+export function normalizeLiveAuthority(
+  authority: ContextGraphLiveAuthority | null,
+): LiveOnChainAccessPolicyState | { kind: 'inactive' } {
+  if (authority === null || authority.active !== true) {
+    return authority === null || authority.active === false
+      ? { kind: 'inactive' } : { kind: 'unavailable', reason: 'chain-access-policy-unknown' };
+  }
   const policy = authority.accessPolicy;
   if (policy === 0 || policy === 1) {
-    dependencies.cacheAccessPolicy(onChainId, policy);
     // The roster travels only with a PRIVATE policy - a public graph has no
     // roster consumer. It is passed through untouched: the resolver owns roster
     // validation, and a malformed roster must stay the TERMINAL

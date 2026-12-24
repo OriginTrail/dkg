@@ -1224,10 +1224,9 @@ export class JoinRequestMethods extends DKGAgentBase {
   }
 
   async readRequesterJoinRequestState(
-    this: DKGAgent,
-    contextGraphId: string,
-    agentAddress: string,
+    this: DKGAgent, contextGraphId: string, agentAddress: string, signal?: AbortSignal,
   ): Promise<RequesterJoinRequestState | null> {
+    signal?.throwIfAborted();
     const key = requesterJoinStateKey(contextGraphId, agentAddress);
     const cached = this.requesterJoinStateCache().get(key);
     if (cached) return cached;
@@ -1248,8 +1247,9 @@ export class JoinRequestMethods extends DKGAgentBase {
             <${subject}> <${REQUESTER_JOIN_STATE_CURATOR_ERA}> ?curatorAuthorityEra .
           }
         }
-      } LIMIT 1`,
+      } LIMIT 1`, { signal },
     );
+    signal?.throwIfAborted();
     if (result.type !== 'bindings' || result.bindings.length === 0) return null;
     const status = stripLiteral(result.bindings[0]['status'] ?? '');
     const requestGeneration = stripLiteral(result.bindings[0]['generation'] ?? '');

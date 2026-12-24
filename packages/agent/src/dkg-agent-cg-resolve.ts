@@ -47,9 +47,10 @@ import { stripLiteral } from './dkg-agent-utils.js';
 import { SYNC_PAGE_SIZE, SYNC_AUTH_MAX_AGE_MS } from './dkg-agent-constants.js';
 import { chainAuthorityReadBudgetsOf } from './chain-authority-read-budgets.js';
 import { finalizedAuthorityColdResolutionOf } from './finalized-authority-cold-resolution.js';
+import type { ContextGraphRegistrationBinding } from './dkg-agent-cg-registry.js';
 import { runBoundedOperation } from './bounded-operation.js';
-import type { ContextGraphAuthorityReadMode, RegisteredContextGraphAuthority } from './registered-context-graph-authority.js';
-import type { LiveOnChainAccessPolicyState } from './internal/context-graph-authority/context-graph-access-policy.js';
+import type { ContextGraphAuthorityReadMode, RegisteredAuthorityBlock, RegisteredContextGraphAuthority } from './registered-context-graph-authority.js';
+import { normalizeLiveAuthority, type LiveOnChainAccessPolicyState } from './internal/context-graph-authority/context-graph-access-policy.js';
 import { resolveFinalizedOnChainAccessPolicyState } from './internal/context-graph-authority/finalized-context-graph-access-policy.js';
 import { resolveFinalizedContextGraphNameBindingV1 } from './internal/context-graph-authority/finalized-context-graph-binding.js';
 /** Outcome of one bounded finalized authority snapshot read for a numeric id. */
@@ -420,6 +421,62 @@ export function resolveBoundedCuratorSyncPeer(
     options,
     resolveBoundedCuratorWalletPeer,
   );
+}
+
+type RegisteredReadResult = RegisteredContextGraphAuthority | { kind: 'inactive'; onChainId: bigint };
+type RegisteredReadOptions = {
+  allowCachedRoster?: boolean;
+  signal?: AbortSignal;
+  registrationTimeoutMs?: number;
+  /** Trusted only when supplied from the freshly loaded durable row. */
+  durableSubscriptionBinding?: Readonly<DurableContextGraphSubscriptionBinding>;
+  /** Query authority proved exact accepted RFC-64 finalized absence. */
+  allowAcceptedRfc64FinalizedAbsence?: boolean;
+  /** Read/sync-only proof from this receiver's durable private approval. */
+  allowApprovedPrivateReplicaFinalizedAbsence?: boolean;
+  /**
+   * Scoped reads and read-only gates may consume the complete finalized
+   * authority projection; mutation, admission, and encryption-roster
+   * callers keep current-state reads. Defaults to `live-current`.
+   */
+  authorityReadMode?: ContextGraphAuthorityReadMode;
+  /**
+   * With a finalized read mode: consume the snapshot only to prove the
+   * immutable PUBLIC policy bit. A PRIVATE snapshot is not consumed for
+   * its roster; the current roster is read live instead. Encryption
+   * recipients need the current roster, while "no recipients at all"
+   * follows from the immutable policy alone.
+   */
+  requireLiveRosterForPrivate?: boolean;
+  /**
+   * How fresh this authority has to be. Defaults to `'live'`.
+   *
+   * Governs the registration binding and current-state read: the one
+   * `live-current` takes and the fallback when a finalized read mode
+   * leaves its own lane undecided. A bounded
+   * binding read may reuse a locally fenced finalized name-absence proof.
+   * `'bounded'` lets the node's own event index answer, and is only for a
+   * caller whose decision the NEXT read can correct. It must never be used
+   * where the answer issues a key, permits a plaintext downgrade, or
+   * decides whether a roster-mutating transaction is sent.
+   */
+  freshness?: 'live' | 'bounded';
+};
+
+function registrationOptions(options: RegisteredReadOptions) {
+  return {
+    signal: options.signal,
+    registrationTimeoutMs: options.registrationTimeoutMs,
+    retainFinalizedSnapshot: options.authorityReadMode === 'finalized-index',
+    ...(options.durableSubscriptionBinding === undefined
+      ? {}
+      : { durableSubscriptionBinding: options.durableSubscriptionBinding }),
+    allowAcceptedRfc64FinalizedAbsence:
+      options.allowAcceptedRfc64FinalizedAbsence,
+    allowApprovedPrivateReplicaFinalizedAbsence:
+      options.allowApprovedPrivateReplicaFinalizedAbsence,
+    ...(options.freshness === undefined ? {} : { freshness: options.freshness }),
+  };
 }
 
 export class ContextGraphResolveMethods extends DKGAgentBase {
@@ -1070,69 +1127,37 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
    * bounded current-state read rather than to local policy.
    */
   async resolveRegisteredContextGraphAuthority(
-    this: DKGAgent,
-    contextGraphId: string,
-    options: {
-      allowCachedRoster?: boolean;
-      signal?: AbortSignal;
-      registrationTimeoutMs?: number;
-      /** Trusted only when supplied from the freshly loaded durable row. */
-      durableSubscriptionBinding?: Readonly<DurableContextGraphSubscriptionBinding>;
-      /** Query authority proved exact accepted RFC-64 finalized absence. */
-      allowAcceptedRfc64FinalizedAbsence?: boolean;
-      /** Read/sync-only proof from this receiver's durable private approval. */
-      allowApprovedPrivateReplicaFinalizedAbsence?: boolean;
-      /**
-       * Scoped reads and read-only gates may consume the complete finalized
-       * authority projection; mutation, admission, and encryption-roster
-       * callers keep current-state reads. Defaults to `live-current`.
-       */
-      authorityReadMode?: ContextGraphAuthorityReadMode;
-      /**
-       * With a finalized read mode: consume the snapshot only to prove the
-       * immutable PUBLIC policy bit. A PRIVATE snapshot is not consumed for
-       * its roster; the current roster is read live instead. Encryption
-       * recipients need the current roster, while "no recipients at all"
-       * follows from the immutable policy alone.
-       */
-      requireLiveRosterForPrivate?: boolean;
-      /**
-       * How fresh this authority has to be. Defaults to `'live'`.
-       *
-       * Governs the registration binding and current-state read: the one
-       * `live-current` takes and the fallback when a finalized read mode
-       * leaves its own lane undecided. A bounded
-       * binding read may reuse a locally fenced finalized name-absence proof.
-       * `'bounded'` lets the node's own event index answer, and is only for a
-       * caller whose decision the NEXT read can correct. It must never be used
-       * where the answer issues a key, permits a plaintext downgrade, or
-       * decides whether a roster-mutating transaction is sent.
-       */
-      freshness?: 'live' | 'bounded';
-    } = {},
+    this: DKGAgent, contextGraphId: string, options: RegisteredReadOptions = {},
   ): Promise<RegisteredContextGraphAuthority> {
-    const registration = await this.resolveContextGraphRegistrationBinding(
-      contextGraphId,
-      {
-        signal: options.signal,
-        registrationTimeoutMs: options.registrationTimeoutMs,
-        retainFinalizedSnapshot: options.authorityReadMode === 'finalized-index',
-        ...(options.durableSubscriptionBinding === undefined
-          ? {}
-          : { durableSubscriptionBinding: options.durableSubscriptionBinding }),
-        allowAcceptedRfc64FinalizedAbsence:
-          options.allowAcceptedRfc64FinalizedAbsence,
-        allowApprovedPrivateReplicaFinalizedAbsence:
-          options.allowApprovedPrivateReplicaFinalizedAbsence,
-        ...(options.freshness === undefined ? {} : { freshness: options.freshness }),
-      },
-    );
+    const registration = await this.resolveContextGraphRegistrationBinding(contextGraphId, registrationOptions(options));
+    const result = await ContextGraphResolveMethods.prototype.resolveBoundReadPolicy.call(this, contextGraphId, registration, options);
+    return result.kind === 'inactive'
+      ? { kind: 'unavailable', onChainId: result.onChainId, reason: 'chain-access-policy-unknown' }
+      : result;
+  }
+
+  async resolveCurrentRegisteredAuthority(
+    this: DKGAgent, contextGraphId: string,
+    input: Pick<RegisteredReadOptions, 'signal' | 'registrationTimeoutMs' | 'allowAcceptedRfc64FinalizedAbsence' | 'allowApprovedPrivateReplicaFinalizedAbsence'>,
+  ): Promise<RegisteredReadResult> {
+    const options: RegisteredReadOptions = { ...input, freshness: 'live', authorityReadMode: 'live-current', allowCachedRoster: false };
+    const registration = await this.resolveContextGraphRegistrationBinding(contextGraphId, {
+      ...registrationOptions(options), confirmCurrent: true,
+    });
+    return ContextGraphResolveMethods.prototype.resolveBoundReadPolicy.call(this, contextGraphId, registration, options, true);
+  }
+
+  private async resolveBoundReadPolicy(
+    this: DKGAgent, contextGraphId: string, registration: ContextGraphRegistrationBinding, options: RegisteredReadOptions,
+    strict = false,
+  ): Promise<RegisteredReadResult> {
     // Preserve source-qualified non-applicability alongside the legacy read
     // fallback; kind='unregistered' alone is deliberately not a VM exemption.
     if (registration.kind !== 'registered') return registration;
     const { onChainId } = registration;
 
-    let accessPolicyState: LiveOnChainAccessPolicyState | undefined;
+    let provenance: { authorityBlock?: RegisteredAuthorityBlock } = {};
+    let accessPolicyState: LiveOnChainAccessPolicyState | { kind: 'inactive' } | undefined;
     // Only the finalized lanes consult the adapter capability; current-state
     // callers never touch it, so a receiver without a chain adapter (the
     // access-policy boundary tests) keeps the live lane untouched.
@@ -1168,14 +1193,34 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
     }
     if (accessPolicyState === undefined) {
       try {
-        accessPolicyState = await this.resolveLiveOnChainAccessPolicyState(
-          onChainId.toString(),
-          createOperationContext('system'),
-          {
-            signal: options.signal,
-            ...(options.freshness === undefined ? {} : { freshness: options.freshness }),
-          },
-        );
+        const name = registration.liveNameHash;
+        const namedRead = name && this.chain.getNamedContextGraphLiveAuthority;
+        if (name && !namedRead) {
+          return { kind: 'unavailable', onChainId, reason: 'chain-access-policy-unknown' };
+        }
+        const numericRead = !name && strict && this.chain.getNumericContextGraphLiveAuthority;
+        const pinned = name && namedRead
+          ? (signal: AbortSignal) => namedRead.call(this.chain, onChainId, name, { signal })
+          : numericRead && ((signal: AbortSignal) => numericRead.call(this.chain, onChainId, { signal }));
+        if (pinned) {
+          const facts = await runBoundedOperation(
+            pinned,
+            { signal: options.signal, label: 'pinned Context Graph authority',
+              timeoutMs: chainAuthorityReadBudgetsOf(this).requestTimeoutMs },
+          );
+          if (facts?.authorityBlock) provenance = { authorityBlock: facts.authorityBlock };
+          accessPolicyState = normalizeLiveAuthority(facts);
+          // A separate roster call could describe a different fork.
+          if (accessPolicyState.kind === 'available' && accessPolicyState.accessPolicy === 1
+            && !Array.isArray(accessPolicyState.participantAgents)) {
+            return { kind: 'unavailable', onChainId, reason: 'chain-access-policy-unknown' };
+          }
+        } else {
+          accessPolicyState = await this.resolveLiveOnChainAccessPolicyState(
+            onChainId.toString(), createOperationContext('system'),
+            { signal: options.signal, ...(options.freshness === undefined ? {} : { freshness: options.freshness }) },
+          );
+        }
       } catch (err) {
         return {
           kind: 'unavailable',
@@ -1185,11 +1230,14 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
         };
       }
     }
+    if (accessPolicyState.kind === 'inactive') {
+      return { kind: 'inactive', onChainId };
+    }
     if (accessPolicyState.kind === 'unavailable') {
       return { ...accessPolicyState, onChainId };
     }
     const accessPolicy = accessPolicyState.accessPolicy;
-    if (accessPolicy === 0) return { kind: 'public', onChainId };
+    if (accessPolicy === 0) return { kind: 'public', onChainId, ...provenance };
 
     const cacheKey = onChainId.toString();
     // A roster observed in the SAME storage read as liveness and policy is
@@ -1222,7 +1270,7 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
       }
       try {
         const result = await runBoundedOperation(
-          () => getParticipantAgents.call(this.chain, onChainId),
+          signal => getParticipantAgents.call(this.chain, onChainId, { signal }),
           {
             label: `getContextGraphParticipantAgents(${onChainId})`,
             timeoutMs: chainAuthorityReadBudgetsOf(this).requestTimeoutMs,
@@ -1264,7 +1312,7 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
       participantAgents.push(checksum);
     }
     this.onChainParticipantAgentsCache.set(cacheKey, participantAgents);
-    return { kind: 'private', onChainId, participantAgents };
+    return { kind: 'private', onChainId, participantAgents, ...provenance };
   }
 
   /**

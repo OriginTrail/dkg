@@ -28,6 +28,7 @@ import {
 } from '../src/author-catalog-codec.js';
 import {
   contextGraphStorageOwnerCandidates,
+  isContextGraphReadPartition,
   parseContextGraphUri,
 } from '../src/context-graph-storage-uri.js';
 
@@ -57,6 +58,44 @@ const STORAGE_BUILDERS: Array<[string, (id: string) => string]> = [
     [`named ${layer} asset`, (id) => contextGraphLayerUri(id, layer, AUTHOR, 1, 'reports')],
   ]),
 ];
+
+describe('isContextGraphReadPartition', () => {
+  const root = 'team/repo';
+  const shared = contextGraphSharedMemoryUri(root);
+  const working = contextGraphLayerUri(root, MemoryLayer.WorkingMemory, AUTHOR, 7, 'reports');
+  const assertion = contextGraphAssertionUri(root, AUTHOR, 'fact', 'reports');
+
+  it.each([
+    contextGraphMetaUri(root),
+    contextGraphPrivateUri(root),
+    contextGraphCatalogUri(root),
+    contextGraphRulesUri(root),
+    contextGraphSharedMemoryMetaUri(root),
+    shared,
+    working,
+    contextGraphLayerUri(root, MemoryLayer.VerifiableMemory, AUTHOR, 7),
+    contextGraphAssertionUri(root, AUTHOR, 'fact'),
+    assertion,
+    assertionScopedGraphUri(assertion, 'urn:graph'),
+    assertionScopedGraphUri(working, 'urn:graph'),
+  ])('recognizes linked root and named partitions for a slash ID %s', (uri) => {
+    expect(isContextGraphReadPartition(root, uri)).toBe(true);
+  });
+
+  it.each([
+    contextGraphDataUri(root),
+    contextGraphMetaUri(root + '-other'),
+    contextGraphAssertionUri(root + '/other', AUTHOR, 'fact', 'reports'),
+    contextGraphDataUri(root + '/unrelated'),
+    `${shared}/staging/7`,
+    `${shared}//7`,
+    `${shared}/${AUTHOR}/invalid`,
+    `${working}/extra`,
+    assertionScopedGraphUri(contextGraphLayerUri(root, MemoryLayer.VerifiableMemory, AUTHOR, 7), 'urn:graph'),
+  ])('rejects unrelated, staged and malformed graph paths %s', (uri) => {
+    expect(isContextGraphReadPartition(root, uri)).toBe(false);
+  });
+});
 
 describe('parseContextGraphUri', () => {
   it.each(ROOTS)('preserves exact valid legacy ID %s', (id) => {

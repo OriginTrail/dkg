@@ -56,6 +56,51 @@ describe('real HTTP caller-bound CG reads', () => {
   }, 120_000);
   afterAll(async () => { if (daemon) await stopLiveDaemon(daemon); });
 
+  it('checks the live registered graph for the bearer and requires credentials', async () => {
+    const path = `/api/context-graph/${privateCg}/read-access`;
+    const missing = await fetch(daemon.base + path);
+    expect(missing.status).toBe(401);
+    expect(await missing.json()).toMatchObject({ error: expect.stringContaining('Unauthorized') });
+    const accepted = await request(allowed.token, path);
+    expect(accepted.body, JSON.stringify(accepted)).toMatchObject({
+      contextGraphId: privateCg, authority: 'registered-chain', canRead: true, accessPolicy: 'private',
+    });
+    expect(accepted.status).toBe(200);
+    expect(accepted.body.callerAgentAddress.toLowerCase()).toBe(allowed.address.toLowerCase());
+    expect((await request(excluded.token, path)).status).toBe(403);
+  });
+
+  it('withdraws a warm named grant on the first read after confirmed removal', async () => {
+    const id = `read-revoke-${Date.now().toString(36)}`;
+    const base = `/api/context-graph/${id}`;
+    const participant = { agentAddress: excluded.address };
+    for (const [path, body] of [
+      ['/api/context-graph/create', { id, name: id, accessPolicy: 1 }],
+      ['/api/context-graph/register', { id, accessPolicy: 1 }],
+      [base + '/add-participant', participant],
+    ] as const) {
+      const result = await request(allowed.token, path, body);
+      expect(result.status, JSON.stringify(result.body)).toBeLessThan(300);
+    }
+    const warm = await request(excluded.token, base + '/read-access');
+    expect(warm.status, JSON.stringify(warm.body)).toBe(200);
+    expect(warm.body).toMatchObject({ authority: 'registered-chain', canRead: true });
+    const removed = await request(allowed.token, base + '/remove-participant', participant);
+    expect(removed.status, JSON.stringify(removed.body)).toBe(200);
+    expect((await request(excluded.token, base + '/read-access')).status).toBe(403);
+  }, 60_000);
+
+  it('uses the local curator policy after a live miss for the unregistered draft', async () => {
+    const path = `/api/context-graph/${draftCg}/read-access`;
+    const result = await request(allowed.token, path);
+    expect(result.status, JSON.stringify(result.body)).toBe(200);
+    expect(result.body).toMatchObject({
+      contextGraphId: draftCg, authority: 'rfc64-private', canRead: true, accessPolicy: 'private', onChainId: null,
+    });
+    expect(result.body.callerAgentAddress.toLowerCase()).toBe(allowed.address.toLowerCase());
+    expect((await request(excluded.token, path)).status).toBe(403);
+  });
+
   it.each(['', '/wm', '/wm/quads', '/wm/extraction-status'])('reads the unregistered curator own local draft at %s', async suffix => {
     const result = await request(allowed.token, `/api/knowledge-assets/local-draft${suffix}?contextGraphId=${draftCg}`);
     expect(result.status, JSON.stringify(result.body)).toBe(suffix === '/wm/extraction-status' ? 404 : 200);

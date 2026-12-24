@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-import { isSafeIri } from '@origintrail-official/dkg-core';
+import {
+  contextGraphStorageOwnerCandidates, contextGraphDataUri, contextGraphMetaUri, isContextGraphReadPartition,
+  isSafeIri, assertSafeIri,
+} from '@origintrail-official/dkg-core';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 
 /**
@@ -16,7 +19,7 @@ export async function holdsContextGraphGraphs(
   contextGraphId: string,
   signal?: AbortSignal,
 ): Promise<boolean> {
-  const root = `did:dkg:context-graph:${contextGraphId}`;
+  const root = contextGraphDataUri(contextGraphId);
   if (!isSafeIri(root)) return false;
   if (await store.hasGraph(root, { signal })) return true;
   const prefix = `${root}/_`;
@@ -24,4 +27,50 @@ export async function holdsContextGraphGraphs(
     ? await store.listGraphsByPrefix(prefix, { signal })
     : (await store.listGraphs({ signal })).filter((graph) => graph.startsWith(prefix));
   return graphs.length > 0;
+}
+
+/** Strict endpoint holdings start with the parent's explicit pointers.
+ * Never enumerate unrelated graph names to infer possession. */
+export async function holdsLinkedReadGraph(
+  store: Pick<TripleStore, 'query' | 'hasGraph'>, id: string, signal: AbortSignal,
+  isLocalRoot: (id: string) => Promise<boolean>, allowRoot: boolean,
+): Promise<boolean> {
+  const root = contextGraphDataUri(id);
+  if (!isSafeIri(root)) return false;
+  if (allowRoot && await store.hasGraph(root, { signal })) return true;
+  signal.throwIfAborted();
+  const evidence = await store.query(`SELECT DISTINCT ?partition WHERE {
+    GRAPH <${assertSafeIri(contextGraphMetaUri(id))}> {
+      { ?lifecycle <http://dkg.io/ontology/assertionGraph> ?partition }
+      UNION { ?partition <http://dkg.io/ontology/memoryLayer> ?layer }
+      FILTER(isIRI(?partition))
+    }
+  }`, { signal });
+  if (evidence.type !== 'bindings') throw new Error('Partition ownership unavailable');
+  for (const { partition } of evidence.bindings) {
+    signal.throwIfAborted();
+    if (partition && isSafeIri(partition) && contextGraphStorageOwnerCandidates(partition)?.includes(id)
+      && await holdsReadPartition(id, partition, signal, isLocalRoot)
+      && await store.hasGraph(partition, { signal })) return true;
+  }
+  return false;
+}
+
+/** Legacy stores may have independent roots even inside a reserved partition.
+ * Check each possible owner, including the partition itself, before counting it. */
+async function holdsReadPartition(
+  id: string, graph: string, signal: AbortSignal, isLocalRoot: (id: string) => Promise<boolean>,
+): Promise<boolean> {
+  const prefix = contextGraphDataUri(id) + '/';
+  if (!graph.startsWith(prefix)) return false;
+  const path = graph.slice(prefix.length).split('/');
+  if (!isContextGraphReadPartition(id, graph)) return false;
+  let owner = id;
+  for (const segment of path) {
+    signal.throwIfAborted();
+    owner += '/' + segment;
+    if (await isLocalRoot(owner)) return false;
+  }
+  signal.throwIfAborted();
+  return true;
 }

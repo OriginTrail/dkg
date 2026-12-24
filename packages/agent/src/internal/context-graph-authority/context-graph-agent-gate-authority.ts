@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { ethers } from 'ethers';
-
 import type {
   ContextGraphAgentGateAuthority,
   ContextGraphAgentGateUnavailableReason,
@@ -65,48 +64,44 @@ function conclusiveTransportGate(
 export async function resolveContextGraphAgentGateAuthorityDecision(
   input: ContextGraphAgentGateAuthorityInput,
 ): Promise<ContextGraphAgentGateAuthority> {
-  // A concurrent write to this graph's roster can invalidate a legacy roster
-  // while its store read is in flight. Re-read the entire decision a bounded
-  // number of times so a burst of roster changes does not strand SWM publishing.
-  // Never return a roster captured before the final revision check.
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    const conclusiveGate = conclusiveTransportGate(await input.getTransportAuthority());
-    if (conclusiveGate !== null) return conclusiveGate;
-
-    const rosterRevision = input.readRosterRevision();
+  const check = async () => conclusiveTransportGate(await input.getTransportAuthority());
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const gate = await check();
+    if (gate) return gate;
+    const before = input.readRosterRevision();
     const meta = await input.getLegacyMeta();
-    // A private policy or registration can activate during the store read.
-    const currentConclusiveGate = conclusiveTransportGate(await input.getTransportAuthority());
-    if (currentConclusiveGate !== null) return currentConclusiveGate;
-    if (input.readRosterRevision() !== rosterRevision) continue;
-
-    const seen = new Set<string>();
-    const agents: string[] = [];
-    let sawAgentGate = false;
-    const revoked = new Set(meta.revokedAgents.map((address) => address.toLowerCase()));
-    const add = (value: string | undefined) => {
-      if (!value || !ethers.isAddress(value)) return;
-      const checksum = ethers.getAddress(value);
-      const key = checksum.toLowerCase();
-      if (revoked.has(key) || seen.has(key)) return;
-      seen.add(key);
-      agents.push(checksum);
-    };
-
-    const subscriptionAgents = input.getSubscriptionAgents();
-    if (subscriptionAgents.length > 0) sawAgentGate = true;
-    for (const agentAddress of subscriptionAgents) add(agentAddress);
-
-    if (meta.allowedAgents.length > 0 || meta.participantAgents.length > 0) sawAgentGate = true;
-    for (const agentAddress of meta.allowedAgents) add(agentAddress);
-    for (const agentAddress of meta.participantAgents) add(agentAddress);
-
-    return sawAgentGate
-      ? { kind: 'available', agentAddresses: agents }
-      : { kind: 'ungated' };
+    const current = await check();
+    if (current) return current;
+    if (input.readRosterRevision() === before) return deriveLegacyGate(meta, input.getSubscriptionAgents());
   }
   return unavailableAuthority(
     'local-existence-unavailable',
     `Context graph "${input.contextGraphId}" metadata authority changed while resolving its agent gate`,
   );
+}
+
+export function deriveLegacyGate(
+  meta: Awaited<ReturnType<ContextGraphAgentGateAuthorityInput['getLegacyMeta']>>,
+  subscriptionAgents: ReturnType<ContextGraphAgentGateAuthorityInput['getSubscriptionAgents']>,
+): ContextGraphAgentGateAuthority {
+  const seen = new Set<string>();
+  const agents: string[] = [];
+  let sawAgentGate = false;
+  const revoked = new Set(meta.revokedAgents.map((address) => address.toLowerCase()));
+  const add = (value: string | undefined) => {
+    if (!value || !ethers.isAddress(value)) return;
+    const checksum = ethers.getAddress(value);
+    const key = checksum.toLowerCase();
+    if (revoked.has(key) || seen.has(key)) return;
+    seen.add(key);
+    agents.push(checksum);
+  };
+  if (subscriptionAgents.length > 0) sawAgentGate = true;
+  for (const agentAddress of subscriptionAgents) add(agentAddress);
+  if (meta.allowedAgents.length > 0 || meta.participantAgents.length > 0) sawAgentGate = true;
+  for (const agentAddress of meta.allowedAgents) add(agentAddress);
+  for (const agentAddress of meta.participantAgents) add(agentAddress);
+  return sawAgentGate
+    ? { kind: 'available', agentAddresses: agents }
+    : { kind: 'ungated' };
 }

@@ -127,7 +127,7 @@ export class ContextGraphNameHashResolver {
   }
 
   /** Reconcile fresh batch evidence without disturbing unrelated scalar work. */
-  invalidateNames(rawNameHashes: readonly string[]): void {
+  invalidateNames(rawNameHashes: readonly string[], retryable = false): void {
     const names = normalizeContextGraphNameHashBatch(rawNameHashes);
     for (const partition of Object.values(this.partitions)) {
       for (const name of names) {
@@ -135,6 +135,7 @@ export class ContextGraphNameHashResolver {
         partition.singleFlight.invalidate(
           name,
           'Context Graph name-hash resolution was superseded by a fresh batch',
+          { retryable },
         );
       }
     }

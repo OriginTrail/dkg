@@ -121,7 +121,7 @@ export async function prepareUnscopedContextGraphReadChecks(
     signal.throwIfAborted();
     readSignal.throwIfAborted();
     const input = deps.createReadAuthorityInput(id, readSignal);
-    const liveRegistration = input.getRegisteredAuthority;
+    const liveRegistration = () => input.getRegisteredAuthority();
     const livePrivateMetadata = input.isPrivateLocalGraph;
     let metadataAbsenceEligible = false;
     const preparedInput: ContextGraphReadAuthorityInput = {

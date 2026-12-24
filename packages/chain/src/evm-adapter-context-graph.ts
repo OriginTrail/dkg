@@ -9,6 +9,8 @@
  * via applyMixins(); see evm-adapter.ts for the assembly.
  */
 
+import { RPC_SECURITY_GATE_ATTEMPT_TIMEOUT_MS } from './evm-adapter-constants.js';
+import { withRpcRequestContext, withRpcRequestTimeout } from './rpc-request-transport.js';
 import { BATCHABLE_CONTRACT_VIEWS } from './evm-contract-view.js';
 import {
   EVMChainAdapterBase,
@@ -600,6 +602,75 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
     );
   }
 
+  /** Bind the exact slot's identity and roster to one storage deployment and one live block.
+   * Retry the entire read on failover. Never fall back to unpinned point reads. */
+  async getNamedContextGraphLiveAuthority(
+    id: bigint, expectedNameHash: string, options: ChainReadOptions = {},
+  ): Promise<ContextGraphLiveAuthority> {
+    return this.readPinnedLiveAuthority(id, expectedNameHash, options);
+  }
+
+  async getNumericContextGraphLiveAuthority(id: bigint, options: ChainReadOptions = {}) {
+    return this.readPinnedLiveAuthority(id, undefined, options);
+  }
+
+  private async readPinnedLiveAuthority(id: bigint, expectedNameHash: string | undefined, options: ChainReadOptions) {
+    await this.init();
+    const storage = this.requireContextGraphStorage();
+    const generation = this.hubBindingGeneration;
+    const deployment = this.deploymentId;
+    const to = await storage.getAddress();
+    const storageBinding = JSON.stringify([deployment, to.toLowerCase(), generation]);
+    const isCurrent = () => generation === this.hubBindingGeneration
+      && storage === this.contracts.contextGraphStorage && deployment === this.deploymentId;
+    const validate = async (provider: JsonRpcProvider) => {
+      const endpoint = await this.validatedRpcEndpoint(provider).providerForRequest();
+      if (this.configuredStaticChainId === undefined) {
+        const expected = this.chainId.split(':').pop()!;
+        if (!/^[0-9]+$/.test(expected) || BigInt(expected) <= 0n || (await endpoint.getNetwork()).chainId !== BigInt(expected))
+          throw new Error('Unexpected live authority chain');
+      }
+      return endpoint;
+    };
+    const eligible = this.providers.length > 1
+      ? await currentAuthorityHeads(this.providers, validate, options.signal)
+      : undefined;
+    const authority = await this.readTipProvider('cgStorage.namedLiveAuthority', async provider => {
+      options.signal?.throwIfAborted();
+      const head = eligible ? eligible.get(provider) : await (await validate(provider)).getBlock('latest');
+      // A missing head is endpoint-local. Let the same budget cover a fresh
+      // anchor and both pinned calls on the next provider.
+      if (!head?.hash || !ethers.isHexString(head.hash, 32) || !Number.isSafeInteger(head.number) || head.number < 0) return null;
+      const anchor = { blockHash: head.hash, requireCanonical: true };
+      const read = async (method: 'getNameHash' | 'getContextGraph') => {
+        options.signal?.throwIfAborted();
+        const data = storage.interface.encodeFunctionData(method, [id]);
+        const raw = await provider.send('eth_call', [{ to, data }, anchor]);
+        options.signal?.throwIfAborted();
+        return storage.interface.decodeFunctionResult(method, raw);
+      };
+      if (expectedNameHash !== undefined) {
+        const [name] = await read('getNameHash');
+        if (name === ethers.ZeroHash || name.toLowerCase() !== expectedNameHash.toLowerCase()) {
+          throw new Error('Context Graph name changed at the live authority block');
+        }
+      }
+      const authorityBlock = { number: head.number, hash: head.hash.toLowerCase(), storageBinding, isCurrent };
+      try {
+        return { ...decodeContextGraphLiveAuthority(await read('getContextGraph'), id), authorityBlock };
+      } catch (error) {
+        // Only the typed absence of this numeric ID is a definite denial.
+        if (expectedNameHash === undefined && isNonexistentContextGraphRevert(error, id)) {
+          return { active: false, accessPolicy: 0, participantAgents: [], authorityBlock };
+        }
+        throw error;
+      }
+    }, { signal: options.signal, policy: 'securityGatePointRead', isEmptyResult: value => value === null });
+    if (authority === null) throw new Error('Missing live authority block');
+    if (!isCurrent()) throw new Error('Context Graph storage binding changed during live authority read');
+    return authority;
+  }
+
   async createOnChainContextGraph(params: CreateOnChainContextGraphParams): Promise<CreateOnChainContextGraphResult> {
     await this.init();
     if (!this.contracts.contextGraphs || !this.contracts.contextGraphStorage) {
@@ -1145,11 +1216,11 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
    * Addresses are returned in EIP-55 checksum form to keep callers
    * consistent with the local-store accessor.
    */
-  async getContextGraphParticipantAgents(contextGraphId: bigint): Promise<string[]> {
+  async getContextGraphParticipantAgents(contextGraphId: bigint, options: ChainReadOptions = {}): Promise<string[]> {
     await this.init();
     const cgs = this.requireContextGraphStorage();
-    const raw: string[] = await this.readContract(
-      cgs, 'cgStorage.getParticipantAgents', 'getParticipantAgents', contextGraphId,
+    const raw: string[] = await this.readContractWithOptions(
+      cgs, 'cgStorage.getParticipantAgents', 'getParticipantAgents', [contextGraphId], { signal: options.signal },
     );
     return raw.map((addr: string) => ethers.getAddress(addr));
   }
@@ -1449,9 +1520,9 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
 
   async resolveContextGraphIdsByNameHashes(
     nameHashes: readonly string[],
-    options: ChainReadOptions = {},
+    options: ChainReadOptions & { supersededScalarReads?: 'restart' } = {},
   ): Promise<ReadonlyMap<string, bigint | null>> {
-    return this.getContextGraphNameHashResolver().resolveMany(nameHashes, options.signal);
+    return this.getContextGraphNameHashResolver().resolveMany(nameHashes, options.signal, options.supersededScalarReads);
   }
 
   /** See ChainAdapter.hasContextGraphNameRegistry. */
@@ -1580,4 +1651,29 @@ function decodeContextGraphLiveAuthority(
     accessPolicy: policy,
     participantAgents: Object.freeze(agents.map((value) => String(value))),
   });
+}
+
+/** Observe the pool once per decision. A failed roster read may retry the
+ * same canonical head, never a lower head where a revocation is absent. */
+async function currentAuthorityHeads(
+  providers: readonly JsonRpcProvider[], validate: (provider: JsonRpcProvider) => Promise<JsonRpcProvider>, signal?: AbortSignal,
+) {
+  signal?.throwIfAborted();
+  const candidates = new Map<JsonRpcProvider, { number: number; hash: string }>();
+  await withRpcRequestContext({ signal }, () => Promise.all(providers.map(async provider => {
+    const head = await withRpcRequestTimeout(RPC_SECURITY_GATE_ATTEMPT_TIMEOUT_MS,
+      'Context Graph authority head', async () => (await validate(provider)).getBlock('latest')).catch(() => null);
+    if (head?.hash && ethers.isHexString(head.hash, 32) && Number.isSafeInteger(head.number) && head.number >= 0) {
+      candidates.set(provider, { number: head.number, hash: head.hash });
+    }
+  })));
+  signal?.throwIfAborted();
+  const highest = Math.max(...Array.from(candidates.values(), head => head.number));
+  const hashes = new Set<string>();
+  for (const [provider, head] of candidates) {
+    if (head.number < highest) candidates.delete(provider);
+    else hashes.add(head.hash.toLowerCase());
+  }
+  if (hashes.size > 1) throw new Error('Conflicting live authority blocks');
+  return candidates;
 }

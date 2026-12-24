@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-import { validateContextGraphId } from '@origintrail-official/dkg-core';
-import { holdsContextGraphGraphs } from './context-graph-held-graphs.js';
+import { contextGraphDataUri, contextGraphStorageOwnerCandidates, validateContextGraphId } from '@origintrail-official/dkg-core';
+import { holdsContextGraphGraphs, holdsLinkedReadGraph } from './context-graph-held-graphs.js';
 import type { ContextGraphReadAuthorityDecision } from './context-graph-read-authority.js';
 import type { DKGAgent } from './dkg-agent.js';
 
@@ -46,4 +46,19 @@ export async function denyUnheldContextGraphRead(
     || (fallback && await holdsContextGraphGraphs(agent.store, contextGraphId, options.signal))
   ) return decision;
   return { outcome: 'denied', grantScope: 'none', source: decision.source, reason: 'context-graph-not-held', metadataBootstrap: 'forbidden' };
+}
+
+/** The endpoint reports possession separately from a policy grant. Only a
+ * declaration in the graph's own metadata can substitute for local data. */
+export async function holdsReadAccessGraph(agent: DKGAgent, id: string, signal: AbortSignal): Promise<boolean> {
+  signal.throwIfAborted();
+  if (agent.keepsContextGraphLocally(id)
+    || (await agent.getOwnCgMetaFacts(id, { signal })).declared) return true;
+  // An ambiguous bare URI may be a parent subgraph. A lifecycle pointer
+  // in the requested graph's own metadata can still identify its partition.
+  const owners = contextGraphStorageOwnerCandidates(contextGraphDataUri(id));
+  const allowRoot = !id.includes('/_') && owners?.length === 1 && owners[0] === id;
+  const isLocal = async (owner: string) => agent.keepsContextGraphLocally(owner)
+    || (await agent.getOwnCgMetaFacts(owner, { signal })).declared;
+  return holdsLinkedReadGraph(agent.store, id, signal, isLocal, allowRoot);
 }

@@ -105,40 +105,7 @@ export async function createContextGraphRegistrationReadPlan(
       }
       readSignal.throwIfAborted();
 
-      const expected = new Set(names);
-      if (
-        registrations == null
-        || typeof registrations[Symbol.iterator] !== 'function'
-        || registrations.size !== expected.size
-      ) {
-        throw new Error('Cannot authorize unscoped query: incomplete Context Graph registration batch');
-      }
-      const absentNames = new Set<string>();
-      const registeredNames = new Map<string, bigint>();
-      const seenNames = new Set<string>();
-      for (const entry of registrations) {
-        readSignal.throwIfAborted();
-        if (seenNames.size >= expected.size || !Array.isArray(entry) || entry.length !== 2) {
-          throw new Error('Cannot authorize unscoped query: invalid Context Graph registration batch');
-        }
-        const [name, id] = entry;
-        if (!expected.has(name) || seenNames.has(name) || (id !== null && (
-          typeof id !== 'bigint' || id <= 0n || id >= (1n << 256n)
-        ))) {
-          throw new Error('Cannot authorize unscoped query: invalid Context Graph registration batch');
-        }
-        seenNames.add(name);
-        if (id === null) absentNames.add(name);
-        else registeredNames.set(name, id);
-        if (seenNames.size % 512 === 0) {
-          await new Promise<void>((resolveTurn) => setImmediate(resolveTurn));
-        }
-      }
-      if (seenNames.size !== expected.size) {
-        throw new Error('Cannot authorize unscoped query: incomplete Context Graph registration batch');
-      }
-      readSignal.throwIfAborted();
-
+      const { registeredNames, absentNames } = await validateRegistrationBatch(names, registrations, readSignal);
       const prepared: PreparedContextGraphRegistrationRead = {
         async resolve(contextGraphId, live, authoritySignal) {
           authoritySignal.throwIfAborted();
@@ -184,4 +151,45 @@ export async function createContextGraphRegistrationReadPlan(
       return Object.freeze({ kind: 'ready', prepared });
     },
   };
+}
+
+/** Validate singleton and bulk registration evidence identically, including
+ * duplicate, missing and extra entries from an adapter. */
+export async function validateRegistrationBatch(
+  names: readonly string[], registrations: ReadonlyMap<string, bigint | null>, readSignal?: AbortSignal,
+) {
+  const expected = new Set(names);
+  if (
+    registrations == null
+    || typeof registrations[Symbol.iterator] !== 'function'
+    || registrations.size !== expected.size
+  ) {
+    throw new Error('Cannot authorize unscoped query: incomplete Context Graph registration batch');
+  }
+  const absentNames = new Set<string>();
+  const registeredNames = new Map<string, bigint>();
+  const seenNames = new Set<string>();
+  for (const entry of registrations) {
+    readSignal?.throwIfAborted();
+    if (seenNames.size >= expected.size || !Array.isArray(entry) || entry.length !== 2) {
+      throw new Error('Cannot authorize unscoped query: invalid Context Graph registration batch');
+    }
+    const [name, id] = entry;
+    if (!expected.has(name) || seenNames.has(name) || (id !== null && (
+      typeof id !== 'bigint' || id <= 0n || id >= (1n << 256n)
+    ))) {
+      throw new Error('Cannot authorize unscoped query: invalid Context Graph registration batch');
+    }
+    seenNames.add(name);
+    if (id === null) absentNames.add(name);
+    else registeredNames.set(name, id);
+    if (seenNames.size % 512 === 0) {
+      await new Promise<void>((resolveTurn) => setImmediate(resolveTurn));
+    }
+  }
+  if (seenNames.size !== expected.size) {
+    throw new Error('Cannot authorize unscoped query: incomplete Context Graph registration batch');
+  }
+  readSignal?.throwIfAborted();
+  return { registeredNames, absentNames };
 }

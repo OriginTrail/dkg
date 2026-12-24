@@ -105,7 +105,7 @@ import {
   contextGraphMetadataHomeGraph,
 } from '@origintrail-official/dkg-core';
 import { GraphManager, PrivateContentStore, createTripleStore, deleteByPatternWithoutCount, tryUpdateWithTouchedGraphs, type TripleStore, type TripleStoreConfig, type Quad, type LargeLiteralStorageConfig } from '@origintrail-official/dkg-storage';
-import { EVMChainAdapter, NoChainAdapter, enrichEvmError, buildKnowledgeAssetUal, CONTEXT_GRAPH_AUTHORITY_RPC_SITES as CG_AUTH_RPC_SITES, withRpcRequestContext, withRpcUsageSite, type EVMAdapterConfig, type ChainAdapter, type ContextGraphAuthorityReadOptions, type ContextGraphAuthoritySnapshot, type CreateContextGraphParams, type CreateOnChainContextGraphParams, type CreateOnChainContextGraphResult, type TxResult, type V10PublishingConvictionAccountInfo } from '@origintrail-official/dkg-chain';
+import { EVMChainAdapter, enrichEvmError, buildKnowledgeAssetUal, CONTEXT_GRAPH_AUTHORITY_RPC_SITES as CG_AUTH_RPC_SITES, withRpcRequestContext, withRpcUsageSite, type EVMAdapterConfig, type ChainAdapter, type ContextGraphAuthorityReadOptions, type ContextGraphAuthoritySnapshot, type CreateContextGraphParams, type CreateOnChainContextGraphParams, type CreateOnChainContextGraphResult, type TxResult, type V10PublishingConvictionAccountInfo } from '@origintrail-official/dkg-chain';
 import {
   DKGPublisher, PublishHandler, SharedMemoryHandler, UpdateHandler, ChainEventPoller, AccessHandler, AccessClient,
   PublishJournal, StaleWriteError,
@@ -145,7 +145,7 @@ import { finalizedTargetPlan, projectFinalizedTargets, peekFinalizedTargets } fr
 import { isRfc64AuthorityRpcCircuitOpenErrorV1 } from
   './rfc64/authority-rpc-circuit-breaker-v1.js';
 import {
-  finalizedContextGraphSnapshotMismatchV1,
+  finalizedContextGraphIdentityMismatchV1, finalizedContextGraphSnapshotMismatchV1,
 } from './internal/context-graph-authority/finalized-context-graph-binding.js';
 import { DKGAgentWallet, type AgentWallet } from './agent-wallet.js';
 
@@ -412,6 +412,7 @@ import {
   finalizedPublishPolicyIsFreshV1,
   readBoundFinalizedContextGraphAuthorityV1,
 } from './context-graph-finalized-authority.js';
+import { resolveCurrentRegistration } from './current-context-graph-registration.js';
 import {
   createContextGraphRegistrationReadPlan,
   type ContextGraphRegistrationReadPlan,
@@ -440,6 +441,8 @@ export type ContextGraphRegistrationBinding =
       provenance: 'authoritative' | 'ontology' | 'reverse-name-hash' | 'numeric-id' | 'name-hash';
       /** Same-request atomic evidence; never a persisted permission. */
       finalizedSnapshot?: ContextGraphAuthoritySnapshot;
+      /** Commitment to check with the live roster at a common block. */
+      liveNameHash?: string;
     }
   | {
       kind: 'unavailable';
@@ -454,7 +457,29 @@ export type ContextGraphRegistrationBinding =
       dependency?: ContextGraphReadAuthorityDependency;
       /** Set where a `finalized-name-absence-unaccepted` producer classifies its `detail`. */
       detailCode?: ContextGraphFinalizedAbsenceDetailCode;
+      confirmedRegistrationAbsence?: true;
     };
+
+export type BindingOptions = NonNullable<Parameters<DKGAgent['resolveContextGraphRegistrationBinding']>[1]>;
+type RegistrationFallback = Exclude<ContextGraphRegistrationBinding, { kind: 'registered' }>;
+export type RegistrationDiscovery = ContextGraphRegistrationBinding | {
+  kind: 'absence';
+  fallback: () => Promise<RegistrationFallback>;
+  changed?: () => boolean;
+};
+
+/** Route once and keep the exact commitment across asynchronous discovery. */
+export async function resolveRegistryBinding(
+  agent: DKGAgent, chain: ChainAdapter, contextGraphId: string, options: BindingOptions,
+  discover: (route: ContextGraphRegistrationRoute) => Promise<RegistrationDiscovery>,
+): Promise<ContextGraphRegistrationBinding> {
+  const route = selectContextGraphRegistrationRoute(agent, contextGraphId);
+  if (!options.confirmCurrent) {
+    const result = await discover(route);
+    return result.kind === 'absence' ? result.fallback() : result;
+  }
+  return resolveCurrentRegistration(agent, chain, contextGraphId, options, route, discover);
+}
 
 export type FinalizedContextGraphAuthorityTargetV1 =
   | Readonly<{
@@ -489,7 +514,7 @@ function localContextGraphIdFromTerm(raw: unknown): string | undefined {
     : undefined;
 }
 
-type ContextGraphRegistrationRoute =
+export type ContextGraphRegistrationRoute =
   | { kind: 'system' }
   | { kind: 'local'; target: NonNullable<ReturnType<DKGAgent['resolveContextGraphNameHashBindingTarget']>> }
   | { kind: 'numeric' }
@@ -528,6 +553,10 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
     }, contextGraphIds, options.signal);
   }
 
+  isContextGraphRegistrationInFlight(this: DKGAgent, id: string): boolean {
+    return this.contextGraphRegistrationsInFlight?.has(id) === true;
+  }
+
   /**
    * Read the durable local registration marker without collapsing a missing
    * or malformed value into "unregistered". Callers that skip chain discovery
@@ -536,11 +565,12 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
   async readLocalContextGraphRegistrationStatus(
     this: DKGAgent,
     contextGraphId: string,
+    signal?: AbortSignal,
   ): Promise<'registered' | 'unregistered' | 'pending' | null> {
     return new LocalContextGraphRegistrationStatusStore({
       store: this.store,
       markProjectionDirty: (id) => this.contextGraphMetaProjection.markDirty(id),
-    }).read(contextGraphId);
+    }).read(contextGraphId, signal);
   }
 
   /**
@@ -551,10 +581,11 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
   async isLocalFirstUnregisteredContextGraph(
     this: DKGAgent,
     contextGraphId: string,
+    signal?: AbortSignal,
   ): Promise<boolean> {
     return this.localContextGraphProvenance.hasLocalCreate(contextGraphId)
       && this.subscribedContextGraphs.get(contextGraphId)?.onChainId === undefined
-      && await this.readLocalContextGraphRegistrationStatus(contextGraphId) === 'unregistered';
+      && await this.readLocalContextGraphRegistrationStatus(contextGraphId, signal) === 'unregistered';
   }
 
   /**
@@ -935,6 +966,7 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
     options: {
       signal?: AbortSignal;
       registrationTimeoutMs?: number;
+      confirmCurrent?: true;
       /** Return atomic name/policy evidence to this scoped read only. */
       retainFinalizedSnapshot?: boolean;
       /**
@@ -951,7 +983,13 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
       freshness?: 'live' | 'bounded';
     } = {},
   ): Promise<ContextGraphRegistrationBinding> {
-    const route = selectContextGraphRegistrationRoute(this, contextGraphId);
+    return resolveRegistryBinding(this, this.chain, contextGraphId, options,
+      route => ContextGraphRegistryMethods.prototype.discoverRegistration.call(this, contextGraphId, options, route));
+  }
+
+  private async discoverRegistration(this: DKGAgent, contextGraphId: string, options: BindingOptions,
+    route: ContextGraphRegistrationRoute,
+  ): Promise<RegistrationDiscovery> {
     if (route.kind === 'system') {
       return { kind: 'unregistered' };
     }
@@ -1015,7 +1053,7 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
       && this.localContextGraphProvenance.hasLocalCreate(contextGraphId)
     ) {
       try {
-        if (await this.isLocalFirstUnregisteredContextGraph(contextGraphId)) {
+        if (await this.isLocalFirstUnregisteredContextGraph(contextGraphId, options.signal)) {
           return { kind: 'unregistered', unregisteredEvidence: 'local-create' };
         }
       } catch (err) {
@@ -1054,10 +1092,15 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
      * peer gate on the typed result is what keeps SWM consumers from either
      * widening through merged metadata or rejecting a valid approved join.
      */
+    const bindingChanged = () => {
+      const bindingId = localTarget?.localId ?? contextGraphId;
+      return this.contextGraphRegistrationsInFlight?.has(contextGraphId)
+        || this.contextGraphBindingState.hasBindingCandidate(bindingId, this.subscribedContextGraphs.get(bindingId));
+    };
     const resolveApprovedPrivateReplicaUnregisteredBinding = async (
       source: 'legacy-current' | 'finalized-absence',
     ):
-      Promise<ContextGraphRegistrationBinding | null> => {
+      Promise<RegistrationFallback | null> => {
       if (options.allowApprovedPrivateReplicaFinalizedAbsence !== true) return null;
       const approved = this.localApprovedAgentByCG?.get(contextGraphId);
       if (approved === undefined) return null;
@@ -1104,23 +1147,13 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
       // Registration can start while either store-backed proof is in flight.
       // Never publish unregistered authority or the legacy registered-metadata
       // compatibility result across that boundary.
-      const bindingId = localTarget?.localId ?? contextGraphId;
-      if (
-        this.contextGraphRegistrationsInFlight?.has(contextGraphId)
-        || this.contextGraphBindingState.hasBindingCandidate(
-          bindingId,
-          this.subscribedContextGraphs.get(bindingId),
-        )
-      ) {
-        return {
-          kind: 'unavailable',
-          reason: 'finalized-name-absence-unaccepted',
-          detail: 'Context Graph binding changed during private replica registration discovery',
-          detailCode: 'replica-binding-changed',
-        };
-      }
+      if (bindingChanged()) return {
+        kind: 'unavailable', reason: 'finalized-name-absence-unaccepted',
+        detail: 'Context Graph binding changed during private replica registration discovery',
+        detailCode: 'replica-binding-changed',
+      };
       if (privateResolution.kind === 'confirmed-registered-meta') {
-        return source === 'legacy-current'
+        return source === 'legacy-current' && !options.confirmCurrent
           ? {
               kind: 'unregistered',
               approvedPrivateReplicaAuthority: privateResolution.authority,
@@ -1144,15 +1177,27 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
       };
     };
 
-    const resolveLegacyUnregisteredBinding = async ():
-      Promise<ContextGraphRegistrationBinding> => {
-      // An accepted owner policy remains stronger than participant-only
-      // authority. Its caller rechecks policy activation after this await.
-      if (options.allowAcceptedRfc64FinalizedAbsence === true) {
-        return { kind: 'unregistered' };
-      }
-      return (await resolveApprovedPrivateReplicaUnregisteredBinding('legacy-current'))
-        ?? { kind: 'unregistered' };
+    // A live hit makes unregistered policy irrelevant. Defer the time-sensitive
+    // replica proof until after the last lookup that can suspend this caller.
+    const absent = (source: 'legacy-current' | 'finalized-absence'): RegistrationDiscovery => {
+      const legacy = source === 'legacy-current';
+      const approved = !strictFinalizedDurableBindingRepair && (legacy || !hasBindingCandidate)
+        && options.allowApprovedPrivateReplicaFinalizedAbsence === true;
+      return {
+        kind: 'absence',
+        changed: approved && !hasBindingCandidate ? bindingChanged : undefined,
+        fallback: async () => {
+          if (!strictFinalizedDurableBindingRepair && options.allowAcceptedRfc64FinalizedAbsence === true)
+            return legacy ? { kind: 'unregistered' }
+              : { kind: 'unregistered', unregisteredEvidence: 'accepted-rfc64-finalized-absence' };
+          const replica = approved ? await resolveApprovedPrivateReplicaUnregisteredBinding(source) : null;
+          return replica ?? (legacy ? { kind: 'unregistered' } : {
+            kind: 'unavailable', reason: 'finalized-name-absence-unaccepted',
+            detail: 'finalized name absence has no accepted unregistered authority',
+            detailCode: 'no-accepted-authority',
+          });
+        },
+      };
     };
 
     // A durable numeric binding is already authoritative and must stay on the
@@ -1287,7 +1332,6 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
           'registration-binding', contextGraphId, options.freshness ?? 'live',
           repairHints === undefined ? null : [durableBinding?.onChainId ?? null, durableBinding?.onChainHash ?? null],
         ]);
-        const coldResolution = finalizedAuthorityColdResolutionOf(this);
         // Eligible readers may use retained evidence during cooldown, but a
         // cache miss must defer; only normal circuit admission may reach RPC.
         const mayServeAcceptedUnregisteredProjection =
@@ -1296,9 +1340,7 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
             options.allowApprovedPrivateReplicaFinalizedAbsence === true
             && this.localApprovedAgentByCG?.has(contextGraphId) === true
           );
-        const resolution = await coldResolution.read(
-          flightKey,
-          (flightSignal) => this.rfc64AuthorityReadCoordinatorV1.runForeground(
+        const resolveTargets = (flightSignal: AbortSignal) => this.rfc64AuthorityReadCoordinatorV1.runForeground(
             flightSignal,
             (readSignal, evidence) => this.resolveFinalizedContextGraphAuthorityTargetsV1(
               [contextGraphId],
@@ -1320,14 +1362,18 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
                   { signal, ...(options.freshness === undefined ? {} : { freshness: options.freshness }) },
                 ) }
               : undefined,
-          ),
-          {
-            label: `resolveFinalizedContextGraphRegistrationBinding(${contextGraphId})`,
-            requestTimeoutMs: registrationResolutionTimeoutMs,
-            signal: options.signal,
-          },
-        );
-        const finalizedBinding = await (async (): Promise<ContextGraphRegistrationBinding | null> => {
+          );
+        const label = `resolveFinalizedContextGraphRegistrationBinding(${contextGraphId})`;
+        // A strict caller owns its work. Propagate cancellation through
+        // foreground admission rather than launching a detached cache warmup.
+        const resolution = options.confirmCurrent
+          ? await runBoundedOperation(resolveTargets, {
+              label, timeoutMs: registrationResolutionTimeoutMs, signal: options.signal,
+            })
+          : await finalizedAuthorityColdResolutionOf(this).read(flightKey, resolveTargets, {
+              label, requestTimeoutMs: registrationResolutionTimeoutMs, signal: options.signal,
+            });
+        const finalizedBinding = await (async (): Promise<RegistrationDiscovery | null> => {
           // An older reader object without any finalized name capability is
           // an explicitly legacy adapter and may use the compatibility path.
           if (resolution.kind === 'legacy-current') {
@@ -1339,48 +1385,18 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
             return null;
           }
           const target = resolution.targets.get(contextGraphId);
-          if (target === undefined) {
-            // An already accepted owner policy is stronger and may be public
-            // or carry a wider signed private roster. Preserve that canonical
-            // path instead of masking it with this receiver's local approval.
-            if (
-              !strictFinalizedDurableBindingRepair
-              && options.allowAcceptedRfc64FinalizedAbsence === true
-            ) {
-              return {
-                kind: 'unregistered',
-                unregisteredEvidence: 'accepted-rfc64-finalized-absence',
-              };
-            }
-            // A locally approved private replica may use exact finalized name
-            // absence only while its current approval, metadata, membership,
-            // and receiver delegation all still validate. This is participant
-            // read/sync authority, not a generic accepted owner policy.
-            if (
-              !strictFinalizedDurableBindingRepair
-              && !hasBindingCandidate
-              && options.allowApprovedPrivateReplicaFinalizedAbsence === true
-            ) {
-              const privateBinding =
-                await resolveApprovedPrivateReplicaUnregisteredBinding('finalized-absence');
-              if (privateBinding !== null) return privateBinding;
-            }
-            return {
-              kind: 'unavailable' as const,
-              reason: 'finalized-name-absence-unaccepted' as const,
-              detail: 'finalized name absence has no accepted unregistered authority',
-              detailCode: 'no-accepted-authority' as const,
-            };
-          }
+          if (target === undefined) return absent('finalized-absence');
           if (
             target.expectedOnChainId <= 0n
             || target.expectedOnChainId >= (1n << 256n)
           ) {
             throw new Error('finalized Context Graph id is outside uint256');
           }
+          const mismatch = options.confirmCurrent && !options.retainFinalizedSnapshot
+            ? finalizedContextGraphIdentityMismatchV1 : finalizedContextGraphSnapshotMismatchV1;
           if (
             target.kind === 'resolved-snapshot'
-            && finalizedContextGraphSnapshotMismatchV1(target.finalizedSnapshot, {
+            && mismatch(target.finalizedSnapshot, {
               onChainId: target.expectedOnChainId,
               nameHash: target.expectedNameHash,
             }) !== undefined
@@ -1433,7 +1449,7 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
             signal: options.signal,
           },
         );
-        if (binding === null) return resolveLegacyUnregisteredBinding();
+        if (binding === null) return absent('legacy-current');
         return {
           kind: 'registered',
           onChainId: BigInt(binding.onChainId),
@@ -1450,7 +1466,7 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
     }
 
     const resolveByNameHash = this.chain.resolveContextGraphIdByNameHash;
-    if (typeof resolveByNameHash !== 'function') return resolveLegacyUnregisteredBinding();
+    if (typeof resolveByNameHash !== 'function') return absent('legacy-current');
     try {
       const nameHash = this.contextGraphNameCommitment(contextGraphId);
       const onChainId = await runBoundedOperation(
@@ -1462,7 +1478,7 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
         },
       );
       return onChainId === null || onChainId <= 0n
-        ? resolveLegacyUnregisteredBinding()
+        ? absent('legacy-current')
         : { kind: 'registered', onChainId, provenance: 'name-hash' };
     } catch (err) {
       return {

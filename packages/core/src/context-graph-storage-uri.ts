@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import {
+  contextGraphDataUri, contextGraphMetaUri, contextGraphPrivateUri, contextGraphSharedMemoryMetaUri,
+  contextGraphRulesUri, contextGraphCatalogUri, validateSubGraphName,
   parseContextGraphAssertionStorageUri,
   parseContextGraphContextStorageUri,
   validateContextGraphId,
 } from './constants.js';
+import { MemoryLayer, memoryLayerSlug } from './memory-model.js';
 import { assertionScopedGraphParentUri } from './assertion-scoped-graphs.js';
 import {
   AuthorCatalogCodecError,
@@ -80,4 +83,35 @@ export function contextGraphStorageOwnerCandidates(uri: string): readonly string
   if (snapshotOwner !== undefined) owners.add(snapshotOwner);
 
   return owners.size === 0 ? undefined : Object.freeze([...owners]);
+}
+
+/** Classify an explicitly linked graph. Callers must separately check local
+ * ownership, including independent graph roots nested within the URI. */
+export function isContextGraphReadPartition(id: string, graph: string): boolean {
+  const prefix = contextGraphDataUri(id) + '/';
+  if (!graph.startsWith(prefix)) return false;
+  const parent = assertionScopedGraphParentUri(graph);
+  const base = parent ?? graph;
+  const assertion = parseContextGraphAssertionStorageUri(base);
+  if (assertion) {
+    const sub = assertion.scope.slice(id.length + 1);
+    return assertion.scope === id || (assertion.scope.startsWith(id + '/')
+      && !sub.includes('/') && validateSubGraphName(sub).valid);
+  }
+  const path = base.slice(prefix.length).split('/');
+  const named = path.length >= 2 && path.length <= 4 && validateSubGraphName(path[0]).valid;
+  const partition = named ? path.slice(1) : path;
+  const [layer, identity, number] = partition;
+  const vm = memoryLayerSlug(MemoryLayer.VerifiableMemory);
+  const swm = memoryLayerSlug(MemoryLayer.SharedWorkingMemory);
+  if (parent && (layer !== memoryLayerSlug(MemoryLayer.WorkingMemory) || partition.length !== 3)) return false;
+  const known = [contextGraphMetaUri(id), contextGraphPrivateUri(id), contextGraphSharedMemoryMetaUri(id),
+    contextGraphRulesUri(id), contextGraphCatalogUri(id)];
+  if (!known.includes(graph)) {
+    if (![vm, swm, memoryLayerSlug(MemoryLayer.WorkingMemory)].includes(layer)) return false;
+    if (partition.length > 3 || partition.includes('') || (layer === swm && identity === 'staging')) return false;
+    // A bare bucket, a legacy one-segment graph (including its metadata), or a per-KA graph.
+    if (partition.length === 3 && (named || number !== '_meta') && !/^\d+$/.test(number)) return false;
+  }
+  return true;
 }
