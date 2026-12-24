@@ -5,7 +5,7 @@ import { isChainRpcTransportError } from './chain-rpc-transport-error.js';
 import { isRetryableRpcError } from './evm-adapter-rpc.js';
 import { collectEvmErrorText, isEvmBlockUnavailableError } from './evm-error-text.js';
 import {
-  SettlementChanged, type SettlementBlock, type SettlementRead, type SettlementReference, type SettlementSource, type SettlementView,
+  SettlementChanged, SettlementForked, type SettlementRead, type SettlementReference, type SettlementSource, type SettlementView,
 } from './marketplace.js';
 
 type Read = <T>(label: string, work: (provider: JsonRpcProvider) => Promise<T>, opts?: import('./rpc-failover-client.js').ReadOpts) => Promise<T>;
@@ -66,21 +66,19 @@ function unsupportedReference(error: unknown) {
 // Geth and Erigon: "hash is not currently canonical". Nethermind: "block is not canonical".
 const NOT_CANONICAL = /\bnot (?:currently )?canonical\b/u;
 
-export async function settlementReader(
-  hubAddress: string, read: Read, reference: SettlementReference = 'hash', replaced: readonly SettlementBlock[] = [],
-): Promise<SettlementView> {
+export async function settlementReader(hubAddress: string, read: Read, reference: SettlementReference = 'hash'): Promise<SettlementView> {
   const tip = await read('getBlock', p => p.getBlock('latest'), { isEmptyResult: block => !block });
   if (!tip?.hash) throw new Error('Settlement block unavailable');
   const hash = tip.hash;
-  const block: SettlementBlock = { number: tip.number, hash };
   const height = toQuantity(tip.number);
-  const changed = (gone?: SettlementBlock) => new SettlementChanged('Settlement block changed', gone);
+  const changed = () => new SettlementChanged('Settlement block changed');
+  const forked = () => new SettlementForked('Settlement block changed: an endpoint has another at that height');
   const canonical = async (provider: JsonRpcProvider) => {
     const header = await provider.send('eth_getBlockByNumber', [height, false]);
     if (!header?.hash) return false;
     // A missing header may fail over. A conflicting header invalidates the
     // anchor even if another provider still serves the previous fork.
-    if (header.hash !== hash) throw changed(block);
+    if (header.hash !== hash) throw forked();
     return true;
   };
   /**
@@ -105,7 +103,7 @@ export async function settlementReader(
       if (!has) return null;
       // The words stand where no header came. One that shows the block is from another node at that address: a new look may
       // read there.
-      if (refuted) throw changed(has === 'unknown' ? block : undefined);
+      if (refuted) throw has === 'unknown' ? forked() : changed();
       if (isEvmBlockUnavailableError(error)) return undefined;
       throw error;
     }
@@ -126,11 +124,6 @@ export async function settlementReader(
       onThisChain(provider, () => provider.send('eth_getBlockByNumber', [toQuantity(number), false])), skipMissing);
     return header?.hash;
   };
-  // One endpoint may still have a block that another replaced: it would confirm what it reads there, or after it.
-  for (const gone of replaced.filter(({ number }) => number <= tip.number)) {
-    const there = await hashAt(gone.number);
-    if (there === undefined || there === gone.hash) throw changed();
-  }
   const { storage, budgetLeft, budgetUsed, nonceWord } = await resolveLedger(hubAddress, async (label, tx) => {
     /** Whether an endpoint has the block, and could not read there: it was not replaced then. */
     let unread = false;
@@ -145,7 +138,7 @@ export async function settlementReader(
     throw new Error('No endpoint could read at the settlement block');
   });
   return {
-    anchor: { ...block, storage },
+    anchor: { number: tip.number, hash, storage },
     budgetLeft,
     budgetUsed,
     nonceWord,
@@ -173,8 +166,8 @@ async function openView(open: () => Promise<SettlementView>): Promise<{ reader: 
     try {
       return await read();
     } catch (error) {
-      // The one that names the block replaced, if any does.
-      if (error instanceof SettlementChanged && !changed?.replaced) changed = error;
+      // A fork that one found is not hidden by what another did.
+      if (error instanceof SettlementChanged && !(changed instanceof SettlementForked)) changed = error;
       if (isChainRpcTransportError(error) || error instanceof SettlementChanged) throw error;
       throw new SettlementUnreadable('Settlement read failed at this reference', { cause: error });
     }
@@ -211,28 +204,27 @@ async function openView(open: () => Promise<SettlementView>): Promise<{ reader: 
 /** Each attempt owns its reader and validates the anchor after the final read.
  * Only the reader's failures select another read: a reference it cannot read at,
  * an anchor that changed, or a transport failure. An observer's own error ends the
- * read. Only unavailable snapshot support can downgrade to a live observation.
- * Nothing read at a block of those `replaced` counts, or at one after it. Each that
- * is found replaced is added, for a caller that reads again. */
+ * read, and so does a fork: another read could be at the block that goes, and an
+ * endpoint that still has it would confirm that. Only unavailable snapshot support
+ * can downgrade to a live observation. */
 export async function readAtSettlement<T>(chain: SettlementSource,
-  observe: (read: SettlementRead) => Promise<T>, replaced: SettlementBlock[] = []): Promise<T> {
+  observe: (read: SettlementRead) => Promise<T>): Promise<T> {
   let failure: unknown;
   if (chain.settlementSnapshot) {
     for (const reference of ['hash', 'number'] as const) {
       try {
-        const { reader, settled } = await openView(() => chain.settlementSnapshot!(reference, replaced));
+        const { reader, settled } = await openView(() => chain.settlementSnapshot!(reference));
         const result = await observe({ reader, evidence: reference === 'hash' ? 'anchored' : 'rechecked' }).finally(settled);
         await reader.verifyCanonical();
         return result;
       } catch (error) {
         if (error instanceof SettlementUnreadable) continue;
-        if (!(error instanceof SettlementChanged) && !isChainRpcTransportError(error)) throw error;
-        if (error instanceof SettlementChanged && error.replaced) replaced.push(error.replaced);
+        const readsAgain = error instanceof SettlementChanged ? !(error instanceof SettlementForked) : isChainRpcTransportError(error);
+        if (!readsAgain) throw error;
         failure = error;
       }
     }
   }
-  // A live read does not say which block it is of: it may be one that was replaced.
-  if (failure || replaced.length > 0) throw failure ?? new SettlementChanged('Settlement block changed');
+  if (failure) throw failure;
   return observe({ reader: await chain.settlementBalances?.() ?? chain, evidence: 'live' });
 }

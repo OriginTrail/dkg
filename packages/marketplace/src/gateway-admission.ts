@@ -29,6 +29,7 @@
  */
 import type { ethers } from 'ethers';
 import {
+  SettlementForked,
   hashServiceRequest,
   signServiceRequest,
   type EpochTimes,
@@ -201,8 +202,9 @@ export class Admission {
       if (err instanceof CallerGone) throw err;
       problem = err;
     }
-    // As for its key's money, and also where the chain did not answer.
-    if (fits === null || (!fits && !this.stands(c, route))) return null;
+    // As for its key's money, and also where the chain did not answer. Not once it showed a fork: with another route the
+    // call would be let in by a new read, which could be at the block that goes.
+    if (fits === null || (!fits && !(problem instanceof SettlementForked) && !this.stands(c, route))) return null;
     // There may be more left than the read tells: no reason to refuse the call for good, nor to have the budget topped up.
     if (!fits && problem !== undefined) {
       this.deps.log?.(`[marketplace] could not read what a budget has left: ${problem instanceof Error ? problem.message : String(problem)}`);

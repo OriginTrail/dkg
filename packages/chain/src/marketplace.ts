@@ -481,11 +481,8 @@ type AdapterMethod<K extends keyof ChainAdapter> = NonNullable<ChainAdapter[K]>;
  * returns it, so the compiler checks that the adapter implements all of it.
  */
 export interface MarketplaceChainAdapter extends MarketplaceChain {
-  /**
-   * Open a fresh view by hash, or check the canonical block around each numbered call. It throws `SettlementChanged`
-   * rather than open one at a block of those `replaced`, or at one after any of them.
-   */
-  settlementSnapshot?(reference?: SettlementReference, replaced?: readonly SettlementBlock[]): Promise<SettlementView>;
+  /** Open a fresh view by hash, or check the canonical block around each numbered call. */
+  settlementSnapshot?(reference?: SettlementReference): Promise<SettlementView>;
   /** Live reads must use storage bound to the same settlement as budgetLeft. */
   settlementBalances?(): Promise<Pick<MarketplaceChain, 'budgetLeft' | 'budgetUsed'>>;
   getPublishingConvictionAccountInfo: AdapterMethod<'getPublishingConvictionAccountInfo'>;
@@ -694,14 +691,10 @@ export function receiptBatchFaultOf(
 
 export type SettlementReference = 'hash' | 'number';
 
-/** A block, by its height and which of those at that height it is. */
-export interface SettlementBlock {
+/** A block the settlement was read at, and the storage contract it was read from. */
+export interface SettlementAnchor {
   readonly number: number;
   readonly hash: string;
-}
-
-/** A block the settlement was read at, and the storage contract it was read from. */
-export interface SettlementAnchor extends SettlementBlock {
   readonly storage: string;
 }
 
@@ -718,12 +711,10 @@ export type SettlementView = Pick<MarketplaceChain, 'budgetLeft' | 'nonceWord' |
 };
 
 /** What was read does not belong together: its block changed meanwhile, or what the settlement is bound to. */
-export class SettlementChanged extends Error {
-  /** @param replaced its block, where an endpoint showed another in its place: that others still have it does not count. */
-  constructor(message: string, readonly replaced?: SettlementBlock) {
-    super(message);
-  }
-}
+export class SettlementChanged extends Error {}
+
+/** An endpoint has another block at the height that was read. Which of the two stays cannot be told, so neither counts. */
+export class SettlementForked extends SettlementChanged {}
 
 export type SettlementRead =
   | { evidence: 'anchored' | 'rechecked'; reader: SettlementView }

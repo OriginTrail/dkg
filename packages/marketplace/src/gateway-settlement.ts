@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import {
   SettlementChanged, readAtSettlement,
-  type MarketplaceChainAdapter, type SettlementBlock, type SettlementRead, type SettlementSource, type SettlementView,
+  type MarketplaceChainAdapter, type SettlementRead, type SettlementSource, type SettlementView,
 } from '@origintrail-official/dkg-chain';
 import type { BuyerLedger } from './buyer-ledger.js';
 import { budgetOf, isKept, type BudgetCharge as Charge, type BudgetView, type FoundLanded, type HeldReceipt, type LandedAt } from './gateway-book.js';
@@ -54,8 +54,6 @@ const largest = (...values: bigint[]): bigint => values.reduce((a, b) => (a > b 
  */
 export class Known {
   used = 0n;
-  /** Blocks that an endpoint showed replaced. No later read counts at one of them, or after it, though another endpoint still has it. */
-  readonly replaced: SettlementBlock[] = [];
 
   /** @param funded the budget's value as it was listed */
   constructor(private funded: bigint) {}
@@ -87,7 +85,7 @@ function balanceOf({ used, ...item }: Reading, isIn: (charge: Charge) => boolean
  * read at once. A read then asks for no more words of landed calls than that, however many landed before.
  */
 async function readBalances(
-  chain: BalanceSource, id: string, items: readonly Observation[], latest: LandedAt | undefined, replaced?: SettlementBlock[],
+  chain: BalanceSource, id: string, items: readonly Observation[], latest: LandedAt | undefined,
 ): Promise<{ balances: Balance[]; landed?: FoundLanded }> {
   return readAtSettlement(chain, async ({ reader, evidence }: SettlementRead) => {
     if (evidence === 'live') {
@@ -128,7 +126,7 @@ async function readBalances(
       found = await usedCalls(reader, uncertain);
     } catch (error) {
       // The calls asked for keep their holds. If a read found that the block changed, the balances do not count either:
-      // `readAtSettlement` then reads again.
+      // `readAtSettlement` then reads again, or ends with that.
       problem = error;
     }
     const isIn = (c: Charge) => mayCount(c) && Boolean(found.has(c.call.callId) || before?.calls.has(c.call.callId));
@@ -136,7 +134,7 @@ async function readBalances(
     const words = new Set(uncertain.filter(call => found.has(call.callId)).map(wordOf));
     if (!reader.anchor || words.size <= WORDS_AT_ONCE) return { balances };
     return { balances, landed: { anchor: reader.anchor, calls: found, before } };
-  }, replaced);
+  });
 }
 
 /** What a budget has left beside this node's calls on it, as of one read. */
@@ -180,8 +178,7 @@ export async function availableAtSettlement(
   for (let reads = 1; ; reads++) {
     const snapshot = ledger.budgetSnapshot(epoch, keys);
     const items = budgets.map((budget, position) => ({ ...budget, view: snapshot.views[position]! }));
-    // One read is for all of the budgets, so the blocks it finds replaced are kept with the first.
-    const { balances, landed } = await readBalances(chain, id, items, snapshot.landed, known[0]?.replaced);
+    const { balances, landed } = await readBalances(chain, id, items, snapshot.landed);
     // Kept only now: the read's block was confirmed after its last one.
     if (landed) snapshot.keepLanded(landed);
     const older = balances.map((balance, position) => known[position]!.add(balance));

@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Command } from 'commander';
 import { ethers } from 'ethers';
-import { ChainRpcTransportError, HubContractNotFoundError, MockChainAdapter, marketplaceChainOf, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
+import { ChainRpcTransportError, HubContractNotFoundError, MockChainAdapter, SettlementForked, marketplaceChainOf, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
 import { AccessKeys, Buyer, BuyerStore, Gateway, Router, Seller, parsePlan, signServiceOffer } from '@origintrail-official/dkg-marketplace';
 import { ApiClient } from '../src/api-client.js';
 import { registerMarketplaceCommand } from '../src/commands/marketplace.js';
@@ -199,22 +199,24 @@ describe('the catalog routes', () => {
     expect(await api('GET', '/api/marketplace/catalog')).toMatchObject({ status: 503, body: { code: 'MarketplaceOff' } });
   });
 
-  it('reports retryable catalog unavailability when settlement header verification exhausts RPCs', async () => {
+  it.each([
+    ['settlement header verification exhausts RPCs', new ChainRpcTransportError('RPC_ENDPOINTS_EXHAUSTED', 'header unavailable'), 'RPC_ENDPOINTS_EXHAUSTED', 2],
+    ['the RPCs show a fork', new SettlementForked('two blocks'), 'SettlementChanged', 1],
+  ])('reports retryable catalog unavailability when %s', async (_what, failure, code, reads) => {
     const { epoch } = await chain.getEpochTimes();
     await chain.approveServiceSubscriptionsWallet(10n ** 24n);
     await chain.fundFromWallet({
       epoch, sessionKey: OTHER, planDigest: ethers.ZeroHash,
       budgets: [{ serviceId: A, serviceClass: 1, value: 10n ** 6n, maxPricePerUnit: 100n }],
     });
-    const failure = new ChainRpcTransportError('RPC_ENDPOINTS_EXHAUSTED', 'header unavailable');
     const snapshot = await chain.settlementSnapshot!();
     const verifyCanonical = vi.fn().mockRejectedValue(failure);
     const open = vi.spyOn(chain, 'settlementSnapshot').mockResolvedValueOnce({ ...snapshot, verifyCanonical })
       .mockRejectedValue(failure);
     expect(await api('GET', '/api/marketplace/catalog', undefined, agent))
-      .toMatchObject({ status: 503, body: { code: 'RPC_ENDPOINTS_EXHAUSTED', retryable: true } });
+      .toMatchObject({ status: 503, body: { code, retryable: true } });
     expect(verifyCanonical).toHaveBeenCalledOnce();
-    expect(open).toHaveBeenCalledTimes(2);
+    expect(open).toHaveBeenCalledTimes(reads);
   });
 
   it("show each budget's held value as the gateway counts it", async () => {

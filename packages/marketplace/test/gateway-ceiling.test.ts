@@ -9,7 +9,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
-import { ChainRpcTransportError, signServiceRequest, subscriptionIdOf, type SettlementView } from '@origintrail-official/dkg-chain';
+import { ChainRpcTransportError, SettlementForked, signServiceRequest, subscriptionIdOf, type SettlementView } from '@origintrail-official/dkg-chain';
 import { requestToWire } from '../src/index.js';
 import { CHAT, MODEL, NODE, SERVICE, body, createGatewayFixture } from './gateway-fixture.js';
 import { WAYS, blocksOf, readOnly } from './block.js';
@@ -128,6 +128,23 @@ const noAnswer = async (): Promise<never> => { throw new ChainRpcTransportError(
 const withoutNonces = async (): Promise<SettlementView> => ({ ...(await blockNow()), nonceWord: noAnswer });
 const refused = (left: string) => ({ status: 402, body: { error: { code: 'soft_ceiling' }, serviceId: SERVICE, left, fork: { topUp: true } } });
 const busy = { status: 503, headers: { 'Retry-After': '5' }, body: { error: { code: 'gateway_busy' }, serviceId: SERVICE } };
+
+it.each(['by hash', 'by number'] as const)('sends nothing once a budget read %s shows a fork, though the seller is to quote anew by then', async (way) => {
+  next = [async () => {
+    fixture.router.requote(fixture.seller.gate.identityId);
+    throw new SettlementForked('two blocks');
+  }];
+  readOnly(fixture.gatewayChain, way, () => {
+    reads++;
+    return (next.shift() ?? blockNow)();
+  });
+  expect(await call()).toMatchObject(busy);
+  // With another route it would have been let in by the next read, which shows no fork.
+  expect(reads).toBe(1);
+  expect(await fixture.ledgerLines('call')).toEqual([]);
+  expect(fixture.keys.reservedOf(fixture.caller.key.keyId)).toBe(0n);
+  await served(CHAT);
+});
 
 describe.each(WAYS)('a budget read %s', (way) => {
   /** Whether the read itself shows which calls the balance has. */
