@@ -30,7 +30,8 @@ export type KnowledgeAssetVersionCurrency = 'current' | 'not-current' | 'unknown
  * An update may keep both root and publisher, and land after the caller's block
  * but before its read. Then nothing the caller read differs from the older view.
  * So a view that agrees is checked against the version count at the chain's
- * head. That count may lag behind as well, so it can only refuse.
+ * head, which can only refuse. A higher count is a newer version. A lower one
+ * comes from an endpoint that lags behind or from a reorg, and answers `unknown`.
  */
 export async function resolveKnowledgeAssetVersionCurrency(
   chain: Pick<ChainAdapter, 'readKnowledgeAssetVersionSnapshot' | 'getMerkleRootCount'> | undefined,
@@ -60,6 +61,6 @@ export async function resolveKnowledgeAssetVersionCurrency(
     // A count that cannot be read excludes no newer version.
   }
   signal?.throwIfAborted();
-  if (headCount === undefined) return 'unknown';
-  return headCount > assertionVersion ? 'not-current' : 'current';
+  if (headCount === undefined || headCount < assertionVersion) return 'unknown';
+  return headCount === assertionVersion ? 'current' : 'not-current';
 }

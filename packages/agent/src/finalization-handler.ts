@@ -83,6 +83,7 @@ import {
   resolveLocallyConfirmedGraphScopedVm,
 } from './confirmed-graph-scoped-vm-resolver.js';
 import {
+  exceedsExactGraphReadLimit,
   verifyExactGraphContent,
   type ExactGraphContentVerification,
   type VerifiedExactGraphContent,
@@ -1252,11 +1253,9 @@ export class FinalizationHandler {
       ual,
       assertionVersion,
       merkleRoot,
-      publisherAddress,
       kaId,
       batchId,
       versionBlock,
-      signal,
       subGraphName,
       trustedAssertionEvidence,
     } = input;
@@ -1321,19 +1320,25 @@ export class FinalizationHandler {
       }, ctx);
     }
 
-    const outcome = await this.reconcileGraphScopedAssertion(input, source, ctx);
+    let tooLarge: unknown;
+    const outcome = await this.reconcileGraphScopedAssertion(input, source, ctx).catch((error: unknown) => {
+      if (source.trustedAssertionEvidence || !exceedsExactGraphReadLimit(error)) throw error;
+      tooLarge = error;
+      return 'no-swm' as const;
+    });
     if (!isGraphScopedUnsettled(outcome) || source.trustedAssertionEvidence) return outcome;
-    // The workspace head did not settle the KA, whichever way that attempt ended,
-    // so the confirmed copy beside it answers for itself. Only this place asks
-    // it. A caller with its own evidence asked about that version, not the copy.
+    // The workspace head did not settle the KA, so the confirmed copy beside it answers for itself.
+    // Only this place asks it. If it does not settle the KA either, the outcome or size error above
+    // stands. A caller with its own evidence asked about that version, not the copy.
     const below = await resolveConfirmedVmBelowWorkspaceHead(this.store, this.chain, {
-      contextGraphId, ual, assertionVersion, merkleRoot, publisherAddress, kaId, batchId, subGraphName, signal,
-      headAssertionVersion: source.workspaceHead.assertionVersion, minFinalizedBlock: input.minFinalizedBlock,
+      ...input, headAssertionVersion: source.workspaceHead.assertionVersion,
     });
     this.log.info(ctx, below.status === 'settled'
       ? `Chain-reconcile: confirmed VM version ${below.assertionVersion} of ${ual} is current; its workspace head names version ${source.workspaceHead.assertionVersion}`
       : `Chain-reconcile: confirmed VM does not settle ${ual} in place of its workspace head (${below.reason})`);
-    return below.status === 'settled' ? 'already-confirmed' : outcome;
+    if (below.status === 'settled') return 'already-confirmed';
+    if (tooLarge) throw tooLarge;
+    return outcome;
   }
 
   /**

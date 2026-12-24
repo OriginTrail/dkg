@@ -74,6 +74,10 @@ const triple = (subject: string, value: string): Quad => (
 const PUBLISHED_CONTENT = [triple('urn:asset:one', 'one'), triple('urn:asset:two', 'two')];
 const PRIVATE_CONTENT = [triple('urn:asset:secret', 'hidden')];
 const DRAFT_CONTENT = [triple('urn:draft:one', 'draft'), triple('urn:draft:two', 'draft-two')];
+/** About 12 MB, above the limits of an exact graph read. */
+const largeContent = (triples: number, literalLength: number) => (
+  Array.from({ length: triples }, (_, index) => triple(`urn:large:${index}`, 'x'.repeat(literalLength)))
+);
 
 describe('confirmed VM below a workspace head of another version', () => {
   let store: GraphFinalizationFixture['store'];
@@ -320,6 +324,34 @@ describe('confirmed VM below a workspace head of another version', () => {
       expect(await storeRows()).toEqual(before);
     });
 
+    it.each<[string, Quad[], string]>([
+      ['as a whole', largeContent(600, 20_000), 'NQUADS_BYTE_LIMIT_EXCEEDED'],
+      ['in one page', largeContent(200, 60_000), 'STORE_RESPONSE_TOO_LARGE'],
+    ])('when the staged version is too large to read %s, which stays an error without a healthy copy', async (_name, content, code) => {
+      const published = await publish();
+      const { message, vmGraph } = published;
+      await stageVersion(published, '2', content);
+      const before = await storeRows();
+
+      await expect(reconcile(chainAtVersionOne(message), message)).resolves.toBe('already-confirmed');
+      expect(await storeRows()).toEqual(before);
+
+      await store.deleteByPattern({ graph: vmGraph, subject: 'urn:asset:one' });
+      await expect(reconcile(chainAtVersionOne(message), message)).rejects.toMatchObject({ code });
+    });
+
+    it('when the copy itself is above the size limits of a query', async () => {
+      const published = await stageGraph();
+      const { message } = published;
+      const merkleRoot = await replayThroughSync(published, '1', largeContent(600, 20_000));
+      await stageVersion(published, '2', DRAFT_CONTENT);
+      await expect(new DKGQueryEngine(store).resolveKnowledgeAsset(UAL))
+        .rejects.toMatchObject({ code: 'NQUADS_BYTE_LIMIT_EXCEEDED' });
+
+      await expect(reconcile(chainAtVersionOne(message, { latestRoot: ethers.hexlify(merkleRoot) }), message, { merkleRoot }))
+        .resolves.toBe('already-confirmed');
+    });
+
     it('in a sub-graph', async () => {
       const { message } = await publishThenStageNewer({ subGraphName: 'named-scope' });
       const before = await storeRows();
@@ -553,6 +585,8 @@ describe('confirmed VM below a workspace head of another version', () => {
         chainAtVersionOne(message, {}, { getMerkleRootCount: async () => versionsAtHead }), message,
       );
       await expect(settle(2n)).resolves.toBe('no-swm');
+      // A lower count lags behind, or a reorg took the version back.
+      await expect(settle(0n)).resolves.toBe('no-swm');
       // Without that update the copy is current, and settles below the unpublished draft.
       await expect(settle(1n)).resolves.toBe('already-confirmed');
     });
@@ -621,6 +655,23 @@ describe('confirmed VM below a workspace head of another version', () => {
       await expect(reconcile(chainAtVersionOne(message, {}, {
         getContextGraphAccessPolicy: async () => 1,
       }), message)).resolves.toBe('verified-vm-metadata-pending');
+    });
+
+    it('when the attempt fails for another reason than size, or was about evidence of the caller', async () => {
+      const { message } = await publishThenStageNewer();
+      const askChain = vi.fn(async () => {});
+      const handler = chainAtVersionOne(message, {}, {}, askChain);
+      await expect(reconcile(handler, message, {
+        trustedAssertionEvidence: { ...trustedRecoveryEvidence(message), publicTripleCount: 100_001 },
+      })).rejects.toMatchObject({ code: 'QUAD_COUNT_LIMIT_EXCEEDED' });
+
+      const query = store.query.bind(store);
+      vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
+        if (options?.source === 'agent.finalization.verifyExactLayer') throw new Error('store unavailable');
+        return query(sparql, options);
+      });
+      await expect(reconcile(handler, message)).rejects.toThrow('store unavailable');
+      expect(askChain).not.toHaveBeenCalled();
     });
 
     it('when the caller has its own evidence for a version', async () => {

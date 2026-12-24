@@ -53,8 +53,8 @@ describe('resolveKnowledgeAssetVersionCurrency', () => {
     const atHead = (count: () => Promise<bigint>) => ask({ ...chainWithView(), getMerkleRootCount: count });
     // Version 2 kept root and publisher, and landed after the block of the view.
     await expect(atHead(async () => 2n)).resolves.toBe('not-current');
-    // A count that lags behind says nothing against the view.
-    await expect(atHead(async () => 0n)).resolves.toBe('current');
+    // A lower count lags behind the view, or a reorg took the version back.
+    await expect(atHead(async () => 0n)).resolves.toBe('unknown');
     await expect(atHead(async () => { throw new Error('RPC unavailable'); })).resolves.toBe('unknown');
     await expect(ask({ ...chainWithView(), getMerkleRootCount: undefined })).resolves.toBe('unknown');
   });

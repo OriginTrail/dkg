@@ -18,8 +18,10 @@ import {
 import {
   DKGPublisher,
   SharedMemoryHandler,
+  computeFlatKCRootV10,
   computePrivateRootV10,
   generateSubGraphRegistration,
+  replaceLocallyTrustedKnowledgeAssetControlEnvelope,
 } from '@origintrail-official/dkg-publisher';
 import { OxigraphStore, type TripleStore } from '@origintrail-official/dkg-storage';
 import { mockChainStubACKProvider } from '../../publisher/test/_helpers/acks.js';
@@ -123,11 +125,17 @@ const writers: Record<string, (access: Access, subGraphName?: string) => Promise
     return { store, contextGraphId: CG, ual: UAL, merkleRoot: message.kcMerkleRoot };
   },
 
-  'fetched from a peer by sync': async (_access, subGraphName) => {
+  'fetched from a peer by sync': async (access, subGraphName) => {
     const store = new OxigraphStore();
+    const privateMerkleRoot = computePrivateRootV10([triple('urn:asset:secret', 'hidden')])!;
+    // The peer always claims "public". Sync stores what this node trusts for the version and root.
+    await replaceLocallyTrustedKnowledgeAssetControlEnvelope(
+      store, UAL, { assertionVersion: '1', merkleRoot: computeFlatKCRootV10(PUBLIC, [privateMerkleRoot]) },
+      { allowedPeers: [], ...access, publisherPeerId: PEER },
+    );
     const merkleRoot = await storeKnowledgeAssetThroughSync({
       store, contextGraphId: CG, scope: createGraphKnowledgeAssetScope(UAL, '1'), triples: PUBLIC, subGraphName,
-      privateMerkleRoot: computePrivateRootV10([triple('urn:asset:secret', 'hidden')]), privateTripleCount: 1,
+      privateMerkleRoot, privateTripleCount: 1,
     });
     return { store, contextGraphId: CG, ual: UAL, merkleRoot };
   },
@@ -146,6 +154,13 @@ describe.each(Object.keys(writers))('a confirmed copy %s', (writer) => {
       subject: contextGraph, predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type',
       object: 'https://dkg.network/ontology#ContextGraph', graph: `${contextGraph}/_meta`,
     }]);
+    const rows = await store.query(`SELECT ?predicate ?object WHERE { GRAPH <${contextGraph}/_meta> { <${ual}> ?predicate ?object } }`);
+    if (rows.type !== 'bindings') throw new Error('expected metadata rows');
+    const stored = (field: string) => rows.bindings
+      .filter((row) => row['predicate'] === `http://dkg.io/ontology/${field}`).map((row) => row['object']).sort();
+    expect(stored('accessPolicy')).toEqual([`"${access.accessPolicy}"`]);
+    expect(stored('allowedPeer')).toEqual((access.allowedPeers ?? []).map((peer) => `"${peer}"`).sort());
+
     const kaId = knowledgeAssetIdFromUal(ual)!;
     const chain = {
       readKnowledgeAssetVersionSnapshot: async () => ({
@@ -160,8 +175,6 @@ describe.each(Object.keys(writers))('a confirmed copy %s', (writer) => {
     })).resolves.toEqual({ status: 'settled', assertionVersion: '1' });
 
     // Sync still replays a copy that this node wrote, because a replay drops its attribution.
-    const rows = await store.query(`SELECT ?predicate ?object WHERE { GRAPH <${contextGraph}/_meta> { <${ual}> ?predicate ?object } }`);
-    if (rows.type !== 'bindings') throw new Error('expected metadata rows');
     const held = await readHeldGraphScopedAssets(store, {
       contextGraphId,
       descriptors: [parseGraphScopedDescriptor(ual, rows.bindings.map((row) => (
