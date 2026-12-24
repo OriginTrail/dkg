@@ -22,9 +22,10 @@ All notable changes to the DKG V10 node are documented here. The format is based
   finishing. The node compared only the staged version with the chain, took
   the asset for missing and kept asking its peers for it. After each
   restart it also checked all later assets of the graph again. Now the
-  confirmed copy settles the asset if the node holds and serves exactly the
-  version that the chain records. A copy with access settings that the node
-  has no matching record of still waits until sync has written it again.
+  confirmed copy settles the asset if the node holds exactly the version that
+  the chain records, and the lookup that queries use resolves to it. The size
+  limits of a query do not matter here. A copy with access settings that the
+  node has no matching record of still waits until sync has written it again.
   The staged version stays as it is. (#4382)
 
 ## [10.2.3] - 2026-12-23

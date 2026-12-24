@@ -12,13 +12,13 @@ import {
   TypedEventBus,
   createGraphKnowledgeAssetScope,
   createOperationContext,
-  decodeAccessResponse,
-  encodeAccessRequest,
   encodeFinalizationMessage,
+  generateEd25519Keypair,
   type FinalizationMessageMsg,
 } from '@origintrail-official/dkg-core';
 import type { ChainAdapter } from '@origintrail-official/dkg-chain';
 import {
+  AccessClient,
   AccessHandler,
   computeFlatKCRootV10,
   computePrivateRootV10,
@@ -27,7 +27,7 @@ import {
   resolveKnowledgeAssetWorkspaceHead,
   type LocallyTrustedKnowledgeAssetControlEnvelope,
 } from '@origintrail-official/dkg-publisher';
-import { LOCAL_TRUSTED_KA_CONTROLS_GRAPH, type Quad } from '@origintrail-official/dkg-storage';
+import { LOCAL_TRUSTED_KA_CONTROLS_GRAPH, PrivateContentStore, type Quad } from '@origintrail-official/dkg-storage';
 import { reconcileContextGraph } from '../src/chain-reconciler.js';
 import { resolveConfirmedVmBelowWorkspaceHead } from '../src/confirmed-vm-below-workspace-head.js';
 import { FinalizationHandler } from '../src/finalization-handler.js';
@@ -72,6 +72,7 @@ const triple = (subject: string, value: string): Quad => (
   { subject, predicate: 'urn:predicate:value', object: `"${value}"`, graph: '' }
 );
 const PUBLISHED_CONTENT = [triple('urn:asset:one', 'one'), triple('urn:asset:two', 'two')];
+const PRIVATE_CONTENT = [triple('urn:asset:secret', 'hidden')];
 const DRAFT_CONTENT = [triple('urn:draft:one', 'draft'), triple('urn:draft:two', 'draft-two')];
 
 describe('confirmed VM below a workspace head of another version', () => {
@@ -222,7 +223,8 @@ describe('confirmed VM below a workspace head of another version', () => {
         latestRoot: ethers.hexlify(message.kcMerkleRoot), rootCount: 1n, latestAuthor: AUTHOR, latestPublisher: PUBLISHER, blockNumber: HEAD,
       };
     };
-    return resolveConfirmedVmBelowWorkspaceHead(store, { readKnowledgeAssetVersionSnapshot } as unknown as ChainAdapter, {
+    const chain = { readKnowledgeAssetVersionSnapshot, getMerkleRootCount: async () => 1n } as unknown as ChainAdapter;
+    return resolveConfirmedVmBelowWorkspaceHead(store, chain, {
       ...graphReconcileInput(message), headAssertionVersion: '2', minFinalizedBlock: HEAD, ...asked,
     });
   };
@@ -543,6 +545,18 @@ describe('confirmed VM below a workspace head of another version', () => {
       })).resolves.toBe('no-swm');
     });
 
+    it('when an update that kept root and publisher landed after the block the pass began at', async () => {
+      const { message } = await publishThenStageNewer();
+      // Version 2 landed at the next block, before the pass read root and publisher, so both reads fit
+      // version 1 too. The view is coherent and not too old, and still shows version 1.
+      const settle = (versionsAtHead: bigint) => reconcile(
+        chainAtVersionOne(message, {}, { getMerkleRootCount: async () => versionsAtHead }), message,
+      );
+      await expect(settle(2n)).resolves.toBe('no-swm');
+      // Without that update the copy is current, and settles below the unpublished draft.
+      await expect(settle(1n)).resolves.toBe('already-confirmed');
+    });
+
     // The content is read only if the metadata still matches after the chain's view.
     it.each<[string, (published: Published) => Promise<unknown>, boolean]>([
       ['is retracted', async ({ vmGraph }) => {
@@ -625,13 +639,20 @@ describe('confirmed VM below a workspace head of another version', () => {
     });
   });
 
-  describe('settles no copy whose metadata a reader on this node refuses', () => {
-    const privateAccessRefusal = async () => decodeAccessResponse(await new AccessHandler(store, new TypedEventBus()).handler(
-      encodeAccessRequest({
-        kaUal: UAL, requesterPeerId: '12D3KooWPublisher', paymentProof: new Uint8Array(), requesterSignature: new Uint8Array(),
-      }),
-      { toString: () => '12D3KooWPublisher' } as Parameters<AccessHandler['handler']>[1],
-    )).rejectionReason;
+  describe('agrees with the readers of the copy on this node', () => {
+    /** A signed request from a peer that the copy's allow list names. */
+    const readPrivateContent = async () => {
+      const handler = new AccessHandler(store, new TypedEventBus());
+      const requester = '12D3KooWReader';
+      return new AccessClient({
+        sendReliable: async (_peerId, _protocolId, payload) => ({
+          delivered: true, attempts: 1, messageId: 'loopback',
+          response: await handler.handler(
+            payload, { toString: () => requester } as Parameters<AccessHandler['handler']>[1],
+          ),
+        }),
+      }, await generateEd25519Keypair(), requester).requestAccess('12D3KooWPublisher', UAL);
+    };
 
     /** What a peer offers sync for the version this node holds. */
     let servedByPeer: ReturnType<typeof parseGraphScopedDescriptor>;
@@ -640,9 +661,9 @@ describe('confirmed VM below a workspace head of another version', () => {
     const readers: Record<string, () => Promise<unknown>> = {
       query: () => new DKGQueryEngine(store).resolveKnowledgeAsset(UAL),
       'private access': async () => {
-        const reason = await privateAccessRefusal();
-        // Any other denial is about this requester, not about the metadata.
-        if (!reason.startsWith('Access denied: ') || reason.includes('invalid')) throw new Error(reason);
+        const { granted, verified, quads, rejectionReason } = await readPrivateContent();
+        if (!granted) throw new Error(rejectionReason);
+        if (!verified || JSON.stringify(quads) !== JSON.stringify(PRIVATE_CONTENT)) throw new Error('served other content');
       },
       catalog: async () => {
         const read = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(store, { contextGraphId: CG, ual: UAL });
@@ -663,7 +684,7 @@ describe('confirmed VM below a workspace head of another version', () => {
       chainAtVersionOne(message), message, { subGraphName: 'named-scope' },
     ) === 'already-confirmed';
 
-    it('for any one field removed, replaced or doubled, and refuses no other readable copy', async () => {
+    it('about any one field removed, replaced or doubled, except two', async () => {
       const { message } = await publishThenStageNewer({
         subGraphName: 'named-scope', accessPolicy: 'allowList', allowedPeers: ['12D3KooWReader', '12D3KooWPublisher'],
       });
@@ -671,6 +692,12 @@ describe('confirmed VM below a workspace head of another version', () => {
       await store.deleteByPattern({ graph: META, subject: UAL, predicate: ATTRIBUTION });
       const stored = await copyMetadata();
       servedByPeer = parseGraphScopedDescriptor(UAL, stored);
+      await new PrivateContentStore(store, graphManager)
+        .replaceKnowledgeAssetPrivateTriples(CG, createGraphKnowledgeAssetScope(UAL, '1'), PRIVATE_CONTENT, 'named-scope');
+      // Unchanged, the copy settles and every reader takes it.
+      for (const read of Object.values(readers)) await read();
+      await expect(settles(message)).resolves.toBe(true);
+
       const absent = [ATTRIBUTION, `${DKG}rootEntity`, `${DKG}partOf`];
       const others = ['""', '"other"', '"other"@en', 'urn:other', '"7"', integer(1), integer(3)];
       const settledAnyway: string[] = [];
@@ -698,11 +725,17 @@ describe('confirmed VM below a workspace head of another version', () => {
         await store.deleteByPattern({ graph: META, subject: UAL, predicate });
         await store.insert(stored.filter((row) => row.predicate === predicate));
       }
-      // Sync's check refuses two things more. A replay drops the attribution that publish and finalization
-      // store. A wrong count of private triples shows only to a check that reads the private content: private
-      // access does so for a request it admits, and the unsigned request of this test is not admitted.
-      expect([...new Set(settledAnyway.map((refusal) => refusal.replace(/ .*?: (?=sync)/, ': ')))]).toEqual([
-        'privateTripleCount: sync requester: not held', 'wasAttributedTo: sync requester: not held',
+      // Two fields settle that a reader refuses. The number of private triples shows only against the private
+      // content, which the settlement does not read. The attribution that publish and finalization store is
+      // dropped by a replay, so sync alone refuses it.
+      const wrongPrivateCount = (count: number, term: string) => [
+        `privateTripleCount ${term}: private access: Private KA integrity check failed: metadata declares ${count} triples, found 1`,
+        `privateTripleCount ${term}: sync requester: not held`,
+      ];
+      expect(settledAnyway).toEqual([
+        ...wrongPrivateCount(7, '"7"'), ...wrongPrivateCount(3, integer(3)),
+        ...[...others, ...others.map((other) => `and ${other}`)]
+          .map((form) => `wasAttributedTo ${form}: sync requester: not held`),
       ]);
       // What no reader needs.
       expect(settledWithout.sort()).toEqual(['confirmationKind', 'materializedVersion', 'publishedAt', 'transactionHash']);

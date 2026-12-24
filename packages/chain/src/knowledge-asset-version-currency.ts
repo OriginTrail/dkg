@@ -26,9 +26,14 @@ export type KnowledgeAssetVersionCurrency = 'current' | 'not-current' | 'unknown
  * older than what the caller has seen. An adapter without that view, a view
  * below the caller's block, a caller without one, and a view with another
  * publisher for that root than the caller read all answer `unknown`.
+ *
+ * An update may keep both root and publisher, and land after the caller's block
+ * but before its read. Then nothing the caller read differs from the older view.
+ * So a view that agrees is checked against the version count at the chain's
+ * head. That count may lag behind as well, so it can only refuse.
  */
 export async function resolveKnowledgeAssetVersionCurrency(
-  chain: Pick<ChainAdapter, 'readKnowledgeAssetVersionSnapshot'> | undefined,
+  chain: Pick<ChainAdapter, 'readKnowledgeAssetVersionSnapshot' | 'getMerkleRootCount'> | undefined,
   request: KnowledgeAssetVersionCurrencyRequest,
 ): Promise<KnowledgeAssetVersionCurrency> {
   const { kaId, assertionVersion, merkleRoot, publisherAddress, minFinalizedBlock, signal } = request;
@@ -47,5 +52,14 @@ export async function resolveKnowledgeAssetVersionCurrency(
   ) return 'not-current';
   // An update may keep the root and change the publisher. The caller may not
   // know the block of its read, so nothing tells which of the two is older.
-  return view.latestPublisher.toLowerCase() === publisherAddress.toLowerCase() ? 'current' : 'unknown';
+  if (view.latestPublisher.toLowerCase() !== publisherAddress.toLowerCase()) return 'unknown';
+  let headCount: bigint | undefined;
+  try {
+    headCount = await chain.getMerkleRootCount?.(kaId, { signal });
+  } catch {
+    // A count that cannot be read excludes no newer version.
+  }
+  signal?.throwIfAborted();
+  if (headCount === undefined) return 'unknown';
+  return headCount > assertionVersion ? 'not-current' : 'current';
 }

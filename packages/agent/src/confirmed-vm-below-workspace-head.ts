@@ -36,7 +36,8 @@ export type ConfirmedVmBelowWorkspaceHead =
  * the lookup of queries and private access finds this copy and no other, and
  * sync counts it as held. Any other copy, a doubtful one included, stays with
  * the outcome the workspace head gave. A head at the copy's own version does
- * describe it, and keeps the caller's stricter comparison of the two.
+ * describe it, and keeps the caller's stricter comparison of the two. The size
+ * limits of a query are no reason to refuse: such a copy is still held in full.
  *
  * The copy's metadata decides whether the chain is asked, and is read again after
  * the answer. The content is read once, last. Nothing is written, so a later

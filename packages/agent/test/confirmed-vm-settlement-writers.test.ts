@@ -151,6 +151,7 @@ describe.each(Object.keys(writers))('a confirmed copy %s', (writer) => {
       readKnowledgeAssetVersionSnapshot: async () => ({
         latestRoot: ethers.hexlify(merkleRoot), rootCount: 1n, latestAuthor: AUTHOR, latestPublisher: PUBLISHER, blockNumber: 9,
       }),
+      getMerkleRootCount: async () => 1n,
     } as unknown as ChainAdapter;
 
     await expect(resolveConfirmedVmBelowWorkspaceHead(store, chain, {

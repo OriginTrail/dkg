@@ -13,7 +13,7 @@ const OTHER_ROOT = `0x${'5a'.repeat(32)}`;
 const PUBLISHER = '0xAbCdEf0123456789aBcDeF0123456789abCDef01';
 const BLOCK = 500;
 
-/** Version 1 with ROOT at BLOCK. The separate count agrees, as a lagging endpoint would. */
+/** Version 1 with ROOT at BLOCK. The count at the head agrees, as one that lags behind would. */
 function chainWithView(view: Partial<KnowledgeAssetVersionSnapshot> = {}) {
   return {
     getMerkleRootCount: vi.fn(async () => 1n),
@@ -37,7 +37,6 @@ describe('resolveKnowledgeAssetVersionCurrency', () => {
     await expect(ask(chainWithView({ latestRoot: ethers.hexlify(ROOT).toUpperCase().replace('0X', '0x') })))
       .resolves.toBe('current');
     expect(chain.readKnowledgeAssetVersionSnapshot).toHaveBeenCalledExactlyOnceWith(KA_ID, { signal: undefined });
-    expect(chain.getMerkleRootCount).not.toHaveBeenCalled();
   });
 
   it.each<[string, Partial<KnowledgeAssetVersionSnapshot>]>([
@@ -45,7 +44,19 @@ describe('resolveKnowledgeAssetVersionCurrency', () => {
     ['no version yet', { rootCount: 0n }],
     ['another root at the same version', { latestRoot: OTHER_ROOT }],
   ])('is not current when the chain has %s', async (_name, view) => {
-    await expect(ask(chainWithView(view))).resolves.toBe('not-current');
+    const chain = chainWithView(view);
+    await expect(ask(chain)).resolves.toBe('not-current');
+    expect(chain.getMerkleRootCount).not.toHaveBeenCalled();
+  });
+
+  it('checks a view that agrees against the version count at the head, which can only refuse', async () => {
+    const atHead = (count: () => Promise<bigint>) => ask({ ...chainWithView(), getMerkleRootCount: count });
+    // Version 2 kept root and publisher, and landed after the block of the view.
+    await expect(atHead(async () => 2n)).resolves.toBe('not-current');
+    // A count that lags behind says nothing against the view.
+    await expect(atHead(async () => 0n)).resolves.toBe('current');
+    await expect(atHead(async () => { throw new Error('RPC unavailable'); })).resolves.toBe('unknown');
+    await expect(ask({ ...chainWithView(), getMerkleRootCount: undefined })).resolves.toBe('unknown');
   });
 
   it('is unknown when the view names another publisher than the caller read beside the root', async () => {
@@ -57,7 +68,7 @@ describe('resolveKnowledgeAssetVersionCurrency', () => {
     await expect(ask(chain, { publisherAddress: PUBLISHER.toLowerCase() })).resolves.toBe('current');
   });
 
-  it('never decides from a separate version count', async () => {
+  it('never decides from the version count alone', async () => {
     for (const read of [undefined, async () => null, async () => { throw new Error('RPC unavailable'); }]) {
       const chain = { ...chainWithView(), readKnowledgeAssetVersionSnapshot: read };
       await expect(ask(chain)).resolves.toBe('unknown');
