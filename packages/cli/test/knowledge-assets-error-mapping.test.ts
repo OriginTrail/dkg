@@ -1,6 +1,6 @@
 import { missingRecipient, recipient } from './_helpers/missing-share-recipient.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { WorkspaceAgentEncryptionKeyMissingError, createPromoteRetryableFailure } from '@origintrail-official/dkg-publisher';
+import { PROMOTE_RECOVERY_REASONS, WorkspaceAgentEncryptionKeyMissingError, createPromoteRetryableFailure } from '@origintrail-official/dkg-publisher';
 import { USER_AUTHORED_TRUST_LEVEL_CODE, UserAuthoredTrustLevelError } from '@origintrail-official/dkg-core';
 import { tagPromoteError } from '@origintrail-official/dkg-publisher';
 import { StoreSchedulerBusyError } from '@origintrail-official/dkg-storage';
@@ -216,6 +216,33 @@ describe('knowledge-assets mutation error mapping', () => {
       else expect(body).not.toHaveProperty('retryable');
     }
   });
+
+  it.each(PROMOTE_RECOVERY_REASONS)('adds the failed recovery check %s to the 409 and the log event', (recoveryReason) => {
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const { record, res } = fakeResponse();
+    const context = { contextGraphId: 'cg', name: 'same-asset', phase: 'wm-pull-from' };
+    respondAssertionError(res, { code: 'KA_PROMOTE_RECOVERY_REQUIRED', message: 'recovery needed', recoveryReason }, context);
+    expect(record.status).toBe(409);
+    expect(JSON.parse(record.body)).toEqual({
+      code: 'KA_PROMOTE_RECOVERY_REQUIRED', error: 'recovery needed', recoveryReason,
+      retryAction: 'resume_existing_knowledge_asset', retryPhase: 'swm-share',
+      contextGraphId: 'cg', retryKnowledgeAssetName: 'same-asset',
+    });
+    expect(loggedEvents(stderr)).toEqual([
+      { event: 'knowledge_asset_recovery_required', code: 'KA_PROMOTE_RECOVERY_REQUIRED', recoveryReason, ...context },
+    ]);
+  });
+
+  it.each([undefined, 'some-other-check', `0x${'ab'.repeat(32)}`, { toString: () => 'swm-head-missing' }])(
+    'leaves a recovery reason outside the closed set out of the 409 and the log event (%s)', (recoveryReason) => {
+      const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+      const { record, res } = fakeResponse();
+      respondAssertionError(res, { code: 'KA_PROMOTE_RECOVERY_REQUIRED', message: 'recovery needed', recoveryReason });
+      expect(record.status).toBe(409);
+      expect(JSON.parse(record.body)).toEqual({ code: 'KA_PROMOTE_RECOVERY_REQUIRED', error: 'recovery needed',
+        retryAction: 'resume_existing_knowledge_asset', retryPhase: 'swm-share' });
+      expect(loggedEvents(stderr)).toEqual([{ event: 'knowledge_asset_recovery_required', code: 'KA_PROMOTE_RECOVERY_REQUIRED' }]);
+    });
 
   it('returns an actionable retry for a committed share whose pointer stamp failed', () => {
     const { record, res } = fakeResponse();
