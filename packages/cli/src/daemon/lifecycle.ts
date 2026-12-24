@@ -2143,21 +2143,24 @@ async function runDaemonInnerWithStartupOwnership(
       config.apiPort, config.apiHost, writeApiPort);
   }
   const creating = checkpointAgent ? Promise.resolve(checkpointAgent) : DKGAgent.create(agentConfig);
-  if (!checkpointStartup) {
-    startupStop.cleanup = async () => {
-      // `create` can be in the middle of a migration, so it is not cut off before the shutdown deadline.
-      // The store may hold writes that it has not saved. An agent that has not started does nothing on
-      // `stop`, so its store is closed here too, but not under an agent that did not come to rest.
-      log('[shutdown] Asked to stop while starting: waiting for the agent and its store');
-      await creating.then(async (created) => {
-        await created.stop();
-        await created.store.close();
-      }).catch((err: unknown) => {
-        log(`[shutdown] Agent cleanup error: ${err instanceof Error ? err.message : String(err)}`);
-      });
-      await cleanupStartup();
-    };
-  }
+  let agentStarting = false;
+  startupStop.cleanup = async () => {
+    // `create`, and `start` until the network is up, can be in the middle of a migration, and `stop` does nothing
+    // for an agent then. So neither is cut off before the shutdown deadline. The rest of `start` is not waited
+    // for: it begins with dialling the relays one by one, which can take longer than that.
+    log('[shutdown] Asked to stop while starting: waiting for the agent and its store');
+    await creating.then(async (created) => {
+      while (agentStarting && !created.node.isStarted) await new Promise((resolve) => { setTimeout(resolve, 50); });
+      if (checkpointStartup) return; // It puts its agent away itself, in `cleanupStartup`.
+      await created.stop();
+      // The store may hold writes that it has not saved, and `stop` closes it only for an agent that has started.
+      // Not reached for an agent that did not come to rest.
+      await created.store.close();
+    }).catch((err: unknown) => {
+      log(`[shutdown] Agent cleanup error: ${err instanceof Error ? err.message : String(err)}`);
+    });
+    await cleanupStartup();
+  };
   const agent = await creating;
   await startupStop.settled(); // A stop that came meanwhile is putting this agent away.
   agent.configurePromoteQueue(promoteQueuePolicy);
@@ -2329,7 +2332,14 @@ async function runDaemonInnerWithStartupOwnership(
   // Metadata may arrive after subscribe-time readiness attempts finish.
   registerJoinMetadataEmptyVmSettlement({ agent, dashboard: dashDb, log });
 
-  await agent.start();
+  await startupStop.settled(); // Nothing waits for a start that begins after the stop.
+  agentStarting = true;
+  try {
+    await agent.start();
+  } finally {
+    agentStarting = false;
+  }
+  await startupStop.settled();
   void recoverApprovedMemberReadinessAtStartup({ agent, dashboard: dashDb, log })
     .catch((error) => log(`[warn] Startup approved-member readiness recovery failed: ${String(error)}`));
   if (checkpointStartup) {

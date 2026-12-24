@@ -30,6 +30,8 @@ let bootError: unknown;
 let boot: Promise<void> | undefined;
 let bootSettled: Promise<unknown> | undefined;
 let api: ReturnType<typeof createFakeDaemonHttpServer>;
+/** Settles what a test still holds up, so that its worker is over before the next one. */
+let letGo: Array<() => void> = [];
 const coverage = { current: true as const, assets: 3, committed: 3 };
 const installed = (signal = 'SIGTERM') => process.listeners(signal).filter(fn => !originalSignals.get(signal)!.includes(fn));
 
@@ -46,11 +48,12 @@ beforeEach(async () => {
     close: vi.fn(async () => { try { await agent.stop(); } finally { await agent.store.close(); } }) };
   checkpoint.open.mockResolvedValue(session);
   vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
-  boot = undefined; bootSettled = undefined; bootError = undefined;
+  boot = undefined; bootSettled = undefined; bootError = undefined; letGo = [];
 });
 
 afterEach(async () => {
   completion.resolve(coverage); graph.resolve();
+  for (const settle of letGo) settle();
   await bootSettled;
   const stop = installed().at(-1) as (() => Promise<void>) | undefined;
   await stop?.();
@@ -157,6 +160,7 @@ it.each(['SIGTERM', 'SIGINT'])('owns %s after checkpoint completion while later 
 async function startUntilAgentIsCreated() {
   const creating = deferred<typeof agent>();
   mocks.agentCreate.mockReturnValueOnce(creating.promise);
+  letGo.push(() => creating.reject(new Error('the process would have ended')));
   const { publicSnapshotBootstrap: _checkpoint, ...config } = checkpointConfig();
   await startWorker(config);
   await expect.poll(() => { if (bootError) throw bootError; return mocks.agentCreate.mock.calls.length; }).toBe(1);
@@ -164,7 +168,7 @@ async function startUntilAgentIsCreated() {
 }
 
 /** Long enough for whatever does not wait for the promise under test to have happened. */
-const moment = () => new Promise(resolve => setTimeout(resolve, 50));
+const moment = () => new Promise(resolve => setTimeout(resolve, 200));
 
 it.each(['SIGTERM', 'SIGINT'])('ends a worker that is still starting with exit code 0 on %s, and not as a crash', async signal => {
   const creating = await startUntilAgentIsCreated();
@@ -236,10 +240,17 @@ it('ends a worker that finds a stop request for it while it is starting', async 
   await bootSettled;
 });
 
-/** A worker whose agent is up and may hold writes that its store has not saved, but whose start is not over. */
-async function startUntilAgentStarts() {
+const networkIs = (state: 'up' | 'down') => Object.assign(agent.node, { isStarted: state === 'up' });
+
+/**
+ * A worker whose agent is starting. It writes to its store before its network is up, and does nothing on `stop`
+ * then. Once the network is up, it may hold writes that its store has not saved.
+ */
+async function startUntilAgentStarts(network: 'up' | 'down') {
   const starting = deferred<undefined>();
+  networkIs(network);
   agent.start.mockReturnValueOnce(starting.promise);
+  letGo.push(() => starting.reject(new Error('the process would have ended')));
   const { publicSnapshotBootstrap: _checkpoint, ...config } = checkpointConfig();
   await startWorker(config);
   await expect.poll(() => { if (bootError) throw bootError; return agent.start.mock.calls.length; }).toBe(1);
@@ -247,27 +258,42 @@ async function startUntilAgentStarts() {
 }
 
 it.each([
-  ['is being created', async () => {
+  ['is being created', 'waits', async () => {
     const creating = await startUntilAgentIsCreated();
     // `process.exit` does nothing here, so the start goes on once the worker "has ended".
     agent.configurePromoteQueue.mockImplementationOnce(() => { throw new Error('the process would have ended'); });
     return () => creating.resolve(agent);
   }],
-  ['is starting', async () => {
-    const starting = await startUntilAgentStarts();
+  ['has no network yet', 'waits', async () => {
+    await startUntilAgentStarts('down');
+    // Its start is not over then, and can still take long.
+    return () => { networkIs('up'); };
+  }],
+  ['fails to start before it has a network', 'waits', async () => {
+    const starting = await startUntilAgentStarts('down');
+    return () => starting.reject(new Error('the store could not be migrated'));
+  }],
+  ['is still starting with its network up', 'does not wait', async () => {
+    const starting = await startUntilAgentStarts('up');
     // A start that fails because its agent stops must not end the process first, and with exit code 1.
     return () => starting.reject(new Error('the agent was stopped'));
   }],
-])('stops the agent, then closes its store, and only then ends a worker whose agent %s', async (phase, startUntil) => {
+  ['gets to the end of its start meanwhile', 'does not wait', async () => {
+    const starting = await startUntilAgentStarts('up');
+    return () => starting.resolve(undefined);
+  }],
+])('stops the agent, then closes its store, and only then ends a worker whose agent %s, and %s for that', async (_phase, waits, startUntil) => {
   const goOn = await startUntil();
   const stopping = deferred<undefined>(), closing = deferred<undefined>();
   agent.stop.mockReturnValueOnce(stopping.promise);
   agent.store.close.mockReturnValueOnce(closing.promise);
+  letGo.push(() => { stopping.resolve(undefined); closing.resolve(undefined); });
   const configured = agent.configurePromoteQueue.mock.calls.length;
   installed()[0]();
   await moment();
-  // An agent that is being created is not there to be stopped, and is not left in the middle of a write either.
-  expect(agent.stop).toHaveBeenCalledTimes(phase === 'is being created' ? 0 : 1);
+  // An agent that cannot be stopped yet is not left in the middle of a write either.
+  expect(agent.stop).toHaveBeenCalledTimes(waits === 'waits' ? 0 : 1);
+  expect(agent.store.close).not.toHaveBeenCalled();
   expect(process.exit).not.toHaveBeenCalled();
 
   goOn();
@@ -276,6 +302,7 @@ it.each([
   expect(agent.store.close).not.toHaveBeenCalled();
   // The start does not go on with an agent that is being put away, and does not fail before the worker ends.
   expect(agent.configurePromoteQueue).toHaveBeenCalledTimes(configured);
+  expect(agent.ensureContextGraphLocal).not.toHaveBeenCalled();
   expect(bootError).toBeUndefined();
 
   stopping.resolve(undefined);
@@ -289,28 +316,54 @@ it.each([
   expect(agent.store.close).toHaveBeenCalledTimes(1);
 });
 
+it('does not start the agent after a stop that came just before', async () => {
+  const stopping = deferred<undefined>();
+  agent.stop.mockReturnValueOnce(stopping.promise);
+  letGo.push(() => stopping.resolve(undefined));
+  // The start calls this between the last thing it waits for and `agent.start()`.
+  agent.onChat.mockImplementationOnce(() => { installed()[0](); });
+  agent.start.mockRejectedValueOnce(new Error('the process would have ended'));
+  const { publicSnapshotBootstrap: _checkpoint, ...config } = checkpointConfig();
+  await startWorker(config);
+  await expect.poll(() => { if (bootError) throw bootError; return agent.stop.mock.calls.length; }).toBe(1);
+  await moment();
+  expect(agent.start).not.toHaveBeenCalled();
+  stopping.resolve(undefined);
+  await expect.poll(() => vi.mocked(process.exit).mock.calls).toEqual([[0]]);
+});
+
+it('leaves the store of an agent open that did not come to rest', async () => {
+  await startUntilAgentStarts('up');
+  agent.stop.mockRejectedValueOnce(new Error('writes are still under way'));
+  installed()[0]();
+  await expect.poll(() => vi.mocked(process.exit).mock.calls).toEqual([[0]]);
+  expect(agent.store.close).not.toHaveBeenCalled();
+  expect(await readFile(join(process.env.DKG_HOME!, 'daemon.log'), 'utf8'))
+    .toContain('[shutdown] Agent cleanup error: writes are still under way');
+});
+
 it.each([
-  ['is not created', async () => {
-    const creating = await startUntilAgentIsCreated();
-    return () => creating.reject(new Error('the process would have ended'));
-  }],
-  ['does not stop', async () => {
-    const starting = await startUntilAgentStarts();
+  ['is not created', 0, () => startUntilAgentIsCreated()],
+  ['does not get its network up', 0, () => startUntilAgentStarts('down')],
+  ['does not stop', 1, async () => {
+    await startUntilAgentStarts('up');
     const stopping = deferred<undefined>();
     agent.stop.mockReturnValueOnce(stopping.promise);
-    return () => { stopping.resolve(undefined); starting.reject(new Error('the process would have ended')); };
+    letGo.push(() => stopping.resolve(undefined));
   }],
-])('ends a worker that is still starting at the shutdown deadline when its agent %s', async (_label, startUntil) => {
+])('ends a worker that is still starting at the shutdown deadline when its agent %s', async (_label, stops, startUntil) => {
   vi.stubEnv('DKG_SHUTDOWN_HARD_TIMEOUT_MS', '5000');
   const warned = vi.spyOn(console, 'warn').mockImplementation(() => {});
   try {
-    const letGo = await startUntil();
+    await startUntil();
     installed()[0]();
     // 100: stopped, but its shutdown did not finish. The supervisor starts no other worker.
     await expect.poll(() => vi.mocked(process.exit).mock.calls, { timeout: 8_000 }).toEqual([[100]]);
     expect(warned).toHaveBeenCalledWith(expect.stringContaining('[shutdown-timeout] cleanup exceeded 5000ms; forcing exit.'));
     expect(existsSync(join(process.env.DKG_HOME!, 'daemon.pid'))).toBe(false);
-    letGo();
+    // Whatever still writes keeps its store until the end.
+    expect(agent.stop).toHaveBeenCalledTimes(stops);
+    expect(agent.store.close).not.toHaveBeenCalled();
   } finally {
     vi.unstubAllEnvs();
     warned.mockRestore();
@@ -343,6 +396,21 @@ it('interrupts a checkpoint start on a stop request, and closes its session firs
   expect(process.exit).not.toHaveBeenCalled();
   acquired.resolve(session);
   await bootSettled;
+  await expect.poll(() => vi.mocked(process.exit).mock.calls).toEqual([[0]]);
+  expect(session.close).toHaveBeenCalledTimes(1);
+});
+
+it('closes the session of an interrupted checkpoint start only once the network of its agent is up', async () => {
+  const starting = deferred<undefined>();
+  networkIs('down');
+  agent.start.mockReturnValueOnce(starting.promise);
+  letGo.push(() => starting.reject(new Error('the process would have ended')));
+  await startWorker(checkpointConfig());
+  await expect.poll(() => { if (bootError) throw bootError; return agent.start.mock.calls.length; }).toBe(1);
+  for (const handler of installed()) handler();
+  await moment();
+  expect(session.close).not.toHaveBeenCalled();
+  networkIs('up');
   await expect.poll(() => vi.mocked(process.exit).mock.calls).toEqual([[0]]);
   expect(session.close).toHaveBeenCalledTimes(1);
 });
