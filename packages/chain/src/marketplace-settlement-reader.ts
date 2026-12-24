@@ -60,6 +60,16 @@ function unsupportedReference(error: unknown) {
   return info?.code === -32602 || info?.error?.code === -32602 || info?.info?.error?.code === -32602;
 }
 
+/** What an endpoint answers a call at a block, or `undefined` where it cannot read there yet: another may. */
+async function callAt(provider: JsonRpcProvider, tx: Parameters<Send>[1], block: unknown): Promise<string | undefined> {
+  try {
+    return await provider.send('eth_call', [tx, block]);
+  } catch (error) {
+    if (unsupportedReference(error) || isEvmBlockUnavailableError(error)) return undefined;
+    throw error;
+  }
+}
+
 export async function settlementReader(hubAddress: string, read: Read, reference: SettlementReference = 'hash'): Promise<SettlementView> {
   const tip = await read('getBlock', p => p.getBlock('latest'), { isEmptyResult: block => !block });
   if (!tip?.hash) throw new Error('Settlement block unavailable');
@@ -77,28 +87,26 @@ export async function settlementReader(hubAddress: string, read: Read, reference
   // A miss is local to this endpoint. Let the RPC client try every provider
   // before abandoning this anchor. What an endpoint answers for a number needs
   // matching headers there both before and after.
-  const onThisChain = async <T>(provider: JsonRpcProvider, ask: () => Promise<T | null>): Promise<T | null> => {
+  const onThisChain = async <T>(provider: JsonRpcProvider, ask: () => Promise<T>): Promise<T | null> => {
     if (!await canonical(provider)) return null;
     const value = await ask();
     return await canonical(provider) ? value : null;
   };
   const skipMissing = { isEmptyResult: (value: unknown) => value == null };
   const { storage, budgetLeft, budgetUsed, nonceWord } = await resolveLedger(hubAddress, async (label, tx) => {
-    const result = await read<string | null>(label, async provider => {
-      if (reference === 'number') return onThisChain(provider, () => provider.send('eth_call', [tx, height]));
-      try {
-        return await provider.send('eth_call', [tx, { blockHash: hash, requireCanonical: true }]);
-      } catch (error) {
-        // An endpoint that does not have the block yet: another may.
-        if (unsupportedReference(error) || isEvmBlockUnavailableError(error)) return null;
-        throw error;
-      }
+    /** Whether an endpoint has the block, and could not read there: it was not replaced then. */
+    let unread = false;
+    const result = await read<string | null | undefined>(label, async provider => {
+      const answer = reference === 'number'
+        ? await onThisChain(provider, () => callAt(provider, tx, height))
+        : await callAt(provider, tx, { blockHash: hash, requireCanonical: true });
+      unread ||= answer === undefined;
+      return answer;
     }, skipMissing);
-    if (result === null) {
-      if (reference === 'number') throw changed();
-      throw new Error('No endpoint could read at the settlement block');
-    }
-    return result;
+    if (result != null) return result;
+    // Read by number, a block that no endpoint has any more was replaced.
+    if (reference === 'number' && !unread) throw changed();
+    throw new Error('No endpoint could read at the settlement block');
   });
   return {
     anchor: { number: tip.number, hash, storage },
@@ -120,7 +128,7 @@ export async function settlementReader(hubAddress: string, read: Read, reference
   };
 }
 
-/** A read this kind of reference could not give: no endpoint takes it, or knows its block. Another kind may. */
+/** A read this kind of reference could not give: no endpoint takes it, or can read at its block. Another kind may. */
 class SettlementUnreadable extends Error {}
 
 /** A view whose every failure says what failed: the endpoints, the anchor, or this kind of reference. */

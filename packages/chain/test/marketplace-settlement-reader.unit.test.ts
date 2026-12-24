@@ -97,12 +97,24 @@ function callError(code: number, message: string): Error {
   }
 }
 
+const adapters: EVMChainAdapter[] = [];
+afterEach(() => { for (const adapter of adapters.splice(0)) adapter.destroy(); });
+/** The production adapter over these endpoints. */
+function adapterOver(hubAddress: string, ...endpoints: unknown[]): EVMChainAdapter {
+  const adapter = new EVMChainAdapter({
+    rpcUrl: 'http://127.0.0.1:1', privateKey: '0x' + '01'.repeat(32), hubAddress, chainId: 'evm:31337', allowNoAdminSigner: true,
+  });
+  adapters.push(adapter);
+  return Object.assign(adapter, { init: async () => {}, rpcFailover: makeClient(endpoints, endpoints.map((_, i) => `http://endpoint-${i}.test`)) });
+}
+
 it.each([
   ['hash', 'takes no hash', { info: { error: { code: -32602 } } }],
   ['hash', 'does not have the block yet', callError(-32001, `block not found: canonical hash ${'0x' + 'ab'.repeat(32)}`)],
   ['hash', 'does not have its header yet', callError(-32000, 'header not found')],
   ['number', 'does not have the block yet', new Error('not asked for')],
-] as const)('uses the production adapter and reads by %s at the next endpoint where one %s', async (mode, _what, refusal) => {
+  ['number', 'has the block, and cannot read there yet', callError(-32000, 'header not found'), true],
+] as const)('uses the production adapter and reads by %s at the next endpoint where one %s', async (mode, _what, refusal, hasBlock: boolean = false) => {
   const hubAddress = '0x' + '11'.repeat(20);
   const settlement = '0x' + '22'.repeat(20);
   const storage = '0x' + '33'.repeat(20);
@@ -111,7 +123,7 @@ it.each([
   let reorg = false;
   const primary = { getBlock: async () => tip, send: vi.fn(async (method: string) => {
     if (reorg && method === 'eth_getBlockByNumber') return { ...tip, hash: '0x' + 'ee'.repeat(32) };
-    if (method === 'eth_getBlockByNumber') return null;
+    if (method === 'eth_getBlockByNumber') return hasBlock ? tip : null;
     throw refusal;
   }) };
   let healthy = true;
@@ -127,31 +139,70 @@ it.each([
     return abi.encodeFunctionResult(fn, [fn === 'getContractAddress' ? settlement :
       fn === 'queryInferenceStorage' ? storage : fn === 'budgetLeft' ? 120n : 7n]);
   }) };
-  const adapter = new EVMChainAdapter({
-    rpcUrl: 'http://127.0.0.1:1', privateKey: '0x' + '01'.repeat(32),
-    hubAddress, chainId: 'evm:31337', allowNoAdminSigner: true,
-  });
-  try {
-    Object.assign(adapter, {
-      init: async () => {},
-      rpcFailover: makeClient([primary, backup], ['http://primary.test', 'http://backup.test']),
+  const view = await adapterOver(hubAddress, primary, backup).settlementSnapshot(mode);
+  expect(await view.budgetLeft(id, 0)).toBe(120n);
+  expect(await view.nonceWord(id, 1n, 0n)).toBe(7n);
+  await view.verifyCanonical();
+  expect(methods).toEqual(['getContractAddress', 'queryInferenceStorage', 'budgetLeft', 'nonceWord']);
+  expect(primary.send).toHaveBeenCalledWith(mode === 'number' && !hasBlock ? 'eth_getBlockByNumber' : 'eth_call', expect.any(Array));
+  reorg = true;
+  const before = backup.send.mock.calls.length;
+  await expect(view.verifyCanonical()).rejects.toThrow('Settlement block changed');
+  if (mode === 'number') await expect(view.budgetLeft(id, 0)).rejects.toThrow('Settlement block changed');
+  expect(backup.send).toHaveBeenCalledTimes(before);
+  reorg = false;
+  healthy = false;
+  await expect(view.budgetLeft(id, 0)).rejects.toThrow(/No endpoint|block changed/);
+  // The primary confirms the block where it has it, though it cannot read there.
+  if (hasBlock) await view.verifyCanonical();
+  else await expect(view.verifyCanonical()).rejects.toThrow('Settlement block changed');
+});
+
+describe('an endpoint that has the block, and fails a call there', () => {
+  const [hubAddress, settlement, storage] = ['11', '22', '33'].map(hex => '0x' + hex.repeat(20)) as [string, string, string];
+  const id = hashOf('subscription');
+  const tip = { number: 100, hash: hashOf('block 100') };
+  const lacksState = (): never => { throw callError(-32000, 'header not found'); };
+  /** An endpoint that says this of the block. A call there does what `fails` does, and one at its latest block is answered. */
+  function endpoint(header: { hash: string } | null, fails?: () => never) {
+    const state = { header, fails };
+    const send = vi.fn(async (method: string, [tx, tag]: [{ to: string; data: string }, unknown]) => {
+      if (method === 'eth_getBlockByNumber') return state.header;
+      if (tag !== 'latest') state.fails?.();
+      const abi = new Interface(loadAbi(tx.to === hubAddress ? 'Hub' : 'QueryInferenceSettlement'));
+      const fn = abi.parseTransaction(tx)!.name;
+      return abi.encodeFunctionResult(fn, [fn === 'getContractAddress' ? settlement : fn === 'queryInferenceStorage' ? storage : 120n]);
     });
-    const view = await adapter.settlementSnapshot(mode);
+    return Object.assign(state, { getBlock: async () => tip, send });
+  }
+
+  it.each([
+    ['all have it', [tip, tip]], ['the last has it', [null, tip]], ['the first has it', [tip, null]],
+  ] as const)('has the call read live once no other can read there either, as that says nothing of a change, where %s', async (_what, headers) => {
+    const adapter = adapterOver(hubAddress, ...headers.map((header) => endpoint(header, lacksState)));
+    expect(await readAtSettlement(adapter as unknown as MarketplaceChainAdapter, async ({ evidence, reader }) => [evidence, await reader.budgetLeft(id, 0)]))
+      .toEqual(['live', 120n]);
+  });
+
+  it.each([['replaced', { hash: hashOf('a fork') }], ['gone', null]] as const)('has a call by number refused where the block is %s by then', async (_what, header) => {
+    const only = endpoint(tip);
+    const view = await adapterOver(hubAddress, only).settlementSnapshot('number');
     expect(await view.budgetLeft(id, 0)).toBe(120n);
-    expect(await view.nonceWord(id, 1n, 0n)).toBe(7n);
-    await view.verifyCanonical();
-    expect(methods).toEqual(['getContractAddress', 'queryInferenceStorage', 'budgetLeft', 'nonceWord']);
-    expect(primary.send).toHaveBeenCalledWith(mode === 'hash' ? 'eth_call' : 'eth_getBlockByNumber', expect.any(Array));
-    reorg = true;
-    const before = backup.send.mock.calls.length;
-    await expect(view.verifyCanonical()).rejects.toThrow('Settlement block changed');
-    if (mode === 'number') await expect(view.budgetLeft(id, 0)).rejects.toThrow('Settlement block changed');
-    expect(backup.send).toHaveBeenCalledTimes(before);
-    reorg = false;
-    healthy = false;
-    await expect(view.budgetLeft(id, 0)).rejects.toThrow(/No endpoint|block changed/);
-    await expect(view.verifyCanonical()).rejects.toThrow('Settlement block changed');
-  } finally { adapter.destroy(); }
+    only.fails = () => {
+      only.header = header;
+      return lacksState();
+    };
+    await expect(view.budgetLeft(id, 0)).rejects.toThrow(SettlementChanged);
+  });
+
+  it.each(['hash', 'number'] as const)('has no other asked for a call by %s that reverts', async mode => {
+    const [first, second] = [endpoint(tip), endpoint(tip)];
+    const view = await adapterOver(hubAddress, first, second).settlementSnapshot(mode);
+    const reverted = callError(3, 'execution reverted');
+    first.fails = () => { throw reverted; };
+    await expect(view.budgetLeft(id, 0)).rejects.toBe(reverted);
+    expect(second.send).not.toHaveBeenCalled();
+  });
 });
 
 /** A view that reads as it should, but for what `over` says. */
@@ -255,16 +306,9 @@ describe.each(['hash', 'number'] as const)('the blocks behind that of a read by 
     });
     return { getBlock: async () => TIP, send, blocks };
   }
-  const adapters: EVMChainAdapter[] = [];
-  afterEach(() => { for (const adapter of adapters.splice(0)) adapter.destroy(); });
   /** The view the production adapter opens over these endpoints. */
   async function open(...endpoints: Array<ReturnType<typeof endpoint>>) {
-    const adapter = new EVMChainAdapter({
-      rpcUrl: 'http://127.0.0.1:1', privateKey: '0x' + '01'.repeat(32), hubAddress, chainId: 'evm:31337', allowNoAdminSigner: true,
-    });
-    adapters.push(adapter);
-    Object.assign(adapter, { init: async () => {}, rpcFailover: makeClient(endpoints, endpoints.map((_, i) => `http://endpoint-${i}.test`)) });
-    const view = await adapter.settlementSnapshot(mode);
+    const view = await adapterOver(hubAddress, ...endpoints).settlementSnapshot(mode);
     expect(view.anchor).toEqual(TIP);
     return view;
   }
