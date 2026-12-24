@@ -12,8 +12,11 @@
 // an explicit `pcaAccountId` against the EFFECTIVE policy, keep `pcaAccountId`
 // explicit-only (never read/forward the stored PCA id), and stay best-effort
 // (warn, don't 500) on a stored-read failure.
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import { createServer } from 'node:http';
+import { Command } from 'commander';
+import { ApiClient } from '../src/api-client.js';
+import { registerContextGraphCommand } from '../src/commands/context-graph.js';
 import { handleContextGraphRoutes } from '../src/daemon/routes/context-graph.js';
 import { requestAuthentication } from './_helpers/request-authentication.js';
 
@@ -246,5 +249,47 @@ describe('POST /api/context-graph/register — effective publishPolicy resolutio
     const registered = await runRegisterRouteCaptureOpts({ id: 'first-cg' }, {});
     expect(registered.json).not.toHaveProperty('alreadyOnChain');
     expect(registered.json.hint).toMatch(/registered on-chain/);
+  });
+});
+
+describe('dkg context-graph register', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  async function printed(answer: Record<string, unknown>, args: string[]): Promise<{ lines: string[]; request: unknown[] }> {
+    const registerContextGraph = vi.fn(async () => answer);
+    vi.spyOn(ApiClient, 'connect').mockResolvedValue({ registerContextGraph } as unknown as ApiClient);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const program = new Command().name('dkg').exitOverride();
+    registerContextGraphCommand(program);
+    await program.parseAsync(['node', 'dkg', 'context-graph', 'register', ...args]);
+    expect(registerContextGraph).toHaveBeenCalledTimes(1);
+    return { lines: log.mock.calls.map(([line]) => String(line)), request: registerContextGraph.mock.calls[0] };
+  }
+
+  it('prints the number and the PCA account of a graph that was registered now', async () => {
+    const { lines, request } = await printed(
+      { registered: 'my-cg', onChainId: '7' }, ['my-cg', '--publish-policy', '0', '--pca-account-id', '12'],
+    );
+    expect(request).toEqual(['my-cg', { accessPolicy: undefined, publishPolicy: 0, pcaAccountId: '12' }]);
+    expect(lines).toEqual([
+      'Context graph registered on-chain:',
+      '  ID:         my-cg',
+      '  On-chain:   7',
+      '  PCA account id: 12',
+      '  You can now publish SWM to Verifiable Memory.',
+    ]);
+  });
+
+  it('says that the graph was on chain already, without a PCA account that was not used', async () => {
+    const { lines } = await printed(
+      { registered: 'my-cg', onChainId: '7', alreadyOnChain: true, hint: 'No transaction was sent.' },
+      ['my-cg', '--publish-policy', '0', '--pca-account-id', '12'],
+    );
+    expect(lines).toEqual([
+      'Context graph was on chain already:',
+      '  ID:         my-cg',
+      '  On-chain:   7',
+      '  No transaction was sent.',
+    ]);
   });
 });
