@@ -848,12 +848,13 @@ describe('a seller that changes, or that says less', () => {
     await fixture.setUp();
     const { behavior, keys, router, seller } = fixture;
     holdCalls();
+    const picked = vi.spyOn(router, 'pickFor');
     // Each quote is dropped before it is here, as by a call that the seller refuses meanwhile.
     behavior.quoted = (quote) => {
+      if (picked.mock.calls.length > 50) throw new Error('asked again and again');
       router.requote(seller.gate.identityId);
       return quote;
     };
-    const picked = vi.spyOn(router, 'pickFor');
     expect(await fixture.call()).toMatchObject({ status: 503, headers: { 'Retry-After': '5' }, body: { error: { code: 'gateway_busy' }, serviceId: SERVICE } });
     expect(picked).toHaveBeenCalledTimes(10);
     expect([sent.length, keys.reservedOf(fixture.caller.key.keyId), await held()]).toEqual([0, 0n, 0n]);
