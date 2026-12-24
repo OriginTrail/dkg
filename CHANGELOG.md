@@ -27,9 +27,29 @@ All notable changes to the DKG V10 node are documented here. The format is based
   to 0.07 in a local test. (#4395)
 - Text with many line breaks or quotes takes up to seven times less memory
   while a node holds it, for example during a sync. (#4400)
+- The MCP server sends a token that is kept in a file (`auth.token`,
+  `node.token` or `node.tokenFile`) only to this computer or to the address
+  named with it. For a node on another computer, set `DKG_API` and that node's
+  own `DKG_TOKEN`. The startup line and the hint after a 401 name a token file
+  that was left out. (#4422)
 
 ### Fixed
 
+- Removing shares that are past the shared-memory time limit, 30 days by
+  default, no longer keeps the store busy. A node now asks the store where the
+  data of an expired share is and deletes only there. Before, it tried every
+  entity of the share in every shared-memory graph of the context graph, up to
+  millions of requests for one share, and a large node never got through them.
+  One run, every 15 minutes, removes up to 1,000 expired shares, and the log
+  says when more are waiting. A node that was behind works its old shares off
+  after the update, about half a day for 50,000 of them. What a newer share
+  also holds stays. (#4420)
+- A node on a large, busy store finishes its list of stored graphs also when
+  something is written during every read of it. (#4420)
+- A Core collects the proof of an older asset in a large context graph in a
+  fraction of a second. It now reads the asset by name. Before, the store went
+  through the whole graph, which could take longer than its limit of 30 seconds
+  and cost the node that proof. (#4419)
 - On Blazegraph, a write to a member graph of a read graph no longer reads
   a whole graph that many assets share only to see whether it is empty: a
   root graph, a shared-memory bucket, the data graph of an on-chain
@@ -259,17 +279,6 @@ says what to do when OpenClaw or a document import does not work.
   `sideEffects`. Neither applies to a package's own `src/` or `contracts/`.
   The command also names the folders with source files that it leaves out
   because of their `package.json`, unless a selector excludes them. (#4356)
-- Removing expired shares from shared memory no longer keeps the store
-  busy. A node used to try every entity of an expired share in every
-  shared-memory graph of its context graph, millions of store requests for
-  a single share, and never got through a long backlog. It now asks where
-  the entities are and deletes only there. One run, every 15 minutes,
-  removes up to 1,000 expired operations, and the log says when more are
-  waiting. A share that names the same entity as an expired one keeps its
-  data.
-- A node on a large, busy store finishes its list of stored graphs even
-  if something is written during every read of it. Before, it could read
-  the list again and again, and the work that needs it never started.
 
 ## [10.2.3] - 2026-12-23
 
