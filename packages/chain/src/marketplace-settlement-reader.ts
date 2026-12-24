@@ -131,29 +131,48 @@ export async function settlementReader(hubAddress: string, read: Read, reference
 /** A read this kind of reference could not give: no endpoint takes it, or can read at its block. Another kind may. */
 class SettlementUnreadable extends Error {}
 
-/** A view whose every failure says what failed: the endpoints, the anchor, or this kind of reference. */
-async function openView(open: () => Promise<SettlementView>): Promise<SettlementView> {
-  const classified = <A extends unknown[], R>(read: (...args: A) => Promise<R>) => async (...args: A): Promise<R> => {
+/**
+ * A view whose every failure says what failed: the endpoints, the anchor, or this kind of reference. `settled` ends once
+ * every read started has, and throws when one of them found that the anchor changed. That goes for all of them, whichever
+ * failed first, and whatever their observer made of it.
+ */
+async function openView(open: () => Promise<SettlementView>): Promise<{ reader: SettlementView; settled(): Promise<void> }> {
+  const started: Array<Promise<void>> = [];
+  let changed: SettlementChanged | undefined;
+  const classify = async <R>(read: () => Promise<R>): Promise<R> => {
     try {
-      return await read(...args);
+      return await read();
     } catch (error) {
+      if (error instanceof SettlementChanged) changed ??= error;
       if (isChainRpcTransportError(error) || error instanceof SettlementChanged) throw error;
       throw new SettlementUnreadable('Settlement read failed at this reference', { cause: error });
     }
   };
-  const view = await classified(open)();
+  const classified = <A extends unknown[], R>(read: (...args: A) => Promise<R>) => (...args: A): Promise<R> => {
+    const answer = classify(() => read(...args));
+    started.push(answer.then(() => {}, () => {}));
+    return answer;
+  };
+  const view = await classify(open);
   return {
-    ...(view.anchor && view.follows ? { anchor: view.anchor, follows: classified(earlier => view.follows!(earlier)) } : {}),
-    budgetLeft: classified((...args) => view.budgetLeft(...args)),
-    budgetUsed: classified((...args) => view.budgetUsed(...args)),
-    nonceWord: classified((...args) => view.nonceWord(...args)),
-    verifyCanonical: async () => {
-      try {
-        await view.verifyCanonical();
-      } catch (error) {
-        if (isChainRpcTransportError(error) || error instanceof SettlementChanged) throw error;
-        throw new SettlementChanged('Could not confirm settlement block');
-      }
+    reader: {
+      ...(view.anchor && view.follows ? { anchor: view.anchor, follows: classified(earlier => view.follows!(earlier)) } : {}),
+      budgetLeft: classified((...args) => view.budgetLeft(...args)),
+      budgetUsed: classified((...args) => view.budgetUsed(...args)),
+      nonceWord: classified((...args) => view.nonceWord(...args)),
+      verifyCanonical: async () => {
+        try {
+          await view.verifyCanonical();
+        } catch (error) {
+          if (isChainRpcTransportError(error) || error instanceof SettlementChanged) throw error;
+          throw new SettlementChanged('Could not confirm settlement block');
+        }
+      },
+    },
+    settled: async () => {
+      // Also for those that the end of another one led to.
+      for (const read of started) await read;
+      if (changed) throw changed;
     },
   };
 }
@@ -168,8 +187,8 @@ export async function readAtSettlement<T>(chain: MarketplaceChainAdapter,
   if (chain.settlementSnapshot) {
     for (const reference of ['hash', 'number'] as const) {
       try {
-        const reader = await openView(() => chain.settlementSnapshot!(reference));
-        const result = await observe({ reader, evidence: reference === 'hash' ? 'anchored' : 'rechecked' });
+        const { reader, settled } = await openView(() => chain.settlementSnapshot!(reference));
+        const result = await observe({ reader, evidence: reference === 'hash' ? 'anchored' : 'rechecked' }).finally(settled);
         await reader.verifyCanonical();
         return result;
       } catch (error) {

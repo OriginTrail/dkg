@@ -261,6 +261,56 @@ it.each([
   }
 });
 
+/** The same answer or failure, after those that are there at once. */
+const last = <T>(read: () => Promise<T>) => async () => {
+  await new Promise((done) => { setTimeout(done); });
+  return read();
+};
+const fork = async () => { throw new SettlementChanged('fork'); };
+
+describe.each([
+  ['an ordinary failure', unsupported],
+  ['endpoints that fail', async () => { throw down; }],
+])('a block that changed, found by one of two reads made at once, beside %s', (_what, fails) => {
+  it.each([
+    ['first', [fork, last(fails)]],
+    ['last', [fails, last(fork)]],
+  ] as const)('has the read made another way, though its observer went on without them, where it is found %s', async (_when, nonces) => {
+    const changed = async () => viewOf({ nonceWord: (_id, _seller, word) => nonces[Number(word)]!() });
+    const observe = async ({ reader }: SettlementRead) => {
+      if ('nonceWord' in reader) await Promise.all([0n, 1n].map((word) => reader.nonceWord('0x', 1n, word))).catch(() => {});
+      return reader.budgetLeft('0x', 0);
+    };
+    const [once, twice] = [chainWith(changed), chainWith(changed, changed)];
+    expect(await readAtSettlement(once.chain, observe)).toBe(110n);
+    await expect(readAtSettlement(twice.chain, observe)).rejects.toThrow('fork');
+    for (const { live } of [once, twice]) expect(live.budgetLeft).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['first', { budgetLeft: fork, budgetUsed: last(fails) }],
+    ['last', { budgetLeft: fails, budgetUsed: last(fork) }],
+    ['last, by what is left', { budgetLeft: last(fork), budgetUsed: fails }],
+  ])('is no reason to read live, where it is found %s', async (_when, over) => {
+    const { chain, live } = chainWith(unsupported, async () => viewOf(over));
+    await expect(readAtSettlement(chain, ({ reader }) => Promise.all([reader.budgetLeft('0x', 0), reader.budgetUsed('0x', 0)]))).rejects.toThrow('fork');
+    expect(live.budgetLeft).not.toHaveBeenCalled();
+  });
+});
+
+it('waits for the reads that others led to, though their observer has failed by then, as one may find that the block changed', async () => {
+  const anchor = { number: 3, hash: '0x03', storage: '0x33' };
+  const follows = vi.fn<() => Promise<boolean>>(last(fork)).mockImplementationOnce(last(async () => false));
+  const { chain, live } = chainWith(unsupported, async () => viewOf({ budgetLeft: unsupported, anchor, follows }));
+  // As a gateway does, which looks from one earlier block to the next.
+  const observe = ({ reader }: SettlementRead) => Promise.all([reader.budgetLeft('0x', 0), (async () => {
+    for (const number of [2, 1]) if ('follows' in reader) await reader.follows?.({ ...anchor, number });
+  })()]);
+  await expect(readAtSettlement(chain, observe)).rejects.toThrow('fork');
+  expect(follows).toHaveBeenCalledTimes(2);
+  expect(live.budgetLeft).not.toHaveBeenCalled();
+});
+
 it("ends with an observer's own error, which selects no other read", async () => {
   const { chain, settlementSnapshot, live } = chainWith(async () => viewOf());
   const wrong = new TypeError('cannot read what the view answered');

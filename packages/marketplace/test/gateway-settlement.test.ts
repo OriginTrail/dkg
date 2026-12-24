@@ -197,6 +197,26 @@ describe('calls found landed before', () => {
     expect((await read(next)).left).toBe(right());
   });
 
+  it.each([['first', true], ['last', false]])('are asked for again, and the balance with them, once a nonce read finds the block replaced, and fails %s', async (_which, first) => {
+    const { book, state, calls, genesis, viewOf, send, read, right } = setUp();
+    send(2_000);
+    calls.forEach((call) => book.landed(call));
+    const block = after(genesis, 2_000);
+    const failures = [new SettlementChanged('fork'), new Error('offline')];
+    const [now, later] = first ? failures : failures.reverse();
+    // A top-up went with it, and an endpoint still on its fork confirms the block.
+    const replaced = viewOf(block, {
+      budgetLeft: async () => 2n * FUNDED,
+      nonceWord: async (_id, _seller, word) => {
+        if (word === 0n) throw now;
+        await new Promise((done) => { setTimeout(done); });
+        throw later;
+      },
+    });
+    expect(await read(replaced, block)).toEqual({ left: right(), words: upTo(8) });
+    expect(state.opened).toBe(2);
+  });
+
   it('count at a numbered block only once this node saw them land, as before', async () => {
     const { book, calls, genesis, viewOf, send, read, right } = setUp();
     send(2_000);

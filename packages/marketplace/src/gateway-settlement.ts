@@ -20,7 +20,7 @@ async function foundBefore(reader: SettlementView, latest: LandedAt | undefined)
     while (kept && !(await reader.follows?.(kept.anchor))) kept = kept.earlier;
     return kept;
   } catch (error) {
-    // Not known: every call is asked for. A changed anchor invalidates the read.
+    // Not known: every call is asked for. Not at a block that changed, where no read counts.
     if (error instanceof SettlementChanged) throw error;
     return undefined;
   }
@@ -119,8 +119,8 @@ async function readBalances(
     try {
       found = await usedCalls(reader, uncertain);
     } catch (error) {
-      // A nonce outage keeps the holds of the calls asked for. A changed anchor invalidates balances too.
-      if (error instanceof SettlementChanged) throw error;
+      // The calls asked for keep their holds. If a read found that the block changed, the balances do not count either:
+      // `readAtSettlement` then reads again.
       problem = error;
     }
     const isIn = (c: Charge) => mayCount(c) && Boolean(found.has(c.call.callId) || before?.calls.has(c.call.callId));
