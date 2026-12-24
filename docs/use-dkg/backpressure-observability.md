@@ -113,7 +113,7 @@ For one investigation, two traces add detail. Start the daemon with `DKG_ASYNC_P
 
 ## Sync progress line
 
-Every five minutes in which sync has something to report, the daemon logs one `sync_progress` line. Two lines in a row tell you whether the node is catching up or is stuck:
+Every five minutes in which sync has something to report, the daemon logs one `sync_progress` line. Two lines in a row usually tell you whether the node is catching up or is stuck:
 
 ```text
 sync_progress interval_s=300 graphs_recovering=12 graphs_reached=31 assets_stored=5210 stored_graphs=36 durable_deferrals=1240 deferred_graphs=37 peer_skips=310 skipped_peers=12 probe_failures=14 probe_failed_peers=12 store_busy_scans=collectionUpdates:2
@@ -126,7 +126,7 @@ This node is catching up: it stored thousands of Knowledge Assets in both interv
 
 - **One long transfer.** It can run for up to 11 minutes and stores nothing until its data has arrived. With few sync slots, all other graphs wait for it. Look at the third line.
 - **No free sync slot.** With `durable_deferrals` above zero, the graphs may only be waiting. Look at `sync-global` pressure for the work that holds the slots.
-- **Peers that refuse or fail.** A graph that every peer refuses to serve to this node stays in `graphs_recovering` for as long as the node is subscribed to it. So does a complete graph whose last check failed at every peer, until a check succeeds. The rest of the node can be fine.
+- **Peers that refuse or fail.** A graph that every peer refuses to serve to this node stays in `graphs_recovering` for as long as the node is subscribed to it. So does a complete graph whose last check failed at every peer, until a check succeeds, and a graph with stored assets when only peers without that graph are left. The rest of the node can be fine.
 - **Data in the older format,** which is not kept as one graph per Knowledge Asset. It is not counted in `assets_stored`, so a graph with such data can load without showing progress.
 
 The warning `Sync for context graph "…" from … failed: …` names the graph, the peer and the reason.
@@ -148,7 +148,8 @@ All fields except `graphs_recovering` cover the time since the previous line was
 `graphs_recovering=0` does not prove that every graph is complete. These are not in the line:
 
 - graphs that still wait for their first transfer or have it running;
-- graphs for which no peer could be asked, or for which a peer had nothing and the node has stored nothing;
+- graphs for which no peer could be asked;
+- graphs of which the node has stored nothing, when the last peer it asked had nothing. The peer that has the graph may have failed just before, so also look for the `Sync for context graph` warning when there is no line;
 - Shared Working Memory, graphs synced through a catalog, and snapshot downloads.
 
 ## Tuning foreground catch-up
