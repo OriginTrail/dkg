@@ -83,6 +83,11 @@ export function cancelPending(integrationId: string): void {
   pendingAttachJobs.delete(integrationId);
 }
 
+/** `true` while an attach job for `integrationId` is running. */
+export function isPending(integrationId: string): boolean {
+  return pendingAttachJobs.has(integrationId);
+}
+
 /**
  * `true` when the job's `cancelled` flag was set OR its `AbortController`
  * has been aborted from any side. Used by long-running attach tasks to

@@ -329,7 +329,11 @@ describe('publish confirmation range and journal', () => {
     let rows = [journalEntry({ createdAt: Date.now() - 7_200_000, awaitingConfirmationRecovery: true })];
     const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), { confirmationRecovery: 'enabled',
       journal: memoryPublishJournal({ load: async () => rows, save: async (next: JournalEntry[]) => { rows = next; } }) });
-    const { adapter } = makeChain({ head: 18_000 });
+    // The endpoint refuses the second page, so the recovery is still going on when the node stops.
+    let refuses = true;
+    const { adapter } = makeChain({ head: 18_000, onListen: ({ fromBlock }) => {
+      if (refuses && fromBlock! > 9_000) throw new Error('endpoint busy');
+    } });
     const owner = new ChainEventPoller({ chain: adapter, publishHandler: handler });
     try {
       await handler.restorePendingPublishes(); await owner.start(); await owner.waitForCurrentPoll();
@@ -339,8 +343,9 @@ describe('publish confirmation range and journal', () => {
       await owner.stop();
       expect(vi.getTimerCount()).toBe(0);
       expect(rows[0].awaitingConfirmationRecovery).toBe(true);
+      refuses = false;
       await owner.start(); await owner.waitForCurrentPoll();
-      await vi.advanceTimersByTimeAsync(60_001);
+      await vi.advanceTimersByTimeAsync(80_000);
       expect(handler.hasPendingPublishes).toBe(false);
       await owner.stop();
       expect(rows).toEqual([]);

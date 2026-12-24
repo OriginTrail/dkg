@@ -4,6 +4,139 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
+## [10.2.4] - 2026-12-24
+
+10.2.4 improves publishing and catching up, most of all on Base, where a
+new block now comes every 0.2 seconds. A first publish into a new context
+graph goes through without a registration before it. A node that was
+offline gets to the latest versions several times faster, and on Base it
+can also catch up after more than a month. A publish that is confirmed on
+chain stays confirmed when the store is busy right after it. The
+marketplace keeps better track of a budget, and members of a private
+context graph reconnect to its curator after a restart. The node UI opens
+context graphs at once, shows the answers of more OpenClaw agents, and
+says what to do when OpenClaw or a document import does not work.
+
+### Fixed
+
+- On chains with more than 64 registered context graphs, such as Base since
+  early December, the first publish into a new graph failed: to look up the
+  graph's name, the node searched more old event logs than it allows itself.
+  It now reads all names in one request per RPC endpoint, for up to 10,000
+  graphs. (#4374)
+- A node on Base that was off for more than about a month could not catch
+  up, and a new node never finished its local chain index, because the
+  default RPC endpoints do not serve logs that old. The defaults now have
+  `https://base.gateway.tenderly.co` in place of `https://base.drpc.org`.
+  Nodes that had saved the old default list use the new one automatically; a
+  list of your own stays as it is. If your endpoints do not go back far
+  enough, the log says which setting to change. (#4375)
+- Two limits now fit Base's short block times: a scan no longer fails
+  because an endpoint is a block behind, and an edge node asks for a new
+  authority snapshot after 10,000 blocks instead of 2,000. (#4375)
+- A node that was off for a while catches up with the chain about five
+  times faster. It paused after every page of blocks it read, and since
+  Base makes a block every 0.2 seconds, each day off took it 20 minutes or
+  more. The log now says how far behind the node is and when it has caught
+  up; until then, updated assets can show their old version. A single failed
+  request no longer slows it to half that pace for the rest of the way: it
+  asks for fewer blocks at once only after two failures in a row.
+  (#4363, #4378)
+- A synchronous VM publish that is confirmed on chain stays confirmed when
+  the node then fails to clear shared memory, for example because the
+  store is busy. That covers the asset's own copy and, if the request asks
+  for it with `clearAfter`, the rest of shared memory. Before, the caller
+  got an error, peers could miss the finalization message, and a retry
+  could fail with `KaIdAlreadyMinted`. Now the node logs a warning, and if
+  the clear that `clearAfter` asks for fails, the answer says so in a new
+  field, `sharedMemoryClearError`. (#4361)
+- After a synchronous VM publish is confirmed, the node now tries for up
+  to 15 seconds to mark the asset as published if the store is busy.
+  Before, one refusal left the asset's record at `promoted` for good, and
+  the node refused every later change to that asset. Other changes to the
+  same asset wait until the record is written. (#4362)
+- Marketplace calls are no longer refused while their budget has room for
+  them. For each call the node adds up what the budget has used on chain
+  and what the node's own calls may still cost. A call whose receipt had
+  landed left the second number only when the node looked again, every five
+  minutes, and until then it counted twice. So right after a seller landed
+  its receipts, a buyer could get HTTP 402 `soft_ceiling`, with the advice
+  to top up, while half of the budget was left. The node now looks which
+  calls landed before it refuses one, and the refusal says what is really
+  left. If the chain does not answer at that moment, the node sends nothing
+  and replies with HTTP 503 `gateway_busy` and a `Retry-After` header. (#4358)
+- The marketplace's funding page no longer fails when the node can't read
+  which accounts pay for it. It shows the wallets' balances and the accounts
+  it knows, and says that the list isn't complete. (#4381)
+- After a restart, an approved member of a private context graph connects
+  to the graph's curator again. The node kept the curator's address from
+  the approval but did not dial it, so a member with no other path to the
+  curator silently stopped getting the graph's shared memory. The node now
+  dials its curators in the background while it starts, and tries every
+  address its graphs have saved for them. A curator without a saved
+  address is looked up by its peer id. A curator that is down just then,
+  for example because both nodes update at the same time, is tried again
+  after 1, 2, 5, 10 and 20 minutes, and every 20 minutes from then on,
+  until the two are connected. (#4228)
+- While a snapshot of one graph runs, a due retry of a failed refresh in
+  another graph no longer waits for a busy refresh worker to finish. The
+  paused graph was counted as if it used the free worker. (#4365)
+- When a later check of an applied catalog fails, for example because its
+  provider can't be reached for a moment, its status stays `applied`, with
+  the head and counts of the last check that worked, and `lastError` says
+  why. It used to change to `failed` and lose them until the next check
+  that worked. For private catalogs, each `rfc64Catalog.privateRecovery`
+  entry in `/api/status` now has `failingTargetCount`, the number of
+  catalogs whose last check ended with an error. (#4366)
+- On a node with the `blazegraph` backend, a filter inside `EXISTS` or
+  `NOT EXISTS` can now compare with a variable from outside it when a query
+  spans several assets. Blazegraph ignored that comparison: a query for the
+  messages that belong to only one session, for example, also returned
+  those that belong to several, and gave no error. The node now declares
+  the compared variables in the query it sends. Queries to other stores are
+  unchanged. A Blazegraph configured as `sparql-http` does not get the fix,
+  because the node cannot tell which store answers there. Four rarer kinds
+  of query stay wrong on Blazegraph; #4369 has a way around each. (#3958)
+- The node UI opens a context graph that is in the sidebar's list at once.
+  Before, the page could stay on "Loading context graph…" until the node had
+  answered with the whole list again, which takes long on a busy node. The
+  page now uses the sidebar's list and refreshes it in the background. A
+  graph without a project profile opens too, with a line that points to its
+  memory layers. (#4286)
+- The chat in the node UI now shows the answers of OpenClaw agents that
+  run on OpenClaw's default runtime for OpenAI models. Since version
+  2026.5.2, OpenClaw keeps an agent's final text private on that runtime
+  unless the channel asks for it, and the DKG channel did not ask. So the
+  chat could say "OpenClaw did not return a text reply" although the agent
+  had answered. If you have set `messages.visibleReplies` in OpenClaw, the
+  chat follows that setting, as before. (#4359)
+- When OpenClaw does not answer after you connect it, the chat panel in the
+  node UI now says why and what to do. The node waits up to 150 seconds and
+  then records the reason, but the panel kept saying that OpenClaw was
+  finishing setup and that the chat would go live by itself. It now shows
+  OpenClaw as offline, with the reason. A Refresh that comes before
+  OpenClaw is up no longer removes the chat tab. (#4368)
+- When someone imports a PDF, Word, PowerPoint or Excel file on a node
+  without a document converter, the API and the node UI now say so. The
+  node stores such a file but takes no text from it. Before, the API
+  suggested sending the file as `text/markdown`, and the import dialog said
+  that support was coming soon. Both now say how to add a converter:
+  install `markitdown` with its pdf, docx, pptx and xlsx extras on the
+  node's PATH, restart the node and import the file again. The CLI README,
+  the node skill and the MCP README no longer promise these imports on
+  every node. (#4367)
+- `dkg index` again indexes a folder whose own `package.json` holds more
+  than `type` and `sideEffects`, such as `imports`, or `private` next to
+  `type`. 10.2.3 left such a folder out without saying so, even when it was
+  a package's whole `src/`. A nested `package.json` now makes its folder a
+  project of its own only if it has a `name`; without one, the folder
+  belongs to the package around it. It still stays out if the file says
+  nothing but `"private": true`, or if `pnpm-workspace.yaml` excludes the
+  folder, which now also counts when the file holds only `type` or
+  `sideEffects`. Neither applies to a package's own `src/` or `contracts/`.
+  The command also names the folders with source files that it leaves out
+  because of their `package.json`, unless a selector excludes them. (#4356)
+
 ## [10.2.3] - 2026-12-23
 
 10.2.3 keeps read graphs on Blazegraph in service while the store is

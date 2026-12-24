@@ -50,6 +50,8 @@ export interface OrdinaryKnowledgeAssetPublishResponse {
   error?: string;
   errors?: KnowledgeAssetLifecycleError[];
   contextGraphError?: unknown;
+  /** Present when the clear of shared memory asked for with `clearAfter` failed. The publish itself is confirmed. */
+  sharedMemoryClearError?: string;
   [key: string]: unknown;
 }
 
@@ -67,4 +69,5 @@ export type FinalizedAssertionPublishResponse = ConfirmedCatalogObligationPendin
     blockNumber?: number;
     storageAckPeerIds?: string[];
     contextGraphError?: string;
+    sharedMemoryClearError?: string;
   };

@@ -67,13 +67,17 @@ describe('shared named KA VM publication', () => {
     const moved = await import('../src/vm-publish-workflow-helpers.js');
     expect(resolveCuratedV2CatalogCapability).toBe(moved.resolveCuratedV2CatalogCapability);
   });
-  it.each(['direct', 'queued', 'direct-cleanup-failure'] as const)('%s update stamps the same lifecycle, provenance and exact cleanup', async mode => {
+  it.each(['direct', 'queued', 'direct-cleanup', 'direct-cleanup-failure'] as const)('%s update stamps the same lifecycle, provenance and exact cleanup', async mode => {
     const store = new OxigraphStore();
     const lifecycle = assertionLifecycleUri(contextGraphId, author, name);
     const assertion = contextGraphAssertionUri(contextGraphId, author, name);
     const meta = contextGraphMetaUri(contextGraphId);
     const clear = vi.fn(async () => true); const marker = vi.fn(async () => {});
-    const remainingClear = vi.fn(async () => { throw new Error('remaining cleanup unavailable'); });
+    const clearAfter = mode === 'direct-cleanup' || mode === 'direct-cleanup-failure';
+    const remainingClear = vi.fn(async (..._args: unknown[]) => {
+      if (mode === 'direct-cleanup-failure') throw new Error('remaining cleanup unavailable');
+    });
+    const warn = vi.fn();
     const attestation = { expectedMerkleRoot: root, authorAddress: author,
       signature: { r: seal.authorAttestationR, vs: seal.authorAttestationVS }, schemeVersion: 1 };
     const result: PublishResult = { kaId, ual, merkleRoot: root, kaManifest: [], status: 'confirmed',
@@ -82,9 +86,9 @@ describe('shared named KA VM publication', () => {
     const update = vi.fn(async () => result);
     const buildAttestation = vi.fn(async () => attestation);
     const host = Object.setPrototypeOf({
-      store, chain: {}, peerId: 'peer', defaultAgentAddress: author,
+      store, chain: {}, peerId: 'peer', defaultAgentAddress: author, writeLocks: new Map(),
       config: confirmedPublicationCatalogConfigV1(false),
-      log: { warn: vi.fn(), info: vi.fn() }, gossip: { publish: vi.fn(async () => {}) },
+      log: { warn, info: vi.fn() }, gossip: { publish: vi.fn(async () => {}) },
       publisher: { hasSwmShareComplete: async () => true, clearPublishedKnowledgeAssetSwm: clear,
         clearSwmShareComplete: marker, clearRemainingSharedMemory: remainingClear },
       resolveFinalizedAssertionPublishAuthor: async () => author,
@@ -103,13 +107,17 @@ describe('shared named KA VM publication', () => {
       const output = mode === 'queued'
         ? QueuedVmPublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(host, queued, { contextGraphId, quads } as PublishOptions)
         : FinalizedVmPublishMethods.prototype.publishFromFinalizedAssertion.call(host, contextGraphId, name,
-          { clearSharedMemoryAfter: mode === 'direct-cleanup-failure' });
+          { clearSharedMemoryAfter: clearAfter });
+      const published = await output;
+      expect(published.status).toBe('confirmed');
+      expect(remainingClear).toHaveBeenCalledTimes(clearAfter ? 1 : 0);
+      // The caller asked for this clear, so the answer says when it failed. The warning has the operation ID of the clear.
       if (mode === 'direct-cleanup-failure') {
-        await expect(output).rejects.toThrow('remaining cleanup unavailable');
-        expect(remainingClear).toHaveBeenCalledOnce();
+        expect(published).toMatchObject({ sharedMemoryClearError: 'remaining cleanup unavailable' });
+        expect(warn.mock.calls).toEqual([[remainingClear.mock.calls[0]![2],
+          `Failed to clear remaining SWM after confirmed publish of <${lifecycle}>: remaining cleanup unavailable`]]);
       } else {
-        expect((await output).status).toBe('confirmed');
-        expect(remainingClear).not.toHaveBeenCalled();
+        expect(published).not.toHaveProperty('sharedMemoryClearError');
       }
       expect(update.mock.contexts).toEqual([host]);
       expect(buildAttestation.mock.contexts).toEqual([host]);

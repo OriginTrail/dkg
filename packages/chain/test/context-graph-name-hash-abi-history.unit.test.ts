@@ -89,6 +89,7 @@ describe('Context Graph name-hash historical ABI path', () => {
         rpcUrls: () => ['http://history.test.invalid'],
         scanPageSize: () => 2,
         endpointFor: (provider) => new ValidatedRpcEndpoint(provider, 'https://fixture.invalid'),
+        multicall3: async () => undefined,
         rebindContract: () => ({
           getLatestContextGraphId: async (options?: { blockTag?: number }) => {
             providerHighWaterReads.push(options);

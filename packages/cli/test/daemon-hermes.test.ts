@@ -1384,7 +1384,7 @@ describe('Hermes local-agent registry lifecycle', () => {
     await new Promise((r) => setImmediate(r));
   });
 
-  it('H-AC-43: UI Connect notice copy is the verbatim cycle-1-finalized wording', async () => {
+  it('H-AC-43: UI Connect notice says that setup started and promises no outcome', async () => {
     const config = makeConfig();
     const runHermesSetupStub = vi.fn(async () => ({
       ok: true,
@@ -1408,7 +1408,7 @@ describe('Hermes local-agent registry lifecycle', () => {
     );
 
     expect(result.notice).toBe(
-      'Hermes setup started. This chat tab will come online automatically once Hermes finishes setting up.',
+      "Hermes setup started. This panel tells you when Hermes is ready, or why it isn't.",
     );
   });
 

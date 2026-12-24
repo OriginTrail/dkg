@@ -100,8 +100,9 @@ export const daemonState: {
   catchupAcceptingJobs: boolean;
   /** OpenClaw bridge health cache. Mutated from both `openclaw.ts`
    *  (read) and `handle-request.ts` (write after each /send round
-   *  trip), so it lives here rather than inside openclaw.ts. */
-  openClawBridgeHealth: { ok: boolean; ts: number } | null;
+   *  trip), so it lives here rather than inside openclaw.ts. A failure
+   *  keeps its reason, for everyone who asks while it is cached. */
+  openClawBridgeHealth: { ok: true; ts: number } | { ok: false; ts: number; error: string } | null;
 } = {
   catchupRunner: null,
   backgroundCatchups: new ContextGraphCatchupCoordinator(),
