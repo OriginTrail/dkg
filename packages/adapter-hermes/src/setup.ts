@@ -1,13 +1,15 @@
-import { cpSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync, mkdirSync, statSync, rmdirSync } from 'node:fs';
+import { cpSync, existsSync, readFileSync, rmSync, writeFileSync, mkdirSync, statSync, rmdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import {
   fundWalletsBestEffort,
+  renameWithoutWideningSync,
   resolveDkgConfigHome,
   resolveDkgHome,
   startDaemon,
+  writeCopyLikeSync,
   type FundWalletsNetworkConfig,
 } from '@origintrail-official/dkg-core';
 import {
@@ -529,15 +531,13 @@ export function restoreHermesProfile(req: HermesRestoreRequest = {}): HermesRest
   }
 
   // Path 2: backup-file fallback. Atomic rename of the captured
-  // backup over config.yaml. Fails when the backup file is missing
-  // (deleted by user) or unreadable.
+  // backup over config.yaml, never with a wider mode than config.yaml has
+  // (older backups are 0644). Fails when it is missing or unreadable.
   let backupError: string | undefined;
   if (existsSync(captured.configBackupPath)) {
     try {
-      renameSync(captured.configBackupPath, profile.configPath);
-      const post = findConfiguredMemoryProvider(
-        readFileSync(profile.configPath, 'utf-8'),
-      );
+      renameWithoutWideningSync(captured.configBackupPath, profile.configPath);
+      const post = findConfiguredMemoryProvider(readFileSync(profile.configPath, 'utf-8'));
       if (post === captured.provider) {
         return {
           ok: true,
@@ -1406,7 +1406,7 @@ function ensureManagedProviderBlock(
       configBackupPath: `${configPath}.bak.${Date.now()}`,
       capturedAt: new Date().toISOString(),
     };
-    writeFileSync(swap.configBackupPath, existing);
+    writeCopyLikeSync(swap.configBackupPath, existing, configPath);
     const unmanaged = removeManagedBlock(existing);
     const next = hasTopLevelMemoryBlock(unmanaged)
       ? insertManagedProviderIntoMemoryBlock(unmanaged)

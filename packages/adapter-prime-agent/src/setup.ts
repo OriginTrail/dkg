@@ -22,17 +22,17 @@
 
 import {
   chmodSync,
-  copyFileSync,
   existsSync,
   mkdirSync,
   readFileSync,
   renameSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { dkgAuthTokenPath, resolveDkgHome } from '@origintrail-official/dkg-core';
+import { dkgAuthTokenPath, resolveDkgHome, writeCopyLikeSync } from '@origintrail-official/dkg-core';
 import {
   readLiveSessions,
   isLoopbackBridgeUrl,
@@ -163,10 +163,10 @@ export function loadDkgAuthToken(dkgHome?: string): string | undefined {
 }
 
 function writeAdapterConfig(path: string, config: PrimeAgentAdapterFile): void {
+  // writeFileSync preserves an existing file's mode, so make it private on every
+  // idempotent setup run, before the bridge token goes into it.
+  if (existsSync(path)) chmodSync(path, statSync(path).mode & 0o600);
   writeFileSync(path, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
-  // writeFileSync preserves an existing file's mode, so enforce private mode
-  // after every idempotent setup run as well as on first creation.
-  chmodSync(path, 0o600);
 }
 
 export function readSettings(settingsPath: string): PrimeSettings {
@@ -363,9 +363,9 @@ export function setupPrimeAgentProfile(options: PrimeAgentSetupOptions = {}): Pr
     }
     writeSetupState(profile, state);
 
-    // STEP 2 — verbatim backup of the original bytes.
+    // STEP 2 — verbatim backup of the original bytes, readable by no more users.
     if (existsSync(profile.settingsPath) && !existsSync(state.priorSettings!.settingsBackupPath)) {
-      writeFileSync(state.priorSettings!.settingsBackupPath, readFileSync(profile.settingsPath));
+      writeCopyLikeSync(state.priorSettings!.settingsBackupPath, readFileSync(profile.settingsPath), profile.settingsPath);
       managedFiles.add(state.priorSettings!.settingsBackupPath);
     }
 
@@ -417,7 +417,8 @@ export function restorePrimeAgentProfile(req: PrimeAgentRestoreRequest = {}): Pr
           rejectedPath = `${profile.settingsPath}.rejected.${Date.now()}`;
           renameSync(profile.settingsPath, rejectedPath);
         }
-        copyFileSync(backup, profile.settingsPath);
+        // Older backups are 0644 whatever settings.json was, so the replaced file's mode counts too.
+        writeCopyLikeSync(profile.settingsPath, readFileSync(backup), ...(rejectedPath ? [rejectedPath] : []), backup);
         const post = readSettings(profile.settingsPath);
         const stillThere = Array.isArray(post.extensions) && post.extensions.some(isOwned);
         if (stillThere) {

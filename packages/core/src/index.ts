@@ -14,6 +14,7 @@ export * from './protocol-limits.js';
 export * from './context-graph-join-policy.js';
 export * from './catalog.js';
 export { parseDotenvValue } from './dotenv.js';
+export { renameWithoutWideningSync, writeCopyLikeSync } from './file-copy-access.js';
 export * from './memory-model.js';
 export * from './read-graph-names.js';
 export * from './memory-view-selection.js';

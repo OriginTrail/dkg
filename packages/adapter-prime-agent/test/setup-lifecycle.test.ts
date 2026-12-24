@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import * as fs from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -11,6 +12,8 @@ import {
   runVerify, setupPrimeAgentProfile, verifyPrimeAgentProfile, writeSessionDescriptor,
   type DaemonPluginApi,
 } from '../src/index.js';
+
+vi.mock('node:fs', async (original) => ({ ...await original<typeof fs>() }));
 
 let root: string;
 let agentDir: string;
@@ -138,6 +141,60 @@ describe('setup planning and credentials', () => {
     expect(next.actions.filter(a => a.type === 'update').map(a => a.path))
       .toEqual([join(profile().stateDir, SETUP_STATE_FILENAME), configPath]);
     expect(readdirSync(agentDir).filter(name => name.includes('.bak.'))).toHaveLength(1);
+  });
+});
+
+describe('file permissions', () => {
+  const modeOf = (path: string) => statSync(path).mode & 0o777;
+  // Modes mean nothing on Windows.
+  const expectMode = (path: string, mode: number) => {
+    if (process.platform !== 'win32') expect(modeOf(path)).toBe(mode);
+  };
+  const backupPath = () => readSetupState(profile())!.priorSettings!.settingsBackupPath;
+  const original = { extensions: ['/user.js'], apiKey: 'fixture' };
+
+  it.each([['0600', 0o600], ['0640', 0o640], ['0644', 0o644]])('setup and disconnect keep mode %s on settings.json and on its backup', (_octal, mode) => {
+    writeSettings(original);
+    chmodSync(settingsPath(), mode);
+    setup();
+    expectMode(settingsPath(), mode);
+    expectMode(backupPath(), mode);
+    disconnectPrimeAgentProfile(options());
+    expectMode(settingsPath(), mode);
+  });
+
+  it.each([
+    ['a new backup of a 0600 file', 0o600, undefined],
+    ['an older 0644 backup over a 0600 file', 0o600, 0o644],
+    ['a backup of a 0644 file', 0o644, undefined],
+  ])('restores settings.json from %s without widening its mode', (_case, mode, backupMode) => {
+    writeSettings(original);
+    chmodSync(settingsPath(), mode);
+    setup();
+    if (backupMode !== undefined) chmodSync(backupPath(), backupMode);
+    writeFileSync(settingsPath(), '{unfinished');
+    const result = restorePrimeAgentProfile({ agentDir });
+    expect(result).toMatchObject({ ok: true, path: 'backup-file' });
+    expect(readSettings(settingsPath())).toEqual(original);
+    expectMode(settingsPath(), mode);
+    expectMode(result.rejectedPath!, mode);
+  });
+
+  it('makes an existing adapter config private before the bridge token goes into it', () => {
+    setup();
+    const configPath = join(profile().stateDir, ADAPTER_CONFIG_FILENAME);
+    writeFileSync(configPath, '{}');
+    chmodSync(configPath, 0o644);
+    let modeAtWrite: number | undefined;
+    const write = fs.writeFileSync;
+    vi.spyOn(fs, 'writeFileSync').mockImplementation((...args) => {
+      if (args[0] === configPath) modeAtWrite = modeOf(configPath);
+      write(...args);
+    });
+    setup();
+    expect(JSON.parse(readFileSync(configPath, 'utf8')).bridge_token).toBe(token);
+    if (process.platform !== 'win32') expect(modeAtWrite).toBe(0o600);
+    expectMode(configPath, 0o600);
   });
 });
 

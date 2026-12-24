@@ -180,7 +180,8 @@ When replacing a non-DKG provider, setup performs writes in this order:
    `priorMemoryProvider = { provider, configBackupPath, capturedAt }` recording
    the intent to swap. This write happens **before** any destructive change.
 2. `<hermesHome>/config.yaml.bak.<unix-ts-ms>` is written as a sibling of
-   `config.yaml`, holding the pre-replacement bytes verbatim.
+   `config.yaml`, holding the pre-replacement bytes verbatim and with the same
+   file permissions.
 3. `<hermesHome>/config.yaml` is rewritten with the managed
    `# BEGIN/END DKG ADAPTER HERMES MANAGED` block selecting `memory.provider:
    dkg`.
