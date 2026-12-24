@@ -36,6 +36,7 @@ import {
   type LocalAgentIntegrationRecord,
   type LocalAgentIntegrationTransport,
 } from './dkg-client.js';
+import { tokenOfConfiguredHome } from './token-address.js';
 import { DkgChannelPlugin } from './DkgChannelPlugin.js';
 import { HookSurface } from './HookSurface.js';
 import { ChatTurnWriter } from './ChatTurnWriter.js';
@@ -475,12 +476,12 @@ export class DkgNodePlugin {
     if (!this.initialized) return;
     const previous = this.resolveDaemonClientOptions(previousConfig);
     const next = this.resolveDaemonClientOptions(this.config);
-    if (previous.daemonUrl === next.daemonUrl && previous.dkgHome === next.dkgHome) return;
+    if (previous.daemonUrl === next.daemonUrl && previous.dkgHome === next.dkgHome && !previousConfig.dkgHome === !this.config.dkgHome) return;
 
     this.daemonClientGeneration += 1;
     this.resetDaemonScopedCachesForClientChange();
     this.dkgHome = next.dkgHome;
-    this.client = new DkgDaemonClient({ baseUrl: next.daemonUrl, dkgHome: next.dkgHome });
+    this.client = new DkgDaemonClient({ baseUrl: next.daemonUrl, dkgHome: next.dkgHome, apiToken: tokenOfConfiguredHome(this.config) });
     this.publisher = createDkgPublisherExtension(this.client);
     this.chatTurnWriter?.setClient(this.client);
     this.channelPlugin?.setClient(this.client);
@@ -649,14 +650,10 @@ export class DkgNodePlugin {
     this.dkgHome = this.config.dkgHome ?? resolveDkgHome({ daemonUrl });
 
     // Pass the resolved home to the client so its `auth.token` fallback
-    // reads from the right dir. Pre-loading `apiToken` here would not be
-    // sufficient: an absent `auth.token` in the resolved home would yield
-    // `apiToken: undefined`, and the constructor's `?? loadTokenFromFile()`
-    // default would silently fall back to `~/.dkg/auth.token` — picking
-    // up a stale npm-side token while the live daemon is at `~/.dkg-dev`
-    // (the very bug T70 set out to fix). Threading `dkgHome` through
-    // `DkgClientOptions` plugs that hole.
-    this.client = new DkgDaemonClient({ baseUrl: daemonUrl, dkgHome: this.dkgHome });
+    // reads from the right dir, not the default `~/.dkg` (a stale npm-side
+    // token while the live daemon is at `~/.dkg-dev`, T70). That fallback is
+    // for this computer's node; `dkgHome` set in the config goes with its URL.
+    this.client = new DkgDaemonClient({ baseUrl: daemonUrl, dkgHome: this.dkgHome, apiToken: tokenOfConfiguredHome(this.config) });
     this.publisher = createDkgPublisherExtension(this.client);
     this.initialized = true;
     // R17.2 — Defer `ChatTurnWriter` construction to runtime-enabled
