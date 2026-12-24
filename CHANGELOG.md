@@ -22,6 +22,11 @@ All notable changes to the DKG V10 node are documented here. The format is based
   sorted and then cut. A page of 100 from 20,000 events took 4.5 seconds in a
   local test and now takes 0.4. Rows, order and page tokens stay the same.
   (#4404)
+- The sweep for missing assets asks the node's own index of the chain whether
+  the node may still read a graph, as the node's other sync checks do. Before,
+  it asked the RPC endpoint in every pass, several times a minute for a graph
+  with assets that no peer delivers. If the index says no or cannot tell, the
+  endpoint is asked as before. (#4473)
 - Listing the publish jobs of one context graph no longer reads the jobs of
   all others. With 20,000 jobs in 50 graphs a listing went from 3.7 seconds
   to 0.07 in a local test. (#4395)
