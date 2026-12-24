@@ -26,6 +26,9 @@ import type { ReadOpts, RpcReadDescriptor } from '../src/rpc-failover-client.js'
 import { RpcRequestGovernorQueueFullError } from '../src/rpc-request-governor.js';
 import {
   activeRpcRequestContext,
+  withDetachedRpcRequestContext,
+  withGroupedContractReads,
+  withOwnedRpcRequestContext,
   withRpcRequestContext,
   type RpcRequestContext,
 } from '../src/rpc-request-transport.js';
@@ -526,6 +529,140 @@ describe('whose request each physical request is', () => {
     await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
     await turn();
     expect(onProgress).not.toHaveBeenCalled();
+  });
+});
+
+describe('foreground reads whose caller groups them', () => {
+  const root = (kaId: bigint, opts?: ReadOpts) =>
+    view(kas, 'kas.getLatestMerkleRoot', 'getLatestMerkleRoot', [kaId], opts);
+
+  it('share one foreground request, and none with the background class', async () => {
+    const h = await primed(harness());
+    const reads = [
+      root(1n),
+      view(kas, 'kas.getKnowledgeAssetUpdateContext', 'getKnowledgeAssetUpdateContext', [1n]),
+      view(cgStorage, 'cgStorage.kaToContextGraph', 'kaToContextGraph', [1n]),
+    ];
+    const controller = new AbortController();
+
+    const [foreground, behind] = await Promise.all([
+      withRpcUsageConsumer('someCaller', () => withRpcRequestContext(
+        { signal: controller.signal },
+        () => Promise.all(withGroupedContractReads(() => reads.map((read) => h.batching.tryRead(read)!))),
+      )),
+      background(() => h.batching.tryRead(root(2n))!),
+    ]);
+
+    expect(foreground).toEqual(await Promise.all(reads.map((read) => read.direct())));
+    expect(behind).toBe(ROOT);
+    // Each request in the class of its reads, and nobody's own. Both are capped, the foreground one so that on a node
+    // with one endpoint it outlasts the wait for the node's own admission.
+    expect(h.aggregates.map(({ context, usage, opts, calls }) => ({ context, usage, opts, calls: calls.length }))).toEqual([
+      { context: { requestClass: 'foreground' }, usage: {}, opts: { policy: 'sharedPointRead' }, calls: 3 },
+      { context: { requestClass: 'background' }, usage: {}, opts: { policy: 'watchdogPointRead' }, calls: 1 },
+    ]);
+  });
+
+  it('stay on their own outside the scope, with a read policy, or with batching switched off', async () => {
+    const h = await primed(harness());
+
+    expect(h.batching.tryRead(root(1n))).toBeUndefined();
+    expect(withGroupedContractReads(() => h.batching.tryRead(root(1n, { policy: 'watchdogPointRead' })))).toBeUndefined();
+    h.setEnabled(false);
+    expect(withGroupedContractReads(() => h.batching.tryRead(root(1n)))).toBeUndefined();
+    expect(h.aggregates).toEqual([]);
+  });
+
+  it('are grouped for as long as the call runs, but not in work it leaves to the adapter', async () => {
+    const h = await primed(harness());
+    const read = () => h.batching.tryRead(root(1n));
+    await expect(withGroupedContractReads(() => withRpcRequestContext({ signal: new AbortController().signal }, read)))
+      .resolves.toBe(ROOT);
+
+    expect(read()).toBeUndefined();
+    expect(withGroupedContractReads(() => withDetachedRpcRequestContext('foreground', read))).toBeUndefined();
+    expect(withGroupedContractReads(() => withOwnedRpcRequestContext({}, read))).toBeUndefined();
+  });
+
+  it('have the bytecode checked in their own class', async () => {
+    const contexts: RpcRequestContext[] = [];
+    const batching = new BackgroundContractReadBatching({
+      readContract: async () => { throw new Error('not reached'); },
+      readProvider: async () => {
+        contexts.push(activeRpcRequestContext());
+        return '0x' as never;
+      },
+      isEnabled: () => true,
+    });
+
+    expect(withGroupedContractReads(() => batching.tryRead(root(1n)))).toBeUndefined();
+    await turn();
+    // No Multicall3 here: the reads go on alone, and the next check is ten minutes away.
+    expect(withGroupedContractReads(() => batching.tryRead(root(1n)))).toBeUndefined();
+    expect(contexts).toEqual([{ requestClass: 'foreground' }]);
+  });
+
+  it('answer a view that failed inside the group on its own, under its caller\'s policy', async () => {
+    const h = await primed(harness());
+    const controller = new AbortController();
+    const seen: Array<{ context: RpcRequestContext; usage: ReturnType<typeof captureRpcUsageIssuerContext> }> = [];
+    const failing = { ...root(404n), direct: vi.fn(async () => {
+      seen.push({ context: activeRpcRequestContext(), usage: captureRpcUsageIssuerContext() });
+      return ROOT;
+    }) };
+    const fine = root(1n);
+
+    await expect(withRpcUsageConsumer('someCaller', () => withRpcRequestContext(
+      { signal: controller.signal },
+      () => Promise.all(withGroupedContractReads(() => [h.batching.tryRead(failing)!, h.batching.tryRead(fine)!])),
+    ))).resolves.toEqual([ROOT, ROOT]);
+
+    expect(seen).toEqual([{
+      context: { requestClass: 'foreground', signal: controller.signal, groupsContractReads: true },
+      usage: { consumer: 'someCaller' },
+    }]);
+    expect(fine.direct).not.toHaveBeenCalled();
+  });
+
+  it('end the wait of a cancelled caller, and of no other in the group', async () => {
+    const h = await primed(harness());
+    const cancelled = new AbortController();
+    const stopped = root(1n, { signal: cancelled.signal });
+    const other = root(2n);
+
+    const [first, second] = withGroupedContractReads(() => [h.batching.tryRead(stopped)!, h.batching.tryRead(other)!]);
+    cancelled.abort(new Error('round ended'));
+
+    await expect(first).rejects.toThrow('round ended');
+    await expect(second).resolves.toBe(ROOT);
+    expect(stopped.direct).not.toHaveBeenCalled();
+  });
+
+  it('send nothing when every caller of a group has gone before it leaves', async () => {
+    const h = await primed(harness());
+    const gone = new AbortController();
+    const read = withGroupedContractReads(() => h.batching.tryRead(root(1n, { signal: gone.signal })));
+    gone.abort(new Error('round ended'));
+
+    await expect(read).rejects.toThrow('round ended');
+    await turn();
+    expect(h.aggregates).toEqual([]);
+  });
+
+  it('pause only their own class after three failed requests', async () => {
+    const h = await primed(harness());
+    h.failAggregateWith(new Error('endpoint rejected the call'));
+    for (let failure = 0; failure < 3; failure += 1) {
+      const read = root(1n);
+      await expect(withGroupedContractReads(() => h.batching.tryRead(read))).resolves.toBe(ROOT);
+      expect(read.direct).toHaveBeenCalledTimes(1);
+    }
+    h.failAggregateWith(undefined);
+
+    expect(withGroupedContractReads(() => h.batching.tryRead(root(1n)))).toBeUndefined();
+    await expect(background(() => h.batching.tryRead(root(1n)))).resolves.toBe(ROOT);
+    h.advance(60_000);
+    await expect(withGroupedContractReads(() => h.batching.tryRead(root(1n)))).resolves.toBe(ROOT);
   });
 });
 

@@ -2,7 +2,7 @@
 
 import { captureRpcActivityObserver, notifyRpcActivity } from './rpc-activity-observer.js';
 /**
- * Background contract views through Multicall3.
+ * Background contract views, and grouped foreground ones, through Multicall3.
  *
  * Background work (the chain-driven VM catch-up above all) reads the same few
  * views for one Knowledge Asset after another, and each read is one request
@@ -12,8 +12,9 @@ import { captureRpcActivityObserver, notifyRpcActivity } from './rpc-activity-ob
  * What is batched is deliberately narrow:
  * - only descriptors with an explicit batchable capability: plain
  *   storage reads that do not depend on the caller's address;
- * - only in the background request class, so a foreground read (a publish, an
- *   API request) is issued exactly as before;
+ * - only in the background request class, or inside
+ *   `withGroupedContractReads`, so any other foreground read (a publish,
+ *   an API request) is issued on its own;
  * - only with the default read policy, since a batch is one request with one
  *   policy;
  * - only where the canonical Multicall3 bytecode is deployed. The address is
@@ -24,6 +25,10 @@ import { captureRpcActivityObserver, notifyRpcActivity } from './rpc-activity-ob
  *
  * Everything the batch cannot answer with a decoded value is answered by the
  * direct read itself (see `contract-read-batcher.ts`).
+ *
+ * Each request class has a batch queue of its own: a request is admitted and
+ * counted in the class of the reads it carries, and neither class waits behind
+ * the other's request or pauses for its failures.
  *
  * A background caller whose reads cannot share a batch (they are pinned to a
  * block, or carry their own request policy) sends one aggregate request of its
@@ -183,8 +188,16 @@ export interface BackgroundContractRead<T> {
   readonly direct: () => Promise<T>;
 }
 
-/** Capped on every node: see the aggregate request. */
-const MULTICALL3_AGGREGATE_READ_OPTS: ReadOpts = Object.freeze({ policy: 'watchdogPointRead' });
+/**
+ * Capped on every node: see the aggregate request. The wait for the node's own
+ * request admission counts against the cap. A foreground read on a node with
+ * one endpoint has none of its own, so its group gets one that outlasts a full
+ * queue: otherwise a busy node would let no group through.
+ */
+const MULTICALL3_AGGREGATE_READ_OPTS: Readonly<Record<RpcRequestClass, ReadOpts>> = Object.freeze({
+  foreground: Object.freeze({ policy: 'sharedPointRead' }),
+  background: Object.freeze({ policy: 'watchdogPointRead' }),
+});
 
 /**
  * The bytecode check waits for the background request budget like any other
@@ -212,7 +225,7 @@ export class BackgroundContractReadBatching {
   readonly #now: () => number;
   readonly #multicall3 = createMulticall3();
   readonly #descriptor = createRpcReadDescriptor(MULTICALL3_AGGREGATE_READ);
-  readonly #batcher: ContractReadBatcher;
+  readonly #batchers: Readonly<Record<RpcRequestClass, ContractReadBatcher>>;
   #multicall3IsPresent = false;
   #checkNotBefore = 0;
   /**
@@ -225,12 +238,13 @@ export class BackgroundContractReadBatching {
   constructor(deps: BackgroundContractReadBatchingDeps) {
     this.#deps = deps;
     this.#now = deps.now ?? Date.now;
-    this.#batcher = new ContractReadBatcher({
-      aggregate: (calls) => this.#aggregate(calls),
+    const batcherFor = (requestClass: RpcRequestClass) => new ContractReadBatcher({
+      aggregate: (calls) => this.#aggregate(requestClass, calls),
       isLocalRefusal: isRpcRequestGovernorQueueFullError,
       now: this.#now,
       observe: recordReadBatch,
     });
+    this.#batchers = { foreground: batcherFor('foreground'), background: batcherFor('background') };
   }
 
   /**
@@ -241,9 +255,11 @@ export class BackgroundContractReadBatching {
     const { view } = read;
     if (!view.batchable) return undefined;
     const request = activeRpcRequestContext();
-    if (request.requestClass !== 'background') return undefined;
+    const { requestClass } = request;
+    if (requestClass !== 'background' && request.groupsContractReads === undefined) return undefined;
     if (!hasDefaultReadPolicy(read.opts) || !this.#deps.isEnabled()) return undefined;
-    if (!this.#multicall3Present() || !this.#batcher.accepting) return undefined;
+    const batcher = this.#batchers[requestClass];
+    if (!this.#multicall3Present(requestClass) || !batcher.accepting) return undefined;
     const { target } = view.contract;
     if (typeof target !== 'string') return undefined;
     let fragment: ethers.FunctionFragment | null;
@@ -259,7 +275,7 @@ export class BackgroundContractReadBatching {
     const observer = captureRpcActivityObserver();
     const contractInterface = view.contract.interface;
     const method = fragment;
-    return this.#batcher.read<T>({
+    return batcher.read<T>({
       label: view.label,
       target,
       callData,
@@ -323,9 +339,9 @@ export class BackgroundContractReadBatching {
     return await this.#multicall3Checked(checkClass) ? this.#multicall3 : undefined;
   }
 
-  #multicall3Present(): boolean {
+  #multicall3Present(requestClass: RpcRequestClass): boolean {
     if (this.#multicall3IsPresent) return true;
-    this.#startMulticall3Check('background');
+    this.#startMulticall3Check(requestClass);
     return false;
   }
 
@@ -372,6 +388,7 @@ export class BackgroundContractReadBatching {
   }
 
   async #aggregate(
+    requestClass: RpcRequestClass,
     calls: readonly BatchedContractCall[],
   ): Promise<readonly BatchedContractCallResult[]> {
     // The request belongs to the adapter. No caller's cancellation, priority
@@ -379,11 +396,11 @@ export class BackgroundContractReadBatching {
     // So nothing but its own policy bounds how long it stays out, and it has
     // somewhere to fall back to (the reads themselves) even on a node with one
     // endpoint, where a plain point read is left uncapped.
-    return withDetachedRpcRequestContext('background', () => this.#deps.readContract(
+    return withDetachedRpcRequestContext(requestClass, () => this.#deps.readContract(
       this.#descriptor,
       this.#multicall3,
       (multicall3) => staticAggregate3(multicall3, calls),
-      MULTICALL3_AGGREGATE_READ_OPTS,
+      MULTICALL3_AGGREGATE_READ_OPTS[requestClass],
     ));
   }
 }

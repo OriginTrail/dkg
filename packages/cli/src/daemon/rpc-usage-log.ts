@@ -17,7 +17,7 @@
  * The shared transport budget emits one state + delta line per window:
  *   rpc_request_governor max_rps=10 background_max_rps=2 foreground_queued=0 background_queued=4 ...
  *
- * Background views that left in aggregate requests: one summary line, then the
+ * Views that left in shared aggregate requests: one summary line, then the
  * reads each request carried by their own read label. The requests themselves
  * are already counted above as `eth_call` under `multicall3.aggregate3`:
  *   rpc_read_batching batches=9 failed_batches=0 refused_batches=0 calls=74 reads=81 direct_reads=1 window_s=60 chain=base:8453
